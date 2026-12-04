@@ -139,6 +139,15 @@ def test_the_health_check_takes_out_a_member_cut_off_from_its_leader():
     assert verdict({"role": "learner", "lag": 0, "leader_heard_ms": 142947}).startswith("role learner lag 0 leader heard")
     assert verdict({"role": "learner", "lag": 0}) != "ok"
     assert verdict({"role": "learner", "lag": 500, "leader_heard_ms": 10}) != "ok"
+    # A hub on Murmur 0.3 says whether it serves: that decides (a leader without a majority is out too), max_lag still
+    # holds; the old rule only for a hub without `serving`.
+    assert verdict({"role": "follower", "lag": 0, "leader_heard_ms": 9000, "serving": True}) == "ok"
+    assert verdict({"role": "leader", "lag": 0, "serving": False,
+                    "stale_reason": "leader without a majority: none answered for 9000 ms (at most 8000 ms)"}) \
+        == "not serving: leader without a majority: none answered for 9000 ms (at most 8000 ms)"
+    assert verdict({"role": "follower", "lag": 0, "leader_heard_ms": 10, "serving": False,
+                    "stale_reason": "no leader known"}) == "not serving: no leader known"
+    assert verdict({"role": "follower", "lag": 500, "serving": True}) != "ok"
 
 
 def test_rotate_on_removes_the_marker_then_checks_then_starts():

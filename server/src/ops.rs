@@ -388,9 +388,21 @@ impl Admin {
             .iter()
             .map(|m| {
                 json!({"id": m.name, "member_id": m.id.to_string(), "generation": m.generation.to_string(),
-                    "zone": m.zone, "reachable": m.live, "retired": m.retired})
+                    "zone": m.zone, "reachable": m.live, "retired": m.retired, "role": m.role.to_string(),
+                    "voter": m.voter, "markers": m.markers})
             })
             .collect();
+        // Whether this node should take clients (Murmur's `serving`: the leader heard, or a majority answering the
+        // leader, within its bound, and caught up with what the leader last said); the health check of the tunnel
+        // rotation goes by it. And the seats: who holds one, in which zone, and whether one zone's loss takes the
+        // majority.
+        let serving = node.serving();
+        let seats = node.seat_map();
+        let seats = json!({
+            "voters": seats.members.iter().filter(|m| m.voter).map(|m| json!({"id": m.name, "zone": m.zone})).collect::<Vec<_>>(),
+            "survives_zone_loss": seats.survives_zone_loss(),
+            "weak_zones": seats.weak_zones,
+        });
         // Who this node is to the mesh: its key id (SHA-256 of its ML-DSA-87 public key, what a join authorization's
         // `--via` pins) and the address the others dial; the mesh it belongs to and the operator keys it trusts.
         let contact = node.contact();
@@ -401,6 +413,7 @@ impl Admin {
             "leaving": node.leaving(), "handover_pending": handover_pending,
             "lag": sync.behind, "sync": {"done": done, "total": committed.max(done)},
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),
+            "serving": serving.serving, "stale_reason": serving.stale_reason, "seats": seats,
             "read_barrier_failed": barrier, "upgrade": upgrade,
             "pending_parity_copies": pending,
             "media": {"starts_in": 0, "done": media - distributing, "total": media},

@@ -1066,8 +1066,12 @@ def ingress_check_script(s: Settings, n: Node) -> str:
     max_lag. The connector's ExecStartPre and the watch timer run it."""
     ig = s.ingress
     # A member cut off from its leader still says lag 0 (it does not know what it misses) while its writes and synced
-    # reads fail: it is out until it hears the leader again (leader_heard_ms; a heartbeat comes every second or less).
-    health = json_field('"ok" if s.get("role") in ("leader", "follower", "learner") and int(s.get("lag") or 0) <= '
+    # reads fail: it is out until it hears the leader again. A hub on Murmur 0.3 says so itself (`serving`, false with
+    # a `stale_reason`: the leader not heard, or as the leader no majority, within Murmur's bound, or behind); a hub
+    # of before is judged by leader_heard_ms (a heartbeat comes every second or less). max_lag holds for both.
+    health = json_field('("ok" if s["serving"] else "not serving: %s" % s.get("stale_reason")) if s.get("serving") is '
+                        + 'not None and int(s.get("lag") or 0) <= ' + str(int(ig.max_lag)) + ' else '
+                        + '"ok" if s.get("role") in ("leader", "follower", "learner") and int(s.get("lag") or 0) <= '
                         + str(int(ig.max_lag)) + ' and (s.get("role") == "leader" or int(s.get("leader_heard_ms") '
                         + 'if s.get("leader_heard_ms") is not None else 10**9) <= ' + str(int(ig.max_leader_silence_ms))
                         + ') else "role %s lag %s leader heard %s ms ago" % (s.get("role"), s.get("lag"), '

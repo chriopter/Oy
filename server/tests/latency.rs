@@ -1280,3 +1280,59 @@ async fn upgrade_in_place() {
     assert_eq!(ids, after, "the members changed");
     assert!(gap < Duration::from_secs(8), "no Yo taken for {gap:?}");
 }
+
+/// murmur#1: a node whose link to the leader alone is cut (the others fine) stops serving on its own within Murmur's
+/// bound, so the tunnel's health check takes it out of rotation, and serves again after the heal. Three voters (the
+/// cut-off follower still reaches the third node), then one voter with the learners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_node_cut_off_from_the_leader_stops_serving() {
+    if !netem() {
+        return;
+    }
+    let serving = |mesh: &Mesh, i: usize| mesh.status(i)["serving"].as_bool() == Some(true);
+    for voters in [3, 1] {
+        let mesh = Mesh::start(voters).await;
+        let ok = |r: &[String]| {
+            r[0] == "leader" && r[1..].iter().all(|r| r == if voters == 3 { "follower" } else { "learner" })
+        };
+        mesh.wait_roles("the mesh", 60, ok).await;
+        let leader = mesh.leader().unwrap();
+        let victim = (0..NODES.len()).find(|&i| i != leader).unwrap();
+        let started = Instant::now();
+        while !(0..NODES.len()).all(|i| serving(&mesh, i)) {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "not all serving: {:?}",
+                (0..3).map(|i| mesh.status(i)["stale_reason"].clone()).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let seats = mesh.status(leader)["seats"].clone();
+        cut(Some((leader, victim)));
+        let cut_at = Instant::now();
+        while serving(&mesh, victim) {
+            assert!(cut_at.elapsed() < Duration::from_secs(15), "{} still serving", NODES[victim].0);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let out = cut_at.elapsed();
+        let why = mesh.status(victim)["stale_reason"].clone();
+        for i in (0..NODES.len()).filter(|&i| i != victim) {
+            assert!(serving(&mesh, i), "{} stopped serving too: {}", NODES[i].0, mesh.status(i)["stale_reason"]);
+        }
+        cut(None);
+        let healed = Instant::now();
+        while !serving(&mesh, victim) {
+            assert!(healed.elapsed() < Duration::from_secs(20), "{} does not serve again", NODES[victim].0);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        eprintln!(
+            "voters = {voters}: {} cut off from the leader {}: not serving after {} ms ({why}), serving again {} ms \
+             after the heal; seats {seats}",
+            NODES[victim].0,
+            NODES[leader].0,
+            ms(out),
+            ms(healed.elapsed()),
+        );
+        drop(mesh);
+    }
+}
