@@ -140,7 +140,7 @@ A signed-in device adds a new one by camera; no secret is ever shown, and nothin
 2. The old device scans it. It MUST ask once ("This device gets access to your account") before it seals `LinkBundle { username, 🔐 account key, 🔑 storage key }` with HPKE to `E` (aad = link id) and stores it with `PUT /v1/link/{id}`. A scanned code MUST NOT link without that tap.
 3. The new device waits with `GET /v1/link/{id}` (≤ 60 s), opens the bundle, registers with the current `🔐 account key` as an added device (§4.2) and loads the storage (§4.3).
    `LinkBundle { username; opaque account_secret[32]; opaque storage_key[32]; }`, HPKE as OHTTP (§4.1) with info "yo link bundle", sealed = enc ‖ ciphertext, ≤ 1 KiB. `PUT` is signed by the old device; `GET` answers `200` once, `204` when the wait ends, `404` expired or taken.
-4. The hub sees only link id, time and ciphertext. It keeps links in memory only (≤ 10 000 open, else `503`). It MUST delete the bundle on fetch or expiry, MUST NOT log link ids and limits `/v1/link` per IP.
+4. The hub sees only link id, time and ciphertext. A link is the network's, not one node's: opened at any node of a mesh, it is answered and taken at any other (≤ 10 000 open, else `503`). The hub MUST delete the bundle on fetch or expiry, MUST NOT store or log link ids and limits `/v1/link` per IP.
 
 Without an old device, recovery (§2.4) remains. A device without a camera path (CLI) shows the `yo-link:` text to paste.
 

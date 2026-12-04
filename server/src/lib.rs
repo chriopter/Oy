@@ -244,8 +244,6 @@ pub struct Hub {
     halted: std::sync::OnceLock<std::io::Error>,
     /// Each device's last push and the one held for the end of its window (spec 4.2, `mail::Pushes`).
     pushes: Mutex<mail::Pushes>,
-    /// Links open for a new device (spec 2.5), in memory only.
-    links: link::Links,
     /// Long polls waiting for mail, by device.
     waiting: Mutex<HashMap<DeviceId, Arc<Notify>>>,
     /// What each device's last `split=1` fetch handed out, and when: its `split=2` leaves those out (`mail::Handed`).
@@ -271,8 +269,7 @@ pub struct Hub {
 
 /// Yos a live stream may fall behind by before it skips them (`Hub::live`).
 /// How long requests under way may take to finish once the hub stops (a deploy). What lives in memory only is lost on
-/// a stop, by design: rate limits and counters, the replay caches, link mailboxes (spec 2.5, the user starts the link
-/// again), the minute's event counts not yet written.
+/// a stop, by design: rate limits and counters, the replay caches, the minute's event counts not yet written.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const LIVE_QUEUE: usize = 256;
 
@@ -370,7 +367,6 @@ impl Hub {
             pushes: Mutex::default(),
             waiting: Mutex::default(),
             handed: Mutex::default(),
-            links: link::Links::default(),
             fetching: Arc::default(),
             name_rules: names::Cache::default(),
             limiter: Limiter::default(),
@@ -451,6 +447,8 @@ impl Hub {
             .route(api::CERTIFICATE, get(account::get_certificate))
             .route(api::PUSH, put(account::put_push))
             .route(api::BOT, put(account::put_bot))
+            .route(api::LINK, post(link::post_link))
+            .route("/v1/link/{id}", put(link::put_link))
             .route(api::DEVICES, get(account::get_devices))
             .route("/v1/devices/{n}", delete(account::delete_device))
             .route(api::ACCESS_KEY, put(account::put_access_key))
@@ -474,8 +472,7 @@ impl Hub {
             .layer(DefaultBodyLimit::max(limits::MAX_DELIVERY_BODY));
         let mut router = Router::new()
             .route("/", get(|| async { axum::response::Html(include_str!("index.html")) }))
-            .route(api::LINK, post(link::post_link))
-            .route("/v1/link/{id}", get(link::get_link).put(link::put_link))
+            .route("/v1/link/{id}", get(link::get_link))
             .route("/v1/blobs/{id}", put(blobs::put_blob).get(blobs::get_blob).delete(blobs::delete_blob))
             .merge(synchronous)
             .merge(admin::live_route(self));
@@ -628,7 +625,9 @@ impl Hub {
         loop {
             every.tick().await;
             self.replay.forget_expired(now_ms());
-            self.links.forget_expired(self.clock_ms());
+            if let Err(error) = self.db.clear_expired_links(self.clock_ms()).await {
+                eprintln!("oy: expired links left for later: {error}");
+            }
             if let Some(gateway) = &self.ohttp {
                 gateway.forget_expired(self.clock_ms());
             }

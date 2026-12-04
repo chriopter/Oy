@@ -1,43 +1,19 @@
 //! Linking a device (spec 2.5): the new device opens a link, the old one leaves a sealed bundle there, the new one
-//! takes it once. Held in memory only (a restart ends the links open), never logged; the hub sees a link id, a time and
-//! ciphertext. Only on a hub that adds devices (`YO_ADD_DEVICES`); elsewhere every route is `404`.
+//! takes it once, each at whatever node it reaches (db/link.rs); the hub sees a link id, a time and ciphertext, and
+//! keeps no id. Only on a hub that adds devices (`YO_ADD_DEVICES`); elsewhere every route is `404`.
 
-use crate::error::{refuse, Res};
+use crate::db::LinkPut;
+use crate::error::{refuse, Refusal, Res};
 use crate::request::{path_id, query, Auth, Hubs, Peer};
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use oyip::net::{api, limits};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Notify;
 
-/// The most links open at once, per app: beyond, `503` (one app's links never use up another's).
-const MOST_OPEN: usize = 10_000;
-
-struct Link {
-    /// The app it was opened for: only that app's devices put into it and take from it.
-    app: String,
-    until: u64,
-    bundle: Option<Vec<u8>>,
-    arrived: Arc<Notify>,
-}
-
-/// The links open, by id.
-#[derive(Default)]
-pub(crate) struct Links(Mutex<HashMap<[u8; 16], Link>>);
-
-impl Links {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 16], Link>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Ends the links past their time, with what they held.
-    pub(crate) fn forget_expired(&self, now: u64) {
-        self.lock().retain(|_, link| link.until > now);
-    }
-}
+/// How often a waiting `GET` looks at this node's copy: the bundle may be put in at another node.
+const LOOK: Duration = Duration::from_millis(250);
 
 /// Linking is on for the app this request names (`[apps.NAME] link`): that app; else no such route (`404`).
 fn enabled(hub: &crate::Hub, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
@@ -56,16 +32,8 @@ pub(crate) async fn post_link(
 ) -> Res<Response> {
     let app = enabled(&hub, &headers)?;
     hub.limit_expensive(peer, &headers)?;
-    let mut id = [0u8; 16];
-    getrandom::fill(&mut id).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let now = hub.clock_ms();
-    let mut links = hub.links.lock();
-    links.retain(|_, link| link.until > now);
-    if links.values().filter(|link| link.app == app.name()).count() >= MOST_OPEN {
-        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
-    }
-    let link = Link { app: app.name().to_owned(), until: now + api::LINK_MS, bundle: None, arrived: Arc::default() };
-    links.insert(id, link);
+    let id = hub.db.open_link(app.name(), hub.clock_ms()).await?;
+    let id = id.ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE))?;
     Ok(oyip::b64(&id).into_response())
 }
 
@@ -82,18 +50,11 @@ pub(crate) async fn put_link(
     if body.is_empty() || body.len() > api::MAX_LINK_BUNDLE {
         return Err(refuse(StatusCode::BAD_REQUEST));
     }
-    let now = hub.clock_ms();
-    let mut links = hub.links.lock();
-    let link = links
-        .get_mut(&id)
-        .filter(|link| link.until > now && link.app == device.app.name())
-        .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
-    if link.bundle.is_some() {
-        return Err(refuse(StatusCode::CONFLICT));
+    match hub.db.answer_link(device.app.name(), &id, &body, hub.clock_ms()).await? {
+        LinkPut::Done => Ok(StatusCode::NO_CONTENT),
+        LinkPut::There => Err(refuse(StatusCode::CONFLICT)),
+        LinkPut::Gone => Err(refuse(StatusCode::NOT_FOUND)),
     }
-    link.bundle = Some(body.to_vec());
-    link.arrived.notify_waiters();
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `GET /v1/link/{id}?wait=S`: the bundle, taken once (the link ends with it); `204` none within the wait.
@@ -109,34 +70,34 @@ pub(crate) async fn get_link(
     let id: [u8; 16] = path_id(&id)?;
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_s);
-    let arrived = {
-        let links = hub.links.lock();
-        let link = links.get(&id).filter(|link| link.app == app.name());
-        link.map(|link| link.arrived.clone()).ok_or_else(|| refuse(StatusCode::NOT_FOUND))?
+    let answered = async || {
+        let (app, now) = (app.clone(), hub.clock_ms());
+        hub.blocking(move |hub| hub.db.link_answered(app.name(), &id, now)).await?.map_err(Refusal::from)
     };
+    // Opened at another node just now: found after a read barrier.
+    if answered().await?.is_none() {
+        hub.db.fresh().await?;
+    }
+    let mut closing = hub.closing.subscribe();
     loop {
-        // Waiting before looking: a bundle put in between still wakes it.
-        let notified = arrived.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        {
-            let now = hub.clock_ms();
-            let mut links = hub.links.lock();
-            let Some(link) = links.get(&id).filter(|link| link.until > now) else {
-                links.remove(&id);
-                return Err(refuse(StatusCode::NOT_FOUND));
-            };
-            if link.bundle.is_some() {
-                let bundle = links.remove(&id).and_then(|link| link.bundle).unwrap_or_default();
+        // A hub that leaves the mesh or whose node stopped: "later", its copy no longer follows the others.
+        if hub.halted() || hub.db.murm.as_ref().is_some_and(|store| store.handle.leaving()) {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        match answered().await? {
+            None => return Err(refuse(StatusCode::NOT_FOUND)),
+            Some(true) => {
+                let (runtime, now) = (tokio::runtime::Handle::current(), hub.clock_ms());
+                let take = hub.blocking(move |hub| runtime.block_on(hub.db.take_link(app.name(), &id, now)));
+                let bundle = take.await??.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
                 return Ok(crate::request::octets(bundle.len() as u64, bundle.into()));
             }
+            Some(false) if tokio::time::Instant::now() >= deadline => return Ok(StatusCode::NO_CONTENT.into_response()),
+            Some(false) => {}
         }
-        // A stopping hub answers at once (its links are in memory and go with it).
-        let mut closing = hub.closing.subscribe();
+        // A stopping hub answers at once.
         tokio::select! {
-            woke = tokio::time::timeout_at(deadline, notified) => if woke.is_err() {
-                return Ok(StatusCode::NO_CONTENT.into_response());
-            },
+            _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + LOOK)) => {}
             _ = closing.wait_for(|closing| *closing) => return Ok(StatusCode::NO_CONTENT.into_response()),
         }
     }

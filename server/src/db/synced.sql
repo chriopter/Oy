@@ -160,6 +160,15 @@ CREATE TABLE IF NOT EXISTS attest_challenge (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS attest_challenge_by_device ON attest_challenge(device);
 CREATE INDEX IF NOT EXISTS attest_challenge_by_expiry ON attest_challenge(expires);
+-- Links between a new device and an old one (spec 2.5, db/link.rs): `id` a hash of the link id, `bundle` sealed under a
+-- key made from the id. Gone once taken; the leader clears the expired. Created as attest_challenge is.
+CREATE TABLE IF NOT EXISTS device_link (
+    id BLOB PRIMARY KEY,
+    app TEXT NOT NULL,
+    expires INTEGER NOT NULL,
+    bundle BLOB
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS device_link_by_expiry ON device_link(expires);
 CREATE TRIGGER IF NOT EXISTS reserved_username BEFORE INSERT ON account_name
 WHEN NEW.kind=2 AND EXISTS (SELECT 1 FROM name_reserved WHERE app=NEW.app AND skeleton=CAST(NEW.value AS TEXT))
 BEGIN SELECT RAISE(ABORT,'reserved username'); END;

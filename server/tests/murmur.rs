@@ -1126,6 +1126,44 @@ async fn an_attestation_challenge_issued_at_one_hub_is_open_and_consumed_at_anot
     assert_eq!(rows, 0, "no challenge left open");
 }
 
+/// Links are the mesh's, not a hub's memory (db/link.rs): opened at one hub, answered at a second and taken at a third,
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_opened_at_one_hub_is_answered_and_taken_at_others() {
+    let cluster = MurmCluster::start(true).await;
+    let [a, b, c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
+    let phone = Phone::register_with_prekeys(a, "linker", [12; 16], 1).await;
+    let opened = reqwest::Client::new().post(format!("{b}{}", api::LINK)).send().await.unwrap();
+    assert_eq!(opened.status(), 200);
+    let path = api::link_path(&opened.text().await.unwrap());
+    let get = |url: &str, wait: u64| reqwest::get(format!("{url}{path}?wait={wait}"));
+    for url in &cluster.urls {
+        assert_eq!(get(url, 0).await.unwrap().status(), 204, "open at {url}");
+    }
+    // The new device already waits at one hub when the old one answers at another.
+    let (taken, put) = tokio::join!(get(c, 20), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        phone.signed(a, reqwest::Method::PUT, &path, vec![5; 64]).await
+    });
+    assert_eq!(put.status(), 204);
+    let taken = taken.unwrap();
+    assert_eq!(taken.status(), 200);
+    assert_eq!(taken.bytes().await.unwrap().as_ref(), [5; 64]);
+    // A copy that has not applied the bundle yet still shows the link open (`204`): gone at every hub once applied.
+    for url in &cluster.urls {
+        let started = std::time::Instant::now();
+        loop {
+            let status = get(url, 0).await.unwrap().status();
+            if status == 404 {
+                break;
+            }
+            assert_eq!(status, 204, "taken once, not again at {url}");
+            assert!(started.elapsed() < Duration::from_secs(5), "still open at {url} after 5 s");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn download_with_recipient_home_and_hash_node_down() {
     let mut cluster = MurmCluster::start(false).await;

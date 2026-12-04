@@ -5,7 +5,9 @@ pub(crate) use challenge::Challenge;
 mod cleanup;
 mod inbox;
 mod leader;
+mod link;
 pub(crate) use inbox::cleared;
+pub use link::LinkPut;
 mod schema;
 use crate::murmur::{field, statement};
 
@@ -4768,6 +4770,7 @@ mod tests {
                     "account_name_by_user",
                     "attest_challenge_by_device",
                     "attest_challenge_by_expiry",
+                    "device_link_by_expiry",
                     "diag_install_by_day",
                     "diag_recent",
                     "diag_stat_deleted",
