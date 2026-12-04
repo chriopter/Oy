@@ -2348,7 +2348,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 [[package]]
 name = "murmur"
 version = "0.1.0"
-source = "git+https://github.com/chriopter/murmur?rev=ed1d84196a9edc1a7eaa8dc21f34473ee3688022#ed1d84196a9edc1a7eaa8dc21f34473ee3688022"
+source = "git+https://github.com/chriopter/murmur?rev=a9033ec7afe9c2a848a2a5d9bb9f2c8c7f1f61b4#a9033ec7afe9c2a848a2a5d9bb9f2c8c7f1f61b4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
