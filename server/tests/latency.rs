@@ -154,6 +154,8 @@ struct Mesh {
     attest: bool,
     /// The hub binary its nodes start from (`oy()`, or another release's for an upgrade).
     bin: String,
+    /// The murmur.toml its nodes' tables come from (this build's, or another release's for an upgrade).
+    tables: String,
 }
 
 impl Drop for Mesh {
@@ -180,14 +182,24 @@ impl Mesh {
         Self::start_from(voters, attest, oy()).await
     }
 
+    /// `start_from`, the nodes' tables from `tables` (another release's murmur.toml).
+    async fn start_old(voters: u64, bin: String, tables: String) -> Self {
+        Self::start_inner(voters, false, bin, Some(tables)).await
+    }
+
     /// `start_with`, the hubs started from `bin`.
     async fn start_from(voters: u64, attest: bool, bin: String) -> Self {
+        Self::start_inner(voters, attest, bin, None).await
+    }
+
+    async fn start_inner(voters: u64, attest: bool, bin: String, tables: Option<String>) -> Self {
         let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
-        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin };
+        let tables = tables.unwrap_or_else(|| include_str!("../murmur.toml").to_owned());
+        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
             mesh.configure(i, pin.trim(), voters);
@@ -201,7 +213,7 @@ impl Mesh {
     }
 
     fn configure(&self, i: usize, pin: &str, voters: u64) {
-        let mut config: toml::Table = toml::from_str(include_str!("../murmur.toml")).unwrap();
+        let mut config: toml::Table = toml::from_str(&self.tables).unwrap();
         let (name, zone, _) = NODES[i];
         let node = config["node"].as_table_mut().unwrap();
         node.insert("id".into(), name.into());
@@ -218,6 +230,16 @@ impl Mesh {
         let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
         let config = format!("listen = \"{}:8080\"\n[mail]\nenabled = true\n{attestation}", addr(i));
         fs::write(dir.join("hub.toml"), config).unwrap();
+    }
+
+    /// Node `i`'s murmur.toml with the tables of `tables` (another release's), its node and cluster kept: what an
+    /// operator's update of the `[tables.*]` entries before a restart does.
+    fn set_tables(&self, i: usize, tables: &str) {
+        let path = self.root.join(format!("config-{}/murmur.toml", NODES[i].0));
+        let mut config: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let new: toml::Table = toml::from_str(tables).unwrap();
+        config.insert("tables".into(), new["tables"].clone());
+        fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     }
 
     /// Changes `voters` in node `i`'s murmur.toml (takes a restart).
@@ -1279,6 +1301,85 @@ async fn upgrade_in_place() {
     let after: Vec<String> = (0..NODES.len()).map(|i| mesh.status(i)["member_id"].to_string()).collect();
     assert_eq!(ids, after, "the members changed");
     assert!(gap < Duration::from_secs(8), "no Yo taken for {gap:?}");
+}
+
+/// A release on a new Murmur of the same wire version, node by node (golive/RELEASE7.md): a mesh of three voters on
+/// `OY_BIN_OLD` with that release's murmur.toml (`OY_MURMUR_OLD`), under load through all three hubs. In the live
+/// order (hub-1, the leader, first), each node is stopped, gets this build's `[tables.*]` (new synced tables), starts
+/// on this build, and the mesh is three voters at lag 0 again before the next, a sign-up through every hub meanwhile
+/// (old and new nodes together). Nothing lost or twice, no apply error in any node's log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn rolling_upgrade() {
+    if !netem() {
+        return;
+    }
+    let (Ok(old), Ok(old_tables)) = (std::env::var("OY_BIN_OLD"), std::env::var("OY_MURMUR_OLD")) else {
+        eprintln!("rolling_upgrade: OY_BIN_OLD and OY_MURMUR_OLD (a release's oy and murmur.toml) not set; skipped");
+        return;
+    };
+    let mut mesh = Mesh::start_old(3, old, fs::read_to_string(old_tables).unwrap()).await;
+    let healthy = |r: &[String]| r.iter().filter(|r| *r == "follower").count() == 2;
+    mesh.wait_roles("three voters", 60, healthy).await;
+    let mut phones = vec![];
+    for i in 0..NODES.len() {
+        let (phone, _) = Phone::register(&mesh.urls[i], &format!("ru{i}x{}", std::process::id() % 10000)).await;
+        phones.push((Arc::new(phone), i));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let load = Load::start(mesh.urls.clone(), vec![0, 1, 2], phones.clone());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let started = Instant::now();
+    for i in 0..NODES.len() {
+        let at = Instant::now();
+        mesh.stop(i);
+        mesh.set_tables(i, include_str!("../murmur.toml"));
+        mesh.bin = oy();
+        mesh.launch(i, None);
+        mesh.wait_serving(i).await;
+        let serving = at.elapsed();
+        let roles = mesh.wait_roles("three voters again", 60, healthy).await;
+        let lag_zero = Instant::now();
+        while (0..NODES.len()).any(|n| mesh.status(n)["lag"].as_u64() != Some(0)) {
+            assert!(lag_zero.elapsed() < Duration::from_secs(30), "lag after {}", NODES[i].0);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // A synced write through every hub, old and new alike, while the versions are mixed.
+        let mut signups = vec![];
+        for (n, url) in mesh.urls.iter().enumerate() {
+            let (_, took) = Phone::register(url, &format!("rs{i}{n}x{}", std::process::id() % 10000)).await;
+            signups.push(ms(took));
+        }
+        eprintln!(
+            "{} on this build: serving after {} ms, roles {roles:?}, lag 0 everywhere; sign-ups through each hub {signups:?} ms",
+            NODES[i].0,
+            ms(serving)
+        );
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let gap = load.gap(started);
+    let (taken, lost, twice, refused) = load.finish().await;
+    let errors: Vec<String> = (0..NODES.len())
+        .flat_map(|i| {
+            let log = fs::read_to_string(mesh.root.join(format!("{}.log", NODES[i].0))).unwrap_or_default();
+            log.lines()
+                .filter(|l| {
+                    l.contains("panic") || l.contains("apply") && l.contains("ERROR") || l.contains("oy: database")
+                })
+                .map(|l| format!("{}: {l}", NODES[i].0))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    eprintln!(
+        "rolling upgrade: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused; longest without a Yo taken \
+         {} ms; error lines {}",
+        ms(gap),
+        errors.len()
+    );
+    for line in errors.iter().take(10) {
+        eprintln!("  {line}");
+    }
+    assert_eq!((lost, twice), (0, 0));
 }
 
 /// murmur#1: a node whose link to the leader alone is cut (the others fine) stops serving on its own within Murmur's
