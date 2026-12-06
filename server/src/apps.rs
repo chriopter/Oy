@@ -67,6 +67,7 @@ impl Apps {
                 transport.clone(),
                 config.apns.as_ref(),
                 config.fcm.as_ref(),
+                config.unifiedpush,
                 config.push_text.clone(),
             )
             .map_err(|e| format!("app {name}: {e}"))?;
@@ -192,6 +193,9 @@ fn digest(configs: &[AppConfig]) -> String {
         // Only when on: an app without the vault keeps the digest it had before the setting.
         if c.vault {
             text += "vault\n";
+        }
+        if c.unifiedpush {
+            text += "unifiedpush\n";
         }
     }
     oyip::b64(&oyip::sha256(text.as_bytes()))

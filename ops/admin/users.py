@@ -64,7 +64,7 @@ FROM support_report r {bot_filter}
 ORDER BY r.created_at DESC LIMIT ?
 """
 REASONS = {1: "spam", 2: "abuse", 3: "other"}
-PUSH = {0: None, 1: "APNs", 2: "APNs (sandbox)", 3: "FCM"}
+PUSH = {0: None, 1: "APNs", 2: "APNs (sandbox)", 3: "FCM", 4: "UnifiedPush"}
 
 
 def text(v):

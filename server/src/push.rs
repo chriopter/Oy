@@ -4,11 +4,13 @@ use crate::config::{ApnsConfig, FcmConfig, PushText};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde_json::json;
 use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use oyip::net::api::{PUSH_APNS, PUSH_APNS_SANDBOX, PUSH_FCM};
+use oyip::net::api::{PUSH_APNS, PUSH_APNS_SANDBOX, PUSH_FCM, PUSH_UNIFIEDPUSH};
+use oyip::net::limits::MAX_PUSH_TOKEN_LEN;
 
 pub type Fut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
@@ -22,10 +24,40 @@ pub struct Request {
 /// Sends a request: the status and the body of the answer.
 pub trait Transport: Send + Sync {
     fn send(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>>;
+
+    /// Sends to a client-chosen URL (UnifiedPush): no redirects, no proxy, short timeouts, public addresses only;
+    /// only the status is answered.
+    fn send_untrusted(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>>;
 }
 
-/// HTTPS, one connection per service kept open with HTTP/2 pings, as APNs asks (a cold one costs ~300 ms).
-pub struct Https(reqwest::Client);
+/// Resolves a UnifiedPush host and drops every non-public address (spec 4.2, SSRF guard).
+struct PublicDns;
+
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0u16)).await?.filter(|addr| is_public_ip(addr.ip())).collect();
+            if addrs.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "push endpoint resolves to no public address",
+                )
+                .into());
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+/// HTTPS, one connection per service kept open with HTTP/2 pings, as APNs asks (a cold one costs ~300 ms);
+/// a second client for client-chosen UnifiedPush endpoints (no redirects, short timeouts, public addresses only).
+pub struct Https {
+    client: reqwest::Client,
+    untrusted: reqwest::Client,
+}
 
 impl Default for Https {
     fn default() -> Self {
@@ -39,13 +71,21 @@ impl Default for Https {
             .http2_keep_alive_while_idle(true)
             .build()
             .expect("HTTP client");
-        Https(client)
+        let untrusted = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .dns_resolver(Arc::new(PublicDns))
+            .build()
+            .expect("UnifiedPush HTTP client");
+        Https { client, untrusted }
     }
 }
 
 impl Transport for Https {
     fn send(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>> {
-        let mut builder = self.0.post(&request.url).body(request.body);
+        let mut builder = self.client.post(&request.url).body(request.body);
         for (name, value) in request.headers {
             builder = builder.header(name, value);
         }
@@ -57,6 +97,18 @@ impl Transport for Https {
             let body = response.bytes().await.map_err(error)?.to_vec();
             Ok((status, body))
         })
+    }
+
+    fn send_untrusted(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>> {
+        let mut builder = self.untrusted.post(&request.url).body(request.body);
+        for (name, value) in request.headers {
+            builder = builder.header(name, value);
+        }
+        // Without the URL: the UnifiedPush endpoint is a capability, like a device token. The answer's body is
+        // not read: only its status counts (a 410 whose body stalls still forgets the token), and a stranger's
+        // text has no place in the log.
+        let error = |e: reqwest::Error| e.without_url().to_string();
+        Box::pin(async move { Ok((builder.send().await.map_err(error)?.status().as_u16(), Vec::new())) })
     }
 }
 
@@ -77,6 +129,10 @@ impl Transport for Recorder {
         };
         self.sent.lock().unwrap_or_else(PoisonError::into_inner).push(request);
         Box::pin(async move { Ok(answer) })
+    }
+
+    fn send_untrusted(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>> {
+        self.send(request)
     }
 }
 
@@ -119,7 +175,8 @@ pub struct Pusher {
     transport: Arc<dyn Transport>,
     apns: Option<Apns>,
     fcm: Option<Fcm>,
-    /// Its app's alert, sound, category and FCM data key.
+    unifiedpush: bool,
+    /// Its app's alert, sound, category and FCM/UnifiedPush data key.
     text: PushText,
 }
 
@@ -197,11 +254,105 @@ fn told(body: &[u8], token: &str) -> String {
     String::from_utf8_lossy(body).replace(token, "(token)")
 }
 
+/// Whether an IP address is publicly routable (spec 4.2, UnifiedPush SSRF guard).
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_v4(v4),
+        IpAddr::V6(v6) => is_public_v6(v6),
+    }
+}
+
+fn is_public_v4(v4: Ipv4Addr) -> bool {
+    let [a, b, c, _] = v4.octets();
+    !(a == 0 // 0.0.0.0/8 unspecified
+        || a == 10 // 10.0.0.0/8 private
+        || (a == 100 && (b & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+        || a == 127 // 127.0.0.0/8 loopback
+        || (a == 169 && b == 254) // 169.254.0.0/16 link-local
+        || (a == 172 && (b & 0xf0) == 16) // 172.16.0.0/12 private
+        || (a == 192 && b == 0 && (c == 0 || c == 2)) // 192.0.0.0/24 IETF, 192.0.2.0/24 documentation
+        || (a == 192 && b == 168) // 192.168.0.0/16 private
+        || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 benchmarking
+        || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 documentation
+        || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 documentation
+        || a >= 224) // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved & broadcast
+}
+
+fn is_public_v6(v6: Ipv6Addr) -> bool {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    let s = v6.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 carries an embedded IPv4 address.
+    if s[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return is_public_v4(Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7])));
+    }
+    !(v6.is_unspecified()
+        || v6.is_loopback()
+        || v6.is_multicast()
+        || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        || (s[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+        || (s[0] & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
+        || (s[0] == 0x2001 && s[1] == 0x0db8) // 2001:db8::/32 documentation
+        || (s[0] == 0x3fff && (s[1] & 0xf000) == 0) // 3fff::/20 documentation
+        || s[0..4] == [0x0100, 0, 0, 0] // 100::/64 discard
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001) // 64:ff9b:1::/48 local NAT64
+        || s[0..6] == [0; 6]) // ::/96 deprecated IPv4-compatible
+}
+
+/// Checks a UnifiedPush endpoint URL before contacting the transport: https, within length, no user info, not
+/// localhost or a non-public IP literal.
+fn check_unifiedpush_url(raw: &str) -> Option<reqwest::Url> {
+    if raw.is_empty() || raw.len() > MAX_PUSH_TOKEN_LEN {
+        return None;
+    }
+    let url = reqwest::Url::parse(raw).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let bare = host.trim_end_matches('.');
+    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+        return None;
+    }
+    let literal = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        if !is_public_ip(ip) {
+            return None;
+        }
+    }
+    Some(url)
+}
+
+/// A UnifiedPush server's answer: 2xx taken, `404`/`410` the endpoint is gone (forget it), else failed. Only the
+/// status is kept: the URL is a capability and the server a stranger.
+fn unifiedpush_outcome(sent: Result<(u16, Vec<u8>), String>) -> Outcome {
+    let status = match sent {
+        Ok((status, _)) => status,
+        Err(error) => return Outcome::Failed(Failure::new("UnifiedPush", "no answer", error, "network", 0)),
+    };
+    if (200..=299).contains(&status) {
+        return Outcome::Sent;
+    }
+    let dead = matches!(status, 404 | 410);
+    let failure =
+        Failure::new("UnifiedPush", status.to_string(), format!("UnifiedPush {status}"), reason(status, dead), status);
+    if dead {
+        Outcome::TokenRejected(failure)
+    } else {
+        Outcome::Failed(failure)
+    }
+}
+
 impl Pusher {
     pub fn new(
         transport: Arc<dyn Transport>,
         apns: Option<&ApnsConfig>,
         fcm: Option<&FcmConfig>,
+        unifiedpush: bool,
         text: PushText,
     ) -> Result<Self, String> {
         let apns = apns
@@ -230,28 +381,30 @@ impl Pusher {
                 })
             })
             .transpose()?;
-        Ok(Pusher { transport, apns, fcm, text })
+        Ok(Pusher { transport, apns, fcm, unifiedpush, text })
     }
 
     /// One wake per call. APNs urgent: constant alert, sound and mutable-content, push type alert, priority 10;
     /// non-urgent: only `aps: {"content-available":1}`, type background, priority 5 (no alert, sound or NSE).
     /// FCM: data-only (the app's data key `"1"`, Yo's `yo`; `urgent: "true"/"false"`), Android priority HIGH or
-    /// NORMAL. The alert, sound and category are the app's (`PushText`).
+    /// NORMAL. UnifiedPush: plain JSON POST (`{KEY:1,"urgent":true|false}`), TTL 86400, Urgency high/normal.
+    /// The alert, sound and category are the app's (`PushText`).
     /// Pacing (one push per device per window, backlog interval) is the caller's: `config.rs`, `push_window_*`.
     pub async fn wake(&self, platform: u8, token: &[u8], urgent: bool) -> Outcome {
         let Ok(token) = std::str::from_utf8(token) else { return Outcome::TokenInvalid };
         if token.is_empty() {
             return Outcome::Skipped;
         }
-        match (platform, &self.apns, &self.fcm) {
+        match (platform, &self.apns, &self.fcm, self.unifiedpush) {
             // An APNs device token is hex; anything else would go into the request's path (`apns`).
             (PUSH_APNS | PUSH_APNS_SANDBOX, ..) if !token.bytes().all(|b| b.is_ascii_hexdigit()) => {
                 Outcome::TokenInvalid
             }
-            (PUSH_APNS | PUSH_APNS_SANDBOX, Some(apns), _) => {
+            (PUSH_APNS | PUSH_APNS_SANDBOX, Some(apns), _, _) => {
                 self.apns(apns, platform == PUSH_APNS_SANDBOX, token, urgent).await
             }
-            (PUSH_FCM, _, Some(fcm)) => self.fcm(fcm, token, urgent).await,
+            (PUSH_FCM, _, Some(fcm), _) => self.fcm(fcm, token, urgent).await,
+            (PUSH_UNIFIEDPUSH, _, _, true) => self.unifiedpush(token, urgent).await,
             _ => Outcome::Skipped,
         }
     }
@@ -369,6 +522,21 @@ impl Pusher {
         let dead = |status: u16, body: &str| status == 404 || (status == 400 && body.contains("INVALID_ARGUMENT"));
         outcome("FCM", self.transport.send(request).await, token, dead)
     }
+
+    async fn unifiedpush(&self, token: &str, urgent: bool) -> Outcome {
+        let Some(url) = check_unifiedpush_url(token) else { return Outcome::TokenInvalid };
+        let key = serde_json::to_string(&self.text.data_key).unwrap_or_else(|_| "\"yo\"".into());
+        let request = Request {
+            url: url.as_str().to_owned(),
+            headers: vec![
+                ("TTL".into(), "86400".into()),
+                ("Urgency".into(), if urgent { "high" } else { "normal" }.into()),
+                ("Content-Type".into(), "application/json".into()),
+            ],
+            body: format!("{{{key}:1,\"urgent\":{urgent}}}").into_bytes(),
+        };
+        unifiedpush_outcome(self.transport.send_untrusted(request).await)
+    }
 }
 
 #[cfg(test)]
@@ -405,7 +573,7 @@ mod tests {
             .to_string(),
         };
         let recorder = Arc::new(Recorder::default());
-        let pusher = Pusher::new(recorder.clone(), None, Some(&config), PushText::yo()).unwrap();
+        let pusher = Pusher::new(recorder.clone(), None, Some(&config), false, PushText::yo()).unwrap();
         for urgent in [true, false] {
             assert!(matches!(pusher.wake(PUSH_FCM, b"test-token", urgent).await, Outcome::Sent));
             let sent = recorder.sent.lock().unwrap();
@@ -425,7 +593,7 @@ mod tests {
             topic: "app.example".into(),
         };
         let recorder = Arc::new(Recorder::default());
-        let pusher = Pusher::new(recorder.clone(), Some(&config), None, PushText::yo()).unwrap();
+        let pusher = Pusher::new(recorder.clone(), Some(&config), None, false, PushText::yo()).unwrap();
         let token = "ab".repeat(32);
         for urgent in [true, false] {
             assert!(matches!(pusher.wake(PUSH_APNS, token.as_bytes(), urgent).await, Outcome::Sent));
@@ -447,5 +615,182 @@ mod tests {
         let error = Https::default().send(request).await.unwrap_err();
         assert!(!error.contains(&token), "{error}");
         assert_eq!(told(format!(r#"{{"token":"{token}"}}"#).as_bytes(), &token), r#"{"token":"(token)"}"#);
+    }
+
+    #[tokio::test]
+    async fn unifiedpush_posts_json_with_headers() {
+        let recorder = Arc::new(Recorder::default());
+        let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
+        let endpoint = "https://ntfy.example/up_secret123";
+        for (urgent, status) in [(true, 200), (false, 201), (true, 204)] {
+            *recorder.device_status.lock().unwrap() = Some(status);
+            assert!(matches!(pusher.wake(PUSH_UNIFIEDPUSH, endpoint.as_bytes(), urgent).await, Outcome::Sent));
+            let sent = recorder.sent.lock().unwrap();
+            let req = sent.last().unwrap();
+            assert_eq!(req.url, endpoint);
+            assert_eq!(
+                req.headers,
+                vec![
+                    ("TTL".into(), "86400".into()),
+                    ("Urgency".into(), if urgent { "high" } else { "normal" }.into()),
+                    ("Content-Type".into(), "application/json".into()),
+                ]
+            );
+            assert_eq!(req.body, format!(r#"{{"yo":1,"urgent":{urgent}}}"#).into_bytes());
+        }
+        assert_eq!(recorder.sent.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn unifiedpush_gone_and_not_found_reject_token() {
+        let recorder = Arc::new(Recorder::default());
+        let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
+        let endpoint = b"https://ntfy.example/up_gone123";
+        for status in [404, 410] {
+            *recorder.device_status.lock().unwrap() = Some(status);
+            let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, true).await;
+            assert!(
+                matches!(
+                    &out,
+                    Outcome::TokenRejected(f)
+                        if f.service == "UnifiedPush" && f.category == "unregistered" && f.status == status
+                ),
+                "status {status}: {out:?}"
+            );
+        }
+        for (status, category) in [(302, "other"), (401, "auth"), (429, "throttled"), (503, "server")] {
+            *recorder.device_status.lock().unwrap() = Some(status);
+            let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, false).await;
+            assert!(
+                matches!(
+                    &out,
+                    Outcome::Failed(f) if f.service == "UnifiedPush" && f.category == category && f.status == status
+                ),
+                "status {status}: {out:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unifiedpush_rejects_disallowed_urls_without_sending() {
+        let recorder = Arc::new(Recorder::default());
+        let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
+        let too_long = format!("https://ntfy.example/{}", "a".repeat(MAX_PUSH_TOKEN_LEN));
+        for bad in [
+            "http://ntfy.example/up_secret",
+            "https://user:pass@ntfy.example/up_secret",
+            "https://user@ntfy.example/up_secret",
+            "https://localhost/up_secret",
+            "https://LOCALHOST./up_secret",
+            "https://sub.localhost/up_secret",
+            "https://127.0.0.1/up_secret",
+            "https://10.0.0.1/up_secret",
+            "https://172.16.0.1/up_secret",
+            "https://192.168.1.1/up_secret",
+            "https://[::1]/up_secret",
+            "https://[::ffff:127.0.0.1]/up_secret",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/up_secret",
+            "https://[fc00::1]/up_secret",
+            "https://[fe80::1]/up_secret",
+            "https://[2001:db8::1]/up_secret",
+            "not a url",
+            &too_long,
+        ] {
+            assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, bad.as_bytes(), true).await, Outcome::TokenInvalid, "{bad}");
+        }
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, &[0xff, 0xfe], true).await, Outcome::TokenInvalid);
+        assert!(recorder.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unifiedpush_off_skips() {
+        let recorder = Arc::new(Recorder::default());
+        let pusher = Pusher::new(recorder.clone(), None, None, false, PushText::yo()).unwrap();
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, b"https://ntfy.example/up_secret", true).await, Outcome::Skipped);
+        assert!(recorder.sent.lock().unwrap().is_empty());
+    }
+
+    /// The real client's resolver (no network: `localhost` resolves locally): a name with only non-public addresses
+    /// is no address at all, so a client-chosen name that points inside never connects.
+    #[tokio::test]
+    async fn the_resolver_leaves_no_private_address() {
+        use reqwest::dns::Resolve;
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(PublicDns.resolve(name).await.is_err());
+    }
+
+    #[test]
+    fn public_ip_filter_rejects_non_public_ranges() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "10.255.255.255",
+            "100.64.0.1",
+            "100.127.255.255",
+            "127.0.0.1",
+            "127.255.255.254",
+            "169.254.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.0.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+            "2001:db8::1",
+            "3fff::1",
+            "100::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:172.16.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:100.64.0.1",
+            "::ffff:169.254.169.254",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_public_ip(ip), "expected blocked: {blocked}");
+        }
+        for allowed in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "9.255.255.255",
+            "11.0.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "192.167.255.255",
+            "192.169.0.1",
+            "2606:4700:4700::1111",
+            "2001:4860:4860::8888",
+            "::ffff:1.1.1.1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_public_ip(ip), "expected public: {allowed}");
+        }
+    }
+
+    #[test]
+    fn a_failed_unifiedpush_says_only_its_status() {
+        let answer = Ok((500, br#"{"url":"https://ntfy.example/up_secret123"}"#.to_vec()));
+        let Outcome::Failed(failure) = unifiedpush_outcome(answer) else { panic!("failed") };
+        assert_eq!((failure.reason.as_str(), failure.detail.as_str()), ("500", "UnifiedPush 500"));
     }
 }

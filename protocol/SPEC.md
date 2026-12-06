@@ -526,7 +526,7 @@ LookupNamed   { LookupResult, optional<opaque> username<V> }
 LookupBot     { LookupNamed, uint8 bot }
 opaque UserId[16]; opaque DeviceId[16];                  // hub ids, random
 struct { uint8 kind; opaque value<V>; } Handle;          // 0 user id, 2 username (UTF-8), 3 account key
-struct { uint8 platform; opaque token<V>; } Push;        // 0 none, 1 APNs, 2 APNs sandbox, 3 FCM
+struct { uint8 platform; opaque token<V>; } Push;        // 0 none, 1 APNs, 2 APNs sandbox, 3 FCM, 4 UnifiedPush
 ```
 - Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of OyIP. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`, 2+4+8 `LookupIdentity` (§2.6).
 - Inbox delivery: unsigned, or signed (request, identified, own user); headers `Yo-Copies`, `Yo-Devices`, `Yo-Access` or `Yo-Group-Send`.
@@ -594,6 +594,7 @@ sequenceDiagram
 - `yo-urgent: true|false` defaults to true; the hub MUST reject other values with `400`. Senders SHOULD mark Yo, photo and video urgent. Apps SHOULD show only urgent deliveries.
 - The hub SHOULD pace pushes at 1/s for contacts and 1/10 s for requests, and 1/10 min above 50 unacked.
 - The hub SHOULD send urgent pushes as APNs mutable-content alerts at priority 10, others as background at priority 5; FCM data-only HIGH/NORMAL.
+- UnifiedPush (platform 4, opt-in per app): the token is the endpoint URL (UTF-8, `https://`, ≤ 512 bytes). The hub POSTs `{"yo":1,"urgent":true|false}` (`Content-Type: application/json`, `TTL: 86400`, `Urgency: high` or `normal`), plain (not RFC 8291 encrypted: it carries no content or secret). 2xx succeeds; `404` or `410` forgets the token. A hub whose app has it off answers `PUT /v1/push` for platform 4 with `400`, so the client keeps another way to be woken. Because the client chooses the URL, the hub MUST require `https://` without user info, reject `localhost` and non-public IP literals and resolved addresses (loopback, private `10/8`/`172.16/12`/`192.168/16`, CGNAT `100.64/10`, link-local, unique-local `fc00::/7`, multicast, unspecified, documentation, and IPv4-mapped forms), refuse redirects, use no proxy, and never log the URL.
 
 A hub can run in several places, for example three: each takes deliveries and pushes on its own, the envelopes sync in the background, and a short fetch at any of them asks the others.
 ```mermaid

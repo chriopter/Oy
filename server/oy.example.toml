@@ -56,6 +56,7 @@ enabled = false
 # apns_team_id = "…"
 # apns_topic = "…"
 # fcm_service_account_file = "yo/fcm.json"
+unifiedpush = false
 alert = "You may have received a Yo"
 sound = "yo.caf"
 category = "yo"

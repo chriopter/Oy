@@ -827,3 +827,49 @@ async fn t25_minimum_builds_go_by_the_accounts_app() {
     }
     assert_eq!(req.send().await.unwrap().status(), 426);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t26_unifiedpush_is_per_app_and_410_clears_the_token() {
+    let mut alpha = alpha();
+    alpha.unifiedpush = true;
+    let hub = serve(vec![alpha, beta()], |_| {}).await;
+    let token = |u: &str| api::Push { platform: api::PUSH_UNIFIEDPUSH, token: u.as_bytes().to_vec().into() };
+    let a = register(&hub.url, Some("alpha"), "Ann", token("https://ntfy.example/a")).await.unwrap();
+    let b = register(&hub.url, Some("beta"), "Ben", token("https://ntfy.example/b")).await.unwrap();
+    // Setting it later: taken where the app has it on, refused (400) where not, so the client keeps another way.
+    for (phone, status) in [(&a, 204), (&b, 400)] {
+        let body = oyip::encode(&token("https://ntfy.example/c"));
+        let answer = phone.signed(&hub.url, reqwest::Method::PUT, api::PUSH, body).await;
+        assert_eq!(answer.status().as_u16(), status, "{}", phone.app);
+    }
+    let body = oyip::encode(&token("https://ntfy.example/a"));
+    assert_eq!(a.signed(&hub.url, reqwest::Method::PUT, api::PUSH, body).await.status().as_u16(), 204);
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
+    assert_eq!(deliver(&hub.url, "beta", &b).await, 202);
+    let wait_sent = |want: usize| {
+        let pushes = hub.pushes.clone();
+        async move {
+            for _ in 0..100 {
+                if pushes.sent.lock().unwrap().len() >= want {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
+    wait_sent(1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    {
+        let sent = hub.pushes.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "beta has unifiedpush off");
+        assert_eq!(sent[0].url, "https://ntfy.example/a");
+    }
+    *hub.pushes.device_status.lock().unwrap() = Some(410);
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
+    wait_sent(2).await;
+    // Allow clear_push to commit, then a third delivery sends no push.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(hub.pushes.sent.lock().unwrap().len(), 2);
+}

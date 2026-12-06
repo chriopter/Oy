@@ -394,6 +394,7 @@ pub struct AppConfig {
     pub apple_development: bool,
     pub apns: Option<ApnsConfig>,
     pub fcm: Option<FcmConfig>,
+    pub unifiedpush: bool,
     pub push_text: PushText,
     /// Its server key and certificate by the network's trust root (spec 4.1): its sender certificates. The key id
     /// is its own, so its devices accept no other app's certificate.
@@ -447,6 +448,7 @@ impl AppConfig {
             apple_development: false,
             apns: None,
             fcm: None,
+            unifiedpush: false,
             push_text: if name == DEFAULT_APP { PushText::yo() } else { PushText::plain() },
             server_certificate,
             zk_params,
@@ -463,6 +465,7 @@ pub struct PushSection {
     pub apns_team_id: Option<String>,
     pub apns_topic: Option<String>,
     pub fcm_service_account_file: Option<PathBuf>,
+    pub unifiedpush: bool,
     /// The urgent push's alert, sound and category, the FCM data key (`PushText`); an app's own, else Yo's for
     /// the app `yo` and a plain one for others.
     pub alert: Option<String>,
@@ -799,5 +802,13 @@ mod tests {
             assert!(parse_bots(bad).is_err(), "{bad:?}");
         }
         assert!(parse_bots("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn unifiedpush_defaults_to_false_and_parses() {
+        let off: HubConfigFile = toml::from_str("[apps.yo.push]\nenabled = true\n").unwrap();
+        assert!(!off.apps["yo"].push.unifiedpush);
+        let on: HubConfigFile = toml::from_str("[apps.yo.push]\nenabled = true\nunifiedpush = true\n").unwrap();
+        assert!(on.apps["yo"].push.unifiedpush);
     }
 }

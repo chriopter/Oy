@@ -331,6 +331,7 @@ fn load_apps(
             apple_development: attestation.apple_development,
             apns,
             fcm,
+            unifiedpush: push.enabled && push.unifiedpush,
             push_text,
             server_certificate: read_bytes(
                 &section.server_certificate.clone().unwrap_or_else(|| default_file("server.cert")),
@@ -460,6 +461,7 @@ fn legacy_app(
         apple_development: attestation.apple_development || var("YO_APPLE_ATTEST_DEVELOPMENT").as_deref() == Some("1"),
         apns,
         fcm,
+        unifiedpush: push_enabled && push.unifiedpush,
         push_text: text,
         server_certificate: std::fs::read(credential("YO_SERVER_CERT_FILE", "server.cert"))
             .map_err(|e| format!("server certificate: {e}"))?,

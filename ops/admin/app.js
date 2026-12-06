@@ -730,7 +730,7 @@ if (document.body.classList.contains("login")) {
     const ps = sums(["push-ok", "push-fail"]), psAll = whole(ps), share = ([ok, bad]) => (ok + bad ? (100 * ok) / (ok + bad) : null);
     spark("ps", null, ps.map((p) => share(p) ?? 0), names,
       (i) => (ps[i][0] + ps[i][1] ? `${pctText(share(ps[i]))} taken · ${num(ps[i][1])} failed of ${num(ps[i][0] + ps[i][1])}` : "no pushes"),
-      `Push: taken by APNs and FCM · ${pctText(share(psAll))} · ${num(psAll[1])} failed (in Problems) · ${span}`, 100);
+      `Push: taken by APNs, FCM and UnifiedPush · ${pctText(share(psAll))} · ${num(psAll[1])} failed (in Problems) · ${span}`, 100);
     if (!(psAll[0] + psAll[1])) none("ps", "pushes");
     // Push pacing (spec 4.2): kept for the card inside Sent's detail.
     pushData = { sent: ps.map(([a, b]) => a + b), folded: sums(["push-folded"]).map(([n]) => n), paced: sums(["push-paced"]).map(([n]) => n), names, span };
