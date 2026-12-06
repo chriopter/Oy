@@ -648,10 +648,70 @@ def live_stream(hub: str):
     return urllib.request.urlopen(request, timeout=LIVE_IDLE)
 
 
-def live_relay(source, write) -> None:
-    """Every line from the hub to the page at once, until either side goes."""
+def live_relay(source, write, lock=None) -> None:
+    """Every event from the hub to the page at once, whole (under `lock`, beside the other nodes'), until either side
+    goes; its keep-alive as a ping."""
+    event = []
     for line in iter(source.readline, b""):
-        write(LIVE_PING if line.startswith(b":") else line)
+        event.append(LIVE_PING if line.startswith(b":") else line)
+        if line == b"\n":
+            if lock:
+                with lock:
+                    write(b"".join(event))
+            else:
+                write(b"".join(event))
+            event = []
+
+
+# The other members' Yos, each through its oy-node-stats (GET /live, the read key as a bearer token): the page's one
+# stream has every node's, each event naming its node ("n"). One that cannot be reached shows none, and is tried again.
+LIVE_AGAIN = 10
+
+
+def stats_key(hub: str) -> str:
+    """The environment's read key for its nodes' oy-node-stats (the systemd credential stats-read-NAME); "" without."""
+    try:
+        with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), f"stats-read-{hub}")) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def stats_open(addr: str, path: str, key: str, timeout: float):
+    return urllib.request.urlopen(urllib.request.Request(f"http://{addr}{path}", headers={"Authorization": f"Bearer {key}"}),
+                                  timeout=timeout)
+
+
+def live_member(addr: str, key: str, write, lock, gone: threading.Event) -> None:
+    """One member's Yos to the page, whole events under `lock`; its keep-alives dropped (the page's ping is this hub's)
+    and each a moment to see the page gone. Opened again LIVE_AGAIN s after it fails, until `gone`."""
+    while not gone.is_set():
+        try:
+            with stats_open(addr, "/live", key, LIVE_IDLE) as source:
+                event = []
+                for line in iter(source.readline, b""):
+                    if gone.is_set():
+                        return
+                    if line.startswith(b":") or line.startswith(b"retry:"):
+                        continue
+                    event.append(line)
+                    if line == b"\n":
+                        if any(x.startswith(b"data:") for x in event):
+                            with lock:
+                                write(b"".join(event))
+                        event = []
+        except (OSError, ValueError):
+            pass
+        gone.wait(LIVE_AGAIN)
+
+
+def live_members(hub: str, write, lock, gone: threading.Event) -> int:
+    """A thread per other member with node stats; how many (none without the read key)."""
+    key = stats_key(hub)
+    addrs = [n["stats"] for n in envs.get(hub).get("nodes", []) if n.get("stats") not in (None, "", "local")] if key else []
+    for addr in addrs:
+        threading.Thread(target=live_member, args=(addr, key, write, lock, gone), daemon=True).start()
+    return len(addrs)
 
 
 def section(name: str, fn):
@@ -721,12 +781,12 @@ def mesh(hub: str) -> dict | None:
 # file (stats "local": the environment's node_stats), the other members' from their oy-node-stats socket over the
 # mesh's network (stats "HOST:PORT"; each socket admits this server only). Fetched at most every 30 s, all at once; a
 # node that does not answer is listed with its error. Counts and milliseconds only.
-def fetch_node(name: str, addr: str, local: str = "") -> dict:
+def fetch_node(name: str, addr: str, local: str = "", key: str = "") -> dict:
     try:
         if addr == "local":
             data = json.loads(read_bytes(local))
         else:
-            with urllib.request.urlopen(f"http://{addr}/node.json", timeout=3) as r:
+            with stats_open(addr, "/node.json", key, 3) as r:
                 data = json.load(r)
         if not isinstance(data, dict):
             raise ValueError("not an object")
@@ -740,9 +800,10 @@ def _nodes(hub: str, slot: int) -> list[dict]:
     env = envs.get(hub)
     peers = [(n.get("id", "?"), n["stats"]) for n in env.get("nodes", []) if n.get("stats")]
     out = [None] * len(peers)
+    key = stats_key(hub)
 
     def one(i, name, addr):
-        out[i] = fetch_node(name, addr, env.get("node_stats", ""))
+        out[i] = fetch_node(name, addr, env.get("node_stats", ""), key)
     threads = [threading.Thread(target=one, args=(i, *p)) for i, p in enumerate(peers)]
     for t in threads:
         t.start()
@@ -810,12 +871,12 @@ def merge_stray(parts: list[dict], now_ms: int) -> dict:
     }
 
 
-def fetch_stray(name: str, addr: str, local: str) -> dict:
+def fetch_stray(name: str, addr: str, local: str, key: str = "") -> dict:
     try:
         if addr == "local":
             data = json.loads(read_bytes(os.path.join(os.path.dirname(local), "stray.json")))
         else:
-            with urllib.request.urlopen(f"http://{addr}/stray.json", timeout=10) as r:
+            with stats_open(addr, "/stray.json", key, 10) as r:
                 data = json.load(r)
         if not isinstance(data, dict) or "messages" not in data:
             raise ValueError("no stray rows yet")
@@ -832,9 +893,10 @@ def stray_round(now_ms: int) -> None:
         if not peers:
             continue
         parts = [None] * len(peers)
+        key = stats_key(name)
 
         def one(i, node, addr):
-            parts[i] = fetch_stray(node, addr, env.get("node_stats", ""))
+            parts[i] = fetch_stray(node, addr, env.get("node_stats", ""), key)
         threads = [threading.Thread(target=one, args=(i, *p)) for i, p in enumerate(peers)]
         for t in threads:
             t.start()
@@ -1158,11 +1220,15 @@ class Admin(BaseHTTPRequestHandler):
                 def write(line: bytes):
                     self.wfile.write(line)
                     self.wfile.flush()
+                lock, gone = threading.Lock(), threading.Event()
                 try:
                     write(LIVE_HELLO)
-                    live_relay(source, write)
+                    live_members(hub, write, lock, gone)
+                    live_relay(source, write, lock)
                 except OSError:  # the page went (closed, reloaded) or the hub did: the page reconnects on its own
                     pass
+                finally:
+                    gone.set()
             return None
         if path == "/done.json":
             if not logged_in:

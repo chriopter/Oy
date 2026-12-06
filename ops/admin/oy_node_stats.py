@@ -15,13 +15,17 @@ Each minute, as the hub's user:
   (OY_NODE_PEERS; one round trip over the mesh's network: Murmur drops a connection without a TLS handshake silently).
 It writes OUT_DIR/node.json (counts and milliseconds only, no account, address or device) and keeps the probes'
 last 24 hours in STATE_DIRECTORY. With a socket from systemd (oy-node-stats.socket: this node's mesh address, port
-8081, open to the admin's node only) it serves that one file read only: GET /node.json. (The counts the admin
-adds up over the mesh are the hub's own: Oy writes them into the mesh's synced tables.)
+8081, open to the admin's node only) it serves them read only: GET /node.json and /stray.json, and /live, the hub's
+live stream (each Yo's kind and this node's name) from its live socket (OY_LIVE_SOCKET, the hub's YO_LIVE_SOCKET)
+relayed as it comes. Each asks the read key as a bearer token (Authorization: Bearer KEY; the systemd credential
+"stats-read", derived from the service seed by oy-deploy admin --stats-key): without the key here, every request is
+refused. (The counts the admin adds up over the mesh are the hub's own: Oy writes them into the mesh's synced tables.)
 
   oy_node_stats.py OUT_DIR          until stopped
   oy_node_stats.py --once OUT_DIR   one round, printed too, for a check by hand
 """
 
+import hmac
 import http.client
 import json
 import os
@@ -39,6 +43,8 @@ CONFIG = os.environ.get("OY_HUB_CONFIG", "/etc/oy/hub.toml")
 DATA = os.environ.get("OY_DATA", "/var/lib/oy/murmur")
 PROBE_URL = os.environ.get("OY_PROBE_URL", "")  # the service's public health URL (oy-deploy: [ingress] hostname); "" none
 STATE = os.environ.get("STATE_DIRECTORY", ".")
+LIVE_SOCKET = os.environ.get("OY_LIVE_SOCKET", "")  # the hub's live stream (its YO_LIVE_SOCKET); "" none
+LIVE_IDLE = 40  # the hub's keep-alive comes every 15 s: a stream silent longer is gone
 # oy-deploy's "out of rotation" (rotate NODE off, add --no-rotation): the node's tunnel connector is stopped on purpose.
 ROTATION_OFF = os.environ.get("OY_ROTATION_OFF", "/etc/oy-deploy/rotation-off")
 REGIONS = ("eu", "am", "as", "other")
@@ -50,6 +56,49 @@ SLOTS = 24 * 60 // STEP
 _body = b"{}"
 _stray_body = b"{}"
 _body_lock = threading.Lock()
+_key = b""  # the read key (read_key, at the start); empty: every request refused
+
+
+def read_key() -> bytes:
+    """The read key, the systemd credential "stats-read" (hex, from the service seed); b"" without."""
+    try:
+        with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), "stats-read"), "rb") as f:
+            return f.read().strip()
+    except OSError:
+        return b""
+
+
+def admitted(header, key: bytes) -> bool:
+    """`Authorization: Bearer KEY` with this node's read key, compared in constant time; never without a key."""
+    scheme, _, token = (header or "").partition(" ")
+    return bool(key) and scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), key)
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over a Unix socket: the hub's live socket."""
+
+    def __init__(self, path, timeout=LIVE_IDLE):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.unix_path)
+
+
+def live_source(path: str = ""):
+    """The hub's live stream from its live socket (an HTTP response read line by line)."""
+    path = path or LIVE_SOCKET
+    if not path:
+        raise OSError("no live socket")
+    conn = UnixHTTPConnection(path)
+    conn.request("GET", "/v1/admin/live", headers={"Accept": "text/event-stream"})
+    response = conn.getresponse()
+    if response.status != 200:
+        conn.close()
+        raise OSError(f"live socket: {response.status}")
+    return response
 
 
 def peers(text: str) -> dict:
@@ -497,8 +546,8 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
 
 
 class Serve(BaseHTTPRequestHandler):
-    """GET /node.json and /stray.json, nothing else. The socket admits the admin's node only (systemd's
-    IPAddressAllow)."""
+    """GET /node.json, /stray.json and /live, nothing else, each with the read key. The socket admits the admin's node
+    only (systemd's IPAddressAllow)."""
     server_version = "oy-node-stats"
     sys_version = ""
 
@@ -506,6 +555,12 @@ class Serve(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if not admitted(self.headers.get("Authorization"), _key):
+            self.send_error(401)
+            return
+        if self.path == "/live":
+            self.live()
+            return
         if self.path not in ("/node.json", "/stray.json"):
             self.send_error(404)
             return
@@ -517,6 +572,26 @@ class Serve(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
+
+    def live(self):
+        """The hub's live stream, line by line as it comes, until either side goes (503 without the hub's socket)."""
+        self.close_connection = True
+        try:
+            source = live_source()
+        except OSError:
+            self.send_error(503)
+            return
+        with source:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                for line in iter(source.readline, b""):
+                    self.wfile.write(line)
+                    self.wfile.flush()
+            except OSError:  # the admin went, or the hub (restarted): the admin opens it again
+                pass
 
 
 def serve_systemd_socket() -> None:
@@ -544,6 +619,10 @@ def main(argv: list) -> int:
     if not loop:
         print(json.dumps(round_once(out_dir, history, members, hours), indent=1))
         return 0
+    global _key
+    _key = read_key()
+    if not _key:
+        print("oy-node-stats: no read key (credential stats-read): every request is refused", file=sys.stderr, flush=True)
     serve_systemd_socket()
     while True:
         started = time.time()

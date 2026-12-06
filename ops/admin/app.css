@@ -1659,3 +1659,5 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 /* The Mesh table at a third: its name column narrower, the Yos bar thinner. */
 .mdata .mdata-row { grid-template-columns: minmax(78px, 1.2fr) repeat(var(--mcols, 3), minmax(0, 1fr)); column-gap: 12px; }
 .mdata .mbar { height: 2px; }
+/* The Mesh card: a node's violet dot, lit briefly by each Yo it takes (app.js meshBlink). */
+.mblink { display: inline-block; width: 6px; height: 6px; margin-left: 6px; border-radius: 50%; background: #9b59b6; box-shadow: 0 0 6px 1px #9b59b6; opacity: 0; vertical-align: middle; }

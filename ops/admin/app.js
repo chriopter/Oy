@@ -2274,6 +2274,13 @@ if (document.body.classList.contains("login")) {
     liveFly(bot);
     liveBump();
   };
+  // The Mesh card's dot of the node that took a Yo blinks once, every Yo (a new one starts it again).
+  const meshBlink = (node) => {
+    if (document.visibilityState !== "visible") return;
+    for (const dot of document.querySelectorAll(".mblink")) {
+      if (dot.dataset.node === node) dot.animate([{ opacity: 1 }, { opacity: 1, offset: 0.3 }, { opacity: 0 }], { duration: 700, easing: "ease-out" });
+    }
+  };
   const paintLive = () => {
     const box = $("live"), d = liveData;
     box.hidden = !d;
@@ -2372,8 +2379,9 @@ if (document.body.classList.contains("login")) {
     source.addEventListener("ping", () => { if (mine()) liveHeard = Date.now(); });
     source.onmessage = (e) => {
       if (!mine()) return;
-      let bot = false;
-      try { bot = JSON.parse(e.data).k === "bot"; } catch { /* an old hub's event: a person's Yo */ }
+      let bot = false, node = null;
+      try { const d = JSON.parse(e.data); bot = d.k === "bot"; node = d.n || null; } catch { /* an old hub's event: a person's Yo */ }
+      if (node) meshBlink(node);
       liveHeard = Date.now();
       liveOpen = true;
       const minute = Math.floor(Date.now() / 60000);
@@ -3181,7 +3189,12 @@ if (document.body.classList.contains("login")) {
       const n = node.n, held = n.holding || {};
       const row = el("div", `mdata-row is-${node.state}`), name = el("span", "mdata-name"), sub = el("small", `mrole${node.leader ? " leader" : ""}`);
       sub.append(`${node.role} `, el("b", `mcheck ${node.state}`, node.check));
-      name.append(el("span", "mcity", n.label), sub);
+      // A violet dot that blinks for each Yo this node takes (the live stream names the node).
+      const blink = el("i", "mblink");
+      blink.dataset.node = n.id;
+      const city = el("span", "mcity", n.label);
+      city.append(blink);
+      name.append(city, sub);
       row.append(name, ...shown.map((c) => { const i = cols.indexOf(c);
         const v = val(c, n), cell = el("span", `mdata-col c-${c.key}`), bar = el("span", `mbar${c.nobar ? " none" : ""}`), fill = el("span");
         fill.style.width = `${Math.max(v ? 3 : 0, (100 * (v || 0)) / max[i])}%`;

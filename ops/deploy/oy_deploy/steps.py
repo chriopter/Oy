@@ -28,6 +28,7 @@ from .config import (
     App,
     Node,
     Settings,
+    live_socket,
     backup_units,
     hub_toml,
     murmur_toml,
@@ -744,7 +745,9 @@ def admin_dropins(envs: list[Env]) -> dict[str, str]:
     n = envs[0].n
     config = f"[Service]\nEnvironment=ADMIN_CONFIG={ADMIN_CONFIG}\n"
     return {
-        "yo-admin.service": config + f"EnvironmentFile={n.etc}/{ADMIN_TOKENS}\n",
+        # Each environment's read key for its nodes' oy-node-stats, as a credential (the file is root's alone).
+        "yo-admin.service": config + f"EnvironmentFile={n.etc}/{ADMIN_TOKENS}\n" + "".join(
+            f"LoadCredential={stats_key_secret(e)}:{e.n.etc}/{STATS_KEY}\n" for e in envs if e.stats_port),
         "yo-admin-users.service": config + f"""User={n.run_as or "root"}
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
 ReadWritePaths={" ".join(f"-{e.n.data}/murmur" for e in envs)}
@@ -837,18 +840,42 @@ def levels_plan(envs: list[Env], source: str) -> list[Step]:
     return out
 
 
-def admin_plan(envs: list[Env], levels_from: str | None = None) -> list[Step]:
+def stats_key_secret(e: Env) -> str:
+    return f"stats-read-{e.name}"
+
+
+def stats_key_plan(e: Env, members: list[Node], derive: bool) -> list[Step]:
+    """oy-node-stats' read key on every member: with `derive` (--stats-key) written from the operator's secret (the
+    service seed's, stats_key.py), root 0600; else only checked there, refused without."""
+    out = []
+    for m in members:
+        path = f"{m.etc}/{STATS_KEY}"
+        if derive:
+            out.append(Step("node stats", f"read key of {e.name}", m, put(path, "0600", "root"),
+                            stdin=("secret", stats_key_secret(e))))
+        else:
+            refused = (f"refused: no {path} (oy-node-stats' read key): run oy-deploy admin with --stats-key once "
+                       "(reads the service seed)")
+            out.append(Step("node stats", f"read key of {e.name} there", m, f"[ -s {q(path)} ] || {{ echo {q(refused)} >&2; exit 1; }}\n"))
+    return out
+
+
+def admin_plan(envs: list[Env], levels_from: str | None = None, stats_key: bool = False) -> list[Step]:
     """The admin page on the first environment's node, showing every environment; then oy-node-stats on every member
-    of each environment that has node stats ([admin] node_stats_port). Needs the operator's /etc/yo/admin.env on the
-    node (refused without). With `levels_from`: that node's level history kept for the page first (levels_plan)."""
+    of each environment that has node stats ([admin] node_stats_port), with its read key (`stats_key`: written from
+    the service seed, else checked). Needs the operator's /etc/yo/admin.env on the node (refused without). With
+    `levels_from`: that node's level history kept for the page first (levels_plan)."""
     first = envs[0]
-    stats = []
+    stats, keys = [], []
     for e in envs:
         if e.stats_port:
             members = e.members()
+            keys += stats_key_plan(e, members, stats_key)
             stats += node_stats_plan(e.n, e, members)
             stats += [st for m in members if m is not e.n for st in node_stats_plan(m, e, members)]
-    return (levels_plan(envs, levels_from) if levels_from else []) + admin_files_plan(envs) + stats
+    # The keys after the admin's own secrets are found, before the page (its credential) and oy-node-stats start.
+    files = admin_files_plan(envs)
+    return (levels_plan(envs, levels_from) if levels_from else []) + files[:1] + keys + files[1:] + stats
 
 
 def admin_files_plan(envs: list[Env]) -> list[Step]:
@@ -943,6 +970,9 @@ EOF
 NODE_STATS_SRC = ADMIN_SRC / "oy_node_stats.py"
 NODE_STATS_BIN = "/opt/yo/node-stats/oy_node_stats.py"
 NODE_STATS_DIR = "/run/oy-node-stats"  # one directory per environment below it
+# oy-node-stats' read key (stats_key.py) on every member, root 0600 in the service's etc; systemd hands it to
+# oy-node-stats and to the admin page as a credential, so neither the hub nor any other user reads it.
+STATS_KEY = "stats-read.key"
 
 
 def mesh_host(n: Node) -> str:
@@ -972,6 +1002,8 @@ User={n.run_as or "root"}
 ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}/{e.name}
 Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmur
 Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}" "OY_PROBE_URL={probe_url(e.s)}"
+Environment=OY_LIVE_SOCKET={live_socket(n)}
+LoadCredential=stats-read:{n.etc}/{STATS_KEY}
 RuntimeDirectory=oy-node-stats/{e.name}
 RuntimeDirectoryMode=0755
 StateDirectory=oy-node-stats/{e.name}
@@ -991,7 +1023,8 @@ WantedBy=multi-user.target
 
 
 def node_stats_socket(n: Node, e: Env) -> str:
-    """GET /node.json on this node's mesh address, for the admin's server only (refused before a byte is read)."""
+    """GET /node.json, /stray.json and /live on this node's mesh address, for the admin's server only (refused before a
+    byte is read), each with the read key."""
     return f"""[Unit]
 Description=Oy node stats of {e.name} on {mesh_host(n)}:{e.stats_port} for the admin on {e.n.id} (oy-deploy admin)
 

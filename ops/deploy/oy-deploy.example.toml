@@ -5,6 +5,7 @@ mesh_name = "example"            # the mesh's name ([cluster] mesh); join author
 # SHA-256 of each operator public key whose join authorizations count (oy operator-key public). Placeholder:
 operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
 # operator_key_command = ["op", "read", "op://Private/oy-operator-key/password"]  # else $OY_DEPLOY_OPERATOR_KEY or a prompt
+# service_seed_command = ["op", "document", "get", "Oy service seed"]  # oy-deploy admin --stats-key only (stats_key.py)
 # local_binary = "target/release/oy"    # an oy that runs here, to sign join authorizations (default: binary)
 # authorization_valid = "1h"
 mesh_port = 7400                 # Murmur sync service, reachable over the tailnet only
@@ -65,6 +66,7 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # label = "Live"
 # formerly = "live"                 # its name in the admin before environments (keeps its history and done marks)
 # node_stats_port = 8081            # oy-node-stats on every member, its socket open to the admin's server only
+# stats_key_version = 1             # oy-node-stats' read key (--stats-key); a new version rotates it
 # tunnel_unit = "cloudflared.service"   # the admin server's own (from the first environment only)
 # reboot_timer = ""                 # a timer whose next run the Updates card shows
 # bot_apps = { chatbot = "Bot", cli = "CLI" }   # app platforms that are bots: counted apart, never users

@@ -266,9 +266,21 @@ def cmd_admin(s: config.Settings, a) -> int:
     service with [admin] node_stats_port (oy-node-stats, read only, nothing else restarted)."""
     if not a.nodes:
         raise SystemExit("oy-deploy admin: name the node(s)")
-    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
+    derive = bool(getattr(a, "stats_key", False))
     for ident in a.nodes:
-        runner.run(steps.admin_plan(admin_envs(s, a, ident), getattr(a, "levels_from", None)))
+        envs = admin_envs(s, a, ident)
+        secrets = {}
+        if derive and not a.dry_run:
+            from . import stats_key
+            try:  # one read of each environment's service seed; only the derived key goes to the nodes
+                for e in envs:
+                    if e.stats_port:
+                        secrets[steps.stats_key_secret(e)] = stats_key.derive(
+                            stats_key.seed(e.s.service_seed_command), stats_key.version(e.s.admin)) + "\n"
+            except stats_key.Failed as e:
+                raise SystemExit(f"oy-deploy admin --stats-key: {e}") from None
+        runner = run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout)
+        runner.run(steps.admin_plan(envs, getattr(a, "levels_from", None), derive))
     return 0
 
 
@@ -565,6 +577,10 @@ def parser() -> argparse.ArgumentParser:
     ad.add_argument("--levels-from", metavar="NODE",
                     help="keep NODE's hourly levels (the page's histories; counts only) for the page: when the admin "
                          "moves to another node")
+    ad.add_argument("--stats-key", action="store_true",
+                    help="derive oy-node-stats' read key from each environment's service seed (service_seed_command, "
+                         "one password manager read each) and write it on every member: the first time, and to rotate "
+                         "it ([admin] stats_key_version)")
     common(ad)
 
     bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch, pull")

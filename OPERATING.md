@@ -291,6 +291,13 @@ zk params and X25519 OHTTP key they pin; nothing rotates until the operator choo
 `--root-version 2`, `--zk-version 2`, derives the next key of that kind alone). The seed and the trust root's private
 key are never written.
 
+**oy-node-stats' read key.** Every oy-node-stats endpoint (`/node.json`, `/stray.json`, `/live`) asks a bearer
+token, `stats read` from the seed (`oy service-keys stats-read SEED OUT` prints the same). `oy-deploy admin --stats-key`
+derives it on the operator's machine from `service_seed_command` (one password manager read per environment; live and
+dev have their own seed), writes it to every member as `ETC/stats-read.key` (root 0600), and systemd hands it to
+oy-node-stats and the admin page as a credential. Without the flag the plan only checks it is there. Rotate: a new
+`[admin] stats_key_version`, then `--stats-key` again.
+
 ML-KEM-1024 OHTTP cutover: copy `ohttp-pq.key` to `/etc/yo/` on every node and add `"ohttp-pq.key"` to
 `credentials` in the oy-deploy config (it becomes `YO_OHTTP_PQ_KEY_FILE`; opt-in, as a credential systemd cannot find
 stops the unit); `oy-deploy update`. Check `/.well-known/yo-ohttp` lists it first. Only then pin the printed OHTTP

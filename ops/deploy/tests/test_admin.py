@@ -252,3 +252,70 @@ def test_the_cli_takes_levels_from(tmp_path, capsys):
                      "--levels-from", "hub-1", "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "# [admin] levels of yo from hub-1" in out and "# stdin: levels-yo (from an earlier step, not shown)" in out
+
+
+def test_the_read_key_derived_as_oy_service_keys_does():
+    """The same value as server/src/service_keys.rs (the_stats_read_key_is_fixed_per_version): one key, two places."""
+    from oy_deploy import stats_key
+    assert stats_key.derive(bytes([1] * 32), 1) == "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd"
+    assert stats_key.derive(bytes([1] * 32), 2) != stats_key.derive(bytes([1] * 32), 1)
+    import pytest
+    for bad in (b"x" * 31, b""):
+        with pytest.raises(stats_key.Failed):
+            stats_key.derive(bad, 1)
+    assert stats_key.version({}) == 1 and stats_key.version({"stats_key_version": 3}) == 3
+    with pytest.raises(stats_key.Failed):
+        stats_key.version({"stats_key_version": 0})
+
+
+def test_the_seed_from_its_command_raw_or_hex_never_anything_else(tmp_path):
+    import pytest
+    from oy_deploy import stats_key
+    raw = tmp_path / "seed"
+    raw.write_bytes(bytes(range(32)))
+    assert stats_key.seed(["cat", str(raw)]) == bytes(range(32))
+    assert stats_key.seed(["echo", bytes(range(32)).hex()]) == bytes(range(32))
+    for command in ([], ["false"], ["echo", "nope"]):
+        with pytest.raises(stats_key.Failed):
+            stats_key.seed(command)
+
+
+def test_the_read_key_on_every_member_root_only_handed_to_node_stats_and_the_page(tmp_path):
+    e = envs(tmp_path)
+    hub1, hub4 = e[0].s.nodes
+    # Checked by default (refused without), written with --stats-key from the operator's secret; yo-dev has no stats.
+    checks = [st for st in steps.admin_plan(e) if st.title.startswith("read key")]
+    assert [(st.title, st.node.id) for st in checks] == [("read key of yo there", "hub-1"), ("read key of yo there", "hub-4")]
+    assert "/etc/oy/stats-read.key" in checks[0].script and "--stats-key" in checks[0].script
+    plan = steps.admin_plan(e, None, True)
+    writes = [st for st in plan if st.title.startswith("read key")]
+    assert [(st.node.id, st.stdin) for st in writes] == [("hub-1", ("secret", "stats-read-yo")), ("hub-4", ("secret", "stats-read-yo"))]
+    assert writes[1].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read.key"
+    assert plan.index(writes[-1]) < next(i for i, st in enumerate(plan) if st.title == "start, check")
+    unit = steps.node_stats_unit(hub4, e[0], e[0].members())
+    assert "LoadCredential=stats-read:/etc/yo/stats-read.key\n" in unit and "OY_LIVE_SOCKET=/run/oy/live.sock" in unit
+    page = steps.admin_dropins(e)["yo-admin.service"]
+    assert "LoadCredential=stats-read-yo:/etc/oy/stats-read.key\n" in page and "stats-read-yo-dev" not in page
+    hub = config.unit(hub4)
+    assert "RuntimeDirectory=oy\n" in hub and "Environment=YO_LIVE_SOCKET=/run/oy/live.sock" in hub
+
+
+def test_the_cli_derives_the_key_once_per_environment_and_only_with_the_flag(tmp_path):
+    seed = tmp_path / "seed"
+    seed.write_bytes(bytes([1] * 32))
+    (tmp_path / "yo.toml").write_text(f"service_seed_command = [\"cat\", \"{seed}\"]\n" + LIVE)
+    (tmp_path / "yo-dev.toml").write_text(DEV)
+    ran = []
+
+    class Runner:
+        def __init__(self, secrets=None, **_):
+            ran.append(dict(secrets or {}))
+
+        def run(self, plan):
+            ran.append([st.title for st in plan if st.title.startswith("read key")])
+    args = ["--config", str(tmp_path / "yo.toml"), "admin", "hub-1", "--with", str(tmp_path / "yo-dev.toml")]
+    with patch("oy_deploy.run.Runner", Runner):
+        assert cli.main(args + ["--stats-key"]) == 0
+        assert cli.main(args) == 0
+    key = "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd\n"
+    assert ran == [{"stats-read-yo": key}, ["read key of yo", "read key of yo"], {}, ["read key of yo there", "read key of yo there"]]

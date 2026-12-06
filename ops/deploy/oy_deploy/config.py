@@ -261,6 +261,10 @@ class Settings:
     # ["op", "read", "op://Private/oy-operator-key/password"]; else $OY_DEPLOY_OPERATOR_KEY, else a prompt. Held in
     # memory to sign one join authorization here; never written to disk, never sent to a server.
     operator_key_command: list = field(default_factory=list)
+    # How to get the service seed (its 32 bytes, or hex) on this machine, e.g. ["op", "document", "get", "..."]: read
+    # only by `oy-deploy admin --stats-key`, to derive oy-node-stats' read key (stats_key.py). Held in memory, never
+    # written, never sent; live and dev have their own seed.
+    service_seed_command: list = field(default_factory=list)
     # An oy binary that runs on this machine, to sign (`oy authorize`); default: `binary`.
     local_binary: str = ""
     # How long a join authorization admits its node (oy authorize --valid).
@@ -367,6 +371,8 @@ def parse(raw: dict) -> Settings:
     for pin in s.operator_keys:
         if not isinstance(pin, str) or not PIN.match(pin):
             raise SystemExit(f"oy-deploy: operator_keys: {pin!r}: 64 hex digits (oy operator-key public)")
+    if isinstance(s.service_seed_command, str):
+        raise SystemExit("oy-deploy: service_seed_command: a list, e.g. [\"op\", \"document\", \"get\", \"...\"]")
     if isinstance(s.operator_key_command, str):
         raise SystemExit("oy-deploy: operator_key_command: a list, e.g. [\"op\", \"read\", \"op://...\"]")
     if not VALID.match(s.authorization_valid):
@@ -598,6 +604,11 @@ WantedBy=timers.target
     return service, timer
 
 
+def live_socket(n: Node) -> str:
+    """The hub's live socket (YO_LIVE_SOCKET), which oy-node-stats relays at /live."""
+    return f"/run/{n.service}/live.sock"
+
+
 def unit(n: Node, s: Settings | None = None) -> str:
     """The systemd unit: the hub as user yo, keys as credentials, state in StateDirectory."""
     files = {**KEYS, **{c: CREDENTIALS[c] for c in (s.credentials if s else [])}}
@@ -619,6 +630,10 @@ Environment=YO_DB={n.data}/yo-hub.sqlite YO_BLOB_DIR={n.data}/blobs
 Environment={env}{cloudflare}
 {creds}
 StateDirectory=yo
+# The live stream alone (each Yo's kind and this node's name) for oy-node-stats, which runs as this user.
+RuntimeDirectory={n.service}
+RuntimeDirectoryMode=0700
+Environment=YO_LIVE_SOCKET={live_socket(n)}
 UMask=0077
 Restart=always
 RestartSec=2

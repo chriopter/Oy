@@ -135,24 +135,114 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(s["edge"][0], [None, 0])
 
 
+KEY = "ab" * 32
+
+
 class ServeTests(unittest.TestCase):
-    def test_serves_node_json_only(self):
+    def setUp(self):
         from http.server import ThreadingHTTPServer
-        ns._body = b'{"id":"hub-4"}'
+        patcher = patch.object(ns, "_key", KEY.encode())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         server = ThreadingHTTPServer(("127.0.0.1", 0), ns.Serve)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        base = f"http://127.0.0.1:{server.server_address[1]}"
-        with urllib.request.urlopen(base + "/node.json") as r:
+        self.base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def get(self, path, key=KEY):
+        headers = {"Authorization": f"Bearer {key}"} if key is not None else {}
+        return urllib.request.urlopen(urllib.request.Request(self.base + path, headers=headers), timeout=5)
+
+    def status(self, path, key=KEY):
+        try:
+            with self.get(path, key) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            e.close()
+            return e.code
+
+    def test_serves_node_json_and_stray_json_with_the_key(self):
+        ns._body = b'{"id":"hub-4"}'
+        with self.get("/node.json") as r:
             self.assertEqual(json.load(r), {"id": "hub-4"})
         ns._stray_body = b'{"id":"hub-4","messages":{"n":3}}'
-        with urllib.request.urlopen(base + "/stray.json") as r:
+        with self.get("/stray.json") as r:
             self.assertEqual(json.load(r)["messages"], {"n": 3})
-        with self.assertRaises(urllib.error.HTTPError):
-            urllib.request.urlopen(base + "/other")
+        self.assertEqual(self.status("/other"), 404)
+
+    def test_every_endpoint_refused_without_the_key(self):
+        for path in ("/node.json", "/stray.json", "/live", "/other"):
+            for key in (None, "", "cd" * 32, KEY[:-1], KEY + "0"):
+                self.assertEqual(self.status(path, key), 401, (path, key))
+        self.assertFalse(ns.admitted(f"Basic {KEY}", KEY.encode()))
+        self.assertTrue(ns.admitted(f"bearer {KEY}", KEY.encode()))
+        with patch.object(ns, "_key", b""):  # no key on this node: nothing at all, not even with an empty token
+            self.assertEqual(self.status("/node.json", ""), 401)
+            self.assertEqual(self.status("/node.json"), 401)
+
+    def test_the_key_from_the_credential(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "stats-read").write_text(KEY + "\n")
+            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
+                self.assertEqual(ns.read_key(), KEY.encode())
+            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": os.path.join(d, "none")}):
+                self.assertEqual(ns.read_key(), b"")
+
+    def test_live_relays_the_hubs_live_socket_and_503_without_it(self):
+        import socket as sk
+        with patch.object(ns, "LIVE_SOCKET", "/nonexistent/live.sock"):
+            self.assertEqual(self.status("/live"), 503)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "live.sock")
+            hub = sk.socket(sk.AF_UNIX, sk.SOCK_STREAM)
+            hub.bind(path)
+            hub.listen(1)
+            asked = []
+
+            def answer():
+                conn, _ = hub.accept()
+                asked.append(conn.recv(4096).split(b"\r\n")[0])
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                             b':\n\ndata: {"k":"yo","n":"hub-4"}\n\n')
+                conn.close()
+            threading.Thread(target=answer, daemon=True).start()
+            with patch.object(ns, "LIVE_SOCKET", path), self.get("/live") as r:
+                self.assertEqual(r.headers["Content-Type"], "text/event-stream")
+                self.assertEqual(r.read(), b':\n\ndata: {"k":"yo","n":"hub-4"}\n\n')
+            hub.close()
+            self.assertEqual(asked, [b"GET /v1/admin/live HTTP/1.1"])
 
 
 class AdminFetchTests(unittest.TestCase):
+    def test_the_read_key_goes_with_every_fetch(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = []
+
+        class Node(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                body = b'{"id":"hub-9","messages":{"n":1}}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Node)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        addr = "127.0.0.1:%d" % server.server_address[1]
+        self.assertEqual(self.admin.fetch_node("hub-9", addr, "", KEY)["id"], "hub-9")
+        self.assertEqual(self.admin.fetch_stray("hub-9", addr, "", KEY)["messages"], {"n": 1})
+        self.assertEqual(seen, [("/node.json", f"Bearer {KEY}"), ("/stray.json", f"Bearer {KEY}")])
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "stats-read-live").write_text(KEY + "\n")
+            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
+                self.assertEqual((self.admin.stats_key("live"), self.admin.stats_key("dev")), (KEY, ""))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
