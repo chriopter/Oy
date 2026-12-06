@@ -733,6 +733,16 @@ impl Hub {
                     Err(_) => {}
                 }
             }
+            // The ways to the other members' stray rows set up before a fetch needs one (`Store::warm_queries`), every
+            // minute: a member that joined since gets one within a minute.
+            {
+                let hub = self.clone();
+                tokio::spawn(async move {
+                    if let Some(store) = &hub.db.murm {
+                        store.warm_queries().await;
+                    }
+                });
+            }
             if minutes.is_multiple_of(60) {
                 // This release's features, again every hour (`node_feature`: one that stops writing stops counting).
                 if minutes > 0 {

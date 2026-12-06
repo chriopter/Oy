@@ -2773,7 +2773,7 @@ fn fetches_at(cluster: &MurmCluster, i: usize, phone: &Phone) -> String {
             [hex(&phone.device)],
             |r| r.get(0),
         )
-        .unwrap()
+        .unwrap_or_default()
 }
 
 /// Messages follow the reader: a Yo is kept where it was taken and where its device last fetched; a fetch answers
@@ -2885,6 +2885,7 @@ async fn a_yo_keeps_its_home_copy_while_a_node_of_a_release_before_is_in_the_mes
     let cluster = MurmCluster::start_inner(false, false, false, None, false, false, true).await;
     let phone = Phone::register_with_prekeys(&cluster.urls[0], "hal", [82; 16], 1).await;
     let device = hex(&phone.device);
+    wait_for("the account on hub-1", Duration::from_secs(10), || fetches_at(&cluster, 1, &phone) == "hub-0").await;
     phone.inbox(&cluster.urls[1], 0).await;
     wait_for("it fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1").await;
     let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();

@@ -1196,7 +1196,8 @@ async fn lookup_and_fetch(voters: u64) {
     let pid = std::process::id() % 10000;
     let (phone, _) = Phone::register(&urls[0], &format!("lf{pid}")).await;
     let (target, _) = Phone::register(&urls[0], &format!("lt{pid}")).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // As a mesh that has run a while: each hub's queries to the others set up (`Store::warm_queries`, every minute).
+    tokio::time::sleep(Duration::from_secs(65)).await;
     let body = oyip::encode(&api::Lookup { handle: Handle::user(&target.user), flags: 0, except: Vec::new() });
     let (mut lookups, mut fetches, mut moved) = (vec![], vec![], vec![]);
     let n = urls.len();

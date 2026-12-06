@@ -114,15 +114,30 @@ impl Store {
             .collect()
     }
 
+    /// Asks every other member for nothing (a query no row matches), at once: the first query to a member sets up its
+    /// way there (Murmur's bulk connection), a round trip or two more, which a fetch should not pay
+    /// (`fetch_elsewhere`). Every minute, a member that joined since included.
+    pub(crate) async fn warm_queries(&self) {
+        let me = self.node_id().to_owned();
+        let others: Vec<String> = self.handle.members().into_iter().map(|m| m.name).filter(|n| *n != me).collect();
+        let asks = others.iter().map(|name| async move {
+            let (hint, nobody) = ([name.as_str()], [murmur::Value::Text(String::new())]);
+            let none = self.handle.query_stray("message", "device=?", &nobody, "id", 1, &hint);
+            let _ = tokio::time::timeout(ELSEWHERE_WAIT, none).await;
+        });
+        futures_util::future::join_all(asks).await;
+    }
+
     /// The device's envelopes the others hold and `here` does not have, oldest first: every other member asked at
     /// once, each answering within `ELSEWHERE_WAIT` or left out (what it holds comes with a later fetch). No member
     /// holds them all: each envelope is at the hub that took it and where the device fetched then (`store_envelope`).
+    /// Also whether that is all of them: every member answered whole, and not a full page.
     pub(crate) async fn fetch_elsewhere(
         &self,
         device: &DeviceId,
         most: usize,
         here: &std::collections::HashSet<u64>,
-    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+    ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, bool)> {
         let params = [hex(device).into()];
         let me = self.node_id().to_owned();
         let others: Vec<String> = self.handle.members().into_iter().map(|m| m.name).filter(|n| *n != me).collect();
@@ -139,13 +154,15 @@ impl Store {
                     &hint,
                 );
                 match tokio::time::timeout(ELSEWHERE_WAIT, page).await {
-                    Ok(Ok(page)) => page.rows,
-                    _ => Vec::new(),
+                    Ok(Ok(page)) => (page.rows, page.complete),
+                    _ => (Vec::new(), false),
                 }
             }
         });
         let mut found = std::collections::BTreeMap::new();
-        for row in futures_util::future::join_all(asks).await.into_iter().flatten() {
+        let answers = futures_util::future::join_all(asks).await;
+        let whole = answers.iter().all(|(_, complete)| *complete);
+        for row in answers.into_iter().flat_map(|(rows, _)| rows) {
             let id: u64 = row.id.parse().map_err(sql_err)?;
             if here.contains(&id) || found.contains_key(&id) {
                 continue;
@@ -153,7 +170,8 @@ impl Store {
             let meta: Message = serde_json::from_str(&row.value).map_err(sql_err)?;
             found.insert(id, (oyip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at));
         }
-        Ok(found.into_iter().take(most).map(|(id, (envelope, at))| (id, envelope, at)).collect())
+        let full = found.len() >= most;
+        Ok((found.into_iter().take(most).map(|(id, (envelope, at))| (id, envelope, at)).collect(), whole && !full))
     }
 
     /// Stores an envelope at `holders`: its first copy at the first, the hub that takes it (Murmur confirms once it

@@ -2880,7 +2880,7 @@ impl Db {
     pub async fn fetch(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
         let mut items = self.fetch_here(device, most)?;
         let here = items.iter().map(|(id, _, _)| *id).collect();
-        items.extend(self.fetch_elsewhere(device, most, &here).await?);
+        items.extend(self.fetch_elsewhere(device, most, &here).await?.0);
         items.sort_by_key(|(id, _, _)| *id);
         items.truncate(most);
         Ok(items)
@@ -2890,14 +2890,26 @@ impl Db {
     /// 30 s (not just noted by this node, `Store::note_inbox`: what came before is elsewhere); a standalone hub's
     /// always.
     pub fn inbox_here(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+        let (here, noted) = self.inbox_since(device)?;
+        Ok(here && noted.is_none())
+    }
+
+    /// Whether the device's fetch node is this one (`Store::inbox_node`), and when this node noted it, if within the
+    /// last 30 s (`Store::note_inbox`: what came before is elsewhere); a standalone hub's always, never noted.
+    pub fn inbox_since(&self, device: &DeviceId) -> rusqlite::Result<(bool, Option<std::time::Instant>)> {
         match &self.murm {
             Some(murm) => {
                 let noted =
                     murm.inbox_noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(device).copied();
-                Ok(murm.inbox_node(device, &self.conn())? == murm.node_id()
-                    && noted.is_none_or(|at| at.elapsed() >= moved_window()))
+                // A device this copy does not have yet (just signed up elsewhere): not here, the others asked.
+                let here = match murm.inbox_node(device, &self.conn()) {
+                    Ok(node) => node == murm.node_id(),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                    Err(error) => return Err(error),
+                };
+                Ok((here, noted.filter(|at| at.elapsed() < moved_window())))
             }
-            None => Ok(true),
+            None => Ok((true, None)),
         }
     }
 
@@ -2927,10 +2939,10 @@ impl Db {
         device: &DeviceId,
         most: usize,
         here: &std::collections::HashSet<u64>,
-    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+    ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, bool)> {
         match &self.murm {
             Some(murm) => murm.fetch_elsewhere(device, most, here).await,
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), true)),
         }
     }
 

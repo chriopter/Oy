@@ -38,6 +38,8 @@ pub(crate) struct Others {
     asking: bool,
     /// Bumped by `others_forget`: an ask started before keeps nothing.
     generation: u64,
+    /// When an ask of the others last answered for a device that moved here (`Hub::caught_up`).
+    caught_up: Option<Instant>,
     /// Acknowledged here while an ask was under way, and when: its answer may still have them (read before the
     /// delete). Kept no longer than such an ask can take.
     acked: HashMap<u64, Instant>,
@@ -61,6 +63,8 @@ const OTHERS_KEEP: Duration = Duration::from_secs(5);
 const OTHERS_BYTES: usize = 64 << 20;
 /// How long an ask takes at most (`Store::fetch_elsewhere`, 3 s a member), and some.
 const ASK_MOST: Duration = Duration::from_secs(5);
+/// How long a device's catching up after a move is kept (longer than `Db::inbox_since`'s 30 s).
+const MOVED_KEEP: Duration = Duration::from_secs(60);
 
 impl OthersCache {
     /// Drops what is past use: answers older than `OTHERS_KEEP`, acknowledgements older than any ask under then.
@@ -72,7 +76,10 @@ impl OthersCache {
                 o.items.clear();
             }
             o.acked.retain(|_, at| at.elapsed() < ASK_MOST);
-            o.asking || !o.items.is_empty() || !o.acked.is_empty()
+            o.asking
+                || !o.items.is_empty()
+                || !o.acked.is_empty()
+                || o.caught_up.is_some_and(|at| at.elapsed() < MOVED_KEEP)
         });
         self.bytes -= freed;
     }
@@ -466,6 +473,19 @@ impl Hub {
         items.into_iter().filter(|(id, _)| !here.contains(id)).map(|(id, (e, at))| (id, e, at)).collect()
     }
 
+    /// Whether the others were asked, and answered, for `device` since `noted` (this node noting it fetches here):
+    /// what came before the move is in hand, and what comes now comes here.
+    fn caught_up(&self, device: &DeviceId, noted: Instant) -> bool {
+        let cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.devices.get(device).and_then(|o| o.caught_up).is_some_and(|at| at > noted)
+    }
+
+    /// The others answered an ask for `device` started at `started`, after it moved here.
+    fn caught_up_at(&self, device: DeviceId, started: Instant) {
+        let mut cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.devices.entry(device).or_default().caught_up = Some(started);
+    }
+
     /// A device that moved here: what was kept of the others' answers goes, and an ask under way keeps nothing.
     fn others_forget(&self, device: &DeviceId) {
         let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -503,7 +523,7 @@ impl Hub {
             let entry = cache.devices.entry(device).or_default();
             entry.asking = false;
             let found = match found {
-                Ok(found) if entry.generation == generation => found,
+                Ok((found, _)) if entry.generation == generation => found,
                 Ok(_) => return,
                 Err(error) => {
                     drop(guard);
@@ -568,8 +588,10 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         .blocking(move |hub| -> Res<_> {
             let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
-            // Before this node notes it (`Store::note_inbox`): whether its Yos were going elsewhere until now.
-            let moved_here = !hub.db.inbox_here(&id)?;
+            // Before this node notes it (`Store::note_inbox`): whether its Yos were going elsewhere until now (its
+            // fetch node another, or this one only just noted and no ask of the others since).
+            let (here, noted) = hub.db.inbox_since(&id)?;
+            let moved_here = !here || noted.is_some_and(|at| !hub.caught_up(&id, at));
             let items = hub.db.fetch_here(&id, MAX_INBOX_FETCH)?;
             Ok((fetching, id, items, hub.db.prekeys_left(&id)?, moved_here))
         })
@@ -592,14 +614,18 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         items.truncate(MAX_INBOX_FETCH);
         items
     };
-    // The others' part asked and waited for, but for `known` (`split=2`: the client asks for the rest).
+    // The others' part asked and waited for, but for `known` (`split=2`: the client asks for the rest); and whether
+    // that was all of it (every member answered, not a full page).
     let with_elsewhere = async |mut items: Vec<(u64, Vec<u8>, u64)>, known: HashSet<u64>| -> Res<_> {
+        let mut whole = true;
         if mesh {
-            items.extend(hub.db.fetch_elsewhere(&id, MAX_INBOX_FETCH, &known).await?);
+            let (others, all) = hub.db.fetch_elsewhere(&id, MAX_INBOX_FETCH, &known).await?;
+            items.extend(others);
             items.sort_by_key(|(id, _, _)| *id);
+            whole = all && items.len() < MAX_INBOX_FETCH;
             items.truncate(MAX_INBOX_FETCH);
         }
-        Ok(items)
+        Ok((items, whole))
     };
     let mut items = first;
     let mut status = StatusCode::OK;
@@ -607,7 +633,10 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         match split {
             Some(1) if mesh => {
                 items = with_found(items);
-                hub.ask_others(id);
+                // Just moved here: `split=2` asks the others and waits; a second ask now would only queue before it.
+                if !moved_here {
+                    hub.ask_others(id);
+                }
                 hub.hand(id, items.iter().map(|(id, _, _)| *id).collect());
                 status = StatusCode::PARTIAL_CONTENT;
             }
@@ -620,7 +649,13 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                 if moved_here {
                     let mut known = handed;
                     known.extend(items.iter().map(|(id, _, _)| *id));
-                    items = with_elsewhere(items, known).await?;
+                    let started = Instant::now();
+                    let whole;
+                    (items, whole) = with_elsewhere(items, known).await?;
+                    // Caught up only with all of it: every member answered, and not a full page (more to come).
+                    if whole {
+                        hub.caught_up_at(id, started);
+                    }
                 } else {
                     let mut known = handed;
                     known.extend(items.iter().map(|(id, _, _)| *id));
