@@ -10,6 +10,7 @@
 //!   ping TO           a message with nothing
 //!   sync [WAIT_S]     what came (events), waiting up to WAIT_S seconds for the first
 //!   contacts          the contacts
+//!   serve             run as a service on the mesh (spec 4.5): Oy starts it so (bot.rs)
 //! ```
 //! Every flag also comes from the environment: OY_STATE, OY_HUB, OY_HUB_KEYS, OY_TRUST_ROOTS, OY_ZK_PARAMS,
 //! OY_OHTTP_KEYS (comma-separated). With no OHTTP key every request goes straight to the hub.
@@ -20,6 +21,8 @@
 //! registered on (`register` keeps it in the file `hub` of the state directory); else the local mesh's first node (the
 //! URL in the file `hub` of `$OY_LOCAL`, default `$XDG_DATA_HOME/oy-local`). So: `oy-client alice register`,
 //! `oy-client carol register --node 2`, `oy-client carol send alice Oy`, `oy-client alice sync`.
+
+mod bot;
 
 use oy_client::demo::{Demo, APP};
 use oy_client::statedb::{DbStore, Loaded, StateDb};
@@ -223,7 +226,7 @@ fn events(events: Vec<Event<Demo>>) -> Value {
 }
 
 /// The commands; a first word that is none of them names an account (`oy-client alice register`).
-const COMMANDS: [&str; 6] = ["register", "whoami", "send", "ping", "sync", "contacts"];
+const COMMANDS: [&str; 7] = ["register", "whoami", "send", "ping", "sync", "contacts", "serve"];
 
 /// `[ACCOUNT] COMMAND ...`: the account, if the first word names one, and the command's words.
 fn split_account<'a>(words: &'a [&'a str]) -> (Option<&'a str>, &'a [&'a str]) {
@@ -310,6 +313,7 @@ fn main() {
             client.acknowledge_only(|_| true);
             json!({ "ok": true, "events": events(got) })
         }
+        ["serve"] => bot::serve(config),
         ["contacts"] => {
             let client = open(&config);
             let list: Vec<Value> = client
@@ -320,7 +324,7 @@ fn main() {
             json!({ "ok": true, "contacts": list })
         }
         _ => {
-            fail("usage: oy-client [flags] [ACCOUNT] register [NAME] | whoami | send TO TEXT | ping TO | sync [WAIT_S] | contacts")
+            fail("usage: oy-client [flags] [ACCOUNT] register [NAME] | whoami | send TO TEXT | ping TO | sync [WAIT_S] | contacts | serve")
         }
     };
     println!("{out}");
