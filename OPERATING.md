@@ -272,6 +272,18 @@ start reads what the node serves, never the refused files); a node that does not
 where the trust root is (`oy trust-root server ROOT KEY_ID NAME/server.cert`, a key id per app), its zk params
 with `oy zk new NAME/zk.params`; or both from the service seed (below, `--app NAME`).
 
+### Services
+
+An optional `[services]` section (`checkout`, a local checkout of the services repository, and `pins`, pin files each
+holding one `[services.NAME]`, both relative to the config file; each pin's commit is checked against the checkout's
+`HEAD` at load) puts that commit on every node: `git archive` of it, nothing of the working tree, as a release
+`/opt/oy-services.d/COMMIT` with its `COMMIT` file, then `/opt/oy-services` switched to it in one rename (the release
+before is kept). Each pin goes beside `hub.toml` as `NAME.oy-service.toml` (mode `0644`), and `hub.toml` gets
+`service_checkout` and `service_state` (protocol/SPEC.md §4.5). Oy reads the pins again while it runs. Then
+`oy service add NAME APP [ARGS]` on any node starts the service on every node that pins it (the first instance's
+account is registered once by hand, the others link themselves); secrets with `oy service secret set SERVICE NAME`,
+the value on stdin, never as an argument. Under Oy a service runs as Oy's user, without a systemd sandbox of its own.
+
 ### The service seed (issue #20)
 
 The service's keys come from one 32-byte seed and a spare seed (protocol/SPEC.md §4.1, hub keys), both kept only in

@@ -24,6 +24,16 @@ class Failed(Exception):
     pass
 
 
+def git_archive(spec: str) -> bytes:
+    """`CHECKOUT@COMMIT`: that commit of the checkout as a tar archive (`git archive`), for `tar -x -C DEST` on a
+    node. Exactly the commit the pins name: nothing of the working tree (changes, untracked or ignored files)."""
+    checkout, _, commit = spec.rpartition("@")
+    r = subprocess.run(["git", "-C", checkout, "archive", "--format=tar", commit], capture_output=True, timeout=300)
+    if r.returncode != 0:
+        raise Failed(f"git archive {commit} in {checkout}: {r.stderr.decode(errors='replace').strip()}")
+    return r.stdout
+
+
 def argv(n: Node, script: str) -> list[str]:
     if n.ssh == "local":
         return ["bash", "-c", "set -eu\n" + script]
@@ -98,7 +108,8 @@ class Runner:
                     if kind == "text":
                         self.out("# stdin:\n" + "\n".join("#   " + line for line in value.splitlines()))
                         continue
-                    what = {"file": "local file", "secret": "secret from the operator, not shown",
+                    what = {"file": "local file", "tar": "a commit of a local checkout (git archive)",
+                            "secret": "secret from the operator, not shown",
                             "value": "from an earlier step, not shown"}[kind]
                     self.out(f"# stdin: {value} ({what})")
         if step.capture:
@@ -118,6 +129,8 @@ class Runner:
             return value.encode()
         if kind == "file":
             return Path(value).read_bytes()
+        if kind == "tar":
+            return git_archive(value)
         source = self.secrets if kind == "secret" else self.values
         if value not in source:
             raise Failed(f"missing {kind} {value}")

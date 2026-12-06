@@ -1,6 +1,6 @@
 """The plans: lists of idempotent shell snippets, each run on one node over SSH.
 
-A step's stdin is ("text", str), ("file", path), ("secret", name) or ("value", name): a secret comes from the
+A step's stdin is ("text", str), ("file", path), ("tar", dir), ("secret", name) or ("value", name): a secret comes from the
 operator (never written to disk), a value from an earlier step's captured output; ("lines", [(kind, name), ...])
 is several of those, one per line. Nothing secret is ever part of a command line.
 """
@@ -23,6 +23,7 @@ from .config import (
     LEGACY_ENV,
     LEGACY_KEYS,
     LEGACY_UNIT,
+    SERVICE_CHECKOUT,
     SERVICE_UNIT,
     TABLES_START,
     App,
@@ -183,6 +184,58 @@ if not s.get("Tags"):
     ]
 
 
+def service_files(s: Settings, n: Node) -> list[Step]:
+    """The services checkout at the pinned commit (`git archive`, nothing of the working tree) as a release of its
+    own, `/opt/oy-services.d/COMMIT` with its `COMMIT` file in it, then `/opt/oy-services` switched to it in one
+    rename (the release before is kept, for a step back); and each pin file beside hub.toml (NAME.oy-service.toml,
+    mode 0644, owned like hub.toml). Empty without [services]."""
+    if not s.services:
+        return []
+    svc = s.services
+    dest, releases = SERVICE_CHECKOUT, SERVICE_CHECKOUT + ".d"
+    release = f"{releases}/{svc.head}"
+    group = n.run_as or "yo"
+    out = [
+        Step("node", "services release", n,
+             f"install -d -m 0755 -o root -g root {q(releases)}\n"
+             f"if [ ! -d {q(release)} ]; then\n"
+             f"  rm -rf {q(release + '.new')}\n"
+             f"  install -d -m 0755 -o root -g root {q(release + '.new')}\n"
+             f"  tar --no-same-owner -x -C {q(release + '.new')}\n"
+             f"  printf '%s\\n' {q(svc.head)} > {q(release + '.new/COMMIT')}\n"
+             f"  chmod -R go-w {q(release + '.new')}\n"
+             f"  mv {q(release + '.new')} {q(release)}\n"
+             f"fi\n"
+             # The release before: what the link names now, or a directory there from before releases, moved aside.
+             f"if [ -d {q(dest)} ] && [ ! -L {q(dest)} ]; then\n"
+             f"  rm -rf {q(releases + '/before')}\n"
+             f"  mv {q(dest)} {q(releases + '/before')}\n"
+             f"  prev={q(releases + '/before')}\n"
+             f"else\n"
+             f"  prev=$(readlink {q(dest)} || true)\n"
+             f"fi\n"
+             f"ln -sfn {q(release)} {q(dest + '.next')}\n"
+             f"mv -Tf {q(dest + '.next')} {q(dest)}\n"
+             # This release and the one before stay; every other goes.
+             f"for d in {q(releases)}/*; do\n"
+             f"  [ \"$d\" = {q(release)} ] || [ \"$d\" = \"$prev\" ] || rm -rf \"$d\"\n"
+             f"done\n",
+             stdin=("tar", f"{Path(svc.checkout).expanduser()}@{svc.head}")),
+    ]
+    for pin in svc.loaded:
+        out.append(Step("node", f"service pin {pin.name}", n,
+                        put(f"{n.etc}/{pin.name}.oy-service.toml", "0644", group),
+                        stdin=("text", pin.text)))
+    # A pin no longer in [services] goes: Oy, reading the pins again, stops its service on this node.
+    keep = " ".join(q(f"{n.etc}/{pin.name}.oy-service.toml") for pin in svc.loaded)
+    out.append(Step("node", "service pins dropped", n,
+                    f"for f in {q(n.etc)}/*.oy-service.toml; do\n"
+                    f"  [ -e \"$f\" ] || continue\n"
+                    f"  case \" {keep} \" in *\" $f \"*) ;; *) rm -f \"$f\" ;; esac\n"
+                    f"done\n"))
+    return out
+
+
 def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Step]:
     """A new node's files, its murmur.toml in today's form (`[tables] default`): refused for an oy that cannot read
     it (one whose --version names no Murmur wire version, release-8's and before)."""
@@ -198,7 +251,7 @@ def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Ste
              stdin=("text", murmur_toml(s, n, peers))),
         Step("node", "systemd unit", n, put(f"/etc/systemd/system/{n.service}.service", "0644", "root")
              + f"\nsystemctl daemon-reload\nsystemctl enable {n.service}\n", stdin=("text", unit(n, s))),
-    ]
+    ] + service_files(s, n)
 
 
 def copy_value(src: Node, n: Node, name: str, read: str, write_path: str, mode: str, group: str,
@@ -1260,7 +1313,7 @@ fi
 systemctl enable -q --now {n.service}.socket
 systemctl enable -q {n.service}.service
 """, stdin=("text", socketed(unit(n, s), n))),
-    ]
+    ] + service_files(s, n)
 
 
 def socket_unit(n: Node) -> str:

@@ -77,7 +77,11 @@ def murmur_toml(node_id: str, mesh_port: int, pin: str) -> str:
 
 
 def oy_toml(http_port: int) -> str:
-    return f'listen = "127.0.0.1:{http_port}"\n\n[mail]\nenabled = true\n\n[apps.{APP}]\n'
+    """The node's hub: its port, the app (several devices per account, as services need), and where services run from
+    (Oy spec 4.5): the checkout `services` of the local directory, each instance's state in the node's `services`. A
+    service runs on a node once a `NAME.oy-service.toml` pins it in the node's directory."""
+    return (f'listen = "127.0.0.1:{http_port}"\nservice_checkout = "../services"\nservice_state = "services"\n\n'
+            f'[mail]\nenabled = true\n\n[apps.{APP}]\nlink = true\n')
 
 
 class Local:

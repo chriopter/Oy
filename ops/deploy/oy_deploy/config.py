@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import os
 import re
+import subprocess
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +65,138 @@ APP_KEYS = ("server.cert", "zk.params")
 APP_FILE_KEYS = {"push": ("apns_key_file", "fcm_service_account_file"),
                  "attestation": ("play_decrypt_key_file", "play_verify_key_file")}
 APP_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
+
+# Services on the mesh (protocol/SPEC.md §4.5): the checkout path on every node, pin validation rules.
+SERVICE_CHECKOUT = "/opt/oy-services"
+SERVICE_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}\Z")
+SERVICE_COMMIT = re.compile(r"^[0-9a-fA-F]{7,}\Z")
+SERVICE_PIN_KEYS = frozenset({"app", "program", "args", "commit", "env_file"})
+
+
+def git_head(checkout: str | Path) -> str:
+    """The checkout's HEAD commit (full hex), read with `git -C CHECKOUT rev-parse HEAD`."""
+    try:
+        r = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise SystemExit(f"oy-deploy: [services] checkout {checkout}: git rev-parse HEAD: {e}") from None
+    if r.returncode != 0:
+        err = (r.stderr or r.stdout).strip()
+        raise SystemExit(f"oy-deploy: [services] checkout {checkout}: git rev-parse HEAD: {err}")
+    head = r.stdout.strip()
+    if not SERVICE_COMMIT.match(head):
+        raise SystemExit(f"oy-deploy: [services] checkout {checkout}: unexpected HEAD commit {head!r}")
+    return head
+
+
+def program_ok(program: object) -> bool:
+    """A service's program: a relative path inside the checkout, without '..' or absolute parts."""
+    if not isinstance(program, str) or not program or program.startswith("/") or "\\" in program:
+        return False
+    parts = program.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    return not Path(program).is_absolute()
+
+
+@dataclass
+class ServicePin:
+    """One validated pin file (`NAME.oy-service.toml`): its service name, fields, local path and raw TOML."""
+    name: str
+    app: str
+    program: str
+    args: list[list[str]]
+    commit: str
+    path: str
+    text: str
+    env_file: str | None = None
+
+
+def parse_pin(path: str, head: str) -> ServicePin:
+    """Reads and checks one pin file: exactly one [services.NAME] table, valid name, relative program, args as a
+    list of lists of strings, and a commit prefix matching the checkout's HEAD."""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise SystemExit(f"oy-deploy: [services] pin {path}: not found")
+    text = p.read_text()
+    try:
+        doc = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise SystemExit(f"oy-deploy: [services] {path}: {e}") from None
+    if list(doc) != ["services"] or not isinstance(doc["services"], dict) or len(doc["services"]) != 1:
+        raise SystemExit(f"oy-deploy: [services] {path}: expected exactly one [services.NAME] table")
+    name, body = next(iter(doc["services"].items()))
+    if not isinstance(body, dict):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] must be a table")
+    if not SERVICE_NAME.match(name):
+        raise SystemExit(f"oy-deploy: [services] {path}: service {name!r}: 2 to 16 of a-z, 0-9 and -, a letter first")
+    extra = set(body) - SERVICE_PIN_KEYS
+    if extra:
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}]: unknown keys {', '.join(sorted(extra))}")
+    app = body.get("app")
+    if not isinstance(app, str) or not app:
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] app: a non-empty string")
+    program = body.get("program")
+    if not program_ok(program):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] program {program!r}: "
+                         "a relative path inside the checkout")
+    args = body.get("args", [])
+    if not isinstance(args, list) or not all(
+        isinstance(a, list) and all(isinstance(x, str) for x in a) for a in args
+    ):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] args: a list of lists of strings")
+    commit = body.get("commit")
+    if not isinstance(commit, str) or not SERVICE_COMMIT.match(commit):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] commit {commit!r}: at least 7 hex digits")
+    if not head.startswith(commit):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] commit {commit} does not match "
+                         f"checkout HEAD {head}")
+    env_file = body.get("env_file")
+    if env_file is not None and (not isinstance(env_file, str) or not env_file):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] env_file: a path string")
+    return ServicePin(name=name, app=app, program=program, args=args, commit=commit, path=str(p), text=text,
+                      env_file=env_file)
+
+
+@dataclass
+class Services:
+    """[services]: a local checkout of the services repository and the pin files each node gets (spec 4.5)."""
+    checkout: str
+    pins: list[str] = field(default_factory=list)
+    head: str = ""
+    loaded: list[ServicePin] = field(default_factory=list)
+
+    def check(self) -> None:
+        checkout = Path(self.checkout).expanduser()
+        if not checkout.is_dir():
+            raise SystemExit(f"oy-deploy: [services] checkout {self.checkout}: not a directory")
+        self.head = git_head(checkout)
+        loaded: list[ServicePin] = []
+        seen: set[str] = set()
+        for path in self.pins:
+            pin = parse_pin(path, self.head)
+            if pin.name in seen:
+                raise SystemExit(f"oy-deploy: [services] service {pin.name}: pinned twice")
+            seen.add(pin.name)
+            loaded.append(pin)
+        self.loaded = loaded
+
+
+def parse_services(raw: object) -> Services:
+    if not isinstance(raw, dict):
+        raise SystemExit("oy-deploy: [services] must be a table")
+    extra = set(raw) - {"checkout", "pins"}
+    if extra:
+        raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
+    checkout = raw.get("checkout")
+    if not isinstance(checkout, str) or not checkout:
+        raise SystemExit("oy-deploy: [services] checkout: path to the services repository checkout")
+    pins = raw.get("pins", [])
+    if not isinstance(pins, list) or not all(isinstance(p, str) for p in pins):
+        raise SystemExit("oy-deploy: [services] pins: a list of pin file paths")
+    svc = Services(checkout=checkout, pins=list(pins))
+    svc.check()
+    return svc
 
 
 @dataclass
@@ -274,6 +407,7 @@ class Settings:
     limits: dict = field(default_factory=lambda: dict(LIMITS))
     modules: dict = field(default_factory=lambda: dict(MODULES))
     apps: list[App] = field(default_factory=list)
+    services: Services | None = None
     backup: Backup | None = None
     # The binary's SHA-256 (hex): checked here before it is sent and on the node after; a pinned release.
     binary_sha256: str = ""
@@ -316,7 +450,8 @@ def config_path(arg: str | None) -> Path | None:
 
 def relative(raw: dict, base: Path) -> dict:
     """Local paths in the config that are relative (after ~) are relative to the config file's directory, wherever
-    oy-deploy runs: `tables`, and each [[app]]'s `section` (one or a list) and `keys`."""
+    oy-deploy runs: `tables`, each [[app]]'s `section` (one or a list) and `keys`, and `[services]`'s `checkout` and
+    `pins`."""
     def at(p: str) -> str:
         path = Path(p).expanduser()
         return str(path if path.is_absolute() else base / path)
@@ -333,6 +468,13 @@ def relative(raw: dict, base: Path) -> dict:
         apps.append(a)
     if apps:
         raw["app"] = apps
+    if isinstance(raw.get("services"), dict):
+        svc = dict(raw["services"])
+        if isinstance(svc.get("checkout"), str) and svc["checkout"]:
+            svc["checkout"] = at(svc["checkout"])
+        if isinstance(svc.get("pins"), list):
+            svc["pins"] = [at(p) if isinstance(p, str) and p else p for p in svc["pins"]]
+        raw["services"] = svc
     return raw
 
 
@@ -353,13 +495,14 @@ def parse(raw: dict) -> Settings:
     nodes = [Node(**n) for n in raw.pop("node", [])]
     apps = [App(**a, values=values.get(a.get("name"), {})) for a in raw.pop("app", [])]
     backup = Backup(**raw.pop("backup")) if "backup" in raw else None
+    services = parse_services(raw.pop("services")) if "services" in raw else None
     providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
     ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
     if "voters" in raw:
         raise SystemExit("oy-deploy: voters = N is now [murmur] redundancy = N: the voters, and the copies of the stray "
                          "tables (Murmur's redundancy)")
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup,
-                 providers=providers, ingress=ingress)
+                 services=services, providers=providers, ingress=ingress)
     # Checked here where Oy's table list is at hand already, and again for every murmur.toml written.
     s.voters = murmur_tables(s)[0] if Path(s.tables).is_file() else s.murmur.get("redundancy", 3)
     for p in providers.values():
@@ -504,8 +647,13 @@ def tables_text(s: Settings) -> str:
 
 
 def hub_toml(s: Settings, n: Node) -> str:
-    """hub.toml: Oy only (listen, limits, modules), and each app's [apps.NAME] as its section says."""
-    out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}", "", "[limits]"]
+    """hub.toml: Oy only (listen, limits, modules), each app's [apps.NAME] as its section says, and the services
+    paths when [services] is set."""
+    out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}"]
+    if s.services:
+        out += [f"service_checkout = {toml_value(SERVICE_CHECKOUT)}",
+                f"service_state = {toml_value(f'{n.data}/services')}"]
+    out += ["", "[limits]"]
     out += [f"{k} = {toml_value(v)}" for k, v in s.limits.items()]
     for module, on in s.modules.items():
         out += ["", f"[{module}]", f"enabled = {toml_value(bool(on))}"]

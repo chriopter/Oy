@@ -60,6 +60,14 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # [apps.yo.push]
 # apns_topic = "com.example.app"
 #
+# Services the mesh runs on every node (protocol/SPEC.md §4.5): a local checkout of the services repository (copied to
+# /opt/oy-services without .git, with COMMIT set to its HEAD) and the pin files (each one [services.NAME], copied
+# beside hub.toml as NAME.oy-service.toml; its commit must match the checkout's HEAD). Relative paths are relative to
+# this file.
+# [services]
+# checkout = "../services"
+# pins = ["../services/ping.oy-service.toml"]
+#
 # How the admin page shows this service (`oy-deploy --config THIS.toml admin NODE [--with OTHER.toml]`): an
 # environment of the admin on that node, the first --config the default. All optional (OPERATING.md, admin).
 # [admin]

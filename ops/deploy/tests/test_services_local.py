@@ -1,0 +1,250 @@
+"""Oy's services (spec 4.5) on a local mesh of three nodes, with the real binaries: `oy-client serve` as the service,
+pinned on every node, linking itself through its node. A message is answered once; a claim held by a node that dies
+is taken over; a timer set by a node that dies fires once elsewhere; a web call goes to any node that is up; two nodes
+writing one state row: one wins. Skipped without the binaries, as test_local.py's mesh test (CI builds them)."""
+
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from oy_deploy import local
+
+REPO = Path(__file__).resolve().parents[3]
+
+
+def binary(var: str, name: str) -> str | None:
+    p = os.environ.get(var) or str(REPO / "target" / "debug" / name)
+    return p if Path(p).is_file() else None
+
+
+OY, CLIENT = binary("OY_BIN", "oy"), binary("OY_CLIENT_BIN", "oy-client")
+COMMIT = "abcdef1234567890"
+PIN = f'[services.bot]\napp = "demo"\nprogram = "bin/oy-client"\nargs = [["serve"]]\ncommit = "{COMMIT[:7]}"\n'
+EPOCH_50US = 1_767_225_600 * 20_000
+
+
+def inbox_id(node: int, ms: int) -> int:
+    """An inbox id as node `hub-N` gives one at `ms` (Oy's db/inbox.rs)."""
+    return (((ms * 20 - EPOCH_50US) << 4) << 10) | node
+
+
+class Mesh:
+    def __init__(self, tmp: Path):
+        self.root = tmp / "oy-local"
+        self.lines: list[str] = []
+        self.local = local.Local(self.root, OY, out=self.lines.append)
+        self.env = {**os.environ, "XDG_DATA_HOME": str(tmp), "OY_LOCAL": str(self.root)}
+        for var in ("OY_HUB", "OY_STATE"):
+            self.env.pop(var, None)
+        self.seen: dict[str, list[str]] = {}
+
+    def node(self, i: int) -> dict:
+        return self.local.nodes()[i - 1]
+
+    def client(self, *args, check: bool = True) -> dict:
+        r = subprocess.run([CLIENT, *map(str, args)], capture_output=True, text=True, env=self.env, timeout=90)
+        out = json.loads(r.stdout or "{}")
+        assert not check or out.get("ok"), (args, r.stdout, r.stderr)
+        return out
+
+    def oy(self, i: int, *args) -> str:
+        return self.local.run([*args, "--config", "oy.toml"], self.local.dir(self.node(i)))
+
+    def socket(self, i: int, method: str, path: str, body=None) -> tuple[int, dict | None]:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(30)
+        s.connect(str(self.local.dir(self.node(i)) / "services" / "bot" / "oy.sock"))
+        data = json.dumps(body) if body is not None else ""
+        s.sendall((f"{method} {path} HTTP/1.1\r\nhost: oy\r\nconnection: close\r\ncontent-type: application/json\r\n"
+                   f"content-length: {len(data)}\r\n\r\n{data}").encode())
+        out = b""
+        while chunk := s.recv(65536):
+            out += chunk
+        s.close()
+        head, _, rest = out.partition(b"\r\n\r\n")
+        return int(head.split()[1]), (json.loads(rest) if rest.strip() else None)
+
+    def kill(self, i: int) -> None:
+        """The node dies at once (its service child with it)."""
+        n = self.node(i)
+        os.kill(self.local.pid(n), signal.SIGKILL)
+        (self.local.dir(n) / "oy.pid").unlink(missing_ok=True)
+
+    def alive(self) -> int:
+        return next(i for i in (1, 2, 3) if self.local.pid(self.node(i)))
+
+    def texts(self, user: str) -> list[str]:
+        """What `user` received so far, all of it: synced at a node that is up."""
+        answer = self.client("--node", self.alive(), user, "sync", "2", check=False)
+        if not answer.get("ok"):  # a node just killed, its long poll still counted: a moment later
+            time.sleep(1)
+            return self.seen.setdefault(user, [])
+        got = answer["events"]
+        self.seen.setdefault(user, []).extend(
+            ev["content"]["text"] for ev in got if ev.get("event") == "message" and ev["content"].get("kind") == "text")
+        return self.seen[user]
+
+    def wait_for(self, user: str, start: str, timeout: float) -> list[str]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            hits = [t for t in self.texts(user) if t.startswith(start)]
+            if hits:
+                return hits
+        raise AssertionError(f"no {start!r} for {user} within {timeout:.0f} s; got {self.seen.get(user)}")
+
+    def log(self, i: int) -> str:
+        return (self.local.dir(self.node(i)) / "oy.log").read_text(errors="replace")
+
+
+@pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
+                    reason="needs oy and oy-client built (cargo build)")
+def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
+    m = Mesh(tmp_path)
+    try:
+        m.local.up()
+        m.local.add()
+        m.local.add()
+        # The services checkout: its commit and the program; the pin on every node.
+        checkout = m.root / "services"
+        (checkout / "bin").mkdir(parents=True)
+        (checkout / "COMMIT").write_text(COMMIT + "\n")
+        shutil.copy2(CLIENT, checkout / "bin" / "oy-client")  # inside the checkout: Oy refuses a link out of it
+        for i in (1, 2, 3):
+            (m.local.dir(m.node(i)) / "bot.oy-service.toml").write_text(PIN)
+        # The first instance's account, made by hand on hub-1; the others link themselves.
+        first = m.local.dir(m.node(1)) / "services" / "bot" / "client"
+        m.client("--state", first, "--node", 1, "register", "bot")
+        m.local.down(purge=False)
+        m.local.up()  # pins are read at start
+        assert "ok: bot added" in m.oy(1, "service", "add", "bot", "demo", "serve")
+
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            listed = json.loads(m.oy(1, "service", "list"))["services"][0]
+            linked = [x for x in listed["instances"] if x["device"] is not None]
+            if len(linked) == 3:
+                break
+            time.sleep(1)
+        assert len(linked) == 3, listed
+        assert len({x["device"] for x in linked}) == 3, "a device each"
+
+        # A message: every instance gets it, one answers.
+        m.client("--node", 2, "alice", "register")
+        m.client("--node", 2, "alice", "send", "bot", "hi")
+        m.wait_for("alice", "echo: hi", 40)
+        time.sleep(6)
+        assert len([t for t in m.texts("alice") if t.startswith("echo: hi")]) == 1, m.seen
+
+        # State: compare and set through the claims, one after another.
+        for _ in range(3):
+            m.client("--node", 3, "alice", "send", "bot", "count")
+        deadline = time.monotonic() + 40
+        while time.monotonic() < deadline and len([t for t in m.texts("alice") if t.startswith("count:")]) < 3:
+            pass
+        counts = sorted(t.split()[1] for t in m.texts("alice") if t.startswith("count:"))
+        assert counts == ["1", "2", "3"], m.seen
+
+        # Two nodes write one state row at the version both read: one wins, the other is told the current one.
+        assert m.socket(1, "PUT", "/state/race", {"value": "a", "version": 0}) == (200, {"version": 1})
+        status, answer = m.socket(2, "PUT", "/state/race", {"value": "b", "version": 0})
+        assert (status, answer["version"], answer["value"]) == (409, 1, "a")
+        assert m.socket(3, "GET", "/state/race")[1]["value"] == "a"
+
+        # The claim rule: a message that came in at hub-1 is hub-1's at once, another node's only 3 s later.
+        now = int(time.time() * 1000)
+        claim = {"id": "ab" * 16, "inbox": inbox_id(1, now)}
+        status, answer = m.socket(2, "POST", "/claim", claim)
+        assert status == 202 and answer["retry_ms"] > 0, answer
+        status, held = m.socket(1, "POST", "/claim", claim)
+        assert status == 200 and held["round"] == 1, held
+        assert m.socket(3, "POST", "/claim", claim)[0] == 202, "held by hub-1"
+        assert m.socket(1, "POST", "/claim/done", {"id": claim["id"], "round": 1})[0] == 204
+        assert m.socket(2, "POST", "/claim", claim)[0] == 409, "done by another"
+        old = {"id": "cd" * 16, "inbox": inbox_id(1, now - 11 * 60_000)}
+        assert m.socket(2, "POST", "/claim", old)[0] == 410, "too old"
+
+        # A claim held by a node that dies: taken over once its lease runs out, answered once.
+        m.client("--node", 1, "alice", "send", "bot", "slow", "8")
+        deadline = time.monotonic() + 30
+        holder = None
+        while holder is None and time.monotonic() < deadline:
+            holder = next((i for i in (1, 2, 3) if "claimed" in m.log(i) and "slow" not in m.seen.get("alice", [])
+                           and m.log(i).count("claimed") > 0 and _holds_slow(m, i)), None)
+            time.sleep(0.5)
+        assert holder, "nobody claimed the slow one"
+        m.kill(holder)
+        done = m.wait_for("alice", "slow: done", 90)
+        assert len(done) == 1 and f"(hub-{holder})" not in done[0], done
+        m.local.up()  # it comes back
+        time.sleep(5)
+        assert len([t for t in m.texts("alice") if t.startswith("slow: done")]) == 1, m.seen
+
+        # A timer set by a node that dies: it fires once, at another node.
+        m.client("--node", 2, "alice", "send", "bot", "remind", "10", "hello")
+        setter = int(m.wait_for("alice", "ok, in 10 s", 30)[0].rsplit("hub-", 1)[1].rstrip(")"))
+        m.kill(setter)
+        fired = m.wait_for("alice", "reminder: hello", 60)
+        assert f"(hub-{setter})" not in fired[0], fired
+        m.local.up()
+        time.sleep(8)
+        assert len([t for t in m.texts("alice") if t.startswith("reminder: hello")]) == 1, m.seen
+
+        # A web call while a node is down: the caller's retry reaches another node; answered once.
+        m.client("--node", 3, "alice", "send", "bot", "hookme")
+        m.wait_for("alice", "hook ready", 30)
+        m.kill(1)
+        try:
+            urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(1)) + "/v1/svc/bot/hook/t", b"x"), timeout=5)
+            raise AssertionError("a dead node answered")
+        except (urllib.error.URLError, ConnectionError, OSError):
+            pass
+        # As a webhook sender does: again on 503 (the mesh elects a new leader for a moment, nothing was handled).
+        deadline = time.monotonic() + 60
+        while True:
+            request = urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok?a=1", data=b"ping1",
+                                             method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=30) as answer:
+                    assert answer.status == 200 and json.loads(answer.read())["ok"] is True
+                    assert answer.headers["cache-control"] == "no-store"
+                    break
+            except urllib.error.HTTPError as refused:
+                assert refused.code == 503 and time.monotonic() < deadline, refused
+                time.sleep(1)
+        m.wait_for("alice", "hook: ping1", 30)
+        time.sleep(4)
+        assert len([t for t in m.texts("alice") if t.startswith("hook: ping1")]) == 1, m.seen
+        with pytest.raises(urllib.error.HTTPError) as unknown:
+            urllib.request.urlopen(m.local.url(m.node(3)) + "/v1/svc/nobody/hook/x", timeout=5)
+        assert unknown.value.code == 503
+        m.local.up()
+
+        # Secrets: names only in the list; the instances restart with them.
+        r = subprocess.run([OY, "service", "secret", "set", "bot", "API_KEY", "--config", "oy.toml"], input="s3cret\n",
+                           capture_output=True, text=True, cwd=m.local.dir(m.node(2)),
+                           env={**os.environ, "MURMUR_CONFIG": "", "YO_CONFIG": ""})
+        assert r.returncode == 0, r.stderr
+        listed = m.oy(1, "service", "list")
+        assert "API_KEY" in listed and "s3cret" not in listed
+    finally:
+        m.local.down(purge=False)
+        for i in (1, 2, 3):
+            try:
+                print(f"--- hub-{i} ---\n" + m.log(i)[-3000:])
+            except (FileNotFoundError, IndexError):
+                pass
+
+
+def _holds_slow(m: Mesh, i: int) -> bool:
+    """Whether hub-i's instance holds a claim it has not finished: its last `claimed` line came after alice's `slow`."""
+    log = m.log(i)
+    return "slow" in log and log.rfind("claimed") > log.rfind('"text":"slow 8"') >= 0

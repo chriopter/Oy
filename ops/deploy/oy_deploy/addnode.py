@@ -91,6 +91,9 @@ class Add:
                f"oy: {self.binary}" + (f" (sha256 {s.binary_sha256[:12]}…)" if s.binary_sha256 else " (no pinned checksum)"),
                "tailnet: " + ("yes" + (f", tags {s.tailscale_tags}" if s.tailscale_tags else "") if s.tailscale else "no (public mesh addresses)"),
                f"backups: {'to ' + s.backup.remote if s.backup else 'none'}"]
+        if s.services:
+            names = ", ".join(p.name for p in s.services.loaded) or "none"
+            out.append(f"services: {names} ({s.services.head[:7]})")
         if n.ingress and s.ingress:
             ig = s.ingress
             out.append(f"ingress: {ig.mode} tunnel connector ({ig.unit}) after the health check"
