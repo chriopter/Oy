@@ -54,14 +54,15 @@ impl Store {
     }
 
     pub(crate) fn home(&self, device: &DeviceId, ro: &Connection) -> rusqlite::Result<String> {
-        ro.query_row("SELECT home_node FROM account_device WHERE id=?", [device], |r| r.get(0))
+        ro.prepare_cached("SELECT home_node FROM account_device WHERE id=?")?.query_row([device], |r| r.get(0))
     }
 
     /// Where a device fetches, which gets a copy of its envelopes (besides the hub that takes each and its home):
     /// the node it last fetched at (`note_inbox`), its home until it fetched at a node of release-4 or later
     /// (`account_device.inbox_node`, none before).
     pub(crate) fn inbox_node(&self, device: &DeviceId, ro: &Connection) -> rusqlite::Result<String> {
-        ro.query_row("SELECT coalesce(inbox_node, home_node) FROM account_device WHERE id=?", [device], |r| r.get(0))
+        ro.prepare_cached("SELECT coalesce(inbox_node, home_node) FROM account_device WHERE id=?")?
+            .query_row([device], |r| r.get(0))
     }
 
     /// The device fetches here: its envelopes from now on get a copy here too (`inbox_node`), so the next fetch here
@@ -177,11 +178,8 @@ impl Store {
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // Local backpressure only. A delivery never has to read every replica's queue.
-        ro.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)",
-            rusqlite::params![hex(d), most],
-            |r| r.get(0),
-        )
+        ro.prepare_cached("SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)")?
+            .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
     /// Deletes this holder's envelopes that came before `cutoff`, and those of devices that are gone (retired,
     /// replaced, account deleted), so that a clear that could not reach a holder, or a delivery a lagging hub took
