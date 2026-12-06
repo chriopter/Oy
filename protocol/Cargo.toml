@@ -32,14 +32,17 @@ emojis = "=0.9.1"
 # matrices on the heap (without, a key and a signature take 384 to 512 KiB of stack, an iOS worker thread's all).
 ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
-# Oblivious HTTP with ML-KEM-1024 (net/ohttp.rs, spec 4.1): HPKE with the pure ML-KEM KEM, AES-256-GCM for answers.
-# The hub's side of it opens with libcrux's ML-KEM-1024 (FIPS 203; formally verified), which libsignal links already.
+# Oblivious HTTP with ML-KEM-1024 (net/ohttp.rs, spec 4.1): HPKE's key schedule, AES-256-GCM for answers. Both sides
+# use libcrux's ML-KEM-1024 (FIPS 203; formally verified), which libsignal links already; hpke derives the hub's key
+# pair and is the tests' reference.
 libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem1024"] }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "mlkem", "aes", "hkdfsha2"] }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 getrandom = { workspace = true }
 
 [dev-dependencies]
+# A fixed m for the hpke crate's sender in net/ohttp.rs's tests (rand_core as hpke takes it).
+rand_core = "=0.10.1"
 proptest = { workspace = true }
 getrandom = { workspace = true }
 rand = { workspace = true }

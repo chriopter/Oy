@@ -1,8 +1,8 @@
 //! Oblivious HTTP with ML-KEM-1024 (spec 4.1): RFC 9458's framing, written here because the `ohttp` crate knows only
 //! X25519, P-256 and X-Wing. Pure post-quantum, as both ends are ours: KEM ML-KEM-1024 (FIPS 203, HPKE KEM 0x0042),
-//! KDF HKDF-SHA256 (0x0001), AEAD AES-256-GCM (0x0002). A client wraps with the `hpke` crate; the hub opens with
-//! libcrux's ML-KEM-1024 (formally verified, SIMD where the CPU has it: its decapsulation is about 6 times as fast as
-//! the pure Rust `ml-kem`'s, which was most of a wrapped request's cost) and the HPKE key schedule below.
+//! KDF HKDF-SHA256 (0x0001), AEAD AES-256-GCM (0x0002). Both ends use libcrux's ML-KEM-1024 (formally verified, SIMD
+//! where the CPU has it: far faster than the pure Rust `ml-kem`'s, which was most of a wrapped request's cost) and the
+//! HPKE key schedule below; `hpke` stays only to derive the hub's key pair and as a reference in tests.
 //!
 //! The X25519 suite stays the `ohttp` crate's on both sides until the cutoff; both share `/v1/ohttp`, and the key id
 //! (the first byte of a wrapped request) selects the key. Nothing here keeps a key: the hub hands its key in, a client
@@ -17,7 +17,7 @@
 use aes_gcm::aead::{Aead, KeyInit};
 use hkdf::Hkdf;
 use hpke::kem::MlKem1024;
-use hpke::{Deserializable, Kem, OpModeS, Serializable};
+use hpke::{Kem, Serializable};
 use libcrux_ml_kem::mlkem1024;
 use sha2::Sha256;
 
@@ -238,7 +238,7 @@ impl ResponseKey {
 /// A key config this side can wrap to: ML-KEM-1024 with HKDF-SHA256 and AES-256-GCM (the only suite listed).
 pub struct Config {
     id: u8,
-    public: <MlKem1024 as Kem>::PublicKey,
+    public: mlkem1024::MlKem1024PublicKey,
 }
 
 impl Config {
@@ -253,7 +253,10 @@ impl Config {
         if rest != [&4u16.to_be_bytes()[..], &header(config[0])[3..]].concat() {
             return Err(Error::Unsupported);
         }
-        let public = <MlKem1024 as Kem>::PublicKey::from_bytes(key).map_err(|_| Error::Format)?;
+        let public: mlkem1024::MlKem1024PublicKey = key.try_into().map_err(|_| Error::Format)?;
+        if !mlkem1024::validate_public_key(&public) {
+            return Err(Error::Format);
+        }
         Ok(Config { id: config[0], public })
     }
 
@@ -263,22 +266,27 @@ impl Config {
 
     /// A request wrapped to this key, and what opens its answer.
     pub fn encapsulate(&self, plain: &[u8]) -> Result<(Vec<u8>, ClientResponse), Error> {
+        let mut randomness = zeroize::Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *randomness).map_err(|_| Error::Random)?;
+        self.encapsulate_with(plain, &randomness)
+    }
+
+    /// `encapsulate` with the encapsulation's 32 random bytes given (FIPS 203's m): the same bytes, the same request.
+    fn encapsulate_with(&self, plain: &[u8], randomness: &[u8; 32]) -> Result<(Vec<u8>, ClientResponse), Error> {
         let hdr = header(self.id);
-        let (encapped, mut context) = hpke::setup_sender::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, MlKem1024>(
-            &OpModeS::Base,
-            &self.public,
-            &info(&hdr),
-        )
-        .map_err(|_| Error::Random)?;
-        let enc = encapped.to_bytes().to_vec();
-        let sealed = context.seal(plain, b"").map_err(|_| Error::Open)?;
-        let mut secret = [0u8; KEY_LEN];
-        context.export(RESPONSE_LABEL, &mut secret).map_err(|_| Error::Open)?;
+        let (ciphertext, mut shared) = mlkem1024::encapsulate(&self.public, *randomness);
+        let schedule = Schedule::base(&shared, &info(&hdr));
+        zeroize::Zeroize::zeroize(&mut shared[..]);
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&schedule.key).expect("a 32-byte key");
+        // The first (and only) message of the context: its nonce is the base nonce.
+        let sealed = cipher.encrypt(&schedule.base_nonce.into(), plain).map_err(|_| Error::Open)?;
+        let secret = schedule.export(RESPONSE_LABEL);
+        let enc = ciphertext.as_slice();
         let mut request = Vec::with_capacity(HEADER_LEN + enc.len() + sealed.len());
         request.extend_from_slice(&hdr);
-        request.extend_from_slice(&enc);
+        request.extend_from_slice(enc);
         request.extend_from_slice(&sealed);
-        Ok((request, ClientResponse { secret, enc }))
+        Ok((request, ClientResponse { secret, enc: enc.to_vec() }))
     }
 }
 
@@ -329,6 +337,7 @@ pub fn decode_list(mut list: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hpke::Deserializable;
 
     #[test]
     fn a_request_and_its_answer_round_trip_and_fill_their_sizes() {
@@ -392,6 +401,49 @@ mod tests {
         }
     }
 
+    /// m, given: what the `hpke` crate's sender draws for its ML-KEM encapsulation.
+    struct Fixed([u8; 32]);
+
+    impl rand_core::TryRng for Fixed {
+        type Error = core::convert::Infallible;
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            unreachable!("ML-KEM draws bytes")
+        }
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            unreachable!("ML-KEM draws bytes")
+        }
+        fn try_fill_bytes(&mut self, out: &mut [u8]) -> Result<(), Self::Error> {
+            out.copy_from_slice(&self.0[..out.len()]);
+            Ok(())
+        }
+    }
+
+    impl rand_core::TryCryptoRng for Fixed {}
+
+    /// The client wraps as the `hpke` crate did before: for the same random m, the same request byte for byte (header,
+    /// `enc`, sealed) and the same answer secret, for many sizes.
+    #[test]
+    fn the_client_wraps_as_hpke_does_byte_for_byte() {
+        let config = Config::decode(&PrivateKey::derive(3, &[7; 32]).config()).unwrap();
+        let (_, public) = MlKem1024::derive_keypair(&[7; 32]);
+        for n in 0..32u8 {
+            let m = [n.wrapping_mul(37).wrapping_add(1); 32];
+            let plain = vec![n; 37 * n as usize];
+            let (enc, mut context) = hpke::setup_sender_with_rng::<
+                hpke::aead::AesGcm256,
+                hpke::kdf::HkdfSha256,
+                MlKem1024,
+            >(&hpke::OpModeS::Base, &public, &info(&header(3)), &mut Fixed(m))
+            .unwrap();
+            let expected = [&header(3)[..], &enc.to_bytes(), &context.seal(&plain, b"").unwrap()].concat();
+            let mut secret = [0u8; KEY_LEN];
+            context.export(RESPONSE_LABEL, &mut secret).unwrap();
+            let (request, opener) = config.encapsulate_with(&plain, &m).unwrap();
+            assert_eq!(request, expected);
+            assert_eq!(opener.secret, secret);
+        }
+    }
+
     #[test]
     fn only_the_one_suite_decodes() {
         let config = PrivateKey::derive(3, &[7; 32]).config();
@@ -402,6 +454,9 @@ mod tests {
         *aes128.last_mut().unwrap() = 1;
         assert_eq!(Config::decode(&aes128).err(), Some(Error::Unsupported));
         assert_eq!(Config::decode(&config[..100]).err(), Some(Error::Format));
+        let mut bad_pk = config.clone();
+        bad_pk[3..3 + PUBLIC_KEY_LEN].fill(0xff);
+        assert_eq!(Config::decode(&bad_pk).err(), Some(Error::Format));
         let list = encode_list(&[config.clone(), vec![1, 2, 3]]);
         assert_eq!(decode_list(&list).unwrap(), [config, vec![1, 2, 3]]);
         assert!(decode_list(&list[..list.len() - 1]).is_err());

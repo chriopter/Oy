@@ -2682,6 +2682,7 @@ dependencies = [
  "ml-kem",
  "proptest",
  "rand 0.9.5",
+ "rand_core 0.10.1",
  "serde",
  "serde_json",
  "sha2 0.11.3",
