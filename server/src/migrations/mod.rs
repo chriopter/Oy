@@ -4,3 +4,6 @@
 
 #[path = "202612031450_before_the_mesh.rs"]
 pub(crate) mod before_the_mesh;
+
+#[path = "202612062030_message_idx0.rs"]
+pub(crate) mod message_idx0;

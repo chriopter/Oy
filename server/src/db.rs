@@ -11,7 +11,7 @@ mod mesh_stat;
 pub(crate) use inbox::cleared;
 pub use link::LinkPut;
 #[path = "migrations/mod.rs"]
-mod migrations;
+pub(crate) mod migrations;
 mod schema;
 pub(crate) mod vault;
 use crate::murmur::{field, statement};

@@ -305,6 +305,7 @@ impl Store {
             let mut db = Connection::open_with_flags(stray, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
             let tx = db.transaction()?;
             tx.execute_batch("DROP INDEX IF EXISTS blob_done_by_device")?;
+            crate::db::migrations::message_idx0::drop(&tx)?;
             for (base, column) in [("message_blob", "ack_hashes"), ("blob_done", "device")] {
                 for table in [base.to_owned(), format!("__murm_deleted_{base}")] {
                     if tx.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name=?")?.exists([&table, column])? {
@@ -738,7 +739,9 @@ mod table_tests {
                 let murmur::Table::Stray { parity: now, .. } = new.table(name) else { unreachable!() };
                 assert_eq!(format!("{now:?}"), format!("{parity:?}"), "{name}");
                 let ours = STRAY_SCHEMAS.iter().find(|(t, _)| t == name).map(|(_, s)| *s);
-                assert_eq!(ours, schema.as_deref(), "{name}");
+                // Release-8's statements, but for message_idx0, which a migration drops (migrations::message_idx0).
+                let theirs = schema.as_deref().map(|s| s.replace(crate::db::migrations::message_idx0::CREATED_BY, ""));
+                assert_eq!(ours, theirs.as_deref(), "{name}");
                 assert_eq!(new.schema_source(name), Some(murmur::SchemaSource::Application));
             }
         }
@@ -769,6 +772,41 @@ mod table_tests {
                 format!("{name}: stray (listed, stray.db), parity 2 nodes in 2 zones, schema application")
             );
         }
+    }
+
+    /// A stray.db made before keeps no message_idx0 after a start (migrations::message_idx0); a new one never had it.
+    #[test]
+    fn a_start_drops_message_idx0() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = |dir: &std::path::Path| {
+            rusqlite::Connection::open(dir.join("data/stray.db"))
+                .unwrap()
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='message_idx0'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        };
+        // A node starts again at the address it was admitted at.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = || {
+            let mut cfg = config(NODE, dir.path());
+            cfg.node.listen = format!("127.0.0.1:{port}").parse().unwrap();
+            cfg
+        };
+        let store = Store::start(config(), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        drop(store);
+        assert!(!index(dir.path()));
+        // As an earlier release left it.
+        rusqlite::Connection::open(dir.path().join("data/stray.db"))
+            .unwrap()
+            .execute_batch(crate::db::migrations::message_idx0::CREATED_BY)
+            .unwrap();
+        assert!(index(dir.path()));
+        let store = Store::start(config(), None, false).unwrap();
+        crate::db::initialize(&store).unwrap();
+        drop(store);
+        assert!(!index(dir.path()));
     }
 
     /// A murmur.toml that does not list one of Oy's stray tables as stray is refused at start, with what to do.

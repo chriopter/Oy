@@ -11,7 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// The stray table `message`: an envelope for a device, on its home node and a copy (`crate::murmur::STRAY_SCHEMAS`).
 pub(crate) const MESSAGE_SCHEMA: &str = "\
 CREATE TABLE IF NOT EXISTS message(id TEXT PRIMARY KEY, from_node TEXT, to_node TEXT, device TEXT, received_at INTEGER, envelope TEXT);
-CREATE INDEX IF NOT EXISTS message_idx0 ON message(to_node,device,CAST(id AS INTEGER));
 CREATE INDEX IF NOT EXISTS message_idx1 ON message(device,id);
 CREATE INDEX IF NOT EXISTS message_idx2 ON message(received_at);
 ";
