@@ -42,6 +42,9 @@ pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> R
     let (method, route) = (request.method().clone(), route(request.uri().path()));
     let started = std::time::Instant::now();
     let kind = crate::answer_time::kind(request.method(), request.uri().path(), request.uri().query());
+    if let (Some(kind), Some(phone)) = (kind, request.extensions().get::<crate::answer_time::Phone>()) {
+        phone.record(&hub.answer, kind);
+    }
     hub.count_reported_rtt(request.headers());
     if hub.config.trust_cloudflare {
         if let Some(colo) = header(request.headers(), "cf-ray").and_then(|ray| ray.rsplit_once('-')).map(|(_, c)| c) {
@@ -74,6 +77,19 @@ pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> R
         String::from_utf8_lossy(&body).chars().filter(|c| c.is_ascii_alphanumeric() || *c == ' ').collect();
     eprintln!("oy: 429 {method} {route} {scope}");
     Response::from_parts(parts, axum::body::Body::from(body))
+}
+
+/// The ping's parts (`answer_time::phone_parts`) of a request through Cloudflare's tunnel (a loopback peer with
+/// `CF-Connecting-IP`, the hub trusting Cloudflare), taken on its arrival, kept with it until its kind is known
+/// (`counted`; inside OHTTP, unwrapped). Nothing of who; without Cloudflare's headers, nothing.
+pub(crate) async fn phone(State(hub): Hubs, mut request: Request, next: Next) -> Response {
+    let tunnel = hub.config.trust_cloudflare
+        && request.headers().contains_key("cf-connecting-ip")
+        && request.extensions().get::<Peer>().is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
+    if let Some(parts) = tunnel.then(|| crate::answer_time::phone_parts(request.headers(), crate::now_ms())).flatten() {
+        request.extensions_mut().insert(parts);
+    }
+    next.run(request).await
 }
 
 /// A path as a 429's log line shows it: its first two parts, the rest `*`.

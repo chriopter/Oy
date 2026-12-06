@@ -222,7 +222,7 @@ class MurmurTest(unittest.TestCase):
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.executemany("INSERT INTO stat_hist VALUES (?, ?, ?, ?)", [
             ("hub-4", hour, "send", "10:50,20:40,300:10"), ("hub-4", hour - 5, "send", "10:0"),
-            ("hub-5", hour, "send", "90:100"), ("hub-5", hour - 30, "send", "900:100"), ("hub-5", hour, "fetch", "1200:1")])
+            ("hub-5", hour, "send", "90:100"), ("hub-5", hour - 30, "send", "900:100"), ("hub-5", hour, "fetch", "1200:1"), ("hub-5", hour, "ping", "80:9,140:1")])
         app.execute("INSERT INTO stat_hist_day VALUES ('hub-4', ?, 'send', '1400:5')", (day,))
         app.commit()
         app.close()
@@ -232,6 +232,8 @@ class MurmurTest(unittest.TestCase):
         self.assertEqual(r["1"]["hub-5"]["fetch"], [1, 3000, 3000, 3000])  # bucket 1200: 1 s + 200 × 10 ms
         self.assertEqual(r["1"][""]["send"], [200, 90, 90, 300])  # merged: the 100th of 200 is hub-5's 90 ms
         self.assertEqual(r["7"]["hub-5"]["send"][0], 200)
+        self.assertEqual(r["1"]["hub-5"]["ping"], [10, 80, 80, 140])  # the ping kinds as any other
+        self.assertEqual(r["1"][""]["ping"], [10, 80, 80, 140])
         self.assertEqual(r["0"]["hub-4"]["send"], [105, 20, 300, 5000])  # with its day's five beyond 5 s: the 53rd of 105 is 20 ms
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.execute("DROP TABLE stat_hist")
