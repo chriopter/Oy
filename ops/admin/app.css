@@ -1646,3 +1646,5 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
   display: block; -webkit-line-clamp: unset; overflow: visible; }
 .ctip .tr:has(> .tm:empty) { grid-template-columns: minmax(0, 1fr) auto; }
 .ctip .tr > .tm:empty { display: none; }
+.mdata .mdata-row { grid-template-columns: minmax(88px, 1.3fr) repeat(var(--mcols, 3), minmax(0, 1fr)); }
+@media (max-width: 640px) { .mdata .mdata-row { grid-template-columns: minmax(80px, 1.2fr) repeat(var(--mcols, 3), minmax(0, 1fr)); } }

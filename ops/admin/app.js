@@ -3168,7 +3168,7 @@ if (document.body.classList.contains("login")) {
     const meshRtt = [0, 1, 2, 3, 4].map((i) => Object.values(day).reduce((x, d) => x + (d.rtt?.[i] || 0), 0));
     const cols = [
       { key: "yos24", label: "Yos", title: `Yos taken, ${span}`, get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
-      { key: "ms", label: "ms", title: `Round trip the users saw, ${span}`, get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
+      { key: "ms", hide: true, gone: true, label: "ms", title: `Round trip the users saw, ${span}`, get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
         full: (r) => (r ? `p50 ${msText(r.p50, " ms")} · p90 ${msText(r.p90, " ms")} (${num(r.n)} reports)` : "–"), any: true, nobar: true },
       { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
       { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
@@ -3178,11 +3178,12 @@ if (document.body.classList.contains("login")) {
     ];
     const head = el("div", "mdata-row mdata-head");
     const shown = cols.filter((c) => !c.hide);
+    box.style.setProperty("--mcols", shown.length);
     head.append(el("span", "mdata-name"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
     total.append(el("span", "mdata-name", "Total"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. ms: the median round trip the apps reported (p50; p90 in each row's hover), estimated from buckets. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
-      rows: cols.map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
+    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+      rows: cols.filter((c) => !c.gone).map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
     const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
     const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
     for (const node of nodes) {
@@ -3201,12 +3202,11 @@ if (document.body.classList.contains("login")) {
       const r = rttCell(day[n.id]?.rtt);
       box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
         { label: `Yos taken, ${span}`, value: v("yos24") }, { label: `Yos handed out, ${span}`, value: day[n.id] ? num(day[n.id].yo_out) : "–" },
-        { label: "Round trip p50", value: r ? msText(r.p50, " ms") : "–" }, { label: "Round trip p90", value: r ? msText(r.p90, " ms") : "–" },
         { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
         { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },
         { section: "State" }, ...node.title.rows.filter((x) => ["Serving", "Lag", "Leader heard", "Numbers from"].includes(x.label)),
         ...node.title.rows.filter((x) => String(x.label).startsWith("Error"))],
-        note: "Round trip: what the users' apps measured end to end (their internet, Cloudflare, this node's answer), reported in buckets; p50 and p90 interpolated within them, past 400 ms only \"> 400\"." }));
+}));
     }
     return box;
   };
