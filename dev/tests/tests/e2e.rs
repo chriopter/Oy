@@ -255,3 +255,80 @@ fn apps_on_one_hub_never_see_each_other() {
     assert!(demo.send("DAVIDDAVID", Demo::Ping).is_err());
     assert!(demo.send(other.user_id(), Demo::Ping).is_err());
 }
+
+/// The probe's own long poll, held for its whole wait: the reply can only come through the listener's.
+struct Held(Arc<Http>);
+
+impl Transport for Held {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path == oyip::net::api::inbox_path(3) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// A Yo-to-Yo probe while the app's listener long-polls on the same client (as the apps' layer runs both, the client
+/// held only for each step): when the listener takes PING's answer, the probe ends at once, not after its timeout.
+#[test]
+fn a_probe_ends_when_the_listener_took_its_answer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    #[derive(Clone)]
+    struct Shared(Arc<Mutex<Client>>);
+
+    impl oy_client::shared::Locked for Shared {
+        type Error = oy_client::Error;
+        type Content = Demo;
+
+        fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, oy_client::Error> {
+            Ok(step(&mut self.0.lock().unwrap()))
+        }
+
+        fn forget(&self, deliveries: &oy_client::Deliveries) {
+            self.0.lock().unwrap().forget_deliveries(deliveries);
+        }
+    }
+
+    let (url, zk) = hub();
+    let mut prober = client_over(Arc::new(Held(http(&url, "demo"))), "PROBER", &zk);
+    prober.set_requests_open(false).unwrap();
+    let shared = Shared(Arc::new(Mutex::new(prober)));
+    let mut ping = client(&url, "demo", "PING", &zk);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let (listening, stopped) = (shared.clone(), stop.clone());
+    let listener = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            let (wait, deliveries) = listening.0.lock().unwrap().sync_begin_shared(5).unwrap();
+            if let Some(deliveries) = deliveries {
+                oy_client::shared::deliver(&listening, deliveries).unwrap();
+            }
+            let response = wait.send();
+            let events = listening.0.lock().unwrap().sync_end(&wait, response).unwrap();
+            assert!(events.is_empty(), "a probe's answer is no app event: {events:?}");
+        }
+    });
+    let stopped = stop.clone();
+    let responder = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            ping.sync(1).unwrap();
+            for (user, token) in ping.take_probe_requests() {
+                ping.echo_probe(&user, token).unwrap();
+            }
+        }
+    });
+
+    for _ in 0..3 {
+        let probe = shared.0.lock().unwrap().round_trip_probe_begin("PING", 3000).unwrap();
+        let began = probe.began;
+        let reply = probe.receive(3000);
+        let done = reply.is_some_and(|mut reply| shared.0.lock().unwrap().round_trip_probe_poll(&mut reply).unwrap());
+        let took = began.elapsed();
+        assert!(done && took < Duration::from_secs(2), "done {done} after {took:?}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    listener.join().unwrap();
+    responder.join().unwrap();
+}

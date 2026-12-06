@@ -628,6 +628,7 @@ impl<C: AppContent> Client<C> {
                     if contact.probe_pending == Some(token) {
                         contact.probe_reply_tag = token;
                         contact.probe_pending = None;
+                        self.wake_probe_if_answered();
                     }
                 }
             }

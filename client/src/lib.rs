@@ -283,7 +283,7 @@ pub struct Probe {
     user: String,
     ticket: [u8; 32],
     wait: InboxWait,
-    response: std::sync::mpsc::Receiver<Answer>,
+    response: std::sync::mpsc::Receiver<Option<Answer>>,
 }
 
 impl Probe {
@@ -299,7 +299,7 @@ pub struct ProbeReply {
     user: String,
     ticket: [u8; 32],
     wait: InboxWait,
-    response: Answer,
+    response: Option<Answer>,
 }
 
 /// The signed lookup of `Client::whois_begin`, sent without the client.
@@ -605,6 +605,8 @@ pub struct Client<C: AppContent> {
     /// Once a signed inbox response says this device is revoked, no further sends leave.
     replaced: std::cell::Cell<bool>,
     probe_requests: Vec<(String, [u8; 32])>,
+    /// Wakes a waiting `Probe::receive` when another inbox fetch processes its reply.
+    probe_wake: Option<(String, [u8; 32], std::sync::mpsc::Sender<Option<Answer>>)>,
     connect_requests: Vec<connect::ConnectRequest>,
     /// The hub's public keys the app ships (spec 4.1): answers that hand out keys must be signed by one of them.
     hub_keys: Vec<Key>,
@@ -1068,6 +1070,7 @@ impl<C: AppContent> Client<C> {
             after_due: false,
             replaced: std::cell::Cell::new(false),
             probe_requests: Vec::new(),
+            probe_wake: None,
             connect_requests: Vec::new(),
             hub_keys: Vec::new(),
             trust_roots: test_trust_roots(),
@@ -1186,6 +1189,7 @@ impl<C: AppContent> Client<C> {
         if self.guest_events.is_some() {
             self.guest_events = Some(self.state.events.len());
         }
+        self.wake_probe_if_answered();
         Ok(())
     }
 

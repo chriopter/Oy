@@ -21,11 +21,26 @@ impl<C: AppContent> Client<C> {
         self.finish_sent(result)
     }
 
+    fn probe_answered(&self, user: &str, ticket: [u8; 32]) -> bool {
+        self.state.contacts.get(user).is_some_and(|c| c.probe_reply_tag == ticket)
+    }
+
+    /// Wakes a waiting probe once its reply has been recorded.
+    pub(super) fn wake_probe_if_answered(&mut self) {
+        let answered = self.probe_wake.as_ref().is_some_and(|(user, ticket, _)| self.probe_answered(user, *ticket));
+        if answered {
+            if let Some((_, _, wake)) = self.probe_wake.take() {
+                let _ = wake.send(None);
+            }
+        }
+    }
+
     /// Starts a probe to the reserved service; events received meanwhile stay queued for the inbox consumer.
     pub fn round_trip_probe_begin(&mut self, target: &str, timeout_ms: u64) -> Result<Probe> {
         if !same_name(target, PROBE_HANDLE) {
             return Err(Error::Protocol("probe target must be PING"));
         }
+        self.probe_wake = None;
         let handle = Handle::parse(PROBE_HANDLE)?;
         let user = match self.known_user(&handle).filter(|u| self.has_chat(u)) {
             Some(user) => user,
@@ -46,8 +61,9 @@ impl<C: AppContent> Client<C> {
         let sending = wait.clone();
         let began = std::time::Instant::now();
         let (received, response) = std::sync::mpsc::channel();
+        let wake = received.clone();
         std::thread::spawn(move || {
-            let _ = received.send(sending.send());
+            let _ = received.send(Some(sending.send()));
         });
         let delivered = self.deliver_now();
         // A probe never becomes a deferred send; the ratchet state stays saved.
@@ -63,6 +79,11 @@ impl<C: AppContent> Client<C> {
         self.persist()?;
         delivered?;
         self.unacked.extend(std::mem::take(&mut self.received_ids));
+        if self.probe_answered(&user, ticket) {
+            let _ = wake.send(None);
+        } else {
+            self.probe_wake = Some((user.clone(), ticket, wake));
+        }
         Ok(Probe { user, ticket, began, wait, response })
     }
 
@@ -74,28 +95,48 @@ impl<C: AppContent> Client<C> {
 
     /// Processes a completed long poll, preserving ordinary events for the app.
     pub fn round_trip_probe_poll(&mut self, reply: &mut ProbeReply) -> Result<bool> {
-        let (_, ids) = self.inbox(
-            std::mem::replace(&mut reply.response, Err("taken".into())).map_err(Error::Network)?,
-            reply.wait.time,
-            true,
-        )?;
-        if !ids.is_empty() {
-            self.persist()?;
-            self.unacked.extend(ids);
+        if self.probe_wake.as_ref().is_some_and(|(_, ticket, _)| *ticket == reply.ticket) {
+            self.probe_wake = None;
         }
-        Ok(self.state.contacts.get(&reply.user).is_some_and(|c| c.probe_reply_tag == reply.ticket))
+        // Recorded already (another fetch had it): done, whatever this poll brought; what it fetched comes again.
+        if self.probe_answered(&reply.user, reply.ticket) {
+            return Ok(true);
+        }
+        if let Some(response) = reply.response.take() {
+            let (_, ids) = self.inbox(response.map_err(Error::Network)?, reply.wait.time, true)?;
+            if !ids.is_empty() {
+                self.persist()?;
+                self.unacked.extend(ids);
+            }
+        }
+        Ok(self.probe_answered(&reply.user, reply.ticket))
     }
 
     /// Continues waiting when unrelated mail woke the first long poll.
     pub fn round_trip_probe_wait(&mut self, user: &ProbeReply, timeout_ms: u64) -> Result<Probe> {
+        self.probe_wake = None;
+        // Recorded since the last poll (another fetch had it): no new long poll, the next poll ends the probe.
+        if self.probe_answered(&user.user, user.ticket) {
+            let (received, response) = std::sync::mpsc::channel();
+            let _ = received.send(None);
+            return Ok(Probe {
+                began: user.began,
+                user: user.user.clone(),
+                ticket: user.ticket,
+                wait: user.wait.clone(),
+                response,
+            });
+        }
         self.acknowledge_inbox()?;
         let wait = self.probe_wait(timeout_ms);
         self.persist()?; // Reserve the signed request before another process can sign.
         let sending = wait.clone();
         let (received, response) = std::sync::mpsc::channel();
+        let wake = received.clone();
         std::thread::spawn(move || {
-            let _ = received.send(sending.send());
+            let _ = received.send(Some(sending.send()));
         });
+        self.probe_wake = Some((user.user.clone(), user.ticket, wake));
         Ok(Probe { began: user.began, user: user.user.clone(), ticket: user.ticket, wait, response })
     }
 
