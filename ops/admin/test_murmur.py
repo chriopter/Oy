@@ -200,6 +200,19 @@ class MurmurTest(unittest.TestCase):
         self.assertEqual(seen[(b"\x23" * 16).hex()], 9 * day + 7)  # its newest device (the other: day 8 by the mesh)
         self.assertFalse(seen[(b"\x24" * 16).hex()], "nothing: no time")
 
+    def test_each_nodes_last_24_hours_from_the_synced_statistics(self):
+        hour = 500_000
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.executemany("INSERT INTO stat_mesh VALUES (?, ?, ?, '', ?)", [
+            ("hub-4", hour, "yo-in", 10), ("hub-4", hour - 3, "yo-in", 5), ("hub-4", hour - 30, "yo-in", 99),
+            ("hub-4", hour, "yo-out", 7), ("hub-4", hour, "rtt-as-1", 3), ("hub-4", hour, "rtt-eu-1", 2), ("hub-4", hour, "rtt-am-4", 1),
+            ("hub-5", hour, "http", 50)])
+        app.commit()
+        app.close()
+        db = users.murmur_db(self.dir.name)
+        self.assertEqual(users.node_24h(db, hour), {"hub-4": {"yo_in": 15, "yo_out": 7, "rtt": [0, 5, 0, 0, 1]}})
+        db.close()
+
     def test_not_a_data_dir(self):
         os.remove(os.path.join(self.dir.name, "local.db"))
         with self.assertRaises(OSError):

@@ -3145,34 +3145,45 @@ if (document.body.classList.contains("login")) {
     if (!nodes.length) return box;
     const count = (name) => (h?.tables || []).find((t) => t.name === name)?.count;
     const gb = (b) => (b == null ? "–" : (b / 1e9).toFixed(b < 1e10 ? 1 : 0));
+    // Per node its last 24 hours (users.py node_24h, the synced statistics): Yos taken, and the round trip its users
+    // reported (the apps time requests they send anyway, in 5 buckets): the median bucket.
+    const day = h?.node_24h || {}, RTT_SHORT = ["<50", "50–100", "100–200", "200–400", ">400"];
+    const median = (b) => { const all = (b || []).reduce((x, y) => x + y, 0); if (!all) return null; let c = 0; for (let i = 0; i < 5; i++) { c += b[i]; if (c * 2 >= all) return i; } return 4; };
+    const meshRtt = [0, 1, 2, 3, 4].map((i) => Object.values(day).reduce((x, d) => x + (d.rtt?.[i] || 0), 0));
     const cols = [
-      { label: "Yos", title: "Envelopes waiting", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
-      { label: "Photos", title: "Photos", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
-      { label: "GB", title: "Photo data", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
-      { label: "Reports", title: "Reports", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
-      { label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
+      { key: "yos24", label: "Yos 24h", title: "Yos taken in 24 h", get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
+      { key: "ms", label: "ms", title: "Round trip the users saw (median, 24 h)", get: (x, n) => median(day[n.id]?.rtt), mesh: median(meshRtt), fmt: (i) => (i == null ? "–" : RTT_SHORT[i]), full: (i) => (i == null ? "–" : RTT_BUCKETS[i]), any: true, nobar: true },
+      { key: "queue", label: "Queue", title: "Envelopes waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
+      { key: "photos", label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
+      { key: "gb", label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
+      { key: "reports", label: "Reports", title: "Reports (copies)", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
+      { key: "db", label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
     ];
     const head = el("div", "mdata-row mdata-head");
-    head.append(el("span", "mdata-name"), ...cols.map((c) => el("span", "mdata-col", c.label)));
+    head.append(el("span", "mdata-name"), ...cols.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
-    total.append(el("span", "mdata-name", "Total"), ...cols.map((c) => el("span", "mdata-col", c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh, each row once", note: "Envelopes, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+    total.append(el("span", "mdata-name", "Total"), ...cols.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
+    box.append(head, hint(total, { head: "The mesh, each row once", note: "Yos 24h: the Yos all nodes took. ms: the median of the round trips the apps reported (they time requests they send anyway, to the public name through Cloudflare, in buckets). Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
       rows: cols.map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
-    const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => (n.holding ? c.get(n.holding) || 0 : 0))));
+    const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
+    const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
     for (const node of nodes) {
       const n = node.n, held = n.holding || {};
       const row = el("div", `mdata-row is-${node.state}`), name = el("span", "mdata-name"), sub = el("small", `mrole${node.leader ? " leader" : ""}`);
       sub.append(`${node.role} `, el("b", `mcheck ${node.state}`, node.check));
       name.append(el("span", "mcity", n.label), sub);
       row.append(name, ...cols.map((c, i) => {
-        const v = n.holding ? c.get(held) : null, cell = el("span", "mdata-col"), bar = el("span", "mbar"), fill = el("span");
+        const v = val(c, n), cell = el("span", `mdata-col c-${c.key}`), bar = el("span", `mbar${c.nobar ? " none" : ""}`), fill = el("span");
         fill.style.width = `${Math.max(v ? 3 : 0, (100 * (v || 0)) / max[i])}%`;
         bar.append(fill);
         cell.append(bar, el("span", "mdata-n", v == null ? "–" : c.fmt(v)));
         return cell;
       }));
       box.append(hint(row, { ...node.title, rows: [...node.title.rows, { section: "Holds (copies; the mesh's own count after it)" },
-        ...cols.map((c) => ({ label: c.title, value: !n.holding || c.get(held) == null ? "–" : (c.full || c.fmt)(c.get(held)) + (c.mesh ? ` of ${(c.full || c.fmt)(c.mesh)}` : "") }))] }));
+        ...cols.map((c) => ({ label: c.title, value: val(c, n) == null ? "–" : (c.full || c.fmt)(val(c, n)) + (c.mesh != null && !c.nobar ? ` of ${(c.full || c.fmt)(c.mesh)}` : "") })),
+        { label: "Yos handed out in 24 h", value: day[n.id] ? num(day[n.id].yo_out) : "–" },
+        ...(day[n.id]?.rtt?.some((x) => x) ? [{ section: "Round trips its users reported, 24 h" }, ...RTT_BUCKETS.map((l, i) => ({ label: l, value: num(day[n.id].rtt[i]) }))] : [])],
+        note: "Round trips: timed by the apps on requests they send anyway (to the public name, through Cloudflare, to this node), reported in buckets at most every 10 minutes; the column shows the median bucket." }));
     }
     return box;
   };

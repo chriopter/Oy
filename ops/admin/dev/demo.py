@@ -786,6 +786,11 @@ def main():
     urllib.request.urlopen = no_network
 
     import users as collector_module  # noqa: E402
+    # The demo's hubs have no synced statistics: each node's last 24 hours made up (Yos, the apps' round trips).
+    collector_module.node_24h = lambda db, hour: {
+        "hub-1": {"yo_in": 1840, "yo_out": 1795, "rtt": [120, 260, 90, 30, 12]},
+        "hub-4": {"yo_in": 2630, "yo_out": 2580, "rtt": [40, 180, 210, 120, 40]},
+        "hub-5": {"yo_in": 960, "yo_out": 990, "rtt": [10, 60, 140, 90, 30]}}
     import admin  # noqa: E402
 
     server, lock = FakeServer(rng), threading.Lock()

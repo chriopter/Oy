@@ -986,6 +986,28 @@ def share_series(users: list, now: int, at) -> dict:
             "hours": [point(h, (h + 1) * 3_600_000) for h in range(hour - 72, hour + 1)]}
 
 
+def node_24h(db, hour: int) -> dict:
+    """Per node of the mesh, its last 24 hours from the synced statistics (stat_mesh, each node's own counts): the Yos
+    it took ("yo-in") and handed out ("yo-out"), and the apps' reported round trips it served, per bucket (spec 4.1
+    Yo-Rtt: < 50, 50-100, 100-200, 200-400, > 400 ms, timed by the app). {} without the table."""
+    if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_mesh'").fetchone()[0]:
+        return {}
+    out = {}
+    for node, metric, n in db.execute("""SELECT node, metric, sum(value) FROM synchronized.stat_mesh WHERE hour > ? AND key = ''
+            AND (metric IN ('yo-in', 'yo-out') OR metric GLOB 'rtt-*') GROUP BY 1, 2""", (hour - 24,)):
+        d = out.setdefault(node, {"yo_in": 0, "yo_out": 0, "rtt": [0] * 5})
+        if metric == "yo-in":
+            d["yo_in"] = n
+        elif metric == "yo-out":
+            d["yo_out"] = n
+        else:
+            b = metric.rsplit("-", 1)[1]
+            if b.isdigit() and int(b) < 5:
+                d["rtt"][int(b)] += n
+    return out
+
+
 def requests_24h(db, hour: int) -> list:
     """[(user id, signed requests in the last 24 hours)]: where the mesh has them (Oy's db/mesh_stat.rs: each node's
     per user and hour, once the hour is over, in stat_mesh as metric "request"), the mesh's finished hours and this
@@ -1191,6 +1213,7 @@ def hub(name: str, path: str) -> dict:
                                                       " WHERE name = 'kind'").fetchone()[0] else ""))),
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
+            "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
             "vault": part("vault", lambda: vault_summary(db, name, now, doors)),
             "active_users": part("active_users", lambda: one(
                 "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?", week_ago)),

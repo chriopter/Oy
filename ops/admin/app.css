@@ -1595,3 +1595,11 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .mcheck { font-weight: 700; } .mcheck.ok { color: var(--ok); } .mcheck.warn { color: var(--warn); } .mcheck.bad { color: var(--bad); }
 .mdata-row.is-warn .mcity { color: var(--warn); } .mdata-row.is-bad .mcity { color: var(--bad); }
 .mdata-row .mdata-col { align-self: center; }
+
+/* The Mesh table with its 24-hour columns: more room between columns; on a phone Reports and DB in the hover. */
+.mdata-row { grid-template-columns: 84px repeat(7, minmax(0, 1fr)); column-gap: 14px; }
+.mbar.none { visibility: hidden; }
+@media (max-width: 640px) {
+  .mdata-row { grid-template-columns: 76px repeat(4, minmax(0, 1fr)); column-gap: 12px; }
+  .mdata .c-gb, .mdata .c-reports, .mdata .c-db { display: none; }
+}
