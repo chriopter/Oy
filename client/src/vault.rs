@@ -946,4 +946,22 @@ mod tests {
         assert_ne!(identity.sign(b"message"), signature, "hedged: each signature anew");
         assert_eq!(Identity::from_seed(&[5; 32]).public(), public, "the seed is the key");
     }
+
+    /// The identity's key, a signature and its check on a thread with an iOS worker thread's stack (512 KiB), in the
+    /// tests' profile (this crate unoptimized, its dependencies at opt-level 2): with ML-DSA-87's matrices on the stack
+    /// (ml-dsa without "alloc") the vault's migration overflowed it on iOS.
+    #[test]
+    fn the_identity_fits_a_small_thread_stack() {
+        let signed = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let identity = Identity::from_seed(&[5; 32]);
+                let signature = identity.sign(b"message");
+                seal::identity_verify(&identity.public(), b"message", &signature)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(signed);
+    }
 }

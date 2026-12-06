@@ -32,8 +32,9 @@ bhttp = "=0.8.0"
 # Linking a device (spec 2.5): HPKE with the suite OHTTP uses (X25519, HKDF-SHA256, AES-128-GCM).
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "x25519", "aes"] }
 httpdate = "=1.0.3"
-# The account identity (spec 2.6): ML-DSA-87 signs the roster and the binding. Pure Rust (no C in the core).
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
+# The account identity (spec 2.6): ML-DSA-87 signs the roster and the binding. Pure Rust (no C in the core); "alloc"
+# keeps its matrices on the heap (protocol/Cargo.toml).
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 
 [dev-dependencies]
 curve25519-dalek = { workspace = true }

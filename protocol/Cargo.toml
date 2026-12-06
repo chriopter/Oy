@@ -28,9 +28,10 @@ unicode-properties = "=0.1.5"
 # The RGI emoji (UTS #51, Unicode 18) a username may have: whole sequences only (spec 2.2).
 emojis = "=0.9.1"
 # The account's vault and doors (spec 2.6): ML-KEM-1024 mailboxes and the ML-DSA-87 account identity (FIPS 203,
-# 204), pure Rust: the core links no C (apps/ios/dev/core.sh). ml-kem came with hpke already.
+# 204), pure Rust: the core links no C (apps/ios/dev/core.sh). ml-kem came with hpke already. ML-DSA with "alloc": its
+# matrices on the heap (without, a key and a signature take 384 to 512 KiB of stack, an iOS worker thread's all).
 ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
-ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 # Oblivious HTTP with ML-KEM-1024 (net/ohttp.rs, spec 4.1): HPKE with the pure ML-KEM KEM, AES-256-GCM for answers.
 # The hub's side of it opens with libcrux's ML-KEM-1024 (FIPS 203; formally verified), which libsignal links already.
 libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem1024"] }
