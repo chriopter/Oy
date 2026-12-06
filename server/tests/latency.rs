@@ -1753,3 +1753,128 @@ async fn a_leader_restart_under_load_fails_and_loses_nothing() {
         }
     }
 }
+
+/// What each node writes to its disk per Yo (\`/proc/PID/io\` write_bytes): \`OY_YOS\` Yos (default 3000) through hub-1 to
+/// three recipients homed there, then fetched and acknowledged there, then a quiet spell for the checkpoints. Printed
+/// per phase and node, with the data files' sizes; \`OY_MAX_BYTES_PER_YO\` (if set) bounds the whole mesh's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn bytes_per_yo() {
+    if !netem() {
+        return;
+    }
+    let yos: u64 = std::env::var("OY_YOS").ok().and_then(|v| v.parse().ok()).unwrap_or(3000);
+    let mesh = Mesh::start(3).await;
+    mesh.wait_roles("three voters", 60, |r| r.iter().filter(|r| *r == "follower").count() == 2).await;
+    let url = mesh.urls[0].clone();
+    let mut to = vec![];
+    for k in 0..3 {
+        let (phone, _) = Phone::register(&url, &format!("b{k}x{}", std::process::id() % 10000)).await;
+        to.push(Arc::new(phone));
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let pids: Vec<u32> = mesh.hubs.iter().map(|h| h.as_ref().unwrap().id()).collect();
+    // What reaches the disk (write_bytes, 0 on tmpfs) and what the process hands to write() (wchar), by node.
+    let io = |pid: u32, key: &str| -> u64 {
+        let io = fs::read_to_string(format!("/proc/{pid}/io")).unwrap();
+        io.lines().find_map(|l| l.strip_prefix(key)).unwrap().trim().parse().unwrap()
+    };
+    let snapshot = || {
+        pids.iter().map(|&p| io(p, "write_bytes: ")).chain(pids.iter().map(|&p| io(p, "wchar: "))).collect::<Vec<u64>>()
+    };
+    let files = |label: &str| {
+        for (name, _, _) in NODES {
+            let dir = mesh.root.join(name);
+            let mut sizes: Vec<String> = fs::read_dir(&dir)
+                .map(|d| {
+                    d.flatten()
+                        .filter(|e| e.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+                        .map(|e| {
+                            format!("{} {} KB", e.file_name().to_string_lossy(), e.metadata().unwrap().len() / 1024)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            sizes.sort();
+            eprintln!("  {label} {name}: {}", sizes.join(", "));
+        }
+    };
+    let report = |phase: &str, before: &[u64], after: &[u64]| -> u64 {
+        let per: Vec<u64> = before.iter().zip(after).map(|(b, a)| (a - b) / yos).collect();
+        let n = NODES.len();
+        let line = |per: &[u64]| {
+            NODES.iter().zip(per).map(|((n, _, _), b)| format!("{n} {b:>6}")).collect::<Vec<_>>().join(" | ")
+        };
+        let (disk, wchar) = (per[..n].iter().sum::<u64>(), per[n..].iter().sum::<u64>());
+        eprintln!(
+            "{phase:<12} disk B/Yo: {} | mesh {disk:>6}   write() B/Yo: {} | mesh {wchar:>6}",
+            line(&per[..n]),
+            line(&per[n..])
+        );
+        disk.max(wchar)
+    };
+    files("before");
+    let start = snapshot();
+    // Sends: 32 at a time, round robin over the recipients.
+    let client = reqwest::Client::new();
+    let next = Arc::new(AtomicU64::new(0));
+    let mut tasks = vec![];
+    for _ in 0..32 {
+        let (client, url, to, next) = (client.clone(), url.clone(), to.clone(), next.clone());
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= yos {
+                    return;
+                }
+                let phone = &to[(n % 3) as usize];
+                let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+                let status = client
+                    .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
+                    .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
+                    .body(envelope(marker))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status();
+                assert_eq!(status, 202);
+            }
+        }));
+    }
+    let started = Instant::now();
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let send_s = started.elapsed().as_secs_f64();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let sent = snapshot();
+    files("sent");
+    // Fetched and acknowledged at the recipients' hub, 100 at a time.
+    let started = Instant::now();
+    let mut got = 0;
+    for phone in &to {
+        loop {
+            let items = phone.inbox(&url, 0).await.unwrap();
+            if items.is_empty() {
+                break;
+            }
+            got += items.len() as u64;
+            assert_eq!(phone.ack(&url, items.iter().map(|(id, _)| *id).collect()).await, 204);
+        }
+    }
+    let fetch_s = started.elapsed().as_secs_f64();
+    assert_eq!(got, yos, "every Yo fetched once");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let acked = snapshot();
+    // Quiet: what the checkpoints write afterwards.
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let settled = snapshot();
+    files("settled");
+    eprintln!("\n== bytes_per_yo: {yos} Yos, sent in {send_s:.1} s, fetched and acked in {fetch_s:.1} s");
+    report("send", &start, &sent);
+    report("fetch + ack", &sent, &acked);
+    report("quiet 30 s", &acked, &settled);
+    let total = report("all", &start, &settled);
+    if let Some(most) = std::env::var("OY_MAX_BYTES_PER_YO").ok().and_then(|v| v.parse::<u64>().ok()) {
+        assert!(total <= most, "{total} bytes per Yo in the mesh, more than {most}");
+    }
+}
