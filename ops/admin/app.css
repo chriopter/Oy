@@ -1648,3 +1648,14 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .ctip .tr > .tm:empty { display: none; }
 .mdata .mdata-row { grid-template-columns: minmax(88px, 1.3fr) repeat(var(--mcols, 3), minmax(0, 1fr)); }
 @media (max-width: 640px) { .mdata .mdata-row { grid-template-columns: minmax(80px, 1.2fr) repeat(var(--mcols, 3), minmax(0, 1fr)); } }
+
+/* Every dashboard card a third of the page on a wide screen (three a row), half on a medium one, whole on a phone. */
+@media (min-width: 1200px) {
+  .overview-grid > :is(.chartw, #grp-vr, #t-mesh, #grp-pr, #uc-rows, #delivery-rows) { grid-column: span 2 !important; grid-row: auto; }
+}
+@media (760px <= width < 1200px) {
+  .overview-grid > :is(.chartw, #grp-vr, #t-mesh, #grp-pr, #uc-rows, #delivery-rows) { grid-column: span 1 !important; grid-row: auto; }
+}
+/* The Mesh table at a third: its name column narrower, the Yos bar thinner. */
+.mdata .mdata-row { grid-template-columns: minmax(78px, 1.2fr) repeat(var(--mcols, 3), minmax(0, 1fr)); column-gap: 12px; }
+.mdata .mbar { height: 2px; }
