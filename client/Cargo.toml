@@ -40,10 +40,10 @@ ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "z
 curve25519-dalek = { workspace = true }
 proptest = { workspace = true }
 
-# The state shared by an app and its extensions (statedb.rs). The iPhone links its own SQLite (libsqlite3 of the
-# SDK: Apple's file protection, no C compiler for the core); elsewhere SQLite is built in.
-[target.'cfg(target_os = "ios")'.dependencies]
+# The state shared by an app and its extensions (statedb.rs). The iPhone and the watch link their own SQLite
+# (libsqlite3 of the SDK: Apple's file protection, no C compiler for the core); elsewhere SQLite is built in.
+[target.'cfg(any(target_os = "ios", target_os = "watchos"))'.dependencies]
 rusqlite = { version = "=0.43.0", features = ["fallible_uint"] }
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "watchos")))'.dependencies]
 rusqlite = { workspace = true }

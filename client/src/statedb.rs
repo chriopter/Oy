@@ -82,7 +82,7 @@ fn checkpoint(conn: &Connection) {
 
 /// Apple's SQLite uses this flag for the database and its WAL sidecars.
 fn protected(flags: OpenFlags) -> OpenFlags {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "watchos"))]
     let flags = flags | OpenFlags::from_bits_retain(0x0030_0000);
     flags
 }
