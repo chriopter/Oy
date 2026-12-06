@@ -20,6 +20,8 @@ postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] 
 toml = { workspace = true }
 tempfile = "=3.27.0"
 oyip = { path = "../protocol" }
+# OHTTP's ML-KEM-1024 at the hub (oyip net/ohttp.rs) with its AVX2 code where the CPU has it (detected at run time).
+libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem1024", "simd256"] }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
 # The service seed's keys (service_keys.rs): HKDF-SHA256, the seed wiped after use.

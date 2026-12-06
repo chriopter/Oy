@@ -32,6 +32,8 @@ emojis = "=0.9.1"
 ml-kem = { version = "=0.3.4", default-features = false, features = ["zeroize"] }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
 # Oblivious HTTP with ML-KEM-1024 (net/ohttp.rs, spec 4.1): HPKE with the pure ML-KEM KEM, AES-256-GCM for answers.
+# The hub's side of it opens with libcrux's ML-KEM-1024 (FIPS 203; formally verified), which libsignal links already.
+libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem1024"] }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "mlkem", "aes", "hkdfsha2"] }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 getrandom = { workspace = true }

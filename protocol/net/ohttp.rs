@@ -1,6 +1,8 @@
 //! Oblivious HTTP with ML-KEM-1024 (spec 4.1): RFC 9458's framing, written here because the `ohttp` crate knows only
 //! X25519, P-256 and X-Wing. Pure post-quantum, as both ends are ours: KEM ML-KEM-1024 (FIPS 203, HPKE KEM 0x0042),
-//! KDF HKDF-SHA256 (0x0001), AEAD AES-256-GCM (0x0002), from the `hpke` crate.
+//! KDF HKDF-SHA256 (0x0001), AEAD AES-256-GCM (0x0002). A client wraps with the `hpke` crate; the hub opens with
+//! libcrux's ML-KEM-1024 (formally verified, SIMD where the CPU has it: its decapsulation is about 6 times as fast as
+//! the pure Rust `ml-kem`'s, which was most of a wrapped request's cost) and the HPKE key schedule below.
 //!
 //! The X25519 suite stays the `ohttp` crate's on both sides until the cutoff; both share `/v1/ohttp`, and the key id
 //! (the first byte of a wrapped request) selects the key. Nothing here keeps a key: the hub hands its key in, a client
@@ -13,8 +15,11 @@
 //! answer is `response_nonce ‖ AES-256-GCM(key, nonce, "", bhttp)`.
 
 use aes_gcm::aead::{Aead, KeyInit};
+use hkdf::Hkdf;
 use hpke::kem::MlKem1024;
-use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
+use hpke::{Deserializable, Kem, OpModeS, Serializable};
+use libcrux_ml_kem::mlkem1024;
+use sha2::Sha256;
 
 /// HPKE ids (RFC 9180; ML-KEM: draft-ietf-hpke-pq).
 pub const KEM_X25519: u16 = 0x0020;
@@ -89,16 +94,22 @@ fn response_cipher(secret: &[u8; KEY_LEN], enc: &[u8], response_nonce: &[u8]) ->
 
 /// A hub's ML-KEM-1024 OHTTP key, derived from 32 bytes of key material (HPKE `DeriveKeyPair`), as the X25519 key
 /// is: the same key file format, so the key is the material and its key id.
+/// libcrux's key type is not wiped when dropped; a hub keeps its key for as long as it runs.
 pub struct PrivateKey {
     id: u8,
-    secret: <MlKem1024 as Kem>::PrivateKey,
-    public: <MlKem1024 as Kem>::PublicKey,
+    pair: mlkem1024::MlKem1024KeyPair,
 }
 
 impl PrivateKey {
+    /// HPKE's `DeriveKeyPair` gives the 64-byte seed (d ‖ z); FIPS 203's key generation from that seed is the same
+    /// key in any implementation, which the derived public keys confirm once here.
     pub fn derive(id: u8, ikm: &[u8; 32]) -> PrivateKey {
         let (secret, public) = MlKem1024::derive_keypair(ikm);
-        PrivateKey { id, secret, public }
+        let mut seed: [u8; 64] = secret.to_bytes().as_slice().try_into().expect("a 64-byte seed");
+        let pair = mlkem1024::generate_key_pair(seed);
+        zeroize::Zeroize::zeroize(&mut seed);
+        assert_eq!(pair.pk(), public.to_bytes().as_slice(), "ML-KEM-1024 from the seed: the same public key");
+        PrivateKey { id, pair }
     }
 
     pub fn id(&self) -> u8 {
@@ -109,7 +120,7 @@ impl PrivateKey {
     pub fn config(&self) -> Vec<u8> {
         let mut config = Vec::with_capacity(CONFIG_LEN);
         config.extend_from_slice(&header(self.id)[..3]);
-        config.extend_from_slice(&self.public.to_bytes());
+        config.extend_from_slice(self.pair.pk());
         config.extend_from_slice(&4u16.to_be_bytes());
         config.extend_from_slice(&header(self.id)[3..]);
         config
@@ -130,18 +141,74 @@ impl PrivateKey {
             return Err(Error::Unsupported);
         }
         let enc = &request[HEADER_LEN..HEADER_LEN + ENC_LEN];
-        let encapped = <MlKem1024 as Kem>::EncappedKey::from_bytes(enc).map_err(|_| Error::Format)?;
-        let mut context = hpke::setup_receiver::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, MlKem1024>(
-            &OpModeR::Base,
-            &self.secret,
-            &encapped,
-            &info(&hdr),
-        )
-        .map_err(|_| Error::Open)?;
-        let plain = context.open(&request[HEADER_LEN + ENC_LEN..], b"").map_err(|_| Error::Open)?;
-        let mut secret = [0u8; KEY_LEN];
-        context.export(RESPONSE_LABEL, &mut secret).map_err(|_| Error::Open)?;
+        let ciphertext: mlkem1024::MlKem1024Ciphertext = enc.try_into().map_err(|_| Error::Format)?;
+        let mut shared = mlkem1024::decapsulate(self.pair.private_key(), &ciphertext);
+        let schedule = Schedule::base(&shared, &info(&hdr));
+        zeroize::Zeroize::zeroize(&mut shared[..]);
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&schedule.key).expect("a 32-byte key");
+        // The first (and only) message of the context: its nonce is the base nonce.
+        let plain =
+            cipher.decrypt(&schedule.base_nonce.into(), &request[HEADER_LEN + ENC_LEN..]).map_err(|_| Error::Open)?;
+        let secret = schedule.export(RESPONSE_LABEL);
         Ok((plain, ResponseKey { secret, enc: enc.to_vec() }))
+    }
+}
+
+/// HPKE's key schedule in Base mode (RFC 9180 5.1, no PSK) for this suite, from the KEM's shared secret: the request's
+/// key and nonce, and the exporter secret its answer is keyed from.
+struct Schedule {
+    key: [u8; KEY_LEN],
+    base_nonce: [u8; NONCE_LEN],
+    exporter: [u8; KEY_LEN],
+}
+
+impl Drop for Schedule {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+        zeroize::Zeroize::zeroize(&mut self.exporter);
+    }
+}
+
+/// `"HPKE" ‖ kem ‖ kdf ‖ aead` (RFC 9180 5.1).
+fn suite_id() -> [u8; 10] {
+    let mut id = *b"HPKE\0\0\0\0\0\0";
+    id[4..].copy_from_slice(&header(0)[1..]);
+    id
+}
+
+/// `LabeledExtract` (RFC 9180 4): the pseudorandom key.
+fn labeled_extract(salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
+    let input = [&b"HPKE-v1"[..], &suite_id(), label, ikm].concat();
+    let (prk, _) = Hkdf::<Sha256>::extract(Some(salt), &input);
+    prk.as_slice().try_into().expect("32 bytes")
+}
+
+/// `LabeledExpand` (RFC 9180 4).
+fn labeled_expand(prk: &[u8; 32], label: &[u8], info: &[u8], out: &mut [u8]) {
+    let length = (out.len() as u16).to_be_bytes();
+    let hkdf = Hkdf::<Sha256>::from_prk(prk).expect("a 32-byte key");
+    hkdf.expand_multi_info(&[&length, b"HPKE-v1", &suite_id(), label, info], out).expect("a short output");
+}
+
+impl Schedule {
+    fn base(shared: &[u8], info: &[u8]) -> Schedule {
+        let psk_id_hash = labeled_extract(b"", b"psk_id_hash", b"");
+        let info_hash = labeled_extract(b"", b"info_hash", info);
+        let context = [&[0u8][..], &psk_id_hash, &info_hash].concat(); // mode_base ‖ psk_id_hash ‖ info_hash
+        let mut secret = labeled_extract(shared, b"secret", b"");
+        let mut schedule = Schedule { key: [0; KEY_LEN], base_nonce: [0; NONCE_LEN], exporter: [0; KEY_LEN] };
+        labeled_expand(&secret, b"key", &context, &mut schedule.key);
+        labeled_expand(&secret, b"base_nonce", &context, &mut schedule.base_nonce);
+        labeled_expand(&secret, b"exp", &context, &mut schedule.exporter);
+        zeroize::Zeroize::zeroize(&mut secret);
+        schedule
+    }
+
+    /// `Context.Export(exporter_context, 32)`.
+    fn export(&self, exporter_context: &[u8]) -> [u8; KEY_LEN] {
+        let mut out = [0u8; KEY_LEN];
+        labeled_expand(&self.exporter, b"sec", exporter_context, &mut out);
+        out
     }
 }
 
@@ -293,6 +360,36 @@ mod tests {
         let mut broken = answer;
         broken[0] ^= 1;
         assert!(opener.decapsulate(&broken).is_err());
+    }
+
+    /// The hub's opening (libcrux and the key schedule here) is HPKE's: for many requests, the `hpke` crate's receiver
+    /// with the same derived key opens each to the same message and exports the same answer secret.
+    #[test]
+    fn the_hub_opens_as_the_hpke_receiver_does() {
+        let ikm = [7; 32];
+        let key = PrivateKey::derive(3, &ikm);
+        // The config apps pin is HPKE's derived public key, byte for byte.
+        let (reference, public) = MlKem1024::derive_keypair(&ikm);
+        assert_eq!(&key.config()[3..3 + PUBLIC_KEY_LEN], public.to_bytes().as_slice());
+        let config = Config::decode(&key.config()).unwrap();
+        for n in 0..32u8 {
+            let plain = vec![n; 1 + 37 * n as usize];
+            let (request, _) = config.encapsulate(&plain).unwrap();
+            let enc = <MlKem1024 as Kem>::EncappedKey::from_bytes(PrivateKey::enc(&request).unwrap()).unwrap();
+            let mut context = hpke::setup_receiver::<hpke::aead::AesGcm256, hpke::kdf::HkdfSha256, MlKem1024>(
+                &hpke::OpModeR::Base,
+                &reference,
+                &enc,
+                &info(&header(3)),
+            )
+            .unwrap();
+            assert_eq!(context.open(&request[HEADER_LEN + ENC_LEN..], b"").unwrap(), plain);
+            let mut exported = [0u8; KEY_LEN];
+            context.export(RESPONSE_LABEL, &mut exported).unwrap();
+            let (opened, answer) = key.decapsulate(&request).unwrap();
+            assert_eq!(opened, plain);
+            assert_eq!(answer.secret, exported);
+        }
     }
 
     #[test]
