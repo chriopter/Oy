@@ -35,23 +35,7 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
     cfg.node.data_dir = stage.path().into();
     let store = Store::start(cfg, None, true)?;
     crate::db::initialize(&store)?;
-    for table in [
-        "account",
-        "account_key",
-        "account_name",
-        "name_reserved",
-        "account_device",
-        "account_device_gone",
-        "account_prekey",
-        "account_backup",
-        "account_contact_key",
-        "account_attestation",
-        "account_storage",
-        "account_profile",
-        "grp",
-        "grp_gone",
-        "support",
-    ] {
+    for table in crate::backup::SYNCED {
         copy(&source, &store, table, true)?;
     }
     // Oy's own tables, in an export of an Oy backup (`oy backup export`); a Yo hub's store has none of them.

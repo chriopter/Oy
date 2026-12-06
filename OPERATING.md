@@ -320,14 +320,9 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 
 | What | Where |
 |---|---|
-| the page's files (`admin.py`, `users.py`, `envs.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
-| its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
-| `/etc/oy-admin/admin.toml` (no secrets; directory `0750 root:yo-admin`, file `0640`: the page's user reads it, nothing in a service's ETC) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, admin token variable, data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
-| `ETC/admin-tokens.env` (root, 0600) | each hub's `YO_ADMIN_TOKEN`, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>`; run `admin` again after a token changes |
-| drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
-| `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
-| `oy-node-stats-NAME.service`, on **every** member of a service with `node_stats_port` | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/NAME/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: the service's public health URL (`[ingress]` hostname) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
-| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` and `GET /stray.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches `node.json` at most every 30 s for the Mesh card's per-node section |
+
+[lines 316-323 of 688 cut (2 KB); full output saved to /home/christopher/.local/share/opencode/shell/97da3002f6e968f755bfd2253a635ad44f462df4/sh_24d4e3083001TACcEOi7Sv16mp.out]
+
 
 Each hub counts what it takes in its own local tables (a Yo where it was taken, its ack where the device fetched it,
 media, requests, push results, the apps' crash and error reports) and, from release-7 on, adds them to the mesh's
@@ -640,10 +635,13 @@ device, prekey, group, backup record, waiting envelope and photo of the backup (
 Further nodes then join it with `oy-deploy add`. The old nodes, if any still run, are another mesh: stop them and never
 start them again; the apps follow the DNS name to the new node.
 
-What the export takes: every synced table `oy migrate` knows, plus `account_slot_gone` and `grp_change`; the help
-threads, diagnostics and counters (`local.db`); envelopes waiting (of devices still there) with their ids; photos not
-yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's SHA-256.
-Not taken: what is the node's own (`node_app`, pending stray cleanups, the Raft state).
+What a restore carries: every synced table (accounts, devices, names, prekeys, backups, vaults, mailboxes, hub
+passwords, groups, help threads, device activity and mesh diagnostics) except the short-lived tokens
+(`attest_challenge`, `device_link`, `account_admit`), pending stray cleanups (`account_cleanup`), per-node state of the
+old mesh (`node_app`, `stat_mesh*`, `stat_hist*`) and the retired backfill table (`mesh_diag_backfill`); plus the
+node's local counters and diagnostics (`local.db`), envelopes waiting (of devices still there) with their ids, and
+photos not yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's
+SHA-256 (never `node.key` or the Raft state).
 
 **Several nodes.** Each node backs itself up. The synced tables are on every node; envelopes and photos are where
 Murmur put them (their home and parity copies). Restore from the node with the newest backup; with several nodes and

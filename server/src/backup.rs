@@ -114,7 +114,7 @@ pub fn snapshot(node_config: &Path, out: &Path, version: &str) -> Result<Summary
 }
 
 /// The synced tables `oy migrate` imports, in its order, and the local ones.
-const SYNCED: [&str; 15] = [
+pub(crate) const SYNCED: [&str; 15] = [
     "account",
     "account_key",
     "account_name",
@@ -132,8 +132,35 @@ const SYNCED: [&str; 15] = [
     "support",
 ];
 const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
-/// Oy's own tables a schema-12 store does not have: in the export as they are, imported by `oy migrate` where present.
-pub(crate) const EXTRA_SYNCED: [&str; 2] = ["account_slot_gone", "grp_change"];
+/// Oy's own synced tables, restored where present in the snapshot (foreign-key-safe order after `SYNCED`).
+pub(crate) const EXTRA_SYNCED: [&str; 11] = [
+    "account_slot_gone",
+    "grp_change",
+    "account_vault",
+    "account_mailbox",
+    "account_mailbox_pending",
+    "account_password",
+    "device_seen",
+    "mesh_diag",
+    "mesh_diag_build",
+    "mesh_diag_install",
+    "mesh_diag_seen",
+];
+/// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
+#[cfg(test)]
+const NOT_RESTORED: [(&str, &str); 11] = [
+    ("attest_challenge", "short-lived, expires"),
+    ("device_link", "short-lived, expires"),
+    ("account_admit", "short-lived, expires"),
+    ("account_cleanup", "the export leaves out the stray rows of gone devices and accounts"),
+    ("node_app", "each node writes its own at start"),
+    ("stat_mesh", "per node of the old mesh"),
+    ("stat_mesh_day", "per node of the old mesh"),
+    ("stat_mesh_minute", "per node of the old mesh"),
+    ("stat_hist", "per node of the old mesh"),
+    ("stat_hist_day", "per node of the old mesh"),
+    ("mesh_diag_backfill", "no longer written"),
+];
 
 fn columns(db: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec<String>> {
     db.prepare(&format!("SELECT name FROM pragma_table_info('{table}', '{schema}')"))?
@@ -215,15 +242,18 @@ pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
         copy("l", table)?;
     }
     for table in EXTRA_SYNCED {
-        if let Some(sql) = tx
+        let Some(sql) = tx
             .query_row("SELECT sql FROM s.sqlite_schema WHERE type='table' AND name=?1", [table], |r| {
                 r.get::<_, String>(0)
             })
             .optional()?
-        {
-            tx.execute_batch(&sql)?;
-            tx.execute(&format!("INSERT INTO main.{table} SELECT * FROM s.{table}"), [])?;
-        }
+        else {
+            continue; // an older node without it
+        };
+        // As the snapshot has it, every column (`Db::open` made some of them already, perhaps with fewer).
+        tx.execute_batch(&format!("DROP TABLE IF EXISTS main.{table}"))?;
+        tx.execute_batch(&sql)?;
+        tx.execute(&format!("INSERT INTO main.{table} SELECT * FROM s.{table}"), [])?;
     }
     // Today's uploads per user: the mesh keeps them in stray.blob_day (user ids in hex).
     tx.execute(
@@ -315,4 +345,90 @@ fn unhex_any(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     (0..text.len() / 2).map(|i| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::murmur::statement;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn every_synced_table_is_classified_once() {
+        let schema: BTreeSet<&str> = include_str!("db/synced.sql")
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim_start().strip_prefix("CREATE TABLE IF NOT EXISTS ")?;
+                rest.split(|c: char| c.is_whitespace() || c == '(').next().filter(|s| !s.is_empty())
+            })
+            .collect();
+        let mut listed = BTreeSet::new();
+        for table in SYNCED.into_iter().chain(EXTRA_SYNCED).chain(NOT_RESTORED.into_iter().map(|(t, _)| t)) {
+            assert!(listed.insert(table), "table listed more than once: {table}");
+        }
+        let missing: Vec<_> = schema.difference(&listed).copied().collect();
+        let extra: Vec<_> = listed.difference(&schema).copied().collect();
+        assert!(missing.is_empty(), "synced.sql tables not in SYNCED/EXTRA_SYNCED/NOT_RESTORED: {missing:?}");
+        assert!(extra.is_empty(), "listed tables not in synced.sql: {extra:?}");
+    }
+
+    /// A backup carries Oy's own synced tables into the new node: the vault's, device activity, the mesh's reports.
+    #[test]
+    fn snapshot_export_migrate_keeps_the_vault_and_the_other_extra_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |id: &str, port: u16, data: &str| {
+            let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
+            cfg["node"]["id"] = id.into();
+            cfg["node"]["listen"] = format!("127.0.0.1:{port}").into();
+            cfg["node"]["data_dir"] = dir.path().join(data).to_str().unwrap().into();
+            let path = dir.path().join(format!("{id}.toml"));
+            fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+            path
+        };
+        let old = config("hub-0", 0, "old");
+        let store = crate::murmur::Store::start(crate::murmur::load_config(&old).unwrap(), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let rows = [
+            "INSERT INTO account(id,account_key,created_at) VALUES(x'01',zeroblob(32),1)",
+            "INSERT INTO account_device(id,user_id,home_node,device_key,auth_key,push_platform,push_token,created_at,last_seen_at)
+             VALUES(x'03',x'01','hub-0',zeroblob(32),zeroblob(32),0,x'',1,1)",
+            "INSERT INTO account_vault(user_id,serial,data,roster,identity,identity_key,updated_at)
+             VALUES(x'01',7,x'aa',x'bb',x'cc',x'dd',2)",
+            "INSERT INTO account_mailbox(user_id,app,kind,id,public_key,sealed_key,verifier)
+             VALUES(x'01','yo',1,x'06',x'ee',x'ff',x'07')",
+            "INSERT INTO account_password(device_id,hash) VALUES(x'03',x'08')",
+            "INSERT INTO device_seen(id,app,version,seen_day,ohttp_day) VALUES(x'03','ios/1','1.0',20790,20789)",
+            "INSERT INTO mesh_diag(signature,kind,count,first_seen,last_seen,app,os,model,payload)
+             VALUES('sig','error',3,1,2,'ios/1','18.0','iPhone','{}')",
+            // A column the export's own schema does not have (a later release's): the export keeps it.
+            "ALTER TABLE account_vault ADD COLUMN later TEXT",
+        ];
+        store.wait(store.batch(rows.iter().map(|sql| statement(sql, &[]).unwrap()).collect())).unwrap();
+        let snap = dir.path().join("snapshot");
+        assert_eq!(snapshot(&old, &snap, "test").unwrap().accounts, 1);
+        drop(store);
+        let out = dir.path().join("export");
+        assert_eq!(export(&snap, &out).unwrap().accounts, 1);
+        let exported = read_only(&out.join("yo-hub.sqlite")).unwrap();
+        assert!(columns(&exported, "main", "account_vault").unwrap().contains(&"later".to_owned()));
+        drop(exported);
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        crate::migration::migrate(&out.join("yo-hub.sqlite"), &config("hub-1", port, "new"), &out.join("blobs"))
+            .unwrap();
+
+        // The new node's columns: `oy migrate` takes those of this release, the export's extra one has no place there.
+        let new = dir.path().join("new/app.db");
+        let all = |db: &Path, table: &str| -> Vec<Vec<rusqlite::types::Value>> {
+            let list = columns(&read_only(&new).unwrap(), "main", table).unwrap().join(",");
+            let db = read_only(db).unwrap();
+            let mut q = db.prepare(&format!("SELECT {list} FROM {table} ORDER BY 1")).unwrap();
+            let n = q.column_count();
+            q.query_map([], |r| (0..n).map(|i| r.get(i)).collect()).unwrap().map(|row| row.unwrap()).collect()
+        };
+        for table in ["account", "account_vault", "account_mailbox", "account_password", "device_seen", "mesh_diag"] {
+            let before = all(&snap.join("app.db"), table);
+            assert_eq!(before.len(), 1, "{table}");
+            assert_eq!(all(&new, table), before, "{table}");
+        }
+    }
 }
