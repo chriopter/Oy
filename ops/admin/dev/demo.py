@@ -787,6 +787,12 @@ def main():
 
     import users as collector_module  # noqa: E402
     # The demo's hubs have no synced statistics: each node's last 24 hours made up (Yos, the apps' round trips).
+    # Each node's own answer times, made up: [answers, p50, p90, p99] ms per kind; "" the mesh's.
+    times = {"hub-1": {"send": [4200, 9, 31, 120], "fetch": [9100, 3, 11, 48], "lookup": [2100, 2, 6, 20]},
+             "hub-4": {"send": [6100, 152, 190, 260], "fetch": [12000, 4, 15, 60], "lookup": [3300, 2, 7, 25]},
+             "hub-5": {"send": [2300, 106, 140, 210], "fetch": [5000, 3, 12, 50], "lookup": [1200, 2, 5, 18]},
+             "": {"send": [12600, 106, 180, 250], "fetch": [26100, 3, 13, 55], "lookup": [6600, 2, 6, 22]}}
+    collector_module.answer_ranges = lambda db, hour: {r: times for r in ("1", "7", "30", "0")}
     collector_module.node_24h = lambda db, hour, hours=24: {
         "hub-1": {"yo_in": 1840, "yo_out": 1795, "rtt": [120, 260, 90, 30, 12]},
         "hub-4": {"yo_in": 2630, "yo_out": 2580, "rtt": [40, 180, 210, 120, 40]},

@@ -210,9 +210,36 @@ class MurmurTest(unittest.TestCase):
         app.commit()
         app.close()
         db = users.murmur_db(self.dir.name)
-        self.assertEqual(users.node_24h(db, hour), {"hub-4": {"yo_in": 15, "yo_out": 7, "rtt": [0, 5, 0, 0, 1]}})
+        self.assertEqual(users.node_24h(db, hour), {"hub-4": {"yo_in": 15, "yo_out": 7}})
         ranges = users.node_ranges(db, hour)
         self.assertEqual((ranges["1"]["hub-4"]["yo_in"], ranges["7"]["hub-4"]["yo_in"], ranges["0"]["hub-4"]["yo_in"]), (15, 114, 114))
+        db.close()
+
+    def test_each_nodes_answer_times_merged_per_range_and_over_the_mesh(self):
+        """Quantiles from the nodes' histograms as the hub reckons them (a bucket's least time); the mesh's from every
+        node's merged; a day's row only in all time; nothing without the table."""
+        hour, day = 500_000, 500_000 // 24 - 40
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.executemany("INSERT INTO stat_hist VALUES (?, ?, ?, ?)", [
+            ("hub-4", hour, "send", "10:50,20:40,300:10"), ("hub-4", hour - 5, "send", "10:0"),
+            ("hub-5", hour, "send", "90:100"), ("hub-5", hour - 30, "send", "900:100"), ("hub-5", hour, "fetch", "1200:1")])
+        app.execute("INSERT INTO stat_hist_day VALUES ('hub-4', ?, 'send', '1400:5')", (day,))
+        app.commit()
+        app.close()
+        db = users.murmur_db(self.dir.name)
+        r = users.answer_ranges(db, hour)
+        self.assertEqual(r["1"]["hub-4"]["send"], [100, 10, 20, 300])
+        self.assertEqual(r["1"]["hub-5"]["fetch"], [1, 3000, 3000, 3000])  # bucket 1200: 1 s + 200 × 10 ms
+        self.assertEqual(r["1"][""]["send"], [200, 90, 90, 300])  # merged: the 100th of 200 is hub-5's 90 ms
+        self.assertEqual(r["7"]["hub-5"]["send"][0], 200)
+        self.assertEqual(r["0"]["hub-4"]["send"], [105, 20, 300, 5000])  # with its day's five beyond 5 s: the 53rd of 105 is 20 ms
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.execute("DROP TABLE stat_hist")
+        app.commit()
+        app.close()
+        db.close()
+        db = users.murmur_db(self.dir.name)
+        self.assertEqual(users.answer_ranges(db, hour), {"1": {}, "7": {}, "30": {}, "0": {}})
         db.close()
 
     def test_not_a_data_dir(self):

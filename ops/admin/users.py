@@ -986,6 +986,59 @@ def share_series(users: list, now: int, at) -> dict:
             "hours": [point(h, (h + 1) * 3_600_000) for h in range(hour - 72, hour + 1)]}
 
 
+# Each node's own answer times (Oy's answer_time.rs: from a request arriving at the node to its answer being ready,
+# per kind), a histogram per node, hour and kind in the synced stat_hist (by the day in stat_hist_day): "bucket:count"
+# pairs; 1 ms buckets below a second, 10 ms to 5 s, one beyond.
+def hist_floor_ms(i: int) -> int:
+    return i if i < 1000 else 1000 + (i - 1000) * 10 if i < 1400 else 5000
+
+
+def hist_add(into: dict, text: str) -> None:
+    for part in (text or "").split(","):
+        i, _, n = part.partition(":")
+        if i.isdigit() and n.isdigit() and int(i) < 1401:
+            into[int(i)] = into.get(int(i), 0) + int(n)
+
+
+def hist_quantile(hist: dict, q: float):
+    """The q quantile in ms: its bucket's least time (below a second within 1 ms), as the hub reckons it."""
+    import math
+    total = sum(hist.values())
+    if not total:
+        return None
+    target, seen = max(1, math.ceil(q * total)), 0
+    for i in sorted(hist):
+        seen += hist[i]
+        if seen >= target:
+            return hist_floor_ms(i)
+    return hist_floor_ms(max(hist))
+
+
+def answer_times(db, hour: int, hours: int | None) -> dict:
+    """{node: {kind: [answers, p50, p90, p99]}} over the last `hours` (None: all), and "" the mesh's (every node's
+    histograms merged); {} without the tables (a mesh of a release from before)."""
+    if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_hist'").fetchone()[0]:
+        return {}
+    rows = db.execute("SELECT node, kind, hist FROM synchronized.stat_hist WHERE hour > ?",
+                      (hour - hours if hours else -1,)).fetchall()
+    if hours is None:
+        rows += db.execute("SELECT node, kind, hist FROM synchronized.stat_hist_day").fetchall()
+    hists = {}
+    for node, kind, text in rows:
+        for who in (node, ""):
+            hist_add(hists.setdefault(who, {}).setdefault(kind, {}), text)
+    return {who: {kind: [sum(h.values()), hist_quantile(h, .5), hist_quantile(h, .9), hist_quantile(h, .99)]
+                  for kind, h in kinds.items() if h} for who, kinds in hists.items()}
+
+
+def answer_ranges(db, hour: int) -> dict:
+    """answer_times for each of the page's ranges ("1", "7", "30" days; "0" all)."""
+    out = {str(d): answer_times(db, hour, d * 24) for d in (1, 7, 30)}
+    out["0"] = answer_times(db, hour, None)
+    return out
+
+
 def node_ranges(db, hour: int) -> dict:
     """node_24h for each of the page's ranges: "1", "7", "30" days (by the hour) and "0" (everything: the hours kept
     and the days before them, stat_mesh_day)."""
@@ -995,14 +1048,13 @@ def node_ranges(db, hour: int) -> dict:
 
 
 def node_24h(db, hour: int, hours: int | None = 24) -> dict:
-    """Per node of the mesh, its last `hours` (None: all it has) from the synced statistics (stat_mesh, each node's own counts): the Yos
-    it took ("yo-in") and handed out ("yo-out"), and the apps' reported round trips it served, per bucket (spec 4.1
-    Yo-Rtt: < 50, 50-100, 100-200, 200-400, > 400 ms, timed by the app). {} without the table."""
+    """Per node of the mesh, its last `hours` (None: all it has) from the synced statistics (stat_mesh, each node's
+    own counts): the Yos it took ("yo-in") and handed out ("yo-out"). {} without the table."""
     if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
             "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_mesh'").fetchone()[0]:
         return {}
     out = {}
-    which = "(metric IN ('yo-in', 'yo-out') OR metric GLOB 'rtt-*') AND key = ''"
+    which = "metric IN ('yo-in', 'yo-out') AND key = ''"
     sql = f"SELECT node, metric, sum(value) FROM synchronized.stat_mesh WHERE hour > ? AND {which} GROUP BY 1, 2"
     args = (hour - hours if hours else -1,)
     if hours is None:
@@ -1010,15 +1062,7 @@ def node_24h(db, hour: int, hours: int | None = 24) -> dict:
                   UNION ALL SELECT node, metric, value FROM synchronized.stat_mesh_day WHERE {which}) GROUP BY 1, 2"""
         args = ()
     for node, metric, n in db.execute(sql, args):
-        d = out.setdefault(node, {"yo_in": 0, "yo_out": 0, "rtt": [0] * 5})
-        if metric == "yo-in":
-            d["yo_in"] = n
-        elif metric == "yo-out":
-            d["yo_out"] = n
-        else:
-            b = metric.rsplit("-", 1)[1]
-            if b.isdigit() and int(b) < 5:
-                d["rtt"][int(b)] += n
+        out.setdefault(node, {"yo_in": 0, "yo_out": 0})["yo_in" if metric == "yo-in" else "yo_out"] = n
     return out
 
 
@@ -1229,6 +1273,7 @@ def hub(name: str, path: str) -> dict:
             "attestation": part("attestation", lambda: attestation(db, now)),
             "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
             "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000), {}),
+            "answer_ranges": part("answer_ranges", lambda: answer_ranges(db, now // 3_600_000), {}),
             "vault": part("vault", lambda: vault_summary(db, name, now, doors)),
             "active_users": part("active_users", lambda: one(
                 "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?", week_ago)),

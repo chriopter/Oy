@@ -3148,28 +3148,19 @@ if (document.body.classList.contains("login")) {
     const gb = (b) => (b == null ? "–" : (b / 1e9).toFixed(b < 1e10 ? 1 : 0));
     // Per node its last 24 hours (users.py node_24h, the synced statistics): Yos taken, and the round trip its users
     // reported (the apps time requests they send anyway, in 5 buckets): the median bucket.
-    // A quantile of the round trips from their bucket counts (the apps report a bucket, never a time): linear within
-    // its bucket; one in the open bucket (over 400 ms) is only known as "> 400".
-    // The page's range (1D, 7D, 30D, Total): each node's Yos and round trips over it (users.py node_ranges).
-    const day = h?.node_ranges?.[String(range)] || (range === 1 ? h?.node_24h : null) || {}, LO = [0, 50, 100, 200, 400], HI = [50, 100, 200, 400];
+    // The page's range (1D, 7D, 30D, Total): each node's Yos (users.py node_ranges) and its own answer times over it
+    // (users.py answer_ranges: per node and kind [answers, p50, p90, p99] in ms, the node measuring itself; "" the
+    // mesh's, all nodes' histograms merged).
+    const day = h?.node_ranges?.[String(range)] || (range === 1 ? h?.node_24h : null) || {};
+    const answers = h?.answer_ranges?.[String(range)] || {};
     const span = range === 1 ? "24 h" : range ? `${range} days` : "all time";
-    const quantile = (b, q) => {
-      const all = (b || []).reduce((x, y) => x + y, 0);
-      if (!all) return null;
-      let c = 0;
-      for (let i = 0; i < 5; i++) {
-        if (b[i] && c + b[i] >= q * all) return i === 4 ? Infinity : LO[i] + ((q * all - c) / b[i]) * (HI[i] - LO[i]);
-        c += b[i];
-      }
-      return Infinity;
-    };
-    const msText = (v, unit = "") => (v == null ? "–" : v === Infinity ? `>400${unit}` : `${Math.round(v)}${unit}`);
-    const rttCell = (b) => (b && b.some((x) => x) ? { p50: quantile(b, 0.5), p90: quantile(b, 0.9), n: b.reduce((x, y) => x + y, 0) } : null);
-    const meshRtt = [0, 1, 2, 3, 4].map((i) => Object.values(day).reduce((x, d) => x + (d.rtt?.[i] || 0), 0));
+    const ANSWER_KINDS = { send: "Yo send", fetch: "Fetch", lookup: "Lookup", register: "Register", "blob-up": "Photo up", "blob-down": "Photo down", other: "Other" };
+    const msOf = (a) => (a ? `${num(a[1])} ms` : "–");
     const cols = [
       { key: "yos24", label: "Yos", title: `Yos taken, ${span}`, get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
-      { key: "ms", hide: true, gone: true, label: "ms", title: `Round trip the users saw, ${span}`, get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
-        full: (r) => (r ? `p50 ${msText(r.p50, " ms")} · p90 ${msText(r.p90, " ms")} (${num(r.n)} reports)` : "–"), any: true, nobar: true },
+      // Shown once a node measures its answers (a release from before has none to show).
+      { key: "ms", hide: !Object.keys(answers).length, label: "ms", title: `Yo send, the node's own time (p50), ${span}`, get: (x, n) => answers[n.id]?.send?.[1],
+        mesh: answers[""]?.send?.[1] ?? null, fmt: (v) => (v == null ? "–" : num(v)), full: (v) => (v == null ? "–" : `${num(v)} ms`), any: true, nobar: true },
       { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
       { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
       { key: "gb", nobar: true, label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
@@ -3182,7 +3173,7 @@ if (document.body.classList.contains("login")) {
     head.append(el("span", "mdata-name"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
     total.append(el("span", "mdata-name", "Total"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. ms: the p50 time the nodes took to accept a Yo, measured by each node itself (all nodes' answers merged). Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
       rows: cols.filter((c) => !c.gone).map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
     const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
     const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
@@ -3199,13 +3190,17 @@ if (document.body.classList.contains("login")) {
         return cell;
       }));
       const v = (key) => { const c = cols.find((x) => x.key === key), x = val(c, n); return x == null ? "–" : (c.full || c.fmt)(x); };
-      const r = rttCell(day[n.id]?.rtt);
+      const own = answers[n.id] || {};
       box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
         { label: `Yos taken, ${span}`, value: v("yos24") }, { label: `Yos handed out, ${span}`, value: day[n.id] ? num(day[n.id].yo_out) : "–" },
+        ...(own.send ? [{ section: "Answer time, the node's own" }, { label: "Yo send p50", value: msOf(own.send) },
+          { label: "Yo send p90 · p99", value: `${num(own.send[2])} · ${num(own.send[3])} ms` }, { label: "Yo sends", value: num(own.send[0]) },
+          ...Object.entries(ANSWER_KINDS).filter(([k]) => k !== "send" && own[k]).map(([k, label]) => ({ label: `${label} p50`, value: `${msOf(own[k])} (${num(own[k][0])})` }))] : []),
         { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
         { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },
         { section: "State" }, ...node.title.rows.filter((x) => ["Serving", "Lag", "Leader heard", "Numbers from"].includes(x.label)),
         ...node.title.rows.filter((x) => String(x.label).startsWith("Error"))],
+        note: own.send ? "Answer time: measured by the node itself, from a request arriving at it to its answer being ready; the user's internet, Cloudflare and the tunnel are not in it, nor long polls." : undefined,
 }));
     }
     return box;
