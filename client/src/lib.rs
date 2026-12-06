@@ -1420,6 +1420,7 @@ impl<C: AppContent> Client<C> {
                 self.state.unread = self.state.unread.saturating_add(1);
                 let (thread, at) = (thread.clone(), *sent_at_ms);
                 self.note_in(&thread, at);
+                self.note_unread(&thread, at);
             }
             _ => {}
         }
@@ -1433,10 +1434,11 @@ impl<C: AppContent> Client<C> {
 
     /// The app showed every Yo received: the badge is empty.
     pub fn mark_read(&mut self) -> Result<()> {
-        if self.state.unread == 0 {
+        if self.state.unread == 0 && self.state.unread_at.is_empty() {
             return Ok(());
         }
         self.state.unread = 0;
+        self.state.unread_at.clear();
         self.persist()
     }
 

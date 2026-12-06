@@ -311,7 +311,8 @@ A message is a `Frame`. OyIP defines the control types below, which every client
 | 11 Probe, 12 ProbeReply | `opaque token[32]` | no | round trip; no events or state |
 | 13 Sync | `uint8 kind`, body | no | own account only |
 
-- Sync kinds: 0 Read (`Read reads<V>`, 1–100; clears sibling notifications through `sent_at`) · 1 StorageChanged (§4.3) · unknown: skipped, kept.
+- Sync kinds: 0 Read (`Read reads<V>`, 1–100; clears sibling notifications and lowers the sibling's unread count through `sent_at`) · 1 StorageChanged (§4.3) · unknown: skipped, kept.
+- A message counts as seen for the account once one of its devices shows it; senders learn nothing of it (a receipt, type 6, says only that a session moved on).
 - Receivers MUST reject an unknown version; unknown types and kinds follow §4.1.
 - Media a message names uses a fresh ChaCha20-Poly1305 key, zero nonce and empty AAD (§4.3); the blob holds only ciphertext. Receivers MUST check sizes against the decoded bytes.
 

@@ -62,6 +62,18 @@ fn for_device(payloads: &[state::DevicePayload], device: u8) -> &[u8] {
     &payloads.iter().find(|p| p.device == device).expect("a payload for the device").payload
 }
 
+fn sibling_pair() -> (Client, Client) {
+    let mut a = phone(1, 1);
+    let mut b = phone(1, 2);
+    let user = a.user_id().to_owned();
+    let roster = [rostered(&a), rostered(&b)];
+    for phone in [&mut a, &mut b] {
+        phone.take_devices(&user, phone.my_account_key(), &roster, None).unwrap();
+    }
+    a.take_bundles(&user, b.my_account_key(), &[bundle(&mut b)]).unwrap();
+    (a, b)
+}
+
 #[test]
 fn a_stranger_only_has_a_chat_after_a_visible_yo() {
     let mut client = phone(1, 1);
@@ -175,14 +187,8 @@ fn invalid_rosters_do_not_change_pins_or_devices() {
 
 #[test]
 fn siblings_take_reads_and_skip_sent_copies_without_an_event_or_response() {
-    let mut a = phone(1, 1);
-    let mut b = phone(1, 2);
+    let (mut a, mut b) = sibling_pair();
     let user = a.user_id().to_owned();
-    let roster = [rostered(&a), rostered(&b)];
-    for phone in [&mut a, &mut b] {
-        phone.take_devices(&user, phone.my_account_key(), &roster, None).unwrap();
-    }
-    a.take_bundles(&user, b.my_account_key(), &[bundle(&mut b)]).unwrap();
     let direct = [3; 16];
     let group = [4; 32];
     let mut messages = vec![plaintext(Some(direct), Demo::Ping)];
@@ -208,14 +214,8 @@ fn siblings_take_reads_and_skip_sent_copies_without_an_event_or_response() {
 /// shows it as sent and the contact is accepted; one to someone unknown there, or none to a held device, makes nothing.
 #[test]
 fn a_sent_message_is_a_transcript_on_the_sibling() {
-    let mut a = phone(1, 1);
-    let mut b = phone(1, 2);
+    let (mut a, mut b) = sibling_pair();
     let user = a.user_id().to_owned();
-    let roster = [rostered(&a), rostered(&b)];
-    for phone in [&mut a, &mut b] {
-        phone.take_devices(&user, phone.my_account_key(), &roster, None).unwrap();
-    }
-    a.take_bundles(&user, b.my_account_key(), &[bundle(&mut b)]).unwrap();
     let peer = hex(&[5; 16]);
     for phone in [&mut a, &mut b] {
         phone.take_devices(&peer, [6; 32], &[api::Device { key: [7; 32], id: 1 }], None).unwrap();
@@ -488,4 +488,318 @@ fn outbox_drops_a_photo_with_no_remaining_sibling() {
     assert_eq!(sender.deliveries().unwrap().items.len(), 1);
     assert_eq!(sender.state.outbox.len(), 1);
     assert_eq!(sender.state.outbox[0].user, user);
+}
+
+fn attach_store(c: &mut Client) -> Arc<Memory<C>> {
+    let store = Arc::new(Memory::<C>::default());
+    c.keep_in(store.clone(), [0; 32]);
+    store
+}
+
+fn unread(older: u32, at: &[u64]) -> state::Unread {
+    state::Unread { older, at: at.to_vec() }
+}
+
+fn receive_yo(c: &mut Client, user: &str, sent_at_ms: u64) {
+    c.state.contacts.entry(user.to_owned()).or_default();
+    let yo = Message { sent_at_ms, group: None, content: Demo::Ping };
+    let raw = yo.encode().unwrap();
+    c.received(user, &[3; 32], &raw, yo).unwrap();
+}
+
+fn send_read(from: &mut Client, to: &mut Client, thread: UserId, through_sent_at: u64) {
+    let user = from.user_id().to_owned();
+    let read = Read { user: Some(thread), group: None, through_sent_at };
+    let content = Demo::Control(Control::Sync(SyncMessage::Read(vec![read])));
+    let msg = Message { sent_at_ms: from.next_sent_at(), group: None, content }.encode().unwrap();
+    let plain = encode(&Plain { to: None, content: msg.into() });
+    let (payloads, _) = from.encrypt_for(&user, &plain, false, &[]).unwrap();
+    let slot = to.state.device_number;
+    receive(to, for_device(&payloads, slot)).unwrap();
+}
+
+/// A sibling's `Read` lowers `unread` only by the Yos of that thread through its time, leaving newer Yos and other
+/// threads counted, while `take_seen` still reports the read to the app.
+#[test]
+fn sibling_read_lowers_unread_for_that_thread_through_its_time_only() {
+    let (mut a, mut b) = sibling_pair();
+    let t1 = [10; 16];
+    let t2 = [20; 16];
+    let (h1, h2) = (hex(&t1), hex(&t2));
+    receive_yo(&mut b, &h1, 100);
+    receive_yo(&mut b, &h1, 200);
+    receive_yo(&mut b, &h1, 300);
+    receive_yo(&mut b, &h2, 150);
+    assert_eq!(b.unread(), 4);
+
+    // Partial read on t1 through 200: drops 100 and 200, leaves 300 on t1 and 150 on t2.
+    send_read(&mut a, &mut b, t1, 200);
+    assert_eq!(b.unread(), 2);
+    assert_eq!(b.state.unread_at.get(&h1), Some(&unread(0, &[300])));
+    assert_eq!(b.state.unread_at.get(&h2), Some(&unread(0, &[150])));
+    assert_eq!(b.take_seen().unwrap(), vec![(h1.clone(), 200)]);
+    assert!(b.take_seen().unwrap().is_empty());
+
+    // A later Yo whose sender clock is behind seen_through still counts and lowers seen_through below it.
+    receive_yo(&mut b, &h1, 180);
+    assert_eq!(b.unread(), 3);
+    assert_eq!(b.state.seen_through.get(&h1), Some(&179));
+    // Re-reading through 200 takes off 180 and raises seen_through back to 200, notifying the app so its notification
+    // for the late Yo goes too.
+    send_read(&mut a, &mut b, t1, 200);
+    assert_eq!(b.unread(), 2);
+    assert_eq!(b.take_seen().unwrap(), vec![(h1.clone(), 200)]);
+
+    // Reading the rest of t1 removes its unread_at entry; t2 is untouched.
+    send_read(&mut a, &mut b, t1, 300);
+    assert_eq!(b.unread(), 1);
+    assert!(!b.state.unread_at.contains_key(&h1));
+    assert_eq!(b.state.unread_at.get(&h2), Some(&unread(0, &[150])));
+    assert_eq!(b.take_seen().unwrap(), vec![(h1, 300)]);
+}
+
+/// A read for a thread with no tracked times, or an older state with `unread` but no `unread_at`, leaves the
+/// untracked count alone until `mark_read`, which clears both and persists.
+#[test]
+fn sibling_read_keeps_untracked_or_legacy_unread_until_mark_read() {
+    let (mut a, mut b) = sibling_pair();
+    let store = attach_store(&mut b);
+    // State saved by an older build: unread count without unread_at times.
+    b.state.unread = 3;
+    let other = [11; 16];
+    let tracked = [12; 16];
+    let tracked_hex = hex(&tracked);
+    receive_yo(&mut b, &tracked_hex, 500);
+    assert_eq!(b.unread(), 4);
+
+    // Read on a thread with no counted Yos changes nothing in unread.
+    send_read(&mut a, &mut b, other, 999);
+    assert_eq!(b.unread(), 4);
+
+    // Read on the tracked thread removes only its tracked Yo; the legacy 3 stay.
+    send_read(&mut a, &mut b, tracked, 500);
+    assert_eq!(b.unread(), 3);
+    assert!(b.state.unread_at.is_empty());
+
+    // mark_read clears both unread and unread_at and persists.
+    receive_yo(&mut b, &tracked_hex, 600);
+    assert_eq!(b.unread(), 4);
+    assert!(!b.state.unread_at.is_empty());
+    b.mark_read().unwrap();
+    assert_eq!(b.unread(), 0);
+    assert!(b.state.unread_at.is_empty());
+    let saved = store.last().expect("mark_read persisted");
+    assert_eq!(saved.state.unread, 0);
+    assert!(saved.state.unread_at.is_empty());
+
+    // mark_read also persists when unread is already 0 but unread_at is non-empty.
+    let store2 = attach_store(&mut b);
+    b.state.unread_at.insert(tracked_hex, unread(0, &[700]));
+    b.mark_read().unwrap();
+    assert!(b.state.unread_at.is_empty());
+    assert!(store2.last().expect("mark_read persisted leftover unread_at").state.unread_at.is_empty());
+}
+
+/// `mark_seen` on a device without siblings lowers its own badge for that thread and persists, with no outbox entry.
+#[test]
+fn mark_seen_without_siblings_lowers_own_unread_and_persists() {
+    let mut c = phone(1, 1);
+    // Own roster current so refresh_own_roster does not persist on its own.
+    c.state.own_roster_at = (c.clock)().max(1);
+    let store = attach_store(&mut c);
+
+    let t1 = hex(&[10; 16]);
+    let t2 = hex(&[20; 16]);
+    receive_yo(&mut c, &t1, 100);
+    receive_yo(&mut c, &t1, 200);
+    receive_yo(&mut c, &t2, 150);
+    assert_eq!(c.unread(), 3);
+    assert!(store.last().is_none());
+
+    c.mark_seen(&[t1.to_ascii_uppercase()]).unwrap();
+    assert_eq!(c.unread(), 1);
+    assert!(!c.state.unread_at.contains_key(&t1));
+    assert_eq!(c.state.unread_at.get(&t2), Some(&unread(0, &[150])));
+    assert!(c.state.outbox.is_empty());
+    assert!(c.state.seen_through.is_empty(), "seen_through is noted only once a Read goes");
+    let saved = store.last().expect("mark_seen persisted the lowered badge");
+    assert_eq!(saved.state.unread, 1);
+    assert!(!saved.state.unread_at.contains_key(&t1));
+    assert_eq!(saved.state.unread_at.get(&t2), Some(&unread(0, &[150])));
+
+    // Calling mark_seen again for the already-cleared thread does nothing and does not persist again.
+    let store2 = attach_store(&mut c);
+    c.mark_seen(&[t1]).unwrap();
+    assert!(store2.last().is_none());
+    assert_eq!(c.unread(), 1);
+}
+
+/// Past `UNREAD_KEPT` Yos in one thread, `unread_at` keeps the newest `UNREAD_KEPT` times and counts the dropped
+/// ones in `older`: a read that removes no kept time leaves `older` alone, and one that covers any kept time drops
+/// `older` too (so reading through all of them lowers `unread` to 0).
+#[test]
+fn unread_at_counts_older_past_cap_so_a_read_lowers_unread_to_zero() {
+    let (mut a, mut b) = sibling_pair();
+    let extra: u32 = 5;
+    let total = siblings::UNREAD_KEPT as u32 + extra;
+    let peer = [15; 16];
+    let peer_hex = hex(&peer);
+    for i in 1..=total {
+        receive_yo(&mut b, &peer_hex, u64::from(i) * 10);
+    }
+    assert_eq!(b.unread(), total);
+    let kept = &b.state.unread_at[&peer_hex];
+    assert_eq!(kept.older, extra);
+    assert_eq!(kept.at.len(), siblings::UNREAD_KEPT);
+    assert_eq!(kept.at.first(), Some(&(u64::from(extra + 1) * 10)));
+    assert_eq!(kept.at.last(), Some(&(u64::from(total) * 10)));
+
+    // A partial read below every kept time removes nothing and leaves `older` alone.
+    send_read(&mut a, &mut b, peer, u64::from(extra) * 10);
+    assert_eq!(b.unread(), total);
+    assert_eq!(b.state.unread_at[&peer_hex].older, extra);
+    assert_eq!(b.state.unread_at[&peer_hex].at.len(), siblings::UNREAD_KEPT);
+
+    // Reading through all of them drops the kept times and `older` together, lowering unread to 0.
+    send_read(&mut a, &mut b, peer, u64::from(total) * 10);
+    assert_eq!(b.unread(), 0);
+    assert!(!b.state.unread_at.contains_key(&peer_hex));
+
+    // A partial read that removes the smallest kept time also clears `older`, leaving only the newer kept times.
+    let peer2 = [16; 16];
+    let peer2_hex = hex(&peer2);
+    for i in 1..=total {
+        receive_yo(&mut b, &peer2_hex, u64::from(i) * 10);
+    }
+    send_read(&mut a, &mut b, peer2, u64::from(extra + 1) * 10);
+    assert_eq!(b.unread(), siblings::UNREAD_KEPT as u32 - 1);
+    assert_eq!(b.state.unread_at[&peer2_hex].older, 0);
+    assert_eq!(b.state.unread_at[&peer2_hex].at.len(), siblings::UNREAD_KEPT - 1);
+    send_read(&mut a, &mut b, peer2, u64::from(total) * 10);
+    assert_eq!(b.unread(), 0);
+    assert!(!b.state.unread_at.contains_key(&peer2_hex));
+}
+
+/// `unread_at` stays bounded to `UNREAD_THREADS` while `last_in` and `seen_through` stay bounded to `KEPT_THREADS`,
+/// each dropping the thread with the oldest newest time while `unread` keeps the full count.
+#[test]
+fn unread_at_and_seen_through_stay_within_their_thread_bounds() {
+    let mut c = phone(1, 1);
+    let id_of = |i: usize| {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        bytes
+    };
+    let deliver_reads = |c: &mut Client, range: std::ops::RangeInclusive<usize>| {
+        let reads: Vec<Read> =
+            range.map(|i| Read { user: Some(id_of(i)), group: None, through_sent_at: i as u64 * 10 }).collect();
+        for chunk in reads.chunks(oyip::seal::control::MAX_READ) {
+            let plain = Plain { to: None, content: Vec::new().into() };
+            let message = Message {
+                sent_at_ms: 1,
+                group: None,
+                content: Demo::Control(Control::Sync(SyncMessage::Read(chunk.to_vec()))),
+            };
+            c.receive_sibling(plain, message).unwrap();
+        }
+    };
+
+    let unread_count = siblings::UNREAD_THREADS + 2;
+    for i in 1..=unread_count {
+        c.push_event(Event::Message { user: hex(&id_of(i)), sent_at_ms: i as u64 * 10, content: Demo::Ping });
+    }
+    assert_eq!(c.unread(), unread_count as u32);
+    assert_eq!(c.state.unread_at.len(), siblings::UNREAD_THREADS);
+    assert_eq!(c.state.last_in.len(), unread_count);
+    assert!(!c.state.unread_at.contains_key(&hex(&id_of(1))));
+    assert!(!c.state.unread_at.contains_key(&hex(&id_of(2))));
+    assert!(c.state.unread_at.contains_key(&hex(&id_of(3))));
+    assert!(c.state.unread_at.contains_key(&hex(&id_of(unread_count))));
+
+    deliver_reads(&mut c, 1..=unread_count);
+    // Threads 1 and 2 were evicted from unread_at, so reading all threads left those 2 counted.
+    assert_eq!(c.unread(), 2);
+    assert!(c.state.unread_at.is_empty());
+    assert_eq!(c.state.seen_through.len(), unread_count);
+
+    let kept_count = siblings::KEPT_THREADS + 2;
+    for i in (unread_count + 1)..=kept_count {
+        c.note_in(&hex(&id_of(i)), i as u64 * 10);
+    }
+    deliver_reads(&mut c, (unread_count + 1)..=kept_count);
+    assert_eq!(c.state.last_in.len(), siblings::KEPT_THREADS);
+    assert!(!c.state.last_in.contains_key(&hex(&id_of(1))));
+    assert!(!c.state.last_in.contains_key(&hex(&id_of(2))));
+    assert_eq!(c.state.seen_through.len(), siblings::KEPT_THREADS);
+    assert!(!c.state.seen_through.contains_key(&hex(&id_of(1))));
+    assert!(!c.state.seen_through.contains_key(&hex(&id_of(2))));
+    assert_eq!(c.state.seen_through.get(&hex(&id_of(3))), Some(&30));
+    assert_eq!(c.state.seen_through.get(&hex(&id_of(kept_count))), Some(&(kept_count as u64 * 10)));
+}
+
+/// A late Yo with `sent_at <= seen_through` lowers `seen_through` below it, so `mark_seen` on one sibling sends
+/// `Read` again and the other lowers its badge and reports the thread via `take_seen`.
+#[test]
+fn late_yo_lowers_seen_through_so_mark_seen_syncs_read_again() {
+    let (mut a, mut b) = sibling_pair();
+    a.state.own_roster_at = (a.clock)().max(1);
+    let peer = [10; 16];
+    let h = hex(&peer);
+    for at in [100, 200] {
+        receive_yo(&mut a, &h, at);
+        receive_yo(&mut b, &h, at);
+    }
+    assert_eq!(a.unread(), 2);
+    assert_eq!(b.unread(), 2);
+
+    // A marks seen through 200: Read goes to B and clears B's badge.
+    a.mark_seen(std::slice::from_ref(&h)).unwrap();
+    assert_eq!(a.unread(), 0);
+    assert_eq!(a.state.seen_through.get(&h), Some(&200));
+    assert_eq!(a.state.outbox.len(), 1);
+    let slot = b.state.device_number;
+    let item = a.state.outbox.pop_front().unwrap();
+    receive(&mut b, for_device(&item.payloads, slot)).unwrap();
+    assert_eq!(b.unread(), 0);
+    assert_eq!(b.state.seen_through.get(&h), Some(&200));
+    assert_eq!(b.take_seen().unwrap(), vec![(h.clone(), 200)]);
+
+    // A late Yo at 180 arrives on both siblings: both count it and lower seen_through below 180.
+    receive_yo(&mut a, &h, 180);
+    receive_yo(&mut b, &h, 180);
+    assert_eq!(a.unread(), 1);
+    assert_eq!(b.unread(), 1);
+    assert_eq!(a.state.seen_through.get(&h), Some(&179));
+    assert_eq!(b.state.seen_through.get(&h), Some(&179));
+
+    // A marks seen again: since last_in (200) > seen_through (179), Read(200) goes again and clears B's badge and
+    // notifies B's app via take_seen.
+    a.mark_seen(std::slice::from_ref(&h)).unwrap();
+    assert_eq!(a.unread(), 0);
+    assert_eq!(a.state.seen_through.get(&h), Some(&200));
+    assert_eq!(a.state.outbox.len(), 1);
+    let item = a.state.outbox.pop_front().unwrap();
+    receive(&mut b, for_device(&item.payloads, slot)).unwrap();
+    assert_eq!(b.unread(), 0);
+    assert_eq!(b.state.seen_through.get(&h), Some(&200));
+    assert_eq!(b.take_seen().unwrap(), vec![(h.clone(), 200)]);
+
+    // Marking seen again with no further Yo sends nothing.
+    a.mark_seen(&[h]).unwrap();
+    assert!(a.state.outbox.is_empty());
+}
+
+/// Reads waiting for the app (`seen_due`) keep the furthest: a read through less, after a late Yo lowered the
+/// watermark, does not shrink what the app clears when it next asks.
+#[test]
+fn a_waiting_clear_keeps_the_furthest_read() {
+    let (mut a, mut b) = sibling_pair();
+    let peer = [10; 16];
+    let h = hex(&peer);
+    receive_yo(&mut b, &h, 200);
+    send_read(&mut a, &mut b, peer, 200);
+    receive_yo(&mut b, &h, 100);
+    send_read(&mut a, &mut b, peer, 150);
+    assert_eq!(b.take_seen().unwrap(), vec![(h, 200)]);
+    assert_eq!(b.unread(), 0);
 }

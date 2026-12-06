@@ -318,6 +318,18 @@ pub struct Attestation {
     pub next_try_ms: u64,
 }
 
+/// Counted unread Yos of one thread (`State::unread_at`): the newest kept times and how many older ones were
+/// dropped past the per-thread bound.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unread {
+    /// Counted Yos older than every kept time (dropped past `UNREAD_KEPT`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub older: u32,
+    /// Kept Yo times (sent at, ms).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at: Vec<u64>,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State<C> {
     #[serde(default)]
@@ -424,6 +436,9 @@ pub struct State<C> {
     /// Yos received (by the app or the notification service) since the app last showed them: the badge.
     #[serde(default)]
     pub unread: u32,
+    /// The Yos "unread" counts, per thread (sent at, ms), so a read from a sibling takes its own off (spec 3.2).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unread_at: BTreeMap<String, Unread>,
     /// Users (hex) that declare themselves bots, as the hub said when they were last looked up.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub bots: BTreeSet<String>,
@@ -458,8 +473,8 @@ pub struct State<C> {
     pub backup_v3_due: bool,
 }
 
-fn is_zero(n: &u64) -> bool {
-    *n == 0
+fn is_zero<T: PartialEq + Default>(n: &T) -> bool {
+    *n == T::default()
 }
 
 impl<C: AppContent> State<C> {

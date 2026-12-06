@@ -37,6 +37,7 @@ const STATE: &[Part] = &[
     ("received", Whole),
     ("deferred", List),
     ("roster_asked", Map(&[])),
+    ("unread_at", Map(&[])),
     ("contacts", Map(&[("handles", List), ("sent", List), ("decryption_errors", List)])),
     ("hub_groups", Map(&[("members", List), ("endorsements", Map(&[]))])),
     ("storage", One(&[("friends", Map(&[])), ("g", Map(&[])), ("k", Map(&[]))])),
@@ -460,7 +461,7 @@ mod tests {
     type Message<X = C> = crate::Message<X>;
     #[allow(unused_imports)]
     use crate::demo::Demo;
-    use crate::state::{Contact, Outgoing, Slot};
+    use crate::state::{Contact, Outgoing, Slot, Unread};
     #[allow(unused_imports)]
     use oyip::seal::control::Control;
     use serde_json::json;
@@ -677,6 +678,52 @@ mod tests {
         // The contact's new `sent` row.
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(stored(&db), encode(&state, &records));
+    }
+
+    /// `unread_at` splits into one row per thread: it round-trips through the rows, changing one thread writes only
+    /// that thread's row, and removing a thread deletes its row.
+    #[test]
+    fn unread_at_saves_as_one_row_per_thread() {
+        let db = db();
+        let mut state = State::<C>::default();
+        let records = Entries::new();
+        let t1 = crate::state::hex(&[1; 16]);
+        let t2 = crate::state::hex(&[2; 16]);
+        state.unread_at.insert(t1.clone(), Unread { older: 3, at: vec![100, 200] });
+        state.unread_at.insert(t2.clone(), Unread { older: 0, at: vec![150] });
+
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        let stored_rows = stored(&db);
+        assert_eq!(stored_rows, encode(&state, &records));
+        assert!(stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t1.clone())));
+        assert!(stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t2.clone())));
+        let root: Object = parse(&stored_rows[&(ROOT.to_owned(), String::new(), String::new())]).unwrap();
+        assert!(!root.contains_key("unread_at"));
+
+        let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
+        assert_eq!(loaded.unread_at, state.unread_at);
+
+        // Changing one thread writes only that thread's row.
+        state.unread_at.get_mut(&t1).unwrap().at.push(300);
+        let before = db.total_changes();
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), true).unwrap();
+        assert_eq!(db.total_changes() - before, 1);
+        assert_eq!(stored(&db), encode(&state, &records));
+        let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
+        assert_eq!(loaded.unread_at, state.unread_at);
+
+        // Removing a thread deletes only its row.
+        state.unread_at.remove(&t1);
+        let before = db.total_changes();
+        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), true).unwrap();
+        assert_eq!(db.total_changes() - before, 1);
+        let stored_rows = stored(&db);
+        assert_eq!(stored_rows, encode(&state, &records));
+        assert!(!stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t1)));
+        assert!(stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t2)));
+        let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
+        assert_eq!(loaded.unread_at, state.unread_at);
     }
 
     /// `cargo test -p oy-client --release --lib saves_of_a_bot -- --ignored --nocapture`: what one save costs a bot

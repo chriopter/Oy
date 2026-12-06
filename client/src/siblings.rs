@@ -5,8 +5,12 @@
 use super::*;
 use oyip::seal::control::{Read, SyncMessage, MAX_READ};
 
-/// The most threads whose newest message is kept (`last_in`).
-const KEPT_THREADS: usize = 1000;
+/// The most threads kept in `last_in` and `seen_through`.
+pub(super) const KEPT_THREADS: usize = 1000;
+/// Unread Yo times kept per thread (`State::unread_at`), so a sibling's read takes its own off (spec 3.2).
+pub(super) const UNREAD_KEPT: usize = 32;
+/// The most threads kept in `State::unread_at`.
+pub(super) const UNREAD_THREADS: usize = 256;
 /// The most own devices kept as dropped from the roster (`siblings_retired`).
 const KEPT_RETIRED: usize = 64;
 
@@ -84,28 +88,80 @@ impl<C: AppContent> Client<C> {
 
     /// Notes the newest message of a thread (user or group id), for what `mark_seen` names.
     pub(super) fn note_in(&mut self, thread: &str, sent_at_ms: u64) {
-        let at = self.state.last_in.entry(thread.to_owned()).or_default();
-        *at = (*at).max(sent_at_ms);
-        while self.state.last_in.len() > KEPT_THREADS {
-            let Some(oldest) = self.state.last_in.iter().min_by_key(|(_, at)| **at).map(|(t, _)| t.clone()) else {
+        note_thread(&mut self.state.last_in, thread, sent_at_ms);
+    }
+
+    /// Notes a counted unread Yo of `thread` at `at` (sent at, ms), bounded per thread and across threads.
+    pub(super) fn note_unread(&mut self, thread: &str, at: u64) {
+        // A late Yo at or below `seen_through` breaks that watermark: lowering it below `at` lets `mark_seen` send
+        // `Read(last_in)` again (since `last_in > seen_through`) and lets a sibling's repeated `Read` raise it again
+        // into `seen_due` so its notification of the late Yo goes too.
+        if let Some(seen) = self.state.seen_through.get_mut(thread) {
+            if at <= *seen {
+                *seen = at.saturating_sub(1);
+            }
+        }
+        let entry = self.state.unread_at.entry(thread.to_owned()).or_default();
+        entry.at.push(at);
+        while entry.at.len() > UNREAD_KEPT {
+            let Some(oldest) = entry.at.iter().enumerate().min_by_key(|(_, t)| **t).map(|(i, _)| i) else {
                 break;
             };
-            self.state.last_in.remove(&oldest);
+            entry.at.remove(oldest);
+            entry.older = entry.older.saturating_add(1);
+        }
+        // Known limit: a thread dropped past `UNREAD_THREADS` keeps its count in `unread` until `mark_read` (the app's
+        // open), as an older build's count does.
+        while self.state.unread_at.len() > UNREAD_THREADS {
+            let Some(oldest) = self
+                .state
+                .unread_at
+                .iter()
+                .min_by_key(|(_, u)| u.at.iter().copied().max().unwrap_or(0))
+                .map(|(t, _)| t.clone())
+            else {
+                break;
+            };
+            self.state.unread_at.remove(&oldest);
         }
     }
 
-    /// The threads the app showed (user ids, 16 bytes in hex, or group ids, 32): this account's other devices let
-    /// their notifications of them go, through the newest message received here (Signal's `SyncMessage.Read`).
+    /// Drops counted Yos of `thread` through `through` and lowers `unread` by as many; whether any went.
+    fn unread_through(&mut self, thread: &str, through: u64) -> bool {
+        let Some(entry) = self.state.unread_at.get_mut(thread) else {
+            return false;
+        };
+        let before = entry.at.len();
+        entry.at.retain(|&at| at > through);
+        let removed = before - entry.at.len();
+        if removed == 0 {
+            return false;
+        }
+        // Every `older` Yo was dropped below the smallest kept time, so covering any kept time covers them too.
+        let dropped = u32::try_from(removed).unwrap_or(u32::MAX).saturating_add(entry.older);
+        entry.older = 0;
+        if entry.at.is_empty() {
+            self.state.unread_at.remove(thread);
+        }
+        self.state.unread = self.state.unread.saturating_sub(dropped);
+        true
+    }
+
+    /// The threads the app showed (user ids, 16 bytes in hex, or group ids, 32): lowers this device's badge for them
+    /// and tells this account's other devices to let their notifications and badge go, through the newest message
+    /// received here (Signal's `SyncMessage.Read`).
     pub fn mark_seen(&mut self, threads: &[String]) -> Result<()> {
         self.refresh_own_roster()?;
-        // No other device of this account: nothing to tell.
-        if self.state.siblings.is_empty() {
-            return Ok(());
-        }
+        let mut changed = false;
         let mut reads = Vec::new();
         for thread in threads {
             let thread = thread.to_ascii_lowercase();
             let Some(&through) = self.state.last_in.get(&thread) else { continue };
+            changed |= self.unread_through(&thread, through);
+            // No other device of this account: nothing to tell.
+            if self.state.siblings.is_empty() {
+                continue;
+            }
             let id = unhex(&thread).ok_or(Error::Protocol("thread id"))?;
             let (user, group) = match id.len() {
                 16 => (Some(id.try_into().expect("16 bytes")), None),
@@ -117,15 +173,15 @@ impl<C: AppContent> Client<C> {
             }
         }
         if reads.is_empty() {
-            return Ok(());
+            return if changed { self.persist() } else { Ok(()) };
         }
         for reads in reads.chunks(MAX_READ) {
             // Noted as told only once it goes (none goes while every other device is held).
             if !self.queue_sync(SyncMessage::Read(reads.iter().map(|(_, r)| r.clone()).collect()))? {
-                return Ok(());
+                return if changed { self.persist() } else { Ok(()) };
             }
             for (thread, read) in reads {
-                self.state.seen_through.insert(thread.clone(), read.through_sent_at);
+                note_thread(&mut self.state.seen_through, thread, read.through_sent_at);
             }
         }
         self.persist()?;
@@ -165,11 +221,13 @@ impl<C: AppContent> Client<C> {
                     let Some(thread) = read.user.map(|u| hex(&u)).or_else(|| read.group.map(|g| hex(&g))) else {
                         continue;
                     };
-                    let at = self.state.seen_through.entry(thread.clone()).or_default();
-                    if read.through_sent_at > *at {
-                        *at = read.through_sent_at;
-                        // For the app: its notifications of this thread go (`take_seen`).
-                        self.state.seen_due.insert(thread, read.through_sent_at);
+                    self.unread_through(&thread, read.through_sent_at);
+                    if read.through_sent_at > self.state.seen_through.get(&thread).copied().unwrap_or(0) {
+                        note_thread(&mut self.state.seen_through, &thread, read.through_sent_at);
+                        // For the app: its notifications of this thread go (`take_seen`). The furthest one waiting
+                        // stays: a read through less (after a late Yo lowered the watermark) never shrinks it.
+                        let due = self.state.seen_due.entry(thread).or_default();
+                        *due = (*due).max(read.through_sent_at);
                     }
                 }
             }
@@ -181,5 +239,17 @@ impl<C: AppContent> Client<C> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Keeps the newest time per thread, at most `KEPT_THREADS` (dropping the oldest).
+fn note_thread(threads: &mut BTreeMap<String, u64>, thread: &str, at: u64) {
+    let entry = threads.entry(thread.to_owned()).or_default();
+    *entry = (*entry).max(at);
+    while threads.len() > KEPT_THREADS {
+        let Some(oldest) = threads.iter().min_by_key(|(_, at)| **at).map(|(t, _)| t.clone()) else {
+            break;
+        };
+        threads.remove(&oldest);
     }
 }
