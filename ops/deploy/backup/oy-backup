@@ -12,7 +12,7 @@
 #      of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
 #   4. off site too, beside 3 (OY_BACKUP_OFFSITE, an rclone remote path): each photo once (age-encrypted, by its
 #      SHA-256) under <node>/blobs/, then the snapshot without photos under <node>/db/ with the retention of 3; a photo
-#      is deleted there OY_BACKUP_BLOB_GONE_DAYS (7) days after it left the node.
+#      is deleted there OY_BACKUP_BLOB_GONE_DAYS (7) days after it left the node (unless OY_BACKUP_OFFSITE_DELETE=0).
 # Before anything, the free space beside the spool is checked against the last backup's size (OY_BACKUP_MIN_FREE_MB
 # on top, default 2048): a full disk would stop the node, a missed backup does not.
 #
@@ -21,6 +21,7 @@
 #                         remote path, e.g. "storagebox:oy"
 #   OY_BACKUP_OFFSITE     optional: an rclone remote path for the copy off site, e.g. "r2:yo-backups/oy"
 #   OY_BACKUP_BLOB_GONE_DAYS  7
+#   OY_BACKUP_OFFSITE_DELETE  1 (0 under an object lock: never delete off site; let the bucket's lifecycle rule expire)
 #   OY_BACKUP_RECIPIENTS  file of age public keys (default /etc/yo/backup.age-recipients)
 #   RCLONE_CONFIG         rclone's config with the remote's credentials (default /etc/yo/rclone.conf if present)
 #   OY_BACKUP_KEEP_HOURS  24;  OY_BACKUP_KEEP_DAYS  14
@@ -152,6 +153,7 @@ offsite_json=null
 if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
   off="${OY_BACKUP_OFFSITE%/}/$node"
   gone_days=${OY_BACKUP_BLOB_GONE_DAYS:-7}
+  offsite_delete=${OY_BACKUP_OFFSITE_DELETE:-1}
   python3 -I -c '
 import sqlite3, sys
 db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
@@ -191,19 +193,26 @@ for slot, digest in db.execute(
   comm -13 "$work/here.ids" "$work/there.ids" > "$work/gone.ids"
   awk -v now="$now" 'FILENAME == ARGV[1] { since[$1] = $2; next } { print $1, ($1 in since) ? since[$1] : now }' \
     "$gone_state" "$work/gone.ids" > "$work/gone.txt"
-  awk -v cut="$cut" '$2 <= cut { print $1 ".age" }' "$work/gone.txt" > "$work/expired.txt"
-  expired=$(wc -l < "$work/expired.txt")
-  if [ "$expired" -gt 0 ]; then
-    rclone delete --files-from "$work/expired.txt" "$off/blobs"
-    echo "oy-backup: deleted $expired photos off site (gone from the node for $gone_days days)"
+  if [ "$offsite_delete" = "0" ]; then
+    expired=0
+    mv "$work/gone.txt" "$gone_state"
+  else
+    awk -v cut="$cut" '$2 <= cut { print $1 ".age" }' "$work/gone.txt" > "$work/expired.txt"
+    expired=$(wc -l < "$work/expired.txt")
+    if [ "$expired" -gt 0 ]; then
+      rclone delete --files-from "$work/expired.txt" "$off/blobs"
+      echo "oy-backup: deleted $expired photos off site (gone from the node for $gone_days days)"
+    fi
+    awk -v cut="$cut" '$2 > cut' "$work/gone.txt" > "$gone_state.new"
+    mv "$gone_state.new" "$gone_state"
   fi
-  awk -v cut="$cut" '$2 > cut' "$work/gone.txt" > "$gone_state.new"
-  mv "$gone_state.new" "$gone_state"
   # The databases and etc, without the photos (they are above).
   tar -C "$work" -cf - --exclude=snapshot/blobs snapshot etc | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/db-$name"
   dbsize=$(stat -c %s "$work/db-$name")
   upload "$work/db-$name" "$off/db" "$name"
-  retention "$off/db" "$name"
+  if [ "$offsite_delete" != "0" ]; then
+    retention "$off/db" "$name"
+  fi
   rm -f "$work/db-$name"
   offsite_json=$(printf '{"remote":"%s","db":"%s","db_bytes":%s,"photos":%s,"photos_uploaded":%s,"photos_deleted":%s,"photos_gone":%s}' \
     "$off" "$name" "$dbsize" "$(wc -l < "$work/here.ids")" "$uploaded" "$expired" "$(wc -l < "$gone_state")")

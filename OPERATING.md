@@ -542,6 +542,12 @@ oy-deploy backup fetch NODE --offsite --to DIR   # newest db archive (or --name)
                                                   # DIR/snapshot with blobs/, each photo checked against its SHA-256
 ```
 
+**Under an object lock.** A bucket lock (no object deleted or overwritten for so many days, e.g. 35) keeps what a node
+wrote even from that node's own credentials, which can read and write but not change the lock. Set
+`offsite_delete = false` first (`OY_BACKUP_OFFSITE_DELETE=0`): the node then never deletes off site (no db retention
+there, no gone photos; each hourly db archive stays) and the bucket's lifecycle rule does the retention, set longer
+than the lock and than a photo lives on a node (e.g. 42 days); a photo the rule expired while still on the node goes up again at the next run.
+
 A Cloudflare R2 bucket for it: a bucket (location hint EU), a lifecycle rule as a safety net (delete objects under
 `oy/` older than 35 days: longer than a photo lives on a node, 30 days by default, and than the 7-day retention), and
 an R2 API token with Object Read & Write for that bucket only. Its S3 access key id is the token's id, the secret the
@@ -578,7 +584,7 @@ identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: pull chec
 local_dir = "~/oy-backups"                               # the pulled copies, one directory per node id
 # keep_hours = 24, keep_days = 14 (here, or on the remote), keep_server = 2, min_free_gb = 20, calendar = "hourly"
 # rclone_conf = "~/.config/oy-deploy/rclone.conf"        # an rclone remote only: sent to the nodes (root 0600)
-# offsite = "r2:BUCKET/oy"                               # a second copy off site (below); blob_gone_days = 7
+# offsite = "r2:BUCKET/oy"                               # a second copy off site (below); blob_gone_days = 7, offsite_delete = true
 # offsite_conf_command = ["op", "read", "op://Vault/Item/rclone.conf"]   # prints its rclone.conf
 ```
 

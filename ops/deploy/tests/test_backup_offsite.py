@@ -56,9 +56,22 @@ def test_install_sends_the_offsite_credentials_from_the_command_only(tmp_path, c
     assert "# stdin: offsite-rclone-conf (secret from the operator, not shown)" in out
     assert "rm -f /etc/yo/rclone.conf" not in out
     assert "#   OY_BACKUP_OFFSITE='r2:yo-backups/oy'" in out and "#   OY_BACKUP_BLOB_GONE_DAYS=7" in out
+    assert "#   OY_BACKUP_OFFSITE_DELETE=1" in out
     s = config.load(str(path))
     plan = steps.backup_plan(s, s.node("hub-1"))
     assert [st.stdin for st in plan if "rclone.conf" in st.title] == [("secret", steps.OFFSITE_CONF)]
+
+
+def test_offsite_delete_renders_into_backup_env(tmp_path, capsys):
+    (tmp_path / "pub").write_text("age1examplepublickey\n")
+    path = tmp_path / "oy-deploy.toml"
+    path.write_text(CFG.replace("PUB", str(tmp_path / "pub")).replace("KEY", str(tmp_path / "key"))
+                    .replace("OFFSITE", "r2:yo-backups/oy") + "offsite_delete = false\n")
+    s = config.load(str(path))
+    assert s.backup.offsite_delete is False
+    assert "OY_BACKUP_OFFSITE_DELETE=0\n" in s.backup.env(s.node("hub-1"))
+    assert cli.main(["--config", str(path), "backup", "install", "--dry-run"]) == 0
+    assert "#   OY_BACKUP_OFFSITE_DELETE=0" in capsys.readouterr().out
 
 
 def template(tmp_path, photos):
@@ -83,7 +96,7 @@ def template(tmp_path, photos):
     return t
 
 
-def run_node(tmp_path, gone_days=7):
+def run_node(tmp_path, gone_days=7, offsite_delete=None):
     etc = tmp_path / "etc"
     etc.mkdir(exist_ok=True)
     (etc / "murmur.toml").write_text('[node]\nid = "hub-1"\n')
@@ -97,6 +110,8 @@ def run_node(tmp_path, gone_days=7):
            "OY_BACKUP_ENV": "/nonexistent", "OY_BACKUP_REMOTE": f"local:{tmp_path / 'out'}",
            "OY_BACKUP_OFFSITE": f":local:{tmp_path / 'r2'}/oy", "OY_BACKUP_BLOB_GONE_DAYS": str(gone_days),
            "OY_BACKUP_MIN_FREE_MB": "0", "RCLONE_CONFIG": "/dev/null"}
+    if offsite_delete is not None:
+        env["OY_BACKUP_OFFSITE_DELETE"] = "1" if offsite_delete else "0"
     r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
     subprocess.run(["sleep", "1.1"], check=True)  # one name per second
@@ -154,3 +169,32 @@ def test_a_photo_missing_off_site_is_reported_not_invented(tmp_path, capsys):
     # the next backup uploads it again: whatever is missing there (also after the bucket's lifecycle rule) goes up
     again = run_node(tmp_path)["offsite"]
     assert again["photos_uploaded"] == 1 and len(list(blobs.iterdir())) == 2
+
+
+@needs_tools
+def test_offsite_delete_false_keeps_old_db_archives_and_gone_photos(tmp_path):
+    setup(tmp_path)
+    photos = {13: b"a" * 100, 27: b"b" * 120}
+    template(tmp_path, photos)
+    first = run_node(tmp_path, offsite_delete=False)["offsite"]
+    assert (first["photos_uploaded"], first["photos_deleted"]) == (2, 0)
+    db_dir = tmp_path / "r2" / "oy" / "hub-1" / "db"
+    blobs = tmp_path / "r2" / "oy" / "hub-1" / "blobs"
+    old_db = db_dir / "oy-hub-1-20200101T000000Z.tar.zst.age"
+    old_db.write_bytes(b"old")
+    gone_blob = blobs / f"{hashlib.sha256(photos.pop(27)).hexdigest()}.age"
+    template(tmp_path, photos)
+    # Switch off: neither the old db archive nor the gone photo past blob_gone_days is deleted.
+    kept = run_node(tmp_path, gone_days=0, offsite_delete=False)["offsite"]
+    assert (kept["photos_deleted"], kept["photos_gone"]) == (0, 1)
+    assert old_db.exists() and gone_blob.exists() and len(list(blobs.iterdir())) == 2
+    # A photo the bucket's lifecycle rule expired while still on the node still goes up again.
+    still_blob = blobs / f"{hashlib.sha256(photos[13]).hexdigest()}.age"
+    still_blob.unlink()
+    reup = run_node(tmp_path, gone_days=0, offsite_delete=False)["offsite"]
+    assert (reup["photos_uploaded"], reup["photos_deleted"]) == (1, 0)
+    assert old_db.exists() and gone_blob.exists() and still_blob.exists()
+    # Default (switch on): both the old db archive and the gone photo past blob_gone_days are deleted.
+    default = run_node(tmp_path, gone_days=0)["offsite"]
+    assert (default["photos_deleted"], default["photos_gone"]) == (1, 0)
+    assert not old_db.exists() and not gone_blob.exists() and len(list(blobs.iterdir())) == 1
