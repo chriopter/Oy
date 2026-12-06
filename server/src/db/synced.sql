@@ -119,6 +119,15 @@ CREATE TABLE IF NOT EXISTS node_app (
     digest TEXT NOT NULL,
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- What a node's release does that the others may count on, each node its own row, written at its start and every hour
+-- (`member` the Murmur member id it was written by, `at` when): fetch_all, its fetches ask every other node, so no
+-- envelope needs a copy at the device's home (`Db::all_fetch_all`).
+CREATE TABLE IF NOT EXISTS node_feature (
+    node TEXT PRIMARY KEY,
+    member TEXT NOT NULL,
+    fetch_all INTEGER NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_attestation (
     user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
     state TEXT NOT NULL CHECK(state IN ('attested','failed')),

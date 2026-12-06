@@ -26,6 +26,80 @@ pub const INBOX_AT_ONCE: u32 = 4;
 /// fresher than that, every READ_POINT_EVERY, while the leader answers; once it is older (the leader out of reach),
 /// a delivery waits for a read barrier as before, "later" without one.
 pub(crate) const READ_POINT_AGE: Duration = Duration::from_secs(2);
+
+/// What the other members hold of a device's envelopes, as their last ask found it (`Hub::ask_others`): a fetch here
+/// answers with this node's own at once and these beside them, while the next ask goes; kept for `OTHERS_KEEP`, each
+/// handed out once. A device that moved here starts afresh (`Hub::others_forget`): what was kept, and answers of asks
+/// from before, may predate what it did elsewhere.
+#[derive(Default)]
+pub(crate) struct Others {
+    items: std::collections::BTreeMap<u64, (Vec<u8>, u64)>,
+    at: Option<Instant>,
+    asking: bool,
+    /// Bumped by `others_forget`: an ask started before keeps nothing.
+    generation: u64,
+    /// Acknowledged here while an ask was under way, and when: its answer may still have them (read before the
+    /// delete). Kept no longer than such an ask can take.
+    acked: HashMap<u64, Instant>,
+}
+
+impl Others {
+    fn bytes(&self) -> usize {
+        self.items.values().map(|(e, _)| e.len()).sum()
+    }
+}
+
+/// The others' answers of every device, and their envelopes' bytes (at most `OTHERS_BYTES`: beyond, the oldest give
+/// way).
+#[derive(Default)]
+pub(crate) struct OthersCache {
+    devices: HashMap<DeviceId, Others>,
+    bytes: usize,
+}
+
+const OTHERS_KEEP: Duration = Duration::from_secs(5);
+const OTHERS_BYTES: usize = 64 << 20;
+/// How long an ask takes at most (`Store::fetch_elsewhere`, 3 s a member), and some.
+const ASK_MOST: Duration = Duration::from_secs(5);
+
+impl OthersCache {
+    /// Drops what is past use: answers older than `OTHERS_KEEP`, acknowledgements older than any ask under then.
+    fn expire(&mut self) {
+        let mut freed = 0;
+        self.devices.retain(|_, o| {
+            if o.at.is_some_and(|at| at.elapsed() >= OTHERS_KEEP) {
+                freed += o.bytes();
+                o.items.clear();
+            }
+            o.acked.retain(|_, at| at.elapsed() < ASK_MOST);
+            o.asking || !o.items.is_empty() || !o.acked.is_empty()
+        });
+        self.bytes -= freed;
+    }
+
+    /// Room for `bytes` more within `OTHERS_BYTES`, the oldest answers of other devices dropped for it; false when
+    /// even that is not enough (one answer beyond the whole budget).
+    fn room(&mut self, bytes: usize, device: &DeviceId) -> bool {
+        self.expire();
+        let mut oldest: Vec<(Instant, DeviceId)> = self
+            .devices
+            .iter()
+            .filter(|(d, o)| *d != device && !o.items.is_empty())
+            .filter_map(|(d, o)| Some((o.at?, *d)))
+            .collect();
+        oldest.sort();
+        for (_, d) in oldest {
+            if self.bytes + bytes <= OTHERS_BYTES {
+                break;
+            }
+            if let Some(o) = self.devices.get_mut(&d) {
+                self.bytes -= o.bytes();
+                o.items.clear();
+            }
+        }
+        self.bytes + bytes <= OTHERS_BYTES
+    }
+}
 pub(crate) const READ_POINT_EVERY: Duration = Duration::from_secs(1);
 
 /// How long a `split=1` fetch's part is remembered for the `split=2` that follows it at once.
@@ -377,23 +451,148 @@ fn inbox_items(rows: Vec<(u64, Vec<u8>, u64)>) -> Vec<api::InboxItem> {
 /// one answer. Elsewhere a short fetch with `split=1` is answered `206` with this node's part at once, `split=2` with
 /// what the home adds; without it, with both. A long poll answers with this node's part; with none, it asks the home
 /// once, then waits: an envelope for the device comes here and wakes it.
+impl Hub {
+    /// What the others' last ask found of `device` that `here` lacks (none once older than `OTHERS_KEEP`), handed
+    /// out once: taken from what is kept. One handed out and not acknowledged comes again with a later ask.
+    fn others_found(&self, device: &DeviceId, here: &HashSet<u64>) -> Vec<(u64, Vec<u8>, u64)> {
+        let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = &mut *guard;
+        let Some(found) = cache.devices.get_mut(device) else { return Vec::new() };
+        let items = std::mem::take(&mut found.items);
+        cache.bytes -= items.values().map(|(e, _)| e.len()).sum::<usize>();
+        if found.at.is_none_or(|at| at.elapsed() >= OTHERS_KEEP) {
+            return Vec::new();
+        }
+        items.into_iter().filter(|(id, _)| !here.contains(id)).map(|(id, (e, at))| (id, e, at)).collect()
+    }
+
+    /// A device that moved here: what was kept of the others' answers goes, and an ask under way keeps nothing.
+    fn others_forget(&self, device: &DeviceId) {
+        let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = &mut *guard;
+        if let Some(found) = cache.devices.get_mut(device) {
+            cache.bytes -= found.bytes();
+            found.items.clear();
+            found.at = None;
+            found.generation += 1;
+        }
+    }
+
+    /// Asks every other member for `device`'s envelopes, in the background (one ask at a time per device): what they
+    /// hold is ready for the next fetch here, and wakes a long poll waiting for it. One that does not answer is left
+    /// out (`Store::fetch_elsewhere`) and asked again with the next fetch.
+    fn ask_others(self: &Arc<Self>, device: DeviceId) {
+        if self.db.holds_all() {
+            return;
+        }
+        let generation = {
+            let mut cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.expire();
+            let entry = cache.devices.entry(device).or_default();
+            if entry.asking {
+                return;
+            }
+            entry.asking = true;
+            entry.generation
+        };
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let found = hub.db.fetch_elsewhere(&device, MAX_INBOX_FETCH, &HashSet::new()).await;
+            let mut guard = hub.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cache = &mut *guard;
+            let entry = cache.devices.entry(device).or_default();
+            entry.asking = false;
+            let found = match found {
+                Ok(found) if entry.generation == generation => found,
+                Ok(_) => return,
+                Err(error) => {
+                    drop(guard);
+                    eprintln!("oy: asking the others for a device's envelopes: {error}");
+                    return;
+                }
+            };
+            let acked = &entry.acked;
+            let items: std::collections::BTreeMap<u64, (Vec<u8>, u64)> = found
+                .into_iter()
+                .filter(|(id, _, _)| !acked.contains_key(id))
+                .map(|(id, e, at)| (id, (e, at)))
+                .collect();
+            let woken = !items.is_empty();
+            let new = items.values().map(|(e, _)| e.len()).sum::<usize>();
+            let old = entry.bytes();
+            entry.items.clear();
+            cache.bytes -= old;
+            // Room first (it drops what is past use, maybe this very entry, emptied), then this answer.
+            let fits = cache.room(new, &device);
+            let entry = cache.devices.entry(device).or_default();
+            entry.at = Some(Instant::now());
+            if fits {
+                entry.items = items;
+                cache.bytes += new;
+            }
+            drop(guard);
+            if woken {
+                if let Some(notify) = hub.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&device)
+                {
+                    notify.notify_waiters();
+                }
+            }
+        });
+    }
+
+    /// Envelopes `device` acknowledged here: not handed out again from the others' answers, nor from one under way.
+    fn others_acked(&self, device: &DeviceId, ids: &[u64]) {
+        let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = &mut *guard;
+        let Some(found) = cache.devices.get_mut(device) else { return };
+        let now = Instant::now();
+        found.acked.retain(|_, at| at.elapsed() < ASK_MOST);
+        for id in ids {
+            if let Some((e, _)) = found.items.remove(id) {
+                cache.bytes -= e.len();
+            }
+            if found.asking {
+                found.acked.insert(*id, now);
+            }
+        }
+    }
+}
+
 pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, headers: HeaderMap) -> Res<Response> {
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let split = query::<u8>(&uri, "split");
     // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
     // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
     // one answer, as before release-4), this node's part, and the prekeys left.
-    let (fetching, id, mesh, first, mut prekeys_left) = hub
+    let (fetching, id, first, mut prekeys_left, moved_here) = hub
         .blocking(move |hub| -> Res<_> {
             let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
-            let mesh = !hub.db.holds_all(&id)?;
+            // Before this node notes it (`Store::note_inbox`): whether its Yos were going elsewhere until now.
+            let moved_here = !hub.db.inbox_here(&id)?;
             let items = hub.db.fetch_here(&id, MAX_INBOX_FETCH)?;
-            Ok((fetching, id, mesh, items, hub.db.prekeys_left(&id)?))
+            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, moved_here))
         })
         .await??;
+    // A removed or stopping node answers "later", never from a copy that no longer follows.
+    if hub.halted() || hub.db.murm.as_ref().is_some_and(|store| store.handle.leaving()) {
+        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+    }
+    if moved_here {
+        hub.others_forget(&id);
+    }
+    // In a mesh no node holds all of a device's envelopes (`Store::store_envelope`): this node's own at once, with
+    // what the others held at their last ask (`Hub::ask_others`), and the next ask goes in the background.
+    let mesh = !hub.db.holds_all();
     let here = async || hub.blocking(move |hub| hub.db.fetch_here(&id, MAX_INBOX_FETCH)).await?.map_err(Refusal::from);
-    // The others' part, but for `known`; oldest first with `items`, at most a page.
+    let with_found = |mut items: Vec<(u64, Vec<u8>, u64)>| {
+        let known: HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
+        items.extend(hub.others_found(&id, &known));
+        items.sort_by_key(|(id, _, _)| *id);
+        items.truncate(MAX_INBOX_FETCH);
+        items
+    };
+    // The others' part asked and waited for, but for `known` (`split=2`: the client asks for the rest).
     let with_elsewhere = async |mut items: Vec<(u64, Vec<u8>, u64)>, known: HashSet<u64>| -> Res<_> {
         if mesh {
             items.extend(hub.db.fetch_elsewhere(&id, MAX_INBOX_FETCH, &known).await?);
@@ -407,25 +606,40 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     if wait_s == 0 {
         match split {
             Some(1) if mesh => {
+                items = with_found(items);
+                hub.ask_others(id);
                 hub.hand(id, items.iter().map(|(id, _, _)| *id).collect());
                 status = StatusCode::PARTIAL_CONTENT;
             }
-            // All but what `split=1` handed out (this node's part then: one that came here since is in this one).
+            // The rest (`split=2`, or a fetch without split): the device's Yos come here now, so what the others
+            // hold is a few at most: theirs from the last ask, the next one in the background. A device that only
+            // now fetches here had its Yos go elsewhere: the others asked and waited for (each within its timeout).
             _ => {
                 let handed = if split == Some(2) { hub.handed(&id) } else { HashSet::new() };
                 items.retain(|(id, _, _)| !handed.contains(id));
-                let mut known = handed;
-                known.extend(items.iter().map(|(id, _, _)| *id));
-                items = with_elsewhere(items, known).await?;
+                if moved_here {
+                    let mut known = handed;
+                    known.extend(items.iter().map(|(id, _, _)| *id));
+                    items = with_elsewhere(items, known).await?;
+                } else {
+                    let mut known = handed;
+                    known.extend(items.iter().map(|(id, _, _)| *id));
+                    items.extend(hub.others_found(&id, &known));
+                    items.sort_by_key(|(id, _, _)| *id);
+                    items.truncate(MAX_INBOX_FETCH);
+                    hub.ask_others(id);
+                }
             }
         }
-    } else if items.is_empty() {
+    } else {
         let waiter = hub.waiter(id);
         let notified = waiter.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        // Mail that came between the first fetch and `enable` is found here, and the others' part once.
-        items = with_elsewhere(here().await?, HashSet::new()).await?;
+        // Mail that came between the first fetch and `enable` is found here; the others are asked now, and a long
+        // poll with nothing waits for whichever comes first: a Yo here, or what the others hold.
+        items = with_found(if items.is_empty() { here().await? } else { items });
+        hub.ask_others(id);
         if items.is_empty() {
             // A stopping hub answers at once: the client asks again and reaches the next process. So does one that
             // leaves the mesh or whose node stopped (`Hub::halt`): "later", its copy no longer follows the others.
@@ -444,11 +658,12 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             if gone() {
                 return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
             }
-            (items, prekeys_left) = hub
+            let (got, left) = hub
                 .blocking(move |hub| {
                     Ok::<_, rusqlite::Error>((hub.db.fetch_here(&id, MAX_INBOX_FETCH)?, hub.db.prekeys_left(&id)?))
                 })
                 .await??;
+            (items, prekeys_left) = (with_found(got), left);
         }
     }
     let mut response = held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching);
@@ -467,6 +682,7 @@ pub(crate) async fn post_ack(State(hub): Hubs, Auth(device, body): Auth) -> Res<
         return Err(refuse(StatusCode::BAD_REQUEST));
     }
     let (acked, bot) = hub.db.ack(&device.device_id, &request.ids).await?;
+    hub.others_acked(&device.device_id, &request.ids);
     hub.count_acked(&acked, hub.clock_ms(), bot);
     Ok(StatusCode::NO_CONTENT)
 }

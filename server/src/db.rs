@@ -846,6 +846,23 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
         })
 }
 
+/// How long after this node noted a device fetching here it still counts as just moved (`Db::inbox_here`): 30 s;
+/// `YO_TEST_MOVED_MS` the tests' shorter, never set on a hub.
+fn moved_window() -> std::time::Duration {
+    static WINDOW: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let ms = std::env::var("YO_TEST_MOVED_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(30_000);
+        std::time::Duration::from_millis(ms)
+    })
+}
+
+/// `YO_TEST_STALE_INBOX=1`: deliveries keep their envelopes at this hub alone (tests only: a Yo away from where the
+/// device fetches, which a fetch finds by asking the others); never set on a hub.
+fn stale_inbox() -> bool {
+    static STALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STALE.get_or_init(|| std::env::var("YO_TEST_STALE_INBOX").is_ok_and(|v| v == "1"))
+}
+
 impl Db {
     /// WAL, `synchronous = NORMAL`: a power loss may roll back recent commits (SECURITY.md, Hub).
     pub fn open(path: &str) -> rusqlite::Result<Self> {
@@ -1591,16 +1608,13 @@ impl Db {
         except: &[Key],
     ) -> rusqlite::Result<Option<Found>> {
         if let Some(murm) = &self.murm {
-            // Account metadata is read here, after a read barrier: a copy behind the others (a follower lagging,
-            // a leader cut off, a hub back from a split) would answer "not on Yo" for a new account, or the old
-            // owner of a name taken again. Bundle requests read the roster with their claims at the leader, so their
-            // metadata (the account and its name) is read at the hub's read point, at most READ_POINT_AGE old (no
-            // round trip to the leader besides the claim's); "not found" from it waits for a barrier and reads again.
-            let at_read_point = take;
-            match at_read_point {
-                true => murm.fresh_within(crate::mail::READ_POINT_AGE).await?,
-                false => murm.fresh().await?,
-            }
+            // Account metadata is read at the hub's read point, at most READ_POINT_AGE old, as a send reads its
+            // recipient (no round trip to the leader; a bundle request's claims go to the leader anyway). A copy
+            // behind the others would answer "not on Yo" for a new account: "not found" from it waits for a read
+            // barrier and reads again. What it can give that a barrier would not: an account as it was up to
+            // READ_POINT_AGE ago (its devices before one added or removed then, the old owner of a name released and
+            // taken again within it), as a send sees it; the client's session checks the keys it gets as always.
+            murm.fresh_within(crate::mail::READ_POINT_AGE).await?;
             let read = || -> rusqlite::Result<_> {
                 // One snapshot: the account, its devices and its name as of one moment, not across a replacement.
                 let mut conn = self.conn();
@@ -1640,7 +1654,7 @@ impl Db {
                 })
             };
             let mut found = read()?;
-            if found.is_none() && at_read_point {
+            if found.is_none() {
                 murm.fresh().await?;
                 found = read()?;
             }
@@ -2726,6 +2740,9 @@ impl Db {
             let mut outcomes = Vec::with_capacity(items.len());
             {
                 let conn = self.conn();
+                // Two copies (where it is taken, where the device fetches) once every member fetches from all; a
+                // third at the device's home while one of a release before is in the mesh.
+                let two_copies = self.all_fetch_all(&conn)?;
                 let mut counts = std::collections::HashMap::<DeviceId, u32>::new();
                 for (index, item) in items.iter().enumerate() {
                     let mut prepare = || -> rusqlite::Result<Delivered> {
@@ -2774,11 +2791,19 @@ impl Db {
                                 index,
                                 device.device_id,
                                 murm.next_id(&conn)?,
-                                (
-                                    from_node.clone(),
-                                    murm.inbox_node(&device.device_id, &conn)?,
-                                    murm.home(&device.device_id, &conn)?,
-                                ),
+                                {
+                                    // YO_TEST_STALE_INBOX=1 (tests only, never on a hub): as a delivery reading where
+                                    // the device fetches wrong, its only copy here.
+                                    let inbox = match stale_inbox() {
+                                        true => from_node.clone(),
+                                        false => murm.inbox_node(&device.device_id, &conn)?,
+                                    };
+                                    let mut holders = vec![from_node.clone(), inbox];
+                                    if !two_copies {
+                                        holders.push(murm.home(&device.device_id, &conn)?);
+                                    }
+                                    holders
+                                },
                                 envelope,
                             );
                             pending.push(row);
@@ -2792,8 +2817,8 @@ impl Db {
                     outcomes.push(prepare().unwrap_or_else(Delivered::Failed));
                 }
             }
-            let writes = to_put.into_iter().map(|(index, device, id, (from, inbox, to), envelope)| async move {
-                (index, id, murm.store_envelope(id, &device, (&from, &inbox, &to), now, envelope).await)
+            let writes = to_put.into_iter().map(|(index, device, id, holders, envelope)| async move {
+                (index, id, murm.store_envelope(id, &device, &holders, now, envelope).await)
             });
             let mut stored = Vec::new();
             let mut failed = false;
@@ -2861,13 +2886,25 @@ impl Db {
         Ok(items)
     }
 
-    /// Whether this hub's own envelopes of the device are all of them: a standalone hub, or the device's home in a
-    /// mesh (its home holds every one, `Store::store_envelope`).
-    pub fn holds_all(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+    /// Whether the device's Yos come here: its fetch node is this one (`Store::inbox_node`) and was before the last
+    /// 30 s (not just noted by this node, `Store::note_inbox`: what came before is elsewhere); a standalone hub's
+    /// always.
+    pub fn inbox_here(&self, device: &DeviceId) -> rusqlite::Result<bool> {
         match &self.murm {
-            Some(murm) => Ok(murm.home(device, &self.conn())? == murm.node_id()),
+            Some(murm) => {
+                let noted =
+                    murm.inbox_noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(device).copied();
+                Ok(murm.inbox_node(device, &self.conn())? == murm.node_id()
+                    && noted.is_none_or(|at| at.elapsed() >= moved_window()))
+            }
             None => Ok(true),
         }
+    }
+
+    /// Whether this hub's own envelopes are all of a device's: a standalone hub's. In a mesh no node holds them all
+    /// (`Store::store_envelope`: where it was taken and where the device fetched then).
+    pub fn holds_all(&self) -> bool {
+        self.murm.is_none()
     }
 
     /// The device's envelopes this hub holds itself, oldest first (`Store::fetch_here`); the standalone hub's all.
@@ -2892,10 +2929,7 @@ impl Db {
         here: &std::collections::HashSet<u64>,
     ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
         match &self.murm {
-            Some(murm) => {
-                let home = murm.home(device, &self.conn())?;
-                murm.fetch_elsewhere(device, most, here, &home).await
-            }
+            Some(murm) => murm.fetch_elsewhere(device, most, here).await,
             None => Ok(Vec::new()),
         }
     }
@@ -3036,7 +3070,43 @@ impl Db {
             params![m.node_id(), names.join(","), digest, crate::now_ms() as i64],
         )?;
         m.wait(m.execute(stmt))?;
+        self.note_features()
+    }
+
+    /// This release's fetches ask every other node (`node_feature`): written at the start and every hour, by this
+    /// member. Once every member's row is its own and recent, envelopes go without a home copy.
+    pub fn note_features(&self) -> rusqlite::Result<()> {
+        let Some(m) = &self.murm else { return Ok(()) };
+        // YO_TEST_OLD_FETCH=1 (tests only, never on a hub): as a node of a release before, it does not say so.
+        if std::env::var("YO_TEST_OLD_FETCH").is_ok_and(|v| v == "1") {
+            return Ok(());
+        }
+        let member = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
+        let Some(member) = member else { return Ok(()) };
+        let feature = statement(
+            "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES (?1, ?2, 1, ?3)",
+            params![m.node_id(), member, crate::now_ms() as i64],
+        )?;
+        m.wait(m.execute(feature))?;
         Ok(())
+    }
+
+    /// Whether every member's fetches ask every other node (`node_feature`): a row of this member (not of one that
+    /// had its name before) at most 3 hours old (a node started again on a release before stops counting by then).
+    /// Then no envelope needs a copy at the device's home; while one of a release before is in the mesh (a rolling
+    /// update), it does.
+    fn all_fetch_all(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        let Some(m) = &self.murm else { return Ok(true) };
+        let since = crate::now_ms().saturating_sub(3 * 3_600_000) as i64;
+        let mut stmt = conn.prepare_cached(
+            "SELECT 1 FROM node_feature WHERE node = ?1 AND member = ?2 AND fetch_all = 1 AND at >= ?3",
+        )?;
+        for member in m.handle.members().into_iter().filter(|x| !x.retired) {
+            if !stmt.exists(params![member.name, member.id.to_string(), since])? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether another node of the mesh serves an app this one does not know (its configuration newer).

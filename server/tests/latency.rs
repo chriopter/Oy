@@ -1174,6 +1174,85 @@ async fn session_costs(voters: u64) {
     eprintln!("{:<40} | {}", "lookup with prekeys (a claim)", row(&lookup));
 }
 
+/// A quantile of some times (the q-th of them, sorted).
+fn quantile(times: &[Duration], q: f64) -> Duration {
+    let mut sorted = times.to_vec();
+    sorted.sort();
+    sorted[((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len()) - 1]
+}
+
+/// At each hub, by a user who signed up at hub-1: a lookup without prekeys (a found account); the app's short fetch
+/// (`split=1`, then `split=2`) of an empty inbox once it has fetched there a while; and its first such fetch right
+/// after moving there, with a Yo waiting at the hub it fetched at before (held there alone: taken there, for there):
+/// how long until that Yo is in its hand. p50 and p90 of 20 (the first: of 5 moves).
+async fn lookup_and_fetch(voters: u64) {
+    let mesh = Mesh::start(voters).await;
+    let urls = &mesh.urls;
+    let roles = mesh
+        .wait_roles("roles", 60, |r| {
+            r.iter().filter(|r| *r == "leader").count() == 1 && !r.iter().any(|r| r.is_empty())
+        })
+        .await;
+    let pid = std::process::id() % 10000;
+    let (phone, _) = Phone::register(&urls[0], &format!("lf{pid}")).await;
+    let (target, _) = Phone::register(&urls[0], &format!("lt{pid}")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let body = oyip::encode(&api::Lookup { handle: Handle::user(&target.user), flags: 0, except: Vec::new() });
+    let (mut lookups, mut fetches, mut moved) = (vec![], vec![], vec![]);
+    let n = urls.len();
+    for (i, url) in urls.iter().enumerate() {
+        let mut took = vec![];
+        for _ in 0..20 {
+            let (status, t, _) = timed(phone.signed(url, reqwest::Method::POST, api::LOOKUP, body.clone())).await;
+            assert_eq!(status, 200);
+            took.push(t);
+        }
+        lookups.push(took);
+        // Moves: from the hub before this one to this one, a Yo waiting there each time.
+        let before = &urls[(i + n - 1) % n];
+        let mut took = vec![];
+        for _ in 0..5 {
+            phone.fetch_split(before).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(31)).await;
+            let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(send(before, &phone, marker).await.0, 202);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let started = Instant::now();
+            let (_, _, first, rest) = phone.fetch_split(url).await.unwrap();
+            let all: Vec<(u64, u64)> = first.into_iter().chain(rest).collect();
+            assert!(all.iter().any(|(_, m)| *m == marker), "the Yo from before the move is in the first fetch");
+            took.push(started.elapsed());
+            phone.ack(url, all.iter().map(|(id, _)| *id).collect()).await;
+        }
+        moved.push(took);
+        tokio::time::sleep(Duration::from_secs(31)).await;
+        let mut took = vec![];
+        for _ in 0..20 {
+            let (_, total, first, rest) = phone.fetch_split(url).await.unwrap();
+            assert!(first.is_empty() && rest.is_empty());
+            took.push(total);
+        }
+        fetches.push(took);
+    }
+    let cells = |all: &[Vec<Duration>]| {
+        all.iter()
+            .map(|t| format!("{:>4} / {:>4} ms", ms(quantile(t, 0.5)), ms(quantile(t, 0.9))))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    eprintln!("\n== voters = {voters}, roles {roles:?}: p50 / p90\n{:<44} | {}", "", names());
+    eprintln!("{:<44} | {}", "lookup without prekeys (found), 20", cells(&lookups));
+    eprintln!("{:<44} | {}", "fetch (split 1+2), empty, fetching there, 20", cells(&fetches));
+    eprintln!("{:<44} | {}", "first fetch after moving here, Yo away, 5", cells(&moved));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn lookup_and_fetch_three_voters() {
+    if netem() {
+        lookup_and_fetch(3).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn session_costs_three_voters() {
     if netem() {

@@ -257,6 +257,8 @@ pub struct Hub {
     pushes: Mutex<mail::Pushes>,
     /// Long polls waiting for mail, by device.
     waiting: Mutex<HashMap<DeviceId, Arc<Notify>>>,
+    /// What the other members hold of devices' envelopes, per device, from the last ask (`mail::Others`).
+    others: Mutex<mail::OthersCache>,
     /// What each device's last `split=1` fetch handed out, and when: its `split=2` leaves those out (`mail::Handed`).
     handed: Mutex<HashMap<DeviceId, (std::time::Instant, std::collections::HashSet<u64>)>>,
     /// Inbox requests under way, by device (`INBOX_AT_ONCE`).
@@ -379,6 +381,7 @@ impl Hub {
             halted: std::sync::OnceLock::new(),
             pushes: Mutex::default(),
             waiting: Mutex::default(),
+            others: Mutex::default(),
             handed: Mutex::default(),
             fetching: Arc::default(),
             name_rules: names::Cache::default(),
@@ -731,6 +734,12 @@ impl Hub {
                 }
             }
             if minutes.is_multiple_of(60) {
+                // This release's features, again every hour (`node_feature`: one that stops writing stops counting).
+                if minutes > 0 {
+                    if let Ok(Err(error)) = self.blocking(|hub| hub.db.note_features()).await {
+                        eprintln!("oy: node features: {error}");
+                    }
+                }
                 self.limiter.forget_idle(DAY);
                 for app in self.apps().iter() {
                     app.requests.forget_full(self.clock_ms());

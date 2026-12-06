@@ -22,6 +22,23 @@ on Oy.
 - 🧅 **Hidden from the proxy:** each request is encrypted once more, to the server itself (Oblivious HTTP), so
   Cloudflare in front sees only the IP, the time and the size.
 
+## Messages follow the reader
+
+```
+  sender ──▶ node A ──────── copy ────────▶ node B ◀── reader fetches here
+             (keeps one)                    (keeps one)
+
+  fetch at B:  B's own messages ─────────────────────▶ answer, at once
+               ask all other nodes in parallel ──────▶ the same long poll, or the next fetch
+```
+
+A message is kept on two nodes: where it was sent, and where its reader last fetched. So it is usually already
+waiting where the reader asks. A fetch answers at once with what its node holds and gathers the rest from the other
+nodes in parallel: fast and complete, with no fixed home node, from three nodes to many. A node that is down does not
+hold up the usual fetch: its messages come with a later one (only a reader who has just moved to another node waits
+for the others, up to 3 s). Measured on a three-node test mesh with the round trips of
+Frankfurt, Chicago and Tokyo: NUMBERS.
+
 ## How a message travels
 
 <p align="center"><img src="dev/img/journey.svg?v=6" width="640" alt="A message goes from Alice's phone through Cloudflare and the mesh of nodes to Bob's phone. It is end-to-end encrypted: readable only on the two phones."></p>

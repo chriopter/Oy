@@ -38,6 +38,11 @@ struct MurmCluster {
     quiet: Option<usize>,
     /// The vault on (`YO_VAULT=1`): link v2 (spec 2.5).
     vault: bool,
+    /// One hub (hub-2) keeping the envelopes it takes to itself (`YO_TEST_STALE_INBOX`): a Yo away from where the
+    /// device fetches.
+    fetch_fast: bool,
+    /// hub-2 as a node of a release before that fetches from the home only (`YO_TEST_OLD_FETCH`).
+    old_fetch: bool,
 }
 
 impl Drop for MurmCluster {
@@ -98,7 +103,24 @@ impl MurmCluster {
         Self::start_full(false, false, true, None, false).await
     }
 
+    /// `start` with `fetch_fast`.
+    async fn start_fetch_fast() -> Self {
+        Self::start_inner(false, false, false, None, false, true, false).await
+    }
+
     async fn start_full(add_devices: bool, attest: bool, counting: bool, quiet: Option<usize>, vault: bool) -> Self {
+        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false).await
+    }
+
+    async fn start_inner(
+        add_devices: bool,
+        attest: bool,
+        counting: bool,
+        quiet: Option<usize>,
+        vault: bool,
+        fetch_fast: bool,
+        old_fetch: bool,
+    ) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -108,8 +130,19 @@ impl MurmCluster {
         let keys = root.join("keys");
         assert!(Command::new(bin).env_clear().arg("test-keys").arg(&keys).status().unwrap().success());
         let mesh = format!("test-{}-{seq}", std::process::id());
-        let mut cluster =
-            Self { root: root.clone(), hubs: vec![], urls: vec![], add_devices, mesh, attest, counting, quiet, vault };
+        let mut cluster = Self {
+            root: root.clone(),
+            hubs: vec![],
+            urls: vec![],
+            add_devices,
+            mesh,
+            attest,
+            counting,
+            quiet,
+            vault,
+            fetch_fast,
+            old_fetch,
+        };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
@@ -225,6 +258,15 @@ impl MurmCluster {
         }
         if self.vault {
             cmd.env("YO_VAULT", "1");
+        }
+        if self.old_fetch && i == 2 {
+            cmd.env("YO_TEST_OLD_FETCH", "1");
+        }
+        if self.fetch_fast {
+            cmd.env("YO_TEST_MOVED_MS", "1000");
+            if i == 2 {
+                cmd.env("YO_TEST_STALE_INBOX", "1");
+            }
         }
         match launch {
             Launch::New => {
@@ -594,7 +636,8 @@ impl Phone {
 
     async fn inbox(&self, url: &str, wait: u64) -> api::Inbox {
         let resp = self.signed(url, reqwest::Method::GET, &api::inbox_path(wait), vec![]).await;
-        assert_eq!(resp.status(), 200);
+        let status = resp.status();
+        assert_eq!(status, 200, "{}", resp.text().await.unwrap_or_default());
         oyip::decode(&resp.bytes().await.unwrap()).unwrap()
     }
 
@@ -1912,7 +1955,7 @@ async fn the_certificate_and_a_claims_account_read_do_not_wait_for_the_leader() 
 
 /// A device fetches at the hub it reaches (release-4): that hub answers a short fetch with `split=1` at once with
 /// what it holds (`206`), and `split=2` with what the others add, never one twice. Once the device has fetched
-/// there, its envelopes get a copy there too (and still at its home, which a hub of release-3 reads): a Yo sent
+/// there, its envelopes are kept there and where they were taken (two copies, no longer at its home): a Yo sent
 /// through another hub is in the first answer. An ACK there removes every copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_fetches_where_it_is_and_its_yos_come_there() {
@@ -1928,7 +1971,8 @@ async fn a_device_fetches_where_it_is_and_its_yos_come_there() {
         })
     })
     .await;
-    // Before it fetched at `near`: a Yo at the sender and its home only; a short fetch at `near` has it in `split=2`.
+    // Before it fetched at `near`: a Yo at the sender and its home (where it fetched so far) only; a short fetch at
+    // `near`, where it only now fetches, has it in `split=2` (the others asked and waited for).
     Phone::deliver_to(&cluster.urls[sender], &phone, 0x41).await;
     let split = async |n: u8| {
         let path = format!("{}&split={n}", api::inbox_path(0));
@@ -1958,13 +2002,13 @@ async fn a_device_fetches_where_it_is_and_its_yos_come_there() {
     })
     .await;
     Phone::deliver_to(&cluster.urls[sender], &phone, 0x42).await;
-    wait_for("its copies at the sender, near and home", Duration::from_secs(10), || {
-        (0..3).all(|i| {
-            let db = cluster.db(i, "stray");
-            db.query_row("SELECT count(*) FROM message WHERE device=?1", [&hex], |r| r.get::<_, i64>(0)).unwrap() == 1
-        })
-    })
-    .await;
+    let copies = |i: usize| {
+        let db = cluster.db(i, "stray");
+        db.query_row("SELECT count(*) FROM message WHERE device=?1", [&hex], |r| r.get::<_, i64>(0)).unwrap()
+    };
+    wait_for("its copies at the sender and near", Duration::from_secs(10), || copies(sender) == 1 && copies(near) == 1)
+        .await;
+    assert_eq!(copies(home), 0, "two copies: not at its home any more");
     let (first, local) = split(1).await;
     let (_, rest) = split(2).await;
     assert_eq!((first, local.iter().map(|(_, m)| *m).collect::<Vec<_>>(), rest), (206, vec![0x42], vec![]));
@@ -2718,4 +2762,135 @@ async fn operator_grant_promotes_a_learner_and_swaps_a_voter_keeping_three_voter
         })
         .await;
     }
+}
+
+/// Where a device fetches, as the mesh has it (`account_device.inbox_node`, at hub `i`).
+fn fetches_at(cluster: &MurmCluster, i: usize, phone: &Phone) -> String {
+    cluster
+        .db(i, "app")
+        .query_row(
+            "SELECT coalesce(inbox_node, home_node) FROM account_device WHERE lower(hex(id))=?1",
+            [hex(&phone.device)],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Messages follow the reader: a Yo is kept where it was taken and where its device last fetched; a fetch answers
+/// with what its node holds at once and gathers the rest from the others in the background. A Yo held only by a far
+/// node (hub-2 keeps what it takes) comes with the next fetch, once, acknowledged there and gone everywhere; one held
+/// here and there comes once; a node that does not answer holds nothing up, and its Yo comes once it is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_on_a_far_node_comes_with_the_next_fetch_once_and_a_node_down_holds_nothing_up() {
+    let cluster = MurmCluster::start_fetch_fast().await;
+    let (signup, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
+    let phone = Phone::register_with_prekeys(signup, "faye", [80; 16], 1).await;
+    let device = hex(&phone.device);
+    assert!(phone.inbox(here, 0).await.items.is_empty());
+    wait_for("the device fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1")
+        .await;
+    // Just moved there (a second here): its fetches wait for the others; then they answer with what is here at once.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();
+
+    // Taken at hub-0: kept there and at hub-1, where the device fetches; fetched there at once, once.
+    Phone::deliver_to(signup, &phone, 0x80).await;
+    wait_for("its copy at hub-1", Duration::from_secs(10), || copies(1) == 1).await;
+    assert_eq!(copies(2), 0, "two copies: where it was taken and where the device fetches");
+    for _ in 0..2 {
+        let got = phone.inbox(here, 0).await.items;
+        assert_eq!(got.len(), 1, "here and in the others' answer: once");
+    }
+    let got = phone.inbox(here, 0).await.items;
+    phone.ack(here, got.iter().map(|i| i.id).collect()).await;
+    wait_for("acknowledged, gone everywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &device) == 0)
+        .await;
+
+    // Only at hub-2: the next fetch at hub-1 has it (the one before asked the others), once.
+    Phone::deliver_to(far, &phone, 0x81).await;
+    assert_eq!((copies(1), copies(2)), (0, 1));
+    let started = std::time::Instant::now();
+    let mut got = phone.inbox(here, 0).await.items;
+    while got.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "the next fetches have it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        got = phone.inbox(here, 0).await.items;
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].envelope.as_slice()[1], 0x81);
+    // Not acknowledged yet: it may come again (from the next answer of the others), never twice in one.
+    let again = phone.inbox(here, 0).await.items;
+    assert!(again.len() <= 1 && again.iter().all(|i| i.id == got[0].id), "not twice");
+    phone.ack(here, got.iter().map(|i| i.id).collect()).await;
+    wait_for("acknowledged at hub-1, gone at hub-2", Duration::from_secs(10), || copies(2) == 0).await;
+    assert!(phone.inbox(here, 0).await.items.is_empty(), "not again");
+
+    // A long poll at hub-1 with nothing here: what the others hold wakes it.
+    Phone::deliver_to(far, &phone, 0x82).await;
+    let started = std::time::Instant::now();
+    let got = phone.inbox(here, 10).await.items;
+    assert_eq!(got.len(), 1, "the long poll has it");
+    assert!(started.elapsed() < Duration::from_secs(5), "at once, not at its end: {:?}", started.elapsed());
+    phone.ack(here, got.iter().map(|i| i.id).collect()).await;
+
+    // hub-2 stopped: a fetch at hub-1 answers at once with what is here; hub-2's Yo comes once it is back.
+    Phone::deliver_to(far, &phone, 0x83).await;
+    cluster.signal(2, "-STOP");
+    let started = std::time::Instant::now();
+    // (hub-2 may have answered an ask just before it stopped: then its Yo is here already; nothing else is.)
+    for _ in 0..2 {
+        let got: Vec<u8> = phone.inbox(here, 0).await.items.iter().map(|i| i.envelope.as_slice()[1]).collect();
+        assert!(got.is_empty() || got == [0x83], "{got:?}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(2), "never held up by a node down: {:?}", started.elapsed());
+    cluster.signal(2, "-CONT");
+    let started = std::time::Instant::now();
+    let mut got = vec![];
+    while got.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(10), "back: the next fetches have it");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        got = phone.inbox(here, 0).await.items;
+    }
+    assert_eq!(got[0].envelope.as_slice()[1], 0x83);
+}
+
+/// The device's fetch node follows it: new Yos land where it fetches now. One that alternates writes at most once per
+/// node in `INBOX_NOTE_EVERY`: back at hub-1 within it, the mesh still has hub-2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_fetch_node_follows_the_device_and_a_flapping_one_writes_little() {
+    let cluster = MurmCluster::start(false).await;
+    let urls = &cluster.urls;
+    let phone = Phone::register_with_prekeys(&urls[0], "gus", [81; 16], 1).await;
+    let device = hex(&phone.device);
+    assert_eq!(fetches_at(&cluster, 0, &phone), "hub-0", "at first where it signed up");
+    phone.inbox(&urls[1], 0).await;
+    wait_for("hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1").await;
+    phone.inbox(&urls[2], 0).await;
+    wait_for("then hub-2", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-2").await;
+    Phone::deliver_to(&urls[0], &phone, 0x90).await;
+    let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();
+    wait_for("a copy where it fetches now", Duration::from_secs(10), || copies(2) == 1).await;
+    assert_eq!((copies(0), copies(1)), (1, 0), "where it was taken, not where it fetched before");
+    // Back at hub-1 within 5 minutes of hub-1's note: not written again.
+    phone.inbox(&urls[1], 0).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(fetches_at(&cluster, 0, &phone), "hub-2", "a flapping device: one write per node in 5 minutes");
+}
+
+/// A rolling update: while a member of a release before is in the mesh (its fetches ask the device's home only), a
+/// Yo keeps a copy at the device's home too (`node_feature`); with every member new, two copies (see
+/// `a_device_fetches_where_it_is_and_its_yos_come_there`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_keeps_its_home_copy_while_a_node_of_a_release_before_is_in_the_mesh() {
+    let cluster = MurmCluster::start_inner(false, false, false, None, false, false, true).await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "hal", [82; 16], 1).await;
+    let device = hex(&phone.device);
+    phone.inbox(&cluster.urls[1], 0).await;
+    wait_for("it fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1").await;
+    let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();
+    Phone::deliver_to(&cluster.urls[2], &phone, 0xa0).await;
+    wait_for("taken at hub-2, at hub-1 where it fetches, and at its home hub-0", Duration::from_secs(10), || {
+        (copies(0), copies(1), copies(2)) == (1, 1, 1)
+    })
+    .await;
 }
