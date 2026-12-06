@@ -320,9 +320,14 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 
 | What | Where |
 |---|---|
-
-[lines 316-323 of 688 cut (2 KB); full output saved to /home/christopher/.local/share/opencode/shell/97da3002f6e968f755bfd2253a635ad44f462df4/sh_24d4e3083001TACcEOi7Sv16mp.out]
-
+| the page's files (`admin.py`, `users.py`, `envs.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
+| its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
+| `/etc/oy-admin/admin.toml` (no secrets; directory `0750 root:yo-admin`, file `0640`: the page's user reads it, nothing in a service's ETC) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, admin token variable, data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
+| `ETC/admin-tokens.env` (root, 0600) | each hub's `YO_ADMIN_TOKEN`, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>`; run `admin` again after a token changes |
+| drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
+| `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
+| `oy-node-stats-NAME.service`, on **every** member of a service with `node_stats_port` | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/NAME/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: the service's public health URL (`[ingress]` hostname) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
+| `oy-node-stats-NAME.socket`, on every other member | `GET /node.json` and `GET /stray.json` on the node's mesh address, port `node_stats_port`, admitting the admin's server only; the page fetches `node.json` at most every 30 s for the Mesh card's per-node section |
 
 Each hub counts what it takes in its own local tables (a Yo where it was taken, its ack where the device fetched it,
 media, requests, push results, the apps' crash and error reports) and, from release-7 on, adds them to the mesh's
@@ -666,6 +671,18 @@ every backup taken under load restores too.
 cargo build -p oy-hub --bin oy
 python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/debug/yo murmur.toml \
   ops/deploy/backup/oy-backup DIR_WITH_AGE_AND_RCLONE
+```
+
+`dev/backup/restore-test.py`: restores a real backup (run e.g. weekly on the newest pulled or fetched backup) into a
+fresh local mesh on `127.0.0.1` (`age` + `zstd` + `tar`, `oy backup export`, `oy migrate` into `hub-1`, then the
+other `--nodes` join through a throwaway operator key), waits until every node has caught up, checks that
+every table a restore carries is on every node with the snapshot's rows (row by row, every column; the joined nodes
+compared with the first once all are stopped), stops the nodes, and deletes the work directory unless `--keep` (it
+holds the decrypted data and the hub's keys; only the key files are used: no push, nothing leaves the machine).
+
+```sh
+python3 -I dev/backup/restore-test.py BACKUP.tar.zst.age ~/.config/oy-deploy/backup-key.txt \
+  target/release/oy ~/oy-restore-test
 ```
 
 ## Go-live rehearsal: Yo's hub into an Oy mesh

@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Restore a real backup into a fresh local mesh and check it.
+
+Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [--keep]
+  Decrypts BACKUP.tar.zst.age into WORKDIR (0700; refused if non-empty), exports the snapshot, migrates it into a new
+  first node ("hub-1") on 127.0.0.1 with a throwaway operator key, checks the migrated app.db against the snapshot
+  (every restored table, row by row, every column; device activity aside),
+  starts hub-1, joins N-1 more nodes, waits until caught up, checks GET /.well-known/yo-hub (200) on each, stops all
+  nodes, and compares every joined node's app.db with hub-1 row by row on every restored table.
+  Uses only the backup's key files — never oy.env, hub.toml, or push/admin/peer credentials: a test node sends no push
+  and talks to no other server.
+  Always stops the nodes and deletes WORKDIR unless --keep. Run with python3 -I.
+  Prints one line per check and a JSON summary at the end; exit 1 on the first failure."""
+
+import argparse
+from contextlib import closing
+import json
+import os
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+CORE_TABLES = ("account", "account_name", "grp", "account_device")
+# Keep in step with server/src/backup.rs NOT_RESTORED.
+NOT_RESTORED = frozenset({
+    "attest_challenge", "device_link", "account_admit", "account_cleanup", "node_app",
+    "stat_mesh", "stat_mesh_day", "stat_mesh_minute", "stat_hist", "stat_hist_day", "mesh_diag_backfill",
+})
+# Export merges device activity from local.db, and migrate rewrites home_node; inbox_node is per-mesh routing.
+DEVICE_SKIP_COLS = frozenset({"home_node", "inbox_node", "last_seen_at", "ohttp_at", "app", "version"})
+MESH = "restore-test"
+PATH = os.environ.get("PATH", "/usr/bin")
+SUMMARY = {"checks": 0}
+
+
+def step(text):
+    print(f"== {text}", flush=True)
+
+
+def check(ok, what):
+    SUMMARY["checks"] += 1
+    if not ok:
+        print(f"FAILED: {what}", flush=True)
+        sys.exit(1)
+    print(f"   ok: {what}", flush=True)
+
+
+def port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def run(cmd, env=None, cwd=None, ok=True):
+    r = subprocess.run([str(c) for c in cmd], env=env, cwd=cwd, capture_output=True, text=True)
+    if ok and r.returncode != 0:
+        print(f"command failed ({r.returncode}): {cmd}\n{r.stdout}\n{r.stderr}", flush=True)
+        sys.exit(1)
+    return r
+
+
+def wait_http(url, proc=None, timeout=120):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if proc is not None and proc.poll() is not None:
+            return False
+        try:
+            urllib.request.urlopen(url, timeout=2).read()
+            return True
+        except Exception:
+            time.sleep(0.2)
+    return False
+
+
+def http_status(url):
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception as e:
+        return str(e)
+
+
+def decrypt_unpack(backup, identity, dest):
+    """age -d -i IDENTITY BACKUP | zstd -d -q | tar -x -C dest, without a shell."""
+    p_age = subprocess.Popen(["age", "-d", "-i", str(identity), str(backup)],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_zstd = subprocess.Popen(["zstd", "-d", "-q"], stdin=p_age.stdout,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_tar = subprocess.Popen(["tar", "-x", "-C", str(dest)], stdin=p_zstd.stdout,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p_age.stdout.close()
+    p_zstd.stdout.close()
+    _, tar_err = p_tar.communicate()
+    _, zstd_err = p_zstd.communicate()
+    _, age_err = p_age.communicate()
+    ok = p_age.returncode == 0 and p_zstd.returncode == 0 and p_tar.returncode == 0
+    err = " ".join(e.decode(errors="replace").strip() for e in (age_err, zstd_err, tar_err) if e.strip())
+    return ok, err
+
+
+def open_ro(db):
+    return sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
+
+
+def table_counts(con, skip=()):
+    """Row counts for every non-internal table in SQLite connection con, except those in skip."""
+    tables = sorted(
+        r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        if not r[0].startswith("sqlite_") and r[0] not in skip
+    )
+    return {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in tables}
+
+
+def compare_rows(want_con, got_con, table, skip=(), same_schema=False):
+    """Compare rows of table ordered by all compared columns; missing columns fail."""
+    want_cols = [r[1] for r in want_con.execute(f'PRAGMA table_info("{table}")')]
+    got_cols = [r[1] for r in got_con.execute(f'PRAGMA table_info("{table}")')]
+    got_set = set(got_cols)
+    missing = [c for c in want_cols if c not in got_set]
+    if missing:
+        return False, f"missing columns: {missing}"
+    if same_schema and got_set != set(want_cols):
+        return False, f"extra columns: {[c for c in got_cols if c not in set(want_cols)]}"
+    cols = [c for c in want_cols if c not in skip]
+    if not cols:
+        return False, "no columns"
+    col_sql = ", ".join(f'"{c}"' for c in cols)
+    q = f'SELECT {col_sql} FROM "{table}" ORDER BY {col_sql}'
+    want = want_con.execute(q).fetchall()
+    got = got_con.execute(q).fetchall()
+    if got == want:
+        return True, f"{len(got)} rows ({len(cols)} cols)"
+    return False, f"row mismatch ({len(got)} vs {len(want)} rows, {len(cols)} cols)"
+
+
+def caught_up(st, n):
+    if len(st) != n or sum(x.get("role") == "leader" for x in st) != 1:
+        return False
+    for x in st:
+        sync = x.get("sync") or {}
+        done_n, total_n = sync.get("done"), sync.get("total")
+        if (x.get("lag") != 0
+                or type(done_n) is not int or done_n <= 0 or done_n != total_n
+                or len(x.get("members") or []) != n):
+            return False
+    return True
+
+
+def node_env(etc):
+    # Only the key files: never oy.env, hub.toml, or push/admin/peer credentials.
+    env = {"YO_SERVER_CERT_FILE": str(etc / "server.cert"),
+           "YO_ZK_PARAMS_FILE": str(etc / "zk.params"), "PATH": PATH}
+    if (etc / "hub.key").is_file():
+        env["YO_HUB_KEY_FILE"] = str(etc / "hub.key")
+    else:
+        env["YO_DIRECT_GONE"] = "1"
+    if (etc / "ohttp.key").is_file():
+        env["YO_OHTTP_KEY_FILE"] = str(etc / "ohttp.key")
+    if (etc / "ohttp-pq.key").is_file():
+        env["YO_OHTTP_PQ_KEY_FILE"] = str(etc / "ohttp-pq.key")
+    return env
+
+
+def murmur_toml(path, ident, peer, pin, seeds):
+    """Node + cluster murmur.toml; Oy's tables are built into oy."""
+    path.write_text(
+        f'[node]\nid = "{ident}"\nzone = "{ident}"\nlisten = "127.0.0.1:{peer}"\n'
+        f'data_dir = "data"\nkey = "node.key"\n\n'
+        f'[cluster]\nmesh = "{MESH}"\noperator_keys = {json.dumps([pin])}\n'
+        f'redundancy = 3\nseeds = {json.dumps(seeds)}\n'
+    )
+
+
+def stop_all(procs):
+    for p in procs:
+        if p.poll() is None:
+            try:
+                p.send_signal(signal.SIGTERM)
+            except OSError:
+                pass
+    for p in procs:
+        if p.poll() is None:
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                try:
+                    p.kill()
+                    p.wait(timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+
+def log_tail(d):
+    p = d / "oy.log"
+    return "\n".join(p.read_text(errors="replace").splitlines()[-15:]) if p.is_file() else ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Restore a real Oy backup into a fresh local mesh and check it.")
+    ap.add_argument("backup", help="Backup archive (BACKUP.tar.zst.age)")
+    ap.add_argument("identity", help="Operator age private key file")
+    ap.add_argument("oy_bin", help="Path to the oy binary")
+    ap.add_argument("workdir", help="Empty or new work directory (0700; deleted at end unless --keep)")
+    ap.add_argument("--nodes", type=int, default=2, help="Number of local nodes in the test mesh (default 2)")
+    ap.add_argument("--keep", action="store_true", help="Keep WORKDIR after the run (holds decrypted data and keys)")
+    args = ap.parse_args()
+
+    backup = Path(args.backup).resolve()
+    identity = Path(args.identity).resolve()
+    oy_bin = Path(args.oy_bin).resolve()
+    workdir = Path(args.workdir).resolve()
+
+    if args.nodes < 1:
+        print("FAILED: --nodes must be at least 1", flush=True)
+        sys.exit(1)
+    for label, p in (("backup", backup), ("identity", identity), ("oy binary", oy_bin)):
+        if not p.is_file():
+            print(f"FAILED: {label} not found: {p}", flush=True)
+            sys.exit(1)
+    for tool in ("age", "zstd", "tar"):
+        if not shutil.which(tool):
+            print(f"FAILED: {tool}: not installed", flush=True)
+            sys.exit(1)
+
+    if workdir.exists():
+        if not workdir.is_dir() or any(workdir.iterdir()):
+            print(f"FAILED: workdir {workdir} exists and is not empty", flush=True)
+            sys.exit(1)
+        workdir.chmod(0o700)
+    else:
+        workdir.mkdir(parents=True, mode=0o700)
+        workdir.chmod(0o700)
+
+    os.umask(0o077)
+    procs, logs = [], []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+
+    def start_node(d, etc, extra):
+        http_port = port()
+        env = {**node_env(etc), "MURMUR_CONFIG": str(d / "murmur.toml"),
+               "YO_LISTEN": f"127.0.0.1:{http_port}", "YO_DB": str(d / "unused.sqlite"),
+               "YO_BLOB_DIR": str(d / "blobs"), "YO_BLOB_MIN_FREE_MB": "0",
+               "YO_MESH_STATS": "0", **extra}
+        log = open(d / "oy.log", "w")
+        logs.append(log)
+        proc = subprocess.Popen([str(oy_bin)], env=env, cwd=d, stdout=subprocess.DEVNULL, stderr=log)
+        procs.append(proc)
+        return proc, f"http://127.0.0.1:{http_port}"
+
+    def status(d):
+        r = run([oy_bin, "status", "--json"], env={"MURMUR_CONFIG": str(d / "murmur.toml"), "PATH": PATH},
+                cwd=d, ok=False)
+        try:
+            return json.loads(r.stdout)
+        except json.JSONDecodeError:
+            return {}
+
+    try:
+        step("1. decrypt and unpack backup")
+        unpacked = workdir / "unpacked"
+        unpacked.mkdir(mode=0o700)
+        ok, err = decrypt_unpack(backup, identity, unpacked)
+        check(ok, f"{backup.name}: decrypted and unpacked{': ' + err if err else ''}")
+        snap, etc = unpacked / "snapshot", unpacked / "etc"
+        check(snap.is_dir() and (snap / "app.db").is_file() and etc.is_dir(),
+              "backup contains snapshot/app.db and etc/")
+
+        step("2. snapshot counts and manifest")
+        with closing(open_ro(snap / "app.db")) as snap_con:
+            snap_counts = table_counts(snap_con, skip=NOT_RESTORED)
+        missing = [t for t in CORE_TABLES if t not in snap_counts]
+        check(not missing, f"snapshot app.db has {len(snap_counts)} restored tables (missing core: {missing})")
+        SUMMARY["snapshot"] = snap_counts
+        manifest_path = snap / "manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text())
+            SUMMARY["manifest"] = manifest
+            if "accounts" in manifest:
+                check(manifest["accounts"] == snap_counts["account"],
+                      f"manifest.json accounts ({manifest['accounts']}) matches app.db ({snap_counts['account']})")
+            else:
+                check(True, f"manifest.json read ({manifest.get('node', '?')})")
+
+        step("3. oy backup export")
+        export_dir = workdir / "export"
+        r = run([oy_bin, "backup", "export", snap, export_dir], env={"PATH": PATH})
+        exported = json.loads(r.stdout)
+        SUMMARY["exported"] = exported
+        check((export_dir / "yo-hub.sqlite").is_file() and exported.get("accounts") == snap_counts["account"],
+              f"exported: {json.dumps(exported)}")
+
+        step("4. throwaway operator key and oy migrate into hub-1")
+        op_key = workdir / "operator.key"
+        pin = run([oy_bin, "operator-key", "new", op_key], env={"PATH": PATH}).stdout.strip()
+        check(len(pin) == 64, "throwaway operator key created")
+        n1 = workdir / "nodes" / "hub-1"
+        n1.mkdir(parents=True)
+        peer1 = port()
+        murmur_toml(n1 / "murmur.toml", "hub-1", peer1, pin, [])
+        run([oy_bin, "migrate", "--from", export_dir / "yo-hub.sqlite"],
+            env={**node_env(etc), "MURMUR_CONFIG": str(n1 / "murmur.toml")}, cwd=n1)
+        check((n1 / "data" / "app.db").is_file() and (n1 / "data" / "node.key").is_file(),
+              "migrated into hub-1 (new data dir and node key)")
+
+        step("5. restore fidelity: hub-1 migrated app.db vs snapshot")
+        with closing(open_ro(snap / "app.db")) as snap_con, closing(open_ro(n1 / "data" / "app.db")) as hub1_con:
+            got = table_counts(hub1_con)
+            for table, want in snap_counts.items():
+                check(got.get(table) == want, f"hub-1 {table}: {got.get(table, 'missing')} == {want}")
+            for table in snap_counts:
+                skip = DEVICE_SKIP_COLS if table == "account_device" else ()
+                ok, detail = compare_rows(snap_con, hub1_con, table, skip=skip)
+                check(ok, f"hub-1 {table} rows equal: {detail}")
+
+        step(f"6. start hub-1 and join {args.nodes - 1} more node(s)")
+        p1, url1 = start_node(n1, etc, {})
+        ok = wait_http(url1 + "/", p1, 120)
+        if not ok:
+            print(log_tail(n1), flush=True)
+        check(ok, "hub-1 serves")
+        member1 = {}
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            member1 = status(n1)
+            if member1.get("key_id") and member1.get("role") == "leader":
+                break
+            time.sleep(0.3)
+        check(bool(member1.get("key_id")) and member1.get("role") == "leader",
+              f"hub-1 is leader (role={member1.get('role')})")
+        key1 = member1["key_id"]
+
+        nodes = [("hub-1", n1, url1)]
+        for i in range(2, args.nodes + 1):
+            ident = f"hub-{i}"
+            d = workdir / "nodes" / ident
+            d.mkdir(parents=True)
+            murmur_toml(d / "murmur.toml", ident, port(), pin, [f"127.0.0.1:{peer1}"])
+            key_id = run([oy_bin, "node-key", "new"],
+                         env={"MURMUR_CONFIG": str(d / "murmur.toml"), "PATH": PATH}, cwd=d).stdout.strip()
+            auth = run([oy_bin, "authorize", "--operator-key", op_key, "--node-pub", key_id,
+                        "--name", ident, "--mesh", MESH, "--pin", pin,
+                        "--via", f"127.0.0.1:{peer1}={key1}"], env={"PATH": PATH}).stdout.strip()
+            p, url = start_node(d, etc, {"YO_MURMUR_JOIN": auth})
+            ok = wait_http(url + "/", p, 120)
+            if not ok:
+                print(log_tail(d), flush=True)
+            check(ok, f"{ident} joined and serves")
+            nodes.append((ident, d, url))
+
+        step("7. wait for all nodes to catch up and check /.well-known/yo-hub")
+        st, done = [], False
+        end = time.monotonic() + 300
+        while time.monotonic() < end:
+            st = [status(d) for _, d, _ in nodes]
+            if caught_up(st, args.nodes):
+                done = True
+                break
+            time.sleep(1)
+        brief = [{k: x.get(k) for k in ("id", "role", "lag", "sync")} for x in st]
+        check(done, f"all {args.nodes} nodes caught up: {json.dumps(brief)}")
+        for ident, _, url in nodes:
+            code = http_status(url + "/.well-known/yo-hub")
+            check(code == 200, f"{ident} GET /.well-known/yo-hub -> {code}")
+
+        step("8. stop all nodes and check mesh copy against hub-1")
+        stop_all(procs)
+        with closing(open_ro(n1 / "data" / "app.db")) as hub1_con:
+            got = table_counts(hub1_con)
+            hub1_counts = {t: got.get(t) for t in snap_counts}
+            SUMMARY["nodes"] = [{"id": "hub-1", "role": st[0].get("role"), "lag": st[0].get("lag"),
+                                 "counts": hub1_counts}]
+            for (ident, d, _), s_i in zip(nodes[1:], st[1:]):
+                with closing(open_ro(d / "data" / "app.db")) as node_con:
+                    for table in snap_counts:
+                        ok, detail = compare_rows(hub1_con, node_con, table, same_schema=True)
+                        check(ok, f"{ident} {table} == hub-1: {detail}")
+                    SUMMARY["nodes"].append({"id": ident, "role": s_i.get("role"), "lag": s_i.get("lag"),
+                                             "counts": hub1_counts})
+    finally:
+        stop_all(procs)
+        for log in logs:
+            try:
+                log.close()
+            except OSError:
+                pass
+        if not args.keep:
+            try:
+                shutil.rmtree(workdir)
+            except OSError as e:
+                print(f"FAILED: could not delete WORKDIR (decrypted data and keys): {workdir}: {e}", flush=True)
+                sys.exit(1)
+
+    print(json.dumps(SUMMARY), flush=True)
+
+
+if __name__ == "__main__":
+    main()
