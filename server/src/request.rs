@@ -40,7 +40,12 @@ const BODY_DEADLINE: Duration = Duration::from_secs(20);
 /// centre it came in through, and the answering node named on it (`Oy-Node`).
 pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> Response {
     let (method, route) = (request.method().clone(), route(request.uri().path()));
-    let started = std::time::Instant::now();
+    // Inside OHTTP from the wrapped request's arrival, its unwrapping in it (`ohttp::Arrived`), and counted.
+    let arrived = request.extensions().get::<crate::ohttp::Arrived>().map(|a| a.0);
+    if arrived.is_some() {
+        hub.count(crate::Event::Ohttp, 1);
+    }
+    let started = arrived.unwrap_or_else(std::time::Instant::now);
     let kind = crate::answer_time::kind(request.method(), request.uri().path(), request.uri().query());
     if let (Some(kind), Some(phone)) = (kind, request.extensions().get::<crate::answer_time::Phone>()) {
         phone.record(&hub.answer, kind);
@@ -58,7 +63,8 @@ pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> R
         }
     }
     let mut response = next.run(request).await;
-    if let Some(kind) = kind {
+    // Answered ones only: a refusal (4xx, 5xx) is quick and says nothing of the work; those are counted apart.
+    if let Some(kind) = kind.filter(|_| response.status().as_u16() < 400) {
         hub.answer.record(kind, started.elapsed());
     }
     if let Some(node) = hub.db.murm.as_ref().and_then(|m| axum::http::HeaderValue::from_str(m.node_id()).ok()) {

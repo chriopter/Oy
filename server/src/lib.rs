@@ -149,11 +149,13 @@ pub(crate) enum Event {
     Latency1h,
     Latency6h,
     Latency24h,
+    /// A request served inside OHTTP (each also in `Http`): their share of all.
+    Ohttp,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 29] = [
+    const KINDS: [&str; 30] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -183,6 +185,7 @@ impl Event {
         "latency-1h",
         "latency-6h",
         "latency-24h",
+        "ohttp",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.

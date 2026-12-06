@@ -211,6 +211,10 @@ pub fn served_inside(path: &str) -> bool {
 #[derive(Clone, Copy)]
 struct Inside;
 
+/// When the wrapped request arrived, before unwrapping: a request served inside is timed from it (`request::counted`).
+#[derive(Clone, Copy)]
+pub(crate) struct Arrived(pub(crate) std::time::Instant);
+
 /// After the cutoff (`Config::direct_gone`): a direct OyIP request is answered `426`, as an app below the minimum,
 /// so an app before OHTTP learns it must update. Discovery, admin and support stay direct.
 pub(crate) async fn direct_gone(
@@ -257,6 +261,7 @@ pub(crate) async fn post(
     body: Bytes,
     phone: Option<crate::answer_time::Phone>,
 ) -> Response {
+    let arrived = Arrived(std::time::Instant::now());
     if let Err(refusal) = hub.limit_ohttp(peer, &headers) {
         return refusal.into_response();
     }
@@ -273,7 +278,7 @@ pub(crate) async fn post(
         Err(status) => return outer(status),
     };
     let now = hub.clock_ms();
-    let answer = match unwrapped(&hub, gateway, inner, peer, &headers, enc, &plain, now, phone).await {
+    let answer = match unwrapped(&hub, gateway, inner, peer, &headers, enc, &plain, now, (phone, arrived)).await {
         Ok(None) => return outer(StatusCode::NOT_FOUND),
         Ok(Some(answer)) => answer,
         Err(status) => (status, Vec::new(), Vec::new()),
@@ -331,7 +336,7 @@ async fn unwrapped(
     enc: [u8; 32],
     plain: &[u8],
     now: u64,
-    phone: Option<crate::answer_time::Phone>,
+    (phone, arrived): (Option<crate::answer_time::Phone>, Arrived),
 ) -> Result<Option<Answer>, StatusCode> {
     let mut cursor = Cursor::new(plain);
     let message = bhttp::Message::read_bhttp(&mut cursor).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -413,6 +418,7 @@ async fn unwrapped(
     *request.headers_mut() = headers;
     request.extensions_mut().insert(ConnectInfo(peer));
     request.extensions_mut().insert(Inside);
+    request.extensions_mut().insert(arrived);
     // The outer request's ping parts (`request::phone`), recorded by the inner one's kind.
     if let Some(phone) = phone {
         request.extensions_mut().insert(phone);
@@ -567,6 +573,27 @@ mod tests {
         assert!(pings(&send(hub.clone(), "/v1/username/Somebody", false, [127, 0, 0, 1]).await).is_empty());
         let untrusted = send(self::hub(Config::for_tests()), "/v1/username/Somebody", true, [127, 0, 0, 1]).await;
         assert!(pings(&untrusted).is_empty());
+    }
+
+    /// A request inside OHTTP is counted (`ohttp`) and timed from its arrival; a refused one is not timed.
+    #[tokio::test]
+    async fn wrapped_requests_counted_and_only_answered_ones_timed() {
+        let hub = hub(Config::for_tests());
+        let (wrapped, _) = wrap("GET", "/v1/username/Somebody", &[], std::time::SystemTime::now());
+        post(&hub, wrapped, [192, 0, 2, 1]).await;
+        let (wrapped, _) = wrap("POST", "/v1/lookup", &[], std::time::SystemTime::now());
+        post(&hub, wrapped, [192, 0, 2, 1]).await; // unsigned: refused, not timed
+        let lookups: u64 = hub
+            .answer
+            .take()
+            .into_iter()
+            .filter(|(kind, _)| *kind == "lookup")
+            .flat_map(|(_, h)| decode(&h))
+            .map(|(_, n)| n)
+            .sum();
+        assert_eq!(lookups, 1);
+        let ohttp = crate::Event::Ohttp as usize;
+        assert_eq!(hub.events[ohttp].load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 
     #[tokio::test]
