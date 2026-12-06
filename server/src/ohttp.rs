@@ -249,7 +249,14 @@ fn outer(status: StatusCode) -> Response {
 
 /// `POST /v1/ohttp`: limited per address and by size before it is unwrapped; once unwrapped, every answer goes back
 /// wrapped in a `200`.
-pub(crate) async fn post(hub: Arc<Hub>, inner: Router, peer: SocketAddr, headers: HeaderMap, body: Bytes) -> Response {
+pub(crate) async fn post(
+    hub: Arc<Hub>,
+    inner: Router,
+    peer: SocketAddr,
+    headers: HeaderMap,
+    body: Bytes,
+    phone: Option<crate::answer_time::Phone>,
+) -> Response {
     if let Err(refusal) = hub.limit_ohttp(peer, &headers) {
         return refusal.into_response();
     }
@@ -266,7 +273,7 @@ pub(crate) async fn post(hub: Arc<Hub>, inner: Router, peer: SocketAddr, headers
         Err(status) => return outer(status),
     };
     let now = hub.clock_ms();
-    let answer = match unwrapped(&hub, gateway, inner, peer, &headers, enc, &plain, now).await {
+    let answer = match unwrapped(&hub, gateway, inner, peer, &headers, enc, &plain, now, phone).await {
         Ok(None) => return outer(StatusCode::NOT_FOUND),
         Ok(Some(answer)) => answer,
         Err(status) => (status, Vec::new(), Vec::new()),
@@ -324,6 +331,7 @@ async fn unwrapped(
     enc: [u8; 32],
     plain: &[u8],
     now: u64,
+    phone: Option<crate::answer_time::Phone>,
 ) -> Result<Option<Answer>, StatusCode> {
     let mut cursor = Cursor::new(plain);
     let message = bhttp::Message::read_bhttp(&mut cursor).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -405,6 +413,10 @@ async fn unwrapped(
     *request.headers_mut() = headers;
     request.extensions_mut().insert(ConnectInfo(peer));
     request.extensions_mut().insert(Inside);
+    // The outer request's ping parts (`request::phone`), recorded by the inner one's kind.
+    if let Some(phone) = phone {
+        request.extensions_mut().insert(phone);
+    }
     let response = inner.oneshot(request).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let status = response.status();
     let headers = response
@@ -462,6 +474,7 @@ pub(crate) async fn transfer(hub: Arc<Hub>, inner: Router, ticket: String, reque
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answer_time::decode;
     use crate::config::{Config, TEST_OHTTP_KEY, TEST_OHTTP_KEY_ID, TEST_OHTTP_PQ_KEY, TEST_OHTTP_PQ_KEY_ID};
     use crate::TestWait;
 
@@ -513,6 +526,47 @@ mod tests {
         let plain = opener.decapsulate(&wrapped).unwrap();
         let message = bhttp::Message::read_bhttp(&mut Cursor::new(&plain[..])).unwrap();
         (message.control().status().unwrap().code(), message.content().to_vec())
+    }
+
+    /// The ping (`answer_time::Phone`): from the outer request's Cloudflare headers, recorded by the inner request's
+    /// kind; for a send, fetch or lookup only, through the tunnel only, and nothing without the headers.
+    #[tokio::test]
+    async fn a_ping_from_the_outer_requests_headers_by_the_inner_requests_kind() {
+        let pings = |hub: &Arc<Hub>| -> Vec<(&'static str, String)> {
+            hub.answer.take().into_iter().filter(|(kind, _)| kind.starts_with("ping")).collect()
+        };
+        let send = |hub: Arc<Hub>, path: &'static str, cloudflare: bool, ip: [u8; 4]| async move {
+            let now = crate::now_ms() - 30;
+            let (sec, msec) = ((now / 1000).to_string(), (now % 1000).to_string());
+            let (wrapped, _) = wrap("GET", path, &[], std::time::SystemTime::now());
+            let mut request = Request::post(api::OHTTP).header(CONTENT_TYPE, api::OHTTP_REQUEST_TYPE);
+            if cloudflare {
+                request = request
+                    .header("cf-connecting-ip", "192.0.2.7")
+                    .header("oy-client-tcp-rtt", "40")
+                    .header("oy-client-quic-rtt", "0")
+                    .header("oy-edge-ts-sec", sec.as_str())
+                    .header("oy-edge-ts-msec", msec.as_str());
+            }
+            let mut request = request.body(Body::from(wrapped)).unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 1))));
+            hub.router().oneshot(request).await.unwrap();
+            hub
+        };
+        let trusted = Config { trust_cloudflare: true, ..Config::for_tests() };
+        let hub = send(hub(trusted.clone()), "/v1/username/Somebody", true, [127, 0, 0, 1]).await;
+        let got = pings(&hub);
+        assert_eq!(got.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["ping", "ping-client", "ping-edge"]);
+        let ms = |text: &str| decode(text)[0].0 as u64;
+        let (whole, client, edge) = (ms(&got[0].1), ms(&got[1].1), ms(&got[2].1));
+        assert_eq!(client, 40);
+        assert!((60..200).contains(&edge) && whole == client + edge, "{got:?}");
+        // Not a send, fetch or lookup; not through the tunnel; not trusted; no headers: nothing.
+        assert!(pings(&send(hub.clone(), "/v1/devices", true, [127, 0, 0, 1]).await).is_empty());
+        assert!(pings(&send(hub.clone(), "/v1/username/Somebody", true, [192, 0, 2, 1]).await).is_empty());
+        assert!(pings(&send(hub.clone(), "/v1/username/Somebody", false, [127, 0, 0, 1]).await).is_empty());
+        let untrusted = send(self::hub(Config::for_tests()), "/v1/username/Somebody", true, [127, 0, 0, 1]).await;
+        assert!(pings(&untrusted).is_empty());
     }
 
     #[tokio::test]

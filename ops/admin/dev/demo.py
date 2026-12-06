@@ -788,10 +788,11 @@ def main():
     import users as collector_module  # noqa: E402
     # The demo's hubs have no synced statistics: each node's last 24 hours made up (Yos, the apps' round trips).
     # Each node's own answer times, made up: [answers, p50, p90, p99] ms per kind; "" the mesh's.
-    times = {"hub-1": {"send": [4200, 9, 31, 120], "fetch": [9100, 3, 11, 48], "lookup": [2100, 2, 6, 20]},
-             "hub-4": {"send": [6100, 152, 190, 260], "fetch": [12000, 4, 15, 60], "lookup": [3300, 2, 7, 25]},
-             "hub-5": {"send": [2300, 106, 140, 210], "fetch": [5000, 3, 12, 50], "lookup": [1200, 2, 5, 18]},
-             "": {"send": [12600, 106, 180, 250], "fetch": [26100, 3, 13, 55], "lookup": [6600, 2, 6, 22]}}
+    ping = lambda n, p50, p90, p99, c, e: {"ping": [n, p50, p90, p99], "ping-client": [n, c, c * 2, c * 3], "ping-edge": [n, e, e * 2, e * 3]}
+    times = {"hub-1": {"send": [4200, 2, 3, 22], "fetch": [9100, 3, 110, 250], "lookup": [2100, 1, 216, 360], **ping(15400, 58, 96, 210, 30, 24)},
+             "hub-4": {"send": [6100, 2, 6, 25], "fetch": [12000, 1, 255, 400], "lookup": [3300, 0, 250, 360], **ping(21400, 71, 132, 280, 45, 22)},
+             "hub-5": {"send": [2300, 3, 6, 10], "fetch": [5000, 110, 140, 170], "lookup": [1200, 0, 110, 220], **ping(8500, 64, 118, 240, 38, 20)},
+             "": {"send": [12600, 2, 5, 24], "fetch": [26100, 4, 250, 400], "lookup": [6600, 1, 216, 360], **ping(45300, 66, 121, 260, 40, 22)}}
     collector_module.answer_ranges = lambda db, hour: {r: times for r in ("1", "7", "30", "0")}
     collector_module.node_24h = lambda db, hour, hours=24: {
         "hub-1": {"yo_in": 1840, "yo_out": 1795, "rtt": [120, 260, 90, 30, 12]},

@@ -3155,12 +3155,14 @@ if (document.body.classList.contains("login")) {
     const answers = h?.answer_ranges?.[String(range)] || {};
     const span = range === 1 ? "24 h" : range ? `${range} days` : "all time";
     const ANSWER_KINDS = { send: "Yo send", fetch: "Fetch", lookup: "Lookup", register: "Register", "blob-up": "Photo up", "blob-down": "Photo down", other: "Other" };
-    const msOf = (a) => (a ? `${num(a[1])} ms` : "–");
+    // Every ms figure of the card is a p90 ([answers, p50, p90, p99]); the hover adds p50 and p99.
+    const msOf = (a) => (a ? `${num(a[2])} ms` : "–");
+    const spread = (a) => (a ? `${num(a[1])} · ${num(a[2])} · ${num(a[3])} ms` : "–");
     const cols = [
       { key: "yos24", label: "Yos", title: `Yos taken, ${span}`, get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
-      // Shown once a node measures its answers (a release from before has none to show).
-      { key: "ms", hide: !Object.keys(answers).length, label: "ms", title: `Yo send, the node's own time (p50), ${span}`, get: (x, n) => answers[n.id]?.send?.[1],
-        mesh: answers[""]?.send?.[1] ?? null, fmt: (v) => (v == null ? "–" : num(v)), full: (v) => (v == null ? "–" : `${num(v)} ms`), any: true, nobar: true },
+      // Ping, phone ↔ node (Cloudflare's headers, hub answer_time.rs): shown once a node has any (optional in Oy).
+      { key: "ms", hide: !Object.values(answers).some((x) => x?.ping), label: "Ping p90", title: `Ping, phone ↔ node, p90 (Yo send, fetch, lookup), ${span}`, get: (x, n) => answers[n.id]?.ping?.[2],
+        mesh: answers[""]?.ping?.[2] ?? null, fmt: (v) => (v == null ? "–" : num(v)), full: (v) => (v == null ? "–" : `${num(v)} ms`), any: true, nobar: true },
       { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
       { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
       { key: "gb", nobar: true, label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
@@ -3173,7 +3175,7 @@ if (document.body.classList.contains("login")) {
     head.append(el("span", "mdata-name"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
     total.append(el("span", "mdata-name", "Total"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. ms: the p50 time the nodes took to accept a Yo, measured by each node itself (all nodes' answers merged). Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. Ping: p90 of the round trip between the phone and the node for Yo sends, fetches and lookups: the phone ↔ Cloudflare round trip as Cloudflare measured it, plus twice Cloudflare → node (all nodes merged). Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
       rows: cols.filter((c) => !c.gone).map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
     const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
     const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
@@ -3193,14 +3195,15 @@ if (document.body.classList.contains("login")) {
       const own = answers[n.id] || {};
       box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
         { label: `Yos taken, ${span}`, value: v("yos24") }, { label: `Yos handed out, ${span}`, value: day[n.id] ? num(day[n.id].yo_out) : "–" },
-        ...(own.send ? [{ section: "Answer time, the node's own" }, { label: "Yo send p50", value: msOf(own.send) },
-          { label: "Yo send p90 · p99", value: `${num(own.send[2])} · ${num(own.send[3])} ms` }, { label: "Yo sends", value: num(own.send[0]) },
-          ...Object.entries(ANSWER_KINDS).filter(([k]) => k !== "send" && own[k]).map(([k, label]) => ({ label: `${label} p50`, value: `${msOf(own[k])} (${num(own[k][0])})` }))] : []),
+        ...(own.ping ? [{ section: "Ping, phone ↔ node" }, { label: "p50 · p90 · p99", value: spread(own.ping) }, { label: "Requests", value: num(own.ping[0]) },
+          { label: "Phone ↔ Cloudflare p90", value: msOf(own["ping-client"]) }, { label: "Cloudflare ↔ node p90", value: msOf(own["ping-edge"]) }] : []),
+        ...(own.send ? [{ section: "Server, the node's own time" }, { label: "Yo send p90", value: msOf(own.send) }, { label: "Yo send p50 · p90 · p99", value: spread(own.send) },
+          ...Object.entries(ANSWER_KINDS).filter(([k]) => k !== "send" && own[k]).map(([k, label]) => ({ label: `${label} p90`, value: `${msOf(own[k])} (${num(own[k][0])})` }))] : []),
         { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
         { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },
         { section: "State" }, ...node.title.rows.filter((x) => ["Serving", "Lag", "Leader heard", "Numbers from"].includes(x.label)),
         ...node.title.rows.filter((x) => String(x.label).startsWith("Error"))],
-        note: own.send ? "Answer time: measured by the node itself, from a request arriving at it to its answer being ready; the user's internet, Cloudflare and the tunnel are not in it, nor long polls." : undefined,
+        note: own.ping || own.send ? "Ping: the phone's round trip to Cloudflare (measured by Cloudflare) plus Cloudflare → node twice (one way, doubled). Server: the node's own time from a request arriving to its answer being ready, not in the ping." : undefined,
 }));
     }
     return box;

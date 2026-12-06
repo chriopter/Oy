@@ -5,7 +5,16 @@
 //! mesh's statistics (`stat_hist`, db/mesh_stat.rs). What a user waits for besides (their internet, Cloudflare, the
 //! tunnel) is not in it; a long poll (`GET /v1/inbox?wait=N`, N > 0) is not counted at all, nor the operator's own
 //! routes.
-use axum::http::Method;
+//!
+//! Beside them, optional, the ping of a Yo send, fetch or lookup: the round trip between the phone and this node
+//! (`ping`), from two parts. The phone's round trip to Cloudflare's edge as Cloudflare measured it (`ping-client`:
+//! TCP or QUIC, `Oy-Client-Tcp-Rtt`, `Oy-Client-Quic-Rtt`), and twice the time from the edge's receiving the request
+//! (`Oy-Edge-Ts-Sec`, `-Msec`) to its arrival here (`ping-edge`: Cloudflare's network and the tunnel, there and
+//! back). Headers a Transform Rule of the operator's sets on requests through the tunnel; taken only when the hub
+//! trusts Cloudflare and the request came through it (`request::phone`). Without them nothing is recorded. Accuracy:
+//! the phone's part is measured; the edge's is one way doubled (the backbone and tunnel's way back taken as long), and
+//! the edge's and this node's clocks are each NTP-synchronized (a few ms between them).
+use axum::http::{HeaderMap, Method};
 use oyip::net::api;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,7 +22,48 @@ use std::time::Duration;
 /// 1000 buckets of 1 ms (0–999 ms), 400 of 10 ms (1–5 s), one beyond.
 pub(crate) const BUCKETS: usize = 1401;
 /// The kinds of request, in the order of their counters.
-pub(crate) const KINDS: [&str; 7] = ["send", "fetch", "lookup", "register", "blob-up", "blob-down", "other"];
+pub(crate) const KINDS: [&str; 10] =
+    ["send", "fetch", "lookup", "register", "blob-up", "blob-down", "other", "ping", "ping-client", "ping-edge"];
+/// The ping kinds' counters (`Phone`): the whole round trip, the phone's to the edge, the edge's to this node.
+pub(crate) const PING: usize = 7;
+pub(crate) const PING_CLIENT: usize = 8;
+pub(crate) const PING_EDGE: usize = 9;
+/// Beyond this a part is taken for a wrong value, not a time (ms).
+const PHONE_MOST_MS: u64 = 10_000;
+
+/// A request's two parts from Cloudflare's headers, taken on its arrival here (`request::phone`), recorded by its
+/// kind once known (`request::counted`; inside OHTTP, unwrapped): the phone's round trip to the edge, and the edge's
+/// receiving it to its arrival here, in ms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Phone {
+    pub(crate) rtt: u64,
+    pub(crate) edge: u64,
+}
+
+impl Phone {
+    /// Into the ping histograms, for a Yo send, fetch or lookup only (small requests: a blob's body would be in it).
+    pub(crate) fn record(self, answer: &Recorder, kind: usize) {
+        if kind <= 2 {
+            let ms = Duration::from_millis;
+            answer.record(PING, ms(self.rtt + 2 * self.edge));
+            answer.record(PING_CLIENT, ms(self.rtt));
+            answer.record(PING_EDGE, ms(2 * self.edge));
+        }
+    }
+}
+
+/// The two parts from Cloudflare's headers, against `now_ms` (this node's clock). None without them, or with a
+/// value that cannot be a time (none measured, negative, beyond 10 s).
+pub(crate) fn phone_parts(headers: &HeaderMap, now_ms: u64) -> Option<Phone> {
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<u64>().ok();
+    let rtt = number("oy-client-tcp-rtt").unwrap_or(0).max(number("oy-client-quic-rtt").unwrap_or(0));
+    let (sec, msec) = (number("oy-edge-ts-sec")?, number("oy-edge-ts-msec")?);
+    if rtt == 0 || rtt > PHONE_MOST_MS || msec > 999 {
+        return None;
+    }
+    let edge = now_ms.checked_sub(sec.checked_mul(1000)?.checked_add(msec)?)?;
+    (edge <= PHONE_MOST_MS).then_some(Phone { rtt, edge })
+}
 
 /// A duration's bucket.
 pub(crate) fn bucket(elapsed: Duration) -> usize {
@@ -178,6 +228,57 @@ mod tests {
         assert_eq!(merge("1:2,80:1", "80:3,1400:1"), "1:2,80:4,1400:1");
         assert_eq!(decode("3:4,x:1,9999:1,7:"), vec![(3, 4)]);
         assert_eq!(merge("", "5:1"), "5:1");
+    }
+
+    #[test]
+    fn the_parts_from_cloudflares_headers_and_nothing_implausible() {
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let now = 1_796_589_084_182;
+        let good = [
+            ("oy-client-tcp-rtt", "41"),
+            ("oy-client-quic-rtt", "0"),
+            ("oy-edge-ts-sec", "1796589084"),
+            ("oy-edge-ts-msec", "134"),
+        ];
+        assert_eq!(phone_parts(&headers(&good), now), Some(Phone { rtt: 41, edge: 48 }));
+        let quic = [
+            ("oy-client-tcp-rtt", "0"),
+            ("oy-client-quic-rtt", "30"),
+            ("oy-edge-ts-sec", "1796589084"),
+            ("oy-edge-ts-msec", "182"),
+        ];
+        assert_eq!(phone_parts(&headers(&quic), now), Some(Phone { rtt: 30, edge: 0 }));
+        for bad in [
+            &good[..2],                                                                       // no edge time
+            &[("oy-client-tcp-rtt", "0"), ("oy-client-quic-rtt", "0"), good[2], good[3]][..], // no RTT
+            &[("oy-client-tcp-rtt", "10001"), good[1], good[2], good[3]][..],                 // beyond 10 s
+            &[("oy-client-tcp-rtt", "-4"), good[1], good[2], good[3]][..],                    // negative
+            &[good[0], good[1], good[2], ("oy-edge-ts-msec", "183")][..],                     // after now
+            &[good[0], good[1], ("oy-edge-ts-sec", "1796589070"), good[3]][..],               // 14 s ago
+            &[good[0], good[1], good[2], ("oy-edge-ts-msec", "1500")][..],                    // not a ms part
+        ] {
+            assert_eq!(phone_parts(&headers(bad), now), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_ping_is_the_phones_round_trip_and_the_edges_twice_for_sends_fetches_lookups_only() {
+        let rec = Recorder::default();
+        let phone = Phone { rtt: 41, edge: 48 };
+        for kind in 0..KINDS.len() {
+            phone.record(&rec, kind);
+        }
+        let taken: Vec<(&str, String)> = rec.take();
+        assert_eq!(
+            taken,
+            vec![("ping", "137:3".to_owned()), ("ping-client", "41:3".to_owned()), ("ping-edge", "96:3".to_owned())]
+        );
     }
 
     #[test]

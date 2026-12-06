@@ -511,8 +511,11 @@ impl Hub {
             .with_state(self.clone());
         // Oblivious HTTP (spec 4.1): wrapped requests served by the routes above, their keys, and ticket transfers.
         let (hub, served) = (self.clone(), inner.clone());
-        let wrapped = move |ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap, body: bytes::Bytes| {
-            ohttp::post(hub.clone(), served.clone(), peer, headers, body)
+        let wrapped = move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                            phone: Option<axum::Extension<answer_time::Phone>>,
+                            headers: HeaderMap,
+                            body: bytes::Bytes| {
+            ohttp::post(hub.clone(), served.clone(), peer, headers, body, phone.map(|p| p.0))
         };
         let (hub, served) = (self.clone(), inner.clone());
         let transfer = move |Path(ticket): Path<String>, request: axum::extract::Request| {
@@ -538,7 +541,8 @@ impl Hub {
         if self.config.killswitch_enabled {
             router = router.layer(axum::middleware::from_fn(killswitch::admit));
         }
-        router
+        // Outermost: phone → node on every request's arrival, the OHTTP ones too.
+        router.layer(from_fn_with_state(self.clone(), request::phone))
     }
 
     /// The admin routes for the local admin socket (`Config::admin_socket`): no admin token, every other path `404`.
