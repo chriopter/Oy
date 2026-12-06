@@ -83,7 +83,30 @@ def status() -> dict:
     if run.returncode:
         raise OSError(run.stderr.strip()[:200] or f"oy status: exit {run.returncode}")
     s = json.loads(run.stdout)
-    return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms")}
+    return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms", "serving")}
+
+
+def holding(data: str = DATA) -> dict:
+    """What this node holds of the mesh's data: its copies of the stray rows per table (each row lives on two nodes or
+    more), its photos' bytes, and the size of its synced, stray and local databases (with their write-ahead logs):
+    the admin's Mesh card, where data lives."""
+    size = lambda name: sum(os.path.getsize(p) for p in (os.path.join(data, name), os.path.join(data, name + "-wal"))  # noqa: E731
+                            if os.path.exists(p))
+    out = {"synced_bytes": size("app.db"), "stray_bytes": size("stray.db"), "local_bytes": size("local.db"), "rows": {}}
+    db = sqlite3.connect(f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro", uri=True, timeout=5)
+    try:
+        for table in ("message", "message_blob", "support_report", "blob_done"):
+            try:
+                out["rows"][table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+            except sqlite3.Error:
+                pass
+        try:
+            out["blob_bytes"] = db.execute("SELECT coalesce(sum(size), 0) FROM message_blob").fetchone()[0]
+        except sqlite3.Error:
+            pass
+    finally:
+        db.close()
+    return out
 
 
 _edge = {"conn": None}
@@ -445,6 +468,10 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
     out["health"] = health()
     out["system"] = system()
+    try:
+        out["holding"] = holding()
+    except (sqlite3.Error, OSError) as e:
+        out["errors"]["holding"] = str(e)[:200]
     edge = probe_edge() if PROBE_URL else {"error": "no OY_PROBE_URL"}
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})

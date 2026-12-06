@@ -35,7 +35,7 @@ LIMIT = 1000  # rows per hub; the totals count everyone
 # them and draws the first rows of its order). 1,000 was too few: on a hub with more people seen in a day, every row
 # was today's, and the shares the page derives from the list (Secured, Attested over time) counted only them. A big
 # dev hub's thousands of never-seen test accounts stay out of users.json (about 0.5 KB a user).
-USERS_LIMIT = 5_000
+USERS_LIMIT = 1_000_000
 
 USERS = """
 SELECT u.id, u.created_at,
@@ -887,6 +887,75 @@ def vault_summary(db, name: str, now: int, doors: dict) -> dict | None:
             "updated_24h": sum(1 for d in doors.values() if d["updated_at"] and d["updated_at"] > now - DAY_MS)}
 
 
+# --- What the dashboard does not need on every refresh ------------------------------------------------------------
+# users.json carries the dashboard: counts, series, small lists. The users table (every account) and the Database
+# widget's rows go into DETAIL_DIR/detail-NAME.db, which the admin page's backend reads only when those views are open:
+# the users a page of 100 at a time, sorted and searched there (admin.py people), a table's rows when it is opened.
+DETAIL_DIR = None  # beside users.json (OUT), unless set
+DETAIL_USER_COLUMNS = ("id", "name", "created", "last_seen", "devices", "push", "platform", "secured", "backup_at",
+                       "queued", "app", "requests_24h", "attest", "attest_reason", "attest_at", "doors")
+DETAIL_USER_JSON = ("door_kinds", "device_list")
+
+
+def write_detail(name: str, h: dict) -> None:
+    """The environment's users and table rows into its detail database (replaced in one rename)."""
+    path = os.path.join(DETAIL_DIR or os.path.dirname(os.path.abspath(OUT)), f"detail-{name}.db")
+    tmp = path + ".new"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    db = sqlite3.connect(tmp)
+    try:
+        cols = DETAIL_USER_COLUMNS + DETAIL_USER_JSON
+        db.execute(f"CREATE TABLE users ({', '.join(cols)}, name_key TEXT)")
+        db.executemany(f"INSERT INTO users VALUES ({', '.join('?' * (len(cols) + 1))})", [
+            tuple(int(u[c]) if isinstance(u.get(c), bool) else u.get(c) for c in DETAIL_USER_COLUMNS)
+            + tuple(json.dumps(u.get(c), separators=(",", ":")) if u.get(c) is not None else None for c in DETAIL_USER_JSON)
+            + ((u.get("name") or "").lower(),) for u in h.get("users") or []])
+        db.execute("CREATE TABLE db_rows (name TEXT PRIMARY KEY, columns TEXT, rows TEXT, count INTEGER)")
+        db.executemany("INSERT OR REPLACE INTO db_rows VALUES (?, ?, ?, ?)", [
+            (t["name"], json.dumps(t.get("columns") or []), json.dumps(t.get("rows") or [], separators=(",", ":"), default=str),
+             t.get("count")) for t in h.get("tables") or []])
+        db.commit()
+    finally:
+        db.close()
+    os.chmod(tmp, 0o640)  # names of users: the admin page's group only
+    os.replace(tmp, path)
+
+
+def slim(h: dict) -> dict:
+    """The dashboard's part of an environment: the users and the tables' rows left to the detail database."""
+    if not isinstance(h, dict) or "users" not in h:
+        return h
+    out = {k: v for k, v in h.items() if k != "users"}
+    out["users_total"] = len(h.get("users") or [])
+    out["tables"] = [{"name": t["name"], "count": t.get("count")} for t in h.get("tables") or []]
+    return out
+
+
+def user_apps(users: list) -> dict:
+    """{app: distinct users with a device on it} (app_builds' baseline without the users themselves)."""
+    out = {}
+    for u in users:
+        for a in {u.get("app")} | {d.get("app") for d in u.get("device_list") or []}:
+            if a:
+                out[a] = out.get(a, 0) + 1
+    return out
+
+
+def share_series(users: list, now: int, at) -> dict:
+    """A share of all accounts over time (Secured: a backup; Attested: attested), as counts the page divides: at the
+    end of each of the last 31 UTC days and 73 hours, [slot, accounts made by then, of them with it by then]; and the
+    first time anyone had it."""
+    import bisect
+    made = sorted(u.get("created") or 0 for u in users)
+    got = sorted(t for t in (at(u) for u in users) if t)
+    day, hour = now // DAY_MS, now // 3_600_000
+    point = lambda slot, end: [slot, bisect.bisect_left(made, end), bisect.bisect_left(got, end)]  # noqa: E731
+    return {"first": got[0] if got else None,
+            "days": [point(d, (d + 1) * DAY_MS) for d in range(day - 30, day + 1)],
+            "hours": [point(h, (h + 1) * 3_600_000) for h in range(hour - 72, hour + 1)]}
+
+
 def requests_24h(db, hour: int) -> list:
     """[(user id, signed requests in the last 24 hours)]: where the mesh has them (Oy's db/mesh_stat.rs: each node's
     per user and hour, once the hour is over, in stat_mesh as metric "request"), the mesh's finished hours and this
@@ -1162,6 +1231,20 @@ def hub(name: str, path: str) -> dict:
         }
         # The hub's hourly levels as the page's histories (see levels); a hub without the table has none.
         out.update(part("levels", lambda: levels(db, now, out["messages"], out["blobs"]), {}))
+        # Figures over every account, as numbers (the users themselves go to the detail database, write_detail).
+        out["user_apps"] = user_apps(users)
+        out["accounts_by_platform"] = {p: sum(1 for u in users if (u.get("app") or "").startswith(p + "/"))
+                                       for p in ("ios", "android")}
+        out["share_series"] = {
+            "secured": part("share_secured", lambda: share_series(users, now, lambda u: u.get("backup_at"))),
+            "attested": part("share_attested", lambda: share_series(
+                users, now, lambda u: u.get("attest_at") if u.get("attest") == "attested" else None))}
+        by_id = {u["id"]: u for u in users}
+        out["report_users"] = {r["reported"]: {k: by_id[r["reported"]].get(k) for k in ("name", "created", "last_seen", "devices")}
+                               for r in reports if r["reported"] in by_id}
+        if isinstance(out.get("services"), dict):
+            out["services"]["names"] = {m["user"]: by_id[m["user"]]["name"] for m in out["services"].get("reminders") or []
+                                        if m.get("user") in by_id}
         if stray:
             part("stray", lambda: apply_mesh_stray(out, stray, now, push_backlog(name)))
         out["counted"] = counted
@@ -1343,19 +1426,19 @@ def app_builds(out) -> dict:
     for name in envs.names():
         h = out.get(name) or {}
         seen.update(a for a, _ in h.get("apps") or [])
-        for i, u in enumerate(h.get("users") or []):
-            apps = {u.get("app")} | {d.get("app") for d in u.get("device_list") or []}
-            seen.update(apps)
-            for a in apps:
-                p, _, b = (a or "").partition("/")
-                # The baseline: store builds, of the platforms the environment counts (baseline; default all: a
-                # dev environment may count only the platforms whose store builds point at it).
-                if p in BUILD and BUILD[p].fullmatch(b) and p in (envs.get(name).get("baseline") or BUILD):
-                    users_of.setdefault(p, {}).setdefault(b, set()).add(u.get("id") or f"{name}#{i}")
+        # Each build's users: the list where this round has it, else the counts kept with the environment.
+        counts = user_apps(h["users"]) if h.get("users") is not None else h.get("user_apps") or {}
+        for a, n in counts.items():
+            seen.add(a)
+            p, _, b = (a or "").partition("/")
+            # The baseline: store builds, of the platforms the environment counts (baseline; default all: a
+            # dev environment may count only the platforms whose store builds point at it).
+            if p in BUILD and BUILD[p].fullmatch(b) and p in (envs.get(name).get("baseline") or BUILD):
+                users_of.setdefault(p, {})[b] = users_of.get(p, {}).get(b, 0) + n
     seen = {a for a in seen if a and a != "unknown"}
     newest = {}
     for p, builds in users_of.items():
-        two = [b for b, ids in builds.items() if len(ids) >= 2]
+        two = [b for b, n in builds.items() if n >= 2]
         newest[p] = max(two or builds)
     bot = next((out[n].get("bot_min") for n in envs.names() if isinstance(out.get(n), dict) and out[n].get("bot_min")), None)
     bots = {k: v for e in envs.all() for k, v in (e.get("bot_apps") or {}).items()}
@@ -1444,6 +1527,12 @@ def collect(update_checks):
         except (sqlite3.Error, OSError, KeyError) as e:
             out[name] = {"error": str(e)}
     finish(out, collected)
+    for name in collected:
+        try:
+            write_detail(name, out[name])
+        except (sqlite3.Error, OSError) as e:
+            out[name].setdefault("errors", {})["detail"] = str(e)[:200]
+        out[name] = slim(out[name])
     out["tag"] = snapshot_tag(out)
     tmp = OUT + ".new"
     with open(tmp, "w") as f:

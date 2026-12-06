@@ -480,11 +480,21 @@ class FakeHubs:
 
 # ---- the made-up server --------------------------------------------------------------------------------------------
 
+# The demo's tables by their Murmur type (a live node says so in `oy status`; the admin reads it from oy_status.py).
+DEMO_TABLE_TYPES = {**{t: {"type": "stray", "file": "stray.db", "copies": 2, "zones": 2}
+                       for t in ("message", "message_blob", "support_report", "blob_done")},
+                    **{t: {"type": "local", "file": "local.db"} for t in ("stat", "stat_minute", "stat_request", "diag", "diag_build",
+                                                                         "diag_install", "diag_seen", "message_blob_quota")},
+                    **{t: {"type": "synced", "file": "app.db"} for t in ("account", "account_device", "account_name", "account_backup",
+                                                                         "account_attestation", "account_key", "account_prekey", "support",
+                                                                         "grp", "name_reserved", "account_profile", "account_storage")}}
+
+
 class FakeServer:
     def __init__(self, rng):
         self.rng, self.cpu, self.rx, self.tx, self.boot = rng, 9.0, 41_822_331_904, 12_904_118_272, time.time() - 6 * 86400 - 5 * 3600
 
-    def stats(self, hub="live"):
+    def stats(self, hub="live", with_nodes=True):
         r = self.rng
         self.cpu = min(95, max(2, self.cpu + r.gauss(0, 4)))
         rx_s, tx_s = abs(r.gauss(180_000, 90_000)), abs(r.gauss(95_000, 50_000))
@@ -506,7 +516,7 @@ class FakeServer:
             "failed_units": 0,
             # The demo's dev environment is one node beside live's mesh of three, without node stats.
             **(self.mesh() if hub == "live" else {"mesh": {"node": "fsn1", "version": "0.1.0", "at_ms": int(time.time() * 1000), "peers": {}}}),
-            "nodes": self.nodes() if hub == "live" else [],
+            **({"nodes": self.nodes() if hub == "live" else [], "table_types": DEMO_TABLE_TYPES} if with_nodes else {}),
             "services": [{"label": "Chatbot", **unit(time.time() - 26 * 3600, 112 << 20)}] if hub == "live" else [],
             # The last hour, a point a minute, as admin.remember keeps it.
             "history": self.history(),
@@ -548,17 +558,21 @@ class FakeServer:
             return [[round(base + spread * math.sin(i / 9) + r.random() * spread / 3, 1), 0] if r.random() > fail else [None, 1]
                     for i in range(144)]
 
-        def one(id, zone, role, reports, edge, mesh, colo):
+        def one(id, zone, role, reports, edge, mesh, colo, share=0.66):
             return {"id": id, "zone": zone, "role": role, "lag": 0, "leader_heard_ms": None if role == "leader" else r.randrange(900),
                     "at_ms": now - 20_000, "hour": hour, "errors": {}, "counts": counts(reports),
+                    "serving": True,
+                    "holding": {"rows": {"message": int(9000 * share), "message_blob": int(4200 * share), "support_report": int(14 * share) + 2,
+                                         "blob_done": int(800 * share)}, "blob_bytes": int(1.1e9 * share), "synced_bytes": 160_000_000,
+                                "stray_bytes": int(1.4e8 * share), "local_bytes": 30_000_000},
                     "units": {u: {"state": "active", "sub": "running", "since": now // 1000 - 9 * 3600, "restarts": 0}
                               for u in ["oy.service"] + ([] if role == "leader" else ["cloudflared-oy.service"])},
                     "probe": {"step": 10, "start_min": start, "edge": series(edge, edge / 4), "cold": series(edge * 3, edge),
                               "mesh": {k: series(v, 4, 0.01) for k, v in mesh.items()},
                               "last": {"warm": edge, "cold": edge * 3, "colo": colo, "mesh": mesh}}}
-        return [one("hub-1", "fsn1", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-4": 248, "hub-5": 104}, "FRA"),
-                one("hub-4", "nrt", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-5": 150}, "NRT"),
-                one("hub-5", "ord", "learner", {"am": [2, 3, 1, 0, 0]}, 12, {"hub-1": 105, "hub-4": 151}, "ORD")]
+        return [one("hub-1", "fsn1", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-4": 248, "hub-5": 104}, "FRA", 0.92),
+                one("hub-4", "nrt", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-5": 150}, "NRT", 0.61),
+                one("hub-5", "ord", "learner", {"am": [2, 3, 1, 0, 0]}, 12, {"hub-1": 105, "hub-4": 151}, "ORD", 0.47)]
 
     def history(self):
         if not hasattr(self, "past"):
@@ -828,10 +842,10 @@ def main():
 
     read_snapshot = admin.collector.snapshot
 
-    def snapshot(timeout=3, after=None):
+    def snapshot(timeout=3, after=None, hub=None):
         if after is not None:
             collect()
-        return read_snapshot()
+        return read_snapshot(hub=hub)
     admin.collector.snapshot = snapshot
     page = admin.page
 

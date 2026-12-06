@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -211,7 +212,7 @@ class CollectorRequest:
         with open(marker, "ab"):
             os.utime(marker, None)
 
-    def snapshot(self, timeout=3, after=None):
+    def snapshot(self, timeout=3, after=None, hub=None):
         requested = None
         if after is not None:
             try:
@@ -223,7 +224,7 @@ class CollectorRequest:
         deadline = time.monotonic() + timeout
         while True:
             try:
-                result, published = users_body(self.users_file)
+                result, published = users_body(self.users_file, hub)
                 fresh = after is None or (requested is not None and published > requested and result[2] >= after)
             except (OSError, ValueError):
                 result, fresh = EMPTY_USERS, False
@@ -238,8 +239,9 @@ _users_key = _users_result = None
 EMPTY_USERS = (b'{"stale":true}', '"missing"', 0, gzip.compress(b'{"stale":true}', mtime=0))
 
 
-def users_body(path):
-    """Read, enrich and compress the snapshot once for every atomic publication."""
+def users_body(path, hub=None):
+    """Read and enrich the snapshot once for every atomic publication; per environment (`hub`; None: all of them, as
+    before) its part with what every environment shares, compressed once, its ETag of its own content."""
     global _users_key, _users_result
     with _users_lock, open(path, "rb") as f:
         stamp = os.fstat(f.fileno())
@@ -248,17 +250,76 @@ def users_body(path):
             snapshot = json.load(f)
             if not isinstance(snapshot, dict):
                 raise ValueError("Invalid collector snapshot")
-            snapshot = version_days(snapshot)
-            at = snapshot.get("at", 0)
-            body = json.dumps(snapshot, separators=(",", ":")).encode()
-            tag = snapshot.get("tag")
-            if not tag:  # older collector: leave its two clocks out of the ETag
-                upd = snapshot.get("updates")
-                same = {**snapshot, "at": 0, "updates": {**upd, "at": 0} if isinstance(upd, dict) else upd}
-                tag = hashlib.sha256(json.dumps(same, separators=(",", ":"), sort_keys=True).encode()).hexdigest()[:32]
-            _users_result = (body, '"' + tag + '"', at, gzip.compress(body, 6, mtime=0))
+            _users_result = {"snapshot": version_days(snapshot), "bodies": {}}
             _users_key = key
-        return _users_result, stamp.st_mtime_ns
+        bodies, snapshot = _users_result["bodies"], _users_result["snapshot"]
+        if hub not in bodies:
+            names = set(envs.names())
+            part = snapshot if hub is None else {k: v for k, v in snapshot.items() if k not in names or k == hub}
+            at = snapshot.get("at", 0)
+            body = json.dumps(part, separators=(",", ":")).encode()
+            # The ETag: the content without its clocks (the collector's run time), so an unchanged part is a 304.
+            same = {k: v for k, v in part.items() if k not in ("at", "tag")}
+            if isinstance(same.get("updates"), dict):
+                same["updates"] = {k: v for k, v in same["updates"].items() if k != "at"}
+            tag = hashlib.sha256(json.dumps(same, separators=(",", ":"), sort_keys=True).encode()).hexdigest()[:32]
+            bodies[hub] = (body, '"' + tag + '"', at, gzip.compress(body, 6, mtime=0))
+        return bodies[hub], stamp.st_mtime_ns
+
+
+# The users table and the Database widget's rows, from the collector's detail database per environment (users.py
+# write_detail): read only when those views are open, a page at a time.
+PEOPLE_PAGE = 100
+PEOPLE_SORTS = {"name": "name_key", "platform": "platform", "app": "app", "secured": "secured", "attested":
+                "CASE attest WHEN 'attested' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END", "doors": "coalesce(doors, -1)",
+                "push": "push", "queued": "queued", "requests_24h": "requests_24h", "created": "created",
+                "last_seen": "coalesce(last_seen, 0)"}
+
+
+def detail_db(hub: str):
+    path = os.path.join(os.path.dirname(os.path.abspath(USERS_FILE)), f"detail-{hub}.db")
+    from urllib.parse import quote
+    return sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True, timeout=5), os.stat(path).st_mtime_ns
+
+
+def people(hub: str, offset: int = 0, sort: str = "created", desc: bool = True, q: str = "") -> dict:
+    """A page of the environment's users (PEOPLE_PAGE), sorted and searched here: by name (or id) containing `q`."""
+    db, at = detail_db(hub)
+    try:
+        cols = [r[1] for r in db.execute("PRAGMA table_info(users)")]
+        where, args = "", []
+        if q:
+            where, args = "WHERE name_key LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'", [
+                "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"] * 2
+        total = db.execute(f"SELECT count(*) FROM users {where}", args).fetchone()[0]
+        order = f"{PEOPLE_SORTS.get(sort, 'created')} {'DESC' if desc else 'ASC'}, created DESC"
+        rows = db.execute(f"SELECT * FROM users {where} ORDER BY {order} LIMIT ? OFFSET ?",
+                          args + [PEOPLE_PAGE, max(0, offset)]).fetchall()
+        out = []
+        for row in rows:
+            u = dict(zip(cols, row))
+            u.pop("name_key", None)
+            for k in ("door_kinds", "device_list"):
+                u[k] = json.loads(u[k]) if u.get(k) else None
+            for k in ("push", "secured"):
+                u[k] = bool(u.get(k))
+            out.append(u)
+        return {"total": total, "offset": max(0, offset), "page": PEOPLE_PAGE, "users": out, "at": at // 1_000_000}
+    finally:
+        db.close()
+
+
+def table_rows(hub: str, name: str) -> dict:
+    """One table of the Database widget: its columns and its first rows (TABLE_ROWS), and its row count."""
+    db, at = detail_db(hub)
+    try:
+        row = db.execute("SELECT columns, rows, count FROM db_rows WHERE name = ?", (name,)).fetchone()
+        if not row:
+            raise KeyError(name)
+        return {"name": name, "columns": json.loads(row[0]), "rows": json.loads(row[1]), "count": row[2],
+                "at": at // 1_000_000}
+    finally:
+        db.close()
 
 
 def gzip_ok(accept: str) -> bool:
@@ -908,12 +969,22 @@ def remember(out: dict, now: float) -> list:
         return list(HISTORY)
 
 
-def stats(hub: str) -> dict:
+def stats(hub: str, with_nodes: bool = True) -> dict:
+    """The page asks every 3 s; the slow parts (each node's stats, once a minute anyway, and the server's last day and
+    month) only every 30 s (`with_nodes`): every 3 s a few KB, not tens."""
     out = stats_now(hub)
     out["history"] = remember(out, time.time())
+    if not with_nodes:
+        out.pop("nodes", None)
+        return out
     with _history_lock:
         out["history_day"] = [q[:6] for q in HISTORY_DAY]
         out["history_days"] = [q[:6] for q in HISTORY_DAYS]
+    # The tables' types as Murmur runs them on this node (oy_status.py's tables.json): the Database widget's icons.
+    try:
+        out["table_types"] = json.loads(read_bytes(os.path.join(envs.get(hub).get("status_dir") or "", "tables.json")))
+    except (OSError, ValueError):
+        out["table_types"] = None
     return out
 
 
@@ -964,6 +1035,18 @@ HEADERS = {
 HERE = os.path.dirname(os.path.abspath(__file__))
 FILES = {"/app.css": "text/css; charset=utf-8", "/app.js": "text/javascript; charset=utf-8",
          "/icon.svg": "image/svg+xml"}
+
+
+_compressed: dict = {}
+
+
+def compressed(body: bytes, tag: str) -> bytes:
+    """gzip of `body`, kept by its ETag (the page's files and the last few JSON bodies)."""
+    if tag not in _compressed:
+        if len(_compressed) > 32:
+            _compressed.clear()
+        _compressed[tag] = gzip.compress(body, 6, mtime=0)
+    return _compressed[tag]
 
 
 def page(name: str) -> bytes:
@@ -1018,7 +1101,7 @@ class Admin(BaseHTTPRequestHandler):
             return self.send(403, b"Forbidden", "text/plain")
         path = self.path.split("?")[0]
         if path in FILES:
-            return self.send(200, page(path[1:]), FILES[path])
+            return self.send_body(page(path[1:]), FILES[path])
         logged_in = session_valid(self.headers.get("Cookie"), who)
         if path in ("/", "/support", "/users", "/diagnostics", "/reserved", "/db") or re.fullmatch(r"/detail/[a-z0-9-]+", path):
             # Signed in: the session starts again from now (sliding), so an admin in use never logs itself out.
@@ -1029,7 +1112,7 @@ class Admin(BaseHTTPRequestHandler):
             hub = parse_qs(self.path.partition("?")[2]).get("hub", [envs.default()])[0]
             if hub not in envs.names():
                 return self.send(400, b"Bad request", "text/plain")
-            return self.send(200, json.dumps(stats(hub)).encode(), "application/json")
+            return self.send_json(stats(hub, with_nodes=parse_qs(self.path.partition("?")[2]).get("nodes", ["1"])[0] != "0"))
         if path == "/support.json":
             if not logged_in:
                 return self.send(401, b"{}", "application/json")
@@ -1091,7 +1174,7 @@ class Admin(BaseHTTPRequestHandler):
                     collector.want(hub)
                 except OSError:
                     return self.send(503, b"Collector unavailable", "text/plain")
-            (body, tag, at, compressed), stale = collector.snapshot(after=after)
+            (body, tag, at, compressed), stale = collector.snapshot(after=after, hub=hub)
             # Revalidated every 10 s by the page: 304 while nothing changed (its If-None-Match, weak or strong).
             extra = {"Cache-Control": "no-cache, private", "ETag": tag, "Vary": "Accept-Encoding", "Yo-At": str(at), "Yo-Stale": str(int(stale))}
             if tag in [t.strip().removeprefix("W/") for t in self.headers.get("If-None-Match", "").split(",")]:
@@ -1099,7 +1182,42 @@ class Admin(BaseHTTPRequestHandler):
             if gzip_ok(self.headers.get("Accept-Encoding", "")):
                 return self.send(200, compressed, "application/json", {**extra, "Content-Encoding": "gzip"})
             return self.send(200, body, "application/json", extra)
+        if path in ("/people.json", "/table.json"):
+            if not logged_in:
+                return self.send(401, b"{}", "application/json")
+            query = parse_qs(self.path.partition("?")[2])
+            hub = query.get("hub", [envs.default()])[0]
+            if hub not in envs.names():
+                return self.send(400, b"Bad request", "text/plain")
+            try:
+                if path == "/people.json":
+                    data = people(hub, int(query.get("offset", ["0"])[0]), query.get("sort", ["created"])[0],
+                                  query.get("dir", ["desc"])[0] != "asc", query.get("q", [""])[0][:64])
+                else:
+                    data = table_rows(hub, query.get("name", [""])[0][:64])
+            except ValueError:
+                return self.send(400, b"Bad request", "text/plain")
+            except KeyError:
+                return self.send(404, b"No such table", "text/plain")
+            except (OSError, sqlite3.Error):
+                return self.send(503, b"Not collected yet", "text/plain")
+            return self.send_json(data)
         self.send(404, b"Not found", "text/plain")
+
+    def send_json(self, data, cache="no-cache, private"):
+        """JSON, gzipped where the browser takes it, with an ETag of its content (a 304 when the browser has it)."""
+        return self.send_body(json.dumps(data, separators=(",", ":")).encode(), "application/json", cache)
+
+    def send_body(self, body: bytes, ctype: str, cache="no-cache, private"):
+        """A body with an ETag of its content (a 304 when the browser has it), gzipped where the browser takes it
+        (once per content: the page's own files come again and again)."""
+        tag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+        extra = {"Cache-Control": cache, "ETag": tag, "Vary": "Accept-Encoding"}
+        if tag in [t.strip().removeprefix("W/") for t in self.headers.get("If-None-Match", "").split(",")]:
+            return self.send(304, b"", ctype, extra)
+        if gzip_ok(self.headers.get("Accept-Encoding", "")) and len(body) > 1024:
+            return self.send(200, compressed(body, tag), ctype, {**extra, "Content-Encoding": "gzip"})
+        return self.send(200, body, ctype, extra)
 
     do_HEAD = do_GET
 

@@ -73,6 +73,24 @@ def mesh(status: dict, now_ms: int, last_ok: dict, rev: str | None) -> dict:
             "id": me, "role": status.get("role"), "lag": status.get("lag")}
 
 
+TABLE_LINE = re.compile(r"^(?P<name>[^:\s]+): (?P<type>\w+)(?: \((?P<how>[^)]*)\))?"
+                        r"(?:, parity (?P<copies>\d+) nodes? in (?P<zones>\d+) zones?)?")
+
+
+def tables(status: dict) -> dict:
+    """The tables' types as Murmur runs them (`oy status`'s "tables", one line each: "message: stray (listed,
+    stray.db), parity 2 nodes in 2 zones, ..."): {name: {type, file, copies, zones}}; the page's Database widget."""
+    out = {}
+    for line in status.get("tables") or []:
+        m = TABLE_LINE.match(str(line))
+        if not m:
+            continue
+        how = [x.strip() for x in (m["how"] or "").split(",")]
+        out[m["name"]] = {"type": m["type"], "file": next((x for x in how if x.endswith(".db")), None),
+                          **({"copies": int(m["copies"]), "zones": int(m["zones"])} if m["copies"] else {})}
+    return out
+
+
 def once(out_dir: str, last_ok: dict, rev: str | None) -> bool:
     status, why = None, ""
     try:
@@ -86,6 +104,8 @@ def once(out_dir: str, last_ok: dict, rev: str | None) -> bool:
         print(f"oy-admin-status: no status from {OY}: {why}", file=sys.stderr, flush=True)
         return False
     write(os.path.join(out_dir, "status.json"), json.dumps(mesh(status, int(time.time() * 1000), last_ok, rev)))
+    if status.get("tables"):
+        write(os.path.join(out_dir, "tables.json"), json.dumps(tables(status)))
     return True
 
 

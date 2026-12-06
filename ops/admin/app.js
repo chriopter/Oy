@@ -131,7 +131,7 @@ const nodeStatsView = (nodes, now) => {
     return { id: n.id || n.name, label: nodeLabel(n), zone: n.zone || null, role: n.role || null, unreachable: n.unreachable || null,
       stale: !n.unreachable && now - (n.at_ms || 0) > 180000, at: n.at_ms || null,
       requests: sum(hourly(n, "http")), yosIn: sum(hourly(n, "yo-in")), yosOut: sum(hourly(n, "yo-out")), e5xx: sum(hourly(n, "http-5xx")), e4xx: sum(hourly(n, "http-4xx")), appErrors: sum(hourly(n, "error")),
-      lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, errors: n.errors || {},
+      lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, errors: n.errors || {}, serving: n.serving ?? null, holding: n.holding || null,
       regions: Object.entries(RTT_REGIONS).map(([r, label]) => regionRow([n], r, label)).filter(Boolean),
       start: p.start_min ?? null, step: p.step || 10,
       edge: { host: (() => { try { return new URL(p.url).host; } catch { return null; } })(), last: p.last?.warm ?? null, cold: p.last?.cold ?? null, colo: p.last?.colo || null, error: p.last?.error || null, slots: slots(p.edge), fails: fails(p.edge) },
@@ -479,22 +479,29 @@ if (document.body.classList.contains("login")) {
     renderMesh();
   };
   $("t-mesh").addEventListener("pointerleave", () => { if (meshPending) renderMesh(); });
-  let statsBusy = false;
+  let statsBusy = false, slowAt = 0, slow = null, typesSeen = "null";
   async function tick() {
     if (document.hidden || statsBusy) return;
     statsBusy = true;
     const hub = which;
+    // Every 3 s the server's own figures (a few KB); each node's stats and the server's day and month (once a minute
+    // new anyway) every 30 s, kept in between.
+    const full = !slow || slow.hub !== hub || Date.now() - slowAt >= 30000;
     let s;
     try {
-      const r = await fetch("/stats.json?" + new URLSearchParams({ hub }), { cache: "no-store" });
+      const r = await fetch("/stats.json?" + new URLSearchParams({ hub, nodes: full ? "1" : "0" }), { cache: "no-store" });
       if (r.status === 401 || r.status === 403) { location.reload(); return; }
       s = await r.json();
       $("stale").hidden = true;
     } catch { $("stale").hidden = false; return; }
     finally { statsBusy = false; }
+    if (full) { slow = { hub, nodes: s.nodes, history_day: s.history_day, history_days: s.history_days, table_types: s.table_types }; slowAt = Date.now(); }
+    else Object.assign(s, { nodes: slow.nodes, history_day: slow.history_day, history_days: slow.history_days, table_types: slow.table_types });
     set("host", s.host || "");
     const firstSample = !srvNow;
     srvNow = s;
+    // The tables' types came (or changed): the Database widget's icons.
+    if (full && JSON.stringify(s.table_types || null) !== typesSeen) { typesSeen = JSON.stringify(s.table_types || null); tablesDrawn = ""; part(drawTables); }
     // The whole mesh's servers where their node stats come in (meshSystem), else this one's.
     const ms = meshSystem(s.nodes, Date.now());
     s.meshSystem = ms;
@@ -502,6 +509,14 @@ if (document.body.classList.contains("login")) {
     serverPercent("cpu", ms?.cpu ? ms.cpu.cpu : s.cpu?.percent);
     serverPercent("mem", ms?.mem ? ms.mem.mem : m?.total ? 100 * (m.total - m.available) / m.total : null);
     serverPercent("disk", ms?.disk ? ms.disk.disk : d?.total ? 100 * d.used / d.total : null);
+    // Which node each dial shows: the busiest (the network: the mesh's), or this server where there are no node
+    // stats; and the node this page runs on, by the environment switcher.
+    const here = s.mesh?.node ? zoneCity(s.mesh.node) : "";
+    set("via", here ? `via ${here}` : "");
+    set("cpu-node", ms?.cpu?.label || here);
+    set("mem-node", ms?.mem?.label || here);
+    set("disk-node", ms?.disk?.label || here);
+    set("net-node", ms && ms.rx != null ? "mesh" : here);
     part(() => {
       const n = ms && ms.rx != null ? { rx_per_s: ms.rx, tx_per_s: ms.tx } : s.network || {};
       // Below 100 KB/s in KB/s ("79K"), from there in Mbit/s with one decimal ("1.4M").
@@ -1548,35 +1563,68 @@ if (document.body.classList.contains("login")) {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); supportSend(); }
   });
   // ---- users: every user in one sortable table (the Database widget, users) -------------------------------------------
+  // The users, a page at a time from the admin's backend (/people.json: sorted and searched there, 100 a page), asked
+  // only while the Users view is open; again when the collector has published since (its time, last.at).
   let allSort = { key: "created", dir: -1 };  // newest sign-ups first
-  const allValue = (u, key, releases) => key === "name" ? (u.name || "").toLowerCase() : key === "app" ? -(releases.get(u.app)?.ageH ?? Infinity)
-    : key === "secured" ? Number(!!u.secured)
-    : key === "platform" ? (u.app || "").split("/")[0]
-    : key === "attested" ? ({ attested: 2, failed: 1 }[u.attest] ?? 0)
-    : key === "doors" ? (u.doors ?? -1)
-    : key === "push" ? Number(!!u[key]) : u[key] ?? 0;
+  const people = { hub: null, offset: 0, q: "", data: null, key: "", busy: false };
+  const peopleKey = () => JSON.stringify([which, people.offset, allSort, people.q, last?.at]);
+  const loadPeople = async () => {
+    const key = peopleKey();
+    if (people.busy || (people.key === key && people.data)) return;
+    people.busy = true;
+    try {
+      const q = new URLSearchParams({ hub: which, offset: people.offset, sort: allSort.key, dir: allSort.dir > 0 ? "asc" : "desc", q: people.q });
+      const r = await fetch("/people.json?" + q, { cache: "no-cache" });
+      if (r.ok) { people.data = await r.json(); people.key = key; people.hub = which; }
+    } finally { people.busy = false; }
+    if (people.key !== peopleKey()) return loadPeople();
+    part(() => drawAllUsers(last?.[which]));
+  };
   for (const th of document.querySelectorAll("#all-users-table th[data-sort]")) {
     th.tabIndex = 0;
     const go = () => {
       const key = th.dataset.sort;
       allSort = { key, dir: allSort.key === key ? -allSort.dir : key === "name" ? 1 : -1 };
-      part(() => drawAllUsers(last?.[which]));
+      people.offset = 0;
+      loadPeople();
     };
     th.addEventListener("click", go);
     th.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
   }
-  const ALL_ROWS = 1000;
+  // Above the table: a search by name (or id); below it: the page's place and its neighbours.
+  const peopleSearch = el("input", "people-search");
+  peopleSearch.type = "search"; peopleSearch.placeholder = "Search a name"; peopleSearch.setAttribute("aria-label", "Search users by name");
+  let searchTimer = null;
+  peopleSearch.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { people.q = peopleSearch.value.trim(); people.offset = 0; loadPeople(); }, 250);
+  });
+  $("all-users").prepend(peopleSearch);
+  const pager = el("div", "pager");
+  $("all-users").append(pager);
+  const drawPager = (d) => {
+    pager.replaceChildren();
+    if (!d) return;
+    const from = d.total ? d.offset + 1 : 0, to = Math.min(d.total, d.offset + d.page);
+    const button = (label, offset, on) => {
+      const b = el("button", "pill", label); b.type = "button"; b.disabled = !on;
+      b.addEventListener("click", () => { people.offset = offset; loadPeople(); $("all-users").scrollIntoView({ block: "start" }); });
+      return b;
+    };
+    pager.append(button("‹ Previous", Math.max(0, d.offset - d.page), d.offset > 0),
+      el("span", "state", `${num(from)}–${num(to)} of ${num(d.total)}${people.q ? ` matching “${people.q}”` : ""}`),
+      button("Next ›", d.offset + d.page, to < d.total));
+  };
   const drawAllUsers = (h) => {
     for (const th of document.querySelectorAll("#all-users-table th[data-sort]")) {
       th.classList.toggle("sorted", th.dataset.sort === allSort.key);
       th.dataset.dir = th.dataset.sort === allSort.key ? (allSort.dir > 0 ? "▲" : "▼") : "";
     }
-    const users = h?.users || [];
+    if (people.key !== peopleKey()) loadPeople();
+    const d = people.hub === which ? people.data : null;
+    const list = d?.users || [];
     const releases = releaseBands(h || {});
-    const list = [...users].sort((a, b) => {
-      const x = allValue(a, allSort.key, releases), y = allValue(b, allSort.key, releases);
-      return (x < y ? -1 : x > y ? 1 : 0) * allSort.dir || b.created - a.created;
-    });
+    drawPager(d);
     const body = $("all-users-body");
     body.replaceChildren();
     // "newest": the newest release (RC) of the build's platform, or anything after it. A platform no release is known
@@ -1588,8 +1636,7 @@ if (document.body.classList.contains("login")) {
       const any = releasesKnown.map(([a]) => build(a)).sort().at(-1);
       newestRelease[p] = any && (!own || own.slice(0, 8) < any.slice(0, 8)) ? String(+any - 100) : own;
     }
-    // Every account comes; the first ALL_ROWS of the order are drawn (a big dev hub's thousands stay quick).
-    for (const u of list.slice(0, ALL_ROWS)) {
+    for (const u of list) {
       // No click: a name opens nothing (the support chat is reached from its own table).
       const tr = body.insertRow();
       // Two or more devices: a pill after the name with the count; each device (build, push, added, last seen) in its hover.
@@ -1644,10 +1691,7 @@ if (document.body.classList.contains("login")) {
       cell(tr, rel(u.created), "group", date(u.created));
       cell(tr, seenDay(u.last_seen), null, u.last_seen ? `${new Date(u.last_seen).toLocaleDateString(undefined, { timeZone: "UTC" })} (UTC day)` : "never seen");
     }
-    if (!list.length) cell(body.insertRow(), h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
-    else if (list.length > ALL_ROWS || (h?.total ?? 0) > list.length)
-      cell(body.insertRow(), `${num(Math.min(ALL_ROWS, list.length))} of ${num(h?.total ?? list.length)} accounts in this order`
-        + ((h?.total ?? 0) > list.length ? ` (the ${num(list.length)} seen most recently are here)` : "") + ": sort by a column to see others.", "empty").colSpan = 11;
+    if (!list.length) cell(body.insertRow(), !d ? "Loading…" : people.q ? "Nobody by that name." : h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
   };
 
   // ---- reports: handled is kept by the admin page (done.json); ticked in a user's details
@@ -1664,6 +1708,11 @@ if (document.body.classList.contains("login")) {
   // bookkeeping under internal.
   const TABLE_AREAS = ["account", "name", "message", "grp", "support", "diag", "stat"];
   Object.assign(ICONS, {
+    // The tables' types (Murmur): synced a crown (one order, the leader's), stray a bird (copies that fly to a few
+    // nodes), local a house (this node's own).
+    "t-synced": '<path d="M4 18h16"/><path d="M5 15 4 7l4.500 3.500L12 5l3.500 5.500L20 7l-1 8z"/>',
+    "t-stray": '<path d="M3 12.500c3 .500 6-1 8-4.500.500 3.500 3.500 6 8.500 5.500-2.500 3.500-6 5-9.500 4.500C7 17.500 4.500 15.500 3 12.500z"/><path d="M11 8c.500-2 2-3.500 4-3.500"/>',
+    "t-local": '<path d="M4 11.500 12 5l8 6.500"/><path d="M6 10v9.500h12V10"/><path d="M10 19.500v-5h4v5"/>',
     node: '<rect x="3.5" y="4" width="17" height="7" rx="1.5"/><rect x="3.5" y="13" width="17" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/>',
     user: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/>',
     key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l2 2M14 9l2 2"/>',
@@ -1932,7 +1981,7 @@ if (document.body.classList.contains("login")) {
     const list = el("div", "diag-list"), done = el("details", "diag-done"), doneList = el("div", "diag-list");
     const expanded = new Set([...previous.querySelectorAll("details[data-reported][open]")].map(d => d.dataset.reported));
     done.open = !!previous.querySelector(".diag-done[open]");
-    const groups = reportGroups({ reports: h?.reports || [], users: h?.users || [], isDone: (r) => lastDone.has(reportKey(r)) });
+    const groups = reportGroups({ reports: h?.reports || [], users: Object.entries(h?.report_users || {}).map(([id, u]) => ({ id, ...u })), isDone: (r) => lastDone.has(reportKey(r)) });
     for (const g of groups) {
       const item = el("article", "diag-item"), details = el("details"), title = el("strong", "diag-title");
       title.dataset.status = g.open ? "Open" : "Done";
@@ -2003,10 +2052,21 @@ if (document.body.classList.contains("login")) {
     show.type = "button";
     show.addEventListener("click", () => { whoShown = !whoShown; tablesDrawn = ""; drawTables(); });
     bar.append(el("span", "state", `Showing ${num(s.reminders.length)} reminders`), show);
-    const names = new Map((data.users || []).map((u) => [u.id, u.name]));
+    const names = new Map(Object.entries(data.services?.names || {}));
     wrap.append(bar, grid("reminders", ["bot", ...(whoShown ? ["user"] : []), "since", "due", "done"],
       s.reminders.map((m) => [m.bot, ...(whoShown ? [m.user == null ? "–" : names.get(m.user) || m.user.slice(0, 6)] : []), when(m.at), when(m.due), m.done ? when(m.done) : m.due < Date.now() / 1000 - 86400 ? "missed" : "waiting"])));
     return wrap;
+  };
+  const tableCache = new Map(), tablePending = new Set();
+  const fetchTable = async (hub, name) => {
+    const key = `${hub}/${name}`;
+    if (tablePending.has(key)) return;
+    tablePending.add(key);
+    try {
+      const r = await fetch("/table.json?" + new URLSearchParams({ hub, name }), { cache: "no-cache" });
+      if (r.ok) tableCache.set(key, { got: Date.now(), data: await r.json() });
+    } catch { /* drawn again on the next refresh */ } finally { tablePending.delete(key); }
+    if (hub === which && (VIEW_TABLE[tableOpen] || tableOpen) === name) { tablesDrawn = ""; part(drawTables); }
   };
   const drawTables = () => {
     const book = last?.[which]?.services?.table;
@@ -2015,14 +2075,14 @@ if (document.body.classList.contains("login")) {
     const stillCauses = causeCount(stillProblemGroups(last?.[which]).filter(d => !openGroups.some(o => diagCause(o) === diagCause(d))));
     const openSupport = openSupportCount(last?.[which]), openReports = openReportCount(last?.[which]);
     const occurrences = openGroups.reduce((n, d) => n + (d.count || 0), 0);
-    const drawn = JSON.stringify([which, tableOpen, tableOpen === "v-services" && [whoShown, last?.[which]?.services], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), (last?.[which]?.users || []).length], list.map((t) => [t.name, t.count]),
-      (list.find((t) => t.name === (VIEW_TABLE[tableOpen] || tableOpen)) || {}).rows?.length, tableOpen === "name_reserved" ? list.find((t) => t.name === "name_reserved")?.rows : 0]);
+    const drawn = JSON.stringify([which, tableOpen, tableOpen === "v-services" && [whoShown, last?.[which]?.services], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
+      (list.find((t) => t.name === (VIEW_TABLE[tableOpen] || tableOpen)) || {}).rows?.length, tableOpen === "name_reserved" ? list.find((t) => t.name === "name_reserved")?.rows : 0, Object.keys(srvNow?.table_types || {}).length]);
     if (drawn === tablesDrawn && box.childElementCount) return;
     tablesDrawn = drawn;
     // The views at the top, each over one table (Users put together from several); below, every table as it is, by name.
     const real = (n) => VIEW_TABLE[n] || n;
     const sel = list.find((x) => x.name === real(tableOpen));
-    set("tables-note", `${list.length} tables · ${num(list.reduce((n, t) => n + (t.count || 0), 0))} rows${sel ? ` · ${sel.name}: ${num(sel.count)} rows${sel.count > sel.rows.length ? `, first ${num(sel.rows.length)} shown` : ""}` : ""}`);
+    set("tables-note", `${list.length} tables · ${num(list.reduce((n, t) => n + (t.count || 0), 0))} rows${sel ? ` · ${sel.name}: ${num(sel.count)} rows${sel.rows && sel.count > sel.rows.length ? `, first ${num(sel.rows.length)} shown` : ""}` : ""}`);
     if (!tableOpen || (list.length && !list.some((t) => t.name === real(tableOpen)))) tableOpen = "people";
     const side = el("nav", "tside"), pane = el("div", "tpane");
     const count = (name) => list.find((x) => x.name === name)?.count || 0;
@@ -2046,11 +2106,29 @@ if (document.body.classList.contains("login")) {
       side.append(b);
     }
     // The hub's database, then the services' own (another SQLite).
+    // Each table's type as Murmur runs it (oy status, via stats.json's table_types): synced (the same on every node,
+    // in the leader's order), stray (copies on some nodes) or local (this node's own); its icon, and in its hover what
+    // that means here: a stray table's copies on each node and the mesh's own count (every row once) where it is kept.
+    const types = srvNow?.table_types || {}, nodesNow = srvNow?.nodes || [];
+    const hw = last?.[which];
+    const meshOnce = { message: hw?.messages, message_blob: hw?.blobs?.[0], support_report: count("support_report") };
+    const typeHint = (t, ty) => {
+      const rows = [{ label: "Rows here", value: num(t.count) }, ...(ty.file ? [{ label: "File", value: ty.file }] : [])];
+      if (ty.type === "synced") return { head: `${t.name} · synced`, note: "The same on every node, ordered by the leader.", rows };
+      if (ty.type === "local") return { head: `${t.name} · local`, note: "This node only.", rows };
+      const held = nodesNow.filter((n) => n?.holding?.rows?.[t.name] != null);
+      return { head: `${t.name} · stray`, note: `${ty.copies ? `${ty.copies} copies in ${ty.zones} zones` : "Copies on some nodes"}: each row lives on that many nodes.`,
+        rows: [...held.map((n) => ({ label: `${nodeLabel(n)}, copies`, value: num(n.holding.rows[t.name]) })),
+          ...(meshOnce[t.name] != null && t.name in meshOnce ? [{ label: "Mesh, each row once", value: num(meshOnce[t.name]) }] : []),
+          ...(ty.file ? [{ label: "File", value: ty.file }] : [])] };
+    };
     const rawTables = (tables) => {
       for (const t of tables) {
-        const b = el("button", `sub raw${t.name === tableOpen ? " on" : ""}`);
-        b.type = "button"; b.title = TABLE_INFO[t.name] || t.name;
-        b.append(el("span", null, t.name), el("small", null, num(t.count)));
+        const b = el("button", `sub raw${t.name === tableOpen ? " on" : ""}`), ty = types[t.name];
+        b.type = "button";
+        const label = el("span", null, t.name);
+        if (ty) { label.prepend(icon(`t-${ty.type}`, `tkind ${ty.type}`)); hint(b, typeHint(t, ty)); } else b.title = TABLE_INFO[t.name] || t.name;
+        b.append(label, el("small", null, num(t.count)));
         b.addEventListener("click", () => { showTable(t.name, false); });
         side.append(b);
       }
@@ -2066,7 +2144,11 @@ if (document.body.classList.contains("login")) {
     }
     // On a phone the list is a row of chips: the chosen one scrolled into view.
     requestAnimationFrame(() => { const on = side.querySelector(".on"); if (on && side.scrollWidth > side.clientWidth) side.scrollLeft = on.offsetLeft - side.offsetLeft - 12; });
-    const t = list.find((x) => x.name === real(tableOpen));
+    // A table's rows come when it is opened (/table.json, the collector's detail database), kept 30 s.
+    const listed = list.find((x) => x.name === real(tableOpen));
+    const cached = listed && !listed.rows ? tableCache.get(`${which}/${listed.name}`) : null;
+    if (listed && !listed.rows && (!cached || Date.now() - cached.got > 30000)) fetchTable(which, listed.name);
+    const t = listed && (listed.rows ? listed : cached ? { ...listed, ...cached.data } : { ...listed, columns: [], rows: [], loading: true });
     // Views: Support is the support chat (people on the left, the conversation and a reply box on the right; moved here,
     // never rebuilt), Users the enriched sortable users table; Errors its table with its tools.
     const chat = tableOpen === "v-support", usersView = tableOpen === "people";
@@ -2086,6 +2168,7 @@ if (document.body.classList.contains("login")) {
       else if (tableOpen === "v-reports") pane.append(reportList(last?.[which], box));
       else if (tableOpen === "v-services") pane.append(serviceList(last?.[which]));
       else if (view === "list") {
+      if (t.loading) pane.append(el("p", "muted", "Loading the table…"));
       const wrap = el("div", "scroll grid"), table = el("table", "list data");
       table.dataset.name = t.name;
       const hr = table.createTHead().insertRow();
@@ -2339,7 +2422,7 @@ if (document.body.classList.contains("login")) {
     findNewest(h);
     part(() => overview(h));
     part(drawPerson);
-    part(() => drawAllUsers(h));
+    if (tableOpen === "people") part(() => drawAllUsers(h));
     part(drawTables);
     redrawDetail();
   };
@@ -2531,7 +2614,7 @@ if (document.body.classList.contains("login")) {
     : `hsl(${Math.round(135 - 85 * (n > 1 ? i / (n - 1) : 0))} 70% 42%)`;
   // @end
   const releaseBands = (h) => {
-    const apps = new Set((h.users || []).map(u => u.app));
+    const apps = new Set(Object.keys(h.user_apps || {}));
     for (const [app] of [...(h.apps || []), ...(h.apps_today || [])]) apps.add(app);
     for (const history of [h.build_days, h.build_hours, h.build_levels]) {
       for (const row of Object.values(history || {})) {
@@ -3006,6 +3089,7 @@ if (document.body.classList.contains("login")) {
       // An environment without node stats (or none answers): the card's own rows again, from the collector's counts.
       if (previousNodeStats !== undefined) {
         previousNodeStats = undefined;
+        $("t-mesh").classList.remove("calm");
         $("mesh-users").replaceChildren();
         $("mesh-users-box").hidden = true;
         $("mesh-users-box").querySelector("h3").textContent = "User round trips under 100 ms";
@@ -3013,55 +3097,75 @@ if (document.body.classList.contains("login")) {
       }
       return;
     }
-    const key = JSON.stringify(list);
+    const key = JSON.stringify([list, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
     if (key === previousNodeStats) return;
     previousNodeStats = key;
-    const hour0 = v.end - 23, hourHead = (i) => SLOT_TIME.formatRange((hour0 + i) * 3600000, (hour0 + i + 1) * 3600000 - 60000);
-    const rttTip = (row, where) => (i) => ({ head: hourHead(i), note: "Reported by the apps (proxy region), at most once every 10 minutes each.",
-      rows: [{ section: `${row.label} · ${where}` }, { label: "Reports", value: num(row.hours[i].reduce((a, b) => a + b, 0)) },
-        { label: "Under 100 ms", value: pctText(row.shares[i]) }, ...RTT_BUCKETS.map((label, j) => ({ label, value: num(row.hours[i][j]) }))] });
-    const regionSeries = (row, where, indent) => {
-      const s = meshSeries(`${indent ? "· " : ""}${row.label} · ${num(row.reports)}`, pctText(row.share), sparkBars(row.shares, "", rttTip(row, where), null, null, 100));
-      return hint(s, { head: `${row.label} · ${where} · 24 h`, rows: [{ label: "Reports", value: num(row.reports) }, { label: "Under 100 ms", value: pctText(row.share) },
-        ...RTT_BUCKETS.map((label, j) => ({ label, value: num(row.all[j]) }))] });
-    };
-    const out = [];
-    if (v.regions.length) out.push(...v.regions.map((r) => regionSeries(r, "all nodes")));
-    else out.push(el("div", "tn", "No round trips reported in 24 h."));
+    // One calm row per node (its city, role, serving, lag; the rest in its hover), then where the data lives.
     const ms = (x) => (x == null ? "–" : `${Math.round(x)} ms`);
-    for (const n of v.nodes) {
-      const head = el("h3", "mesh-node-head");
-      const bad = n.unreachable || n.stale || n.e5xx > n.requests / 1000 || (n.lag ?? 0) > 100;
-      head.append(el("span", `dot ${n.unreachable || n.stale ? "bad" : "ok"}`), ` ${n.label}`);
-      if (n.zone) head.append(el("small", "mesh-zone-id", n.zone));
-      if (n.role) head.append(` · ${n.role}`);
-      const facts = n.unreachable ? `not reachable: ${n.unreachable}` : `${num(n.yosIn)} Yos in · ${num(n.yosOut)} out · ${num(n.requests)} requests · ${num(n.e5xx)} 5xx · ${num(n.appErrors)} app errors · lag ${n.lag ?? "–"}`;
-      head.append(el("small", bad ? "warn" : "", facts));
-      out.push(hint(head, { head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [{ label: "Role", value: n.role || "–" },
-        { label: "Yos taken here", value: num(n.yosIn) }, { label: "Yos fetched here", value: num(n.yosOut) },
-        { label: "Requests", value: num(n.requests) }, { label: "4xx", value: num(n.e4xx) }, { label: "5xx", value: num(n.e5xx), cls: n.e5xx ? "bad" : "" },
-        { label: "App error reports", value: num(n.appErrors) }, { label: "Lag", value: n.lag ?? "–" },
-        { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },
-        { label: "Numbers from", value: n.at ? clock(n.at) + (n.stale ? " (stale)" : "") : "–", cls: n.stale ? "bad" : "" },
-        ...Object.entries(n.errors).map(([k, e]) => ({ label: `Error (${k})`, value: e, cls: "bad" })),
-        ...(n.peers.length ? [{ section: "Mesh, TCP connect" }, ...n.peers.map((p) => ({ label: `→ ${p.label}`, value: p.ms == null ? "down" : ms(p.ms), cls: p.ms == null ? "bad" : "" }))] : [])] }));
-      if (n.unreachable) continue;
-      out.push(...n.regions.map((r) => regionSeries(r, n.label, true)));
-      const slotHead = (i) => (n.start == null ? "" : SLOT_TIME.formatRange((n.start + i * n.step) * 60000, (n.start + (i + 1) * n.step - 1) * 60000));
-      const probeTip = (label, values) => (i) => ({ head: slotHead(i), rows: [{ section: `${n.label} · ${label}` }, { label: "Average", value: ms(values[i]) }] });
-      const edge = meshSeries(`· Edge ${n.edge.colo || ""}`.trimEnd(), n.edge.error ? "fail" : ms(n.edge.last), traceSvg(n.edge.slots, probeTip("through Cloudflare", n.edge.slots)));
-      out.push(hint(edge, { head: `${n.label} → ${n.edge.host || "the public name"} through Cloudflare`, note: "Once a minute from the node itself: what a user near it waits for one request on an open connection.",
-        rows: [{ label: "Warm (latest)", value: ms(n.edge.last) }, { label: "New connection", value: ms(n.edge.cold) }, { label: "Data centre", value: n.edge.colo || "–" },
-          { label: "Failed (24 h)", value: num(n.edge.fails), cls: n.edge.fails ? "bad" : "" }, ...(n.edge.error ? [{ label: "Error", value: n.edge.error, cls: "bad" }] : [])] }));
-      if (n.mesh) {
-        const m = meshSeries(`· Mesh → ${n.mesh.to}`, ms(n.mesh.last), traceSvg(n.mesh.slots, probeTip(`mesh → ${n.mesh.to}`, n.mesh.slots)));
-        out.push(hint(m, { head: `${n.label} → ${n.mesh.to} (leader) over the mesh`, note: "A TCP connect to the leader's mesh port once a minute: one round trip.",
-          rows: [{ label: "Latest", value: ms(n.mesh.last) }, { label: "Failed (24 h)", value: num(n.mesh.fails), cls: n.mesh.fails ? "bad" : "" }] }));
-      }
-    }
+    const ROLE = { leader: "leader", follower: "voter", learner: "learner" };
+    const rows = v.nodes.map((n) => {
+      const down = n.unreachable || n.stale, serving = !down && n.serving !== false;
+      const lagging = (n.lag ?? 0) > 0;
+      const note = el("span", `mrow-note ${down || !serving ? "bad" : lagging ? "warn" : "ok"}`,
+        down ? (n.unreachable ? "not reachable" : "no news for 3 min") : `${serving ? "✓ serving" : "not serving"}${n.lag != null ? ` · lag ${num(n.lag)}` : ""}`);
+      const regions = n.regions.map((r) => ({ label: `${r.label}, under 100 ms`, value: `${pctText(r.share)} of ${num(r.reports)}` }));
+      return { ico: "node", label: n.label, value: down ? "–" : ROLE[n.role] || n.role || "–", cls: down ? "bad" : "", node: note,
+        title: { cap: 1, head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [
+          { label: "Role", value: n.role || "–" }, { label: "Serving", value: n.serving == null ? "–" : n.serving ? "yes" : "no", cls: n.serving === false ? "bad" : "" },
+          { label: "Lag", value: n.lag ?? "–" }, { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },
+          { section: "Traffic" }, { label: "Yos taken here", value: num(n.yosIn) }, { label: "Yos fetched here", value: num(n.yosOut) },
+          { label: "Requests", value: num(n.requests) }, { label: "4xx", value: num(n.e4xx) }, { label: "5xx", value: num(n.e5xx), cls: n.e5xx ? "bad" : "" },
+          { label: "App error reports", value: num(n.appErrors) },
+          ...(regions.length ? [{ section: "User round trips (proxy region)" }, ...regions] : []),
+          { section: "Probes from this node" },
+          { label: `Edge ${n.edge.colo || ""}`.trim(), value: n.edge.error ? "fail" : ms(n.edge.last), cls: n.edge.error || n.edge.fails ? "bad" : "" },
+          ...(n.mesh ? [{ label: `Mesh → ${n.mesh.to}`, value: ms(n.mesh.last), cls: n.mesh.fails ? "bad" : "" }] : []),
+          ...n.peers.map((p) => ({ label: `TCP → ${p.label}`, value: p.ms == null ? "down" : ms(p.ms), cls: p.ms == null ? "bad" : "" })),
+          { label: "Numbers from", value: n.at ? clock(n.at) + (n.stale ? " (stale)" : "") : "–", cls: n.stale ? "bad" : "" },
+          ...Object.entries(n.errors).map(([k, e]) => ({ label: `Error (${k})`, value: e, cls: "bad" }))] } };
+    });
+    const out = [sparkRows(rows), meshData(v.nodes, last?.[which])];
+    if (v.regions.length) out[1].prepend(hint(el("div", "mdata-note", "User round trips · 24 h"), { head: "User round trips under 100 ms · 24 h, all nodes",
+      rows: v.regions.map((r) => ({ label: r.label, value: `${pctText(r.share)} of ${num(r.reports)}` })) }));
     $("mesh-users").replaceChildren(...out);
-    $("mesh-users-box").querySelector("h3").textContent = "User round trips under 100 ms · 24 h · per node";
+    $("mesh-users-box").querySelector("h3").textContent = "Nodes";
     $("mesh-users-box").hidden = false;
+    $("t-mesh").classList.add("calm");
+  };
+  // Where the data lives: per node its copies of the stray rows (each row on two nodes or more: copies, not rows) and
+  // the photos' bytes, and its synced database; the mesh's own count of each, every row once, above. Bars scaled per
+  // column; the exact numbers in each row's hover.
+  const meshData = (nodes, h) => {
+    const box = el("div", "mdata");
+    const held = nodes.filter((n) => n.holding && !n.unreachable);
+    if (!held.length) return box;
+    const count = (name) => (h?.tables || []).find((t) => t.name === name)?.count;
+    const cols = [
+      { label: "Envelopes", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
+      { label: "Photos", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
+      { label: "Photo data", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: bytes },
+      { label: "Reports", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
+      { label: "Synced DB", get: (x) => x.synced_bytes, mesh: null, fmt: bytes },
+    ];
+    const head = el("div", "mdata-row mdata-head");
+    head.append(el("span", "mdata-name", "Copies held"), ...cols.map((c) => el("span", "mdata-col", c.label)));
+    const total = el("div", "mdata-row mdata-total");
+    total.append(el("span", "mdata-name", "Mesh, each once"), ...cols.map((c) => el("span", "mdata-col", c.mesh == null ? "same on each" : c.fmt(c.mesh))));
+    box.append(head, total);
+    const max = cols.map((c) => Math.max(1, ...held.map((n) => c.get(n.holding) || 0)));
+    for (const n of held) {
+      const row = el("div", "mdata-row");
+      row.append(el("span", "mdata-name", n.label), ...cols.map((c, i) => {
+        const v = c.get(n.holding), cell = el("span", "mdata-col"), bar = el("span", "mbar"), fill = el("span");
+        fill.style.width = `${Math.max(v ? 3 : 0, (100 * (v || 0)) / max[i])}%`;
+        bar.append(fill);
+        cell.append(bar, el("small", null, v == null ? "–" : c.fmt(v)));
+        return cell;
+      }));
+      box.append(hint(row, { head: `${n.label}: what it holds`, note: "Envelopes, photos and reports each live on two nodes or more (copies); the synced database is the same on every node.",
+        rows: cols.map((c) => ({ label: c.label, value: c.get(n.holding) == null ? "–" : c.fmt(c.get(n.holding)) + (c.mesh ? ` of ${c.fmt(c.mesh)} in the mesh` : "") })) }));
+    }
+    return box;
   };
   const drawUserRtt = h => {
     if (nodeStatsOn) return;
@@ -3421,15 +3525,18 @@ if (document.body.classList.contains("login")) {
       // days back or, `tracked`, from the first one recorded (by the hour in its first three days; `levels`, the hub's own
       // counts per hour, go before what is derived); the bars the share per sign-up day, the last
       // 14 (`days`: [made, of them with it now]); today's value and the last 7 days' new accounts.
-      const shareRow = ({ ico, label, head, n, days, at, tracked, levels = {}, more = [] }) => {
-        const us = h.users || [], HOUR = 3600000, DAY = 86400000, wall = Date.now();
-        const since = !tracked ? (t - 29) * DAY : [...us.map(at).filter((v) => v != null), ...Object.keys(levels).map((x) => x * HOUR)].reduce((a, b) => Math.min(a, b), wall);
+      // `series`: the collector's counts over every account (users.py share_series): per UTC day (31) and hour (73)
+      // [slot, accounts made by its end, of them with it by then], and the first time anyone had it.
+      const shareRow = ({ ico, label, head, n, days, series = {}, tracked, levels = {}, more = [] }) => {
+        const HOUR = 3600000, DAY = 86400000, wall = Date.now();
+        const byDay = new Map((series.days || []).map(([d, m, w]) => [d, [m, w]])), byHour = new Map((series.hours || []).map(([x, m, w]) => [x, [m, w]]));
+        const since = !tracked ? (t - 29) * DAY : [...(series.first ? [series.first] : []), ...Object.keys(levels).map((x) => x * HOUR)].reduce((a, b) => Math.min(a, b), wall);
         const step = wall - since < 3 * DAY ? HOUR : DAY, last = Math.floor(wall / step), end = (d) => (d + 1) * step;
         // At least three points, what a plot needs: nothing was attested before the first.
         const from = Math.max(last - (step === DAY ? 29 : 71), Math.min(last - 2, Math.floor(since / step)));
         const dd = Array.from({ length: last - from + 1 }, (_, i) => from + i);
         const name = (d) => step === DAY ? dayName(d) : `${dayName(Math.floor(d / 24))}, ${new Date(d * HOUR).toLocaleTimeString(undefined, { timeStyle: "short" })}`;
-        const share = dd.map((d) => { const made = us.filter((u) => u.created < end(d)); return made.length ? Math.min(100, (100 * (levels[end(d) / HOUR] ?? made.filter((u) => at(u) != null && at(u) < end(d)).length)) / made.length) : null; });
+        const share = dd.map((d) => { const [made, withIt] = (step === DAY ? byDay : byHour).get(d) || [0, 0]; return made ? Math.min(100, (100 * (levels[end(d) / HOUR] ?? withIt)) / made) : null; });
         const now = h.total && n != null ? (100 * n) / h.total : null;
         const wk = (days || []).slice(-7).filter(Boolean), made = wk.reduce((s, d) => s + d[0], 0), withIt = wk.reduce((s, d) => s + d[1], 0);
         const bars = days ? historyPlot(days.map((d) => (d?.[0] ? Math.round((100 * d[1]) / d[0]) : null)), days14().map(dayName), "") : null;
@@ -3439,15 +3546,15 @@ if (document.body.classList.contains("login")) {
       };
       // Per platform: attested of its accounts, and the failed ones.
       const attestedBy = !h.attestation ? [] : [{ section: "Attested per platform" }, ...[["ios", "iOS"], ["android", "Android"]].map(([key, label]) => {
-        const a = h.attestation[key] || {}, all = (h.users || []).filter((u) => (u.app || "").startsWith(`${key}/`)).length;
+        const a = h.attestation[key] || {}, all = h.accounts_by_platform?.[key] ?? 0;
         return { ico: key, label, value: `${num(a.attested || 0)} of ${num(all)}${a.failed ? ` · ${num(a.failed)} failed` : ""}` };
       })];
       return [
           { ico: "chart", label: "Active", value: pctText(mau ? (100 * dau) / mau : null), bar: mau ? dau / mau : 0,
             title: { cap: 1, head: "Active users", nodes: [historyPlot(days14().map(d => d === t || kept[d] != null ? activeOn(d) : null), days14().map(dayName), "")], note: "Bars: users seen per day, the last 14 days", rows: [{ label: "DAU (last 24 h)", value: num(dau) }, { label: "MAU (last 30 days)", value: num(mau) }, { label: "Stickiness DAU / MAU", value: pctText(mau ? (100 * dau) / mau : null) },
               { label: "Deleted in range", value: num(rangeCount("account-gone", gone)) }, { section: "Retention" }, ...["D1", "D7", "D30"].map((k) => ({ label: k, value: ret[k] ?? "–" }))] } },
-          shareRow({ ico: "lock", label: "Secured", head: "Secured, all accounts", n: h.secured, days: h.secured_days, at: (u) => u.backup_at }),
-          shareRow({ ico: "shield", label: "Attested", head: "Attested, all accounts", n: h.attested, days: h.attested_days, at: (u) => u.attest === "attested" ? u.attest_at : null, tracked: true, more: attestedBy, levels: h.attested_levels }),
+          shareRow({ ico: "lock", label: "Secured", head: "Secured, all accounts", n: h.secured, days: h.secured_days, series: h.share_series?.secured }),
+          shareRow({ ico: "shield", label: "Attested", head: "Attested, all accounts", n: h.attested, days: h.attested_days, series: h.share_series?.attested, tracked: true, more: attestedBy, levels: h.attested_levels }),
           { ico: "user", label: "Yos / user", keepValueColumn: true, value: mean(yoN, usersInRange), values: per.some(v => v != null) ? per : null,
             title: { ...meanTip(spanWord(), yoN, usersInRange), note: !range ? "The hub has no all-time count of distinct active accounts." :
               daily ? "Accepted Yos divided by distinct active accounts in the range. Each bar uses that day’s counts." :
