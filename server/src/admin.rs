@@ -168,36 +168,49 @@ async fn post_message_done(State(hub): Hubs, Path(id): Path<i64>, body: Bytes) -
 // ---- the live strip ----
 
 /// Server-Sent Events, one per Yo the moment it is counted: `{"k":"yo"}`, `{"k":"media"}` or `{"k":"bot"}` (a bot's Yo or photo, to or from it), nothing of
-/// who; a comment every 15 s keeps the connection open. Ends when the hub shuts down.
+/// who; in a mesh with `"n"`, the node that took it (this one). A comment every 15 s keeps the connection open. Ends
+/// when the hub shuts down.
 async fn get_live(State(hub): Hubs) -> Sse<impl Stream<Item = Result<sse::Event, Infallible>>> {
     use tokio::sync::broadcast::error::RecvError;
+    let node = hub.db.murm.as_ref().map(|m| m.node_id().to_owned());
     let state = (hub.live.subscribe(), hub.closing.subscribe());
-    let yos = futures_util::stream::unfold(state, |(mut yos, mut closing)| async move {
-        loop {
-            if *closing.borrow_and_update() {
-                return None;
-            }
-            tokio::select! {
-                got = yos.recv() => match got {
-                    Ok(event) => {
-                        let k = match event {
-                            Event::MediaIn => "media",
-                            Event::YoInBot | Event::BotYo | Event::BotMedia => "bot",
-                            _ => "yo",
-                        };
-                        let event = sse::Event::default().data(format!(r#"{{"k":"{k}"}}"#));
-                        return Some((Ok(event), (yos, closing)));
-                    }
-                    Err(RecvError::Lagged(_)) => continue,
-                    Err(RecvError::Closed) => return None,
-                },
-                changed = closing.changed() => if changed.is_err() {
+    let yos = futures_util::stream::unfold(state, move |(mut yos, mut closing)| {
+        let node = node.clone();
+        async move {
+            loop {
+                if *closing.borrow_and_update() {
                     return None;
-                },
+                }
+                tokio::select! {
+                    got = yos.recv() => match got {
+                        Ok(event) => {
+                            let event = sse::Event::default().data(live_data(event, node.as_deref()));
+                            return Some((Ok(event), (yos, closing)));
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => return None,
+                    },
+                    changed = closing.changed() => if changed.is_err() {
+                        return None;
+                    },
+                }
             }
         }
     });
     Sse::new(yos).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+/// One live event's data: its kind and, in a mesh, the node that took it.
+fn live_data(event: Event, node: Option<&str>) -> String {
+    let k = match event {
+        Event::MediaIn => "media",
+        Event::YoInBot | Event::BotYo | Event::BotMedia => "bot",
+        _ => "yo",
+    };
+    match node {
+        Some(n) => serde_json::json!({ "k": k, "n": n }).to_string(),
+        None => serde_json::json!({ "k": k }).to_string(),
+    }
 }
 
 // ---- diagnostics ----
@@ -367,4 +380,17 @@ async fn get_names_report(State(hub): Hubs, uri: axum::http::Uri) -> Res<Json<Va
 fn admin_app(hub: &Hub, uri: &axum::http::Uri) -> Res<std::sync::Arc<crate::apps::App>> {
     let name = crate::request::query::<String>(uri, "app").unwrap_or_else(|| crate::config::DEFAULT_APP.into());
     hub.apps().get(&name).cloned().ok_or_else(|| crate::error::refuse(StatusCode::NOT_FOUND))
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    #[test]
+    fn a_live_event_says_its_kind_and_the_node_that_took_it_nothing_else() {
+        assert_eq!(live_data(Event::YoIn, Some("hub-4")), r#"{"k":"yo","n":"hub-4"}"#);
+        assert_eq!(live_data(Event::MediaIn, Some("hub-4")), r#"{"k":"media","n":"hub-4"}"#);
+        assert_eq!(live_data(Event::BotYo, None), r#"{"k":"bot"}"#);
+        assert_eq!(live_data(Event::YoIn, Some(r#"a"b"#)), r#"{"k":"yo","n":"a\"b"}"#);
+    }
 }
