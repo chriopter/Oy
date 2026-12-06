@@ -1601,5 +1601,48 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .mbar.none { visibility: hidden; }
 @media (max-width: 640px) {
   .mdata-row { grid-template-columns: 76px repeat(4, minmax(0, 1fr)); column-gap: 12px; }
-  .mdata .c-gb, .mdata .c-reports, .mdata .c-db { display: none; }
 }
+
+/* Mesh card: half width beside Problems; three columns (Yos 24h, ms, GB), the rest in each row's hover. */
+@media (min-width: 1200px) {
+  .overview-grid > #t-mesh, .overview-grid > #grp-pr { grid-column: span 3 !important; }
+}
+@media (760px <= width < 1200px) { .overview-grid > #t-mesh { grid-column: span 1; grid-row: auto; } }
+.mdata-row, .mdata-row:is(*) { grid-template-columns: minmax(88px, 1.3fr) repeat(3, minmax(0, 1fr)); column-gap: 18px; }
+@media (max-width: 640px) { .mdata-row { grid-template-columns: minmax(80px, 1.2fr) repeat(3, minmax(0, 1fr)); column-gap: 14px; } }
+
+/* Top bar: one row on a wide screen (environments, the rings, the range); no badge (the switcher says it). */
+.topbar .logo { display: none; }
+.ov > .topbar { --dial-size: 52px; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "badge gauges range"; padding: 10px 16px; }
+.topbar .env-switch { margin-left: 0; }
+.topbar #t-system { gap: 10px; }
+.topbar .dial { width: calc(var(--dial-size) + 12px); }
+.dial-face { font-size: 15px; }
+.topbar #range { height: 36px; padding: 2px; border-width: 1px; }
+.topbar #range button { padding: 0 10px; font-size: 12px; }
+@media (max-width: 900px) {
+  .ov > .topbar { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "badge range" "gauges gauges"; row-gap: 12px; }
+  .topbar #range { justify-self: end; }
+}
+@media (max-width: 640px) {
+  .ov > .topbar { --dial-size: 52px; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "badge range" "gauges gauges"; padding: 12px; }
+  .topbar .env-switch { margin-left: 0; }
+  .topbar #range { justify-self: end; width: auto; display: flex; height: 32px; }
+  .topbar #range button { padding: 0 8px; font-size: 11.5px; }
+  .topbar .dial { width: 25%; }
+  .topbar #t-system { gap: 14px 0; flex-wrap: wrap; }
+}
+
+/* One popover everywhere: a card (rounded, subtle border, shadow), a short title, muted labels and right-aligned
+   values, a section rule, a short note at the bottom. */
+.ctip { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 14px 36px rgba(0, 0, 0, .5);
+  padding: 12px 14px 10px; gap: 3px; font-size: 13px; }
+.ctip .th, .ctip .th.cap { text-transform: none; letter-spacing: 0; color: var(--text); font-size: 13px; font-weight: 700; margin-bottom: 4px; padding-right: 24px; }
+.ctip .tr { grid-template-columns: 12px minmax(0, 1fr) auto; column-gap: 10px; min-height: 20px; }
+.ctip .tl { color: var(--muted); font-weight: 500; }
+.ctip .tv { color: var(--text); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ctip .tsec { margin-top: 6px; padding-top: 7px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; }
+.ctip .tn { order: 1; margin-top: 6px; padding-top: 7px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11.5px; line-height: 15px;
+  display: block; -webkit-line-clamp: unset; overflow: visible; }
+.ctip .tr:has(> .tm:empty) { grid-template-columns: minmax(0, 1fr) auto; }
+.ctip .tr > .tm:empty { display: none; }

@@ -3167,17 +3167,18 @@ if (document.body.classList.contains("login")) {
       { key: "yos24", label: "Yos 24h", title: "Yos taken in 24 h", get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
       { key: "ms", label: "ms", title: "Round trip the users saw, 24 h", get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
         full: (r) => (r ? `p50 ${msText(r.p50, " ms")} · p90 ${msText(r.p90, " ms")} (${num(r.n)} reports)` : "–"), any: true, nobar: true },
-      { key: "queue", label: "Queue", title: "Envelopes waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
-      { key: "photos", label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
+      { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
+      { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
       { key: "gb", label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
-      { key: "reports", label: "Reports", title: "Reports (copies)", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
-      { key: "db", label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
+      { key: "reports", hide: true, label: "Reports", title: "Reports (copies)", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
+      { key: "db", hide: true, label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
     ];
     const head = el("div", "mdata-row mdata-head");
-    head.append(el("span", "mdata-name"), ...cols.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
+    const shown = cols.filter((c) => !c.hide);
+    head.append(el("span", "mdata-name"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
-    total.append(el("span", "mdata-name", "Total"), ...cols.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh, each row once", note: "Yos 24h: the Yos all nodes took. ms: the median round trip the apps reported (p50; p90 in each row's hover), estimated from buckets. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+    total.append(el("span", "mdata-name", "Total"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
+    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos 24h: the Yos all nodes took. ms: the median round trip the apps reported (p50; p90 in each row's hover), estimated from buckets. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
       rows: cols.map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
     const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
     const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
@@ -3186,18 +3187,23 @@ if (document.body.classList.contains("login")) {
       const row = el("div", `mdata-row is-${node.state}`), name = el("span", "mdata-name"), sub = el("small", `mrole${node.leader ? " leader" : ""}`);
       sub.append(`${node.role} `, el("b", `mcheck ${node.state}`, node.check));
       name.append(el("span", "mcity", n.label), sub);
-      row.append(name, ...cols.map((c, i) => {
+      row.append(name, ...shown.map((c) => { const i = cols.indexOf(c);
         const v = val(c, n), cell = el("span", `mdata-col c-${c.key}`), bar = el("span", `mbar${c.nobar ? " none" : ""}`), fill = el("span");
         fill.style.width = `${Math.max(v ? 3 : 0, (100 * (v || 0)) / max[i])}%`;
         bar.append(fill);
         cell.append(bar, el("span", "mdata-n", v == null ? "–" : c.fmt(v)));
         return cell;
       }));
-      box.append(hint(row, { ...node.title, rows: [...node.title.rows, { section: "Holds (copies; the mesh's own count after it)" },
-        ...cols.map((c) => ({ label: c.title, value: val(c, n) == null ? "–" : (c.full || c.fmt)(val(c, n)) + (c.mesh != null && !c.nobar ? ` of ${(c.full || c.fmt)(c.mesh)}` : "") })),
-        { label: "Yos handed out in 24 h", value: day[n.id] ? num(day[n.id].yo_out) : "–" },
-        ...(day[n.id]?.rtt?.some((x) => x) ? [{ section: "Round trips its users reported, 24 h" }, ...RTT_BUCKETS.map((l, i) => ({ label: l, value: num(day[n.id].rtt[i]) }))] : [])],
-        note: "ms: the round trip the users' apps measured themselves on requests they send anyway: their internet, Cloudflare, the tunnel to this node and its answer, all of it (not the node's own time alone). The apps report only a bucket (< 50, 50–100, 100–200, 200–400, > 400 ms) at most every 10 minutes; p50 and p90 are interpolated within the buckets, and one past 400 ms is only known as \"> 400\"." }));
+      const v = (key) => { const c = cols.find((x) => x.key === key), x = val(c, n); return x == null ? "–" : (c.full || c.fmt)(x); };
+      const r = rttCell(day[n.id]?.rtt);
+      box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
+        { label: "Yos taken, 24 h", value: v("yos24") }, { label: "Yos handed out, 24 h", value: day[n.id] ? num(day[n.id].yo_out) : "–" },
+        { label: "Round trip p50", value: r ? msText(r.p50, " ms") : "–" }, { label: "Round trip p90", value: r ? msText(r.p90, " ms") : "–" },
+        { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
+        { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },
+        { section: "State" }, ...node.title.rows.filter((x) => ["Serving", "Lag", "Leader heard", "Numbers from"].includes(x.label)),
+        ...node.title.rows.filter((x) => String(x.label).startsWith("Error"))],
+        note: "Round trip: what the users' apps measured end to end (their internet, Cloudflare, this node's answer), reported in buckets; p50 and p90 interpolated within them, past 400 ms only \"> 400\"." }));
     }
     return box;
   };
