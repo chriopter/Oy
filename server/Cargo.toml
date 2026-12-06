@@ -24,13 +24,14 @@ oyip = { path = "../protocol" }
 libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem1024", "simd256"] }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
+libc = "=0.2.191"
 # The service seed's keys (service_keys.rs): HKDF-SHA256, the seed wiped after use.
 hkdf = "=0.13.0"
 zeroize = { workspace = true }
 getrandom = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio = { workspace = true, features = ["fs", "io-util", "process"] }
 tokio-util = { version = "=0.7.20", features = ["io"] }
 futures-executor = "=0.3.34"
 futures-core = "=0.3.34"

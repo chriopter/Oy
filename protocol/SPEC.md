@@ -699,82 +699,114 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
   The client alone knows backup v3: reading and opening a record (the recovery key's derivations) is part of its migration to the vault, never of its sign-in or doors. The hub reads nothing in a record it hands out.
 
 ### 4.5 Services
-Status: planned ([#1](https://github.com/chriopter/Oy/issues/1)), not built. How a mesh runs the services of §3.5, so that each one answers from every node; not part of what apps and hubs exchange.
+Status: draft ([#1](https://github.com/chriopter/Oy/issues/1)). How a mesh runs the services of §3.5, so that each one answers from every node; not part of what apps and hubs exchange.
 
-Every node runs its own instance of every service, as a separate linked device (§2.5) of the service's one account. Senders encrypt per device (§3.2), so every instance receives and opens every message with its own sessions: no client state is copied, moved or synced. One synced claim per message decides which instance answers.
+Every node runs its own instance of every service, as a separate linked device (§2.5) of the service's one account. Senders encrypt per device (§3.2), so every instance receives and opens every message with its own sessions: no device state is copied, moved or synced. What a service remembers, its timers and its secrets live in synced tables. One synced claim per trigger (a message, a timer, a web call) decides which instance handles it.
 ```
 oy (one process per node)
-├─ hub        §4.1–4.4
-├─ murmur     synced tables service, service_instance, service_claim
+├─ hub        §4.1–4.4, and /v1/svc/NAME/hook/… for web calls
+├─ murmur     synced: service, service_instance, service_claim, service_state, service_timer, service_secret
 └─ services   one child per enabled, pinned service; one local socket each
 ```
 
 | Table (synced) | Columns | Written by |
 |---|---|---|
-| `service` | name, app, args, enabled | `oy service add`, `remove`, `enable`, `disable`, `args` on any node |
-| `service_instance` | service, node, device number, link code, expires, signature | a node's Oy, for its own instance |
-| `service_claim` | service, id[16], node, round, until, done | Oy, for its instance's `/claim` |
-- A service's name follows an app's (§4.4). `args` is a list of strings. No table holds a program, a path or a command.
-- Claim id: HMAC-SHA256(HKDF(account secret, "oy service claim v1"), sender user id ‖ sender device number ‖ `Frame`), first 16 bytes. A sender MUST encrypt the same `Frame` (§3.2) to every device of a recipient, so the id is the same at every instance; `sent_at` inside it keeps a reused device number from colliding. The tables and their backups never name the sender; a node that runs the service could compute the id, as it reads the messages anyway (§3.5).
+| `service` | name, app, args, enabled | `oy service add`, `args`, `enable`, `disable`, `remove` on any node |
+| `service_instance` | service, node, device number, link code, link until, seen at | each node's Oy, for its own instance |
+| `service_claim` | service, id, node, round, lease, until, done | Oy, for an instance (`/claim`) |
+| `service_state` | service, key, value, version | Oy, for an instance (`PUT /state`, a done write) |
+| `service_timer` | service, id, due, node, generation, data | Oy, for an instance (a done write) |
+| `service_secret` | service, name, value | `oy service secret set`, `rm` |
+- A service's name follows an app's (§4.4); `args` is a list of strings. No table holds a program, a path or a command.
+- Service state is stored in plain form like other hub data; services should not store secrets in it — secrets come from the node's environment.
+- **Claim ids** (16 bytes, hex). A message: SHA-256("oy service claim v1" ‖ 0 ‖ account secret ‖ sender user id ‖ `sent_at`), first 16 bytes; every instance holds the account secret, so the id is the same at each, and the tables never name the sender. A timer's occurrence: SHA-256("oy service timer v1" ‖ 0 ‖ service ‖ 0 ‖ timer id ‖ generation), first 16 bytes. A web call: 16 random bytes from the node that took it.
 
-**Pinning.** A node runs a service only if its operator's config pins it, beside its apps (`NAME.oy-service.toml`):
+**Pinning.** A node runs a service only if its operator pins it, in `[services.NAME]` of its config or a `NAME.oy-service.toml` beside it:
 ```
 [services.NAME]
-app     = "APP"                      # the account's app
-program = "DIR/PROGRAM"              # in the services repository's checkout; started directly, never through a shell
-args    = [[], ["--model", "VALUE"]] # the row's args MUST equal one of these lists exactly, order included
-commit  = "HEX"                      # the checkout's commit; another installed commit is not started
+app      = "APP"                      # the account's app
+program  = "DIR/PROGRAM"              # in the services checkout (service_checkout), links resolved; never through a shell
+args     = [[], ["--model", "VALUE"]] # the row's args MUST equal one of these lists exactly, order included; [] always
+commit   = "HEX"                      # the checkout's COMMIT file MUST start with it, else it is not started
+env_file = "FILE"                     # optional: KEY=VALUE lines of this node, over the mesh's secrets
 ```
-- Oy MUST NOT start a row without a pin, with another app, or with args the pin does not list; `oy status` names it. Arguments go as argv.
-- A taken-over node can write any row. It can stop, delay or withhold answers (a service disabled everywhere, a claim taken and never answered), as a malicious hub withholds deliveries (§1.2). It cannot make another node run a program, argv or commit that node's operator did not pin.
+- Oy MUST NOT start a row without a pin, with another app, with args the pin does not list, or with a program that, its links resolved, is not inside the checkout; `oy service list` says why. Arguments go as argv. Oy reads the pin files again every 2 s: a pin that comes, changes or goes counts without a restart.
+- A taken-over node can write any row: stop, delay or withhold answers (a service disabled everywhere, a claim taken and never done, state or timers changed), as a malicious hub withholds deliveries (§1.2). It cannot make another node run a program, argv or commit that node's operator did not pin.
 
-**Supervision.** Oy starts each enabled, pinned service as its own child, without a unit of its own, at most one per service and node, and stops it when the row is disabled or removed or the pin goes (`SIGTERM`, `SIGKILL` after 10 s); the children stop with Oy. A child that exits is restarted after 1 s, doubling to 5 min, reset after 10 min up. The child gets:
-- `OY_SVC_NAME`; `OY_SVC_STATE`, its directory: its device state and jobs, local to the node, never synced or copied to another node; `OY_SVC_SOCKET`, a Unix socket in it (`0600`), HTTP/1.1 with JSON bodies.
+**Supervision.** Oy starts each enabled, pinned service as its own child, in a process group of its own, without a unit of its own, at most one per service and node; stops the group when the row is disabled or removed or the pin goes (`SIGTERM`, `SIGKILL` after 10 s); restarts it when its row, pin or secrets change. A child that exits is restarted after 1 s, doubling to 5 min, reset after 10 min up; what it started goes with it. Children get `SIGKILL` when Oy dies; what an Oy that was killed left of an instance (its processes carry its `OY_SVC_STATE`) is ended before the instance starts again. The child gets an empty environment but for `PATH`, `HOME`, its secrets, and:
+- `OY_SVC_NAME`; `OY_SVC_STATE`, its directory (`service_state`/NAME, `0700`): its device state, never synced or copied to another node; `OY_SVC_HUB`, this node's hub; `OY_SVC_SOCKET`, a Unix socket in it (`0600`), HTTP/1.1 with JSON bodies.
 - A client with `OY_SVC_SOCKET` set asks `/claim` before it answers; without it the client behaves as any client (§3.5).
+- **Secrets** (an AI service's API key, a partner's client secret): `oy service secret set SERVICE NAME` takes the value on stdin, never as an argument; each is the environment variable NAME (A–Z, 0–9, `_`, not `OY_…`) of every instance. A pin's `env_file` overrides them on its node. `oy service list` and logs show names only. Synced secrets are in the mesh's backups as all synced rows are.
+- While its child runs, Oy notes it every 10 s (`seen at`): an origin seen within 30 s counts as there.
 
 | Socket | Body | Answer |
 |---|---|---|
-| `POST /claim` | `{id, inbox}`: claim id, the inbox id of its copy | `200 {round, until}` its own; `202 {retry_ms}` not yet, or another holds it; `409` done by another |
-| `POST /claim` | `{id, round}` | `200 {until}` still its own; `200 {done: true}` done in this round; `409` lost |
-| `POST /claim` | `{id, round, done: true}` | `204` done; `409` lost |
-| `POST /link-approve` | `{wait}` (≤ 60 s) | `200 {code}` a link code to approve; `204` none |
+| `POST /claim` | `{id}`, `{id, inbox}` (a message's inbox id) or `{id, timer: {id, generation}}` | `200 {round, until}` its own; `200 {round, done}` done by this node; `202 {retry_ms}` not yet, or another holds it; `409` done by another; `410` too old |
+| `POST /claim/renew` | `{id, round}` | `200 {until}`; `200 {done}`; `409` lost |
+| `POST /claim/done` | `{id, round, state: [{key, value or null, version}], timers: [{id, due or null, data, generation}]}` | `204`; `409` lost; `412 {key, value, version}` a state row moved; `410 {timer}` the timer occurrence it moves or ends is gone; `507` over a limit: nothing written but on `204` |
+| `GET /state/{key}`, `GET /state?prefix=P` | – | `200 {value, version}`, `404 {version}`; `{keys}` |
+| `PUT /state/{key}` | `{value or null, version}` | `200 {version}`; `409 {value, version}`; `507` |
+| `GET /timers/due?wait=s` | – | `200 {timers: [{id, generation, due, data, claim}]}` it may claim now; `204` |
+| `GET /hook?wait=s` | – | `200 {id, round, method, path, query, headers, body, body_b64}` a web call; `204` |
+| `POST /hook/{id}` | `{round, status, content_type, location, body}` | `204`; `409` its claim is not done in that round; `410` the caller is gone |
+| `POST /link` | `{code}` | `204`: this instance offers its link code (unlinked) |
+| `POST /link-approve?wait=s` | – | `200 {code}` another node's instance waits to be linked; `204` |
+| `POST /instance` | `{device}` | `204`: this node's instance is that device |
 
-**Claim rule.** The origin of a message is the node that took its delivery (§4.2). Oy records, for every envelope it holds, the origin and the receive time (`received_ms`); neither is on the wire.
-- No claim yet: at the origin, Oy writes round 1 at once. At another node only 3 s after the receive time, or at once when the origin has no linked instance of the service or the hubs' health check reports it down; before that `202`.
-- A claim held by another, not done: `202` until `until` has passed by more than 2 s, then Oy writes the next round. Done: `409` to anyone but the round that did it. An instance keeps its job until `409`, so every one of them can still take over.
-- Every claim write is conditional on the row as read (round, done), committed by Murmur's leader before Oy answers; so one instance holds a round and one round is done. Safety rests on these writes, not on clocks: a fast clock only takes over early and a slow one late. Without a leader nothing is written: a holder can neither renew nor finish, and waits.
+Waits are at most 60 s; `503` (no leader) is asked again.
+
+**Claim rule.** A trigger's origin and time: a message's from the inbox id of the instance's copy, which the instance hands over as it got it (Oy's own ids, §4.2, carry the node that took the delivery and when); a timer's are the node that set it and `due`; a web call's are the node that took it, now. Without an inbox id the origin is not known.
+- No claim yet: at the origin, or without a known origin, Oy writes round 1 at once (a timer: once `due` has passed). Elsewhere only 3 s after the time, or at once when the origin's instance is not there (not seen within 30 s); before that `202`. A message older than 10 min is not claimed (`410`). A web call's claim is written by its node as it comes: only that node has it.
+- A claim held by another, not done: `202` until `until` has passed by more than 2 s, then Oy writes the next round. An instance keeps a trigger until `409` or its own done, so any of them can still take over.
+- Every write is conditional on the row as read and goes through Murmur's leader, all or nothing (`service_guard` fails a write whose condition does not hold). A takeover requires the round and the lease it read: a renewal (which counts the lease up) since makes it fail. A done write requires this node's round, not done. So one instance holds a round at a time, and one round is done. A write of unknown outcome (a timeout) is read back after a read barrier. Without a leader nothing is written: a holder can neither renew nor finish, and waits.
+- **Done is one write.** It carries the job's state changes (each checked against the version it read) and timers (set or replace: a new generation; with `generation`, only if still that occurrence: moved or ended by its own job), with the service's limits checked after them. A change is made exactly when its trigger is done.
 - `until` is 30 s ahead; the holder renews while it works, every ≤ 10 s.
-- **Jobs.** An instance persists each opened message as a job (claim id, round, receive time) before it acks its copy, and resumes its jobs at start (`{id, round}`), so a restart neither drops nor repeats one. It stores its answer in the job, then marks the claim done and notes that in the job, then queues the answer in its outbox (§3.2) and ends the job in one local transaction; after `409` it drops the job. At start, a job marked done is queued; one with an answer but not marked asks `{id, round}`. Only a node that loses its disk, or is down a day between marking and noting, loses an answer, and never doubles it.
-- A job not yet done whose receive time is more than 10 min ago is dropped without an answer. Rows go 1 day after `until`.
+- **Jobs.** The instance keeps each trigger until it is decided (the client core keeps handed-out messages until acknowledged, §3.2), and resumes them at start; asking `/claim` again gives its own round back (`200`, or `done` if it finished). It marks the claim done, then queues its answer (§3.2). A crash between the two loses that answer, never doubles it.
+- Clocks: Oy assumes its nodes' clocks within 2 s (NTP). Safety never rests on them; a fast clock takes over or fires early, a slow one late.
+- Claim rows go 1 day after `until`. State and timers: ≤ 10 000 keys, 16 MiB, 10 000 timers per service; a key or timer id ≤ 128 bytes, a value ≤ 4 KiB; ≤ 64 changes in one done write.
 
-**Linking.** The operator signs the account up once, by hand, on one node (the service's client; the first instance). A new instance starts unlinked and makes a link code (§2.5; link v2 for an account with a vault, §2.6). Its Oy writes the code into its `service_instance` row with the link's expiry, signed by its `🔐 node key` (§4.1) over "oy service link v1" ‖ mesh ‖ app ‖ service ‖ node ‖ code ‖ expiry. `/link-approve` hands a running instance of that service a code only from a row so signed by a current member, unexpired, once; the instance links it without a tap, the one exception to §2.5, for service accounts only. Another instance approving the same code gets `409` (§2.5) and drops it. Once registered, Oy writes the device number and clears the code. (Self-linking is open, below.)
+**Timers** (reminders, retries, polls). A job sets one in its done write, with an id of its choosing (setting the same id again replaces it) and data (≤ 4 KiB); each setting is a new occurrence with a random generation, so an occurrence never repeats, also after its id went. Its origin is the node that set it, so the message rule applies: it fires there once due, elsewhere 3 s later, at once anywhere when the setter's instance is not there. The row is synced: a timer outlives its node. `/timers/due` hands an instance the occurrences it may claim, with their claim ids; the occurrence's job ends it (`due: null`) or moves it (a new `due`), with its `generation`, in its done write; an occurrence set again or cancelled meanwhile is nobody's to fire: its claim is `409`, its done write `410`, and nothing of it is written.
+
+**Web calls in** (a partner's webhook, an OAuth return). Every node serves `/v1/svc/NAME/hook/…` (any method; direct, outside OHTTP, behind the proxy, so the nearest node takes it; body ≤ 64 KiB; ≤ 64 waiting per node, else `503`). Logs MUST NOT keep its path. Oy writes the call's claim (round 1, this node), hands it to its own instance by `/hook`, and answers the caller with what the instance posts to `/hook/{id}` once that claim is done: `Cache-Control: no-store`. The instance checks the path (a token in its state; Oy reads none). No answer in 20 s: `504`; no instance on this node, or none reachable for the claim: `503` with `Retry-After`.
+
+**Web calls out.** Any instance may call out from a job. It sends `Idempotency-Key`: the claim id and the call's number within the job, the same in every round. A call whose result the job needs goes before done; one nothing waits for, after it.
+
+**Guarantees.** The work of a trigger may run more than once (an instance that stalled while another took over); what it commits runs once.
+
+| Trigger | Handled | Its state and timer changes |
+|---|---|---|
+| message | answered at most once; lost only when the node that did it crashes between done and its outbox, or after 10 min without a leader or an instance | with done: once |
+| timer | fires once, at `due` (within the clocks' margin) or later, on any node; late while no node runs the service | with done: once |
+| web call in | at most once per request: a node dying mid-call loses it, and the caller's retry is a new request. Once per event only if the service keeps the caller's own event id in its state (compare and set, in the done write) | with done: once |
+| web call out | at least once: a takeover repeats a call made before done; once where the other side honours `Idempotency-Key` and the call is the same. A call after done is lost with that node | – |
+
+**Linking.** The operator signs the account up once, by hand, on one node (the first instance's state). An instance without an account starts a link (§2.5; v2 for an account with a vault, §2.6) and offers its code (`/link`); Oy writes it into its `service_instance` row for 10 min. Only the mesh's members write synced rows (Murmur's mutual TLS with node keys), so a code there comes from a node of the mesh. `/link-approve` hands each running instance such a code of another node once; the instance links it without a tap, the one exception to §2.5's tap, for service accounts only. Another instance approving the same code gets `409` (§2.5). Registered, the instance tells Oy its device number (`/instance`); Oy clears the code. The service's app takes more than one device (`[apps.NAME] link`).
 
 **Lifecycle.**
-- **Add** (`oy service add NAME [ARGS]`): every node with a pin starts its instance within seconds and links it. A node joining the mesh starts every pinned service the same way.
-- **Remove or disable:** every node stops its instance. Remove also drops the row; each node keeps its state, so adding it again needs no link. Deleting the account is the operator's, by the service's client.
-- **Arguments:** a changed row restarts each node's instance; jobs resume, new messages wait in the inboxes.
-- **Update:** a new pin (`commit`), rolled out node by node; each node restarts its instance, the others keep answering.
-- **A node leaves:** an instance elsewhere takes out its device (`DELETE /devices/{n}`, §4.2; with a vault, a vault write with `remove`, §2.6) and its row, so senders stop encrypting to it.
+- **Add** (`oy service add NAME APP [ARG …]`): every node with a pin starts its instance within seconds; the new ones link. A node joining the mesh starts every pinned service the same way.
+- **Remove or disable:** every node stops its instance; timers wait, web calls get `503`. Remove drops the row; the state, timers and secrets stay, and each node its device state, so adding it again needs no link and loses nothing (`--purge` deletes them).
+- **Arguments, secrets:** a change restarts each node's instance; triggers wait meanwhile.
+- **Update:** a new pin (`commit`), rolled out node by node; each node restarts its instance, the others keep answering. Old and new versions share the state for that while: a service changes the form of its values only in a way both read.
+- **A node leaves:** an instance elsewhere takes out its device (`DELETE /devices/{n}`, §4.2; with a vault, a vault write with `remove`, §2.6), so senders stop encrypting to it; its timers fire elsewhere.
 
 **Failure cases.**
 
 | Case | Result |
 |---|---|
-| origin node or its instance down before the claim | another instance claims after 3 s |
+| origin node or its instance down before the claim | another instance claims after 3 s (at once once the origin is not seen for 30 s) |
 | origin node down after its claim | the claim expires; another takes the next round after ≤ 32 s, if its node reaches a copy of the envelope (§4.2) and a leader |
-| slow answer | the holder renews; one that lost its round gets `409` and drops its answer |
+| slow job | the holder renews; one that lost its round gets `409` and drops its answer and its changes |
 | holder stalls past `until`, comes back | its done is `409` if another round was written; else it finishes: either way once |
-| the child restarts, its copy is fetched again | the job resumes; the copy is a duplicate the client drops (§3.2) |
-| no leader in reach | no claims; answers wait, up to 10 min |
-| all instances down | envelopes wait (§4.2); answered at start if younger than 10 min |
-| a service that remembers across messages (reminders, connections) or answers what is not a message (a web call) | not covered: that state is per instance; such a service is pinned on one node only |
+| two jobs change one state row | one done wins; the other gets `412`, reads again and decides again |
+| a timer due on several nodes at once | one claim wins; the others get `202` or `409` |
+| clocks apart | timers fire up to the skew early or late; nothing fires twice |
+| a node dies during a web call | the caller gets an error and retries at another node, as a new call |
+| the child restarts | its triggers resume with their claims (`200` own round or done) |
+| no leader in reach | no claims and no writes; messages wait up to 10 min, timers until a leader is back, web calls `503` |
+| all instances down | envelopes and timers wait (§4.2); handled at start (messages if younger than 10 min) |
 | more nodes than devices | an account has ≤ 16 devices (§4.2): ≤ 16 instances per service |
 
-**What the hub learns.** In its tables and routing: the operator's rows (names, arguments, which node holds which device number), and per message to a service an opaque claim id, the origin node (which it saw anyway), the answering node and times; not the sender (sealed sender, keyed claim id), not the content. To the hub each instance is a device of the service's account like any other (§1.1). The instances themselves run on every node: whoever controls a node reads the service's messages and their senders, as anyone running a service does (§3.5).
-
-**Open.**
-- Self-linking: A, a running instance approves a code signed by a mesh node key, as above (a new trust rule: a node key can add a device to a service account; every node holds that account anyway); B, the operator links each node once by hand and `/link-approve` stays unused. Recommended: A.
-- Secrets (an AI service's API key): A, one file per node from the operator, handed to the child, never in a table; B, sealed in a synced table under a key derived from the service seed (a new label of §4.1, its key on every hub, as the seed itself never is). Recommended: A.
+**What the hub learns.** In its tables: the operator's rows (names, arguments, secrets, which node holds which device number); per trigger an opaque claim id, its origin node (which it saw anyway), the answering node and times; the service's state, plain, and its timers. Of a web call what any web server sees (IP, time, size, its path). Not the sender of a message (sealed sender, a claim id keyed by the account secret). To the hub each instance is a device of the service's account like any other (§1.1). The instances run on every node: whoever controls a node reads the service's messages, state, secrets and senders, as anyone running a service does (§3.5).
 
 ## 5. Considerations
 ### 5.1 Known limits

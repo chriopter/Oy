@@ -31,6 +31,7 @@ pub mod ops;
 pub mod push;
 mod request;
 pub mod service_keys;
+pub mod services;
 mod support;
 mod vault;
 pub mod webpush;
@@ -40,7 +41,7 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::HeaderMap;
 use axum::middleware::from_fn_with_state;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{any, delete, get, post, put};
 use axum::Router;
 use config::Config;
 use db::Db;
@@ -279,6 +280,8 @@ pub struct Hub {
     reading_by_ip: Arc<Places>,
     /// How far tests move the clock of sender certificates and of envelopes' arrival.
     shifted_ms: AtomicI64,
+    /// The services this node runs (spec 4.5): set by `serve` on a node of a mesh.
+    pub(crate) services: std::sync::OnceLock<Arc<services::Services>>,
 }
 
 /// Yos a live stream may fall behind by before it skips them (`Hub::live`).
@@ -394,6 +397,7 @@ impl Hub {
             reading: Arc::new(Semaphore::new(READING_AT_ONCE)),
             reading_by_ip: Arc::default(),
             shifted_ms: AtomicI64::new(0),
+            services: std::sync::OnceLock::new(),
             config,
         });
         if let Some(store) = &hub.db.murm {
@@ -498,6 +502,11 @@ impl Hub {
             .route("/v1/link/{id}", get(link::get_link))
             .route("/v1/link/{id}/key", get(link::get_link_key))
             .route("/v1/blobs/{id}", put(blobs::put_blob).get(blobs::get_blob).delete(blobs::delete_blob))
+            // A web call to a service (spec 4.5): its node's instance answers it.
+            .route(
+                "/v1/svc/{name}/hook/{*rest}",
+                any(services::hook_route).layer(DefaultBodyLimit::max(services::HOOK_BODY_MAX)),
+            )
             .merge(synchronous)
             .merge(admin::live_route(self));
         if self.config.mail_enabled {
@@ -593,6 +602,13 @@ impl Hub {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
         let pruner = tokio::spawn(self.clone().every_minute());
+        // The services (spec 4.5): on a node of a mesh, started and watched until the hub closes.
+        let supervisor = match services::Services::new(&self, self.config.services.clone()) {
+            Some(services) if self.services.set(services.clone()).is_ok() => {
+                Some(tokio::spawn(services.supervise(self.closing.subscribe())))
+            }
+            _ => None,
+        };
         let watcher = self.db.murm.is_some().then(|| tokio::spawn(self.clone().watch_node()));
         // A recent read point for the deliveries (`mail::READ_POINT_AGE`): no round trip to the leader in a send.
         let keeper = self.db.murm.is_some().then(|| {
@@ -628,6 +644,10 @@ impl Hub {
             }
         };
         pruner.abort();
+        if let Some(supervisor) = supervisor {
+            // It stops the instances once the hub closes; it is given the time to.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), supervisor).await;
+        }
         for task in [watcher, keeper].into_iter().flatten() {
             task.abort();
         }

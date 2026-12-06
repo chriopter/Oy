@@ -2620,6 +2620,7 @@ dependencies = [
  "httpdate",
  "hyper-util",
  "jsonwebtoken",
+ "libc",
  "libcrux-ml-kem",
  "libsignal-protocol",
  "murmur",

@@ -170,6 +170,7 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         eprintln!("oy: YO_RESERVED_FILE is deprecated and ignored; manage reserved names through admin");
     }
     let apps = load_apps(file_config.as_ref(), &base)?;
+    let services = service_config(file_config.as_ref(), &base)?;
     let config = Config {
         mail_enabled: file_config.as_ref().is_none_or(|c| c.mail.enabled),
         diag_enabled: file_config.as_ref().is_none_or(|c| c.diag.enabled),
@@ -201,10 +202,39 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         live_socket: var("YO_LIVE_SOCKET").map(Into::into),
         direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
         bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
+        services,
     };
     let listen =
         file_config.and_then(|c| c.listen).or_else(|| var("YO_LISTEN")).unwrap_or_else(|| "127.0.0.1:8080".into());
+    let mut config = config;
+    config.services.hub_url = Some(format!("http://{}", listen.replace("0.0.0.0", "127.0.0.1")));
     Ok((config, listen, path))
+}
+
+/// The services this node may run (spec 4.5): `[services.NAME]` of the file and every `NAME.oy-service.toml` beside
+/// it; the checkout and the state directory relative to the file (`YO_SERVICE_STATE` for the state too).
+fn service_config(
+    file: Option<&oy_hub::config::HubConfigFile>,
+    base: &std::path::Path,
+) -> Result<oy_hub::services::ServicesConfig, String> {
+    let mut services = oy_hub::services::ServicesConfig {
+        pins: file.map(|f| f.services.clone()).unwrap_or_default(),
+        checkout: file.and_then(|f| f.service_checkout.as_ref()).map(|p| base.join(p)),
+        state: file
+            .and_then(|f| f.service_state.as_ref())
+            .map(|p| base.join(p))
+            .or_else(|| var("YO_SERVICE_STATE").map(Into::into)),
+        hub_url: None,
+        config_pins: file.map(|f| f.services.clone()).unwrap_or_default(),
+        // A config named without a directory (`--config oy.toml`) is in the working directory.
+        pin_dir: Some(if base.as_os_str().is_empty() { ".".into() } else { base.to_path_buf() }),
+    };
+    services.read_pin_files(base)?;
+    // Absolute: an instance runs in its own directory.
+    for dir in [&mut services.checkout, &mut services.state, &mut services.pin_dir].into_iter().flatten() {
+        *dir = std::path::absolute(&*dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(services)
 }
 
 fn read_file_config(path: &std::path::Path) -> Result<oy_hub::config::HubConfigFile, String> {
@@ -787,6 +817,32 @@ async fn main() {
         );
         let text = or_exit(oy_hub::ops::read_authorization(source).map_err(|e| e.to_string()));
         println!("{}", or_exit(oy_hub::ops::request(&["grant", &text], &path).await.map_err(|e| e.to_string())));
+        return;
+    }
+    // The services of the mesh (spec 4.5), through the running hub: a secret's value from stdin, never an argument.
+    if let ["service", rest @ ..] = words.as_slice() {
+        let (rest, config_arg) = match rest {
+            [head @ .., "--config", path] => (head, Some(*path)),
+            rest => (rest, None),
+        };
+        let mut command: Vec<String> =
+            std::iter::once("service").chain(rest.iter().copied()).map(str::to_owned).collect();
+        if let ["secret", "set", _, _] = rest {
+            let mut value = String::new();
+            or_exit(std::io::stdin().read_line(&mut value).map_err(|e| format!("stdin: {e}")));
+            let value = value.trim_end_matches(['\n', '\r']).to_owned();
+            if value.is_empty() {
+                return or_exit(Err("the secret's value on stdin, one line".into()));
+            }
+            command.push(value);
+        } else if rest.first() == Some(&"secret") && rest.get(1) == Some(&"set") {
+            return or_exit(Err("usage: oy service secret set SERVICE NAME (the value on stdin)".into()));
+        }
+        let path = or_exit(
+            node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
+        );
+        let command: Vec<&str> = command.iter().map(String::as_str).collect();
+        println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
         return;
     }
     // Name rules (names.rs): a rules file checked here, without a hub, or imported into the running hub's mesh.

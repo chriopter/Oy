@@ -508,6 +508,11 @@ impl Admin {
                 ["names-import", path, app] => import_name_rules(hub, path, app).await,
                 // An operator's role change (`oy grant --apply`), checked here and at the leader.
                 ["grant", text] => apply_grant(store, text).await,
+                // The services of the mesh (`oy service …`, spec 4.5).
+                ["service", rest @ ..] => match hub.services.get() {
+                    Some(services) => services.admin(rest).await,
+                    None => Err(io::Error::other("this hub runs no services (it is not serving yet)")),
+                },
                 _ => Err(io::Error::other("invalid admin command")),
             };
             let quit = cmd == ["leave"] && result.is_ok();

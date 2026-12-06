@@ -223,6 +223,13 @@ pub struct HubConfigFile {
     /// The apps this network serves, by name (`[apps.yo]`, `[apps.todo]`): each with accounts of its own, told apart
     /// by this alone. None: one app, `yo`, from the sections above and the environment, as before apps.
     pub apps: std::collections::BTreeMap<String, AppSection>,
+    /// The services this node's operator lets run (spec 4.5), as `[services.NAME]` here or in a
+    /// `NAME.oy-service.toml` beside this file.
+    pub services: std::collections::BTreeMap<String, crate::services::Pin>,
+    /// The services repository's checkout, with its `COMMIT` file.
+    pub service_checkout: Option<PathBuf>,
+    /// Where each instance keeps its state (default: `services` beside the Murmur data dir).
+    pub service_state: Option<PathBuf>,
 }
 
 /// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.
@@ -555,6 +562,9 @@ pub struct Config {
     /// The operator's bot accounts (`YO_BOT_ACCOUNTS` "YoGPT:USERHEX,PING:USERHEX"), a stopgap: no rate limits per
     /// device or user, and what they send counted apart (`bot-yo`, `bot-media`, `bot-media:LABEL`), out of the Yo counts.
     pub bots: Vec<(String, oyip::UserId)>,
+    /// The services this node may run and where (spec 4.5): `[services.NAME]` pins, `service_checkout`,
+    /// `service_state`.
+    pub services: crate::services::ServicesConfig,
 }
 
 /// `YO_BOT_ACCOUNTS`: comma separated `LABEL:USER`, the label letters and digits (at most 16), the user id 32 hex.
@@ -725,6 +735,7 @@ impl Config {
             live_socket: None,
             direct_gone: false,
             bots: Vec::new(),
+            services: Default::default(),
         }
     }
 }

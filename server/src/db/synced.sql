@@ -335,3 +335,61 @@ BEGIN SELECT RAISE(ABORT,'reserved username'); END;
 CREATE TRIGGER IF NOT EXISTS retired_device BEFORE INSERT ON account_device
 WHEN EXISTS (SELECT 1 FROM account_device_gone WHERE id=NEW.id)
 BEGIN SELECT RAISE(ABORT,'retired device'); END;
+
+-- Services on the mesh (spec 4.5). `service`: what runs (names and arguments, never a program); `service_instance`:
+-- each node's instance (its device, a link code it offers, when it was last seen running); `service_claim`: which
+-- instance handles a trigger (round and lease fence a takeover, done ends it); `service_state`: what a service
+-- remembers (a removed key keeps its row and version); `service_timer`: its timers (generation: each setting a new
+-- occurrence); `service_secret`: its secrets, plain, handed to its instances as environment variables;
+-- `service_guard`: never holds a row, a check that fails a whole write.
+CREATE TABLE IF NOT EXISTS service (
+    name TEXT PRIMARY KEY,
+    app TEXT NOT NULL,
+    args TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    changed_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS service_instance (
+    service TEXT NOT NULL,
+    node TEXT NOT NULL,
+    device INTEGER,
+    link TEXT,
+    link_until INTEGER,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (service, node)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS service_claim (
+    service TEXT NOT NULL,
+    id TEXT NOT NULL,
+    node TEXT NOT NULL,
+    round INTEGER NOT NULL,
+    lease INTEGER NOT NULL,
+    until INTEGER NOT NULL,
+    done INTEGER NOT NULL,
+    PRIMARY KEY (service, id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS service_claim_until ON service_claim(until);
+CREATE TABLE IF NOT EXISTS service_state (
+    service TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT,
+    version INTEGER NOT NULL,
+    PRIMARY KEY (service, key)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS service_timer (
+    service TEXT NOT NULL,
+    id TEXT NOT NULL,
+    due INTEGER NOT NULL,
+    node TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    data TEXT,
+    PRIMARY KEY (service, id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS service_timer_due ON service_timer(service, due);
+CREATE TABLE IF NOT EXISTS service_secret (
+    service TEXT NOT NULL,
+    name TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (service, name)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS service_guard (ok INTEGER NOT NULL CHECK (ok = 1));
