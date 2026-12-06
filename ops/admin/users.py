@@ -912,9 +912,14 @@ def write_detail(name: str, h: dict) -> None:
             + tuple(json.dumps(u.get(c), separators=(",", ":")) if u.get(c) is not None else None for c in DETAIL_USER_JSON)
             + ((u.get("name") or "").lower(),) for u in h.get("users") or []])
         db.execute("CREATE TABLE db_rows (name TEXT PRIMARY KEY, columns TEXT, rows TEXT, count INTEGER)")
+        book = (h.get("services") or {}).get("table") if isinstance(h.get("services"), dict) else None
         db.executemany("INSERT OR REPLACE INTO db_rows VALUES (?, ?, ?, ?)", [
             (t["name"], json.dumps(t.get("columns") or []), json.dumps(t.get("rows") or [], separators=(",", ":"), default=str),
-             t.get("count")) for t in h.get("tables") or []])
+             t.get("count")) for t in [*(h.get("tables") or []), *([book] if book else [])]])
+        # Each problem group's whole report (its details, frames): the Problems view asks for it when a group opens.
+        db.execute("CREATE TABLE diag_payload (id TEXT PRIMARY KEY, payload TEXT)")
+        db.executemany("INSERT OR REPLACE INTO diag_payload VALUES (?, ?)",
+                       [(str(d.get("id")), d.get("payload")) for d in h.get("diagnostics") or [] if d.get("payload") is not None])
         db.commit()
     finally:
         db.close()
@@ -922,13 +927,38 @@ def write_detail(name: str, h: dict) -> None:
     os.replace(tmp, path)
 
 
+# What the dashboard reads of a problem report (app.js diagInfo, diagCause, the Problems view's places and builds);
+# the rest (its details, its frames) stays in the detail database until a group is opened.
+LIGHT_PAYLOAD = ("domain", "code", "place", "function", "file", "line", "endpoint", "message", "exception", "termination",
+                 "severity", "app", "release", "version")
+
+
+def light_payload(payload):
+    try:
+        p = json.loads(payload) if isinstance(payload, str) else payload
+    except ValueError:
+        return payload
+    if not isinstance(p, dict):
+        return payload
+    out = {k: p[k] for k in LIGHT_PAYLOAD if k in p}
+    frame = next((line for line in str(p.get("frames") or "").split("\n") if re.search(r"\bYo\b", line)), None)
+    if frame:
+        out["frames"] = frame
+    return json.dumps(out, separators=(",", ":"))
+
+
 def slim(h: dict) -> dict:
-    """The dashboard's part of an environment: the users and the tables' rows left to the detail database."""
+    """The dashboard's part of an environment: the users, the tables' rows and the problem reports' details left to
+    the detail database."""
     if not isinstance(h, dict) or "users" not in h:
         return h
     out = {k: v for k, v in h.items() if k != "users"}
     out["users_total"] = len(h.get("users") or [])
     out["tables"] = [{"name": t["name"], "count": t.get("count")} for t in h.get("tables") or []]
+    out["diagnostics"] = [{**d, "payload": light_payload(d.get("payload")), "light": True} for d in h.get("diagnostics") or []]
+    if isinstance(h.get("services"), dict) and isinstance(h["services"].get("table"), dict):
+        t = h["services"]["table"]
+        out["services"] = {**h["services"], "table": {"name": t.get("name"), "columns": t.get("columns"), "count": t.get("count")}}
     return out
 
 

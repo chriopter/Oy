@@ -1935,8 +1935,18 @@ if (document.body.classList.contains("login")) {
         for (const value of values.length ? values : ["Unknown"]) facts.append(el("dd", null, value));
       }
       const raw = el("pre", "pii");
-      const showRaw = () => {
-        if (details.open && !raw.textContent) raw.textContent = JSON.stringify(g.rows.map(d => ({ ...d, payload: diagPayload(d) })), null, 2);
+      // The reports as the hub keeps them; their whole payloads (details, frames) asked for when the group opens.
+      const showRaw = async () => {
+        if (!details.open || raw.textContent) return;
+        let full = {};
+        if (g.rows.some((d) => d.light)) {
+          raw.textContent = "Loading the reports…";
+          try {
+            const r = await fetch("/diag.json?" + new URLSearchParams({ hub: which, ids: g.rows.map((d) => d.id).join(",") }), { cache: "no-cache" });
+            if (r.ok) full = await r.json();
+          } catch { /* the light ones then */ }
+        }
+        raw.textContent = JSON.stringify(g.rows.map(({ light, ...d }) => ({ ...d, payload: diagPayload(full[String(d.id)] != null ? { payload: full[String(d.id)] } : d) })), null, 2);
       };
       details.addEventListener("toggle", showRaw);
       showRaw();

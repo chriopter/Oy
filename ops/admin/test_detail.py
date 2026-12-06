@@ -94,6 +94,25 @@ class SplitTests(unittest.TestCase):
             self.assertEqual(again, tag, "only the clocks and another environment changed: the same ETag (a 304)")
 
 
+class LightTests(unittest.TestCase):
+    def test_a_problem_reports_details_wait_for_its_group_to_open(self):
+        payload = json.dumps({"domain": "Test", "code": "7", "place": "A.swift:1", "details": "x" * 5000, "uuid": "u",
+                              "frames": "0 libsystem\n3 Yo A.swift:1 f()\n4 UIKit"})
+        light = json.loads(users.light_payload(payload))
+        self.assertEqual(light, {"domain": "Test", "code": "7", "place": "A.swift:1", "frames": "3 Yo A.swift:1 f()"})
+        h = {"users": [], "tables": [], "diagnostics": [{"id": 4, "payload": payload, "count": 2}],
+             "services": {"bots": [], "table": {"name": "services_yos", "columns": ["id"], "rows": [[1], [2]], "count": 2}}}
+        slim = users.slim(h)
+        self.assertTrue(slim["diagnostics"][0]["light"])
+        self.assertLess(len(slim["diagnostics"][0]["payload"]), 200)
+        self.assertNotIn("rows", slim["services"]["table"])
+        with tempfile.TemporaryDirectory() as d, patch.object(users, "DETAIL_DIR", d):
+            users.write_detail("live", h)
+            admin = load_admin(d)
+            self.assertEqual(admin.diag_payloads("live", ["4", "9"]), {"4": payload})
+            self.assertEqual(admin.table_rows("live", "services_yos")["rows"], [[1], [2]])
+
+
 class NodeSideTests(unittest.TestCase):
     def test_tables_by_their_type_as_murmur_runs_them(self):
         spec = importlib.util.spec_from_file_location("oy_status", HERE / "oy_status.py")

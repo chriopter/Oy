@@ -322,6 +322,16 @@ def table_rows(hub: str, name: str) -> dict:
         db.close()
 
 
+def diag_payloads(hub: str, ids: list) -> dict:
+    """Problem groups' whole reports by id (the Problems view, when a group opens)."""
+    db, _ = detail_db(hub)
+    try:
+        marks = ",".join("?" * len(ids))
+        return dict(db.execute(f"SELECT id, payload FROM diag_payload WHERE id IN ({marks})", ids).fetchall()) if ids else {}
+    finally:
+        db.close()
+
+
 def gzip_ok(accept: str) -> bool:
     for part in accept.split(","):
         name, _, q = part.strip().partition(";")
@@ -1182,7 +1192,7 @@ class Admin(BaseHTTPRequestHandler):
             if gzip_ok(self.headers.get("Accept-Encoding", "")):
                 return self.send(200, compressed, "application/json", {**extra, "Content-Encoding": "gzip"})
             return self.send(200, body, "application/json", extra)
-        if path in ("/people.json", "/table.json"):
+        if path in ("/people.json", "/table.json", "/diag.json"):
             if not logged_in:
                 return self.send(401, b"{}", "application/json")
             query = parse_qs(self.path.partition("?")[2])
@@ -1193,6 +1203,8 @@ class Admin(BaseHTTPRequestHandler):
                 if path == "/people.json":
                     data = people(hub, int(query.get("offset", ["0"])[0]), query.get("sort", ["created"])[0],
                                   query.get("dir", ["desc"])[0] != "asc", query.get("q", [""])[0][:64])
+                elif path == "/diag.json":
+                    data = diag_payloads(hub, [i[:64] for i in query.get("ids", [""])[0].split(",") if i][:200])
                 else:
                     data = table_rows(hub, query.get("name", [""])[0][:64])
             except ValueError:
