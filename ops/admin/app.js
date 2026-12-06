@@ -2912,6 +2912,47 @@ if (document.body.classList.contains("login")) {
       node: platCard().firstChild, title: { head: "Devices", rows: plats.map(([label, p]) => ({
         label, value: `${num(p.all)} · ${pctText(100 * p.all / Math.max(1, devices))}` })) } };
   };
+  // @install-sources
+  // Devices seen in 48 hours by install source (`source:*` hourly levels): latest hour's counts in display order.
+  const SOURCES = [
+    ["play", "Play", "#2ecc71"],
+    ["fdroid", "F-Droid", "#1abc9c"],
+    ["github", "GitHub APK", "#5dade2"],
+    ["android", "Android (unknown)", "#7f8c8d"],
+    ["ios", "iOS", "var(--amethyst)"],
+    ["cli", "CLI", "var(--warn)"],
+  ];
+  // `sampled`: the hub's newest hourly sample (any level); a source level older than it is no current count.
+  const latestSources = (levels, sampled) => {
+    const hours = Object.keys(levels || {}).map(Number).filter(Number.isFinite);
+    if (!hours.length) return null;
+    const hour = Math.max(...hours), row = levels[String(hour)] || {};
+    if (sampled != null && hour < sampled) return null;
+    const entries = SOURCES.map(([key, label, color]) => ({ key, label, color, n: row[key] || 0 }));
+    const total = entries.reduce((sum, x) => sum + x.n, 0);
+    return total ? { hour, total, entries } : null;
+  };
+  // @end
+  // Sources (48 h, latest hour's `source:*` level): where the builds seen came from, one stacked bar under Devices;
+  // counts in the hover.
+  const sourceRow = (h) => {
+    const data = latestSources(h.source_levels, (h.active48 || []).at(-1)?.[0]);
+    if (!data) return null;
+    const bar = el("span", "hc-pbar plats");
+    for (const s of data.entries) {
+      if (!s.n) continue;
+      const x = el("span");
+      x.style.width = `${(100 * s.n) / data.total}%`;
+      x.style.background = s.color;
+      hint(x, { cap: 1, head: s.label, rows: [{ label: "Devices (48 h)", value: num(s.n) },
+        { label: "Share", value: pctText((100 * s.n) / data.total) }] });
+      bar.append(x);
+    }
+    return { ico: "devices", label: "Sources", value: num(data.total), node: bar,
+      title: { cap: 1, head: "Installed from (48 h)", note: "Phones and CLIs seen within 48 hours by the source their build reports (Yo-App), latest hourly sample.",
+        rows: data.entries.map((s) => ({ color: s.color, label: s.label,
+          value: `${num(s.n)} · ${pctText((100 * s.n) / data.total)}` })) } };
+  };
   // Speed: the range's split in one bar with its four shares named.
   const latPct = (b, i) => { const t = b.reduce((a, v) => a + v, 0); return t ? (100 * b[i]) / t : 0; };
   const speedSplit = () => {
@@ -3631,8 +3672,8 @@ if (document.body.classList.contains("login")) {
       const groups = row("user", "Groups", "group-create", h.groups ?? 0, false);
       // Yos / user heads the right card, above Speed.
       const [active, secured, attested, yos] = statsRows(h);
-      const vault = vaultRow(h);
-      $("uc-rows").replaceChildren(sparkRows([active, secured, ...(vault ? [vault] : []), attested, deviceRow(), groups, ...(pushData ? [pushRow(h)] : [])], true));
+      const vault = vaultRow(h), sources = sourceRow(h);
+      $("uc-rows").replaceChildren(sparkRows([active, secured, ...(vault ? [vault] : []), attested, deviceRow(), ...(sources ? [sources] : []), groups, ...(pushData ? [pushRow(h)] : [])], true));
       $("delivery-rows").replaceChildren(sparkRows([yos, ...perfRows(h), media, ...botCards(h)], true));
     };
     // Vault (spec 2.6), under Secured: the share of accounts with a vault; the hover splits all accounts into vault,

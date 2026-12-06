@@ -86,12 +86,15 @@ pub(crate) const DEVICE_UPSERT: &str = "INSERT INTO device_seen(id,app,version,s
      WHERE excluded.seen_day > seen_day OR coalesce(excluded.app, '') > coalesce(app, '')";
 
 /// SQL: the devices as the mesh knows them, in place of `account_device` where it counts them for the operator
-/// (`sample_levels`; the admin page reads the same): last seen, build and OHTTP from whichever is newer, this node's
-/// own activity or the mesh's row (its day's start), else the synced row's.
+/// (`sample_levels`; the admin page reads the same): last seen, build, version and OHTTP from whichever is newer, this
+/// node's own activity or the mesh's row (its day's start), else the synced row's.
 pub(crate) const MESH_DEVICES: &str = "(SELECT d.id, d.user_id,
        max(coalesce(a.last_seen_at, 0), coalesce(m.seen_day * 86400000, 0), coalesce(d.last_seen_at, 0)) AS last_seen_at,
        CASE WHEN m.app IS NOT NULL AND (a.app IS NULL OR a.last_seen_at IS NULL OR m.seen_day > a.last_seen_at / 86400000
             OR (m.seen_day = a.last_seen_at / 86400000 AND m.app >= a.app)) THEN m.app ELSE coalesce(a.app, d.app) END AS app,
+       CASE WHEN m.app IS NOT NULL AND (a.app IS NULL OR a.last_seen_at IS NULL OR m.seen_day > a.last_seen_at / 86400000
+            OR (m.seen_day = a.last_seen_at / 86400000 AND m.app >= a.app)) THEN m.version
+            WHEN a.app IS NOT NULL THEN a.version ELSE d.version END AS version,
        nullif(max(coalesce(a.ohttp_at, 0), coalesce(m.ohttp_day * 86400000, 0), coalesce(d.ohttp_at, 0)), 0) AS ohttp_at
      FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id = d.id
      LEFT JOIN synchronized.device_seen m ON m.id = d.id)";
@@ -672,6 +675,49 @@ mod tests {
         assert_eq!(sum(hours, dec4, dec4 + 24), 150, "nothing twice");
         assert_eq!(sum(days, old / 24, old / 24 + 1), 9, "nothing twice");
     }
+
+    /// A mesh node samples `source:*` levels over `MESH_DEVICES` (carrying `version` from synced/local/mesh rows),
+    /// and keeps those levels local (never flushed into `stat_mesh`).
+    #[test]
+    fn mesh_levels_sample_source_and_keep_it_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = mesh(dir.path());
+        let store = db.murm.as_ref().unwrap();
+        let now = 1_796_464_800_000u64;
+        store
+            .wait(store.batch(vec![
+                statement(
+                    "INSERT INTO account(id,account_key,created_at) VALUES(?1,?2,?3)",
+                    params![vec![1u8; 16], vec![1u8; 32], now as i64],
+                )
+                .unwrap(),
+                statement(
+                    "INSERT INTO account_device(id,user_id,home_node,device_key,auth_key,push_platform,push_token,\
+                     created_at,last_seen_at,app,version) \
+                     VALUES(?1,?1,'hub-0',?2,?2,0,x'',?3,?3,'android/202612050000','1.0.3+fdroid')",
+                    params![vec![1u8; 16], vec![1u8; 32], now as i64],
+                )
+                .unwrap(),
+            ]))
+            .unwrap();
+        db.sample_levels(now, false).unwrap();
+        let h = (now / HOUR_MS) as i64;
+        let fdroid: i64 = db
+            .conn()
+            .query_row(
+                "SELECT value FROM local.stat WHERE key = '' AND metric = 'source:fdroid' AND hour = ?1",
+                [h],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fdroid, 1);
+        store.wait(db.flush_mesh(now, true)).unwrap();
+        let in_mesh: i64 = db
+            .conn()
+            .query_row("SELECT count(*) FROM stat_mesh WHERE metric LIKE 'source:%'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(in_mesh, 0, "levels stay local");
+    }
 }
 
 #[cfg(test)]
@@ -697,15 +743,19 @@ mod device_tests {
         c
     }
 
-    /// `touch` as the hub does it (the hour; the build when named; OHTTP when inside).
-    fn touch(c: &Connection, id: u8, at: i64, app: &str, ohttp: bool) {
+    /// `touch` as the hub does it (the hour; the build and version when named; OHTTP when inside).
+    fn touch_v(c: &Connection, id: u8, at: i64, app: &str, version: &str, ohttp: bool) {
         c.execute(
-            "INSERT INTO local.device_activity(id,last_seen_at,app,version,ohttp_at) VALUES(?1,?2,?3,'1.0',?4)
+            "INSERT INTO local.device_activity(id,last_seen_at,app,version,ohttp_at) VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(id) DO UPDATE SET last_seen_at=excluded.last_seen_at, app=excluded.app, version=excluded.version,
              ohttp_at=coalesce(excluded.ohttp_at, ohttp_at)",
-            params![vec![id; 16], at - at % HOUR, app, ohttp.then_some(at - at % HOUR)],
+            params![vec![id; 16], at - at % HOUR, app, version, ohttp.then_some(at - at % HOUR)],
         )
         .unwrap();
+    }
+
+    fn touch(c: &Connection, id: u8, at: i64, app: &str, ohttp: bool) {
+        touch_v(c, id, at, app, "1.0", ohttp);
     }
 
     type Change = (Vec<u8>, Option<String>, Option<String>, i64, Option<i64>);
@@ -775,26 +825,39 @@ mod device_tests {
         let (a, b) = (node("devices_b"), node("devices_b"));
         for id in [1u8, 2, 3] {
             a.execute(
-                "INSERT INTO synchronized.account_device(id, user_id, last_seen_at, app) VALUES(?1, x'00', 1000, 'ios/202611010000')",
+                "INSERT INTO synchronized.account_device(id, user_id, last_seen_at, app, version) VALUES(?1, x'00', 1000, 'ios/202611010000', '1.0.0')",
                 [vec![id; 16]],
             )
             .unwrap();
         }
         let day = 20_792 * DAY;
-        touch(&a, 1, day + HOUR, "ios/202612050000", true);
-        touch(&a, 2, day - DAY, "ios/202611200000", false);
+        touch_v(&a, 1, day + HOUR, "ios/202612050000", "1.0.3", true);
+        touch_v(&a, 2, day - DAY, "ios/202611200000", "1.0.1", false);
         flush(&a);
-        touch(&b, 2, day + 3 * HOUR, "android/100", false);
-        let seen: Vec<(Vec<u8>, i64, String, Option<i64>)> = b
-            .prepare(&format!("SELECT id, last_seen_at, app, ohttp_at FROM {MESH_DEVICES} ORDER BY id"))
+        touch_v(&b, 2, day + 3 * HOUR, "android/100", "1.0.3+fdroid", false);
+        type Seen = (Vec<u8>, i64, String, Option<String>, Option<i64>);
+        let seen: Vec<Seen> = b
+            .prepare(&format!("SELECT id, last_seen_at, app, version, ohttp_at FROM {MESH_DEVICES} ORDER BY id"))
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(seen[0], (vec![1; 16], day, "ios/202612050000".into(), Some(day)), "the mesh's, at node B");
-        assert_eq!(seen[1], (vec![2; 16], day + 3 * HOUR, "android/100".into(), None), "B's own, later");
-        assert_eq!(seen[2], (vec![3; 16], 1000, "ios/202611010000".into(), None), "nobody's: its registration");
+        assert_eq!(
+            seen[0],
+            (vec![1; 16], day, "ios/202612050000".into(), Some("1.0.3".into()), Some(day)),
+            "the mesh's, at node B"
+        );
+        assert_eq!(
+            seen[1],
+            (vec![2; 16], day + 3 * HOUR, "android/100".into(), Some("1.0.3+fdroid".into()), None),
+            "B's own, later"
+        );
+        assert_eq!(
+            seen[2],
+            (vec![3; 16], 1000, "ios/202611010000".into(), Some("1.0.0".into()), None),
+            "nobody's: its registration"
+        );
     }
 }
 

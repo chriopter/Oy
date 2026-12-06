@@ -474,7 +474,7 @@ signed    "yo hub answer v1" || nonce || uint16 len(path) || path || SHA-256(req
 Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). Signed answers cover lookup `200` (`🔐 account key`, devices, bundles, username), inbox delivery `409` (`Devices`) and backup fetch `200` (record, §2.4).
 
 **Endpoints.** Bodies are TLS-encoded `application/octet-stream` (§1.3). Endpoints stay stable; additions are optional; new Yo data is a new `With` kind.
-- Apps SHOULD send `Yo-App: APP/PLATFORM/BUILD[ VERSION]` (app §4.4, platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the hub keeps `PLATFORM/BUILD` and the version per device and answers `426` below the app's minimum build.
+- Apps SHOULD send `Yo-App: APP/PLATFORM/BUILD[ VERSION]` (app §4.4, platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the hub keeps `PLATFORM/BUILD` and the version per device and answers `426` below the app's minimum build. The version MAY carry build metadata after `+` (such as an app's install source), kept as sent.
 - Receivers MUST drop unknown types (`Unsupported`), skip unknown `With` kinds, keep unknown storage fields, treat unknown inbox status as "later".
 
 | Endpoint (prefix `/v1` except `/.well-known/…`) | Auth | Body | Answer | § |

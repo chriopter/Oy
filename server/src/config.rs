@@ -771,6 +771,13 @@ mod tests {
     fn a_header_may_name_the_app() {
         assert_eq!(app_header("todo/ios/12"), Some((Some("todo"), "ios/12", None)));
         assert_eq!(app_header("yo/android/7 1.0.0"), Some((Some("yo"), "android/7", Some("1.0.0"))));
+        for src in ["play", "fdroid", "github"] {
+            let ver = format!("1.0.3+{src}");
+            assert_eq!(
+                app_header(&format!("yo/android/202612061200 {ver}")),
+                Some((Some("yo"), "android/202612061200", Some(ver.as_str())))
+            );
+        }
         for bad in ["Todo/ios/12", "t/ios/12", "9x/ios/12", "todo/ios/1a", "todo//12", "a_b/ios/1"] {
             assert_eq!(app_header(bad), None, "{bad:?}");
         }

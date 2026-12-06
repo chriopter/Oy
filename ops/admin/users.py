@@ -796,7 +796,7 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
     rows = {}
     for kind, hour, value in db.execute("""SELECT metric, hour, value FROM stat WHERE key = '' AND
         (metric IN ('active-48h','active-24h','queue-envelopes','queue-media-bytes','open-errors','open-crashes','attested')
-         OR metric GLOB 'build:*' OR metric GLOB 'phones-24h*' OR metric GLOB 'problem-installs-24h*') ORDER BY hour"""):
+         OR metric GLOB 'build:*' OR metric GLOB 'source:*' OR metric GLOB 'phones-24h*' OR metric GLOB 'problem-installs-24h*') ORDER BY hour"""):
         rows.setdefault(kind, {})[hour] = value
     hour_now, today = now // 3600000, now // DAY_MS
     by_day = lambda kind: {(h - 1) // 24: v for h, v in rows.get(kind, {}).items()}  # noqa: E731 (in order: the day's last)
@@ -807,13 +807,17 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
     if isinstance(messages, int) and isinstance(blobs, (list, tuple)) and len(blobs) == 2:
         hours[str(hour_now)] = days[str(today)] = [messages, blobs[1] or 0]
     errors, crashes = rows.get("open-errors", {}), rows.get("open-crashes", {})
-    builds, error_free = {}, {}
+    builds, sources, error_free = {}, {}, {}
     for kind, values in rows.items():
         if kind.startswith("build:"):
             for h, v in values.items():
                 # Older than a week every 4th hour alone (the 30-day view's step): the page's size kept small.
                 if v > 0 and (hour_now - h < 168 or h % 4 == 0 or hour_now - h > 30 * 24):
                     builds.setdefault(str(h), {})[kind[6:]] = v
+        elif kind.startswith("source:"):
+            for h, v in values.items():
+                if v > 0 and (hour_now - h < 168 or h % 4 == 0 or hour_now - h > 30 * 24):
+                    sources.setdefault(str(h), {})[kind[7:]] = v
     # [phones, with a report, iOS phones, iOS with a report, Android phones, Android with a report]; None where the hub
     # had no per-platform level yet.
     for h, phones in rows.get("phones-24h", {}).items():
@@ -834,6 +838,8 @@ def levels(db, now: int, messages=None, blobs=None) -> dict:
         # {hour: {build: devices seen within 24 hours}} (`build:…`, hourly for a week, every 4th hour to 30 days, then
         # the day's last, at midnight): the releases over time.
         "build_levels": builds,
+        # {hour: {source: devices seen within 48 hours}} (`source:…`: play, fdroid, github, android, ios, cli).
+        "source_levels": sources,
         # {hour: [phones seen within 24 hours, of them with an error or crash report in those 24 hours, then the same for iOS and Android]}: the error-free share.
         "error_free_levels": error_free,
         # {hour: accounts attested} (`attested`, once the hub samples it); empty until then.
@@ -1335,10 +1341,13 @@ def hub(name: str, path: str) -> dict:
             "apps_today": part("apps_today", lambda: db.execute(
                 "SELECT coalesce(app, 'unknown'), count(*) FROM account_device WHERE last_seen_at >= ? GROUP BY 1 ORDER BY 2 DESC",
                 (midnight,)).fetchall() if has_app else [], []),
-            # The version each build named (Yo-App, spec 4.1; devices.version comes with a newer hub).
-            "app_versions": part("app_versions", lambda: dict(db.execute(
-                "SELECT app, max(version) FROM account_device WHERE app IS NOT NULL AND version IS NOT NULL GROUP BY app")
-                .fetchall()) if has_app and one("SELECT count(*) FROM pragma_table_info('account_device') WHERE name = 'version'")
+            # The version each build named (Yo-App, spec 4.1; devices.version comes with a newer hub; build metadata
+            # after '+' is the install source, stripped here so Play, F-Droid and GitHub builds share one release name).
+            "app_versions": part("app_versions", lambda: {
+                a: v.split("+", 1)[0] for a, v in db.execute(
+                    "SELECT app, max(version) FROM account_device WHERE app IS NOT NULL AND version IS NOT NULL GROUP BY app")
+                .fetchall() if v.split("+", 1)[0]}
+                if has_app and one("SELECT count(*) FROM pragma_table_info('account_device') WHERE name = 'version'")
                 else {}, {}),
             "size": part("size", lambda: db_size(path)),
         }

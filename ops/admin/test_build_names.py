@@ -30,9 +30,10 @@ class BuildNameTests(unittest.TestCase):
                 CREATE TABLE account_device (id BLOB, user_id BLOB, last_seen_at INTEGER, app TEXT, version TEXT);
                 INSERT INTO account_device VALUES (x'01', x'01', 0, 'ios/202611241600', '1.0.0-RC37');
                 INSERT INTO account_device VALUES (x'02', x'02', 0, 'ios/202611241700', NULL);
+                INSERT INTO account_device VALUES (x'03', x'03', 0, 'android/202612061200', '1.0.3+fdroid');
                 """)
             h = users.hub("live", str(path))
-            self.assertEqual(h["app_versions"], {"ios/202611241600": "1.0.0-RC37"})
+            self.assertEqual(h["app_versions"], {"ios/202611241600": "1.0.0-RC37", "android/202612061200": "1.0.3"})
 
     def test_labels(self):
         src = Path(__file__).with_name("app.js").read_text()

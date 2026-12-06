@@ -146,7 +146,7 @@ class LevelHistoryTests(unittest.TestCase):
         kept = sqlite3.connect(os.path.join(self.dir, "levels-live.db"))
         kept.execute("CREATE TABLE stat (metric TEXT, key TEXT, hour INTEGER, value INTEGER, PRIMARY KEY (metric, key, hour))")
         kept.executemany("INSERT INTO stat VALUES (?, '', ?, ?)", [
-            ("build:ios/202612010000", HOUR - 48, 700), ("active-48h", HOUR - 48, 650),
+            ("build:ios/202612010000", HOUR - 48, 700), ("source:fdroid", HOUR - 48, 90), ("active-48h", HOUR - 48, 650),
             ("build:ios/202612050000", HOUR - 1, 800), ("active-48h", HOUR - 1, 820),
             ("build:ios/202612050000", HOUR, 300)])
         kept.commit()
@@ -170,6 +170,7 @@ class LevelHistoryTests(unittest.TestCase):
         with patch.object(self.users.time, "time", return_value=NOW / 1000):
             h = self.users.hub("live", self.data)
         self.assertEqual(h["build_levels"][str(HOUR - 48)], {"ios/202612010000": 700})
+        self.assertEqual(h["source_levels"][str(HOUR - 48)], {"fdroid": 90})
 
 
 class DoneTests(unittest.TestCase):

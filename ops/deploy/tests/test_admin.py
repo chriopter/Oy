@@ -222,8 +222,8 @@ def test_levels_from_the_node_the_admin_ran_on_kept_for_the_page(tmp_path, capsy
     db.execute("CREATE TABLE stat (metric TEXT, key TEXT NOT NULL DEFAULT '', hour INTEGER, value INTEGER, "
                "PRIMARY KEY (metric, key, hour))")
     db.executemany("INSERT INTO stat VALUES (?, '', ?, ?)", [
-        ("build:ios/202612010000", 499000, 700), ("active-48h", 499000, 650), ("queue-age-1h", 499000, 3),
-        ("yo-out", 499000, 5478), ("http", 499001, 9)])
+        ("build:ios/202612010000", 499000, 700), ("source:fdroid", 499000, 120), ("active-48h", 499000, 650),
+        ("queue-age-1h", 499000, 3), ("yo-out", 499000, 5478), ("http", 499001, 9)])
     db.execute("INSERT INTO stat VALUES ('diag', '7', 499000, 1)")
     db.commit()
     db.close()
@@ -233,9 +233,10 @@ def test_levels_from_the_node_the_admin_ran_on_kept_for_the_page(tmp_path, capsy
     for _ in range(2):  # again: replaced, the same
         said = subprocess.run(["python3", "-I", "-c", steps.LEVELS_LOAD, str(kept)], input=out, capture_output=True,
                               text=True, check=True).stdout
-    assert said.strip() == "levels kept: 3 rows, 1 hours, hours 499000..499000"
+    assert said.strip() == "levels kept: 4 rows, 1 hours, hours 499000..499000"
     rows = sorted(sqlite3.connect(kept).execute("SELECT metric, hour, value FROM stat"))
-    assert rows == [("active-48h", 499000, 650), ("build:ios/202612010000", 499000, 700), ("queue-age-1h", 499000, 3)]
+    assert rows == [("active-48h", 499000, 650), ("build:ios/202612010000", 499000, 700),
+                    ("queue-age-1h", 499000, 3), ("source:fdroid", 499000, 120)]
     assert not (tmp_path / "levels-yo.db.new").exists()
 
 

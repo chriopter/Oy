@@ -786,7 +786,8 @@ WantedBy=multi-user.target
 # (ops/admin/users.py levels_archive), for an admin that moves to another node.
 LEVELS_SQL = ("SELECT metric, key, hour, value FROM stat WHERE metric IN ('active-24h', 'active-48h', 'active-30d', "
               "'queue-envelopes', 'queue-media-bytes', 'open-errors', 'open-crashes', 'attested') OR metric GLOB 'build:*' "
-              "OR metric GLOB 'phones-24h*' OR metric GLOB 'problem-installs-24h*' OR metric GLOB 'queue-age-*'")
+              "OR metric GLOB 'source:*' OR metric GLOB 'phones-24h*' OR metric GLOB 'problem-installs-24h*' "
+              "OR metric GLOB 'queue-age-*'")
 ADMIN_STATE = "/var/lib/yo-admin"
 # On the admin's node: the export (stdin, tab separated) as ADMIN_STATE/levels-ENV.db (argv[1]), replacing the one
 # before in one rename.

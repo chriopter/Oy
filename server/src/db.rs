@@ -2120,6 +2120,25 @@ impl Db {
                 for (kind, value) in rows {
                     put.execute(params![kind, hour, value])?;
                 }
+                // The same 48-hour window by install source (`source:play`, `source:fdroid`, `source:github`,
+                // `source:android` for older or debug Android builds, `source:ios`, `source:cli`): counts only.
+                let mut sources = tx.prepare_cached(&on_devices(
+                    "SELECT 'source:' || CASE \
+                     WHEN app LIKE 'ios/%' THEN 'ios' \
+                     WHEN app LIKE 'cli/%' THEN 'cli' \
+                     WHEN instr(coalesce(version, ''), '+') > 0 \
+                          AND substr(version, instr(version, '+') + 1) IN ('play', 'fdroid', 'github') \
+                          THEN substr(version, instr(version, '+') + 1) \
+                     ELSE 'android' END, count(*) \
+                     FROM account_device WHERE last_seen_at > ?1 - 172800000 \
+                     AND (app LIKE 'ios/%' OR app LIKE 'android/%' OR app LIKE 'cli/%') GROUP BY 1",
+                ))?;
+                let rows = sources
+                    .query_map([now as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                for (kind, value) in rows {
+                    put.execute(params![kind, hour, value])?;
+                }
                 // Count this holder's waiting envelopes by age.
                 let mut ages = [0i64; QUEUE_AGES.len()];
                 if is_murm {
@@ -4053,6 +4072,57 @@ mod tests {
         let hourly = rows(&db);
         db.prune(now + 1000 * DAY, &[("yo", DAY)]).unwrap();
         assert_eq!(rows(&db), hourly);
+    }
+
+    #[test]
+    fn installs_are_counted_by_source() {
+        let db = Db::open(":memory:").unwrap();
+        let hour = HOUR_MS;
+        let now = 1000 * DAY + 5 * hour + 30_000;
+        // Name, device number, last seen, and the build and version the device named.
+        type Case<'a> = (&'a [u8], u8, u64, Option<(&'a str, Option<&'a str>)>);
+        let cases: &[Case] = &[
+            (b"alice", 1, now - hour, Some(("ios/202612061200", Some("1.0.3")))),
+            (b"bob", 2, now - hour, Some(("android/202612061200", Some("1.0.3+play")))),
+            (b"carol", 3, now - hour, Some(("android/202612061201", Some("1.0.3+fdroid")))),
+            (b"dave", 4, now - hour, Some(("android/202612061202", Some("1.0.0-RC36+github")))),
+            (b"erin", 5, now - hour, Some(("android/202612061203", Some("1.0.2")))),
+            (b"frank", 6, now - hour, Some(("android/4", None))),
+            (b"grace", 7, now - hour, Some(("android/202612061204", Some("1.0.3+other")))),
+            (b"heidi", 8, now - hour, Some(("cli/202612061200", None))),
+            (b"ivan", 9, now - hour, Some(("yogpt/202612061200", None))),
+            (b"judy", 10, now - 49 * hour, Some(("android/202612061205", Some("1.0.3+play")))),
+            (b"karl", 11, now - hour, None),
+        ];
+        for &(name, n, at, app) in cases {
+            assert!(matches!(register(&db, name, n, n, at), Write::Done(_)));
+            if app.is_some() {
+                db.touch(&[n; 16], at, app, false).unwrap();
+            }
+        }
+        db.sample_levels(now, false).unwrap();
+        let got: Vec<(String, i64)> = db
+            .conn()
+            .prepare(
+                "SELECT metric, value FROM stat WHERE key = '' AND metric LIKE 'source:%' AND hour = ?1 \
+                 ORDER BY metric",
+            )
+            .unwrap()
+            .query_map([(now / hour) as i64], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            got,
+            [
+                ("source:android".to_owned(), 3),
+                ("source:cli".to_owned(), 1),
+                ("source:fdroid".to_owned(), 1),
+                ("source:github".to_owned(), 1),
+                ("source:ios".to_owned(), 1),
+                ("source:play".to_owned(), 1),
+            ]
+        );
     }
 
     #[test]
