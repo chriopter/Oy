@@ -306,6 +306,9 @@ impl super::Db {
         device: &DeviceId,
         ids: &[u64],
     ) -> rusqlite::Result<Vec<u64>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         // Where its envelopes are: each at the hub that took it and where the device fetched then (its inbox node
         // now, an earlier one, or its home before release-4): found by device and id wherever they are.
         let (home, inbox) = {
@@ -316,48 +319,44 @@ impl super::Db {
         let members = store.handle.members();
         let mut times = Vec::with_capacity(ids.len());
         let mut failure: Option<rusqlite::Error> = None;
-        // Remote query results include envelopes. Bound their memory even on a maximum-size ACK.
-        for page in ids.chunks(32) {
-            let mut missing: std::collections::BTreeSet<u64> = page.iter().copied().collect();
-            let filter = |ids: &[u64]| {
-                let markers = vec!["?"; ids.len()].join(",");
-                let mut args = vec![device_hex.clone().into()];
-                args.extend(ids.iter().map(|id| murmur::Value::Text(id.to_string())));
-                (format!("device=? AND id IN ({markers})"), args)
-            };
-            // The usual ACK is where the device fetches, which holds the rows: read only the routing columns there.
-            let mut rows: Vec<(String, AckRow)> = {
+        let mut missing: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
+        let filter = |ids: &[u64]| {
+            let markers = vec!["?"; ids.len()].join(",");
+            let mut args = vec![device_hex.clone().into()];
+            args.extend(ids.iter().map(|id| murmur::Value::Text(id.to_string())));
+            (format!("device=? AND id IN ({markers})"), args)
+        };
+        // The usual ACK is where the device fetches, which holds the rows: read only the routing columns there in one
+        // query so the whole ACK lands in a single delete_stray_many call.
+        let mut rows: Vec<(String, AckRow)> = {
+            let (predicate, args) = filter(ids);
+            let conn = self.conn();
+            let sql = format!("SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate}");
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(&args), |r| {
+                    Ok((
+                        r.get(0)?,
+                        AckRow { to_node: r.get(1)?, from_node: r.get(2)?, device: r.get(3)?, received_at: r.get(4)? },
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (id, _) in &rows {
+            missing.remove(&id.parse().map_err(sql_err)?);
+        }
+        if !missing.is_empty() {
+            // Remote query results include envelopes. Bound their memory even on a maximum-size ACK.
+            let missing_all: Vec<u64> = missing.into_iter().collect();
+            for page in missing_all.chunks(32) {
+                let mut still_missing: std::collections::BTreeSet<u64> = page.iter().copied().collect();
                 let (predicate, args) = filter(page);
-                let conn = self.conn();
-                let sql =
-                    format!("SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate}");
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(&args), |r| {
-                        Ok((
-                            r.get(0)?,
-                            AckRow {
-                                to_node: r.get(1)?,
-                                from_node: r.get(2)?,
-                                device: r.get(3)?,
-                                received_at: r.get(4)?,
-                            },
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            for (id, _) in &rows {
-                missing.remove(&id.parse().map_err(sql_err)?);
-            }
-            if !missing.is_empty() {
-                let wanted: Vec<u64> = missing.iter().copied().collect();
-                let (predicate, args) = filter(&wanted);
                 let mut unsure = true;
-                match store.handle.query_stray("message", &predicate, &args, "id", wanted.len(), &[]).await {
+                match store.handle.query_stray("message", &predicate, &args, "id", page.len(), &[]).await {
                     Ok(found) => {
                         for row in found.rows {
-                            if missing.remove(&row.id.parse().map_err(sql_err)?) {
+                            if still_missing.remove(&row.id.parse().map_err(sql_err)?) {
                                 rows.push((row.id, serde_json::from_str(&row.value).map_err(sql_err)?));
                             }
                         }
@@ -367,12 +366,12 @@ impl super::Db {
                         failure.get_or_insert(sql_err(error));
                     }
                 }
-                if unsure && !missing.is_empty() {
+                if unsure && !still_missing.is_empty() {
                     // A query that left out a member cannot tell absent from out of reach. A point read can: it
                     // finds the row or its tombstone wherever one is held, and says so when it cannot.
                     let hints = [inbox.as_str(), home.as_str()];
                     let hints = &hints;
-                    let reads = missing.iter().map(|id| async move {
+                    let reads = still_missing.iter().map(|id| async move {
                         (id, store.handle.get_stray_from("message", &id.to_string(), hints).await)
                     });
                     for (id, read) in futures_util::future::join_all(reads).await {
@@ -393,9 +392,8 @@ impl super::Db {
                     }
                 }
             }
-            if rows.is_empty() {
-                continue;
-            }
+        }
+        if !rows.is_empty() {
             let holders: Vec<_> = members
                 .iter()
                 .filter(|m| {
