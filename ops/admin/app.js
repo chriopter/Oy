@@ -337,19 +337,21 @@ if (document.body.classList.contains("login")) {
   // in the other accent colour, so the default is never mistaken for another.
   function showHub() {
     const env = envOf(which);
-    set("hub-word", env.label);
-    $("hub-word").classList.toggle("long", env.label.length > 4);
+    // Short names in the bar (never wrapping): the first environment "Live", a dev one "Dev"; the label in the title.
+    const short = (e) => e.short || (e.name === ENVS[0].name ? "Live" : /dev/i.test(e.name) ? "Dev" : e.label);
+    set("hub-word", short(env));
+    $("hub-word").classList.toggle("long", short(env).length > 4);
     document.body.classList.toggle("alt-env", which !== ENVS[0].name);
     document.title = `${env.label} · Oy admin`;
     const sw = $("env-switch");
     if (sw) {
       sw.hidden = ENVS.length < 2;
       sw.replaceChildren(...ENVS.map((e) => {
-        const b = el("button", e.name === which ? "on" : "", e.label);
+        const b = el("button", e.name === which ? "on" : "", short(e));
         b.type = "button";
         b.setAttribute("role", "tab");
         b.setAttribute("aria-selected", String(e.name === which));
-        b.title = e.name;
+        b.title = `${e.label} (${e.name})`;
         b.addEventListener("click", () => switchHub(e.name));
         return b;
       }));
@@ -511,12 +513,7 @@ if (document.body.classList.contains("login")) {
     serverPercent("disk", ms?.disk ? ms.disk.disk : d?.total ? 100 * d.used / d.total : null);
     // Which node each dial shows: the busiest (the network: the mesh's), or this server where there are no node
     // stats; and the node this page runs on, by the environment switcher.
-    const here = s.mesh?.node ? zoneCity(s.mesh.node) : "";
-    set("via", here ? `via ${here}` : "");
-    set("cpu-node", ms?.cpu?.label || here);
-    set("mem-node", ms?.mem?.label || here);
-    set("disk-node", ms?.disk?.label || here);
-    set("net-node", ms && ms.rx != null ? "mesh" : here);
+    s.here = s.mesh?.node ? zoneCity(s.mesh.node) : "";
     part(() => {
       const n = ms && ms.rx != null ? { rx_per_s: ms.rx, tx_per_s: ms.tx } : s.network || {};
       // Below 100 KB/s in KB/s ("79K"), from there in Mbit/s with one decimal ("1.4M").
@@ -954,9 +951,9 @@ if (document.body.classList.contains("login")) {
     // Each node's figure under a dial's own (meshSystem), the busiest marked; none on a server without node stats.
     const perNode = (key, fmt) => {
       const ms = srvNow?.meshSystem;
-      if (!ms) return [];
+      if (!ms) return srvNow?.here ? [{ label: "Node", value: srvNow.here }] : [];
       const top = ms[key];
-      return [{ section: key === "net" ? "Per node (the dial: all together)" : "Per node (the dial: the busiest)" },
+      return [{ section: key === "net" ? "Per node (the ring: all together)" : `Per node (the ring: the busiest${top ? `, ${top.label}` : ""})` },
         ...ms.rows.map((r) => ({ label: r.label + (top && r === top ? " ●" : ""), value: fmt(r) }))];
     };
     const sysPct = (k) => (r) => (r[k] == null ? "–" : pct(r[k]));
@@ -1014,7 +1011,7 @@ if (document.body.classList.contains("login")) {
       extra.addEventListener("toggle", () => {
         if (extra.open && extra.childElementCount === 1) extra.append(...DETAIL.upd());
       });
-      return { head: "Status", nodes: [tipRow({ section: "Updates" }), ...u.rows.filter(Boolean).map(tipRow),
+      return { head: "Status", nodes: [...(srvNow?.here ? [tipRow({ label: "Page served by", value: srvNow.here })] : []), tipRow({ section: "Updates" }), ...u.rows.filter(Boolean).map(tipRow),
         ...(u.note ? [el("span", "tn", u.note)] : []), extra, tipRow({ section: "Services" }), ...rows, tipRow({ label: "Failed units", value: num(srvNow?.failed_units) }), ...meshRows] };
     });
   };
@@ -3110,16 +3107,17 @@ if (document.body.classList.contains("login")) {
     const key = JSON.stringify([list, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
     if (key === previousNodeStats) return;
     previousNodeStats = key;
-    // One calm row per node (its city, role, serving, lag; the rest in its hover), then where the data lives.
+    // One table: per node its city with its role and a check under it (red not serving, amber lagging), and what it
+    // holds; its details (serving, lag, traffic, probes) and its exact numbers in the row's hover.
     const ms = (x) => (x == null ? "–" : `${Math.round(x)} ms`);
     const ROLE = { leader: "leader", follower: "voter", learner: "learner" };
     const rows = v.nodes.map((n) => {
       const down = n.unreachable || n.stale, serving = !down && n.serving !== false;
       const lagging = (n.lag ?? 0) > 0;
-      const note = el("span", `mrow-note ${down || !serving ? "bad" : lagging ? "warn" : "ok"}`,
-        down ? (n.unreachable ? "not reachable" : "no news for 3 min") : `${serving ? "✓ serving" : "not serving"}${n.lag != null ? ` · lag ${num(n.lag)}` : ""}`);
+      const state = down || !serving ? "bad" : lagging ? "warn" : "ok";
+      const role = down ? (n.unreachable ? "not reachable" : "no news") : `${ROLE[n.role] || n.role || "–"}${lagging ? ` · lag ${num(n.lag)}` : ""}`;
       const regions = n.regions.map((r) => ({ label: `${r.label}, under 100 ms`, value: `${pctText(r.share)} of ${num(r.reports)}` }));
-      return { ico: "node", label: n.label, value: down ? "–" : ROLE[n.role] || n.role || "–", cls: down ? "bad" : "", node: note,
+      return { n, role, state, leader: n.role === "leader" && !down, check: down || !serving ? "✕" : "✓",
         title: { cap: 1, head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [
           { label: "Role", value: n.role || "–" }, { label: "Serving", value: n.serving == null ? "–" : n.serving ? "yes" : "no", cls: n.serving === false ? "bad" : "" },
           { label: "Lag", value: n.lag ?? "–" }, { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },
@@ -3134,11 +3132,8 @@ if (document.body.classList.contains("login")) {
           { label: "Numbers from", value: n.at ? clock(n.at) + (n.stale ? " (stale)" : "") : "–", cls: n.stale ? "bad" : "" },
           ...Object.entries(n.errors).map(([k, e]) => ({ label: `Error (${k})`, value: e, cls: "bad" }))] } };
     });
-    const out = [sparkRows(rows), meshData(v.nodes, last?.[which])];
-    if (v.regions.length) out[1].prepend(hint(el("div", "mdata-note", "User round trips · 24 h"), { head: "User round trips under 100 ms · 24 h, all nodes",
-      rows: v.regions.map((r) => ({ label: r.label, value: `${pctText(r.share)} of ${num(r.reports)}` })) }));
-    $("mesh-users").replaceChildren(...out);
-    $("mesh-users-box").querySelector("h3").textContent = "Nodes";
+    $("mesh-users").replaceChildren(meshData(rows, last?.[which]));
+    $("mesh-users-box").querySelector("h3").textContent = "";
     $("mesh-users-box").hidden = false;
     $("t-mesh").classList.add("calm");
   };
@@ -3147,33 +3142,37 @@ if (document.body.classList.contains("login")) {
   // column; the exact numbers in each row's hover.
   const meshData = (nodes, h) => {
     const box = el("div", "mdata");
-    const held = nodes.filter((n) => n.holding && !n.unreachable);
-    if (!held.length) return box;
+    if (!nodes.length) return box;
     const count = (name) => (h?.tables || []).find((t) => t.name === name)?.count;
+    const gb = (b) => (b == null ? "–" : (b / 1e9).toFixed(b < 1e10 ? 1 : 0));
     const cols = [
-      { label: "Envelopes", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
-      { label: "Photos", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
-      { label: "Photo data", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: bytes },
-      { label: "Reports", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
-      { label: "Synced DB", get: (x) => x.synced_bytes, mesh: null, fmt: bytes },
+      { label: "Yos", title: "Envelopes waiting", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
+      { label: "Photos", title: "Photos", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
+      { label: "GB", title: "Photo data", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
+      { label: "Reports", title: "Reports", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
+      { label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
     ];
     const head = el("div", "mdata-row mdata-head");
-    head.append(el("span", "mdata-name", "Copies held"), ...cols.map((c) => el("span", "mdata-col", c.label)));
+    head.append(el("span", "mdata-name"), ...cols.map((c) => el("span", "mdata-col", c.label)));
     const total = el("div", "mdata-row mdata-total");
-    total.append(el("span", "mdata-name", "Mesh, each once"), ...cols.map((c) => el("span", "mdata-col", c.mesh == null ? "same on each" : c.fmt(c.mesh))));
-    box.append(head, total);
-    const max = cols.map((c) => Math.max(1, ...held.map((n) => c.get(n.holding) || 0)));
-    for (const n of held) {
-      const row = el("div", "mdata-row");
-      row.append(el("span", "mdata-name", n.label), ...cols.map((c, i) => {
-        const v = c.get(n.holding), cell = el("span", "mdata-col"), bar = el("span", "mbar"), fill = el("span");
+    total.append(el("span", "mdata-name", "Total"), ...cols.map((c) => el("span", "mdata-col", c.mesh == null ? "–" : c.fmt(c.mesh))));
+    box.append(head, hint(total, { head: "The mesh, each row once", note: "Envelopes, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+      rows: cols.map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
+    const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => (n.holding ? c.get(n.holding) || 0 : 0))));
+    for (const node of nodes) {
+      const n = node.n, held = n.holding || {};
+      const row = el("div", `mdata-row is-${node.state}`), name = el("span", "mdata-name"), sub = el("small", `mrole${node.leader ? " leader" : ""}`);
+      sub.append(`${node.role} `, el("b", `mcheck ${node.state}`, node.check));
+      name.append(el("span", "mcity", n.label), sub);
+      row.append(name, ...cols.map((c, i) => {
+        const v = n.holding ? c.get(held) : null, cell = el("span", "mdata-col"), bar = el("span", "mbar"), fill = el("span");
         fill.style.width = `${Math.max(v ? 3 : 0, (100 * (v || 0)) / max[i])}%`;
         bar.append(fill);
-        cell.append(bar, el("small", null, v == null ? "–" : c.fmt(v)));
+        cell.append(bar, el("span", "mdata-n", v == null ? "–" : c.fmt(v)));
         return cell;
       }));
-      box.append(hint(row, { head: `${n.label}: what it holds`, note: "Envelopes, photos and reports each live on two nodes or more (copies); the synced database is the same on every node.",
-        rows: cols.map((c) => ({ label: c.label, value: c.get(n.holding) == null ? "–" : c.fmt(c.get(n.holding)) + (c.mesh ? ` of ${c.fmt(c.mesh)} in the mesh` : "") })) }));
+      box.append(hint(row, { ...node.title, rows: [...node.title.rows, { section: "Holds (copies; the mesh's own count after it)" },
+        ...cols.map((c) => ({ label: c.title, value: !n.holding || c.get(held) == null ? "–" : (c.full || c.fmt)(c.get(held)) + (c.mesh ? ` of ${(c.full || c.fmt)(c.mesh)}` : "") }))] }));
     }
     return box;
   };

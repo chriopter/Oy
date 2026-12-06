@@ -1537,24 +1537,21 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .chip.goal { font-variant-numeric: tabular-nums; cursor: default; }
 .chip.goal.mid .dot { background: var(--warn); }
 
-/* Which node a header dial shows (the busiest; LAN: the mesh), and the node this page runs on. */
-.dial .dial-node { display: block; margin-top: -2px; color: var(--muted); font-size: 9.5px; line-height: 1.1; letter-spacing: .02em; min-height: 1.1em; }
-.via { align-self: center; color: var(--muted); font-size: 11px; white-space: nowrap; }
 /* The Mesh card with node stats: a row per node and where the data lives; the triangle and the long graphs gone. */
 #t-mesh.calm #mesh-svg { display: none; }
 #t-mesh.calm .mesh-body { display: block; }
-.mrow-note { font-size: 11px; color: var(--muted); white-space: nowrap; }
-.mrow-note.ok { color: var(--ok); } .mrow-note.warn { color: var(--warn); } .mrow-note.bad { color: var(--bad); }
-.mdata { margin-top: 12px; display: grid; gap: 5px; font-size: 11px; }
-.mdata-note { color: var(--muted); font-size: 11px; cursor: default; }
-.mdata-row { display: grid; grid-template-columns: minmax(84px, 1.1fr) repeat(5, minmax(0, 1fr)); gap: 10px; align-items: center; }
-.mdata-head { color: var(--muted); font-size: 10.5px; }
-.mdata-total { color: var(--text); font-weight: 600; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.mrow-note { font-size: var(--caption, 12px); color: var(--muted); white-space: nowrap; }
+#t-mesh.calm #mesh-users-box > h3:empty { display: none; }
+#t-mesh.calm .srow .sl { color: var(--text); }
+#t-mesh.calm .srow .sv.ok { color: var(--ok); } #t-mesh.calm .srow .sv.warn { color: var(--warn); } #t-mesh.calm .srow .sv.bad { color: var(--bad); }
+/* Where the data lives: one small caption style; fixed columns that fit a phone, numbers right-aligned under thin bars. */
+.mdata { margin-top: 14px; display: grid; gap: 6px; font-size: var(--caption, 12px); color: var(--muted); font-variant-numeric: tabular-nums; }
+.mdata-row { display: grid; grid-template-columns: 76px repeat(5, minmax(0, 1fr)); column-gap: 8px; align-items: end; }
 .mdata-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.mdata-col { display: grid; gap: 2px; min-width: 0; }
-.mdata-col small { color: var(--muted); font-size: 10px; white-space: nowrap; }
-.mbar { display: block; height: 5px; border-radius: 3px; background: var(--line); overflow: hidden; }
-.mbar > span { display: block; height: 100%; border-radius: 3px; background: var(--amethyst-soft); opacity: .85; }
+.mdata-col { display: grid; gap: 3px; min-width: 0; text-align: right; white-space: nowrap; }
+.mdata-total { color: var(--text); padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+.mbar { display: block; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.mbar > span { display: block; height: 100%; margin-left: auto; border-radius: 2px; background: var(--amethyst-soft); opacity: .85; }
 /* A table's type in the Database widget: synced, stray, local. */
 .tkind { width: 13px; height: 13px; margin-right: 5px; vertical-align: -2px; opacity: .8; }
 .tkind.synced { color: var(--amethyst-soft); } .tkind.stray { color: #5dade2; } .tkind.local { color: var(--muted); }
@@ -1562,3 +1559,39 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .people-search { margin: 0 0 10px; width: min(320px, 100%); padding: 7px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--card2, var(--card)); color: var(--text); font: inherit; font-size: 13px; }
 .pager { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 10px; font-size: 12px; color: var(--muted); }
 .pager button[disabled] { opacity: .4; cursor: default; }
+
+/* The top bar, last word: the badge and the environments left, the rings in the middle in one row, the range right;
+   on a phone the badge row, the range alone under it (full width), then the rings in an even grid (4 + 3), one size
+   for every ring and one caption each. */
+.ov > .topbar { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "badge gauges range"; column-gap: 16px; }
+.topbar .logo, .topbar .env-switch { align-self: center; }
+.topbar .env-switch button { white-space: nowrap; }
+.topbar #t-system { display: flex; flex-wrap: nowrap; justify-content: center; align-items: start; gap: 14px; }
+.topbar .dial-group { display: contents; }
+.topbar .dial { width: calc(var(--dial-size) + 14px); align-self: start; }
+.topbar .dial > span:last-child { white-space: nowrap; }
+.topbar #range { align-self: center; }
+@media (max-width: 1100px) {
+  .ov > .topbar { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "badge range" "gauges gauges"; row-gap: 14px; }
+}
+@media (max-width: 640px) {
+  .ov > .topbar { --dial-size: 56px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "badge" "range" "gauges"; padding: 12px; row-gap: 12px; }
+  .topbar .logo { margin: 0; width: 36px; height: 36px; font-size: 12px; }
+  .topbar .logo.long { font-size: 11px; }
+  .topbar .env-switch { margin-left: 48px; }
+  .topbar #range { justify-self: stretch; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); height: 36px; margin: 0; padding: 2px; }
+  .topbar #range button { padding: 0; }
+  .topbar #t-system { flex-wrap: wrap; width: 100%; max-width: none; gap: 12px 0; flex-direction: row; justify-content: center; }
+  .topbar .dial { width: 25%; }
+  .dial-group + .dial-group { border: 0; padding: 0; }
+}
+
+/* The Mesh table's first column: the city, its role and a check under it; the leader's role in the accent colour. */
+.mdata-row { grid-template-columns: 84px repeat(5, minmax(0, 1fr)); }
+.mdata-name { display: grid; gap: 1px; align-self: center; }
+.mcity { color: var(--text); overflow: hidden; text-overflow: ellipsis; }
+.mrole { font-size: 11px; color: var(--muted); white-space: nowrap; }
+.mrole.leader { color: var(--amethyst-soft); }
+.mcheck { font-weight: 700; } .mcheck.ok { color: var(--ok); } .mcheck.warn { color: var(--warn); } .mcheck.bad { color: var(--bad); }
+.mdata-row.is-warn .mcity { color: var(--warn); } .mdata-row.is-bad .mcity { color: var(--bad); }
+.mdata-row .mdata-col { align-self: center; }
