@@ -312,6 +312,43 @@ fn siblings_join_the_vault_and_a_device_taken_out_never_sees_the_new_key() {
     assert_eq!(plain.status, 409);
 }
 
+/// A sibling that read the storage before it held the vault key (sealed under it by the device that made the vault)
+/// left it unread and stopped writing; once the key comes it reads the storage again and writes as before.
+#[test]
+fn a_sibling_writes_the_storage_again_once_it_holds_the_vault_key() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "ERINERIN", None, &zk);
+    let mut b = register(transport.clone(), "ERINERIN", Some(a.account_secret()), &zk);
+    a.sync(0).unwrap();
+    b.sync(0).unwrap();
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    a.set_app_icon(Some("red".into())).unwrap();
+    a.set_left_handed(true).unwrap();
+    a.sync(0).unwrap();
+    // The sibling hears of the change and reads a storage it cannot open yet: it holds back its own writes.
+    b.sync(0).unwrap();
+    b.sync(0).unwrap();
+    assert_eq!(b.storage_saved_at(), None, "nothing written over a storage it cannot read");
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault());
+    b.set_app_icon(Some("blue".into())).unwrap();
+    b.sync(0).unwrap();
+    assert!(b.storage_saved_at().is_some(), "read with the vault key and written again");
+    assert_eq!((b.app_icon(), b.left_handed()), (Some("blue".into()), Some(true)), "merged, nothing of a's lost");
+    for _ in 0..5 {
+        a.sync(0).unwrap();
+        if a.app_icon() == Some("blue".into()) {
+            assert_eq!(a.left_handed(), Some(true));
+            return;
+        }
+    }
+    panic!("the sibling's change never reached the device that made the vault");
+}
+
 /// The hub password: inside OHTTP it signs a device in; a direct request with it is refused.
 #[test]
 fn the_hub_password_counts_only_inside_ohttp() {

@@ -204,6 +204,10 @@ impl<C: AppContent> Client<C> {
                 let admitting_until = self.state.vault.as_ref().map_or(0, |held| held.admitting_until);
                 self.take_vault_profile_key(&contents);
                 self.state.vault = Some(Held { key: *key, serial: state.vault.serial, contents, admitting_until });
+                // A storage this device could not open (sealed under this key before it held it) is read again.
+                if self.state.storage_locked {
+                    self.state.storage_fetched = false;
+                }
                 self.persist()?;
             }
         } else if self.state.vault.is_none() {
@@ -772,9 +776,13 @@ impl<C: AppContent> Client<C> {
                     self.state.vault_profile_due = false;
                     self.state.vault = Some(Held { key, serial, contents, admitting_until });
                     self.state.roster_serial = serial;
-                    // The storage under the new vault key at once: the old key opens nothing new.
+                    // The storage under the new vault key at once: the old key opens nothing new. One this device could
+                    // not open before is read again first (it stays locked unless it opens now).
                     if rekeyed {
                         self.state.storage_dirty = true;
+                        if self.state.storage_locked {
+                            self.state.storage_fetched = false;
+                        }
                     }
                     self.persist()?;
                     if rekeyed {

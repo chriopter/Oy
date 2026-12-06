@@ -434,12 +434,17 @@ impl<C: AppContent> Client<C> {
             self.state.storage_dirty = true;
             return;
         }
-        if let Err(error) = self.take_storage(stored.version, stored.data.as_slice()) {
-            self.drop_one(format!("storage: {error}"));
-            self.state.storage_version = stored.version;
-            match error {
-                Error::Protocol("storage version") => self.state.storage_dirty = true,
-                _ => self.state.storage_locked = true,
+        match self.take_storage(stored.version, stored.data.as_slice()) {
+            // Read: a storage this device could not open before (sealed under a vault key it holds now) no longer
+            // holds its writes back.
+            Ok(()) => self.state.storage_locked = false,
+            Err(error) => {
+                self.drop_one(format!("storage: {error}"));
+                self.state.storage_version = stored.version;
+                match error {
+                    Error::Protocol("storage version") => self.state.storage_dirty = true,
+                    _ => self.state.storage_locked = true,
+                }
             }
         }
     }
