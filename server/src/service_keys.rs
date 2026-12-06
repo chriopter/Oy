@@ -7,7 +7,8 @@
 //! - `ohttp mlkem1024`: the ML-KEM-1024 OHTTP key's material (`YO_OHTTP_PQ_KEY_FILE`), pinned in the apps;
 //! - `trust root`: libsignal's trust root (Curve25519); it signs the server certificate here and is then forgotten;
 //! - `server key APP KEY_ID`: the app's server signing key, certified by that root (`YO_SERVER_CERT_FILE`);
-//! - `zkgroup APP`: the app's zkgroup `ServerSecretParams` (`YO_ZK_PARAMS_FILE`).
+//! - `zkgroup APP`: the app's zkgroup `ServerSecretParams` (`YO_ZK_PARAMS_FILE`);
+//! - `stats read`: oy-node-stats' read key, the bearer token its endpoints ask (hex; oy-deploy derives it alike).
 //!
 //! A new version of one label rotates that key alone. Today's keys (random, made by `oy trust-root`, `oy zk`,
 //! `oy ohttp`, `oy hub-key`) stay valid: `--keep DIR` copies them into a hub's set instead of deriving their kind,
@@ -107,6 +108,11 @@ impl Seed {
         crate::groups::params_from(self.derive(&format!("zkgroup {}", choice.app), choice.zk_version))
     }
 
+    /// oy-node-stats' read key at `version`: 64 hex digits, the bearer token its endpoints ask (ops/admin).
+    pub fn stats_read(&self, version: u32) -> String {
+        self.derive("stats read", version).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// What apps pin: the OHTTP key config, the trust root's public key, the zkgroup public params.
     pub fn public(&self, choice: &Choice) -> Pins {
         let root = libsignal_protocol::PrivateKey::deserialize(&self.trust_root(choice)).expect("32 bytes");
@@ -199,14 +205,16 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// `oy service-keys …` (main.rs's usage).
 pub fn command(args: &[&str]) -> Result<String, String> {
     const USAGE: &str = "usage: oy service-keys new SEED_FILE [--spare] | public SEED_FILE [OPTIONS] | \
-                         hub SEED_FILE OUT_DIR [--keep DIR] [OPTIONS]; OPTIONS: --spare --app NAME --ohttp-id N \
-                         --ohttp-version N --root-version N --server-key-id N --zk-version N";
+                         hub SEED_FILE OUT_DIR [--keep DIR] [OPTIONS] | \
+                         stats-read SEED_FILE OUT_FILE [--stats-read-version N]; OPTIONS: --spare --app NAME \
+                         --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N";
     let (words, flags) = match args.iter().position(|a| a.starts_with("--")) {
         Some(at) => args.split_at(at),
         None => (args, &[][..]),
     };
     let mut choice = Choice::default();
     let mut keep = None;
+    let mut stats_version = 1;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         if *flag == "--spare" {
@@ -223,6 +231,7 @@ pub fn command(args: &[&str]) -> Result<String, String> {
             "--server-key-id" => choice.server_key_id = number()?,
             "--zk-version" => choice.zk_version = number()?,
             "--keep" => keep = Some(std::path::PathBuf::from(value)),
+            "--stats-read-version" => stats_version = number()?,
             _ => return Err(USAGE.into()),
         }
     }
@@ -240,6 +249,11 @@ pub fn command(args: &[&str]) -> Result<String, String> {
             let seed = Seed::read(file)?;
             let report = write_hub(&seed, &choice, Path::new(out), keep.as_deref())?;
             Ok(format!("{}\n{}", report.join("\n"), seed.public(&choice).lines()))
+        }
+        ["stats-read", file, out] => {
+            let key = Seed::read(file)?.stats_read(stats_version);
+            write_new(Path::new(out), format!("{key}\n").as_bytes())?;
+            Ok(format!("stats-read v{stats_version}: {out}"))
         }
         _ => Err(USAGE.into()),
     }
@@ -321,6 +335,24 @@ mod tests {
         let (request, _) = oyip::net::ohttp::Config::decode(&pins.ohttp).unwrap().encapsulate(b"x").unwrap();
         assert_eq!(key.decapsulate(&request).unwrap().0, b"x");
     }
+
+    /// The read key of oy-node-stats: fixed for a seed and version (oy-deploy's own derivation checks the same value,
+    /// ops/deploy/tests), another version another key, written once.
+    #[test]
+    fn the_stats_read_key_is_fixed_per_version() {
+        assert_eq!(seed(1).stats_read(1), STATS_READ_SEED_1_V1);
+        assert_ne!(seed(1).stats_read(2), STATS_READ_SEED_1_V1);
+        assert_ne!(seed(2).stats_read(1), STATS_READ_SEED_1_V1);
+        let dir = tempfile::tempdir().unwrap();
+        let (file, out) = (dir.path().join("seed"), dir.path().join("stats-read.key"));
+        std::fs::write(&file, [1u8; 32]).unwrap();
+        let (file, out) = (file.to_str().unwrap(), out.to_str().unwrap());
+        command(&["stats-read", file, out]).unwrap();
+        assert_eq!(std::fs::read_to_string(out).unwrap(), format!("{STATS_READ_SEED_1_V1}\n"));
+        assert!(command(&["stats-read", file, out]).is_err(), "never over a key");
+    }
+
+    const STATS_READ_SEED_1_V1: &str = "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd";
 
     #[test]
     fn the_command_refuses_todays_key_ids_and_writes_no_seed_twice() {

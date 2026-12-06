@@ -541,6 +541,23 @@ impl Hub {
         router
     }
 
+    /// The live stream alone for the live socket (`Config::live_socket`): `GET /v1/admin/live` without the admin
+    /// token; every other path and method `404`.
+    pub fn live_socket_router(self: &Arc<Self>) -> Router {
+        async fn only_live(
+            mut request: axum::extract::Request,
+            next: axum::middleware::Next,
+        ) -> axum::response::Response {
+            if request.method() != axum::http::Method::GET || request.uri().path() != "/v1/admin/live" {
+                return axum::http::StatusCode::NOT_FOUND.into_response();
+            }
+            request.extensions_mut().insert(admin::Socket);
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
+            next.run(request).await
+        }
+        self.router().layer(axum::middleware::from_fn(only_live))
+    }
+
     /// The admin routes for the local admin socket (`Config::admin_socket`): no admin token, every other path `404`.
     /// Who may connect is the socket's file permissions' business; the requests count as from this machine.
     pub fn admin_socket_router(self: &Arc<Self>) -> Router {
@@ -1174,6 +1191,26 @@ mod tests {
         let mut direct = get("/v1/admin/reserved");
         direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
         assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::NOT_FOUND, "not over TCP");
+    }
+
+    /// The live socket (`YO_LIVE_SOCKET`): the live stream without the token, and no other admin route nor any other.
+    #[tokio::test]
+    async fn the_live_socket_serves_the_live_stream_alone() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let config = Config { admin_token: None, trust_cloudflare: true, ..Config::for_tests() };
+        let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+        let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
+        let socket = hub.live_socket_router();
+        let live = socket.clone().oneshot(get("/v1/admin/live")).await.unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+        assert_eq!(live.headers()["content-type"], "text/event-stream");
+        for path in ["/v1/admin/reserved", "/v1/admin/messages", "/v1/username/Somebody", "/v1/ohttp", "/"] {
+            assert_eq!(socket.clone().oneshot(get(path)).await.unwrap().status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        let post = Request::post("/v1/admin/live").body(Body::empty()).unwrap();
+        assert_eq!(socket.oneshot(post).await.unwrap().status(), StatusCode::NOT_FOUND);
+        hub.closing.send_replace(true);
     }
 
     #[tokio::test]

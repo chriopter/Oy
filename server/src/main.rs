@@ -40,6 +40,8 @@
 //!   YO_MESH_STATS         tests only: 0 writes nothing into the mesh's statistics (a node of an older release)
 //!   YO_ADMIN_TOKEN        the admin routes' token (Yo-Admin-Token); YO_ADMIN_SOCKET a Unix socket (0660) serving
 //!                         them without it, for the admin page on this machine
+//!   YO_LIVE_SOCKET        a Unix socket (0660) serving only the live stream (each Yo's kind and this node's name),
+//!                         for oy-node-stats to relay to the admin page
 //!   YO_ZK_PARAMS_FILE     required: the zkgroup ServerSecretParams of its groups (spec 3.4); their public half is
 //!                         pinned in the apps
 //!
@@ -77,6 +79,8 @@
 //!                                                       server.cert and zk.params derived unless DIR has today's
 //!                                                       (then kept, with its ohttp.key and hub.key: no rotation)
 //!     OPTIONS: --app NAME --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N
+//!   oy service-keys stats-read SEED_FILE OUT_FILE [--stats-read-version N]
+//!                                                   oy-node-stats' read key (hex) into a new OUT_FILE (0600)
 //!
 //! Backups (OPERATING.md, Backups):
 //!   oy backup snapshot DIR                          a consistent copy of the running node's data (MURMUR_CONFIG or
@@ -194,6 +198,7 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
             ("YO_OHTTP_PQ_SPARE_FILE", "YO_OHTTP_PQ_SPARE_KEY_ID", 4),
         ])?,
         admin_socket: var("YO_ADMIN_SOCKET").map(Into::into),
+        live_socket: var("YO_LIVE_SOCKET").map(Into::into),
         direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
         bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
     };
@@ -855,6 +860,7 @@ async fn main() {
     };
     let trust_cloudflare = config.trust_cloudflare;
     let admin_socket_path = config.admin_socket.clone();
+    let live_socket_path = config.live_socket.clone();
     let hub = Hub::open(config, Arc::new(push::Https::default())).unwrap_or_else(|failure| {
         eprintln!("oy: {}", failure.message);
         // Refused for good: 78, which the units do not restart (`RestartPreventExitStatus=78`); starting again
@@ -909,6 +915,16 @@ async fn main() {
         tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
                 eprintln!("oy: admin socket {}: {error}", path.display());
+            }
+        });
+    }
+    if let Some(path) = live_socket_path {
+        let listener = or_exit(admin_socket(&path));
+        eprintln!("oy: live stream on {}", path.display());
+        let router = hub.live_socket_router();
+        tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, router).await {
+                eprintln!("oy: live socket {}: {error}", path.display());
             }
         });
     }

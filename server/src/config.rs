@@ -542,6 +542,10 @@ pub struct Config {
     /// admin routes without the admin token, for the admin page on the same machine. Beside `admin_token` until the
     /// admin page uses it everywhere, then instead of it.
     pub admin_socket: Option<PathBuf>,
+    /// `YO_LIVE_SOCKET`: a Unix socket (mode 0660, its directory deciding who reaches it) serving the live stream
+    /// alone (`GET /v1/admin/live`: each Yo's kind and this node's name, nothing of who), for oy-node-stats to relay
+    /// to the admin page; every other path `404`.
+    pub live_socket: Option<PathBuf>,
     /// `YO_DIRECT_GONE=1`, after the cutoff (spec 4.1, migration): the direct OyIP routes answer `426`, so apps
     /// before OHTTP learn they are outdated; discovery, `/v1/ohttp`, tickets, admin and support stay. Off by default.
     pub direct_gone: bool,
@@ -715,6 +719,7 @@ impl Config {
             ohttp_keys: vec![(TEST_OHTTP_KEY_ID, TEST_OHTTP_KEY)],
             ohttp_pq_keys: vec![(TEST_OHTTP_PQ_KEY_ID, TEST_OHTTP_PQ_KEY)],
             admin_socket: None,
+            live_socket: None,
             direct_gone: false,
             bots: Vec::new(),
         }
