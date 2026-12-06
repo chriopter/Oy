@@ -380,11 +380,18 @@ fn inbox_items(rows: Vec<(u64, Vec<u8>, u64)>) -> Vec<api::InboxItem> {
 pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, headers: HeaderMap) -> Res<Response> {
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let split = query::<u8>(&uri, "split");
-    let device = hub.blocking(move |hub| hub.authenticate(&method, &uri, &headers, &[])).await??;
-    let fetching = hub.fetching(device.device_id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
-    let id = device.device_id;
-    // At the device's home (or a standalone hub) this node's part is all: one answer, as before release-4.
-    let mesh = !hub.blocking(move |hub| hub.db.holds_all(&id)).await??;
+    // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
+    // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
+    // one answer, as before release-4), this node's part, and the prekeys left.
+    let (fetching, id, mesh, first, mut prekeys_left) = hub
+        .blocking(move |hub| -> Res<_> {
+            let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
+            let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
+            let mesh = !hub.db.holds_all(&id)?;
+            let items = hub.db.fetch_here(&id, MAX_INBOX_FETCH)?;
+            Ok((fetching, id, mesh, items, hub.db.prekeys_left(&id)?))
+        })
+        .await??;
     let here = async || hub.blocking(move |hub| hub.db.fetch_here(&id, MAX_INBOX_FETCH)).await?.map_err(Refusal::from);
     // The others' part, but for `known`; oldest first with `items`, at most a page.
     let with_elsewhere = async |mut items: Vec<(u64, Vec<u8>, u64)>, known: HashSet<u64>| -> Res<_> {
@@ -395,7 +402,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         }
         Ok(items)
     };
-    let mut items = here().await?;
+    let mut items = first;
     let mut status = StatusCode::OK;
     if wait_s == 0 {
         match split {
@@ -437,10 +444,13 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             if gone() {
                 return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
             }
-            items = here().await?;
+            (items, prekeys_left) = hub
+                .blocking(move |hub| {
+                    Ok::<_, rusqlite::Error>((hub.db.fetch_here(&id, MAX_INBOX_FETCH)?, hub.db.prekeys_left(&id)?))
+                })
+                .await??;
         }
     }
-    let prekeys_left = hub.blocking(move |hub| hub.db.prekeys_left(&id)).await??;
     let mut response = held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching);
     *response.status_mut() = status;
     Ok(response)
