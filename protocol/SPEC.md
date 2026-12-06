@@ -7,7 +7,7 @@ Status: draft. Code beside this file: `net/` holds what client and hub exchange 
 | **[1. Overview](#1-overview)** | [1.1 Goals](#11-goals) · [1.2 Threat model](#12-threat-model) · [1.3 Definitions](#13-definitions) |
 | **[2. Identity](#2-identity)** | [2.1 Account and devices](#21-account-and-devices) · [2.2 Username](#22-username) · [2.3 Verification](#23-verification) · [2.4 Recovery](#24-recovery) · [2.5 Linking](#25-linking-a-device) · [2.6 Vault and doors](#26-vault-and-doors) |
 | **[3. Session](#3-session)** | [3.1 Sessions](#31-sessions) · [3.2 Messages](#32-messages) · [3.3 Contacts](#33-contacts) · [3.4 Groups](#34-groups) · [3.5 Services](#35-services) |
-| **[4. Net](#4-net)** | [4.1 Transport](#41-transport) · [4.2 Accounts](#42-accounts) · [4.3 Storage](#43-storage) · [4.4 Apps](#44-apps) |
+| **[4. Net](#4-net)** | [4.1 Transport](#41-transport) · [4.2 Accounts](#42-accounts) · [4.3 Storage](#43-storage) · [4.4 Apps](#44-apps) · [4.5 Services](#45-services) |
 | **[5. Considerations](#5-considerations)** | [5.1 Known limits](#51-known-limits) · [5.2 Planned](#52-planned) · [5.3 References](#53-references) |
 ## 1. Overview
 ### 1.1 Goals
@@ -406,7 +406,7 @@ sequenceDiagram
 - `GroupAnswer` returns endorsements for keyed entries in order, valid 25–49 h (zkgroup `default_expiration`). Clients SHOULD refresh with < 1 h left and MUST refresh after `403`.
 - Receivers SHOULD hold ≤ 64 messages for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmembers' messages and MUST skip undecryptable entries. `403` or `404` marks the group left. Clients SHOULD track ≤ 256 groups per device.
 ### 3.5 Services
-Helpers an app runs on servers (bots) are clients with accounts of their own in that app (§4.4): the hub treats them as any client. What they keep and how they answer is the app's (Yo's services: YoIP). Whoever writes to a bot is end to end with the bot's account, not with a person.
+Helpers an app runs on servers (bots) are clients with accounts of their own in that app (§4.4): the hub treats them as any client. What they keep and how they answer is the app's (Yo's services: YoIP). Whoever writes to a bot is end to end with the bot's account, not with a person. A mesh runs one instance of each on every node (§4.5).
 ## 4. Net
 ### 4.1 Transport
 The hub is reached only over HTTPS (plain HTTP redirects, HSTS 6 months).
@@ -697,6 +697,84 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
   | A backup v3 record kept for its migration: an opaque blob per account, handed out only to a request signed by one of its doors' keys (§2.4) and deleted once the account has a vault | hub `account.rs` (`GET /backup/{id}`), `vault.rs` (`DELETE /backup`) | a device's migration of an account from before | no backup v3 record left |
   | Keychain item v1/v2, state files and rows of before, saves from before multi-device, the old storage key, crash reports as text, devices from before attestation, backup v3 → vault | client `migrations/`, `state.rs`, `statedb/`, `help.rs` | local data | never |
   The client alone knows backup v3: reading and opening a record (the recovery key's derivations) is part of its migration to the vault, never of its sign-in or doors. The hub reads nothing in a record it hands out.
+
+### 4.5 Services
+Status: planned ([#1](https://github.com/chriopter/Oy/issues/1)), not built. How a mesh runs the services of §3.5, so that each one answers from every node; not part of what apps and hubs exchange.
+
+Every node runs its own instance of every service, as a separate linked device (§2.5) of the service's one account. Senders encrypt per device (§3.2), so every instance receives and opens every message with its own sessions: no client state is copied, moved or synced. One synced claim per message decides which instance answers.
+```
+oy (one process per node)
+├─ hub        §4.1–4.4
+├─ murmur     synced tables service, service_instance, service_claim
+└─ services   one child per enabled, pinned service; one local socket each
+```
+
+| Table (synced) | Columns | Written by |
+|---|---|---|
+| `service` | name, app, args, enabled | `oy service add`, `remove`, `enable`, `disable`, `args` on any node |
+| `service_instance` | service, node, device number, link code, expires, signature | a node's Oy, for its own instance |
+| `service_claim` | service, id[16], node, round, until, done | Oy, for its instance's `/claim` |
+- A service's name follows an app's (§4.4). `args` is a list of strings. No table holds a program, a path or a command.
+- Claim id: HMAC-SHA256(HKDF(account secret, "oy service claim v1"), sender user id ‖ sender device number ‖ `Frame`), first 16 bytes. A sender MUST encrypt the same `Frame` (§3.2) to every device of a recipient, so the id is the same at every instance; `sent_at` inside it keeps a reused device number from colliding. The tables and their backups never name the sender; a node that runs the service could compute the id, as it reads the messages anyway (§3.5).
+
+**Pinning.** A node runs a service only if its operator's config pins it, beside its apps (`NAME.oy-service.toml`):
+```
+[services.NAME]
+app     = "APP"                      # the account's app
+program = "DIR/PROGRAM"              # in the services repository's checkout; started directly, never through a shell
+args    = [[], ["--model", "VALUE"]] # the row's args MUST equal one of these lists exactly, order included
+commit  = "HEX"                      # the checkout's commit; another installed commit is not started
+```
+- Oy MUST NOT start a row without a pin, with another app, or with args the pin does not list; `oy status` names it. Arguments go as argv.
+- A taken-over node can write any row. It can stop, delay or withhold answers (a service disabled everywhere, a claim taken and never answered), as a malicious hub withholds deliveries (§1.2). It cannot make another node run a program, argv or commit that node's operator did not pin.
+
+**Supervision.** Oy starts each enabled, pinned service as its own child, without a unit of its own, at most one per service and node, and stops it when the row is disabled or removed or the pin goes (`SIGTERM`, `SIGKILL` after 10 s); the children stop with Oy. A child that exits is restarted after 1 s, doubling to 5 min, reset after 10 min up. The child gets:
+- `OY_SVC_NAME`; `OY_SVC_STATE`, its directory: its device state and jobs, local to the node, never synced or copied to another node; `OY_SVC_SOCKET`, a Unix socket in it (`0600`), HTTP/1.1 with JSON bodies.
+- A client with `OY_SVC_SOCKET` set asks `/claim` before it answers; without it the client behaves as any client (§3.5).
+
+| Socket | Body | Answer |
+|---|---|---|
+| `POST /claim` | `{id, inbox}`: claim id, the inbox id of its copy | `200 {round, until}` its own; `202 {retry_ms}` not yet, or another holds it; `409` done by another |
+| `POST /claim` | `{id, round}` | `200 {until}` still its own; `200 {done: true}` done in this round; `409` lost |
+| `POST /claim` | `{id, round, done: true}` | `204` done; `409` lost |
+| `POST /link-approve` | `{wait}` (≤ 60 s) | `200 {code}` a link code to approve; `204` none |
+
+**Claim rule.** The origin of a message is the node that took its delivery (§4.2). Oy records, for every envelope it holds, the origin and the receive time (`received_ms`); neither is on the wire.
+- No claim yet: at the origin, Oy writes round 1 at once. At another node only 3 s after the receive time, or at once when the origin has no linked instance of the service or the hubs' health check reports it down; before that `202`.
+- A claim held by another, not done: `202` until `until` has passed by more than 2 s, then Oy writes the next round. Done: `409` to anyone but the round that did it. An instance keeps its job until `409`, so every one of them can still take over.
+- Every claim write is conditional on the row as read (round, done), committed by Murmur's leader before Oy answers; so one instance holds a round and one round is done. Safety rests on these writes, not on clocks: a fast clock only takes over early and a slow one late. Without a leader nothing is written: a holder can neither renew nor finish, and waits.
+- `until` is 30 s ahead; the holder renews while it works, every ≤ 10 s.
+- **Jobs.** An instance persists each opened message as a job (claim id, round, receive time) before it acks its copy, and resumes its jobs at start (`{id, round}`), so a restart neither drops nor repeats one. It stores its answer in the job, then marks the claim done and notes that in the job, then queues the answer in its outbox (§3.2) and ends the job in one local transaction; after `409` it drops the job. At start, a job marked done is queued; one with an answer but not marked asks `{id, round}`. Only a node that loses its disk, or is down a day between marking and noting, loses an answer, and never doubles it.
+- A job not yet done whose receive time is more than 10 min ago is dropped without an answer. Rows go 1 day after `until`.
+
+**Linking.** The operator signs the account up once, by hand, on one node (the service's client; the first instance). A new instance starts unlinked and makes a link code (§2.5; link v2 for an account with a vault, §2.6). Its Oy writes the code into its `service_instance` row with the link's expiry, signed by its `🔐 node key` (§4.1) over "oy service link v1" ‖ mesh ‖ app ‖ service ‖ node ‖ code ‖ expiry. `/link-approve` hands a running instance of that service a code only from a row so signed by a current member, unexpired, once; the instance links it without a tap, the one exception to §2.5, for service accounts only. Another instance approving the same code gets `409` (§2.5) and drops it. Once registered, Oy writes the device number and clears the code. (Self-linking is open, below.)
+
+**Lifecycle.**
+- **Add** (`oy service add NAME [ARGS]`): every node with a pin starts its instance within seconds and links it. A node joining the mesh starts every pinned service the same way.
+- **Remove or disable:** every node stops its instance. Remove also drops the row; each node keeps its state, so adding it again needs no link. Deleting the account is the operator's, by the service's client.
+- **Arguments:** a changed row restarts each node's instance; jobs resume, new messages wait in the inboxes.
+- **Update:** a new pin (`commit`), rolled out node by node; each node restarts its instance, the others keep answering.
+- **A node leaves:** an instance elsewhere takes out its device (`DELETE /devices/{n}`, §4.2; with a vault, a vault write with `remove`, §2.6) and its row, so senders stop encrypting to it.
+
+**Failure cases.**
+
+| Case | Result |
+|---|---|
+| origin node or its instance down before the claim | another instance claims after 3 s |
+| origin node down after its claim | the claim expires; another takes the next round after ≤ 32 s, if its node reaches a copy of the envelope (§4.2) and a leader |
+| slow answer | the holder renews; one that lost its round gets `409` and drops its answer |
+| holder stalls past `until`, comes back | its done is `409` if another round was written; else it finishes: either way once |
+| the child restarts, its copy is fetched again | the job resumes; the copy is a duplicate the client drops (§3.2) |
+| no leader in reach | no claims; answers wait, up to 10 min |
+| all instances down | envelopes wait (§4.2); answered at start if younger than 10 min |
+| a service that remembers across messages (reminders, connections) or answers what is not a message (a web call) | not covered: that state is per instance; such a service is pinned on one node only |
+| more nodes than devices | an account has ≤ 16 devices (§4.2): ≤ 16 instances per service |
+
+**What the hub learns.** In its tables and routing: the operator's rows (names, arguments, which node holds which device number), and per message to a service an opaque claim id, the origin node (which it saw anyway), the answering node and times; not the sender (sealed sender, keyed claim id), not the content. To the hub each instance is a device of the service's account like any other (§1.1). The instances themselves run on every node: whoever controls a node reads the service's messages and their senders, as anyone running a service does (§3.5).
+
+**Open.**
+- Self-linking: A, a running instance approves a code signed by a mesh node key, as above (a new trust rule: a node key can add a device to a service account; every node holds that account anyway); B, the operator links each node once by hand and `/link-approve` stays unused. Recommended: A.
+- Secrets (an AI service's API key): A, one file per node from the operator, handed to the child, never in a table; B, sealed in a synced table under a key derived from the service seed (a new label of §4.1, its key on every hub, as the seed itself never is). Recommended: A.
 
 ## 5. Considerations
 ### 5.1 Known limits
