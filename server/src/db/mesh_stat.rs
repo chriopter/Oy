@@ -33,6 +33,27 @@ const DEVICES_PER_FLUSH: i64 = 500;
 /// A user's signed requests per hour in the mesh (`stat_mesh`, metric `request`, key the user's id in hex): this
 /// node's hours kept this long (the admin's users table reads 24).
 const REQUEST_HOURS: i64 = 48;
+/// This node's answer times kept in its local table (each finished hour is in the mesh's by then).
+const LOCAL_HIST_HOURS: i64 = 48;
+
+/// SQL: this node's finished hours of answer times (?2 the running hour, ?3 the oldest kept) whose mesh row differs.
+pub(crate) const HIST_CHANGES: &str = "SELECT l.hour, l.kind, l.hist FROM local.stat_answer l
+     LEFT JOIN stat_hist m ON m.node = ?1 AND m.hour = l.hour AND m.kind = l.kind
+     WHERE l.hour < ?2 AND l.hour >= ?3 AND m.hist IS NOT l.hist";
+
+/// SQL: this node's finished hours of requests per Cloudflare data centre (metric `colo`) whose mesh row differs.
+pub(crate) const COLO_CHANGES: &str = "SELECT l.key, l.hour, l.value FROM local.stat l
+     LEFT JOIN stat_mesh m ON m.node = ?1 AND m.hour = l.hour AND m.metric = 'colo' AND m.key = l.key
+     WHERE l.metric = 'colo' AND l.hour < ?2 AND l.hour >= ?3 AND m.value IS NOT l.value";
+
+/// Whether the mesh's schema has a table (one a node of a release from before has not made yet).
+fn has_table(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT count(*) = 1 FROM synchronized.sqlite_schema WHERE type = 'table' AND name = ?1",
+        [name],
+        |r| r.get(0),
+    )
+}
 
 /// SQL: this node's finished hours of requests per user (?2 the running hour, ?3 the oldest kept) whose mesh row
 /// differs: each written once, after its hour.
@@ -299,6 +320,31 @@ impl Db {
                 params![node, hour - REQUEST_HOURS],
             )?);
         }
+        // Requests per Cloudflare data centre and this node's answer times: each finished hour once (the same row
+        // again only if this node counted more for it, a flush that came late), never the running one.
+        let rows: Vec<(String, i64, i64)> = conn
+            .prepare(COLO_CHANGES)?
+            .query_map(params![node, hour, cut], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (colo, h, n) in rows {
+            out.statements.push(upsert_hour(node, "colo", &colo, h, n)?);
+        }
+        if has_table(&conn, "stat_hist")? {
+            let rows: Vec<(i64, String, String)> = conn
+                .prepare(HIST_CHANGES)?
+                .query_map(params![node, hour, hour - LOCAL_HIST_HOURS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (h, kind, hist) in rows {
+                out.statements.push(statement(
+                    "INSERT INTO stat_hist(node,hour,kind,hist) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(node,hour,kind) DO UPDATE SET hist=excluded.hist",
+                    params![node, h, kind, hist],
+                )?);
+            }
+            if full {
+                self.hist_rollup(&conn, node, cut, &mut out)?;
+            }
+        }
         // The devices whose mesh row is behind this node's activity.
         type Row = (Vec<u8>, Option<String>, Option<String>, i64, Option<i64>);
         let rows: Vec<Row> = conn
@@ -311,6 +357,76 @@ impl Db {
         // The reports taken since, into the mesh's groups.
         self.report_rows(&conn, &mut out)?;
         Ok(out)
+    }
+
+    /// This node's hours of answer times before `cut` by the UTC day (merged into the day's row), the hours out.
+    fn hist_rollup(&self, conn: &Connection, node: &str, cut: i64, out: &mut Flush) -> rusqlite::Result<()> {
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare("SELECT hour, kind, hist FROM stat_hist WHERE node = ?1 AND hour < ?2")?
+            .query_map(params![node, cut], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut days: std::collections::BTreeMap<(i64, String), String> = Default::default();
+        for (h, kind, hist) in rows {
+            let day = days.entry((h / 24, kind)).or_default();
+            *day = crate::answer_time::merge(day, &hist);
+        }
+        for ((day, kind), hist) in days {
+            let before: Option<String> = conn
+                .query_row(
+                    "SELECT hist FROM stat_hist_day WHERE node = ?1 AND day = ?2 AND kind = ?3",
+                    params![node, day, kind],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let all = crate::answer_time::merge(before.as_deref().unwrap_or(""), &hist);
+            out.statements.push(statement(
+                "INSERT INTO stat_hist_day(node,day,kind,hist) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(node,day,kind) DO UPDATE SET hist=excluded.hist",
+                params![node, day, kind, all],
+            )?);
+        }
+        out.statements.push(statement("DELETE FROM stat_hist WHERE node = ?1 AND hour < ?2", params![node, cut])?);
+        Ok(())
+    }
+
+    /// This node's answer times (`answer_time::Recorder::take`) into its hour: merged with what the hour has.
+    pub fn add_answer_times(&self, now: u64, times: &[(&str, String)]) -> rusqlite::Result<()> {
+        let hour = (now / HOUR_MS) as i64;
+        self.local_write(|tx| {
+            for (kind, hist) in times {
+                let before: Option<String> = tx
+                    .query_row("SELECT hist FROM stat_answer WHERE hour = ?1 AND kind = ?2", params![hour, kind], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                let all = crate::answer_time::merge(before.as_deref().unwrap_or(""), hist);
+                tx.execute(
+                    "INSERT INTO stat_answer(hour, kind, hist) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(hour, kind) DO UPDATE SET hist = excluded.hist",
+                    params![hour, kind, all],
+                )?;
+            }
+            tx.execute("DELETE FROM stat_answer WHERE hour < ?1", [hour - LOCAL_HIST_HOURS])?;
+            Ok(())
+        })
+    }
+
+    /// Requests per Cloudflare data centre into this node's hour (`stat`, metric `colo`, keyed by the centre).
+    pub fn count_colos(&self, now: u64, colos: &[(String, u64)]) -> rusqlite::Result<()> {
+        let hour = (now / HOUR_MS) as i64;
+        self.local_write(|tx| {
+            let mut add = tx.prepare_cached(
+                "INSERT INTO stat(metric, key, hour, value) VALUES ('colo', ?1, ?2, ?3)
+                 ON CONFLICT(metric, key, hour) DO UPDATE SET value = value + excluded.value",
+            )?;
+            for (colo, n) in colos {
+                add.execute(params![colo, hour, *n as i64])?;
+            }
+            Ok(())
+        })
     }
 
     /// The queue's reports as statements: each counted once in the mesh (its uuid), into its group, its build, its
@@ -736,5 +852,93 @@ mod request_tests {
         assert_eq!(value, 500);
         c.execute("INSERT INTO local.stat_request VALUES(x'06', 40, 3)", []).unwrap();
         assert_eq!(flush(101), 0, "older than its hours kept: never");
+    }
+}
+
+#[cfg(test)]
+mod hist_tests {
+    use super::{COLO_CHANGES, HIST_CHANGES};
+    use rusqlite::{params, Connection};
+
+    /// A node's answer times and requests per data centre, recorded every minute of an hour: into the mesh once the
+    /// hour is over, one write per kind (and per centre) whatever the requests; the running hour never.
+    #[test]
+    fn an_hours_answer_times_are_one_synced_write_per_kind_after_it() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "ATTACH ':memory:' AS local;
+             CREATE TABLE local.stat_answer(hour INTEGER, kind TEXT, hist TEXT, PRIMARY KEY(hour, kind));
+             CREATE TABLE local.stat(metric TEXT, key TEXT, hour INTEGER, value INTEGER, PRIMARY KEY(metric, key, hour));
+             CREATE TABLE stat_hist(node TEXT, hour INTEGER, kind TEXT, hist TEXT, PRIMARY KEY(node, hour, kind));
+             CREATE TABLE stat_mesh(node TEXT, hour INTEGER, metric TEXT, key TEXT, value INTEGER,
+                 PRIMARY KEY(node, hour, metric, key));",
+        )
+        .unwrap();
+        let minute = |hour: i64, i: u64| {
+            for kind in ["send", "fetch"] {
+                let before: Option<String> = c
+                    .query_row(
+                        "SELECT hist FROM local.stat_answer WHERE hour = ?1 AND kind = ?2",
+                        params![hour, kind],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let all = crate::answer_time::merge(before.as_deref().unwrap_or(""), &format!("{}:1", 40 + i % 30));
+                c.execute(
+                    "INSERT INTO local.stat_answer VALUES(?1, ?2, ?3) ON CONFLICT DO UPDATE SET hist = excluded.hist",
+                    params![hour, kind, all],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO local.stat VALUES('colo', 'FRA', ?1, 3) ON CONFLICT DO UPDATE SET value = value + 3",
+                [hour],
+            )
+            .unwrap();
+        };
+        let flush = |now: i64| -> usize {
+            let hist: Vec<(i64, String, String)> = c
+                .prepare(HIST_CHANGES)
+                .unwrap()
+                .query_map(params!["hub-1", now, now - 48], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for (h, kind, text) in &hist {
+                c.execute(
+                    "INSERT INTO stat_hist VALUES('hub-1', ?1, ?2, ?3) ON CONFLICT DO UPDATE SET hist = excluded.hist",
+                    params![h, kind, text],
+                )
+                .unwrap();
+            }
+            let colo: Vec<(String, i64, i64)> = c
+                .prepare(COLO_CHANGES)
+                .unwrap()
+                .query_map(params!["hub-1", now, now - 720], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for (k, h, n) in &colo {
+                c.execute(
+                    "INSERT INTO stat_mesh VALUES('hub-1', ?1, 'colo', ?2, ?3) ON CONFLICT DO UPDATE SET value = excluded.value",
+                    params![h, k, n],
+                )
+                .unwrap();
+            }
+            hist.len() + colo.len()
+        };
+        let mut writes = 0;
+        for i in 0..60 {
+            minute(100, i);
+            writes += flush(100);
+        }
+        assert_eq!(writes, 0, "the running hour: nothing");
+        writes += (0..60).map(|_| flush(101)).sum::<usize>();
+        assert_eq!(writes, 3, "the hour over: one write per kind (2) and per data centre (1)");
+        let hist: String = c.query_row("SELECT hist FROM stat_hist WHERE kind = 'send'", [], |r| r.get(0)).unwrap();
+        let counted: u64 = crate::answer_time::decode(&hist).iter().map(|(_, n)| n).sum();
+        assert_eq!(counted, 60, "every request of the hour in its one row");
+        let colo: i64 = c.query_row("SELECT value FROM stat_mesh WHERE key = 'FRA'", [], |r| r.get(0)).unwrap();
+        assert_eq!(colo, 180);
     }
 }

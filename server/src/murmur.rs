@@ -657,7 +657,7 @@ mod table_tests {
     }
 
     /// Oy's tables and the code agree: every table the hub makes lives where murmur.toml says (Murmur's report has
-    /// nothing to say): the synced ones by default, the twelve local ones listed, the four stray ones with Oy's schemas
+    /// nothing to say): the synced ones by default, the thirteen local ones listed, the four stray ones with Oy's schemas
     /// and two copies in two zones; and every table murmur.toml lists, the hub makes.
     #[test]
     fn every_table_the_hub_makes_is_where_murmur_toml_says() {
@@ -675,7 +675,7 @@ mod table_tests {
             );
         }
         let count = |kind: &str| tables.iter().filter(|t| t.kind == kind && t.place.is_some()).count();
-        assert_eq!(count("local"), 12);
+        assert_eq!(count("local"), 13);
         assert!(count("synced") >= 28, "{tables:#?}");
         assert!(tables.iter().all(|t| t.kind != "synced" || t.by == "default"));
         let listed: toml::Table = toml::from_str(TABLES).unwrap();

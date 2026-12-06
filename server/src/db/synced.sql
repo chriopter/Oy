@@ -269,6 +269,22 @@ CREATE TABLE IF NOT EXISTS mesh_diag_seen (
 -- for every node alike (db/mesh_stat.rs): a node's own per-request activity stays local (local.device_activity);
 -- once a minute each node writes a device's row here only when its day is newer than this one's, or its build newer on
 -- the same day: at most one write per device per day, plus its updates. Coarse days, never times.
+-- Each node's answer times per hour and kind of request (answer_time.rs, db/mesh_stat.rs): its histogram as text,
+-- written once the hour is over, by the day after 30 days. Readers merge over nodes and hours.
+CREATE TABLE IF NOT EXISTS stat_hist (
+    node TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    hist TEXT NOT NULL,
+    PRIMARY KEY (node, hour, kind)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS stat_hist_day (
+    node TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    hist TEXT NOT NULL,
+    PRIMARY KEY (node, day, kind)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS device_seen (
     id BLOB PRIMARY KEY,
     app TEXT,

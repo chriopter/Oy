@@ -1407,6 +1407,52 @@ async fn a_devices_build_and_day_reach_every_node() {
     wait_for("its update at every node", Duration::from_secs(30), || (0..3).all(|at| seen(at) == newer)).await;
 }
 
+/// Each node names itself on its answers (`Oy-Node`) and times them: the minute's flush keeps a lookup's time in
+/// the node's hour (`local.stat_answer`), and a finished hour of it reaches every node's mesh statistics once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nodes_answer_times_are_its_own_and_reach_every_node() {
+    let cluster = MurmCluster::start_counting().await;
+    let client = reqwest::Client::new();
+    for (i, url) in cluster.urls.iter().enumerate() {
+        let answer = client.get(format!("{url}/v1/username/nobody_here")).send().await.unwrap();
+        assert_eq!(
+            answer.headers().get(api::HEADER_NODE).unwrap(),
+            &format!("hub-{i}"),
+            "named by the node that answered"
+        );
+    }
+    let local = |i: usize| -> i64 {
+        cluster
+            .db(i, "local")
+            .query_row("SELECT count(*) FROM stat_answer WHERE kind = 'lookup'", [], |r| r.get(0))
+            .unwrap_or(0)
+    };
+    wait_for("each node's lookup time in its hour", Duration::from_secs(30), || (0..3).all(|i| local(i) == 1)).await;
+    let hour = (now_ms() / 3_600_000) as i64;
+    {
+        let local = rusqlite::Connection::open(cluster.root.join("hub-1/local.db")).unwrap();
+        local.busy_timeout(Duration::from_secs(10)).unwrap();
+        local.execute("INSERT INTO stat_answer(hour, kind, hist) VALUES(?1, 'send', '12:3,80:1')", [hour - 2]).unwrap();
+    }
+    let mesh = |at: usize| -> Option<String> {
+        cluster
+            .db(at, "app")
+            .query_row(
+                "SELECT hist FROM stat_hist WHERE node = 'hub-1' AND kind = 'send' AND hour = ?1",
+                [hour - 2],
+                |r| r.get(0),
+            )
+            .ok()
+    };
+    wait_for("the finished hour at every node", Duration::from_secs(30), || {
+        (0..3).all(|at| mesh(at).as_deref() == Some("12:3,80:1"))
+    })
+    .await;
+    let running: i64 =
+        cluster.db(0, "app").query_row("SELECT count(*) FROM stat_hist WHERE hour = ?1", [hour], |r| r.get(0)).unwrap();
+    assert_eq!(running, 0, "the running hour: not yet");
+}
+
 /// A user's signed requests counted at one node (its local stat_request) reach every node's mesh statistics once the
 /// hour is over (metric `request`, key the user's id), the running hour not before it ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -13,6 +13,13 @@ CREATE TABLE IF NOT EXISTS local.stat_request (
     n INTEGER NOT NULL,
     PRIMARY KEY (user_id, hour)
 ) WITHOUT ROWID;
+-- This node's answer times per hour and kind of request (answer_time.rs): a histogram as text, merged every minute.
+CREATE TABLE IF NOT EXISTS local.stat_answer (
+    hour INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    hist TEXT NOT NULL,
+    PRIMARY KEY (hour, kind)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS local.stat (
     metric TEXT NOT NULL,
     key TEXT NOT NULL DEFAULT '',

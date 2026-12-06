@@ -142,6 +142,12 @@ CREATE TABLE IF NOT EXISTS support_report (
 CREATE INDEX IF NOT EXISTS support_report_by_reported ON support_report(reported_id);
 -- Signed requests (4.10) each sender sent, per hour: a count, nothing of to whom; kept 25 hours, for the operator's
 -- Users page (strangers' floods). Sealed deliveries are never counted by sender (6.6).
+CREATE TABLE IF NOT EXISTS stat_answer (
+    hour INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    hist TEXT NOT NULL,
+    PRIMARY KEY (hour, kind)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS stat_request (
     user_id BLOB NOT NULL,
     hour INTEGER NOT NULL,

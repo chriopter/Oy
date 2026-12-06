@@ -36,10 +36,31 @@ const BODY_DEADLINE: Duration = Duration::from_secs(20);
 /// Every answer counted, and its class (4xx, 429, 5xx): counts only, nothing of the request (1).
 /// A `429` is also logged, with what the operator needs to find the limit and nothing of who: the method, the route's
 /// first two parts (`/v1/inbox/*`: never a name or id) and the refusal's scope (`device`, `bytes 12`).
+/// Each answer's time (from here to the response being ready) by its kind (`answer_time`), the Cloudflare data
+/// centre it came in through, and the answering node named on it (`Oy-Node`).
 pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> Response {
     let (method, route) = (request.method().clone(), route(request.uri().path()));
+    let started = std::time::Instant::now();
+    let kind = crate::answer_time::kind(request.method(), request.uri().path(), request.uri().query());
     hub.count_reported_rtt(request.headers());
-    let response = next.run(request).await;
+    if hub.config.trust_cloudflare {
+        if let Some(colo) = header(request.headers(), "cf-ray").and_then(|ray| ray.rsplit_once('-')).map(|(_, c)| c) {
+            if colo.len() == 3 && colo.bytes().all(|b| b.is_ascii_uppercase()) {
+                *hub.colos
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(colo.to_owned())
+                    .or_default() += 1;
+            }
+        }
+    }
+    let mut response = next.run(request).await;
+    if let Some(kind) = kind {
+        hub.answer.record(kind, started.elapsed());
+    }
+    if let Some(node) = hub.db.murm.as_ref().and_then(|m| axum::http::HeaderValue::from_str(m.node_id()).ok()) {
+        response.headers_mut().insert(api::HEADER_NODE, node);
+    }
     hub.count(crate::Event::Http, 1);
     if let Some(class) = crate::Event::http(response.status().as_u16()) {
         hub.count(class, 1);

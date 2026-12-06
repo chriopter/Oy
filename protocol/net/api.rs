@@ -131,6 +131,8 @@ pub const HEADER_BODY_HASH: &str = "yo-body-sha256";
 pub const HEADER_APP: &str = "yo-app";
 /// The latest round trip bucket, inside an anonymous OHTTP request (spec 4.1 Round trip).
 pub const HEADER_RTT: &str = "yo-rtt";
+/// On every answer of a node of a mesh: the node that answered (its Murmur id), so a client can tell which one did.
+pub const HEADER_NODE: &str = "oy-node";
 
 /// The requests that name no account (sealed deliveries, blobs, help by install id, groups by their zkgroup proof): the
 /// only ones a client sends on its anonymous connections; every other request, signed or not (a registration, a

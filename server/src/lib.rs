@@ -7,6 +7,7 @@
 
 mod account;
 mod admin;
+mod answer_time;
 pub mod apps;
 mod attest;
 pub mod backup;
@@ -236,6 +237,11 @@ pub struct Hub {
     /// The blobs each bot account (`Config::bots`, in its order) uploaded since the last flush: `bot-media:LABEL`.
     bot_media: Vec<AtomicU64>,
     rtt: [AtomicU64; RTT_KINDS.len()],
+    /// This node's answer times since the last flush, per kind of request (`answer_time`).
+    pub(crate) answer: answer_time::Recorder,
+    /// The requests since the last flush per Cloudflare data centre they came in through (`CF-Ray`'s suffix):
+    /// counts only, where the mesh's users reach it.
+    pub(crate) colos: Mutex<std::collections::HashMap<String, u64>>,
     /// Each Yo (`yo-in`, `media-in`; bots left out) the moment it is counted, for the operator's live strip
     /// (`/v1/admin/live`): its kind only, nothing of who. Bounded: a stream that falls behind skips what it missed.
     live: tokio::sync::broadcast::Sender<Event>,
@@ -362,6 +368,8 @@ impl Hub {
             queued_bytes: Arc::default(),
             events: Default::default(),
             rtt: Default::default(),
+            answer: Default::default(),
+            colos: Mutex::default(),
             bot_media: config.bots.iter().map(|_| AtomicU64::new(0)).collect(),
             live: tokio::sync::broadcast::channel(LIVE_QUEUE).0,
             closing: tokio::sync::watch::channel(false).0,
@@ -861,6 +869,15 @@ impl Hub {
             self.db.count_deliveries(now, delivered)?;
         }
         self.db.count_events(now, &counts)?;
+        let times = self.answer.take();
+        if !times.is_empty() {
+            self.db.add_answer_times(now, &times)?;
+        }
+        let colos: Vec<(String, u64)> =
+            std::mem::take(&mut *self.colos.lock().unwrap_or_else(PoisonError::into_inner)).into_iter().collect();
+        if !colos.is_empty() {
+            self.db.count_colos(now, &colos)?;
+        }
         Ok(())
     }
 
