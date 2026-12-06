@@ -365,6 +365,7 @@ if (document.body.classList.contains("login")) {
     try { localStorage.setItem("range", String(range)); } catch {}
     drawRange();
     if (last) render();
+    if (srvNow?.nodes) part(() => drawNodeStats(srvNow.nodes));
   };
   $("range").addEventListener("click", (e) => { const b = e.target.closest("button[data-r]"); if (b) setRange(+b.dataset.r); });
 
@@ -3104,7 +3105,7 @@ if (document.body.classList.contains("login")) {
       }
       return;
     }
-    const key = JSON.stringify([list, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
+    const key = JSON.stringify([list, range, last?.[which]?.node_ranges, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
     if (key === previousNodeStats) return;
     previousNodeStats = key;
     // One table: per node its city with its role and a check under it (red not serving, amber lagging), and what it
@@ -3149,7 +3150,9 @@ if (document.body.classList.contains("login")) {
     // reported (the apps time requests they send anyway, in 5 buckets): the median bucket.
     // A quantile of the round trips from their bucket counts (the apps report a bucket, never a time): linear within
     // its bucket; one in the open bucket (over 400 ms) is only known as "> 400".
-    const day = h?.node_24h || {}, LO = [0, 50, 100, 200, 400], HI = [50, 100, 200, 400];
+    // The page's range (1D, 7D, 30D, Total): each node's Yos and round trips over it (users.py node_ranges).
+    const day = h?.node_ranges?.[String(range)] || (range === 1 ? h?.node_24h : null) || {}, LO = [0, 50, 100, 200, 400], HI = [50, 100, 200, 400];
+    const span = range === 1 ? "24 h" : range ? `${range} days` : "all time";
     const quantile = (b, q) => {
       const all = (b || []).reduce((x, y) => x + y, 0);
       if (!all) return null;
@@ -3164,12 +3167,12 @@ if (document.body.classList.contains("login")) {
     const rttCell = (b) => (b && b.some((x) => x) ? { p50: quantile(b, 0.5), p90: quantile(b, 0.9), n: b.reduce((x, y) => x + y, 0) } : null);
     const meshRtt = [0, 1, 2, 3, 4].map((i) => Object.values(day).reduce((x, d) => x + (d.rtt?.[i] || 0), 0));
     const cols = [
-      { key: "yos24", label: "Yos 24h", title: "Yos taken in 24 h", get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
-      { key: "ms", label: "ms", title: "Round trip the users saw, 24 h", get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
+      { key: "yos24", label: "Yos", title: `Yos taken, ${span}`, get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
+      { key: "ms", label: "ms", title: `Round trip the users saw, ${span}`, get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
         full: (r) => (r ? `p50 ${msText(r.p50, " ms")} · p90 ${msText(r.p90, " ms")} (${num(r.n)} reports)` : "–"), any: true, nobar: true },
       { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
       { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
-      { key: "gb", label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
+      { key: "gb", nobar: true, label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
       { key: "reports", hide: true, label: "Reports", title: "Reports (copies)", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
       { key: "db", hide: true, label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
     ];
@@ -3178,7 +3181,7 @@ if (document.body.classList.contains("login")) {
     head.append(el("span", "mdata-name"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
     total.append(el("span", "mdata-name", "Total"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos 24h: the Yos all nodes took. ms: the median round trip the apps reported (p50; p90 in each row's hover), estimated from buckets. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. ms: the median round trip the apps reported (p50; p90 in each row's hover), estimated from buckets. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
       rows: cols.map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
     const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
     const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
@@ -3197,7 +3200,7 @@ if (document.body.classList.contains("login")) {
       const v = (key) => { const c = cols.find((x) => x.key === key), x = val(c, n); return x == null ? "–" : (c.full || c.fmt)(x); };
       const r = rttCell(day[n.id]?.rtt);
       box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
-        { label: "Yos taken, 24 h", value: v("yos24") }, { label: "Yos handed out, 24 h", value: day[n.id] ? num(day[n.id].yo_out) : "–" },
+        { label: `Yos taken, ${span}`, value: v("yos24") }, { label: `Yos handed out, ${span}`, value: day[n.id] ? num(day[n.id].yo_out) : "–" },
         { label: "Round trip p50", value: r ? msText(r.p50, " ms") : "–" }, { label: "Round trip p90", value: r ? msText(r.p90, " ms") : "–" },
         { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
         { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },

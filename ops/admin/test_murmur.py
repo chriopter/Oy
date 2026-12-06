@@ -211,6 +211,8 @@ class MurmurTest(unittest.TestCase):
         app.close()
         db = users.murmur_db(self.dir.name)
         self.assertEqual(users.node_24h(db, hour), {"hub-4": {"yo_in": 15, "yo_out": 7, "rtt": [0, 5, 0, 0, 1]}})
+        ranges = users.node_ranges(db, hour)
+        self.assertEqual((ranges["1"]["hub-4"]["yo_in"], ranges["7"]["hub-4"]["yo_in"], ranges["0"]["hub-4"]["yo_in"]), (15, 114, 114))
         db.close()
 
     def test_not_a_data_dir(self):

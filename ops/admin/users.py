@@ -986,16 +986,30 @@ def share_series(users: list, now: int, at) -> dict:
             "hours": [point(h, (h + 1) * 3_600_000) for h in range(hour - 72, hour + 1)]}
 
 
-def node_24h(db, hour: int) -> dict:
-    """Per node of the mesh, its last 24 hours from the synced statistics (stat_mesh, each node's own counts): the Yos
+def node_ranges(db, hour: int) -> dict:
+    """node_24h for each of the page's ranges: "1", "7", "30" days (by the hour) and "0" (everything: the hours kept
+    and the days before them, stat_mesh_day)."""
+    out = {str(d): node_24h(db, hour, d * 24) for d in (1, 7, 30)}
+    out["0"] = node_24h(db, hour, None)
+    return out
+
+
+def node_24h(db, hour: int, hours: int | None = 24) -> dict:
+    """Per node of the mesh, its last `hours` (None: all it has) from the synced statistics (stat_mesh, each node's own counts): the Yos
     it took ("yo-in") and handed out ("yo-out"), and the apps' reported round trips it served, per bucket (spec 4.1
     Yo-Rtt: < 50, 50-100, 100-200, 200-400, > 400 ms, timed by the app). {} without the table."""
     if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
             "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_mesh'").fetchone()[0]:
         return {}
     out = {}
-    for node, metric, n in db.execute("""SELECT node, metric, sum(value) FROM synchronized.stat_mesh WHERE hour > ? AND key = ''
-            AND (metric IN ('yo-in', 'yo-out') OR metric GLOB 'rtt-*') GROUP BY 1, 2""", (hour - 24,)):
+    which = "(metric IN ('yo-in', 'yo-out') OR metric GLOB 'rtt-*') AND key = ''"
+    sql = f"SELECT node, metric, sum(value) FROM synchronized.stat_mesh WHERE hour > ? AND {which} GROUP BY 1, 2"
+    args = (hour - hours if hours else -1,)
+    if hours is None:
+        sql = f"""SELECT node, metric, sum(v) FROM (SELECT node, metric, value AS v FROM synchronized.stat_mesh WHERE {which}
+                  UNION ALL SELECT node, metric, value FROM synchronized.stat_mesh_day WHERE {which}) GROUP BY 1, 2"""
+        args = ()
+    for node, metric, n in db.execute(sql, args):
         d = out.setdefault(node, {"yo_in": 0, "yo_out": 0, "rtt": [0] * 5})
         if metric == "yo-in":
             d["yo_in"] = n
@@ -1214,6 +1228,7 @@ def hub(name: str, path: str) -> dict:
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
             "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
+            "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000), {}),
             "vault": part("vault", lambda: vault_summary(db, name, now, doors)),
             "active_users": part("active_users", lambda: one(
                 "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?", week_ago)),
