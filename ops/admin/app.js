@@ -3147,12 +3147,26 @@ if (document.body.classList.contains("login")) {
     const gb = (b) => (b == null ? "–" : (b / 1e9).toFixed(b < 1e10 ? 1 : 0));
     // Per node its last 24 hours (users.py node_24h, the synced statistics): Yos taken, and the round trip its users
     // reported (the apps time requests they send anyway, in 5 buckets): the median bucket.
-    const day = h?.node_24h || {}, RTT_SHORT = ["<50", "50–100", "100–200", "200–400", ">400"];
-    const median = (b) => { const all = (b || []).reduce((x, y) => x + y, 0); if (!all) return null; let c = 0; for (let i = 0; i < 5; i++) { c += b[i]; if (c * 2 >= all) return i; } return 4; };
+    // A quantile of the round trips from their bucket counts (the apps report a bucket, never a time): linear within
+    // its bucket; one in the open bucket (over 400 ms) is only known as "> 400".
+    const day = h?.node_24h || {}, LO = [0, 50, 100, 200, 400], HI = [50, 100, 200, 400];
+    const quantile = (b, q) => {
+      const all = (b || []).reduce((x, y) => x + y, 0);
+      if (!all) return null;
+      let c = 0;
+      for (let i = 0; i < 5; i++) {
+        if (b[i] && c + b[i] >= q * all) return i === 4 ? Infinity : LO[i] + ((q * all - c) / b[i]) * (HI[i] - LO[i]);
+        c += b[i];
+      }
+      return Infinity;
+    };
+    const msText = (v, unit = "") => (v == null ? "–" : v === Infinity ? `>400${unit}` : `${Math.round(v)}${unit}`);
+    const rttCell = (b) => (b && b.some((x) => x) ? { p50: quantile(b, 0.5), p90: quantile(b, 0.9), n: b.reduce((x, y) => x + y, 0) } : null);
     const meshRtt = [0, 1, 2, 3, 4].map((i) => Object.values(day).reduce((x, d) => x + (d.rtt?.[i] || 0), 0));
     const cols = [
       { key: "yos24", label: "Yos 24h", title: "Yos taken in 24 h", get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
-      { key: "ms", label: "ms", title: "Round trip the users saw (median, 24 h)", get: (x, n) => median(day[n.id]?.rtt), mesh: median(meshRtt), fmt: (i) => (i == null ? "–" : RTT_SHORT[i]), full: (i) => (i == null ? "–" : RTT_BUCKETS[i]), any: true, nobar: true },
+      { key: "ms", label: "ms", title: "Round trip the users saw, 24 h", get: (x, n) => rttCell(day[n.id]?.rtt), mesh: rttCell(meshRtt), fmt: (r) => (r ? msText(r.p50) : "–"),
+        full: (r) => (r ? `p50 ${msText(r.p50, " ms")} · p90 ${msText(r.p90, " ms")} (${num(r.n)} reports)` : "–"), any: true, nobar: true },
       { key: "queue", label: "Queue", title: "Envelopes waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num },
       { key: "photos", label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
       { key: "gb", label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
@@ -3163,7 +3177,7 @@ if (document.body.classList.contains("login")) {
     head.append(el("span", "mdata-name"), ...cols.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
     const total = el("div", "mdata-row mdata-total");
     total.append(el("span", "mdata-name", "Total"), ...cols.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh, each row once", note: "Yos 24h: the Yos all nodes took. ms: the median of the round trips the apps reported (they time requests they send anyway, to the public name through Cloudflare, in buckets). Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
+    box.append(head, hint(total, { head: "The mesh, each row once", note: "Yos 24h: the Yos all nodes took. ms: the median round trip the apps reported (p50; p90 in each row's hover), estimated from buckets. Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
       rows: cols.map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
     const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
     const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
@@ -3183,7 +3197,7 @@ if (document.body.classList.contains("login")) {
         ...cols.map((c) => ({ label: c.title, value: val(c, n) == null ? "–" : (c.full || c.fmt)(val(c, n)) + (c.mesh != null && !c.nobar ? ` of ${(c.full || c.fmt)(c.mesh)}` : "") })),
         { label: "Yos handed out in 24 h", value: day[n.id] ? num(day[n.id].yo_out) : "–" },
         ...(day[n.id]?.rtt?.some((x) => x) ? [{ section: "Round trips its users reported, 24 h" }, ...RTT_BUCKETS.map((l, i) => ({ label: l, value: num(day[n.id].rtt[i]) }))] : [])],
-        note: "Round trips: timed by the apps on requests they send anyway (to the public name, through Cloudflare, to this node), reported in buckets at most every 10 minutes; the column shows the median bucket." }));
+        note: "ms: the round trip the users' apps measured themselves on requests they send anyway: their internet, Cloudflare, the tunnel to this node and its answer, all of it (not the node's own time alone). The apps report only a bucket (< 50, 50–100, 100–200, 200–400, > 400 ms) at most every 10 minutes; p50 and p90 are interpolated within the buckets, and one past 400 ms is only known as \"> 400\"." }));
     }
     return box;
   };
