@@ -69,6 +69,14 @@ impl<C: AppContent> Client<C> {
         list
     }
 
+    /// Since when a service (user id) is connected (ms since 1970): when its first yes came, on whichever device of the
+    /// account (kept in the storage, the same on all of them); a connect again while connected keeps it. None when it
+    /// is not connected, or was connected before the time was kept.
+    pub fn connected_since(&self, user: &str) -> Option<u64> {
+        let connection = &self.state.storage.connections.get(user)?.value;
+        connection.connected.then_some(connection.since).flatten()
+    }
+
     /// Connects `service`, a bot, with another one: a contact from now on, told the code of its connect link.
     pub fn connect_service(&mut self, service: &str, code: [u8; 32]) -> Result<Vec<Event<C>>> {
         let result = self.connect_inner(service, code);
@@ -163,6 +171,7 @@ impl<C: AppContent> Client<C> {
             connection.waiting = None;
             connection.refused = false;
             connection.ending = ending;
+            connection.since = None;
         };
         match self.check_sendable(Some(user)) {
             Err(Error::NoSuchAccount) => {
@@ -215,6 +224,9 @@ impl<C: AppContent> Client<C> {
         }
         self.set_connection(user, |connection| match kind {
             CONNECTED => {
+                if !connection.connected {
+                    connection.since = Some(crate::wall_ms());
+                }
                 connection.connected = true;
                 connection.waiting = None;
             }

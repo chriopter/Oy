@@ -152,7 +152,7 @@ pub const MAX_FRIEND_NAME: usize = 64;
 /// A service's connection (`Client::connections`): the codes (base64url) are of what it has not answered yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Connection {
-    // n name, c connected, w waiting link code, x refused, e ending code (Connect, content type 14).
+    // n name, c connected, w waiting link code, x refused, e ending code (Connect, content type 14), s since.
     #[serde(rename = "n")]
     pub name: String,
     #[serde(default, rename = "c")]
@@ -163,6 +163,10 @@ pub struct Connection {
     pub refused: bool,
     #[serde(default, rename = "e", skip_serializing_if = "Option::is_none")]
     pub ending: Option<String>,
+    /// Connected since (ms since 1970, the clock of the device that took the service's yes); none when not connected,
+    /// or connected before it was kept.
+    #[serde(default, rename = "s", skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
 }
 
 /// What is sealed: JSON, so a later version adds fields that an older one keeps (`extra`).

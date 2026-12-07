@@ -423,7 +423,20 @@ impl<C: AppContent> Client<C> {
         if theirs.version != version {
             return Err(Error::Protocol("storage version"));
         }
+        let connections = self.state.storage.connections.clone();
         self.state.storage.merge(&theirs);
+        // Changed by another device of the account (connected, ended): for the app to show, as its own.
+        let changed: Vec<String> = self
+            .state
+            .storage
+            .connections
+            .iter()
+            .filter(|(user, field)| connections.get(*user).is_none_or(|before| before.value != field.value))
+            .map(|(user, _)| user.clone())
+            .collect();
+        for user in changed {
+            self.push_event(crate::Event::ConnectionChanged { user });
+        }
         // The hub's version is the one to write over, also an older one (its database restored from a backup).
         self.state.storage_version = version;
         // What this device had and the hub's did not (or had older) goes back up.
