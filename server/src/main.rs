@@ -738,6 +738,11 @@ fn from_systemd() -> Result<Option<tokio::net::TcpListener>, String> {
     tokio::net::TcpListener::from_std(listener).map(Some).map_err(|error| format!("socket from systemd: {error}"))
 }
 
+/// After a handoff on stop, how long the node stays up before the process ends (see `main`'s stop): a write another
+/// node sent here on the old leader's word, before it heard the new one, is forwarded and answered meanwhile. Murmur's
+/// heartbeat comes every 650 ms; the new leader's first comes at once.
+const HANDED_OFF_SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
+
 async fn shutdown_signal() {
     let mut term = or_exit(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|error| error.to_string()),
@@ -1141,6 +1146,8 @@ async fn main() {
     let running = hub.clone();
     let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let leaving = left.clone();
+    let handed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let handing = handed.clone();
     let result = hub
         .serve(listener, async move {
             // Stopped on purpose (SIGTERM): a leader hands over first, still serving meanwhile.
@@ -1159,11 +1166,17 @@ async fn main() {
                 shutdown_signal().await;
                 true
             };
-            if stopped {
-                running.hand_off_on_stop().await;
+            if stopped && running.hand_off_on_stop().await {
+                handing.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         })
         .await;
+    // Leadership just handed over: another node may still have sent this one a write on the old leader's word, a
+    // moment before it heard the new one; its node stays up a moment (`HANDED_OFF_SETTLE`, it no longer leads) so
+    // that such a write is answered, not cut with the process.
+    if handed.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(HANDED_OFF_SETTLE).await;
+    }
     if let Err(error) = result {
         eprintln!("oy: {error}");
         std::process::exit(oy_hub::exit_status(&error, 1));

@@ -3063,3 +3063,61 @@ async fn new_accounts_per_address_count_across_the_mesh() {
     .await;
     assert_eq!(register(2, 3).await, 429, "the address's third account today, at a hub it never used");
 }
+
+/// Every hub stopped at once (SIGTERM on each, as `systemctl stop` on every node): the other voters no longer answer
+/// the leader, its handoff finds none to take over, and the requests under way at it wait for a majority that does
+/// not answer. Here the followers are frozen (they answer nothing, as stopping ones) under Yos through the leader,
+/// which is then stopped: it ends soon after `CUT_OFF_ON_STOP` (1.2 s), not when those requests' own bounds (a read
+/// point's 5 s) or the stop's grace (10 s) run out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_whose_voters_stop_too_ends_its_stop_within_seconds() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let url = cluster.urls[leader].clone();
+    let phone = Arc::new(Phone::register_with_prekeys(&url, "stopall", [0x51; 16], 1).await);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let mut load = vec![];
+    for _ in 0..8 {
+        let (phone, stop, client, url) = (phone.clone(), stop.clone(), client.clone(), url.clone());
+        load.push(tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                let mut body = vec![oyip::seal::envelope::SEALED; 1024];
+                body[1] = 0x57;
+                let sent = client
+                    .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
+                    .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
+                    .body(body)
+                    .send()
+                    .await;
+                if sent.is_err() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader).collect();
+    for &i in &followers {
+        cluster.signal(i, "-STOP");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let began = std::time::Instant::now();
+    cluster.signal(leader, "-TERM");
+    let mut ended = None;
+    while ended.is_none() && began.elapsed() < Duration::from_secs(20) {
+        if cluster.hubs[leader].try_wait().unwrap().is_some() {
+            ended = Some(began.elapsed());
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    for task in load {
+        task.abort();
+    }
+    for &i in &followers {
+        cluster.signal(i, "-CONT");
+    }
+    assert!(ended.is_some_and(|e| e < Duration::from_secs(3)), "the leader's stop ended in {ended:?}");
+}

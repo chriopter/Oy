@@ -298,6 +298,11 @@ pub struct Hub {
 /// How long requests under way may take to finish once the hub stops (a deploy). What lives in memory only is lost on
 /// a stop, by design: rate limits and counters, the replay caches, the minute's event counts not yet written.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+/// During a stop: how long a node of a mesh with other voters may go without a majority answering it (the leader) or
+/// without hearing the leader (a follower) before the stop stops waiting on the mesh (`Hub::cut_off`). Murmur's
+/// heartbeat comes every 650 ms, so a mesh that answers stays well under it; longer, the other voters stop too (every
+/// hub stopped at once).
+const CUT_OFF_ON_STOP: std::time::Duration = std::time::Duration::from_millis(1200);
 const LIVE_QUEUE: usize = 256;
 
 /// Blocking work at once (`Hub::blocking`): the database is one connection, more would only wait for it.
@@ -644,8 +649,18 @@ impl Hub {
         // Once closing: no new connections, long-polls answer at once (`get_inbox`), requests under way get
         // STOP_GRACE to finish; whatever is still open then (a slow upload) is cut.
         let mut closed = self.closing.subscribe();
+        let mut cut = self.closing.subscribe();
         let served = tokio::select! {
             served = axum::serve(listener, app).with_graceful_shutdown(shutdown) => served,
+            // Every hub stopped at once: a request under way waits for a majority that no longer answers, until its
+            // own bound (a read point's 5 s); cut at once, as a crash would, and the apps send again.
+            quiet = async {
+                let _ = cut.wait_for(|closing| *closing).await;
+                self.until_cut_off(false).await
+            } => {
+                eprintln!("oy: requests still open cut: {}", quiet);
+                Ok(())
+            }
             _ = async {
                 let _ = closed.wait_for(|closing| *closing).await;
                 tokio::time::sleep(STOP_GRACE).await;
@@ -671,12 +686,62 @@ impl Hub {
     /// Before a planned stop (SIGTERM: systemctl stop or restart, oy-deploy update): this hub's node, if it leads,
     /// hands leadership over first, while the hub still serves, so that the mesh writes on without an election.
     /// One that does not come about in time leaves the stop as before: the others elect.
-    pub async fn hand_off_on_stop(&self) {
-        let Some(store) = &self.db.murm else { return };
-        match crate::ops::hand_off_leadership(store).await {
-            Ok(said) if said.starts_with("ok: leadership") => eprintln!("oy: {said}"),
-            Ok(_) => {}
-            Err(error) => eprintln!("oy: stopping as the leader without a handoff ({error}): the others elect"),
+    /// When the other voters stop too (every hub stopped at once: `Hub::cut_off`), no voter can take over: the
+    /// handoff ends then, not at its bound. Whether leadership was handed over.
+    pub async fn hand_off_on_stop(&self) -> bool {
+        let Some(store) = &self.db.murm else { return false };
+        tokio::select! {
+            said = crate::ops::hand_off_leadership(store) => match said {
+                Ok(said) if said.starts_with("ok: leadership") => {
+                    eprintln!("oy: {said}");
+                    true
+                }
+                Ok(_) => false,
+                Err(error) => {
+                    eprintln!("oy: stopping as the leader without a handoff ({error}): the others elect");
+                    false
+                }
+            },
+            // Only while it still leads: midway through a handoff it leads no more and has not heard the next yet.
+            quiet = self.until_cut_off(true) => {
+                eprintln!("oy: stopping as the leader without a handoff ({quiet}): the others elect");
+                false
+            }
+        }
+    }
+
+    /// Whether this hub's node, in a mesh with other voters, has gone longer than `CUT_OFF_ON_STOP` without a
+    /// majority answering it (it leads) or without hearing the leader (it follows; not with `leading`), and so why.
+    /// `None` while the mesh answers in time, before it ever answered (`leader_heard` unknown: the stop keeps its
+    /// bounds), and with no other voter (a mesh of one decides alone).
+    fn cut_off(&self, leading: bool) -> Option<String> {
+        let store = self.db.murm.as_ref()?;
+        let node = &store.handle;
+        if !node.members().iter().any(|m| m.voter && m.id != node.id()) {
+            return None;
+        }
+        let leads = node.leader() == Some(node.id());
+        if leading && !leads {
+            return None;
+        }
+        let heard = node.sync_progress().leader_heard.filter(|heard| *heard > CUT_OFF_ON_STOP)?;
+        Some(if leads {
+            format!("no other voter answered for {} ms: they stop too", heard.as_millis())
+        } else {
+            format!("the leader not heard for {} ms", heard.as_millis())
+        })
+    }
+
+    /// Once `cut_off` (`leading`: as the leader): why. Never on a hub without Murmur, or while the mesh answers.
+    async fn until_cut_off(&self, leading: bool) -> String {
+        if self.db.murm.is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            if let Some(why) = self.cut_off(leading) {
+                return why;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
