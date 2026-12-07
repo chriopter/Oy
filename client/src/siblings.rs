@@ -5,6 +5,10 @@
 use super::*;
 use oyip::seal::control::{Read, SyncMessage, MAX_READ};
 
+/// Names from own devices' transcripts (`WITH_NAME`) of contacts not known here yet, kept until the storage brings
+/// them: the newest this many.
+pub(super) const KEPT_SIBLING_NAMES: usize = 64;
+
 /// The most threads kept in `last_in` and `seen_through`.
 pub(super) const KEPT_THREADS: usize = 1000;
 /// Unread Yo times kept per thread (`State::unread_at`), so a sibling's read takes its own off (spec 3.2).
@@ -34,17 +38,67 @@ impl<C: AppContent> Client<C> {
     }
 
     /// A copy of a 1:1 message just queued for `user`, for this account's other devices (Signal's sent transcript):
-    /// the same message, `to` naming whom it went to.
+    /// the same message, `to` naming whom it went to, and with the contact's name as this device knows it
+    /// (`WITH_NAME`), so a device that does not know the contact yet needs no lookup. Only for a contact accepted here
+    /// (added from here, or said yes to): never for a stranger's request.
     pub(super) fn queue_transcript(&mut self, user: &str, message: Vec<u8>) -> Result<()> {
         let audience = self.own_audience();
         if audience.is_empty() {
             return Ok(());
         }
         let to = user_bytes(user)?;
+        let name = self
+            .state
+            .contacts
+            .get(user)
+            .filter(|c| c.accepted && !c.probe_service && !c.blocked && !c.gone)
+            .and_then(|c| c.handles.last())
+            .filter(|name| !same_name(name, PROBE_HANDLE));
+        let message = name.and_then(|name| oyip::seal::control::with_name(&message, name)).unwrap_or(message);
         let own = self.state.user_id.clone();
         self.enqueue_with_urgency(&own, encode(&Plain { to: Some(to), content: message.into() }), true);
         self.state.outbox.back_mut().expect("enqueued").audience = audience;
         Ok(())
+    }
+
+    /// A contact's name from an own device's transcript (`WITH_NAME`): a username, taken for a contact known here
+    /// without one, kept for one not known yet (the storage brings it, `named_from_sibling`). A contact named here
+    /// keeps its names, and a name another contact has here stays that one's (a late transcript may carry a name
+    /// given up since): only a lookup moves a name.
+    fn name_from_sibling(&mut self, user: &str, name: String) {
+        let Ok(handle) = Handle::parse(&name) else { return };
+        if handle.kind != KIND_USERNAME || handle.display() != name || same_name(&name, PROBE_HANDLE) {
+            return;
+        }
+        match self.state.contacts.get(user) {
+            Some(contact) if contact.handles.is_empty() => self.take_sibling_name(user, name),
+            Some(_) => {}
+            None => {
+                let names = &mut self.state.sibling_names;
+                names.retain(|(other, _)| other != user);
+                names.push((user.to_owned(), name));
+                let over = names.len().saturating_sub(KEPT_SIBLING_NAMES);
+                names.drain(..over);
+            }
+        }
+    }
+
+    /// A contact just made here (from the storage) takes the name an own device's transcript gave it.
+    pub(crate) fn named_from_sibling(&mut self, user: &str) {
+        let Some(at) = self.state.sibling_names.iter().position(|(other, _)| other == user) else { return };
+        let (_, name) = self.state.sibling_names.remove(at);
+        if self.state.contacts.get(user).is_some_and(|c| c.handles.is_empty()) {
+            self.take_sibling_name(user, name);
+        }
+    }
+
+    /// Names a contact by a sibling's name unless another contact has that name here.
+    fn take_sibling_name(&mut self, user: &str, name: String) {
+        let taken =
+            self.state.contacts.iter().any(|(other, c)| other != user && c.handles.iter().any(|h| same_name(h, &name)));
+        if !taken {
+            self.take_handle(user, name);
+        }
     }
 
     /// This account's other devices as the roster lists them, but one it dropped before (`siblings_retired`).
@@ -209,6 +263,9 @@ impl<C: AppContent> Client<C> {
         if let Some(to) = plain.to {
             let user = hex(&to);
             if message.group.is_none() && shown(&message.content) && user != self.state.user_id {
+                if let Some(name) = oyip::seal::control::name_in(plain.content.as_slice()) {
+                    self.name_from_sibling(&user, name);
+                }
                 if let Some(contact) = self.state.contacts.get_mut(&user).filter(|c| !c.probe_service || c.chat) {
                     contact.accepted = true;
                     contact.chat = true;

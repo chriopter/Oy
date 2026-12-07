@@ -309,7 +309,7 @@ sequenceDiagram
 ```
 Clients SHOULD fetch the list after registration (a new account after one day) and daily, and MUST fetch it on `409` and on content from an unknown sibling. Only own devices raise `DeviceAdded`.
 
-**Sent transcripts.** A 1:1 message also goes, with `to` set to the recipient, to every own device on the current signed list, except one the list dropped before (removed or replaced) that the hub lists again; a device listed after this one joined raises `DeviceAdded`. The receiving device shows it as sent and marks a known contact accepted; it MUST NOT create a contact for an unknown `to`. Groups have no transcripts. Clients SHOULD fetch bundles only for pending deliveries and MUST put self and usable sessions in `except`.
+**Sent transcripts.** A 1:1 message also goes, with `to` set to the recipient, to every own device on the current signed list, except one the list dropped before (removed or replaced) that the hub lists again; a device listed after this one joined raises `DeviceAdded`. The receiving device shows it as sent and marks a known contact accepted; it MUST NOT create a contact for an unknown `to`. For a contact it accepted (never a stranger's request it has not said yes to), the sender SHOULD add the recipient's username as it knows it (`With` 8, inside the session like the rest), so an own device that does not know the contact yet (one added since its last storage read) needs no lookup by user id: it MUST take the name only from an own device's transcript and only if it is a username (§2.2), takes it for a contact it knows without one, else keeps it (≤ 64) until the storage brings the contact; a name it knows stays. Receivers skip `With` 8 elsewhere; older ones skip it as an unknown kind. Groups have no transcripts. Clients SHOULD fetch bundles only for pending deliveries and MUST put self and usable sessions in `except`.
 
 - **Outbox.** Clients MUST persist the advanced ratchet before posting. They SHOULD queue offline and encrypt at dispatch, SHOULD retry on network errors, `429`, `426`, `5xx` and `507`, and MUST drop on `400`, request `403`, `404` or `413`. A `404` marks the contact gone (`NotOnYo`).
 - **Inbox.** Clients MUST persist before acknowledging; delivery is at least once. They SHOULD ack full batches of 100 before the next fetch and run acks, receipts, errors, `🔐 prekeys`, outbox and storage after the inbox read (`after_sync`). Parked envelopes MUST be retried in order; above 256 the oldest MAY be dropped.
@@ -322,13 +322,14 @@ Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 GroupTag { opaque key[32]; uint32 revision; }
 Read { optional<UserId> user; optional<GroupIdentifier> group; uint64 through_sent_at; }
 ```
-A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and two attachment kinds every client reads on any app message. Every other type, and every other attachment kind, is the app's (§4.4): Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection).
+A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and three attachment kinds every client reads on an app message. Every other type, and every other attachment kind, is the app's (§4.4): Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection).
 
 | Type / kind | Body | Shown | Rule |
 |---|---|---|---|
 | app types (1, 3–5, 7, 9, 14 and up) | empty or `With with<V>` | the app's | sorted, unique by kind |
 | ↳ `With` 6 group | `GroupTag` | | §3.4 |
 | ↳ `With` 7 `🔑 profile key` | `opaque key[32]; uint32 generation` | | §3.3 |
+| ↳ `With` 8 name | `opaque name<1..64>` (UTF-8) | | sent transcripts only (above) |
 | 2 Profile | `opaque name<1..32>` | no | the sender's display name |
 | 6 Receipt | empty | no | one per contact per sync |
 | 8 Group | `GroupTag` | no | change notice (§3.4) |

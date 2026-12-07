@@ -247,6 +247,94 @@ fn a_sent_message_is_a_transcript_on_the_sibling() {
     assert!(a.state.outbox.iter().all(|o| o.user != user));
 }
 
+/// A transcript carries the contact's name, sealed with it (spec 3.2), for a contact accepted here: a sibling that
+/// does not know the contact keeps it until the storage brings the contact, one that knows it without a name takes it,
+/// one that knows its name keeps that. Never for a stranger's request not said yes to; a malformed name is not taken.
+#[test]
+fn a_transcript_names_the_contact_to_a_sibling_that_does_not_know_it() {
+    let (mut a, mut b) = sibling_pair();
+    let user = a.user_id().to_owned();
+    let peer = hex(&[5; 16]);
+    a.take_devices(&peer, [6; 32], &[api::Device { key: [7; 32], id: 1 }], Some("Peer".into())).unwrap();
+    let transcript = |a: &mut Client| {
+        a.state.outbox.clear();
+        a.queue(std::slice::from_ref(&peer), None, Demo::Ping).unwrap();
+        a.state.outbox.iter().find(|o| o.user == user).expect("a transcript").plain.clone()
+    };
+    let name_of = |plain: &[u8]| oyip::seal::control::name_in(decode::<Plain>(plain).unwrap().content.as_slice());
+
+    // A stranger's request, not said yes to: no name.
+    assert!(!a.state.contacts[&peer].accepted);
+    assert_eq!(name_of(&transcript(&mut a)), None);
+    a.state.contacts.get_mut(&peer).unwrap().accepted = true;
+    let plain = transcript(&mut a);
+    assert_eq!(name_of(&plain).as_deref(), Some("Peer"));
+    // What goes to the contact itself carries none.
+    let theirs = a.state.outbox.iter().find(|o| o.user == peer).expect("the Yo").plain.clone();
+    assert_eq!(name_of(&theirs), None);
+
+    // Not known on b: no contact, no event, the name kept; the storage's contact takes it.
+    let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
+    receive(&mut b, for_device(&payloads, 2)).unwrap();
+    assert!(!b.state.contacts.contains_key(&peer) && b.state.events.is_empty());
+    assert_eq!(b.state.sibling_names, [(peer.clone(), "Peer".to_owned())]);
+    b.state.contacts.insert(peer.clone(), Contact { accepted: true, key_due: true, ..Contact::default() });
+    b.named_from_sibling(&peer);
+    assert_eq!(b.state.contacts[&peer].handles, ["Peer"]);
+    assert!(b.state.sibling_names.is_empty());
+    assert!(b.contacts().iter().any(|c| c.user == peer && c.handles == ["Peer"]));
+
+    // Known without a name: taken at once. Known with one: kept.
+    let mut c = phone(1, 3);
+    c.state.contacts.insert(peer.clone(), Contact::default());
+    let address_of_c = rostered(&c);
+    let roster = [rostered(&a), rostered(&b), address_of_c];
+    a.take_devices(&user, a.my_account_key(), &roster, None).unwrap();
+    c.take_devices(&user, c.my_account_key(), &roster, None).unwrap();
+    a.take_bundles(&user, c.my_account_key(), &[bundle(&mut c)]).unwrap();
+    let plain = transcript(&mut a);
+    let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
+    receive(&mut c, for_device(&payloads, 3)).unwrap();
+    assert_eq!(c.state.contacts[&peer].handles, ["Peer"]);
+    a.state.contacts.get_mut(&peer).unwrap().handles = vec!["Renamed".into()];
+    let plain = transcript(&mut a);
+    let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
+    receive(&mut c, for_device(&payloads, 3)).unwrap();
+    assert_eq!(c.state.contacts[&peer].handles, ["Peer"], "a name known here stays");
+
+    // A name another contact has here stays that one's (a late transcript with a name given up since): neither at
+    // once nor from the storage.
+    let bob = hex(&[10; 16]);
+    c.state.contacts.insert(bob.clone(), Contact { handles: vec!["Peer".into()], ..Contact::default() });
+    c.state.contacts.get_mut(&peer).unwrap().handles.clear();
+    a.state.contacts.get_mut(&peer).unwrap().handles = vec!["Peer".into()];
+    let plain = transcript(&mut a);
+    let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
+    receive(&mut c, for_device(&payloads, 3)).unwrap();
+    assert!(c.state.contacts[&peer].handles.is_empty());
+    assert_eq!(c.state.contacts[&bob].handles, ["Peer"]);
+    c.state.contacts.remove(&peer);
+    let plain = transcript(&mut a);
+    let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
+    receive(&mut c, for_device(&payloads, 3)).unwrap();
+    assert_eq!(c.state.sibling_names, [(peer.clone(), "Peer".to_owned())]);
+    c.state.contacts.insert(peer.clone(), Contact::default());
+    c.named_from_sibling(&peer);
+    assert!(c.state.contacts[&peer].handles.is_empty() && c.state.sibling_names.is_empty());
+    assert_eq!(c.state.contacts[&bob].handles, ["Peer"]);
+
+    // A name that is no username (a user id, spaces) is not taken.
+    for bad in [hex(&[6; 16]), "two words".to_owned()] {
+        let message = Message { sent_at_ms: 100, group: None, content: Demo::Ping }.encode().unwrap();
+        let named = oyip::seal::control::with_name(&message, &bad).unwrap();
+        let stranger = [9; 16];
+        let plain = encode(&Plain { to: Some(stranger), content: named.into() });
+        let (payloads, _) = a.encrypt_for(&user, &plain, false, &[]).unwrap();
+        receive(&mut c, for_device(&payloads, 3)).unwrap();
+        assert!(c.state.sibling_names.is_empty(), "{bad}");
+    }
+}
+
 /// A device the hub lists for this account after this one joined is told to the app and gets syncs at once, before
 /// it has written here; one the roster dropped gets none even when the hub lists it again.
 #[test]

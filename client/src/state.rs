@@ -373,6 +373,10 @@ pub struct State<C> {
     /// Threads a sibling showed, not yet handed to the app (`take_seen`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub seen_due: BTreeMap<String, u64>,
+    /// Names own devices' transcripts gave contacts not known here yet (user, username; oldest first, at most 64):
+    /// taken when the storage brings the contact (spec 3.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sibling_names: Vec<(String, String)>,
     pub outbox: VecDeque<Outgoing>,
     pub next_seq: u64,
     /// Request 429 deadlines in Unix milliseconds, and whether the leading key was refused too.
