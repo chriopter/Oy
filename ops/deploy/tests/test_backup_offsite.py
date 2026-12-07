@@ -232,3 +232,32 @@ def test_each_run_reports_its_result_for_the_admin_page(tmp_path):
         db_dir.chmod(0o700)
     assert r.returncode != 0
     assert calls.read_text().splitlines() == ["backup fail the off-site copy failed", "offsite fail the upload failed"]
+
+
+@needs_tools
+def test_a_report_never_holds_up_a_backup_and_a_setup_failure_is_reported(tmp_path):
+    """A hub that does not answer: the report gives up (OY_BACKUP_REPORT_TIMEOUT), the backup is done all the same. A
+    run that fails before it starts (no public key to encrypt to) reports that too."""
+    setup(tmp_path)
+    template(tmp_path, {13: b"a" * 100})
+    calls = tmp_path / "reports.txt"
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "murmur.toml").write_text('[node]\nid = "hub-1"\n')
+    stub = tmp_path / "oy"
+    stub.write_text(f'#!/bin/bash\nif [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; sleep 30; exit 0; fi\n'
+                    f'[ "$1 $2" = "backup snapshot" ] || exit 2\ncp -a {tmp_path / "template"} "$3"\necho \'{{}}\'\n')
+    stub.chmod(0o755)
+    env = {"PATH": os.environ["PATH"], "OY_BIN": str(stub), "OY_ETC": str(etc), "OY_USER": "",
+           "OY_BACKUP_SPOOL": str(tmp_path / "spool"), "OY_BACKUP_LOCK": str(tmp_path / "lock"),
+           "OY_BACKUP_ENV": "/nonexistent", "OY_BACKUP_REMOTE": f"local:{tmp_path / 'out'}",
+           "OY_BACKUP_MIN_FREE_MB": "0", "RCLONE_CONFIG": "/dev/null", "OY_BACKUP_REPORT_TIMEOUT": "1"}
+    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
+    assert r.returncode == 1 and "no age public key" in r.stderr
+    assert calls.read_text().splitlines() == ["backup fail the setup check failed"]
+    calls.unlink()
+    shutil.copy(tmp_path / "pub", etc / "backup.age-recipients")
+    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
+    assert r.returncode == 0, r.stderr
+    assert calls.read_text().splitlines() == ["backup ok --config"]
+    assert json.loads((tmp_path / "spool" / "last.json").read_text())["name"].startswith("oy-hub-1-")

@@ -256,29 +256,36 @@ def attested_days(db, midnight):
 # The operator's checks (`oy report`, the synced ops_report): how old a check's last success may be before it is a
 # problem, in hours. A node's backup and its off-site copy run hourly, the local pull hourly, the restore test weekly.
 OPS_STALE_H = {"backup": 2, "offsite": 2, "pull": 3, "restore-test": 8 * 24}
+# The operator's machine reports as this node; its checks are expected once there is a mesh (never reported: red).
+# A node's off-site copy is optional (its row comes with its first report, a failed one too).
+OPERATOR, OPERATOR_CHECKS = "operator", ("pull", "restore-test")
 
 
-def ops_problems(db, now: int) -> list:
+def ops_problems(db, now: int, members=None) -> list:
     """The checks that are problems now, red on the page: one that failed (its reason, its time), one whose last success
-    is older than OPS_STALE_H allows, a node of the mesh (node_app) with no backup reported at all, and no restore
-    test ever. Each {"check", "node", "kind": "failed"|"stale"|"missing", "reason", "at", "last_ok"}."""
+    is older than OPS_STALE_H allows, a node of the mesh with no backup reported at all, and an operator's check (local
+    pull, restore test) never reported. A node's checks count only for `members` (the environment's nodes; else the
+    nodes the mesh knows, node_app): a node removed from the mesh leaves its rows behind, which are no problem.
+    Each {"check", "node", "kind": "failed"|"stale"|"missing", "reason", "at", "last_ok"}."""
     rows = db.execute("SELECT name, node, ok, reason, at, last_ok FROM ops_report ORDER BY name, node").fetchall() \
         if has_table(db, "ops_report") else []
-    nodes = [n for (n,) in db.execute("SELECT node FROM node_app ORDER BY node")] if has_table(db, "node_app") else []
+    if members is None:
+        members = [n for (n,) in db.execute("SELECT node FROM node_app ORDER BY node")] if has_table(db, "node_app") else []
+    counts = lambda node: node == OPERATOR or node in members
     out = []
     for name, node, ok, reason, at, last_ok in rows:
         hours = OPS_STALE_H.get(name)
+        if not counts(node):
+            continue
         if not ok:
             out.append({"check": name, "node": node, "kind": "failed", "reason": reason, "at": at, "last_ok": last_ok})
         elif hours and now - (last_ok or 0) > hours * 3600 * 1000:
             out.append({"check": name, "node": node, "kind": "stale", "reason": "", "at": at, "last_ok": last_ok})
     reported = {(name, node) for name, node, *_ in rows}
-    for node in nodes:
-        if ("backup", node) not in reported:
-            out.append({"check": "backup", "node": node, "kind": "missing", "reason": "", "at": None, "last_ok": None})
-    if not any(name == "restore-test" for name, *_ in rows):
-        out.append({"check": "restore-test", "node": "operator", "kind": "missing", "reason": "", "at": None,
-                    "last_ok": None})
+    missing = [("backup", node) for node in members] + [(name, OPERATOR) for name in OPERATOR_CHECKS]
+    for name, node in missing:
+        if (name, node) not in reported:
+            out.append({"check": name, "node": node, "kind": "missing", "reason": "", "at": None, "last_ok": None})
     return out
 
 
@@ -1323,7 +1330,8 @@ def hub(name: str, path: str) -> dict:
             # each of the last 365 UTC days (today: now). Reports are added by the page (their ticks live there).
             "problems_open": part("problems_open", lambda: open_problems(db, now)),
             # The operator's checks that are problems now (ops_problems): failed, stale or missing, red in Problems.
-            "ops_problems": part("ops_problems", lambda: ops_problems(db, now), []),
+            "ops_problems": part("ops_problems", lambda: ops_problems(
+                db, now, [n["id"] for n in envs.get(name).get("nodes", [])] or None), []),
             # Sign-ups per UTC day since the first account, bots left out (every device one of bot_apps, as the
             # hub's db::is_bot_app), [[day, n], ...]: Sign-ups' bars and total.
             "week": part("week", lambda: week_series(db, hour, has_app, bots)),

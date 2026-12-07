@@ -38,6 +38,29 @@ ENV_FILE=${OY_BACKUP_ENV:-$OY_ETC/backup.env}
 [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 OY_BIN=${OY_BIN:-/opt/yo/oy}
 OY_USER=${OY_USER-yo}
+
+as_node() {  # the hub's own user, so the databases' -shm files stay its own
+  if [ -n "$OY_USER" ] && [ "$(id -un)" != "$OY_USER" ]; then runuser -u "$OY_USER" -- "$@"; else "$@"; fi
+}
+
+# The result for the admin page's Problems (`oy report`): ok at the end, else the step that failed (a step's name
+# only: never a path or a host). Best effort and bounded (OY_BACKUP_REPORT_TIMEOUT, 30 s): a hub that does not answer,
+# or one from before the command, changes nothing here. The work directory goes either way; the exit status stays.
+step="the setup check" work=""
+report() {
+  as_node timeout "${OY_BACKUP_REPORT_TIMEOUT:-30}" "$OY_BIN" report "$@" --config "$OY_ETC" >/dev/null 2>&1 || true
+}
+finish() {
+  local code=$?
+  set +e
+  if [ -n "$work" ]; then rm -rf "$work"; fi
+  if [ "$code" -ne 0 ] && [ -n "$step" ]; then
+    report backup fail "$step failed"
+    if [ "$step" = "the off-site copy" ]; then report offsite fail "the upload failed"; fi
+  fi
+  exit "$code"
+}
+trap finish EXIT
 SPOOL=${OY_BACKUP_SPOOL:-/var/lib/yo/backup}
 RECIPIENTS=${OY_BACKUP_RECIPIENTS:-$OY_ETC/backup.age-recipients}
 KEEP_HOURS=${OY_BACKUP_KEEP_HOURS:-24}
@@ -63,28 +86,12 @@ for tool in $tools; do
   command -v "$tool" >/dev/null || { echo "oy-backup: $tool: not installed" >&2; exit 1; }
 done
 
-as_node() {  # the hub's own user, so the databases' -shm files stay its own
-  if [ -n "$OY_USER" ] && [ "$(id -un)" != "$OY_USER" ]; then runuser -u "$OY_USER" -- "$@"; else "$@"; fi
-}
-
-# One lock per node configuration: two nodes on one server (live and dev in place) back up side by side.
+# One lock per node configuration: two nodes on one server (live and dev in place) back up side by side. Another
+# backup running is no failure (`step` empty: nothing reported).
+step=""
 exec 9>"${OY_BACKUP_LOCK:-/run/oy-backup$(printf %s "$OY_ETC" | tr / -).lock}"
 flock -n 9 || { echo "oy-backup: another backup is running" >&2; exit 1; }
-
-# The result for the admin page's Problems (`oy report`, best effort: a hub that does not answer, or one from before
-# the command, changes nothing here): ok at the end, else the step that failed (a step's name only: never a path or a
-# host). The work directory goes either way.
-step="the start" work=""
-report() { as_node "$OY_BIN" report "$@" --config "$OY_ETC" >/dev/null 2>&1 || true; }
-finish() {
-  local code=$?
-  [ -n "$work" ] && rm -rf "$work"
-  if [ "$code" -ne 0 ]; then
-    report backup fail "$step failed"
-    if [ "$step" = "the off-site copy" ]; then report offsite fail "the upload failed"; fi
-  fi
-}
-trap finish EXIT
+step="the start"
 
 node=$(sed -n 's/^id *= *"\(.*\)"/\1/p' "$OY_ETC/murmur.toml" | head -1)
 [ -n "$node" ] || { echo "oy-backup: no node id in $OY_ETC/murmur.toml" >&2; exit 1; }

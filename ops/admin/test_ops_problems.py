@@ -20,8 +20,11 @@ def db(rows, nodes=("hub-2", "hub-4")):
     return d
 
 
-def kinds(rows, nodes=("hub-2", "hub-4")):
-    return {(p["check"], p["node"], p["kind"]) for p in users.ops_problems(db(rows, nodes), NOW)}
+def kinds(rows, nodes=("hub-2", "hub-4"), members=None):
+    return {(p["check"], p["node"], p["kind"]) for p in users.ops_problems(db(rows, nodes), NOW, members)}
+
+
+FRESH_OPERATOR = [("pull", "operator", 1, "", NOW, NOW), ("restore-test", "operator", 1, "", NOW, NOW)]
 
 
 class OpsProblemTests(unittest.TestCase):
@@ -33,6 +36,7 @@ class OpsProblemTests(unittest.TestCase):
 
     def test_a_failure_is_one_with_its_reason(self):
         rows = [("backup", "hub-2", 1, "", NOW, NOW), ("backup", "hub-4", 1, "", NOW, NOW),
+                ("pull", "operator", 1, "", NOW, NOW),
                 ("restore-test", "operator", 0, "export failed", NOW - H, NOW - 2 * 24 * H)]
         problems = users.ops_problems(db(rows), NOW)
         self.assertEqual([(p["check"], p["kind"], p["reason"], p["at"]) for p in problems],
@@ -46,13 +50,21 @@ class OpsProblemTests(unittest.TestCase):
         self.assertEqual(kinds(rows), {("backup", "hub-2", "stale"), ("offsite", "hub-4", "stale"),
                                        ("restore-test", "operator", "stale")})
 
-    def test_a_node_without_a_backup_and_no_restore_test_ever_are_missing(self):
+    def test_a_node_without_a_backup_and_operator_checks_never_reported_are_missing(self):
         rows = [("backup", "hub-2", 1, "", NOW, NOW)]
-        self.assertEqual(kinds(rows), {("backup", "hub-4", "missing"), ("restore-test", "operator", "missing")})
+        self.assertEqual(kinds(rows), {("backup", "hub-4", "missing"), ("pull", "operator", "missing"),
+                                       ("restore-test", "operator", "missing")})
+
+    def test_a_node_no_longer_in_the_mesh_is_no_problem(self):
+        # hub-1 left: its old rows (a stale backup, a failed off-site copy) and its old node_app row count no more.
+        rows = [("backup", "hub-1", 1, "", NOW - 30 * H, NOW - 30 * H), ("offsite", "hub-1", 0, "the upload failed", 1, 1),
+                ("backup", "hub-2", 1, "", NOW, NOW)] + FRESH_OPERATOR
+        self.assertEqual(kinds(rows, nodes=("hub-1", "hub-2"), members=["hub-2"]), set())
 
     def test_an_older_hub_without_the_table_has_none_but_the_missing_ones(self):
         d = sqlite3.connect(":memory:")
-        self.assertEqual([(p["check"], p["kind"]) for p in users.ops_problems(d, NOW)], [("restore-test", "missing")])
+        self.assertEqual({(p["check"], p["kind"]) for p in users.ops_problems(d, NOW)},
+                         {("pull", "missing"), ("restore-test", "missing")})
 
 
 if __name__ == "__main__":
