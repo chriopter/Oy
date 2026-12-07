@@ -942,3 +942,48 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
     let answer = timeout(Duration::from_secs(10), read_answer(&mut tcp)).await.expect("the next answer");
     assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
 }
+
+/// A request refused before anything is signed, its body far past the sockets' buffers, and the next request on the
+/// same connection: the refusal comes after the whole body, on a connection that stays open.
+async fn refused_after_body(hub: &str, head: &str, size: usize, status: &str) {
+    use tokio::io::AsyncWriteExt;
+    let mut tcp = tokio::net::TcpStream::connect(hub.trim_start_matches("http://")).await.unwrap();
+    tcp.write_all(format!("{head}content-length: {size}\r\n\r\n").as_bytes()).await.unwrap();
+    tcp.write_all(&vec![9u8; size]).await.expect("the whole body taken");
+    let answer = read_answer(&mut tcp).await;
+    assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{answer}");
+    let next = format!(
+        "GET {} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n\r\n",
+        api::username_path("Free"),
+        api::HEADER_APP,
+        named("alpha")
+    );
+    tcp.write_all(next.as_bytes()).await.unwrap();
+    let answer = read_answer(&mut tcp).await;
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+}
+
+/// A ticket's upload to a node that never issued it (tickets live on the issuing node) or after it expired: its 404
+/// after the body. Answered before it, a tunnel in front answered 502 and the app tried the upload again and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t28_an_unknown_tickets_upload_is_answered_after_its_body() {
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let head = format!("PUT {}/{} HTTP/1.1\r\nhost: hub\r\n", api::TICKETS, "AAAAAAAAAAAAAAAAAAAAAA");
+    refused_after_body(&hub.url, &head, 4 << 20, "404").await;
+}
+
+/// An upload whose signature does not hold: its 401 after the body as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t29_an_unsigned_upload_is_answered_after_its_body() {
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let size = 4 << 20;
+    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[8u8; 16]));
+    let head = format!(
+        "PUT {path} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n{}: {}\r\n",
+        api::HEADER_BODY_HASH,
+        oyip::b64(&[0u8; 32]),
+        api::HEADER_APP,
+        named("alpha")
+    );
+    refused_after_body(&hub.url, &head, size, "401").await;
+}

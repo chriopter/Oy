@@ -76,6 +76,10 @@ const TMP_KEPT: Duration = Duration::from_secs(3600);
 pub const UPLOADS_PER_USER: u32 = 4;
 /// Uploads of all users at once.
 pub const UPLOADS: u32 = 256;
+/// Refused requests read before their answer that no signature names (`Blobs::after_refusal`): their key among the
+/// drains, and how many at once.
+const UNSIGNED: [u8; 16] = [0xff; 16];
+const UNSIGNED_DRAINS: u32 = 32;
 
 pub struct Blobs {
     dir: PathBuf,
@@ -180,6 +184,20 @@ impl Blobs {
     /// and `UPLOADS`; without one it is answered at once (and the connection closed under the body).
     pub fn draining(&self, user: UserId) -> Option<Place> {
         take_place(&self.draining, user, UPLOADS_PER_USER, Some(UPLOADS))
+    }
+
+    /// A refusal before any signature (an upload's that does not hold, a ticket that opens nothing) answered after
+    /// its body: read up to its announced length (at most a blob's) within `UPLOAD_TIME`, as `drained`. Unsigned, so
+    /// within a budget of their own (`UNSIGNED_DRAINS`, out of all `UPLOADS`); past it the answer goes at once.
+    pub(crate) async fn after_refusal(&self, announced: Option<u64>, body: axum::body::Body) {
+        let most = limits::MAX_BLOB_LEN as u64;
+        let size = announced.unwrap_or(most).min(most);
+        if size == 0 {
+            return;
+        }
+        if let Some(_place) = take_place(&self.draining, UNSIGNED, UNSIGNED_DRAINS, Some(UPLOADS)) {
+            drained(body, size).await;
+        }
     }
 
     /// A blob's file: in one of 256 directories, named with when it was stored, so uploads under one id never meet.
@@ -451,25 +469,38 @@ pub(crate) async fn put_blob(
     use futures_util::StreamExt;
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
-    let id: BlobId = path_id(&id)?;
-    let size: u64 = header(&headers, CONTENT_LENGTH)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| refuse(StatusCode::LENGTH_REQUIRED))?;
-    if size > limits::MAX_BLOB_LEN as u64 {
-        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
+    let announced: Option<u64> = header(&headers, CONTENT_LENGTH).and_then(|v| v.parse().ok());
+    let checked: Res<_> = async {
+        let id: BlobId = path_id(&id)?;
+        let size = announced.ok_or_else(|| refuse(StatusCode::LENGTH_REQUIRED))?;
+        if size > limits::MAX_BLOB_LEN as u64 {
+            return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        // A ChaCha20-Poly1305 ciphertext has its 16-byte tag at least.
+        if size < 16 {
+            return Err(bad());
+        }
+        // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
+        // Bounded before the signature as always (an unsigned request out of bounds is 400, not 401), by the app the
+        // request names; then again by the signer's app (below): the app a request names may be none (`yo`).
+        let named = hub.request_app(&headers)?;
+        let most =
+            if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
+        let fetches: u32 = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
+        let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
+        let device = hub.blocking(move |hub| hub.authenticate_hash(&method, &uri, &headers, &body_hash)).await??;
+        Ok((id, size, fetches, body_hash, device))
     }
-    // A ChaCha20-Poly1305 ciphertext has its 16-byte tag at least.
-    if size < 16 {
-        return Err(bad());
-    }
-    // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
-    // Bounded before the signature as always (an unsigned request out of bounds is 400, not 401), by the app the
-    // request names; then again by the signer's app (below): the app a request names may be none (`yo`).
-    let named = hub.request_app(&headers)?;
-    let most = if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
-    let fetches: u32 = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
-    let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
-    let device = hub.blocking(move |hub| hub.authenticate_hash(&method, &uri, &headers, &body_hash)).await??;
+    .await;
+    // Refused before the signature holds (no length, too large, out of bounds, not signed by a device): answered
+    // after the body as well (`Blobs::after_refusal`), else the proxy in front answers 502 in place of it.
+    let (id, size, fetches, body_hash, device) = match checked {
+        Ok(checked) => checked,
+        Err(refusal) => {
+            hub.blobs.after_refusal(announced, body).await;
+            return Err(refusal);
+        }
+    };
     // Signed: from here a refusal takes the rest of the body first (`drained`). Answered while the body still came,
     // the connection was closed under it, and Cloudflare's tunnel answered 502 in its place: the app never saw its 409
     // ("there already", after a lost answer) and sent the same upload again, and again.
