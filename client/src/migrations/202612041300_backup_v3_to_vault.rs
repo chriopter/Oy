@@ -166,12 +166,14 @@ impl<C: AppContent> Client<C> {
             self.state.vault_migrating = None;
             self.persist()?;
         }
-        self.offer_mailbox()?;
-        // A vault made again that a sibling made first: the one before is still held until the new key comes.
-        match self.state.vault.is_some() {
-            true => Ok(Migrated::Done),
-            false => Ok(Migrated::Waiting),
+        // A vault made again given up (the hub has one again: a sibling's, or the one before): the one held stays, as
+        // at any start (its keychain door handed out while due); a sibling's lists this device without a mailbox, and
+        // its next `vault_sync` offers one.
+        if self.state.vault.is_some() {
+            return self.migrate_to_vault(None);
         }
+        self.offer_mailbox()?;
+        Ok(Migrated::Waiting)
     }
 
     /// A new migration's secrets: the identity, the vault key, the keychain door's secret, the recovery key's door.
@@ -219,8 +221,8 @@ impl<C: AppContent> Client<C> {
         // it from the migration on. Not read (no connection): the next sync tries again.
         self.state.storage_fetched = false;
         self.sync_storage_quietly()?;
-        if !self.state.storage_fetched {
-            return Ok(());
+        if !self.state.storage_fetched || self.state.storage_locked {
+            return Ok(()); // not read, or not opened (under a key this device lacks): nothing is made again
         }
         let keychain: [u8; 32] = identity::random();
         let mut contents = held.contents.clone();
@@ -236,8 +238,8 @@ impl<C: AppContent> Client<C> {
         let serial = self.state.roster_serial.max(held.serial).saturating_add(REMADE_SERIAL_GAP);
         let held = Held { key: identity::random(), serial, contents, admitting: Vec::new() };
         let roster = self.state.roster_devices.clone();
+        // A keychain door still handed out (`keychain_door_due`) stays until the vault made again replaces it.
         self.state.vault_migrating = Some(Migrating { held, keychain, roster });
-        self.state.keychain_door_due = None;
         let _ = self.mailbox_key();
         self.persist()?;
         self.note("vault: the hub has none, made again with the next migration".to_owned());
@@ -334,6 +336,11 @@ impl<C: AppContent> Client<C> {
         let mut held = migrating.held.clone();
         if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
             return Err(Error::Protocol("vault"));
+        }
+        // A vault made again: the storage key before stays until the storage is written under the new one (a sibling
+        // may have written it under the old key since it was read).
+        if let Some(before) = self.state.vault.as_ref().filter(|_| !migrating.roster.is_empty()) {
+            self.state.storage_key_before = Some(seal::storage_key(&before.key));
         }
         self.set_hub_password()?;
         held.serial = opened.serial;

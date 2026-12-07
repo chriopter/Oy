@@ -402,15 +402,17 @@ impl<C: AppContent> Client<C> {
                 self.state.storage_dirty = true;
             }
         }
-        let theirs = match (open(&self.state.account_secret, &user, sealed), self.state.legacy_storage_key) {
-            (Ok(theirs), _) => theirs,
-            // Sealed under the migrated Ed25519 seed's key: taken in, and written under the current key next time.
-            (Err(error), Some(legacy)) => {
-                let theirs = open_under(&legacy, &user, sealed).map_err(|_| error)?;
+        let theirs = match open(&self.state.account_secret, &user, sealed) {
+            Ok(theirs) => theirs,
+            // Sealed under a key of before (the migrated Ed25519 seed's, the vault's before one made again): taken
+            // in, and written under the current key next time.
+            Err(error) => {
+                let before = [self.state.legacy_storage_key, self.state.storage_key_before];
+                let theirs =
+                    before.iter().flatten().find_map(|key| open_under(key, &user, sealed).ok()).ok_or(error)?;
                 self.state.storage_dirty = true;
                 theirs
             }
-            (Err(error), None) => return Err(error),
         };
         self.take_opened(version, theirs)
     }
@@ -515,8 +517,9 @@ impl<C: AppContent> Client<C> {
                     self.state.storage.version = next.version;
                     self.state.storage_dirty = false;
                     self.state.storage_saved_at = crate::wall_ms();
-                    // Under this key now: the one of before opens nothing more.
+                    // Under this key now: the ones of before open nothing more.
                     self.state.legacy_storage_key = None;
+                    self.state.storage_key_before = None;
                     self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
                     self.persist()?;
                 }
