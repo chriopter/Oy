@@ -35,20 +35,21 @@ class ProblemTests(unittest.TestCase):
         self.assertEqual((row["builds"], sum(row["hours_24h"])), ([], 0))
 
     def test_what_is_no_fault_of_the_app_is_expected_whichever_build_sent_it(self):
-        expected = lambda payload, kind="error": users.expected_report(kind, payload)
-        # Network, proxy, a hub's "later", a locked phone, iOS taking the time back: expected.
+        expected = lambda payload, kind="error", apps=(): users.expected_report(kind, payload, apps)
+        # Network, the proxy in front, a locked phone, iOS taking the time back: expected.
         self.assertTrue(expected({"domain": "NSURLErrorDomain", "code": "-1001"}))
         self.assertTrue(expected({"domain": "HTTP", "code": "502", "place": "Hub.swift:273 PUT v1/blobs"}))
-        self.assertTrue(expected({"domain": "HTTP", "code": "503", "place": "POST v1/lookup"}))
         self.assertTrue(expected({"domain": "YoCore.YoError", "code": "Save/TurnEnded"}))
         self.assertTrue(expected({"domain": "Keychain", "code": "-25308"}))
         # A delivery refused for its key: expected; a 403 elsewhere stays a problem.
         self.assertTrue(expected({"domain": "HTTP", "code": "403", "place": "Hub.swift:273 HubTransport.request POST v1/inbox"}))
         self.assertFalse(expected({"domain": "HTTP", "code": "403", "place": "Hub.swift:273 HubTransport.request GET v1/vault"}))
-        # A broken TLS handshake from a build before 26 Nov: expected; since then only a refused certificate comes.
-        self.assertTrue(expected({"domain": "NSURLErrorDomain", "code": "-1200", "app": "ios/202611251500"}))
-        self.assertFalse(expected({"domain": "NSURLErrorDomain", "code": "-1200", "app": "ios/202612061715"}))
-        self.assertFalse(expected({"domain": "NSURLErrorDomain", "code": "-1200"}))
+        # What only the app can tell apart stays a problem here: a hub's 503, 410, 426, a socket's or file's failure,
+        # a group the app thinks it is in, a push to the wrong topic.
+        for domain, code in [("HTTP", "503"), ("HTTP", "410"), ("HTTP", "426"), ("NSPOSIXErrorDomain", "28"),
+                             ("NSCocoaErrorDomain", "513"), ("YoCore.YoError", "Protocol/protocol: not in this group"),
+                             ("push", "400 DeviceTokenNotForTopic")]:
+            self.assertFalse(expected({"domain": domain, "code": code, "place": "Media.swift:37 write"}), (domain, code))
         # Problems stay problems; a crash is never expected by a rule.
         self.assertFalse(expected({"domain": "HTTP", "code": "500"}))
         self.assertFalse(expected({"domain": "YoCore.YoError", "code": "State"}))
@@ -56,21 +57,35 @@ class ProblemTests(unittest.TestCase):
         self.assertFalse(expected({"domain": "HTTP", "code": "502"}, "crash"))
         self.assertTrue(expected({"severity": "expected", "domain": "Anything"}))
 
+    def test_a_tls_failure_is_expected_only_from_builds_that_reported_every_one(self):
+        tls = {"domain": "NSURLErrorDomain", "code": "-1200", "app": "ios/202611251500"}
+        expected = lambda apps=(), payload=tls: users.expected_report("error", payload, apps)
+        self.assertTrue(expected())
+        self.assertTrue(expected(["ios/202611251500", "ios/1"]), "a dev build's short number is older too")
+        self.assertFalse(expected(["ios/202611251500", "ios/202612061715"]), "one newer build: a refused certificate")
+        self.assertFalse(expected(["ios/202611261400"]), "the cut-off build reports only refusals")
+        self.assertFalse(expected(["android/202611200000"]), "another platform: not by this rule")
+        self.assertFalse(expected(payload={"domain": "NSURLErrorDomain", "code": "-1200"}), "no build known")
+
     def test_rows_and_the_open_count_leave_the_expected_out(self):
         db = sqlite3.connect(":memory:")
         now = int(time.time() * 1000)
         db.executescript("""
         CREATE TABLE diag (id INTEGER PRIMARY KEY, kind TEXT, signature TEXT, count INTEGER, first_seen INTEGER,
             last_seen INTEGER, app TEXT, os TEXT, model TEXT, payload TEXT, done INTEGER, done_builds TEXT, done_at INTEGER);
+        CREATE TABLE diag_build (diagnostic_id INTEGER, app TEXT, count INTEGER, last_seen INTEGER);
+        INSERT INTO diag_build VALUES (3, 'ios/202612061715', 1, 1), (3, 'ios/202611251500', 1, 2);
         """)
         db.executemany("INSERT INTO diag VALUES (?, 'error', ?, 1, ?, ?, 'ios/202611251500', '', '', ?, 0, NULL, NULL)", [
             (1, "a", now - 1000, now, '{"domain":"HTTP","code":"502","place":"PUT v1/blobs","app":"ios/202611251500"}'),
             (2, "b", now - 1000, now, '{"domain":"YoCore.YoError","code":"State","place":"StatusPage.swift body"}'),
+            # The last report from an old build, an earlier one from a new build: a refused certificate, open.
+            (3, "c", now - 1000, now, '{"domain":"NSURLErrorDomain","code":"-1200","app":"ios/202611251500"}'),
         ])
         users.prepare_stats(db)
         rows = {r["id"]: r for r in users.diagnostics(db)}
-        self.assertEqual((rows[1]["expected"], rows[2]["expected"]), (True, False))
-        self.assertEqual(users.open_problems(db, now)["hours"][-1], 1, "only the State group is open")
+        self.assertEqual((rows[1]["expected"], rows[2]["expected"], rows[3]["expected"]), (True, False, False))
+        self.assertEqual(users.open_problems(db, now)["hours"][-1], 2, "the State and the TLS group are open")
 
     def test_the_page_keeps_a_group_the_rules_expect_under_expected(self):
         import json
