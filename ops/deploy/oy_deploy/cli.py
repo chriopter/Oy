@@ -274,9 +274,9 @@ def cmd_admin(s: config.Settings, a) -> int:
             try:  # one read of each environment's service seed; only the derived key goes to the nodes
                 for e in envs:
                     if e.stats_port:
-                        key, before = stats_key.keys(stats_key.seed(e.s.service_seed_command), e.s.admin)
+                        key, second = stats_key.keys(stats_key.seed(e.s.service_seed_command), e.s.admin)
                         secrets[steps.stats_key_secret(e)] = key
-                        secrets[steps.stats_key_before_secret(e)] = before
+                        secrets[steps.stats_key_next_secret(e)] = second
             except stats_key.Failed as e:
                 raise SystemExit(f"oy-deploy admin --stats-key: {e}") from None
         runner = run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout)

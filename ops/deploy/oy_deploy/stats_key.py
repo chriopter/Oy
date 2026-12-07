@@ -4,9 +4,10 @@ here from the service seed as `oy service-keys stats-read` does, HKDF-SHA256(see
 manager), is held in memory only, never written and never sent; only the key goes to the nodes. A new version
 ([admin] stats_key_version) rotates it.
 
-The key of before (Oy v0.6.0 to v0.6.2: info "oy service key stats read vN") is written beside it, a file of its own,
-while `[admin] stats_key_before` is on: the nodes of this release accept both and the admin page tries the new one
-first; a reader of before still finds one key in its file. Turned off (or removed), that file is written empty.
+The change from the key of before (Oy v0.6.0 to v0.6.2: info "oy service key stats read vN") goes in two steps. With
+`[admin] stats_key_before` on, the key file keeps the key of before and the new one goes into a second file
+(stats-read-next.key): every reader of this release accepts both, a reader of before still finds the key it knows,
+so the programs are updated in any order. Then off (or removed): the new key in the key file, the second one empty.
 """
 
 import hashlib
@@ -44,9 +45,12 @@ def derive_before(seed: bytes, version: int) -> str:
 
 
 def keys(seed: bytes, admin: dict) -> tuple[str, str]:
-    """The two files' texts: the key in use, and (with [admin] stats_key_before) the one of before, else empty."""
+    """The two files' texts: the key in use and the second one accepted beside it. With [admin] stats_key_before (the
+    first step of the change) the key of before stays in use and the new one is the second; else the new one alone."""
     v = version(admin)
-    return derive(seed, v) + "\n", (derive_before(seed, v) + "\n") if before(admin) else "\n"
+    if before(admin):
+        return derive_before(seed, v) + "\n", derive(seed, v) + "\n"
+    return derive(seed, v) + "\n", "\n"
 
 
 def seed(command: list) -> bytes:

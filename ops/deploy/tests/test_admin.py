@@ -307,7 +307,8 @@ def test_the_read_key_derived_as_oy_service_keys_does():
     assert stats_key.derive(seed, 1) == NEW_V1 and stats_key.derive_before(seed, 1) == BEFORE_V1
     assert stats_key.derive(seed, 2) != stats_key.derive(seed, 1)
     assert stats_key.keys(seed, {}) == (NEW_V1 + "\n", "\n")
-    assert stats_key.keys(seed, {"stats_key_before": True}) == (NEW_V1 + "\n", BEFORE_V1 + "\n")
+    # First step of the change: the key of before stays in use, the new one is accepted beside it.
+    assert stats_key.keys(seed, {"stats_key_before": True}) == (BEFORE_V1 + "\n", NEW_V1 + "\n")
     import pytest
     for bad in (b"x" * 31, b""):
         with pytest.raises(stats_key.Failed):
@@ -335,25 +336,25 @@ def test_the_read_key_on_every_member_root_only_handed_to_node_stats_and_the_pag
     e = envs(tmp_path)
     hub1, hub4 = e[0].s.nodes
     # Checked by default (refused without), written with --stats-key from the operator's secret; yo-dev has no stats.
-    checks = [st for st in steps.admin_plan(e) if st.title.startswith("read key")]
+    checks = [st for st in steps.admin_plan(e) if "read key" in st.title]
     assert [(st.title, st.node.id) for st in checks] == [("read key of yo there", "hub-1"), ("read key of yo there", "hub-4")]
     assert "/etc/oy/stats-read.key" in checks[0].script and "--stats-key" in checks[0].script
     # The file of before made empty where it is missing (the units load it), never over one there.
-    assert "[ -e /etc/oy/stats-read-before.key ] || install -m 0600 -o root -g root /dev/null" in checks[0].script
+    assert "[ -e /etc/oy/stats-read-next.key ] || install -m 0600 -o root -g root /dev/null" in checks[0].script
     plan = steps.admin_plan(e, None, True)
-    writes = [st for st in plan if st.title.startswith("read key")]
+    writes = [st for st in plan if "read key" in st.title]
     assert [(st.node.id, st.stdin) for st in writes] == [
-        ("hub-1", ("secret", "stats-read-yo")), ("hub-1", ("secret", "stats-read-yo-before")),
-        ("hub-4", ("secret", "stats-read-yo")), ("hub-4", ("secret", "stats-read-yo-before"))]
+        ("hub-1", ("secret", "stats-read-yo")), ("hub-1", ("secret", "stats-read-yo-next")),
+        ("hub-4", ("secret", "stats-read-yo")), ("hub-4", ("secret", "stats-read-yo-next"))]
     assert writes[2].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read.key"
-    assert writes[3].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read-before.key"
+    assert writes[3].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read-next.key"
     assert plan.index(writes[-1]) < next(i for i, st in enumerate(plan) if st.title == "start, check")
     unit = steps.node_stats_unit(hub4, e[0], e[0].members())
     assert "LoadCredential=stats-read:/etc/yo/stats-read.key\n" in unit and "OY_LIVE_SOCKET=/run/oy/live.sock" in unit
-    assert "LoadCredential=stats-read-before:/etc/yo/stats-read-before.key\n" in unit
+    assert "LoadCredential=stats-read-next:/etc/yo/stats-read-next.key\n" in unit
     page = steps.admin_dropins(e)["yo-admin.service"]
     assert "LoadCredential=stats-read-yo:/etc/oy/stats-read.key\n" in page and "stats-read-yo-dev" not in page
-    assert "LoadCredential=stats-read-yo-before:/etc/oy/stats-read-before.key\n" in page
+    assert "LoadCredential=stats-read-yo-next:/etc/oy/stats-read-next.key\n" in page
     hub = config.unit(hub4)
     assert "RuntimeDirectory=oy\n" in hub and "Environment=YO_LIVE_SOCKET=/run/oy/live.sock" in hub
 
@@ -370,11 +371,11 @@ def test_the_cli_derives_the_key_once_per_environment_and_only_with_the_flag(tmp
             ran.append(dict(secrets or {}))
 
         def run(self, plan):
-            ran.append([st.title for st in plan if st.title.startswith("read key")])
+            ran.append([st.title for st in plan if "read key" in st.title])
     args = ["--config", str(tmp_path / "yo.toml"), "admin", "hub-1", "--with", str(tmp_path / "yo-dev.toml")]
     with patch("oy_deploy.run.Runner", Runner):
         assert cli.main(args + ["--stats-key"]) == 0
         assert cli.main(args) == 0
-    secrets = {"stats-read-yo": NEW_V1 + "\n", "stats-read-yo-before": "\n"}
-    written = ["read key of yo", "read key of before of yo"] * 2
+    secrets = {"stats-read-yo": NEW_V1 + "\n", "stats-read-yo-next": "\n"}
+    written = ["read key of yo", "second read key of yo"] * 2
     assert ran == [secrets, written, {}, ["read key of yo there", "read key of yo there"]]

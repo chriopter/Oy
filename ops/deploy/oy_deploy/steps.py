@@ -875,7 +875,7 @@ def admin_dropins(envs: list[Env]) -> dict[str, str]:
         # Each environment's read key for its nodes' oy-node-stats, as a credential (the file is root's alone).
         "yo-admin.service": config + f"EnvironmentFile={n.etc}/{ADMIN_TOKENS}\n" + "".join(
             f"LoadCredential={stats_key_secret(e)}:{e.n.etc}/{STATS_KEY}\n"
-            f"LoadCredential={stats_key_before_secret(e)}:{e.n.etc}/{STATS_KEY_BEFORE}\n" for e in envs if e.stats_port),
+            f"LoadCredential={stats_key_next_secret(e)}:{e.n.etc}/{STATS_KEY_NEXT}\n" for e in envs if e.stats_port),
         "yo-admin-users.service": config + f"""User={n.run_as or "root"}
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
 ReadWritePaths={" ".join(f"-{e.n.data}/murmur" for e in envs)}
@@ -973,29 +973,29 @@ def stats_key_secret(e: Env) -> str:
     return f"stats-read-{e.name}"
 
 
-def stats_key_before_secret(e: Env) -> str:
-    return f"stats-read-{e.name}-before"
+def stats_key_next_secret(e: Env) -> str:
+    return f"stats-read-{e.name}-next"
 
 
 def stats_key_plan(e: Env, members: list[Node], derive: bool) -> list[Step]:
     """oy-node-stats' read key on every member: with `derive` (--stats-key) written from the operator's secret (the
-    service seed's, stats_key.py), root 0600, and beside it the key of before during a change (STATS_KEY_BEFORE, empty
-    otherwise: its own file, so a reader of before still finds one key in the first); else only checked there,
+    service seed's, stats_key.py), root 0600, and beside it the second key accepted during a change (STATS_KEY_NEXT,
+    empty otherwise: its own file, so a reader of before still finds one key in the first); else only checked there,
     refused without (the file of before made empty where it is missing: the units load it)."""
     out = []
     for m in members:
-        path, before = f"{m.etc}/{STATS_KEY}", f"{m.etc}/{STATS_KEY_BEFORE}"
+        path, second = f"{m.etc}/{STATS_KEY}", f"{m.etc}/{STATS_KEY_NEXT}"
         if derive:
             out.append(Step("node stats", f"read key of {e.name}", m, put(path, "0600", "root"),
                             stdin=("secret", stats_key_secret(e))))
-            out.append(Step("node stats", f"read key of before of {e.name}", m, put(before, "0600", "root"),
-                            stdin=("secret", stats_key_before_secret(e))))
+            out.append(Step("node stats", f"second read key of {e.name}", m, put(second, "0600", "root"),
+                            stdin=("secret", stats_key_next_secret(e))))
         else:
             refused = (f"refused: no {path} (oy-node-stats' read key): run oy-deploy admin with --stats-key once "
                        "(reads the service seed)")
             out.append(Step("node stats", f"read key of {e.name} there", m,
                             f"[ -s {q(path)} ] || {{ echo {q(refused)} >&2; exit 1; }}\n"
-                            f"[ -e {q(before)} ] || install -m 0600 -o root -g root /dev/null {q(before)}\n"))
+                            f"[ -e {q(second)} ] || install -m 0600 -o root -g root /dev/null {q(second)}\n"))
     return out
 
 
@@ -1119,8 +1119,8 @@ NODE_STATS_DIR = "/run/oy-node-stats"  # one directory per environment below it
 # oy-node-stats' read key (stats_key.py) on every member, root 0600 in the service's etc; systemd hands it to
 # oy-node-stats and to the admin page as a credential, so neither the hub nor any other user reads it.
 STATS_KEY = "stats-read.key"
-# Beside it, during a change of the key ([admin] stats_key_before): the key of before, accepted too; empty otherwise.
-STATS_KEY_BEFORE = "stats-read-before.key"
+# Beside it, during a change of the key ([admin] stats_key_before): the new key, accepted too; empty otherwise.
+STATS_KEY_NEXT = "stats-read-next.key"
 
 
 def mesh_host(n: Node) -> str:
@@ -1152,7 +1152,7 @@ Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmu
 Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}" "OY_PROBE_URL={probe_url(e.s)}"
 Environment=OY_LIVE_SOCKET={live_socket(n)}
 LoadCredential=stats-read:{n.etc}/{STATS_KEY}
-LoadCredential=stats-read-before:{n.etc}/{STATS_KEY_BEFORE}
+LoadCredential=stats-read-next:{n.etc}/{STATS_KEY_NEXT}
 RuntimeDirectory=oy-node-stats/{e.name}
 RuntimeDirectoryMode=0755
 StateDirectory=oy-node-stats/{e.name}

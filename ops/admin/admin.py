@@ -679,10 +679,10 @@ LIVE_AGAIN = 10
 
 def stats_key(hub: str) -> list[str]:
     """The environment's read keys for its nodes' oy-node-stats: the systemd credential stats-read-NAME, the key in
-    use, then during a change of the key stats-read-NAME-before, the one of before (oy-deploy's [admin]
-    stats_key_before; empty otherwise); [] without."""
+    use, then during a change of the key stats-read-NAME-next, the other one (oy-deploy's [admin] stats_key_before;
+    empty otherwise); [] without."""
     keys = []
-    for name in (f"stats-read-{hub}", f"stats-read-{hub}-before"):
+    for name in (f"stats-read-{hub}", f"stats-read-{hub}-next"):
         try:
             with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), name)) as f:
                 keys += [line.strip() for line in f.read().splitlines() if line.strip()]
@@ -692,8 +692,8 @@ def stats_key(hub: str) -> list[str]:
 
 
 def stats_open(addr: str, path: str, keys: list[str], timeout: float):
-    """GET `path` from a member's oy-node-stats with the key in use; a member still on the key of before (401: not yet
-    restarted with the new one) is asked again with that one."""
+    """GET `path` from a member's oy-node-stats with the key in use; a member that has only the other key (401: not yet
+    restarted with both) is asked again with that one."""
     keys = [keys] if isinstance(keys, str) else (keys or [""])
     for i, key in enumerate(keys):
         try:

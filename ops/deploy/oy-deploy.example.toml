@@ -94,7 +94,7 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # formerly = "live"                 # its name in the admin before environments (keeps its history and done marks)
 # node_stats_port = 8081            # oy-node-stats on every member, its socket open to the admin's server only
 # stats_key_version = 1             # oy-node-stats' read key (--stats-key); a new version rotates it
-# stats_key_before = true           # during the change to oy/stats-read/vN: the key of before accepted too, then off
+# stats_key_before = true           # first step of the change to oy/stats-read/vN (OPERATING.md), then off
 # tunnel_unit = "cloudflared.service"   # the admin server's own (from the first environment only)
 # reboot_timer = ""                 # a timer whose next run the Updates card shows
 # bot_apps = { chatbot = "Bot", cli = "CLI" }   # app platforms that are bots: counted apart, never users
