@@ -157,7 +157,7 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert f"/opt/oy-services.d/{HEAD}.new/COMMIT" in script and HEAD in script
     assert "mv -Tf /opt/oy-services.next /opt/oy-services" in script
     assert script.index("COMMIT") < script.index("mv -Tf"), "COMMIT is there before the switch"
-    assert 'prev=$(readlink /opt/oy-services || true)' in script and "ls -1dt" not in script
+    assert 'cur=$(readlink /opt/oy-services || true)' in script and "ls -1dt" not in script
     users = by_title["service user"].script
     assert "id -u oy-svc" in users and "useradd --system --user-group" in users, "one runner user"
     units = by_title["service units"].script
@@ -275,12 +275,12 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before(tmp_path, monkeyp
             data = b"" if step.stdin is None else (step.stdin[1].encode() if step.stdin[0] == "text" else tar_of("ping/run"))
             subprocess.run(["bash", "-c", "set -eu\n" + script], input=data, check=True, capture_output=True)
 
-    for head in ("a" * 40, "b" * 40, "c" * 40):
+    for head in ("a" * 40, "b" * 40, "c" * 40, "c" * 40):
         deploy(head)
     current = root / "opt" / "oy-services"
     assert current.is_symlink() and (current / "COMMIT").read_text() == "c" * 40 + "\n"
-    releases = sorted(p.name for p in (root / "opt" / "oy-services.d").iterdir())
-    assert releases == ["b" * 40, "c" * 40], "the one before stays, older ones go"
+    releases = sorted(p.name for p in (root / "opt" / "oy-services.d").iterdir() if not p.name.startswith("."))
+    assert releases == ["b" * 40, "c" * 40], "the one before stays, also when the same is pushed again"
     assert tomllib.loads((etc / "services.toml").read_text())["commit"] == "c" * 40
 
 
@@ -383,19 +383,21 @@ def test_an_executor_release_switches_in_one_rename_and_a_bad_one_changes_nothin
         return subprocess.run(["bash", "-c", "set -eu\n" + script], input=body, capture_output=True)
 
     deploy("v1", b"one\n")
-    assert sorted(p.name.split("-")[0] for p in releases.iterdir()) == ["before", "v1"], "the plain file is kept"
+    assert sorted(p.name.split("-")[0] for p in releases.iterdir() if not p.name.startswith(".")) == ["before", "v1"]
     deploy("v2", b"two\n")
     assert deploy("v3", b"three\n").returncode == 0
+    assert deploy("v3", b"three\n").returncode == 0, "the same release again (a push of a new checkout)"
     assert link.is_symlink() and link.read_bytes() == b"three\n"
     assert link.resolve().name == "v3-" + hashlib.sha256(b"three\n").hexdigest()[:12]
     assert link.resolve().stat().st_mode & 0o777 == 0o755
-    assert sorted(p.name.split("-")[0] for p in releases.iterdir()) == ["v2", "v3"], "this one and the one before"
+    kept = lambda: sorted(p.name.split("-")[0] for p in releases.iterdir() if not p.name.startswith("."))
+    assert kept() == ["v2", "v3"], "this one and the one before, also after the same one again"
 
     # A body that is not the pinned one: refused on the node, nothing switched, nothing left behind.
     r = deploy("v4", b"something else\n", "0" * 64)
     assert r.returncode != 0 and b"refused: checksum" in r.stderr
     assert link.read_bytes() == b"three\n"
-    assert sorted(p.name.split("-")[0] for p in releases.iterdir()) == ["v2", "v3"]
+    assert kept() == ["v2", "v3"]
 
 
 def test_services_push_dry_run_goes_node_by_node(tmp_path, monkeypatch, capsys):

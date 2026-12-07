@@ -228,13 +228,7 @@ def service_files(s: Settings, n: Node) -> list[Step]:
              f"  mv {q(release + '.new')} {q(release)}\n"
              f"fi\n"
              # The release before: what the link names now, or a directory there from before releases, moved aside.
-             f"if [ -d {q(dest)} ] && [ ! -L {q(dest)} ]; then\n"
-             f"  rm -rf {q(releases + '/before')}\n"
-             f"  mv {q(dest)} {q(releases + '/before')}\n"
-             f"  prev={q(releases + '/before')}\n"
-             f"else\n"
-             f"  prev=$(readlink {q(dest)} || true)\n"
-             f"fi\n"
+             + keep_previous(dest, releases, release) +
              f"ln -sfn {q(release)} {q(dest + '.next')}\n"
              f"mv -Tf {q(dest + '.next')} {q(dest)}\n"
              # This release and the one before stay; every other goes.
@@ -293,18 +287,31 @@ def executor_files(e: Executor, n: Node) -> list[Step]:
                  f'echo "{e.sha256}  {new}" | sha256sum -c --quiet - || '
                  f'{{ rm -f {q(new)}; echo "refused: checksum" >&2; exit 1; }}\n'
                  f"mv -f {q(new)} {q(file)}\n"
-                 f"if [ -e {q(dest)} ] && [ ! -L {q(dest)} ]; then\n"
-                 f"  mv -f {q(dest)} {q(releases + '/before')}\n"
-                 f"  prev={q(releases + '/before')}\n"
-                 f"else\n"
-                 f"  prev=$(readlink {q(dest)} || true)\n"
-                 f"fi\n"
+                 + keep_previous(dest, releases, file) +
                  f"ln -sfn {q(file)} {q(dest + '.next')}\n"
                  f"mv -Tf {q(dest + '.next')} {q(dest)}\n"
                  f"for f in {q(releases)}/*; do\n"
                  f"  [ \"$f\" = {q(file)} ] || [ \"$f\" = \"$prev\" ] || rm -f \"$f\"\n"
                  f"done\n",
                  stdin=("url", (e.source, e.sha256)))]
+
+
+def keep_previous(dest: str, releases: str, new: str) -> str:
+    """Shell: `$prev`, the release to keep beside `new` (for a step back), recorded in RELEASES/.prev: what `dest`
+    names now, or a plain file or directory there from before releases (moved aside as `before`); the same release
+    pushed again keeps the one recorded."""
+    rec = q(releases + "/.prev")
+    return (f"cur=$(readlink {q(dest)} || true)\n"
+            f"if [ -e {q(dest)} ] && [ ! -L {q(dest)} ]; then\n"
+            f"  rm -rf {q(releases + '/before')}\n"
+            f"  mv {q(dest)} {q(releases + '/before')}\n"
+            f"  prev={q(releases + '/before')}\n"
+            f"elif [ \"$cur\" = {q(new)} ]; then\n"
+            f"  prev=$(cat {rec} 2>/dev/null || true)\n"
+            f"else\n"
+            f"  prev=$cur\n"
+            f"fi\n"
+            f"printf '%s\\n' \"$prev\" > {rec}.new && mv -f {rec}.new {rec}\n")
 
 
 def units_rule(user: str) -> str:
