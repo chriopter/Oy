@@ -141,7 +141,7 @@ def status() -> dict:
     if run.returncode:
         raise OSError(run.stderr.strip()[:200] or f"oy status: exit {run.returncode}")
     s = json.loads(run.stdout)
-    return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms", "serving")}
+    return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms", "serving", "verify_warnings", "verify")}
 
 
 def holding(data: str = DATA) -> dict:

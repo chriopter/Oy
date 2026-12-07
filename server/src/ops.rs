@@ -712,8 +712,9 @@ impl Admin {
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),
             "serving": serving.serving, "stale_reason": serving.stale_reason, "seats": seats, "tables": tables,
             "read_barrier_failed": barrier, "upgrade": upgrade,
-            // Members' words that did not check and were taken, as `[cluster] verify = "warn"` asks: 0 before `enforce`.
+            // Members' words that did not check (Murmur's `[cluster] verify`): taken with "warn", refused with "enforce".
             "verify_warnings": node.verify_warnings(),
+            "verify": if node.verify_enforced() { "enforce" } else { "warn" },
             "pending_parity_copies": pending,
             "media": {"starts_in": 0, "done": media - distributing, "total": media},
             "apps": apps_status(hub)

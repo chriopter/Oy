@@ -1514,6 +1514,8 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .diag-title::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: #f39c45; }
 .diag-title[data-status="Done"]::before { background: var(--muted); }
 .diag-title[data-status="Bad"]::before { background: var(--bad); }
+.diag-title[data-status="Warn"]::before { background: var(--warn); }
+.ops-item.warn-item { border-color: var(--warn); }
 .ops-item { border-color: var(--bad); grid-template-columns: minmax(0, 1fr) auto; }
 .ops-item .diag-title { flex-wrap: wrap; gap: 2px 8px; }
 .ops-item .diag-title b { white-space: nowrap; }
