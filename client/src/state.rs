@@ -398,6 +398,10 @@ pub struct State<C> {
     pub storage_fetched: bool,
     /// The storage key from a migrated Ed25519 seed (spec 4.3): opens the old storage until it is written anew.
     pub legacy_storage_key: Option<[u8; 32]>,
+    /// The storage key of the vault before one made again (`remake_vault`): opens a storage a sibling wrote under it
+    /// meanwhile, until this device has written it under the new key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_key_before: Option<[u8; 32]>,
     /// The hub's storage did not open here: kept as it is at the hub, never written over.
     #[serde(default)]
     pub storage_locked: bool,
@@ -516,6 +520,7 @@ impl<C> Drop for State<C> {
         self.account_secret.zeroize();
         self.auth_secret.zeroize();
         self.legacy_storage_key.zeroize();
+        self.storage_key_before.zeroize();
         self.mailbox_seed.zeroize();
         self.hub_password.zeroize();
         self.keychain_door_due.zeroize();

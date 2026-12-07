@@ -1196,6 +1196,12 @@ fn a_reset_vault_is_made_again_with_the_same_identity() {
     // hands out its keychain door. Its devices are the last roster's: one the hub adds to the lookup now is not taken in.
     a.vault_sync().unwrap();
     assert_eq!(a.vault_key_for_tests(), old_key, "still the vault before (its storage key, its roster)");
+    // Meanwhile the sibling writes the storage under the key before: a takes it in when it writes under the new one.
+    let ezra = register(transport.clone(), "EZRAEZRA", None, &zk);
+    sibling.set_friend(ezra.user_id(), Some("Ezra".into()), None).unwrap();
+    sibling.sync(0).unwrap();
+    let friends_before: Vec<_> = sibling.friends().into_iter().map(|f| f.user).collect();
+    assert!(friends_before.iter().any(|u| u == ezra.user_id()));
     let devices: Rewrite = Box::new(|devices| devices.push(oyip::net::api::Device { key: [0xF0; 32], id: 99 }));
     let added = Arc::new(Lying { inner: transport.clone(), user: hex_user(a.user_id()), devices, pending: vec![] });
     let mut fooled = remaking(ready(Client::restore(added, &a.saved()).unwrap(), &zk));
@@ -1235,6 +1241,40 @@ fn a_reset_vault_is_made_again_with_the_same_identity() {
     let mut friends_before = friends_before;
     friends_before.sort();
     assert_eq!(friends, friends_before, "the storage, the sibling's newer one too, under the vault made again");
+}
+
+/// The hub answers once that it has no vault (on a test network's build: a vault made again begins), then has it again:
+/// the remake is given up, the vault held stays, and its keychain door, not yet saved by the app, is handed out still.
+#[test]
+fn a_remake_given_up_keeps_the_keychain_door_handed_out() {
+    struct NoVault(Arc<dyn Transport>);
+    impl Transport for NoVault {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match (method, path) {
+                ("GET", wire::VAULT) => Ok(Response { status: 204, body: vec![] }),
+                _ => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "IVOIVOIVO", None, &zk);
+    let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("made") };
+    let key = a.vault_key_for_tests();
+    let mut withheld = ready(Client::restore(Arc::new(NoVault(transport.clone())), &a.saved()).unwrap(), &zk);
+    withheld.allow_vault_remake(true);
+    withheld.vault_sync().unwrap();
+    let mut a = ready(Client::restore(transport.clone(), &withheld.saved()).unwrap(), &zk);
+    a.allow_vault_remake(true);
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Made { keychain }, "the same door, still due");
+    assert_eq!(a.vault_key_for_tests(), key);
+    a.keychain_door_saved().unwrap();
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&keychain)).is_ok());
 }
 
 /// The hub takes a binding only for the app the account is of: one made for another app is refused.
