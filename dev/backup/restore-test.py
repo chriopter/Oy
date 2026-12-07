@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Restore a real backup into a fresh local mesh and check it.
 
-Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [--keep]
+Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [--synced-only] [--keep]
   Decrypts BACKUP.tar.zst.age into WORKDIR (0700; refused if non-empty), exports the snapshot, migrates it into a new
   first node ("hub-1") on 127.0.0.1 with a throwaway operator key, checks the migrated app.db against the snapshot
   (every restored table, row by row, every column; device activity aside),
@@ -9,6 +9,9 @@ Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [-
   nodes, and compares every joined node's app.db with hub-1 row by row on every restored table.
   Uses only the backup's key files — never oy.env, hub.toml, or push/admin/peer credentials: a test node sends no push
   and talks to no other server.
+  The off-site copy (oy-synced-*.tar.zst.age: the synced state alone, no stray.db, local.db or photos) restores the
+  same way; --synced-only makes one of a whole backup (those removed after the unpack) and checks that the new mesh
+  has every synced row and no envelope.
   Always stops the nodes and deletes WORKDIR unless --keep. Run with python3 -I.
   Prints one line per check and a JSON summary at the end; exit 1 on the first failure."""
 
@@ -212,6 +215,8 @@ def main():
     ap.add_argument("oy_bin", help="Path to the oy binary")
     ap.add_argument("workdir", help="Empty or new work directory (0700; deleted at end unless --keep)")
     ap.add_argument("--nodes", type=int, default=2, help="Number of local nodes in the test mesh (default 2)")
+    ap.add_argument("--synced-only", action="store_true",
+                    help="Restore the synced state only, as the off-site copy has it (stray.db, local.db, photos removed)")
     ap.add_argument("--keep", action="store_true", help="Keep WORKDIR after the run (holds decrypted data and keys)")
     args = ap.parse_args()
 
@@ -274,6 +279,14 @@ def main():
         snap, etc = unpacked / "snapshot", unpacked / "etc"
         check(snap.is_dir() and (snap / "app.db").is_file() and etc.is_dir(),
               "backup contains snapshot/app.db and etc/")
+        if args.synced_only:  # as oy-backup sends it off site: app.db, its manifest and marker, the etc
+            for name in ("stray.db", "local.db"):
+                (snap / name).unlink(missing_ok=True)
+            shutil.rmtree(snap / "blobs", ignore_errors=True)
+        synced_only = not (snap / "stray.db").exists() and not (snap / "local.db").exists()
+        SUMMARY["synced_only"] = synced_only
+        if synced_only:
+            check(True, "the synced state only (no stray.db, local.db or photos): no envelope comes back")
 
         step("2. snapshot counts and manifest")
         with closing(open_ro(snap / "app.db")) as snap_con:
@@ -298,6 +311,9 @@ def main():
         SUMMARY["exported"] = exported
         check((export_dir / "yo-hub.sqlite").is_file() and exported.get("accounts") == snap_counts["account"],
               f"exported: {json.dumps(exported)}")
+        if synced_only:
+            check(exported.get("synced_only") is True and exported.get("messages") == 0 and exported.get("blobs") == 0,
+                  "exported as the synced state only (no envelopes, no photos)")
 
         step("4. throwaway operator key and oy migrate into hub-1")
         op_key = workdir / "operator.key"
@@ -321,6 +337,10 @@ def main():
                 skip = DEVICE_SKIP_COLS if table == "account_device" else ()
                 ok, detail = compare_rows(snap_con, hub1_con, table, skip=skip)
                 check(ok, f"hub-1 {table} rows equal: {detail}")
+        if synced_only:
+            with closing(open_ro(n1 / "data" / "stray.db")) as stray_con:
+                waiting = stray_con.execute("SELECT (SELECT count(*) FROM message) + (SELECT count(*) FROM message_blob)")
+                check(waiting.fetchone()[0] == 0, "hub-1 has no envelope and no photo")
 
         step(f"6. start hub-1 and join {args.nodes - 1} more node(s)")
         p1, url1 = start_node(n1, etc, {})

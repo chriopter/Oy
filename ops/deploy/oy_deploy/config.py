@@ -336,10 +336,11 @@ class Backup:
     (hourly, a systemd --user timer here) copies them to `local_dir`/<node id>/, checks that each decrypts, and keeps
     `keep_hours` hourly then `keep_days` daily there. No credentials on the nodes.
 
-    offsite: a second copy off site (an rclone remote path, e.g. "r2:yo-backups/oy"), beside `remote`: each photo once
-    under <node>/blobs/ (gone from there `blob_gone_days` after it left the node), the databases without photos under
-    <node>/db/ (retention `keep_hours`/`keep_days`). Its rclone.conf comes from `offsite_conf_command` (e.g.
-    ["op", "read", "op://Vault/Item/rclone.conf"]): over SSH stdin to the node (root 0600), never on this disk."""
+    offsite: a second copy off site (an rclone remote path, e.g. "r2:yo-backups/oy"), beside `remote`: the mesh's synced
+    state only (app.db and etc; no photos, no envelopes), from the node that leads the mesh at the time, under synced/
+    (retention `keep_hours`/`keep_days`, or none with `offsite_delete = false`). Its rclone.conf comes from
+    `offsite_conf_command` (e.g. ["op", "read", "op://Vault/Item/rclone.conf"]): over SSH stdin to the node (root 0600),
+    never on this disk."""
     remote: str  # "local", or an rclone remote path (each node writes REMOTE/<node id>/)
     recipients: str  # local file: the age public key(s) the backups are encrypted to
     identity: str = ""  # local file: the operator's age private key (fetch, pull: never sent anywhere)
@@ -352,7 +353,6 @@ class Backup:
     min_free_gb: int = 20  # remote = "local": a pull stops before the local disk has less free than this
     offsite: str = ""  # an rclone remote path for the copy off site; "" for none
     offsite_conf_command: list = field(default_factory=list)  # prints the offsite's rclone.conf (a secret)
-    blob_gone_days: int = 7  # offsite: a photo is deleted there this long after it left the node
     offsite_delete: bool = True  # false under an object lock: never delete off site; the bucket's lifecycle rule expires
 
     @property
@@ -371,7 +371,6 @@ class Backup:
         extra = f"OY_BACKUP_KEEP_LOCAL={int(self.keep_server)}\n" if self.local else ""
         if self.offsite:
             extra += (f"OY_BACKUP_OFFSITE={shell_value(self.offsite)}\n"
-                      f"OY_BACKUP_BLOB_GONE_DAYS={int(self.blob_gone_days)}\n"
                       f"OY_BACKUP_OFFSITE_DELETE={1 if self.offsite_delete else 0}\n")
         return (f"# Written by oy-deploy ([backup]).\nOY_BACKUP_REMOTE={shell_value(remote)}\n"
                 f"OY_BACKUP_KEEP_HOURS={int(self.keep_hours)}\nOY_BACKUP_KEEP_DAYS={int(self.keep_days)}\n{extra}")

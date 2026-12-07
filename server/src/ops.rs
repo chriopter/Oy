@@ -91,8 +91,9 @@ pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     serde_json::from_slice::<Result<String, String>>(&reply)?.map_err(io::Error::other)
 }
 
-/// `oy report CHECK ok|fail [REASON] [--node NAME]`: a check's result into the synced `ops_report` (db/ops.rs), for
-/// every node's admin page. `node` empty: this node. The reason is shown as it is: short, printable, no secrets.
+/// `oy report CHECK ok|fail|skip [REASON] [--node NAME]`: a check's result into the synced `ops_report` (db/ops.rs),
+/// for every node's admin page. `skip` only for `offsite` (a node that does not lead the mesh does not upload). `node`
+/// empty: this node. The reason is shown as it is: short, printable, no secrets.
 async fn report(
     hub: &Hub,
     store: &crate::murmur::Store,
@@ -105,10 +106,13 @@ async fn report(
     if !crate::db::ops::CHECKS.contains(&name) {
         return Err(invalid("a check: backup, offsite, pull or restore-test"));
     }
+    use crate::db::ops::Outcome;
     let ok = match result {
-        "ok" => true,
-        "fail" => false,
-        _ => return Err(invalid("a result: ok or fail")),
+        "ok" => Outcome::Ok,
+        "fail" => Outcome::Failed,
+        "skip" if name == "offsite" => Outcome::Skipped,
+        "skip" => return Err(invalid("skip: the off-site copy only")),
+        _ => return Err(invalid("a result: ok, fail or skip")),
     };
     let node = if node.is_empty() { store.node_id() } else { node };
     if node.len() > 32 || !node.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {

@@ -743,42 +743,46 @@ journalctl --user -u oy-backup-pull                                 # what each 
 The unit pulls the oy-deploy configs its ExecStart lists (each with a `[backup]`). Two configs whose nodes share an id
 need their own `local_dir` (e.g. `~/oy-backups` and `~/oy-backups/dev`).
 
-### Off site (`offsite`), beside the copy above
+### Off site (`offsite`), beside the copy above: the mesh's synced state
 
-`[backup] offsite = "r2:BUCKET/oy"` (any rclone remote path) adds a second copy off site in the same run, without
-sending every photo every hour:
+`[backup] offsite = "r2:BUCKET/oy"` (any rclone remote path) adds a copy off site for a disaster (every node and the
+operator's pulled copies gone): the mesh's **synced state only**, one archive an hour from the node that **leads the
+mesh** at that moment.
 
-- `oy/<node>/blobs/<sha256>.age`: each photo file once, encrypted with `age` to the same key, named by its SHA-256
-  (Murmur's digest: a photo never changes, so a name is never written twice). Photos go up first, then the databases.
-  A photo is deleted there `blob_gone_days` (7) days after it left the node (the node keeps the first sighting in
-  `<data>/backup/offsite-gone.txt`). Whatever is missing there and still on the node goes up at the next run, also
-  after a bucket lifecycle rule took it.
-- `oy/<node>/db/oy-<node>-<time>.tar.zst.age`: the snapshot without its photos, and the node's etc; every one of the
-  last `keep_hours` hours, then the newest of each day for `keep_days`.
-
-Why the photos are encrypted again although they are end-to-end ciphertext already: the second layer costs ~200
-bytes a file and keeps the backup readable only with the operator's key, whatever the apps' encryption becomes. What
-the bucket shows: the number of photos, their sizes (to a few bytes) and upload times; the SHA-256 lets only someone
-who holds that very ciphertext (its sender, recipients, the node) confirm it is backed up. Who sent what to whom is
-in the database archive, encrypted.
+- `oy/synced/oy-synced-<UTC time>-<node>.tar.zst.age`: the snapshot's `app.db` (every synced table: accounts, keys,
+  devices, names, prekeys, groups, vaults and mailboxes, the services' state), its `manifest.json` and refusal marker,
+  and the node's etc (the hub's keys a new node needs), `age`-encrypted to the operator's key. No photos, no waiting
+  envelopes, nothing node-local (`stray.db`, `local.db`): a restore from it is a new mesh with every account and none
+  of the Yos in flight. The names sort by time whichever node wrote them.
+- Each node's `oy-backup` asks its hub for its role (`oy status --json`) at that moment: the leader uploads, the others
+  skip (`last.json`: `"offsite": {"skipped": "follower", "last_upload": …}`, and `oy report offsite skip follower`).
+  During a leader change two nodes may upload in one hour, or none for one run: both harmless. A hub that does not
+  say its role fails the off-site copy (reported). The whole backup of each node stays hourly and complete, kept on
+  the node and pulled to the operator's machine as above.
+- Retention there: every archive of the last `keep_hours` hours, then the newest of each day for `keep_days`, over the
+  mesh's archives (the leader of the run prunes); none with `offsite_delete = false` (below).
+- `backup status`: each node's run decided (an upload or a skip), and the mesh's newest upload (whichever node made it,
+  from the nodes' `last.json`) no older than 2 h. The admin page: one off-site row for the mesh (below).
 
 The off-site credentials never touch the operator's disk: `offsite_conf_command` prints the remote's rclone.conf
 (e.g. `["op", "read", "op://Vault/Item/rclone.conf"]`); `backup install` sends it over SSH stdin to the node
 (`/etc/yo/rclone.conf`, root 0600), `backup fetch --offsite` keeps it in a private temporary file while it runs.
 
 ```sh
-oy-deploy backup fetch NODE --offsite --to DIR   # newest db archive (or --name) and the photos it names: DIR/etc,
-                                                  # DIR/snapshot with blobs/, each photo checked against its SHA-256
+oy-deploy backup fetch --offsite --to DIR   # the mesh's newest synced-state archive (or --name), decrypted: DIR/etc,
+                                             # DIR/snapshot (app.db): what `oy-deploy restore --backup DIR` takes
 ```
 
-**Under an object lock.** A bucket lock (no object deleted or overwritten for so many days, e.g. 35) keeps what a node
+**Under an object lock.** A bucket lock (no object deleted or overwritten for so many days, e.g. 42) keeps what a node
 wrote even from that node's own credentials, which can read and write but not change the lock. Set
-`offsite_delete = false` first (`OY_BACKUP_OFFSITE_DELETE=0`): the node then never deletes off site (no db retention
-there, no gone photos; each hourly db archive stays) and the bucket's lifecycle rule does the retention, set longer
-than the lock and than a photo lives on a node (e.g. 42 days); a photo the rule expired while still on the node goes up again at the next run.
+`offsite_delete = false` first (`OY_BACKUP_OFFSITE_DELETE=0`): the node then never deletes off site (each hourly
+archive stays) and the bucket's lifecycle rule does the retention, set a little longer than the lock (e.g. 43 days;
+the lock wins anyway). An archive is a few MB to some hundred: hourly for 43 days is small. On Cloudflare R2 an account
+admin (or any token with R2 storage write) can remove a lock rule at any time; it holds against the nodes'
+credentials, not against the account.
 
 A Cloudflare R2 bucket for it: a bucket (location hint EU), a lifecycle rule as a safety net (delete objects under
-`oy/` older than 35 days: longer than a photo lives on a node, 30 days by default, and than the 7-day retention), and
+`oy/synced/` older than 43 days), a bucket lock rule on the same prefix (42 days) once `offsite_delete = false`, and
 an R2 API token with Object Read & Write for that bucket only. Its S3 access key id is the token's id, the secret the
 SHA-256 of the token's value, the endpoint `https://ACCOUNT_ID.r2.cloudflarestorage.com`:
 
@@ -813,7 +817,7 @@ identity = "~/.config/oy-deploy/backup-key.txt"          # never sent: pull chec
 local_dir = "~/oy-backups"                               # the pulled copies, one directory per node id
 # keep_hours = 24, keep_days = 14 (here, or on the remote), keep_server = 2, min_free_gb = 20, calendar = "hourly"
 # rclone_conf = "~/.config/oy-deploy/rclone.conf"        # an rclone remote only: sent to the nodes (root 0600)
-# offsite = "r2:BUCKET/oy"                               # a second copy off site (below); blob_gone_days = 7, offsite_delete = true
+# offsite = "r2:BUCKET/oy"                               # the synced state off site, the leader's (below); offsite_delete = true
 # offsite_conf_command = ["op", "read", "op://Vault/Item/rclone.conf"]   # prints its rclone.conf
 ```
 
@@ -842,9 +846,10 @@ machine.
 oy-deploy backup install [NODE ...]    # age, zstd (rclone), the script, the key, the remote, the timer (enabled)
 oy-deploy backup now NODE              # one backup now; prints last.json
 oy-deploy backup pull [NODE ...]       # remote = "local": the new ones here, checked; retention here
-oy-deploy backup status                # each node's last backup (and the newest copy here); exit 1 if older than 2 h
+oy-deploy backup status                # each node's last backup (and the newest copy here), the mesh's newest upload off
+                                       # site; exit 1 if any is older than 2 h
 oy-deploy backup fetch NODE --to DIR   # the latest (or --name FILE; here or from the remote), decrypted: etc/, snapshot/
-oy-deploy backup fetch NODE --offsite --to DIR   # the same from the off-site copy (db archive and its photos)
+oy-deploy backup fetch --offsite --to DIR   # the mesh's newest synced state off site (no photos, no envelopes)
 oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary target/release/oy
 ```
 
@@ -879,14 +884,16 @@ services' leases and write check (`service_claim`, `service_guard`) and the reti
 (`mesh_diag_backfill`), and the old mesh's checks (`ops_report`: the new one reports its own); plus the
 node's local counters and diagnostics (`local.db`), envelopes waiting (of devices still there) with their ids, and
 photos not yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's
-SHA-256 (never `node.key` or the Raft state).
+SHA-256 (never `node.key` or the Raft state). From the off-site copy (`app.db` alone, no `stray.db` or `local.db`):
+the same synced tables, no envelopes, photos or local counters (`oy backup export` says `"synced_only": true`); a
+snapshot with one of `stray.db` and `local.db` but not the other is refused.
 
 **Several nodes.** Each node backs itself up. The synced tables are on every node, so any one node's backup has them
 complete. The stray rows (envelopes waiting, photos, reports) are only where Murmur put them (their home and parity
 copies, 2 of 3 nodes): a restore from one node's backup loses the stray share only the other nodes held. That is
 accepted (a restore is rare; those are mail in transit, and the senders' apps keep theirs): restore from the node with
-the newest backup, and nothing merges several. The off-site copy has every node's backups (`<offsite>/<node>/`); the
-local pull (`backup pull`) takes the nodes it is told to, a convenience copy beside it. The restore test checks what a
+the newest backup, and nothing merges several. The off-site copy has the synced state only (the leader's); the
+local pull (`backup pull`) has the whole backups of the nodes it is told to. The restore test checks what a
 restore guarantees: the synced tables, complete and row for row.
 
 ### Tested
@@ -917,10 +924,14 @@ python3 -I dev/backup/restore-test.py BACKUP.tar.zst.age ~/.config/oy-deploy/bac
   target/release/oy ~/oy-restore-test
 ```
 
+An off-site archive (`oy-synced-…`) restores the same way; `--synced-only` makes one of a whole backup (its
+`stray.db`, `local.db` and photos removed after the unpack) and checks that the new mesh has every synced row and no
+envelope or photo.
+
 Weekly on the operator's machine, beside the pulls: `oy-restore-test.timer` (Sunday 06:00, `Persistent=true`) restores
 the newest pulled backup of one node (`NODE` in the unit, a node `backup pull` copies) with an `oy` of the release
-the nodes run (`OY`), into a 3-node test mesh; a backup that does not restore fails the unit, and its result goes to
-the admin page (below, `REPORT_TO`).
+the nodes run (`OY`), into a 3-node test mesh, then once more as the off-site copy has it (`--synced-only`, 2 nodes);
+a backup that does not restore fails the unit, and its result goes to the admin page (below, `REPORT_TO`).
 
 ```sh
 cp dev/backup/restore-test.py ops/deploy/backup/oy-report-remote ~/.local/share/oy-deploy/   # and that release's oy as ~/.local/share/oy-deploy/bin/oy
@@ -932,7 +943,8 @@ journalctl --user -u oy-restore-test                                # each run's
 ### Checks in the admin page's Problems (`oy report`)
 
 Every backup and restore reports its result to the mesh (the synced `ops_report`: each check's last result and last
-success per node, `oy report CHECK ok|fail [REASON] [--node NAME]` through the running hub), and the admin page's
+success per node, `oy report CHECK ok|fail|skip [REASON] [--node NAME]` through the running hub; `skip` for the
+off-site copy of a node that does not lead, which keeps its last success), and the admin page's
 Problems show what is wrong in red, counted in the Problems dial: a check that failed (its reason and time), one whose
 last success is too old, a node of the mesh (the environment's nodes) with no backup reported at all, and an operator's check (pull,
 restore test) never reported. A node removed from the mesh leaves its rows behind; they count no more. A report is
@@ -942,7 +954,7 @@ fails or holds up the run it reports.
 | Check | Reported by | Red when |
 |---|---|---|
 | `backup` | each node's `oy-backup`, every run (ok; or the step it failed in) | failed, or no success for 2 h; a node of the mesh that never reported one |
-| `offsite` | each node's `oy-backup` with `offsite` set | failed, or no success for 2 h |
+| `offsite` | each node's `oy-backup` with `offsite` set (the leader's upload, the others' skip) | one row for the mesh: no upload by any node for 2 h; or a node's failure newer than the mesh's last upload |
 | `pull` | the operator's `oy-backup-pull` (`--node operator`, `REPORT_TO`) | failed, or no success for 3 h, or never |
 | `restore-test` | the operator's `oy-restore-test` (`--node operator`, `REPORT_TO`) | failed, or no success for 8 days, or never |
 

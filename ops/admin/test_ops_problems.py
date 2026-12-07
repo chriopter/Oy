@@ -47,7 +47,7 @@ class OpsProblemTests(unittest.TestCase):
                 ("offsite", "hub-14", 1, "", NOW - 2 * H - 1, NOW - 2 * H - 1),
                 ("pull", "operator", 1, "", NOW - 3 * H + 1, NOW - 3 * H + 1),
                 ("restore-test", "operator", 1, "", NOW - 9 * 24 * H, NOW - 9 * 24 * H)]
-        self.assertEqual(kinds(rows), {("backup", "hub-12", "stale"), ("offsite", "hub-14", "stale"),
+        self.assertEqual(kinds(rows), {("backup", "hub-12", "stale"), ("offsite", "mesh", "stale"),
                                        ("restore-test", "operator", "stale")})
 
     def test_a_node_without_a_backup_and_operator_checks_never_reported_are_missing(self):
@@ -60,6 +60,25 @@ class OpsProblemTests(unittest.TestCase):
         rows = [("backup", "hub-1", 1, "", NOW - 30 * H, NOW - 30 * H), ("offsite", "hub-1", 0, "the upload failed", 1, 1),
                 ("backup", "hub-12", 1, "", NOW, NOW)] + FRESH_OPERATOR
         self.assertEqual(kinds(rows, nodes=("hub-1", "hub-12"), members=["hub-12"]), set())
+
+    def test_the_off_site_copy_is_the_mesh_s_whoever_leads(self):
+        backups = [("backup", "hub-12", 1, "", NOW, NOW), ("backup", "hub-14", 1, "", NOW, NOW)] + FRESH_OPERATOR
+        # hub-14 leads and uploaded an hour ago; hub-12 skips (its last upload a day ago): no problem.
+        fresh = [("offsite", "hub-12", 2, "follower", NOW, NOW - 24 * H), ("offsite", "hub-14", 1, "", NOW - H, NOW - H)]
+        self.assertEqual(kinds(backups + fresh), set())
+        # Every node skips (no leader uploads, or the leader's run fails silently): the mesh's copy goes stale.
+        skips = [("offsite", "hub-12", 2, "follower", NOW, NOW - 3 * H), ("offsite", "hub-14", 2, "follower", NOW, None)]
+        problems = users.ops_problems(db(backups + skips), NOW)
+        self.assertEqual([(p["check"], p["node"], p["kind"], p["last_ok"]) for p in problems],
+                         [("offsite", "mesh", "stale", NOW - 3 * H)])
+        # The leader's upload failed after the mesh's last upload: red, with its reason.
+        failed = [("offsite", "hub-12", 2, "follower", NOW, NOW - H), ("offsite", "hub-14", 0, "the upload failed", NOW, None)]
+        problems = users.ops_problems(db(backups + failed), NOW)
+        self.assertEqual([(p["check"], p["node"], p["kind"], p["reason"]) for p in problems],
+                         [("offsite", "hub-14", "failed", "the upload failed")])
+        # An old leader's failure before the new leader's upload is over.
+        over = [("offsite", "hub-12", 0, "the upload failed", NOW - 2 * H, NOW - 3 * H), ("offsite", "hub-14", 1, "", NOW - H, NOW - H)]
+        self.assertEqual(kinds(backups + over), set())
 
     def test_an_older_hub_without_the_table_has_none_but_the_missing_ones(self):
         d = sqlite3.connect(":memory:")
