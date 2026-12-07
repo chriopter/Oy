@@ -168,8 +168,8 @@ No secret is ever in git. The model is [YoAgain/yo#20](https://github.com/YoAgai
 | Spare seed | derives the spare keys the apps already pin | only used when the seed leaks |
 
 **Derived from the seed, never stored:** the OHTTP key (ML-KEM-1024), the trust root (signs the server certificates,
-then forgotten), each app's server certificate and zkgroup params, and oy-node-stats' read key (`stats read`, the
-admin's bearer token to every node's stats; `oy-deploy admin --stats-key`, a new `stats_key_version` rotates it). The spare seed gives the spare OHTTP key and
+then forgotten), each app's server certificate and zkgroup params, and oy-node-stats' read key (`oy/stats-read/v1`,
+the admin's bearer token to every node's stats; `oy-deploy admin --stats-key`, a new `stats_key_version` rotates it). The spare seed gives the spare OHTTP key and
 trust root. Servers hold them as files; `oy service-keys hub` makes them again. Keys made before the seed stay valid
 until you rotate them.
 

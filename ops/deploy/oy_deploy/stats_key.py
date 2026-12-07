@@ -1,8 +1,12 @@
 """oy-node-stats' read key (OPERATING.md, the service seed): the bearer token every oy-node-stats endpoint asks, derived
 here from the service seed as `oy service-keys stats-read` does, HKDF-SHA256(seed, salt "oy service seed v1", info
-"oy service key stats read vN"), 64 hex digits. The seed comes from `service_seed_command` (the password manager),
-is held in memory only, never written and never sent; only the key goes to the nodes. A new version
+"oy/stats-read/vN"), 64 hex digits (YoAgain/yo#20). The seed comes from `service_seed_command` (the password
+manager), is held in memory only, never written and never sent; only the key goes to the nodes. A new version
 ([admin] stats_key_version) rotates it.
+
+The key of before (Oy v0.6.0 to v0.6.2: info "oy service key stats read vN") is written beside it, a second line,
+while `[admin] stats_key_before` is on: the nodes accept both and the admin page tries the new one first, so the page
+keeps reading while the nodes and the page change over in any order. Turned off (or removed), the second line goes.
 """
 
 import hashlib
@@ -17,13 +21,35 @@ class Failed(Exception):
     pass
 
 
-def derive(seed: bytes, version: int) -> str:
+def _expand(seed: bytes, info: str) -> str:
     if len(seed) != 32:
         raise Failed("a service seed is 32 bytes")
+    prk = hmac.new(SALT, seed, hashlib.sha256).digest()
+    return hmac.new(prk, info.encode() + b"\x01", hashlib.sha256).hexdigest()
+
+
+def _checked(version: int) -> int:
     if version < 1:
         raise Failed("stats_key_version: 1 or more")
-    prk = hmac.new(SALT, seed, hashlib.sha256).digest()
-    return hmac.new(prk, f"oy service key stats read v{version}".encode() + b"\x01", hashlib.sha256).hexdigest()
+    return version
+
+
+def derive(seed: bytes, version: int) -> str:
+    return _expand(seed, f"oy/stats-read/v{_checked(version)}")
+
+
+def derive_before(seed: bytes, version: int) -> str:
+    """The key of before (Oy v0.6.0 to v0.6.2), accepted beside the new one during the change."""
+    return _expand(seed, f"oy service key stats read v{_checked(version)}")
+
+
+def keys(seed: bytes, admin: dict) -> str:
+    """The file's text: the key in use, then (with [admin] stats_key_before) the one of before; one a line."""
+    v = version(admin)
+    text = derive(seed, v) + "\n"
+    if before(admin):
+        text += derive_before(seed, v) + "\n"
+    return text
 
 
 def seed(command: list) -> bytes:
@@ -48,4 +74,11 @@ def version(admin: dict) -> int:
         raise Failed("[admin] stats_key_version: a number") from None
     if v < 1:
         raise Failed("[admin] stats_key_version: 1 or more")
+    return v
+
+
+def before(admin: dict) -> bool:
+    v = admin.get("stats_key_before", False)
+    if not isinstance(v, bool):
+        raise Failed("[admin] stats_key_before: true or false")
     return v

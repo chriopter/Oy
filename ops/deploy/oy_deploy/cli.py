@@ -274,8 +274,8 @@ def cmd_admin(s: config.Settings, a) -> int:
             try:  # one read of each environment's service seed; only the derived key goes to the nodes
                 for e in envs:
                     if e.stats_port:
-                        secrets[steps.stats_key_secret(e)] = stats_key.derive(
-                            stats_key.seed(e.s.service_seed_command), stats_key.version(e.s.admin)) + "\n"
+                        secrets[steps.stats_key_secret(e)] = stats_key.keys(
+                            stats_key.seed(e.s.service_seed_command), e.s.admin)
             except stats_key.Failed as e:
                 raise SystemExit(f"oy-deploy admin --stats-key: {e}") from None
         runner = run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout)
@@ -620,8 +620,8 @@ def parser() -> argparse.ArgumentParser:
                          "moves to another node")
     ad.add_argument("--stats-key", action="store_true",
                     help="derive oy-node-stats' read key from each environment's service seed (service_seed_command, "
-                         "one password manager read each) and write it on every member: the first time, and to rotate "
-                         "it ([admin] stats_key_version)")
+                         "one password manager read each) and write it on every member: the first time, to rotate "
+                         "it ([admin] stats_key_version), and to start or end a change ([admin] stats_key_before)")
     common(ad)
 
     bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch, pull")

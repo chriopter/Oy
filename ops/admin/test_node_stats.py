@@ -136,12 +136,13 @@ class HistoryTests(unittest.TestCase):
 
 
 KEY = "ab" * 32
+BEFORE = "ef" * 32  # the key of before (Oy v0.6.0 to v0.6.2), accepted beside the new one during the change
 
 
 class ServeTests(unittest.TestCase):
     def setUp(self):
         from http.server import ThreadingHTTPServer
-        patcher = patch.object(ns, "_key", KEY.encode())
+        patcher = patch.object(ns, "_keys", [KEY.encode()])
         patcher.start()
         self.addCleanup(patcher.stop)
         server = ThreadingHTTPServer(("127.0.0.1", 0), ns.Serve)
@@ -175,9 +176,9 @@ class ServeTests(unittest.TestCase):
         for path in ("/node.json", "/stray.json", "/live", "/other"):
             for key in (None, "", "cd" * 32, KEY[:-1], KEY + "0"):
                 self.assertEqual(self.status(path, key), 401, (path, key))
-        self.assertFalse(ns.admitted(f"Basic {KEY}", KEY.encode()))
-        self.assertTrue(ns.admitted(f"bearer {KEY}", KEY.encode()))
-        with patch.object(ns, "_key", b""):  # no key on this node: nothing at all, not even with an empty token
+        self.assertFalse(ns.admitted(f"Basic {KEY}", [KEY.encode()]))
+        self.assertTrue(ns.admitted(f"bearer {KEY}", [KEY.encode()]))
+        with patch.object(ns, "_keys", []):  # no key on this node: nothing at all, not even with an empty token
             self.assertEqual(self.status("/node.json", ""), 401)
             self.assertEqual(self.status("/node.json"), 401)
 
@@ -185,9 +186,20 @@ class ServeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             Path(d, "stats-read").write_text(KEY + "\n")
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
-                self.assertEqual(ns.read_key(), KEY.encode())
+                self.assertEqual(ns.read_keys(), [KEY.encode()])
+            # During the change to oy/stats-read/vN: the key of before on a second line, accepted too.
+            Path(d, "stats-read").write_text(KEY + "\n" + BEFORE + "\n\n")
+            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
+                self.assertEqual(ns.read_keys(), [KEY.encode(), BEFORE.encode()])
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": os.path.join(d, "none")}):
-                self.assertEqual(ns.read_key(), b"")
+                self.assertEqual(ns.read_keys(), [])
+
+    def test_both_keys_during_the_change_and_only_the_new_after(self):
+        with patch.object(ns, "_keys", [KEY.encode(), BEFORE.encode()]):
+            self.assertEqual(self.status("/node.json", KEY), 200)
+            self.assertEqual(self.status("/node.json", BEFORE), 200)
+            self.assertEqual(self.status("/node.json", "cd" * 32), 401)
+        self.assertEqual(self.status("/node.json", BEFORE), 401, "the key of before no longer once the change ended")
 
     def test_live_relays_the_hubs_live_socket_and_503_without_it(self):
         import socket as sk
@@ -235,13 +247,46 @@ class AdminFetchTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         addr = "127.0.0.1:%d" % server.server_address[1]
-        self.assertEqual(self.admin.fetch_node("hub-9", addr, "", KEY)["id"], "hub-9")
-        self.assertEqual(self.admin.fetch_stray("hub-9", addr, "", KEY)["messages"], {"n": 1})
+        self.assertEqual(self.admin.fetch_node("hub-9", addr, "", [KEY])["id"], "hub-9")
+        self.assertEqual(self.admin.fetch_stray("hub-9", addr, "", [KEY])["messages"], {"n": 1})
         self.assertEqual(seen, [("/node.json", f"Bearer {KEY}"), ("/stray.json", f"Bearer {KEY}")])
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "stats-read-live").write_text(KEY + "\n")
+            Path(d, "stats-read-live").write_text(KEY + "\n" + BEFORE + "\n")
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
-                self.assertEqual((self.admin.stats_key("live"), self.admin.stats_key("dev")), (KEY, ""))
+                self.assertEqual((self.admin.stats_key("live"), self.admin.stats_key("dev")), ([KEY, BEFORE], []))
+
+    def test_a_node_still_on_the_key_of_before_is_asked_with_it(self):
+        """During the change the page sends the new key first; a member not yet restarted with it (401) is asked again
+        with the key of before. A member that refuses both is unreachable, as before."""
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        seen = []
+
+        class Node(BaseHTTPRequestHandler):
+            accepted = f"Bearer {BEFORE}"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                seen.append(self.headers.get("Authorization"))
+                if self.headers.get("Authorization") != Node.accepted:
+                    self.send_error(401)
+                    return
+                body = b'{"id":"hub-9"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Node)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        addr = "127.0.0.1:%d" % server.server_address[1]
+        self.assertEqual(self.admin.fetch_node("hub-9", addr, "", [KEY, BEFORE])["id"], "hub-9")
+        self.assertEqual(seen, [f"Bearer {KEY}", f"Bearer {BEFORE}"])
+        Node.accepted = "none"
+        self.assertIn("unreachable", self.admin.fetch_node("hub-9", addr, "", [KEY, BEFORE]))
+        self.assertIn("unreachable", self.admin.fetch_node("hub-9", addr, "", [KEY]))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

@@ -8,7 +8,11 @@
 //! - `trust root`: libsignal's trust root (Curve25519); it signs the server certificate here and is then forgotten;
 //! - `server key APP KEY_ID`: the app's server signing key, certified by that root (`YO_SERVER_CERT_FILE`);
 //! - `zkgroup APP`: the app's zkgroup `ServerSecretParams` (`YO_ZK_PARAMS_FILE`);
-//! - `stats read`: oy-node-stats' read key, the bearer token its endpoints ask (hex; oy-deploy derives it alike).
+//!
+//! oy-node-stats' read key, the bearer token its endpoints ask (not part of OyIP: an operator's key), is
+//! HKDF-SHA256(seed, the same salt, info "oy/stats-read/vVERSION") (YoAgain/yo#20; hex; oy-deploy derives it alike).
+//! The one of before (label `stats read` in the scheme above) is written beside it during the change, a second
+//! line (`--with-before`).
 //!
 //! A new version of one label rotates that key alone. Today's keys (random, made by `oy trust-root`, `oy zk`,
 //! `oy ohttp`, `oy hub-key`) stay valid: `--keep DIR` copies them into a hub's set instead of deriving their kind,
@@ -80,10 +84,13 @@ impl Seed {
 
     /// 32 bytes for `label` at `version`.
     pub fn derive(&self, label: &str, version: u32) -> [u8; 32] {
+        self.expand(&format!("oy service key {label} v{version}"))
+    }
+
+    /// 32 bytes for an HKDF `info` as it is.
+    fn expand(&self, info: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
-        hkdf::Hkdf::<sha2::Sha256>::new(Some(SALT), &self.0)
-            .expand(format!("oy service key {label} v{version}").as_bytes(), &mut out)
-            .expect("32 bytes");
+        hkdf::Hkdf::<sha2::Sha256>::new(Some(SALT), &self.0).expand(info.as_bytes(), &mut out).expect("32 bytes");
         out
     }
 
@@ -108,9 +115,16 @@ impl Seed {
         crate::groups::params_from(self.derive(&format!("zkgroup {}", choice.app), choice.zk_version))
     }
 
-    /// oy-node-stats' read key at `version`: 64 hex digits, the bearer token its endpoints ask (ops/admin).
+    /// oy-node-stats' read key at `version` (`oy/stats-read/vN`): 64 hex digits, the bearer token its endpoints ask
+    /// (ops/admin).
     pub fn stats_read(&self, version: u32) -> String {
-        self.derive("stats read", version).iter().map(|b| format!("{b:02x}")).collect()
+        hex(&self.expand(&format!("oy/stats-read/v{version}")))
+    }
+
+    /// The read key of before (Oy v0.6.0 to v0.6.2, label `stats read`): accepted beside the new one while the nodes
+    /// and the admin page change to it.
+    pub fn stats_read_before(&self, version: u32) -> String {
+        hex(&self.derive("stats read", version))
     }
 
     /// What apps pin: the OHTTP key config, the trust root's public key, the zkgroup public params.
@@ -122,6 +136,10 @@ impl Seed {
             zk_params: self.zk_params(choice).1,
         }
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub struct Pins {
@@ -206,7 +224,8 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub fn command(args: &[&str]) -> Result<String, String> {
     const USAGE: &str = "usage: oy service-keys new SEED_FILE [--spare] | public SEED_FILE [OPTIONS] | \
                          hub SEED_FILE OUT_DIR [--keep DIR] [OPTIONS] | \
-                         stats-read SEED_FILE OUT_FILE [--stats-read-version N]; OPTIONS: --spare --app NAME \
+                         stats-read SEED_FILE OUT_FILE [--stats-read-version N] [--with-before]; \
+                         OPTIONS: --spare --app NAME \
                          --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N";
     let (words, flags) = match args.iter().position(|a| a.starts_with("--")) {
         Some(at) => args.split_at(at),
@@ -215,10 +234,15 @@ pub fn command(args: &[&str]) -> Result<String, String> {
     let mut choice = Choice::default();
     let mut keep = None;
     let mut stats_version = 1;
+    let mut with_before = false;
     let mut flags = flags.iter();
     while let Some(flag) = flags.next() {
         if *flag == "--spare" {
             choice.ohttp_id = OHTTP_SPARE_ID;
+            continue;
+        }
+        if *flag == "--with-before" {
+            with_before = true;
             continue;
         }
         let value = *flags.next().ok_or(USAGE)?;
@@ -251,9 +275,15 @@ pub fn command(args: &[&str]) -> Result<String, String> {
             Ok(format!("{}\n{}", report.join("\n"), seed.public(&choice).lines()))
         }
         ["stats-read", file, out] => {
-            let key = Seed::read(file)?.stats_read(stats_version);
-            write_new(Path::new(out), format!("{key}\n").as_bytes())?;
-            Ok(format!("stats-read v{stats_version}: {out}"))
+            // One key a line: the one in use first; with --with-before the one of before after it (accepted too,
+            // never sent once the admin page has the first).
+            let seed = Seed::read(file)?;
+            let mut keys = format!("{}\n", seed.stats_read(stats_version));
+            if with_before {
+                keys += &format!("{}\n", seed.stats_read_before(stats_version));
+            }
+            write_new(Path::new(out), keys.as_bytes())?;
+            Ok(format!("stats-read v{stats_version}{}: {out}", if with_before { " and the one before" } else { "" }))
         }
         _ => Err(USAGE.into()),
     }
@@ -336,11 +366,13 @@ mod tests {
         assert_eq!(key.decapsulate(&request).unwrap().0, b"x");
     }
 
-    /// The read key of oy-node-stats: fixed for a seed and version (oy-deploy's own derivation checks the same value,
-    /// ops/deploy/tests), another version another key, written once.
+    /// The read key of oy-node-stats, `oy/stats-read/vN`: fixed for a seed and version (oy-deploy's own derivation
+    /// checks the same values, ops/deploy/tests), another version another key, written once; the one of before
+    /// (label `stats read`) as a second line only when asked.
     #[test]
     fn the_stats_read_key_is_fixed_per_version() {
         assert_eq!(seed(1).stats_read(1), STATS_READ_SEED_1_V1);
+        assert_eq!(seed(1).stats_read_before(1), STATS_READ_BEFORE_SEED_1_V1);
         assert_ne!(seed(1).stats_read(2), STATS_READ_SEED_1_V1);
         assert_ne!(seed(2).stats_read(1), STATS_READ_SEED_1_V1);
         let dir = tempfile::tempdir().unwrap();
@@ -350,9 +382,17 @@ mod tests {
         command(&["stats-read", file, out]).unwrap();
         assert_eq!(std::fs::read_to_string(out).unwrap(), format!("{STATS_READ_SEED_1_V1}\n"));
         assert!(command(&["stats-read", file, out]).is_err(), "never over a key");
+        let both = dir.path().join("both.key");
+        let both = both.to_str().unwrap();
+        command(&["stats-read", file, both, "--with-before"]).unwrap();
+        let expected = format!("{STATS_READ_SEED_1_V1}\n{STATS_READ_BEFORE_SEED_1_V1}\n");
+        assert_eq!(std::fs::read_to_string(both).unwrap(), expected);
     }
 
-    const STATS_READ_SEED_1_V1: &str = "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd";
+    /// HKDF-SHA256(seed 32 × 0x01, salt "oy service seed v1", info "oy/stats-read/v1"), computed apart.
+    const STATS_READ_SEED_1_V1: &str = "e5b0bd4299bf16fda3a3b32fbd903f3cdd9ee5b72af7b7823b68cc4d026a4810";
+    /// The same with info "oy service key stats read v1" (Oy v0.6.0 to v0.6.2).
+    const STATS_READ_BEFORE_SEED_1_V1: &str = "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd";
 
     #[test]
     fn the_command_refuses_todays_key_ids_and_writes_no_seed_twice() {

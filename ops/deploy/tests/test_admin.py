@@ -255,11 +255,19 @@ def test_the_cli_takes_levels_from(tmp_path, capsys):
     assert "# [admin] levels of yo from hub-1" in out and "# stdin: levels-yo (from an earlier step, not shown)" in out
 
 
+NEW_V1 = "e5b0bd4299bf16fda3a3b32fbd903f3cdd9ee5b72af7b7823b68cc4d026a4810"  # oy/stats-read/v1, seed 32 × 0x01
+BEFORE_V1 = "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd"  # "stats read" v1 (Oy v0.6.0 to v0.6.2)
+
+
 def test_the_read_key_derived_as_oy_service_keys_does():
-    """The same value as server/src/service_keys.rs (the_stats_read_key_is_fixed_per_version): one key, two places."""
+    """The same values as server/src/service_keys.rs (the_stats_read_key_is_fixed_per_version): one key, two places;
+    the key of before only as a second line, only while [admin] stats_key_before is on."""
     from oy_deploy import stats_key
-    assert stats_key.derive(bytes([1] * 32), 1) == "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd"
-    assert stats_key.derive(bytes([1] * 32), 2) != stats_key.derive(bytes([1] * 32), 1)
+    seed = bytes([1] * 32)
+    assert stats_key.derive(seed, 1) == NEW_V1 and stats_key.derive_before(seed, 1) == BEFORE_V1
+    assert stats_key.derive(seed, 2) != stats_key.derive(seed, 1)
+    assert stats_key.keys(seed, {}) == NEW_V1 + "\n"
+    assert stats_key.keys(seed, {"stats_key_before": True}) == NEW_V1 + "\n" + BEFORE_V1 + "\n"
     import pytest
     for bad in (b"x" * 31, b""):
         with pytest.raises(stats_key.Failed):
@@ -267,6 +275,8 @@ def test_the_read_key_derived_as_oy_service_keys_does():
     assert stats_key.version({}) == 1 and stats_key.version({"stats_key_version": 3}) == 3
     with pytest.raises(stats_key.Failed):
         stats_key.version({"stats_key_version": 0})
+    with pytest.raises(stats_key.Failed):
+        stats_key.keys(seed, {"stats_key_before": "yes"})
 
 
 def test_the_seed_from_its_command_raw_or_hex_never_anything_else(tmp_path):
@@ -318,5 +328,5 @@ def test_the_cli_derives_the_key_once_per_environment_and_only_with_the_flag(tmp
     with patch("oy_deploy.run.Runner", Runner):
         assert cli.main(args + ["--stats-key"]) == 0
         assert cli.main(args) == 0
-    key = "2332bb19e6e8978bf54488d6b5dc4e9f1476b6299729b427e657f02a18bf14dd\n"
+    key = NEW_V1 + "\n"
     assert ran == [{"stats-read-yo": key}, ["read key of yo", "read key of yo"], {}, ["read key of yo there", "read key of yo there"]]
