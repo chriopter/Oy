@@ -212,7 +212,8 @@ its unit and socket disabled, its Murmur port unreachable), `--removed-stopped` 
 removals alone pass, and names them; any other reason still stops the plan. A binary other than the config's `binary_sha256` is refused before
 anything runs. Then: the binary uploaded beside the old one and its SHA-256 checked on the node; in a mesh of more
 than one node, a binary built with another Murmur refused (that update stops every node at once, above); the old
-binary kept as `BIN.prev`; the new one swapped in; restart; wait until healthy and caught up.
+binary kept as `BIN.prev`; the new one swapped in; an ingress node out of rotation (below); restart; wait until
+healthy and caught up; back into rotation.
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
 
@@ -226,6 +227,21 @@ reboot (`/var/run/reboot-required`; `--force`: each), refused unless the mesh is
 leadership handed over if it leads, the reboot, back with another boot id, healthy and caught up, and the whole mesh
 healthy again before the next. A server that runs nodes of several services (live and dev): reboot it with the one
 that matters; the others ride it out as a restart (their leader elects).
+
+### Out of rotation around a restart
+
+A restart of a few seconds with the node's connector still connected lets Cloudflare route requests into the
+restarting hub (502s). So `update`, `murmur` and `reboot` take an ingress node's connector out of rotation first
+(cloudflared's grace period lets requests under way finish; a connector that does not stop stops the plan), check
+that the tunnel's `[ingress] hostname` still answers through Cloudflare (the other connectors; else the connector goes
+back in and nothing restarts; without a hostname this is refused, as for the only connector below), restart, and
+once the hub is healthy and caught up bring it back as `rotate NAME on` does (the health check, then the connector with
+a connection to Cloudflare). oy-deploy marks what it took out (`/etc/oy-deploy/rotation-off-for-restart`, beside the
+operator's `rotation-off`): a node the operator took out stays out, and `rotate NAME on|off` ends the mark. A failed
+run leaves the node out; `rotate NAME on` brings it back. Nothing happens for a node without a connector. A node that
+is the only connector in rotation is refused (out of it nothing serves) unless `--force` (`update`, `murmur`) or
+`--force-rotation` (`reboot`: its `--force` reboots regardless of need): it then restarts in rotation, 502s included.
+`--dry-run` shows the steps without asking any node.
 
 Linking a device across a rolling update from a release that kept links in each node's memory (v0.3.0 and before) to
 one that keeps them in the mesh: until every node runs the new release, a link goes through only when its three

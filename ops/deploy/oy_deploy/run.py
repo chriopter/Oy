@@ -224,6 +224,34 @@ def probe(n: Node, ingress_unit: str = "") -> dict:
     return {"reachable": False} if st is None else {"reachable": True, **st}
 
 
+def connector_stays(s, n: Node, force: bool, dry_run: bool, log=print, probe=probe) -> bool:
+    """Whether `n`'s connector stays in rotation through its restart (no steps around it): it has none, or no other
+    connector is in rotation (refused unless `force`: taking out the last one stops the service). A node out of rotation
+    already gets the steps (they leave it as the operator set it). A dry run asks no node: it shows the steps."""
+    from .steps import connector
+    if not connector(s, n) or dry_run:
+        return not connector(s, n)
+    if not s.ingress.hostname:
+        if force:
+            log(f"{n.id}: no [ingress] hostname to check the edge with: it stays in (--force); 502s for the restart's seconds")
+            return True
+        raise SystemExit("oy-deploy: no [ingress] hostname: the edge cannot be checked without the node's connector; set "
+                         "it, or --force restarts it in rotation")
+    unit = s.ingress.unit
+    if probe(n, unit).get("rotation") != "on":
+        return False
+    others = [m.id for m in s.nodes if m.id != n.id and not m.planned and connector(s, m)
+              and probe(m, unit).get("rotation") == "on"]
+    if others:
+        log(f"{n.id}: out of rotation for the restart ({', '.join(others)} serve meanwhile)")
+        return False
+    if force:
+        log(f"{n.id}: the only connector in rotation: it stays in (--force); the restart's seconds may answer 502")
+        return True
+    raise SystemExit(f"oy-deploy: {n.id} is the only connector in rotation: out of it nothing serves; --force restarts "
+                     "it in rotation (502s for the restart's seconds), or bring another one in first")
+
+
 def ping(n: Node) -> float | None:
     """Round trip in ms from here to the node's mesh address, or None."""
     host = "127.0.0.1" if n.ssh == "local" else n.mesh.rsplit(":", 1)[0]

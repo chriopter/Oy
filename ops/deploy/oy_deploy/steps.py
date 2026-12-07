@@ -1268,18 +1268,21 @@ def reboot_needed(n: Node) -> Step:
                 f"[ -e /var/run/reboot-required ] && echo yes || echo no\n{BOOT_ID}", capture=f"reboot-{n.id}")
 
 
-def reboot_plan(n: Node) -> list[Step]:
+def reboot_plan(n: Node, out: list[Step] = ()) -> list[Step]:
     """One node's reboot, as a restart in `update`: refused unless the mesh is safe to update now; leadership handed
-    over if it leads; the reboot 2 s after the step returns (its SSH session ends cleanly)."""
+    over if it leads (and with `out` its connector out of rotation first); the reboot 2 s after the step returns (its
+    SSH session ends cleanly)."""
     return [
         upgrade_check(n),
+        *out,
         handoff(n),
         Step("reboot", "reboot", n,
              "systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot\necho rebooting\n"),
     ]
 
 
-def murmur_plan(s: Settings, n: Node, removed_stopped: bool = False) -> list[Step]:
+def murmur_plan(s: Settings, n: Node, removed_stopped: bool = False,
+                around: tuple[list[Step], list[Step]] = ([], [])) -> list[Step]:
     """One node's murmur.toml written again as this config renders it (Oy's tables under the operator's [murmur]: a
     changed redundancy or parity), then a restart, as `update` does one: refused unless the mesh is safe to update now,
     and unless the node's oy reads this murmur.toml (one that names its Murmur wire version, which reads `[tables]
@@ -1297,10 +1300,12 @@ def murmur_plan(s: Settings, n: Node, removed_stopped: bool = False) -> list[Ste
         Step("murmur", "an oy that reads this murmur.toml", n, reads),
         Step("murmur", "murmur.toml (the one before kept as .prev)", n, write,
              stdin=("text", murmur_toml(s, n, s.nodes))),
+        *around[0],
         handoff(n),
         Step("update", "restart", n, f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
+        *around[1],
     ]
 
 
@@ -1328,7 +1333,8 @@ exit 1
 """
 
 
-def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False) -> list[Step]:
+def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False,
+                around: tuple[list[Step], list[Step]] = ([], [])) -> list[Step]:
     """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
     restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
@@ -1346,10 +1352,12 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
     steps += [
         Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
+        *around[0],
         handoff(n),
         Step("update", "restart", n, f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
+        *around[1],
     ]
     return steps
 
@@ -1717,10 +1725,11 @@ def rotation(s: Settings, n: Node, on: bool) -> Step:
     if not on:
         return Step("ingress", "out of rotation (rotate on later)", n, f"""install -d -m 0755 {q(ROTATION_OFF.rsplit('/', 1)[0])}
 date -u +%FT%TZ > {ROTATION_OFF}
+rm -f {RESTART_OFF}
 systemctl stop {unit_} 2>/dev/null || true
 echo "{unit_}: $(systemctl is-active {unit_}); out of rotation since $(cat {ROTATION_OFF})"
 """)
-    return Step("ingress", "into rotation: health check, then the connector", n, f"""rm -f {ROTATION_OFF}
+    return Step("ingress", "into rotation: health check, then the connector", n, f"""rm -f {ROTATION_OFF} {RESTART_OFF}
 {CHECK}
 systemctl start {unit_}
 for i in $(seq 60); do
@@ -1732,6 +1741,85 @@ journalctl -u {unit_} -n 20 --no-pager >&2
 echo "refused: the connector has no connection to Cloudflare after 60 s" >&2
 exit 1
 """)
+
+
+# oy-deploy's own "out of rotation" around a restart (update, murmur, reboot) beside the operator's marker: only what
+# oy-deploy took out it puts back; a node the operator took out stays out. In /etc: a reboot keeps it.
+RESTART_OFF = "/etc/oy-deploy/rotation-off-for-restart"
+
+
+def connector(s: Settings, n: Node) -> bool:
+    """The node runs a connector of the tunnel's shared rotation (a quick tunnel is the node's own)."""
+    return bool(n.ingress and s.ingress and s.ingress.mode == "token")
+
+
+def out_for_restart(s: Settings, n: Node) -> Step:
+    """Before a restart of the hub or the OS: the node's connector out of rotation (cloudflared's grace period lets
+    requests under way finish), so that Cloudflare sends nothing to a hub that restarts; then the tunnel's hostname must
+    still answer through Cloudflare (the other connectors). If it does not, the connector goes back in and the plan
+    stops before anything restarts. A node the operator took out (rotate NAME off) stays as it is."""
+    ig, unit_ = s.ingress, s.ingress.unit
+    if not ig.hostname:  # run.connector_stays refuses this first; never a restart unchecked
+        return Step("ingress", "out of rotation for the restart: refused", n,
+                    'echo "refused: no [ingress] hostname to check the edge with: --force restarts in rotation" >&2\nexit 1\n')
+    url = f"https://{ig.hostname}{ig.health_path}"
+    back = f"rm -f {RESTART_OFF} {ROTATION_OFF}\nsystemctl start {unit_} || true\n"
+    return Step("ingress", "out of rotation for the restart, the edge serving without it", n,
+                f"""if [ -e {ROTATION_OFF} ] && [ ! -e {RESTART_OFF} ]; then
+  echo "out of rotation by the operator (rotate {n.id} on): stays out"; exit 0
+fi
+install -d -m 0755 {q(ROTATION_OFF.rsplit('/', 1)[0])}
+date -u +%FT%TZ > {RESTART_OFF}
+cp {RESTART_OFF} {ROTATION_OFF}
+systemctl stop {unit_} || true
+if systemctl is-active --quiet {unit_}; then
+  rm -f {RESTART_OFF} {ROTATION_OFF}
+  echo "refused: {unit_} did not stop: back in rotation, nothing restarted" >&2; exit 1
+fi
+echo "{unit_} stopped: out of rotation for the restart"
+for i in $(seq 15); do
+  code=$(curl -s -o /dev/null -w '%{{http_code}}' --max-time 5 {q(url)} || true)
+  [ "$code" = 200 ] && {{ echo "{url} answers without {n.id} (HTTP 200)"; exit 0; }}
+  sleep 2
+done
+{back}echo "refused: {url} does not answer without {n.id} (HTTP $code): back in rotation, nothing restarted" >&2
+exit 1
+""")
+
+
+def back_after_restart(s: Settings, n: Node) -> Step:
+    """After the restart, once the hub is healthy and caught up: back into rotation as `rotate NAME on` does (the
+    health check, the connector up with a connection to Cloudflare), only if oy-deploy took it out. Its mark stays
+    until the connector is ready: a failure leaves the node out of rotation (the watch does not start it), named."""
+    unit_ = s.ingress.unit
+    out = (f"date -u +%FT%TZ > {ROTATION_OFF}\nsystemctl stop {unit_} || true\n")
+    return Step("ingress", "back into rotation after the restart", n, f"""if [ ! -e {RESTART_OFF} ]; then
+  echo "rotation as the operator set it: not changed"; exit 0
+fi
+rm -f {ROTATION_OFF}
+if ! why=$({CHECK}); then
+  date -u +%FT%TZ > {ROTATION_OFF}
+  systemctl stop {unit_} || true
+  echo "refused: health check: $why: {n.id} stays out of rotation (rotate {n.id} on)" >&2; exit 1
+fi
+systemctl start {unit_} || true
+for i in $(seq 60); do
+  r=$(curl -fsS --max-time 2 http://127.0.0.1:20241/ready 2>/dev/null || true)
+  case "$r" in *'"readyConnections":'[1-9]*) rm -f {RESTART_OFF}; echo "connector ready: $r"; exit 0 ;; esac
+  sleep 1
+done
+{out}journalctl -u {unit_} -n 20 --no-pager >&2 || true
+echo "refused: the connector has no connection to Cloudflare after 60 s: {n.id} stays out of rotation (rotate {n.id} on)" >&2
+exit 1
+""")
+
+
+def around_restart(s: Settings, n: Node, keep: bool = False) -> tuple[list[Step], list[Step]]:
+    """The steps before and after a restart of `n`: none without a connector, or when it stays in (`keep`: the only
+    connector in rotation, --force)."""
+    if keep or not connector(s, n):
+        return [], []
+    return [out_for_restart(s, n)], [back_after_restart(s, n)]
 
 
 def final_check(s: Settings, n: Node) -> Step:

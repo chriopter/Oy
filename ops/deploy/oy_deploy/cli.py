@@ -208,12 +208,14 @@ def cmd_update(s: config.Settings, a) -> int:
     one hub away at a time; the operator starts the next once this one is healthy and caught up."""
     if len(a.nodes) != 1:
         raise SystemExit("oy-deploy update: one node at a time: oy-deploy update NODE --binary OY")
+    resolve_ssh(s)
     n, path = s.node(a.nodes[0]), binary(s, a)
     digest = hashlib.sha256(Path(path).read_bytes()).hexdigest() if Path(path).is_file() else "0" * 64
     if s.binary_sha256 and digest != s.binary_sha256 and not a.dry_run:
         raise SystemExit(f"oy-deploy update: {path}: sha256 {digest}, the config pins {s.binary_sha256} "
                          "(update binary_sha256 for a new release)")
-    plan = steps.update_plan(n, path, digest, alone=len(s.nodes) == 1, removed_stopped=a.removed_stopped)
+    around = steps.around_restart(s, n, run.connector_stays(s, n, a.force, a.dry_run))
+    plan = steps.update_plan(n, path, digest, alone=len(s.nodes) == 1, removed_stopped=a.removed_stopped, around=around)
     if use_tui(a):
         from .tui import RunApp
         return RunApp(s, plan, f"update {n.id}").run() or 0
@@ -221,12 +223,22 @@ def cmd_update(s: config.Settings, a) -> int:
     return 0
 
 
+def resolve_ssh(s: config.Settings) -> None:
+    """A provider's nodes with `ssh = "auto"`: their addresses now (the rotation check probes the other nodes)."""
+    if any(n.provider and n.ssh in ("", "auto") and not n.planned for n in s.nodes):
+        from . import addnode
+        addnode.resolve(s)
+
+
 def cmd_murmur(s: config.Settings, a) -> int:
     """One node's murmur.toml as this config renders it, and a restart (`steps.murmur_plan`): never several in one
     run; the operator starts the next once this one is healthy and caught up."""
     if len(a.nodes) != 1:
         raise SystemExit("oy-deploy murmur: one node at a time: oy-deploy murmur NODE")
-    plan = steps.murmur_plan(s, s.node(a.nodes[0]), removed_stopped=a.removed_stopped)
+    resolve_ssh(s)
+    n = s.node(a.nodes[0])
+    around = steps.around_restart(s, n, run.connector_stays(s, n, a.force, a.dry_run))
+    plan = steps.murmur_plan(s, n, removed_stopped=a.removed_stopped, around=around)
     if use_tui(a):
         from .tui import RunApp
         return RunApp(s, plan, f"murmur {a.nodes[0]}").run() or 0
@@ -514,16 +526,15 @@ def monthly(s: config.Settings) -> dict[str, float]:
 def cmd_reboot(s: config.Settings, a) -> int:
     """`reboot [NODE ...]`: the nodes that need it, one at a time, the leader last (reboot.py)."""
     from . import reboot
-    if any(n.provider and n.ssh in ("", "auto") for n in s.nodes):
-        from . import addnode
-        addnode.resolve(s)
+    resolve_ssh(s)
     names = a.nodes or [n.id for n in s.nodes if not n.planned]
     print("oy-deploy reboot:")
     if not a.dry_run:
         confirm([f"{', '.join(names)}: each that needs a reboot" + (" (--force: each)" if a.force else "")
                  + ", one at a time, the followers first, the leader last (after a handover); the mesh healthy "
                  "(lag 0, every node reachable) before each"], "Reboot?", a.yes)
-    done = reboot.reboot(s, a.nodes, a.force, run.Runner(dry_run=a.dry_run, timeout=a.timeout))
+    done = reboot.reboot(s, a.nodes, a.force, run.Runner(dry_run=a.dry_run, timeout=a.timeout),
+                         force_rotation=a.force_rotation)
     if not a.dry_run:
         print(f"rebooted: {', '.join(done) or 'none'}")
     return 0
@@ -594,6 +605,8 @@ def parser() -> argparse.ArgumentParser:
     up = sub.add_parser("update", help="rolling update: leave, replace binary, restart, wait healthy")
     up.add_argument("nodes", nargs="*", help="the one node to update")
     up.add_argument("--binary", help="the oy binary to install")
+    up.add_argument("--force", action="store_true",
+                    help="restart even as the only connector in rotation (it stays in: 502s for the restart's seconds)")
     up.add_argument("--removed-stopped", action="store_true",
                     help="the members removed within Murmur's 23 hours are stopped after their handover: their removals alone do not hold the update (any other reason still does)")
     common(up)
@@ -601,6 +614,8 @@ def parser() -> argparse.ArgumentParser:
     mu = sub.add_parser("murmur", help="a node's murmur.toml as the config renders it ([murmur] redundancy, parity), "
                         "then a restart; one node per run")
     mu.add_argument("nodes", nargs="*", help="the one node")
+    mu.add_argument("--force", action="store_true",
+                    help="restart even as the only connector in rotation (it stays in: 502s for the restart's seconds)")
     mu.add_argument("--removed-stopped", action="store_true",
                     help="as for update: removed members stopped after their handover do not hold it")
     common(mu)
@@ -647,6 +662,8 @@ def parser() -> argparse.ArgumentParser:
                         "after a handover, the mesh healthy (lag 0) between them")
     rb.add_argument("nodes", nargs="*", help="node ids (default: every node)")
     rb.add_argument("--force", action="store_true", help="reboot each named node, needed or not")
+    rb.add_argument("--force-rotation", action="store_true",
+                    help="reboot a node even as the only connector in rotation (it stays in: 502s while it reboots)")
     rb.add_argument("--yes", action="store_true", help="no confirmation")
     common(rb)
 

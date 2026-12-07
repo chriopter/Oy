@@ -78,7 +78,7 @@ def wait_boot(n: Node, old: str, timeout: float, poll: float, log) -> None:
 
 
 def reboot(s: Settings, names: list[str], force: bool, runner: run.Runner, log=print, poll: float = 5.0,
-           probe=run.probe, booted=wait_boot) -> list[str]:
+           probe=run.probe, booted=wait_boot, force_rotation: bool = False) -> list[str]:
     """The reboots; the ids rebooted (in a dry run: every one named, in config order, the plan printed)."""
     mesh = [n for n in s.nodes if not n.planned]
     targets = [s.node(x) for x in names] if names else list(mesh)
@@ -88,8 +88,13 @@ def reboot(s: Settings, names: list[str], force: bool, runner: run.Runner, log=p
             + (" (--force: each)" if force else "") + "\n")
         runner.run([steps.unattended(n) for n in mesh])
         for n in targets:
-            runner.run([steps.reboot_needed(n), *steps.reboot_plan(n)])
-            log(f"# wait until {n.id} is back (another boot id), healthy and caught up; then the mesh healthy\n")
+            out, back = steps.around_restart(s, n)
+            runner.run([steps.reboot_needed(n), *steps.reboot_plan(n, out)])
+            log(f"# wait until {n.id} is back (another boot id), healthy and caught up"
+                + ("" if back else "; then the mesh healthy") + "\n")
+            if back:
+                runner.run(back)
+                log("# then the mesh healthy\n")
         return [n.id for n in targets]
     leader = wait_mesh(mesh, runner.timeout, poll, log, probe)
     runner.run([steps.unattended(n) for n in mesh])  # no node of the mesh reboots by itself meanwhile
@@ -100,10 +105,11 @@ def reboot(s: Settings, names: list[str], force: bool, runner: run.Runner, log=p
         if needed.strip() != "yes" and not force:
             log(f"{n.id}: no reboot required")
             continue
-        runner.run(steps.reboot_plan(n))
+        out, back = steps.around_restart(s, n, run.connector_stays(s, n, force_rotation, False, log, probe))
+        runner.run(steps.reboot_plan(n, out))
         booted(n, boot.strip(), runner.timeout, poll, log)
         runner.run([steps.Step("online", "wait healthy", n, wait="online"),
-                    steps.Step("sync", "catch up", n, wait="sync")])
+                    steps.Step("sync", "catch up", n, wait="sync"), *back])
         wait_mesh(mesh, runner.timeout, poll, log, probe)
         done.append(n.id)
     return done
