@@ -390,9 +390,17 @@ impl<C: AppContent> Client<C> {
                 open_under(&key, &user, sealed)
             });
             if let Ok(theirs) = opened {
+                // Sealed under the vault's key: a device with the old path off wrote it (none does in the dry run),
+                // so it is off here too, and this device never writes it under the account key again.
+                if !self.state.vault_enforced {
+                    self.state.vault_enforced = true;
+                }
                 return self.take_opened(version, theirs);
             }
-            self.state.storage_dirty = true;
+            // Under the account key: sealed anew under the vault's once this device writes it so.
+            if self.sealing_storage_key().is_some() {
+                self.state.storage_dirty = true;
+            }
         }
         let theirs = match (open(&self.state.account_secret, &user, sealed), self.state.legacy_storage_key) {
             (Ok(theirs), _) => theirs,

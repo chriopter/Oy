@@ -8,8 +8,9 @@ use tls_codec::{TlsDeserializeBytes, TlsSerialize, TlsSize, VLBytes};
 /// none yet, `404` it keeps none (a hub without the setting, or one from before it). `PUT`, signed, `VaultWrite`:
 /// `204`; `409` + the current `VaultState` when `replaces` is not the stored serial.
 pub const VAULT: &str = "/v1/vault";
-/// `PUT`, signed, `PendingMailbox` without `device_key` (the hub takes the signing device's): the device's mailbox
-/// key, for a device that holds the vault to seal the vault key to (`204`).
+/// `PUT`, signed, `seal::vault::OfferedMailbox`: the device's mailbox key signed by the account key, for a device that
+/// holds the vault to seal the vault key to (`204`). The hub keeps it as `PendingMailbox::public_key` for the signing
+/// device; a holder checks the signature before it seals to it.
 pub const VAULT_MAILBOX: &str = "/v1/vault/mailbox";
 /// `POST`, signed, 32 bytes: SHA-256 of a one-time admit token (`ADMIT_MS`), which lets one new device register
 /// (`HEADER_ADMIT`): what a signed-in device hands the device it links (`204`).

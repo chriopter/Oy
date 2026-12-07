@@ -58,8 +58,10 @@ impl<C: AppContent> Client<C> {
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
         if self.state.vault.is_some() {
             if let Some(keychain) = self.state.keychain_door_due {
-                // Only while its door is still the vault's: a newer keychain door (renewed here or by a sibling)
-                // replaced it, and the app would write a dead secret over the working one.
+                // Only while its door is still the vault's at the hub: a newer keychain door (renewed here or by a
+                // sibling) replaced it, and the app would write a dead secret over the working one. Not known now: the
+                // next start asks again.
+                self.follow_vault(false)?;
                 if self.keychain_door_current(&keychain) {
                     return Ok(Migrated::Made { keychain });
                 }
@@ -128,8 +130,11 @@ impl<C: AppContent> Client<C> {
             // heard the answer): still this device's where the keychain door made here opens it to the identity made
             // here. Taken as it is now.
             let door = DoorSecret::keychain(&migrating.keychain);
-            if let Ok(opened) = Self::open_door(self.transport.as_ref(), &door) {
-                if opened.user_id == user && opened.contents.identity_seed == migrating.held.contents.identity_seed {
+            match Self::open_door(self.transport.as_ref(), &door) {
+                Ok(opened)
+                    if opened.user_id == user
+                        && opened.contents.identity_seed == migrating.held.contents.identity_seed =>
+                {
                     let held = Held {
                         key: opened.key,
                         serial: opened.serial,
@@ -138,6 +143,10 @@ impl<C: AppContent> Client<C> {
                     };
                     return self.finish_migration(Migrating { held, keychain: migrating.keychain });
                 }
+                // Another device's vault, or this door gone from it: what this device had begun goes.
+                Ok(_) | Err(Error::NoSuchAccount) => {}
+                // Not known now (no connection, asked too often): kept for the next start.
+                Err(error) => return Err(error),
             }
             self.state.vault_migrating = None;
             self.persist()?;

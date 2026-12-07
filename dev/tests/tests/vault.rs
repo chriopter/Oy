@@ -53,11 +53,21 @@ fn hub() -> (String, Zk) {
         let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(zk).expect("the app's zk params");
         zkgroup::serialize(&secret.get_public_params())
     };
-    (url, Zk(zk.iter().map(|(name, zk)| (name.clone(), public(zk))).collect()))
+    let zk = Zk(zk.iter().map(|(name, zk)| (name.clone(), public(zk))).collect());
+    // For `ready`: which app a client's zk params are of, and where the hub is (each test runs on a thread of its own).
+    HUB.with(|hub| *hub.borrow_mut() = Some((url.clone(), zk.0.clone())));
+    (url, zk)
 }
 
 /// The apps' zk public params.
 struct Zk(Vec<(String, Vec<u8>)>);
+
+/// This test's hub: its address and each app's zk params.
+type TestHub = (String, Vec<(String, Vec<u8>)>);
+
+thread_local! {
+    static HUB: std::cell::RefCell<Option<TestHub>> = const { std::cell::RefCell::new(None) };
+}
 
 impl Zk {
     fn of(&self, app: &str) -> &[u8] {
@@ -115,8 +125,14 @@ fn ohttp_as(url: &str, app: &'static str, build: &'static str) -> Arc<dyn Transp
 fn ready(mut client: Client, zk: &[u8]) -> Client {
     client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
-    // The old path off, as `demo` and `solo` have it; the dry run's tests say otherwise.
-    client.set_vault_enforced(true).unwrap();
+    // The hub's mode, as an app takes it at each start (`/.well-known/yo-hub` direct, with its `Yo-App`): the old
+    // path off for `demo` and `solo`, a dry run for `dry`.
+    let (url, apps) = HUB.with(|hub| hub.borrow().clone()).expect("a hub of this test");
+    let app = apps.iter().find(|(_, params)| params.as_slice() == zk).map(|(name, _)| name.clone()).expect("its app");
+    let app: &'static str = Box::leak(app.into_boxed_str());
+    if let Some(enforce) = Client::vault_mode(http(&url, app).as_ref()).unwrap() {
+        client.set_vault_enforced(enforce).unwrap();
+    }
     client
 }
 
@@ -444,10 +460,8 @@ fn the_dry_run_keeps_the_old_path() {
     let zk = zk.of("dry").to_vec();
     let transport = ohttp(&url, "dry");
     let mut a = register(transport.clone(), "LENALENALE", None, &zk);
-    a.set_vault_enforced(false).unwrap();
     // A sibling from before (an app of before: it never migrates).
     let mut old = register(transport.clone(), "LENALENALE", Some(a.account_secret()), &zk);
-    old.set_vault_enforced(false).unwrap();
     a.sync(0).unwrap();
     old.sync(0).unwrap();
     let code = oy_client::backup::new_recovery_key();
@@ -478,7 +492,6 @@ fn the_dry_run_keeps_the_old_path() {
     assert_eq!(old.app_icon(), Some("red".into()), "the sibling from before reads the storage");
     // The account key alone still brings a device in; the holder lets it into the vault.
     let mut b = register(transport.clone(), "LENALENALE", Some(a.account_secret()), &zk);
-    b.set_vault_enforced(false).unwrap();
     assert_eq!(b.user_id(), a.user_id());
     assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
     a.vault_sync().unwrap();
@@ -500,11 +513,34 @@ fn the_dry_run_keeps_the_old_path() {
     assert_eq!(vault_at_hub(&mut a).vault.serial, serial, "no write without a change");
     // Links stay v1 (every app reads them), and a device that holds the vault approves one.
     let mut c = register(transport.clone(), "MIRAMIRAMI", None, &zk);
-    c.set_vault_enforced(false).unwrap();
     assert!(matches!(c.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     let request = oy_client::link::start(transport.as_ref()).unwrap();
     assert!(!request.pq, "v1 in the dry run");
     c.link_approve(&oy_client::link::offer(&request.text).unwrap()).unwrap();
+    // A mailbox is offered only signed by the account key for the offering device: an old plain key, or one signed
+    // for another device, the hub refuses (and a holder would not seal to it).
+    let mut d = register(transport.clone(), "MIRAMIRAMI", Some(c.account_secret()), &zk);
+    let public = seal::MailboxKey::from_seed(&[7; 64]).public();
+    let plain = d.signed_for_tests("PUT", wire::VAULT_MAILBOX, &public).unwrap();
+    assert_eq!(plain.status, 400, "unsigned");
+    let user: [u8; 16] = hex_user(d.user_id());
+    let account = oy_client::identity::account_pair(&d.account_secret()).unwrap();
+    let message = seal::mailbox_to_be_signed(&user, &[9; 32], &public);
+    let offered = seal::OfferedMailbox {
+        public_key: public.clone().into(),
+        by_account_key: oy_client::identity::sign(&account, &message).to_vec().into(),
+    };
+    let other = d.signed_for_tests("PUT", wire::VAULT_MAILBOX, &oyip::encode(&offered)).unwrap();
+    assert_eq!(other.status, 400, "signed for another device");
+    // Day X is one way here: a later dry run changes nothing.
+    d.set_vault_enforced(true).unwrap();
+    d.set_vault_enforced(false).unwrap();
+    assert!(d.vault_enforced());
+}
+
+fn hex_user(user: &str) -> [u8; 16] {
+    let bytes: Vec<u8> = (0..user.len()).step_by(2).map(|i| u8::from_str_radix(&user[i..i + 2], 16).unwrap()).collect();
+    bytes.try_into().unwrap()
 }
 
 /// The vault is shown only from the app's first build per platform (`vault_min_build`): an older one is offered

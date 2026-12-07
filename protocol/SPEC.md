@@ -181,7 +181,8 @@ SignedRoster { opaque roster<V>; opaque signature<V>; }                         
 Mailbox  { uint8 kind; opaque id<V>; opaque public_key<V>; opaque sealed_key<V>; opaque verifier<V>; }   // verifier: doors only
 VaultWrite { uint64 replaces; Vault vault; SignedRoster roster; optional<BoundIdentity> identity; Mailbox mailboxes<V>; optional<uint8> remove; }
 VaultState { UserId user_id; Vault vault; SignedRoster roster; BoundIdentity identity; Mailbox mailboxes<V>; PendingMailbox pending<V>; }
-PendingMailbox { opaque device_key[32]; opaque public_key<V>; }
+PendingMailbox { opaque device_key[32]; opaque public_key<V>; }   // public_key: an OfferedMailbox as the device sent it
+OfferedMailbox { opaque public_key<V>; opaque by_account_key<V>; }   // XEdDSA over "yo vault mailbox offer v1" ‖ user_id ‖ device_key ‖ public_key
 DoorOpen { opaque username<V>; VaultState state; }
 ```
 - ML-DSA-87 is pure (empty context) and hedged; ML-KEM-1024 encapsulation keys MUST pass FIPS 203's modulus check. Nothing here is hybrid: Oy owns both ends.
@@ -189,7 +190,7 @@ DoorOpen { opaque username<V>; VaultState state; }
 - **Devices check** every `VaultState` before using it: the binding against the pinned `🔐 account key`, the roster's signature, its serial equal to the vault's and not below the highest they saw (an older hub copy cannot bring back a removed device or door), and the mailboxes against the roster.
 - **Registration.** For an account with a vault the hub takes a device (§4.2) only with `Yo-Door: ID.TOKEN` of one of its doors or `Yo-Admit: TOKEN` (an admit token a signed-in device opened, one use, 10 minutes); the account key alone is `403`. `Yo-Password` sets the new device's hub password. A device in through a door then writes the vault under a new vault key with itself in the roster.
 - **Hub password.** Inside OHTTP a device MAY send `Yo-Device` and `Yo-Password` instead of `Yo-Time` and `Yo-Signature` (§4.1); the hub compares SHA-256 in constant time. Never outside OHTTP (`401`). The device auth key stays until the cutoff (§5.2).
-- **Siblings and linking.** A device without the vault key offers its mailbox key (`PUT /vault/mailbox`). A device holding the vault seals the key to it only if the signed roster lists that device without a mailbox (a sibling from before the vault), or the device is not listed and this device opened an admit token within 10 minutes (linking, §2.5).
+- **Siblings and linking.** A device without the vault key offers its mailbox key (`PUT /vault/mailbox`, an `OfferedMailbox` the account key signed for this user and device; the hub refuses another). A device holding the vault seals the key to it only if the offer's signature holds, the account lists the device, and the signed roster lists that device without a mailbox (a sibling from before the vault), or the device is not listed and this device opened an admit token within 10 minutes (linking, §2.5), or the vault is in its dry run (rollout above). A device the roster lists and the account no longer has takes the vault key with it: the next write is under a new one.
 - **Contacts.** A lookup with flag 8 (`LOOKUP_IDENTITY`, with 2+4) answers `LookupIdentity { LookupBot; optional<IdentityProof { BoundIdentity identity; SignedRoster roster; }> }` (a hub before it: `LookupBot`). Clients pin another account's identity on first sight, as its account key, and from then on refuse a lookup without it, with another identity, with a binding to another account or user, or with a roster older than seen. Clients MUST NOT encrypt to, and MUST NOT take content from, a contact's device its latest roster does not list; a `409 Devices` naming one makes them look the contact up again.
 - **Profile key, device names and passkey notes** are fields of the vault: `"profile_key"` (base64url) with `"profile_key_gen"`, the newer generation winning (a block rotates it, §3.3), `"device_names"` by device key (hex), and `"passkeys"` by door id (hex), holding each passkey's name and WebAuthn credential id (base64url). Only devices read them; the hub sees ciphertext.
 - **Backup v3.** Once the vault holds, the device deletes the backup record (`DELETE /backup`, an account with a vault only) and writes none again; the doors replace it.
@@ -516,7 +517,8 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `GET /username/{name}` | – | – | `204` free, `409` taken, reserved or refused by a name rule, `400` no username | §2.2 |
 | `GET /vault` | signed | – | `VaultState`; `204` none yet; `404` off | §2.6 |
 | `PUT /vault` | signed (≤ 256 KiB) | `VaultWrite` | `204`; `409` + `VaultState`, `409 devices`, `400` | §2.6 |
-| `PUT /vault/mailbox` | signed | ML-KEM-1024 public key | `204` | §2.6 |
+| `PUT /vault/mailbox` | signed | `OfferedMailbox` | `204` | §2.6 |
+| `POST /vault/report` | signed | outcome byte, reason | `204` | §2.6 |
 | `POST /vault/admit` | signed | SHA-256 of an admit token | `204`; `409` no vault | §2.6 |
 | `PUT /vault/password` | signed | 32 bytes | `204` | §2.6 |
 | `GET /door/{id}` | `Yo-Door-Token` | – | `DoorOpen`, else `404` | §2.6 |
