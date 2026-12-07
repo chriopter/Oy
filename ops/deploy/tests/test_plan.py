@@ -448,3 +448,14 @@ def test_a_new_node_s_oy_must_read_the_murmur_toml_written_for_it(tmp_path):
         assert (run.returncode == 0) == ok, run.stderr
         assert (tmp_path / "oy").exists() == ok
         assert not (tmp_path / "oy.new").exists()
+
+
+def test_grant_apply_applies_a_node_s_own_authorization_there_and_restarts_it(tmp_path, capsys):
+    grant = tmp_path / "hub-6.grant"
+    grant.write_text("AUTHORIZATION-TEXT\n")
+    out = dry(tmp_path, capsys, "grant-apply", "hub-6", str(grant), "--dry-run")
+    titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
+    assert titles == ["hub-6's own authorization, applied on hub-6", "hand leadership over (if it leads)", "restart",
+                      "wait healthy", "catch up"]
+    assert "grant --apply -" in out and "#   AUTHORIZATION-TEXT" in out
+    assert "-- hub-1" not in out, "only the node named"
