@@ -33,6 +33,7 @@ mod request;
 pub mod service_keys;
 mod support;
 mod vault;
+pub mod webpush;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::CONTENT_TYPE;

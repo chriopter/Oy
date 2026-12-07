@@ -396,9 +396,13 @@ pub(crate) async fn put_push(State(hub): Hubs, Auth(device, body): Auth) -> Res<
     if request.token.as_slice().len() > limits::MAX_PUSH_TOKEN_LEN {
         return Err(bad());
     }
-    // UnifiedPush only where the app has it on: refused, the client keeps its own way to be woken (spec 4.2).
-    if request.platform == api::PUSH_UNIFIEDPUSH && !device.app.config.unifiedpush {
-        return Err(bad());
+    // UnifiedPush only where the app has it on, and only a token a wake can reach (endpoint, key, auth): refused,
+    // the client keeps its own way to be woken (spec 4.2).
+    if request.platform == api::PUSH_UNIFIEDPUSH {
+        let token = std::str::from_utf8(request.token.as_slice()).ok();
+        if !device.app.config.unifiedpush || token.and_then(crate::push::unifiedpush_token).is_none() {
+            return Err(bad());
+        }
     }
     hub.db.set_push(&device.device_id, request.platform, request.token.as_slice()).await?.done()?;
     Ok(StatusCode::NO_CONTENT)

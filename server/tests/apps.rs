@@ -833,14 +833,26 @@ async fn t26_unifiedpush_is_per_app_and_410_clears_the_token() {
     let mut alpha = alpha();
     alpha.unifiedpush = true;
     let hub = serve(vec![alpha, beta()], |_| {}).await;
-    let token = |u: &str| api::Push { platform: api::PUSH_UNIFIEDPUSH, token: u.as_bytes().to_vec().into() };
+    // The endpoint, then the device's Web Push key and auth secret (RFC 8291's example device).
+    let device = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4 BTBZMqHH6r4Tts7J_aSIgg";
+    let raw = |t: String| api::Push { platform: api::PUSH_UNIFIEDPUSH, token: t.into_bytes().into() };
+    let token = |u: &str| raw(format!("{u} {device}"));
     let a = register(&hub.url, Some("alpha"), "Ann", token("https://ntfy.example/a")).await.unwrap();
     let b = register(&hub.url, Some("beta"), "Ben", token("https://ntfy.example/b")).await.unwrap();
-    // Setting it later: taken where the app has it on, refused (400) where not, so the client keeps another way.
+    // Setting it later: taken where the app has it on, refused (400) where not or without the keys, so the client
+    // keeps another way.
     for (phone, status) in [(&a, 204), (&b, 400)] {
         let body = oyip::encode(&token("https://ntfy.example/c"));
         let answer = phone.signed(&hub.url, reqwest::Method::PUT, api::PUSH, body).await;
         assert_eq!(answer.status().as_u16(), status, "{}", phone.app);
+    }
+    let body = oyip::encode(&raw("https://ntfy.example/c".into()));
+    assert_eq!(a.signed(&hub.url, reqwest::Method::PUT, api::PUSH, body).await.status().as_u16(), 400);
+    // The keys take 111 bytes of the 512: an endpoint of 401 fits, one of 402 does not.
+    for (len, status) in [(401, 204), (402, 400)] {
+        let endpoint = format!("https://ntfy.example/{}", "a".repeat(len - 21));
+        let body = oyip::encode(&token(&endpoint));
+        assert_eq!(a.signed(&hub.url, reqwest::Method::PUT, api::PUSH, body).await.status().as_u16(), status, "{len}");
     }
     let body = oyip::encode(&token("https://ntfy.example/a"));
     assert_eq!(a.signed(&hub.url, reqwest::Method::PUT, api::PUSH, body).await.status().as_u16(), 204);

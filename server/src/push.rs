@@ -329,6 +329,18 @@ fn check_unifiedpush_url(raw: &str) -> Option<reqwest::Url> {
 
 /// A UnifiedPush server's answer: 2xx taken, `404`/`410` the endpoint is gone (forget it), else failed. Only the
 /// status is kept: the URL is a capability and the server a stranger.
+/// A UnifiedPush token (spec 4.2): `ENDPOINT P256DH AUTH`, one space apart, the keys base64url; the endpoint as
+/// `check_unifiedpush_url` takes it.
+pub(crate) fn unifiedpush_token(token: &str) -> Option<(reqwest::Url, crate::webpush::Keys)> {
+    let mut parts = token.split(' ');
+    let (Some(url), Some(p256dh), Some(auth), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let auth = zeroize::Zeroizing::new(oyip::unb64(auth).ok()?);
+    let keys = crate::webpush::Keys::new(&oyip::unb64(p256dh).ok()?, &auth)?;
+    Some((check_unifiedpush_url(url)?, keys))
+}
+
 fn unifiedpush_outcome(sent: Result<(u16, Vec<u8>), String>) -> Outcome {
     let status = match sent {
         Ok((status, _)) => status,
@@ -387,7 +399,8 @@ impl Pusher {
     /// One wake per call. APNs urgent: constant alert, sound and mutable-content, push type alert, priority 10;
     /// non-urgent: only `aps: {"content-available":1}`, type background, priority 5 (no alert, sound or NSE).
     /// FCM: data-only (the app's data key `"1"`, Yo's `yo`; `urgent: "true"/"false"`), Android priority HIGH or
-    /// NORMAL. UnifiedPush: plain JSON POST (`{KEY:1,"urgent":true|false}`), TTL 86400, Urgency high/normal.
+    /// NORMAL. UnifiedPush: `{KEY:1,"urgent":true|false}` encrypted to the device (RFC 8291, `webpush.rs`), TTL
+    /// 86400, Urgency high/normal.
     /// The alert, sound and category are the app's (`PushText`).
     /// Pacing (one push per device per window, backlog interval) is the caller's: `config.rs`, `push_window_*`.
     pub async fn wake(&self, platform: u8, token: &[u8], urgent: bool) -> Outcome {
@@ -524,16 +537,22 @@ impl Pusher {
     }
 
     async fn unifiedpush(&self, token: &str, urgent: bool) -> Outcome {
-        let Some(url) = check_unifiedpush_url(token) else { return Outcome::TokenInvalid };
+        let Some((url, keys)) = unifiedpush_token(token) else { return Outcome::TokenInvalid };
         let key = serde_json::to_string(&self.text.data_key).unwrap_or_else(|_| "\"yo\"".into());
+        let wake = format!("{{{key}:1,\"urgent\":{urgent}}}");
+        // The keys were checked with the token: a failure here is the hub's own, and the subscription stays.
+        let Some(body) = crate::webpush::encrypt(&keys, wake.as_bytes()) else {
+            return Outcome::Failed(Failure::new("UnifiedPush", "encrypt", "UnifiedPush encrypt", "other", 0));
+        };
         let request = Request {
             url: url.as_str().to_owned(),
             headers: vec![
                 ("TTL".into(), "86400".into()),
                 ("Urgency".into(), if urgent { "high" } else { "normal" }.into()),
-                ("Content-Type".into(), "application/json".into()),
+                ("Content-Encoding".into(), "aes128gcm".into()),
+                ("Content-Type".into(), "application/octet-stream".into()),
             ],
-            body: format!("{{{key}:1,\"urgent\":{urgent}}}").into_bytes(),
+            body,
         };
         unifiedpush_outcome(self.transport.send_untrusted(request).await)
     }
@@ -617,14 +636,22 @@ mod tests {
         assert_eq!(told(format!(r#"{{"token":"{token}"}}"#).as_bytes(), &token), r#"{"token":"(token)"}"#);
     }
 
+    /// A UnifiedPush token for `url` with the RFC 8291 example device's keys.
+    fn up_token(url: &str) -> String {
+        use crate::webpush::tests::{AUTH, UA_PUBLIC};
+        format!("{url} {UA_PUBLIC} {AUTH}")
+    }
+
     #[tokio::test]
-    async fn unifiedpush_posts_json_with_headers() {
+    async fn unifiedpush_posts_the_wake_encrypted_to_the_device() {
+        use crate::webpush::tests::{auth, UA_PRIVATE};
         let recorder = Arc::new(Recorder::default());
         let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
         let endpoint = "https://ntfy.example/up_secret123";
         for (urgent, status) in [(true, 200), (false, 201), (true, 204)] {
             *recorder.device_status.lock().unwrap() = Some(status);
-            assert!(matches!(pusher.wake(PUSH_UNIFIEDPUSH, endpoint.as_bytes(), urgent).await, Outcome::Sent));
+            let out = pusher.wake(PUSH_UNIFIEDPUSH, up_token(endpoint).as_bytes(), urgent).await;
+            assert!(matches!(out, Outcome::Sent));
             let sent = recorder.sent.lock().unwrap();
             let req = sent.last().unwrap();
             assert_eq!(req.url, endpoint);
@@ -633,19 +660,58 @@ mod tests {
                 vec![
                     ("TTL".into(), "86400".into()),
                     ("Urgency".into(), if urgent { "high" } else { "normal" }.into()),
-                    ("Content-Type".into(), "application/json".into()),
+                    ("Content-Encoding".into(), "aes128gcm".into()),
+                    ("Content-Type".into(), "application/octet-stream".into()),
                 ]
             );
-            assert_eq!(req.body, format!(r#"{{"yo":1,"urgent":{urgent}}}"#).into_bytes());
+            let wake = crate::webpush::decrypt(&oyip::unb64(UA_PRIVATE).unwrap(), &auth(), &req.body).unwrap();
+            assert_eq!(wake, format!(r#"{{"yo":1,"urgent":{urgent}}}"#).into_bytes());
+            assert!(!req.body.windows(4).any(|w| w == b"\"yo\""), "nothing readable on the wire");
         }
         assert_eq!(recorder.sent.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_unifiedpush_token_is_endpoint_key_and_auth() {
+        use crate::webpush::tests::{keys, AUTH, UA_PUBLIC};
+        let (url, got) = unifiedpush_token(&up_token("https://ntfy.example/up?x=1")).unwrap();
+        assert_eq!((url.as_str(), got), ("https://ntfy.example/up?x=1", keys()));
+        let short = &UA_PUBLIC[..UA_PUBLIC.len() - 2];
+        let mut hybrid = oyip::unb64(UA_PUBLIC).unwrap();
+        hybrid[0] = 6 | (hybrid[64] & 1);
+        let hybrid = oyip::b64(&hybrid);
+        for bad in [
+            "https://ntfy.example/up".to_owned(),
+            format!("https://ntfy.example/up {UA_PUBLIC}"),
+            format!("https://ntfy.example/up {short} {AUTH}"),
+            format!("https://ntfy.example/up {UA_PUBLIC} {AUTH}A"),
+            format!("https://ntfy.example/up {UA_PUBLIC} {AUTH} extra"),
+            format!("https://ntfy.example/up  {UA_PUBLIC} {AUTH}"),
+            format!("https://ntfy.example/up {UA_PUBLIC}= {AUTH}"),
+            format!("https://ntfy.example/up {} {AUTH}", oyip::b64(&[4u8; 65])),
+            format!("https://ntfy.example/up {hybrid} {AUTH}"),
+        ] {
+            assert!(unifiedpush_token(&bad).is_none(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unifiedpush_refuses_a_device_key_off_the_curve() {
+        use crate::webpush::tests::AUTH;
+        let recorder = Arc::new(Recorder::default());
+        let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
+        let off = oyip::b64(&[4u8; 65]);
+        let token = format!("https://ntfy.example/up {off} {AUTH}");
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true).await, Outcome::TokenInvalid);
+        assert!(recorder.sent.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn unifiedpush_gone_and_not_found_reject_token() {
         let recorder = Arc::new(Recorder::default());
         let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
-        let endpoint = b"https://ntfy.example/up_gone123";
+        let endpoint = up_token("https://ntfy.example/up_gone123");
+        let endpoint = endpoint.as_bytes();
         for status in [404, 410] {
             *recorder.device_status.lock().unwrap() = Some(status);
             let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, true).await;
@@ -697,7 +763,8 @@ mod tests {
             "not a url",
             &too_long,
         ] {
-            assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, bad.as_bytes(), true).await, Outcome::TokenInvalid, "{bad}");
+            let token = up_token(bad);
+            assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true).await, Outcome::TokenInvalid, "{bad}");
         }
         assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, &[0xff, 0xfe], true).await, Outcome::TokenInvalid);
         assert!(recorder.sent.lock().unwrap().is_empty());
@@ -707,7 +774,8 @@ mod tests {
     async fn unifiedpush_off_skips() {
         let recorder = Arc::new(Recorder::default());
         let pusher = Pusher::new(recorder.clone(), None, None, false, PushText::yo()).unwrap();
-        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, b"https://ntfy.example/up_secret", true).await, Outcome::Skipped);
+        let token = up_token("https://ntfy.example/up_secret");
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true).await, Outcome::Skipped);
         assert!(recorder.sent.lock().unwrap().is_empty());
     }
 

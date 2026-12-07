@@ -193,7 +193,8 @@ pub const PUSH_NONE: u8 = 0;
 pub const PUSH_APNS: u8 = 1;
 pub const PUSH_APNS_SANDBOX: u8 = 2;
 pub const PUSH_FCM: u8 = 3;
-/// UnifiedPush: token is the endpoint URL, UTF-8, https only, at most `MAX_PUSH_TOKEN_LEN` bytes (spec 4.2).
+/// UnifiedPush: token is `ENDPOINT P256DH AUTH` (https endpoint, Web Push key and auth secret base64url), UTF-8, at
+/// most `MAX_PUSH_TOKEN_LEN` bytes; the wake is RFC 8291 encrypted (spec 4.2).
 pub const PUSH_UNIFIEDPUSH: u8 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
