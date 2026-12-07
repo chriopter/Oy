@@ -937,6 +937,12 @@ impl<C: AppContent> Client<C> {
             // A device the roster listed and the account no longer has (taken out now, or by the old path) took the
             // vault key with it: a new one, whatever the change asked.
             let dropped = roster.devices.iter().any(|d| !devices.contains(&d.device_key));
+            // The storage read under the key of now before a new one, as for `new_key` above: one left unread would
+            // stay sealed under a key no device holds any more.
+            if dropped && !change.new_key && !self.state.storage_fetched {
+                self.sync_storage_quietly()?;
+                continue;
+            }
             let key = if change.new_key || dropped { identity::random() } else { key };
             let mut mailboxes = Vec::new();
             let mut roster_devices = Vec::new();

@@ -522,6 +522,11 @@ pub(crate) async fn put_storage(State(hub): Hubs, Auth(device, body): Auth) -> R
 pub(crate) async fn put_backup(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
     let backup: api::Backup = decode(&body)?;
     backup.check()?;
+    // Once the old path is off (spec 2.6, `vault_enforce`) an account with a vault keeps no backup of before: its doors
+    // are its way back, and a record written now would be one more way in.
+    if device.app.config.vault && device.app.config.vault_enforce && hub.db.has_vault(&device.user_id)? {
+        return Err(refuse(StatusCode::CONFLICT));
+    }
     // Keys a signature can be checked against (Curve25519, canonical): any other is refused here, not at every fetch.
     let (passkey, code) = backup.auth_keys();
     if passkey.into_iter().chain(code).any(|key| !oyip::curve_key_usable(&key)) {
