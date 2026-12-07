@@ -432,6 +432,11 @@ impl<C: AppContent> Client<C> {
         if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
             return Err(Error::Protocol("vault"));
         }
+        // Not below the newest roster this device saw (a hub replaying the door's answer of before, after a vault
+        // under a newer key was checked here): the high-water mark never goes back (spec 2.6).
+        if opened.serial < self.state.roster_serial {
+            return Err(Error::Protocol("vault roster"));
+        }
         // A day X the vault says (a vault under a newer key taken up): latched here from now (spec 2.6).
         self.latch_enforced(&held.contents);
         // A vault held before under another key (one made again, taken up after an interruption too): its storage key
@@ -441,7 +446,7 @@ impl<C: AppContent> Client<C> {
         }
         self.set_hub_password()?;
         held.serial = opened.serial;
-        self.state.roster_serial = held.serial;
+        self.state.roster_serial = self.state.roster_serial.max(held.serial);
         self.state.vault = Some(held);
         self.state.vault_migrating = None;
         self.state.keychain_door_due = Some(migrating.keychain);

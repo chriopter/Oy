@@ -631,6 +631,45 @@ fn a_vault_key_or_vault_the_hub_put_in_is_refused_on_a_door() {
     assert_eq!(opened.key_for_tests(), a.vault_key_for_tests().unwrap());
 }
 
+/// A migration taken up again after a newer vault was checked here (a new phone came in through the keychain door and
+/// drew a new vault key): a hub replaying the door's answer of before (the migration's own vault, an older roster) is
+/// refused, and the newest roster this device saw stays its mark.
+#[test]
+fn a_migration_taken_up_refuses_a_door_answer_older_than_seen() {
+    struct NoDoor(Arc<dyn Transport>);
+    impl Transport for NoDoor {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match path.contains("/door/") {
+                true => Err("cut off".into()),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let a = register(transport.clone(), "REPLAYREPL", None, &zk);
+    let mut cut = ready(Client::restore(Arc::new(NoDoor(transport.clone())), &a.saved()).unwrap(), &zk);
+    assert!(cut.migrate_to_vault(None).is_err(), "cut off after the hub took the vault");
+    let keychain = DoorSecret::keychain(&cut.migrating_keychain_for_tests().unwrap());
+    // The door's answer of now (roster M), kept by the hub to replay.
+    let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*keychain.token()))];
+    let before = transport.request("GET", &wire::door_path(&keychain.id()), &headers, &[]).unwrap();
+    assert_eq!(before.status, 200);
+    // A new phone through the keychain door: a newer roster N under a new vault key.
+    let _phone = through(transport.clone(), &keychain, &zk);
+    let replay =
+        Arc::new(ForgedDoor { inner: transport.clone(), path: wire::door_path(&keychain.id()), body: before.body });
+    let mut resumed = ready(Client::restore(replay, &cut.saved()).unwrap(), &zk);
+    let taken = resumed.migrate_to_vault(None);
+    assert!(taken.is_err(), "the door's answer of before: {taken:?}");
+    let newest = vault_at_hub(&mut resumed).vault.serial;
+    assert_eq!(resumed.saved().state.roster_serial, newest, "the mark stays at the newest roster seen");
+}
+
 /// A roster of the format before (2: no commitments, no door bindings) is read no more (issue #20): a device takes
 /// nothing from it and keeps the vault it holds; a test network makes its vaults again (`oy vault reset`, see
 /// `a_reset_vault_is_made_again_with_the_same_identity`).
