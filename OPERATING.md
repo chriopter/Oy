@@ -707,6 +707,17 @@ python3 -I dev/backup/restore-test.py BACKUP.tar.zst.age ~/.config/oy-deploy/bac
   target/release/oy ~/oy-restore-test
 ```
 
+Weekly on the operator's machine, beside the pulls: `oy-restore-test.timer` (Sunday 06:00, `Persistent=true`) restores
+the newest pulled backup of one node (`NODE` in the unit, a node `backup pull` copies) with an `oy` of the release
+the nodes run (`OY`), into a 3-node test mesh; a backup that does not restore fails the unit.
+
+```sh
+cp dev/backup/restore-test.py ~/.local/share/oy-deploy/      # and that release's oy as ~/.local/share/oy-deploy/bin/oy
+cp ops/deploy/backup/oy-restore-test.{service,timer} ~/.config/systemd/user/   # NODE= in the service: a pulled node
+systemctl --user daemon-reload && systemctl --user enable --now oy-restore-test.timer
+journalctl --user -u oy-restore-test                                # each run's checks and its summary
+```
+
 ## Go-live rehearsal: Yo's hub into an Oy mesh
 
 `rehearsal.py` runs the move end to end on one machine, with nothing but the binaries:

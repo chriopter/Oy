@@ -1,0 +1,16 @@
+# ~/.config/systemd/user/oy-restore-test.service on the operator's machine: the newest pulled backup of NODE restored
+# into a fresh local mesh and checked (dev/backup/restore-test.py, copied beside oy-deploy's tools). A backup that does
+# not restore fails the unit (an error in the journal). Its work directory (decrypted data, the hub's keys) is deleted
+# at the end; one left over from a run that was killed makes the next refuse to start: look at it, then delete it.
+[Unit]
+Description=Restore the newest Oy backup into a local test mesh (restore-test.py)
+
+[Service]
+Type=oneshot
+# age and zstd; OY: an oy of the release the nodes run (not built here: the one the operator deploys)
+Environment=PATH=%h/.local/share/oy-deploy/bin:%h/.local/bin:/usr/local/bin:/usr/bin
+Environment=NODE=hub-1 OY=%h/.local/share/oy-deploy/bin/oy
+ExecStart=/bin/sh -c 'b=$$(ls -1 %h/oy-backups/$$NODE/oy-$$NODE-*.tar.zst.age 2>/dev/null | tail -n 1); if [ -z "$$b" ]; then echo "<3>oy-restore-test: no backup of $$NODE here" >&2; exit 1; fi; exec python3 -I %h/.local/share/oy-deploy/restore-test.py "$$b" %h/.config/oy-deploy/backup-key.txt "$$OY" %h/.cache/oy-restore-test --nodes 3'
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h

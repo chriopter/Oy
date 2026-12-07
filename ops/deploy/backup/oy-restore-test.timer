@@ -1,0 +1,12 @@
+# ~/.config/systemd/user/oy-restore-test.timer: once a week, Sunday morning (after the night's pulls); Persistent: a run
+# missed while the machine slept happens when it wakes.
+[Unit]
+Description=Restore the newest Oy backup into a test mesh weekly
+
+[Timer]
+OnCalendar=Sun *-*-* 06:00:00
+RandomizedDelaySec=600
+Persistent=true
+
+[Install]
+WantedBy=timers.target
