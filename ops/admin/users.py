@@ -768,8 +768,11 @@ EXPECTED_REPORTS = [
                           "-1020"), None),
     # A broken TLS handshake: builds before 26 Nov reported every one; since, only a refused certificate (a problem).
     ("NSURLErrorDomain", ("-1200",), None, 202611261400),
-    # The proxy in front of a hub (a restart, an origin that went away); a limit; no room now.
-    ("HTTP", ("429", "502", "504", "507", "520", "521", "522", "523", "524"), None),
+    # The proxy in front of a hub while it restarts: builds before 26 Nov reported it; since, the app counts it itself,
+    # so one from a newer build is something else.
+    ("HTTP", ("502", "504"), None, 202611261400),
+    # A limit; no room now.
+    ("HTTP", ("429", "507"), None),
     # A delivery the recipient's hub refuses for its key or because they take no requests: the core sends it again
     # identified, or drops a request (spec 3.3).
     ("HTTP", ("403",), "POST v1/inbox"),
@@ -830,7 +833,9 @@ def open_problems(db, now: int) -> dict:
         if has_table(db, "diag_build"):
             for i, app in db.execute("SELECT diagnostic_id, app FROM diag_build"):
                 apps.setdefault(i, []).append(app)
-        for i, kind, first, last, done, payload in db.execute("SELECT id, kind, first_seen, last_seen, done, payload FROM diag"):
+        ident = "id" if "id" in {r[1] for r in db.execute("PRAGMA table_info(diag)")} else "NULL"  # an older hub's
+        for i, kind, first, last, done, payload in db.execute(
+                f"SELECT {ident}, kind, first_seen, last_seen, done, payload FROM diag"):
             try:
                 p = json.loads(payload or "{}") or {}
                 p = p if isinstance(p, dict) else {}

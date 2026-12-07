@@ -38,7 +38,11 @@ class ProblemTests(unittest.TestCase):
         expected = lambda payload, kind="error", apps=(): users.expected_report(kind, payload, apps)
         # Network, the proxy in front, a locked phone, iOS taking the time back: expected.
         self.assertTrue(expected({"domain": "NSURLErrorDomain", "code": "-1001"}))
-        self.assertTrue(expected({"domain": "HTTP", "code": "502", "place": "Hub.swift:273 PUT v1/blobs"}))
+        self.assertTrue(expected({"domain": "HTTP", "code": "502", "place": "Hub.swift:273 PUT v1/blobs", "app": "ios/202611251500"}))
+        # Today's apps count a proxy's 502 themselves: one from a newer build (or none known) is something else.
+        self.assertFalse(expected({"domain": "HTTP", "code": "502", "app": "ios/202612061715"}))
+        self.assertFalse(expected({"domain": "HTTP", "code": "502", "app": "hub"}))
+        self.assertTrue(expected({"domain": "HTTP", "code": "429", "app": "ios/202612061715"}))
         self.assertTrue(expected({"domain": "YoCore.YoError", "code": "Save/TurnEnded"}))
         self.assertTrue(expected({"domain": "Keychain", "code": "-25308"}))
         # A delivery refused for its key: expected; a 403 elsewhere stays a problem.
@@ -86,6 +90,12 @@ class ProblemTests(unittest.TestCase):
         rows = {r["id"]: r for r in users.diagnostics(db)}
         self.assertEqual((rows[1]["expected"], rows[2]["expected"], rows[3]["expected"]), (True, False, False))
         self.assertEqual(users.open_problems(db, now)["hours"][-1], 2, "the State and the TLS group are open")
+
+    def test_an_older_hubs_table_without_ids_still_counts(self):
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE diag(kind TEXT, first_seen INTEGER, last_seen INTEGER, done INTEGER, payload TEXT)")
+        db.execute("""INSERT INTO diag VALUES ('error', 1, 2, 0, '{"domain":"HTTP","code":"500"}')""")
+        self.assertEqual(users.open_problems(db, 3)["hours"][-1], 1)
 
     def test_the_page_keeps_a_group_the_rules_expect_under_expected(self):
         import json
