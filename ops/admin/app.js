@@ -186,11 +186,21 @@ const diagInfo = (d) => {
   if (/AuthenticationServices|ASAuthorizationError/i.test(domain) && code === "1004") name = "Passkey: request failed";
   if (domain === "NSURLErrorDomain" && code === "-1009") name = "Offline";
   if (domain === "SharedAccess" && code === "35") name = "Shared state busy";
+  // The apps' stuck "Offline" (StuckOffline): "running" (on screen past 30 s) or "relaunched" (the app ended in it).
+  if (domain === "StuckOffline") name = "Stuck offline";
   if (/^HTTP$/i.test(domain)) name = ({409: "Request conflict", 410: "Resource gone", 429: "Too many requests"})[code]
     || (/^5\d\d$/.test(code) ? "Server error" : "HTTP request failed");
   const title = d.kind === "crash" ? [p.exception, p.termination].filter(Boolean).join(" · ") || "Crash"
     : code ? `${name} (${code})` : name;
   return { title, expected: p.severity === "expected" || d.expected === true };
+};
+// @diag-trail
+// A stuck "Offline" group's reports as text to read: per report its facts line and the app's trail (one event a
+// line, "-12.0 s phase active"), newest report first; "" for any other group (its raw JSON says it all).
+const diagTrail = (payloads) => {
+  const trails = payloads.filter((p) => p && p.domain === "StuckOffline" && p.details);
+  return trails.map((p) => [`${p.code || "?"} · ${p.app || "?"} · ${p.os || "?"} · ${p.model || "?"}`,
+    String(p.details)].join("\n")).join("\n\n");
 };
 // @end
 // Match the collector's cause key across builds and source line changes.
@@ -2014,7 +2024,10 @@ if (document.body.classList.contains("login")) {
             if (r.ok) full = await r.json();
           } catch { /* the light ones then */ }
         }
-        raw.textContent = JSON.stringify(g.rows.map(({ light, ...d }) => ({ ...d, payload: diagPayload(full[String(d.id)] != null ? { payload: full[String(d.id)] } : d) })), null, 2);
+        const shown = g.rows.map(({ light, ...d }) => ({ ...d, payload: diagPayload(full[String(d.id)] != null ? { payload: full[String(d.id)] } : d) }));
+        // A stuck "Offline": its trail readable first (line by line), the raw reports after it.
+        const trail = diagTrail([...shown].sort((a, b) => b.last_seen - a.last_seen).map((d) => d.payload));
+        raw.textContent = (trail ? trail + "\n\n" : "") + JSON.stringify(shown, null, 2);
       };
       details.addEventListener("toggle", showRaw);
       showRaw();
