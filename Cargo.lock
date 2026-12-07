@@ -2660,6 +2660,7 @@ dependencies = [
  "oy-hub",
  "oyip",
  "reqwest",
+ "serde_json",
  "tokio",
  "zkgroup",
 ]

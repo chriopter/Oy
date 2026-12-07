@@ -96,7 +96,7 @@ pub fn door_secret(item: &Item) -> Option<[u8; 32]> {
 }
 
 /// The account's item once it has a vault (spec 2.6): the keychain door's secret in place of the account key and the
-/// recovery key, which now live only in the vault. The app writes it over the item before, only after the migration
+/// recovery key: the account key now lives only in the vault, the recovery key with the person alone. The app writes it over the item before, only after the migration
 /// checked the vault at the hub (`Client::migrate_to_vault`).
 pub fn with_door(item: &Item, secret: &[u8; 32]) -> Item {
     Item {

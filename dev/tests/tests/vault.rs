@@ -465,6 +465,140 @@ fn day_x_is_sealed_in_the_vault_and_the_storage_takes_no_other_key() {
     assert_ne!(c.app_icon(), Some("blue".into()), "nothing taken from storage under the account key after day X");
 }
 
+/// A device taken out draws a new vault key, sealed to the recovery key's door by its public half alone: no device
+/// holds the recovery key (K1), and the door still opens the vault of now, not the one before. A new recovery key
+/// is shown once and kept nowhere either; the one before opens nothing after it.
+#[test]
+fn a_removal_rekeys_without_the_recovery_key_and_its_door_still_opens() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "RIARIARIA", None, &zk);
+    let mut b = register(transport.clone(), "RIARIARIA", Some(a.account_secret()), &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    for c in [&mut a, &mut b] {
+        assert!(c.has_vault());
+        assert_no_recovery_key(c, &recovery);
+    }
+    let before = a.vault_key_for_tests().unwrap();
+    a.remove_device(b.device_number()).unwrap();
+    let now = a.vault_key_for_tests().unwrap();
+    assert_ne!(now, before, "a new vault key with the device out");
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &door).unwrap();
+    assert_eq!(opened.key_for_tests(), now, "the recovery door opens the vault of now");
+    assert_no_recovery_key(&mut a, &recovery);
+    // A new recovery key: shown once (returned), kept nowhere; the one before opens nothing any more.
+    let fresh = a.new_recovery_key().unwrap();
+    assert_ne!(fresh, recovery);
+    assert_no_recovery_key(&mut a, &fresh);
+    let fresh_door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&fresh).unwrap());
+    assert_eq!(
+        Client::open_door(transport.as_ref(), &scope(&zk), &fresh_door).unwrap().key_for_tests(),
+        a.vault_key_for_tests().unwrap()
+    );
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &door).is_err(), "the recovery key before is gone");
+}
+
+/// A device of an older build kept the recovery key in the vault and so in its state: its next vault step writes it out
+/// of both, and the recovery key's door still opens the vault (its public half is all the write needs).
+#[test]
+fn a_recovery_key_kept_before_goes_with_the_next_vault_step() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "OSKAROSKAR", None, &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    // The state as a device of an older build kept it.
+    let mut saved = a.saved();
+    saved.state.vault.as_mut().unwrap().contents.recovery_key = Some(recovery.clone());
+    let mut old = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    old.vault_sync().unwrap();
+    assert_no_recovery_key(&mut old, &recovery);
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &door).unwrap();
+    assert_eq!(opened.key_for_tests(), old.vault_key_for_tests().unwrap());
+}
+
+/// A hub that hands a restoring phone a vault of its own for the phone's door (issue #20, K3a): consistent in itself,
+/// under an identity and account the hub made (here another account's, whose secrets it holds), the door's mailbox
+/// sealed to the door's public half, which the hub knows. The door's binding to the account's identity, made with
+/// the door's secret, is what it cannot make: the restore fails. The genuine vault opens.
+#[test]
+fn a_restore_with_a_foreign_identitys_vault_fails() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut victim = register(transport.clone(), "VICTIMVICT", None, &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    assert!(matches!(victim.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &door).is_ok(), "the genuine vault opens");
+    // The hub's own account and identity (an account it runs, all of whose secrets it has).
+    let mut hubs = register(transport.clone(), "HUBSOWNACC", None, &zk);
+    assert!(matches!(hubs.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let held = hubs.saved().state.vault.clone().unwrap();
+    let mut state = vault_at_hub(&mut hubs);
+    let seed: [u8; 32] = held.contents.identity_seed.as_slice().try_into().unwrap();
+    let identity = oy_client::vault::Identity::from_seed(&seed);
+    let public = door.mailbox().public();
+    // Its roster names the victim's door, signed by its identity; the mailbox sealed to the door's public half; its
+    // contents note the door, without (it cannot make one) the binding.
+    let mut roster = seal::verify_roster(&identity.public(), &state.roster).unwrap();
+    roster.doors.push(seal::RosterDoor { kind: door.kind, id: door.id(), mailbox: oyip::sha256(&public) });
+    let bytes = oyip::encode(&roster);
+    let signature = identity.sign(&seal::roster_to_be_signed(&bytes));
+    state.roster = wire::SignedRoster { roster: bytes.into(), signature: signature.into() };
+    let sealed = seal::seal_key(&public, &state.user_id, &door.id(), &held.key, [1; 32], [2; 12]).unwrap();
+    state.mailboxes.push(wire::Mailbox {
+        kind: door.kind,
+        id: door.id().to_vec().into(),
+        public_key: public.clone().into(),
+        sealed_key: sealed.into(),
+        verifier: door.verifier().to_vec().into(),
+    });
+    let mut contents = held.contents.clone();
+    contents.doors.push(seal::DoorNote {
+        kind: door.kind,
+        id: door.id().to_vec(),
+        created_ms: 1,
+        confirmed: false,
+        binding: None,
+    });
+    state.vault = seal::seal_vault(&held.key, &state.user_id, state.vault.serial, &contents, [3; 12]).unwrap();
+    let forged = oyip::encode(&wire::DoorOpen { username: b"VICTIMVICT".to_vec().into(), state });
+    let lying = Arc::new(ForgedDoor { inner: transport.clone(), path: wire::door_path(&door.id()), body: forged });
+    let restored = Client::open_door(lying.as_ref(), &scope(&zk), &door);
+    assert!(matches!(restored, Err(Error::Protocol("door binding"))), "{:?}", restored.err());
+}
+
+/// A hub answering a door's fetch with a vault of its own making.
+struct ForgedDoor {
+    inner: Arc<dyn Transport>,
+    path: String,
+    body: Vec<u8>,
+}
+
+impl Transport for ForgedDoor {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path == self.path {
+            return Ok(Response { status: 200, body: self.body.clone() });
+        }
+        self.inner.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inner.authenticated()
+    }
+}
+
 /// A transport that drops a device's mailbox offer (as a device cut off right after it registered).
 struct NoOffer(Arc<dyn Transport>);
 
@@ -478,6 +612,19 @@ impl Transport for NoOffer {
 
     fn authenticated(&self) -> bool {
         self.0.authenticated()
+    }
+}
+
+/// The recovery key (and its words in any spelling) nowhere on the device nor in the vault (issue #20, K1).
+fn assert_no_recovery_key(c: &mut Client, recovery: &str) {
+    let compact: String = recovery.chars().filter(char::is_ascii_alphanumeric).collect();
+    let saved = serde_json::to_string(&c.saved()).unwrap();
+    assert!(!saved.contains(&compact) && !saved.contains(recovery), "not in the device's state");
+    if let Some(held) = c.saved().state.vault.as_ref() {
+        assert!(held.contents.recovery_key.is_none(), "not in the vault this device holds");
+        let at_hub = vault_at_hub(c);
+        let opened = seal::open_vault(&held.key, &at_hub.user_id, &at_hub.vault).unwrap();
+        assert!(opened.recovery_key.is_none(), "not in the vault at the hub");
     }
 }
 
@@ -525,7 +672,8 @@ fn an_account_from_before_migrates_and_comes_back_through_each_door() {
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Made { keychain });
     a.keychain_door_saved().unwrap();
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done, "once only");
-    assert_eq!(a.vault_recovery_key().as_deref(), Some(recovery.as_str()));
+    // The recovery key is kept nowhere (K1): not in this device's state, not in the vault at the hub.
+    assert_no_recovery_key(&mut a, &recovery);
     // A recovery key never typed back: the keychain is all that counts, with a cloud account signed in.
     assert_eq!(a.backup_status(true), BackupStatus::KeychainOnly);
     assert_eq!(a.backup_status(false), BackupStatus::OnlyThisDevice);
@@ -1230,8 +1378,9 @@ fn several_passkeys_each_its_own_door_one_removed() {
 
 /// A test network's vaults reset (`oy vault reset`, only for an app with `vault_reset`): on a test network's build
 /// (`allow_vault_remake`) each account's vault is made again by its devices with the same identity, so a contact's pin
-/// of it holds; the storage comes along under the new key; the recovery key and the new keychain door open it; a
-/// sibling keeps the vault before until it is let in again. A build that does not allow it changes nothing.
+/// of it holds; the storage comes along under the new key; the new keychain door opens it, the recovery key's door
+/// does not come again (no device keeps the recovery key, K1: a new one is made); a sibling keeps the vault before
+/// until it is let in again. A build that does not allow it changes nothing.
 #[test]
 fn a_reset_vault_is_made_again_with_the_same_identity() {
     let (url, zk) = hub();
@@ -1319,8 +1468,12 @@ fn a_reset_vault_is_made_again_with_the_same_identity() {
     minutes_later(&mut b, 2);
     b.send(a.user_id(), Demo::Text("after".into())).unwrap();
     text(&mut a, "after");
-    // A new phone through the recovery key reads the storage under the new key: the contacts are there.
+    // The recovery key before opens nothing; a new one is made, and a new phone through it reads the storage under the
+    // new key: the contacts are there.
     let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&pool)).is_err());
+    let fresh = a.new_recovery_key().unwrap();
+    let pool = oyip::seal::backup::parse_recovery_key(&fresh).unwrap();
     let phone = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
     let friends: Vec<_> = phone.friends().into_iter().map(|f| f.user).collect();
     let mut friends = friends;
@@ -1394,7 +1547,7 @@ fn a_sibling_remade_vault_never_hands_out_a_dead_keychain_door() {
     assert_eq!(a.vault_key_for_tests(), sibling.vault_key_for_tests());
 }
 
-/// A vault made again whose finish is cut off after the hub took it, then a new phone through the recovery key draws a
+/// A vault made again whose finish is cut off after the hub took it, then a new phone through its keychain door draws a
 /// new vault key: taken up again, the device keeps the storage key before until it wrote the storage anew, so the
 /// contacts come along.
 #[test]
@@ -1437,8 +1590,8 @@ fn a_remake_taken_up_after_a_new_key_keeps_the_storage() {
     cut.allow_vault_remake(true);
     assert!(cut.migrate_to_vault(None).is_err(), "the hub took it; its check through the door is cut off");
     let taken = cut.vault_state_for_tests().unwrap().unwrap().vault.serial;
-    let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
-    let mut phone = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    let keychain = DoorSecret::keychain(&cut.migrating_keychain_for_tests().unwrap());
+    let mut phone = through(transport.clone(), &keychain, &zk);
     phone.vault_sync().unwrap();
     assert!(phone.vault_state_for_tests().unwrap().unwrap().vault.serial > taken, "a new vault key since");
     let mut a = ready(Client::restore(transport.clone(), &cut.saved()).unwrap(), &zk);
@@ -1446,7 +1599,7 @@ fn a_remake_taken_up_after_a_new_key_keeps_the_storage() {
     assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     a.keychain_door_saved().unwrap();
     a.sync(0).unwrap();
-    let phone = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    let phone = through(transport.clone(), &keychain, &zk);
     let mut friends: Vec<_> = phone.friends().into_iter().map(|f| f.user).collect();
     friends.sort();
     let mut wanted = vec![friend.user_id().to_owned(), other.user_id().to_owned()];

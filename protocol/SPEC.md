@@ -162,6 +162,8 @@ The account has one root that never changes, its **identity**: an ML-DSA-87 key 
 | 🔐 door mailbox | ML-KEM-1024 from HKDF(door secret, "yo door v1 mailbox KIND"), 64-byte seed (d ‖ z) | derived when needed |
 | 🔑 door token | HKDF(door secret, "yo door v1 token KIND"); the hub keeps SHA-256 of it (the verifier) | derived |
 | 🪪 door id | HKDF(door secret, "yo door v1 id KIND"), 16 bytes | derived; the hub's |
+| 🔏 door binding | HKDF(HKDF(door secret, "yo door v1 binding KIND"), "yo door binding v1" ‖ user id ‖ SHA-256(identity public key)), 32 bytes | inside the vault, beside the door |
+| 🔑 recovery key | libsignal `AccountEntropyPool` (§2.4) | the person only: shown once when made, never kept by a device or in the vault |
 | 🔐 device mailbox | ML-KEM-1024, 64 random bytes | device state |
 | 🔑 hub password | 32 random bytes per device; the hub keeps its SHA-256 | device state |
 
@@ -171,8 +173,9 @@ sealed_key = ML-KEM-1024 ciphertext[1568] || nonce[12] || ChaCha20-Poly1305(k, v
              k   = HKDF(shared secret, "yo mailbox v1" || SHA-256(mailbox public key))
              aad = "yo mailbox v1" || user id || mailbox id
 Vault    { uint64 serial; opaque data<V>; }      // data: pad(JSON) under the vault key, aad "yo vault v1" || user id || serial
-JSON     = { "format": 1, "account_secret", "identity_seed", "username", "recovery_key", "doors": [{ kind, id, created_ms, confirmed }],
+JSON     = { "format": 1, "account_secret", "identity_seed", "username", "doors": [{ kind, id, created_ms, confirmed, binding }],
              "enforced" }                       // enforced: day X, once true for good (rollout above)
+           // "recovery_key": kept by older builds; a device that reads it writes the vault again without it
            // other fields are kept as unknown fields (§4.1): new per-account data is a new field, never a new key
 Binding  { uint8 format = 2; opaque network<V>; opaque app<V>;                            // format 1 (neither): read no more
            UserId user_id; opaque account_key[32]; opaque identity_key<V>; uint64 created_ms; }
@@ -199,6 +202,8 @@ again begins above the one before); that the roster lists the account's devices 
   takes an identity (its own, a door's, a contact's) only bound for its network and app: an identity bound on a test
   network or for another app is none here. Without them pinned a device has no vault.
 - **Devices check** every `VaultState` before using it: the binding (its scope) against the pinned `🔐 account key`, the roster's signature, its serial equal to the vault's and not below the highest they saw (an older hub copy cannot bring back a removed device or door), and the mailboxes against the roster.
+- **Door binding.** Every door's note in the vault carries its `🔏 door binding` to the account's user id and identity, made with the door's secret when the door is added. A device opening the vault through a door takes it only if the note for that door holds the binding it derives itself for the binding's user id and identity key, else `door binding`. A door's public half is the hub's, so a hub could seal a vault of its own (its own identity and account, consistent in itself) to the door's mailbox; it cannot make the binding, which needs the door's secret. A door without a binding (a vault before it) opens nothing: on a test network the vault is made again.
+- **Recovery key.** Made on the device and shown once to be written down; the device keeps only its door's public half (in the mailboxes), which is all a new vault key needs: after a device is taken out, the vault key is sealed again to the recovery key's mailbox. A lost recovery key is never shown again: a new one replaces it (a new vault key, the door before gone). The synced keychain item holds the keychain door's secret, never the recovery key.
 - **Membership.** In the dry run a write lists the account's devices as the hub lists them (they come and go by the old path). Once enforced the signed roster says who they are: a write lists the roster's devices the hub still has, the writing device, and a device it lets in now by a signed offer; a device the hub lists beyond those is not taken in (a registered device not let in yet blocks no write: the hub checks only that each device the roster names is the account's, with its number, `409 devices`). A device the hub no longer lists drops out and the write is under a new vault key: a hub that drops one wrongly locks it out (it comes back by linking again), it never gets a key to anyone. A device is taken out by the number the roster gives it (`remove`), never by one the hub's lookup maps; a number the roster does not list (a device not let in, a removal left half done) goes at the hub and changes no membership. A device without a mailbox in a newer vault is out and writes nothing over it. Device names and the device a removal picks go by the roster's numbers; a device encrypts to and takes from its own account's devices only as the roster lists them once enforced (a hub could name one of its own). The vault's first roster takes the devices and numbers the hub lists then (each let in by the account key).
 - **Registration.** For an account with a vault the hub takes a device (§4.2) only with `Yo-Door: ID.TOKEN` of one of its doors or `Yo-Admit: TOKEN` (an admit token a signed-in device opened, one use, 10 minutes); the account key alone is `403`. `Yo-Password` sets the new device's hub password. A device in through a door then writes the vault under a new vault key with itself in the roster.
 - **Hub password.** Inside OHTTP a device MAY send `Yo-Device` and `Yo-Password` instead of `Yo-Time` and `Yo-Signature` (§4.1); the hub compares SHA-256 in constant time. Never outside OHTTP (`401`). The device auth key stays until the cutoff (§5.2).
@@ -215,9 +220,9 @@ again begins above the one before); that the roster lists the account's devices 
 binding or roster format; never an app of real people): only a test network's build, which says so itself (the hub
 cannot: on any other build a hub that answers `204` for a vault the device holds is withholding it, and nothing
 changes). There a device that holds the vault and finds none at the hub reads the storage under the vault key of now
-and makes the vault again with its next migration, with the same identity, account secret, recovery key and contents,
+and makes the vault again with its next migration, with the same identity, account secret and contents,
 so contacts keep their pin; a new vault key and keychain door (handed out as at the migration); a passkey's door goes
-(added again); the devices of the last roster it checked that the hub still lists (never one only the hub names); the
+(added again), and the recovery key's too unless a vault of an older build still kept the key (a new one is made); the devices of the last roster it checked that the hub still lists (never one only the hub names); the
 first serial above the highest it saw. Until then it keeps the vault before (its storage key, its devices by the
 roster). A sibling second, or one that finds a newer vault listing it without a mailbox, keeps the vault before,
 offers its mailbox and writes nothing over the new one until it is let in. The storage (§4.3) is sealed under the storage key from the next write; readers take the account-key one until then. The account key, as before, stays the libsignal identity.
@@ -853,6 +858,9 @@ Waits are at most 60 s; `503` (no leader) is asked again.
 ### 5.1 Known limits
 - Trust the hub for user, key and device bindings (§2.1) and the current backup (§2.4). Only the hub itself can serve an older backup (signed answers stop it in transit); a replaced `🔑 recovery key` opens it until the hub drops the old record. Signed answers prevent swaps and replays in transit. The hub itself can lie (§4.1).
 - Comfort: the platform keychain (iCloud Keychain, Google Block Store) restores the `🔐 account key`, so whoever controls that cloud account can restore the account. Push urgency and opt-out crash reports are similar trade-offs.
+- Keychain door (§2.6): its secret syncs in the person's Apple or Google account. A device taken out of the roster that is still signed in to that account can read the keychain item and come back through the door; signing it out of that cloud account (or removing it there) ends that, and a new keychain door can be made. A locked phone is protected by the platform's device encryption, not by Oy.
+- Restore rollback (§2.6): a door binding stops a hub from handing a restoring device a vault of another identity. A new phone has no roster serial of its own yet, so a hub can still hand it an older, genuine vault whose roster lists a device taken out since; the phone's first write signs that device in again and seals it the new vault key. Until key transparency (§5.2, #9) nothing on the phone shows it.
+- Vault key by the hub (§2.6): a mailbox's public half is the hub's, so a hub alone can seal a vault key of its own to a signed-in device's mailbox, with the vault under it; the roster commits to no vault key. A commitment to the vault key and the vault in the signed roster is decided before the vault goes live.
 - Strangers cannot lock out contacts. No rate limit applies solely by recipient across both delivery classes (§4.1). Forged decryption errors can only repeat content (§3.2).
 ### 5.2 Planned
 - Accounts and groups: additional devices (phase 2), username changes or releases, group admins and invite links.
