@@ -1277,6 +1277,128 @@ fn a_remake_given_up_keeps_the_keychain_door_handed_out() {
     assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&keychain)).is_ok());
 }
 
+/// A sibling makes the vault again first: a device that still owes its app the keychain door of the vault before hands
+/// it out no more (the vault of now has another), and comes in again by its mailbox.
+#[test]
+fn a_sibling_remade_vault_never_hands_out_a_dead_keychain_door() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "JUNOJUNO", None, &zk);
+    a.allow_vault_remake(true);
+    let mut sibling = register(transport.clone(), "JUNOJUNO", Some(a.account_secret()), &zk);
+    sibling.allow_vault_remake(true);
+    let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("made") };
+    assert_eq!(sibling.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    sibling.vault_sync().unwrap();
+    reset("demo").unwrap();
+    sibling.vault_sync().unwrap();
+    assert!(matches!(sibling.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    sibling.keychain_door_saved().unwrap();
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done, "not the dead keychain door");
+    assert!(matches!(
+        Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&keychain)),
+        Err(Error::NoSuchAccount)
+    ));
+    a.vault_sync().unwrap();
+    sibling.vault_sync().unwrap();
+    a.vault_sync().unwrap();
+    assert_eq!(a.vault_key_for_tests(), sibling.vault_key_for_tests());
+}
+
+/// A vault made again whose finish is cut off after the hub took it, then a new phone through the recovery key draws a
+/// new vault key: taken up again, the device keeps the storage key before until it wrote the storage anew, so the
+/// contacts come along.
+#[test]
+fn a_remake_taken_up_after_a_new_key_keeps_the_storage() {
+    struct NoDoor(Arc<dyn Transport>);
+    impl Transport for NoDoor {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match path.contains("/door/") {
+                true => Err("cut off".into()),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let friend = register(transport.clone(), "KAIKAIKAI", None, &zk);
+    let other = register(transport.clone(), "MIAMIAMIA", None, &zk);
+    let mut a = register(transport.clone(), "LUNALUNA", None, &zk);
+    a.allow_vault_remake(true);
+    let mut sibling = register(transport.clone(), "LUNALUNA", Some(a.account_secret()), &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    assert_eq!(sibling.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    sibling.vault_sync().unwrap();
+    a.set_friend(friend.user_id(), Some("Kai".into()), None).unwrap();
+    a.sync(0).unwrap();
+    reset("demo").unwrap();
+    a.vault_sync().unwrap();
+    // After a read it: the sibling (a build that makes nothing again) writes the storage under the key before.
+    sibling.sync(0).unwrap();
+    sibling.set_friend(other.user_id(), Some("Mia".into()), None).unwrap();
+    sibling.sync(0).unwrap();
+    let mut cut = ready(Client::restore(Arc::new(NoDoor(transport.clone())), &a.saved()).unwrap(), &zk);
+    cut.allow_vault_remake(true);
+    assert!(cut.migrate_to_vault(None).is_err(), "the hub took it; its check through the door is cut off");
+    let taken = cut.vault_state_for_tests().unwrap().unwrap().vault.serial;
+    let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
+    let mut phone = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    phone.vault_sync().unwrap();
+    assert!(phone.vault_state_for_tests().unwrap().unwrap().vault.serial > taken, "a new vault key since");
+    let mut a = ready(Client::restore(transport.clone(), &cut.saved()).unwrap(), &zk);
+    a.allow_vault_remake(true);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    a.sync(0).unwrap();
+    let phone = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    let mut friends: Vec<_> = phone.friends().into_iter().map(|f| f.user).collect();
+    friends.sort();
+    let mut wanted = vec![friend.user_id().to_owned(), other.user_id().to_owned()];
+    wanted.sort();
+    assert_eq!(friends, wanted, "a's and the sibling's, written under the key before");
+}
+
+/// A storage read the hub refuses is no read: nothing is made again until one went through.
+#[test]
+fn a_remake_waits_for_a_storage_read_that_went_through() {
+    struct NoStorage(Arc<dyn Transport>);
+    impl Transport for NoStorage {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match (method, path) {
+                ("GET", oyip::net::api::STORAGE) => Ok(Response { status: 403, body: vec![] }),
+                _ => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "NORANORA", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    reset("demo").unwrap();
+    let mut refused = ready(Client::restore(Arc::new(NoStorage(transport.clone())), &a.saved()).unwrap(), &zk);
+    refused.allow_vault_remake(true);
+    let _ = refused.vault_sync();
+    assert_eq!(refused.migrate_to_vault(None).unwrap(), Migrated::Done, "nothing made again");
+    let mut a = ready(Client::restore(transport.clone(), &refused.saved()).unwrap(), &zk);
+    a.allow_vault_remake(true);
+    a.vault_sync().unwrap();
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }), "once the read went through");
+}
+
 /// The hub takes a binding only for the app the account is of: one made for another app is refused.
 #[test]
 fn a_binding_for_another_app_is_refused() {
