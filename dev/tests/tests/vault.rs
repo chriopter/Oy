@@ -630,6 +630,57 @@ fn a_first_write_of_an_older_build_at_the_hub_is_finished_and_written_again() {
     assert_no_recovery_key(&mut old, &recovery);
 }
 
+/// A sibling takes up a newer vault an older build wrote (the recovery key in it, no door bindings): the recovery key
+/// goes, its door bound with it first, so a new phone still comes back through it.
+#[test]
+fn a_sibling_taking_up_an_older_builds_vault_binds_the_recovery_door() {
+    struct OlderVault {
+        inner: Arc<dyn Transport>,
+        key: [u8; 32],
+        recovery: String,
+    }
+    impl Transport for OlderVault {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            let mut response = self.inner.request(method, path, h, body)?;
+            if method == "GET" && path == wire::VAULT && response.status == 200 {
+                let mut state: wire::VaultState = oyip::decode(&response.body).unwrap();
+                let mut contents = seal::open_vault(&self.key, &state.user_id, &state.vault).unwrap();
+                contents.recovery_key = Some(self.recovery.clone());
+                contents.doors.iter_mut().for_each(|n| n.binding = None);
+                state.vault =
+                    seal::seal_vault(&self.key, &state.user_id, state.vault.serial, &contents, [6; 12]).unwrap();
+                response.body = oyip::encode(&state);
+            }
+            Ok(response)
+        }
+        fn authenticated(&self) -> bool {
+            self.inner.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "SIBSIBSIBS", None, &zk);
+    let mut b = register(transport.clone(), "SIBSIBSIBS", Some(a.account_secret()), &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault());
+    // A newer vault, as an older build of a would have written it.
+    a.add_passkey_door(&[3; 32], b"cred", "Spare").unwrap();
+    let key = a.vault_key_for_tests().unwrap();
+    let older = Arc::new(OlderVault { inner: transport.clone(), key, recovery: recovery.clone() });
+    let mut sibling = ready(Client::restore(older, &b.saved()).unwrap(), &zk);
+    sibling.vault_sync().unwrap();
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &door).unwrap();
+    assert_eq!(opened.key_for_tests(), sibling.vault_key_for_tests().unwrap());
+    assert!(sibling.saved().state.vault.as_ref().unwrap().contents.recovery_key.is_none());
+}
+
 /// A hub that seals a vault key of its own to a signed-in device's mailbox, with a vault under it naming another
 /// identity: the device takes neither (the contents must be the bound identity's and the account's).
 #[test]
