@@ -225,7 +225,7 @@ pub(crate) async fn direct_gone(
     let path = request.uri().path();
     let stays = !path.starts_with("/v1/") || path.starts_with("/v1/admin") || path.starts_with("/v1/help/");
     if hub.config.direct_gone && !stays && request.extensions().get::<Inside>().is_none() {
-        return outer(StatusCode::UPGRADE_REQUIRED);
+        return crate::request::refused_before(&hub, request, outer(StatusCode::UPGRADE_REQUIRED)).await;
     }
     next.run(request).await
 }
