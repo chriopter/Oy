@@ -5,7 +5,7 @@ answers only that user). Python's standard library only. Unit: oy-admin-status.s
 
 The Mesh card shows this node and the mesh's other members, each line up when the member is reachable from here
 (Murmur's own liveness: no round trips are measured, so the lines carry none). Members are named by their zone
-(fsn1, nbg1, ...), the card's short labels; a zone with more than one member names them zone/id.
+(cdg, nbg1, ...), the card's short labels; a zone with more than one member names them zone/id.
 
   oy_status.py OUT_DIR       writes OUT_DIR/status.json and OUT_DIR/version, until stopped
   oy_status.py --once DIR    one round, for a check by hand

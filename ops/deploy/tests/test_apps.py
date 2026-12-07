@@ -26,7 +26,7 @@ id = "hub-1"
 zone = "eu"
 ssh = "root@192.0.2.10"
 [[node]]
-id = "hub-2"
+id = "hub-6"
 zone = "us"
 ssh = "root@192.0.2.20"
 [[app]]
@@ -76,7 +76,7 @@ def test_apps_push_sends_keys_over_stdin_and_reloads_node_by_node(tmp_path, caps
     assert "install -D -m 0640 -o root -g yo /dev/stdin /etc/yo/yo/apns.p8.new" in out
     assert "/opt/yo/oy reload" in out
     # Node by node, hub-1 first.
-    assert out.index("hub-1") < out.index("hub-2")
+    assert out.index("hub-1") < out.index("hub-6")
     assert out.count("/opt/yo/oy reload") == 2
 
 

@@ -388,8 +388,8 @@ mod live_tests {
 
     #[test]
     fn a_live_event_says_its_kind_and_the_node_that_took_it_nothing_else() {
-        assert_eq!(live_data(Event::YoIn, Some("hub-4")), r#"{"k":"yo","n":"hub-4"}"#);
-        assert_eq!(live_data(Event::MediaIn, Some("hub-4")), r#"{"k":"media","n":"hub-4"}"#);
+        assert_eq!(live_data(Event::YoIn, Some("hub-14")), r#"{"k":"yo","n":"hub-14"}"#);
+        assert_eq!(live_data(Event::MediaIn, Some("hub-14")), r#"{"k":"media","n":"hub-14"}"#);
         assert_eq!(live_data(Event::BotYo, None), r#"{"k":"bot"}"#);
         assert_eq!(live_data(Event::YoIn, Some(r#"a"b"#)), r#"{"k":"yo","n":"a\"b"}"#);
     }

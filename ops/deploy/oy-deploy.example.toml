@@ -35,7 +35,7 @@ ssh = "root@192.0.2.10"
 # mesh = "hub-1:7400"            # what the others dial; default <id>:<mesh_port> (MagicDNS)
 
 [[node]]
-id = "hub-2"
+id = "hub-6"
 zone = "us"
 ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 

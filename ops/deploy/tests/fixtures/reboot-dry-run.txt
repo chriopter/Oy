@@ -1,7 +1,7 @@
 oy-deploy reboot:
 # first: the mesh healthy (every node reachable and healthy, lag 0); then node by node, the followers first, the leader last (from `oy status` at run time), each only if it needs a reboot
 
-# [base] unattended upgrades, no automatic reboot (oy-deploy reboot) -- hub-2, ssh root@192.0.2.2
+# [base] unattended upgrades, no automatic reboot (oy-deploy reboot) -- hub-6, ssh root@192.0.2.2
 cat > /etc/apt/apt.conf.d/52oy-deploy <<'EOF'
 Unattended-Upgrade::Origins-Pattern { "origin=*"; };
 Unattended-Upgrade::Automatic-Reboot "false";
@@ -11,7 +11,7 @@ printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgr
 systemctl enable --now unattended-upgrades
 systemctl disable --now yo-reboot.timer 2>/dev/null || true
 
-# [base] unattended upgrades, no automatic reboot (oy-deploy reboot) -- hub-4, ssh admin@192.0.2.4 (sudo)
+# [base] unattended upgrades, no automatic reboot (oy-deploy reboot) -- hub-8, ssh admin@192.0.2.4 (sudo)
 cat > /etc/apt/apt.conf.d/52oy-deploy <<'EOF'
 Unattended-Upgrade::Origins-Pattern { "origin=*"; };
 Unattended-Upgrade::Automatic-Reboot "false";
@@ -21,13 +21,13 @@ printf 'APT::Periodic::Update-Package-Lists "1";\nAPT::Periodic::Unattended-Upgr
 systemctl enable --now unattended-upgrades
 systemctl disable --now yo-reboot.timer 2>/dev/null || true
 
-# [reboot] reboot required? -- hub-2, ssh root@192.0.2.2
+# [reboot] reboot required? -- hub-6, ssh root@192.0.2.2
 [ -e /var/run/reboot-required ] && echo yes || echo no
 cat /proc/sys/kernel/random/boot_id
-# output kept in memory as reboot-hub-2
+# output kept in memory as reboot-hub-6
 
-# [update] safe to update (upgrade blockers) -- hub-2, ssh root@192.0.2.2
-s=$(runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml MURMUR_CONFIG=/etc/yo/murmur.toml /opt/yo/oy status --json) || { echo "refused: no status from hub-2" >&2; exit 1; }
+# [update] safe to update (upgrade blockers) -- hub-6, ssh root@192.0.2.2
+s=$(runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml MURMUR_CONFIG=/etc/yo/murmur.toml /opt/yo/oy status --json) || { echo "refused: no status from hub-6" >&2; exit 1; }
 if [ "$(printf '%s' "$s" | python3 -I -c 'import json,sys; s=json.load(sys.stdin); v=str((s.get("upgrade") or {}).get("safe")).lower(); print("" if v is None else v)')" != true ] && false \
     && [ "$(printf '%s' "$s" | python3 -I -c 'import json,sys; s=json.load(sys.stdin); v="yes" if (s.get("upgrade") or {}).get("blockers") and all(__import__("re").match(r"node \d+ was removed ", b) for b in s["upgrade"]["blockers"]) else "no"; print("" if v is None else v)')" = yes ]; then
   echo "safe but for removed members, stopped after their handover (--removed-stopped):"
@@ -38,22 +38,22 @@ elif [ "$(printf '%s' "$s" | python3 -I -c 'import json,sys; s=json.load(sys.std
   exit 1
 fi
 
-# [update] hand leadership over (if it leads) -- hub-2, ssh root@192.0.2.2
+# [update] hand leadership over (if it leads) -- hub-6, ssh root@192.0.2.2
 runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml MURMUR_CONFIG=/etc/yo/murmur.toml /opt/yo/oy leader-handoff || echo "no handoff (an oy of before): the mesh elects"
 
-# [reboot] reboot -- hub-2, ssh root@192.0.2.2
+# [reboot] reboot -- hub-6, ssh root@192.0.2.2
 systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot
 echo rebooting
 
-# wait until hub-2 is back (another boot id), healthy and caught up; then the mesh healthy
+# wait until hub-6 is back (another boot id), healthy and caught up; then the mesh healthy
 
-# [reboot] reboot required? -- hub-4, ssh admin@192.0.2.4 (sudo)
+# [reboot] reboot required? -- hub-8, ssh admin@192.0.2.4 (sudo)
 [ -e /var/run/reboot-required ] && echo yes || echo no
 cat /proc/sys/kernel/random/boot_id
-# output kept in memory as reboot-hub-4
+# output kept in memory as reboot-hub-8
 
-# [update] safe to update (upgrade blockers) -- hub-4, ssh admin@192.0.2.4 (sudo)
-s=$(runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml MURMUR_CONFIG=/etc/yo/murmur.toml /opt/yo/oy status --json) || { echo "refused: no status from hub-4" >&2; exit 1; }
+# [update] safe to update (upgrade blockers) -- hub-8, ssh admin@192.0.2.4 (sudo)
+s=$(runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml MURMUR_CONFIG=/etc/yo/murmur.toml /opt/yo/oy status --json) || { echo "refused: no status from hub-8" >&2; exit 1; }
 if [ "$(printf '%s' "$s" | python3 -I -c 'import json,sys; s=json.load(sys.stdin); v=str((s.get("upgrade") or {}).get("safe")).lower(); print("" if v is None else v)')" != true ] && false \
     && [ "$(printf '%s' "$s" | python3 -I -c 'import json,sys; s=json.load(sys.stdin); v="yes" if (s.get("upgrade") or {}).get("blockers") and all(__import__("re").match(r"node \d+ was removed ", b) for b in s["upgrade"]["blockers"]) else "no"; print("" if v is None else v)')" = yes ]; then
   echo "safe but for removed members, stopped after their handover (--removed-stopped):"
@@ -64,12 +64,12 @@ elif [ "$(printf '%s' "$s" | python3 -I -c 'import json,sys; s=json.load(sys.std
   exit 1
 fi
 
-# [update] hand leadership over (if it leads) -- hub-4, ssh admin@192.0.2.4 (sudo)
+# [update] hand leadership over (if it leads) -- hub-8, ssh admin@192.0.2.4 (sudo)
 runuser -u yo -- env YO_CONFIG=/etc/yo/hub.toml MURMUR_CONFIG=/etc/yo/murmur.toml /opt/yo/oy leader-handoff || echo "no handoff (an oy of before): the mesh elects"
 
-# [reboot] reboot -- hub-4, ssh admin@192.0.2.4 (sudo)
+# [reboot] reboot -- hub-8, ssh admin@192.0.2.4 (sudo)
 systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot
 echo rebooting
 
-# wait until hub-4 is back (another boot id), healthy and caught up; then the mesh healthy
+# wait until hub-8 is back (another boot id), healthy and caught up; then the mesh healthy
 

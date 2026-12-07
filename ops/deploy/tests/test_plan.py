@@ -16,7 +16,7 @@ id = "hub-1"
 zone = "eu"
 ssh = "root@192.0.2.10"
 [[node]]
-id = "hub-2"
+id = "hub-6"
 zone = "us"
 ssh = "admin@192.0.2.20"
 """
@@ -42,7 +42,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
               "--zone", "asia", "--dry-run")
     s = config.parse({**TRUST, "tailscale_tags": "tag:oy-deploy", "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
-        {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
+        {"id": "hub-6", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
     plan = steps.add_plan(s, s.node("hub-1"), n, "oy")
     headers = [line for line in out.splitlines() if line.startswith("# [")]
@@ -72,19 +72,19 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert out.index("# [sync] main sync") < out.index("# [media] media distribution")
     # keys go node to node, configs are shown in full
     assert "base64 -w0 /etc/yo/hub.key" in out and "# stdin: key:hub.key (from an earlier step" in out
-    assert '#   seeds = ["hub-1:7400", "hub-2:7400"]' in out
+    assert '#   seeds = ["hub-1:7400", "hub-6:7400"]' in out
     assert '#   id = "hub-3"' in out
 
 
 def test_existing_non_root_node_uses_sudo(tmp_path, capsys):
-    out = dry(tmp_path, capsys, "add", "--from", "hub-2", "--ssh", "root@192.0.2.30", "--id", "hub-3",
+    out = dry(tmp_path, capsys, "add", "--from", "hub-6", "--ssh", "root@192.0.2.30", "--id", "hub-3",
               "--zone", "asia", "--dry-run")
-    assert "# [join] contact: hub-2's address and key id -- hub-2, ssh admin@192.0.2.20 (sudo)" in out
-    assert run.argv(config.Node("hub-2", "us", "admin@192.0.2.20"), "true")[-1].startswith("sudo -n bash -c ")
+    assert "# [join] contact: hub-6's address and key id -- hub-6, ssh admin@192.0.2.20 (sudo)" in out
+    assert run.argv(config.Node("hub-6", "us", "admin@192.0.2.20"), "true")[-1].startswith("sudo -n bash -c ")
 
 
 def test_update_is_one_node_in_place(tmp_path, capsys):
-    out = dry(tmp_path, capsys, "update", "hub-2", "--dry-run")
+    out = dry(tmp_path, capsys, "update", "hub-6", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
                       steps.SAME_WIRE, "swap binary (the one before kept as .prev)",
@@ -215,7 +215,7 @@ def test_status_script_against_a_fake_hub(tmp_path):
     json.dumps(row)
 
 
-@pytest.mark.parametrize("args", [["--all"], [], ["hub-1", "hub-2"], ["hub-2", "--skip-leave"]])
+@pytest.mark.parametrize("args", [["--all"], [], ["hub-1", "hub-6"], ["hub-6", "--skip-leave"]])
 def test_update_takes_one_node_only(tmp_path, monkeypatch, args):
     cfg = tmp_path / "one.toml"
     cfg.write_text("")
@@ -228,7 +228,7 @@ def test_update_takes_one_node_only(tmp_path, monkeypatch, args):
 def plans(tmp_path):
     s = config.parse({**TRUST, "tailscale_tags": "tag:oy-deploy", "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
-        {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20"}]})
+        {"id": "hub-6", "zone": "us", "ssh": "admin@192.0.2.20"}]})
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
     return s, n
 
@@ -380,20 +380,20 @@ def test_removed_stopped_lets_only_removals_pass(tmp_path, blockers, flag, ok):
 
 
 def test_removed_stopped_reaches_update_and_murmur(tmp_path, capsys):
-    for cmd in (["update", "hub-2", "--binary", "/bin/true"], ["murmur", "hub-2"]):
+    for cmd in (["update", "hub-6", "--binary", "/bin/true"], ["murmur", "hub-6"]):
         out = dry(tmp_path, capsys, *cmd, "--removed-stopped", "--dry-run")
         assert "--removed-stopped" in out and "removed members, stopped after their handover" in out, out[:400]
 
 
 def test_murmur_writes_one_node_s_murmur_toml_and_restarts_it(tmp_path, capsys):
-    out = dry(tmp_path, capsys, "murmur", "hub-2", "--dry-run")
+    out = dry(tmp_path, capsys, "murmur", "hub-6", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "an oy that reads this murmur.toml",
                       "murmur.toml (the one before kept as .prev)", "hand leadership over (if it leads)", "restart",
                       "wait healthy", "catch up"]
     assert "-- hub-1" not in out, "only the node named"
     with pytest.raises(SystemExit, match="one node at a time"):
-        dry(tmp_path, capsys, "murmur", "hub-1", "hub-2", "--dry-run")
+        dry(tmp_path, capsys, "murmur", "hub-1", "hub-6", "--dry-run")
 
 
 def test_murmur_toml_is_readable_by_the_user_the_node_runs_as(tmp_path):
@@ -401,10 +401,10 @@ def test_murmur_toml_is_readable_by_the_user_the_node_runs_as(tmp_path):
     cannot read its murmur.toml does not start)."""
     s = config.parse({"mesh_name": "test", "operator_keys": ["ab" * 32],
                       "node": [{"id": "hub-1", "zone": "eu", "ssh": "x", "etc": "/etc/oy-dev", "run_as": "yo-dev"},
-                               {"id": "hub-2", "zone": "us", "ssh": "y"}]})
+                               {"id": "hub-6", "zone": "us", "ssh": "y"}]})
     write = lambda n: next(st for st in steps.murmur_plan(s, n) if st.title.startswith("murmur.toml")).script
     assert "-o root -g yo-dev /dev/stdin /etc/oy-dev/murmur.toml" in write(s.node("hub-1"))
-    assert "-o root -g yo /dev/stdin" in write(s.node("hub-2"))
+    assert "-o root -g yo /dev/stdin" in write(s.node("hub-6"))
 
 
 def test_murmur_writes_what_the_config_renders_and_keeps_the_one_before(tmp_path):

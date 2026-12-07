@@ -63,8 +63,8 @@ class CountsTests(unittest.TestCase):
         self.assertNotIn("off", u["oy.service"])
 
     def test_peers_from_the_environment(self):
-        self.assertEqual(ns.peers("hub-1=100.76.56.87:7400 bad hub-4=100.70.185.21:7400"),
-                         {"hub-1": ("100.76.56.87", 7400), "hub-4": ("100.70.185.21", 7400)})
+        self.assertEqual(ns.peers("hub-1=100.64.0.1:7400 bad hub-14=100.64.0.14:7400"),
+                         {"hub-1": ("100.64.0.1", 7400), "hub-14": ("100.64.0.14", 7400)})
 
 
 class HealthTests(unittest.TestCase):
@@ -164,10 +164,10 @@ class ServeTests(unittest.TestCase):
             return e.code
 
     def test_serves_node_json_and_stray_json_with_the_key(self):
-        ns._body = b'{"id":"hub-4"}'
+        ns._body = b'{"id":"hub-14"}'
         with self.get("/node.json") as r:
-            self.assertEqual(json.load(r), {"id": "hub-4"})
-        ns._stray_body = b'{"id":"hub-4","messages":{"n":3}}'
+            self.assertEqual(json.load(r), {"id": "hub-14"})
+        ns._stray_body = b'{"id":"hub-14","messages":{"n":3}}'
         with self.get("/stray.json") as r:
             self.assertEqual(json.load(r)["messages"], {"n": 3})
         self.assertEqual(self.status("/other"), 404)
@@ -219,12 +219,12 @@ class ServeTests(unittest.TestCase):
                 conn, _ = hub.accept()
                 asked.append(conn.recv(4096).split(b"\r\n")[0])
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
-                             b':\n\ndata: {"k":"yo","n":"hub-4"}\n\n')
+                             b':\n\ndata: {"k":"yo","n":"hub-14"}\n\n')
                 conn.close()
             threading.Thread(target=answer, daemon=True).start()
             with patch.object(ns, "LIVE_SOCKET", path), self.get("/live") as r:
                 self.assertEqual(r.headers["Content-Type"], "text/event-stream")
-                self.assertEqual(r.read(), b':\n\ndata: {"k":"yo","n":"hub-4"}\n\n')
+                self.assertEqual(r.read(), b':\n\ndata: {"k":"yo","n":"hub-14"}\n\n')
             hub.close()
             self.assertEqual(asked, [b"GET /v1/admin/live HTTP/1.1"])
 
@@ -300,8 +300,8 @@ class AdminFetchTests(unittest.TestCase):
             "ADMIN_USER": "test", "ADMIN_PASSWORD_HASH": "unused", "ADMIN_SESSION_KEY": "00", "ACCESS_TEAM": "invalid",
             "ACCESS_AUD": "test", "STATE_DIRECTORY": tmp.name,
             "ADMIN_CONFIG": write_config(tmp.name, live={"node_stats": str(self.file), "nodes": [
-                {"id": "hub-1", "zone": "fsn1", "stats": "local"}, {"id": "hub-9", "zone": "x", "stats": "127.0.0.1:9"}]},
-                dev={"nodes": [{"id": "hub-1", "zone": "fsn1"}]})})
+                {"id": "hub-1", "zone": "cdg", "stats": "local"}, {"id": "hub-9", "zone": "x", "stats": "127.0.0.1:9"}]},
+                dev={"nodes": [{"id": "hub-1", "zone": "cdg"}]})})
         env.start()
         self.addCleanup(env.stop)
         spec = importlib.util.spec_from_file_location("admin", HERE / "admin.py")
@@ -317,19 +317,19 @@ class AdminFetchTests(unittest.TestCase):
 
     def test_the_mesh_lines_get_every_nodes_own_round_trips_learner_to_learner_too(self):
         now = 10_000_000
-        status = {"node": "fsn1", "id": "hub-1", "at_ms": now, "peers": {
-            "nrt": {"online": True, "rtt_ms": None, "id": "hub-4"}, "ord": {"online": True, "rtt_ms": None, "id": "hub-5"}}}
+        status = {"node": "cdg", "id": "hub-1", "at_ms": now, "peers": {
+            "icn": {"online": True, "rtt_ms": None, "id": "hub-14"}, "ewr": {"online": True, "rtt_ms": None, "id": "hub-15"}}}
         probe = lambda mesh: {"last": {"mesh": mesh}}  # noqa: E731
-        nodes = [{"id": "hub-1", "at_ms": now, "probe": probe({"hub-4": 252.0, "hub-5": 109.0})},
-                 {"id": "hub-4", "at_ms": now, "probe": probe({"hub-1": 251.0, "hub-5": 145.0})},
-                 {"id": "hub-5", "at_ms": now - 600_000, "probe": probe({"hub-1": 108.0, "hub-4": None})}]  # stale
+        nodes = [{"id": "hub-1", "at_ms": now, "probe": probe({"hub-14": 252.0, "hub-15": 109.0})},
+                 {"id": "hub-14", "at_ms": now, "probe": probe({"hub-1": 251.0, "hub-15": 145.0})},
+                 {"id": "hub-15", "at_ms": now - 600_000, "probe": probe({"hub-1": 108.0, "hub-14": None})}]  # stale
         m = self.admin.mesh_with_probes(status, nodes, now)
-        self.assertEqual((m["peers"]["nrt"]["rtt_ms"], m["peers"]["ord"]["rtt_ms"]), (252.0, 109.0))
-        self.assertEqual(m["peers"]["nrt"]["view"]["ord"], {"online": True, "rtt_ms": 145.0, "last_ok_ms": now, "error": None})
-        self.assertEqual(m["peers"]["nrt"]["view"]["fsn1"]["rtt_ms"], 251.0)
-        self.assertNotIn("view", m["peers"]["ord"])
+        self.assertEqual((m["peers"]["icn"]["rtt_ms"], m["peers"]["ewr"]["rtt_ms"]), (252.0, 109.0))
+        self.assertEqual(m["peers"]["icn"]["view"]["ewr"], {"online": True, "rtt_ms": 145.0, "last_ok_ms": now, "error": None})
+        self.assertEqual(m["peers"]["icn"]["view"]["cdg"]["rtt_ms"], 251.0)
+        self.assertNotIn("view", m["peers"]["ewr"])
         nodes[2]["at_ms"] = now
-        self.assertFalse(self.admin.mesh_with_probes(status, nodes, now)["peers"]["ord"]["view"]["nrt"]["online"])
+        self.assertFalse(self.admin.mesh_with_probes(status, nodes, now)["peers"]["ewr"]["view"]["icn"]["online"])
         self.assertIs(self.admin.mesh_with_probes(status, [], now), status)
         self.assertIsNone(self.admin.mesh_with_probes(None, nodes, now))
 
@@ -341,7 +341,7 @@ class AdminFetchTests(unittest.TestCase):
 def node(id, zone, role, hour, counts, mesh=None, at=None):
     return {"id": id, "zone": zone, "role": role, "hour": hour, "at_ms": at if at is not None else hour * 3_600_000,
             "lag": 0, "counts": counts, "probe": {"step": 10, "start_min": 0, "edge": [[20, 0], [None, 1], [18, 0]],
-            "mesh": mesh or {}, "last": {"warm": 18, "cold": 60, "colo": "NRT", "mesh": {k: v[-1][0] for k, v in (mesh or {}).items()}}}}
+            "mesh": mesh or {}, "last": {"warm": 18, "cold": 60, "colo": "ICN", "mesh": {k: v[-1][0] for k, v in (mesh or {}).items()}}}}
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -354,13 +354,13 @@ class ViewTests(unittest.TestCase):
         return json.loads(out.stdout)
 
     def test_continents_over_all_nodes_and_per_node_with_probes_to_the_leader(self):
-        tokyo_as = [0] * 23 + [4]
-        nodes = [node("hub-1", "fsn1", "leader", 100, {"rtt-eu-0": [0] * 23 + [9], "rtt-eu-3": [0] * 23 + [1],
+        seoul_as = [0] * 23 + [4]
+        nodes = [node("hub-1", "cdg", "leader", 100, {"rtt-eu-0": [0] * 23 + [9], "rtt-eu-3": [0] * 23 + [1],
                                                        "rtt-as-4": [0] * 23 + [1], "http": [10] * 24, "http-5xx": [1] + [0] * 23}),
                  # an hour behind: its last hour is the leader's hour 22
-                 node("hub-4", "nrt", "learner", 99, {"rtt-as-1": tokyo_as, "http": [1] * 24},
+                 node("hub-14", "icn", "learner", 99, {"rtt-as-1": seoul_as, "http": [1] * 24},
                       mesh={"hub-1": [[250, 0], [None, 2], [248, 0]]}, at=100 * 3_600_000),
-                 {"name": "hub-5", "id": "hub-5", "unreachable": "timed out"}]
+                 {"name": "hub-15", "id": "hub-15", "unreachable": "timed out"}]
         v = self.view(nodes, 100 * 3_600_000 + 60_000)
         self.assertEqual(v["end"], 100)
         asia = next(r for r in v["regions"] if r["region"] == "as")
@@ -369,27 +369,27 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(asia["hours"][23], [0, 0, 0, 0, 1])
         eu = next(r for r in v["regions"] if r["region"] == "eu")
         self.assertEqual((eu["reports"], eu["share"]), (10, 90))
-        fsn, nrt, ord_ = v["nodes"]
-        self.assertEqual((fsn["label"], fsn["requests"], fsn["e5xx"], fsn["mesh"]), ("Falkenstein", 240, 1, None))
-        self.assertEqual([r["region"] for r in fsn["regions"]], ["eu", "as"])
-        self.assertEqual((nrt["label"], nrt["requests"], nrt["mesh"]["to"], nrt["mesh"]["last"]), ("Tokyo", 23, "Falkenstein", 248))
-        self.assertEqual((nrt["mesh"]["slots"], nrt["mesh"]["fails"]), ([250, None, 248], 2))
-        self.assertEqual((nrt["edge"]["last"], nrt["edge"]["slots"], nrt["edge"]["fails"]), (18, [20, None, 18], 1))
-        self.assertTrue(nrt["stale"] is False)
-        self.assertEqual((ord_["label"], ord_["unreachable"]), ("HUB-5", "timed out"))
+        cdg, icn, ewr = v["nodes"]
+        self.assertEqual((cdg["label"], cdg["requests"], cdg["e5xx"], cdg["mesh"]), ("Paris", 240, 1, None))
+        self.assertEqual([r["region"] for r in cdg["regions"]], ["eu", "as"])
+        self.assertEqual((icn["label"], icn["requests"], icn["mesh"]["to"], icn["mesh"]["last"]), ("Seoul", 23, "Paris", 248))
+        self.assertEqual((icn["mesh"]["slots"], icn["mesh"]["fails"]), ([250, None, 248], 2))
+        self.assertEqual((icn["edge"]["last"], icn["edge"]["slots"], icn["edge"]["fails"]), (18, [20, None, 18], 1))
+        self.assertTrue(icn["stale"] is False)
+        self.assertEqual((ewr["label"], ewr["unreachable"]), ("HUB-15", "timed out"))
 
     def test_each_fresh_nodes_own_warnings_for_the_status(self):
         source = (HERE / "app.js").read_text()
         fn = source[source.index("// <mesh-view>"):source.index("// </node-stats-view>")]
         now = 100 * 3_600_000
-        nodes = [{**node("hub-1", "fsn1", "leader", 100, {}), "health": {"warnings": []}},
-                 {**node("hub-4", "nrt", "learner", 100, {}), "health": {"warnings": ["disk / 85 % full", "clock +2.0 s off"]}},
-                 {**node("hub-5", "ord", "learner", 90, {}), "health": {"warnings": ["clock not NTP-synchronized"]}},  # stale
-                 {"id": "hub-6", "name": "hub-6", "unreachable": "timed out"}, node("hub-7", "fsn1", "learner", 100, {})]
+        nodes = [{**node("hub-1", "cdg", "leader", 100, {}), "health": {"warnings": []}},
+                 {**node("hub-14", "icn", "learner", 100, {}), "health": {"warnings": ["disk / 85 % full", "clock +2.0 s off"]}},
+                 {**node("hub-15", "ewr", "learner", 90, {}), "health": {"warnings": ["clock not NTP-synchronized"]}},  # stale
+                 {"id": "hub-6", "name": "hub-6", "unreachable": "timed out"}, node("hub-7", "cdg", "learner", 100, {})]
         script = fn + "\nconst c = JSON.parse(process.argv[1]);\nconsole.log(JSON.stringify([nodeWarnings(c.nodes, c.now), nodeWarnings(null, 0)]));\n"
         out = subprocess.run(["node", "-e", script, json.dumps({"nodes": nodes, "now": now})], capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(out.stdout), [[{"label": "Tokyo", "text": "disk / 85 % full"},
-                                                   {"label": "Tokyo", "text": "clock +2.0 s off"}], []])
+        self.assertEqual(json.loads(out.stdout), [[{"label": "Seoul", "text": "disk / 85 % full"},
+                                                   {"label": "Seoul", "text": "clock +2.0 s off"}], []])
 
     def test_the_header_dials_the_busiest_node_and_the_whole_network(self):
         source = (HERE / "app.js").read_text()
@@ -397,15 +397,15 @@ class ViewTests(unittest.TestCase):
         now = 100 * 3_600_000
         sys = lambda cpu, used, disk, rx: {"cpu": cpu, "rx_per_s": rx, "tx_per_s": rx / 2, "load": [0.5, 0.4, 0.3],  # noqa: E731
                                            "memory": {"total": 100, "available": 100 - used}, "disk": {"total": 10, "used": disk}}
-        nodes = [{**node("hub-1", "fsn1", "leader", 100, {}), "system": sys(10, 30, 2, 1000)},
-                 {**node("hub-4", "nrt", "learner", 100, {}), "system": sys(70, 20, 9, 3000)},
-                 {**node("hub-5", "ord", "learner", 90, {}), "system": sys(99, 99, 10, 9999)},  # not heard from: out
+        nodes = [{**node("hub-1", "cdg", "leader", 100, {}), "system": sys(10, 30, 2, 1000)},
+                 {**node("hub-14", "icn", "learner", 100, {}), "system": sys(70, 20, 9, 3000)},
+                 {**node("hub-15", "ewr", "learner", 90, {}), "system": sys(99, 99, 10, 9999)},  # not heard from: out
                  {"id": "hub-6", "name": "hub-6", "unreachable": "timed out"}]
         script = fn + ("\nconst c = JSON.parse(process.argv[1]); const m = meshSystem(c.nodes, c.now);"
                        "\nconsole.log(JSON.stringify([m.cpu.label, m.mem.label, m.disk.label, m.rx, m.tx, m.rows.length,"
                        " meshSystem([], 0)]));\n")
         out = subprocess.run(["node", "-e", script, json.dumps({"nodes": nodes, "now": now})], capture_output=True, text=True, check=True)
-        self.assertEqual(json.loads(out.stdout), ["Tokyo", "Falkenstein", "Tokyo", 4000, 2000, 2, None])
+        self.assertEqual(json.loads(out.stdout), ["Seoul", "Paris", "Seoul", 4000, 2000, 2, None])
 
     def test_each_round_has_the_servers_own_figures(self):
         first, second = ns.system(), ns.system()

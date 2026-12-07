@@ -73,7 +73,7 @@ mod tests {
         run(db.ops_report("restore-test", "operator", true, "", 20)).unwrap();
         run(db.ops_report("restore-test", "operator", false, "decrypt failed", 30)).unwrap();
         assert_eq!(row("restore-test", "operator"), (false, "decrypt failed".into(), 30, Some(20)));
-        run(db.ops_report("backup", "hub-2", true, "", 40)).unwrap();
-        assert_eq!(row("backup", "hub-2"), (true, String::new(), 40, Some(40)));
+        run(db.ops_report("backup", "hub-12", true, "", 40)).unwrap();
+        assert_eq!(row("backup", "hub-12"), (true, String::new(), 40, Some(40)));
     }
 }

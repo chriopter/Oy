@@ -17,7 +17,7 @@ def token(monkeypatch):
 
 def hub4(mesh="100.64.0.4:7400"):
     s = network()
-    n = s.node("hub-4")
+    n = s.node("hub-8")
     n.mesh = mesh
     return s, n
 
@@ -31,16 +31,16 @@ def test_the_device_of_its_tailnet_address_is_deleted(monkeypatch, token):
                                                            "grant_type": "client_credentials"}),
                              ("DELETE", f"{TS}/device/dev-4", None)]
     assert fake.tokens == {"", "FAKE-bearer"}, "the client's secret only in the form, never a bearer"
-    assert lines == ["hub-4: device dev-4 deleted from the tailnet"]
+    assert lines == ["hub-8: device dev-4 deleted from the tailnet"]
 
 
 def test_by_name_without_an_address_and_a_dry_run_deletes_nothing(monkeypatch, token):
     fake = fake_api.install(monkeypatch, "tailscale")
-    s, n = hub4("hub-4:7400")
+    s, n = hub4("hub-8:7400")
     lines = []
     assert tailnet.remove_device(s, n, log=lines.append, dry_run=True)
     assert [m for m, _, _ in fake.writes()] == ["POST"], "the token exchange only (no change in the tailnet)"
-    assert lines == [f"DELETE {TS}/device/dev-4  # hub-4: device out of the tailnet"]
+    assert lines == [f"DELETE {TS}/device/dev-4  # hub-8: device out of the tailnet"]
 
 
 def test_gone_already_is_done(monkeypatch, token):
@@ -52,10 +52,10 @@ def test_gone_already_is_done(monkeypatch, token):
 
 
 def test_two_devices_of_one_name_are_refused():
-    devices = [{"id": "a", "hostname": "hub-4"}, {"id": "b", "name": "hub-4.tail0000.ts.net"}]
+    devices = [{"id": "a", "hostname": "hub-8"}, {"id": "b", "name": "hub-8.tail0000.ts.net"}]
     with pytest.raises(api.Failed, match="2 devices"):
-        tailnet.device_of(devices, "hub-4", "")
-    assert tailnet.device_of(devices + [{"id": "c", "hostname": "hub-4-1"}], "hub-5", "") is None
+        tailnet.device_of(devices, "hub-8", "")
+    assert tailnet.device_of(devices + [{"id": "c", "hostname": "hub-8-1"}], "hub-10", "") is None
 
 
 def test_the_client_from_one_password_manager_read(monkeypatch):

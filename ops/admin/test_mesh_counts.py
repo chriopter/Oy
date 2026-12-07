@@ -1,7 +1,7 @@
 """The mesh's counts and problems (Oy's server/src/db/mesh_stat.rs): each node adds what it took to synced tables;
 the collector reads them there, summed over the nodes, in place of the admin node's own, never adding its own a
 second time, and keeps its levels as they are. A 3-node fixture: an Oy node's Murmur data dir (local.db, app.db,
-stray.db) whose synced tables hold hub-1's, hub-4's and hub-5's rows."""
+stray.db) whose synced tables hold hub-1's, hub-14's and hub-15's rows."""
 import os
 import sqlite3
 import tempfile
@@ -50,12 +50,12 @@ def data_dir(path, mesh=True):
             CREATE TABLE mesh_diag_build (signature TEXT, app TEXT, count INTEGER, last_seen INTEGER);
             CREATE TABLE mesh_diag_install (signature TEXT, install BLOB, day INTEGER, at INTEGER);
             -- 4 Dec's Yos fetched, as each node counted them (hub-1's are its local 5,478 again: never twice).
-            INSERT INTO stat_mesh VALUES ('hub-1', {YESTERDAY + 9}, 'yo-out', '', 5478), ('hub-4', {YESTERDAY + 9}, 'yo-out', '', 23709),
-                ('hub-5', {YESTERDAY + 12}, 'yo-out', '', 2476), ('hub-1', {HOUR}, 'yo-in', '', 10),
-                ('hub-4', {HOUR}, 'yo-in', '', 20), ('hub-5', {HOUR - 3}, 'yo-in', '', 30),
-                ('hub-4', {HOUR}, 'diag', '{SIGNATURE}', 2);
-            INSERT INTO stat_mesh_day VALUES ('hub-4', {HOUR // 24 - 40}, 'yo-out', '', 100);
-            INSERT INTO stat_mesh_minute VALUES ('hub-1', {MINUTE}, 'yo-in', 1), ('hub-4', {MINUTE}, 'yo-in', 3);
+            INSERT INTO stat_mesh VALUES ('hub-1', {YESTERDAY + 9}, 'yo-out', '', 5478), ('hub-14', {YESTERDAY + 9}, 'yo-out', '', 23709),
+                ('hub-15', {YESTERDAY + 12}, 'yo-out', '', 2476), ('hub-1', {HOUR}, 'yo-in', '', 10),
+                ('hub-14', {HOUR}, 'yo-in', '', 20), ('hub-15', {HOUR - 3}, 'yo-in', '', 30),
+                ('hub-14', {HOUR}, 'diag', '{SIGNATURE}', 2);
+            INSERT INTO stat_mesh_day VALUES ('hub-14', {HOUR // 24 - 40}, 'yo-out', '', 100);
+            INSERT INTO stat_mesh_minute VALUES ('hub-1', {MINUTE}, 'yo-in', 1), ('hub-14', {MINUTE}, 'yo-in', 3);
             -- A problem two nodes took reports of: one group of the mesh's, with its build and two installs.
             INSERT INTO mesh_diag VALUES ('{SIGNATURE}', 'error', 3, {NOW - DAY}, {NOW}, 'ios/202612050000', '26.1', 'iPhone',
                 '{{"domain":"Test","code":"7","place":"A.swift:1"}}', 0, NULL, NULL);
@@ -72,7 +72,7 @@ class MeshTests(unittest.TestCase):
         self.dir = tmp.name
         self.data = os.path.join(self.dir, "murmur")
         env = patch.dict(os.environ, {"ADMIN_CONFIG": write_config(self.dir, live={"data": self.data, "nodes": [
-            {"id": "hub-1", "zone": "fsn1"}, {"id": "hub-4", "zone": "nrt"}, {"id": "hub-5", "zone": "ord"},
+            {"id": "hub-1", "zone": "cdg"}, {"id": "hub-14", "zone": "icn"}, {"id": "hub-15", "zone": "ewr"},
             {"id": "hub-6", "zone": "sin"}]})})
         env.start()
         self.addCleanup(env.stop)
@@ -86,7 +86,7 @@ class MeshTests(unittest.TestCase):
         data_dir(self.data)
         h = self.snapshot()
         self.assertEqual(h["events"]["yo-out"]["days"][-2], 5478 + 23709 + 2476)  # 4 Dec: 31,663, as counted live
-        self.assertEqual(h["events"]["yo-out"]["total"], 5478 + 23709 + 2476 + 100)  # with hub-4's older days
+        self.assertEqual(h["events"]["yo-out"]["total"], 5478 + 23709 + 2476 + 100)  # with hub-14's older days
         self.assertEqual(h["events"]["yo-in"]["hours"][-1], 10 + 20)
         self.assertEqual(h["live"]["minutes"][-1], 1 + 3)
         db = self.users.murmur_db(self.data)
@@ -94,7 +94,7 @@ class MeshTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT value FROM stat WHERE metric = 'active-48h'").fetchall(), [(300,)])
         db.close()
         self.assertEqual({c["id"]: c["error"] for c in h["counted"]},
-                         {"hub-1": None, "hub-4": None, "hub-5": "stale", "hub-6": "no counts in the mesh"})
+                         {"hub-1": None, "hub-14": None, "hub-15": "stale", "hub-6": "no counts in the mesh"})
 
     def test_problems_are_the_meshs_groups_by_their_signature(self):
         data_dir(self.data)
@@ -131,7 +131,7 @@ class LevelHistoryTests(unittest.TestCase):
         self.dir = tmp.name
         self.data = os.path.join(self.dir, "murmur")
         env = patch.dict(os.environ, {"ADMIN_LEVELS_DIR": self.dir, "ADMIN_CONFIG": write_config(self.dir, live={
-            "data": self.data, "nodes": [{"id": "hub-1", "zone": "fsn1"}]})})
+            "data": self.data, "nodes": [{"id": "hub-1", "zone": "cdg"}]})})
         env.start()
         self.addCleanup(env.stop)
         self.users = load("users")

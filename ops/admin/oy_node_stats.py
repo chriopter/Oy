@@ -111,7 +111,7 @@ def live_source(path: str = ""):
 
 
 def peers(text: str) -> dict:
-    """OY_NODE_PEERS "hub-4=100.70.185.21:7400 hub-5=..." -> {"hub-4": ("100.70.185.21", 7400)}."""
+    """OY_NODE_PEERS "hub-14=100.64.0.14:7400 hub-15=..." -> {"hub-14": ("100.64.0.14", 7400)}."""
     out = {}
     for item in text.split():
         name, _, addr = item.partition("=")

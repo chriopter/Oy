@@ -961,13 +961,13 @@
      "connectedToControl": true,
      "created": "2026-12-03T23:20:16Z",
      "expires": "2027-06-01T23:20:16Z",
-     "hostname": "hub-4",
+     "hostname": "hub-8",
      "id": "dev-4",
      "isExternal": false,
      "keyExpiryDisabled": true,
      "lastSeen": "2026-12-07T15:27:49Z",
      "machineKey": "FAKE-machineKey",
-     "name": "hub-4.tail0000.ts.net",
+     "name": "hub-8.tail0000.ts.net",
      "nodeId": "FAKE-node-4",
      "nodeKey": "FAKE-nodeKey",
      "oauthClientId": "FAKE-client-id",
@@ -991,13 +991,13 @@
      "connectedToControl": true,
      "created": "2026-12-03T23:40:40Z",
      "expires": "2027-06-01T23:40:40Z",
-     "hostname": "hub-5",
+     "hostname": "hub-10",
      "id": "dev-5",
      "isExternal": false,
      "keyExpiryDisabled": true,
      "lastSeen": "2026-12-07T15:27:49Z",
      "machineKey": "FAKE-machineKey",
-     "name": "hub-5.tail0000.ts.net",
+     "name": "hub-10.tail0000.ts.net",
      "nodeId": "FAKE-node-5",
      "nodeKey": "FAKE-nodeKey",
      "oauthClientId": "FAKE-client-id",
@@ -1181,10 +1181,10 @@
    "plans": [
     {
      "disk": 25,
-     "id": "vc2-1c-1gb",
+     "id": "plan-small",
      "locations": [
-      "nrt",
-      "ord"
+      "region-2",
+      "region-3"
      ],
      "monthly_cost": 5,
      "ram": 1024,
@@ -1193,9 +1193,9 @@
     },
     {
      "disk": 80,
-     "id": "vc2-2c-4gb",
+     "id": "plan-large",
      "locations": [
-      "fra"
+      "region-1"
      ],
      "monthly_cost": 20,
      "ram": 4096,

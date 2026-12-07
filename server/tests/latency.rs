@@ -1,5 +1,5 @@
-//! Three hubs with the live mesh's round trips between them: hub-1 Falkenstein, hub-4 Tokyo, hub-5 Chicago (fsn–nrt
-//! 245 ms, fsn–ord 100 ms, nrt–ord 150 ms). Each hub runs in a network namespace of its own (10.9.0.1, .4, .5) on a
+//! Three hubs with the live mesh's round trips between them: hub-1 Europe, hub-14 Asia, hub-15 America (eu–as
+//! 245 ms, eu–am 100 ms, as–am 150 ms). Each hub runs in a network namespace of its own (10.9.0.1, .4, .5) on a
 //! bridge, each link delayed by `tc netem`, all in a user namespace that `dev/tests/latency-mesh.sh` makes (no root
 //! needed) before it runs these: without it they are skipped. The test client sits on the bridge, next to every hub (no
 //! delay): what a hub adds to a request is what is measured.
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The live nodes: name, zone, the address on the bridge (`10.9.0.N`).
-const NODES: [(&str, &str, u8); 3] = [("hub-1", "fsn", 1), ("hub-4", "nrt", 4), ("hub-5", "ord", 5)];
+const NODES: [(&str, &str, u8); 3] = [("hub-1", "eu", 1), ("hub-14", "as", 4), ("hub-15", "am", 5)];
 
 fn addr(i: usize) -> String {
     format!("10.9.0.{}", NODES[i].2)
@@ -205,7 +205,7 @@ fn with_voters(config: &mut toml::Table, voters: u64) {
 }
 
 impl Mesh {
-    /// hub-1 founds the mesh with `voters`, hub-4 and hub-5 join through it.
+    /// hub-1 founds the mesh with `voters`, hub-14 and hub-15 join through it.
     async fn start(voters: u64) -> Self {
         Self::start_with(voters, false).await
     }
@@ -714,7 +714,7 @@ fn row(times: &[Duration]) -> String {
 /// The table of one mesh: reads, sends (sealed and signed, recipient homed at hub-1 and next to the sender), deliveries.
 async fn measure(mesh: &Mesh, label: &str) -> BTreeMap<&'static str, Vec<Duration>> {
     let urls = &mesh.urls;
-    // Homed at hub-1 (a legacy account) and at Tokyo.
+    // Homed at hub-1 (a legacy account) and in Asia.
     let (eu, _) = Phone::register(&urls[0], &format!("eu{}", std::process::id() % 10000)).await;
     let (tok, _) = Phone::register(&urls[1], &format!("tok{}", std::process::id() % 10000)).await;
     let (eu, tok) = (Arc::new(eu), Arc::new(tok));
@@ -722,7 +722,7 @@ async fn measure(mesh: &Mesh, label: &str) -> BTreeMap<&'static str, Vec<Duratio
     let mut table = BTreeMap::new();
     table.insert("read (empty inbox)", reads(&tok, urls).await);
     table.insert("Yo to an EU-homed user", sends(urls, &tok, &eu, false).await);
-    table.insert("Yo to a Tokyo-homed user", sends(urls, &eu, &tok, false).await);
+    table.insert("Yo to an Asia-homed user", sends(urls, &eu, &tok, false).await);
     table.insert("signed Yo, EU-homed sender", sends(urls, &eu, &tok, true).await);
     let mut deliveries = vec![];
     for i in 0..NODES.len() {
@@ -887,7 +887,7 @@ impl Load {
     }
 }
 
-/// Today's mesh (voters = 1: hub-1 leads, Tokyo and Chicago learn): the send path's cost at each hub, and a learner
+/// Today's mesh (voters = 1: hub-1 leads, Asia and America learn): the send path's cost at each hub, and a learner
 /// cut off from the leader under load.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn one_voter_two_learners() {
@@ -896,17 +896,17 @@ async fn one_voter_two_learners() {
     }
     let mesh = Mesh::start(1).await;
     mesh.wait_roles("hub-1 leads", 30, |r| r[0] == "leader" && r[1] == "learner" && r[2] == "learner").await;
-    let table = measure(&mesh, "voters = 1 (hub-1 leader, hub-4 and hub-5 learners)").await;
+    let table = measure(&mesh, "voters = 1 (hub-1 leader, hub-14 and hub-15 learners)").await;
     writes(&mesh, "voters = 1: synced writes").await;
-    let (read, sent) = (&table["read (empty inbox)"], &table["Yo to a Tokyo-homed user"]);
-    // A Yo through Tokyo costs about what a read there costs: no round trip to Falkenstein (245 ms).
-    assert!(sent[1] < read[1] + Duration::from_millis(100), "a Yo through hub-4 took {sent:?}, reads {read:?}");
+    let (read, sent) = (&table["read (empty inbox)"], &table["Yo to an Asia-homed user"]);
+    // A Yo through Asia costs about what a read there costs: no round trip to Europe (245 ms).
+    assert!(sent[1] < read[1] + Duration::from_millis(100), "a Yo through hub-14 took {sent:?}, reads {read:?}");
     for what in ["Yo to an EU-homed user", "signed Yo, EU-homed sender"] {
         let sent = &table[what];
-        assert!(sent[1] < read[1] + Duration::from_millis(100), "{what} through hub-4: {sent:?}, reads {read:?}");
+        assert!(sent[1] < read[1] + Duration::from_millis(100), "{what} through hub-14: {sent:?}, reads {read:?}");
     }
 
-    // Tokyo cut off from Falkenstein for 20 s under load through Tokyo, recipients at hub-1 and hub-4.
+    // Asia cut off from Europe for 20 s under load through Asia, recipients at hub-1 and hub-14.
     let (a, _) = Phone::register(&mesh.urls[0], &format!("pa{}", std::process::id() % 10000)).await;
     let (b, _) = Phone::register(&mesh.urls[1], &format!("pb{}", std::process::id() % 10000)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -922,7 +922,7 @@ async fn one_voter_two_learners() {
     assert_eq!((lost, twice), (0, 0));
 }
 
-/// The mesh the owner switches to (voters = 3: Falkenstein, Tokyo and Chicago vote): the costs at each hub; a node
+/// The mesh the owner switches to (voters = 3: Europe, Asia and America vote): the costs at each hub; a node
 /// killed or cut off in turn under load: writes go on, nothing lost or twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn three_voters() {
@@ -934,7 +934,7 @@ async fn three_voters() {
     eprintln!("roles {roles:?}");
     let table = measure(&mesh, "voters = 3").await;
     writes(&mesh, "voters = 3: synced writes").await;
-    let (read, sent) = (&table["read (empty inbox)"], &table["Yo to a Tokyo-homed user"]);
+    let (read, sent) = (&table["read (empty inbox)"], &table["Yo to an Asia-homed user"]);
     for i in 0..NODES.len() {
         assert!(sent[i] < read[i] + Duration::from_millis(100), "Yo through {}: {sent:?}, reads {read:?}", NODES[i].0);
     }
@@ -1029,8 +1029,8 @@ async fn switch_from_one_voter_to_three() {
 }
 
 /// Where a device fetches (release-4): the node it reaches answers at once with what it holds; a device's envelopes
-/// get a copy there. Tokyo users, one signed up in Tokyo and one from before Tokyo (home hub-1), fetching at Tokyo a
-/// Yo sent through each hub; an empty inbox at each hub; Tokyo cut off from hub-1 meanwhile, nothing lost or twice.
+/// get a copy there. Asia users, one signed up in Asia and one from before Asia (home hub-1), fetching in Asia a
+/// Yo sent through each hub; an empty inbox at each hub; Asia cut off from hub-1 meanwhile, nothing lost or twice.
 /// `OY_BIN` = release-3's binary measures before.
 async fn fetching(voters: u64) {
     let mesh = Mesh::start(voters).await;
@@ -1042,15 +1042,15 @@ async fn fetching(voters: u64) {
     let pid = std::process::id() % 10000;
     let (tok, _) = Phone::register(&urls[1], &format!("ft{pid}")).await;
     let (legacy, _) = Phone::register(&urls[0], &format!("fl{pid}")).await;
-    let users = [("Tokyo user (signed up in Tokyo)", Arc::new(tok)), ("Tokyo user (home hub-1)", Arc::new(legacy))];
+    let users = [("Asia user (signed up in Asia)", Arc::new(tok)), ("Asia user (home hub-1)", Arc::new(legacy))];
     tokio::time::sleep(Duration::from_secs(2)).await;
     for (_, phone) in &users {
-        // Its first fetch at Tokyo: from now on its envelopes get a copy there.
+        // Its first fetch at Asia: from now on its envelopes get a copy there.
         drain(phone, &urls[1]).await;
     }
     tokio::time::sleep(Duration::from_secs(2)).await;
     eprintln!(
-        "\n== fetching at hub-4 (Tokyo), voters = {voters}; a Yo sent through each hub, then a short fetch (split)"
+        "\n== fetching at hub-14 (Asia), voters = {voters}; a Yo sent through each hub, then a short fetch (split)"
     );
     eprintln!("{:<52} | {}", "first answer / Yo fetched / in the first answer", names());
     for (who, phone) in &users {
@@ -1118,7 +1118,7 @@ async fn fetching(voters: u64) {
     eprintln!("{:<52} | {}", "empty inbox, split: first answer / both", split.join(" | "));
     eprintln!("{:<52} | {}", "empty inbox, one answer (no split)", whole.join(" | "));
 
-    // Tokyo cut off from hub-1 for 20 s; Yos through every hub to the Tokyo users, who fetch at Tokyo throughout.
+    // Asia cut off from hub-1 for 20 s; Yos through every hub to the Asia users, who fetch at Asia throughout.
     let to: Vec<_> = users.iter().map(|(_, p)| (p.clone(), 1)).collect();
     let load = Load::start(urls.clone(), vec![0, 1, 2], to);
     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1127,7 +1127,7 @@ async fn fetching(voters: u64) {
     cut(None);
     tokio::time::sleep(Duration::from_secs(10)).await;
     let (taken, lost, twice, refused) = load.finish().await;
-    eprintln!("hub-4 cut off from hub-1 20 s, fetching at hub-4: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused");
+    eprintln!("hub-14 cut off from hub-1 20 s, fetching at hub-14: {taken} Yos taken, {lost} lost, {twice} twice, {refused} refused");
     assert!(taken > 50);
     assert_eq!((lost, twice), (0, 0));
 }
@@ -1425,7 +1425,7 @@ async fn link_once(
 
 /// The mesh as Cloudflare spreads one user's two devices over its nodes: a link opened at one node, answered at a
 /// second, the new device waiting at a third, v1 and v2, with three voters (the live mesh) and with one. The way the
-/// live link takes first (opened at Falkenstein, answered at Tokyo, waited at Chicago); every link goes through, each
+/// live link takes first (opened at Europe, answered at Asia, waited at America); every link goes through, each
 /// step's time printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_link_is_the_meshs() {

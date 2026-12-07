@@ -1066,7 +1066,7 @@ mod schema_tests {
 
     fn put(db: &Connection, id: &str, user: &str, size: i64, at: i64) -> rusqlite::Result<usize> {
         db.execute(
-            "INSERT INTO message_blob(id,from_node,hash_node,user_id,recipients,size,created_at) VALUES(?1,'hub-1','hub-4',?2,1,?3,?4)",
+            "INSERT INTO message_blob(id,from_node,hash_node,user_id,recipients,size,created_at) VALUES(?1,'hub-1','hub-14',?2,1,?3,?4)",
             params![id, user, size, at],
         )
     }
