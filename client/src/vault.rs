@@ -182,6 +182,21 @@ impl<C: AppContent> Client<C> {
         Ok((features["vault"] == true || enforce).then_some(enforce))
     }
 
+    /// Whether the old path is off (`set_vault_enforced`): only then does the app's keychain item give up the
+    /// account key for the keychain door.
+    pub fn vault_enforced(&self) -> bool {
+        self.state.vault_enforced
+    }
+
+    /// Whether `secret` is the keychain door the vault has now (a newer one, renewed here or by a sibling, replaced
+    /// it otherwise): what the app checks before it writes a secret it kept aside over its keychain item.
+    pub fn keychain_door_current(&self, secret: &[u8; 32]) -> bool {
+        let id = DoorSecret::keychain(secret).id();
+        self.state.vault.as_ref().is_some_and(|held| {
+            held.contents.doors.iter().any(|d| d.kind == wire::DOOR_KEYCHAIN && d.id.as_slice() == id)
+        })
+    }
+
     /// The hub's mode (`vault_mode`): the old path off, or the dry run. Saved; the app sets it at each start.
     pub fn set_vault_enforced(&mut self, enforced: bool) -> Result<()> {
         if self.state.vault_enforced != enforced {
