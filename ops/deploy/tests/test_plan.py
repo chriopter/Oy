@@ -455,7 +455,7 @@ def test_grant_apply_applies_a_node_s_own_authorization_there_and_restarts_it(tm
     grant.write_text("AUTHORIZATION-TEXT\n")
     out = dry(tmp_path, capsys, "grant-apply", "hub-6", str(grant), "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
-    assert titles == ["hub-6's own authorization, applied on hub-6", "hand leadership over (if it leads)", "restart",
-                      "wait healthy", "catch up"]
+    assert titles == ["safe to update (upgrade blockers)", "hub-6's own authorization, applied on hub-6",
+                      "hand leadership over (if it leads)", "restart", "wait healthy", "catch up"]
     assert "grant --apply -" in out and "#   AUTHORIZATION-TEXT" in out
     assert "-- hub-1" not in out, "only the node named"

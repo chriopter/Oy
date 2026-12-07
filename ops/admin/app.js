@@ -1943,7 +1943,7 @@ if (document.body.classList.contains("login")) {
   const verifyProblem = (nodes) => {
     const counted = (nodes || []).filter((n) => n.verify_warnings > 0);
     if (!counted.length) return [];
-    const enforce = counted.some((n) => n.verify === "enforce");
+    const enforce = (nodes || []).some((n) => n.verify === "enforce");
     return [{ check: "verify", node: counted.map((n) => `${n.name} ${n.verify_warnings}`).join(", "),
       kind: enforce ? "refused" : "warn" }];
   };

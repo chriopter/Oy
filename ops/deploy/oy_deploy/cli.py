@@ -253,7 +253,8 @@ def cmd_grant_apply(s: config.Settings, a) -> int:
     n = s.node(a.node)
     text = Path(a.file).read_text()
     around = steps.around_restart(s, n, run.connector_stays(s, n, a.force, a.dry_run))
-    run.Runner(dry_run=a.dry_run, timeout=a.timeout).run(steps.grant_apply_plan(s, n, text, around=around))
+    plan = steps.grant_apply_plan(s, n, text, removed_stopped=a.removed_stopped, around=around)
+    run.Runner(dry_run=a.dry_run, timeout=a.timeout).run(plan)
     return 0
 
 
@@ -649,6 +650,8 @@ def parser() -> argparse.ArgumentParser:
     ga.add_argument("file", help="its authorization (oy grant ... --out FILE)")
     ga.add_argument("--force", action="store_true",
                     help="restart even as the only connector in rotation (it stays in: 502s for the restart's seconds)")
+    ga.add_argument("--removed-stopped", action="store_true",
+                    help="as for update: removed members stopped after their handover do not hold it")
     common(ga)
 
     ap = sub.add_parser("apps", help="the apps' sections and keys onto the nodes, then oy reload, one by one")
