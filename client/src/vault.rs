@@ -138,6 +138,12 @@ pub struct Opened {
 }
 
 impl Opened {
+    /// For tests: the vault key the door opened.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn key_for_tests(&self) -> [u8; 32] {
+        self.key
+    }
+
     /// The libsignal account key's secret from the vault.
     pub fn account_secret(&self) -> [u8; 32] {
         self.contents.account_secret.as_slice().try_into().expect("checked when opened")
@@ -171,8 +177,6 @@ struct Change {
     remove: Option<u8>,
     /// Doors to mark confirmed, by kind.
     confirm: Vec<u8>,
-    /// The recovery key to keep in the vault (a new one replaces it).
-    recovery_key: Option<String>,
     /// A device's name (by device key; empty: none).
     device_name: Option<(Key, String)>,
 }
@@ -271,11 +275,6 @@ impl<C: AppContent> Client<C> {
         self.state.vault.as_ref().map(|held| held.contents.passkeys.clone()).unwrap_or_default()
     }
 
-    /// The recovery key the vault keeps, to show it again.
-    pub fn vault_recovery_key(&self) -> Option<String> {
-        self.state.vault.as_ref().and_then(|held| held.contents.recovery_key.clone())
-    }
-
     /// How the ways back stand. `cloud_signed_in`: the platform says an iCloud / Google account is signed in (the
     /// keychain door counts only then, and only as "probably").
     pub fn backup_status(&self, cloud_signed_in: bool) -> BackupStatus {
@@ -365,7 +364,10 @@ impl<C: AppContent> Client<C> {
         let unsealed_enforce = self.state.vault_enforced
             && self.state.storage_vault_only
             && self.state.vault.as_ref().is_some_and(|h| !h.contents.enforced);
-        if welcome || unlisted || gone || self.state.vault_profile_due || unsealed_enforce {
+        // A recovery key a device of an older build kept in the vault (and so on every device): out with a write now, from
+        // the vault and this device's state (issue #20, K1).
+        let stored_recovery_key = self.state.vault.as_ref().is_some_and(|h| h.contents.recovery_key.is_some());
+        if welcome || unlisted || gone || self.state.vault_profile_due || unsealed_enforce || stored_recovery_key {
             self.write_vault(Change::default())?;
         }
         Ok(())
@@ -516,15 +518,23 @@ impl<C: AppContent> Client<C> {
     // ---- doors ----
 
     /// Adds the recovery key's door, replacing the one before, under a new vault key (spec 2.6: every recovery key
-    /// change), and keeps the recovery key in the vault.
+    /// change). The recovery key itself is kept nowhere (issue #20, K1): not in the vault, not on this device.
     pub fn set_recovery_key_door(&mut self, recovery_key: &str) -> Result<()> {
         let pool = oyip::seal::backup::parse_recovery_key(recovery_key).ok_or(Error::Protocol("recovery key"))?;
         self.write_vault(Change {
             new_key: true,
             add_doors: vec![DoorSecret::recovery_key(&pool)],
-            recovery_key: Some(pool.to_string()),
             ..Change::default()
         })
+    }
+
+    /// A new recovery key: its door replaces the one before, under a new vault key. Returned to be shown once and
+    /// written down; kept nowhere (a lost one is replaced by a new one, never shown again).
+    pub fn new_recovery_key(&mut self) -> Result<String> {
+        let pool = crate::backup::new_recovery_key();
+        let text = pool.to_string();
+        self.set_recovery_key_door(&text)?;
+        Ok(text)
     }
 
     /// Adds a passkey door (32-byte PRF output), returning its door id; the same passkey again updates its note.
@@ -653,6 +663,13 @@ impl<C: AppContent> Client<C> {
         {
             return Err(Error::Protocol("vault"));
         }
+        // The door bound to this identity by its own secret (issue #20, K3a): a vault the hub made up for the door,
+        // consistent in itself under an identity of its own, carries no such binding.
+        let bound = door.binding(&state.user_id, binding.identity_key.as_slice());
+        let note = contents.doors.iter().find(|n| n.kind == door.kind && n.id == door.id());
+        if note.and_then(|n| n.binding.as_deref()) != Some(&bound[..]) {
+            return Err(Error::Protocol("door binding"));
+        }
         Ok(Opened {
             user_id: state.user_id,
             username: String::from_utf8_lossy(open.username.as_slice()).into_owned(),
@@ -694,6 +711,8 @@ impl<C: AppContent> Client<C> {
         client.take_vault_profile_key(&contents);
         // Before registering: a vault that says the old path is off makes this new device enforce it from the start.
         client.latch_enforced(&contents);
+        // A recovery key kept in the vault by an older build: not kept here; the write after the registration drops it.
+        contents.recovery_key = None;
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting: Vec::new() });
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
@@ -992,7 +1011,15 @@ impl<C: AppContent> Client<C> {
                 // The same passkey again keeps its note (when made, confirmed).
                 let kept =
                     previous_notes.iter().find(|n| n.kind == wire::DOOR_PASSKEY && n.kind == door.kind && n.id == id);
-                let note = kept.cloned().unwrap_or(DoorNote { kind: door.kind, id, created_ms: now, confirmed: false });
+                let mut note = kept.cloned().unwrap_or(DoorNote {
+                    kind: door.kind,
+                    id,
+                    created_ms: now,
+                    confirmed: false,
+                    binding: None,
+                });
+                // Bound to this account's identity, which only the door's secret can (issue #20, K3a).
+                note.binding = Some(door.binding(&user, &identity.public()).to_vec());
                 contents.doors.push(note);
             }
             if change.add_doors.iter().any(|d| d.kind == wire::DOOR_PASSKEY)
@@ -1031,9 +1058,9 @@ impl<C: AppContent> Client<C> {
             for note in contents.doors.iter_mut().filter(|n| change.confirm.contains(&n.kind)) {
                 note.confirmed = true;
             }
-            if let Some(recovery_key) = &change.recovery_key {
-                contents.recovery_key = Some(recovery_key.clone());
-            }
+            // The recovery key older builds kept (kept to show it again) goes: the door's public half is all a new vault
+            // key needs (issue #20, K1).
+            contents.recovery_key = None;
             // The old path off, sealed into the vault for good once the storage is under the vault's key too (spec
             // 2.6): every device that opens it takes both over, and no storage under the account key is the account's.
             contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;

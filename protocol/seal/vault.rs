@@ -97,6 +97,16 @@ impl DoorSecret {
         sha256(&*self.token())
     }
 
+    /// The door's binding to its account (issue #20, K3a): HKDF(HKDF(secret, "yo door v1 binding KIND"),
+    /// "yo door binding v1" ‖ user id ‖ SHA-256(identity key)), noted in the vault beside the door. Only who holds the
+    /// door's secret makes it: a vault a hub makes up for this door under an identity of its own cannot carry it.
+    pub fn binding(&self, user: &UserId, identity_key: &[u8]) -> [u8; 32] {
+        let key = self.derive::<32>("binding");
+        let mut out = [0; 32];
+        hkdf(&*key, &[b"yo door binding v1".as_slice(), user, &sha256(identity_key)].concat(), &mut out);
+        out
+    }
+
     /// The door's mailbox: an ML-KEM-1024 key pair from HKDF(secret, "yo door v1 mailbox KIND"), 64 bytes.
     pub fn mailbox(&self) -> MailboxKey {
         MailboxKey::from_seed(&self.derive("mailbox"))
@@ -290,6 +300,10 @@ pub struct DoorNote {
     /// the vault on another device.
     #[serde(default)]
     pub confirmed: bool,
+    /// `DoorSecret::binding` for this account's user id and identity, made when the door was: a device opening the
+    /// vault through the door takes it only with this (issue #20, K3a).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_option")]
+    pub binding: Option<Vec<u8>>,
 }
 
 /// A passkey door's own note in the vault: its name and WebAuthn credential id (for `excludeCredentials`).
