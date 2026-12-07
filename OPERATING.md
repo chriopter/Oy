@@ -425,8 +425,9 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 |---|---|
 | the page's files (`admin.py`, `users.py`, `envs.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
 | its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
-| `/etc/oy-admin/admin.toml` (no secrets; directory `0750 root:yo-admin`, file `0640`: the page's user reads it, nothing in a service's ETC) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, admin token variable, data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
-| `ETC/admin-tokens.env` (root, 0600) | each hub's `YO_ADMIN_TOKEN`, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>`; run `admin` again after a token changes |
+| `/etc/oy-admin/admin.toml` (no secrets; directory `0750 root:yo-admin`, file `0640`: the page's user reads it, nothing in a service's ETC) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, its admin socket (and the token variable during the change), data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
+| drop-in `SERVICE.service.d/admin-socket.conf`, each environment's hub on this node | the hub in group `yo-admin`, which it hands its admin socket to (`YO_ADMIN_SOCKET_GROUP`): the page's way in, taken at the hub's next start |
+| `ETC/admin-tokens.env` (root, 0600) | during the change to the admin socket only: each hub's `YO_ADMIN_TOKEN` while it has one, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>` (below) |
 | drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
 | `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
 | `oy-node-stats-NAME.service`, on **every** member of a service with `node_stats_port` | [`oy_node_stats.py`](ops/admin/oy_node_stats.py) once a minute as the hub's user into `/run/oy-node-stats/NAME/node.json`: the node's own last 24 h from its `local.db` (the apps' round-trip reports per continent, requests, 5xx, app error reports), its role and lag, the states of its `oy` and (on an ingress node) its tunnel connector (the Status card's mesh services), and two probes from the node itself: the service's public health URL (`[ingress]` hostname) through Cloudflare, warm on a kept connection, and a TCP connect to each member's mesh port (one round trip; one request and a few connects a minute). Restarts nothing else |
@@ -487,14 +488,41 @@ tables; last seen per device as this node saw it; waiting envelopes, photos and 
 node's own (local tables, as Oy keeps them). Support, reserved names, diagnostics and the live strip go to Oy's
 `/v1/admin/*` routes as before.
 
-#### Without the admin token (issue #20)
+#### The node is the admin (no admin token, issue #20)
 
-A hub with `YO_ADMIN_SOCKET=/run/oy/admin.sock` (in `oy.env`) also serves its `/v1/admin/*` routes on that Unix socket,
-mode 0660, without the token: whoever may open the file (the hub's user and group; give the directory to a group the
-admin page's user is in) is admitted, nobody over TCP. The page uses it for an environment whose service sets
-`[admin] admin_socket = "/run/oy/admin.sock"` (`oy-deploy admin` writes it into the page's configuration), and then
-sends no token and copies none. Cutover per service: set the socket on its hubs, set `admin_socket`, run `admin`, check
-support, reserved names and the live strip, then remove `YO_ADMIN_TOKEN` from its `oy.env`. Until then both work.
+Every hub serves its `/v1/admin/*` routes on its admin socket, `/run/SERVICE/admin.sock` (`YO_ADMIN_SOCKET`, set by
+oy-deploy's unit; mode 0660, the directory 0711): whoever controls the node is the admin, the same who could read its
+node key: the hub's user and root, and on the admin page's node the page's group (`yo-admin`, which a drop-in of
+`oy-deploy admin` has the hub hand the socket to: `YO_ADMIN_SOCKET_GROUP`). Over TCP the admin routes answer only the
+token, and only while it is set (then `404`, as for anyone else). The operator's scripts ask through the socket on the
+node, over SSH:
+
+```sh
+ssh root@NODE /opt/yo/oy admin GET /v1/admin/diagnostics            # the service oy: /run/oy/admin.sock
+ssh root@NODE /opt/yo/oy admin --socket /run/oy-dev/admin.sock GET /v1/admin/reserved
+echo '{"signature":"…"}' | ssh root@NODE /opt/yo/oy admin PUT /v1/admin/diagnostics -
+ssh root@NODE /opt/yo/oy admin DELETE /v1/admin/users/USER_ID_HEX
+```
+
+`YO_ADMIN_TOKEN` is still accepted while it is set (the hub says so at its start) and goes by configuration. Who used it,
+and what each does now:
+
+| Caller | Now |
+|---|---|
+| the admin page (support, reserved names, name rules, diagnostics, the live strip) | the socket, once the hub ran with the drop-in; until then the token while the hub has one (it falls back by itself) |
+| `oy-deploy admin` (copied each hub's token into `admin-tokens.env` for the page) | copies a token only from a hub that still has one; without it, nothing to copy, never refused |
+| `oy-deploy add` / `found` (copy `oy.env` from a node, keep the legacy lines) | carry a token only while `oy.env` still holds one |
+| the operator's own scripts that sent `Yo-Admin-Token` to `localhost:8080` on a node (diagnostics, deleting test accounts) | `oy admin …` on the node, as above |
+| the launch watch (SSH, `oy status`, read-only SQLite) | unchanged: it never used the token |
+| local test hubs (`dev/golive/rehearsal.py`, `dev/backup/roundtrip.py`, the server's and Yo's tests, `dev/interop.py`) | keep their throwaway token until the token's code goes |
+
+The change for a running service, the token working throughout until the last step:
+1. `oy-deploy admin NODE` with this release (writes the page's configuration with each hub's socket and the hub
+   drop-in on the page's node; restarts only the page), then `oy-deploy update` (each hub's next start serves the
+   socket; on the page's node it hands it to the page's group).
+2. Check on the page: support, reserved names, the live strip, diagnostics; switch the scripts to `oy admin`.
+3. Remove `YO_ADMIN_TOKEN` from each node's `oy.env`, restart its hub (`oy-deploy update`), run `oy-deploy admin` once
+   more (the page's token file is empty then). A later release drops the token from the code.
 
 #### Name rules
 

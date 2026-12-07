@@ -38,8 +38,10 @@
 //!   YO_DIRECT_GONE        1: after the OHTTP cutoff the direct OyIP routes answer 426 (apps before it update)
 //!   YO_MINUTE_MS          tests only: the hub's minute (its counters' flushes, into the mesh too) this short
 //!   YO_MESH_STATS         tests only: 0 writes nothing into the mesh's statistics (a node of an older release)
-//!   YO_ADMIN_TOKEN        the admin routes' token (Yo-Admin-Token); YO_ADMIN_SOCKET a Unix socket (0660) serving
-//!                         them without it, for the admin page on this machine
+//!   YO_ADMIN_SOCKET       a Unix socket (0660) serving the admin routes, no token: the node is the admin (its user,
+//!                         root, and YO_ADMIN_SOCKET_GROUP, the admin page's group on its node); `oy admin` uses it
+//!   YO_ADMIN_TOKEN        going (YoAgain/yo#20): the admin routes' token over TCP (Yo-Admin-Token), still accepted
+//!                         during the change to the socket, then removed from the environment
 //!   YO_LIVE_SOCKET        a Unix socket (0660) serving only the live stream (each Yo's kind and this node's name),
 //!                         for oy-node-stats to relay to the admin page
 //!   YO_ZK_PARAMS_FILE     required: the zkgroup ServerSecretParams of its groups (spec 3.4); their public half is
@@ -64,6 +66,11 @@
 //! Apps (spec 4.4):
 //!   oy reload [--config DIR]                        the running server reads [apps.*] of its oy.toml again; a
 //!                                                       configuration that does not check is refused
+//!
+//! Admin (the node is the admin, YoAgain/yo#20):
+//!   oy admin [--socket PATH] METHOD /v1/admin/... [-]
+//!                                                   one admin request through the hub's admin socket (default
+//!                                                       /run/oy/admin.sock), the body from stdin with `-`
 //!
 //! OHTTP keys (spec 4.1):
 //!   oy ohttp new FILE KEY_ID                        new key material (32 bytes, 0600), YO_OHTTP_KEY_FILE or
@@ -666,6 +673,56 @@ fn admin_socket(path: &std::path::Path) -> Result<tokio::net::UnixListener, Stri
     Ok(listener)
 }
 
+/// The admin socket handed to a group (`YO_ADMIN_SOCKET_GROUP`, one this user is in: the admin page's, on the node
+/// that runs it), so the page reaches the admin routes without a token. Unset: the hub's own group.
+fn admin_socket_group(path: &std::path::Path) -> Result<(), String> {
+    let Some(name) = var("YO_ADMIN_SOCKET_GROUP").filter(|name| !name.is_empty()) else { return Ok(()) };
+    let groups = std::fs::read_to_string("/etc/group").map_err(|e| format!("/etc/group: {e}"))?;
+    let gid = groups
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let found = fields.next()? == name;
+            fields.nth(1).filter(|_| found)?.parse::<u32>().ok()
+        })
+        .next()
+        .ok_or_else(|| format!("YO_ADMIN_SOCKET_GROUP: no group {name}"))?;
+    std::os::unix::fs::chown(path, None, Some(gid)).map_err(|e| format!("{}: group {name}: {e}", path.display()))
+}
+
+/// `oy admin [--socket PATH] METHOD PATH [-]`: one admin request to this node's hub through its admin socket (default
+/// /run/oy/admin.sock, oy-deploy's for the service `oy`), the body from stdin with `-`; prints the answer's body. For
+/// the operator's scripts on the node (as the hub's user or root, e.g. over SSH): the node is the admin, no token.
+fn admin_request(args: &[&str]) -> Result<(), String> {
+    use std::io::{Read, Write};
+    const USAGE: &str = "usage: oy admin [--socket PATH] GET|POST|PUT|DELETE /v1/admin/... [-]";
+    let (socket, rest) = match args {
+        ["--socket", path, rest @ ..] => (path.to_string(), rest),
+        rest => (var("YO_ADMIN_SOCKET").unwrap_or_else(|| "/run/oy/admin.sock".into()), rest),
+    };
+    let (method, path, body) = match rest {
+        [method, path] => (*method, *path, Vec::new()),
+        [method, path, "-"] => {
+            let mut body = Vec::new();
+            std::io::stdin().read_to_end(&mut body).map_err(|e| format!("stdin: {e}"))?;
+            (*method, *path, body)
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let (status, answer) = oy_hub::ops::admin_request(socket.as_ref(), method, path, &body).map_err(|e| {
+        if e.starts_with("usage") {
+            USAGE.into()
+        } else {
+            e
+        }
+    })?;
+    std::io::stdout().write_all(&answer).map_err(|e| e.to_string())?;
+    match status {
+        200..=299 => Ok(()),
+        _ => Err(format!("{method} {path}: {status}")),
+    }
+}
+
 fn or_exit<T>(result: Result<T, String>) -> T {
     result.unwrap_or_else(|error| {
         eprintln!("oy: {error}");
@@ -796,6 +853,10 @@ async fn main() {
         ["service-keys", rest @ ..] => {
             println!("{}", or_exit(oy_hub::service_keys::command(rest)));
             return;
+        }
+        // An admin request to this node's hub, through its admin socket (the node is the admin, YoAgain/yo#20).
+        ["admin", rest @ ..] => {
+            return or_exit(admin_request(rest));
         }
         ["operator-key", rest @ ..] => {
             let pin = or_exit(oy_hub::ops::operator_key_command(rest).map_err(|e| e.to_string()));
@@ -1012,6 +1073,14 @@ async fn main() {
         None => None,
     };
     let trust_cloudflare = config.trust_cloudflare;
+    // The admin token goes (YoAgain/yo#20): the node itself is the admin, through its admin socket. Accepted while it
+    // is set, for the change; removed by configuration once the page and the operator's scripts use the socket.
+    if config.admin_token.as_deref().is_some_and(|token| !token.is_empty()) {
+        eprintln!(
+            "oy: YO_ADMIN_TOKEN is set: still accepted, but it goes; the admin socket (YO_ADMIN_SOCKET, `oy admin`) \
+             replaces it. Remove it from the environment once the admin page and the scripts use the socket"
+        );
+    }
     let admin_socket_path = config.admin_socket.clone();
     let live_socket_path = config.live_socket.clone();
     let hub = Hub::open(config, Arc::new(push::Https::default())).unwrap_or_else(|failure| {
@@ -1063,6 +1132,7 @@ async fn main() {
     }
     if let Some(path) = admin_socket_path {
         let listener = or_exit(admin_socket(&path));
+        or_exit(admin_socket_group(&path));
         eprintln!("oy: admin routes on {}", path.display());
         let router = hub.admin_socket_router();
         tokio::spawn(async move {

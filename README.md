@@ -188,7 +188,7 @@ and join it again.
 | Vultr token, SSH keys, admin login | servers, access, the admin page | password manager, your machine |
 
 **Going away (#20):** the X25519 OHTTP key (once all apps use ML-KEM), the hub key (with the direct routes), the
-admin token (replaced by a local socket), and the Play Integrity keys.
+admin token (the node is the admin through its admin socket, `oy admin`; the token is removed by configuration), and the Play Integrity keys.
 
 </details>
 
@@ -253,11 +253,11 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | `POST /v1/help/read`, `/v1/help/report` | read mark, report a user | install id | |
 | `POST /v1/help/crash`, `/v1/help/error` | crash and error reports | install id | |
 | **Admin** | | | |
-| `DELETE /v1/admin/users/{user}` | delete an account | admin token | |
-| `/v1/admin/messages/…` | support threads | admin token | |
-| `GET` `PUT /v1/admin/diagnostics` | diagnostics; `PUT` marks a group done or open: `{"id"}` this hub's own, `{"signature"}` the mesh's | admin token | |
-| `/v1/admin/reserved/…`, `/v1/admin/names/…` | reserved names, name rules | admin token | |
-| `GET /v1/admin/live` | the live stream | admin token | |
+| `DELETE /v1/admin/users/{user}` | delete an account | the node (admin socket; the token during the change) | |
+| `/v1/admin/messages/…` | support threads | the node (admin socket; the token during the change) | |
+| `GET` `PUT /v1/admin/diagnostics` | diagnostics; `PUT` marks a group done or open: `{"id"}` this hub's own, `{"signature"}` the mesh's | the node (admin socket; the token during the change) | |
+| `/v1/admin/reserved/…`, `/v1/admin/names/…` | reserved names, name rules | the node (admin socket; the token during the change) | |
+| `GET /v1/admin/live` | the live stream | the node (admin socket; the token during the change) | |
 
 </details>
 

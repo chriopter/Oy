@@ -43,25 +43,34 @@ COOKIE = "__Host-yo_admin"
 
 
 def hub_admin(hub: str) -> tuple[str, dict]:
-    """An environment's hub: its /v1/admin/ base URL and what admits the admin there. With the hub's local admin
-    socket (admin_socket: the hub's YO_ADMIN_SOCKET, issue #20) the requests go through it and need nothing; without
-    one, the hub's admin token (its token_var in this process's environment)."""
+    """An environment's hub: its /v1/admin/ base URL and what admits the admin there. Through the hub's admin socket
+    (admin_socket: the hub's YO_ADMIN_SOCKET, issue #20) once the page may open it, needing nothing: the node is the
+    admin. Until then (a hub not yet restarted with oy-deploy's drop-in) the hub's admin token, while it has one (its
+    token_var in this process's environment)."""
     env = envs.get(hub)
     if not env:
         raise ValueError(f"no environment {hub!r}")
     base = env["hub_url"].rstrip("/") + "/v1/admin/"
-    if env.get("admin_socket"):
+    if reachable(env.get("admin_socket") or ""):
         return base, {}
     token = envs.token(hub)
     if not token:
-        raise ValueError(f"no admin token for {hub!r} (its token_var {env.get('token_var')!r} is not set)")
+        raise ValueError(f"neither the admin socket {env.get('admin_socket')!r} nor an admin token for {hub!r} "
+                         f"(its token_var {env.get('token_var')!r}): the hub's next start with oy-deploy's drop-in "
+                         "hands the socket to the page")
     return base, {"Yo-Admin-Token": token}
 
 
+def reachable(path: str) -> bool:
+    """The page may open this socket (the hub handed it to the page's group); a hub that did not yet: the token."""
+    return bool(path) and os.path.exists(path) and os.access(path, os.R_OK | os.W_OK)
+
+
 def hub_socket(base: str) -> str:
-    """The admin socket of the environment whose hub is at `base` (its URL); "" without one."""
+    """The admin socket of the environment whose hub is at `base` (its URL), when the page may open it; "" else."""
     base = base.rstrip("/")
-    return next((e.get("admin_socket") or "" for e in envs.all() if e["hub_url"].rstrip("/") == base), "")
+    path = next((e.get("admin_socket") or "" for e in envs.all() if e["hub_url"].rstrip("/") == base), "")
+    return path if reachable(path) else ""
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):

@@ -60,6 +60,19 @@ class AdminSocketTests(unittest.TestCase):
         self.assertEqual(stream.readline(), b'data: {"k":"yo"}\n')
         self.assertEqual(FakeHub.seen, [("/v1/admin/reserved", None), ("/v1/admin/live", None)])
 
+    def test_a_socket_out_of_reach_falls_back_to_the_token_during_the_change(self):
+        """A hub not yet restarted with oy-deploy's drop-in: its socket is there but not the page's to open (or not
+        there at all); the page uses the token while the hub still has one, and the socket once it may."""
+        admin = self.admin
+        with patch.object(admin.os, "access", lambda path, mode: False):
+            with self.assertRaises(ValueError):
+                admin.hub_admin("live")  # no token left either: says so
+            with patch.dict(os.environ, {"OY_ADMIN_TOKEN_LIVE": "secret"}):
+                self.assertEqual(admin.hub_admin("live")[1], {"Yo-Admin-Token": "secret"})
+                self.assertEqual(admin.hub_socket("http://localhost:8080"), "")
+        self.assertEqual(admin.hub_admin("live")[1], {})
+        self.assertEqual(admin.hub_socket("http://localhost:8080"), self.path)
+
     def test_without_a_socket_the_token_is_still_needed(self):
         admin = self.admin
         with self.assertRaises(ValueError):

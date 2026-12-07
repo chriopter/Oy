@@ -144,15 +144,43 @@ def test_tokens_copied_on_the_node_and_the_page_reads_them(tmp_path):
     assert "/run/oy-admin-status/yo-dev" in unit
 
 
-def test_a_hub_with_its_admin_socket_needs_no_token(tmp_path):
-    (tmp_path / "yo.toml").write_text(LIVE.replace('label = "Yo"', 'label = "Yo"\nadmin_socket = "/run/oy/admin.sock"'))
-    (tmp_path / "yo-dev.toml").write_text(DEV)
+def test_every_hub_has_its_admin_socket_and_the_token_only_while_it_is_set(tmp_path):
+    """The node is the admin (YoAgain/yo#20): every hub's unit serves its admin socket, the page's configuration names
+    it for each environment, and on the page's node a drop-in hands it to the page's group. The token is copied only
+    from a hub that still has one (the change); one without is reached through its socket alone, never refused."""
+    e = envs(tmp_path)
+    yo, dev = tomllib.loads(steps.admin_config(e))["environment"]
+    assert (yo["admin_socket"], dev["admin_socket"]) == ("/run/oy/admin.sock", "/run/oy-dev/admin.sock")
+    hub = config.unit(e[0].s.nodes[1])
+    assert "Environment=YO_ADMIN_SOCKET=/run/oy/admin.sock\n" in hub and "RuntimeDirectoryMode=0711\n" in hub
+    plan = steps.admin_plan(e)
+    dropins = [st for st in plan if "(admin socket for the page)" in st.title]
+    assert [st.script.split()[-1] for st in dropins] == [
+        "/etc/systemd/system/oy.service.d/admin-socket.conf", "/etc/systemd/system/oy-dev.service.d/admin-socket.conf"]
+    assert dropins[0].stdin == ("text", "[Service]\nSupplementaryGroups=yo-admin\nEnvironment=YO_ADMIN_SOCKET_GROUP=yo-admin\n")
+    assert "groupadd --system yo-admin" in plan[0].script and "usermod -aG yo-admin yo-admin" in plan[0].script
+    script = steps.admin_tokens_script(e)
+    assert "refused" not in script and 'if [ -n "$v" ]' in script and "OY_ADMIN_TOKEN_YO_DEV" in script
+    # An [admin] admin_socket of the service's own still wins.
+    (tmp_path / "yo.toml").write_text(LIVE.replace('label = "Yo"', 'label = "Yo"\nadmin_socket = "/run/x/admin.sock"'))
     s = config.load(str(tmp_path / "yo.toml"))
     e = cli.admin_envs(s, type("A", (), {"with_": [str(tmp_path / "yo-dev.toml")]})(), "hub-1")
-    yo, dev = tomllib.loads(steps.admin_config(e))["environment"]
-    assert yo["admin_socket"] == "/run/oy/admin.sock" and "admin_socket" not in dev
-    script = steps.admin_tokens_script(e)
-    assert "OY_ADMIN_TOKEN_YO_DEV" in script and "OY_ADMIN_TOKEN_YO=" not in script and "/etc/oy/oy.env" not in script
+    assert tomllib.loads(steps.admin_config(e))["environment"][0]["admin_socket"] == "/run/x/admin.sock"
+
+
+def test_the_token_script_on_a_node_copies_only_the_tokens_still_set(tmp_path):
+    e = envs(tmp_path)
+    etc_yo, etc_dev = tmp_path / "etc-oy", tmp_path / "etc-oy-dev"
+    etc_yo.mkdir()
+    etc_dev.mkdir()
+    (etc_yo / "oy.env").write_text('YO_ADMIN_TOKEN="tok"\n')
+    (etc_dev / "oy.env").write_text("YO_BOT_ACCOUNTS=x\n")
+    script = steps.admin_tokens_script(e).replace("/etc/oy-dev/", f"{etc_dev}/").replace("/etc/oy/", f"{etc_yo}/")
+    import subprocess
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert (etc_yo / "admin-tokens.env").read_text() == "OY_ADMIN_TOKEN_YO=tok\n"
+    assert "admin tokens: 1 of 2" in done.stdout
 
 
 def test_node_stats_per_environment_the_members_open_to_the_admins_server_only(tmp_path):

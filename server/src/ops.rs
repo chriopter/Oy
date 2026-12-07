@@ -13,6 +13,30 @@ use tokio::net::{UnixListener, UnixStream};
 const LEFT: &str = "left";
 
 /// Sends `command` (its name, then its arguments: `["remove", "hub-2"]`) to the running hub and returns its answer.
+/// One admin request through the hub's admin socket (`YO_ADMIN_SOCKET`; `oy admin`): the answer's status and body.
+/// The node is the admin there (YoAgain/yo#20): whoever may open the socket, no token. Only `/v1/admin/` paths.
+pub fn admin_request(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    use std::io::{Read, Write};
+    if !["GET", "POST", "PUT", "DELETE"].contains(&method)
+        || !path.starts_with("/v1/admin/")
+        || path.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err("usage: METHOD /v1/admin/...".into());
+    }
+    let shown = socket.display();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| format!("{shown}: {e}"))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).map_err(|e| e.to_string())?;
+    // HTTP/1.0: the answer ends with the connection, never chunked.
+    let head = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body)).map_err(|e| format!("{shown}: {e}"))?;
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).map_err(|e| format!("{shown}: {e}"))?;
+    let split = answer.windows(4).position(|w| w == b"\r\n\r\n").ok_or("the hub's answer has no head")?;
+    let status_line = String::from_utf8_lossy(&answer[..split]).lines().next().unwrap_or_default().to_owned();
+    let status = status_line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or("the hub's answer has no status")?;
+    Ok((status, answer[split + 4..].to_vec()))
+}
+
 pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     let config = load_config(config)?;
     let dir = config.node.data_dir;
