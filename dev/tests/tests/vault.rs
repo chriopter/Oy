@@ -435,8 +435,9 @@ fn an_admit_token_outlives_the_device_limit() {
 }
 
 /// The dry run (`vault_enforce` off, issue #20): a device migrates, but the old path stays the account's: the backup of
-/// before is kept and written, the account key alone still registers a device, a device goes without a new vault
-/// key, and links stay v1, approved also by a device that holds the vault.
+/// before is kept and written, the storage stays readable by a device from before the vault, the account key alone
+/// still registers a device (let into the vault by the one that holds it), a device goes without a new vault key (the
+/// holder rotates it and drops it from the roster), and links stay v1, approved also by a device that holds the vault.
 #[test]
 fn the_dry_run_keeps_the_old_path() {
     let (url, zk) = hub();
@@ -444,6 +445,11 @@ fn the_dry_run_keeps_the_old_path() {
     let transport = ohttp(&url, "dry");
     let mut a = register(transport.clone(), "LENALENALE", None, &zk);
     a.set_vault_enforced(false).unwrap();
+    // A sibling from before (an app of before: it never migrates).
+    let mut old = register(transport.clone(), "LENALENALE", Some(a.account_secret()), &zk);
+    old.set_vault_enforced(false).unwrap();
+    a.sync(0).unwrap();
+    old.sync(0).unwrap();
     let code = oy_client::backup::new_recovery_key();
     let backup =
         oy_client::backup::make(&oy_client::backup::new_k(), b"sealed", &code, oyip::seal::backup::PasskeyDoor::None)
@@ -451,19 +457,47 @@ fn the_dry_run_keeps_the_old_path() {
     a.put_backup(&backup).unwrap();
     assert_eq!(Client::vault_mode(http(&url, "dry").as_ref()).unwrap(), Some(false), "offered, a dry run");
     assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
-    a.keychain_door_saved().unwrap();
+    // A keychain door renewed before the first was saved: the first is not handed out again (it opens nothing).
+    let renewed = a.renew_keychain_door().unwrap();
+    assert!(Client::open_door(transport.as_ref(), &DoorSecret::keychain(&renewed)).is_ok());
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
     let (locator, door) = (oyip::seal::backup::locator(&code), oyip::seal::backup::Door::Code(&code));
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some(), "kept");
     a.put_backup(&backup).unwrap();
     let deleted = a.signed_for_tests("DELETE", oyip::net::api::BACKUP, &[]).unwrap();
     assert_eq!(deleted.status, 409, "the hub deletes nothing of the old path in the dry run");
-    // The account key alone still brings a device in, and a device goes without a new vault key.
+    // The storage stays under the account key: the sibling from before reads what the holder wrote.
+    a.set_app_icon(Some("red".into())).unwrap();
+    a.sync(0).unwrap();
+    for _ in 0..5 {
+        old.sync(0).unwrap();
+        if old.app_icon() == Some("red".into()) {
+            break;
+        }
+    }
+    assert_eq!(old.app_icon(), Some("red".into()), "the sibling from before reads the storage");
+    // The account key alone still brings a device in; the holder lets it into the vault.
     let mut b = register(transport.clone(), "LENALENALE", Some(a.account_secret()), &zk);
     b.set_vault_enforced(false).unwrap();
     assert_eq!(b.user_id(), a.user_id());
-    let plain = b.signed_for_tests("DELETE", &oyip::net::api::device_path(a.device_number()), &[]).unwrap();
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault(), "let in by the holder in the dry run");
+    // A device goes without a new vault key; the holder then rotates it and drops the device from the roster.
+    let before = a.vault_key_for_tests().unwrap();
+    let plain = b.signed_for_tests("DELETE", &oyip::net::api::device_path(old.device_number()), &[]).unwrap();
     assert_eq!(plain.status, 204);
+    a.vault_sync().unwrap();
+    assert_ne!(a.vault_key_for_tests().unwrap(), before, "rotated once a device went by the old path");
+    let state = vault_at_hub(&mut a);
+    assert_eq!(state.mailboxes.iter().filter(|m| m.kind == wire::MAILBOX_DEVICE).count(), 2);
+    b.vault_sync().unwrap();
+    assert_eq!(b.vault_key_for_tests(), a.vault_key_for_tests());
+    // Nothing more to do once the roster is the account's.
+    let serial = vault_at_hub(&mut a).vault.serial;
+    a.vault_sync().unwrap();
+    assert_eq!(vault_at_hub(&mut a).vault.serial, serial, "no write without a change");
     // Links stay v1 (every app reads them), and a device that holds the vault approves one.
     let mut c = register(transport.clone(), "MIRAMIRAMI", None, &zk);
     c.set_vault_enforced(false).unwrap();
@@ -474,7 +508,8 @@ fn the_dry_run_keeps_the_old_path() {
 }
 
 /// The vault is shown only from the app's first build per platform (`vault_min_build`): an older one is offered
-/// nothing and gets no identity proofs (it could not check them); a platform not listed sees it.
+/// nothing; a platform not listed sees it. No identity proofs in the dry run (its devices come and go outside the
+/// roster), so no contact holds a device back.
 #[test]
 fn the_vault_is_shown_only_from_the_first_build() {
     let (url, zk) = hub();
@@ -487,11 +522,12 @@ fn the_vault_is_shown_only_from_the_first_build() {
     let mut new = register(ohttp_as(&url, "dry", "ios/100"), "OLGAOLGAOL", None, &zk);
     assert!(matches!(new.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     let mut cli = register(ohttp(&url, "dry"), "PAULPAULPA", None, &zk);
+    assert!(matches!(cli.migrate_to_vault(None).unwrap(), Migrated::Made { .. }), "a platform not listed sees it");
     let user = new.user_id().to_owned();
     old.refresh_contact_identity(&user).unwrap();
     assert!(!old.identity_pinned_for_tests(&user), "no identity proof for an older build");
     cli.refresh_contact_identity(&user).unwrap();
-    assert!(cli.identity_pinned_for_tests(&user), "a platform not listed sees it");
+    assert!(!cli.identity_pinned_for_tests(&user), "no identity proof in the dry run");
     old.send(&user, Demo::Text("still".into())).unwrap();
     text(&mut new, "still");
 }

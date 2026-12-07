@@ -398,6 +398,9 @@ fn load_apps(
                 .map_err(|e| what(format!("zk params: {e}")))?,
         });
     }
+    for app in &apps {
+        app.check_vault()?;
+    }
     Ok(apps)
 }
 

@@ -21,7 +21,8 @@ pub(crate) fn seen(app: &crate::apps::App, headers: &HeaderMap) -> bool {
     if !config.vault {
         return false;
     }
-    if config.vault_min_app.is_empty() {
+    // Once the old path is off every build let in is the vault's (`check_vault`), and one that names none too.
+    if config.vault_min_app.is_empty() || config.vault_enforce {
         return true;
     }
     match crate::request::named_app(headers).and_then(|(_, named, _)| crate::config::app(named)) {

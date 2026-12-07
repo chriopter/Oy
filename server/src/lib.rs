@@ -1056,8 +1056,11 @@ async fn features(State(hub): Hubs, headers: HeaderMap) -> error::Res<axum::Json
     let mut features = serde_json::json!({ "link": app.config.add_devices, "apps": apps.names() });
     // Named only where it is on and offered (spec 2.6), to a build it is shown to (`vault_min_build`); with
     // `vault_enforce` once the old path is off.
-    if vault::seen(&app, &headers) && app.config.vault_offer {
-        features["vault"] = true.into();
+    // `vault_enforce` also while new migrations are paused: the devices that hold a vault go by it.
+    if vault::seen(&app, &headers) {
+        if app.config.vault_offer {
+            features["vault"] = true.into();
+        }
         if app.config.vault_enforce {
             features["vault_enforce"] = true.into();
         }
