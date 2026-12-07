@@ -232,6 +232,14 @@ impl<C: AppContent> Client<C> {
         self.vault_scope = Some(scope);
     }
 
+    /// A test network's build only: a vault the hub no longer has (its operator reset the app's vaults, `oy vault
+    /// reset`) is made again with the same identity (spec 2.6, "Made again"). Off (the default, every build for real
+    /// people): a hub that answers it has none changes nothing here, it is the hub withholding the vault. In memory: the
+    /// app says so at each start.
+    pub fn allow_vault_remake(&mut self, allowed: bool) {
+        self.vault_remake = allowed;
+    }
+
     /// The pinned scope (`set_vault_scope`).
     pub(crate) fn scope(&self) -> Result<&VaultScope> {
         self.vault_scope.as_ref().ok_or(Error::Protocol("vault scope"))
@@ -294,8 +302,9 @@ impl<C: AppContent> Client<C> {
     /// `vault_sync`; `write` false: only read (from within a storage read, which a vault write with a new key
     /// begins with, and the migration's check of its keychain door).
     pub(crate) fn follow_vault(&mut self, write: bool) -> Result<()> {
-        // A migration this device began is finished by `migrate_to_vault` (its hub password, its keychain door).
-        if self.state.vault.is_none() && self.state.vault_migrating.is_some() {
+        // A migration this device began, or a vault it makes again, is finished by `migrate_to_vault` (its hub
+        // password, its keychain door).
+        if self.state.vault_migrating.is_some() {
             return Ok(());
         }
         let state = match self.vault_get()? {
@@ -328,10 +337,9 @@ impl<C: AppContent> Client<C> {
             return self.offer_mailbox();
         } else if roster.devices.iter().any(|d| d.device_key == me && d.mailbox == [0; 32]) {
             // The vault made again by a sibling (`remake_vault`, after a reset) with the same identity: it lists this
-            // device without a mailbox, as a first roster lists the siblings. The vault held here is gone by; this
-            // device waits for the new one like a sibling at the migration.
-            self.state.vault = None;
-            self.persist()?;
+            // device without a mailbox, as a first roster lists the siblings. This device offers its mailbox and
+            // waits; the vault it holds stays until the new key comes (its storage under it, its devices by the
+            // roster), and writes nothing over the new one (`write_vault`: a device without a mailbox is out).
             return self.offer_mailbox();
         }
         // Within a storage read only read: a vault write may begin with a storage read (a new key), which would ask

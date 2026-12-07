@@ -1141,17 +1141,25 @@ fn several_passkeys_each_its_own_door_one_removed() {
     a.add_passkey_door(&prf2, b"cred-2", "Spare again").unwrap();
 }
 
-/// A test network's vaults reset (`oy vault reset`, only for an app with `vault_reset`): each account's vault is made
-/// again by its devices with the same identity, so a contact's pin of it holds; the recovery key and the new keychain
-/// door open it, and a sibling comes in again.
+/// A test network's vaults reset (`oy vault reset`, only for an app with `vault_reset`): on a test network's build
+/// (`allow_vault_remake`) each account's vault is made again by its devices with the same identity, so a contact's pin
+/// of it holds; the storage comes along under the new key; the recovery key and the new keychain door open it; a
+/// sibling keeps the vault before until it is let in again. A build that does not allow it changes nothing.
 #[test]
 fn a_reset_vault_is_made_again_with_the_same_identity() {
     let (url, zk) = hub();
     let zk = zk.of("demo").to_vec();
     let transport = ohttp(&url, "demo");
+    let remaking = |mut c: Client| {
+        c.allow_vault_remake(true);
+        c
+    };
     let mut b = register(transport.clone(), "RHEARHEA", None, &zk);
-    let mut a = register(transport.clone(), "RESETRESET", None, &zk);
-    let mut sibling = register(transport.clone(), "RESETRESET", Some(a.account_secret()), &zk);
+    let mut a = remaking(register(transport.clone(), "RESETRESET", None, &zk));
+    let mut sibling = remaking(register(transport.clone(), "RESETRESET", Some(a.account_secret()), &zk));
+    let mut other = register(transport.clone(), "CORACORA", None, &zk);
+    assert!(matches!(other.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    other.keychain_door_saved().unwrap();
     let recovery = oy_client::backup::new_recovery_key().to_string();
     assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
     a.keychain_door_saved().unwrap();
@@ -1159,24 +1167,42 @@ fn a_reset_vault_is_made_again_with_the_same_identity() {
     a.vault_sync().unwrap();
     sibling.vault_sync().unwrap();
     assert!(sibling.has_vault());
-    // The contact pins a's identity and its roster's serial.
+    // The contact pins a's identity and its roster's serial; a keeps b in its storage.
     b.send(a.user_id(), Demo::Text("before".into())).unwrap();
     text(&mut a, "before");
+    a.send(b.user_id(), Demo::Text("hi".into())).unwrap();
+    text(&mut b, "hi");
+    // The storage: a writes a friend in, then the sibling one more, newer than what a read.
+    a.set_friend(b.user_id(), Some("Rhea".into()), None).unwrap();
+    a.sync(0).unwrap();
+    let dina = register(transport.clone(), "DINADINA", None, &zk);
+    sibling.sync(0).unwrap();
+    sibling.set_friend(dina.user_id(), Some("Dina".into()), None).unwrap();
+    sibling.sync(0).unwrap();
+    let friends_before: Vec<_> = sibling.friends().into_iter().map(|f| f.user).collect();
+    assert!(friends_before.iter().any(|u| u == dina.user_id()) && friends_before.iter().any(|u| u == b.user_id()));
     let before = vault_at_hub(&mut a);
     let identity = seal::verify_binding(&before.identity).unwrap().identity_key;
+    let old_key = a.vault_key_for_tests();
 
     assert!(reset("solo").is_err(), "an app without vault_reset keeps its vaults");
-    assert!(reset("demo").unwrap().starts_with("1 vaults of demo deleted"));
-    // The next sync finds none at the hub; the next start makes it again and hands out the new keychain door. Its
-    // devices are the last roster's: one the hub adds to the lookup now is not taken in.
+    assert!(reset("demo").unwrap().starts_with("2 vaults of demo deleted"));
+    // A build that does not allow it: the hub withholding the vault, nothing changes.
+    other.vault_sync().unwrap();
+    assert!(other.has_vault());
+    assert_eq!(other.migrate_to_vault(None).unwrap(), Migrated::Done);
+    assert!(other.vault_state_for_tests().unwrap().is_none(), "nothing written");
+    // The next sync finds none at the hub: the vault before stays held until the next start makes the new one and
+    // hands out its keychain door. Its devices are the last roster's: one the hub adds to the lookup now is not taken in.
     a.vault_sync().unwrap();
-    assert!(!a.has_vault());
+    assert_eq!(a.vault_key_for_tests(), old_key, "still the vault before (its storage key, its roster)");
     let devices: Rewrite = Box::new(|devices| devices.push(oyip::net::api::Device { key: [0xF0; 32], id: 99 }));
     let added = Arc::new(Lying { inner: transport.clone(), user: hex_user(a.user_id()), devices, pending: vec![] });
-    let mut fooled = ready(Client::restore(added, &a.saved()).unwrap(), &zk);
+    let mut fooled = remaking(ready(Client::restore(added, &a.saved()).unwrap(), &zk));
     let Migrated::Made { keychain } = fooled.migrate_to_vault(None).unwrap() else { panic!("made again") };
     fooled.keychain_door_saved().unwrap();
-    let mut a = ready(Client::restore(transport.clone(), &fooled.saved()).unwrap(), &zk);
+    let mut a = remaking(ready(Client::restore(transport.clone(), &fooled.saved()).unwrap(), &zk));
+    assert_ne!(a.vault_key_for_tests(), old_key);
     let after = vault_at_hub(&mut a);
     let binding = seal::verify_binding_in(&after.identity, "test.example", "demo").unwrap();
     assert_eq!(binding.identity_key, identity, "the same identity");
@@ -1190,11 +1216,9 @@ fn a_reset_vault_is_made_again_with_the_same_identity() {
         Client::open_door(transport.as_ref(), &elsewhere, &DoorSecret::keychain(&keychain)),
         Err(Error::Protocol(_))
     ));
-    let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
-    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&pool)).is_ok());
-    // The sibling finds itself listed without a mailbox: it offers one and is let in again.
+    // The sibling finds itself listed without a mailbox: it keeps the vault before, offers, and is let in again.
     sibling.vault_sync().unwrap();
-    assert!(!sibling.has_vault());
+    assert_eq!(sibling.vault_key_for_tests(), old_key);
     a.vault_sync().unwrap();
     sibling.vault_sync().unwrap();
     assert_eq!(sibling.vault_key_for_tests(), a.vault_key_for_tests());
@@ -1202,6 +1226,15 @@ fn a_reset_vault_is_made_again_with_the_same_identity() {
     minutes_later(&mut b, 2);
     b.send(a.user_id(), Demo::Text("after".into())).unwrap();
     text(&mut a, "after");
+    // A new phone through the recovery key reads the storage under the new key: the contacts are there.
+    let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
+    let phone = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    let friends: Vec<_> = phone.friends().into_iter().map(|f| f.user).collect();
+    let mut friends = friends;
+    friends.sort();
+    let mut friends_before = friends_before;
+    friends_before.sort();
+    assert_eq!(friends, friends_before, "the storage, the sibling's newer one too, under the vault made again");
 }
 
 /// The hub takes a binding only for the app the account is of: one made for another app is refused.

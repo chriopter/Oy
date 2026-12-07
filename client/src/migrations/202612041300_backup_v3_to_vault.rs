@@ -64,7 +64,9 @@ impl<C: AppContent> Client<C> {
     /// after it opens the vault the hub took. The keychain door's secret is handed out (`Made`) at every start until
     /// the app says it is in the synced keychain (`keychain_door_saved`); only then does the backup v3 record go.
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
-        if self.state.vault.is_some() {
+        // A vault made again (`remake_vault`) goes the migration's way while the one before is still held.
+        let remaking = self.state.vault_migrating.as_ref().is_some_and(|m| !m.roster.is_empty());
+        if self.state.vault.is_some() && !remaking {
             if let Some(keychain) = self.state.keychain_door_due {
                 // Only while its door is still the vault's at the hub: a newer keychain door (renewed here or by a
                 // sibling) replaced it, and the app would write a dead secret over the working one. Not known now: the
@@ -165,7 +167,11 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         self.offer_mailbox()?;
-        Ok(Migrated::Waiting)
+        // A vault made again that a sibling made first: the one before is still held until the new key comes.
+        match self.state.vault.is_some() {
+            true => Ok(Migrated::Done),
+            false => Ok(Migrated::Waiting),
+        }
     }
 
     /// A new migration's secrets: the identity, the vault key, the keychain door's secret, the recovery key's door.
@@ -196,14 +202,26 @@ impl<C: AppContent> Client<C> {
         Ok(Migrating { held, keychain, roster: Vec::new() })
     }
 
-    /// The hub keeps no vault for this account, and this device holds one: the operator reset the vaults of a test
-    /// network (`oy vault reset`, for a new binding or roster format). The vault is made again by the migration (its
+    /// The hub keeps no vault for this account, and this device holds one: on a test network's build
+    /// (`allow_vault_remake`) the operator reset the app's vaults (`oy vault reset`, for a new binding or roster
+    /// format); on any other the hub withholds it, and nothing changes. The vault is made again by the migration (its
     /// next `migrate_to_vault`, which hands out the new keychain door): the same identity, account secret, recovery key
     /// and contents, so contacts keep their pin of it; a new vault key and keychain door; a passkey's door goes (its
     /// secret is the passkey's: added again); the devices are the last checked roster's, never the hub's alone; the
-    /// serial above the highest seen. A sibling that does the same and comes second waits for this one's vault.
+    /// serial above the highest seen. The storage is read under the key of now first; the vault held stays until the
+    /// new one is (its storage key, its devices by the roster). A sibling that does the same and comes second waits.
     pub(crate) fn remake_vault(&mut self) -> Result<()> {
+        if !self.vault_remake || self.state.vault_migrating.is_some() {
+            return Ok(());
+        }
         let Some(held) = self.state.vault.clone() else { return Ok(()) };
+        // What the storage holds now (a sibling's newer one too), merged under the vault key of now: the new key seals
+        // it from the migration on. Not read (no connection): the next sync tries again.
+        self.state.storage_fetched = false;
+        self.sync_storage_quietly()?;
+        if !self.state.storage_fetched {
+            return Ok(());
+        }
         let keychain: [u8; 32] = identity::random();
         let mut contents = held.contents.clone();
         contents.passkeys.clear();
@@ -219,7 +237,6 @@ impl<C: AppContent> Client<C> {
         let held = Held { key: identity::random(), serial, contents, admitting: Vec::new() };
         let roster = self.state.roster_devices.clone();
         self.state.vault_migrating = Some(Migrating { held, keychain, roster });
-        self.state.vault = None;
         self.state.keychain_door_due = None;
         let _ = self.mailbox_key();
         self.persist()?;
