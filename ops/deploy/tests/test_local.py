@@ -61,6 +61,8 @@ def test_a_port_another_node_or_program_has_is_skipped():
 def test_without_an_oy_binary_it_says_how_to_get_one(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.delenv("OY_BIN", raising=False)
+    # Not the tools an operator's oy-deploy brought along on this machine (they would go first on PATH).
+    monkeypatch.setattr(cli, "BUNDLED", tmp_path / "no-bundled-tools")
     assert cli.main(["local", "up", "--dir", str(tmp_path / "m")]) == 1
     assert "cargo install --locked --path server" in capsys.readouterr().err
 
