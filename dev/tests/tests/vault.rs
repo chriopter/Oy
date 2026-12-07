@@ -378,6 +378,93 @@ fn a_device_not_let_in_yet_blocks_nothing_and_one_out_writes_nothing() {
     assert!(vault_at_hub(&mut a).mailboxes.iter().any(|m| m.id.as_slice() == phone_key), "in the vault");
 }
 
+/// Content only from a device the account's signed roster lists (spec 2.6), whatever the hub's lookup says: a device
+/// registered with an admit token and never let into the vault is listed by the hub, not by the roster, and what it
+/// sends is not taken; the roster's device's is.
+#[test]
+fn content_only_from_devices_the_signed_roster_lists() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "PIAPIAPIA", None, &zk);
+    let mut b = register(transport.clone(), "BENBENBEN", None, &zk);
+    for c in [&mut a, &mut b] {
+        assert!(matches!(c.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+        c.set_vault_enforced(true).unwrap();
+    }
+    b.send(a.user_id(), Demo::Text("from b".into())).unwrap();
+    text(&mut a, "from b");
+    // A device of b's with an admit token, its mailbox offer cut off: registered (the hub lists it), never let in.
+    let admit = b.admit_device().unwrap();
+    let store = Arc::new(Memory::<Demo>::default());
+    let silent = Arc::new(NoOffer(transport.clone()));
+    let cut = Client::register_admitted(
+        silent,
+        store.clone(),
+        [8; 32],
+        "BENBENBEN",
+        b.account_secret(),
+        admit,
+        None,
+        Push::none(),
+        scope(&zk),
+    );
+    assert!(cut.is_err(), "its offer did not go out");
+    let mut rogue = ready(Client::restore(transport.clone(), &store.last().unwrap()).unwrap(), &zk);
+    rogue.send(a.user_id(), Demo::Text("from the device not let in".into())).unwrap();
+    b.send(a.user_id(), Demo::Text("again from b".into())).unwrap();
+    let events = until(&mut a, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "again from b"));
+    let rogue_text =
+        |e: &Event<Demo>| matches!(e, Event::Message { content: Demo::Text(t), .. } if t.contains("not let in"));
+    assert!(!events.iter().any(rogue_text), "nothing from a device the roster does not list");
+    for _ in 0..3 {
+        assert!(!a.sync(0).unwrap().iter().any(rogue_text));
+    }
+}
+
+/// Day X sealed into the vault (spec 2.6): a device with the old path off and its storage under the vault's key writes
+/// it into the vault; a new phone through a door takes it over whatever the hub's well-known says (here: dry run), and
+/// refuses storage put under the account key (the hub with a removed device), which a device of before took.
+#[test]
+fn day_x_is_sealed_in_the_vault_and_the_storage_takes_no_other_key() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp(&url, "dry");
+    let mut a = register(transport.clone(), "VERAVERAVE", None, &zk);
+    let code = oy_client::backup::new_recovery_key();
+    assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    // Day X as this device heard it (this hub still says dry run): the storage goes under the vault's key, then the
+    // vault says so.
+    a.set_vault_enforced(true).unwrap();
+    a.set_app_icon(Some("red".into())).unwrap();
+    a.write_storage().unwrap();
+    assert!(a.saved().state.storage_vault_only, "the storage written under the vault's key");
+    a.vault_sync().unwrap();
+    assert!(a.saved().state.vault.as_ref().unwrap().contents.enforced, "and day X into the vault");
+    // A new phone through the recovery key's door, its `ready` hearing "dry run" from the hub: enforced all the same.
+    let pool = oyip::seal::backup::parse_recovery_key(&code.to_string()).unwrap();
+    let door = DoorSecret::recovery_key(&pool);
+    let mut b = through(transport.clone(), &door, &zk);
+    assert!(b.vault_enforced(), "the vault says day X, whatever the hub's well-known");
+    b.set_vault_enforced(false).unwrap();
+    assert!(b.vault_enforced(), "and it stays");
+    b.sync(0).unwrap();
+    assert_eq!(b.app_icon(), Some("red".into()), "the storage under the vault's key");
+    // Storage put under the account key, as the hub with a removed device could: a new phone does not take it.
+    let current: oyip::net::api::Storage =
+        oyip::decode(&a.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap().body).unwrap();
+    let mut forged = oyip::seal::storage::Storage { version: current.version + 1, ..Default::default() };
+    forged.icon.set(Some("blue".into()), u64::MAX / 2);
+    let sealed = oy_client::storage::seal(&a.account_secret(), &hex_user(a.user_id()), &forged).unwrap();
+    let put = oyip::net::api::Storage { version: current.version, data: sealed.into() };
+    let put = a.signed_for_tests("PUT", oyip::net::api::STORAGE, &oyip::encode(&put)).unwrap();
+    assert_eq!(put.status, 204);
+    let mut c = through(transport.clone(), &door, &zk);
+    c.sync(0).unwrap();
+    assert_ne!(c.app_icon(), Some("blue".into()), "nothing taken from storage under the account key after day X");
+}
+
 /// A transport that drops a device's mailbox offer (as a device cut off right after it registered).
 struct NoOffer(Arc<dyn Transport>);
 
