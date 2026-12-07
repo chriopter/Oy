@@ -344,40 +344,21 @@ fn sync_dir(dir: &std::path::Path) -> io::Result<()> {
 /// The longest an upload may take: a whole blob over a slow line, and no longer.
 const UPLOAD_TIME: Duration = Duration::from_secs(300);
 
-/// `PUT /v1/blobs/{id}?fetches=n`: signed by its body's hash, checked before the body is taken, kept only if it holds.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn put_blob(
-    State(hub): Hubs,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    body: axum::body::Body,
-) -> Res<StatusCode> {
-    use futures_util::StreamExt;
-    use sha2::Digest;
-    use tokio::io::AsyncWriteExt;
-    let id: BlobId = path_id(&id)?;
-    let size: u64 = header(&headers, CONTENT_LENGTH)
-        .and_then(|v| v.parse().ok())
-        .ok_or_else(|| refuse(StatusCode::LENGTH_REQUIRED))?;
-    if size > limits::MAX_BLOB_LEN as u64 {
-        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
-    }
-    // A ChaCha20-Poly1305 ciphertext has its 16-byte tag at least.
-    if size < 16 {
-        return Err(bad());
-    }
-    // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
-    // Bounded before the signature as always (an unsigned request out of bounds is 400, not 401), by the app the
-    // request names; then again by the signer's app (below): the app a request names may be none (`yo`).
-    let named = hub.request_app(&headers)?;
-    let most = if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
-    let fetches: u32 = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
-    let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
-    let (device, _claim, quota) = hub
+/// A signed upload admitted before its body comes: its signer and quota, the id's claim, its place among the uploads,
+/// its room and its file.
+type Admitted =
+    (crate::request::Signed, crate::db::BlobQuota, Place, Slot<'static>, Reserved, tokio::fs::File, Incoming);
+
+/// What a signed upload is checked for before its body is taken (spec 4.3).
+async fn admit_upload(
+    hub: &Arc<crate::Hub>,
+    id: BlobId,
+    size: u64,
+    fetches: u32,
+    device: crate::request::Signed,
+) -> Res<Admitted> {
+    let (device, claim, quota) = hub
         .blocking(move |hub| {
-            let device = hub.authenticate_hash(&method, &uri, &headers, &body_hash)?;
             let app = &device.app.config;
             if fetches > if app.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE } {
                 return Err(bad());
@@ -412,22 +393,89 @@ pub(crate) async fn put_blob(
         None => {}
     }
     // A few uploads of one user at once, no more: none can hold the room of everyone's.
-    let _slot = hub.blobs.uploading(device.user_id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
-    let failed = |error: std::io::Error| {
-        eprintln!("oy: blob upload: {error}");
-        refuse(StatusCode::INTERNAL_SERVER_ERROR)
-    };
-    let (room, mut file, incoming) = hub
+    let slot = hub.blobs.uploading(device.user_id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
+    let user = device.user_id;
+    let (room, file, incoming) = hub
         .blocking(move |hub| {
-            if !hub.db.blob_quota_left(&device.user_id, size, now_ms(), &quota)? {
+            if !hub.db.blob_quota_left(&user, size, now_ms(), &quota)? {
                 return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
             }
             let room = hub.blobs.reserve(size, || hub.db.blobs_stored())?;
             let room = room.ok_or_else(|| refuse(StatusCode::INSUFFICIENT_STORAGE))?;
-            let (file, incoming) = hub.blobs.incoming().map_err(failed)?;
+            let (file, incoming) = hub.blobs.incoming().map_err(|error| {
+                eprintln!("oy: blob upload: {error}");
+                refuse(StatusCode::INTERNAL_SERVER_ERROR)
+            })?;
             Ok::<_, Refusal>((room, file, incoming))
         })
         .await??;
+    Ok((device, quota, claim, slot, room, file, incoming))
+}
+
+/// The rest of a refused upload's body, read and dropped: at most the `size` it announced, within `UPLOAD_TIME`. The
+/// answer then comes on a connection that stays open, as the client and every proxy in front expect.
+async fn drained(body: axum::body::Body, size: u64) {
+    use futures_util::StreamExt;
+    let mut stream = body.into_data_stream();
+    let read = async {
+        let mut got = 0u64;
+        while let Some(Ok(chunk)) = stream.next().await {
+            got += chunk.len() as u64;
+            if got >= size {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(UPLOAD_TIME, read).await;
+}
+
+/// `PUT /v1/blobs/{id}?fetches=n`: signed by its body's hash, checked before the body is taken, kept only if it holds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn put_blob(
+    State(hub): Hubs,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Body,
+) -> Res<StatusCode> {
+    use futures_util::StreamExt;
+    use sha2::Digest;
+    use tokio::io::AsyncWriteExt;
+    let id: BlobId = path_id(&id)?;
+    let size: u64 = header(&headers, CONTENT_LENGTH)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| refuse(StatusCode::LENGTH_REQUIRED))?;
+    if size > limits::MAX_BLOB_LEN as u64 {
+        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+    // A ChaCha20-Poly1305 ciphertext has its 16-byte tag at least.
+    if size < 16 {
+        return Err(bad());
+    }
+    // As many as the devices it can go to: while each account has one device, a group's and room (spec 4.3).
+    // Bounded before the signature as always (an unsigned request out of bounds is 400, not 401), by the app the
+    // request names; then again by the signer's app (below): the app a request names may be none (`yo`).
+    let named = hub.request_app(&headers)?;
+    let most = if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
+    let fetches: u32 = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
+    let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
+    let device = hub.blocking(move |hub| hub.authenticate_hash(&method, &uri, &headers, &body_hash)).await??;
+    // Signed: from here a refusal takes the rest of the body first (`drained`). Answered while the body still came,
+    // the connection was closed under it, and Cloudflare's tunnel answered 502 in its place: the app never saw its 409
+    // ("there already", after a lost answer) and sent the same upload again, and again.
+    let admitted = admit_upload(&hub, id, size, fetches, device).await;
+    let (device, quota, _claim, _slot, room, mut file, incoming) = match admitted {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            drained(body, size).await;
+            return Err(refusal);
+        }
+    };
+    let failed = |error: std::io::Error| {
+        eprintln!("oy: blob upload: {error}");
+        refuse(StatusCode::INTERNAL_SERVER_ERROR)
+    };
     let taken = async {
         let mut stream = body.into_data_stream();
         let mut hash = sha2::Sha256::new();

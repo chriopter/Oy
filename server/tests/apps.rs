@@ -885,3 +885,55 @@ async fn t26_unifiedpush_is_per_app_and_410_clears_the_token() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert_eq!(hub.pushes.sent.lock().unwrap().len(), 2);
 }
+
+/// One answer read off a raw connection: its head (the body, by its length, read and dropped).
+async fn read_answer(tcp: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut got = Vec::new();
+    let mut byte = [0u8; 1];
+    while !got.ends_with(b"\r\n\r\n") {
+        assert_eq!(tcp.read(&mut byte).await.unwrap(), 1, "closed before its answer");
+        got.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&got).into_owned();
+    let length = head
+        .lines()
+        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|n| n.trim().parse().unwrap()))
+        .unwrap_or(0);
+    tcp.read_exact(&mut vec![0u8; length]).await.unwrap();
+    head
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection() {
+    use tokio::io::AsyncWriteExt;
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    assert_eq!(upload(&hub.url, &a, [7; 16], 64).await, 201);
+    // The same id again (its first answer lost), its body far past the sockets' buffers. Answered before the body,
+    // the connection closed under it and a proxy in front answered 502 in place of the 409.
+    let size = 4 << 20;
+    let payload = vec![9u8; size];
+    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[7u8; 16]));
+    let hash: [u8; 32] = Sha256::digest(&payload).into();
+    let mut head = format!("PUT {path} HTTP/1.1\r\nhost: hub\r\ncontent-length: {size}\r\n");
+    head += &format!("{}: {}\r\n", api::HEADER_BODY_HASH, oyip::b64(&hash));
+    for (name, value) in a.headers("PUT", &path, &hash) {
+        head += &format!("{name}: {value}\r\n");
+    }
+    let mut tcp = tokio::net::TcpStream::connect(hub.url.trim_start_matches("http://")).await.unwrap();
+    tcp.write_all(format!("{head}\r\n").as_bytes()).await.unwrap();
+    tcp.write_all(&payload).await.expect("the whole body taken");
+    let answer = read_answer(&mut tcp).await;
+    assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+    // The connection stays open for the next request.
+    let next = format!(
+        "GET {} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n\r\n",
+        api::username_path("Free"),
+        api::HEADER_APP,
+        named("alpha")
+    );
+    tcp.write_all(next.as_bytes()).await.unwrap();
+    let answer = read_answer(&mut tcp).await;
+    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+}
