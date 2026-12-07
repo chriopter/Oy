@@ -16,6 +16,20 @@ const LEFT: &str = "left";
 /// One admin request through the hub's admin socket (`YO_ADMIN_SOCKET`; `oy admin`): the answer's status and body.
 /// The node is the admin there (YoAgain/yo#20): whoever may open the socket, no token. Only `/v1/admin/` paths.
 pub fn admin_request(socket: &Path, method: &str, path: &str, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+    let mut answer = Vec::new();
+    let status = admin_request_to(socket, method, path, body, &mut answer)?;
+    Ok((status, answer))
+}
+
+/// `admin_request`, the body written to `out` as it comes (the live stream never ends: its events appear as they
+/// arrive). The status, once the answer ended.
+pub fn admin_request_to(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    out: &mut dyn std::io::Write,
+) -> Result<u16, String> {
     use std::io::{Read, Write};
     if !["GET", "POST", "PUT", "DELETE"].contains(&method)
         || !path.starts_with("/v1/admin/")
@@ -25,16 +39,27 @@ pub fn admin_request(socket: &Path, method: &str, path: &str, body: &[u8]) -> Re
     }
     let shown = socket.display();
     let mut stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| format!("{shown}: {e}"))?;
+    // HTTP/1.0: the answer ends with the connection, never chunked. A pause longer than a minute (the live stream's
+    // keep-alives come every 15 s) ends it.
     stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).map_err(|e| e.to_string())?;
-    // HTTP/1.0: the answer ends with the connection, never chunked.
     let head = format!("{method} {path} HTTP/1.0\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n", body.len());
     stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body)).map_err(|e| format!("{shown}: {e}"))?;
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).map_err(|e| format!("{shown}: {e}"))?;
-    let split = answer.windows(4).position(|w| w == b"\r\n\r\n").ok_or("the hub's answer has no head")?;
-    let status_line = String::from_utf8_lossy(&answer[..split]).lines().next().unwrap_or_default().to_owned();
-    let status = status_line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or("the hub's answer has no status")?;
-    Ok((status, answer[split + 4..].to_vec()))
+    let (mut seen, mut status, mut chunk) = (Vec::new(), None, [0u8; 8192]);
+    loop {
+        let n = stream.read(&mut chunk).map_err(|e| format!("{shown}: {e}"))?;
+        if n == 0 {
+            return status.ok_or_else(|| "the hub's answer has no head".to_owned());
+        }
+        if status.is_some() {
+            out.write_all(&chunk[..n]).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
+            continue;
+        }
+        seen.extend_from_slice(&chunk[..n]);
+        let Some(split) = seen.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+        let line = String::from_utf8_lossy(&seen[..split]).lines().next().unwrap_or_default().to_owned();
+        status = Some(line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or("the hub's answer has no status")?);
+        out.write_all(&seen[split + 4..]).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
+    }
 }
 
 pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {

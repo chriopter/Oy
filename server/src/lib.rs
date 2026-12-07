@@ -1287,6 +1287,48 @@ mod tests {
         }
     }
 
+    /// `oy admin GET /v1/admin/live`: the never-ending stream's events come out as they arrive, not at its end.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oy_admin_streams_the_live_events_as_they_come() {
+        let config = Config { admin_token: None, ..Config::for_tests() };
+        let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admin.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = hub.admin_socket_router();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        /// Hands each piece on; stops the request once an event came (an error from the writer ends it).
+        struct Out(std::sync::mpsc::Sender<Vec<u8>>);
+        impl std::io::Write for Out {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let _ = self.0.send(bytes.to_vec());
+                match bytes.windows(5).any(|w| w == b"data:") {
+                    true => Err(std::io::Error::other("seen")),
+                    false => Ok(bytes.len()),
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let asking = tokio::task::spawn_blocking(move || {
+            crate::ops::admin_request_to(&path, "GET", "/v1/admin/live", b"", &mut Out(tx))
+        });
+        for _ in 0..100 {
+            if hub.live.receiver_count() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        hub.count(Event::YoIn, 1);
+        let ended = tokio::time::timeout(Duration::from_secs(10), asking).await.expect("not held until the end");
+        assert!(ended.unwrap().is_err(), "stopped by the writer once the event came");
+        let seen: Vec<u8> = rx.try_iter().flatten().collect();
+        assert!(String::from_utf8_lossy(&seen).contains("data:"), "{}", String::from_utf8_lossy(&seen));
+        hub.closing.send_replace(true);
+    }
+
     /// The live socket (`YO_LIVE_SOCKET`): the live stream without the token, and no other admin route nor any other.
     #[tokio::test]
     async fn the_live_socket_serves_the_live_stream_alone() {

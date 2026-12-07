@@ -686,7 +686,7 @@ fn admin_socket_group(path: &std::path::Path) -> Result<(), String> {
 /// /run/oy/admin.sock, oy-deploy's for the service `oy`), the body from stdin with `-`; prints the answer's body. For
 /// the operator's scripts on the node (as the hub's user or root, e.g. over SSH): the node is the admin, no token.
 fn admin_request(args: &[&str]) -> Result<(), String> {
-    use std::io::{Read, Write};
+    use std::io::Read;
     const USAGE: &str = "usage: oy admin [--socket PATH] GET|POST|PUT|DELETE /v1/admin/... [-]";
     let (socket, rest) = match args {
         ["--socket", path, rest @ ..] => (path.to_string(), rest),
@@ -701,14 +701,9 @@ fn admin_request(args: &[&str]) -> Result<(), String> {
         }
         _ => return Err(USAGE.into()),
     };
-    let (status, answer) = oy_hub::ops::admin_request(socket.as_ref(), method, path, &body).map_err(|e| {
-        if e.starts_with("usage") {
-            USAGE.into()
-        } else {
-            e
-        }
-    })?;
-    std::io::stdout().write_all(&answer).map_err(|e| e.to_string())?;
+    // The body as it comes (`GET /v1/admin/live` streams until stopped).
+    let status = oy_hub::ops::admin_request_to(socket.as_ref(), method, path, &body, &mut std::io::stdout().lock())
+        .map_err(|e| if e.starts_with("usage") { USAGE.into() } else { e })?;
     match status {
         200..=299 => Ok(()),
         _ => Err(format!("{method} {path}: {status}")),
