@@ -30,11 +30,11 @@ Lookups expose the one social-graph edge (§5). The hub sees time, size and IP p
 | lookups, requests, IPs, certificate and credential fetches | account or IP | seen, not stored; rate buckets in memory |
 | round-trip bucket (`Yo-Rtt`), proxy continent | nothing | hourly counts per continent and bucket |
 
-Security comes first, but not at any price: where the risk is small, Yo chooses comfort and says so in §5.1. Example: the `🔐 account key` syncs via the platform keychain, so a new phone needs no `🔑 recovery key`.
+Security comes first, but not at any price: where the risk is small, OyIP chooses comfort and says so in §5.1; an app's own such choices are in its spec. Example: the `🔐 account key` syncs via the platform keychain, so a new phone needs no `🔑 recovery key`.
 
 Clients MUST use separate connections for anonymous traffic (sealed deliveries, blobs, groups) and signed traffic (everything else).
 ### 1.2 Threat model
-Yo protects message content and who talks to whom against everyone but the endpoints. The hub is trusted for availability and the account-to-device binding, not for confidentiality.
+OyIP protects message content and who talks to whom against everyone but the endpoints. The hub is trusted for availability and the account-to-device binding, not for confidentiality.
 
 | Adversary | Can | Cannot | Because |
 |---|---|---|---|
@@ -198,7 +198,7 @@ DoorOpen { opaque username<V>; VaultState state; }
 
 ## 3. Session
 ### 3.1 Sessions
-libsignal handles setup, ratchets, healing and reordering (PQXDH, Double Ratchet, Sesame, §5). Yo defines `🔐 prekeys`, addresses and session start. Each device pair has one session at `ProtocolAddress(ACI(user id), device number)`. Its identity must match the pinned `🔐 account key`. After first contact, use the pinned id and session.
+libsignal handles setup, ratchets, healing and reordering (PQXDH, Double Ratchet, Sesame, §5). OyIP defines `🔐 prekeys`, addresses and session start. Each device pair has one session at `ProtocolAddress(ACI(user id), device number)`. Its identity must match the pinned `🔐 account key`. After first contact, use the pinned id and session.
 ```mermaid
 sequenceDiagram
   participant S as Sender
@@ -288,7 +288,7 @@ Clients SHOULD fetch the list after registration (a new account after one day) a
 
 - **Outbox.** Clients MUST persist the advanced ratchet before posting. They SHOULD queue offline and encrypt at dispatch, SHOULD retry on network errors, `429`, `426`, `5xx` and `507`, and MUST drop on `400`, request `403`, `404` or `413`. A `404` marks the contact gone (`NotOnYo`).
 - **Inbox.** Clients MUST persist before acknowledging; delivery is at least once. They SHOULD ack full batches of 100 before the next fetch and run acks, receipts, errors, `🔐 prekeys`, outbox and storage after the inbox read (`after_sync`). Parked envelopes MUST be retried in order; above 256 the oldest MAY be dropped.
-- **Media.** A blob ack means stored, not viewed. Clients SHOULD delete file and key after viewing and SHOULD NOT resend a `Media` among the last 64 per recipient; new members still get theirs.
+- **Media.** A blob ack means stored, not viewed. Clients SHOULD NOT resend a `Media` among the last 64 per recipient; new members still get theirs. What becomes of media once shown (kept, or deleted with its key) is the app's.
 
 ```
 Frame { uint16 version = 1; uint64 sent_at; uint16 type; opaque body<V>; }
@@ -314,6 +314,7 @@ A message is a `Frame`. OyIP defines the control types below, which every client
 - Sync kinds: 0 Read (`Read reads<V>`, 1–100; clears sibling notifications and lowers the sibling's unread count through `sent_at`) · 1 StorageChanged (§4.3) · unknown: skipped, kept.
 - A message counts as seen for the account once one of its devices shows it; senders learn nothing of it (a receipt, type 6, says only that a session moved on).
 - Receivers MUST reject an unknown version; unknown types and kinds follow §4.1.
+- A **shown** message is an app message a person sent (the app says which of its types, `AppContent::shown`); control messages are never shown. Shown messages are what carries the profile key (§3.3), is urgent (§4.2), counts as unread and gets a receipt. An app MAY reserve app types it does not use.
 - Media a message names uses a fresh ChaCha20-Poly1305 key, zero nonce and empty AAD (§4.3); the blob holds only ciphertext. Receivers MUST check sizes against the decoded bytes.
 
 **Decryption errors.** The receiver asks the sender to start over. Senders resend only their own, still-held content (§5).
@@ -356,19 +357,20 @@ sequenceDiagram
 | State | When |
 |---|---|
 | contact | you sent, chatted via lookup, added, accepted or replied |
-| removed | removal (`r`, §4.3), also after restore; adding or a Yo restores it |
-| request | any other inbound content; no receipts, keys or errors go back (except to a sender with no opened message) |
+| removed | removal (`r`, §4.3), also after restore; adding or a shown message restores it |
+| request | any other inbound content; nothing goes back until accepted (see Requests below) |
 
 **Hub admission.** The hub MUST accept contact deliveries with a matching `🔑 access key` or endorsement, signed requests under §4.1, and deliveries to legacy recipients without a check. It MUST reject other unsigned deliveries with `403`.
 
-- **`🔑 Profile key`.** One zkgroup `ProfileKey` per account. Clients MUST attach it to every Yo to contacts and joined members (`With` 7) and MUST send type 10 before first content, on acceptance, rotation and unblock. Generations start at 1; receivers MUST ignore older ones and MUST accept type 10 even from blocked senders.
+- **`🔑 Profile key`.** One zkgroup `ProfileKey` per account. Clients MUST attach it to every shown app message (§3.2) to contacts and joined members (`With` 7) and MUST send type 10 before first content, on acceptance, rotation and unblock. Generations start at 1; receivers MUST ignore older ones and MUST accept type 10 even from blocked senders.
 - **`🔑 Access key`.** Senders MUST put the 16 bytes from `derive_access_key` as base64url in `Yo-Access` (their own for siblings). Each client MUST publish `AccessKey { check[32], uint8 requests_open, commitment<V> }` signed. The hub MUST store only `SHA-256("yo access key" || access key)` and compare in constant time.
 - **Identified contacts.** Clients SHOULD send them the current key first, at most hourly per key. On request `429` the sender MUST hold that recipient's envelopes until expiry or key arrival; the priority key MAY still go.
 - **Blocking.** Blocks are local. Clients MUST publish the new check at once, MUST discard blocked messages unseen and MUST pause sends until unblock. With `ro` off (default on, §4.3) they MUST drop strangers and unjoined groups silently; the hub is unchanged.
+- **Requests.** Clients MUST NOT send receipts, profile keys or errors to the sender of a request until it is accepted (accepting, adding or replying), except a decryption error (§3.2) to a sender none of whose messages opened yet.
 - **Rejection.** On keyed `403` the sender MUST forget the key and keep the envelope, SHOULD read the inbox, and retries with a fresh key or as a request. A request on `403` MUST be dropped.
 - **Restore.** Friends and keys come from storage; requests MUST NOT survive. Without an own key, clients MUST generate and send one as on block.
 ### 3.4 Groups
-Groups are Signal's Groups v2: the hub stores only encrypted state, and members prove membership anonymously. Any member can add, remove or rename at the current revision. Yos go pairwise.
+Groups are Signal's Groups v2: the hub stores only encrypted state, and members prove membership anonymously. Any member can add, remove or rename at the current revision. App messages go pairwise.
 ```mermaid
 sequenceDiagram
   participant M as Member
@@ -379,7 +381,7 @@ sequenceDiagram
   H-->>M: GroupAnswer (409 if stale, retry ≤ 4)
   M->>O: Group (8) GroupTag
   Note over O: fetch after inbox read
-  M->>O: Yo (1, With 6), Yo-Group-Send, pairwise
+  M->>O: app message (With 6), Yo-Group-Send, pairwise
 ```
 
 | Item | Contents |
@@ -402,14 +404,14 @@ sequenceDiagram
 - Inviters SHOULD send an `ExpiringProfileKeyCredentialPresentation`, else the ciphertext. Invitees MUST join at once only if their entry has a key or the inviter is self or a contact; otherwise they see a request, accepted with action 4 or declined by leaving.
 - Senders MUST seal with `Yo-Group-Send` (endorsed `GroupSendFullToken`, base64url); invitees and members without a `🔑 profile key` get a request (§3.3). Group sends create no direct chat. One blob serves all current members (§4.3).
 - `GroupAnswer` returns endorsements for keyed entries in order, valid 25–49 h (zkgroup `default_expiration`). Clients SHOULD refresh with < 1 h left and MUST refresh after `403`.
-- Receivers SHOULD hold ≤ 64 Yos for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmember Yos and MUST skip undecryptable entries. `403` or `404` marks the group left. Clients SHOULD track ≤ 256 groups per device.
+- Receivers SHOULD hold ≤ 64 messages for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmembers' messages and MUST skip undecryptable entries. `403` or `404` marks the group left. Clients SHOULD track ≤ 256 groups per device.
 ### 3.5 Services
 Helpers an app runs on servers (bots) are clients with accounts of their own in that app (§4.4): the hub treats them as any client. What they keep and how they answer is the app's (Yo's services: YoIP). Whoever writes to a bot is end to end with the bot's account, not with a person.
 ## 4. Net
 ### 4.1 Transport
 The hub is reached only over HTTPS (plain HTTP redirects, HSTS 6 months).
 
-**Oblivious HTTP.** Clients that support it MUST wrap every request to the hub's `🔐 OHTTP key` (RFC 9458 with Binary HTTP, RFC 9292) and `POST` it to `/v1/ohttp`. Only key discovery and ticket transfers stay direct. A failing OHTTP path or pin MUST NOT fall back to direct requests. Yo uses OHTTP in a simplified form, without a separate relay: it hides from the TLS proxy what a request is (which inbox, which name, which account), not the IP from the hub. The proxy then sees only IP, time and size. The hub still sees the IP and uses it for rate limits (§1.1, §4.1 limits).
+**Oblivious HTTP.** Clients that support it MUST wrap every request to the hub's `🔐 OHTTP key` (RFC 9458 with Binary HTTP, RFC 9292) and `POST` it to `/v1/ohttp`. Only key discovery and ticket transfers stay direct. A failing OHTTP path or pin MUST NOT fall back to direct requests. OyIP uses OHTTP in a simplified form, without a separate relay: it hides from the TLS proxy what a request is (which inbox, which name, which account), not the IP from the hub. The proxy then sees only IP, time and size. The hub still sees the IP and uses it for rate limits (§1.1, §4.1 limits).
 - **Suites.** ML-KEM-1024 (FIPS 203, HPKE KEM `0x0042`), HKDF-SHA256, AES-256-GCM: pure post-quantum, as both ends are ours; RFC 9458 framing unchanged (`net/ohttp.rs`; the answer's nonce is 32 bytes, max(Nn, Nk)). Until the cutoff also DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-128-GCM, for apps that pin only it. Both share `/v1/ohttp`; the key id (the request's first byte) selects the key, and key ids are unique across both kinds (X25519 1 and 2, ML-KEM-1024 3 and 4 by default). The key configs are served at `/.well-known/yo-ohttp` (`application/ohttp-keys`, ML-KEM first); apps pin the current and spare ML-KEM-1024 configs by app update, discovery never adds a pin. The X25519 key serves only apps from before.
 - **Choosing a key.** Clients MUST wrap only to ML-KEM-1024 keys and MUST NOT use an X25519 key, whatever they are given. On an outer `422` (a hub that does not hold the key: nothing was processed) the client tries its next pin, the spare, and MAY skip the refused one for an hour; with none left the request fails, never falling back to a weaker key or to a direct request.
 - **Dispatch.** The hub serves only the OyIP routes of the endpoint table inside OHTTP (no admin, support, discovery, ticket or nested OHTTP), with their usual signatures and limits. An answer the client unwraps is authentic and fresh: only the holder of the pinned key can wrap it to that request, so OHTTP clients send no `Yo-Nonce` and take answers unsigned. Once unwrapped, every answer, errors included, goes back padded and wrapped in an outer `200`; only failures before unwrapping use outer errors; an unknown key id is an outer `422`, after which the client MAY retry with its next pin.
@@ -473,9 +475,9 @@ signed    "yo hub answer v1" || nonce || uint16 len(path) || path || SHA-256(req
 ```
 Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). Signed answers cover lookup `200` (`🔐 account key`, devices, bundles, username), inbox delivery `409` (`Devices`) and backup fetch `200` (record, §2.4).
 
-**Endpoints.** Bodies are TLS-encoded `application/octet-stream` (§1.3). Endpoints stay stable; additions are optional; new Yo data is a new `With` kind.
-- Apps SHOULD send `Yo-App: APP/PLATFORM/BUILD[ VERSION]` (app §4.4, platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the hub keeps `PLATFORM/BUILD` and the version per device and answers `426` below the app's minimum build. The version MAY carry build metadata after `+` (such as an app's install source), kept as sent.
-- Receivers MUST drop unknown types (`Unsupported`), skip unknown `With` kinds, keep unknown storage fields, treat unknown inbox status as "later".
+**Endpoints.** Bodies are TLS-encoded `application/octet-stream` (§1.3). Endpoints stay stable; additions are optional; new app data is a new `With` kind.
+- Apps MUST send `Yo-App: APP/PLATFORM/BUILD[ VERSION]` (app §4.4, platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the form of before apps, `PLATFORM/BUILD[ VERSION]`, names `yo` and stays accepted until the minimum builds exclude it (§4.4, Kept). The hub keeps `PLATFORM/BUILD` and the version per device and answers `426` below the app's minimum build. The version MAY carry build metadata after `+` (such as an app's install source), kept as sent.
+- Receivers MUST drop unknown types: acknowledge the envelope, show nothing, answer nothing (no receipt, no error) and count it among the dropped messages with the reason `Unsupported` (diagnostics). They MUST skip unknown `With` kinds, keep unknown storage fields, treat unknown inbox status as "later".
 
 | Endpoint (prefix `/v1` except `/.well-known/…`) | Auth | Body | Answer | § |
 |---|---|---|---|---|
@@ -591,7 +593,7 @@ sequenceDiagram
 **Device attestation.** Optional, off by default. Clients fetch the challenge, then post the payload (1 App Attest, 2 Play Integrity). Before registering, clients SHOULD fetch the challenge unsigned and send the payload in `Register` with the challenge in `Yo-Attest-Challenge`; it binds the challenge, not the account. A name check carrying an open challenge gets `Yo-Name-Min` 4 while that challenge is unanswered. A challenge is the network's, not one node's: issued at any node, it is open at every node of a mesh, and the registration that uses it consumes it once, together with the account it writes (one that writes nothing leaves it open). Too many unsigned challenges open at once: `429`. App Attest counts from production builds only; a hub for development builds may also accept the development environment (AAGUID `appattestdevelop`). The hub MUST NOT let attestation affect access, limits or delivery, except the name minimum (§2.2). Devices that cannot attest (no Google services, F-Droid, CLI, bots) get 8.
 
 **Push.** A push wakes the device to fetch; it carries no content. The hub learns only urgency. Clients set the token with `PUT /v1/push`.
-- `yo-urgent: true|false` defaults to true; the hub MUST reject other values with `400`. Senders SHOULD mark Yo, photo and video urgent. Apps SHOULD show only urgent deliveries.
+- `yo-urgent: true|false` defaults to true; the hub MUST reject other values with `400`. Senders SHOULD mark a shown app message (§3.2) urgent, and nothing else (control messages, own-account copies). Apps SHOULD show only urgent deliveries.
 - The hub SHOULD pace pushes at 1/s for contacts and 1/10 s for requests, and 1/10 min above 50 unacked.
 - The hub SHOULD send urgent pushes as APNs mutable-content alerts at priority 10, others as background at priority 5; FCM data-only HIGH/NORMAL.
 - UnifiedPush (platform 4, opt-in per app): the token is `ENDPOINT P256DH AUTH`, one space apart (UTF-8, ≤ 512 bytes): the endpoint URL (`https://`), then the device's Web Push P-256 public key (uncompressed, 65 bytes) and auth secret (16 bytes), each base64url without padding. The hub POSTs `{"yo":1,"urgent":true|false}` encrypted per RFC 8291 (`Content-Encoding: aes128gcm`, one record, a fresh sender key and salt each time, no VAPID; `Content-Type: application/octet-stream`, `TTL: 86400`, `Urgency: high` or `normal`), so the distributor learns only the time, the size and the `Urgency` header. 2xx succeeds; `404` or `410` forgets the token. A hub whose app has it off, or a token without valid keys, gets `PUT /v1/push` for platform 4 answered `400`, so the client keeps another way to be woken. Because the client chooses the URL, the hub MUST require `https://` without user info, reject `localhost` and non-public IP literals and resolved addresses (loopback, private `10/8`/`172.16/12`/`192.168/16`, CGNAT `100.64/10`, link-local, unique-local `fc00::/7`, multicast, unspecified, documentation, and IPv4-mapped forms), refuse redirects, use no proxy, and never log the URL.
@@ -614,14 +616,14 @@ flowchart LR
 - **Fetching in two stages.** A short fetch (no `wait`) answers at once with what the hub holds, and what the other hubs held at its last ask (kept 10 s, each handed out once, none acknowledged here meanwhile), and asks all the others in parallel in the background, each within 3 s; one that does not answer is left out and asked again with the next fetch, so its envelopes come later, never lost. Right after a device moved to a hub (it is not yet, or only just, its fetch node: what came before waits elsewhere) the hub does not use what it kept, asks the others and answers once they have answered or timed out (up to 3 s with one down). A long poll answers with what the hub holds and the others' last answer; with nothing, it asks the others and waits for whichever comes first: an envelope arriving at the hub (copies come to the fetch node and wake it) or the others' answer. An ack at one hub removes the envelopes from all their holders. A push stays a bare wake-up.
 - With `split=1` on a short fetch a hub of a mesh answers at once with what it holds and the others' last answer: `200` (whole) when that answer, at most a minute old, found nothing at any hub, all of them answering, else `206`; after a `206` the client sends `split=2` at once, which the hub answers `200` with only what the others added: from their last answer at once, or, right after a move, once they have answered or timed out. Without the parameter clients get one answer.
 ### 4.3 Storage
-**Blobs.** The 128-bit id inside the encrypted Yo grants access to the media ciphertext. The sender allots one fetch per recipient device.
+**Blobs.** The 128-bit id inside the encrypted message grants access to the media ciphertext. The sender allots one fetch per recipient device.
 ```mermaid
 sequenceDiagram
   participant S as Sender
   participant H as Hub
   participant R as Recipient device
   S->>H: PUT /blobs/{id}
-  S->>R: Yo with Media
+  S->>R: message with Media
   R->>H: GET /blobs/{id}
   Note over R: verify, decrypt, store
   R->>H: DELETE /blobs/{id} (one fetch)
@@ -688,6 +690,7 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
   | X25519 OHTTP key | hub `ohttp.rs` | old clients | `YO_MIN_APP` ≥ the first ML-KEM-only builds (§4.1) |
   | `Register` without `attest` (`RegisterLegacy`) | protocol `net/api.rs` | old clients; also a registration saved by a client of before | the hub's: `YO_MIN_APP` ≥ the first builds with `attest`; the client's decoding stays |
   | One envelope for all devices (no `Yo-Copies`) | hub `mail.rs` | old clients | the next `YO_MIN_APP` raise |
+  | `Yo-App` without the app (`PLATFORM/BUILD[ VERSION]`, names `yo`) | hub `config.rs` (`app_header`) | old clients | `YO_MIN_APP` ≥ the first builds that name the app |
   | A profile name from clients before profiles | client `receive.rs` | old clients | `YO_MIN_APP` ≥ the first builds without it |
   | Link v1, safety number v2, backup v3 writes | §2.4, §2.5, §2.3 | old clients | the vault cutoff (§5.2) |
   | Schemas 1–11 (a hub database from before the mesh, imported by `oy migrate`) | hub `migrations/` | old hub data | never while an archive with such a database is kept (the final archive of the first node holds schema 9 and 11 databases) |

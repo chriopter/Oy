@@ -811,4 +811,22 @@ mod tests {
         let on: HubConfigFile = toml::from_str("[apps.yo.push]\nenabled = true\nunifiedpush = true\n").unwrap();
         assert!(on.apps["yo"].push.unifiedpush);
     }
+
+    /// Yo's clients name the app (`yo/PLATFORM/BUILD VERSION`, spec 4.1); the form of before apps still names `yo`
+    /// until the minimum builds exclude it (spec 4.4, Kept). A development build's minute after a 0 is digits too.
+    #[test]
+    fn yos_headers_with_and_without_the_app() {
+        for (header, app, build, version) in [
+            ("yo/ios/202612071200 1.0.4", Some("yo"), "ios/202612071200", Some("1.0.4")),
+            ("yo/android/202612071200 1.0.4+play", Some("yo"), "android/202612071200", Some("1.0.4+play")),
+            ("yo/android/0202612071200", Some("yo"), "android/0202612071200", None),
+            ("yo/cli/202612071200 1.0.4", Some("yo"), "cli/202612071200", Some("1.0.4")),
+            ("android/202612071200 1.0.3+fdroid", None, "android/202612071200", Some("1.0.3+fdroid")),
+            ("ios/202611241344", None, "ios/202611241344", None),
+        ] {
+            assert_eq!(app_header(header), Some((app, build, version)), "{header:?}");
+        }
+        assert_eq!(super::app("android/0202612071200"), Some(("android".into(), 202612071200)));
+        assert_eq!(app_header("yo/android/dev202612071200"), None, "a build is digits");
+    }
 }

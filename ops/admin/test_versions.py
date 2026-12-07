@@ -26,6 +26,7 @@ class ClassifyTests(unittest.TestCase):
             ("android/202611160001", NEWEST, None, "Android", "update"),  # RC8 and older: a fixed build
             ("android/202611160001", None, None, "Android", None),
             ("android/29919800", NEWEST, None, "Android", None),  # not a minute: a dev build
+            ("android/0202611191257", NEWEST, None, "Android", None),  # Yo's dev builds: their minute after a 0
         ]:
             r = self.c(app, newest, bot_min)
             self.assertEqual((r["label"], r["state"]), (label, state), app)
