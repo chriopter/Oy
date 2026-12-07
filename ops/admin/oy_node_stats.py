@@ -56,22 +56,27 @@ SLOTS = 24 * 60 // STEP
 _body = b"{}"
 _stray_body = b"{}"
 _body_lock = threading.Lock()
-_key = b""  # the read key (read_key, at the start); empty: every request refused
+_keys: list[bytes] = []  # the read keys (read_keys, at the start); none: every request refused
 
 
-def read_key() -> bytes:
-    """The read key, the systemd credential "stats-read" (hex, from the service seed); b"" without."""
+def read_keys() -> list[bytes]:
+    """The read keys, the systemd credential "stats-read" (hex, from the service seed), one a line: the key in use,
+    and during a change the one of before (oy-deploy's [admin] stats_key_before); none without."""
     try:
         with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), "stats-read"), "rb") as f:
-            return f.read().strip()
+            return [line.strip() for line in f.read().splitlines() if line.strip()]
     except OSError:
-        return b""
+        return []
 
 
-def admitted(header, key: bytes) -> bool:
-    """`Authorization: Bearer KEY` with this node's read key, compared in constant time; never without a key."""
+def admitted(header, keys: list[bytes]) -> bool:
+    """`Authorization: Bearer KEY` with one of this node's read keys, each compared in constant time; never without
+    a key."""
     scheme, _, token = (header or "").partition(" ")
-    return bool(key) and scheme.lower() == "bearer" and hmac.compare_digest(token.strip().encode(), key)
+    if scheme.lower() != "bearer":
+        return False
+    token = token.strip().encode()
+    return any([hmac.compare_digest(token, key) for key in keys if key])
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -555,7 +560,7 @@ class Serve(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if not admitted(self.headers.get("Authorization"), _key):
+        if not admitted(self.headers.get("Authorization"), _keys):
             self.send_error(401)
             return
         if self.path == "/live":
@@ -619,9 +624,9 @@ def main(argv: list) -> int:
     if not loop:
         print(json.dumps(round_once(out_dir, history, members, hours), indent=1))
         return 0
-    global _key
-    _key = read_key()
-    if not _key:
+    global _keys
+    _keys = read_keys()
+    if not _keys:
         print("oy-node-stats: no read key (credential stats-read): every request is refused", file=sys.stderr, flush=True)
     serve_systemd_socket()
     while True:

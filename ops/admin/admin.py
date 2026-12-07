@@ -668,21 +668,30 @@ def live_relay(source, write, lock=None) -> None:
 LIVE_AGAIN = 10
 
 
-def stats_key(hub: str) -> str:
-    """The environment's read key for its nodes' oy-node-stats (the systemd credential stats-read-NAME); "" without."""
+def stats_key(hub: str) -> list[str]:
+    """The environment's read keys for its nodes' oy-node-stats (the systemd credential stats-read-NAME), one a line:
+    the key in use, then during a change the one of before (oy-deploy's [admin] stats_key_before); [] without."""
     try:
         with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), f"stats-read-{hub}")) as f:
-            return f.read().strip()
+            return [line.strip() for line in f.read().splitlines() if line.strip()]
     except OSError:
-        return ""
+        return []
 
 
-def stats_open(addr: str, path: str, key: str, timeout: float):
-    return urllib.request.urlopen(urllib.request.Request(f"http://{addr}{path}", headers={"Authorization": f"Bearer {key}"}),
-                                  timeout=timeout)
+def stats_open(addr: str, path: str, keys: list[str], timeout: float):
+    """GET `path` from a member's oy-node-stats with the key in use; a member still on the key of before (401: not yet
+    restarted with the new one) is asked again with that one."""
+    keys = [keys] if isinstance(keys, str) else (keys or [""])
+    for i, key in enumerate(keys):
+        try:
+            return urllib.request.urlopen(
+                urllib.request.Request(f"http://{addr}{path}", headers={"Authorization": f"Bearer {key}"}), timeout=timeout)
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or i + 1 >= len(keys):
+                raise
 
 
-def live_member(addr: str, key: str, write, lock, gone: threading.Event) -> None:
+def live_member(addr: str, key: list[str], write, lock, gone: threading.Event) -> None:
     """One member's Yos to the page, whole events under `lock`; its keep-alives dropped (the page's ping is this hub's)
     and each a moment to see the page gone. Opened again LIVE_AGAIN s after it fails, until `gone`."""
     while not gone.is_set():
@@ -781,7 +790,7 @@ def mesh(hub: str) -> dict | None:
 # file (stats "local": the environment's node_stats), the other members' from their oy-node-stats socket over the
 # mesh's network (stats "HOST:PORT"; each socket admits this server only). Fetched at most every 30 s, all at once; a
 # node that does not answer is listed with its error. Counts and milliseconds only.
-def fetch_node(name: str, addr: str, local: str = "", key: str = "") -> dict:
+def fetch_node(name: str, addr: str, local: str = "", key: list[str] | None = None) -> dict:
     try:
         if addr == "local":
             data = json.loads(read_bytes(local))
@@ -871,7 +880,7 @@ def merge_stray(parts: list[dict], now_ms: int) -> dict:
     }
 
 
-def fetch_stray(name: str, addr: str, local: str, key: str = "") -> dict:
+def fetch_stray(name: str, addr: str, local: str, key: list[str] | None = None) -> dict:
     try:
         if addr == "local":
             data = json.loads(read_bytes(os.path.join(os.path.dirname(local), "stray.json")))

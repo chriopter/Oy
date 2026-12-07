@@ -79,7 +79,7 @@
 //!                                                       server.cert and zk.params derived unless DIR has today's
 //!                                                       (then kept, with its ohttp.key and hub.key: no rotation)
 //!     OPTIONS: --app NAME --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N
-//!   oy service-keys stats-read SEED_FILE OUT_FILE [--stats-read-version N]
+//!   oy service-keys stats-read SEED_FILE OUT_FILE [--stats-read-version N] [--with-before]
 //!                                                   oy-node-stats' read key (hex) into a new OUT_FILE (0600)
 //!
 //! Backups (OPERATING.md, Backups):

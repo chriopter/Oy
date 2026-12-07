@@ -387,11 +387,19 @@ zk params and X25519 OHTTP key they pin; nothing rotates until the operator choo
 key are never written.
 
 **oy-node-stats' read key.** Every oy-node-stats endpoint (`/node.json`, `/stray.json`, `/live`) asks a bearer
-token, `stats read` from the seed (`oy service-keys stats-read SEED OUT` prints the same). `oy-deploy admin --stats-key`
+token, `oy/stats-read/v1` from the seed (`oy service-keys stats-read SEED OUT` writes the same). It is no secret of its
+own: never in the password manager, derived again from the seed whenever it is needed. `oy-deploy admin --stats-key`
 derives it on the operator's machine from `service_seed_command` (one password manager read per environment; live and
-dev have their own seed), writes it to every member as `ETC/stats-read.key` (root 0600), and systemd hands it to
-oy-node-stats and the admin page as a credential. Without the flag the plan only checks it is there. Rotate: a new
-`[admin] stats_key_version`, then `--stats-key` again.
+dev have their own seed), writes it to every member as `ETC/stats-read.key` (root 0600, one key a line), and systemd
+hands it to oy-node-stats and the admin page as a credential. Without the flag the plan only checks it is there.
+Rotate: a new `[admin] stats_key_version`, then `--stats-key` again.
+
+Change from the key of before (Oy v0.6.0 to v0.6.2 derived it under the label `stats read`), without a gap in the
+Mesh card: set `[admin] stats_key_before = true` and run `oy-deploy admin NODE --stats-key` with this release. The file
+then holds the new key and the one of before; every oy-node-stats accepts both, and the page sends the new one first
+and, to a member that answers 401 (not yet restarted), the one of before, so nodes and page may restart in any order.
+Once every member runs this release: `stats_key_before = false` (or remove it), `--stats-key` again; the key of before
+is accepted nowhere after that.
 
 ML-KEM-1024 OHTTP cutover: copy `ohttp-pq.key` to `/etc/yo/` on every node and add `"ohttp-pq.key"` to
 `credentials` in the oy-deploy config (it becomes `YO_OHTTP_PQ_KEY_FILE`; opt-in, as a credential systemd cannot find
