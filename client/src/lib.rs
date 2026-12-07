@@ -173,7 +173,7 @@ pub enum Event<C> {
     /// The hub lists a device more for this account (`user`: its own id), as Signal tells of a newly linked one; not
     /// one in place of another, and never for a contact. For the app to show ("A new device was added").
     DeviceAdded { user: String },
-    /// A service (user id) answered: `connections()` has it.
+    /// A service (user id) answered, or another device of the account changed its connection: `connections()` has it.
     ConnectionChanged { user: String },
     /// Another device of this account sent `content` to `user` (Signal's sent transcript): the thread shows it as
     /// sent ("Sent Yo!"), and the contact is accepted.
