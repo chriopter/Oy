@@ -906,13 +906,14 @@ async fn read_answer(tcp: &mut tokio::net::TcpStream) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::{timeout, Duration};
     let hub = serve(vec![alpha()], |_| {}).await;
     let a = Phone::new(&hub.url, "alpha", "Ann").await;
     assert_eq!(upload(&hub.url, &a, [7; 16], 64).await, 201);
-    // The same id again (its first answer lost), its body far past the sockets' buffers. Answered before the body,
-    // the connection closed under it and a proxy in front answered 502 in place of the 409.
-    let size = 4 << 20;
+    // The same id again (its first answer lost). Answered before its body, the connection closed under the body and
+    // a proxy in front answered 502 in place of the 409.
+    let size = 1 << 20;
     let payload = vec![9u8; size];
     let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[7u8; 16]));
     let hash: [u8; 32] = Sha256::digest(&payload).into();
@@ -923,8 +924,12 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
     }
     let mut tcp = tokio::net::TcpStream::connect(hub.url.trim_start_matches("http://")).await.unwrap();
     tcp.write_all(format!("{head}\r\n").as_bytes()).await.unwrap();
-    tcp.write_all(&payload).await.expect("the whole body taken");
-    let answer = read_answer(&mut tcp).await;
+    // Half the body: no answer yet, the connection open.
+    tcp.write_all(&payload[..size / 2]).await.unwrap();
+    let mut early = [0u8; 1];
+    assert!(timeout(Duration::from_millis(300), tcp.read(&mut early)).await.is_err(), "answered before its body");
+    tcp.write_all(&payload[size / 2..]).await.expect("the whole body taken");
+    let answer = timeout(Duration::from_secs(10), read_answer(&mut tcp)).await.expect("its answer");
     assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
     // The connection stays open for the next request.
     let next = format!(
@@ -934,6 +939,6 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
         named("alpha")
     );
     tcp.write_all(next.as_bytes()).await.unwrap();
-    let answer = read_answer(&mut tcp).await;
+    let answer = timeout(Duration::from_secs(10), read_answer(&mut tcp)).await.expect("the next answer");
     assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
 }
