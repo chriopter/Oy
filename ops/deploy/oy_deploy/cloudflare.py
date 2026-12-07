@@ -1,0 +1,282 @@
+"""The tunnel's side at Cloudflare through its API: the routes (the remotely managed tunnel's ingress rules), a proxied
+CNAME to the tunnel per hostname, an Access app per protected hostname ("only me": an allow policy for the listed
+emails, the session's length), and a node's connector gone when it leaves.
+
+Idempotent: every run reads the state and writes only what differs; `--dry-run` reads the same and prints the writes
+instead of making them. The token (scopes: Account Cloudflare Tunnel Edit, Access: Apps and Policies Edit, Zone DNS
+Edit) comes from $OY_DEPLOY_CLOUDFLARE_TOKEN or `token_command`, is held in memory and sent to the API only.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from urllib.parse import quote
+
+from . import api
+
+API = "https://api.cloudflare.com/client/v4"
+TOKEN_ENV = "OY_DEPLOY_CLOUDFLARE_TOKEN"
+
+
+@dataclass
+class Route:
+    hostname: str
+    port: int
+    path: str = ""  # a regex on the path; "" all of the hostname
+    keepalive: int = 0  # seconds an idle connection to the origin is kept (originRequest.keepAliveTimeout); 0: default
+    access: bool = False  # behind an Access app (only the [cloudflare.access] emails)
+
+    def rule(self, current: dict | None = None) -> dict:
+        """Its ingress rule; any other originRequest setting the rule has at Cloudflare is kept."""
+        rule = {"hostname": self.hostname, **({"path": self.path} if self.path else {}),
+                "service": f"http://127.0.0.1:{int(self.port)}"}
+        origin = dict((current or {}).get("originRequest") or {})
+        if self.keepalive:
+            origin["keepAliveTimeout"] = int(self.keepalive)
+        if origin:
+            rule["originRequest"] = origin
+        return rule
+
+
+@dataclass
+class Cloudflare:
+    """[cloudflare] of the network config: ids and names only, no secret."""
+    account: str  # the account id
+    zone: str  # the zone's name, e.g. example.org: every hostname is in it
+    tunnel: str  # the tunnel's name
+    routes: list = field(default_factory=list)  # of Route, in order (the first match wins)
+    token_command: list = field(default_factory=list)
+    emails: list = field(default_factory=list)  # [cloudflare.access] emails: who passes an Access app
+    session: str = "24h"  # [cloudflare.access] session: how long a login lasts
+    policy: str = "Only me"  # [cloudflare.access] policy: the allow policy's name
+
+    def token(self) -> str:
+        t = api.token(TOKEN_ENV, self.token_command, "[cloudflare] token_command")
+        if not t:
+            raise api.Failed(f"no Cloudflare token: ${TOKEN_ENV} or [cloudflare] token_command")
+        return t
+
+
+def norm(rule: dict) -> dict:
+    """An ingress rule as compared: without an empty path or originRequest (Cloudflare may list either)."""
+    return {k: v for k, v in rule.items() if not (k in ("path", "originRequest") and not v)}
+
+
+def hosts(app: dict) -> set[str]:
+    """The hostnames an Access app covers (any path of them)."""
+    domains = [app.get("domain")] + list(app.get("self_hosted_domains") or [])
+    domains += [d.get("uri") for d in app.get("destinations") or [] if d.get("type", "public") == "public"]
+    return {d.split("/", 1)[0] for d in domains if isinstance(d, str) and d}
+
+
+def only(app: dict, host: str) -> bool:
+    """Whether an Access app covers `host` alone: its domain, every self-hosted domain and every destination (a public
+    one, any path of it) that host; anything else (another hostname, a private destination) is not oy-deploy's."""
+    domains = [app.get("domain")] + list(app.get("self_hosted_domains") or [])
+    for d in app.get("destinations") or []:
+        if d.get("type", "public") != "public":
+            return False
+        domains.append(d.get("uri"))
+    return all(isinstance(d, str) and d.split("/", 1)[0] == host for d in domains)
+
+
+def parse_cloudflare(raw: dict) -> Cloudflare:
+    raw = dict(raw)
+    access = raw.pop("access", {}) or {}
+    extra = set(access) - {"emails", "session", "policy"}
+    if extra:
+        raise SystemExit(f"oy-deploy: [cloudflare.access]: unknown keys {', '.join(sorted(extra))}")
+    try:
+        routes = [Route(**r) for r in raw.pop("routes", [])]
+        cf = Cloudflare(**raw, routes=routes, **access)
+    except TypeError as e:
+        raise SystemExit(f"oy-deploy: [cloudflare]: {e}") from None
+    if not (cf.account and cf.zone and cf.tunnel):
+        raise SystemExit("oy-deploy: [cloudflare]: account (id), zone and tunnel (names) needed")
+    for r in cf.routes:
+        if r.hostname != cf.zone and not r.hostname.endswith("." + cf.zone):
+            raise SystemExit(f"oy-deploy: [cloudflare] route {r.hostname}: not in the zone {cf.zone}")
+    if any(r.access for r in cf.routes) and not cf.emails:
+        raise SystemExit("oy-deploy: [cloudflare]: a route with access = true needs [cloudflare.access] emails")
+    return cf
+
+
+class Client:
+    def __init__(self, cf: Cloudflare, log=print, dry_run: bool = False, token: str | None = None):
+        self.cf, self.log, self.dry_run = cf, log, dry_run
+        self._token = token
+        self._ids: dict[str, str] = {}
+
+    def token(self) -> str:
+        if self._token is None:
+            self._token = self.cf.token()
+        return self._token
+
+    def get(self, path: str):
+        """The result; a list with every page of it."""
+        out, page = [], 1
+        while True:
+            more = f"{'&' if '?' in path else '?'}page={page}" if page > 1 else ""
+            r = api.call("GET", API + path + more, self.token())
+            if not r.get("success", True):
+                raise api.Failed(f"GET {path}: {r.get('errors')}")
+            result = r.get("result")
+            if not isinstance(result, list):
+                return result
+            out += result
+            if page >= int((r.get("result_info") or {}).get("total_pages") or 1):
+                return out
+            page += 1
+
+    def write(self, method: str, path: str, body: dict | None, what: str) -> None:
+        if self.dry_run:
+            self.log(f"{method} {API}{path}" + (f" {json.dumps(body, sort_keys=True)}" if body is not None else "")
+                     + f"  # {what}")
+            return
+        r = api.call(method, API + path, self.token(), body)
+        if not r.get("success", True):
+            raise api.Failed(f"{method} {path}: {r.get('errors')}")
+        self.log(what)
+
+    # --- the ids, by name ---
+    def zone_id(self) -> str:
+        if "zone" not in self._ids:
+            found = [z for z in self.get(f"/zones?name={quote(self.cf.zone)}") or [] if z.get("name") == self.cf.zone]
+            if not found:
+                raise api.Failed(f"no zone {self.cf.zone} for this token")
+            self._ids["zone"] = found[0]["id"]
+        return self._ids["zone"]
+
+    def tunnel_id(self) -> str:
+        if "tunnel" not in self._ids:
+            found = [t for t in self.get(f"/accounts/{self.cf.account}/cfd_tunnel?name={quote(self.cf.tunnel)}&is_deleted=false")
+                     or [] if t.get("name") == self.cf.tunnel and not t.get("deleted_at")]
+            if len(found) != 1:
+                raise api.Failed(f"tunnel {self.cf.tunnel}: {len(found)} found, expected one")
+            self._ids["tunnel"] = found[0]["id"]
+        return self._ids["tunnel"]
+
+    # --- routes ---
+    def routes(self) -> int:
+        """The tunnel's ingress rules as the config lists them, then its catch-all (kept as it is, else a 404)."""
+        path = f"/accounts/{self.cf.account}/cfd_tunnel/{self.tunnel_id()}/configurations"
+        config = (self.get(path) or {}).get("config") or {}
+        rules = [norm(r) for r in config.get("ingress") or []]
+        by = {(r.get("hostname"), r.get("path", "")): r for r in rules if r.get("hostname")}
+        catch_all = next((r for r in rules if not r.get("hostname")), {"service": "http_status:404"})
+        want = [r.rule(by.get((r.hostname, r.path))) for r in self.cf.routes] + [catch_all]
+        if want == rules:
+            self.log(f"tunnel {self.cf.tunnel}: {len(self.cf.routes)} routes as configured")
+            return 0
+        known = {(r["hostname"], r.get("path", "")) for r in want if r.get("hostname")}
+        changes = [f"-{h}{p}" for h, p in by if (h, p) not in known]
+        changes += [f"+{r['hostname']}{r.get('path', '')}" if (r["hostname"], r.get("path", "")) not in by else
+                    f"~{r['hostname']}{r.get('path', '')}" for r in want[:-1]
+                    if by.get((r["hostname"], r.get("path", ""))) != r]
+        self.write("PUT", path, {"config": {**config, "ingress": want}},
+                   f"tunnel {self.cf.tunnel}: routes " + (" ".join(changes) or "reordered"))
+        return 1
+
+    # --- DNS ---
+    def dns(self) -> int:
+        target = f"{self.tunnel_id()}.cfargotunnel.com"
+        zone, changed = self.zone_id(), 0
+        for host in dict.fromkeys(r.hostname for r in self.cf.routes):
+            records = [r for r in self.get(f"/zones/{zone}/dns_records?name={quote(host)}") or [] if r.get("name") == host]
+            cnames = [r for r in records if r.get("type") == "CNAME"]
+            others = [r for r in records if r.get("type") != "CNAME"]
+            if others and not cnames:
+                raise api.Failed(f"{host}: a {others[0]['type']} record is there: take it out by hand, then again")
+            if not cnames:
+                self.write("POST", f"/zones/{zone}/dns_records",
+                           {"type": "CNAME", "name": host, "content": target, "proxied": True, "ttl": 1,
+                            "comment": "oy-deploy: tunnel " + self.cf.tunnel}, f"{host}: CNAME to the tunnel")
+                changed += 1
+            elif cnames[0].get("content") != target:  # another tunnel's, or anything else: never taken over
+                raise api.Failed(f"{host}: a CNAME to {cnames[0].get('content')}, not to tunnel {self.cf.tunnel}: "
+                                 "change it by hand, then again")
+            elif not cnames[0].get("proxied"):
+                self.write("PATCH", f"/zones/{zone}/dns_records/{cnames[0]['id']}", {"proxied": True},
+                           f"{host}: CNAME to the tunnel, proxied")
+                changed += 1
+        if not changed:
+            self.log(f"DNS: {len(dict.fromkeys(r.hostname for r in self.cf.routes))} hostnames to the tunnel")
+        return changed
+
+    # --- Access ---
+    def access_app(self, host: str) -> dict:
+        """The whole hostname behind one allow policy: no path of it public, no other policy."""
+        return {"name": host, "domain": host, "type": "self_hosted", "session_duration": self.cf.session,
+                "destinations": [{"type": "public", "uri": host}],
+                "policies": [{"name": self.cf.policy, "decision": "allow", "precedence": 1,
+                              "session_duration": self.cf.session,
+                              "include": [{"email": {"email": e}} for e in self.cf.emails]}]}
+
+    def as_configured(self, app: dict, host: str) -> bool:
+        """The app protects all of `host` with exactly the configured policy: one destination, the whole hostname,
+        nothing else in it (an override that makes a path public is not), the session's length (the app's and the
+        policy's, which wins), one allow policy for exactly the configured emails."""
+        dests = [{k: v for k, v in d.items() if v not in (None, "", [], {})} for d in app.get("destinations") or []]
+        if dests not in ([], [{"type": "public", "uri": host}]) or app.get("type", "self_hosted") != "self_hosted":
+            return False
+        policies = app.get("policies") or []
+        if app.get("session_duration") != self.cf.session or len(policies) != 1:
+            return False
+        p = policies[0]
+        emails = sorted((i.get("email") or {}).get("email", "") for i in p.get("include") or [])
+        return (p.get("decision") == "allow" and emails == sorted(self.cf.emails) and not p.get("exclude")
+                and not p.get("require") and p.get("session_duration") in (None, "", self.cf.session))
+
+    def access(self) -> int:
+        changed = 0
+        apps_path = f"/accounts/{self.cf.account}/access/apps"
+        for host in dict.fromkeys(r.hostname for r in self.cf.routes if r.access):
+            # every app on the hostname (Cloudflare's filter matches parts too): a path's own app (a public path, say)
+            # beside the one for all of it is refused, as is an app that covers more than this hostname
+            on = [a for a in self.get(f"{apps_path}?domain={quote(host)}") or [] if host in hosts(a)]
+            apps = [a for a in on if a.get("domain") == host]
+            if len(on) > min(len(apps), 1):
+                raise api.Failed(f"{host}: {len(on)} Access apps on it ({', '.join(a.get('name', '?') for a in on)}): "
+                                 "only one for all of it: the others by hand")
+            want = self.access_app(host)
+            if apps and not only(apps[0], host):
+                raise api.Failed(f"{host}: its Access app covers more than {host}: not touched, by hand")
+            if not apps:
+                self.write("POST", apps_path, want, f"{host}: Access app ({self.cf.policy}, {self.cf.session})")
+                changed += 1
+            elif not self.as_configured(apps[0], host):
+                self.write("PUT", f"{apps_path}/{apps[0]['id']}", want,
+                           f"{host}: Access app ({self.cf.policy}, {self.cf.session})")
+                changed += 1
+            else:
+                self.log(f"{host}: Access app as configured")
+        return changed
+
+    def sync(self) -> int:
+        """Access, routes, DNS as the config says, in that order (a protected hostname is never routed before its
+        Access app is there: a failure stops the rest); the number of writes (planned, with dry_run)."""
+        changed = self.access()
+        return changed + self.routes() + self.dns()
+
+    # --- a node's connector ---
+    def connector_gone(self, node_id: str, connector: str, addresses: set[str]) -> int:
+        """The connections at Cloudflare of the node's connector closed (Cloudflare's clean-up of a connector that went
+        away), its connector stopped first on the node. Only ever by its id (`connector`, read on the node): without
+        it, a connector still connected from the node's `addresses` is refused (it may be another node's behind the
+        same address), none is done."""
+        path = f"/accounts/{self.cf.account}/cfd_tunnel/{self.tunnel_id()}/connections"
+        clients = self.get(path) or []
+        if not connector:
+            seen = [c["id"] for c in clients if any(x.get("origin_ip") in addresses for x in c.get("conns") or [])]
+            if seen:
+                raise api.Failed(f"{node_id}: its connector's id unknown and {', '.join(seen)} connected from its "
+                                 "addresses: clean up by hand")
+            self.log(f"{node_id}: no connector from its addresses at Cloudflare")
+            return 0
+        ids = [c["id"] for c in clients if c.get("id") == connector]
+        for cid in ids:
+            self.write("DELETE", f"{path}?client_id={cid}", None, f"{node_id}: connector {cid} cleaned up")
+        if not ids:
+            self.log(f"{node_id}: its connector {connector} is gone at Cloudflare")
+        return len(ids)

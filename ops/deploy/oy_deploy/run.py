@@ -214,10 +214,10 @@ def done(kind: str, st: dict, obs, voters: int | None = None, learner: bool = Fa
     raise ValueError(kind)
 
 
-def probe(n: Node) -> dict:
+def probe(n: Node, ingress_unit: str = "") -> dict:
     """The node's status line; {"reachable": False} when SSH or the script fails."""
     try:
-        r = subprocess.run(argv(n, status_script(n)), capture_output=True, timeout=20)
+        r = subprocess.run(argv(n, status_script(n, ingress_unit)), capture_output=True, timeout=20)
         st = json.loads(r.stdout.decode().strip().splitlines()[-1]) if r.returncode == 0 else None
     except (subprocess.TimeoutExpired, json.JSONDecodeError, IndexError):
         st = None
@@ -235,9 +235,16 @@ def ping(n: Node) -> float | None:
     return float(m.group(1)) if m else None
 
 
-def row(n: Node) -> dict:
-    """One line of the node table."""
-    st = probe(n)
+def version(text: str) -> str:
+    """`oy --version`'s release and commit, e.g. "0.6.3 (abc1234)" of "oy 0.6.3 (oy abc1234…) murmur … wire 2"."""
+    m = re.match(r"oy (\S+) \(oy (\S+)\)", text or "")
+    return f"{m.group(1)} ({m.group(2)[:7]})" if m else (text or "").removeprefix("oy ").split(" ")[0]
+
+
+def row(n: Node, ingress_unit: str = "", monthly: float | None = None) -> dict:
+    """One line of the node table; `ingress_unit` (an ingress node's connector) adds its rotation, `monthly` its
+    server's price."""
+    st = probe(n, ingress_unit)
     hub = st.get("status") or {}
     sync = hub.get("sync") or {}
     return {
@@ -249,13 +256,20 @@ def row(n: Node) -> dict:
         "role": hub.get("role", "?"),
         "lag": hub.get("lag", "?"),
         "sync": f"{sync['done']}/{sync['total']}" if "total" in sync else "",
+        "version": version(st.get("version", "")),
+        "rotation": st.get("rotation", "") if ingress_unit else "",
+        "monthly": monthly,
     }
 
 
 def table(rows: list[dict]) -> str:
-    head = ["node", "zone", "ping", "reach", "health", "role", "lag", "sync"]
+    head = ["node", "zone", "ping", "reach", "health", "role", "lag", "sync", "oy", "rotation", "$/month"]
     lines = [[r["id"], r["zone"], f"{r['ping']:.1f} ms" if r["ping"] is not None else "-",
               "yes" if r["reachable"] else "NO", "ok" if r["healthy"] else "down", str(r["role"]), str(r["lag"]),
-              r["sync"]] for r in rows]
+              r["sync"], r.get("version") or "?", r.get("rotation") or "-",
+              f"{r['monthly']:.2f}" if r.get("monthly") is not None else "-"] for r in rows]
+    costs = [r["monthly"] for r in rows if r.get("monthly") is not None]
+    if costs:
+        lines.append(["total"] + [""] * 9 + [f"{sum(costs):.2f}"])
     widths = [max(len(x) for x in col) for col in zip(head, *lines)]
     return "\n".join("  ".join(c.ljust(w) for c, w in zip(line, widths)).rstrip() for line in [head, *lines])

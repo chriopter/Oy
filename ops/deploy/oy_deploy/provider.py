@@ -139,6 +139,13 @@ class Vultr:
         return None
 
 
+def prices() -> dict[str, float]:
+    """Every Vultr plan's monthly price (USD): one call to the public plan list, no token, nothing kept."""
+    from . import api
+    r = api.call("GET", VULTR + "/plans?per_page=500")
+    return {p["id"]: float(p["monthly_cost"]) for p in r.get("plans", []) if "monthly_cost" in p}
+
+
 def server(i: dict) -> Server:
     return Server(i["id"], i["label"], i.get("main_ip", ""), i.get("v6_main_ip", ""), i.get("status", ""),
                   i.get("region", ""), i.get("plan", ""), i.get("tags", []))

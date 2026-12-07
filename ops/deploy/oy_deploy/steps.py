@@ -64,12 +64,19 @@ def mesh_cmd(n: Node, *args: str) -> str:
     return f"{user}{env} {q(n.bin)} " + " ".join(q(a) for a in args)
 
 
-def status_script(n: Node) -> str:
-    """One JSON line: {"healthy": bool, "status": <the hub's own `status --json`, or {}>}."""
+def status_script(n: Node, ingress_unit: str = "") -> str:
+    """One JSON line: {"healthy": bool, "status": <the hub's own `status --json`, or {}>, "version": <`oy --version`>};
+    with `ingress_unit` also "rotation": "on" (the connector runs), "off" (the operator's marker) or "down" (the
+    connector stopped: unhealthy, or not started yet)."""
+    rotation = "" if not ingress_unit else (
+        f'r=down; systemctl is-active --quiet {q(ingress_unit)} && r=on; [ -e {ROTATION_OFF} ] && r=off\n')
+    field = ',"rotation":"%s"' if ingress_unit else ""
+    arg = ' "$r"' if ingress_unit else ""
     return f"""s=$({mesh_cmd(n, "status", "--json")} 2>/dev/null) || s='{{}}'
 [ -n "$s" ] || s='{{}}'
 h=false; curl --noproxy '*' -fsS --max-time 2 http://{n.listen}/ >/dev/null 2>&1 && h=true
-printf '{{"healthy":%s,"status":%s}}\\n' "$h" "$s"
+v=$({q(n.bin)} --version 2>/dev/null | head -1 | tr -d '"\\\\') || v=""
+{rotation}printf '{{"healthy":%s,"status":%s,"version":"%s"{field}}}\\n' "$h" "$s" "$v"{arg}
 """
 
 
@@ -110,23 +117,31 @@ ufw default allow outgoing
 {public}
 ufw --force enable
 """
-    upgrades = f"""cat > /etc/apt/apt.conf.d/52oy-deploy <<'EOF'
-Unattended-Upgrade::Origins-Pattern {{ "origin=*"; }};
-Unattended-Upgrade::Automatic-Reboot "true";
-Unattended-Upgrade::Automatic-Reboot-Time "{n.reboot}";
-EOF
-printf 'APT::Periodic::Update-Package-Lists "1";\\nAPT::Periodic::Unattended-Upgrade "1";\\n' \\
-  > /etc/apt/apt.conf.d/20auto-upgrades
-systemctl enable --now unattended-upgrades
-"""
     return [
         Step("base", "packages", n, packages),
         Step("base", "user yo and directories", n, users),
         Step("base", "SSH by key only", n, ssh),
         Step("base", "SSH: post-quantum key exchange only", n, pq_kex()),
         Step("base", "firewall: tailnet only" if s.tailscale else "firewall: mesh port from the nodes only", n, firewall),
-        Step("base", f"unattended upgrades, reboot at {n.reboot}", n, upgrades),
+        unattended(n),
     ]
+
+
+# Every origin's updates installed daily, never a reboot by itself: `oy-deploy reboot` reboots the nodes that need one,
+# one at a time, the leader last (reboot.py). A weekly reboot timer of the hub before Oy (yo-reboot.timer) goes off too.
+UNATTENDED = """cat > /etc/apt/apt.conf.d/52oy-deploy <<'EOF'
+Unattended-Upgrade::Origins-Pattern { "origin=*"; };
+Unattended-Upgrade::Automatic-Reboot "false";
+EOF
+printf 'APT::Periodic::Update-Package-Lists "1";\\nAPT::Periodic::Unattended-Upgrade "1";\\n' \\
+  > /etc/apt/apt.conf.d/20auto-upgrades
+systemctl enable --now unattended-upgrades
+systemctl disable --now yo-reboot.timer 2>/dev/null || true
+"""
+
+
+def unattended(n: Node) -> Step:
+    return Step("base", "unattended upgrades, no automatic reboot (oy-deploy reboot)", n, UNATTENDED)
 
 
 # The post-quantum hybrid key exchanges sshd may offer, best first: ML-KEM (OpenSSH 9.9+), then sntrup761 (9.0+).
@@ -1200,6 +1215,26 @@ def handoff(n: Node) -> Step:
     mesh elects, as it did."""
     return Step("update", "hand leadership over (if it leads)", n,
                 f'{mesh_cmd(n, "leader-handoff")} || echo "no handoff (an oy of before): the mesh elects"\n')
+
+
+BOOT_ID = "cat /proc/sys/kernel/random/boot_id\n"
+
+
+def reboot_needed(n: Node) -> Step:
+    """Whether the node asks for a reboot (an update's marker), and its boot id (a reboot is done when it changed)."""
+    return Step("reboot", "reboot required?", n,
+                f"[ -e /var/run/reboot-required ] && echo yes || echo no\n{BOOT_ID}", capture=f"reboot-{n.id}")
+
+
+def reboot_plan(n: Node) -> list[Step]:
+    """One node's reboot, as a restart in `update`: refused unless the mesh is safe to update now; leadership handed
+    over if it leads; the reboot 2 s after the step returns (its SSH session ends cleanly)."""
+    return [
+        upgrade_check(n),
+        handoff(n),
+        Step("reboot", "reboot", n,
+             "systemd-run --on-active=2 --timer-property=AccuracySec=100ms systemctl reboot\necho rebooting\n"),
+    ]
 
 
 def murmur_plan(s: Settings, n: Node, removed_stopped: bool = False) -> list[Step]:

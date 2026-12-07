@@ -1,0 +1,356 @@
+{
+ "cloudflare-connections": {
+  "DELETE https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel/tun-1111/connections?client_id=conn-a": {
+   "errors": [],
+   "messages": [],
+   "result": null,
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel/tun-1111/connections": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "arch": "linux_amd64",
+     "conns": [
+      {
+       "colo_name": "fra08",
+       "id": "c1",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-01T00:00:01Z",
+       "origin_ip": "192.0.2.4"
+      },
+      {
+       "colo_name": "ams01",
+       "id": "c2",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-01T00:00:01Z",
+       "origin_ip": "2001:db8::4"
+      }
+     ],
+     "id": "conn-a",
+     "run_at": "2026-12-01T00:00:00Z",
+     "version": "2026.11.0"
+    },
+    {
+     "arch": "linux_amd64",
+     "conns": [
+      {
+       "colo_name": "nrt01",
+       "id": "c3",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-01T00:00:01Z",
+       "origin_ip": "192.0.2.5"
+      }
+     ],
+     "id": "conn-b",
+     "run_at": "2026-12-01T00:00:00Z",
+     "version": "2026.11.0"
+    }
+   ],
+   "success": true
+  }
+ },
+ "cloudflare-done": {
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/access/apps?domain=a.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "domain": "a.example.org",
+     "id": "app-1",
+     "name": "a.example.org",
+     "policies": [
+      {
+       "decision": "allow",
+       "exclude": [],
+       "id": "pol-1",
+       "include": [
+        {
+         "email": {
+          "email": "owner@example.org"
+         }
+        }
+       ],
+       "name": "Only me",
+       "precedence": 1,
+       "require": []
+      }
+     ],
+     "session_duration": "24h",
+     "type": "self_hosted"
+    }
+   ],
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel/tun-1111/configurations": {
+   "errors": [],
+   "messages": [],
+   "result": {
+    "config": {
+     "ingress": [
+      {
+       "hostname": "hub.example.org",
+       "originRequest": {
+        "connectTimeout": 10,
+        "keepAliveTimeout": 86400
+       },
+       "service": "http://127.0.0.1:8080"
+      },
+      {
+       "hostname": "example.org",
+       "originRequest": {},
+       "path": "^/\\.well-known/(apple-app-site-association|assetlinks\\.json)$",
+       "service": "http://127.0.0.1:8080"
+      },
+      {
+       "hostname": "a.example.org",
+       "service": "http://127.0.0.1:8081"
+      },
+      {
+       "service": "http_status:404"
+      }
+     ],
+     "warp-routing": {
+      "enabled": false
+     }
+    },
+    "source": "cloudflare",
+    "tunnel_id": "tun-1111",
+    "version": 7
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=a.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "content": "tun-1111.cfargotunnel.com",
+     "id": "rec-2",
+     "name": "a.example.org",
+     "proxied": true,
+     "ttl": 1,
+     "type": "CNAME"
+    }
+   ],
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "content": "tun-1111.cfargotunnel.com",
+     "id": "rec-1",
+     "name": "example.org",
+     "proxied": true,
+     "ttl": 1,
+     "type": "CNAME"
+    }
+   ],
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=hub.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "content": "tun-1111.cfargotunnel.com",
+     "id": "rec-0",
+     "name": "hub.example.org",
+     "proxied": true,
+     "ttl": 1,
+     "type": "CNAME"
+    }
+   ],
+   "success": true
+  }
+ },
+ "cloudflare-empty": {
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/access/apps?domain=a.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [],
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel/tun-1111/configurations": {
+   "errors": [],
+   "messages": [],
+   "result": {
+    "config": null,
+    "source": "cloudflare",
+    "tunnel_id": "tun-1111",
+    "version": 0
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=a.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [],
+   "result_info": {
+    "count": 0,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 0
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [],
+   "result_info": {
+    "count": 0,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 0
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=hub.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [],
+   "result_info": {
+    "count": 0,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 0
+   },
+   "success": true
+  },
+  "POST https://api.cloudflare.com/client/v4/accounts/acc123/access/apps": {
+   "errors": [],
+   "messages": [],
+   "result": {
+    "id": "app-new"
+   },
+   "success": true
+  },
+  "POST https://api.cloudflare.com/client/v4/zones/zone123/dns_records": {
+   "errors": [],
+   "messages": [],
+   "result": {
+    "id": "rec-new"
+   },
+   "success": true
+  },
+  "PUT https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel/tun-1111/configurations": {
+   "errors": [],
+   "messages": [],
+   "result": {
+    "tunnel_id": "tun-1111",
+    "version": 1
+   },
+   "success": true
+  }
+ },
+ "cloudflare-ids": {
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel?name=example&is_deleted=false": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "deleted_at": null,
+     "id": "tun-1111",
+     "name": "example",
+     "remote_config": true,
+     "status": "healthy"
+    }
+   ],
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones?name=example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "id": "zone123",
+     "name": "example.org",
+     "status": "active"
+    }
+   ],
+   "success": true
+  }
+ },
+ "tailscale": {
+  "DELETE https://api.tailscale.com/api/v2/device/dev-4": {},
+  "GET https://api.tailscale.com/api/v2/tailnet/-/devices": {
+   "devices": [
+    {
+     "addresses": [
+      "100.64.0.1",
+      "fd7a:115c:a1e0::1"
+     ],
+     "hostname": "hub-1",
+     "id": "dev-1",
+     "name": "hub-1.tail0000.ts.net",
+     "nodeId": "n1"
+    },
+    {
+     "addresses": [
+      "100.64.0.4",
+      "fd7a:115c:a1e0::4"
+     ],
+     "hostname": "hub-4",
+     "id": "dev-4",
+     "name": "hub-4.tail0000.ts.net",
+     "nodeId": "n4"
+    },
+    {
+     "addresses": [
+      "100.64.0.9"
+     ],
+     "hostname": "laptop",
+     "id": "dev-9",
+     "name": "laptop.tail0000.ts.net",
+     "nodeId": "n9"
+    }
+   ]
+  },
+  "POST https://api.tailscale.com/api/v2/oauth/token": {
+   "access_token": "FAKE-bearer",
+   "expires_in": 3600,
+   "scope": "devices:core",
+   "token_type": "Bearer"
+  }
+ },
+ "vultr-plans": {
+  "GET https://api.vultr.com/v2/plans?per_page=500": {
+   "meta": {
+    "links": {
+     "next": "",
+     "prev": ""
+    },
+    "total": 2
+   },
+   "plans": [
+    {
+     "disk": 25,
+     "id": "vc2-1c-1gb",
+     "locations": [
+      "nrt",
+      "ord"
+     ],
+     "monthly_cost": 5,
+     "ram": 1024,
+     "type": "vc2",
+     "vcpu_count": 1
+    },
+    {
+     "disk": 80,
+     "id": "vc2-2c-4gb",
+     "locations": [
+      "fra"
+     ],
+     "monthly_cost": 20,
+     "ram": 4096,
+     "type": "vc2",
+     "vcpu_count": 2
+    }
+   ]
+  }
+ }
+}

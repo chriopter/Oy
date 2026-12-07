@@ -56,7 +56,7 @@ every step with `sudo -n`.
 
 | Phase | On | What |
 |---|---|---|
-| base | new | packages, user `yo`, SSH by key only and with post-quantum hybrid key exchange only (ML-KEM, else sntrup761: what the node's OpenSSH knows; `sshd -t` before the reload, which keeps open sessions; your own `ssh` needs OpenSSH 9.0 or later), ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin with a reboot time per node (staggered 20 min, so two nodes never reboot together) |
+| base | new | packages, user `yo`, SSH by key only and with post-quantum hybrid key exchange only (ML-KEM, else sntrup761: what the node's OpenSSH knows; `sshd -t` before the reload, which keeps open sessions; your own `ssh` needs OpenSSH 9.0 or later), ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin, never an automatic reboot (`oy-deploy reboot`, below) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
 | node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, the other nodes as seeds and `redundancy`, the tables of [`murmur.toml`](murmur.toml) with the operator's parity), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
 | join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
@@ -82,10 +82,59 @@ Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 | stage 2 | the pinned binary (checksum checked again on the node), `hub.toml` and the mesh's tables from the source node, `oy.socket` + `oy.service`, keys, `oy.env` and credentials from the source node (through memory), the operator-signed join, **the role checked** (a learner that came up a voter fails here, before any traffic), sync, media, backups |
 | ingress | the ports of the tunnel's other routes (`forward`) passed to `forward_to` over the mesh network (there: a socket on its mesh address that admits the ingress nodes only, `IPAddressAllow`), cloudflared and its token (root only), `oy-ingress-check` (hub answers, member, lag ≤ `max_lag`), the connector started only once the check passes, and `oy-ingress-watch.timer` (every 15 s: healthy → connector on; three failed checks → off, out of rotation) |
 | final check | member, role, lag, the hub under the tunnel's hostname, the forwarded ports, the connector's connections, the backup timer |
+| cloudflare | with `[cloudflare]`: the tunnel's routes, DNS and Access as the config says (below) |
 
 Every step is idempotent: run the same command again after fixing a failure. `remove NAME` is the reverse: out of
-rotation, `oy remove` on a member, the hub off, the source's forwarding for it gone, the server deleted at the provider
-(`--keep-server` to keep it).
+rotation, `oy remove` on a member, the hub off, the source's forwarding for it gone, with `[cloudflare]` its
+connector's connections cleaned up at Cloudflare, the server deleted at the provider (`--keep-server` to keep it), then
+its device deleted from the tailnet (only with the server: an adopted or kept server keeps its device). Whatever fails
+of these is named at the end ("left: …"); the same `remove` again finishes it. `rotate NAME on|off` runs the
+Cloudflare sync too, and `off` cleans up the connector's connections there.
+
+### Cloudflare and Tailscale through their APIs
+
+`[cloudflare]` in the network config makes Cloudflare's side of the tunnel the config's (`cloudflare.py`): the
+remotely managed tunnel's routes (each `routes` entry an ingress rule to `127.0.0.1:PORT`, in order; `keepalive`
+seconds as the origin's keep-alive timeout; the catch-all kept as it is, else a 404; any other origin setting a rule
+has at Cloudflare kept), a proxied `CNAME` to the tunnel per hostname, and per route with `access = true` an Access
+app: one allow policy for `[cloudflare.access] emails` ("Only me"), sessions of `session` (24 h). Every run reads the
+state and writes only what differs; a route that is not in the config is taken out. `--dry-run` reads the same and
+prints the writes (method, URL, body) without making them. `add`, `remove` and `rotate` run it; `oy-deploy cloudflare
+[--dry-run]` alone.
+
+```toml
+[cloudflare]
+account = "ACCOUNT_ID"           # the account's id
+zone = "example.org"             # every hostname is in it
+tunnel = "example"               # the tunnel's name
+token_command = ["op", "read", "op://Vault/Cloudflare oy-deploy/credential"]   # else $OY_DEPLOY_CLOUDFLARE_TOKEN
+access = { emails = ["me@example.org"], session = "24h" }
+routes = [
+  { hostname = "hub.example.org", port = 8080, keepalive = 86400 },
+  { hostname = "example.org", path = '^/\.well-known/(apple-app-site-association|assetlinks\.json)$', port = 8080 },
+  { hostname = "admin.example.org", port = 8081, access = true },
+]
+```
+
+The Cloudflare token: an API token with Account › Cloudflare Tunnel › Edit, Account › Access: Apps and Policies ›
+Edit, Zone › Zone › Read and Zone › DNS › Edit (that zone only), from `$OY_DEPLOY_CLOUDFLARE_TOKEN` or
+`token_command`. Cloudflare scopes tunnels by account, not one by one: oy-deploy itself only ever touches the tunnel
+named in the config, the DNS records of its routes' hostnames and their Access apps. Tailscale, for `remove`: an OAuth
+client (scope `devices:core`, read and write), its id and secret from `tailscale_oauth_command` (one command that
+prints both, e.g. `["op", "item", "get", "ITEM", "--vault", "VAULT", "--fields", "username,credential",
+"--reveal"]`: one password manager read) or `$OY_DEPLOY_TS_OAUTH_CLIENT_ID` and `$OY_DEPLOY_TS_OAUTH_CLIENT_SECRET`,
+exchanged for a token of an hour at each use (nothing that expires is kept); `tailnet` (default `-`, the client's
+own). Without it `remove` leaves the device and says so. All of them are read into memory when needed and go to their
+API only; never in a repo.
+
+Never taken over: a DNS name that holds another record (an `A`, say) or a `CNAME` to anything but this tunnel, and an
+Access app that covers more than its hostname (other domains or destinations), or a path's own app beside the one for
+all of it (a public path); the run stops there and names it. An app that is there is made exactly the configured one:
+the whole hostname, one allow policy, the session's length (the policy's too). A protected hostname gets its Access app
+before its route and DNS (a failure there stops the rest). A leaving node's
+connector is cleaned up by its id only, read from the node's journal before it stops; without it, a connector still
+connected from the node's addresses is left for the operator (it may be another node's behind the same address).
+`remove` deletes the server only once that is done, so a re-run can still find it.
 
 **A learner stays a learner.** The node's `role` is signed into its join authorization (`oy authorize --role`) and
 Murmur keeps it in the member record: a `learner` never gets a voter seat (not among the first members, not when a
@@ -162,6 +211,17 @@ than one node, a binary built with another Murmur refused (that update stops eve
 binary kept as `BIN.prev`; the new one swapped in; restart; wait until healthy and caught up.
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
+
+### reboot
+
+Nodes never reboot by themselves: unattended-upgrades installs every origin's updates daily and leaves the reboot
+to `oy-deploy reboot [NODE ...] [--force] [--dry-run]`. First every named node (default all) gets that setting
+(idempotent: a node set up with fixed reboot times loses them here), and the mesh must be healthy: every node reachable,
+its hub healthy, lag 0. Then one node at a time, the followers first and the leader last: only a node that asks for a
+reboot (`/var/run/reboot-required`; `--force`: each), refused unless the mesh is safe to update now (as `update`),
+leadership handed over if it leads, the reboot, back with another boot id, healthy and caught up, and the whole mesh
+healthy again before the next. A server that runs nodes of several services (live and dev): reboot it with the one
+that matters; the others ride it out as a restart (their leader elects).
 
 Linking a device across a rolling update from a release that kept links in each node's memory (v0.3.0 and before) to
 one that keeps them in the mesh: until every node runs the new release, a link goes through only when its three
@@ -471,7 +531,10 @@ oy-deploy restore --backup DIR --ssh root@NEW --id hub-N --zone eu --binary targ
 
 ### status
 
-Per node: ping from here, reachable over SSH, hub healthy (HTTP), Raft role, lag, sync progress. Exit status 1
+Per node: ping from here, reachable over SSH, hub healthy (HTTP), Raft role, lag, sync progress, the oy it runs
+(`oy --version`: release and commit), on an ingress node its rotation (`on`: the connector runs; `off`: the
+operator's `rotate NAME off`; `down`: stopped by the health watch, or not started yet), and a provider's server's
+monthly price (Vultr's public plan list: one call per run, no token, nothing cached), with the total. Exit status 1
 if any node is unreachable or down. `--json` for scripts, `--watch` for the TUI.
 
 ### What the hub must provide
