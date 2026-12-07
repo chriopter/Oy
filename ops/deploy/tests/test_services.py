@@ -404,7 +404,7 @@ def test_services_push_dry_run_goes_node_by_node(tmp_path, monkeypatch, capsys):
     cfg, _ = setup_services(tmp_path, monkeypatch, SERVICES + EXECUTOR)
     assert cli.main(["--config", cfg, "services", "push", "--plain", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    first, second = out.index("services executor (checksum checked on the node) -- hub-1"), out.index("-- hub-2")
+    first, second = out.index("services executor (checksum checked on the node) -- hub-1"), out.index("-- hub-6")
     assert first < second and out.count("# [node] service pins --") == 2
     assert out.count("(downloaded here, sha256") == 2 and "hub.toml" not in out
     plain, _ = setup_services(tmp_path / "plain", monkeypatch, "")
