@@ -111,6 +111,16 @@ CREATE TABLE IF NOT EXISTS grp_change (
     revision INTEGER NOT NULL,
     digest BLOB NOT NULL
 ) WITHOUT ROWID;
+-- New accounts per address and UTC day, mesh-wide (`Db::accounts_from`): never the address, only a bucket of it
+-- (16 bits of a hash with the day and app: each bucket stands for some 65 000 IPv4 addresses, other ones each day).
+-- One write per registration; the days before yesterday deleted with it.
+CREATE TABLE IF NOT EXISTS account_ip_day (
+    app TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    bucket INTEGER NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (app, day, bucket)
+) WITHOUT ROWID;
 -- Each node's apps ([apps.*] of its oy.toml) and their digest, written at its start and at every reload: a node that
 -- does not know an app another serves answers its requests "later", and `oy status` shows nodes that differ.
 CREATE TABLE IF NOT EXISTS node_app (

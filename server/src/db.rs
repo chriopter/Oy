@@ -3079,6 +3079,56 @@ impl Db {
         row(&self.conn(), "SELECT app FROM account WHERE id = ?1", [user], |r| r.get(0))
     }
 
+    /// The bucket of an address for `app` on UTC `day` (`account_ip_day`): 16 bits of a hash, never the address.
+    pub fn account_ip_bucket(app: &str, day: u64, ip: &std::net::IpAddr) -> i64 {
+        let hash = oyip::sha256(format!("oy accounts per address\0{app}\0{day}\0{ip}").as_bytes());
+        i64::from(u16::from_be_bytes([hash[0], hash[1]]))
+    }
+
+    /// New accounts from `ip`'s bucket for `app` today, as this node's copy of the mesh has it; none without Murmur
+    /// (the hub's own in-memory count is all of it then).
+    pub fn accounts_from(&self, app: &str, ip: &std::net::IpAddr, now: u64) -> rusqlite::Result<u64> {
+        if self.murm.is_none() {
+            return Ok(0);
+        }
+        let day = now / DAY_MS;
+        let n: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT n FROM account_ip_day WHERE app = ?1 AND day = ?2 AND bucket = ?3",
+                params![app, day as i64, Self::account_ip_bucket(app, day, ip)],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(n.unwrap_or(0).max(0) as u64)
+    }
+
+    /// One more new account from `ip`'s bucket today, mesh-wide (a synced write, never waited for: a registration's
+    /// rate is low); the days before yesterday go with it.
+    pub fn count_account_from(&self, app: &str, ip: &std::net::IpAddr, now: u64) {
+        let Some(m) = &self.murm else { return };
+        let day = now / DAY_MS;
+        let bucket = Self::account_ip_bucket(app, day, ip);
+        let add = (
+            "INSERT INTO account_ip_day(app, day, bucket, n) VALUES (?1, ?2, ?3, 1)
+             ON CONFLICT(app, day, bucket) DO UPDATE SET n = n + 1",
+            vec![
+                murmur::Value::Text(app.to_owned()),
+                murmur::Value::Integer(day as i64),
+                murmur::Value::Integer(bucket),
+            ],
+        );
+        let old = ("DELETE FROM account_ip_day WHERE day < ?1", vec![murmur::Value::Integer(day as i64 - 1)]);
+        let node = m.handle.clone();
+        m.spawn(async move {
+            for (sql, args) in [add, old] {
+                if let Err(error) = node.execute_synced(sql, &args).await {
+                    eprintln!("oy: new accounts per address: {error}");
+                }
+            }
+        });
+    }
+
     /// This node's apps and their digest, for the other nodes (`app_known_in_mesh`) and `oy status`. With Murmur only.
     pub fn note_apps(&self, names: &[&str], digest: &str) -> rusqlite::Result<()> {
         let Some(m) = &self.murm else { return Ok(()) };

@@ -43,6 +43,8 @@ struct MurmCluster {
     fetch_fast: bool,
     /// hub-2 as a node of a release before that fetches from the home only (`YO_TEST_OLD_FETCH`).
     old_fetch: bool,
+    /// `[limits] accounts_per_ip_per_day` in every hub's config (the others unlimited).
+    accounts_per_ip: Option<u32>,
 }
 
 impl Drop for MurmCluster {
@@ -105,13 +107,26 @@ impl MurmCluster {
 
     /// `start` with `fetch_fast`.
     async fn start_fetch_fast() -> Self {
-        Self::start_inner(false, false, false, None, false, true, false).await
+        Self::start_inner(false, false, false, None, false, true, false, None).await
     }
 
     async fn start_full(add_devices: bool, attest: bool, counting: bool, quiet: Option<usize>, vault: bool) -> Self {
-        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false).await
+        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false, None).await
     }
 
+    /// `start` with every hub's `[limits] accounts_per_ip_per_day`.
+    async fn start_limited(
+        add_devices: bool,
+        attest: bool,
+        counting: bool,
+        quiet: Option<usize>,
+        vault: bool,
+        accounts_per_ip: Option<u32>,
+    ) -> Self {
+        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false, accounts_per_ip).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn start_inner(
         add_devices: bool,
         attest: bool,
@@ -120,6 +135,7 @@ impl MurmCluster {
         vault: bool,
         fetch_fast: bool,
         old_fetch: bool,
+        accounts_per_ip: Option<u32>,
     ) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
@@ -142,6 +158,7 @@ impl MurmCluster {
             vault,
             fetch_fast,
             old_fetch,
+            accounts_per_ip,
         };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
@@ -230,8 +247,11 @@ impl MurmCluster {
         let hub_config = config_dir.join("hub.toml");
         let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
         let diag = if self.counting { "[diag]\nenabled = true\n" } else { "" };
-        let config =
-            format!("listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}");
+        let limits =
+            self.accounts_per_ip.map_or(String::new(), |n| format!("[limits]\naccounts_per_ip_per_day = {n}\n"));
+        let config = format!(
+            "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}"
+        );
         fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
             .env("LISTEN_PID", std::process::id().to_string())
@@ -2922,7 +2942,7 @@ async fn the_fetch_node_follows_the_device_and_a_flapping_one_writes_little() {
 /// `a_device_fetches_where_it_is_and_its_yos_come_there`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yo_keeps_its_home_copy_while_a_node_of_a_release_before_is_in_the_mesh() {
-    let cluster = MurmCluster::start_inner(false, false, false, None, false, false, true).await;
+    let cluster = MurmCluster::start_inner(false, false, false, None, false, false, true, None).await;
     let phone = Phone::register_with_prekeys(&cluster.urls[0], "hal", [82; 16], 1).await;
     let device = hex(&phone.device);
     wait_for("the account on hub-1", Duration::from_secs(10), || fetches_at(&cluster, 1, &phone) == "hub-0").await;
@@ -2934,4 +2954,29 @@ async fn a_yo_keeps_its_home_copy_while_a_node_of_a_release_before_is_in_the_mes
         (copies(0), copies(1), copies(2)) == (1, 1, 1)
     })
     .await;
+}
+
+/// New accounts per address count mesh-wide (`account_ip_day`): with 2 a day, two at two hubs leave none at a third,
+/// whose own count in memory is still 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_accounts_per_address_count_across_the_mesh() {
+    let cluster = MurmCluster::start_limited(false, false, false, None, false, Some(2)).await;
+    let register = async |i: usize, n: u8| {
+        let (account, auth) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
+        let device_key = public(&KeyPair::generate(&mut rand::rng()));
+        let body = build_register_body(&account, &auth, [90 + n; 16], device_key, &format!("limit{n}"), prekeys());
+        let url = format!("{}{}", cluster.urls[i], api::REGISTER);
+        reqwest::Client::new().post(url).body(body).send().await.unwrap().status().as_u16()
+    };
+    assert_eq!(register(0, 1).await, 200);
+    assert_eq!(register(1, 2).await, 200);
+    wait_for("both counted on hub-2", Duration::from_secs(10), || {
+        cluster
+            .db(2, "app")
+            .query_row("SELECT coalesce(sum(n), 0) FROM account_ip_day", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+            == 2
+    })
+    .await;
+    assert_eq!(register(2, 3).await, 429, "the address's third account today, at a hub it never used");
 }

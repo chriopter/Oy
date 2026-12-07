@@ -83,7 +83,7 @@ impl Default for Limits {
         Limits {
             expensive_per_ip_hour: 1200,
             accounts_per_ip_per_day: 10,
-            anonymous_per_ip_minute: 1000,
+            anonymous_per_ip_minute: 3000,
             signed_per_device_minute: 1200,
             lookup_per_device_day: 5000,
             max_pending_per_device: 5000,

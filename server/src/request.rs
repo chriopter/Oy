@@ -448,11 +448,19 @@ impl Hub {
         headers: &HeaderMap,
     ) -> Res<()> {
         let per = app.config.limits.accounts_per_ip_per_day;
-        if self.limit_ip(Some(app.name()), "account", peer, headers, per, DAY) {
-            Ok(())
-        } else {
-            Err(refuse(StatusCode::TOO_MANY_REQUESTS))
+        if !self.limit_ip(Some(app.name()), "account", peer, headers, per, DAY) {
+            return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
         }
+        // Mesh-wide too (`account_ip_day`): an address's new accounts at every node today, by its bucket.
+        if self.own_service(peer, headers) {
+            return Ok(());
+        }
+        let (ip, now) = (self.ip(peer, headers), crate::now_ms());
+        if self.db.accounts_from(app.name(), &ip, now)? >= u64::from(per) {
+            return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
+        }
+        self.db.count_account_from(app.name(), &ip, now);
+        Ok(())
     }
 
     /// An expensive request by address and the app it names (a registration, a failed backup fetch): `429`.

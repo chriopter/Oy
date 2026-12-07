@@ -533,33 +533,33 @@ struct { uint8 platform; opaque token<V>; } Push;        // 0 none, 1 APNs, 2 AP
 
 Status: `404` unknown · `409` devices changed or name/locator/blob id taken · `410` device replaced or account gone · `429` limit named in the body · `507` no room.
 
-**Limits.** The hub keeps in-memory rates that refill evenly; fetching is never capped. IPv6 counts per /64; behind Cloudflare the IP is `CF-Connecting-IP`. The hub MUST be reachable only through the proxy (an outbound tunnel, nothing inbound), else that header is forgeable. Loopback, operator bots and own services are exempt.
+**Limits.** The hub keeps rates that refill evenly; fetching is never capped. IPv6 counts per /64; behind Cloudflare the IP is `CF-Connecting-IP`. The hub MUST be reachable only through the proxy (an outbound tunnel, nothing inbound), else that header is forgeable. Loopback, operator bots and own services are exempt. Defaults are Oy's `Limits::default`; an operator sets each per app (`[apps.NAME.limits]`, the server's `[limits]`). The rates are each node's, in memory, but for new accounts per IP, which count mesh-wide.
 
 | Limit | Default | Over it |
 |---|---|---|
-| expensive, per IP | 10/h: registrations + failed backup fetches (`YO_EXPENSIVE_PER_IP_HOUR`) | `429` |
-| deliveries, per IP | 1000/min and 64 MiB/h, every inbox delivery | `429 ip`, `429 bytes` |
-| signed, per device | 1200/min, every signed request | `429 device` |
-| `🔐 prekeys`, per device | 50/day, lookups handing out `🔐 prekeys` | `429` |
-| lookups, per device | 1000/day, identity lookups | `429` |
-| OHTTP, per IP | 3000/min, body 1 MiB | `429 ip`, `413` |
-| name checks, per IP | 60/min | `429` |
-| storage, per user | 120 writes/h | `429` |
-| blobs, per IP | 120 PUT/min, 600 GET + DELETE/min | `429` |
-| groups | 100 new/user/day, 200/IP/day; 120 anonymous calls/IP/min; 2000 credentials/IP/h | `429` |
-| inbox, per recipient | 5000 waiting per device; 50 MiB burst + 50 MiB/h (`YO_RECIPIENT_BYTES_*`) | `507`; `429 recipient` |
-| request, sender → recipient | 10, +1/h | `429 pair 3600` |
-| request, new recipients per sender | 20, +1/h | `429 new` |
-| request, to one recipient | 1000, +1000/day | `429 recipient` |
-| body | 65 KiB, delivery 257 KiB (+1 KiB → `413` at once); blob 10 MiB; within 20 s, request 60 s | `413`, `408` |
-| bodies in flight | 512, 64 per IP (blobs excluded) | `503` |
+| new accounts, per IP | 10/day (`accounts_per_ip_per_day`), mesh-wide | `429` |
+| expensive, per IP | 1200/h: registrations + failed backup and door fetches (`expensive_per_ip_hour`) | `429` |
+| anonymous, per IP | 3000/min: every unsigned request, sealed deliveries included (`anonymous_per_ip_minute`) | `429 ip` |
+| OHTTP, per IP | 3000/min before unwrapping (`ohttp_per_ip_minute`), body 1 MiB | `429 ip`, `413` |
+| signed, per device | 1200/min, every signed request (`signed_per_device_minute`) | `429 device` |
+| `🔐 prekeys`, per device | 5000/day, lookups handing out `🔐 prekeys` (`lookup_per_device_day`) | `429` |
+| attestation, per device | 20/h | `429` |
+| inbox, per recipient | 5000 waiting per device (`max_pending_per_device`); 50 MiB burst + 50 MiB/h from contacts (`recipient_bytes_*`) | `507`; `429 recipient` |
+| request, sender → recipient | 10, +1/h (`requests_per_pair`) | `429 pair 3600` |
+| request, new recipients per sender | 20, +1/h (`request_recipients_per_sender`) | `429 new` |
+| request, to one recipient | 1000, +1000/day (`requests_per_recipient`) | `429 recipient` |
+| body | 65 KiB, delivery 257 KiB (+1 KiB → `413` at once); blob 10 MiB; within 20 s, request 60 s, upload 300 s | `413`, `408` |
+| bodies in flight | 512, 64 per IP (`reading_per_ip`; blobs excluded) | `503` |
 | `🔐 prekeys` | 2 KiB each, 32 one-time per kind per upload, 64 kept | `400`; `413` over 32 |
-| inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device; kept 30 days | `413` over 1000 ids |
+| inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
 | push token / storage | 512 B / 60 KiB | `400` / `413` |
-| blob | 1–64 fetches (320 with added devices), GETs fetches + 3, ≤ 30 days | `400` bad count; `404` used up |
-| blobs per user | 2000 and 2 GiB/day, 1 GiB waiting, 4 uploads (256 total) | `429` |
-| group | 20 accounts, title ≤ 256 B sealed | `400` |
-| disk | < 1 GiB free: deliveries and new groups | `507` |
+| blob | 1–64 fetches (320 with added devices), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
+| blobs per user | 2000 and 2 GiB/day (`blobs_per_user_day`, `blob_bytes_per_user_day`), 1 GiB waiting (`blob_bytes_stored_per_user`), 4 uploads at once (256 per node) | `429` |
+| group | 20 accounts (`group_size`), title ≤ 256 B sealed | `400` |
+| open attestation challenges / device links | 8192 / 10 000 per app | `429` / `503` |
+| disk | < 1 GiB free (`db_min_free_bytes`): deliveries and new groups | `507` |
+
+New accounts per IP count mesh-wide: each registration adds one to a synced count per UTC day of a 16-bit bucket of its address (a hash with the app and day; never the address, each bucket some 65 000 IPv4 addresses), checked against this node's copy, so a few registrations at once can pass before the others' arrive. Every other rate is a node's own: Cloudflare sends an address to the nodes near it, so one address mostly meets one node; at worst it gets the limit at each node it reaches, and a restart resets a node's counts. Sharing them would cost a write through the leader per request (or a periodic exchange of counts); for the anonymous rate, at 3000/min, that is not worth it.
 
 Request refusals carry `Retry-After` and hold only that recipient. Successful backup fetches are free. On `429` clients SHOULD pause work sharing the limit for the stated seconds (default 5 s, lookup 60 s) and retry envelopes in 1–30 s. A full queue returns `503`.
 ### 4.2 Accounts
