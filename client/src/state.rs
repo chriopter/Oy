@@ -471,6 +471,13 @@ pub struct State<C> {
     /// The backup v3 record is still to go at the hub (after the migration, spec 2.6).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backup_v3_due: bool,
+    /// The vault migration this device began, saved before its first write (`migrate_to_vault`): taken up after an
+    /// interrupted start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_migrating: Option<crate::migrations::backup_v3_to_vault::Migrating>,
+    /// The keychain door's secret from the migration, until the app says it saved it (`keychain_door_saved`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_door_due: Option<[u8; 32]>,
 }
 
 fn is_zero<T: PartialEq + Default>(n: &T) -> bool {
@@ -498,6 +505,7 @@ impl<C> Drop for State<C> {
         self.legacy_storage_key.zeroize();
         self.mailbox_seed.zeroize();
         self.hub_password.zeroize();
+        self.keychain_door_due.zeroize();
     }
 }
 
