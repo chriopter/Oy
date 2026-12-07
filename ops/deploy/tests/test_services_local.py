@@ -28,7 +28,9 @@ def binary(var: str, name: str) -> str | None:
 
 OY, CLIENT = binary("OY_BIN", "oy"), binary("OY_CLIENT_BIN", "oy-client")
 COMMIT = "abcdef1234567890"
-PIN = f'[services.bot]\napp = "demo"\nprogram = "bin/oy-client"\nargs = [["serve"]]\ncommit = "{COMMIT[:7]}"\n'
+# The pins file as oy-deploy writes it (spec 4.5): one service, its folder, how every service starts.
+PINS = (f'app = "demo"\ncommit = "{COMMIT[:7]}"\nservices = {{ bot = "bin" }}\n'
+        '[process.main]\nprogram = "{dir}/oy-client"\nargv = ["serve"]\n')
 EPOCH_50US = 1_767_225_600 * 20_000
 
 
@@ -119,13 +121,13 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         (checkout / "COMMIT").write_text(COMMIT + "\n")
         shutil.copy2(CLIENT, checkout / "bin" / "oy-client")  # inside the checkout: Oy refuses a link out of it
         for i in (1, 2, 3):
-            (m.local.dir(m.node(i)) / "bot.oy-service.toml").write_text(PIN)
+            (m.local.dir(m.node(i)) / "services.toml").write_text(PINS)
         # The first instance's account, made by hand on hub-1; the others link themselves.
         first = m.local.dir(m.node(1)) / "services" / "bot" / "client"
         m.client("--state", first, "--node", 1, "register", "bot")
         m.local.down(purge=False)
         m.local.up()  # pins are read at start
-        assert "ok: bot added" in m.oy(1, "service", "add", "bot", "demo", "serve")
+        assert "ok: bot added" in m.oy(1, "service", "add", "bot", "demo")
 
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:

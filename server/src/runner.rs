@@ -22,8 +22,6 @@ const STOP_GRACE: Duration = Duration::from_secs(10);
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MOST: Duration = Duration::from_secs(300);
 const UP_RESETS: Duration = Duration::from_secs(600);
-const MEMORY_DEFAULT: &str = "256M";
-const TASKS_DEFAULT: &str = "128";
 
 pub const USAGE: &str = "usage: oy service-runner --node NODE --pins DIR --checkout DIR --state DIR --runtime DIR \
      [--mode system|user]";
@@ -159,40 +157,8 @@ pub fn read_env(path: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// A limit of a pin's properties for a process's cgroup: `MemoryMax=128M` → `memory.max` 134217728 …
-pub fn limits(properties: &[String]) -> Vec<(&'static str, String)> {
-    let get = |key: &str| properties.iter().rev().find_map(|p| p.strip_prefix(key).and_then(|v| v.strip_prefix('=')));
-    let bytes = |text: &str| -> Option<String> {
-        let text = text.trim();
-        if text == "infinity" {
-            return Some("max".into());
-        }
-        let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
-        let n: u64 = number.parse().ok()?;
-        let factor = match unit {
-            "" => 1,
-            "K" => 1 << 10,
-            "M" => 1 << 20,
-            "G" => 1 << 30,
-            _ => return None,
-        };
-        Some((n * factor).to_string())
-    };
-    let mut out = vec![
-        (
-            "memory.max",
-            bytes(get("MemoryMax").unwrap_or(MEMORY_DEFAULT)).unwrap_or_else(|| bytes(MEMORY_DEFAULT).unwrap()),
-        ),
-        ("pids.max", get("TasksMax").filter(|t| t.parse::<u64>().is_ok()).unwrap_or(TASKS_DEFAULT).to_owned()),
-    ];
-    if let Some(swap) = get("MemorySwapMax").and_then(bytes) {
-        out.push(("memory.swap.max", swap));
-    }
-    if let Some(percent) = get("CPUQuota").and_then(|q| q.strip_suffix('%')).and_then(|p| p.parse::<u64>().ok()) {
-        out.push(("cpu.max", format!("{} 100000", percent * 1000)));
-    }
-    out
-}
+/// Every process's limits, the same for all (spec 4.5): its cgroup's memory, no swap, its tasks.
+pub const LIMITS: [(&str, &str); 3] = [("memory.max", "268435456"), ("memory.swap.max", "0"), ("pids.max", "128")];
 
 impl Runner {
     fn turn(&mut self) {
@@ -260,9 +226,6 @@ impl Runner {
         generation: &str,
     ) -> Result<(String, Vec<Planned>), String> {
         let pin = pin.ok_or("not pinned on this node")?;
-        if pin.isolate {
-            return Err("isolated: a unit of its own, not the runner's".into());
-        }
         if !args.is_empty() && !pin.args.iter().any(|a| a == args) {
             return Err("its arguments are not among the pin's".into());
         }
@@ -380,8 +343,8 @@ fn start(name: &str, proc: &mut Proc, place: &UnitPlace, cgroup: Option<&Path>) 
         Some(dir) => {
             let cg = dir.join(format!("{name}_{}", p.name));
             let _ = std::fs::create_dir(&cg);
-            for (file, value) in limits(&p.process.properties) {
-                if let Err(error) = std::fs::write(cg.join(file), &value) {
+            for (file, value) in LIMITS {
+                if let Err(error) = std::fs::write(cg.join(file), value) {
                     eprintln!("oy-runner: {name}/{}: {file} {value}: {error}", p.name);
                 }
             }
@@ -555,15 +518,9 @@ mod tests {
     }
 
     #[test]
-    fn a_pin_s_properties_become_its_cgroup_s_limits() {
-        let props =
-            ["MemoryMax=128M", "TasksMax=32", "CPUQuota=20%", "MemorySwapMax=0", "PrivateIPC=yes"].map(str::to_owned);
-        let got: BTreeMap<_, _> = limits(&props).into_iter().collect();
-        assert_eq!(got["memory.max"], (128u64 << 20).to_string());
-        assert_eq!(got["pids.max"], "32");
-        assert_eq!(got["cpu.max"], "20000 100000");
-        assert_eq!(got["memory.swap.max"], "0");
-        let none: BTreeMap<_, _> = limits(&[]).into_iter().collect();
-        assert_eq!((none["memory.max"].as_str(), none["pids.max"].as_str()), ("268435456", "128"));
+    fn every_process_has_the_same_limits() {
+        let got: BTreeMap<_, _> = LIMITS.into_iter().collect();
+        assert_eq!((got["memory.max"], got["pids.max"], got["memory.swap.max"]), ("268435456", "128", "0"));
+        assert_eq!(got["memory.max"], (256u64 << 20).to_string());
     }
 }

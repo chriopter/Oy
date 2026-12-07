@@ -223,8 +223,8 @@ pub struct HubConfigFile {
     /// The apps this network serves, by name (`[apps.yo]`, `[apps.todo]`): each with accounts of its own, told apart
     /// by this alone. None: one app, `yo`, from the sections above and the environment, as before apps.
     pub apps: std::collections::BTreeMap<String, AppSection>,
-    /// The services this node's operator lets run (spec 4.5), as `[services.NAME]` here or in a
-    /// `NAME.oy-service.toml` beside this file.
+    /// The services this node's operator lets run (spec 4.5), as `[services.NAME]` here or in `services.toml` of the
+    /// pins directory.
     pub services: std::collections::BTreeMap<String, crate::services::Pin>,
     /// The services repository's checkout, with its `COMMIT` file.
     pub service_checkout: Option<PathBuf>,

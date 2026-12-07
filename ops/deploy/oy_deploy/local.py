@@ -100,7 +100,7 @@ def runtime(root: Path, node_id: str) -> Path:
 def oy_toml(http_port: int, runtime_dir: Path | None = None) -> str:
     """The node's hub: its port, the app (several devices per account, as services need), and where services run from
     (Oy spec 4.5): the checkout `services` of the local directory, each instance's state in the node's `services`. A
-    service runs on a node once a `NAME.oy-service.toml` pins it in the node's directory."""
+    service runs on a node once `services.toml` in the node's directory pins it."""
     out = (f'listen = "127.0.0.1:{http_port}"\nservice_checkout = "../services"\nservice_state = "services"\n'
            f'service_sandbox = "{sandbox()}"\n')
     if runtime_dir:

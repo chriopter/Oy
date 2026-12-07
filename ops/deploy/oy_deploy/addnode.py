@@ -92,7 +92,7 @@ class Add:
                "tailnet: " + ("yes" + (f", tags {s.tailscale_tags}" if s.tailscale_tags else "") if s.tailscale else "no (public mesh addresses)"),
                f"backups: {'to ' + s.backup.remote if s.backup else 'none'}"]
         if s.services:
-            names = ", ".join(p.name for p in s.services.loaded) or "none"
+            names = ", ".join(s.services.services) or "none"
             out.append(f"services: {names} ({s.services.head[:7]})")
         if n.ingress and s.ingress:
             ig = s.ingress

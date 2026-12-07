@@ -211,8 +211,8 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
     Ok((config, listen, path))
 }
 
-/// The services this node may run (spec 4.5): `[services.NAME]` of the file and every `NAME.oy-service.toml` beside
-/// it; the checkout and the state directory relative to the file (`YO_SERVICE_STATE` for the state too).
+/// The services this node may run (spec 4.5): `[services.NAME]` of the file and those of `services.toml` in the pins
+/// directory; the checkout and the state directory relative to the file (`YO_SERVICE_STATE` for the state too).
 fn service_config(
     file: Option<&oy_hub::config::HubConfigFile>,
     base: &std::path::Path,
