@@ -323,7 +323,7 @@ impl<C: AppContent> Client<C> {
             self.check_contents(&state, &contents)?;
             // A recovery key a device of an older build kept in the vault (and so on every device): never taken into
             // this device's state, and out of the vault with a write below (issue #20, K1).
-            legacy_recovery_key = contents.recovery_key.take().is_some();
+            legacy_recovery_key = drop_legacy_recovery_key(&mut contents, &user);
             let changed =
                 self.state.vault.as_ref().is_none_or(|held| held.key != *key || held.serial != state.vault.serial);
             if changed {
@@ -729,7 +729,7 @@ impl<C: AppContent> Client<C> {
         // Before registering: a vault that says the old path is off makes this new device enforce it from the start.
         client.latch_enforced(&contents);
         // A recovery key kept in the vault by an older build: not kept here; the write after the registration drops it.
-        contents.recovery_key = None;
+        drop_legacy_recovery_key(&mut contents, &opened.user_id);
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting: Vec::new() });
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
@@ -1093,20 +1093,9 @@ impl<C: AppContent> Client<C> {
             for note in contents.doors.iter_mut().filter(|n| change.confirm.contains(&n.kind)) {
                 note.confirmed = true;
             }
-            // A vault of before the door bindings that still kept the recovery key: its door bound with it now, the one
-            // chance (issue #20, K3a).
-            if let Some(pool) = contents.recovery_key.as_deref().and_then(oyip::seal::backup::parse_recovery_key) {
-                let door = DoorSecret::recovery_key(&pool);
-                let id = door.id();
-                for note in
-                    contents.doors.iter_mut().filter(|n| n.kind == door.kind && n.id == id && n.binding.is_none())
-                {
-                    note.binding = Some(door.binding(&user, &identity.public()).to_vec());
-                }
-            }
-            // The recovery key older builds kept (kept to show it again) goes: the door's public half is all a new vault
-            // key needs (issue #20, K1).
-            contents.recovery_key = None;
+            // The recovery key older builds kept (kept to show it again) goes, its door bound first: the door's public
+            // half is all a new vault key needs (issue #20, K1).
+            drop_legacy_recovery_key(&mut contents, &user);
             // The old path off, sealed into the vault for good once the storage is under the vault's key too (spec
             // 2.6): every device that opens it takes both over, and no storage under the account key is the account's.
             contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;
@@ -1333,6 +1322,22 @@ pub(crate) fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedR
     let bytes = encode(roster);
     let signature = identity.sign(&seal::roster_to_be_signed(&bytes));
     wire::SignedRoster { roster: bytes.into(), signature: signature.into() }
+}
+
+/// A recovery key an older build kept in the vault (issue #20, K1): out of the contents, its door bound with it first
+/// where the vault is from before the door bindings (K3a; the one chance, as no device keeps the key after). Whether
+/// there was one.
+pub(crate) fn drop_legacy_recovery_key(contents: &mut Contents, user: &UserId) -> bool {
+    let Some(text) = contents.recovery_key.take() else { return false };
+    let seed: Option<[u8; 32]> = contents.identity_seed.as_slice().try_into().ok();
+    if let (Some(pool), Some(seed)) = (oyip::seal::backup::parse_recovery_key(&text), seed) {
+        let door = DoorSecret::recovery_key(&pool);
+        let (id, identity_key) = (door.id(), Identity::from_seed(&seed).public());
+        for note in contents.doors.iter_mut().filter(|n| n.kind == door.kind && n.id == id && n.binding.is_none()) {
+            note.binding = Some(door.binding(user, &identity_key).to_vec());
+        }
+    }
+    true
 }
 
 #[cfg(test)]
