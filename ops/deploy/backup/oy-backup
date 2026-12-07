@@ -44,11 +44,14 @@ as_node() {  # the hub's own user, so the databases' -shm files stay its own
 }
 
 # The result for the admin page's Problems (`oy report`): ok at the end, else the step that failed (a step's name
-# only: never a path or a host). Best effort and bounded (OY_BACKUP_REPORT_TIMEOUT, 30 s): a hub that does not answer,
-# or one from before the command, changes nothing here. The work directory goes either way; the exit status stays.
+# only: never a path or a host). Best effort and bounded (OY_BACKUP_REPORT_TIMEOUT, 30 s, then killed 5 s later; the
+# user switch inside the bound): a hub that does not answer, or one from before the command, changes nothing here. The
+# work directory goes either way; the exit status stays.
 step="the setup check" work=""
 report() {
-  as_node timeout "${OY_BACKUP_REPORT_TIMEOUT:-30}" "$OY_BIN" report "$@" --config "$OY_ETC" >/dev/null 2>&1 || true
+  local as=()
+  if [ -n "$OY_USER" ] && [ "$(id -un)" != "$OY_USER" ]; then as=(runuser -u "$OY_USER" --); fi
+  timeout -k 5 "${OY_BACKUP_REPORT_TIMEOUT:-30}" "${as[@]}" "$OY_BIN" report "$@" --config "$OY_ETC" >/dev/null 2>&1 || true
 }
 finish() {
   local code=$?
@@ -87,10 +90,13 @@ for tool in $tools; do
 done
 
 # One lock per node configuration: two nodes on one server (live and dev in place) back up side by side. Another
-# backup running is no failure (`step` empty: nothing reported).
-step=""
+# backup running is no failure (`step` empty: nothing reported); a lock that cannot be taken otherwise is.
+step="the lock"
 exec 9>"${OY_BACKUP_LOCK:-/run/oy-backup$(printf %s "$OY_ETC" | tr / -).lock}"
-flock -n 9 || { echo "oy-backup: another backup is running" >&2; exit 1; }
+flock -n -E 75 9 || {
+  if [ $? -eq 75 ]; then step="" && echo "oy-backup: another backup is running" >&2; fi
+  exit 1
+}
 step="the start"
 
 node=$(sed -n 's/^id *= *"\(.*\)"/\1/p' "$OY_ETC/murmur.toml" | head -1)

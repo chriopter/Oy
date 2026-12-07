@@ -1,5 +1,6 @@
 """[backup] offsite: each photo once (age-encrypted, by its SHA-256), the databases without photos; photos deleted off
 site some days after they left the node; `backup fetch --offsite` puts a snapshot back together."""
+import fcntl
 import hashlib
 import json
 import os
@@ -236,8 +237,9 @@ def test_each_run_reports_its_result_for_the_admin_page(tmp_path):
 
 @needs_tools
 def test_a_report_never_holds_up_a_backup_and_a_setup_failure_is_reported(tmp_path):
-    """A hub that does not answer: the report gives up (OY_BACKUP_REPORT_TIMEOUT), the backup is done all the same. A
-    run that fails before it starts (no public key to encrypt to) reports that too."""
+    """A hub that does not answer (not even to TERM): the report is killed (OY_BACKUP_REPORT_TIMEOUT, then 5 s), the
+    backup is done all the same. A run that fails before it starts (no public key to encrypt to, a lock that cannot be
+    opened) reports that too; another backup running is no failure and reports nothing."""
     setup(tmp_path)
     template(tmp_path, {13: b"a" * 100})
     calls = tmp_path / "reports.txt"
@@ -245,7 +247,7 @@ def test_a_report_never_holds_up_a_backup_and_a_setup_failure_is_reported(tmp_pa
     etc.mkdir()
     (etc / "murmur.toml").write_text('[node]\nid = "hub-1"\n')
     stub = tmp_path / "oy"
-    stub.write_text(f'#!/bin/bash\nif [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; sleep 30; exit 0; fi\n'
+    stub.write_text(f'#!/bin/bash\nif [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; trap "" TERM; sleep 30; exit 0; fi\n'
                     f'[ "$1 $2" = "backup snapshot" ] || exit 2\ncp -a {tmp_path / "template"} "$3"\necho \'{{}}\'\n')
     stub.chmod(0o755)
     env = {"PATH": os.environ["PATH"], "OY_BIN": str(stub), "OY_ETC": str(etc), "OY_USER": "",
@@ -261,3 +263,13 @@ def test_a_report_never_holds_up_a_backup_and_a_setup_failure_is_reported(tmp_pa
     assert r.returncode == 0, r.stderr
     assert calls.read_text().splitlines() == ["backup ok --config"]
     assert json.loads((tmp_path / "spool" / "last.json").read_text())["name"].startswith("oy-hub-1-")
+    calls.unlink()
+    with open(tmp_path / "lock", "w") as held:  # another backup runs
+        fcntl.flock(held, fcntl.LOCK_EX)
+        r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
+    assert r.returncode == 1 and "another backup is running" in r.stderr
+    assert not calls.exists()
+    env["OY_BACKUP_LOCK"] = str(tmp_path / "no-such-dir" / "lock")
+    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
+    assert r.returncode != 0
+    assert calls.read_text().splitlines() == ["backup fail the lock failed"]
