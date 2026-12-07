@@ -831,6 +831,32 @@ async fn main() {
         }
         _ => {}
     }
+    // A check's result for the admin page's Problems, to the running hub (db/ops.rs): from a node's backup, or from the
+    // operator's machine over SSH (`--node operator`: its local pull, its restore test).
+    if let ["report", name, result, rest @ ..] = words.as_slice() {
+        const USAGE: &str =
+            "usage: oy report backup|offsite|pull|restore-test ok|fail [REASON] [--node NAME] [--config DIR]";
+        let (mut reason, mut node, mut config_arg) = ("", "", None);
+        let mut rest = rest.iter();
+        while let Some(word) = rest.next() {
+            match (*word, rest.clone().next()) {
+                ("--node", Some(value)) => node = value,
+                ("--config", Some(value)) => config_arg = Some(*value),
+                (word, _) if !word.starts_with("--") && reason.is_empty() => {
+                    reason = word;
+                    continue;
+                }
+                _ => return or_exit(Err(USAGE.into())),
+            }
+            rest.next();
+        }
+        let path = or_exit(
+            node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
+        );
+        let command = ["report", name, result, node, reason];
+        println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
+        return;
+    }
     // This node's Murmur key, made on its machine before it joins (its key id is what an authorization names).
     if let ["node-key", args @ ..] = words.as_slice() {
         const USAGE: &str = "usage: oy node-key new|public [--config DIR]";

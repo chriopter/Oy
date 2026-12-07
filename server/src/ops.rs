@@ -42,6 +42,36 @@ pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     serde_json::from_slice::<Result<String, String>>(&reply)?.map_err(io::Error::other)
 }
 
+/// `oy report CHECK ok|fail [REASON] [--node NAME]`: a check's result into the synced `ops_report` (db/ops.rs), for
+/// every node's admin page. `node` empty: this node. The reason is shown as it is: short, printable, no secrets.
+async fn report(
+    hub: &Hub,
+    store: &crate::murmur::Store,
+    name: &str,
+    result: &str,
+    node: &str,
+    reason: &str,
+) -> io::Result<String> {
+    let invalid = |what: &str| io::Error::new(ErrorKind::InvalidInput, what.to_owned());
+    if !crate::db::ops::CHECKS.contains(&name) {
+        return Err(invalid("a check: backup, offsite, pull or restore-test"));
+    }
+    let ok = match result {
+        "ok" => true,
+        "fail" => false,
+        _ => return Err(invalid("a result: ok or fail")),
+    };
+    let node = if node.is_empty() { store.node_id() } else { node };
+    if node.len() > 32 || !node.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(invalid("a node: lower case letters, digits and -, at most 32"));
+    }
+    if reason.len() > crate::db::ops::MOST_REASON || !reason.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Err(invalid("a reason: printable, at most 120 characters"));
+    }
+    hub.db.ops_report(name, node, ok, reason, crate::now_ms()).await.map_err(io::Error::other)?;
+    Ok("ok".into())
+}
+
 /// Adds the rules of a rules file (names.rs) to an app's reserved names; those there already stay. Answers how many
 /// were new.
 async fn import_name_rules(hub: &Hub, path: &str, app: &str) -> io::Result<String> {
@@ -506,6 +536,8 @@ impl Admin {
                 ["reload"] => hub.reload_apps().map_err(io::Error::other),
                 // A rules file into an app's name rules (`oy names import FILE`), read by the hub: the same user.
                 ["names-import", path, app] => import_name_rules(hub, path, app).await,
+                // A check's result for the admin page's Problems (`oy report`): this node's, or `node`'s.
+                ["report", name, result, node, reason] => report(hub, store, name, result, node, reason).await,
                 // An operator's role change (`oy grant --apply`), checked here and at the leader.
                 ["grant", text] => apply_grant(store, text).await,
                 // The services of the mesh (`oy service …`, spec 4.5).

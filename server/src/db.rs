@@ -8,6 +8,7 @@ pub(crate) use inbox::MESSAGE_SCHEMA;
 mod leader;
 mod link;
 mod mesh_stat;
+pub mod ops;
 pub(crate) use inbox::cleared;
 pub use link::LinkPut;
 #[path = "migrations/mod.rs"]

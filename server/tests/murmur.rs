@@ -712,6 +712,42 @@ impl Phone {
     }
 }
 
+/// `oy report` on one node: the check's result in every node's `ops_report` (the admin page's Problems): this node's by
+/// default, the operator's with `--node`; a failure keeps the last success; what is not a check, result or short
+/// printable reason is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checks_result_reaches_every_node() {
+    let cluster = MurmCluster::start(false).await;
+    assert_eq!(cluster.command(0, &["report", "backup", "ok"]).trim(), "ok");
+    assert_eq!(cluster.command(1, &["report", "restore-test", "ok", "--node", "operator"]).trim(), "ok");
+    cluster.command(1, &["report", "restore-test", "fail", "export failed", "--node", "operator"]);
+    let row = |i: usize, name: &str| -> Option<(String, bool, String, bool)> {
+        cluster
+            .db(i, "app")
+            .query_row("SELECT node, ok, reason, last_ok IS NOT NULL FROM ops_report WHERE name = ?1", [name], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .ok()
+    };
+    wait_for("the checks reach every node", Duration::from_secs(10), || {
+        (0..3).all(|i| row(i, "restore-test").is_some_and(|r| !r.1) && row(i, "backup").is_some())
+    })
+    .await;
+    assert_eq!(row(2, "restore-test"), Some(("operator".into(), false, "export failed".into(), true)));
+    assert_eq!(row(2, "backup"), Some(("hub-0".into(), true, String::new(), true)));
+    for bad in [&["report", "nightly", "ok"][..], &["report", "backup", "maybe"], &["report", "backup", "fail", "a\tb"]]
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_oy"))
+            .env_clear()
+            .args(bad)
+            .arg("--config")
+            .arg(cluster.root.join("config-0"))
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{bad:?}");
+    }
+}
+
 /// Name rules on a mesh: `name_reserved.kind` is added once and reaches every node; `oy names import` on one node
 /// makes its rules every node's, which then refuse a matching new name (check and register) as a reserved one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

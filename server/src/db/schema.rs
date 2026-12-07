@@ -28,6 +28,8 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(super::vault::TABLES)?;
     // Links (db/link.rs), likewise.
     conn.execute_batch(super::link::TABLE)?;
+    // The operator's checks (db/ops.rs), likewise.
+    conn.execute_batch(super::ops::TABLE)?;
     skeletons_of_today(conn)
 }
 
