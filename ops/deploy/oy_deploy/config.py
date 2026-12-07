@@ -126,8 +126,9 @@ class Services:
                                  "first, not runner")
             if not isinstance(folder, str) or not SERVICE_DIR.match(folder) or ".." in folder.split("/"):
                 raise SystemExit(f"oy-deploy: [services] {name} = {folder!r}: a folder inside the checkout")
-            if not (checkout / folder).is_dir():
-                raise SystemExit(f"oy-deploy: [services] {name}: no folder {folder} in the checkout")
+            path = (checkout / folder).resolve()
+            if not path.is_dir() or not path.is_relative_to(checkout.resolve()):
+                raise SystemExit(f"oy-deploy: [services] {name}: no folder {folder} in the checkout (links resolved)")
         if "main" not in self.processes:
             raise SystemExit("oy-deploy: [services.process.*]: one of them main")
         for proc, body in self.processes.items():
@@ -559,7 +560,10 @@ def toml_value(v) -> str:
     if isinstance(v, (int, float)):
         return repr(v)
     if isinstance(v, str):
-        return '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+        # Every control character escaped (TOML allows none raw in a basic string).
+        return '"' + "".join(c if c not in '"\\' and (" " <= c != "\x7f") else
+                             {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\t": "\\t", "\r": "\\r"}.get(c, f"\\u{ord(c):04x}")
+                             for c in v) + '"'
     if isinstance(v, list):
         return "[" + ", ".join(toml_value(x) for x in v) + "]"
     if isinstance(v, dict):

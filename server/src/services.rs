@@ -73,6 +73,9 @@ pub struct Pin {
     pub args: Vec<Vec<String>>,
     /// The checkout's commit (its `COMMIT` file): another installed commit is not started.
     pub commit: String,
+    /// Its folder in the checkout (a service of `services.toml`): it, links resolved, never leaves the checkout.
+    #[serde(skip)]
+    pub folder: Option<String>,
 }
 
 /// One process of a service (`[process.PROC]`), run by the node's runner with the same sandbox and limits as every
@@ -182,6 +185,7 @@ impl ServicesConfig {
                 processes,
                 args: Vec::new(),
                 commit: file.commit.clone(),
+                folder: Some(folder.clone()),
             };
             if self.pins.insert(name.clone(), pin).is_some() {
                 return Err(format!("{}: service {name} is pinned twice", path.display()));
@@ -1211,6 +1215,13 @@ pub fn plan_processes(
     let commit = commit.trim().to_owned();
     if !commit.starts_with(&pin.commit) {
         return Err(format!("the checkout is at {commit}, the pin says {}", pin.commit));
+    }
+    // Its folder, links resolved, in the checkout: what its processes are given as `{dir}` is the checkout's.
+    if let Some(folder) = &pin.folder {
+        let path = checkout.join(folder).canonicalize().map_err(|e| format!("{folder}: {e}"))?;
+        if !path.starts_with(&checkout) || !path.is_dir() {
+            return Err(format!("{folder}: not a folder inside the checkout"));
+        }
     }
     let state = place.state_dir(name);
     let runtime = place.runtime_dir(name);
@@ -2748,6 +2759,35 @@ env = { YO_STATE = "{state}/account" }
         std::fs::write(dir.join(SERVICES_FILE), SERVICES.replace("ping =", "runner =")).unwrap();
         assert!(ServicesConfig::default().read_pin_files(&dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_service_s_folder_that_links_out_of_the_checkout_is_not_started() {
+        let root = std::env::temp_dir().join(format!("oy-folder-{}", std::process::id()));
+        let (checkout, elsewhere) = (root.join("checkout"), root.join("elsewhere"));
+        std::fs::create_dir_all(checkout.join("yo/ping")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(checkout.join("COMMIT"), "abcdef1234\n").unwrap();
+        let pins = root.join("pins");
+        std::fs::create_dir_all(&pins).unwrap();
+        std::fs::write(pins.join(SERVICES_FILE), SERVICES.replace("\"/opt/yo/yo-services\"", "\"/bin/true\"")).unwrap();
+        let mut config = ServicesConfig::default();
+        config.read_pin_files(&pins).unwrap();
+        let place = UnitPlace {
+            sandbox: Sandbox::User,
+            node: "hub-1".into(),
+            checkout: checkout.clone(),
+            state: root.join("state"),
+            runtime: root.join("run"),
+            oy: "/bin/true".into(),
+            pins,
+        };
+        assert!(plan_processes("ping", &config.pins["ping"], &[], &place).is_ok());
+        std::fs::remove_dir(checkout.join("yo/ping")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, checkout.join("yo/ping")).unwrap();
+        let refused = plan_processes("ping", &config.pins["ping"], &[], &place).unwrap_err();
+        assert!(refused.contains("not a folder inside the checkout"), "{refused}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
