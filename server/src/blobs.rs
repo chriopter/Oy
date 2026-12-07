@@ -76,10 +76,10 @@ const TMP_KEPT: Duration = Duration::from_secs(3600);
 pub const UPLOADS_PER_USER: u32 = 4;
 /// Uploads of all users at once.
 pub const UPLOADS: u32 = 256;
-/// Refused requests read before their answer that no signature names (`Blobs::after_refusal`): their key among the
-/// drains, and how many at once.
-const UNSIGNED: [u8; 16] = [0xff; 16];
+/// Refused requests read before their answer that no signature names (`Blobs::after_refusal`): how many at once, and
+/// how long each (a client that sends slowly holds a place for no longer).
 const UNSIGNED_DRAINS: u32 = 32;
+const UNSIGNED_TIME: Duration = Duration::from_secs(60);
 
 pub struct Blobs {
     dir: PathBuf,
@@ -94,6 +94,8 @@ pub struct Blobs {
     claimed: Arc<Places>,
     /// Refused uploads whose body is read before the answer (`drained`), by user: as many as uploads, no more.
     draining: Arc<Places>,
+    /// Refused requests no signature names, read before their answer (`after_refusal`): places of their own.
+    unsigned: Arc<Places>,
 }
 
 /// An upload under way of a user; its place is given back when it is dropped.
@@ -167,6 +169,7 @@ impl Blobs {
             uploads: Arc::default(),
             claimed: Arc::default(),
             draining: Arc::default(),
+            unsigned: Arc::default(),
         })
     }
 
@@ -186,17 +189,18 @@ impl Blobs {
         take_place(&self.draining, user, UPLOADS_PER_USER, Some(UPLOADS))
     }
 
-    /// A refusal before any signature (an upload's that does not hold, a ticket that opens nothing) answered after
-    /// its body: read up to its announced length (at most a blob's) within `UPLOAD_TIME`, as `drained`. Unsigned, so
-    /// within a budget of their own (`UNSIGNED_DRAINS`, out of all `UPLOADS`); past it the answer goes at once.
+    /// A refusal before any signature (an upload's that does not hold, a ticket that opens nothing, a middleware's)
+    /// answered after its body: read up to its announced length within `UNSIGNED_TIME`, as `drained`. Unsigned, so
+    /// within places of their own (`UNSIGNED_DRAINS`); past them the answer goes at once, as before. A body past a
+    /// blob's size is read only that far: such a request is no app's.
     pub(crate) async fn after_refusal(&self, announced: Option<u64>, body: axum::body::Body) {
         let most = limits::MAX_BLOB_LEN as u64;
         let size = announced.unwrap_or(most).min(most);
         if size == 0 {
             return;
         }
-        if let Some(_place) = take_place(&self.draining, UNSIGNED, UNSIGNED_DRAINS, Some(UPLOADS)) {
-            drained(body, size).await;
+        if let Some(_place) = take_place(&self.unsigned, [0; 16], UNSIGNED_DRAINS, None) {
+            drained(body, size, UNSIGNED_TIME).await;
         }
     }
 
@@ -439,9 +443,9 @@ async fn admit_upload(
     Ok((device, quota, claim, slot, room, file, incoming))
 }
 
-/// The rest of a refused upload's body, read and dropped: up to the `size` it announced, within `UPLOAD_TIME`. Its
-/// answer then comes after the whole request, on a connection that stays open, as a proxy in front expects.
-async fn drained(body: axum::body::Body, size: u64) {
+/// The rest of a refused upload's body, read and dropped: up to the `size` it announced, within `time`. Its answer
+/// then comes after the whole request, on a connection that stays open, as a proxy in front expects.
+async fn drained(body: axum::body::Body, size: u64, time: Duration) {
     use futures_util::StreamExt;
     let mut stream = body.into_data_stream();
     let read = async {
@@ -453,7 +457,7 @@ async fn drained(body: axum::body::Body, size: u64) {
             }
         }
     };
-    let _ = tokio::time::timeout(UPLOAD_TIME, read).await;
+    let _ = tokio::time::timeout(time, read).await;
 }
 
 /// `PUT /v1/blobs/{id}?fetches=n`: signed by its body's hash, checked before the body is taken, kept only if it holds.
@@ -511,7 +515,7 @@ pub(crate) async fn put_blob(
         Ok(admitted) => admitted,
         Err(refusal) => {
             if let Some(_place) = hub.blobs.draining(user) {
-                drained(body, size).await;
+                drained(body, size, UPLOAD_TIME).await;
             }
             return Err(refusal);
         }
@@ -524,6 +528,8 @@ pub(crate) async fn put_blob(
         let mut stream = body.into_data_stream();
         let mut hash = sha2::Sha256::new();
         let mut got = 0u64;
+        // A write that failed (the disk full) ends the upload after its body, as a refusal does (`drained`).
+        let mut unwritten = None;
         while let Some(chunk) = stream.next().await {
             // The client went away, or sent something that is no body.
             let chunk = chunk.map_err(|_| bad())?;
@@ -531,8 +537,13 @@ pub(crate) async fn put_blob(
             if got > size {
                 return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
             }
-            hash.update(&chunk);
-            file.write_all(&chunk).await.map_err(failed)?;
+            if unwritten.is_none() {
+                hash.update(&chunk);
+                unwritten = file.write_all(&chunk).await.err();
+            }
+        }
+        if let Some(error) = unwritten {
+            return Err(failed(error));
         }
         file.flush().await.map_err(failed)?;
         if got != size || <[u8; 32]>::from(hash.finalize()) != body_hash {

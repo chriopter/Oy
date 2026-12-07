@@ -107,14 +107,14 @@ fn route(path: &str) -> String {
 
 /// An app's build older than its `[apps.NAME] min_build` for its platform: `426` on every request (spec 4.1).
 pub(crate) async fn too_old(State(hub): Hubs, request: Request, next: Next) -> Response {
-    if let Some((name, named, _)) = named_app(request.headers()) {
+    let old = named_app(request.headers()).is_some_and(|(name, named, _)| {
         let apps = hub.apps();
         let app = apps.get(name.unwrap_or(config::DEFAULT_APP));
-        if let (Some(app), Some((platform, build))) = (app, config::app(named)) {
-            if app.config.min_app.iter().any(|(p, min)| *p == platform && build < *min) {
-                return StatusCode::UPGRADE_REQUIRED.into_response();
-            }
-        }
+        matches!((app, config::app(named)), (Some(app), Some((platform, build)))
+            if app.config.min_app.iter().any(|(p, min)| *p == platform && build < *min))
+    });
+    if old {
+        return refused_before(&hub, request, StatusCode::UPGRADE_REQUIRED.into_response()).await;
     }
     next.run(request).await
 }
@@ -123,9 +123,19 @@ pub(crate) async fn too_old(State(hub): Hubs, request: Request, next: Next) -> R
 /// "later", and the app goes to another hub.
 pub(crate) async fn halted(State(hub): Hubs, request: Request, next: Next) -> Response {
     if hub.halted() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return refused_before(&hub, request, StatusCode::SERVICE_UNAVAILABLE.into_response()).await;
     }
     next.run(request).await
+}
+
+/// A middleware's refusal before the route: an upload's (`PUT` of a blob, by a ticket too) after its body, as the
+/// routes' own (`Blobs::after_refusal`), else the proxy in front answers 502 in place of it.
+pub(crate) async fn refused_before(hub: &Hub, request: Request, response: Response) -> Response {
+    if request.method() == Method::PUT && request.uri().path().starts_with(&format!("{}/", api::BLOBS)) {
+        let given = header(request.headers(), CONTENT_LENGTH).and_then(|v| v.parse().ok());
+        hub.blobs.after_refusal(given, request.into_body()).await;
+    }
+    response
 }
 
 /// Before a body is read (spec 4.1): too large is `413` at once, beyond `Limits::reading_per_ip` or `READING_AT_ONCE` `503`,

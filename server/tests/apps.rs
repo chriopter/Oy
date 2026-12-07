@@ -987,3 +987,15 @@ async fn t29_an_unsigned_upload_is_answered_after_its_body() {
     );
     refused_after_body(&hub.url, &head, size, "401").await;
 }
+
+/// An app too old for the hub (`min_build`, a middleware's 426 before the route): its upload's answer after the body
+/// too, so the app sees "update" and not a proxy's 502.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t30_a_too_old_apps_upload_is_answered_after_its_body() {
+    let mut alpha = alpha();
+    alpha.min_app = vec![("android".into(), 200)];
+    let hub = serve(vec![alpha], |_| {}).await;
+    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[9u8; 16]));
+    let head = format!("PUT {path} HTTP/1.1\r\nhost: hub\r\n{}: alpha/android/100\r\n", api::HEADER_APP);
+    refused_after_body(&hub.url, &head, 4 << 20, "426").await;
+}
