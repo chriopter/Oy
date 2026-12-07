@@ -32,8 +32,6 @@ jobs:
     name: oy, oy-client (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    # aarch64 is extra: a failure there does not hold back the x86_64 release.
-    continue-on-error: ${{ matrix.optional }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,12 +40,6 @@ jobs:
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             suffix: ""
-            optional: false
-          - arch: aarch64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            suffix: "-aarch64"
-            optional: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,14 +133,12 @@ jobs:
         run: |
           mkdir -p dist
           find artifacts -type f ! -name 'version-*.txt' -exec cp {} dist/ \;
-          chmod 755 dist/oy dist/oy-client dist/*-aarch64 2>/dev/null || true
+          chmod 755 dist/oy dist/oy-client
           for f in oy oy-client oy-deploy.tar.gz; do [ -f "dist/$f" ] || { echo "::error::missing $f"; exit 1; }; done
           ls dist/oy_deploy-*-py3-none-any.whl
           {
             echo "oy commit $GITHUB_SHA"
             cat artifacts/bin-x86_64/version-x86_64.txt
-            [ -f artifacts/bin-aarch64/version-aarch64.txt ] && tail -n +2 artifacts/bin-aarch64/version-aarch64.txt
-            true
           } > dist/VERSION
           cat dist/VERSION
           # On a tag: every version in the build is the tag's (vX.Y.Z or vX.Y.Z-suffix: X.Y.Z).
@@ -163,7 +153,6 @@ jobs:
           prev=$(git describe --tags --abbrev=0 --match 'v*' "$GITHUB_SHA^" 2>/dev/null || true)
           murmur=$(grep -m1 '^oy [0-9]' dist/VERSION | sed -n 's/.* murmur \([0-9a-f]*\).*/\1/p')
           [ -n "$murmur" ] || { echo "::error::no Murmur commit in VERSION"; exit 1; }
-          arm=; [ -f dist/oy-aarch64 ] && arm=' `oy-aarch64` and `oy-client-aarch64` are the same for 64-bit ARM.'
           rust=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           {
             if [ -n "$prev" ]; then
@@ -172,7 +161,7 @@ jobs:
               git log --no-merges --reverse --format='- %s (%h)' "$prev..$GITHUB_SHA"
             fi
             echo
-            echo "**Build:** commit $(git rev-parse --short=7 "$GITHUB_SHA"), Murmur $murmur, Rust $rust. \`oy\` and \`oy-client\` are static x86_64 musl binaries (zig $ZIG_VERSION as the C compiler) that run on any Linux libc.$arm Built by \`.github/workflows/release.yml\`."
+            echo "**Build:** commit $(git rev-parse --short=7 "$GITHUB_SHA"), Murmur $murmur, Rust $rust. \`oy\` and \`oy-client\` are static x86_64 musl binaries (zig $ZIG_VERSION as the C compiler) that run on any Linux libc (the nodes are x86_64). Built by \`.github/workflows/release.yml\`."
             echo
             echo "**Assets:** $(cd dist && ls | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'). \`oy-deploy.tar.gz\` holds \`ops/deploy\`, \`ops/admin\` and \`murmur.toml\` at this commit. Check them with \`sha256sum -c SHA256SUMS\`."
             echo
