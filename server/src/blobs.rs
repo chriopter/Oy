@@ -644,6 +644,24 @@ pub(crate) async fn get_blob(
     Ok(octets(size, axum::body::Body::from_stream(stream)))
 }
 
+/// Whether `GET /v1/blobs/{id}` would serve the blob now, for the app the request names: checked when a ticket for it
+/// is asked inside OHTTP (spec 4.1), so "gone" is the hub's answer, never one of the direct transfer. Spends nothing.
+pub(crate) async fn fetchable(hub: &crate::Hub, app: &crate::apps::App, id: &BlobId) -> rusqlite::Result<bool> {
+    let ttl = app.config.limits.blob_ttl_days * DAY_MS;
+    let cutoff = now_ms().saturating_sub(ttl);
+    if let Some(store) = &hub.db.murm {
+        let Some(meta) = store.find_blob(id).await? else { return Ok(false) };
+        if !owned(hub, app, &meta)? || meta.created_at < cutoff {
+            return Ok(false);
+        }
+        return Ok(!store.blob_taken(&hex(id), &meta).await?);
+    }
+    if hub.db.blob_app(id)?.is_some_and(|owner| owner != app.name()) {
+        return Ok(false);
+    }
+    hub.db.blob_fetchable(id, cutoff)
+}
+
 /// `DELETE /v1/blobs/{id}`, anonymous like GET: one fetch stored for good; the last removes the blob.
 pub(crate) async fn delete_blob(
     State(hub): Hubs,

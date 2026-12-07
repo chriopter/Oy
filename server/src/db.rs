@@ -2591,6 +2591,16 @@ impl Db {
         )
     }
 
+    /// Whether `take_blob_get` would take the blob now (`cutoff`: the oldest `created_at` still served); takes nothing.
+    pub fn blob_fetchable(&self, id: &BlobId, cutoff: u64) -> rusqlite::Result<bool> {
+        self.conn()
+            .prepare_cached(
+                "SELECT 1 FROM message_blob WHERE id = ?1 AND ready = 1
+                 AND fetches_left > 0 AND gets_left > 0 AND created_at >= ?2",
+            )?
+            .exists(params![id, cutoff as i64])
+    }
+
     pub fn return_blob_get(&self, id: &BlobId, created_at: u64) -> rusqlite::Result<()> {
         self.run(
             "UPDATE message_blob SET gets_left = gets_left + 1 WHERE id = ?1 AND created_at = ?2",

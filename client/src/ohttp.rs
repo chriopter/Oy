@@ -3,6 +3,8 @@
 //! one-time ticket asked for inside OHTTP. Anonymous and signed requests keep their separate connections: each goes
 //! over its own inner transport (`signed`, `anonymous`), which must never share a connection pool.
 //! A failing OHTTP path never falls back to direct requests, and a wrapped request is never sent twice by itself.
+//! Only an answer unwrapped from an outer `200` is the hub's: any other outer status (a `422` aside), and any status of
+//! a direct blob transfer but its success, is a transport failure (`Err`), whoever sent it.
 //!
 //! ML-KEM-1024 only (issue #20, `oyip::net::ohttp`, pure post-quantum): this client never wraps to an X25519 key, and
 //! a config of any other KEM given to it is dropped. Hubs keep serving their X25519 key (id 1) for apps from before;
@@ -89,6 +91,8 @@ pub struct Ohttp {
     refused: Mutex<Vec<Option<Instant>>>,
     /// How far the hub's clock is from this device's (ms), as its last `503 clock` told: the `Date` is the hub's time.
     offset_ms: AtomicI64,
+    /// The app's `Yo-App` (spec 4.1), named inside every wrapped request that names none (`with_app`).
+    app: Option<String>,
 }
 
 impl Ohttp {
@@ -101,7 +105,15 @@ impl Ohttp {
             configs,
             rtt: Mutex::default(),
             offset_ms: AtomicI64::new(0),
+            app: None,
         }
+    }
+
+    /// Names the app (`Yo-App`, spec 4.1) inside every wrapped request. Outside, where the platform names it too, the
+    /// TLS proxy may change it; the hub takes the one inside first, so only this one counts.
+    pub fn with_app(mut self, app: &str) -> Ohttp {
+        self.app = Some(app.to_owned());
+        self
     }
 
     /// The pins to try now, in order; one the hub refused within the hour only if nothing else is left.
@@ -128,6 +140,22 @@ impl Ohttp {
         let Some(hub) = clock_told(&answer.0) else { return Ok(answer) };
         self.offset_ms.store(hub as i64 - wall_ms() as i64, Ordering::Relaxed);
         self.wrapped_once(line, method, path, headers, body)
+    }
+
+    /// Whether the hub holds the blob an upload by ticket just sent (`path`: its `PUT` path), as the hub says inside:
+    /// the direct transfer's `201` is not its answer (spec 4.1). Asked as a fetch ticket would be (anonymous, nothing
+    /// spent); a hub before this check issues one for any blob, which is taken as held.
+    fn held(&self, path: &str) -> Result<(), String> {
+        let blob = path.split_once('?').map_or(path, |(blob, _)| blob);
+        let mut ask = vec![(api::HEADER_TICKET.to_owned(), "1".to_owned())];
+        if let Some(app) = &self.app {
+            ask.push((api::HEADER_APP.to_owned(), app.clone()));
+        }
+        let (answer, _) = self.wrapped(self.anonymous.as_ref(), "GET", blob, &ask, &[])?;
+        match answer.status {
+            200 => Ok(()),
+            status => Err(format!("ohttp: the hub does not say it holds the blob sent ({status})")),
+        }
     }
 
     /// This device's clock corrected by the hub's (`offset_ms`).
@@ -184,11 +212,33 @@ impl Ohttp {
                     self.refused.lock().unwrap()[i] = Some(Instant::now());
                     continue;
                 }
-                // Refused before it was unwrapped: the proxy's or the hub's limits, a broken request.
-                _ => return Ok((response, Vec::new())),
+                // Any other outer status is no answer of the hub's: the relay or anyone on the way may send it, and
+                // only what opens from a `200` is authenticated (spec 4.1). Refused before it was unwrapped (a limit,
+                // a broken request, the relay down) or forged, it is a transport failure: "not now", never a `410`
+                // that signs out, a `409` with a roster, a `202` that settles a delivery.
+                status => return Err(outer_failure(status)),
             }
         }
         Err("ohttp: the hub knows none of the pinned keys".into())
+    }
+}
+
+/// A transport failure for an outer status other than `200` (or `422`, the spare tried): not the hub's answer.
+fn outer_failure(status: u16) -> String {
+    format!("ohttp: outer status {status}, no answer of the hub's")
+}
+
+/// The answer of a blob transfer by ticket (direct, outside OHTTP): taken only if it says it went, `200` for a fetch
+/// (its bytes checked against the Yo by the caller), `201` or `409` (stored before) for an upload. Every other status
+/// is a transport failure: whether a blob is gone, or this device replaced, only the hub's answers inside tell.
+fn transfer_answer(method: &str, response: Response) -> Result<Response, String> {
+    let taken = match method {
+        "GET" => response.status == 200,
+        _ => matches!(response.status, 201 | 409),
+    };
+    match taken {
+        true => Ok(response),
+        false => Err(format!("ohttp: blob transfer answered {}, no answer of the hub's", response.status)),
     }
 }
 
@@ -261,6 +311,11 @@ impl Transport for Ohttp {
         if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(api::HEADER_RTT)) {
             headers.to_mut().retain(|(name, _)| !name.eq_ignore_ascii_case(api::HEADER_RTT));
         }
+        if let Some(app) = &self.app {
+            if !headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(api::HEADER_APP)) {
+                headers.to_mut().push((api::HEADER_APP.to_owned(), app.clone()));
+            }
+        }
         if anonymous {
             if let Some(bucket) = self.rtt.lock().unwrap().take(Instant::now()) {
                 headers.to_mut().push((api::HEADER_RTT.to_owned(), bucket.to_string()));
@@ -281,7 +336,10 @@ impl Transport for Ohttp {
             return Ok((answer, answer_headers));
         }
         let ticket = std::str::from_utf8(&answer.body).map_err(|_| "ohttp: no ticket")?;
-        let response = line.request(method, &api::ticket_path(ticket), &[], body)?;
+        let response = transfer_answer(method, line.request(method, &api::ticket_path(ticket), &[], body)?)?;
+        if method == "PUT" {
+            self.held(path)?;
+        }
         Ok((response, Vec::new()))
     }
 }

@@ -32,6 +32,9 @@ pub fn fetch(transport: &dyn Transport, media: &Media) -> Result<Option<Vec<u8>>
         status::OK if response.body.len() == media.size as usize && sha256(&response.body) == media.sha256 => {
             Ok(Some(response.body))
         }
+        // Not the bytes the Yo named. Given up, not tried again: a sender can name a hash its blob does not have, and
+        // a retry would fetch the whole blob again and again. Bytes changed on the direct transfer look the same; only
+        // availability is lost, which whoever sits in between can take anyway (spec 4.1).
         status::OK => Err(Error::Protocol("media hash")),
         status::NOT_FOUND => Ok(None),
         other => Err(Error::Refused(other)),
