@@ -97,7 +97,7 @@ Cloudflare sync too, and `off` cleans up the connector's connections there.
 remotely managed tunnel's routes (each `routes` entry an ingress rule to `127.0.0.1:PORT`, in order; `keepalive`
 seconds as the origin's keep-alive timeout; the catch-all kept as it is, else a 404; any other origin setting a rule
 has at Cloudflare kept), a proxied `CNAME` to the tunnel per hostname, and per route with `access = true` an Access
-app: one allow policy for `[cloudflare.access] emails` ("Only me"), sessions of `session` (24 h). Every run reads the
+app: one allow policy for `[cloudflare.access] emails` ("Only me"), sessions of `session` (default 24 h). Every run reads the
 state and writes only what differs; a route that is not in the config is taken out. `--dry-run` reads the same and
 prints the writes (method, URL, body) without making them. `add`, `remove` and `rotate` run it; `oy-deploy cloudflare
 [--dry-run]` alone.
