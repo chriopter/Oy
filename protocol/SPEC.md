@@ -479,7 +479,7 @@ envelope = SealedSenderV1(UnidentifiedSenderMessageContent {
 | 🔐 OHTTP key (+ spare) | ML-KEM-1024 HPKE, from the seed (spare from the spare seed) | yes, current and spare | Oblivious HTTP (§4.1) |
 | 🔐 X25519 OHTTP key (+ spare) | X25519 HPKE; until the cutoff | yes, current and spare | Oblivious HTTP for apps before ML-KEM (§4.1) |
 | 🔑 Stats read key | 32 bytes from the seed (`oy/stats-read/v1`), hex; not a secret of its own (derived again from the seed whenever needed, never in the password manager); root-only on each server, a systemd credential of oy-node-stats and the admin page | no | the admin's bearer token to every node's oy-node-stats (not part of OyIP) |
-| 🔐 Node key, as the admin | no key of its own: the node is the admin. Admin routes go through its admin socket (`YO_ADMIN_SOCKET`, `oy admin`), reached only on the server itself by whoever controls it, as its node key is (its user, root, the admin page's group on the page's node) | no | admin routes (not part of OyIP) |
+| 🔐 Node key, as the admin | no key of its own: the node is the admin, an authority local to it, no request signed. Admin routes go through its admin socket (`YO_ADMIN_SOCKET`, `oy admin`), reached only on the server itself by whoever controls it, as its node key is (its user, root; the admin page's group on the page's node, to which it is delegated); the operator from elsewhere over SSH | no | admin routes (not part of OyIP) |
 | 🔑 Admin token (going) | random; still accepted over TCP while it is set, during the change to the admin socket; then removed from each node's configuration, and later from the code | no | admin routes before the socket (not part of OyIP) |
 | 🔑 Cloudflare tunnel token | provider credential | no | the tunnel in front of the hub |
 

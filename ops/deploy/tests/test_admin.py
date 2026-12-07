@@ -155,9 +155,21 @@ def test_every_hub_has_its_admin_socket_and_the_token_only_while_it_is_set(tmp_p
     assert "Environment=YO_ADMIN_SOCKET=/run/oy/admin.sock\n" in hub and "RuntimeDirectoryMode=0711\n" in hub
     plan = steps.admin_plan(e)
     dropins = [st for st in plan if "(admin socket for the page)" in st.title]
-    assert [st.script.split()[-1] for st in dropins] == [
-        "/etc/systemd/system/oy.service.d/admin-socket.conf", "/etc/systemd/system/oy-dev.service.d/admin-socket.conf"]
-    assert dropins[0].stdin == ("text", "[Service]\nSupplementaryGroups=yo-admin\nEnvironment=YO_ADMIN_SOCKET_GROUP=yo-admin\n")
+    assert [st.title for st in dropins] == ["drop-in oy.service (admin socket for the page)",
+                                            "drop-in oy-dev.service (admin socket for the page)"]
+    # The group's number as the system resolves it (getent), written into the drop-in; refused without the group.
+    import subprocess
+    bindir, unitdir = tmp_path / "bin", tmp_path / "units"
+    bindir.mkdir()
+    script = dropins[0].script.replace("/etc/systemd/system", str(unitdir))
+    for answer, code in (("yo-admin:x:991:\n", 0), ("", 1)):
+        (bindir / "getent").write_text(f"#!/bin/sh\nprintf '{answer}'\n")
+        (bindir / "getent").chmod(0o755)
+        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env={"PATH": f"{bindir}:/usr/bin:/bin"})
+        assert done.returncode == code, done.stderr
+    assert (unitdir / "oy.service.d" / "admin-socket.conf").read_text() == (
+        "[Service]\nSupplementaryGroups=yo-admin\nEnvironment=YO_ADMIN_SOCKET_GID=991\n")
     assert "groupadd --system yo-admin" in plan[0].script and "usermod -aG yo-admin yo-admin" in plan[0].script
     script = steps.admin_tokens_script(e)
     assert "refused" not in script and 'if [ -n "$v" ]' in script and "OY_ADMIN_TOKEN_YO_DEV" in script
@@ -294,8 +306,8 @@ def test_the_read_key_derived_as_oy_service_keys_does():
     seed = bytes([1] * 32)
     assert stats_key.derive(seed, 1) == NEW_V1 and stats_key.derive_before(seed, 1) == BEFORE_V1
     assert stats_key.derive(seed, 2) != stats_key.derive(seed, 1)
-    assert stats_key.keys(seed, {}) == NEW_V1 + "\n"
-    assert stats_key.keys(seed, {"stats_key_before": True}) == NEW_V1 + "\n" + BEFORE_V1 + "\n"
+    assert stats_key.keys(seed, {}) == (NEW_V1 + "\n", "\n")
+    assert stats_key.keys(seed, {"stats_key_before": True}) == (NEW_V1 + "\n", BEFORE_V1 + "\n")
     import pytest
     for bad in (b"x" * 31, b""):
         with pytest.raises(stats_key.Failed):
@@ -326,15 +338,22 @@ def test_the_read_key_on_every_member_root_only_handed_to_node_stats_and_the_pag
     checks = [st for st in steps.admin_plan(e) if st.title.startswith("read key")]
     assert [(st.title, st.node.id) for st in checks] == [("read key of yo there", "hub-1"), ("read key of yo there", "hub-4")]
     assert "/etc/oy/stats-read.key" in checks[0].script and "--stats-key" in checks[0].script
+    # The file of before made empty where it is missing (the units load it), never over one there.
+    assert "[ -e /etc/oy/stats-read-before.key ] || install -m 0600 -o root -g root /dev/null" in checks[0].script
     plan = steps.admin_plan(e, None, True)
     writes = [st for st in plan if st.title.startswith("read key")]
-    assert [(st.node.id, st.stdin) for st in writes] == [("hub-1", ("secret", "stats-read-yo")), ("hub-4", ("secret", "stats-read-yo"))]
-    assert writes[1].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read.key"
+    assert [(st.node.id, st.stdin) for st in writes] == [
+        ("hub-1", ("secret", "stats-read-yo")), ("hub-1", ("secret", "stats-read-yo-before")),
+        ("hub-4", ("secret", "stats-read-yo")), ("hub-4", ("secret", "stats-read-yo-before"))]
+    assert writes[2].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read.key"
+    assert writes[3].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read-before.key"
     assert plan.index(writes[-1]) < next(i for i, st in enumerate(plan) if st.title == "start, check")
     unit = steps.node_stats_unit(hub4, e[0], e[0].members())
     assert "LoadCredential=stats-read:/etc/yo/stats-read.key\n" in unit and "OY_LIVE_SOCKET=/run/oy/live.sock" in unit
+    assert "LoadCredential=stats-read-before:/etc/yo/stats-read-before.key\n" in unit
     page = steps.admin_dropins(e)["yo-admin.service"]
     assert "LoadCredential=stats-read-yo:/etc/oy/stats-read.key\n" in page and "stats-read-yo-dev" not in page
+    assert "LoadCredential=stats-read-yo-before:/etc/oy/stats-read-before.key\n" in page
     hub = config.unit(hub4)
     assert "RuntimeDirectory=oy\n" in hub and "Environment=YO_LIVE_SOCKET=/run/oy/live.sock" in hub
 
@@ -356,5 +375,6 @@ def test_the_cli_derives_the_key_once_per_environment_and_only_with_the_flag(tmp
     with patch("oy_deploy.run.Runner", Runner):
         assert cli.main(args + ["--stats-key"]) == 0
         assert cli.main(args) == 0
-    key = NEW_V1 + "\n"
-    assert ran == [{"stats-read-yo": key}, ["read key of yo", "read key of yo"], {}, ["read key of yo there", "read key of yo there"]]
+    secrets = {"stats-read-yo": NEW_V1 + "\n", "stats-read-yo-before": "\n"}
+    written = ["read key of yo", "read key of before of yo"] * 2
+    assert ran == [secrets, written, {}, ["read key of yo there", "read key of yo there"]]

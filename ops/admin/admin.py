@@ -678,13 +678,17 @@ LIVE_AGAIN = 10
 
 
 def stats_key(hub: str) -> list[str]:
-    """The environment's read keys for its nodes' oy-node-stats (the systemd credential stats-read-NAME), one a line:
-    the key in use, then during a change the one of before (oy-deploy's [admin] stats_key_before); [] without."""
-    try:
-        with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), f"stats-read-{hub}")) as f:
-            return [line.strip() for line in f.read().splitlines() if line.strip()]
-    except OSError:
-        return []
+    """The environment's read keys for its nodes' oy-node-stats: the systemd credential stats-read-NAME, the key in
+    use, then during a change of the key stats-read-NAME-before, the one of before (oy-deploy's [admin]
+    stats_key_before; empty otherwise); [] without."""
+    keys = []
+    for name in (f"stats-read-{hub}", f"stats-read-{hub}-before"):
+        try:
+            with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), name)) as f:
+                keys += [line.strip() for line in f.read().splitlines() if line.strip()]
+        except OSError:
+            pass
+    return keys
 
 
 def stats_open(addr: str, path: str, keys: list[str], timeout: float):

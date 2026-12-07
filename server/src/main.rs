@@ -39,7 +39,7 @@
 //!   YO_MINUTE_MS          tests only: the hub's minute (its counters' flushes, into the mesh too) this short
 //!   YO_MESH_STATS         tests only: 0 writes nothing into the mesh's statistics (a node of an older release)
 //!   YO_ADMIN_SOCKET       a Unix socket (0660) serving the admin routes, no token: the node is the admin (its user,
-//!                         root, and YO_ADMIN_SOCKET_GROUP, the admin page's group on its node); `oy admin` uses it
+//!                         root, and YO_ADMIN_SOCKET_GID, the admin page's group on its node); `oy admin` uses it
 //!   YO_ADMIN_TOKEN        going (YoAgain/yo#20): the admin routes' token over TCP (Yo-Admin-Token), still accepted
 //!                         during the change to the socket, then removed from the environment
 //!   YO_LIVE_SOCKET        a Unix socket (0660) serving only the live stream (each Yo's kind and this node's name),
@@ -86,7 +86,7 @@
 //!                                                       server.cert and zk.params derived unless DIR has today's
 //!                                                       (then kept, with its ohttp.key and hub.key: no rotation)
 //!     OPTIONS: --app NAME --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N
-//!   oy service-keys stats-read SEED_FILE OUT_FILE [--stats-read-version N] [--with-before]
+//!   oy service-keys stats-read SEED_FILE OUT_FILE [--stats-read-version N] [--before]
 //!                                                   oy-node-stats' read key (hex) into a new OUT_FILE (0600)
 //!
 //! Backups (OPERATING.md, Backups):
@@ -673,21 +673,13 @@ fn admin_socket(path: &std::path::Path) -> Result<tokio::net::UnixListener, Stri
     Ok(listener)
 }
 
-/// The admin socket handed to a group (`YO_ADMIN_SOCKET_GROUP`, one this user is in: the admin page's, on the node
-/// that runs it), so the page reaches the admin routes without a token. Unset: the hub's own group.
+/// The admin socket handed to a group (`YO_ADMIN_SOCKET_GID`, the number of one this user is in: the admin page's, on
+/// the node that runs it, as the system resolved it for oy-deploy), so the page reaches the admin routes without a
+/// token. Unset: the hub's own group.
 fn admin_socket_group(path: &std::path::Path) -> Result<(), String> {
-    let Some(name) = var("YO_ADMIN_SOCKET_GROUP").filter(|name| !name.is_empty()) else { return Ok(()) };
-    let groups = std::fs::read_to_string("/etc/group").map_err(|e| format!("/etc/group: {e}"))?;
-    let gid = groups
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(':');
-            let found = fields.next()? == name;
-            fields.nth(1).filter(|_| found)?.parse::<u32>().ok()
-        })
-        .next()
-        .ok_or_else(|| format!("YO_ADMIN_SOCKET_GROUP: no group {name}"))?;
-    std::os::unix::fs::chown(path, None, Some(gid)).map_err(|e| format!("{}: group {name}: {e}", path.display()))
+    let Some(gid) = var("YO_ADMIN_SOCKET_GID").filter(|gid| !gid.is_empty()) else { return Ok(()) };
+    let gid = gid.parse::<u32>().map_err(|_| format!("YO_ADMIN_SOCKET_GID: a group's number, not {gid:?}"))?;
+    std::os::unix::fs::chown(path, None, Some(gid)).map_err(|e| format!("{}: group {gid}: {e}", path.display()))
 }
 
 /// `oy admin [--socket PATH] METHOD PATH [-]`: one admin request to this node's hub through its admin socket (default

@@ -390,16 +390,19 @@ key are never written.
 token, `oy/stats-read/v1` from the seed (`oy service-keys stats-read SEED OUT` writes the same). It is no secret of its
 own: never in the password manager, derived again from the seed whenever it is needed. `oy-deploy admin --stats-key`
 derives it on the operator's machine from `service_seed_command` (one password manager read per environment; live and
-dev have their own seed), writes it to every member as `ETC/stats-read.key` (root 0600, one key a line), and systemd
-hands it to oy-node-stats and the admin page as a credential. Without the flag the plan only checks it is there.
-Rotate: a new `[admin] stats_key_version`, then `--stats-key` again.
+dev have their own seed), writes it to every member as `ETC/stats-read.key` (root 0600, one key) and beside it
+`ETC/stats-read-before.key` (empty but during a change, below), and systemd hands both to oy-node-stats and the admin
+page as credentials. Without the flag the plan only checks the key is there (and makes the empty file where it is
+missing). Rotate: a new `[admin] stats_key_version`, then `--stats-key` again.
 
-Change from the key of before (Oy v0.6.0 to v0.6.2 derived it under the label `stats read`), without a gap in the
-Mesh card: set `[admin] stats_key_before = true` and run `oy-deploy admin NODE --stats-key` with this release. The file
-then holds the new key and the one of before; every oy-node-stats accepts both, and the page sends the new one first
-and, to a member that answers 401 (not yet restarted), the one of before, so nodes and page may restart in any order.
-Once every member runs this release: `stats_key_before = false` (or remove it), `--stats-key` again; the key of before
-is accepted nowhere after that.
+Change from the key of before (Oy v0.6.0 to v0.6.2 derived it under the label `stats read`) without a gap in the
+Mesh card: set `[admin] stats_key_before = true` and run `oy-deploy admin NODE --stats-key` with this release. The
+key file then holds the new key (one line, as before: a reader of an older release still finds one key there) and
+`stats-read-before.key` the one of before. oy-node-stats of this release accepts both; the page sends the new one
+and, to a member that answers 401 (still running with its earlier key), the one of before. The run updates each
+program before it restarts it, so the Mesh card keeps reading throughout. Once every member runs this release:
+`stats_key_before = false` (or remove it), `--stats-key` again; the file of before is then empty and the key of before
+accepted nowhere.
 
 ML-KEM-1024 OHTTP cutover: copy `ohttp-pq.key` to `/etc/yo/` on every node and add `"ohttp-pq.key"` to
 `credentials` in the oy-deploy config (it becomes `YO_OHTTP_PQ_KEY_FILE`; opt-in, as a credential systemd cannot find
@@ -426,7 +429,7 @@ on the node (login, session key, Cloudflare Access; refused without, never writt
 | the page's files (`admin.py`, `users.py`, `envs.py`, `oy_status.py`, HTML, JS, CSS) | `/opt/yo/admin` (the previous kept as `/opt/yo/admin.old`) |
 | its units as they are in the repo | `yo-admin.service`, `yo-admin-users.{service,timer,path}` |
 | `/etc/oy-admin/admin.toml` (no secrets; directory `0750 root:yo-admin`, file `0640`: the page's user reads it, nothing in a service's ETC) | the page's configuration ([`ops/admin/admin.example.toml`](ops/admin/admin.example.toml)): per environment its hub's address, its admin socket (and the token variable during the change), data dir, env file, unit, status dir, members (and their node stats), bot apps and extras |
-| drop-in `SERVICE.service.d/admin-socket.conf`, each environment's hub on this node | the hub in group `yo-admin`, which it hands its admin socket to (`YO_ADMIN_SOCKET_GROUP`): the page's way in, taken at the hub's next start |
+| drop-in `SERVICE.service.d/admin-socket.conf`, each environment's hub on this node | the hub in group `yo-admin`, which it hands its admin socket to (`YO_ADMIN_SOCKET_GID`, its number as the system resolves it): the page's way in, taken at the hub's next start |
 | `ETC/admin-tokens.env` (root, 0600) | during the change to the admin socket only: each hub's `YO_ADMIN_TOKEN` while it has one, copied **on the node** from that service's `oy.env` as `OY_ADMIN_TOKEN_<NAME>` (below) |
 | drop-ins `oy.conf` | both read `ADMIN_CONFIG`; the page the token file; the collector runs as the first service's hub user (with read access to everything) and may write in each service's `DATA/murmur` (SQLite's `-shm` of a reader stays the hub's) |
 | `oy-admin-status-NAME.service`, per environment | `oy status --json` every 3 s as that hub's user into `/run/oy-admin-status/NAME/status.json` (the Mesh card: the members by zone, up when reachable from this node) and `version` (the footer) |
@@ -492,8 +495,10 @@ node's own (local tables, as Oy keeps them). Support, reserved names, diagnostic
 
 Every hub serves its `/v1/admin/*` routes on its admin socket, `/run/SERVICE/admin.sock` (`YO_ADMIN_SOCKET`, set by
 oy-deploy's unit; mode 0660, the directory 0711): whoever controls the node is the admin, the same who could read its
-node key: the hub's user and root, and on the admin page's node the page's group (`yo-admin`, which a drop-in of
-`oy-deploy admin` has the hub hand the socket to: `YO_ADMIN_SOCKET_GROUP`). Over TCP the admin routes answer only the
+node key. That is an authority local to the node, by file permissions: no request is signed with the node key, and no
+caller needs one (the page is on the node, the operator comes over SSH). Admitted are the hub's user and root, and on
+the admin page's node the page's group, delegated (`yo-admin`, which a drop-in of
+`oy-deploy admin` has the hub hand the socket to: `YO_ADMIN_SOCKET_GID`). Over TCP the admin routes answer only the
 token, and only while it is set (then `404`, as for anyone else). The operator's scripts ask through the socket on the
 node, over SSH:
 
