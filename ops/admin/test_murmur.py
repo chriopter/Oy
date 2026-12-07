@@ -165,7 +165,8 @@ class MurmurTest(unittest.TestCase):
         app.close()
         with patch.object(users, "env_value", lambda name, key: "1" if key == "YO_VAULT" else None):
             out = users.hub("live", self.dir.name)
-        self.assertEqual(out["vault"], {"enabled": True, "total": 3, "vault": 1, "backup_only": 1, "neither": 1,
+        self.assertEqual(out["vault"], {"enabled": True, "enforce": True, "offer": True, "min_build": [], "total": 3,
+                                        "vault": 1, "backup_only": 1, "neither": 1,
                                         "one_door": 1, "no_door": 0, "updated_24h": 0})
         anna = next(u for u in out["users"] if u["name"] == "Anna")
         self.assertEqual((anna["doors"], anna["door_kinds"]), (2, {"device": 1, "recovery key": 1}))
@@ -173,6 +174,28 @@ class MurmurTest(unittest.TestCase):
         self.assertEqual((botty["doors"], botty["door_kinds"]), (None, None))
         self.assertNotIn("5ea1ed", json.dumps(out["users"]) + json.dumps(out["vault"]))
         self.assertFalse(users.hub("live", self.dir.name)["vault"]["enabled"], "YO_VAULT not set: off")
+
+    def test_the_vault_setting_of_the_hubs_config(self):
+        """[apps.NAME] vault in the hub's YO_CONFIG (a file, or a directory with oy.toml): on, the dry run unless
+        vault_enforce, the first builds; a hub without it, or without a readable config, off."""
+        from unittest.mock import patch
+        path = os.path.join(self.dir.name, "oy.toml")
+        with open(path, "w") as f:
+            f.write('[apps.yo]\nlink = true\nvault = true\nvault_min_build = ["ios/202612080000", "android/140"]\n')
+        for config in (path, self.dir.name):
+            with patch.object(users, "env_value", lambda name, key: config if key == "YO_CONFIG" else None):
+                self.assertEqual(users.vault_setting("live"), {"enabled": True, "enforce": False, "offer": True,
+                                                               "min_build": ["ios/202612080000", "android/140"]})
+        with open(path, "w") as f:
+            f.write('[apps.yo]\nvault = true\nvault_enforce = true\nvault_offer = false\n')
+        with patch.object(users, "env_value", lambda name, key: path if key == "YO_CONFIG" else None):
+            self.assertEqual(users.vault_setting("live"), {"enabled": True, "enforce": True, "offer": False, "min_build": []})
+        with open(path, "w") as f:
+            f.write('[apps.yo]\nlink = true\n')
+        with patch.object(users, "env_value", lambda name, key: path if key == "YO_CONFIG" else None):
+            self.assertFalse(users.vault_setting("live")["enabled"])
+        with patch.object(users, "env_value", lambda name, key: None):
+            self.assertFalse(users.vault_setting("live")["enabled"])
 
     def test_a_users_last_seen_is_the_newest_of_its_devices_and_sources(self):
         """Per device the newest of the synced row's time, this node's own activity and the mesh's day (device_seen,

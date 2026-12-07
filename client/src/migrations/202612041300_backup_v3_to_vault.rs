@@ -64,6 +64,17 @@ impl<C: AppContent> Client<C> {
             return Ok(Migrated::Done);
         }
         let Some(found) = self.vault_get()? else { return Ok(Migrated::NotOffered) };
+        let made = self.migrate_offered(found, recovery_key);
+        // Measured, never acted on (spec 2.6): how it went, for the operator.
+        match &made {
+            Ok(_) => {}
+            Err(error) => self.report_quietly(wire::REPORT_FAILED, &reason(error)),
+        }
+        made
+    }
+
+    /// `migrate_to_vault` once the hub offered the vault: `found` its vault, `None` none yet.
+    fn migrate_offered(&mut self, found: Option<VaultState>, recovery_key: Option<&str>) -> Result<Migrated> {
         if let Some(state) = found {
             return self.made_elsewhere_or_here(&state);
         }
@@ -224,11 +235,22 @@ impl<C: AppContent> Client<C> {
         self.state.storage_dirty = true;
         self.persist()?;
         let _ = self.sync_storage_quietly();
+        self.report_quietly(wire::REPORT_MIGRATED, "");
         Ok(Migrated::Made { keychain: migrating.keychain })
     }
 
+    /// How the migration went, to the hub's counters (`POST /v1/vault/report`); a failure to tell is only noted.
+    fn report_quietly(&mut self, outcome: u8, reason: &str) {
+        let body = [&[outcome][..], reason.as_bytes()].concat();
+        match self.signed("POST", wire::VAULT_REPORT, &body) {
+            Ok(response) if response.status == status::NO_CONTENT => {}
+            Ok(response) => self.note(format!("vault report: {}", response.status)),
+            Err(error) => self.note(format!("vault report: {error}")),
+        }
+    }
+
     /// The app saved the keychain door's secret in the synced keychain (a device without one: it keeps no copy):
-    /// it is not handed out again, and the backup v3 record goes (spec 2.6).
+    /// it is not handed out again, and the backup v3 record goes once the hub has the old path off (spec 2.6).
     pub fn keychain_door_saved(&mut self) -> Result<()> {
         if let Some(mut keychain) = self.state.keychain_door_due.take() {
             keychain.zeroize();
@@ -242,7 +264,8 @@ impl<C: AppContent> Client<C> {
 
     /// Deletes the account's backup v3 record at the hub once the vault holds (spec 2.6), retried until done.
     fn drop_backup_v3_quietly(&mut self) {
-        if !self.state.backup_v3_due {
+        // In the dry run the record of before is the account's way back: it goes only once the hub has the old path off.
+        if !self.state.backup_v3_due || !self.state.vault_enforced {
             return;
         }
         match self.signed("DELETE", api::BACKUP, &[]) {
@@ -254,4 +277,19 @@ impl<C: AppContent> Client<C> {
             Err(error) => self.note(format!("backup v3: {error}")),
         }
     }
+}
+
+/// A failed migration's reason as the hub counts it: `[a-z0-9-]`, at most `MAX_REPORT_REASON` bytes.
+fn reason(error: &Error) -> String {
+    let text = match error {
+        Error::Network(_) => "network".to_owned(),
+        Error::Refused(status) => format!("refused-{status}"),
+        Error::Protocol(what) => format!("protocol-{what}"),
+        Error::Clock => "clock".to_owned(),
+        Error::Save(_) => "save".to_owned(),
+        _ => "other".to_owned(),
+    };
+    let slug: String =
+        text.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    slug.chars().take(wire::MAX_REPORT_REASON).collect()
 }

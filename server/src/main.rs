@@ -378,6 +378,9 @@ fn load_apps(
             .map_err(what)?,
             add_devices: section.link,
             vault: section.vault,
+            vault_offer: section.vault_offer.unwrap_or(true),
+            vault_min_app: parse_min_app(&section.vault_min_build.join(",")).map_err(what)?,
+            vault_enforce: section.vault_enforce,
             attest: attestation.enabled,
             play_keys,
             play_package: attestation.play_package.clone().unwrap_or_default(),
@@ -503,6 +506,9 @@ fn legacy_app(
         // The vault (spec 2.6) for the one app of a hub configured from the environment: `YO_VAULT=1` (a dev hub before
         // its [apps.NAME] section); off without it.
         vault: var("YO_VAULT").as_deref() == Some("1"),
+        vault_offer: true,
+        vault_min_app: Vec::new(),
+        vault_enforce: var("YO_VAULT").as_deref() == Some("1"),
         attest,
         play_keys,
         play_package: attestation

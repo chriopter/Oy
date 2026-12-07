@@ -169,6 +169,27 @@ impl<C: AppContent> Client<C> {
         Ok(features["vault"] == true)
     }
 
+    /// What the hub says of the vault for this app (`/.well-known/yo-hub`, sent with the app's `Yo-App`): `None`
+    /// not shown to this build; `Some(enforce)` offered, `enforce` the old path off (else a dry run). For
+    /// `set_vault_enforced`.
+    pub fn vault_mode(transport: &dyn Transport) -> Result<Option<bool>> {
+        let response = transport.request("GET", api::FEATURES_PATH, &[], &[]).map_err(Error::Network)?;
+        if response.status != status::OK {
+            return Ok(None);
+        }
+        let features: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
+        Ok((features["vault"] == true).then_some(features["vault_enforce"] == true))
+    }
+
+    /// The hub's mode (`vault_mode`): the old path off, or the dry run. Saved; the app sets it at each start.
+    pub fn set_vault_enforced(&mut self, enforced: bool) -> Result<()> {
+        if self.state.vault_enforced != enforced {
+            self.state.vault_enforced = enforced;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
     /// Whether this device holds the account's vault.
     pub fn has_vault(&self) -> bool {
         self.state.vault.is_some()

@@ -34,7 +34,10 @@ pub(crate) async fn post_link(
     let app = enabled(&hub, &headers)?;
     hub.limit_expensive(peer, &headers)?;
     // A v2 link's key: kept only where the app has the vault, else the body is ignored as before.
-    let key = match (app.config.vault, body.is_empty()) {
+    // Link v2 once the old path is off (`vault_enforce`) and for a build the vault is shown to: before, a v1 code
+    // every app reads.
+    let v2 = app.config.vault_enforce && crate::vault::seen(&app, &headers);
+    let key = match (v2, body.is_empty()) {
         (true, false) if oyip::seal::vault::mailbox_key_usable(&body) => Some(body),
         (true, false) => return Err(refuse(StatusCode::BAD_REQUEST)),
         _ => None,

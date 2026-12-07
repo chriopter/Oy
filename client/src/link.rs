@@ -194,8 +194,9 @@ impl<C: AppContent> Client<C> {
         if offer.pq {
             return self.link_approve_pq(offer, username, storage_key);
         }
-        // An account with a vault takes a device only with an admit token (spec 2.6): v1 links cannot carry one.
-        if self.has_vault() {
+        // An account with a vault takes a device only with an admit token (spec 2.6): v1 links cannot carry one. In the
+        // dry run the account key still registers a device: a v1 link as before.
+        if self.has_vault() && self.state.vault_enforced {
             return Err(Error::Protocol("link v1 for an account with a vault"));
         }
         let bundle = api::LinkBundle {
