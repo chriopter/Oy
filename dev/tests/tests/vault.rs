@@ -525,9 +525,11 @@ fn the_dry_run_keeps_the_old_path() {
     assert_eq!(plain.status, 400, "unsigned");
     let user: [u8; 16] = hex_user(d.user_id());
     let account = oy_client::identity::account_pair(&d.account_secret()).unwrap();
-    let message = seal::mailbox_to_be_signed(&user, &[9; 32], &public);
+    let message = seal::mailbox_to_be_signed(&user, &[9; 32], 0, &[0; 32], &public);
     let offered = seal::OfferedMailbox {
         public_key: public.clone().into(),
+        serial: 0,
+        admit: [0; 32],
         by_account_key: oy_client::identity::sign(&account, &message).to_vec().into(),
     };
     let other = d.signed_for_tests("PUT", wire::VAULT_MAILBOX, &oyip::encode(&offered)).unwrap();

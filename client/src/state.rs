@@ -458,6 +458,10 @@ pub struct State<C> {
     /// The highest roster serial this device saw: an older one is the hub going back (spec 2.6).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roster_serial: u64,
+    /// The hash of the admit token this device registered with (linking, spec 2.6): its mailbox offer names it, so the
+    /// device that let it in takes the offer as this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admit_hash: Option<[u8; 32]>,
     /// Registered through a door: this device still has to take its place in the vault (`vault_after_registration`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vault_join_due: bool,
