@@ -485,7 +485,9 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 
 A new binding or roster format (spec 2.6) is read by new clients only: on a test network the operator deletes the
 app's vaults, and each device makes its vault again with the same identity (contacts keep their pin), its recovery key,
-a new keychain door and the last roster's devices (spec 2.6, "Made again"). Only for an app whose section says so:
+a new keychain door and the last roster's devices (spec 2.6, "Made again"). Only for an app whose section says so, and
+only devices whose build allows it (`allow_vault_remake`, a test network's build; any other keeps waiting for the hub
+to bring the vault back):
 
 ```toml
 [apps.dev]
@@ -493,7 +495,8 @@ vault_reset = true     # never for an app of real people (or YO_VAULT_RESET=1 fo
 ```
 
 ```sh
-# first the hub's new release and the apps' new builds (they pin the network and app, `set_vault_scope`), then:
+# first the hub's new release and the apps' new builds (they pin the network and app, `set_vault_scope`, and allow
+# the remake, `allow_vault_remake`), then:
 runuser -u yo -- oy vault reset --app dev --yes --config /etc/yo   # one write through the leader: vaults, mailboxes,
                                                                   # waiting offers, admit tokens of the app
 ```

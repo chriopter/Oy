@@ -210,12 +210,15 @@ again begins above the one before); that the roster lists the account's devices 
 **Migration** (one time, at app start, only where the hub names `vault`): the device makes the identity, the vault key, the keychain door's secret and, if it holds it, the recovery key's door; writes the vault with the binding; checks at the hub that it is there and opens through the keychain door; sets its hub password; only then the app replaces the synced keychain item's identity with the keychain door's secret. A failure changes nothing and the next start tries again.
 
 **Made again** (a test network's reset: its operator deletes an app's vaults, `[apps.NAME] vault_reset`, for a new
-binding or roster format; never an app of real people): a device that holds the vault and finds none at the hub
-(`204`) makes it again with its next migration, with the same identity, account secret, recovery key and contents, so
-contacts keep their pin; a new vault key and keychain door (handed out as at the migration); a passkey's door goes
+binding or roster format; never an app of real people): only a test network's build, which says so itself (the hub
+cannot: on any other build a hub that answers `204` for a vault the device holds is withholding it, and nothing
+changes). There a device that holds the vault and finds none at the hub reads the storage under the vault key of now
+and makes the vault again with its next migration, with the same identity, account secret, recovery key and contents,
+so contacts keep their pin; a new vault key and keychain door (handed out as at the migration); a passkey's door goes
 (added again); the devices of the last roster it checked that the hub still lists (never one only the hub names); the
-first serial above the highest it saw. A sibling second waits; one that holds the old vault and finds a newer one
-listing it without a mailbox leaves the old one and offers its mailbox. The storage (§4.3) is sealed under the storage key from the next write; readers take the account-key one until then. The account key, as before, stays the libsignal identity.
+first serial above the highest it saw. Until then it keeps the vault before (its storage key, its devices by the
+roster). A sibling second, or one that finds a newer vault listing it without a mailbox, keeps the vault before,
+offers its mailbox and writes nothing over the new one until it is let in. The storage (§4.3) is sealed under the storage key from the next write; readers take the account-key one until then. The account key, as before, stays the libsignal identity.
 
 ## 3. Session
 ### 3.1 Sessions
