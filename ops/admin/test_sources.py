@@ -1,4 +1,4 @@
-"""Installs by source (`source:*` hourly levels): Play, F-Droid, GitHub APK, Android (unknown), iOS, CLI."""
+"""Installs by source (`source:*` hourly levels): Play, F-Droid, GitHub APK, Android (unknown), iOS, the watches, CLI."""
 import json
 import re
 import sqlite3
@@ -38,7 +38,7 @@ class SourceLevelsTests(unittest.TestCase):
         fn = re.search(r"// @install-sources\n(.*?)// @end", src, re.S).group(1)
         data = {
             "100": {"play": 3, "cli": 9},
-            "101": {"play": 6, "fdroid": 5, "github": 2, "android": 3, "ios": 12},
+            "101": {"play": 6, "fdroid": 5, "github": 2, "android": 3, "ios": 12, "watchos": 4, "wearos": 1},
         }
         js = fn + (f"console.log(JSON.stringify([latestSources({{}}), latestSources({json.dumps(data)}), "
                    f"latestSources({json.dumps(data)}, 102), latestSources({json.dumps(data)}, 101)]));")
@@ -49,9 +49,10 @@ class SourceLevelsTests(unittest.TestCase):
         self.assertIsNone(stale)
         self.assertEqual(current, got)
         self.assertEqual(got["hour"], 101)
-        self.assertEqual(got["total"], 28)
+        self.assertEqual(got["total"], 33)
         self.assertEqual([(e["label"], e["n"]) for e in got["entries"]], [
-            ("Play", 6), ("F-Droid", 5), ("GitHub APK", 2), ("Android (unknown)", 3), ("iOS", 12), ("CLI", 0),
+            ("Play", 6), ("F-Droid", 5), ("GitHub APK", 2), ("Android (unknown)", 3), ("iOS", 12),
+            ("Apple Watch", 4), ("Wear OS", 1), ("CLI", 0),
         ])
 
 

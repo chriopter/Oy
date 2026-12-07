@@ -562,6 +562,13 @@ fn network_errors_sql() -> String {
     format!("NOT ({})", each.join(" OR "))
 }
 
+/// SQL true where the app in column `col` is a person's own device: a phone (`ios/…`, `android/…`) or a watch
+/// (`watchos/…`, `wearos/…`); bots and the CLI not. The admin's `PHONE_APP` (ops/admin/users.py) is the same list:
+/// change both together.
+fn device_app(col: &str) -> String {
+    format!("({col} LIKE 'ios/%' OR {col} LIKE 'android/%' OR {col} LIKE 'watchos/%' OR {col} LIKE 'wearos/%')")
+}
+
 /// A problem's identity (spec 4), without the build: kind and domain, code and place (errors), or exception, top
 /// frames and termination (crashes). The builds it came in are counted apart (`diagnostic_builds`).
 fn diagnostic_signature(kind: &str, payload: &serde_json::Value) -> String {
@@ -2139,31 +2146,35 @@ impl Db {
                 put.execute(params![kind, hour, value])?;
             }
             if !problems_only {
-                // The phones (iOS, Android) seen within 24 hours, and of them the installs that sent an error or crash
-                // in those 24 hours (a row without `at`: its day's start; the network's errors left out,
-                // `NETWORK_ERRORS`): the error-free share of who is still here, in all and per platform.
+                // The devices (phones and watches, `device_app`) seen within 24 hours, and of them the installs that
+                // sent an error or crash in those 24 hours (a row without `at`: its day's start; the network's errors
+                // left out, `NETWORK_ERRORS`): the error-free share of who is still here, in all and per phone platform.
                 let net = network_errors_sql();
+                let (on_device, on_report) = (device_app("app"), device_app("d.app"));
                 for (suffix, like) in [("", "%"), (":ios", "ios/%"), (":android", "android/%")] {
-                    let phones = on_devices("SELECT count(*) FROM account_device WHERE last_seen_at > ?1 - 86400000 AND app LIKE ?2 \
-                         AND (app LIKE 'ios/%' OR app LIKE 'android/%')");
+                    let phones = on_devices(&format!(
+                        "SELECT count(*) FROM account_device WHERE last_seen_at > ?1 - 86400000 AND app LIKE ?2 \
+                         AND {on_device}"
+                    ));
                     let hit = format!(
                         "SELECT count(DISTINCT i.install) FROM {installs} i JOIN {groups} d ON {same} \
                          WHERE coalesce(i.at, i.day * 86400000) > ?1 - 86400000 AND d.os NOT LIKE 'mac%' \
-                         AND d.app LIKE ?2 AND (d.app LIKE 'ios/%' OR d.app LIKE 'android/%') AND {net}"
+                         AND d.app LIKE ?2 AND {on_report} AND {net}"
                     );
                     for (kind, sql) in [("phones-24h", phones.clone()), ("problem-installs-24h", hit)] {
                         let value: i64 = tx.prepare_cached(&sql)?.query_row(params![now as i64, like], |r| r.get(0))?;
                         put.execute(params![format!("{kind}{suffix}"), hour, value])?;
                     }
                 }
-                // The devices per build (`build:ios/202611191626`, `build:unknown` for none named) seen within 48
-                // hours, of the apps' (bots and the CLI left out): the operator's releases over time. Counts only.
+                // The devices per build (`build:ios/202611191626`, `build:watchos/…`, `build:unknown` for none named)
+                // seen within 48 hours, of the device apps (`device_app`; bots and the CLI left out): the operator's
+                // releases over time. Counts only.
                 // 48 hours, not 24: last seen is written once a day, so a phone used every day stays in the window
                 // and the hourly shares move smoothly instead of stepping each time a day-old touch ages out.
-                let mut builds = tx.prepare_cached(&on_devices(
+                let mut builds = tx.prepare_cached(&on_devices(&format!(
                     "SELECT 'build:' || coalesce(app, 'unknown'), count(*) FROM account_device WHERE last_seen_at > ?1 - 172800000 \
-                     AND (app IS NULL OR app LIKE 'ios/%' OR app LIKE 'android/%') GROUP BY 1",
-                ))?;
+                     AND (app IS NULL OR {on_device}) GROUP BY 1",
+                )))?;
                 let rows = builds
                     .query_map([now as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2171,18 +2182,21 @@ impl Db {
                     put.execute(params![kind, hour, value])?;
                 }
                 // The same 48-hour window by install source (`source:play`, `source:fdroid`, `source:github`,
-                // `source:android` for older or debug Android builds, `source:ios`, `source:cli`): counts only.
-                let mut sources = tx.prepare_cached(&on_devices(
+                // `source:android` for older or debug Android builds, `source:ios`, `source:cli`, the watches by their
+                // platform, `source:watchos` and `source:wearos`): counts only.
+                let mut sources = tx.prepare_cached(&on_devices(&format!(
                     "SELECT 'source:' || CASE \
                      WHEN app LIKE 'ios/%' THEN 'ios' \
                      WHEN app LIKE 'cli/%' THEN 'cli' \
+                     WHEN app LIKE 'watchos/%' THEN 'watchos' \
+                     WHEN app LIKE 'wearos/%' THEN 'wearos' \
                      WHEN instr(coalesce(version, ''), '+') > 0 \
                           AND substr(version, instr(version, '+') + 1) IN ('play', 'fdroid', 'github') \
                           THEN substr(version, instr(version, '+') + 1) \
                      ELSE 'android' END, count(*) \
                      FROM account_device WHERE last_seen_at > ?1 - 172800000 \
-                     AND (app LIKE 'ios/%' OR app LIKE 'android/%' OR app LIKE 'cli/%') GROUP BY 1",
-                ))?;
+                     AND ({on_device} OR app LIKE 'cli/%') GROUP BY 1",
+                )))?;
                 let rows = sources
                     .query_map([now as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4268,6 +4282,8 @@ mod tests {
             (b"ivan", 9, now - hour, Some(("yogpt/202612061200", None))),
             (b"judy", 10, now - 49 * hour, Some(("android/202612061205", Some("1.0.3+play")))),
             (b"karl", 11, now - hour, None),
+            (b"liam", 12, now - hour, Some(("watchos/202612061200", Some("1.0.3")))),
+            (b"mona", 13, now - hour, Some(("wearos/202612061200", Some("1.0.3+play")))),
         ];
         for &(name, n, at, app) in cases {
             assert!(matches!(register(&db, name, n, n, at), Write::Done(_)));
@@ -4296,8 +4312,43 @@ mod tests {
                 ("source:github".to_owned(), 1),
                 ("source:ios".to_owned(), 1),
                 ("source:play".to_owned(), 1),
+                ("source:watchos".to_owned(), 1),
+                ("source:wearos".to_owned(), 1),
             ]
         );
+    }
+
+    /// A watch (`watchos/…`, `wearos/…`) is a person's device as a phone is: counted in the devices of 24 hours
+    /// and per build; a bot or the CLI is not.
+    #[test]
+    fn watches_count_as_devices_in_the_levels() {
+        let db = Db::open(":memory:").unwrap();
+        let hour = HOUR_MS;
+        let now = 1000 * DAY + 5 * hour + 30_000;
+        let apps: [(&[u8], u8, &str); 4] = [
+            (b"anna", 1, "ios/202612061200"),
+            (b"ben", 2, "watchos/202612061200"),
+            (b"cleo", 3, "wearos/202612061201"),
+            (b"dan", 4, "cli/7"),
+        ];
+        for (name, n, app) in apps {
+            assert!(matches!(register(&db, name, n, n, now - hour), Write::Done(_)));
+            db.touch(&[n; 16], now - hour, Some((app, None)), false).unwrap();
+        }
+        db.sample_levels(now, false).unwrap();
+        let level = |kind: &str| -> Option<i64> {
+            db.conn()
+                .query_row(
+                    "SELECT value FROM stat WHERE key = '' AND metric = ?1 AND hour = ?2",
+                    params![kind, (now / hour) as i64],
+                    |r| r.get(0),
+                )
+                .ok()
+        };
+        assert_eq!(level("phones-24h"), Some(3), "the phone and both watches, not the CLI");
+        assert_eq!((level("phones-24h:ios"), level("phones-24h:android")), (Some(1), Some(0)));
+        assert_eq!((level("build:watchos/202612061200"), level("build:wearos/202612061201")), (Some(1), Some(1)));
+        assert_eq!(level("build:cli/7"), None);
     }
 
     #[test]

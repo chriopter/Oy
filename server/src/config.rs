@@ -841,6 +841,13 @@ mod tests {
         assert_eq!(app_header("cli/12 1.0.4"), Some((None, "cli/12", Some("1.0.4"))));
         assert_eq!(app("cli/12"), Some(("cli".into(), 12)));
         assert_eq!(parse_min_app("cli/12").unwrap(), [("cli".into(), 12)]);
+        // The watches: their own platforms, each with its own `min_build`.
+        assert_eq!(
+            app_header("yo/watchos/202612071200 1.0.0"),
+            Some((Some("yo"), "watchos/202612071200", Some("1.0.0")))
+        );
+        assert_eq!(app_header("yo/wearos/202612071200"), Some((Some("yo"), "wearos/202612071200", None)));
+        assert_eq!(parse_min_app("watchos/5, wearos/7").unwrap(), [("watchos".into(), 5), ("wearos".into(), 7)]);
         // A version that is not one is left out; the app still counts.
         for odd in ["ios/7 ", "ios/7 a b", "ios/7 <b>", &format!("ios/7 {}", "1".repeat(33))] {
             assert_eq!(app_header(odd), Some((None, "ios/7", None)), "{odd:?}");

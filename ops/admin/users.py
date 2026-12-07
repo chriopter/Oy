@@ -596,8 +596,9 @@ def retention(db, now: int, bots=()) -> dict:
 # Crash-free installs (estimated) per range of the page ("1" the last 24 hours, "7", "30", "0" Total): UTC days back
 # from today, the 24 hours as today and yesterday (the hub keeps an install's crash by the day only).
 CRASH_FREE_DAYS = {"1": 2, "7": 7, "30": 30, "0": 90}
-# The phone apps: macOS and the bot apps left out, as on the rest of the page.
-PHONE_APP = "(coalesce({0}, '') LIKE 'ios/%' OR coalesce({0}, '') LIKE 'android/%')"
+# The device apps, phones and watches (DEVICE_PLATFORMS): macOS and the bot apps left out, as on the rest of the
+# page. The hub counts the same devices in its hourly levels (`device_app` in server/src/db.rs): change both together.
+PHONE_APP = "(" + " OR ".join(f"coalesce({{0}}, '') LIKE '{p}/%'" for p in ("ios", "android", "watchos", "wearos")) + ")"
 
 
 # The network's own errors (domain, code), not the app's: a lost, timed-out or refused connection, a busy or failing
@@ -669,7 +670,7 @@ def current_build_installs(db, now: int):
             stamp = datetime.datetime.strptime(app.split("/", 1)[1], "%Y%m%d%H%M").replace(tzinfo=datetime.timezone.utc)
         except (IndexError, ValueError):
             continue
-        if app.split("/", 1)[0] in ("ios", "android") and 0 <= now - stamp.timestamp() * 1000 < DAY_MS:
+        if app.split("/", 1)[0] in DEVICE_PLATFORMS and 0 <= now - stamp.timestamp() * 1000 < DAY_MS:
             current[app] = value
     stamp = ("coalesce(i.at, i.day * 86400000)" if "at" in {r[1] for r in db.execute("PRAGMA table_info(diag_install)")}
              else "i.day * 86400000")
@@ -1446,7 +1447,7 @@ def hub(name: str, path: str) -> dict:
         # Figures over every account, as numbers (the users themselves go to the detail database, write_detail).
         out["user_apps"] = user_apps(users)
         out["accounts_by_platform"] = {p: sum(1 for u in users if (u.get("app") or "").startswith(p + "/"))
-                                       for p in ("ios", "android")}
+                                       for p in DEVICE_PLATFORMS}
         out["share_series"] = {
             "secured": part("share_secured", lambda: share_series(users, now, lambda u: u.get("backup_at"))),
             "attested": part("share_attested", lambda: share_series(
@@ -1593,8 +1594,15 @@ def updates(previous=None, now=None):
 # becomes the baseline and older builds are "update". If no build has two users, the highest build is the baseline
 # (single-user builds are then simply current). The team's own users count like any other. Each platform is judged
 # on its own builds. No network.
+# The watches (the hub takes `watchos/…` and `wearos/…`, each with its own min_build) are judged so too, but only once
+# their platform has a release (a store build that named its version): until then a watch build has no state, so
+# never "update".
 STORE_BUILD = re.compile(r"\d{12}")
-BUILD = {"ios": STORE_BUILD, "android": STORE_BUILD}
+# A person's device platforms, in the page's order: its label and the store its release builds come from.
+DEVICE_PLATFORMS = {"ios": ("iOS", "TestFlight"), "android": ("Android", "Play"),
+                    "watchos": ("Apple Watch", "TestFlight"), "wearos": ("Wear OS", "Play")}
+BUILD = {p: STORE_BUILD for p in DEVICE_PLATFORMS}
+RELEASED_ONLY = {"watchos", "wearos"}
 
 
 def classify(app, newest=None, bot_min=None, bots=None) -> dict:
@@ -1613,11 +1621,13 @@ def classify(app, newest=None, bot_min=None, bots=None) -> dict:
     if platform not in BUILD:
         name = bots.get(platform, platform)
         return {"label": name, "state": None, "title": f"{name} build {b}"}
-    name, store = ("iOS", "TestFlight") if platform == "ios" else ("Android", "Play")
+    name, store = DEVICE_PLATFORMS[platform]
     if not BUILD[platform].fullmatch(b):
         return {"label": name, "state": None, "title": f"{name} dev build {b}" + (" (dev/push.sh)" if platform == "ios" else "")}
     state = None if not newest else "fresh" if b > newest else "current" if b == newest else "update"
     note = "; fresh: only 1 user so far" if state == "fresh" else f"; current {newest}" if newest and newest != b else ""
+    if not newest and platform in RELEASED_ONLY:
+        note = f"; no {name} release yet"
     return {"label": name, "state": state, "title": f"{store} build {b}" + note}
 
 
@@ -1648,8 +1658,12 @@ def app_builds(out) -> dict:
             if p in BUILD and BUILD[p].fullmatch(b) and p in (envs.get(name).get("baseline") or BUILD):
                 users_of.setdefault(p, {})[b] = users_of.get(p, {}).get(b, 0) + n
     seen = {a for a in seen if a and a != "unknown"}
+    # A watch platform is judged once it has a release: a store build of it that named its version.
+    released = {a.partition("/")[0] for a in app_versions(out) if BUILD.get(a.partition("/")[0], STORE_BUILD).fullmatch(a.partition("/")[2])}
     newest = {}
     for p, builds in users_of.items():
+        if p in RELEASED_ONLY and p not in released:
+            continue
         two = [b for b, n in builds.items() if n >= 2]
         newest[p] = max(two or builds)
     bot = next((out[n].get("bot_min") for n in envs.names() if isinstance(out.get(n), dict) and out[n].get("bot_min")), None)

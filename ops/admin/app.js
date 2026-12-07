@@ -565,6 +565,17 @@ if (document.body.classList.contains("login")) {
     svcSum();
   };
 
+  // @platforms
+  // A person's device platforms (the app's "platform/build"), in the page's order: key and label. The watches: the hub
+  // takes `watchos/…` and `wearos/…` builds (users.py DEVICE_PLATFORMS). Each has its colour (app.css `p-<key>`) and icon
+  // (ICONS[key]); the Devices bar sorts the bots and the CLI after them.
+  const PLATFORMS = [["ios", "iOS"], ["android", "Android"], ["watchos", "Apple Watch"], ["wearos", "Wear OS"]];
+  const PLATFORM = Object.fromEntries(PLATFORMS);
+  const PLAT_ORDER = [...PLATFORMS.map(([, label]) => label), "Bot", "CLI"];
+  // A label's key for its colour: "Apple Watch" is `p-watchos`; a label no platform has, `p-other`.
+  const platKey = (label) => ({ Bot: "bot", CLI: "cli" })[label] ?? PLATFORMS.find(([, l]) => l === label)?.[0] ?? "other";
+  const onDevice = (app) => PLATFORMS.some(([p]) => String(app || "").startsWith(`${p}/`));
+  // @end
   // ---- app builds: the platform word ("iOS", "Android", "Bot"), green when current, yellow when an update is out,
   // plain when unknown; build and current build only in the tooltip. Worked out by the collector: current is the highest
   // iOS build two users report; a build only one user has is "fresh" (counts as current).
@@ -1265,6 +1276,8 @@ if (document.body.classList.contains("login")) {
     apple: '<path d="M12 7.5c-1.3-1.2-4.2-1.4-5.600.8C5 10.600 6 15.500 8 18c1 1.300 2 1.500 4 .8 2 .7 3 .5 4-.8 1.200-1.500 2-3.200 2.200-4.200-2-.8-2.700-3.300-1-5-1.300-1.500-3.500-1.500-5.200-.3z"/><path d="M12 7.5c0-2 1-3.500 3-4.500"/>',
     ios: '<rect x="6.5" y="2.5" width="11" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
     android: '<path d="M5 17V11a7 7 0 0 1 14 0v6z"/><path d="M8 5 6.5 3M16 5l1.5-2"/><path d="M9.5 10v.5M14.5 10v.5"/>',
+    watchos: '<rect x="6.5" y="6" width="11" height="12" rx="3"/><path d="M9 6l.6-3h4.8l.6 3M9 18l.6 3h4.8l.6-3"/><path d="M17.5 10.5h1"/>',
+    wearos: '<circle cx="12" cy="12" r="6"/><path d="M9 6.8 9.6 3h4.8l.6 3.8M9 17.2l.6 3.8h4.8l.6-3.8"/><path d="M12 9v3l2 1.5"/>',
     bot: '<rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 7V4"/><path d="M9 12.5v1M15 12.5v1"/>',
     cli: '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="m7 10 3 2.5L7 15"/><path d="M12.5 15h4"/>',
     lock: '<rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/>',
@@ -1380,11 +1393,11 @@ if (document.body.classList.contains("login")) {
         (per[l] ||= { current: 0, update: 0, must: 0, unknown: 0, all: 0 })[st in VSTATES ? st : "unknown"] += c;
         per[l].all += c;
       }
-      const devices = Object.values(per).reduce((n, p) => n + p.all, 0), order = ["iOS", "Android", "Bot", "CLI"];
+      const devices = Object.values(per).reduce((n, p) => n + p.all, 0), order = PLAT_ORDER;
       const plats = Object.entries(per).sort((x, y) => (order.indexOf(x[0]) + 1 || 9) - (order.indexOf(y[0]) + 1 || 9));
       set("pl-n", num(devices));
       $("pl-bar").replaceChildren(...plats.map(([l, p]) => {
-        const x = el("span", `p-${l.toLowerCase()}`);
+        const x = el("span", `p-${platKey(l)}`);
         x.style.flexGrow = p.all;
         x.dataset.tip = platLine(l, p);
         return x;
@@ -1659,7 +1672,7 @@ if (document.body.classList.contains("login")) {
     // of goes by the newest release at all, whose builds are made within the hour.
     const newestRelease = {};
     const releasesKnown = Object.entries(last?.app_builds || {}).filter(([a, b]) => b.version && /^\d{12}$/.test(build(a)));
-    for (const p of ["ios", "android"]) {
+    for (const [p] of PLATFORMS) {
       const own = releasesKnown.filter(([a]) => a.startsWith(`${p}/`)).map(([a]) => build(a)).sort().at(-1);
       const any = releasesKnown.map(([a]) => build(a)).sort().at(-1);
       newestRelease[p] = any && (!own || own.slice(0, 8) < any.slice(0, 8)) ? String(+any - 100) : own;
@@ -1685,9 +1698,9 @@ if (document.body.classList.contains("login")) {
       const newest = !!band && !belowMin(u.app) && build(u.app) >= (newestRelease[platform] ?? Infinity);
       const app = tag(band ? (newest ? "newest" : age) : info?.label ?? "–", `app-pill ${band ? "release" : { update: "warn", current: "ok", fresh: "ok" }[appState(u.app, u.id)] || "muted"}`);
       if (band) app.style.setProperty("--release-color", band.color);
-      const bot = envOf(which).bots?.[platform], known = ["ios", "android"].includes(platform) || bot != null;
+      const bot = envOf(which).bots?.[platform], known = platform in PLATFORM || bot != null;
       const plat = el("span", known ? "uicons" : "muted", known ? null : "–");
-      if (known) plat.append(bot != null ? icon(platform === "cli" ? "cli" : "bot", "", bot) : icon(platform, "", { ios: "iOS", android: "Android" }[platform]));
+      if (known) plat.append(bot != null ? icon(platform === "cli" ? "cli" : "bot", "", bot) : icon(platform, "", PLATFORM[platform]));
       cell(tr, plat, "group");
       hint(app, info ? [info.label, appTitle(u.app, u.id), band && `${age} old`, band?.behind && !newest ? `${num(band.behind)} builds behind the newest` : ""].filter(Boolean).join(" · ") : "Unknown build");
       cell(tr, app);
@@ -2018,8 +2031,8 @@ if (document.body.classList.contains("login")) {
       const stillIn = !g.open && !g.expected && g.recent > 0;
       if (stillIn) {
         const newest = [...g.recentApps].sort((a, b) => build(b).localeCompare(build(a)));
-        const names = ["ios", "android"].map(p => newest.find(a => a.startsWith(`${p}/`))).filter(Boolean)
-          .map(a => `≤ ${/^\d{12}$/.test(build(a)) && versionOf(a) ? `${a.startsWith("android/") ? "Android " : ""}${versionOf(a)}` : buildDate(a)}`);
+        const names = PLATFORMS.map(([p]) => newest.find(a => a.startsWith(`${p}/`))).filter(Boolean)
+          .map(a => `≤ ${/^\d{12}$/.test(build(a)) && versionOf(a) ? `${a.startsWith("ios/") ? "" : `${PLATFORM[a.split("/")[0]]} `}${versionOf(a)}` : buildDate(a)}`);
         item.append(el("div", "diag-place diag-still-note", `Still reported: ${num(g.recent)} in 24 h, only on old builds${names.length ? ` (${names.join(", ")})` : ""}`));
       }
       item.append(details);
@@ -2646,12 +2659,13 @@ if (document.body.classList.contains("login")) {
     for (const [k, v, c] of rows) dl.append(el("dt", null, k), el("dd", c || null, v));
     return dl;
   };
-  // Platforms: a share per platform in the row's colours (iOS amethyst, Android green, Bot grey, CLI yellow).
+  // Platforms: a share per platform in the row's colours (iOS amethyst, Android green, Apple Watch lilac, Wear OS lime,
+  // Bot grey, CLI yellow).
   const platCard = () => {
-    // One bar of the split as parts of 100 %: iOS amethyst, Android green, Bot grey; each platform's count and share in its hover.
+    // One bar of the split as parts of 100 %; each platform's count and share in its hover.
     const plats = platData?.plats || [], all = Math.max(1, plats.reduce((n, [, p]) => n + p.all, 0)), bar = el("span", "hc-pbar plats");
     for (const [l, p] of plats) {
-      const x = el("span", `p-${l.toLowerCase()}`); x.style.width = `${(100 * p.all) / all}%`;
+      const x = el("span", `p-${platKey(l)}`); x.style.width = `${(100 * p.all) / all}%`;
       hint(x, { cap: 1, head: l, rows: [{ label: "Devices", value: num(p.all) }, { label: "Share", value: `${Math.round((100 * p.all) / all)} %` }] });
       bar.append(x);
     }
@@ -2697,7 +2711,7 @@ if (document.body.classList.contains("login")) {
       }
     }
     const bands = new Map();
-    for (const platform of ["ios", "android"]) {
+    for (const [platform] of PLATFORMS) {
       const dated = [...apps].filter(app => app?.startsWith(platform + "/") && /^\d{12}$/.test(app.slice(platform.length + 1))).sort().reverse();
       // Colour by the build's age (builds are dated ids); behind = rank, newest first, for sorting.
       const allowed = dated.filter(app => !belowMin(app));
@@ -2758,9 +2772,10 @@ if (document.body.classList.contains("login")) {
     const below = rows.filter(r => r.kind === "below"), rest = rows.filter(r => r.kind !== "below");
     if (rest.length <= most) return [...rest, ...below];
     const old = rest.slice(most - 1);
+    const on = {};
+    for (const r of old) for (const [p, v] of Object.entries(r.on || {})) on[p] = (on[p] || 0) + v;
     return [...rest.slice(0, most - 1), { kind: "older", name: "Older", color: old[old.length - 1].color,
-      n: old.reduce((a, r) => a + r.n, 0), ios: old.reduce((a, r) => a + (r.ios || 0), 0),
-      android: old.reduce((a, r) => a + (r.android || 0), 0) }, ...below];
+      n: old.reduce((a, r) => a + r.n, 0), on }, ...below];
   };
   // @end
   const relData = (h, plat) => {
@@ -2795,7 +2810,7 @@ if (document.body.classList.contains("login")) {
       return [e, e === h1 ? "now" : name(e), row];
     });
     if (range === 0) slots[n - 1][1] = "today";
-    const mine = (a) => plat === "all" ? a === "unknown" || /^(ios|android)\//.test(a) : a.startsWith(`${plat}/`);
+    const mine = (a) => plat === "all" ? a === "unknown" || onDevice(a) : a.startsWith(`${plat}/`);
     const apps = new Set();
     for (const [, , row] of slots) {
       for (const [app, count] of Object.entries(row || {})) if (count > 0 && mine(app)) apps.add(app);
@@ -2881,9 +2896,9 @@ if (document.body.classList.contains("login")) {
       const row = d.slots[i][2] || {}, pct = (v) => v ? `${Math.round(100 * v / all) || "<1"} %` : "0 %";
       const on = (b, p) => b.apps.reduce((sum, app) => sum + (app.startsWith(`${p}/`) ? row[app] || 0 : 0), 0);
       const rows = foldRows(d.bands.flatMap((b, j) => r[j] > 0 || b.kind === "below"
-        ? [{ kind: b.kind, name: b.name, color: b.color, n: r[j], ios: on(b, "ios"), android: on(b, "android"), lit: j === lit }] : []));
+        ? [{ kind: b.kind, name: b.name, color: b.color, n: r[j], on: Object.fromEntries(PLATFORMS.map(([p]) => [p, on(b, p)])), lit: j === lit }] : []));
       // In All, each row's share per platform beneath it.
-      const split = (x) => plat !== "all" ? null : [["iOS", x.ios], ["Android", x.android]].filter(([, v]) => v > 0)
+      const split = (x) => plat !== "all" ? null : PLATFORMS.map(([p, label]) => [label, x.on?.[p] || 0]).filter(([, v]) => v > 0)
         .map(([p, v]) => `${p} ${pct(v)}`).join(" · ") || null;
       return { head: d.slots[i][1], rows: rows.map((x) => ({ color: x.color, label: x.name, sub: split(x), value: pct(x.n), cls: x.lit ? "on" : "" })) };
     }, (i) => { if (!(i >= 0)) light(-1); });
@@ -2913,9 +2928,14 @@ if (document.body.classList.contains("login")) {
   };
   const saved = (k, fallback, allowed) => { try { const v = localStorage.getItem(k); return allowed.includes(v) ? v : fallback; } catch { return fallback; } };
   const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
-  let relPlat = saved("relPlat", "all", ["all", "ios", "android"]);
+  let relPlat = saved("relPlat", "all", ["all", ...PLATFORMS.map(([p]) => p)]);
+  // The App card's filter: All, iOS, Android, then a watch platform once the hub has seen a build of it (or it is the
+  // one chosen).
+  const relOptions = (h, chosen) => {
+    const apps = [...Object.keys(h.user_apps || {}), ...(h.apps || []).map(([a]) => a)];
+    return [["all", "All"], ...PLATFORMS.filter(([p], i) => i < 2 || p === chosen || apps.some((a) => String(a).startsWith(`${p}/`)))];
+  };
   // Goals under the App widget, one chip each, coloured by progress toward 80 % (the gate); the details in the hover.
-  const PLATFORM = { ios: "iOS", android: "Android" };
   const goalChips = (h) => {
     const share = (a, b) => (b ? (100 * a) / b : null);
     const tone = (p) => (p == null ? "" : p >= 80 ? "ok" : p >= 40 ? "mid" : "bad");
@@ -2961,7 +2981,7 @@ if (document.body.classList.contains("login")) {
   };
   const relCard = (h) => {
     const card = relChart(h, relPlat, "App");
-    card.querySelector("h3")?.children[0]?.after(pillOf([["all", "All"], ["ios", "iOS"], ["android", "Android"]], relPlat, (v) => { relPlat = v; save("relPlat", v); drawDetail(); }));
+    card.querySelector("h3")?.children[0]?.after(pillOf(relOptions(h, relPlat), relPlat, (v) => { relPlat = v; save("relPlat", v); drawDetail(); }));
     const goals = goalChips(h);
     if (goals) card.append(goals);
     return [card];
@@ -2980,6 +3000,8 @@ if (document.body.classList.contains("login")) {
     ["github", "GitHub APK", "#5dade2"],
     ["android", "Android (unknown)", "#7f8c8d"],
     ["ios", "iOS", "var(--amethyst)"],
+    ["watchos", "Apple Watch", "var(--watchos)"],
+    ["wearos", "Wear OS", "var(--wearos)"],
     ["cli", "CLI", "var(--warn)"],
   ];
   // `sampled`: the hub's newest hourly sample (any level); a source level older than it is no current count.
@@ -3009,7 +3031,7 @@ if (document.body.classList.contains("login")) {
       bar.append(x);
     }
     return { ico: "devices", label: "Sources", value: num(data.total), node: bar,
-      title: { cap: 1, head: "Installed from (48 h)", note: "Phones and CLIs seen within 48 hours by the source their build reports (Yo-App), latest hourly sample.",
+      title: { cap: 1, head: "Installed from (48 h)", note: "Phones, watches and CLIs seen within 48 hours by the source their build reports (Yo-App), latest hourly sample.",
         rows: data.entries.map((s) => ({ color: s.color, label: s.label,
           value: `${num(s.n)} · ${pctText((100 * s.n) / data.total)}` })) } };
   };

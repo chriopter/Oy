@@ -53,7 +53,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(slim["users_total"], 252)
         self.assertTrue(all(set(t) == {"name", "count"} for t in slim["tables"]))
         self.assertLess(len(json.dumps(slim)), len(json.dumps(self.h)) / 2)
-        self.assertEqual(slim["accounts_by_platform"], {"ios": 1, "android": 0})
+        self.assertEqual(slim["accounts_by_platform"], {"ios": 1, "android": 0, "watchos": 0, "wearos": 0})
         self.assertEqual(sum(slim["user_apps"].values()), 2)  # Anna's two builds (her device and its activity)
 
     def test_people_a_page_at_a_time_sorted_and_searched_by_the_backend(self):

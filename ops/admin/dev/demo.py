@@ -224,6 +224,19 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
             db.execute("INSERT INTO account_backup VALUES (?,?,?,?,?,?)", (uid, rid(rng), rid(rng, 120),
                        created + rng.randint(60_000, max(120_000, now - created)), rid(rng, 32), None))
         users.append(uid)
+    # Watches: some iPhone users have an Apple Watch on one of two builds, a few Android users a Wear OS watch on a dev
+    # build (no release of either yet, so their builds have no state). A generator of their own keeps the rest as it was.
+    w_rng, watch_builds = random.Random(712), ["watchos/" + ios(now - 3 * HOUR)[4:], "watchos/" + ios(now - 3 * DAY)[4:]]
+    for uid, app, created in db.execute("SELECT d.user_id, min(d.app), a.created_at FROM account_device d"
+                                        " JOIN account a ON a.id = d.user_id GROUP BY d.user_id").fetchall():
+        kind = app.split("/")[0]
+        if w_rng.random() < (0.18 if kind == "ios" else 0.3 if kind == "android" else 0):
+            watch = w_rng.choice(watch_builds) if kind == "ios" else "wearos/3"
+            number = db.execute("SELECT max(number) + 1 FROM account_device WHERE user_id = ?", (uid,)).fetchone()[0]
+            db.execute("INSERT INTO account_device (id,user_id,device_key,auth_key,push_platform,push_token,created_at,"
+                       "last_seen_at,app,registration_id,number,prekey_max) VALUES (?,?,?,?,0,X'',?,?,?,?,?,?)",
+                       (rid(w_rng), uid, rid(w_rng, 33), rid(w_rng, 32), created, max(created, now - w_rng.randint(0, 2 * DAY)),
+                        watch, w_rng.randint(1, 16000), number, 100))
     # OHTTP (#8): about a third of the devices came via /v1/ohttp lately (the hub's ohttp_at).
     db.execute("UPDATE account_device SET ohttp_at = last_seen_at WHERE abs(random()) % 3 = 0")
     # Attestation verdicts (spec 4.2), measured since three days ago, from a generator of their own so the rest of
@@ -747,7 +760,9 @@ def main():
         up = [1.0] + [1 - math.exp(-max(0, ms - r) / (1.2 * DAY)) if ms > r else 0.0 for r in releases[1:]] + [0.0]
         seen = max(4, int(size * rng.uniform(0.3, 0.4)))
         row = {ios(r): round(seen * 0.92 * (up[i] - up[i + 1])) for i, r in enumerate(releases) if ms >= r}
-        row.update({"android/4": max(1, round(seen * 0.05)), "ios/1": 1})
+        row.update({"android/4": max(1, round(seen * 0.05)), "ios/1": 1, "wearos/3": max(1, round(seen * 0.02))})
+        if ms >= now - 3 * DAY:
+            row["watchos/" + ios(now - 3 * DAY)[4:]] = max(1, round(seen * 0.06))
         return {a: n for a, n in row.items() if n > 0}
 
     def build_history(size, n_days):
