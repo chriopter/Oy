@@ -349,6 +349,68 @@ fn a_sibling_writes_the_storage_again_once_it_holds_the_vault_key() {
     panic!("the sibling's change never reached the device that made the vault");
 }
 
+/// A request as sent: path, headers, body.
+type Sent = (String, Vec<(String, String)>, Vec<u8>);
+
+/// A transport that keeps the last registration it sent, to send it again.
+struct Recorder {
+    inner: Arc<dyn Transport>,
+    register: std::sync::Mutex<Option<Sent>>,
+}
+
+impl Transport for Recorder {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path == oyip::net::api::REGISTER {
+            *self.register.lock().unwrap() = Some((path.to_owned(), headers.to_vec(), body.to_vec()));
+        }
+        self.inner.request(method, path, headers, body)
+    }
+}
+
+/// A device let in past the account's last place (`409 device_limit`) keeps its admit token: the registration that
+/// names the device to go gets in with it. The token is spent only then, with the device it let in.
+#[test]
+fn an_admit_token_outlives_the_device_limit() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "DORADORA", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let admitted = |a: &mut Client, store: Arc<Memory<Demo>>, admit: [u8; 32]| {
+        let secret = a.account_secret();
+        Client::register_admitted(transport.clone(), store, [8; 32], "DORADORA", secret, admit, None, Push::none())
+    };
+    for _ in 1..oyip::net::limits::MAX_DEVICES {
+        let admit = a.admit_device().unwrap();
+        admitted(&mut a, Arc::new(Memory::default()), admit).unwrap();
+    }
+    let admit = a.admit_device().unwrap();
+    let store = Arc::new(Memory::<Demo>::default());
+    let Err(Error::DeviceLimit(devices)) = admitted(&mut a, store.clone(), admit) else {
+        panic!("the account is full")
+    };
+    // The owner chooses one to go; the registration is sent again with the same token.
+    let gone = devices.iter().map(|d| d.number).find(|&n| n != a.device_number()).unwrap();
+    let recorder = Arc::new(Recorder { inner: transport.clone(), register: Default::default() });
+    let mut new = Client::restore(recorder.clone(), &store.last().unwrap()).unwrap();
+    new.replace_on_register(gone).unwrap();
+    new.finish_registration().unwrap();
+    assert!(!new.is_registering());
+    assert!(new.device_number() > 0);
+    // The same request again, naming another hub password: the token is spent, `403`; the device keeps its own.
+    let (path, mut headers, body) = recorder.register.lock().unwrap().clone().unwrap();
+    for (name, value) in headers.iter_mut() {
+        if name == wire::HEADER_PASSWORD {
+            *value = oyip::b64(&[0x77; 32]);
+        }
+    }
+    assert_eq!(transport.request("POST", &path, &headers, &body).unwrap().status, 403);
+    new.sync(0).unwrap();
+    // Spent now: it lets nobody else in.
+    let again = admitted(&mut a, Arc::new(Memory::default()), admit);
+    assert!(matches!(again, Err(Error::Refused(403))), "{:?}", again.err());
+}
+
 /// The hub password: inside OHTTP it signs a device in; a direct request with it is refused.
 #[test]
 fn the_hub_password_counts_only_inside_ohttp() {

@@ -149,9 +149,10 @@ async fn register(
     let new_account = existing.is_none();
     // An account with a vault (spec 2.6) takes a device only through a door or a signed-in device, never on the
     // account key alone.
-    if let Some(user) = existing {
-        crate::vault::admit_registration(hub, app, &user, headers).await?;
-    }
+    let admit = match existing {
+        Some(user) => crate::vault::admit_registration(hub, app, &user, headers).await?,
+        None => None,
+    };
     if new_account {
         hub.limit_account_creation(app, peer, headers)?;
         hub.allowed_name(app.name(), std::str::from_utf8(request.username.as_slice()).map_err(|_| bad())?)?;
@@ -187,12 +188,13 @@ async fn register(
         if new_account {
             Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
         }
-        match write_account(hub, app, headers, request, replace, account_key, open.as_deref(), now).await? {
+        match write_account(hub, app, headers, request, replace, account_key, open.as_deref(), admit.as_ref(), now)
+            .await?
+        {
             // Another registration consumed the challenge meanwhile (or it expired): this one counts as unattested.
             db::Write::Refused(db::Conflict::ChallengeGone) => continue,
             registered => {
                 let answer = answer_registered(hub, request, headers, account_key, registered, &checked, now).await?;
-                crate::vault::set_registered_password(hub, app, &request.device.device_id, headers).await?;
                 return Ok(answer);
             }
         }
@@ -209,6 +211,7 @@ async fn write_account(
     replace: Option<u8>,
     account_key: &Key,
     challenge: Option<&[u8]>,
+    admit: Option<&[u8; 32]>,
     now: u64,
 ) -> Res<db::Write<(UserId, Option<String>, u8)>> {
     let handle = Handle { kind: KIND_USERNAME, value: request.username.clone() };
@@ -244,6 +247,8 @@ async fn write_account(
             now,
             app.config.total_accounts,
             challenge,
+            admit,
+            crate::vault::registered_password(app, headers).as_ref(),
         )
         .await?;
     Ok(registered)

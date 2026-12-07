@@ -60,6 +60,8 @@ impl Store {
         now: u64,
         total: Option<u64>,
         challenge: Option<&[u8]>,
+        admit: Option<&[u8; 32]>,
+        password: Option<&[u8; 32]>,
     ) -> rusqlite::Result<(Write<(UserId, Option<String>, u8)>, Vec<super::cleanup::Owed>)> {
         let id = &device.device_id;
         let total = total.map(|n| n.min(i64::MAX as u64) as i64);
@@ -121,6 +123,16 @@ impl Store {
             batch.push(statement(super::challenge::GUARD, params![challenge, app, now])?);
             batch.push(statement(super::challenge::CONSUME, params![challenge, app, id])?);
         }
+        // The admit token, likewise (db/vault.rs): open, or the batch fails (`AdmitGone`). A batch failed otherwise
+        // (`409 device_limit`) keeps it for the registration that names the device to go.
+        if let Some(admit) = admit {
+            batch.push(statement(super::vault::ADMIT_GUARD, params![admit, account_key, now])?);
+            batch.push(statement(super::vault::ADMIT_TAKE, params![admit, id])?);
+        }
+        // The device's hub password, with it: a batch that writes no device (one sent again) sets none.
+        if let Some(password) = password {
+            batch.push(statement(super::vault::PASSWORD_WITH_DEVICE, params![id, password])?);
+        }
         batch.push(statement("SELECT coalesce(spelling,CAST(value AS TEXT)) FROM account_name WHERE kind=?1 AND user_id=(SELECT id FROM account WHERE account_key=?2)",params![KIND_USERNAME,account_key])?);
         let result = match self.batch(batch).await {
             Ok(result) => result,
@@ -132,6 +144,8 @@ impl Store {
                 // (NOT NULL fails before the id's uniqueness), which is no device limit for it.
                 let conflict = if msg.contains(super::challenge::GONE) {
                     Conflict::ChallengeGone
+                } else if msg.contains(super::vault::ADMIT_GONE) {
+                    Conflict::AdmitGone
                 } else if msg.contains("account_name.") || msg.contains("reserved username") {
                     Conflict::UsernameTaken
                 } else if msg.contains("account_key.key") {

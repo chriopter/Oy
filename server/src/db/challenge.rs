@@ -195,8 +195,9 @@ mod tests {
     fn register(db: &Db, app: &str, name: &str, n: u8, challenge: Option<&[u8]>) -> Write<()> {
         let (user, key, device, keys) = ([n; 16], [n; 32], device(n), prekeys());
         let (skeleton, most) = (name.as_bytes(), 10);
-        let written =
-            db.register_within(app, skeleton, name, &user, &key, &device, &keys, most, None, NOW, None, challenge);
+        let written = db.register_within(
+            app, skeleton, name, &user, &key, &device, &keys, most, None, NOW, None, challenge, None, None,
+        );
         match run(db, written).unwrap() {
             Write::Done(_) => Write::Done(()),
             Write::Refused(conflict) => Write::Refused(conflict),

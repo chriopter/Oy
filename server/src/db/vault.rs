@@ -14,6 +14,20 @@ use rusqlite::params;
 use rusqlite::types::Value;
 
 /// The tables in a standalone store (`schema::upgrade`); on a mesh they come with db/synced.sql.
+/// An open admit token of `user` (`?2`) by its hash (`?1`) at `now` (`?3`).
+pub(super) const ADMIT_OPEN: &str =
+    "SELECT EXISTS(SELECT 1 FROM account_admit WHERE hash=?1 AND user_id=?2 AND expires>?3)";
+/// In the leader's register batch (`Store::register`): fails the batch (`ADMIT_GONE`) unless the token (hash `?1`) of
+/// the account of key `?2` is open at `?3`; then `ADMIT_TAKE` consumes it with the device (`?2`) the batch wrote.
+pub(super) const ADMIT_GUARD: &str = "INSERT INTO account_admit(hash,user_id,expires) SELECT ?1,NULL,0 WHERE NOT EXISTS(
+    SELECT 1 FROM account_admit WHERE hash=?1 AND user_id=(SELECT id FROM account WHERE account_key=?2) AND expires>?3)";
+pub(super) const ADMIT_TAKE: &str =
+    "DELETE FROM account_admit WHERE hash=?1 AND EXISTS(SELECT 1 FROM account_device WHERE id=?2)";
+/// A new device's hub password hash (`?2`), in its registration's write (`?1` its id).
+pub(super) const PASSWORD_WITH_DEVICE: &str = "INSERT INTO account_password(device_id,hash) VALUES(?1,?2)";
+/// What a batch failed by `ADMIT_GUARD` says (`NOT NULL constraint failed: account_admit.user_id`).
+pub(super) const ADMIT_GONE: &str = "account_admit.user_id";
+
 pub(super) const TABLES: &str = "
 CREATE TABLE IF NOT EXISTS account_vault (
     user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
@@ -261,15 +275,10 @@ impl Db {
         .map(drop)
     }
 
-    /// Consumes an open admit token of `user` by its hash: whether it was open.
-    pub async fn take_admit(&self, user: &UserId, hash: &[u8; 32], now: u64) -> rusqlite::Result<bool> {
-        const TAKE: &str = "DELETE FROM account_admit WHERE hash=?1 AND user_id=?2 AND expires>?3";
-        if let Some(murm) = &self.murm {
-            let take = statement(TAKE, params![hash, user, now])?;
-            let taken = murm.execute(take).await?;
-            return Ok(taken.changes > 0);
-        }
-        self.write(|tx| Ok(tx.execute(TAKE, params![hash, user, now])? > 0))
+    /// Whether an admit token of `user` is open, by its hash. It is consumed with the device it lets in, in the
+    /// registration's own write (`register_within`): a registration refused (`409 device_limit`) keeps it.
+    pub fn admit_open(&self, user: &UserId, hash: &[u8; 32], now: u64) -> rusqlite::Result<bool> {
+        self.conn().prepare_cached(ADMIT_OPEN)?.query_row(params![hash, user, now], |r| r.get(0))
     }
 
     /// Sets a device's hub password (its hash).
@@ -363,8 +372,22 @@ mod tests {
         let keys =
             api::Prekeys { signed: Some(signed(1)), last_resort: Some(signed(2)), one_time: vec![], kyber: vec![] };
         let (name, fresh, key) = (format!("name{n}"), [n; 16], [n; 32]);
-        let written =
-            db.register_within("yo", name.as_bytes(), &name, &fresh, &key, &device, &keys, 10, None, NOW, None, None);
+        let written = db.register_within(
+            "yo",
+            name.as_bytes(),
+            &name,
+            &fresh,
+            &key,
+            &device,
+            &keys,
+            10,
+            None,
+            NOW,
+            None,
+            None,
+            None,
+            None,
+        );
         match run(db, written).unwrap() {
             Write::Done((user, _, _)) => user,
             Write::Refused(conflict) => panic!("{conflict:?}"),
@@ -424,10 +447,10 @@ mod tests {
         assert_eq!(db.identity_key(&alice).unwrap(), Some(vec![7; 4]), "the first write's identity stays");
         run(db, db.set_password(&[1; 16], &[6; 32])).unwrap();
         run(db, db.add_admit(&alice, &[8; 32], NOW)).unwrap();
-        assert!(!run(db, db.take_admit(&bob, &[8; 32], NOW)).unwrap(), "another account's token");
-        assert!(run(db, db.take_admit(&alice, &[8; 32], NOW)).unwrap());
-        assert!(!run(db, db.take_admit(&alice, &[8; 32], NOW)).unwrap(), "once");
         fresh(db);
+        assert!(!db.admit_open(&bob, &[8; 32], NOW).unwrap(), "another account's token");
+        assert!(db.admit_open(&alice, &[8; 32], NOW).unwrap());
+        assert!(!db.admit_open(&alice, &[8; 32], NOW + wire::ADMIT_MS).unwrap(), "expired");
         assert_eq!(db.password(&[1; 16]).unwrap(), Some([6; 32]));
         assert!(run(db, db.admin_delete_user(&alice, NOW)).unwrap().is_some());
         fresh(db);
@@ -445,5 +468,88 @@ mod tests {
     fn one_vault_per_account_through_the_leader() {
         let dir = tempfile::tempdir().unwrap();
         one_vault_per_account(&mesh(dir.path()));
+    }
+
+    /// An admit token is consumed with the device it lets in, in the registration's write: one refused for the
+    /// device limit keeps it, the one naming the device to go takes it, and then it lets nobody in.
+    fn an_admit_token_goes_with_its_device(db: &Db) {
+        let user = account(db, 1);
+        let register = |n: u8, replace: Option<u8>, admit: Option<&[u8; 32]>| {
+            let device = NewDevice {
+                device_id: [n; 16],
+                device_key: [n; 32],
+                auth_key: [n; 32],
+                registration_id: 1,
+                push_platform: 0,
+                push_token: vec![],
+                app: None,
+                version: None,
+            };
+            let keys = api::Prekeys { signed: None, last_resort: None, one_time: vec![], kyber: vec![] };
+            let (fresh, password) = ([n + 100; 16], [n; 32]);
+            let written = db.register_within(
+                "yo",
+                b"name1",
+                "name1",
+                &fresh,
+                &[1; 32],
+                &device,
+                &keys,
+                10,
+                replace,
+                NOW,
+                None,
+                None,
+                admit,
+                Some(&password),
+            );
+            run(db, written).unwrap()
+        };
+        for n in 2..=oyip::net::limits::MAX_DEVICES as u8 {
+            match register(n, None, None) {
+                Write::Done(_) => {}
+                Write::Refused(c) => panic!("{n}: {c:?}"),
+            }
+        }
+        run(db, db.add_admit(&user, &[8; 32], NOW)).unwrap();
+        assert!(matches!(register(20, None, Some(&[8; 32])), Write::Refused(crate::db::Conflict::DeviceLimit)));
+        fresh(db);
+        assert!(db.admit_open(&user, &[8; 32], NOW).unwrap(), "kept for the try that names one to go");
+        assert!(matches!(register(20, Some(2), Some(&[8; 32])), Write::Done(_)));
+        fresh(db);
+        assert!(!db.admit_open(&user, &[8; 32], NOW).unwrap(), "spent with its device");
+        assert_eq!(db.password(&[20; 16]).unwrap(), Some([20; 32]), "its hub password written with it");
+        assert_eq!(db.password(&[2; 16]).unwrap(), None, "the device that went, and its password");
+        assert!(matches!(register(21, Some(3), Some(&[8; 32])), Write::Refused(crate::db::Conflict::AdmitGone)));
+        // Another account's token, and one expired: refused in the write itself, which leaves everything as it was.
+        let bob = account(db, 30);
+        run(db, db.add_admit(&bob, &[7; 32], NOW)).unwrap();
+        run(db, db.add_admit(&user, &[6; 32], NOW - wire::ADMIT_MS)).unwrap();
+        for hash in [[7; 32], [6; 32]] {
+            assert!(matches!(register(21, Some(3), Some(&hash)), Write::Refused(crate::db::Conflict::AdmitGone)));
+        }
+        fresh(db);
+        assert!(!db.is_gone(&[3; 16]).unwrap(), "the device named to go is still there");
+        assert!(db.own_device_key(&[21; 16]).unwrap().is_none(), "and none came in its place");
+        assert!(db.admit_open(&bob, &[7; 32], NOW).unwrap(), "another account's token stays its own");
+        assert!(
+            matches!(register(22, Some(3), Some(&[9; 32])), Write::Refused(crate::db::Conflict::AdmitGone)),
+            "never issued"
+        );
+    }
+
+    #[test]
+    fn an_admit_token_goes_with_its_device_standalone() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.add_devices = true;
+        an_admit_token_goes_with_its_device(&db);
+    }
+
+    #[test]
+    fn an_admit_token_goes_with_its_device_through_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = mesh(dir.path());
+        db.add_devices = true;
+        an_admit_token_goes_with_its_device(&db);
     }
 }

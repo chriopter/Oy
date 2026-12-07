@@ -192,6 +192,9 @@ pub enum Conflict {
     /// The unsigned attestation challenge a registration was to consume is no longer open (another registration
     /// took it, or it expired): nothing written; the registration counts as unattested (`account::register`).
     ChallengeGone,
+    /// The admit token a registration was to consume is no longer open (taken by another, or expired): nothing
+    /// written, `403`.
+    AdmitGone,
 }
 
 pub enum Write<T> {
@@ -1306,6 +1309,8 @@ impl Db {
             now,
             None,
             None,
+            None,
+            None,
         )
         .await
     }
@@ -1313,7 +1318,10 @@ impl Db {
     /// `register`, a new account only while `app` has fewer than `total` (`[apps.NAME.totals] accounts`), counted
     /// where the account is written (`Conflict::Full`): two registrations at once never pass it together.
     /// `challenge`: an unsigned attestation challenge of `app` (db/challenge.rs) consumed with the device, in the
-    /// same write; `Conflict::ChallengeGone`, nothing written, if it is not open.
+    /// same write; `Conflict::ChallengeGone`, nothing written, if it is not open. `admit`: the hash of an admit token
+    /// of the account (db/vault.rs), likewise consumed with the device; `Conflict::AdmitGone` if it is not open.
+    /// `password`: the new device's hub password hash, written with it (a registration that writes no device, one
+    /// sent again included, sets none).
     #[allow(clippy::too_many_arguments)]
     pub async fn register_within(
         &self,
@@ -1329,6 +1337,8 @@ impl Db {
         now: u64,
         total: Option<u64>,
         challenge: Option<&[u8]>,
+        admit: Option<&[u8; 32]>,
+        password: Option<&[u8; 32]>,
     ) -> rusqlite::Result<Write<(UserId, Option<String>, u8)>> {
         if let Some(murm) = &self.murm {
             let (registered, retired) = murm
@@ -1346,6 +1356,8 @@ impl Db {
                     now,
                     total,
                     challenge,
+                    admit,
+                    password,
                 )
                 .await?;
             self.settle(&retired).await;
@@ -1357,6 +1369,19 @@ impl Db {
                     tx.prepare_cached(challenge::OPEN)?.query_row(params![challenge, app, now], |r| r.get(0))?;
                 if !open {
                     return Ok(Write::Refused(Conflict::ChallengeGone));
+                }
+            }
+            if let Some(admit) = admit {
+                let user: Option<UserId> =
+                    row(tx, "SELECT id FROM account WHERE account_key = ?1", [account_key], |r| array(r.get(0)?))?;
+                let open = match user {
+                    Some(user) => {
+                        tx.prepare_cached(vault::ADMIT_OPEN)?.query_row(params![admit, user, now], |r| r.get(0))?
+                    }
+                    None => false,
+                };
+                if !open {
+                    return Ok(Write::Refused(Conflict::AdmitGone));
                 }
             }
             let taken = tx
@@ -1445,6 +1470,12 @@ impl Db {
             insert_prekeys(tx, &device.device_id, prekeys, most)?;
             if let Some(challenge) = challenge {
                 tx.execute(challenge::CONSUME, params![challenge, app, device.device_id])?;
+            }
+            if let Some(admit) = admit {
+                tx.execute(vault::ADMIT_TAKE, params![admit, device.device_id])?;
+            }
+            if let Some(password) = password {
+                tx.execute(vault::PASSWORD_WITH_DEVICE, params![device.device_id, password])?;
             }
             let username = username_of(tx, &user)?;
             Ok(Write::Done((user, username, number)))

@@ -205,15 +205,18 @@ pub(crate) async fn get_door(
 }
 
 /// For `POST /v1/register` to an account with a vault: a door of that account (`Yo-Door: ID.TOKEN`) or an open admit
-/// token (`Yo-Admit`, consumed); else `403`. An account without a vault, or an app without it, registers as before.
+/// token (`Yo-Admit`); else `403`. An account without a vault, or an app without it, registers as before. The admit
+/// token's hash is returned: the registration's write consumes it with the device (`Db::register_within`), so one
+/// refused for the device limit keeps it for the try that names the device to go. One sent again after it was written
+/// finds the token spent (`403`): the app looks itself up before it sends a registration again (`finish_registration`).
 pub(crate) async fn admit_registration(
     hub: &Hub,
     app: &crate::apps::App,
     user: &UserId,
     headers: &HeaderMap,
-) -> Res<()> {
+) -> Res<Option<[u8; 32]>> {
     if !app.config.vault || !hub.db.has_vault(user)? {
-        return Ok(());
+        return Ok(None);
     }
     let forbidden = || refuse(StatusCode::FORBIDDEN);
     if let Some((id, token)) = header(headers, wire::HEADER_DOOR).and_then(|v| v.split_once('.')) {
@@ -221,29 +224,22 @@ pub(crate) async fn admit_registration(
         let token = unb64(token).map_err(|_| forbidden())?;
         let (owner, verifier) = hub.db.door(app.name(), &id)?.ok_or_else(forbidden)?;
         return match owner == *user && bool::from(sha256(&token).ct_eq(verifier.as_slice())) {
-            true => Ok(()),
+            true => Ok(None),
             false => Err(forbidden()),
         };
     }
     let token: [u8; wire::TOKEN_LEN] = header_bytes(headers, wire::HEADER_ADMIT).ok_or_else(forbidden)?;
-    match hub.db.take_admit(user, &sha256(&token), hub.clock_ms()).await? {
-        true => Ok(()),
+    let hash = sha256(&token);
+    match hub.db.admit_open(user, &hash, hub.clock_ms())? {
+        true => Ok(Some(hash)),
         false => Err(forbidden()),
     }
 }
 
-/// After a registration to an app with the vault: the new device's hub password, if it sent one (`Yo-Password`).
-pub(crate) async fn set_registered_password(
-    hub: &Hub,
-    app: &crate::apps::App,
-    device: &oyip::DeviceId,
-    headers: &HeaderMap,
-) -> Res<()> {
-    if !app.config.vault {
-        return Ok(());
-    }
-    if let Some(password) = header_bytes::<{ wire::PASSWORD_LEN }>(headers, wire::HEADER_PASSWORD) {
-        hub.db.set_password(device, &sha256(&password)).await?;
-    }
-    Ok(())
+/// For a registration to an app with the vault: the new device's hub password hash, if it sent one (`Yo-Password`),
+/// written with the device in the registration's own write (`Db::register_within`).
+pub(crate) fn registered_password(app: &crate::apps::App, headers: &HeaderMap) -> Option<[u8; 32]> {
+    let password =
+        header_bytes::<{ wire::PASSWORD_LEN }>(headers, wire::HEADER_PASSWORD).filter(|_| app.config.vault)?;
+    Some(sha256(&password))
 }
