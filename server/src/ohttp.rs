@@ -35,6 +35,10 @@ const TICKET_INFO: &[u8] = b"oy/ticket/v1";
 const TICKET_VERSION: u8 = 1;
 /// The longest ticket taken (base64url): a sealed inner request of a client's few headers is far below.
 const MOST_TICKET_LEN: usize = 4096;
+/// The sizes a ticket's sealed request is padded to (with its 2-byte length): tickets of one class are alike, so their
+/// length tells the TLS proxy nothing of the request. A request of the protocol's headers fits the first, and its
+/// ticket the smallest OHTTP answer.
+const TICKET_PADS: [usize; 3] = [480, 992, 2016];
 /// Inner headers never taken from the client: the hub sets them, or they belong to the outer request.
 const DROPPED: [&str; 9] = [
     "host",
@@ -202,22 +206,26 @@ impl Gateway {
     /// its transfer, whichever the TLS proxy sends it to. `version ‖ key id ‖ nonce ‖ ChaCha20-Poly1305`, base64url.
     fn issue(&self, ticket: Ticket) -> Result<String, StatusCode> {
         let (id, key) = self.ticket_keys.first().ok_or(StatusCode::NOT_FOUND)?;
+        // The protocol's own headers only (`yo-…`: the device's signature, the body's hash, the app): what the routes
+        // read; a client's others (a user agent) are not the transfer's.
+        let headers = ticket.headers.iter().filter(|(n, _)| n.as_str().starts_with("yo-"));
         let sealed = SealedTicket {
             method: ticket.method.as_str().to_owned(),
             uri: ticket.uri,
-            headers: ticket.headers.iter().map(|(n, v)| (n.as_str().to_owned(), v.as_bytes().to_vec())).collect(),
+            headers: headers.map(|(n, v)| (n.as_str().to_owned(), v.as_bytes().to_vec())).collect(),
             length: ticket.length,
             until: ticket.until,
         };
         let plain = postcard::to_allocvec(&sealed).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let pad = TICKET_PADS.into_iter().find(|pad| plain.len() + 2 <= *pad).ok_or(StatusCode::BAD_REQUEST)?;
+        let mut padded = (plain.len() as u16).to_be_bytes().to_vec();
+        padded.extend_from_slice(&plain);
+        padded.resize(pad, 0);
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let token = [&[TICKET_VERSION, *id][..], &oyip::seal::aead::seal(key, TICKET_INFO, &plain, nonce)].concat();
-        let text = oyip::b64(&token);
-        if text.len() > MOST_TICKET_LEN {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        Ok(text)
+        let head = [TICKET_VERSION, *id];
+        let token = [&head[..], &oyip::seal::aead::seal(key, &ticket_aad(head), &padded, nonce)].concat();
+        Ok(oyip::b64(&token))
     }
 
     /// Opens a ticket, if it is one of the mesh's, open and for this direction, and not redeemed here before.
@@ -229,8 +237,9 @@ impl Gateway {
         let [version, id, sealed @ ..] = token.as_slice() else { return None };
         let (_, key) = self.ticket_keys.iter().find(|(k, _)| k == id).filter(|_| *version == TICKET_VERSION)?;
         let nonce: [u8; 12] = sealed.get(..12)?.try_into().ok()?;
-        let plain = oyip::seal::aead::open(key, TICKET_INFO, sealed)?;
-        let sealed: SealedTicket = postcard::from_bytes(&plain).ok()?;
+        let padded = oyip::seal::aead::open(key, &ticket_aad([*version, *id]), sealed)?;
+        let (length, rest) = padded.split_first_chunk::<2>()?;
+        let sealed: SealedTicket = postcard::from_bytes(rest.get(..u16::from_be_bytes(*length) as usize)?).ok()?;
         if sealed.until <= now || sealed.method != method.as_str() {
             return None;
         }
@@ -238,14 +247,13 @@ impl Gateway {
         for (name, value) in sealed.headers {
             headers.append(HeaderName::from_bytes(name.as_bytes()).ok()?, HeaderValue::from_bytes(&value).ok()?);
         }
-        // Once on this hub (another hub's own check: the request's replay window, the blob's claim).
+        // Once on this hub (another hub's own checks: the signed request's, the blob's claim). Full (until the minute's
+        // sweep, `forget_expired`): refused, never a scan per request.
         let mut redeemed = self.redeemed.lock().unwrap_or_else(PoisonError::into_inner);
-        if redeemed.len() >= MOST_TICKETS {
-            redeemed.retain(|_, until| *until > now);
-        }
-        if redeemed.len() >= MOST_TICKETS || redeemed.insert(nonce, sealed.until).is_some() {
+        if redeemed.contains_key(&nonce) || redeemed.len() >= MOST_TICKETS {
             return None;
         }
+        redeemed.insert(nonce, sealed.until);
         Some(Ticket { method: method.clone(), uri: sealed.uri, headers, length: sealed.length, until: sealed.until })
     }
 
@@ -254,6 +262,11 @@ impl Gateway {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, until| *until > now);
         self.redeemed.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, until| *until > now);
     }
+}
+
+/// A ticket's associated data: `TICKET_INFO` and its head (version, key id), so neither can be changed.
+fn ticket_aad(head: [u8; 2]) -> Vec<u8> {
+    [TICKET_INFO, &head].concat()
 }
 
 /// The inner routes OHTTP serves (spec 4.1): OyIP's, not admin, support, discovery, tickets or OHTTP itself.
@@ -916,7 +929,30 @@ mod tests {
             until,
         };
         let issued = a.issue(ticket(1_000)).unwrap();
-        assert!(issued.len() < 300, "far inside the smallest answer: {}", issued.len());
+        // A real upload's headers: one length for all (their own length tells nothing), inside the smallest answer.
+        let mut real = ticket(1_000);
+        for (name, value) in [
+            ("yo-time", "1796600000000"),
+            ("yo-body-hash", &"h".repeat(43)),
+            ("yo-app", "yo/android/202612071200 1.1.0"),
+        ] {
+            real.headers.insert(HeaderName::from_static(name), HeaderValue::from_str(value).unwrap());
+        }
+        real.headers.insert("yo-signature", HeaderValue::from_str(&"s".repeat(86)).unwrap());
+        real.headers.insert("user-agent", HeaderValue::from_static("okhttp/5.0 and much more of the client's own"));
+        let real = a.issue(real).unwrap();
+        assert_eq!(issued.len(), real.len(), "padded alike");
+        let answer = encode_answer(
+            (StatusCode::OK, vec![("cache-control".into(), b"no-store".to_vec())], real.clone().into_bytes()),
+            limits::OHTTP_RESPONSE_OVERHEAD,
+        )
+        .unwrap();
+        assert_eq!(answer.len() + limits::OHTTP_RESPONSE_OVERHEAD, limits::OHTTP_BUCKETS[0], "the smallest answer");
+        let opened = b.redeem(&real, &Method::PUT, 10).unwrap();
+        assert!(
+            opened.headers.get("user-agent").is_none() && opened.headers.contains_key("yo-signature"),
+            "the protocol's only"
+        );
         assert!(other.redeem(&issued, &Method::PUT, 10).is_none(), "another mesh's keys");
         assert!(b.redeem(&issued, &Method::GET, 10).is_none(), "the other direction");
         let open = b.redeem(&issued, &Method::PUT, 10).expect("another hub of the mesh");
@@ -931,7 +967,7 @@ mod tests {
         assert!(a.redeem(&oyip::b64(&changed), &Method::PUT, 10).is_none(), "changed");
         assert!(a.redeem("AAAAAAAAAAAAAAAAAAAAAA", &Method::PUT, 10).is_none(), "an old hub's ticket");
         a.forget_expired(2_000);
-        assert!(b.redeemed.lock().unwrap().len() == 1 && a.redeemed.lock().unwrap().is_empty());
+        assert!(b.redeemed.lock().unwrap().len() == 2 && a.redeemed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
