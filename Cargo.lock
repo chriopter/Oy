@@ -2565,7 +2565,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "oy-cli"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "getrandom 0.4.3",
  "oy-client",
@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "oy-client"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2603,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "oy-hub"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "oy-tests"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "aws-lc-rs",
  "oy-client",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "oyip"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
