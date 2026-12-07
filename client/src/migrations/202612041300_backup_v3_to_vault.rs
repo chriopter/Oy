@@ -72,10 +72,14 @@ impl<C: AppContent> Client<C> {
                 // sibling) replaced it, and the app would write a dead secret over the working one. Not known now: the
                 // next start asks again.
                 self.follow_vault(false)?;
-                if self.keychain_door_current(&keychain) {
+                if self.keychain_door_current(&keychain) && self.keychain_door_at_hub(&keychain)? {
                     return Ok(Migrated::Made { keychain });
                 }
-                self.keychain_door_saved()?;
+                // Dead (renewed, or not in the vault a sibling made again): never handed out again.
+                if let Some(mut dead) = self.state.keychain_door_due.take() {
+                    dead.zeroize();
+                    self.persist()?;
+                }
             }
             self.drop_backup_v3_quietly();
             return Ok(Migrated::Done);
@@ -220,9 +224,10 @@ impl<C: AppContent> Client<C> {
         // What the storage holds now (a sibling's newer one too), merged under the vault key of now: the new key seals
         // it from the migration on. Not read (no connection): the next sync tries again.
         self.state.storage_fetched = false;
+        self.storage_read = false;
         self.sync_storage_quietly()?;
-        if !self.state.storage_fetched || self.state.storage_locked {
-            return Ok(()); // not read, or not opened (under a key this device lacks): nothing is made again
+        if !self.storage_read || self.state.storage_locked {
+            return Ok(()); // not read, refused, or not opened (under a key this device lacks): nothing is made again
         }
         let keychain: [u8; 32] = identity::random();
         let mut contents = held.contents.clone();
@@ -337,9 +342,9 @@ impl<C: AppContent> Client<C> {
         if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
             return Err(Error::Protocol("vault"));
         }
-        // A vault made again: the storage key before stays until the storage is written under the new one (a sibling
-        // may have written it under the old key since it was read).
-        if let Some(before) = self.state.vault.as_ref().filter(|_| !migrating.roster.is_empty()) {
+        // A vault held before under another key (one made again, taken up after an interruption too): its storage key
+        // stays until the storage is written under the new one (a sibling may have written it under the old key).
+        if let Some(before) = self.state.vault.as_ref().filter(|before| before.key != held.key) {
             self.state.storage_key_before = Some(seal::storage_key(&before.key));
         }
         self.set_hub_password()?;
@@ -356,6 +361,18 @@ impl<C: AppContent> Client<C> {
         let _ = self.sync_storage_quietly();
         self.report_quietly(wire::REPORT_MIGRATED, "");
         Ok(Migrated::Made { keychain: migrating.keychain })
+    }
+
+    /// Whether the hub's vault of now names this keychain door (its checked roster): a vault a sibling made again does
+    /// not, though the one held here still does. None at the hub to tell by: the vault held decides.
+    fn keychain_door_at_hub(&mut self, secret: &[u8; 32]) -> Result<bool> {
+        let id = DoorSecret::keychain(secret).id();
+        match self.vault_get()? {
+            Some(Some(state)) => {
+                Ok(self.check_state(&state)?.doors.iter().any(|d| d.kind == wire::DOOR_KEYCHAIN && d.id == id))
+            }
+            _ => Ok(true),
+        }
     }
 
     /// How the migration went, to the hub's counters (`POST /v1/vault/report`); a failure to tell is only noted.

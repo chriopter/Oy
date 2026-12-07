@@ -618,6 +618,9 @@ pub struct Client<C: AppContent> {
     vault_scope: Option<vault::VaultScope>,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
     vault_remake: bool,
+    /// The last storage read took the hub's storage in (it opened), or the hub has none (`404`): what a vault made
+    /// again needs before its new key (`remake_vault`). In memory.
+    storage_read: bool,
     /// Sender-certificate trust roots (spec 4.1): none, nothing sealed opens or is sent.
     trust_roots: Vec<Key>,
     /// Lookups a day that unopened payloads may cause (`RECOVERY_LOOKUPS_PER_DAY`).
@@ -1086,6 +1089,7 @@ impl<C: AppContent> Client<C> {
             hub_keys: Vec::new(),
             vault_scope: None,
             vault_remake: false,
+            storage_read: false,
             trust_roots: test_trust_roots(),
             recovery_lookups_per_day: RECOVERY_LOOKUPS_PER_DAY,
             certificate_asked_at: 0,

@@ -462,10 +462,13 @@ impl<C: AppContent> Client<C> {
     /// A first read or a sibling's StorageChanged hint. The caller saves the merged state.
     pub(super) fn read_storage(&mut self) -> Result<()> {
         let response = self.signed("GET", api::STORAGE, &[])?;
+        self.storage_read = false;
         match response.status {
             status::OK => {
                 self.take_stored(decode(&response.body)?);
+                self.storage_read = !self.state.storage_locked;
             }
+            status::NOT_FOUND => self.storage_read = true,
             status::GONE => return Err(Error::Replaced),
             other if crate::retryable(&Error::Refused(other)) => return Err(Error::Refused(other)),
             _ => {}
