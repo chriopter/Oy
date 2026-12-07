@@ -154,7 +154,7 @@ class UsersTabCollectorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "hub.sqlite")
             with sqlite3.connect(path) as db:
-                db.execute("CREATE TABLE account(id BLOB, created_at INTEGER)")
+                db.execute("CREATE TABLE account(id BLOB, created_at INTEGER, bot INTEGER NOT NULL DEFAULT 0)")
                 db.execute("CREATE TABLE account_device(id INTEGER, user_id BLOB, last_seen_at INTEGER, app TEXT)")
                 # Signed up 40 days ago: one seen 35 days later, one the day after, one never again; a bot left out;
                 # one 3 days ago, seen 2 days later; one 100 days ago (out of the cohorts, but seen this month).
@@ -162,7 +162,7 @@ class UsersTabCollectorTests(unittest.TestCase):
                         (3, now - 40 * day, now - 40 * day, "android/1"), (4, now - 40 * day, now, "chatbot/1"),
                         (5, now - 3 * day, now - day, "ios/1"), (6, now - 100 * day, now - 2 * day, "ios/1")]
                 for i, created, seen, app in rows:
-                    db.execute("INSERT INTO account VALUES(?,?)", (bytes([i]), created))
+                    db.execute("INSERT INTO account(id, created_at) VALUES(?,?)", (bytes([i]), created))
                     db.execute("INSERT INTO account_device VALUES(?,?,?,?)", (i, bytes([i]), seen, app))
             snapshot = users.hub("live", path)
             self.assertEqual(snapshot["retention"], {"d1": [3, 4], "d7": [1, 3], "d30": [1, 3]})

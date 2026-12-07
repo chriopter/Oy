@@ -759,6 +759,10 @@ mod tests {
         assert_eq!(app_header("ios/202611241344"), Some((None, "ios/202611241344", None)));
         assert_eq!(app_header("ios/202611241344 1.0.0-RC36"), Some((None, "ios/202611241344", Some("1.0.0-RC36"))));
         assert_eq!(app_header("android/7 1.0.0"), Some((None, "android/7", Some("1.0.0"))));
+        // The CLI (`cli/BUILD VERSION`): its own platform, for `min_build` ("cli/12") and the counts.
+        assert_eq!(app_header("cli/12 1.0.4"), Some((None, "cli/12", Some("1.0.4"))));
+        assert_eq!(app("cli/12"), Some(("cli".into(), 12)));
+        assert_eq!(parse_min_app("cli/12").unwrap(), [("cli".into(), 12)]);
         // A version that is not one is left out; the app still counts.
         for odd in ["ios/7 ", "ios/7 a b", "ios/7 <b>", &format!("ios/7 {}", "1".repeat(33))] {
             assert_eq!(app_header(odd), Some((None, "ios/7", None)), "{odd:?}");

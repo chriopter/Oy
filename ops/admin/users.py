@@ -354,14 +354,15 @@ EVENT_FILTER = "(metric IN (" + ",".join("?" for _ in EVENT_KINDS) + ") OR metri
 
 
 def bot_user(bots) -> str:
-    """SQL: a bot's account (alias u): it has devices and every one names one of the environment's bot apps
-    (bot_apps), as the hub's is_bot_app. Without bot apps: no account is a bot."""
-    names = [b for b in bots if re.fullmatch(r"[a-z0-9-]+", b)]
+    """SQL: a bot's account (alias u), as the hub's is_bot: it carries the bot marker (PUT /v1/bot), or it has devices
+    and every one names one of the environment's bot apps (bot_apps) but the CLI: a person on the CLI is a person."""
+    marked = "coalesce(u.bot, 0) = 1"
+    names = [b for b in bots if re.fullmatch(r"[a-z0-9-]+", b) and b != "cli"]
     if not names:
-        return "0"
+        return marked
     any_bot = " OR ".join(f"coalesce(d.app, '') LIKE '{b}/%'" for b in names)
-    return ("EXISTS (SELECT 1 FROM account_device d WHERE d.user_id = u.id) AND NOT EXISTS (SELECT 1 FROM account_device d"
-            f" WHERE d.user_id = u.id AND NOT ({any_bot}))")
+    return (f"({marked} OR (EXISTS (SELECT 1 FROM account_device d WHERE d.user_id = u.id) AND NOT EXISTS "
+            f"(SELECT 1 FROM account_device d WHERE d.user_id = u.id AND NOT ({any_bot}))))")
 
 
 # Each node counts what it takes in its own local tables (a Yo where it was taken, its ack where the device fetched

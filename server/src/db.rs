@@ -129,7 +129,7 @@ pub struct Wake {
     pub device_id: DeviceId,
     pub push_platform: u8,
     pub push_token: Vec<u8>,
-    /// A bot's device (`is_bot_app`): its Yos are counted apart (`yo-in-bot`, 1).
+    /// A bot's device (`is_bot`): its Yos are counted apart (`yo-in-bot`, 1).
     pub bot: bool,
     /// Envelopes waiting for the device (unfetched) after this delivery: past `push_backlog` its pushes slow down.
     pub waiting: u32,
@@ -137,11 +137,15 @@ pub struct Wake {
     pub app: String,
 }
 
-/// A bot's app as its device names it (`Yo-App`): YoGPT, or the CLI the bots (STATUS, PING, …) run on. The operator's
-/// counts keep bots apart by it; a person on the CLI counts as a bot too.
-pub fn is_bot_app(app: Option<&str>) -> bool {
-    app.is_some_and(|app| app.starts_with("yogpt/") || app.starts_with("cli/"))
+/// A bot's device: its account carries the bot marker (`PUT /v1/bot`: the bots on the CLI, STATUS, PING, …), or its
+/// app is YoGPT (`Yo-App` `yogpt/…`, the operator's service). A person on the CLI (`cli/BUILD VERSION`) is a person:
+/// counted as a user, on the platform `cli` with its version.
+pub fn is_bot(marked: bool, app: Option<&str>) -> bool {
+    marked || app.is_some_and(|app| app.starts_with("yogpt/"))
 }
+
+/// SQL: the device `d` of the account `a` is a bot's (`is_bot`).
+const BOT_DEVICE: &str = "(coalesce(a.bot, 0) = 1 OR coalesce(d.app, '') LIKE 'yogpt/%')";
 
 /// What a delivery brings for the writer (spec 3.2).
 pub enum Copies<'a> {
@@ -280,7 +284,7 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
     }
     let mut devices: Vec<(u8, Wake)> = tx
         .prepare_cached(
-            "SELECT d.id, d.number, d.push_platform, d.push_token, d.app, coalesce(a.app, 'yo')
+            "SELECT d.id, d.number, d.push_platform, d.push_token, d.app, coalesce(a.app, 'yo'), coalesce(a.bot, 0)
              FROM account_device d LEFT JOIN account a ON a.id = d.user_id WHERE d.user_id = ?1",
         )?
         .query_map([user], |row| {
@@ -290,7 +294,7 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
                     device_id: array(row.get(0)?)?,
                     push_platform: row.get(2)?,
                     push_token: row.get(3)?,
-                    bot: is_bot_app(row.get::<_, Option<String>>(4)?.as_deref()),
+                    bot: is_bot(row.get(6)?, row.get::<_, Option<String>>(4)?.as_deref()),
                     waiting: 0,
                     app: row.get(5)?,
                 },
@@ -2057,11 +2061,11 @@ impl Db {
             ("queue-envelopes", "SELECT count(*) FROM inbox_message"),
             ("queue-media-bytes", "SELECT coalesce(sum(size), 0) FROM message_blob"),
             ("active-24h", "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?1 - 86400000"),
-            // People, not bots (`is_bot_app`): an account with a device of a person's app heard from in 48 hours.
+            // People, not bots (`is_bot`): an account with a person's device heard from in 48 hours.
             (
                 "active-48h",
-                "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?1 - 172800000 \
-                 AND (app IS NULL OR (app NOT LIKE 'yogpt/%' AND app NOT LIKE 'cli/%'))",
+                "SELECT count(DISTINCT d.user_id) FROM account_device d LEFT JOIN account a ON a.id = d.user_id \
+                 WHERE d.last_seen_at > ?1 - 172800000 AND NOT (coalesce(a.bot, 0) = 1 OR coalesce(d.app, '') LIKE 'yogpt/%')",
             ),
             (
                 "active-30d",
@@ -2968,16 +2972,13 @@ impl Db {
     /// Deletes the acknowledged envelopes; returns when each was accepted, and whether the device is a bot's.
     pub async fn ack(&self, device: &DeviceId, ids: &[u64]) -> rusqlite::Result<(Vec<u64>, bool)> {
         if let Some(murm) = &self.murm {
-            let (acked, app) = {
+            let (acked, bot) = {
                 let acked = self.consume_messages(murm, device, ids).await?;
                 let conn = self.conn();
-                let app: Option<String> = conn
-                    .query_row("SELECT app FROM account_device WHERE id = ?1", [device], |r| r.get(0))
-                    .optional()?
-                    .flatten();
-                (acked, app)
+                let bot: Option<bool> = conn.query_row(&Self::bot_device_sql(), [device], |r| r.get(0)).optional()?;
+                (acked, bot.unwrap_or(false))
             };
-            return Ok((acked, is_bot_app(app.as_deref())));
+            return Ok((acked, bot));
         }
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2991,10 +2992,14 @@ impl Db {
                 }
             }
         }
-        let app: Option<String> =
-            tx.query_row("SELECT app FROM account_device WHERE id = ?1", [device], |r| r.get(0)).optional()?.flatten();
+        let bot: Option<bool> = tx.query_row(&Self::bot_device_sql(), [device], |r| r.get(0)).optional()?;
         tx.commit()?;
-        Ok((acked, is_bot_app(app.as_deref())))
+        Ok((acked, bot.unwrap_or(false)))
+    }
+
+    /// SQL: whether the device `?1` is a bot's (`is_bot`).
+    fn bot_device_sql() -> String {
+        format!("SELECT {BOT_DEVICE} FROM account_device d LEFT JOIN account a ON a.id = d.user_id WHERE d.id = ?1")
     }
 
     // ---- upkeep and audit ----
@@ -4086,7 +4091,13 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(columns, ["metric", "key", "hour", "value"]);
-        // A bot's device (the CLI, YoGPT) is no active account: bob on the CLI leaves no one seen within 48 hours.
+        // A bot (marked, or YoGPT) is no active account: bob marked a bot leaves no one seen within 48 hours.
+        db.conn()
+            .execute(
+                "UPDATE account SET bot = 1 WHERE id IN (SELECT user_id FROM account_device WHERE last_seen_at = ?1)",
+                [to_the_hour(now - hour) as i64],
+            )
+            .unwrap();
         db.conn()
             .execute(
                 "UPDATE account_device SET app = 'cli/1' WHERE last_seen_at = ?1",
@@ -4855,17 +4866,25 @@ mod tests {
 
     #[test]
     fn a_bots_devices_are_marked_for_the_counts() {
-        assert!(is_bot_app(Some("yogpt/202611190000")) && is_bot_app(Some("cli/7")));
-        assert!(!is_bot_app(Some("ios/202611191257")) && !is_bot_app(Some("android/3")) && !is_bot_app(None));
+        assert!(is_bot(false, Some("yogpt/202611190000")) && is_bot(true, Some("cli/7")) && is_bot(true, None));
+        assert!(!is_bot(false, Some("cli/7")), "a person on the CLI is a person");
+        assert!(!is_bot(false, Some("ios/202611191257")) && !is_bot(false, Some("android/3")) && !is_bot(false, None));
         let db = Db::open(":memory:").unwrap();
-        let bot = user(register(&db, b"BOT", 1, 1, 0));
-        db.touch(&[1; 16], 0, Some(("cli/7", None)), false).unwrap();
+        let cli = user(register(&db, b"BOT", 1, 1, 0));
+        db.touch(&[1; 16], 0, Some(("cli/7", Some("1.0.4"))), false).unwrap();
         let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
-        let delivered = db
-            .deliver(&[Incoming { user: bot, devices_hash, from: None, copies: Copies::Legacy(b"envelope") }], 0, 10)
-            .wait()
-            .unwrap();
-        assert!(matches!(&delivered[..], [Delivered::Stored(devices)] if devices.iter().all(|w| w.bot)));
+        let deliver = || {
+            let item = Incoming { user: cli, devices_hash, from: None, copies: Copies::Legacy(b"envelope") };
+            db.deliver(&[item], 0, 10).wait().unwrap()
+        };
+        assert!(matches!(&deliver()[..], [Delivered::Stored(devices)] if devices.iter().all(|w| !w.bot)));
+        let ids: Vec<u64> = db.fetch(&[1; 16], 10).wait().unwrap().into_iter().map(|(id, _, _)| id).collect();
+        assert!(!db.ack(&[1; 16], &ids).wait().unwrap().1, "a person's ack");
+        // Marked a bot (`PUT /v1/bot`): its Yos and acks count apart, the header the same.
+        assert!(db.set_bot(&[1; 16], true).wait().unwrap().done().unwrap());
+        assert!(matches!(&deliver()[..], [Delivered::Stored(devices)] if devices.iter().all(|w| w.bot)));
+        let ids: Vec<u64> = db.fetch(&[1; 16], 10).wait().unwrap().into_iter().map(|(id, _, _)| id).collect();
+        assert!(db.ack(&[1; 16], &ids).wait().unwrap().1, "a bot's ack");
     }
 
     #[test]

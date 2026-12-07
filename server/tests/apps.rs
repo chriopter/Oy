@@ -449,11 +449,14 @@ async fn t10_attestation_is_each_apps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t11_minimum_builds_are_each_apps() {
     let mut alpha = alpha();
-    alpha.min_app = vec![("ios".into(), 200)];
+    alpha.min_app = vec![("ios".into(), 200), ("cli".into(), 30)];
     let hub = serve(vec![alpha, beta()], |_| {}).await;
     let path = api::username_path("Free");
     assert_eq!(get(&hub.url, &path, "alpha/ios/100").await, 426, "alpha's build 100 is too old");
     assert_eq!(get(&hub.url, &path, "alpha/ios/200").await, 204);
+    // The CLI names its build and version (`cli/BUILD VERSION`): its own minimum.
+    assert_eq!(get(&hub.url, &path, "alpha/cli/29 1.0.4").await, 426);
+    assert_eq!(get(&hub.url, &path, "alpha/cli/30 1.0.4").await, 204);
     assert_eq!(get(&hub.url, &path, "beta/ios/100").await, 204, "beta's is not");
     assert_eq!(get(&hub.url, &path, "alpha/android/1").await, 204, "another platform");
 }

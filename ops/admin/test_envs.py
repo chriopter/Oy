@@ -96,17 +96,18 @@ class AdminTests(unittest.TestCase):
 
 
 class CollectorTests(unittest.TestCase):
-    def test_bots_are_the_environments_bot_apps(self):
+    def test_bots_are_marked_or_the_environments_bot_apps_but_the_cli(self):
+        """A bot: marked (PUT /v1/bot), or every device one of bot_apps; a person on the CLI is a person."""
         users = load("users")
-        self.assertEqual(users.bot_user([]), "0")
         with sqlite3.connect(":memory:") as db:
-            db.executescript("""CREATE TABLE account(id, created_at); CREATE TABLE account_device(user_id, app);
-                INSERT INTO account VALUES (1, 0), (2, 0), (3, 0);
-                INSERT INTO account_device VALUES (1, 'chatbot/5'), (2, 'ios/1'), (2, 'cli/1'), (3, 'cli/2');""")
+            db.executescript("""CREATE TABLE account(id, created_at, bot); CREATE TABLE account_device(user_id, app);
+                INSERT INTO account VALUES (1, 0, 0), (2, 0, 0), (3, 0, 0), (4, 0, 1);
+                INSERT INTO account_device VALUES (1, 'chatbot/5'), (2, 'ios/1'), (2, 'cli/1'), (3, 'cli/2'),
+                    (4, 'cli/2');""")
             bots = lambda apps: [i for (i,) in db.execute(f"SELECT id FROM account u WHERE {users.bot_user(apps)} ORDER BY id")]  # noqa: E731
-            self.assertEqual(bots(["chatbot", "cli"]), [1, 3])
-            self.assertEqual(bots(["cli", "x'; DROP"]), [3])  # a name that is no app platform is never SQL
-            self.assertEqual(bots([]), [])
+            self.assertEqual(bots(["chatbot", "cli"]), [1, 4])
+            self.assertEqual(bots(["cli", "x'; DROP"]), [4])  # a name that is no app platform is never SQL
+            self.assertEqual(bots([]), [4])
 
 
 if __name__ == "__main__":

@@ -105,7 +105,7 @@ pub(crate) enum Event {
     MediaOut,
     /// A group created.
     GroupCreate,
-    /// A Yo accepted into a bot's inbox (every device of the recipient a bot's, `db::is_bot_app`). Who sent it the
+    /// A Yo accepted into a bot's inbox (every device of the recipient a bot's, `db::is_bot`). Who sent it the
     /// hub does not know (sealed), so a bot's Yo to a person is a `yo-in`.
     YoInBot,
     /// The bytes of the blobs uploaded (counted with each `MediaIn`).
@@ -142,7 +142,7 @@ pub(crate) enum Event {
     Crash,
     /// An app's error report (each report's `count`), counted like `Crash`.
     Error,
-    /// A Yo a bot's device (`db::is_bot_app`) fetched and acknowledged, out of `yo-out` (like `yo-in-bot` of `yo-in`).
+    /// A Yo a bot's device (`db::is_bot`) fetched and acknowledged, out of `yo-out` (like `yo-in-bot` of `yo-in`).
     YoOutBot,
     /// Acknowledged within ten minutes (later than a minute), within an hour, six hours, a day; later is `LatencySlow`.
     Latency10m,
