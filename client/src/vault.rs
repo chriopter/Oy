@@ -807,13 +807,17 @@ impl<C: AppContent> Client<C> {
                 return Err(Error::Protocol("linked to another account"));
             }
             let state = client.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
-            client.check_state(&state)?;
-            // A vault key drawn anew since the bundle was sealed: this device's mailbox is offered, and the device
-            // that let it in (its admit window open) seals the key to it (`vault_sync` on both).
-            let Ok(contents) = seal::open_vault(&vault_key, &user, &state.vault) else {
+            let roster = client.check_state(&state)?;
+            // A vault key drawn anew since the bundle was sealed (or any the roster does not commit to, issue #20 K2):
+            // this device's mailbox is offered, and the device that let it in (its admit window open) seals the key
+            // of now to it (`vault_sync` on both).
+            let committed = seal::vault_commit(&vault_key) == roster.vault_commit;
+            let opened = seal::open_vault(&vault_key, &user, &state.vault).ok().filter(|_| committed);
+            let Some(contents) = opened else {
                 client.offer_mailbox()?;
                 return Ok(client);
             };
+            client.check_contents(&state, &contents)?;
             client.state.vault =
                 Some(Held { key: vault_key, serial: state.vault.serial, contents, admitting: Vec::new() });
             // Checked again with the vault held: its identity is the one bound to this account key.
@@ -965,9 +969,8 @@ impl<C: AppContent> Client<C> {
         Ok(roster)
     }
 
-    /// A vault's contents as opened from this device's mailbox: the identity the binding names and this account's
-    /// secret. (A hub that seals a vault key of its own to the mailbox gets no other identity or account in; that it
-    /// can seal one at all is a known limit, spec 5.1.)
+    /// A vault's contents as opened with a key the roster commits to: the identity the binding names and this
+    /// account's secret (spec 2.6).
     fn check_contents(&self, state: &VaultState, contents: &Contents) -> Result<()> {
         let binding = self.scope()?.binding(&state.identity)?;
         let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
