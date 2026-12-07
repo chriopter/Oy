@@ -213,7 +213,7 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | `GET /.well-known/assetlinks.json` | passkeys on Android, if set | none | |
 | **OHTTP** | | | |
 | `POST /v1/ohttp` | one wrapped request | the inner request's | |
-| `PUT` `GET /v1/blobs/t/{ticket}` | one photo or video | one-time ticket | |
+| `PUT` `GET /v1/blobs/t/{ticket}` | one photo or video | ticket (any hub of the mesh) | |
 | **Accounts** | | | |
 | `POST /v1/register` | a new account | proof of the account key | ✓ |
 | `GET /v1/username/{name}` | is the name free | none | ✓ |

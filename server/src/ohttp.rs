@@ -1,6 +1,7 @@
 //! Oblivious HTTP (spec 4.1, RFC 9458 with Binary HTTP, RFC 9292): a request wrapped to the hub's OHTTP key is
 //! unwrapped, served by the same routes as if sent directly, and its answer wrapped back. Both padded to a bucket
-//! (`limits::OHTTP_BUCKETS`), so the TLS proxy sees only IP, time and size. Media goes outside, by one-time tickets.
+//! (`limits::OHTTP_BUCKETS`), so the TLS proxy sees only IP, time and size. Media goes outside, by tickets any hub of
+//! the mesh takes (`Gateway::issue`).
 
 use crate::Hub;
 use axum::body::{to_bytes, Body};
@@ -24,9 +25,16 @@ use tower::ServiceExt;
 const SUITE: SymmetricSuite = SymmetricSuite::new(Kdf::HkdfSha256, Aead::Aes128Gcm);
 /// Where `enc` lies in a request wrapped to an X25519 key: after key id (1), KEM, KDF and AEAD ids (2 each).
 const ENC: std::ops::Range<usize> = 7..39;
-/// The most `enc`s remembered, and tickets open, at once: beyond, `503`.
+/// The most `enc`s remembered, and tickets redeemed here (`Gateway::redeemed`), at once: beyond, `503` / refused.
 const MOST_SEEN: usize = 1 << 20;
 const MOST_TICKETS: usize = 100_000;
+/// A ticket's key: HKDF-SHA256 of an OHTTP key's material with this info. Every hub of a mesh holds the same OHTTP keys
+/// (the apps pin them), so every hub opens every hub's tickets, without shared state.
+const TICKET_INFO: &[u8] = b"oy/ticket/v1";
+/// The first byte of a ticket: its format.
+const TICKET_VERSION: u8 = 1;
+/// The longest ticket taken (base64url): a sealed inner request of a client's few headers is far below.
+const MOST_TICKET_LEN: usize = 4096;
 /// Inner headers never taken from the client: the hub sets them, or they belong to the outer request.
 const DROPPED: [&str; 9] = [
     "host",
@@ -51,11 +59,21 @@ pub fn pq_key_config(id: u8, ikm: &[u8; 32]) -> Vec<u8> {
     oyip::net::ohttp::PrivateKey::derive(id, ikm).config()
 }
 
-/// A blob transfer one ticket allows: the inner request it stands for, once, until `until` (ms).
+/// A blob transfer one ticket allows: the inner request it stands for, until `until` (ms).
 struct Ticket {
     method: Method,
     uri: String,
     headers: HeaderMap,
+    length: Option<u64>,
+    until: u64,
+}
+
+/// A ticket as it is sealed into the token (`Gateway::issue`): the same, in plain types.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SealedTicket {
+    method: String,
+    uri: String,
+    headers: Vec<(String, Vec<u8>)>,
     length: Option<u64>,
     until: u64,
 }
@@ -95,7 +113,10 @@ pub struct Gateway {
     configs: Vec<u8>,
     /// The SHA-256 of each `enc` accepted, until its `Date` window is over (spec 4.1: replay).
     seen: Mutex<HashMap<[u8; 32], u64>>,
-    tickets: Mutex<HashMap<[u8; 16], Ticket>>,
+    /// The tickets' keys (`TICKET_INFO`), by the OHTTP key id they come from: the first issues, every one opens.
+    ticket_keys: Vec<(u8, [u8; 32])>,
+    /// Tickets redeemed here, by their nonce, until they expire: each works once on this hub.
+    redeemed: Mutex<HashMap<[u8; 12], u64>>,
 }
 
 impl Gateway {
@@ -107,6 +128,15 @@ impl Gateway {
         }
         let mut servers = Vec::new();
         let mut list = Vec::new();
+        let ticket_keys = mlkem
+            .iter()
+            .chain(x25519)
+            .map(|(id, ikm)| {
+                let mut key = [0u8; 32];
+                oyip::seal::storage::hkdf(ikm, TICKET_INFO, &mut key);
+                (*id, key)
+            })
+            .collect();
         for (id, ikm) in mlkem {
             let key = oyip::net::ohttp::PrivateKey::derive(*id, ikm);
             list.push(key.config());
@@ -125,7 +155,7 @@ impl Gateway {
             return Err("ohttp: two keys with one key id".into());
         }
         let configs = oyip::net::ohttp::encode_list(&list);
-        Ok(Some(Gateway { servers, configs, seen: Mutex::default(), tickets: Mutex::default() }))
+        Ok(Some(Gateway { servers, configs, seen: Mutex::default(), ticket_keys, redeemed: Mutex::default() }))
     }
 
     /// A wrapped request opened by the key its key id names: the Binary HTTP message, what wraps the answer and the
@@ -168,31 +198,61 @@ impl Gateway {
         Ok(true)
     }
 
-    fn issue(&self, ticket: Ticket, now: u64) -> Result<String, StatusCode> {
-        let mut id = [0u8; 16];
-        getrandom::fill(&mut id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let mut tickets = self.tickets.lock().unwrap_or_else(PoisonError::into_inner);
-        if tickets.len() >= MOST_TICKETS {
-            tickets.retain(|_, t| t.until > now);
-            if tickets.len() >= MOST_TICKETS {
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
-            }
+    /// A ticket (spec 4.1): the inner request sealed under the current ticket key, so that any hub of the mesh takes
+    /// its transfer, whichever the TLS proxy sends it to. `version ‖ key id ‖ nonce ‖ ChaCha20-Poly1305`, base64url.
+    fn issue(&self, ticket: Ticket) -> Result<String, StatusCode> {
+        let (id, key) = self.ticket_keys.first().ok_or(StatusCode::NOT_FOUND)?;
+        let sealed = SealedTicket {
+            method: ticket.method.as_str().to_owned(),
+            uri: ticket.uri,
+            headers: ticket.headers.iter().map(|(n, v)| (n.as_str().to_owned(), v.as_bytes().to_vec())).collect(),
+            length: ticket.length,
+            until: ticket.until,
+        };
+        let plain = postcard::to_allocvec(&sealed).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let token = [&[TICKET_VERSION, *id][..], &oyip::seal::aead::seal(key, TICKET_INFO, &plain, nonce)].concat();
+        let text = oyip::b64(&token);
+        if text.len() > MOST_TICKET_LEN {
+            return Err(StatusCode::BAD_REQUEST);
         }
-        tickets.insert(id, ticket);
-        Ok(oyip::b64(&id))
+        Ok(text)
     }
 
-    /// Takes a ticket (once), if it is open and for this direction.
+    /// Opens a ticket, if it is one of the mesh's, open and for this direction, and not redeemed here before.
     fn redeem(&self, ticket: &str, method: &Method, now: u64) -> Option<Ticket> {
-        let id: [u8; 16] = oyip::unb64(ticket).ok()?.try_into().ok()?;
-        let ticket = self.tickets.lock().unwrap_or_else(PoisonError::into_inner).remove(&id)?;
-        (ticket.until > now && ticket.method == method).then_some(ticket)
+        if ticket.len() > MOST_TICKET_LEN {
+            return None;
+        }
+        let token = oyip::unb64(ticket).ok()?;
+        let [version, id, sealed @ ..] = token.as_slice() else { return None };
+        let (_, key) = self.ticket_keys.iter().find(|(k, _)| k == id).filter(|_| *version == TICKET_VERSION)?;
+        let nonce: [u8; 12] = sealed.get(..12)?.try_into().ok()?;
+        let plain = oyip::seal::aead::open(key, TICKET_INFO, sealed)?;
+        let sealed: SealedTicket = postcard::from_bytes(&plain).ok()?;
+        if sealed.until <= now || sealed.method != method.as_str() {
+            return None;
+        }
+        let mut headers = HeaderMap::new();
+        for (name, value) in sealed.headers {
+            headers.append(HeaderName::from_bytes(name.as_bytes()).ok()?, HeaderValue::from_bytes(&value).ok()?);
+        }
+        // Once on this hub (another hub's own check: the request's replay window, the blob's claim).
+        let mut redeemed = self.redeemed.lock().unwrap_or_else(PoisonError::into_inner);
+        if redeemed.len() >= MOST_TICKETS {
+            redeemed.retain(|_, until| *until > now);
+        }
+        if redeemed.len() >= MOST_TICKETS || redeemed.insert(nonce, sealed.until).is_some() {
+            return None;
+        }
+        Some(Ticket { method: method.clone(), uri: sealed.uri, headers, length: sealed.length, until: sealed.until })
     }
 
     /// Drops what is over: run every minute.
     pub fn forget_expired(&self, now: u64) {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, until| *until > now);
-        self.tickets.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, t| t.until > now);
+        self.redeemed.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, until| *until > now);
     }
 }
 
@@ -422,8 +482,10 @@ async fn unwrapped(
         hub.count_reported_rtt(&headers);
         headers.remove(api::HEADER_RTT);
         headers.remove("cf-ray");
+        // The transfer's own address counts there (`transfer`): not sealed into the ticket.
+        headers.remove("cf-connecting-ip");
         let ticket = Ticket { method, uri: path.to_owned(), headers, length, until: now + limits::TICKET_MS };
-        let id = gateway.issue(ticket, now)?;
+        let id = gateway.issue(ticket)?;
         return Ok(Some((StatusCode::OK, vec![("cache-control".into(), b"no-store".to_vec())], id.into_bytes())));
     }
     let content = message.content().to_vec();
@@ -454,8 +516,7 @@ async fn unwrapped(
 
 /// `PUT` or `GET /v1/blobs/t/{ticket}`: the transfer a ticket allows, direct and streamed; never cached.
 /// A ticket's transfer refused before the request inside: its body read first (`Blobs::after_refusal`), else the proxy
-/// in front answers 502 in place of the answer. A ticket lives on the node that issued it: one taken to another node is
-/// unknown here.
+/// in front answers 502 in place of the answer. Any hub of the mesh opens a ticket (`Gateway::redeem`).
 async fn refused(hub: &Hub, given: Option<u64>, request: Request<Body>, status: StatusCode) -> Response {
     hub.blobs.after_refusal(given, request.into_body()).await;
     outer(status)
@@ -832,7 +893,45 @@ mod tests {
         request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
         let first = hub.router().oneshot(request).await.unwrap();
         assert_eq!(first.headers()[CACHE_CONTROL], "no-store");
-        assert!(hub.ohttp.as_ref().unwrap().tickets.lock().unwrap().is_empty(), "taken once");
+        let mut again = Request::put(&path).header(CONTENT_LENGTH, "1").body(Body::from(vec![0])).unwrap();
+        again.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+        assert_eq!(hub.router().oneshot(again).await.unwrap().status(), StatusCode::NOT_FOUND, "once on a hub");
+    }
+
+    /// A ticket is the inner request sealed under a key every hub of the mesh derives from its OHTTP keys: another
+    /// hub with the same keys opens it (whichever node the proxy sends the transfer to), one with other keys does not;
+    /// nor a changed one, an expired one, or one of the other direction.
+    #[test]
+    fn any_hub_with_the_mesh_keys_opens_a_ticket_and_nothing_else_does() {
+        let keys = [(1, [7u8; 32])];
+        let (a, b) = (Gateway::new(&keys, &[]).unwrap().unwrap(), Gateway::new(&keys, &[]).unwrap().unwrap());
+        let other = Gateway::new(&[(1, [8u8; 32])], &[]).unwrap().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("yo-device", HeaderValue::from_static("AAAA"));
+        let ticket = |until| Ticket {
+            method: Method::PUT,
+            uri: "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA?fetches=1".into(),
+            headers: headers.clone(),
+            length: Some(5),
+            until,
+        };
+        let issued = a.issue(ticket(1_000)).unwrap();
+        assert!(issued.len() < 300, "far inside the smallest answer: {}", issued.len());
+        assert!(other.redeem(&issued, &Method::PUT, 10).is_none(), "another mesh's keys");
+        assert!(b.redeem(&issued, &Method::GET, 10).is_none(), "the other direction");
+        let open = b.redeem(&issued, &Method::PUT, 10).expect("another hub of the mesh");
+        assert_eq!(
+            (open.uri.as_str(), open.length, open.headers["yo-device"].as_bytes()),
+            (ticket(0).uri.as_str(), Some(5), &b"AAAA"[..])
+        );
+        assert!(b.redeem(&issued, &Method::PUT, 10).is_none(), "once on a hub");
+        assert!(a.redeem(&issued, &Method::PUT, 1_000).is_none(), "expired");
+        let mut changed = oyip::unb64(&issued).unwrap();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(a.redeem(&oyip::b64(&changed), &Method::PUT, 10).is_none(), "changed");
+        assert!(a.redeem("AAAAAAAAAAAAAAAAAAAAAA", &Method::PUT, 10).is_none(), "an old hub's ticket");
+        a.forget_expired(2_000);
+        assert!(b.redeemed.lock().unwrap().len() == 1 && a.redeemed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -909,8 +1008,7 @@ mod tests {
         let answer = post(&hub, wrapped, [192, 0, 2, 1]).await;
         assert_eq!(answer.status(), StatusCode::OK, "wrapped");
         let (status, body) = open(answer, opener).await;
-        assert_eq!((status, body.is_empty()), (404, true));
-        assert!(hub.ohttp.as_ref().unwrap().tickets.lock().unwrap().is_empty(), "no ticket");
+        assert_eq!((status, body.is_empty()), (404, true), "no ticket");
     }
 
     #[test]

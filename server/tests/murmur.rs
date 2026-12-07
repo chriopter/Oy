@@ -266,7 +266,9 @@ impl MurmCluster {
             .env("YO_BLOB_MIN_FREE_MB", "0")
             .env("YO_HUB_KEY_FILE", keys.join("hub.key"))
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
-            .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"));
+            .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"))
+            // One OHTTP key on every hub, as in a mesh (the apps pin it): tickets open at each.
+            .env("YO_OHTTP_KEY_FILE", keys.join("ohttp.key"));
         if self.attest {
             cmd.env("YO_NAME_ATTEST", "on");
         }
@@ -3121,4 +3123,84 @@ async fn a_leader_whose_voters_stop_too_ends_its_stop_within_seconds() {
         cluster.signal(i, "-CONT");
     }
     assert!(ended.is_some_and(|e| e < Duration::from_secs(3)), "the leader's stop ended in {ended:?}");
+}
+
+/// A request wrapped to the test OHTTP key as a client wraps it (Binary HTTP, `date`, padded to a bucket).
+fn wrap_ohttp(method: &str, path: &str, headers: &[(&str, String)]) -> (Vec<u8>, ohttp::ClientResponse) {
+    use oyip::net::limits;
+    let mut message = bhttp::Message::request(method.into(), b"https".to_vec(), Vec::new(), path.into());
+    for (name, value) in headers {
+        message.put_header(*name, value.as_str());
+    }
+    message.put_header("date", httpdate::fmt_http_date(std::time::SystemTime::now()));
+    let mut plain = Vec::new();
+    message.write_bhttp(bhttp::Mode::KnownLength, &mut plain).unwrap();
+    plain.resize(limits::ohttp_padded(plain.len(), limits::OHTTP_REQUEST_OVERHEAD).unwrap(), 0);
+    let config = oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
+    ohttp::ClientRequest::from_encoded_config(&config).unwrap().encapsulate(&plain).unwrap()
+}
+
+impl Phone {
+    /// A ticket for this phone's upload of `payload` as `blob_id` (spec 4.1), asked inside OHTTP at `url`.
+    async fn upload_ticket(&self, url: &str, blob_id: [u8; 16], payload: &[u8]) -> String {
+        let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&blob_id));
+        let body_hash: [u8; 32] = Sha256::digest(payload).into();
+        let mut headers: Vec<(&str, String)> = self.headers_for_hash("PUT", &path, &body_hash).into();
+        headers.push((api::HEADER_BODY_HASH, oyip::b64(&body_hash)));
+        headers.push((api::HEADER_TICKET, "1".into()));
+        headers.push((api::HEADER_BLOB_LENGTH, payload.len().to_string()));
+        let (wrapped, opener) = wrap_ohttp("PUT", &path, &headers);
+        let response = reqwest::Client::new()
+            .post(format!("{url}{}", api::OHTTP))
+            .header(reqwest::header::CONTENT_TYPE, api::OHTTP_REQUEST_TYPE)
+            .body(wrapped)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let plain = opener.decapsulate(&response.bytes().await.unwrap()).unwrap();
+        let message = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&plain[..])).unwrap();
+        assert_eq!(message.control().status().unwrap().code(), 200, "a ticket");
+        String::from_utf8(message.content().to_vec()).unwrap()
+    }
+}
+
+/// The transfer of a ticket's upload, direct, to `url`: its status.
+async fn transfer_upload(url: &str, ticket: &str, payload: &[u8]) -> u16 {
+    reqwest::Client::new()
+        .put(format!("{url}{}", api::ticket_path(ticket)))
+        .header(reqwest::header::CONTENT_LENGTH, payload.len().to_string())
+        .body(payload.to_vec())
+        .send()
+        .await
+        .expect("an answer, never a closed connection")
+        .status()
+        .as_u16()
+}
+
+/// A ticket asked at one hub is taken at the others (spec 4.1): the TLS proxy sends a transfer to any hub of the
+/// mesh, and a ticket only the issuing hub knew failed at the others (two of three first tries with three
+/// connectors). The blob then follows the mesh's own path. A ticket works once on each hub; a changed one is no
+/// ticket, answered after its body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ticket_asked_at_one_hub_is_taken_at_every_hub() {
+    let cluster = MurmCluster::start(false).await;
+    let [url_a, url_b, url_c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
+    let alice = Phone::register_with_prekeys(url_a, "alice", [1; 16], 1).await;
+    let client = reqwest::Client::new();
+    for (n, url) in [(1u8, url_b), (2, url_c)] {
+        let (blob_id, payload) = ([n; 16], vec![n; 300_000]);
+        let ticket = alice.upload_ticket(url_a, blob_id, &payload).await;
+        assert_eq!(transfer_upload(url, &ticket, &payload).await, 201, "asked at A, taken at {url}");
+        assert_eq!(transfer_upload(url, &ticket, &payload).await, 404, "once on a hub");
+        let fetched = client.get(format!("{url_a}{}", api::blob_path(&blob_id))).send().await.unwrap();
+        assert_eq!((fetched.status().as_u16(), fetched.bytes().await.unwrap().len()), (200, payload.len()));
+    }
+    // Changed, or another mesh's: no ticket, answered after its body (never a closed connection: a proxy's 502).
+    let payload = vec![3u8; 2_000_000];
+    let ticket = alice.upload_ticket(url_a, [3; 16], &payload).await;
+    let mut changed = oyip::unb64(&ticket).unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(transfer_upload(url_b, &oyip::b64(&changed), &payload).await, 404);
+    assert_eq!(transfer_upload(url_c, &ticket, &payload).await, 201, "the real one still goes");
 }
