@@ -391,35 +391,54 @@ pub fn verify_binding(bound: &wire::BoundIdentity) -> Result<Binding, Error> {
 }
 
 /// A device's mailbox as it offers it for the vault key (`PUT /v1/vault/mailbox`, spec 2.6): its ML-KEM-1024 public
-/// key and the account key's signature (XEdDSA) over `mailbox_to_be_signed`. A vault holder seals the vault key only
-/// to an offer the account key signed: the hub, which lists the devices and keeps the offers, cannot make one.
+/// key, the vault's serial it saw when it offered, the hash of the admit token it came in with (zeros: none), and the
+/// account key's signature (XEdDSA) over `mailbox_to_be_signed`. A vault holder seals the vault key only to an offer
+/// the account key signed for the vault of now: the hub, which lists the devices and keeps the offers, can make none,
+/// and an offer it kept (a removed device's) is for a vault gone by.
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct OfferedMailbox {
     pub public_key: VLBytes,
+    pub serial: u64,
+    pub admit: [u8; 32],
     pub by_account_key: VLBytes,
 }
 
-/// What the account key signs for a device's mailbox: "yo vault mailbox offer v1" ‖ user id ‖ device key ‖ public key.
-pub fn mailbox_to_be_signed(user: &UserId, device_key: &[u8; KEY_LEN], public_key: &[u8]) -> Vec<u8> {
-    [OFFER_LABEL, user.as_slice(), device_key.as_slice(), public_key].concat()
+/// What the account key signs for a device's mailbox: "yo vault mailbox offer v1" ‖ user id ‖ device key ‖ serial (8
+/// bytes, big endian) ‖ admit ‖ public key.
+pub fn mailbox_to_be_signed(
+    user: &UserId,
+    device_key: &[u8; KEY_LEN],
+    serial: u64,
+    admit: &[u8; 32],
+    public_key: &[u8],
+) -> Vec<u8> {
+    [OFFER_LABEL, user.as_slice(), device_key.as_slice(), &serial.to_be_bytes(), admit, public_key].concat()
+}
+
+/// An offered mailbox checked (`verify_offered_mailbox`): its key, the serial and the admit token's hash it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub public_key: Vec<u8>,
+    pub serial: u64,
+    pub admit: [u8; 32],
 }
 
 /// An offered mailbox (`OfferedMailbox`, encoded) checked: a usable key, signed by `account_key` for this user and
-/// device. Its public key.
+/// device. What it offers; whether that is for the vault of now, the holder decides.
 pub fn verify_offered_mailbox(
     account_key: &[u8; KEY_LEN],
     user: &UserId,
     device_key: &[u8; KEY_LEN],
     offered: &[u8],
-) -> Result<Vec<u8>, Error> {
+) -> Result<Offer, Error> {
     let offered: OfferedMailbox = crate::decode(offered)?;
     let public = offered.public_key.as_slice();
     if !mailbox_key_usable(public) {
         return Err(Error::Unsupported);
     }
-    let message = mailbox_to_be_signed(user, device_key, public);
+    let message = mailbox_to_be_signed(user, device_key, offered.serial, &offered.admit, public);
     match crate::xeddsa_verify(account_key, &message, offered.by_account_key.as_slice()) {
-        true => Ok(public.to_vec()),
+        true => Ok(Offer { public_key: public.to_vec(), serial: offered.serial, admit: offered.admit }),
         false => Err(Error::Signature),
     }
 }
@@ -507,6 +526,39 @@ mod tests {
         let mut bytes = [0; N];
         getrandom::fill(&mut bytes).unwrap();
         bytes
+    }
+
+    /// An offer counts only as the account key signed it: that user, device, key, serial and admit token.
+    #[test]
+    fn an_offered_mailbox_holds_every_field_it_names() {
+        let account = libsignal_core::curve::KeyPair::generate(&mut rand::rng());
+        let account_key: [u8; KEY_LEN] = account.public_key.public_key_bytes().try_into().unwrap();
+        let (device, public) = ([2; KEY_LEN], MailboxKey::from_seed(&random()).public());
+        let offered = |serial: u64, admit: [u8; 32], public: &[u8], signed: &[u8]| {
+            let message = mailbox_to_be_signed(&USER, &device, serial, &admit, signed);
+            let signature = account.private_key.calculate_signature(&message, &mut rand::rng()).unwrap();
+            crate::encode(&OfferedMailbox {
+                public_key: public.to_vec().into(),
+                serial,
+                admit,
+                by_account_key: signature.to_vec().into(),
+            })
+        };
+        let good = offered(7, [4; 32], &public, &public);
+        let offer = verify_offered_mailbox(&account_key, &USER, &device, &good).unwrap();
+        assert_eq!(offer, Offer { public_key: public.clone(), serial: 7, admit: [4; 32] });
+        assert!(verify_offered_mailbox(&account_key, &[8; 16], &device, &good).is_err(), "another user");
+        assert!(verify_offered_mailbox(&account_key, &USER, &[3; KEY_LEN], &good).is_err(), "another device");
+        let other = MailboxKey::from_seed(&random()).public();
+        assert!(verify_offered_mailbox(&account_key, &USER, &device, &offered(7, [4; 32], &other, &public)).is_err());
+        let mut decoded: OfferedMailbox = crate::decode(&good).unwrap();
+        for change in [|o: &mut OfferedMailbox| o.serial = 8, |o: &mut OfferedMailbox| o.admit = [0; 32]] {
+            let mut changed = decoded.clone();
+            change(&mut changed);
+            assert!(verify_offered_mailbox(&account_key, &USER, &device, &crate::encode(&changed)).is_err());
+        }
+        decoded.by_account_key = vec![0; 64].into();
+        assert!(verify_offered_mailbox(&account_key, &USER, &device, &crate::encode(&decoded)).is_err(), "unsigned");
     }
 
     #[test]

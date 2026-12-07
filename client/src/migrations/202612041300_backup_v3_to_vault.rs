@@ -139,7 +139,7 @@ impl<C: AppContent> Client<C> {
                         key: opened.key,
                         serial: opened.serial,
                         contents: opened.contents.clone(),
-                        admitting_until: 0,
+                        admitting: Vec::new(),
                     };
                     return self.finish_migration(Migrating { held, keychain: migrating.keychain });
                 }
@@ -179,7 +179,7 @@ impl<C: AppContent> Client<C> {
                 confirmed: false,
             });
         }
-        Ok(Migrating { held: Held { key: identity::random(), serial: 1, contents, admitting_until: 0 }, keychain })
+        Ok(Migrating { held: Held { key: identity::random(), serial: 1, contents, admitting: Vec::new() }, keychain })
     }
 
     /// A migration's first vault write: the binding, the mailboxes of this device and of the doors, the roster.
