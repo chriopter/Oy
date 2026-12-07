@@ -885,7 +885,11 @@ def vault_setting(name: str) -> dict:
     out = {"enabled": False, "enforce": False, "offer": True, "min_build": []}
     if env_value(name, "YO_VAULT") == "1":
         return {**out, "enabled": True, "enforce": True}
+    # oy-deploy's unit passes --config ETC/hub.toml, beside its env file; YO_CONFIG where the hub is started by it.
     path = env_value(name, "YO_CONFIG")
+    if not path:
+        env_file = (envs.get(name) or {}).get("env_file") or ""
+        path = os.path.join(os.path.dirname(env_file), "hub.toml") if env_file else None
     if path and os.path.isdir(path):
         path = next((os.path.join(path, f) for f in ("oy.toml", "hub.toml") if os.path.isfile(os.path.join(path, f))), None)
     try:

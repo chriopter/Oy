@@ -178,7 +178,8 @@ impl<C: AppContent> Client<C> {
             return Ok(None);
         }
         let features: serde_json::Value = serde_json::from_slice(&response.body).unwrap_or_default();
-        Ok((features["vault"] == true).then_some(features["vault_enforce"] == true))
+        let enforce = features["vault_enforce"] == true;
+        Ok((features["vault"] == true || enforce).then_some(enforce))
     }
 
     /// The hub's mode (`vault_mode`): the old path off, or the dry run. Saved; the app sets it at each start.
@@ -230,6 +231,12 @@ impl<C: AppContent> Client<C> {
     /// Brings this device's vault in line with the hub's: a newer vault key opened from its own mailbox, a device it
     /// let in (or a sibling the roster lists without a mailbox) given the vault key. Nothing to do: nothing asked.
     pub fn vault_sync(&mut self) -> Result<()> {
+        self.follow_vault(true)
+    }
+
+    /// `vault_sync`; `keep_roster`: the roster kept to the account's devices too (not from within a storage read,
+    /// which a vault write with a new key begins with).
+    fn follow_vault(&mut self, keep_roster: bool) -> Result<()> {
         // A migration this device began is finished by `migrate_to_vault` (its hub password, its keychain door).
         if self.state.vault.is_none() && self.state.vault_migrating.is_some() {
             return Ok(());
@@ -261,14 +268,44 @@ impl<C: AppContent> Client<C> {
         // Devices waiting for the key that this device may let in.
         let now = wall_ms();
         let admitting = self.state.vault.as_ref().is_some_and(|held| now < held.admitting_until);
+        // In the dry run the account key lets devices in (registration, link v1): every device of the account is.
+        let open = admitting || !self.state.vault_enforced;
         let welcome = state.pending.iter().any(|p| {
             let listed = roster.devices.iter().any(|d| d.device_key == p.device_key && d.mailbox == [0; 32]);
-            listed || (admitting && !roster.devices.iter().any(|d| d.device_key == p.device_key))
+            listed || (open && !roster.devices.iter().any(|d| d.device_key == p.device_key))
         });
-        if welcome || (self.state.vault_profile_due && self.state.vault.is_some()) {
-            self.write_vault(Change::default())?;
+        if self.state.vault.is_none() || !keep_roster {
+            if welcome || (self.state.vault_profile_due && self.state.vault.is_some()) {
+                self.write_vault(Change::default())?;
+            }
+            return Ok(());
+        }
+        // The roster kept to the account's devices: in the dry run they come and go by the old path too (spec 2.6,
+        // issue #20). One gone takes the vault key with it.
+        // Once the old path is off a device comes only through a door or an admit token, which writes it in: one the
+        // hub lists unasked is not added here.
+        let (unlisted, gone) = self.roster_drift(&roster)?;
+        let unlisted = unlisted && !self.state.vault_enforced;
+        if welcome || unlisted || gone || self.state.vault_profile_due {
+            self.write_vault(Change { new_key: gone, ..Change::default() })?;
         }
         Ok(())
+    }
+
+    /// Whether the account has devices the roster does not list, and whether it lists devices the account no longer
+    /// has: from the siblings known here, then (on a difference) asked of the hub.
+    fn roster_drift(&mut self, roster: &Roster) -> Result<(bool, bool)> {
+        let me = self.state.device_key;
+        let known: Vec<Key> = std::iter::once(me).chain(self.state.siblings.iter().map(|d| d.key)).collect();
+        let drift = |devices: &[Key]| {
+            let unlisted = devices.iter().any(|k| !roster.devices.iter().any(|d| d.device_key == *k));
+            let gone = roster.devices.iter().any(|d| !devices.contains(&d.device_key));
+            (unlisted, gone)
+        };
+        if drift(&known) == (false, false) {
+            return Ok((false, false));
+        }
+        Ok(drift(&self.account_devices()?))
     }
 
     /// The vault's profile key where it is newer than this device's (a sibling rotated it, a new phone): taken.
@@ -303,7 +340,7 @@ impl<C: AppContent> Client<C> {
 
     /// `vault_sync` where it is a side matter: failures wait for the next call.
     pub(crate) fn vault_sync_quietly(&mut self) {
-        if let Err(error) = self.vault_sync() {
+        if let Err(error) = self.follow_vault(false) {
             self.note(format!("vault: {error}"));
         }
     }
@@ -345,9 +382,15 @@ impl<C: AppContent> Client<C> {
         self.state.hub_password
     }
 
-    /// The storage key while this device holds the vault (spec 4.3 under 2.6).
+    /// The storage key while this device holds the vault (spec 4.3 under 2.6): what a storage is opened with.
     pub(crate) fn vault_storage_key(&self) -> Option<[u8; 32]> {
         self.state.vault.as_ref().map(|held| seal::storage_key(&held.key))
+    }
+
+    /// The storage key a write seals under: the vault's once the hub has the old path off. In the dry run the account
+    /// key's, which every device of the account reads (one from before the vault, one linked by v1).
+    pub(crate) fn sealing_storage_key(&self) -> Option<[u8; 32]> {
+        self.vault_storage_key().filter(|_| self.state.vault_enforced)
     }
 
     // ---- doors ----
@@ -408,6 +451,10 @@ impl<C: AppContent> Client<C> {
             new_key: true,
             ..Change::default()
         })?;
+        // The migration's secret, if not saved yet, opens nothing now: this one is the app's to save.
+        if self.state.keychain_door_due.take().is_some() {
+            self.persist()?;
+        }
         Ok(secret)
     }
 
@@ -862,7 +909,8 @@ impl<C: AppContent> Client<C> {
                     Some(m.public_key.as_slice().to_vec())
                 } else {
                     // A sibling the roster lists without a mailbox, or one this device let in just now.
-                    let welcome = listed.is_some_and(|d| d.mailbox == [0; 32]) || (listed.is_none() && admitting);
+                    let open = admitting || !self.state.vault_enforced;
+                    let welcome = listed.is_some_and(|d| d.mailbox == [0; 32]) || (listed.is_none() && open);
                     state
                         .pending
                         .iter()

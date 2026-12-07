@@ -532,7 +532,7 @@ impl<C: AppContent> Client<C> {
     /// The storage sealed within the hub's limit: the contacts' profile keys go first (oldest first; they come again),
     /// then groups left, then removed friends, longest gone first. Blocked entries are never dropped.
     fn sealed_within_limit(&mut self, next: &mut Storage) -> Result<Vec<u8>> {
-        let (key, user) = (self.vault_storage_key(), self.user_id_bytes());
+        let (key, user) = (self.sealing_storage_key(), self.user_id_bytes());
         let secret = self.state.account_secret;
         let data = within_limit(next, |storage| match &key {
             Some(key) => storage::seal_under(key, &user, storage, crate::identity::random)

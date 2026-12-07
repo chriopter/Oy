@@ -368,8 +368,9 @@ pub(crate) async fn post_lookup(
         (true, true) if asked(api::LOOKUP_IDENTITY) => {
             // The identity and its signed roster (spec 2.6), where the account has a vault: contacts check its devices.
             let bot = api::LookupBot { named: named(result), bot: found.bot.into() };
-            // Only to a build the vault is shown to: an older one could not check it (spec 2.6, `vault_min_build`).
-            let identity = match crate::vault::seen(&device.app, &headers) {
+            // Only once the old path is off (the dry run's devices come and go outside the roster: a contact holding
+            // to it would skip them), and to a build the vault is shown to (an older one could not check it).
+            let identity = match device.app.config.vault_enforce && crate::vault::seen(&device.app, &headers) {
                 true => hub.db.identity_proof(&found.user_id)?,
                 false => None,
             };

@@ -441,6 +441,25 @@ pub fn valid_app_name(name: &str) -> bool {
 }
 
 impl AppConfig {
+    /// The old path goes off (`vault_enforce`) only with every build before the vault's first one turned away
+    /// (`min_build` not below `vault_min_build` per platform): a build that never sees the vault could neither
+    /// register nor take a device out once the account has one.
+    pub fn check_vault(&self) -> Result<(), String> {
+        if !self.vault_enforce {
+            return Ok(());
+        }
+        for (platform, first) in &self.vault_min_app {
+            let min = self.min_app.iter().find(|(p, _)| p == platform).map_or(0, |(_, b)| *b);
+            if min < *first {
+                return Err(format!(
+                    "[apps.{}] vault_enforce: min_build for {platform} ({min}) is below vault_min_build ({first})",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// An app of the test hubs: no limits, the test trust root's certificate (key id 1) and the test zk params for
     /// `yo`; another name gets a certificate of its own key id and params of its own.
     pub fn for_tests(name: &str) -> Self {
@@ -791,6 +810,20 @@ mod tests {
         }
         assert_eq!(parse_min_app(" ios/5, android/7 ,").unwrap(), [("ios".into(), 5), ("android".into(), 7)]);
         assert!(parse_min_app("ios").is_err());
+    }
+
+    /// The old path goes off only with every build before the vault's first one turned away (issue #20).
+    #[test]
+    fn vault_enforce_needs_the_min_build_at_the_vaults_first() {
+        let mut app = AppConfig::for_tests("yo");
+        app.vault = true;
+        app.vault_min_app = vec![("ios".into(), 100), ("android".into(), 7)];
+        assert!(app.check_vault().is_ok(), "the dry run: any min_build");
+        app.vault_enforce = true;
+        app.min_app = vec![("ios".into(), 100)];
+        assert!(app.check_vault().unwrap_err().contains("android"));
+        app.min_app = vec![("ios".into(), 101), ("android".into(), 7)];
+        assert!(app.check_vault().is_ok());
     }
 
     #[test]

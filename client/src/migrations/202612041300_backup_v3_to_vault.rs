@@ -56,9 +56,15 @@ impl<C: AppContent> Client<C> {
     /// after it opens the vault the hub took. The keychain door's secret is handed out (`Made`) at every start until
     /// the app says it is in the synced keychain (`keychain_door_saved`); only then does the backup v3 record go.
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
-        if self.state.vault.is_some() {
+        if let Some(held) = &self.state.vault {
             if let Some(keychain) = self.state.keychain_door_due {
-                return Ok(Migrated::Made { keychain });
+                // Only while its door is still the vault's: a newer keychain door (renewed here or by a sibling)
+                // replaced it, and the app would write a dead secret over the working one.
+                let id = DoorSecret::keychain(&keychain).id();
+                if held.contents.doors.iter().any(|d| d.kind == wire::DOOR_KEYCHAIN && d.id.as_slice() == id) {
+                    return Ok(Migrated::Made { keychain });
+                }
+                self.keychain_door_saved()?;
             }
             self.drop_backup_v3_quietly();
             return Ok(Migrated::Done);
@@ -83,9 +89,14 @@ impl<C: AppContent> Client<C> {
             None => {
                 let migrating = self.new_migration(recovery_key)?;
                 self.state.vault_migrating = Some(migrating.clone());
-                // This device's mailbox is made now too: it is saved with the rest before anything goes out.
+                // This device's mailbox is made now too: it is saved with the rest before anything goes out. Not
+                // saved: nothing goes out, and the next try begins anew (a write with secrets kept nowhere could be
+                // taken by the hub and lost here).
                 let _ = self.mailbox_key();
-                self.persist()?;
+                if let Err(error) = self.persist() {
+                    self.state.vault_migrating = None;
+                    return Err(error);
+                }
                 migrating
             }
         };
@@ -113,6 +124,21 @@ impl<C: AppContent> Client<C> {
             let user = user_bytes(&self.state.user_id)?;
             if seal::open_vault(&migrating.held.key, &user, &state.vault).is_ok() {
                 return self.finish_migration(migrating);
+            }
+            // Its vault under a newer key (another device came in through a door, or changed it, before this one
+            // heard the answer): still this device's where the keychain door made here opens it to the identity made
+            // here. Taken as it is now.
+            let door = DoorSecret::keychain(&migrating.keychain);
+            if let Ok(opened) = Self::open_door(self.transport.as_ref(), &door) {
+                if opened.user_id == user && opened.contents.identity_seed == migrating.held.contents.identity_seed {
+                    let held = Held {
+                        key: opened.key,
+                        serial: opened.serial,
+                        contents: opened.contents.clone(),
+                        admitting_until: 0,
+                    };
+                    return self.finish_migration(Migrating { held, keychain: migrating.keychain });
+                }
             }
             self.state.vault_migrating = None;
             self.persist()?;

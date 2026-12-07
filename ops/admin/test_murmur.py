@@ -196,6 +196,13 @@ class MurmurTest(unittest.TestCase):
             self.assertFalse(users.vault_setting("live")["enabled"])
         with patch.object(users, "env_value", lambda name, key: None):
             self.assertFalse(users.vault_setting("live")["enabled"])
+        # oy-deploy's hub.toml beside the env file (the unit's --config), without YO_CONFIG.
+        with open(os.path.join(self.dir.name, "hub.toml"), "w") as f:
+            f.write('[apps.yo]\nvault = true\n')
+        with patch.object(users, "env_value", lambda name, key: None), \
+                patch.object(users.envs, "get", lambda name: {"env_file": os.path.join(self.dir.name, "oy.env")}):
+            self.assertEqual(users.vault_setting("live")["enabled"], True)
+            self.assertEqual(users.vault_setting("live")["enforce"], False)
 
     def test_a_users_last_seen_is_the_newest_of_its_devices_and_sources(self):
         """Per device the newest of the synced row's time, this node's own activity and the mesh's day (device_seen,
