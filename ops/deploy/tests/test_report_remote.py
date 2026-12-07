@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "backup" / "oy-report-remote"
-REMOTE = "timeout 30 runuser -u yo -- /opt/yo/oy report {} --node operator --config /etc/yo"
+REMOTE = "timeout -k 5 30 runuser -u yo -- /opt/yo/oy report {} --node operator --config /etc/yo"
 
 
 def run(tmp_path, check="pull", **env):
