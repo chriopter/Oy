@@ -391,18 +391,19 @@ token, `oy/stats-read/v1` from the seed (`oy service-keys stats-read SEED OUT` w
 own: never in the password manager, derived again from the seed whenever it is needed. `oy-deploy admin --stats-key`
 derives it on the operator's machine from `service_seed_command` (one password manager read per environment; live and
 dev have their own seed), writes it to every member as `ETC/stats-read.key` (root 0600, one key) and beside it
-`ETC/stats-read-before.key` (empty but during a change, below), and systemd hands both to oy-node-stats and the admin
+`ETC/stats-read-next.key` (empty but during a change, below), and systemd hands both to oy-node-stats and the admin
 page as credentials. Without the flag the plan only checks the key is there (and makes the empty file where it is
 missing). Rotate: a new `[admin] stats_key_version`, then `--stats-key` again.
 
 Change from the key of before (Oy v0.6.0 to v0.6.2 derived it under the label `stats read`) without a gap in the
-Mesh card: set `[admin] stats_key_before = true` and run `oy-deploy admin NODE --stats-key` with this release. The
-key file then holds the new key (one line, as before: a reader of an older release still finds one key there) and
-`stats-read-before.key` the one of before. oy-node-stats of this release accepts both; the page sends the new one
-and, to a member that answers 401 (still running with its earlier key), the one of before. The run updates each
-program before it restarts it, so the Mesh card keeps reading throughout. Once every member runs this release:
-`stats_key_before = false` (or remove it), `--stats-key` again; the file of before is then empty and the key of before
-accepted nowhere.
+Mesh card, in two runs:
+1. `[admin] stats_key_before = true`, `oy-deploy admin NODE --stats-key` with this release: the key file keeps the key
+   of before (one line, as before) and `stats-read-next.key` gets the new one. Every program of this release accepts
+   both and the page sends the first, then the second to a member that answers 401; a program of before restarted in
+   between still finds the key it knows. So nothing depends on the order in which programs are updated.
+2. Once every member and the page run this release: `stats_key_before = false` (or remove it), `--stats-key` again.
+   The new key goes into the key file, the second file goes empty; every reader holds both until it restarts with
+   the new one alone, so this run has no gap either. The key of before is accepted nowhere after it.
 
 ML-KEM-1024 OHTTP cutover: copy `ohttp-pq.key` to `/etc/yo/` on every node and add `"ohttp-pq.key"` to
 `credentials` in the oy-deploy config (it becomes `YO_OHTTP_PQ_KEY_FILE`; opt-in, as a credential systemd cannot find

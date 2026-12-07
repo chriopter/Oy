@@ -61,10 +61,10 @@ _keys: list[bytes] = []  # the read keys (read_keys, at the start); none: every 
 
 def read_keys() -> list[bytes]:
     """The read keys (hex, from the service seed): the systemd credential "stats-read", the key in use, and during a
-    change of the key "stats-read-before", the one of before (oy-deploy's [admin] stats_key_before; empty otherwise);
+    change of the key "stats-read-next", the new one (oy-deploy's [admin] stats_key_before; empty otherwise);
     none without."""
     keys = []
-    for name in ("stats-read", "stats-read-before"):
+    for name in ("stats-read", "stats-read-next"):
         try:
             with open(os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", ""), name), "rb") as f:
                 keys += [line.strip() for line in f.read().splitlines() if line.strip()]
