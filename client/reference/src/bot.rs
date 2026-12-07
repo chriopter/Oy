@@ -144,11 +144,17 @@ impl Bot {
     /// One message: claimed, done with its changes, then answered.
     fn message(&self, user: &str, sent_at_ms: u64, text: &str) {
         let id = claim_id(&self.secret, user, sent_at_ms);
-        let Some(round) = self.claim(&id, json!({})) else { return };
+        // Its inbox id, when this process received it: its origin node answers first (spec 4.5).
+        let inbox = self.client().inbox_of(user, sent_at_ms);
+        let Some(round) = self.claim(&id, json!({ "inbox": inbox })) else { return };
         eprintln!("oy-client serve: claimed {id} round {round} on {}", self.node);
         let words: Vec<&str> = text.split_whitespace().collect();
         let reply = match words.as_slice() {
             ["slow", seconds] if seconds.parse::<u64>().is_ok() => {
+                // Where tests see who holds it.
+                if let Ok(state) = std::env::var("OY_SVC_STATE") {
+                    let _ = std::fs::write(PathBuf::from(state).join("holding"), &id);
+                }
                 let until = std::time::Instant::now() + Duration::from_secs(seconds.parse().unwrap_or(0));
                 let mut lost = false;
                 while std::time::Instant::now() < until && !lost {

@@ -143,7 +143,10 @@ impl<C: AppContent> Client<C> {
                 continue;
             }
             let mut verified = false;
-            match self.receive(&payload, &mut refreshed, &mut verified) {
+            self.receiving = Some(item.id);
+            let received = self.receive(&payload, &mut refreshed, &mut verified);
+            self.receiving = None;
+            match received {
                 Ok(()) => {}
                 // A lookup limit for this sender: its envelopes are parked here and acknowledged, so what comes after
                 // them is read and received (no envelope holds up the inbox).

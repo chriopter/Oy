@@ -62,7 +62,7 @@ class Mesh:
     def socket(self, i: int, method: str, path: str, body=None) -> tuple[int, dict | None]:
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(30)
-        s.connect(str(self.local.dir(self.node(i)) / "services" / "bot" / "oy.sock"))
+        s.connect(str(local.runtime(self.root, self.node(i)["id"]) / "bot" / "oy.sock"))
         data = json.dumps(body) if body is not None else ""
         s.sendall((f"{method} {path} HTTP/1.1\r\nhost: oy\r\nconnection: close\r\ncontent-type: application/json\r\n"
                    f"content-length: {len(data)}\r\n\r\n{data}").encode())
@@ -135,6 +135,7 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
                 break
             time.sleep(1)
         assert len(linked) == 3, listed
+        assert listed["sandbox"] == local.sandbox(), listed
         assert len({x["device"] for x in linked}) == 3, "a device each"
 
         # A message: every instance gets it, one answers.
@@ -177,8 +178,8 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         deadline = time.monotonic() + 30
         holder = None
         while holder is None and time.monotonic() < deadline:
-            holder = next((i for i in (1, 2, 3) if "claimed" in m.log(i) and "slow" not in m.seen.get("alice", [])
-                           and m.log(i).count("claimed") > 0 and _holds_slow(m, i)), None)
+            holder = next((i for i in (1, 2, 3) if (m.local.dir(m.node(i)) / "services" / "bot" / "holding").exists()),
+                          None)
             time.sleep(0.5)
         assert holder, "nobody claimed the slow one"
         m.kill(holder)
@@ -237,14 +238,11 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         assert "API_KEY" in listed and "s3cret" not in listed
     finally:
         m.local.down(purge=False)
+        if local.sandbox() == "user":  # units of a node that was killed and not started again
+            subprocess.run(["systemctl", "--user", "stop", "oy-svc-hub-*"], capture_output=True)
         for i in (1, 2, 3):
             try:
                 print(f"--- hub-{i} ---\n" + m.log(i)[-3000:])
             except (FileNotFoundError, IndexError):
                 pass
 
-
-def _holds_slow(m: Mesh, i: int) -> bool:
-    """Whether hub-i's instance holds a claim it has not finished: its last `claimed` line came after alice's `slow`."""
-    log = m.log(i)
-    return "slow" in log and log.rfind("claimed") > log.rfind('"text":"slow 8"') >= 0

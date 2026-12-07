@@ -230,6 +230,10 @@ pub struct HubConfigFile {
     pub service_checkout: Option<PathBuf>,
     /// Where each instance keeps its state (default: `services` beside the Murmur data dir).
     pub service_state: Option<PathBuf>,
+    /// How services are started (spec 4.5): `system` (default), `user` or `none`.
+    pub service_sandbox: Option<crate::services::Sandbox>,
+    /// Where the services' sockets are (default: `run` in `service_state`).
+    pub service_runtime: Option<PathBuf>,
 }
 
 /// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.

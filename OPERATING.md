@@ -282,7 +282,7 @@ before is kept). Each pin goes beside `hub.toml` as `NAME.oy-service.toml` (mode
 `service_checkout` and `service_state` (protocol/SPEC.md §4.5). Oy reads the pins again while it runs. Then
 `oy service add NAME APP [ARGS]` on any node starts the service on every node that pins it (the first instance's
 account is registered once by hand, the others link themselves); secrets with `oy service secret set SERVICE NAME`,
-the value on stdin, never as an argument. Under Oy a service runs as Oy's user, without a systemd sandbox of its own.
+the value on stdin, never as an argument. Each process of a service runs as a transient unit of the system manager (`oy-svc-NODE-NAME`, `systemctl status`, `journalctl -u`) with Oy's sandbox and its pin's properties: oy-deploy makes the user `oy-svc-NAME` of each pin, lets Oy's user manage the units `oy-svc-*` (a polkit rule, `/etc/polkit-1/rules.d/50-oy-services.rules`), and sets `service_sandbox = "system"` and `service_runtime` (`/run/oy/services`) in `hub.toml`.
 
 ### The service seed (issue #20)
 

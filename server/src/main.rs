@@ -228,10 +228,15 @@ fn service_config(
         config_pins: file.map(|f| f.services.clone()).unwrap_or_default(),
         // A config named without a directory (`--config oy.toml`) is in the working directory.
         pin_dir: Some(if base.as_os_str().is_empty() { ".".into() } else { base.to_path_buf() }),
+        sandbox: file.and_then(|f| f.service_sandbox).unwrap_or_default(),
+        runtime: file.and_then(|f| f.service_runtime.as_ref()).map(|p| base.join(p)),
     };
     services.read_pin_files(base)?;
     // Absolute: an instance runs in its own directory.
-    for dir in [&mut services.checkout, &mut services.state, &mut services.pin_dir].into_iter().flatten() {
+    for dir in [&mut services.checkout, &mut services.state, &mut services.pin_dir, &mut services.runtime]
+        .into_iter()
+        .flatten()
+    {
         *dir = std::path::absolute(&*dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     Ok(services)

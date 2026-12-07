@@ -598,6 +598,10 @@ pub struct Client<C: AppContent> {
     received_ids: Vec<u64>,
     /// `sync_end_unsaved` under way: `finish` hands the events out without saving; `save_handed` saves them.
     hand_unsaved: bool,
+    /// The inbox item being received (`inbox_batch`), and the inbox id each message of this process came in
+    /// (by sender and `sent_at`, the latest 4096): a service on a mesh claims with it (Oy spec 4.5). In memory only.
+    receiving: Option<u64>,
+    inbox_ids: std::collections::VecDeque<((String, u64), u64)>,
     /// What it handed out is not saved yet.
     handed_pending: bool,
     /// `sync_end` received: the work after it waits for `after_sync` or the next `sync_begin`.
@@ -1066,6 +1070,8 @@ impl<C: AppContent> Client<C> {
             names_asked: BTreeSet::new(),
             received_ids: Vec::new(),
             hand_unsaved: false,
+            receiving: None,
+            inbox_ids: std::collections::VecDeque::new(),
             handed_pending: false,
             after_due: false,
             replaced: std::cell::Cell::new(false),
@@ -1419,6 +1425,14 @@ impl<C: AppContent> Client<C> {
         if user.is_some_and(|u| self.probe_service(u)) {
             return;
         }
+        if let (Some(id), Event::Message { user, sent_at_ms, .. } | Event::GroupMessage { user, sent_at_ms, .. }) =
+            (self.receiving, &event)
+        {
+            if self.inbox_ids.len() >= 4096 {
+                self.inbox_ids.pop_front();
+            }
+            self.inbox_ids.push_back(((user.clone(), *sent_at_ms), id));
+        }
         match &event {
             Event::Message { user: thread, sent_at_ms, .. } | Event::GroupMessage { group: thread, sent_at_ms, .. } => {
                 self.state.unread = self.state.unread.saturating_add(1);
@@ -1429,6 +1443,12 @@ impl<C: AppContent> Client<C> {
             _ => {}
         }
         self.state.events.push(event);
+    }
+
+    /// The inbox id a message from `user` sent at `sent_at_ms` came in with, if this process received it (Oy's ids name
+    /// the node that took it and when: a service on a mesh hands it to `/claim`, Oy spec 4.5). None after a restart.
+    pub fn inbox_of(&self, user: &str, sent_at_ms: u64) -> Option<u64> {
+        self.inbox_ids.iter().rev().find(|((u, at), _)| u == user && *at == sent_at_ms).map(|(_, id)| *id)
     }
 
     /// Yos received since the app last showed them (`mark_read`), whichever process received them: the badge.

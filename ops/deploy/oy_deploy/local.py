@@ -16,6 +16,7 @@ Every step is one of `oy`'s own commands, as on a server: `trust-root`, `hub-key
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
@@ -76,12 +78,34 @@ def murmur_toml(node_id: str, mesh_port: int, pin: str) -> str:
             f'[cluster]\nmesh = "{MESH}"\noperator_keys = ["{pin}"]\nseeds = []\nredundancy = 3\n')
 
 
-def oy_toml(http_port: int) -> str:
+def sandbox() -> str:
+    """How the local nodes start services (Oy spec 4.5): as units of this user's own systemd when it has one (an
+    unprivileged sandbox), else as plain children. `OY_SERVICE_SANDBOX` decides, if set."""
+    chosen = os.environ.get("OY_SERVICE_SANDBOX")
+    if chosen:
+        return chosen
+    try:
+        ok = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    return "user" if ok else "none"
+
+
+def runtime(root: Path, node_id: str) -> Path:
+    """A node's service sockets: in a short directory of their own (a socket's path has at most 107 bytes), one per
+    local mesh, removed with it."""
+    return Path(tempfile.gettempdir()) / f"oy-local-{hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:8]}" / node_id
+
+
+def oy_toml(http_port: int, runtime_dir: Path | None = None) -> str:
     """The node's hub: its port, the app (several devices per account, as services need), and where services run from
     (Oy spec 4.5): the checkout `services` of the local directory, each instance's state in the node's `services`. A
     service runs on a node once a `NAME.oy-service.toml` pins it in the node's directory."""
-    return (f'listen = "127.0.0.1:{http_port}"\nservice_checkout = "../services"\nservice_state = "services"\n\n'
-            f'[mail]\nenabled = true\n\n[apps.{APP}]\nlink = true\n')
+    out = (f'listen = "127.0.0.1:{http_port}"\nservice_checkout = "../services"\nservice_state = "services"\n'
+           f'service_sandbox = "{sandbox()}"\n')
+    if runtime_dir:
+        out += f'service_runtime = "{runtime_dir}"\n'
+    return out + f'\n[mail]\nenabled = true\n\n[apps.{APP}]\nlink = true\n'
 
 
 class Local:
@@ -188,7 +212,7 @@ class Local:
             raise Error(f"{self.root} is not empty but holds no local mesh: remove it, or --dir another")
         self.root.mkdir(parents=True, exist_ok=True)
         self.root.chmod(0o700)
-        self.run(["trust-root", "new", "root.key"], self.root)
+        (self.root / "root.pub").write_text(self.run(["trust-root", "new", "root.key"], self.root) + "\n")
         pin = self.run(["operator-key", "new", "operator.key"], self.root)
         (self.root / "pin").write_text(pin + "\n")
         n = {"id": "hub-1", "http": free_port(HTTP_PORT, set()), "mesh": free_port(MESH_PORT, set())}
@@ -198,7 +222,7 @@ class Local:
         self.run(["trust-root", "server", "../root.key", "1", f"{APP}/server.cert"], d)
         self.run(["zk", "new", f"{APP}/zk.params"], d)
         (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
-        (d / "oy.toml").write_text(oy_toml(n["http"]))
+        (d / "oy.toml").write_text(oy_toml(n["http"], runtime(self.root, n["id"])))
         self.save([n])
         self.start(n, {"YO_MURMUR_NEW_MESH": "1"})
         (self.root / "hub").write_text(self.url(n) + "\n")
@@ -222,7 +246,7 @@ class Local:
         shutil.copy2(src / "hub.key", d / "hub.key")
         pin = (self.root / "pin").read_text().strip()
         (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
-        (d / "oy.toml").write_text(oy_toml(n["http"]))
+        (d / "oy.toml").write_text(oy_toml(n["http"], runtime(self.root, n["id"])))
         key = self.run(["node-key", "new", "--config", "oy.toml"], d)
         via = f"127.0.0.1:{first['mesh']}=" + self.run(["node-key", "public", "--config", "oy.toml"], src)
         token = self.run(["authorize", "--operator-key", "../operator.key", "--node-pub", key, "--name", n["id"],
@@ -253,6 +277,7 @@ class Local:
         if purge and self.root.exists():
             if not (self.root / STATE).exists():
                 raise Error(f"{self.root} holds no local mesh; not deleting it")
+            shutil.rmtree(runtime(self.root, "x").parent, ignore_errors=True)
             shutil.rmtree(self.root)
             self.out(f"deleted {self.root}")
 

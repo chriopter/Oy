@@ -226,6 +226,16 @@ def service_files(s: Settings, n: Node) -> list[Step]:
         out.append(Step("node", f"service pin {pin.name}", n,
                         put(f"{n.etc}/{pin.name}.oy-service.toml", "0644", group),
                         stdin=("text", pin.text)))
+    # Each service's main process runs as a user of its own (oy-svc-NAME, as yo-service-NAME before Oy ran them); Oy
+    # may start and stop the units oy-svc-* (and nothing else) of the system manager.
+    users = " ".join(q(f"oy-svc-{pin.name}") for pin in svc.loaded)
+    out.append(Step("node", "service users", n,
+                    f"for u in {users}; do\n"
+                    f"  id -u \"$u\" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin \"$u\"\n"
+                    f"done\n"))
+    out.append(Step("node", "services may be started by oy", n,
+                    put("/etc/polkit-1/rules.d/50-oy-services.rules", "0644", "root"),
+                    stdin=("text", polkit_rule(group))))
     # A pin no longer in [services] goes: Oy, reading the pins again, stops its service on this node.
     keep = " ".join(q(f"{n.etc}/{pin.name}.oy-service.toml") for pin in svc.loaded)
     out.append(Step("node", "service pins dropped", n,
@@ -234,6 +244,19 @@ def service_files(s: Settings, n: Node) -> list[Step]:
                     f"  case \" {keep} \" in *\" $f \"*) ;; *) rm -f \"$f\" ;; esac\n"
                     f"done\n"))
     return out
+
+
+def polkit_rule(user: str) -> str:
+    """Oy's user may manage the system's units oy-svc-* (its services' transient units, Oy spec 4.5), no other."""
+    return (f'// Written by oy-deploy: {user} starts and stops its services (oy-svc-*) as transient units.\n'
+            'polkit.addRule(function(action, subject) {\n'
+            f'    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "{user}") {{\n'
+            '        var unit = action.lookup("unit") || "";\n'
+            '        if (unit.indexOf("oy-svc-") == 0) {\n'
+            '            return polkit.Result.YES;\n'
+            '        }\n'
+            '    }\n'
+            '});\n')
 
 
 def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Step]:

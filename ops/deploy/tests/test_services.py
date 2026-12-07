@@ -162,6 +162,12 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert "mv -Tf /opt/oy-services.next /opt/oy-services" in script
     assert script.index("COMMIT") < script.index("mv -Tf"), "COMMIT is there before the switch"
     assert 'prev=$(readlink /opt/oy-services || true)' in script and "ls -1dt" not in script
+    users = by_title["service users"].script
+    assert "oy-svc-ping" in users and "useradd --system" in users
+    rule = by_title["services may be started by oy"]
+    assert "/etc/polkit-1/rules.d/50-oy-services.rules" in rule.script
+    assert 'subject.user == "yo"' in rule.stdin[1] and 'indexOf("oy-svc-") == 0' in rule.stdin[1]
+    assert 'service_sandbox = "system"' in by_title["hub.toml"].stdin[1]
     dropped = by_title["service pins dropped"].script
     assert "/etc/yo/ping.oy-service.toml" in dropped and 'rm -f "$f"' in dropped
     assert release_step.stdin == ("tar", f"{Path(s.services.checkout).expanduser()}@{HEAD}")
@@ -258,6 +264,8 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before_and_drops_old_pin
     def deploy(head: str) -> None:
         s.services.head = head
         for step in steps.service_files(s, n):
+            if step.title in ("service users", "services may be started by oy"):
+                continue
             script = step.script.replace("/opt/", f"{root}/opt/").replace("-o root -g root ", "")
             script = script.replace("install -D -m 0644 -o root -g yo ", "install -D -m 0644 ")
             data = b"" if step.stdin is None else (step.stdin[1].encode() if step.stdin[0] == "text" else tar_of("ping/run"))

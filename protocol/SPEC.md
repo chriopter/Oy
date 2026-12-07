@@ -730,13 +730,30 @@ args     = [[], ["--model", "VALUE"]] # the row's args MUST equal one of these l
 commit   = "HEX"                      # the checkout's COMMIT file MUST start with it, else it is not started
 env_file = "FILE"                     # optional: KEY=VALUE lines of this node, over the mesh's secrets
 ```
+Instead of `program`, several processes, one of them `main` (a script runner beside its executor, say), each a unit of its own:
+```
+[services.NAME.process.PROC]
+program    = "/ABSOLUTE" or "IN/CHECKOUT"   # a program of the node, or of the checkout
+argv       = ["{checkout}/x", "{1}"]        # {checkout}, {state}, {runtime} (its sockets), {1}…{9} (the row's args)
+env        = { KEY = "{state}/y" }          # the same placeholders
+listen     = true                           # started by its socket {runtime}/PROC.sock (fd 3, LISTEN_FDS=1); not main
+network    = "localhost" | "any" | "none"   # default localhost
+properties = ["MemoryMax=128M", …]          # systemd properties on top of Oy's sandbox, the operator's
+```
+- Only `main` gets the service socket, the state and the secrets; another process only its own `env`.
 - Oy MUST NOT start a row without a pin, with another app, with args the pin does not list, or with a program that, its links resolved, is not inside the checkout; `oy service list` says why. Arguments go as argv. Oy reads the pin files again every 2 s: a pin that comes, changes or goes counts without a restart.
 - A taken-over node can write any row: stop, delay or withhold answers (a service disabled everywhere, a claim taken and never done, state or timers changed), as a malicious hub withholds deliveries (§1.2). It cannot make another node run a program, argv or commit that node's operator did not pin.
 
-**Supervision.** Oy starts each enabled, pinned service as its own child, in a process group of its own, without a unit of its own, at most one per service and node; stops the group when the row is disabled or removed or the pin goes (`SIGTERM`, `SIGKILL` after 10 s); restarts it when its row, pin or secrets change. A child that exits is restarted after 1 s, doubling to 5 min, reset after 10 min up; what it started goes with it. Children get `SIGKILL` when Oy dies; what an Oy that was killed left of an instance (its processes carry its `OY_SVC_STATE`) is ended before the instance starts again. The child gets an empty environment but for `PATH`, `HOME`, its secrets, and:
-- `OY_SVC_NAME`; `OY_SVC_STATE`, its directory (`service_state`/NAME, `0700`): its device state, never synced or copied to another node; `OY_SVC_HUB`, this node's hub; `OY_SVC_SOCKET`, a Unix socket in it (`0600`), HTTP/1.1 with JSON bodies.
+**Sandbox** (`service_sandbox`). Each process runs as a transient systemd unit `oy-svc-NODE-NAME[-PROC]` (`systemd-run`), never as a unit file of its own:
+- `system` (the default, real nodes): units of the system manager. `main` runs as user `oy-svc-NAME` with `StateDirectory=oy-svc/NODE-NAME` (`OY_SVC_STATE`), the other processes as dynamic users. Every unit gets at least: `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, `PrivateTmp`, `PrivateDevices`, `ProtectKernelTunables/Modules/Logs`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `ProtectProc=invisible`, `ProcSubset=pid`, `CapabilityBoundingSet=`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `MemoryDenyWriteExecute`, `SystemCallArchitectures=native`, `SystemCallFilter=@system-service`, `UMask=0077`, `MemoryMax=256M`, `TasksMax=128`; the checkout and an absolute program bound read-only; by `network`: `IPAddressDeny=any` with `IPAddressAllow=localhost`, families `AF_UNIX AF_INET AF_INET6`, or `PrivateNetwork` with `AF_UNIX`. The pin's `properties` come on top. Oy's user needs the right to manage units `oy-svc-*` (a polkit rule; oy-deploy writes it) and the users `oy-svc-NAME` (oy-deploy makes them).
+- `user`: units of Oy's user's own manager, for machines without root (tests, a local mesh): the same sandbox as far as it goes unprivileged, so no users, no address filter, no `ProtectProc`; state and sockets bound in.
+- `none`: plain children in a process group of their own, a single `program` only, no sandbox.
+Secrets reach a unit only through an `EnvironmentFile` (`0600`, in `service_runtime`), never a command line or a unit property. Their output goes to the journal. The service socket answers only its `main`'s user (`SO_PEERCRED`). Units left by an Oy that was killed are stopped when it starts again.
+
+**Supervision.** Oy starts each enabled, pinned service, at most one per service and node; stops the group when the row is disabled or removed or the pin goes (`SIGTERM`, `SIGKILL` after 10 s); restarts it when its row, pin or secrets change. A child that exits is restarted after 1 s, doubling to 5 min, reset after 10 min up; what it started goes with it. Without a sandbox, children get `SIGKILL` when Oy dies, and what an Oy that was killed left of an instance (its processes carry its `OY_SVC_STATE`) is ended before it starts again. The child gets an empty environment but for `PATH`, `HOME`, its secrets, and:
+- `OY_SVC_NAME`, `OY_SVC_NODE`; `OY_SVC_STATE`, its directory: its device state, never synced or copied to another node; `OY_SVC_HUB`, this node's hub; `OY_SVC_SOCKET`, `service_runtime`/NAME/`oy.sock`, HTTP/1.1 with JSON bodies.
 - A client with `OY_SVC_SOCKET` set asks `/claim` before it answers; without it the client behaves as any client (§3.5).
-- **Secrets** (an AI service's API key, a partner's client secret): `oy service secret set SERVICE NAME` takes the value on stdin, never as an argument; each is the environment variable NAME (A–Z, 0–9, `_`, not `OY_…`) of every instance. A pin's `env_file` overrides them on its node. `oy service list` and logs show names only. Synced secrets are in the mesh's backups as all synced rows are.
+- **Secrets** (an AI service's API key, a partner's client secret): `oy service secret set SERVICE NAME` takes the value on stdin (also before `add`), never as an argument; each is the environment variable NAME (A–Z, 0–9, `_`, not `OY_…`) of every instance. A pin's `env_file` overrides them on its node. `oy service list` and logs show names only. Synced secrets are in the mesh's backups as all synced rows are.
 - While its child runs, Oy notes it every 10 s (`seen at`): an origin seen within 30 s counts as there.
 
 | Socket | Body | Answer |
@@ -746,16 +763,17 @@ env_file = "FILE"                     # optional: KEY=VALUE lines of this node, 
 | `POST /claim/done` | `{id, round, state: [{key, value or null, version}], timers: [{id, due or null, data, generation}]}` | `204`; `409` lost; `412 {key, value, version}` a state row moved; `410 {timer}` the timer occurrence it moves or ends is gone; `507` over a limit: nothing written but on `204` |
 | `GET /state/{key}`, `GET /state?prefix=P` | – | `200 {value, version}`, `404 {version}`; `{keys}` |
 | `PUT /state/{key}` | `{value or null, version}` | `200 {version}`; `409 {value, version}`; `507` |
+| `PUT /timers/{id}`, `DELETE /timers/{id}` | `{due, data}`; – | `204`: a timer set (a new occurrence, replacing one of that id) or removed, outside a job |
 | `GET /timers/due?wait=s` | – | `200 {timers: [{id, generation, due, data, claim}]}` it may claim now; `204` |
 | `GET /hook?wait=s` | – | `200 {id, round, method, path, query, headers, body, body_b64}` a web call; `204` |
-| `POST /hook/{id}` | `{round, status, content_type, location, body}` | `204`; `409` its claim is not done in that round; `410` the caller is gone |
+| `POST /hook/{id}` | `{round, status, content_type, location, body, headers}` (headers: CORS and `referrer-policy` only) | `204`; `409` its claim is not done in that round; `410` the caller is gone |
 | `POST /link` | `{code}` | `204`: this instance offers its link code (unlinked) |
 | `POST /link-approve?wait=s` | – | `200 {code}` another node's instance waits to be linked; `204` |
 | `POST /instance` | `{device}` | `204`: this node's instance is that device |
 
 Waits are at most 60 s; `503` (no leader) is asked again.
 
-**Claim rule.** A trigger's origin and time: a message's from the inbox id of the instance's copy, which the instance hands over as it got it (Oy's own ids, §4.2, carry the node that took the delivery and when); a timer's are the node that set it and `due`; a web call's are the node that took it, now. Without an inbox id the origin is not known.
+**Claim rule.** A trigger's origin and time: a message's from the inbox id of the instance's copy, which the instance hands over as its client got it (oy-client: `inbox_of`; Oy's own ids, §4.2, carry the node that took the delivery and when); a timer's are the node that set it and `due`; a web call's are the node that took it, now. Without an inbox id the origin is not known.
 - No claim yet: at the origin, or without a known origin, Oy writes round 1 at once (a timer: once `due` has passed). Elsewhere only 3 s after the time, or at once when the origin's instance is not there (not seen within 30 s); before that `202`. A message older than 10 min is not claimed (`410`). A web call's claim is written by its node as it comes: only that node has it.
 - A claim held by another, not done: `202` until `until` has passed by more than 2 s, then Oy writes the next round. An instance keeps a trigger until `409` or its own done, so any of them can still take over.
 - Every write is conditional on the row as read and goes through Murmur's leader, all or nothing (`service_guard` fails a write whose condition does not hold). A takeover requires the round and the lease it read: a renewal (which counts the lease up) since makes it fail. A done write requires this node's round, not done. So one instance holds a round at a time, and one round is done. A write of unknown outcome (a timeout) is read back after a read barrier. Without a leader nothing is written: a holder can neither renew nor finish, and waits.
@@ -763,7 +781,7 @@ Waits are at most 60 s; `503` (no leader) is asked again.
 - `until` is 30 s ahead; the holder renews while it works, every ≤ 10 s.
 - **Jobs.** The instance keeps each trigger until it is decided (the client core keeps handed-out messages until acknowledged, §3.2), and resumes them at start; asking `/claim` again gives its own round back (`200`, or `done` if it finished). It marks the claim done, then queues its answer (§3.2). A crash between the two loses that answer, never doubles it.
 - Clocks: Oy assumes its nodes' clocks within 2 s (NTP). Safety never rests on them; a fast clock takes over or fires early, a slow one late.
-- Claim rows go 1 day after `until`. State and timers: ≤ 10 000 keys, 16 MiB, 10 000 timers per service; a key or timer id ≤ 128 bytes, a value ≤ 4 KiB; ≤ 64 changes in one done write.
+- Claim rows go 1 day after `until`. State and timers: ≤ 100 000 keys, 64 MiB, 100 000 timers per service; a key or timer id ≤ 128 bytes, a value ≤ 4 KiB; ≤ 64 changes in one done write.
 
 **Timers** (reminders, retries, polls). A job sets one in its done write, with an id of its choosing (setting the same id again replaces it) and data (≤ 4 KiB); each setting is a new occurrence with a random generation, so an occurrence never repeats, also after its id went. Its origin is the node that set it, so the message rule applies: it fires there once due, elsewhere 3 s later, at once anywhere when the setter's instance is not there. The row is synced: a timer outlives its node. `/timers/due` hands an instance the occurrences it may claim, with their claim ids; the occurrence's job ends it (`due: null`) or moves it (a new `due`), with its `generation`, in its done write; an occurrence set again or cancelled meanwhile is nobody's to fire: its claim is `409`, its done write `410`, and nothing of it is written.
 

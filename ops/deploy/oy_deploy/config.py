@@ -652,7 +652,10 @@ def hub_toml(s: Settings, n: Node) -> str:
     out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}"]
     if s.services:
         out += [f"service_checkout = {toml_value(SERVICE_CHECKOUT)}",
-                f"service_state = {toml_value(f'{n.data}/services')}"]
+                f"service_state = {toml_value(f'{n.data}/services')}",
+                # Each process a transient unit of the system manager, with the full sandbox (Oy spec 4.5).
+                'service_sandbox = "system"',
+                f"service_runtime = {toml_value(f'/run/{n.service}/services')}"]
     out += ["", "[limits]"]
     out += [f"{k} = {toml_value(v)}" for k, v in s.limits.items()]
     for module, on in s.modules.items():
@@ -782,7 +785,7 @@ Environment={env}{cloudflare}
 StateDirectory=yo
 # The live stream alone (each Yo's kind and this node's name) for oy-node-stats, which runs as this user.
 RuntimeDirectory={n.service}
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode={"0711" if s and s.services else "0700"}
 Environment=YO_LIVE_SOCKET={live_socket(n)}
 UMask=0077
 Restart=always
