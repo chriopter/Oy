@@ -141,7 +141,7 @@ class MurmurTest(unittest.TestCase):
         db.close()
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.executemany("INSERT INTO stat_mesh VALUES (?, ?, 'request', ?, ?)", [
-            ("hub-1", hour - 2, user.hex(), 4), ("hub-4", hour - 2, user.hex(), 6), ("hub-4", hour - 30, user.hex(), 9)])
+            ("hub-1", hour - 2, user.hex(), 4), ("hub-14", hour - 2, user.hex(), 6), ("hub-14", hour - 30, user.hex(), 9)])
         app.commit()
         app.close()
         db = users.murmur_db(self.dir.name)
@@ -234,15 +234,15 @@ class MurmurTest(unittest.TestCase):
         hour = 500_000
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.executemany("INSERT INTO stat_mesh VALUES (?, ?, ?, '', ?)", [
-            ("hub-4", hour, "yo-in", 10), ("hub-4", hour - 3, "yo-in", 5), ("hub-4", hour - 30, "yo-in", 99),
-            ("hub-4", hour, "yo-out", 7), ("hub-4", hour, "rtt-as-1", 3), ("hub-4", hour, "rtt-eu-1", 2), ("hub-4", hour, "rtt-am-4", 1),
-            ("hub-5", hour, "http", 50)])
+            ("hub-14", hour, "yo-in", 10), ("hub-14", hour - 3, "yo-in", 5), ("hub-14", hour - 30, "yo-in", 99),
+            ("hub-14", hour, "yo-out", 7), ("hub-14", hour, "rtt-as-1", 3), ("hub-14", hour, "rtt-eu-1", 2), ("hub-14", hour, "rtt-am-4", 1),
+            ("hub-15", hour, "http", 50)])
         app.commit()
         app.close()
         db = users.murmur_db(self.dir.name)
-        self.assertEqual(users.node_24h(db, hour), {"hub-4": {"yo_in": 15, "yo_out": 7}})
+        self.assertEqual(users.node_24h(db, hour), {"hub-14": {"yo_in": 15, "yo_out": 7}})
         ranges = users.node_ranges(db, hour)
-        self.assertEqual((ranges["1"]["hub-4"]["yo_in"], ranges["7"]["hub-4"]["yo_in"], ranges["0"]["hub-4"]["yo_in"]), (15, 114, 114))
+        self.assertEqual((ranges["1"]["hub-14"]["yo_in"], ranges["7"]["hub-14"]["yo_in"], ranges["0"]["hub-14"]["yo_in"]), (15, 114, 114))
         db.close()
 
     def test_each_nodes_answer_times_merged_per_range_and_over_the_mesh(self):
@@ -251,22 +251,22 @@ class MurmurTest(unittest.TestCase):
         hour, day = 500_000, 500_000 // 24 - 40
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.executemany("INSERT INTO stat_hist VALUES (?, ?, ?, ?)", [
-            ("hub-4", hour, "send", "10:50,20:40,300:10"), ("hub-4", hour - 5, "send", "10:0"),
-            ("hub-5", hour, "send", "90:100"), ("hub-5", hour - 30, "send", "900:100"), ("hub-5", hour, "fetch", "1200:1"), ("hub-5", hour, "ping", "80:9,140:1")])
-        app.execute("INSERT INTO stat_hist_day VALUES ('hub-4', ?, 'send', '1400:5')", (day,))
+            ("hub-14", hour, "send", "10:50,20:40,300:10"), ("hub-14", hour - 5, "send", "10:0"),
+            ("hub-15", hour, "send", "90:100"), ("hub-15", hour - 30, "send", "900:100"), ("hub-15", hour, "fetch", "1200:1"), ("hub-15", hour, "ping", "80:9,140:1")])
+        app.execute("INSERT INTO stat_hist_day VALUES ('hub-14', ?, 'send', '1400:5')", (day,))
         app.commit()
         app.close()
         db = users.murmur_db(self.dir.name)
         r = users.answer_ranges(db, hour)
-        self.assertEqual(r["1"]["hub-4"]["send"], [100, 10, 20, 300])
-        self.assertEqual(r["1"]["hub-5"]["fetch"], [1, 3000, 3000, 3000])  # bucket 1200: 1 s + 200 × 10 ms
-        self.assertEqual(r["1"][""]["send"], [200, 90, 90, 300])  # merged: the 100th of 200 is hub-5's 90 ms
-        self.assertEqual(r["7"]["hub-5"]["send"][0], 200)
-        self.assertEqual(r["1"]["hub-5"]["ping"], [10, 80, 80, 140])  # the ping kinds as any other
+        self.assertEqual(r["1"]["hub-14"]["send"], [100, 10, 20, 300])
+        self.assertEqual(r["1"]["hub-15"]["fetch"], [1, 3000, 3000, 3000])  # bucket 1200: 1 s + 200 × 10 ms
+        self.assertEqual(r["1"][""]["send"], [200, 90, 90, 300])  # merged: the 100th of 200 is hub-15's 90 ms
+        self.assertEqual(r["7"]["hub-15"]["send"][0], 200)
+        self.assertEqual(r["1"]["hub-15"]["ping"], [10, 80, 80, 140])  # the ping kinds as any other
         self.assertEqual(r["1"][""]["ping"], [10, 80, 80, 140])
-        self.assertEqual(r["0"]["hub-4"]["send"], [105, 20, 300, 5000])  # with its day's five beyond 5 s: the 53rd of 105 is 20 ms
+        self.assertEqual(r["0"]["hub-14"]["send"], [105, 20, 300, 5000])  # with its day's five beyond 5 s: the 53rd of 105 is 20 ms
         # 1H: the histograms are per finished hour, so the last ones (after hour - 2), never the hours before.
-        self.assertEqual(r["-1"]["hub-4"]["send"], [100, 10, 20, 300])
+        self.assertEqual(r["-1"]["hub-14"]["send"], [100, 10, 20, 300])
         self.assertEqual(r["-1"][""]["ping"], [10, 80, 80, 140])
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.execute("DROP TABLE stat_hist")
@@ -285,12 +285,12 @@ class MurmurTest(unittest.TestCase):
         app.execute("CREATE TABLE IF NOT EXISTS stat_mesh_minute (node TEXT, minute INTEGER, kind TEXT, n INTEGER, "
                     "PRIMARY KEY (node, minute, kind))")
         app.executemany("INSERT INTO stat_mesh_minute VALUES (?, ?, ?, ?)", [
-            ("hub-4", minute, "yo-in", 3), ("hub-4", minute - 59, "yo-in", 2), ("hub-4", minute - 60, "yo-in", 100),
-            ("hub-4", minute - 10, "yo-out", 4), ("hub-5", minute - 1, "yo-in", 1), ("hub-5", minute, "http", 50)])
+            ("hub-14", minute, "yo-in", 3), ("hub-14", minute - 59, "yo-in", 2), ("hub-14", minute - 60, "yo-in", 100),
+            ("hub-14", minute - 10, "yo-out", 4), ("hub-15", minute - 1, "yo-in", 1), ("hub-15", minute, "http", 50)])
         app.commit()
         app.close()
         db = users.murmur_db(self.dir.name)
-        self.assertEqual(users.node_hour(db, now), {"hub-4": {"yo_in": 5, "yo_out": 4}, "hub-5": {"yo_in": 1, "yo_out": 0}})
+        self.assertEqual(users.node_hour(db, now), {"hub-14": {"yo_in": 5, "yo_out": 4}, "hub-15": {"yo_in": 1, "yo_out": 0}})
         self.assertEqual(users.node_ranges(db, now // 3_600_000, now)["-1"], users.node_hour(db, now))
         db.close()
 

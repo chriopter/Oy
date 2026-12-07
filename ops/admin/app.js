@@ -47,7 +47,7 @@ const reportGroups = ({ reports, users = [], isDone = () => false }) => {
 const ZONE_CITY = { fsn1: "Falkenstein", nbg1: "Nuremberg", hel1: "Helsinki", ash: "Ashburn", hil: "Hillsboro",
   sin: "Singapore", nrt: "Tokyo", ord: "Chicago", fra: "Frankfurt", ams: "Amsterdam", lax: "Los Angeles",
   ewr: "New Jersey", sjc: "Silicon Valley", syd: "Sydney", lhr: "London", cdg: "Paris", icn: "Seoul", bom: "Mumbai" };
-// "fsn1" or "fsn1/hub-2" (a zone with two members): the city, and the zone as given.
+// "nbg1" or "nbg1/hub-7" (a zone with two members): the city, and the zone as given.
 const zoneCity = (zone) => {
   const z = String(zone || "?"), [head, ...rest] = z.split("/"), city = ZONE_CITY[head.toLowerCase()];
   return city ? city + (rest.length ? " " + rest.join("/") : "") : z.toUpperCase();

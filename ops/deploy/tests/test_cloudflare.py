@@ -240,15 +240,15 @@ def test_a_leaving_nodes_connector_is_cleaned_up_by_its_id_only(monkeypatch):
     path = f"{API}/accounts/acc123/cfd_tunnel/tun-1111/connections"
     fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-connections")
     c, lines = client()
-    assert c.connector_gone("hub-4", "conn-a", {"192.0.2.5"}) == 1, "by its id, whatever the addresses"
+    assert c.connector_gone("hub-8", "conn-a", {"192.0.2.5"}) == 1, "by its id, whatever the addresses"
     assert fake.writes() == [("DELETE", f"{path}?client_id=conn-a", None)]
-    assert c.connector_gone("hub-4", "conn-z", set()) == 0 and lines[-1] == "hub-4: its connector conn-z is gone at Cloudflare"
+    assert c.connector_gone("hub-8", "conn-z", set()) == 0 and lines[-1] == "hub-8: its connector conn-z is gone at Cloudflare"
     fake.calls.clear()
     assert c.connector_gone("hub-7", "", {"192.0.2.77"}) == 0
     assert lines[-1] == "hub-7: no connector from its addresses at Cloudflare"
     for shared in ({"192.0.2.5"}, {"2001:db8::4"}):  # without its id never by address: it may be another node's
         with pytest.raises(api.Failed, match="id unknown and conn-[ab] connected from its addresses"):
-            c.connector_gone("hub-4", "", shared)
+            c.connector_gone("hub-8", "", shared)
     assert fake.writes() == []
 
 
@@ -271,7 +271,7 @@ def test_add_dry_run_plans_cloudflare_after_the_final_check(monkeypatch):
     s = network(cloudflare=RAW)
     monkeypatch.setenv(cloudflare.TOKEN_ENV, "FAKE-cloudflare-token")
     lines = []
-    a = addnode.Add(s, "hub-4", dry_run=True, log=lines.append)
+    a = addnode.Add(s, "hub-8", dry_run=True, log=lines.append)
     assert "cloudflare: tunnel example's routes, DNS and Access as configured" in a.summary()
     a.run()
     assert fake.writes() == []
@@ -286,15 +286,15 @@ def test_rotate_off_cleans_up_its_connector_after_the_node_steps(monkeypatch):
     fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-done", "cloudflare-connections")
     monkeypatch.setenv(cloudflare.TOKEN_ENV, "FAKE-cloudflare-token")
     s = network(cloudflare=RAW)
-    s.node("hub-4").ssh = "root@192.0.2.4"
+    s.node("hub-8").ssh = "root@192.0.2.4"
     ran = []
     monkeypatch.setattr(run.Runner, "run", lambda self, plan: ran.extend(st.title for st in plan))
     monkeypatch.setattr(addnode, "node_connector", lambda s, n, server, dry_run: ("conn-a", {"192.0.2.4"}))
-    addnode.rotate(s, "hub-4", False, dry_run=False, timeout=1, log=lambda _: None)
+    addnode.rotate(s, "hub-8", False, dry_run=False, timeout=1, log=lambda _: None)
     assert ran == ["out of rotation (rotate on later)", "final check"]
     assert [m for m, _, _ in fake.writes()] == ["DELETE"]
     fake.calls.clear()
-    addnode.rotate(s, "hub-4", True, dry_run=False, timeout=1, log=lambda _: None)
+    addnode.rotate(s, "hub-8", True, dry_run=False, timeout=1, log=lambda _: None)
     assert fake.writes() == [] and not any("connections" in u for _, u, _ in fake.calls)
 
 

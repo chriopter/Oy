@@ -407,11 +407,11 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
     db.execute("DELETE FROM stat_minute WHERE minute <= ?", (now // 60_000 - 120,))
     # The operator's checks (`oy report`): live has a failed restore test, a stale backup and a node never reported;
     # dev is healthy.
-    nodes = ["hub-2", "hub-4", "hub-5"] if live else ["hub-1"]
+    nodes = ["hub-12", "hub-14", "hub-15"] if live else ["hub-1"]
     db.executemany("INSERT INTO node_app VALUES (?, 'yo', '', ?)", [(n, now) for n in nodes])
-    checks = [("backup", "hub-2", 1, "", now - 20 * 60_000, now - 20 * 60_000),
-              ("offsite", "hub-2", 1, "", now - 20 * 60_000, now - 20 * 60_000),
-              ("backup", "hub-4", 1, "", now - 5 * HOUR, now - 5 * HOUR),
+    checks = [("backup", "hub-12", 1, "", now - 20 * 60_000, now - 20 * 60_000),
+              ("offsite", "hub-12", 1, "", now - 20 * 60_000, now - 20 * 60_000),
+              ("backup", "hub-14", 1, "", now - 5 * HOUR, now - 5 * HOUR),
               ("pull", "operator", 1, "", now - 40 * 60_000, now - 40 * 60_000),
               ("restore-test", "operator", 0, "the export failed", now - 26 * HOUR, now - 8 * DAY)] if live else [
              ("backup", "hub-1", 1, "", now - 10 * 60_000, now - 10 * 60_000),
@@ -441,7 +441,7 @@ class FakeHubs:
         if suffix == "stats":
             rng = random.Random(now // 60000)
             hubs = {}
-            for name in ("falkenstein", "tokyo", "ohio"):
+            for name in ("paris", "seoul", "ohio"):
                 kinds = {"accepted": 35, "delivered": 32, "push-ok-apns": 24, "push-ok-fcm": 9,
                          "push-fail-apns": 1, "push-fail-fcm": 1, "peer-hit": 3, "peer-miss": 1,
                          "sync-lt250": 12, "sync-lt500": 21, "sync-lt1000": 4, "sync-lt5000": 2, "sync-ge5000": 1}
@@ -544,7 +544,7 @@ class FakeServer:
             "tunnel": unit(self.boot, 38 << 20, 1),
             "failed_units": 0,
             # The demo's dev environment is one node beside live's mesh of three, without node stats.
-            **(self.mesh() if hub == "live" else {"mesh": {"node": "fsn1", "version": "0.1.0", "at_ms": int(time.time() * 1000), "peers": {}}}),
+            **(self.mesh() if hub == "live" else {"mesh": {"node": "cdg", "version": "0.1.0", "at_ms": int(time.time() * 1000), "peers": {}}}),
             **({"nodes": self.nodes() if hub == "live" else [], "table_types": DEMO_TABLE_TYPES} if with_nodes else {}),
             "services": [{"label": "Chatbot", **unit(time.time() - 26 * 3600, 112 << 20)}] if hub == "live" else [],
             # The last hour, a point a minute, as admin.remember keeps it.
@@ -557,7 +557,7 @@ class FakeServer:
     def mesh(self):
         """The mesh as oy_status.py writes it (members by zone), each line its round trips as the nodes measure them."""
         now = int(time.time() * 1000)
-        nodes = ("fsn1", "nrt", "ord")
+        nodes = ("cdg", "icn", "ewr")
         base = {(0, 1): 252, (0, 2): 108, (1, 2): 139}
         views = {a: {b: {"online": True, "rtt_ms": round(base[tuple(sorted((i, j)))] + self.rng.uniform(-3, 3), 1),
                          "last_ok_ms": now - 1000} for j, b in enumerate(nodes) if j != i} for i, a in enumerate(nodes)}
@@ -565,7 +565,7 @@ class FakeServer:
         return {"mesh": {"node": nodes[0], "version": "0.1.0", "at_ms": now, "peers": peers}}
 
     def nodes(self):
-        """Three nodes as oy_node_stats.py writes them (stats.json "nodes"): FSN1 leader, NRT and ORD learners."""
+        """Three nodes as oy_node_stats.py writes them (stats.json "nodes"): CDG leader, ICN and EWR learners."""
         now = int(time.time() * 1000)
         hour, minute = now // HOUR, now // 60000
         start = minute - minute % 10 - 143 * 10
@@ -599,9 +599,9 @@ class FakeServer:
                     "probe": {"step": 10, "start_min": start, "edge": series(edge, edge / 4), "cold": series(edge * 3, edge),
                               "mesh": {k: series(v, 4, 0.01) for k, v in mesh.items()},
                               "last": {"warm": edge, "cold": edge * 3, "colo": colo, "mesh": mesh}}}
-        return [one("hub-1", "fsn1", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-4": 248, "hub-5": 104}, "FRA", 0.92),
-                one("hub-4", "nrt", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-5": 150}, "NRT", 0.61),
-                one("hub-5", "ord", "learner", {"am": [2, 3, 1, 0, 0]}, 12, {"hub-1": 105, "hub-4": 151}, "ORD", 0.47)]
+        return [one("hub-1", "cdg", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-14": 248, "hub-15": 104}, "LHR", 0.92),
+                one("hub-14", "icn", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-15": 150}, "ICN", 0.61),
+                one("hub-15", "ewr", "learner", {"am": [2, 3, 1, 0, 0]}, 12, {"hub-1": 105, "hub-14": 151}, "EWR", 0.47)]
 
     def history(self):
         if not hasattr(self, "past"):
@@ -827,16 +827,16 @@ def main():
     # Each node's own answer times, made up: [answers, p50, p90, p99] ms per kind; "" the mesh's.
     ping = lambda n, p50, p90, p99, c, e: {"ping": [n, p50, p90, p99], "ping-client": [n, c, c * 2, c * 3], "ping-edge": [n, e, e * 2, e * 3]}
     times = {"hub-1": {"send": [4200, 2, 3, 22], "fetch": [9100, 3, 110, 250], "lookup": [2100, 1, 216, 360], **ping(15400, 58, 96, 210, 30, 24)},
-             "hub-4": {"send": [6100, 2, 6, 25], "fetch": [12000, 1, 255, 400], "lookup": [3300, 0, 250, 360], **ping(21400, 71, 132, 280, 45, 22)},
-             "hub-5": {"send": [2300, 3, 6, 10], "fetch": [5000, 110, 140, 170], "lookup": [1200, 0, 110, 220], **ping(8500, 64, 118, 240, 38, 20)},
+             "hub-14": {"send": [6100, 2, 6, 25], "fetch": [12000, 1, 255, 400], "lookup": [3300, 0, 250, 360], **ping(21400, 71, 132, 280, 45, 22)},
+             "hub-15": {"send": [2300, 3, 6, 10], "fetch": [5000, 110, 140, 170], "lookup": [1200, 0, 110, 220], **ping(8500, 64, 118, 240, 38, 20)},
              "": {"send": [12600, 2, 5, 24], "fetch": [26100, 4, 250, 400], "lookup": [6600, 1, 216, 360], **ping(45300, 66, 121, 260, 40, 22)}}
     collector_module.answer_ranges = lambda db, hour: {r: times for r in ("1", "7", "30", "0", "-1")}
-    collector_module.node_hour = lambda db, now_ms: {"hub-1": {"yo_in": 77, "yo_out": 75}, "hub-4": {"yo_in": 110, "yo_out": 104},
-                                                     "hub-5": {"yo_in": 40, "yo_out": 41}}
+    collector_module.node_hour = lambda db, now_ms: {"hub-1": {"yo_in": 77, "yo_out": 75}, "hub-14": {"yo_in": 110, "yo_out": 104},
+                                                     "hub-15": {"yo_in": 40, "yo_out": 41}}
     collector_module.node_24h = lambda db, hour, hours=24: {
         "hub-1": {"yo_in": 1840, "yo_out": 1795, "rtt": [120, 260, 90, 30, 12]},
-        "hub-4": {"yo_in": 2630, "yo_out": 2580, "rtt": [40, 180, 210, 120, 40]},
-        "hub-5": {"yo_in": 960 * max(1, (hours or 999) // 24), "yo_out": 990, "rtt": [10, 60, 140, 90, 30]}}
+        "hub-14": {"yo_in": 2630, "yo_out": 2580, "rtt": [40, 180, 210, 120, 40]},
+        "hub-15": {"yo_in": 960 * max(1, (hours or 999) // 24), "yo_out": 990, "rtt": [10, 60, 140, 90, 30]}}
     import admin  # noqa: E402
 
     server, lock = FakeServer(rng), threading.Lock()

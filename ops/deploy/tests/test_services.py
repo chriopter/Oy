@@ -35,7 +35,7 @@ id = "hub-1"
 zone = "eu"
 ssh = "root@192.0.2.10"
 [[node]]
-id = "hub-2"
+id = "hub-6"
 zone = "us"
 ssh = "admin@192.0.2.20"
 """
@@ -186,7 +186,7 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert hub_text.index("service_checkout") < hub_text.index("[limits]")
 
     # addnode stage2 (node_files_from) also gets checkout, COMMIT and pins
-    a = addnode.Add(s, "hub-2", dry_run=True)
+    a = addnode.Add(s, "hub-6", dry_run=True)
     a.n.mesh = a.n.mesh_listen = "100.64.0.2:7400"
     stage2_titles = [st.title for st in a.stage2() if st.phase == "node"]
     assert {"services release", "service pins"} <= set(stage2_titles)

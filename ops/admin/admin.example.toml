@@ -19,7 +19,7 @@ env_file = "./hub.env"
 unit = "oy.service"
 status_dir = "./status"
 node_stats = "./node.json"
-nodes = [{ id = "hub-1", zone = "fsn1", stats = "local" }]
+nodes = [{ id = "hub-1", zone = "cdg", stats = "local" }]
 bot_apps = { chatbot = "Bot", cli = "CLI" }
 
 # Optional: the app's bot services (their own database, units and files).

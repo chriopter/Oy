@@ -21,15 +21,15 @@ spec.loader.exec_module(ns)
 
 NOW = 1_796_400_000_000
 HOUR = 3_600_000
-MEMBERS = ["hub-1", "hub-4", "hub-5"]
+MEMBERS = ["hub-1", "hub-14", "hub-15"]
 # id, writer, the node it is for, device, received; held by
-MESSAGES = [("1", "hub-1", "hub-1", "aa", NOW - 30 * 60_000, ("hub-1", "hub-4")),
-            ("2", "hub-4", "hub-5", "aa", NOW - 2 * HOUR, ("hub-4", "hub-5")),
-            ("3", "hub-9", "hub-5", "bb", NOW - 30 * HOUR, ("hub-5", "hub-1")),   # its writer gone: hub-5's
-            ("4", "hub-9", "hub-9", "bb", NOW - 9 * 24 * HOUR, ("hub-4", "hub-5"))]  # both gone: an orphan
-BLOBS = [("b1", "hub-1", "hub-4", 100, ("hub-1", "hub-4")), ("b2", "hub-9", "hub-9", 50, ("hub-4", "hub-5"))]
-REPORTS = [("00/0a/1/1", "00" * 16, "0a" * 16, 1, 10, ("hub-1", "hub-4")),
-           ("ff/0a/2/2", "ff" * 16, "0a" * 16, 2, 20, ("hub-4", "hub-5"))]
+MESSAGES = [("1", "hub-1", "hub-1", "aa", NOW - 30 * 60_000, ("hub-1", "hub-14")),
+            ("2", "hub-14", "hub-15", "aa", NOW - 2 * HOUR, ("hub-14", "hub-15")),
+            ("3", "hub-9", "hub-15", "bb", NOW - 30 * HOUR, ("hub-15", "hub-1")),   # its writer gone: hub-15's
+            ("4", "hub-9", "hub-9", "bb", NOW - 9 * 24 * HOUR, ("hub-14", "hub-15"))]  # both gone: an orphan
+BLOBS = [("b1", "hub-1", "hub-14", 100, ("hub-1", "hub-14")), ("b2", "hub-9", "hub-9", 50, ("hub-14", "hub-15"))]
+REPORTS = [("00/0a/1/1", "00" * 16, "0a" * 16, 1, 10, ("hub-1", "hub-14")),
+           ("ff/0a/2/2", "ff" * 16, "0a" * 16, 2, 20, ("hub-14", "hub-15"))]
 
 
 def load_admin(state):
@@ -62,7 +62,7 @@ class StrayTests(unittest.TestCase):
 
     def test_each_node_counts_what_it_wrote_or_is_for_and_hashes_the_orphans(self):
         own = {p["id"]: (p["messages"]["n"], p["blobs"]["n"], len(p["orphans"]["messages"])) for p in self.parts}
-        self.assertEqual(own, {"hub-1": (1, 1, 0), "hub-4": (1, 0, 1), "hub-5": (1, 0, 1)})
+        self.assertEqual(own, {"hub-1": (1, 1, 0), "hub-14": (1, 0, 1), "hub-15": (1, 0, 1)})
         orphan = self.parts[1]["orphans"]["messages"][0]
         self.assertEqual(orphan, self.parts[2]["orphans"]["messages"][0], "the same hash at every node")
         self.assertEqual([len(orphan[0]), len(orphan[1])], [12, 12])  # hashes: neither the id nor the device

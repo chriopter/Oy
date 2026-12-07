@@ -12,7 +12,7 @@ one node, and add nodes around the world later without changing the app: they sh
 [Murmur](https://github.com/chriopter/murmur). [Yo](https://github.com/YoAgain/yo) runs
 on Oy.
 
-<p align="center"><img src="dev/img/world.svg?v=2" width="800" alt="A world map with Oy nodes in Chicago, Frankfurt and Tokyo, linked as one mesh, and a dashed new node joining near Sydney. A message from Alice in Europe goes to the Frankfurt node, along the mesh to the Tokyo node, and on to Bob in East Asia. It is end-to-end encrypted: the nodes carry sealed envelopes they cannot read."></p>
+<p align="center"><img src="dev/img/world.svg?v=2" width="800" alt="A world map with Oy nodes in North America, Europe and Asia, linked as one mesh, and a dashed new node joining near Sydney. A message from Alice in Europe goes to the node in Europe, along the mesh to the node in Asia, and on to Bob in East Asia. It is end-to-end encrypted: the nodes carry sealed envelopes they cannot read."></p>
 
 - 🔒 **End-to-end encrypted** with libsignal, the library inside Signal. The servers store messages they cannot read.
 - 🌍 **One node or a mesh:** nodes share one database through [Murmur](https://github.com/chriopter/murmur), so each
@@ -37,7 +37,7 @@ waiting where the reader asks. A fetch answers at once with what its node holds 
 nodes in parallel: fast and complete, with no fixed home node, from three nodes to many. A node that is down does not
 hold up the usual fetch: its messages come with a later one (only a reader who has just moved to another node waits
 for the others, up to 3 s). On a three-node test mesh with the round trips between
-Frankfurt, Chicago and Tokyo, a fetch takes 2–4 ms (p50) on every node, and a lookup under 1 ms; before, a fetch away
+Europe, North America and Asia, a fetch takes 2–4 ms (p50) on every node, and a lookup under 1 ms; before, a fetch away
 from the reader's home node took 106–249 ms and a lookup 102–347 ms.
 
 ## How a message travels

@@ -29,17 +29,17 @@ hostname = "hub.example.org"
 
 [[node]]
 id = "hub-1"
-zone = "fsn1"
+zone = "region-4"
 ssh = "root@192.0.2.10"
-mesh = "100.76.56.87:7400"
+mesh = "100.64.0.1:7400"
 etc = "/etc/oy"
 data = "/var/lib/oy"
 
 [[node]]
-id = "hub-4"
-zone = "nrt"
+id = "hub-8"
+zone = "region-2"
 ssh = "root@192.0.2.14"
-mesh = "100.70.185.21:7400"
+mesh = "100.64.0.14:7400"
 ingress = true
 """
 
@@ -52,9 +52,9 @@ baseline = ["ios"]
 
 [[node]]
 id = "hub-1"
-zone = "fsn1"
+zone = "region-4"
 ssh = "root@192.0.2.10"
-mesh = "100.76.56.87:7410"
+mesh = "100.64.0.1:7410"
 listen = "127.0.0.1:8090"
 etc = "/etc/oy-dev"
 data = "/var/lib/oy-dev"
@@ -116,15 +116,15 @@ def test_the_admins_configuration_is_what_the_page_reads(tmp_path):
     assert (parsed["reboot_timer"], parsed["tunnel_unit"]) == ("yo-reboot.timer", "cloudflared.service")
     assert (yo["label"], yo["hub_url"], yo["token_var"], yo["data"], yo["env_file"], yo["unit"]) == (
         "Yo", "http://127.0.0.1:8080", "OY_ADMIN_TOKEN_YO", "/var/lib/oy/murmur", "/etc/oy/oy.env", "oy.service")
-    assert yo["nodes"] == [{"id": "hub-1", "zone": "fsn1", "stats": "local"},
-                           {"id": "hub-4", "zone": "nrt", "stats": "100.70.185.21:8081"}]
+    assert yo["nodes"] == [{"id": "hub-1", "zone": "region-4", "stats": "local"},
+                           {"id": "hub-8", "zone": "region-2", "stats": "100.64.0.14:8081"}]
     assert yo["node_stats"] == "/run/oy-node-stats/yo/node.json" and yo["formerly"] == "live"
     assert yo["bot_apps"] == {"yogpt": "YoGPT", "cli": "CLI"}
     assert yo["services"]["units"] == [{"label": "YoGPT", "unit": "yo-service@yogpt.service"}]
     assert yo["release_names"] == {"ios/202611241344": "1.0.0-RC35"}
     assert (dev["hub_url"], dev["token_var"], dev["unit"], dev["baseline"]) == (
         "http://127.0.0.1:8090", "OY_ADMIN_TOKEN_YO_DEV", "oy-dev.service", ["ios"])
-    assert dev["nodes"] == [{"id": "hub-1", "zone": "fsn1"}] and dev["node_stats"] == ""  # no node_stats_port
+    assert dev["nodes"] == [{"id": "hub-1", "zone": "region-4"}] and dev["node_stats"] == ""  # no node_stats_port
 
 
 def test_tokens_copied_on_the_node_and_the_page_reads_them(tmp_path):
@@ -202,13 +202,13 @@ def test_node_stats_per_environment_the_members_open_to_the_admins_server_only(t
     on4 = [st for st in plan if st.node is hub4]
     assert {st.phase for st in on4} == {"node stats"}
     sock = next(st for st in on4 if st.title.startswith("socket")).stdin[1]
-    assert "ListenStream=100.70.185.21:8081" in sock and "IPAddressAllow=100.76.56.87" in sock and "IPAddressDeny=any" in sock
+    assert "ListenStream=100.64.0.14:8081" in sock and "IPAddressAllow=100.64.0.1" in sock and "IPAddressDeny=any" in sock
     # The admin's own server reads the file: no socket there; yo-dev has no node stats at all.
     assert not any(st.title.startswith("socket") for st in plan if st.node is hub1)
     assert not any("oy-node-stats-yo-dev" in st.title for st in plan)
     unit = steps.node_stats_unit(hub4, e[0], e[0].members())
     assert "User=yo\n" in unit and "OY_DATA=/var/lib/yo/murmur" in unit and "/run/oy-node-stats/yo" in unit
-    assert '"OY_NODE_PEERS=hub-1=100.76.56.87:7400 hub-4=100.70.185.21:7400"' in unit
+    assert '"OY_NODE_PEERS=hub-1=100.64.0.1:7400 hub-8=100.64.0.14:7400"' in unit
     assert '"OY_NODE_UNITS=oy.service cloudflared-oy.service"' in unit
     assert '"OY_PROBE_URL=https://hub.example.org/.well-known/yo-hub"' in unit
     start = next(st for st in on4 if st.title == "start, check").script
@@ -337,7 +337,7 @@ def test_the_read_key_on_every_member_root_only_handed_to_node_stats_and_the_pag
     hub1, hub4 = e[0].s.nodes
     # Checked by default (refused without), written with --stats-key from the operator's secret; yo-dev has no stats.
     checks = [st for st in steps.admin_plan(e) if "read key" in st.title]
-    assert [(st.title, st.node.id) for st in checks] == [("read key of yo there", "hub-1"), ("read key of yo there", "hub-4")]
+    assert [(st.title, st.node.id) for st in checks] == [("read key of yo there", "hub-1"), ("read key of yo there", "hub-8")]
     assert "/etc/oy/stats-read.key" in checks[0].script and "--stats-key" in checks[0].script
     # The file of before made empty where it is missing (the units load it), never over one there.
     assert "[ -e /etc/oy/stats-read-next.key ] || install -m 0600 -o root -g root /dev/null" in checks[0].script
@@ -345,7 +345,7 @@ def test_the_read_key_on_every_member_root_only_handed_to_node_stats_and_the_pag
     writes = [st for st in plan if "read key" in st.title]
     assert [(st.node.id, st.stdin) for st in writes] == [
         ("hub-1", ("secret", "stats-read-yo")), ("hub-1", ("secret", "stats-read-yo-next")),
-        ("hub-4", ("secret", "stats-read-yo")), ("hub-4", ("secret", "stats-read-yo-next"))]
+        ("hub-8", ("secret", "stats-read-yo")), ("hub-8", ("secret", "stats-read-yo-next"))]
     assert writes[2].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read.key"
     assert writes[3].script == "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/stats-read-next.key"
     assert plan.index(writes[-1]) < next(i for i, st in enumerate(plan) if st.title == "start, check")

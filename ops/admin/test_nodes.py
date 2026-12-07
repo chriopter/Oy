@@ -24,9 +24,9 @@ def up(rtt):
 
 
 DOWN = {"online": False, "rtt_ms": None, "last_ok_ms": NOW - 60000, "error": "ping timed out"}
-STATUS = {"node": "fsn1", "version": "0.1.0", "at_ms": NOW - 1000, "peers": {
-    "nrt": {**up(252.0), "view": {"fsn1": up(254.0), "nbg1": DOWN}},
-    "nbg1": {**up(107.0), "view": {"fsn1": up(106.0), "nrt": DOWN}}}}
+STATUS = {"node": "cdg", "version": "0.1.0", "at_ms": NOW - 1000, "peers": {
+    "sin": {**up(252.0), "view": {"cdg": up(254.0), "nbg1": DOWN}},
+    "nbg1": {**up(107.0), "view": {"cdg": up(106.0), "sin": DOWN}}}}
 
 
 def view(status, now=NOW):
@@ -39,22 +39,22 @@ def view(status, now=NOW):
 class MeshViewTests(unittest.TestCase):
     def test_lines_both_directions_green_or_red_details_in_the_hover(self):
         v = view(STATUS)
-        self.assertEqual([(n["label"], n["state"]) for n in v["nodes"]], [("Falkenstein", "ok"), ("Nuremberg", "ok"), ("Tokyo", "ok")])
+        self.assertEqual([(n["label"], n["state"]) for n in v["nodes"]], [("Paris", "ok"), ("Nuremberg", "ok"), ("Singapore", "ok")])
         self.assertEqual([(e["a"], e["b"], e["rtt"], e["state"]) for e in v["edges"]],
-                         [("fsn1", "nbg1", 107, "ok"), ("fsn1", "nrt", 253, "ok"),
-                          ("nbg1", "nrt", None, "bad")])
+                         [("cdg", "nbg1", 107, "ok"), ("cdg", "sin", 253, "ok"),
+                          ("nbg1", "sin", None, "bad")])
         self.assertEqual((v["up"], v["total"]), (3, 3))
         self.assertEqual([d["label"] for d in v["dirs"]],
-                         ["Falkenstein → Nuremberg", "Nuremberg → Falkenstein", "Falkenstein → Tokyo", "Tokyo → Falkenstein", "Nuremberg → Tokyo", "Tokyo → Nuremberg"])
+                         ["Paris → Nuremberg", "Nuremberg → Paris", "Paris → Singapore", "Singapore → Paris", "Nuremberg → Singapore", "Singapore → Nuremberg"])
         self.assertEqual([d["value"] for d in v["dirs"]], ["107 ms", "106 ms", "252 ms", "254 ms", "down", "down"])
         self.assertIn({"label": "Error", "value": "ping timed out"}, v["dirs"][4]["tip"]["rows"])
-        self.assertEqual(v["edges"][0]["tip"]["head"], "Falkenstein – Nuremberg")
+        self.assertEqual(v["edges"][0]["tip"]["head"], "Paris – Nuremberg")
         self.assertEqual([(r.get("label"), r.get("value")) for r in v["edges"][0]["tip"]["rows"][:2]],
-                         [("Falkenstein → Nuremberg", "107 ms"), ("Nuremberg → Falkenstein", "106 ms")])
+                         [("Paris → Nuremberg", "107 ms"), ("Nuremberg → Paris", "106 ms")])
         self.assertIn({"label": "Error", "value": "ping timed out"}, v["edges"][2]["tip"]["rows"])
         rows = [(r.get("label"), r.get("value")) for r in v["rows"]]
-        self.assertIn(("Falkenstein → Nuremberg", "107 ms"), rows)
-        self.assertIn(("Nuremberg → Tokyo", "down"), rows)
+        self.assertIn(("Paris → Nuremberg", "107 ms"), rows)
+        self.assertIn(("Nuremberg → Singapore", "down"), rows)
         self.assertIn(("Error", "ping timed out"), rows)
         self.assertFalse(v["ok"])
 
@@ -70,12 +70,12 @@ class MeshViewTests(unittest.TestCase):
         subprocess.run(["node", "-e", script], check=True)
 
     def test_nodes_by_city_with_the_zone_small_unknown_zones_as_they_are(self):
-        status = {"node": "fsn1", "at_ms": NOW - 1000, "peers": {"nrt": up(250.0), "ord": up(110.0), "xyz9": up(5.0),
-                                                                  "nbg1/hub-2": up(3.0)}}
+        status = {"node": "cdg", "at_ms": NOW - 1000, "peers": {"sin": up(250.0), "syd": up(110.0), "xyz9": up(5.0),
+                                                                  "nbg1/hub-12": up(3.0)}}
         v = view(status)
         self.assertEqual([(n["label"], n["zone"]) for n in v["nodes"]],
-                         [("Falkenstein", "fsn1"), ("Nuremberg hub-2", "nbg1/hub-2"), ("Tokyo", "nrt"), ("Chicago", "ord"), ("XYZ9", "xyz9")])
-        self.assertEqual(v["dirs"][0]["label"], "Falkenstein → Nuremberg hub-2")
+                         [("Paris", "cdg"), ("Nuremberg hub-12", "nbg1/hub-12"), ("Singapore", "sin"), ("Sydney", "syd"), ("XYZ9", "xyz9")])
+        self.assertEqual(v["dirs"][0]["label"], "Paris → Nuremberg hub-12")
 
     def test_stale_status_is_all_red_and_none_is_none(self):
         v = view(STATUS, NOW + 60000)

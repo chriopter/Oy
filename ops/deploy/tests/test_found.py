@@ -33,7 +33,7 @@ zone = "eu"
 ssh = "root@192.0.2.10"
 mesh = "192.0.2.10:7400"
 [[node]]
-id = "hub-2"
+id = "hub-6"
 zone = "eu"
 ssh = "root@192.0.2.20"
 mesh = "192.0.2.20:7400"
@@ -108,7 +108,7 @@ def test_legacy_env_values_are_read_without_writing(tmp_path):
 
 def test_an_optional_value_that_is_absent_writes_nothing(tmp_path):
     src = config.Node(id="hub-1", zone="eu", ssh="local", etc=str(tmp_path / "a"), run_as="")
-    dst = config.Node(id="hub-2", zone="eu", ssh="local", etc=str(tmp_path / "b"), run_as="")
+    dst = config.Node(id="hub-6", zone="eu", ssh="local", etc=str(tmp_path / "b"), run_as="")
     plan = steps.copy_value(src, dst, "oy.env", steps.read_file(f"{src.etc}/oy.env", True), f"{dst.etc}/oy.env",
                             "0600", "root", optional=True)
     assert subprocess.run(["bash", "-c", plan[0].script], capture_output=True).stdout == b""
@@ -121,7 +121,7 @@ def test_add_without_a_tailnet_opens_the_members_firewalls_and_copies_oy_env(tmp
     titles = [st.title for st in plan]
     assert "read oy.env" in titles and "write oy.env" in titles and "read fcm.json" in titles
     opens = [st for st in plan if st.title.startswith("firewall on")]
-    assert {st.node.id for st in opens} == {"hub-1", "hub-2"}
+    assert {st.node.id for st in opens} == {"hub-1", "hub-6"}
     assert all("from 192.0.2.30 to any port 7400" in st.script for st in opens)
     assert titles.index(opens[-1].title) < titles.index("node key on hub-3")
     assert not any(st.phase == "tailscale" for st in plan)

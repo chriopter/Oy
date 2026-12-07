@@ -15,10 +15,10 @@ def network(**extra):
         "ingress": {"token_command": ["op", "environment", "read", "E"], "token_var": "T", "token_base64": True,
                     "forward": [8081, 8090], "forward_to": "hub-1", "hostname": "hub.example.org"},
         "node": [
-            {"id": "hub-1", "zone": "fsn1", "ssh": "root@hub-one", "mesh": "100.64.0.1:7400", "etc": "/etc/oy",
+            {"id": "hub-1", "zone": "region-4", "ssh": "root@hub-one", "mesh": "100.64.0.1:7400", "etc": "/etc/oy",
              "data": "/var/lib/oy"},
-            {"id": "hub-4", "zone": "nrt", "role": "learner", "provider": "vultr", "region": "nrt",
-             "plan": "vc2-1c-1gb", "ingress": True},
+            {"id": "hub-8", "zone": "region-2", "role": "learner", "provider": "vultr", "region": "region-2",
+             "plan": "plan-small", "ingress": True},
         ],
     }
     raw.update(extra)
@@ -53,7 +53,7 @@ def test_cloud_init_has_keys_firewall_upgrades_swap_and_no_password():
 
 
 def add_plan(s, mesh="100.64.0.4:7400"):
-    a = addnode.Add(s, "hub-4", dry_run=True)
+    a = addnode.Add(s, "hub-8", dry_run=True)
     a.n.ssh = "root@192.0.2.4"
     a.n.mesh = a.n.mesh_listen = mesh
     return a, a.stage1(), a.stage2()
@@ -69,7 +69,7 @@ def test_the_plan_upgrades_joins_as_learner_then_ingress_then_checks():
     # no seat check before: the role is signed into the authorization, and Murmur never makes a learner a voter
     assert not any("stays a learner" in t for t in titles)
     # the role is checked once the node is online, before sync, backups and long before any tunnel traffic
-    assert titles.index("bring online") < titles.index("hub-4 is a learner") < titles.index("main sync")
+    assert titles.index("bring online") < titles.index("hub-8 is a learner") < titles.index("main sync")
     assert phases.index("ingress") > phases.index("media") > phases.index("sync")
     assert two[-1].phase == "check"
     # the connector only after the health check: the start step runs the check first
@@ -99,7 +99,7 @@ def test_ingress_forwards_ports_to_the_source_admitting_only_this_node():
     assert len(expose) == 2
     assert "ListenStream=100.64.0.1:8081" in expose[0].script and "IPAddressDeny=any" in expose[0].script
     assert "IPAddressAllow=100.64.0.4" in expose[0].script
-    forward = [st for st in two if st.node.id == "hub-4" and st.title.endswith("(proxy)")]
+    forward = [st for st in two if st.node.id == "hub-8" and st.title.endswith("(proxy)")]
     assert "systemd-socket-proxyd --connections-max=512 100.64.0.1:8081" in forward[0].stdin[1]
     token = next(st for st in two if st.title == "the tunnel's token (root only)")
     assert token.stdin == ("secret", "tunnel-token")
@@ -108,7 +108,7 @@ def test_ingress_forwards_ports_to_the_source_admitting_only_this_node():
 
 def test_no_rotation_sets_the_marker_before_the_watch_and_never_starts_the_connector():
     s = network()
-    a = addnode.Add(s, "hub-4", dry_run=True, rotation=False)
+    a = addnode.Add(s, "hub-8", dry_run=True, rotation=False)
     a.n.ssh, a.n.mesh = "root@192.0.2.4", "100.64.0.4:7400"
     two = a.stage2()
     titles = [st.title for st in two]
@@ -125,7 +125,7 @@ def test_the_health_check_takes_out_a_member_cut_off_from_its_leader():
     import json
     import subprocess
     s = network()
-    script = steps.ingress_check_script(s, s.node("hub-4"))
+    script = steps.ingress_check_script(s, s.node("hub-8"))
     line = next(x for x in script.splitlines() if x.startswith("r=$(printf"))
     program = line.split("python3 -I -c ", 1)[1].rsplit(")", 1)[0]
     import shlex
@@ -152,7 +152,7 @@ def test_the_health_check_takes_out_a_member_cut_off_from_its_leader():
 
 def test_rotate_on_removes_the_marker_then_checks_then_starts():
     s = network()
-    on = steps.rotation(s, s.node("hub-4"), True).script
+    on = steps.rotation(s, s.node("hub-8"), True).script
     assert on.index("rm -f " + steps.ROTATION_OFF) < on.index(steps.CHECK) < on.index("systemctl start cloudflared-oy")
 
 
@@ -165,10 +165,10 @@ def test_no_secret_on_a_command_line():
 
 def test_a_voter_node_checks_for_follower():
     s = network()
-    s.node("hub-4").role = "voter"
+    s.node("hub-8").role = "voter"
     a, _, two = add_plan(s)
     assert not any("stays a learner" in st.title for st in two)
-    role = next(st for st in two if st.title == "hub-4 is a voter")
+    role = next(st for st in two if st.title == "hub-8 is a voter")
     assert "leader|follower" in role.script
 
 
@@ -196,7 +196,7 @@ def test_preflight_reads_every_secret_the_plan_needs(monkeypatch, tmp_path):
     monkeypatch.setattr(addnode, "first_line", lambda c, w: "FAKE-auth-key")
     monkeypatch.setattr(offsite, "conf", lambda b: "[r2]\n")
     monkeypatch.setattr(addnode, "tunnel_token", lambda ig: "eyJ" + "a" * 60)
-    a = addnode.Add(s, "hub-4")
+    a = addnode.Add(s, "hub-8")
     a.preflight()
     a.n.ssh, a.n.mesh = "root@192.0.2.4", "100.64.0.4:7400"
     needed = set()
@@ -249,7 +249,7 @@ def test_the_bundled_tools_come_first_on_path(tmp_path, monkeypatch):
 
 def test_snippet_names_what_the_config_needs():
     s = network()
-    n = s.node("hub-4")
+    n = s.node("hub-8")
     n.ssh, n.mesh = "root@192.0.2.4", "100.64.0.4:7400"
     text = addnode.snippet(n)
     assert 'role = "learner"' in text and 'mesh = "100.64.0.4:7400"' in text and "ingress = true" in text

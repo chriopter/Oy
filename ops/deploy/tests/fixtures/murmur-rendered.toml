@@ -9,5 +9,5 @@ key = "node.key"
 [cluster]
 mesh = "test"
 operator_keys = ["abababababababababababababababababababababababababababababababab"]
-seeds = ["hub-2:7400", "hub-3:7400"]
+seeds = ["hub-6:7400", "hub-3:7400"]
 redundancy = 3

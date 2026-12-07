@@ -14,7 +14,7 @@ RAW = {
     "modules": {"support": True},
     "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
-        {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20", "mesh": "198.51.100.2:7400"},
+        {"id": "hub-6", "zone": "us", "ssh": "admin@192.0.2.20", "mesh": "198.51.100.2:7400"},
     ],
 }
 
@@ -27,7 +27,7 @@ def test_defaults():
     s = settings()
     one, two = s.nodes
     assert one.mesh == "hub-1:7400" and one.mesh_listen == "0.0.0.0:7400"
-    assert not one.sudo and two.sudo and not config.Node("hub-4", "x", "local").sudo
+    assert not one.sudo and two.sudo and not config.Node("hub-8", "x", "local").sudo
 
 
 @pytest.mark.parametrize("node", [
@@ -180,7 +180,7 @@ NEUTRAL = {
     "operator_keys": ["ab" * 32],
     "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
-        {"id": "hub-2", "zone": "asia", "ssh": "root@192.0.2.20"},
+        {"id": "hub-6", "zone": "asia", "ssh": "root@192.0.2.20"},
         {"id": "hub-3", "zone": "us", "ssh": "root@192.0.2.30"},
     ],
 }

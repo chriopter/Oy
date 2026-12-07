@@ -10,7 +10,7 @@ key = "node.key"
 mesh = "test"
 operator_keys = ["abababababababababababababababababababababababababababababababab"]
 voters = 3
-seeds = ["hub-2:7400", "hub-3:7400"]
+seeds = ["hub-6:7400", "hub-3:7400"]
 
 # Synced — ordered by the leader.
 [tables.account_prekey]

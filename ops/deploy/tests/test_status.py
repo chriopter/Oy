@@ -35,16 +35,16 @@ def test_status_shows_version_rotation_and_price_with_one_call(tmp_path, monkeyp
     cfg.write_text('mesh_name = "yo"\noperator_keys = ["' + "ab" * 32 + '"]\n'
                    '[provider.vultr]\ntoken_command = ["false"]\ntags = ["oy-prod"]\n'
                    '[ingress]\nunit = "cloudflared-oy"\n'
-                   '[[node]]\nid = "hub-2"\nzone = "fra"\nssh = "root@192.0.2.2"\nprovider = "vultr"\nregion = "fra"\n'
-                   'plan = "vc2-2c-4gb"\ningress = true\n'
-                   '[[node]]\nid = "hub-4"\nzone = "nrt"\nssh = "root@192.0.2.4"\nprovider = "vultr"\nregion = "nrt"\n'
-                   'plan = "vc2-1c-1gb"\n'
+                   '[[node]]\nid = "hub-6"\nzone = "region-1"\nssh = "root@192.0.2.2"\nprovider = "vultr"\nregion = "region-1"\n'
+                   'plan = "plan-large"\ningress = true\n'
+                   '[[node]]\nid = "hub-8"\nzone = "region-2"\nssh = "root@192.0.2.4"\nprovider = "vultr"\nregion = "region-2"\n'
+                   'plan = "plan-small"\n'
                    '[[node]]\nid = "hub-9"\nzone = "home"\nssh = "root@192.0.2.9"\n')
     seen = []
 
     def probe(n, unit=""):
         seen.append((n.id, unit))
-        return {"reachable": True, "healthy": True, "status": {"role": "leader" if n.id == "hub-2" else "follower",
+        return {"reachable": True, "healthy": True, "status": {"role": "leader" if n.id == "hub-6" else "follower",
                                                                 "lag": 0}, "version": "oy 0.6.3 (oy 1a2b3c4d) murmur x wire 2",
                 **({"rotation": "off"} if unit else {})}
     monkeypatch.setattr(run, "probe", probe)
@@ -56,7 +56,7 @@ def test_status_shows_version_rotation_and_price_with_one_call(tmp_path, monkeyp
     assert out[2].split()[-2:] == ["-", "5.00"] and out[3].split()[-2:] == ["-", "-"]
     assert out[4].split() == ["total", "25.00"]
     assert [m for m, *_ in fake.calls] == ["GET"] and fake.tokens == {""}, "one call, no token"
-    assert seen == [("hub-2", "cloudflared-oy"), ("hub-4", ""), ("hub-9", "")]
+    assert seen == [("hub-6", "cloudflared-oy"), ("hub-8", ""), ("hub-9", "")]
     assert cli.main(["--config", str(cfg), "status", "--json"]) == 0
     rows = json.loads(capsys.readouterr().out)
     assert [(r["monthly"], r["rotation"], r["version"]) for r in rows] == [
@@ -67,7 +67,7 @@ def test_no_prices_is_a_note_not_a_failure(tmp_path, monkeypatch, capsys):
     from oy_deploy import api
     fake_api.install(monkeypatch, **{"GET https://api.vultr.com/v2/plans?per_page=500": api.Failed("GET: 503")})
     s = config.parse({"provider": {"vultr": {"tags": ["oy-prod"]}},
-                      "node": [{"id": "hub-2", "zone": "fra", "ssh": "root@192.0.2.2", "provider": "vultr",
-                                "region": "fra", "plan": "vc2-2c-4gb"}]})
+                      "node": [{"id": "hub-6", "zone": "region-1", "ssh": "root@192.0.2.2", "provider": "vultr",
+                                "region": "region-1", "plan": "plan-large"}]})
     assert cli.monthly(s) == {}
     assert "no prices from vultr" in capsys.readouterr().err

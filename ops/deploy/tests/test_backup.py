@@ -69,10 +69,10 @@ def test_install_sends_only_the_public_key_and_enables_the_timer(tmp_path, capsy
 
 def test_add_installs_backups_with_backup_configured(tmp_path):
     s = config.load(setup(tmp_path))
-    new = config.fill(s, config.Node(id="hub-2", zone="eu", ssh="root@192.0.2.20", mesh="192.0.2.20:7400"), 1)
+    new = config.fill(s, config.Node(id="hub-6", zone="eu", ssh="root@192.0.2.20", mesh="192.0.2.20:7400"), 1)
     plan = steps.add_plan(s, s.node("hub-1"), new, "oy")
     assert [st.title for st in plan][-1] == "oy-backup.timer, enabled"
-    assert all(st.node.id == "hub-2" for st in plan if st.phase == "backup")
+    assert all(st.node.id == "hub-6" for st in plan if st.phase == "backup")
 
 
 def test_no_backup_section_is_an_error(tmp_path):
@@ -97,11 +97,11 @@ def fake_backup(tmp_path):
 def test_restore_makes_a_new_first_node_and_never_a_data_dir(tmp_path, capsys):
     path = setup(tmp_path)
     b = fake_backup(tmp_path)
-    assert cli.main(["--config", path, "restore", "--backup", str(b), "--ssh", "root@192.0.2.30", "--id", "hub-5",
+    assert cli.main(["--config", path, "restore", "--backup", str(b), "--ssh", "root@192.0.2.30", "--id", "hub-10",
                      "--zone", "eu", "--dry-run"]) == 0
     out = capsys.readouterr().out
     s = config.load(path)
-    n = config.fill(s, config.Node(id="hub-5", zone="eu", ssh="root@192.0.2.30"), 1)
+    n = config.fill(s, config.Node(id="hub-10", zone="eu", ssh="root@192.0.2.30"), 1)
     plan = steps.restore_plan(s, n, b, "snap.tar", "oy")
     titles = [st.title for st in plan]
     for f in ("hub.key", "server.cert", "zk.params", "ohttp.key", "oy.env", "yo/server.cert"):
@@ -111,7 +111,7 @@ def test_restore_makes_a_new_first_node_and_never_a_data_dir(tmp_path, capsys):
     assert "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/hub.key" in out
     assert "install -D -m 0640 -o root -g yo /dev/stdin /etc/yo/yo/server.cert" in out
     # a new node: its own id, no seeds, an empty data dir, the snapshot only through export + migrate
-    assert 'id = "hub-5"' in out and "#   seeds = []" in out
+    assert 'id = "hub-10"' in out and "#   seeds = []" in out
     assert "exists; a restore makes a new first node from an empty one" in out
     i = out.index("backup export /var/lib/yo/restore/snapshot /var/lib/yo/restore/export")
     assert out.index("migrate --from /var/lib/yo/restore/export/yo-hub.sqlite") > i
@@ -124,7 +124,7 @@ def test_restore_refuses_a_directory_that_is_no_backup(tmp_path):
     path = setup(tmp_path)
     with pytest.raises(SystemExit):
         cli.main(["--config", path, "restore", "--backup", str(tmp_path), "--ssh", "root@192.0.2.30", "--id",
-                  "hub-5", "--zone", "eu", "--dry-run"])
+                  "hub-10", "--zone", "eu", "--dry-run"])
 
 
 @pytest.mark.skipif(not all(shutil.which(t) for t in ("rclone", "age", "age-keygen", "zstd")),

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 384" width="800" height="384" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A world map with Oy nodes in Chicago, Frankfurt and Tokyo, linked as one mesh, and a dashed new node joining near Sydney. A message from Alice in Europe goes to the Frankfurt node, along the mesh to the Tokyo node, and on to Bob in East Asia. It is end-to-end encrypted: the nodes carry sealed envelopes they cannot read.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 384" width="800" height="384" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="A world map with Oy nodes in North America, Europe and Asia, linked as one mesh, and a dashed new node joining near Sydney. A message from Alice in Europe goes to the node in Europe, along the mesh to the node in Asia, and on to Bob in East Asia. It is end-to-end encrypted: the nodes carry sealed envelopes they cannot read.">
 <style>
 .land{fill:#e9eef4} .mesh{stroke:#c58a2c;stroke-width:2.5;fill:none} .grow{stroke:#c58a2c;stroke-width:2;stroke-dasharray:5 5;fill:none}
 .node{fill:#eef3f8;stroke:#3f7cab;stroke-width:3} .dot{fill:#3f7cab} .new{fill:none;stroke:#3f7cab;stroke-width:2;stroke-dasharray:4 4}
@@ -42,11 +42,11 @@
 <text class="e2et" x="519.85" y="193.075" text-anchor="middle">end-to-end encrypted</text>
 <text class="e2es" x="519.85" y="211.075" text-anchor="middle">the nodes carry sealed envelopes</text>
 <circle class="node" cx="205.3" cy="130.9" r="11"/><circle class="dot" cx="205.3" cy="130.9" r="4.5"/>
-<text class="city" x="189.3" y="135.9" text-anchor="end">Chicago</text>
+<text class="city" x="189.3" y="135.9" text-anchor="end">North America</text>
 <circle class="node" cx="419.3" cy="111.6" r="11"/><circle class="dot" cx="419.3" cy="111.6" r="4.5"/>
-<text class="city" x="419.3" y="93.6" text-anchor="middle">Frankfurt</text>
+<text class="city" x="419.3" y="93.6" text-anchor="middle">Europe</text>
 <circle class="node" cx="710.4" cy="145.5" r="11"/><circle class="dot" cx="710.4" cy="145.5" r="4.5"/>
-<text class="city" x="726.4" y="150.5" text-anchor="start">Tokyo</text>
+<text class="city" x="726.4" y="150.5" text-anchor="start">Asia</text>
 <circle class="new" cx="736.0" cy="309.3" r="11"/>
 <text class="hint" x="719.0" y="314.3" text-anchor="end">+ node</text>
 <rect class="phone" x="375.7" y="116.4" width="22" height="38" rx="5"/><rect class="screen" x="379.7" y="122.4" width="14" height="22" rx="2" opacity=".35"/><circle class="screen" cx="386.7" cy="148.4" r="2"/><text class="who" x="368.7" y="140.4" text-anchor="end">Alice</text>

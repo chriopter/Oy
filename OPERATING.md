@@ -14,7 +14,7 @@ terminal; `--plain` for scripts; `--dry-run` prints every command and runs nothi
 uv tool install ./ops/deploy            # or: pip install ./ops/deploy
 mkdir -p ~/.config/oy-deploy && cp ops/deploy/oy-deploy.example.toml ~/.config/oy-deploy/config.toml   # your servers, outside the repo
 oy-deploy status
-oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-4 --zone us --binary target/release/oy
+oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-8 --zone us --binary target/release/oy
 oy-deploy update --all --dry-run                 # blocked without --dry-run
 ```
 
@@ -72,7 +72,7 @@ Once done, oy-deploy prints the `[[node]]` entry to add to your config.
 
 ### add NAME: a node of the network config, complete
 
-`oy-deploy add hub-4 [--yes] [--dry-run]` takes `[[node]] id = "hub-4"` from the config and does everything:
+`oy-deploy add hub-8 [--yes] [--dry-run]` takes `[[node]] id = "hub-8"` from the config and does everything:
 
 | Step | What |
 |---|---|
@@ -188,7 +188,7 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 - **One membership change at a time:** one `add` (join), `oy leave` or `oy remove`, and wait for its result
   before the next. After an unknown outcome ("the outcome is unknown", Murmur's TimedOut) look at `oy-deploy status` /
   `oy status --json` first, and repeat a removal only by `--id` and `--generation`, as the message says.
-- **No name reuse during recovery:** a replacement node gets a new id (`--id hub-5`, not the lost node's `hub-3`)
+- **No name reuse during recovery:** a replacement node gets a new id (`--id hub-10`, not the lost node's `hub-3`)
   until the old member's removal is done.
 - **Clocks on NTP** on every node (Ubuntu's systemd-timesyncd is on by default; keep it on). A large correction
   (minutes or more) is an incident: note the time, check every node's clock, and check that deletes and removals still
@@ -293,10 +293,10 @@ Rollback of a node: `mv murmur.toml.prev murmur.toml` and restart it.
 A hub that leads and is stopped on purpose (SIGTERM: `systemctl stop` or `restart`, `oy-deploy update` and `murmur`)
 first hands leadership to another voter, at most 3 s, still serving meanwhile: the one that has every entry, then the
 one that answers fastest (the nearest). The mesh writes on without an election; the hub comes back as a follower.
-`oy leader-handoff` does the same by hand (`ok: leadership handed to hub-5 in 556 ms`, or `not the leader`); oy-deploy
+`oy leader-handoff` does the same by hand (`ok: leadership handed to hub-10 in 556 ms`, or `not the leader`); oy-deploy
 runs it as a step before each restart (a hub of before has no such command: then the mesh elects, as it did). A hub
 that crashes or is cut off still takes an election: the timeouts (2–4 s) stay as they are, since a round trip of
-250 ms to Tokyo makes shorter ones elect for nothing.
+250 ms to Asia makes shorter ones elect for nothing.
 
 Measured in the latency mesh (live round trips, three voters), synced writes through the two other hubs every 50 ms
 while the leader restarts: release-8, 1–2 writes failed and none was confirmed for 1.4–1.5 s (and only because the
@@ -892,7 +892,7 @@ fails or holds up the run it reports.
 | `restore-test` | the operator's `oy-restore-test` (`--node operator`, `REPORT_TO`) | failed, or no success for 8 days, or never |
 
 The operator's units report over SSH through `oy-report-remote` (their `ExecStopPost`): `REPORT_TO` names a node of the
-mesh (e.g. `root@hub-2`, the operator's own SSH config and keys), which runs `oy report` as the hub's user; empty, the
+mesh (e.g. `root@hub-6`, the operator's own SSH config and keys), which runs `oy report` as the hub's user; empty, the
 unit reports nothing. A reason is shown as it is: a step's name or systemd's result, never a path, a host or a secret.
 A node's report needs this release's `oy`; a hub from before answers nothing and its node shows as never reported.
 

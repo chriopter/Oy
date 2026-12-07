@@ -1,7 +1,7 @@
 #!/bin/sh
 # oy-report-remote CHECK: run as a unit's ExecStopPost on the operator's machine (oy-restore-test, oy-backup-pull): the
 # unit's result, ok or how it failed (systemd's SERVICE_RESULT), to the mesh for the admin page's Problems
-# (`oy report CHECK ... --node operator`), over SSH to a node of the mesh (REPORT_TO, e.g. root@hub-2: the operator's
+# (`oy report CHECK ... --node operator`), over SSH to a node of the mesh (REPORT_TO, e.g. root@hub-1: the operator's
 # own SSH config and keys). REPORT_TO empty: nothing is reported. Best effort, bounded (a minute, then killed).
 set -u
 [ -n "${REPORT_TO:-}" ] || exit 0
