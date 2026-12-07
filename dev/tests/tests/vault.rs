@@ -527,6 +527,76 @@ fn a_recovery_key_kept_before_goes_with_the_next_vault_step() {
     assert_eq!(opened.key_for_tests(), old.vault_key_for_tests().unwrap());
 }
 
+/// A migration cut off before the hub took its vault keeps the recovery key's door by its public parts alone (K1); one
+/// an older build saved (the recovery key in its contents, no door bindings) finishes with each door bound (K3a) and
+/// the recovery key in nothing written.
+#[test]
+fn a_cut_off_migration_keeps_no_recovery_key_and_one_saved_before_finishes() {
+    struct NoVaultWrite(Arc<dyn Transport>);
+    impl Transport for NoVaultWrite {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match method == "PUT" && path == wire::VAULT {
+                true => Err("cut off".into()),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let a = register(transport.clone(), "CUTCUTCUTC", None, &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    let mut cut = ready(Client::restore(Arc::new(NoVaultWrite(transport.clone())), &a.saved()).unwrap(), &zk);
+    assert!(cut.migrate_to_vault(Some(&recovery)).is_err(), "cut off");
+    assert!(cut.migrating_keychain_for_tests().is_some(), "the migration kept to try again");
+    assert_no_recovery_key(&mut cut, &recovery);
+    // The same migration as an older build saved it.
+    let mut saved = serde_json::to_value(cut.saved()).unwrap();
+    let migrating = &mut saved["state"]["vault_migrating"];
+    migrating.as_object_mut().unwrap().remove("recovery_door").expect("the recovery door's parts");
+    migrating["held"]["contents"]["recovery_key"] = serde_json::Value::String(recovery.clone());
+    for note in migrating["held"]["contents"]["doors"].as_array_mut().unwrap() {
+        note.as_object_mut().unwrap().remove("binding").expect("bound");
+    }
+    let saved: oy_client::Saved<Demo> = serde_json::from_value(saved).unwrap();
+    let mut old = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    assert!(matches!(old.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    assert_no_recovery_key(&mut old, &recovery);
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &door).unwrap();
+    assert_eq!(opened.key_for_tests(), old.vault_key_for_tests().unwrap());
+}
+
+/// A hub that seals a vault key of its own to a signed-in device's mailbox, with a vault under it naming another
+/// identity: the device takes neither (the contents must be the bound identity's and the account's).
+#[test]
+fn a_vault_under_a_key_of_the_hubs_with_another_identity_is_refused() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "SWAPSWAPSW", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    let held = a.saved().state.vault.clone().unwrap();
+    let mut state = vault_at_hub(&mut a);
+    let evil = [9; 32];
+    let mut contents = held.contents.clone();
+    contents.identity_seed = vec![7; 32];
+    state.vault = seal::seal_vault(&evil, &state.user_id, state.vault.serial, &contents, [3; 12]).unwrap();
+    let me = a.saved().state.device_key;
+    let mine = state.mailboxes.iter_mut().find(|m| m.kind == 0 && m.id.as_slice() == me).unwrap();
+    let sealed = seal::seal_key(mine.public_key.as_slice(), &state.user_id, &me, &evil, [1; 32], [2; 12]).unwrap();
+    mine.sealed_key = sealed.into();
+    let lying = Arc::new(ForgedDoor { inner: transport.clone(), path: wire::VAULT.into(), body: oyip::encode(&state) });
+    let mut fooled = ready(Client::restore(lying, &a.saved()).unwrap(), &zk);
+    let taken = fooled.vault_sync();
+    assert!(matches!(taken, Err(Error::Protocol("vault identity"))), "{taken:?}");
+    assert_eq!(fooled.vault_key_for_tests(), Some(held.key), "the key held stays");
+}
+
 /// A hub that hands a restoring phone a vault of its own for the phone's door (issue #20, K3a): consistent in itself,
 /// under an identity and account the hub made (here another account's, whose secrets it holds), the door's mailbox
 /// sealed to the door's public half, which the hub knows. The door's binding to the account's identity, made with
