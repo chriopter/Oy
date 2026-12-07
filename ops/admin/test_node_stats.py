@@ -187,10 +187,13 @@ class ServeTests(unittest.TestCase):
             Path(d, "stats-read").write_text(KEY + "\n")
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
                 self.assertEqual(ns.read_keys(), [KEY.encode()])
-            # During the change to oy/stats-read/vN: the key of before on a second line, accepted too.
-            Path(d, "stats-read").write_text(KEY + "\n" + BEFORE + "\n\n")
+            # During the change to oy/stats-read/vN: the key of before in a file of its own, accepted too; empty after.
+            Path(d, "stats-read-before").write_text(BEFORE + "\n")
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
                 self.assertEqual(ns.read_keys(), [KEY.encode(), BEFORE.encode()])
+            Path(d, "stats-read-before").write_text("\n")
+            with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
+                self.assertEqual(ns.read_keys(), [KEY.encode()])
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": os.path.join(d, "none")}):
                 self.assertEqual(ns.read_keys(), [])
 
@@ -251,7 +254,8 @@ class AdminFetchTests(unittest.TestCase):
         self.assertEqual(self.admin.fetch_stray("hub-9", addr, "", [KEY])["messages"], {"n": 1})
         self.assertEqual(seen, [("/node.json", f"Bearer {KEY}"), ("/stray.json", f"Bearer {KEY}")])
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "stats-read-live").write_text(KEY + "\n" + BEFORE + "\n")
+            Path(d, "stats-read-live").write_text(KEY + "\n")
+            Path(d, "stats-read-live-before").write_text(BEFORE + "\n")
             with patch.dict(os.environ, {"CREDENTIALS_DIRECTORY": d}):
                 self.assertEqual((self.admin.stats_key("live"), self.admin.stats_key("dev")), ([KEY, BEFORE], []))
 

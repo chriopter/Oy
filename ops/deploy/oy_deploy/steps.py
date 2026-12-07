@@ -851,11 +851,18 @@ def admin_tokens_script(envs: list[Env]) -> str:
 ADMIN_HUB_DROPIN = "admin-socket.conf"
 
 
-def admin_hub_dropin() -> str:
-    """On the admin page's node, over each environment's hub unit: the hub in the page's group, which it hands its
-    admin socket to (YO_ADMIN_SOCKET_GROUP), so the page reaches the admin routes without a token. Taken in at the hub's
-    next start (`oy-deploy update`); until then the page uses the token."""
-    return "[Service]\nSupplementaryGroups=yo-admin\nEnvironment=YO_ADMIN_SOCKET_GROUP=yo-admin\n"
+def admin_hub_dropin(service: str) -> str:
+    """On the admin page's node, over the hub unit `service`: the hub in the page's group, which it hands its admin
+    socket to (YO_ADMIN_SOCKET_GID: the group's number as the system resolves it here, NSS included), so the page
+    reaches the admin routes without a token. Taken in at the hub's next start (`oy-deploy update`); until then the
+    page uses the token. Refused without the group (a unit naming a missing group would not start)."""
+    path = f"/etc/systemd/system/{service}.service.d/{ADMIN_HUB_DROPIN}"
+    return f"""gid=$(getent group yo-admin | cut -d: -f3)
+case "$gid" in ''|*[!0-9]*) echo 'refused: no group yo-admin' >&2; exit 1;; esac
+install -d -m 0755 {q(os.path.dirname(path))}
+printf '[Service]\\nSupplementaryGroups=yo-admin\\nEnvironment=YO_ADMIN_SOCKET_GID=%s\\n' "$gid" > {q(path)}.new
+chmod 0644 {q(path)}.new && mv -f {q(path)}.new {q(path)}
+"""
 
 
 def admin_dropins(envs: list[Env]) -> dict[str, str]:
@@ -867,7 +874,8 @@ def admin_dropins(envs: list[Env]) -> dict[str, str]:
     return {
         # Each environment's read key for its nodes' oy-node-stats, as a credential (the file is root's alone).
         "yo-admin.service": config + f"EnvironmentFile={n.etc}/{ADMIN_TOKENS}\n" + "".join(
-            f"LoadCredential={stats_key_secret(e)}:{e.n.etc}/{STATS_KEY}\n" for e in envs if e.stats_port),
+            f"LoadCredential={stats_key_secret(e)}:{e.n.etc}/{STATS_KEY}\n"
+            f"LoadCredential={stats_key_before_secret(e)}:{e.n.etc}/{STATS_KEY_BEFORE}\n" for e in envs if e.stats_port),
         "yo-admin-users.service": config + f"""User={n.run_as or "root"}
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
 ReadWritePaths={" ".join(f"-{e.n.data}/murmur" for e in envs)}
@@ -965,19 +973,29 @@ def stats_key_secret(e: Env) -> str:
     return f"stats-read-{e.name}"
 
 
+def stats_key_before_secret(e: Env) -> str:
+    return f"stats-read-{e.name}-before"
+
+
 def stats_key_plan(e: Env, members: list[Node], derive: bool) -> list[Step]:
     """oy-node-stats' read key on every member: with `derive` (--stats-key) written from the operator's secret (the
-    service seed's, stats_key.py), root 0600; else only checked there, refused without."""
+    service seed's, stats_key.py), root 0600, and beside it the key of before during a change (STATS_KEY_BEFORE, empty
+    otherwise: its own file, so a reader of before still finds one key in the first); else only checked there,
+    refused without (the file of before made empty where it is missing: the units load it)."""
     out = []
     for m in members:
-        path = f"{m.etc}/{STATS_KEY}"
+        path, before = f"{m.etc}/{STATS_KEY}", f"{m.etc}/{STATS_KEY_BEFORE}"
         if derive:
             out.append(Step("node stats", f"read key of {e.name}", m, put(path, "0600", "root"),
                             stdin=("secret", stats_key_secret(e))))
+            out.append(Step("node stats", f"read key of before of {e.name}", m, put(before, "0600", "root"),
+                            stdin=("secret", stats_key_before_secret(e))))
         else:
             refused = (f"refused: no {path} (oy-node-stats' read key): run oy-deploy admin with --stats-key once "
                        "(reads the service seed)")
-            out.append(Step("node stats", f"read key of {e.name} there", m, f"[ -s {q(path)} ] || {{ echo {q(refused)} >&2; exit 1; }}\n"))
+            out.append(Step("node stats", f"read key of {e.name} there", m,
+                            f"[ -s {q(path)} ] || {{ echo {q(refused)} >&2; exit 1; }}\n"
+                            f"[ -e {q(before)} ] || install -m 0600 -o root -g root /dev/null {q(before)}\n"))
     return out
 
 
@@ -1032,8 +1050,7 @@ install -d -m 0755 {ADMIN_DIR}.new
     # Each environment's hub here hands its admin socket to the page's group (at its next start; nothing restarted).
     for e in envs:
         out.append(Step("admin", f"drop-in {e.n.service}.service (admin socket for the page)", n,
-                        put(f"/etc/systemd/system/{e.n.service}.service.d/{ADMIN_HUB_DROPIN}", "0644", "root"),
-                        stdin=("text", admin_hub_dropin())))
+                        admin_hub_dropin(e.n.service)))
     for e, u in zip(envs, status_units):
         out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
                         stdin=("text", admin_status_unit(e))))
@@ -1102,6 +1119,8 @@ NODE_STATS_DIR = "/run/oy-node-stats"  # one directory per environment below it
 # oy-node-stats' read key (stats_key.py) on every member, root 0600 in the service's etc; systemd hands it to
 # oy-node-stats and to the admin page as a credential, so neither the hub nor any other user reads it.
 STATS_KEY = "stats-read.key"
+# Beside it, during a change of the key ([admin] stats_key_before): the key of before, accepted too; empty otherwise.
+STATS_KEY_BEFORE = "stats-read-before.key"
 
 
 def mesh_host(n: Node) -> str:
@@ -1133,6 +1152,7 @@ Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmu
 Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}" "OY_PROBE_URL={probe_url(e.s)}"
 Environment=OY_LIVE_SOCKET={live_socket(n)}
 LoadCredential=stats-read:{n.etc}/{STATS_KEY}
+LoadCredential=stats-read-before:{n.etc}/{STATS_KEY_BEFORE}
 RuntimeDirectory=oy-node-stats/{e.name}
 RuntimeDirectoryMode=0755
 StateDirectory=oy-node-stats/{e.name}
