@@ -453,16 +453,22 @@ async fn unwrapped(
 }
 
 /// `PUT` or `GET /v1/blobs/t/{ticket}`: the transfer a ticket allows, direct and streamed; never cached.
+/// A ticket's transfer refused before the request inside: its body read first (`Blobs::after_refusal`), else the proxy
+/// in front answers 502 in place of the answer. A ticket lives on the node that issued it: one taken to another node is
+/// unknown here.
+async fn refused(hub: &Hub, given: Option<u64>, request: Request<Body>, status: StatusCode) -> Response {
+    hub.blobs.after_refusal(given, request.into_body()).await;
+    outer(status)
+}
+
 pub(crate) async fn transfer(hub: Arc<Hub>, inner: Router, ticket: String, request: Request<Body>) -> Response {
-    let Some(gateway) = hub.ohttp.as_ref() else { return outer(StatusCode::NOT_FOUND) };
+    let given = request.headers().get(CONTENT_LENGTH).and_then(|l| l.to_str().ok()?.parse::<u64>().ok());
+    let Some(gateway) = hub.ohttp.as_ref() else { return refused(&hub, given, request, StatusCode::NOT_FOUND).await };
     let Some(open) = gateway.redeem(&ticket, request.method(), hub.clock_ms()) else {
-        return outer(StatusCode::NOT_FOUND);
+        return refused(&hub, given, request, StatusCode::NOT_FOUND).await;
     };
-    if let Some(length) = open.length {
-        let given = request.headers().get(CONTENT_LENGTH).and_then(|l| l.to_str().ok()?.parse::<u64>().ok());
-        if given != Some(length) {
-            return outer(StatusCode::BAD_REQUEST);
-        }
+    if open.length.is_some_and(|length| given != Some(length)) {
+        return refused(&hub, given, request, StatusCode::BAD_REQUEST).await;
     }
     // A request of its own: only the connection's address carried over, not the outer route's path parameters.
     let (parts, body) = request.into_parts();
