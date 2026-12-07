@@ -248,7 +248,7 @@ def test_the_operator_sets_redundancy_and_parity_over_oy_s_and_never_a_type():
         ({"parity": {"stat": {"nodes": 3}}}, "a local table in Oy's murmur.toml"),
         ({"parity": {"account": {"nodes": 3}}}, "no such table"),  # synced by default: not Oy's to give parity
         ({"parity": {"message": {"type": "local"}}}, "{ nodes = N, zones = N, share = 0.3 }"),
-        ({"tables": {"message": {"type": "local"}}}, "[murmur] sets redundancy and parity only"),
+        ({"tables": {"message": {"type": "local"}}}, "[murmur] sets redundancy, parity and verify only"),
         ({"parity": {"message": {"nodes": 1}}}, "keeps fewer copies or zones than redundancy = 3 needs"),
         ({"redundancy": 0}, "at least 1"),
     ]:
@@ -256,3 +256,14 @@ def test_the_operator_sets_redundancy_and_parity_over_oy_s_and_never_a_type():
             config.parse({**NEUTRAL, "murmur": murmur})
     with pytest.raises(SystemExit, match=re.escape("voters = N is now [murmur] redundancy = N")):
         config.parse({**NEUTRAL, "voters": 3})
+
+
+def test_verify_is_written_only_when_the_operator_sets_it():
+    """[murmur] verify (Murmur's [cluster] verify): not in the file unless set, so a node of an oy that knows no such
+    key still reads it; "warn" or "enforce" as set; anything else refused."""
+    assert "verify" not in rendered(NEUTRAL)
+    for mode in ("warn", "enforce"):
+        m = tomllib.loads(rendered({**NEUTRAL, "murmur": {"verify": mode}}))
+        assert m["cluster"]["verify"] == mode
+    with pytest.raises(SystemExit, match="warn.*enforce"):
+        rendered({**NEUTRAL, "murmur": {"verify": "strict"}})

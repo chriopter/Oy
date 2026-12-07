@@ -304,6 +304,29 @@ sets the voters: a raise gives the next free seats as members can take them (`pr
 
 Rollback of a node: `mv murmur.toml.prev murmur.toml` and restart it.
 
+### Members show the operator's authorization (`[murmur] verify`)
+
+Murmur checks what members say: every member shows the operator authorization for its key, mesh and name in its
+certificate; Raft messages come only from the member they name; DDL from the log runs only under the leader's own rules.
+`[murmur] verify` in the config (Murmur's `[cluster] verify`) says what a failed check does: `"warn"` (Murmur's default,
+also when the config does not set it) logs one line naming the member (name, key id) and what failed, counts it and goes
+on as before; `"enforce"` refuses. The count is `verify_warnings` in `oy status --json` (`murmur status`: "mesh verify
+warnings"); the admin page's Problems shows it per node. A node that joined with oy-deploy keeps the authorization it
+joined with; a node that joined before (or founded the mesh) has none until the operator gives it one.
+
+1. Every node on a release with it (`oy-deploy update`, node by node), `verify` unset or `"warn"`. No joins meanwhile.
+2. Per node that joined before: `oy grant NODE ROLE --operator-key - --node-pub KEYID --mesh MESH --valid 90d
+   [--marker ...] --out NODE.grant` on the operator's machine (its key id, role and markers from `oy status --json`
+   there: one operator-key signature each, so one password-manager prompt for all when signed in one process), then
+   `oy-deploy grant-apply NODE NODE.grant`: applied on NODE itself (Murmur keeps it), then a restart.
+3. Once every node shows its authorization: `verify_warnings` stops rising on every node (a node restarted after all the
+   others shows 0).
+4. `[murmur] verify = "enforce"` in the config and `oy-deploy murmur NODE`, node by node (rewrites its murmur.toml and
+   restarts it). Back the same way with `"warn"`.
+
+Not covered: a member taken over can tell one other node a member list of its own making, or that it was removed, and
+so cut that node off or stop it; it cannot get a node the operator did not authorize taken by the others.
+
 ### A restart without an election (leader handoff)
 
 A hub that leads and is stopped on purpose (SIGTERM: `systemctl stop` or `restart`, `oy-deploy update` and `murmur`)

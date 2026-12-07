@@ -1319,6 +1319,23 @@ def reboot_plan(n: Node, out: list[Step] = ()) -> list[Step]:
     ]
 
 
+def grant_apply_plan(s: Settings, n: Node, text: str,
+                     around: tuple[list[Step], list[Step]] = ([], [])) -> list[Step]:
+    """The node's own operator authorization (a grant signed for its key, name and role, `oy grant`), applied on the
+    node itself (`oy grant --apply`): Murmur keeps it and shows it in its certificate from the next start, so the
+    members that check it ([murmur] verify) find it. Then a restart, as `murmur` does one."""
+    return [
+        Step("grant", f"{n.id}'s own authorization, applied on {n.id}", n, f"{mesh_cmd(n, 'grant', '--apply', '-')}\n",
+             stdin=("text", text.strip() + "\n")),
+        *around[0],
+        handoff(n),
+        Step("update", "restart", n, f"systemctl restart {n.service}\n"),
+        Step("online", "wait healthy", n, wait="online"),
+        Step("sync", "catch up", n, wait="sync"),
+        *around[1],
+    ]
+
+
 def murmur_plan(s: Settings, n: Node, removed_stopped: bool = False,
                 around: tuple[list[Step], list[Step]] = ([], [])) -> list[Step]:
     """One node's murmur.toml written again as this config renders it (Oy's tables under the operator's [murmur]: a

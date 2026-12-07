@@ -246,6 +246,17 @@ def cmd_murmur(s: config.Settings, a) -> int:
     return 0
 
 
+def cmd_grant_apply(s: config.Settings, a) -> int:
+    """A node's own authorization (FILE, signed with `oy grant` for its key, name and role) applied on that node, then
+    a restart (`steps.grant_apply_plan`): before [murmur] verify = "enforce", once per node that joined before."""
+    resolve_ssh(s)
+    n = s.node(a.node)
+    text = Path(a.file).read_text()
+    around = steps.around_restart(s, n, run.connector_stays(s, n, a.force, a.dry_run))
+    run.Runner(dry_run=a.dry_run, timeout=a.timeout).run(steps.grant_apply_plan(s, n, text, around=around))
+    return 0
+
+
 def cmd_apps(s: config.Settings, a) -> int:
     """`apps push`: every node, one after the other, gets the apps' sections and keys and reloads."""
     if not s.apps:
@@ -632,6 +643,14 @@ def parser() -> argparse.ArgumentParser:
                     help="as for update: removed members stopped after their handover do not hold it")
     common(mu)
 
+    ga = sub.add_parser("grant-apply", help="a node's own authorization (oy grant for its key, name and role) applied "
+                        "on that node, then a restart: for [murmur] verify; one node per run")
+    ga.add_argument("node", help="the node")
+    ga.add_argument("file", help="its authorization (oy grant ... --out FILE)")
+    ga.add_argument("--force", action="store_true",
+                    help="restart even as the only connector in rotation (it stays in: 502s for the restart's seconds)")
+    common(ga)
+
     ap = sub.add_parser("apps", help="the apps' sections and keys onto the nodes, then oy reload, one by one")
     ap.add_argument("action", choices=["push"])
     ap.add_argument("nodes", nargs="*", help="node ids (default: every node, in config order)")
@@ -719,7 +738,7 @@ def main(argv: list[str] | None = None) -> int:
     s = config.load(a.config)
     try:
         return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "promote": cmd_promote, "found": cmd_found,
-                "update": cmd_update, "murmur": cmd_murmur, "apps": cmd_apps, "services": cmd_services,
+                "update": cmd_update, "murmur": cmd_murmur, "grant-apply": cmd_grant_apply, "apps": cmd_apps, "services": cmd_services,
                 "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status,
                 "reboot": cmd_reboot, "cloudflare": cmd_cloudflare}[a.command](s, a)
     except run.Failed as e:

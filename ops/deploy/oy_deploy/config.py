@@ -651,9 +651,12 @@ def murmur_tables(s: Settings) -> tuple[int, str | None, dict]:
     tables = {k: dict(v) for k, v in oy.get("tables", {}).items() if isinstance(v, dict)}
     default = oy.get("tables", {}).get("default")
     default = default if isinstance(default, str) else None
-    extra = set(s.murmur) - {"redundancy", "parity"}
+    extra = set(s.murmur) - {"redundancy", "parity", "verify"}
+    if s.murmur.get("verify", "warn") not in ("warn", "enforce"):
+        raise SystemExit(f"oy-deploy: [murmur] verify {s.murmur['verify']!r}: \"warn\" or \"enforce\"")
     if extra:
-        raise SystemExit(f"oy-deploy: [murmur] {', '.join(sorted(extra))}: [murmur] sets redundancy and parity only; "
+        raise SystemExit(f"oy-deploy: [murmur] {', '.join(sorted(extra))}: [murmur] sets redundancy, parity and verify "
+                         "only; "
                          "which tables are stray or local is Oy's (its murmur.toml)")
     redundancy = s.murmur.get("redundancy", oy.get("redundancy", 3))
     if not isinstance(redundancy, int) or isinstance(redundancy, bool) or redundancy < 1:
@@ -766,6 +769,10 @@ def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
     out += [f"{k} = {toml_value(v)}" for k, v in node.items()]
     out += ["", "[cluster]", f"mesh = {toml_value(s.mesh_name)}", f"operator_keys = {toml_value(list(s.operator_keys))}",
             f"seeds = {toml_value(seeds)}", f"redundancy = {murmur_tables(s)[0]}"]
+    # Murmur's check of what members say ([cluster] verify; its default "warn"): written only when the operator sets
+    # it, so that a node of an oy before it (which knows no such key) still reads the file.
+    if "verify" in s.murmur:
+        out.append(f"verify = {toml_value(s.murmur['verify'])}")
     tables = tables_text(s)
     return "\n".join(out) + "\n" + ("\n" + tables if tables else "")
 
