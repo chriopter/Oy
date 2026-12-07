@@ -669,8 +669,9 @@ What a restore carries: every synced table (accounts, devices, names, prekeys, b
 passwords, groups, help threads, device activity, mesh diagnostics, and the services' table, secrets, state and timers)
 except the short-lived tokens (`attest_challenge`, `device_link`, `account_admit`), pending stray cleanups
 (`account_cleanup`), per-node state of the old mesh (`node_app`, `node_feature`, `stat_mesh*`, `stat_hist*`, the
-services' instances `service_instance`), the services' leases and write check (`service_claim`, `service_guard`) and
-the retired backfill table (`mesh_diag_backfill`); plus the
+services' instances `service_instance`), the day's new-account counts per address bucket (`account_ip_day`), the
+services' leases and write check (`service_claim`, `service_guard`) and the retired backfill table
+(`mesh_diag_backfill`); plus the
 node's local counters and diagnostics (`local.db`), envelopes waiting (of devices still there) with their ids, and
 photos not yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's
 SHA-256 (never `node.key` or the Raft state).
