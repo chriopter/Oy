@@ -330,6 +330,15 @@ if (document.body.classList.contains("login")) {
   const ENVS = (() => { try { const e = JSON.parse(document.body.dataset.envs || "[]"); return e.length ? e : null; } catch { return null; } })()
     || [{ name: "live", label: "Live", bots: {}, services: [] }];
   const envOf = (name) => ENVS.find((e) => e.name === name) || ENVS[0];
+  // @env-short
+  // Short names in the bar (never wrapping): the first environment "Live", a dev one "Dev", each after its label's
+  // first word when that names the product ("Yo" → "Yo Live", "Yo dev" → "Yo Dev"); any other its label.
+  const envShort = (e, first) => {
+    const word = String(e.label || "").trim().split(/\s+/)[0];
+    const brand = word && !/^(live|dev)$/i.test(word) && word !== e.name ? word + " " : "";
+    return e.short || (e.name === first ? brand + "Live" : /dev/i.test(e.name) ? brand + "Dev" : e.label);
+  };
+  // @end
   let which = ENVS[0].name, last = null, lastDone = new Set();
   try { const saved = localStorage.getItem("env"); if (ENVS.some((e) => e.name === saved)) which = saved; } catch {}
   const switchHub = (to) => {
@@ -350,8 +359,7 @@ if (document.body.classList.contains("login")) {
   // in the other accent colour, so the default is never mistaken for another.
   function showHub() {
     const env = envOf(which);
-    // Short names in the bar (never wrapping): the first environment "Live", a dev one "Dev"; the label in the title.
-    const short = (e) => e.short || (e.name === ENVS[0].name ? "Live" : /dev/i.test(e.name) ? "Dev" : e.label);
+    const short = (e) => envShort(e, ENVS[0].name);
     set("hub-word", short(env));
     $("hub-word").classList.toggle("long", short(env).length > 4);
     document.body.classList.toggle("alt-env", which !== ENVS[0].name);
@@ -2328,11 +2336,21 @@ if (document.body.classList.contains("login")) {
     const t = setTimeout(() => { liveTimers = liveTimers.filter((x) => x !== t); f(); }, ms);
     liveTimers.push(t);
   };
-  // One dot from the logo's right edge into the last bar (rects read once, then transform and opacity only).
+  // @live-from
+  // The arc's start: the first of the given rects that is drawn (a hidden element's rect is all zero, and a start at
+  // the page's corner makes the dots fall from the top instead of flying their arc).
+  const liveFrom = (rects) => rects.find((r) => r && (r.width > 0 || r.height > 0)) || null;
+  // @end
+  // One dot from the environment's right edge (the badge, or the switcher's chosen one when the badge is hidden) into
+  // the last bar (rects read once, then transform and opacity only).
   const liveFly = (bot) => {
-    const lane = $("live-lane"), bar = $("live-spark").lastElementChild, logo = $("hub-word");
+    const lane = $("live-lane"), bar = $("live-spark").lastElementChild;
     if (!bar || document.visibilityState !== "visible") return;
-    const o = lane.getBoundingClientRect(), l = logo.getBoundingClientRect(), b = bar.getBoundingClientRect();
+    const from = [$("hub-word"), document.querySelector("#env-switch button.on"), $("env-switch")].filter(Boolean);
+    const rects = from.map((e) => e.getBoundingClientRect()), l = liveFrom(rects);
+    if (!l) return;
+    const logo = from[rects.indexOf(l)];
+    const o = lane.getBoundingClientRect(), b = bar.getBoundingClientRect();
     const sx = l.right - o.left - 7, sy = l.top + l.height / 2 - o.top;
     const ex = b.left + b.width / 2 - o.left + (Math.random() - 0.5) * Math.min(3, b.width * 0.5), ey = b.top - o.top;
     // The arc: up from the logo over the rate, a little above the bars, to just over the bar; then the fall.
