@@ -631,6 +631,25 @@ impl<C: AppContent> Client<C> {
     /// identity (for `scope`, the app's network and app) and its roster. `NoSuchAccount`: no such door, or the token
     /// does not open it.
     pub fn open_door(transport: &dyn Transport, scope: &VaultScope, door: &DoorSecret) -> Result<Opened> {
+        let opened = Self::open_door_unbound(transport, scope, door)?;
+        // The door bound to this identity by its own secret (issue #20, K3a): a vault the hub made up for the door,
+        // consistent in itself under an identity of its own, carries no such binding.
+        let seed: [u8; 32] = opened.contents.identity_seed.as_slice().try_into().expect("checked when opened");
+        let bound = door.binding(&opened.user_id, &Identity::from_seed(&seed).public());
+        let note = opened.contents.doors.iter().find(|n| n.kind == door.kind && n.id == door.id());
+        if note.and_then(|n| n.binding.as_deref()) != Some(&bound[..]) {
+            return Err(Error::Protocol("door binding"));
+        }
+        Ok(opened)
+    }
+
+    /// `open_door` without the door's binding: only for a vault this device knows otherwise to be its own (a
+    /// migration's, by the vault key it drew).
+    pub(crate) fn open_door_unbound(
+        transport: &dyn Transport,
+        scope: &VaultScope,
+        door: &DoorSecret,
+    ) -> Result<Opened> {
         let token = door.token();
         let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*token))];
         let response = transport.request("GET", &wire::door_path(&door.id()), &headers, &[]).map_err(Error::Network)?;
@@ -667,13 +686,6 @@ impl<C: AppContent> Client<C> {
             != binding.identity_key.as_slice()
         {
             return Err(Error::Protocol("vault"));
-        }
-        // The door bound to this identity by its own secret (issue #20, K3a): a vault the hub made up for the door,
-        // consistent in itself under an identity of its own, carries no such binding.
-        let bound = door.binding(&state.user_id, binding.identity_key.as_slice());
-        let note = contents.doors.iter().find(|n| n.kind == door.kind && n.id == door.id());
-        if note.and_then(|n| n.binding.as_deref()) != Some(&bound[..]) {
-            return Err(Error::Protocol("door binding"));
         }
         Ok(Opened {
             user_id: state.user_id,
@@ -1080,6 +1092,17 @@ impl<C: AppContent> Client<C> {
                 .retain(|key, _| doors.iter().any(|(kind, id, _, _)| *kind == wire::DOOR_PASSKEY && hex(id) == *key));
             for note in contents.doors.iter_mut().filter(|n| change.confirm.contains(&n.kind)) {
                 note.confirmed = true;
+            }
+            // A vault of before the door bindings that still kept the recovery key: its door bound with it now, the one
+            // chance (issue #20, K3a).
+            if let Some(pool) = contents.recovery_key.as_deref().and_then(oyip::seal::backup::parse_recovery_key) {
+                let door = DoorSecret::recovery_key(&pool);
+                let id = door.id();
+                for note in
+                    contents.doors.iter_mut().filter(|n| n.kind == door.kind && n.id == id && n.binding.is_none())
+                {
+                    note.binding = Some(door.binding(&user, &identity.public()).to_vec());
+                }
             }
             // The recovery key older builds kept (kept to show it again) goes: the door's public half is all a new vault
             // key needs (issue #20, K1).

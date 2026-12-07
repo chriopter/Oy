@@ -341,6 +341,12 @@ impl<C: AppContent> Client<C> {
         Ok((contents, doors))
     }
 
+    /// For tests: the vault key of a migration not finished yet.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn migrating_vault_key_for_tests(&self) -> Option<[u8; 32]> {
+        self.state.vault_migrating.as_ref().map(|m| m.held.key)
+    }
+
     /// A migration's first vault write: the binding, the mailboxes of this device and of the doors, the roster.
     fn first_write(&mut self, migrating: &Migrating) -> Result<VaultWrite> {
         let user = user_bytes(&self.state.user_id)?;
@@ -422,13 +428,26 @@ impl<C: AppContent> Client<C> {
     fn finish_migration(&mut self, migrating: Migrating) -> Result<Migrated> {
         let user = user_bytes(&self.state.user_id)?;
         let door = DoorSecret::keychain(&migrating.keychain);
-        let opened = Self::open_door(self.transport.as_ref(), self.scope()?, &door)?;
+        // Its own vault, known by the vault key this device drew (none else has it): the door's binding is checked by
+        // comparing the contents, so a first write an older build made (no bindings, the recovery key in it) is
+        // finished too, and written again as it should be.
+        let opened = Self::open_door_unbound(self.transport.as_ref(), self.scope()?, &door)?;
         let mut held = migrating.held.clone();
         // As written: no recovery key, each door bound (a migration an older build saved had neither).
         held.contents = self.migration_written(&migrating)?.0;
-        if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
+        let unbound = |c: &Contents| {
+            let mut c = c.clone();
+            c.recovery_key = None;
+            c.doors.iter_mut().for_each(|n| n.binding = None);
+            c
+        };
+        if opened.key != held.key || unbound(&opened.contents) != unbound(&held.contents) || opened.user_id != user {
             return Err(Error::Protocol("vault"));
         }
+        // Written by an older build: out with its recovery key and in with the bindings at the next vault step.
+        let rewrite = opened.contents != held.contents;
+        // A day X the vault says (a vault under a newer key taken up): latched here from now (spec 2.6).
+        self.latch_enforced(&held.contents);
         // A vault held before under another key (one made again, taken up after an interruption too): its storage key
         // stays until the storage is written under the new one (a sibling may have written it under the old key).
         if let Some(before) = self.state.vault.as_ref().filter(|before| before.key != held.key) {
@@ -439,6 +458,8 @@ impl<C: AppContent> Client<C> {
         self.state.roster_serial = held.serial;
         self.state.vault = Some(held);
         self.state.vault_migrating = None;
+        // The write due (the vault step writes the contents held, which `vault_sync` sees as a profile write).
+        self.state.vault_profile_due |= rewrite;
         self.state.keychain_door_due = Some(migrating.keychain);
         // The backup of before goes once the keychain door is saved (`keychain_door_saved`), retried until done.
         self.state.backup_v3_due = true;

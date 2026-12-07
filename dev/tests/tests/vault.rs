@@ -570,6 +570,66 @@ fn a_cut_off_migration_keeps_no_recovery_key_and_one_saved_before_finishes() {
     assert_eq!(opened.key_for_tests(), old.vault_key_for_tests().unwrap());
 }
 
+/// A first write an older build made (the recovery key in the vault, no door bindings) that reached the hub before
+/// the start was cut off: the device knows the vault by the key it drew, finishes, and writes it again as it should be.
+#[test]
+fn a_first_write_of_an_older_build_at_the_hub_is_finished_and_written_again() {
+    struct NoDoor(Arc<dyn Transport>);
+    impl Transport for NoDoor {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match path.contains("/door/") {
+                true => Err("cut off".into()),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    /// The hub's vault as the older build wrote it, for the door fetch.
+    struct OlderWrite {
+        inner: Arc<dyn Transport>,
+        key: [u8; 32],
+        recovery: String,
+    }
+    impl Transport for OlderWrite {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            let mut response = self.inner.request(method, path, h, body)?;
+            if path.contains("/door/") && response.status == 200 {
+                let mut open: wire::DoorOpen = oyip::decode(&response.body).unwrap();
+                let state = &mut open.state;
+                let mut contents = seal::open_vault(&self.key, &state.user_id, &state.vault).unwrap();
+                contents.recovery_key = Some(self.recovery.clone());
+                contents.doors.iter_mut().for_each(|n| n.binding = None);
+                state.vault =
+                    seal::seal_vault(&self.key, &state.user_id, state.vault.serial, &contents, [5; 12]).unwrap();
+                response.body = oyip::encode(&open);
+            }
+            Ok(response)
+        }
+        fn authenticated(&self) -> bool {
+            self.inner.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let a = register(transport.clone(), "OLDEROLDER", None, &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    let mut cut = ready(Client::restore(Arc::new(NoDoor(transport.clone())), &a.saved()).unwrap(), &zk);
+    assert!(cut.migrate_to_vault(Some(&recovery)).is_err(), "cut off after the hub took the vault");
+    let key = cut.migrating_vault_key_for_tests().unwrap();
+    let older = Arc::new(OlderWrite { inner: transport.clone(), key, recovery: recovery.clone() });
+    let mut old = ready(Client::restore(older, &cut.saved()).unwrap(), &zk);
+    assert!(matches!(old.migrate_to_vault(None).unwrap(), Migrated::Made { .. }), "finished");
+    old.keychain_door_saved().unwrap();
+    old.vault_sync().unwrap();
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &door).unwrap();
+    assert_eq!(opened.key_for_tests(), old.vault_key_for_tests().unwrap());
+    assert_no_recovery_key(&mut old, &recovery);
+}
+
 /// A hub that seals a vault key of its own to a signed-in device's mailbox, with a vault under it naming another
 /// identity: the device takes neither (the contents must be the bound identity's and the account's).
 #[test]
