@@ -133,7 +133,7 @@ pub(crate) const SYNCED: [&str; 15] = [
 ];
 const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
 /// Oy's own synced tables, restored where present in the snapshot (foreign-key-safe order after `SYNCED`).
-pub(crate) const EXTRA_SYNCED: [&str; 11] = [
+pub(crate) const EXTRA_SYNCED: [&str; 15] = [
     "account_slot_gone",
     "grp_change",
     "account_vault",
@@ -145,10 +145,14 @@ pub(crate) const EXTRA_SYNCED: [&str; 11] = [
     "mesh_diag_build",
     "mesh_diag_install",
     "mesh_diag_seen",
+    "service",
+    "service_secret",
+    "service_state",
+    "service_timer",
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 13] = [
+const NOT_RESTORED: [(&str, &str); 16] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
@@ -162,6 +166,9 @@ const NOT_RESTORED: [(&str, &str); 13] = [
     ("stat_hist", "per node of the old mesh"),
     ("stat_hist_day", "per node of the old mesh"),
     ("mesh_diag_backfill", "no longer written"),
+    ("service_instance", "per node of the old mesh; each new node links its own"),
+    ("service_claim", "short-lived leases"),
+    ("service_guard", "always empty, a write's check"),
 ];
 
 fn columns(db: &Connection, schema: &str, table: &str) -> rusqlite::Result<Vec<String>> {
