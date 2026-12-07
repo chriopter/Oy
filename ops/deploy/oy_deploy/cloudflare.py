@@ -63,6 +63,20 @@ def norm(rule: dict) -> dict:
     return {k: v for k, v in rule.items() if not (k in ("path", "originRequest") and not v)}
 
 
+def same_rules(a: list[dict], b: list[dict]) -> bool:
+    """The same ingress rules in an order that matches the same way: a rule is matched by its exact hostname, so only
+    the order among one hostname's rules (its paths) and the catch-all last count; a wildcard hostname makes every
+    rule's place count."""
+    if any("*" in (r.get("hostname") or "") for r in a + b):
+        return a == b
+    def by_host(rules):
+        out: dict = {}
+        for r in rules:
+            out.setdefault(r.get("hostname"), []).append(r)
+        return out
+    return by_host(a) == by_host(b) and (a[-1:] == b[-1:])
+
+
 def hosts(app: dict) -> set[str]:
     """The hostnames an Access app covers (any path of them)."""
     domains = [app.get("domain")] + list(app.get("self_hosted_domains") or [])
@@ -166,7 +180,7 @@ class Client:
         by = {(r.get("hostname"), r.get("path", "")): r for r in rules if r.get("hostname")}
         catch_all = next((r for r in rules if not r.get("hostname")), {"service": "http_status:404"})
         want = [r.rule(by.get((r.hostname, r.path))) for r in self.cf.routes] + [catch_all]
-        if want == rules:
+        if same_rules(want, rules):
             self.log(f"tunnel {self.cf.tunnel}: {len(self.cf.routes)} routes as configured")
             return 0
         known = {(r["hostname"], r.get("path", "")) for r in want if r.get("hostname")}
@@ -175,7 +189,7 @@ class Client:
                     f"~{r['hostname']}{r.get('path', '')}" for r in want[:-1]
                     if by.get((r["hostname"], r.get("path", ""))) != r]
         self.write("PUT", path, {"config": {**config, "ingress": want}},
-                   f"tunnel {self.cf.tunnel}: routes " + (" ".join(changes) or "reordered"))
+                   f"tunnel {self.cf.tunnel}: routes " + (" ".join(changes) or "in another order"))
         return 1
 
     # --- DNS ---
@@ -213,6 +227,27 @@ class Client:
                               "session_duration": self.cf.session,
                               "include": [{"email": {"email": e}} for e in self.cf.emails]}]}
 
+    def policy_as_configured(self, p: dict) -> bool:
+        emails = sorted((i.get("email") or {}).get("email", "") for i in p.get("include") or [])
+        return (p.get("decision") == "allow" and emails == sorted(self.cf.emails) and not p.get("exclude")
+                and not p.get("require") and p.get("session_duration") in (None, "", self.cf.session))
+
+    def put_back(self, app: dict, host: str) -> dict:
+        """An app that is there, made the configured one: its own settings kept (name, identity providers, cookies,
+        ...: a PUT replaces the whole app), only the hostname, the session's length and the policy set. Its one policy
+        is kept by reference when it is the configured one (a reusable policy is the account's: never changed here);
+        else the configured policy, the app's own."""
+        body = {k: v for k, v in app.items()
+                if k not in ("id", "uid", "aud", "created_at", "updated_at", "policies", "self_hosted_domains")}
+        body.update(domain=host, type="self_hosted", session_duration=self.cf.session,
+                    destinations=[{"type": "public", "uri": host}])
+        policies = app.get("policies") or []
+        if len(policies) == 1 and policies[0].get("id") and self.policy_as_configured(policies[0]):
+            body["policies"] = [{"id": policies[0]["id"], "precedence": 1}]
+        else:
+            body["policies"] = self.access_app(host)["policies"]
+        return body
+
     def as_configured(self, app: dict, host: str) -> bool:
         """The app protects all of `host` with exactly the configured policy: one destination, the whole hostname,
         nothing else in it (an override that makes a path public is not), the session's length (the app's and the
@@ -223,10 +258,7 @@ class Client:
         policies = app.get("policies") or []
         if app.get("session_duration") != self.cf.session or len(policies) != 1:
             return False
-        p = policies[0]
-        emails = sorted((i.get("email") or {}).get("email", "") for i in p.get("include") or [])
-        return (p.get("decision") == "allow" and emails == sorted(self.cf.emails) and not p.get("exclude")
-                and not p.get("require") and p.get("session_duration") in (None, "", self.cf.session))
+        return self.policy_as_configured(policies[0])
 
     def access(self) -> int:
         changed = 0
@@ -246,8 +278,8 @@ class Client:
                 self.write("POST", apps_path, want, f"{host}: Access app ({self.cf.policy}, {self.cf.session})")
                 changed += 1
             elif not self.as_configured(apps[0], host):
-                self.write("PUT", f"{apps_path}/{apps[0]['id']}", want,
-                           f"{host}: Access app ({self.cf.policy}, {self.cf.session})")
+                self.write("PUT", f"{apps_path}/{apps[0]['id']}", self.put_back(apps[0], host),
+                           f"{host}: Access app {apps[0].get('name')!r} ({self.cf.policy}, {self.cf.session})")
                 changed += 1
             else:
                 self.log(f"{host}: Access app as configured")

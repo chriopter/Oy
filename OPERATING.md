@@ -127,11 +127,15 @@ exchanged for a token of an hour at each use (nothing that expires is kept); `ta
 own). Without it `remove` leaves the device and says so. All of them are read into memory when needed and go to their
 API only; never in a repo.
 
-Never taken over: a DNS name that holds another record (an `A`, say) or a `CNAME` to anything but this tunnel, and an
-Access app that covers more than its hostname (other domains or destinations), or a path's own app beside the one for
-all of it (a public path); the run stops there and names it. An app that is there is made exactly the configured one:
-the whole hostname, one allow policy, the session's length (the policy's too). A protected hostname gets its Access app
-before its route and DNS (a failure there stops the rest). A leaving node's
+Never taken over: a DNS name without the tunnel's `CNAME` that holds another record (an `A`, say; an apex's `MX` and
+`TXT` beside the `CNAME` are left as they are), a `CNAME` to anything but this tunnel, an Access app that covers more
+than its hostname (other domains or destinations), or a path's own app beside the one for all of it (a public path);
+the run stops there and names it. An app that is there is made exactly the configured one: the whole hostname, one
+allow policy, the session's length (the policy's too); its own settings (name, identity providers, cookies) stay, and
+its policy, when it is the configured one, stays by reference (a reusable policy is the account's: never changed
+here). Routes count as the same in another order between hostnames (each rule matches its own hostname): only the
+order of one hostname's paths, and with a wildcard hostname every place, counts. A protected hostname gets its Access
+app before its route and DNS (a failure there stops the rest). A leaving node's
 connector is cleaned up by its id only, read from the node's journal before it stops; without it, a connector still
 connected from the node's addresses is left for the operator (it may be another node's behind the same address).
 `remove` deletes the server only once that is done, so a re-run can still find it.
