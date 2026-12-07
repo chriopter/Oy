@@ -1,6 +1,7 @@
 """The plans: lists of idempotent shell snippets, each run on one node over SSH.
 
-A step's stdin is ("text", str), ("file", path), ("tar", dir), ("secret", name) or ("value", name): a secret comes from the
+A step's stdin is ("text", str), ("file", path), ("tar", dir), ("url", (url, sha256)), ("secret", name) or ("value", name):
+a download is checked against its SHA-256 before it goes anywhere; a secret comes from the
 operator (never written to disk), a value from an earlier step's captured output; ("lines", [(kind, name), ...])
 is several of those, one per line. Nothing secret is ever part of a command line.
 """
@@ -29,6 +30,7 @@ from .config import (
     SERVICE_UNIT,
     TABLES_START,
     App,
+    Executor,
     Node,
     Settings,
     admin_socket,
@@ -213,7 +215,8 @@ def service_files(s: Settings, n: Node) -> list[Step]:
     dest, releases = SERVICE_CHECKOUT, SERVICE_CHECKOUT + ".d"
     release = f"{releases}/{svc.head}"
     group = n.run_as or "yo"
-    out = [
+    out = executor_files(svc.executor, n) if svc.executor else []
+    out += [
         Step("node", "services release", n,
              f"install -d -m 0755 -o root -g root {q(releases)}\n"
              f"if [ ! -d {q(release)} ]; then\n"
@@ -274,6 +277,34 @@ def service_files(s: Settings, n: Node) -> list[Step]:
                     f"done\n"
                     f"systemctl daemon-reload\n"))
     return out
+
+
+def executor_files(e: Executor, n: Node) -> list[Step]:
+    """[services.executor]: the pinned release, downloaded and checked by oy-deploy, uploaded beside where it goes, its
+    SHA-256 checked again on the node, then renamed into `PATH.d/VERSION-SHA` (root's, never written again in place)
+    and `PATH` switched to it in one rename. This one and the one before stay (a plain file at `PATH` from before is
+    kept as `before`); every other goes. Before the pins name it."""
+    dest, releases, file = e.path, e.path + ".d", e.installed
+    new = file + ".new"
+    return [Step("node", "services executor (checksum checked on the node)", n,
+                 f"install -d -m 0755 -o root -g root {q(releases)}\n"
+                 f"rm -f {q(new)}\n"
+                 f"install -m 0755 -o root -g root /dev/stdin {q(new)}\n"
+                 f'echo "{e.sha256}  {new}" | sha256sum -c --quiet - || '
+                 f'{{ rm -f {q(new)}; echo "refused: checksum" >&2; exit 1; }}\n'
+                 f"mv -f {q(new)} {q(file)}\n"
+                 f"if [ -e {q(dest)} ] && [ ! -L {q(dest)} ]; then\n"
+                 f"  mv -f {q(dest)} {q(releases + '/before')}\n"
+                 f"  prev={q(releases + '/before')}\n"
+                 f"else\n"
+                 f"  prev=$(readlink {q(dest)} || true)\n"
+                 f"fi\n"
+                 f"ln -sfn {q(file)} {q(dest + '.next')}\n"
+                 f"mv -Tf {q(dest + '.next')} {q(dest)}\n"
+                 f"for f in {q(releases)}/*; do\n"
+                 f"  [ \"$f\" = {q(file)} ] || [ \"$f\" = \"$prev\" ] || rm -f \"$f\"\n"
+                 f"done\n",
+                 stdin=("url", (e.source, e.sha256)))]
 
 
 def units_rule(user: str) -> str:

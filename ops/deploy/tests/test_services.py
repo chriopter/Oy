@@ -1,5 +1,6 @@
 """oy-deploy and services (protocol/SPEC.md §4.5): [services] validation, checkout copy, COMMIT, pins and hub.toml."""
 
+import hashlib
 import io
 import subprocess
 import tarfile
@@ -297,3 +298,140 @@ def test_the_units_rule_names_units_and_verbs_and_nothing_else():
     rule = steps.units_rule("yo")
     assert 'subject.user == "yo"' in rule and "var units = [$list];" in rule
     assert '["start", "stop", "restart"]' in rule and 'indexOf("oy-svc-")' not in rule
+
+
+# --- [services.executor]: a pinned release of the services' main program --------------------------------------
+
+FAKE_BODY = b"#!/bin/sh\necho fake executor\n"
+FAKE_SHA = hashlib.sha256(FAKE_BODY).hexdigest()
+EXECUTOR = f"""[services.executor]
+url = "https://example.invalid/releases/download/{{version}}/executor"
+version = "v0.1.0"
+sha256 = "{FAKE_SHA}"
+path = "/opt/yo/yo-services"
+"""
+
+
+def test_an_executor_is_pinned_by_version_and_sha256_and_the_pins_name_its_release(tmp_path, monkeypatch, capsys):
+    cfg, _ = setup_services(tmp_path, monkeypatch, SERVICES + EXECUTOR)
+    s = config.load(cfg)
+    e = s.services.executor
+    assert e.source == "https://example.invalid/releases/download/v0.1.0/executor"
+    assert e.installed == f"/opt/yo/yo-services.d/v0.1.0-{FAKE_SHA[:12]}"
+    pins = tomllib.loads(s.services.text())
+    assert pins["process"]["main"]["program"] == e.installed, "another release is another start: Oy restarts it"
+    assert pins["process"]["script"]["program"] == "/usr/bin/python3"
+    assert s.services.processes["main"]["program"] == "/opt/yo/yo-services", "the operator's config stays as it is"
+
+    plan = steps.service_files(s, s.nodes[0])
+    titles = [st.title for st in plan]
+    assert titles[0] == "services executor (checksum checked on the node)" and titles.index("service pins") > 0
+    step = plan[0]
+    assert step.stdin == ("url", (e.source, FAKE_SHA))
+    assert f'echo "{FAKE_SHA}  {e.installed}.new" | sha256sum -c --quiet -' in step.script
+    assert subprocess.run(["bash", "-n", "-c", step.script]).returncode == 0
+
+    assert cli.main(["--config", cfg, "add", "--from", "hub-1", "--ssh", "root@192.0.2.30",
+                     "--id", "hub-3", "--zone", "asia", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "# [node] services executor (checksum checked on the node) -- hub-3" in out
+    assert f"# stdin: {e.source} (downloaded here, sha256 {FAKE_SHA} checked)" in out
+
+
+@pytest.mark.parametrize("change,match", [
+    (f'sha256 = "{FAKE_SHA}"', 'sha256 = "abc"'),
+    (f'sha256 = "{FAKE_SHA}"', f'sha256 = "{FAKE_SHA.upper()}"'),
+    ('url = "https://', 'url = "http://'),
+    ('version = "v0.1.0"', 'version = "../v1"'),
+    ('path = "/opt/yo/yo-services"', 'path = "opt/yo/yo-services"'),
+    ('path = "/opt/yo/yo-services"', 'path = "/opt/yo/../yo-services"'),
+    ('path = "/opt/yo/yo-services"', 'path = "/opt/oy-services/x"'),
+    ('path = "/opt/yo/yo-services"', 'path = "/opt/yo/other"'),
+    ('path = "/opt/yo/yo-services"', 'path = "/opt/yo/yo-services"\nchecksum = "x"'),
+])
+def test_rejects_an_executor_that_is_not_well_pinned(tmp_path, monkeypatch, change, match):
+    section = SERVICES + EXECUTOR
+    assert change in section
+    cfg, _ = setup_services(tmp_path, monkeypatch, section.replace(change, match))
+    with pytest.raises(SystemExit, match=r"\[services.executor\]"):
+        config.load(cfg)
+
+
+def test_without_an_executor_nothing_is_downloaded(tmp_path, monkeypatch):
+    cfg, _ = setup_services(tmp_path, monkeypatch)
+    s = config.load(cfg)
+    assert s.services.executor is None
+    assert all(not (st.stdin and st.stdin[0] == "url") for st in steps.service_files(s, s.nodes[0]))
+    assert tomllib.loads(s.services.text())["process"]["main"]["program"] == "/opt/yo/yo-services"
+
+
+def test_an_executor_release_switches_in_one_rename_and_a_bad_one_changes_nothing(tmp_path, monkeypatch):
+    """The node's script for real, under a temporary root: over a plain file from before, then three releases."""
+    cfg, _ = setup_services(tmp_path, monkeypatch, SERVICES + EXECUTOR)
+    s = config.load(cfg)
+    root = tmp_path / "root"
+    (root / "opt" / "yo").mkdir(parents=True)
+    link = root / "opt" / "yo" / "yo-services"
+    releases = root / "opt" / "yo" / "yo-services.d"
+    link.write_bytes(b"from before\n")
+    n = config.Node(id="hub-1", zone="eu", ssh="local", etc=str(root / "etc"), data=str(root / "data"))
+    e = s.services.executor
+
+    def deploy(version: str, body: bytes, sha256: str = "") -> subprocess.CompletedProcess:
+        e.version, e.sha256 = version, sha256 or hashlib.sha256(body).hexdigest()
+        script = steps.executor_files(e, n)[0].script.replace("/opt/", f"{root}/opt/").replace("-o root -g root ", "")
+        return subprocess.run(["bash", "-c", "set -eu\n" + script], input=body, capture_output=True)
+
+    deploy("v1", b"one\n")
+    assert sorted(p.name.split("-")[0] for p in releases.iterdir()) == ["before", "v1"], "the plain file is kept"
+    deploy("v2", b"two\n")
+    assert deploy("v3", b"three\n").returncode == 0
+    assert link.is_symlink() and link.read_bytes() == b"three\n"
+    assert link.resolve().name == "v3-" + hashlib.sha256(b"three\n").hexdigest()[:12]
+    assert link.resolve().stat().st_mode & 0o777 == 0o755
+    assert sorted(p.name.split("-")[0] for p in releases.iterdir()) == ["v2", "v3"], "this one and the one before"
+
+    # A body that is not the pinned one: refused on the node, nothing switched, nothing left behind.
+    r = deploy("v4", b"something else\n", "0" * 64)
+    assert r.returncode != 0 and b"refused: checksum" in r.stderr
+    assert link.read_bytes() == b"three\n"
+    assert sorted(p.name.split("-")[0] for p in releases.iterdir()) == ["v2", "v3"]
+
+
+def test_services_push_dry_run_goes_node_by_node(tmp_path, monkeypatch, capsys):
+    cfg, _ = setup_services(tmp_path, monkeypatch, SERVICES + EXECUTOR)
+    assert cli.main(["--config", cfg, "services", "push", "--plain", "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    first, second = out.index("services executor (checksum checked on the node) -- hub-1"), out.index("-- hub-2")
+    assert first < second and out.count("# [node] service pins --") == 2
+    assert out.count("(downloaded here, sha256") == 2 and "hub.toml" not in out
+    plain, _ = setup_services(tmp_path / "plain", monkeypatch, "")
+    with pytest.raises(SystemExit, match="no \\[services\\]"):
+        cli.main(["--config", plain, "services", "push", "--plain", "--dry-run"])
+
+
+def test_a_download_goes_only_with_its_sha256_and_once_per_run(monkeypatch):
+    calls = []
+
+    class Body(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(url, timeout):
+        calls.append(url)
+        return Body(FAKE_BODY)
+
+    monkeypatch.setattr(run.urllib.request, "urlopen", urlopen)
+    r = run.Runner(out=lambda _: None)
+    n = config.Node(id="hub-1", zone="eu", ssh="local", etc="/x", data="/y")
+    step = steps.Step("node", "x", n, "true\n", stdin=("url", ("https://example.invalid/e", FAKE_SHA)))
+    assert r.stdin(step) == FAKE_BODY and r.stdin(step) == FAKE_BODY
+    assert calls == ["https://example.invalid/e"], "one download for every node of a run"
+    bad = steps.Step("node", "x", n, "true\n", stdin=("url", ("https://example.invalid/f", "0" * 64)))
+    with pytest.raises(run.Failed, match="the config pins"):
+        r.stdin(bad)
+    with pytest.raises(run.Failed, match="https only"):
+        run.download("http://example.invalid/e", FAKE_SHA)

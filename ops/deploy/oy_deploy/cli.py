@@ -1,4 +1,4 @@
-"""oy-deploy add | remove | rotate | found | update | reboot | apps | admin | backup | restore | cloudflare | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
+"""oy-deploy add | remove | rotate | found | update | reboot | apps | services | admin | backup | restore | cloudflare | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
 
 from __future__ import annotations
 
@@ -254,6 +254,18 @@ def cmd_apps(s: config.Settings, a) -> int:
     runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
     for n in nodes:  # rolling: the next node only once this one reloaded and answers
         runner.run(steps.apps_plan(s, n))
+    return 0
+
+
+def cmd_services(s: config.Settings, a) -> int:
+    """`services push`: every node, one after the other, gets [services] again: the executor release, the checkout's
+    commit, the pins file and the runner's unit. Oy reads the pins again while it runs."""
+    if not s.services:
+        raise SystemExit("oy-deploy services: no [services] in the config")
+    nodes = targets(s, a) if (a.all or a.nodes) else list(s.nodes)
+    runner = run.Runner(dry_run=a.dry_run, timeout=a.timeout)
+    for n in nodes:
+        runner.run(steps.service_files(s, n))
     return 0
 
 
@@ -626,6 +638,13 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--all", action="store_true", help="every node in the config")
     common(ap)
 
+    sv = sub.add_parser("services", help="[services] onto the nodes again (executor, checkout, pins, the runner's unit), "
+                        "one by one")
+    sv.add_argument("action", choices=["push"])
+    sv.add_argument("nodes", nargs="*", help="node ids (default: every node, in config order)")
+    sv.add_argument("--all", action="store_true", help="every node in the config")
+    common(sv)
+
     ad = sub.add_parser("admin", help="the admin page on a node, its environments this config's service and each --with "
                         "service (needs /etc/yo/admin.env there)")
     ad.add_argument("nodes", nargs="+", help="node ids")
@@ -700,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
     s = config.load(a.config)
     try:
         return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "promote": cmd_promote, "found": cmd_found,
-                "update": cmd_update, "murmur": cmd_murmur, "apps": cmd_apps,
+                "update": cmd_update, "murmur": cmd_murmur, "apps": cmd_apps, "services": cmd_services,
                 "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status,
                 "reboot": cmd_reboot, "cloudflare": cmd_cloudflare}[a.command](s, a)
     except run.Failed as e:

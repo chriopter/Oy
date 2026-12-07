@@ -76,6 +76,51 @@ SERVICE_COMMIT = re.compile(r"^[0-9a-fA-F]{7,}\Z")
 SERVICE_DIR = re.compile(r"^[a-z0-9_-]+(/[a-z0-9_-]+)*\Z")
 PROCESS_NAME = re.compile(r"^[a-z0-9-]{1,16}\Z")
 PROCESS_KEYS = frozenset({"program", "argv", "env", "listen"})
+EXECUTOR_KEYS = frozenset({"url", "version", "sha256", "path"})
+EXECUTOR_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}\Z")
+SHA256 = re.compile(r"^[0-9a-f]{64}\Z")
+
+
+@dataclass
+class Executor:
+    """[services.executor]: a program the services start, from a release, pinned by version and SHA-256. oy-deploy
+    downloads it from `url` (`{version}` put in), checks it here and again on the node, and installs it at
+    `path.d/VERSION-SHA` with `path` a link to it; the pins name that file, so a new release restarts the services
+    (Oy restarts a service whose start changed)."""
+    url: str
+    version: str
+    sha256: str
+    path: str
+
+    @property
+    def source(self) -> str:
+        return self.url.replace("{version}", self.version)
+
+    @property
+    def installed(self) -> str:
+        return f"{self.path}.d/{self.version}-{self.sha256[:12]}"
+
+
+def parse_executor(raw: object) -> Executor:
+    where = "oy-deploy: [services.executor]"
+    if not isinstance(raw, dict):
+        raise SystemExit(f"{where} must be a table")
+    extra = set(raw) - EXECUTOR_KEYS
+    if extra:
+        raise SystemExit(f"{where}: unknown keys {', '.join(sorted(extra))}")
+    url, version, sha256, path = (raw.get(k) for k in ("url", "version", "sha256", "path"))
+    if not isinstance(version, str) or not EXECUTOR_VERSION.match(version):
+        raise SystemExit(f"{where} version: the release's tag (letters, digits, . _ + -)")
+    if not isinstance(url, str) or not url.startswith("https://") or any(c in url for c in " \t\r\n\"'\\"):
+        raise SystemExit(f"{where} url: https://…, {{version}} put in")
+    if not isinstance(sha256, str) or not SHA256.match(sha256):
+        raise SystemExit(f"{where} sha256: 64 hex digits (lower case)")
+    if (not isinstance(path, str) or not path.startswith("/") or path.endswith("/") or "//" in path
+            or any(part in (".", "..") for part in path.split("/")) or not re.match(r"^[A-Za-z0-9/._-]+\Z", path)):
+        raise SystemExit(f"{where} path: an absolute path, where it is installed (a link)")
+    if path.startswith(SERVICE_CHECKOUT + "/") or path == SERVICE_CHECKOUT:
+        raise SystemExit(f"{where} path: outside the checkout")
+    return Executor(url=url, version=version, sha256=sha256, path=path)
 
 
 def git_head(checkout: str | Path) -> str:
@@ -114,6 +159,7 @@ class Services:
     services: dict[str, str]
     processes: dict[str, dict]
     head: str = ""
+    executor: Executor | None = None
 
     def check(self) -> None:
         checkout = Path(self.checkout).expanduser()
@@ -149,6 +195,9 @@ class Services:
                 raise SystemExit(f"{where} env: a table of strings")
             if not isinstance(body.get("listen", False), bool) or (proc == "main" and body.get("listen")):
                 raise SystemExit(f"{where} listen: true or false, never main")
+        if self.executor and not any(p.get("program") == self.executor.path for p in self.processes.values()):
+            raise SystemExit(f"oy-deploy: [services.executor] path {self.executor.path}: no [services.process.*] "
+                             "program names it")
 
     def text(self) -> str:
         """The pins file every node gets: what Oy and the runner read."""
@@ -158,6 +207,9 @@ class Services:
                  f"commit = {toml_value(self.head)}",
                  f"services = {toml_value(self.services)}"]
         for proc, body in self.processes.items():
+            if self.executor and body.get("program") == self.executor.path:
+                # The release's own file: another release is another start, and Oy restarts the service.
+                body = {**body, "program": self.executor.installed}
             lines += ["", f"[process.{proc}]"] + [f"{k} = {toml_value(v)}" for k, v in body.items()]
         return "\n".join(lines) + "\n"
 
@@ -165,7 +217,7 @@ class Services:
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "app", "services", "process"}
+    extra = set(raw) - {"checkout", "app", "services", "process", "executor"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
@@ -180,7 +232,8 @@ def parse_services(raw: object) -> Services:
     processes = raw.get("process")
     if not isinstance(processes, dict):
         raise SystemExit("oy-deploy: [services.process.*]: how every service starts, one of them main")
-    svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes))
+    executor = parse_executor(raw["executor"]) if "executor" in raw else None
+    svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor)
     svc.check()
     return svc
 

@@ -370,7 +370,23 @@ listen = true
 program = "/opt/yo/yo-services"
 argv = ["{checkout}/{dir}"]
 env = { YO_BIN = "/opt/yo/yo", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
+[services.executor]                  # Yo's executor, a release of the services repository, pinned
+url = "https://github.com/YoAgain/yo-services/releases/download/{version}/yo-services-linux-x86_64"
+version = "v0.1.0"
+sha256 = "…"                         # the release's yo-services-linux-x86_64.sha256
+path = "/opt/yo/yo-services"
 ```
+
+`[services.executor]` is optional: without it the program at `path` is the node's own. With it oy-deploy downloads
+the release (`{version}` put in), refuses it unless its SHA-256 is the pinned one, uploads it, checks it again on the
+node, and installs it as `PATH.d/VERSION-SHA` (root's) with `PATH` a link switched to it in one rename (the one
+before is kept). The pins file names that file itself, not the link: another release is another start, and Oy
+restarts each service with it.
+
+`oy-deploy services push [NODE ...] [--dry-run]`: `[services]` onto every node again, one after the other (the
+executor release, the checkout's `HEAD`, the pins file, the runner's unit), for a new release or commit; a new node
+gets them with `add`. It writes neither `hub.toml` (its service keys) nor Oy's unit (`SupplementaryGroups=oy-svc`):
+those come with `add`, `found` or `restore` with `[services]`.
 
 The checkout's `HEAD` goes as `git archive`, nothing of the working tree, as a release `/opt/oy-services.d/COMMIT` with
 its `COMMIT` file, then `/opt/oy-services` switched to it in one rename (the release before is kept). The pins file
