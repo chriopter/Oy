@@ -15,9 +15,11 @@ RAW = {
     "account": "acc123", "zone": "example.org", "tunnel": "example",
     "token_command": ["false"],
     "access": {"emails": ["owner@example.org"], "session": "24h"},
-    "routes": [
+    "routes": [  # as the recorded tunnel has them (fixtures/api.json, real shapes), in another order
         {"hostname": "hub.example.org", "port": 8080, "keepalive": 86400},
-        {"hostname": "example.org", "path": WELL_KNOWN, "port": 8080},
+        {"hostname": "example.org", "path": WELL_KNOWN, "port": 8080, "keepalive": 86400},
+        {"hostname": "dev.example.org", "port": 8090, "keepalive": 86400},
+        {"hostname": "api.example.org", "port": 8095, "keepalive": 86400},
         {"hostname": "a.example.org", "port": 8081, "access": True},
     ],
 }
@@ -31,7 +33,7 @@ def client(dry_run=False):
 def test_a_fresh_account_gets_access_first_then_routes_and_dns(monkeypatch):
     fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-empty")
     c, _ = client()
-    assert c.sync() == 5
+    assert c.sync() == 7
     puts = [(m, u.removeprefix(API), b) for m, u, b in fake.writes()]
     assert puts[0][:2] == ("POST", "/accounts/acc123/access/apps")
     app = puts[0][2]
@@ -40,10 +42,14 @@ def test_a_fresh_account_gets_access_first_then_routes_and_dns(monkeypatch):
                                 "include": [{"email": {"email": "owner@example.org"}}]}]
     assert puts[1] == ("PUT", "/accounts/acc123/cfd_tunnel/tun-1111/configurations", {"config": {"ingress": [
         {"hostname": "hub.example.org", "service": "http://127.0.0.1:8080", "originRequest": {"keepAliveTimeout": 86400}},
-        {"hostname": "example.org", "path": WELL_KNOWN, "service": "http://127.0.0.1:8080"},
+        {"hostname": "example.org", "path": WELL_KNOWN, "service": "http://127.0.0.1:8080",
+         "originRequest": {"keepAliveTimeout": 86400}},
+        {"hostname": "dev.example.org", "service": "http://127.0.0.1:8090", "originRequest": {"keepAliveTimeout": 86400}},
+        {"hostname": "api.example.org", "service": "http://127.0.0.1:8095", "originRequest": {"keepAliveTimeout": 86400}},
         {"hostname": "a.example.org", "service": "http://127.0.0.1:8081"},
         {"service": "http_status:404"}]}})
-    assert [b["name"] for m, u, b in puts[2:]] == ["hub.example.org", "example.org", "a.example.org"]
+    assert [b["name"] for m, u, b in puts[2:]] == ["hub.example.org", "example.org", "dev.example.org", "api.example.org",
+                                                   "a.example.org"]
     assert all(b["content"] == "tun-1111.cfargotunnel.com" and b["proxied"] for m, u, b in puts[2:])
     assert fake.tokens == {"FAKE-token"}
 
@@ -59,24 +65,58 @@ def test_no_route_before_its_access_app(monkeypatch):
 def test_the_dry_run_reads_and_prints_the_writes_only(monkeypatch):
     fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-empty")
     c, lines = client(dry_run=True)
-    assert c.sync() == 5
+    assert c.sync() == 7
     assert fake.writes() == []
     assert "\n".join(lines) + "\n" == SNAPSHOT.read_text()
 
 
 def test_as_configured_nothing_is_written(monkeypatch):
+    """The recorded account (real shapes): its rules in another order than the config's (each hostname its own, so
+    the same), the apex's MX and TXT beside its CNAME, a reusable policy: nothing to write."""
     fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-done")
     c, lines = client()
     assert c.sync() == 0 and fake.writes() == []
-    assert "tunnel example: 3 routes as configured" in lines and "a.example.org: Access app as configured" in lines
+    assert lines == ["a.example.org: Access app as configured", "tunnel example: 5 routes as configured",
+                     "DNS: 5 hostnames to the tunnel"]
+
+
+def test_rules_of_one_hostname_keep_their_order_and_a_wildcard_every_place():
+    one, two = {"hostname": "x.example.org", "path": "^/a", "service": "s"}, {"hostname": "x.example.org", "service": "s"}
+    other, last = {"hostname": "y.example.org", "service": "s"}, {"service": "http_status:404"}
+    assert cloudflare.same_rules([one, two, other, last], [other, one, two, last])
+    assert not cloudflare.same_rules([one, two, other, last], [two, one, other, last])
+    wild = {"hostname": "*.example.org", "service": "s"}
+    assert not cloudflare.same_rules([wild, other, last], [other, wild, last])
+    assert not cloudflare.same_rules([other, last], [last, other])
+
+
+def test_the_recorded_drift_access_is_put_back_keeping_the_apps_own_settings(monkeypatch):
+    """Recorded: the app's sessions 730h, not the configured 24h. The PUT (a whole replacement) keeps the app's name,
+    identity providers and cookie settings, and its reusable policy by reference (the account's: never changed)."""
+    fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-done", "cloudflare-drift", **{
+        f"PUT {API}/accounts/acc123/access/apps/app-1": {"success": True, "result": {}}})
+    c, lines = client()
+    assert c.access() == 1
+    (m, u, body), = fake.writes()
+    assert (m, u) == ("PUT", f"{API}/accounts/acc123/access/apps/app-1")
+    assert body["session_duration"] == "24h" and body["name"] == "a" and body["allowed_idps"] == ["FAKE-idp-1"]
+    assert body["auto_redirect_to_identity"] is True and body["destinations"] == [{"type": "public", "uri": "a.example.org"}]
+    assert body["policies"] == [{"id": "pol-1", "precedence": 1}]
+    assert not {"id", "uid", "aud", "created_at", "updated_at", "self_hosted_domains"} & set(body)
 
 
 def test_a_changed_route_keeps_cloudflares_own_settings_and_the_catch_all(monkeypatch):
     raw = dict(RAW, routes=[dict(RAW["routes"][0], keepalive=600), *RAW["routes"][1:],
-                            {"hostname": "dev.example.org", "port": 8090}])
+                            {"hostname": "new.example.org", "port": 8096}])
+    config_url = f"GET {API}/accounts/acc123/cfd_tunnel/tun-1111/configurations"
+    recorded = fake_api.RECORDED["cloudflare-done"][config_url]
+    rules = [dict(r, originRequest={**r.get("originRequest", {}), "connectTimeout": 10})
+             if r.get("hostname") == "hub.example.org" else r for r in recorded["result"]["config"]["ingress"]]
     fake = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-done", **{
+        config_url: {**recorded, "result": {**recorded["result"], "config": {**recorded["result"]["config"],
+                                                                            "ingress": rules}}},
         f"PUT {API}/accounts/acc123/cfd_tunnel/tun-1111/configurations": {"success": True, "result": {}},
-        f"GET {API}/zones/zone123/dns_records?name=dev.example.org": {"success": True, "result": []},
+        f"GET {API}/zones/zone123/dns_records?name=new.example.org": {"success": True, "result": []},
         f"POST {API}/zones/zone123/dns_records": {"success": True, "result": {}}})
     lines = []
     c = cloudflare.Client(cloudflare.parse_cloudflare(raw), log=lines.append, token="t")
@@ -84,10 +124,10 @@ def test_a_changed_route_keeps_cloudflares_own_settings_and_the_catch_all(monkey
     (_, _, body), dns = fake.writes()
     ingress = body["config"]["ingress"]
     assert ingress[0]["originRequest"] == {"keepAliveTimeout": 600, "connectTimeout": 10}
-    assert ingress[3] == {"hostname": "dev.example.org", "service": "http://127.0.0.1:8090"}
+    assert ingress[5] == {"hostname": "new.example.org", "service": "http://127.0.0.1:8096"}
     assert ingress[-1] == {"service": "http_status:404"} and body["config"]["warp-routing"] == {"enabled": False}
-    assert "tunnel example: routes ~hub.example.org +dev.example.org" in lines
-    assert dns[2]["name"] == "dev.example.org"
+    assert "tunnel example: routes ~hub.example.org +new.example.org" in lines
+    assert dns[2]["name"] == "new.example.org"
 
 
 def test_a_route_gone_from_the_config_goes(monkeypatch):
@@ -96,7 +136,8 @@ def test_a_route_gone_from_the_config_goes(monkeypatch):
         f"PUT {API}/accounts/acc123/cfd_tunnel/tun-1111/configurations": {"success": True, "result": {}}})
     lines = []
     cloudflare.Client(cloudflare.parse_cloudflare(raw), log=lines.append, token="t").routes()
-    assert [r.get("hostname") for r in fake.writes()[0][2]["config"]["ingress"]] == ["hub.example.org", "a.example.org", None]
+    assert [r.get("hostname") for r in fake.writes()[0][2]["config"]["ingress"]] == [
+        "hub.example.org", "dev.example.org", "api.example.org", "a.example.org", None]
     assert lines == ["tunnel example: routes -example.org" + WELL_KNOWN]
 
 

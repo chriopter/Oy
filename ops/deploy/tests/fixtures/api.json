@@ -14,38 +14,151 @@
      "arch": "linux_amd64",
      "conns": [
       {
-       "colo_name": "fra08",
-       "id": "c1",
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra03",
+       "id": "FAKE-conn-c-15",
        "is_pending_reconnect": false,
-       "opened_at": "2026-12-01T00:00:01Z",
-       "origin_ip": "192.0.2.4"
+       "opened_at": "2026-12-05T16:29:54.603159Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-15"
       },
       {
-       "colo_name": "ams01",
-       "id": "c2",
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra19",
+       "id": "FAKE-conn-c-aa",
        "is_pending_reconnect": false,
-       "opened_at": "2026-12-01T00:00:01Z",
-       "origin_ip": "2001:db8::4"
+       "opened_at": "2026-12-05T16:29:54.812970Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-aa"
+      },
+      {
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra15",
+       "id": "FAKE-conn-c-0c",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:29:55.812420Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-0c"
+      },
+      {
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra03",
+       "id": "FAKE-conn-c-96",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:29:56.835052Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-96"
       }
      ],
-     "id": "conn-a",
-     "run_at": "2026-12-01T00:00:00Z",
-     "version": "2026.11.0"
+     "features": [],
+     "ha_status": null,
+     "id": "conn-c",
+     "run_at": "2026-12-05T16:29:54.603159Z",
+     "version": "2026.12.0"
     },
     {
      "arch": "linux_amd64",
      "conns": [
       {
-       "colo_name": "nrt01",
-       "id": "c3",
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt14",
+       "id": "FAKE-conn-a-3d",
        "is_pending_reconnect": false,
-       "opened_at": "2026-12-01T00:00:01Z",
-       "origin_ip": "192.0.2.5"
+       "opened_at": "2026-12-05T16:39:42.881514Z",
+       "origin_ip": "2001:db8::4",
+       "uuid": "FAKE-conn-a-3d"
+      },
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt12",
+       "id": "FAKE-conn-a-73",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:17:07.811284Z",
+       "origin_ip": "192.0.2.4",
+       "uuid": "FAKE-conn-a-73"
+      },
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt14",
+       "id": "FAKE-conn-a-3d",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T17:48:42.519210Z",
+       "origin_ip": "192.0.2.4",
+       "uuid": "FAKE-conn-a-3d"
+      },
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt10",
+       "id": "FAKE-conn-a-72",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:44:59.947123Z",
+       "origin_ip": "2001:db8::4",
+       "uuid": "FAKE-conn-a-72"
       }
      ],
+     "features": [],
+     "ha_status": null,
+     "id": "conn-a",
+     "run_at": "2026-12-03T23:31:42.200705Z",
+     "version": "2026.12.0"
+    },
+    {
+     "arch": "linux_amd64",
+     "conns": [
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord10",
+       "id": "FAKE-conn-b-dc",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:43.469879Z",
+       "origin_ip": "192.0.2.5",
+       "uuid": "FAKE-conn-b-dc"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord11",
+       "id": "FAKE-conn-b-7b",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:48.691138Z",
+       "origin_ip": "2001:db8::5",
+       "uuid": "FAKE-conn-b-7b"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord02",
+       "id": "FAKE-conn-b-0a",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:48.686954Z",
+       "origin_ip": "2001:db8::5",
+       "uuid": "FAKE-conn-b-0a"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord11",
+       "id": "FAKE-conn-b-a0",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:48.788870Z",
+       "origin_ip": "192.0.2.5",
+       "uuid": "FAKE-conn-b-a0"
+      }
+     ],
+     "features": [],
+     "ha_status": null,
      "id": "conn-b",
-     "run_at": "2026-12-01T00:00:00Z",
-     "version": "2026.11.0"
+     "run_at": "2026-12-04T07:53:24.188348Z",
+     "version": "2026.12.0"
     }
    ],
    "success": true
@@ -57,11 +170,32 @@
    "messages": [],
    "result": [
     {
+     "allowed_idps": [
+      "FAKE-idp-1"
+     ],
+     "app_launcher_visible": true,
+     "aud": "FAKE-aud",
+     "auto_redirect_to_identity": true,
+     "created_at": "2026-11-13T09:07:31Z",
+     "destinations": [
+      {
+       "type": "public",
+       "uri": "a.example.org"
+      }
+     ],
      "domain": "a.example.org",
+     "eager_redirect_cookie_setting": true,
+     "enable_binding_cookie": false,
+     "http_only_cookie_attribute": false,
      "id": "app-1",
-     "name": "a.example.org",
+     "name": "a",
+     "options_preflight_bypass": false,
      "policies": [
       {
+       "connection_rules": {
+        "rdp": {}
+       },
+       "created_at": "2026-11-13T07:58:52Z",
        "decision": "allow",
        "exclude": [],
        "id": "pol-1",
@@ -74,13 +208,29 @@
        ],
        "name": "Only me",
        "precedence": 1,
-       "require": []
+       "require": [],
+       "reusable": true,
+       "uid": "pol-1",
+       "updated_at": "2026-11-13T07:58:52Z"
       }
      ],
+     "self_hosted_domains": [
+      "a.example.org"
+     ],
      "session_duration": "24h",
-     "type": "self_hosted"
+     "tags": [],
+     "type": "self_hosted",
+     "uid": "app-1",
+     "updated_at": "2026-11-21T06:51:42Z"
     }
    ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 1000,
+    "total_count": 1,
+    "total_pages": 1
+   },
    "success": true
   },
   "GET https://api.cloudflare.com/client/v4/accounts/acc123/cfd_tunnel/tun-1111/configurations": {
@@ -90,22 +240,37 @@
     "config": {
      "ingress": [
       {
+       "hostname": "a.example.org",
+       "service": "http://127.0.0.1:8081"
+      },
+      {
        "hostname": "hub.example.org",
        "originRequest": {
-        "connectTimeout": 10,
         "keepAliveTimeout": 86400
        },
        "service": "http://127.0.0.1:8080"
       },
       {
+       "hostname": "api.example.org",
+       "originRequest": {
+        "keepAliveTimeout": 86400
+       },
+       "service": "http://127.0.0.1:8095"
+      },
+      {
        "hostname": "example.org",
-       "originRequest": {},
+       "originRequest": {
+        "keepAliveTimeout": 86400
+       },
        "path": "^/\\.well-known/(apple-app-site-association|assetlinks\\.json)$",
        "service": "http://127.0.0.1:8080"
       },
       {
-       "hostname": "a.example.org",
-       "service": "http://127.0.0.1:8081"
+       "hostname": "dev.example.org",
+       "originRequest": {
+        "keepAliveTimeout": 86400
+       },
+       "service": "http://127.0.0.1:8090"
       },
       {
        "service": "http_status:404"
@@ -115,9 +280,10 @@
       "enabled": false
      }
     },
+    "created_at": "2026-11-27T21:49:08.891687Z",
     "source": "cloudflare",
     "tunnel_id": "tun-1111",
-    "version": 7
+    "version": 20
    },
    "success": true
   },
@@ -126,14 +292,92 @@
    "messages": [],
    "result": [
     {
+     "comment": null,
      "content": "tun-1111.cfargotunnel.com",
-     "id": "rec-2",
+     "created_on": "2026-11-13T09:06:35.718288Z",
+     "id": "rec-0",
+     "meta": {},
+     "modified_on": "2026-11-13T09:06:35.718288Z",
      "name": "a.example.org",
+     "proxiable": true,
      "proxied": true,
+     "settings": {
+      "flatten_cname": false
+     },
+     "tags": [],
      "ttl": 1,
      "type": "CNAME"
     }
    ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 1,
+    "total_pages": 1
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=api.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "comment": null,
+     "content": "tun-1111.cfargotunnel.com",
+     "created_on": "2026-11-26T22:36:19.720302Z",
+     "id": "rec-1",
+     "meta": {},
+     "modified_on": "2026-11-26T22:36:19.720302Z",
+     "name": "api.example.org",
+     "proxiable": true,
+     "proxied": true,
+     "settings": {
+      "flatten_cname": false
+     },
+     "tags": [],
+     "ttl": 1,
+     "type": "CNAME"
+    }
+   ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 1,
+    "total_pages": 1
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=dev.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "comment": null,
+     "content": "tun-1111.cfargotunnel.com",
+     "created_on": "2026-11-26T22:33:11.313012Z",
+     "id": "rec-2",
+     "meta": {},
+     "modified_on": "2026-11-27T21:49:15.898083Z",
+     "name": "dev.example.org",
+     "proxiable": true,
+     "proxied": true,
+     "settings": {
+      "flatten_cname": false
+     },
+     "tags": [],
+     "ttl": 1,
+     "type": "CNAME"
+    }
+   ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 1,
+    "total_pages": 1
+   },
    "success": true
   },
   "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=example.org": {
@@ -141,14 +385,102 @@
    "messages": [],
    "result": [
     {
+     "comment": null,
      "content": "tun-1111.cfargotunnel.com",
-     "id": "rec-1",
+     "created_on": "2026-11-26T22:38:27.092805Z",
+     "id": "rec-4",
+     "meta": {},
+     "modified_on": "2026-11-26T22:38:27.092805Z",
      "name": "example.org",
+     "proxiable": true,
      "proxied": true,
+     "settings": {
+      "flatten_cname": false
+     },
+     "tags": [],
      "ttl": 1,
      "type": "CNAME"
+    },
+    {
+     "comment": null,
+     "content": "mx.example.net",
+     "created_on": "2026-11-13T19:27:03.869079Z",
+     "id": "rec-5",
+     "meta": {
+      "email_routing": true,
+      "read_only": true
+     },
+     "modified_on": "2026-11-13T19:27:03.869079Z",
+     "name": "example.org",
+     "priority": 47,
+     "proxiable": false,
+     "proxied": false,
+     "settings": {},
+     "tags": [],
+     "ttl": 1,
+     "type": "MX"
+    },
+    {
+     "comment": null,
+     "content": "mx.example.net",
+     "created_on": "2026-11-13T19:27:03.862224Z",
+     "id": "rec-6",
+     "meta": {
+      "email_routing": true,
+      "read_only": true
+     },
+     "modified_on": "2026-11-13T19:27:03.862224Z",
+     "name": "example.org",
+     "priority": 71,
+     "proxiable": false,
+     "proxied": false,
+     "settings": {},
+     "tags": [],
+     "ttl": 1,
+     "type": "MX"
+    },
+    {
+     "comment": null,
+     "content": "mx.example.net",
+     "created_on": "2026-11-13T19:27:03.852244Z",
+     "id": "rec-7",
+     "meta": {
+      "email_routing": true,
+      "read_only": true
+     },
+     "modified_on": "2026-11-13T19:27:03.852244Z",
+     "name": "example.org",
+     "priority": 55,
+     "proxiable": false,
+     "proxied": false,
+     "settings": {},
+     "tags": [],
+     "ttl": 1,
+     "type": "MX"
+    },
+    {
+     "comment": null,
+     "content": "\"v=spf1 include:_spf.mx.cloudflare.net ~all\"",
+     "created_on": "2026-11-13T19:27:03.876347Z",
+     "id": "rec-8",
+     "meta": {},
+     "modified_on": "2026-11-13T19:27:03.876347Z",
+     "name": "example.org",
+     "proxiable": false,
+     "proxied": false,
+     "settings": {},
+     "tags": [],
+     "ttl": 1,
+     "type": "TXT"
     }
    ],
+   "result_info": {
+    "count": 5,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 5,
+    "total_pages": 1
+   },
    "success": true
   },
   "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=hub.example.org": {
@@ -156,14 +488,100 @@
    "messages": [],
    "result": [
     {
+     "comment": null,
      "content": "tun-1111.cfargotunnel.com",
-     "id": "rec-0",
+     "created_on": "2026-11-26T22:35:44.240549Z",
+     "id": "rec-3",
+     "meta": {},
+     "modified_on": "2026-11-26T22:35:44.240549Z",
      "name": "hub.example.org",
+     "proxiable": true,
      "proxied": true,
+     "settings": {
+      "flatten_cname": false
+     },
+     "tags": [],
      "ttl": 1,
      "type": "CNAME"
     }
    ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 1,
+    "total_pages": 1
+   },
+   "success": true
+  }
+ },
+ "cloudflare-drift": {
+  "GET https://api.cloudflare.com/client/v4/accounts/acc123/access/apps?domain=a.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [
+    {
+     "allowed_idps": [
+      "FAKE-idp-1"
+     ],
+     "app_launcher_visible": true,
+     "aud": "FAKE-aud",
+     "auto_redirect_to_identity": true,
+     "created_at": "2026-11-13T09:07:31Z",
+     "destinations": [
+      {
+       "type": "public",
+       "uri": "a.example.org"
+      }
+     ],
+     "domain": "a.example.org",
+     "eager_redirect_cookie_setting": true,
+     "enable_binding_cookie": false,
+     "http_only_cookie_attribute": false,
+     "id": "app-1",
+     "name": "a",
+     "options_preflight_bypass": false,
+     "policies": [
+      {
+       "connection_rules": {
+        "rdp": {}
+       },
+       "created_at": "2026-11-13T07:58:52Z",
+       "decision": "allow",
+       "exclude": [],
+       "id": "pol-1",
+       "include": [
+        {
+         "email": {
+          "email": "owner@example.org"
+         }
+        }
+       ],
+       "name": "Only me",
+       "precedence": 1,
+       "require": [],
+       "reusable": true,
+       "uid": "pol-1",
+       "updated_at": "2026-11-13T07:58:52Z"
+      }
+     ],
+     "self_hosted_domains": [
+      "a.example.org"
+     ],
+     "session_duration": "730h",
+     "tags": [],
+     "type": "self_hosted",
+     "uid": "app-1",
+     "updated_at": "2026-11-21T06:51:42Z"
+    }
+   ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 1000,
+    "total_count": 1,
+    "total_pages": 1
+   },
    "success": true
   }
  },
@@ -194,6 +612,32 @@
     "page": 1,
     "per_page": 100,
     "total_count": 0
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=api.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [],
+   "result_info": {
+    "count": 0,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 0,
+    "total_pages": 1
+   },
+   "success": true
+  },
+  "GET https://api.cloudflare.com/client/v4/zones/zone123/dns_records?name=dev.example.org": {
+   "errors": [],
+   "messages": [],
+   "result": [],
+   "result_info": {
+    "count": 0,
+    "page": 1,
+    "per_page": 100,
+    "total_count": 0,
+    "total_pages": 1
    },
    "success": true
   },
@@ -253,13 +697,148 @@
    "messages": [],
    "result": [
     {
+     "account_tag": "acc123",
+     "config_src": "cloudflare",
+     "connections": [
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt14",
+       "id": "FAKE-conn-a-3d",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:39:42.881514Z",
+       "origin_ip": "2001:db8::4",
+       "uuid": "FAKE-conn-a-3d"
+      },
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt12",
+       "id": "FAKE-conn-a-73",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:17:07.811284Z",
+       "origin_ip": "192.0.2.4",
+       "uuid": "FAKE-conn-a-73"
+      },
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt14",
+       "id": "FAKE-conn-a-3d",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T17:48:42.519210Z",
+       "origin_ip": "192.0.2.4",
+       "uuid": "FAKE-conn-a-3d"
+      },
+      {
+       "client_id": "conn-a",
+       "client_version": "2026.12.0",
+       "colo_name": "nrt10",
+       "id": "FAKE-conn-a-72",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:44:59.947123Z",
+       "origin_ip": "2001:db8::4",
+       "uuid": "FAKE-conn-a-72"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord10",
+       "id": "FAKE-conn-b-dc",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:43.469879Z",
+       "origin_ip": "192.0.2.5",
+       "uuid": "FAKE-conn-b-dc"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord11",
+       "id": "FAKE-conn-b-7b",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:48.691138Z",
+       "origin_ip": "2001:db8::5",
+       "uuid": "FAKE-conn-b-7b"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord02",
+       "id": "FAKE-conn-b-0a",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:48.686954Z",
+       "origin_ip": "2001:db8::5",
+       "uuid": "FAKE-conn-b-0a"
+      },
+      {
+       "client_id": "conn-b",
+       "client_version": "2026.12.0",
+       "colo_name": "ord11",
+       "id": "FAKE-conn-b-a0",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-07T14:37:48.788870Z",
+       "origin_ip": "192.0.2.5",
+       "uuid": "FAKE-conn-b-a0"
+      },
+      {
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra03",
+       "id": "FAKE-conn-c-15",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:29:54.603159Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-15"
+      },
+      {
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra19",
+       "id": "FAKE-conn-c-aa",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:29:54.812970Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-aa"
+      },
+      {
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra15",
+       "id": "FAKE-conn-c-0c",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:29:55.812420Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-0c"
+      },
+      {
+       "client_id": "conn-c",
+       "client_version": "2026.12.0",
+       "colo_name": "fra03",
+       "id": "FAKE-conn-c-96",
+       "is_pending_reconnect": false,
+       "opened_at": "2026-12-05T16:29:56.835052Z",
+       "origin_ip": "2001:db8::2",
+       "uuid": "FAKE-conn-c-96"
+      }
+     ],
+     "conns_active_at": "2026-11-23T18:13:18.063547Z",
+     "conns_inactive_at": null,
+     "created_at": "2026-11-13T07:39:04.595906Z",
      "deleted_at": null,
      "id": "tun-1111",
+     "metadata": {},
      "name": "example",
      "remote_config": true,
-     "status": "healthy"
+     "status": "healthy",
+     "tun_type": "cfd_tunnel"
     }
    ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 1000,
+    "total_count": 1
+   },
    "success": true
   },
   "GET https://api.cloudflare.com/client/v4/zones?name=example.org": {
@@ -267,11 +846,73 @@
    "messages": [],
    "result": [
     {
+     "account": {
+      "id": "acc123",
+      "name": "FAKE-account"
+     },
+     "activated_on": "2026-11-11T19:43:17.017988Z",
+     "created_on": "2026-11-11T19:43:16.581630Z",
+     "development_mode": 0,
      "id": "zone123",
+     "meta": {
+      "custom_certificate_quota": 0,
+      "page_rule_quota": 3,
+      "phishing_detected": false,
+      "step": 4
+     },
+     "modified_on": "2026-12-07T06:53:38.103932Z",
      "name": "example.org",
-     "status": "active"
+     "name_servers": [
+      "ns.example.net",
+      "ns.example.net"
+     ],
+     "original_dnshost": null,
+     "original_name_servers": null,
+     "original_registrar": null,
+     "owner": {
+      "email": null,
+      "id": null,
+      "type": "user"
+     },
+     "paused": false,
+     "permissions": [
+      "#zone:read",
+      "#zone_settings:read",
+      "#dns_records:edit",
+      "#dns_records:read"
+     ],
+     "plan": {
+      "can_subscribe": false,
+      "currency": "USD",
+      "externally_managed": false,
+      "frequency": "",
+      "id": "FAKE-plan",
+      "is_subscribed": false,
+      "legacy_discount": false,
+      "legacy_id": "free",
+      "name": "Free Website",
+      "price": 0
+     },
+     "status": "active",
+     "tenant": {
+      "id": null,
+      "name": null
+     },
+     "tenant_unit": {
+      "id": null
+     },
+     "type": "full",
+     "vanity_name_servers": [],
+     "vanity_name_servers_ips": null
     }
    ],
+   "result_info": {
+    "count": 1,
+    "page": 1,
+    "per_page": 20,
+    "total_count": 1,
+    "total_pages": 1
+   },
    "success": true
   }
  },
@@ -284,36 +925,247 @@
       "100.64.0.1",
       "fd7a:115c:a1e0::1"
      ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": true,
+     "created": "2026-12-05T11:25:48Z",
+     "expires": "2027-06-03T11:25:48Z",
      "hostname": "hub-1",
      "id": "dev-1",
+     "isExternal": false,
+     "keyExpiryDisabled": true,
+     "lastSeen": "2026-12-07T15:27:49Z",
+     "machineKey": "FAKE-machineKey",
      "name": "hub-1.tail0000.ts.net",
-     "nodeId": "n1"
+     "nodeId": "FAKE-node-1",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": false,
+     "user": "FAKE-user"
     },
     {
      "addresses": [
       "100.64.0.4",
       "fd7a:115c:a1e0::4"
      ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": true,
+     "created": "2026-12-03T23:20:16Z",
+     "expires": "2027-06-01T23:20:16Z",
      "hostname": "hub-4",
      "id": "dev-4",
+     "isExternal": false,
+     "keyExpiryDisabled": true,
+     "lastSeen": "2026-12-07T15:27:49Z",
+     "machineKey": "FAKE-machineKey",
      "name": "hub-4.tail0000.ts.net",
-     "nodeId": "n4"
+     "nodeId": "FAKE-node-4",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": false,
+     "user": "FAKE-user"
     },
     {
      "addresses": [
-      "100.64.0.9"
+      "100.64.0.5",
+      "fd7a:115c:a1e0::5"
      ],
-     "hostname": "laptop",
-     "id": "dev-9",
-     "name": "laptop.tail0000.ts.net",
-     "nodeId": "n9"
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": true,
+     "created": "2026-12-03T23:40:40Z",
+     "expires": "2027-06-01T23:40:40Z",
+     "hostname": "hub-5",
+     "id": "dev-5",
+     "isExternal": false,
+     "keyExpiryDisabled": true,
+     "lastSeen": "2026-12-07T15:27:49Z",
+     "machineKey": "FAKE-machineKey",
+     "name": "hub-5.tail0000.ts.net",
+     "nodeId": "FAKE-node-5",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": false,
+     "user": "FAKE-user"
+    },
+    {
+     "addresses": [
+      "100.64.0.53",
+      "fd7a:115c:a1e0::53"
+     ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": false,
+     "created": "2026-12-03T22:00:57Z",
+     "expires": "2026-12-03T06:04:33Z",
+     "hostname": "other-3",
+     "id": "dev-53",
+     "isExternal": false,
+     "keyExpiryDisabled": false,
+     "lastSeen": "2026-12-04T06:04:48Z",
+     "machineKey": "FAKE-machineKey",
+     "name": "other-3.tail0000.ts.net",
+     "nodeId": "FAKE-node-53",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": true,
+     "user": "FAKE-user"
+    },
+    {
+     "addresses": [
+      "100.64.0.54",
+      "fd7a:115c:a1e0::54"
+     ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": false,
+     "created": "2026-12-03T22:14:38Z",
+     "expires": "2026-12-02T22:19:03Z",
+     "hostname": "other-4",
+     "id": "dev-54",
+     "isExternal": false,
+     "keyExpiryDisabled": false,
+     "lastSeen": "2026-12-03T22:19:18Z",
+     "machineKey": "FAKE-machineKey",
+     "name": "other-4.tail0000.ts.net",
+     "nodeId": "FAKE-node-54",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": true,
+     "user": "FAKE-user"
+    },
+    {
+     "addresses": [
+      "100.64.0.55",
+      "fd7a:115c:a1e0::55"
+     ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": false,
+     "created": "2026-12-03T22:00:50Z",
+     "expires": "2026-12-02T23:03:37Z",
+     "hostname": "other-5",
+     "id": "dev-55",
+     "isExternal": false,
+     "keyExpiryDisabled": false,
+     "lastSeen": "2026-12-03T23:03:52Z",
+     "machineKey": "FAKE-machineKey",
+     "name": "other-5.tail0000.ts.net",
+     "nodeId": "FAKE-node-55",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": true,
+     "user": "FAKE-user"
+    },
+    {
+     "addresses": [
+      "100.64.0.56",
+      "fd7a:115c:a1e0::56"
+     ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": false,
+     "created": "2026-12-03T22:04:38Z",
+     "expires": "2026-12-02T23:03:40Z",
+     "hostname": "other-6",
+     "id": "dev-56",
+     "isExternal": false,
+     "keyExpiryDisabled": false,
+     "lastSeen": "2026-12-03T23:03:55Z",
+     "machineKey": "FAKE-machineKey",
+     "name": "other-6.tail0000.ts.net",
+     "nodeId": "FAKE-node-56",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": true,
+     "user": "FAKE-user"
+    },
+    {
+     "addresses": [
+      "100.64.0.57",
+      "fd7a:115c:a1e0::57"
+     ],
+     "authorized": true,
+     "blocksIncomingConnections": false,
+     "clientVersion": "1.0.0-FAKE",
+     "connectedToControl": false,
+     "created": "2026-11-27T11:27:38Z",
+     "expires": "2027-05-26T11:27:38Z",
+     "hostname": "other-7",
+     "id": "dev-57",
+     "isExternal": false,
+     "keyExpiryDisabled": true,
+     "lastSeen": "2026-12-06T15:02:10Z",
+     "machineKey": "FAKE-machineKey",
+     "name": "other-7.tail0000.ts.net",
+     "nodeId": "FAKE-node-57",
+     "nodeKey": "FAKE-nodeKey",
+     "oauthClientId": "FAKE-client-id",
+     "os": "linux",
+     "tags": [
+      "tag:example"
+     ],
+     "tailnetLockError": "",
+     "tailnetLockKey": "FAKE-tailnetLockKey",
+     "updateAvailable": false,
+     "user": "FAKE-user"
     }
    ]
   },
   "POST https://api.tailscale.com/api/v2/oauth/token": {
    "access_token": "FAKE-bearer",
    "expires_in": 3600,
-   "scope": "devices:core",
+   "scope": "all",
    "token_type": "Bearer"
   }
  },
