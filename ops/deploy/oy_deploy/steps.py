@@ -31,6 +31,7 @@ from .config import (
     App,
     Node,
     Settings,
+    admin_socket,
     live_socket,
     backup_units,
     hub_toml,
@@ -814,7 +815,10 @@ def admin_config(envs: list[Env]) -> str:
         stats = e.stats_port
         nodes = [{"id": m.id, "zone": m.zone, **({"stats": "local" if m is n else f"{mesh_host(m)}:{stats}"} if stats else {})}
                  for m in e.members()]
+        # The hub's admin socket (every hub has it; the page's group reaches it once the hub ran with the drop-in of
+        # admin_hub_dropin), the token only until then (the page falls back to it while the socket is out of reach).
         env = {"name": e.name, "label": a.get("label", e.name), "hub_url": f"http://{n.listen}", "token_var": e.token_var,
+               "admin_socket": admin_socket(n),
                "data": f"{n.data}/murmur", "env_file": f"{n.etc}/{ENV_FILE}", "unit": f"{n.service}.service",
                "status_dir": e.status_dir, "nodes": nodes,
                **({"node_stats": f"{NODE_STATS_DIR}/{e.name}/node.json"} if stats else {}),
@@ -828,20 +832,30 @@ def admin_config(envs: list[Env]) -> str:
 
 
 def admin_tokens_script(envs: list[Env]) -> str:
-    """On the node: each hub's YO_ADMIN_TOKEN (its oy.env) into the admin's token file as OY_ADMIN_TOKEN_<NAME>, root
-    0600 (systemd reads it for the page). The values never leave the node. A hub the page reaches through its admin
-    socket ([admin] admin_socket, issue #20) needs none."""
+    """On the node: each hub's YO_ADMIN_TOKEN (its oy.env), while it still has one, into the admin's token file as
+    OY_ADMIN_TOKEN_<NAME>, root 0600 (systemd reads it for the page): the page's way in until it reaches the hub's admin
+    socket (issue #20). A hub without the token is reached through the socket alone; the file then holds no line for
+    it. The values never leave the node."""
     path = f"{envs[0].n.etc}/{ADMIN_TOKENS}"
-    out = ["set -eu", "umask 077", f"t={q(path)}.new", ': > "$t"']
+    out = ["set -eu", "umask 077", f"t={q(path)}.new", ': > "$t"', "n=0"]
     for e in envs:
-        if e.s.admin.get("admin_socket"):
-            continue
         src = f"{e.n.etc}/{ENV_FILE}"
-        out.append(f"v=$(sed -n 's/^YO_ADMIN_TOKEN=//p' {q(src)} | tail -1 | tr -d '\"')")
-        out.append(f'[ -n "$v" ] || {{ echo {q("refused: no YO_ADMIN_TOKEN in " + src)} >&2; exit 1; }}')
-        out.append(f'printf "%s=%s\\n" {e.token_var} "$v" >> "$t"')
-    out += [f'chmod 0600 "$t"; mv -f "$t" {q(path)}', f"echo 'admin tokens: {len(envs)} ({', '.join(e.name for e in envs)})'"]
+        out.append(f"v=$(sed -n 's/^YO_ADMIN_TOKEN=//p' {q(src)} 2>/dev/null | tail -1 | tr -d '\"')")
+        out.append(f'if [ -n "$v" ]; then printf "%s=%s\\n" {e.token_var} "$v" >> "$t"; n=$((n + 1)); fi')
+    names = ", ".join(e.name for e in envs)
+    out += [f'chmod 0600 "$t"; mv -f "$t" {q(path)}',
+            f'echo "admin tokens: $n of {len(envs)} ({names}); the others through their admin socket only"']
     return "\n".join(out) + "\n"
+
+
+ADMIN_HUB_DROPIN = "admin-socket.conf"
+
+
+def admin_hub_dropin() -> str:
+    """On the admin page's node, over each environment's hub unit: the hub in the page's group, which it hands its
+    admin socket to (YO_ADMIN_SOCKET_GROUP), so the page reaches the admin routes without a token. Taken in at the hub's
+    next start (`oy-deploy update`); until then the page uses the token."""
+    return "[Service]\nSupplementaryGroups=yo-admin\nEnvironment=YO_ADMIN_SOCKET_GROUP=yo-admin\n"
 
 
 def admin_dropins(envs: list[Env]) -> dict[str, str]:
@@ -994,7 +1008,10 @@ def admin_files_plan(envs: list[Env]) -> list[Step]:
     out = [Step("admin", "admin user, secrets present", n, f"""if [ ! -f {ADMIN_SECRETS} ]; then
   echo {q('refused: ' + ADMIN_SECRETS + ' missing (the admin login, session key and Cloudflare Access)')} >&2; exit 1
 fi
-id -u yo-admin >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin yo-admin
+getent group yo-admin >/dev/null || groupadd --system yo-admin
+id -u yo-admin >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin -g yo-admin yo-admin
+# The group the hubs here hand their admin socket to (admin_hub_dropin): the page's user is in it.
+id -nG yo-admin | tr ' ' '\\n' | grep -qx yo-admin || usermod -aG yo-admin yo-admin
 install -d -m 0750 -o root -g yo-admin {ADMIN_ETC}
 if [ ! -d /run/yo-admin-request ] && ! grep -rqs yo-admin-request /etc/tmpfiles.d /usr/lib/tmpfiles.d; then
   printf 'd /run/yo-admin-request 0750 yo-admin yo-admin -\\n' > /etc/tmpfiles.d/oy-admin.conf
@@ -1012,6 +1029,11 @@ install -d -m 0755 {ADMIN_DIR}.new
     for u, text in admin_dropins(envs).items():
         out.append(Step("admin", f"drop-in {u}", n, put(f"/etc/systemd/system/{u}.d/oy.conf", "0644", "root"),
                         stdin=("text", text)))
+    # Each environment's hub here hands its admin socket to the page's group (at its next start; nothing restarted).
+    for e in envs:
+        out.append(Step("admin", f"drop-in {e.n.service}.service (admin socket for the page)", n,
+                        put(f"/etc/systemd/system/{e.n.service}.service.d/{ADMIN_HUB_DROPIN}", "0644", "root"),
+                        stdin=("text", admin_hub_dropin())))
     for e, u in zip(envs, status_units):
         out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
                         stdin=("text", admin_status_unit(e))))

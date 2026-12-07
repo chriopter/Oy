@@ -1258,6 +1258,35 @@ mod tests {
         assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::NOT_FOUND, "not over TCP");
     }
 
+    /// `oy admin` (ops::admin_request) through a real admin socket: the node is the admin, no token configured at all
+    /// (the token removed by configuration, YoAgain/yo#20); a write and a read; nothing but `/v1/admin/` asked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oy_admin_through_the_socket_without_any_token() {
+        let config = Config { admin_token: None, trust_cloudflare: true, ..Config::for_tests() };
+        let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("admin.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = hub.admin_socket_router();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let ask = |method: &'static str, route: &'static str, body: &'static [u8]| {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || crate::ops::admin_request(&path, method, route, body))
+        };
+        let (status, _) = ask("POST", "/v1/admin/reserved", br#"["BossViaSocket"]"#).await.unwrap().unwrap();
+        assert!((200..300).contains(&status), "{status}");
+        let (status, body) = ask("GET", "/v1/admin/reserved", b"").await.unwrap().unwrap();
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("BossViaSocket"), "{}", String::from_utf8_lossy(&body));
+        let (status, _) = ask("GET", "/v1/admin/nothing-here", b"").await.unwrap().unwrap();
+        assert_eq!(status, 404);
+        for (method, route) in
+            [("GET", "/v1/username/Somebody"), ("PATCH", "/v1/admin/reserved"), ("GET", "/v1/admin/x y")]
+        {
+            assert!(ask(method, route, b"").await.unwrap().is_err(), "{method} {route}");
+        }
+    }
+
     /// The live socket (`YO_LIVE_SOCKET`): the live stream without the token, and no other admin route nor any other.
     #[tokio::test]
     async fn the_live_socket_serves_the_live_stream_alone() {

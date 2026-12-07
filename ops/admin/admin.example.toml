@@ -1,8 +1,9 @@
 # The admin page's configuration: the environments (Oy services) it shows, the first the default. oy-deploy admin
 # writes /etc/oy-admin/admin.toml from the services' TOMLs (each one's [admin] section,
-# ops/deploy/oy-deploy.example.toml); this example is what a checkout reads without ADMIN_CONFIG (the tests and dev/demo.py). No secrets here: a hub's
-# admin token is read from the admin's environment (token_var), which oy-deploy fills on the node from the hub's own
-# oy.env.
+# ops/deploy/oy-deploy.example.toml); this example is what a checkout reads without ADMIN_CONFIG (the tests and dev/demo.py). No secrets here: the
+# page reaches each hub's admin routes through its admin socket (admin_socket; the node is the admin, issue #20); during
+# the change, while the page may not open it yet, through the hub's admin token, read from the admin's environment
+# (token_var), which oy-deploy fills on the node from the hub's own oy.env while it has one.
 
 tunnel_unit = "cloudflared.service"   # this server's tunnel connector (Status)
 reboot_timer = ""                     # a timer whose next run the Updates card shows; "" none
@@ -12,7 +13,7 @@ name = "live"
 label = "Live"
 hub_url = "http://localhost:8080"
 token_var = "OY_ADMIN_TOKEN_LIVE"
-# admin_socket = "/run/oy/admin.sock"  # the hub's YO_ADMIN_SOCKET: its admin routes without the token (issue #20)
+# admin_socket = "/run/oy/admin.sock"  # the hub's YO_ADMIN_SOCKET (oy-deploy writes it for every hub; issue #20)
 data = "./hub.sqlite"                 # an Oy node's Murmur data dir (or a single SQLite file, for the tests)
 env_file = "./hub.env"
 unit = "oy.service"

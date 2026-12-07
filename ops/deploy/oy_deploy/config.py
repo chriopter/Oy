@@ -756,6 +756,12 @@ def live_socket(n: Node) -> str:
     return f"/run/{n.service}/live.sock"
 
 
+def admin_socket(n: Node) -> str:
+    """The hub's admin socket (YO_ADMIN_SOCKET): the admin routes without a token, for whoever controls the node (its
+    user, root: `oy admin`) and the admin page's group on the page's node (YoAgain/yo#20)."""
+    return f"/run/{n.service}/admin.sock"
+
+
 def unit(n: Node, s: Settings | None = None) -> str:
     """The systemd unit: the hub as user yo, keys as credentials, state in StateDirectory."""
     files = {**KEYS, **{c: CREDENTIALS[c] for c in (s.credentials if s else [])}}
@@ -770,17 +776,21 @@ Wants=network-online.target
 [Service]
 User={n.run_as or "root"}{chr(10) + "SupplementaryGroups=oy-svc" if s and s.services else ""}
 ExecStart={n.bin} --config {n.etc}/hub.toml
-# The server's secrets and operator settings (YO_ADMIN_TOKEN, YO_BOT_ACCOUNTS, ...), root-only, optional.
+# The server's secrets and operator settings (YO_BOT_ACCOUNTS, ...; YO_ADMIN_TOKEN until the admin socket replaced
+# it), root-only, optional.
 EnvironmentFile=-{n.etc}/{ENV_FILE}
 EnvironmentFile=-/run/oy-deploy/join.env
 Environment=YO_DB={n.data}/yo-hub.sqlite YO_BLOB_DIR={n.data}/blobs
 Environment={env}{cloudflare}
 {creds}
 StateDirectory=yo
-# The live stream alone (each Yo's kind and this node's name) for oy-node-stats, which runs as this user.
+# The live stream alone (each Yo's kind and this node's name) for oy-node-stats, which runs as this user; the admin
+# routes for the node itself (`oy admin`) and, on the admin page's node, its group (a drop-in of `oy-deploy admin`).
+# Others may pass the directory, never list it; each socket is 0660.
 RuntimeDirectory={n.service}
-RuntimeDirectoryMode={"0711" if s and s.services else "0700"}
+RuntimeDirectoryMode=0711
 Environment=YO_LIVE_SOCKET={live_socket(n)}
+Environment=YO_ADMIN_SOCKET={admin_socket(n)}
 UMask=0077
 Restart=always
 RestartSec=2
