@@ -252,9 +252,9 @@ impl<C: AppContent> Client<C> {
         self.follow_vault(true)
     }
 
-    /// `vault_sync`; `keep_roster`: the roster kept to the account's devices too (not from within a storage read,
-    /// which a vault write with a new key begins with).
-    pub(crate) fn follow_vault(&mut self, keep_roster: bool) -> Result<()> {
+    /// `vault_sync`; `write` false: only read (from within a storage read, which a vault write with a new key
+    /// begins with, and the migration's check of its keychain door).
+    pub(crate) fn follow_vault(&mut self, write: bool) -> Result<()> {
         // A migration this device began is finished by `migrate_to_vault` (its hub password, its keychain door).
         if self.state.vault.is_none() && self.state.vault_migrating.is_some() {
             return Ok(());
@@ -283,6 +283,11 @@ impl<C: AppContent> Client<C> {
             // Not in yet: the mailbox offered again (a newer hub may have dropped it), for a vault holder.
             return self.offer_mailbox();
         }
+        // Within a storage read only read: a vault write may begin with a storage read (a new key), which would ask
+        // for the vault again. Devices waiting and a due profile are written by the next `vault_sync`.
+        if self.state.vault.is_none() || !write {
+            return Ok(());
+        }
         // Devices waiting for the key that this device may let in: by an offer the account key signed (the hub can
         // make none), from a device the account still has (one gone leaves its offer behind).
         let now = wall_ms();
@@ -299,15 +304,7 @@ impl<C: AppContent> Client<C> {
             .filter(|p| self.offered_mailbox(&user, p).is_some())
             .map(|p| p.device_key)
             .collect();
-        let welcome = self.state.vault.is_some()
-            && !waiting.is_empty()
-            && self.account_devices()?.iter().any(|d| waiting.contains(d));
-        if self.state.vault.is_none() || !keep_roster {
-            if welcome || (self.state.vault_profile_due && self.state.vault.is_some()) {
-                self.write_vault(Change::default())?;
-            }
-            return Ok(());
-        }
+        let welcome = !waiting.is_empty() && self.account_devices()?.iter().any(|d| waiting.contains(d));
         // The roster kept to the account's devices: in the dry run they come and go by the old path too (spec 2.6,
         // issue #20). One gone takes the vault key with it.
         // Once the old path is off a device comes only through a door or an admit token, which writes it in: one the

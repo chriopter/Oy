@@ -538,6 +538,68 @@ fn the_dry_run_keeps_the_old_path() {
     assert!(d.vault_enforced());
 }
 
+/// A transport whose first storage read is lost.
+struct NoStorageOnce {
+    inner: Arc<dyn Transport>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for NoStorageOnce {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if method == "GET"
+            && path.starts_with(oyip::net::api::STORAGE)
+            && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("cut off".into());
+        }
+        self.inner.request(method, path, headers, body)
+    }
+}
+
+/// A storage read only reads the vault (issue #20): in the dry run the storage stays under the account key, so a
+/// holder that has not read it yet asks for the vault from within the read. A device gone by the old path and one
+/// waiting for the key are written by the next `vault_sync`, not there (that write reads the storage first again).
+#[test]
+fn a_storage_read_writes_no_vault() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp(&url, "dry");
+    let mut a = register(transport.clone(), "RUTHRUTHRU", None, &zk);
+    let old = register(transport.clone(), "RUTHRUTHRU", Some(a.account_secret()), &zk);
+    a.sync(0).unwrap();
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    a.set_app_icon(Some("red".into())).unwrap();
+    a.sync(0).unwrap();
+    // A device of the account key, let in, that has not read the storage yet (its read at registration lost).
+    let lost = Arc::new(NoStorageOnce { inner: transport.clone(), armed: true.into() });
+    let mut b = register(lost, "RUTHRUTHRU", Some(a.account_secret()), &zk);
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault());
+    // The listed sibling goes by the old path, and another device waits for the key.
+    let gone = a.signed_for_tests("DELETE", &oyip::net::api::device_path(old.device_number()), &[]).unwrap();
+    assert_eq!(gone.status, 204);
+    let mut c = register(transport.clone(), "RUTHRUTHRU", Some(a.account_secret()), &zk);
+    assert_eq!(c.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    let serial = vault_at_hub(&mut a).vault.serial;
+    // The read: no loop, the storage taken in, the vault untouched.
+    for _ in 0..5 {
+        b.sync(0).unwrap();
+        if b.app_icon() == Some("red".into()) {
+            break;
+        }
+    }
+    assert_eq!(b.app_icon(), Some("red".into()));
+    assert_eq!(vault_at_hub(&mut a).vault.serial, serial, "no vault write from within a storage read");
+    // The next vault step does it: a new key without the one gone, the waiting device let in.
+    b.vault_sync().unwrap();
+    c.vault_sync().unwrap();
+    assert!(c.has_vault());
+    assert_eq!(c.vault_key_for_tests(), b.vault_key_for_tests());
+}
+
 fn hex_user(user: &str) -> [u8; 16] {
     let bytes: Vec<u8> = (0..user.len()).step_by(2).map(|i| u8::from_str_radix(&user[i..i + 2], 16).unwrap()).collect();
     bytes.try_into().unwrap()
