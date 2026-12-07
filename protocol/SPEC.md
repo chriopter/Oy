@@ -69,6 +69,7 @@ libsignal is pinned in `Cargo.toml`. Sessions use PQXDH with Kyber-1024 and Doub
 | 🪪 Device id | private hub identifier, distinct from the public device number | per device | the hub | the inbox |
 | 🪪 Username | handle | permanent | anyone | resolving to a user id |
 | 🔐 Auth key | Curve25519 key pair per device | per device | the hub | signed requests (§4.1) |
+| 🔐 State key | 32 random bytes per device, the only device secret at rest: one copy in the platform's keychain (iOS: the App Group's keychain group alone, which the app and its extensions read; Android: behind the hardware key); never synced, never backed up | per device | this device | encrypts the device's local state (its hub password, prekeys, sessions, the vault it holds) |
 | 🔑 Profile key | 32-byte zkgroup `ProfileKey` | until rotated | accepted contacts | access key, group membership (§3.3) |
 | 🔑 Group master key | 32 random bytes | per group | members | group state (§3.4) |
 | 🔑 Recovery key | 64 characters, libsignal `AccountEntropyPool` | until replaced | the person | opening the backup (§2.4) |
