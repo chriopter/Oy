@@ -198,3 +198,37 @@ def test_offsite_delete_false_keeps_old_db_archives_and_gone_photos(tmp_path):
     default = run_node(tmp_path, gone_days=0)["offsite"]
     assert (default["photos_deleted"], default["photos_gone"]) == (1, 0)
     assert not old_db.exists() and not gone_blob.exists() and len(list(blobs.iterdir())) == 1
+
+
+@needs_tools
+def test_each_run_reports_its_result_for_the_admin_page(tmp_path):
+    """`oy report` (the admin page's Problems): ok for the backup and its off-site copy at the end; a run that fails
+    reports the step it failed in, and an off-site failure reports the off-site copy too."""
+    setup(tmp_path)
+    template(tmp_path, {13: b"a" * 100})
+    calls = tmp_path / "reports.txt"
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "murmur.toml").write_text('[node]\nid = "hub-1"\n')
+    shutil.copy(tmp_path / "pub", etc / "backup.age-recipients")
+    stub = tmp_path / "oy"
+    stub.write_text(f'#!/bin/bash\nif [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; exit 0; fi\n'
+                    f'[ "$1 $2" = "backup snapshot" ] || exit 2\ncp -a {tmp_path / "template"} "$3"\necho \'{{}}\'\n')
+    stub.chmod(0o755)
+    env = {"PATH": os.environ["PATH"], "OY_BIN": str(stub), "OY_ETC": str(etc), "OY_USER": "",
+           "OY_BACKUP_SPOOL": str(tmp_path / "spool"), "OY_BACKUP_LOCK": str(tmp_path / "lock"),
+           "OY_BACKUP_ENV": "/nonexistent", "OY_BACKUP_REMOTE": f"local:{tmp_path / 'out'}",
+           "OY_BACKUP_OFFSITE": f":local:{tmp_path / 'r2'}/oy", "OY_BACKUP_MIN_FREE_MB": "0", "RCLONE_CONFIG": "/dev/null"}
+    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert calls.read_text().splitlines() == ["backup ok --config", "offsite ok --config"]
+    calls.unlink()
+    db_dir = tmp_path / "r2" / "oy" / "hub-1" / "db"
+    db_dir.chmod(0o500)  # the off-site copy cannot be written
+    try:
+        subprocess.run(["sleep", "1.1"], check=True)  # one name per second
+        r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    finally:
+        db_dir.chmod(0o700)
+    assert r.returncode != 0
+    assert calls.read_text().splitlines() == ["backup fail the off-site copy failed", "offsite fail the upload failed"]

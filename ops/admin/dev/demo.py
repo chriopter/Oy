@@ -67,6 +67,9 @@ CREATE TABLE grp (id BLOB PRIMARY KEY, params BLOB NOT NULL, revision INTEGER NO
     updated_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE message_blob_quota (user_id BLOB NOT NULL, day INTEGER NOT NULL, count INTEGER NOT NULL, bytes INTEGER NOT NULL,
     PRIMARY KEY (user_id, day)) WITHOUT ROWID;
+CREATE TABLE ops_report (name TEXT NOT NULL, node TEXT NOT NULL, ok INTEGER NOT NULL, reason TEXT NOT NULL,
+    at INTEGER NOT NULL, last_ok INTEGER, PRIMARY KEY (name, node)) WITHOUT ROWID;
+CREATE TABLE node_app (node TEXT PRIMARY KEY, names TEXT NOT NULL, digest TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE diag (id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('crash','error')),
     signature TEXT NOT NULL UNIQUE, count INTEGER NOT NULL DEFAULT 1, first_seen INTEGER NOT NULL,
     last_seen INTEGER NOT NULL, app TEXT NOT NULL, os TEXT NOT NULL, model TEXT NOT NULL, payload TEXT NOT NULL,
@@ -389,6 +392,18 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
     db.execute("INSERT INTO diag_seen VALUES (?,1)", ("550e8400-e29b-41d4-a716-446655440000",))
     db.execute("INSERT INTO stat SELECT kind, '', minute / 60, sum(n) FROM stat_minute GROUP BY kind, minute / 60")
     db.execute("DELETE FROM stat_minute WHERE minute <= ?", (now // 60_000 - 120,))
+    # The operator's checks (`oy report`): live has a failed restore test, a stale backup and a node never reported;
+    # dev is healthy.
+    nodes = ["hub-2", "hub-4", "hub-5"] if live else ["hub-1"]
+    db.executemany("INSERT INTO node_app VALUES (?, 'yo', '', ?)", [(n, now) for n in nodes])
+    checks = [("backup", "hub-2", 1, "", now - 20 * 60_000, now - 20 * 60_000),
+              ("offsite", "hub-2", 1, "", now - 20 * 60_000, now - 20 * 60_000),
+              ("backup", "hub-4", 1, "", now - 5 * HOUR, now - 5 * HOUR),
+              ("pull", "operator", 1, "", now - 40 * 60_000, now - 40 * 60_000),
+              ("restore-test", "operator", 0, "the export failed", now - 26 * HOUR, now - 8 * DAY)] if live else [
+             ("backup", "hub-1", 1, "", now - 10 * 60_000, now - 10 * 60_000),
+             ("restore-test", "operator", 1, "", now - 2 * DAY, now - 2 * DAY)]
+    db.executemany("INSERT INTO ops_report VALUES (?,?,?,?,?,?)", checks)
     # Reserved names.
     for name, note in RESERVED if live else RESERVED[:4]:
         db.execute("INSERT INTO name_reserved VALUES (?,?,?,?)", (skeleton(name), name, note, now - 25 * DAY))

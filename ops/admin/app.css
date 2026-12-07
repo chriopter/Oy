@@ -1508,6 +1508,13 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .diag-title { display: flex; gap: 8px; align-items: baseline; overflow-wrap: anywhere; }
 .diag-title::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: #f39c45; }
 .diag-title[data-status="Done"]::before { background: var(--muted); }
+.diag-title[data-status="Bad"]::before { background: var(--bad); }
+.ops-item { border-color: var(--bad); grid-template-columns: minmax(0, 1fr) auto; }
+.ops-item .diag-title { flex-wrap: wrap; gap: 2px 8px; }
+.ops-item .diag-title b { white-space: nowrap; }
+.ops-item .diag-title span { color: var(--bad); }
+.ops-when { color: var(--muted); white-space: nowrap; }
+.ops-head { margin: 4px 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
 .diag-stats { display: flex; flex-wrap: wrap; gap: 4px; }
 .diag-stats span { padding: 2px 7px; border-radius: 20px; background: var(--bg); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .diag-place, .diag-item details { grid-column: 1 / -1; margin-left: 16px; min-width: 0; color: var(--muted); }

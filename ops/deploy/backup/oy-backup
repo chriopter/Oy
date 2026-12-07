@@ -71,12 +71,28 @@ as_node() {  # the hub's own user, so the databases' -shm files stay its own
 exec 9>"${OY_BACKUP_LOCK:-/run/oy-backup$(printf %s "$OY_ETC" | tr / -).lock}"
 flock -n 9 || { echo "oy-backup: another backup is running" >&2; exit 1; }
 
+# The result for the admin page's Problems (`oy report`, best effort: a hub that does not answer, or one from before
+# the command, changes nothing here): ok at the end, else the step that failed (a step's name only: never a path or a
+# host). The work directory goes either way.
+step="the start" work=""
+report() { as_node "$OY_BIN" report "$@" --config "$OY_ETC" >/dev/null 2>&1 || true; }
+finish() {
+  local code=$?
+  [ -n "$work" ] && rm -rf "$work"
+  if [ "$code" -ne 0 ]; then
+    report backup fail "$step failed"
+    if [ "$step" = "the off-site copy" ]; then report offsite fail "the upload failed"; fi
+  fi
+}
+trap finish EXIT
+
 node=$(sed -n 's/^id *= *"\(.*\)"/\1/p' "$OY_ETC/murmur.toml" | head -1)
 [ -n "$node" ] || { echo "oy-backup: no node id in $OY_ETC/murmur.toml" >&2; exit 1; }
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 name="oy-$node-$stamp.tar.zst.age"
 remote="${OY_BACKUP_REMOTE%/}/$node"
 
+step="the free-space check"
 install -d -m 0750 ${OY_USER:+-o "$OY_USER"} "$SPOOL"
 # Room for the snapshot and the archive: the last backup's size twice (databases and archive), plus the margin.
 last_bytes=$( { sed -n 's/.*"bytes":\([0-9]*\).*/\1/p' "$SPOOL/last.json" 2>/dev/null || true; } | head -1)
@@ -86,10 +102,12 @@ free=$(( $(df -B1 --output=avail "$SPOOL" | tail -1) / 1048576 ))
 work="$SPOOL/work"
 rm -rf "$work"
 install -d -m 0700 ${OY_USER:+-o "$OY_USER"} "$work"
-trap 'rm -rf "$work"' EXIT
+
+step="the snapshot"
 
 as_node env YO_CONFIG="$OY_ETC/hub.toml" MURMUR_CONFIG="$OY_ETC/murmur.toml" "$OY_BIN" backup snapshot "$work/snapshot" \
   > "$work/summary.json"
+step="the archive"
 # /etc/yo: the keys and credentials a new node needs (root's files, 0600: encrypted with the rest).
 cp -a "$OY_ETC" "$work/etc"
 tar -C "$work" -cf - snapshot etc \
@@ -127,6 +145,7 @@ upload() {  # FILE DIR NAME
   [ "$there" = "$size" ] || { echo "oy-backup: $2/$3: $there bytes there, $size here" >&2; exit 1; }
 }
 
+step="the copy"
 if [ -n "$OUT" ]; then
   install -d -m 0700 "$OUT"
   # The newest KEEP_LOCAL stay, this one among them: the older ones go before it is moved in (less room needed).
@@ -150,6 +169,7 @@ fi
 #   OFFSITE/<node>/db/oy-<node>-<time>.tar.zst.age  the snapshot without its photos, and the etc; retention as above
 # A restore takes a db archive and the photos its stray.db names (records.digest): so the photos go up first.
 offsite_json=null
+step="the off-site copy"
 if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
   off="${OY_BACKUP_OFFSITE%/}/$node"
   gone_days=${OY_BACKUP_BLOB_GONE_DAYS:-7}
@@ -222,3 +242,5 @@ printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s,"offsite":
   "$name" "$where" "$size" "$stamp" "$(cat "$work/summary.json")" "$offsite_json" > "$SPOOL/last.json.new"
 mv "$SPOOL/last.json.new" "$SPOOL/last.json"
 cat "$SPOOL/last.json"
+report backup ok
+if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then report offsite ok; fi

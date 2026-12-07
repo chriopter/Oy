@@ -530,7 +530,8 @@ writes nothing. The unit fails (exit 1, an error in the journal) when a config i
 ```sh
 uv tool install --force ./ops/deploy                                # oy-deploy in ~/.local/bin
 install -D -m 0755 "$(command -v age)" ~/.local/share/oy-deploy/bin/age   # if age is not in /usr/bin
-cp ops/deploy/backup/oy-backup-pull.{service,timer} ~/.config/systemd/user/
+cp ops/deploy/backup/oy-backup-pull.{service,timer} ~/.config/systemd/user/   # REPORT_TO= in the service: its result to the admin page
+cp ops/deploy/backup/oy-report-remote ~/.local/share/oy-deploy/
 systemctl --user daemon-reload && systemctl --user enable --now oy-backup-pull.timer
 journalctl --user -u oy-backup-pull                                 # what each pull did
 ```
@@ -671,14 +672,18 @@ except the short-lived tokens (`attest_challenge`, `device_link`, `account_admit
 (`account_cleanup`), per-node state of the old mesh (`node_app`, `node_feature`, `stat_mesh*`, `stat_hist*`, the
 services' instances `service_instance`), the day's new-account counts per address bucket (`account_ip_day`), the
 services' leases and write check (`service_claim`, `service_guard`) and the retired backfill table
-(`mesh_diag_backfill`); plus the
+(`mesh_diag_backfill`), and the old mesh's checks (`ops_report`: the new one reports its own); plus the
 node's local counters and diagnostics (`local.db`), envelopes waiting (of devices still there) with their ids, and
 photos not yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's
 SHA-256 (never `node.key` or the Raft state).
 
-**Several nodes.** Each node backs itself up. The synced tables are on every node; envelopes and photos are where
-Murmur put them (their home and parity copies). Restore from the node with the newest backup; with several nodes and
-no parity, envelopes waiting on other nodes are not in it (they are mail in transit; the senders' apps keep theirs).
+**Several nodes.** Each node backs itself up. The synced tables are on every node, so any one node's backup has them
+complete. The stray rows (envelopes waiting, photos, reports) are only where Murmur put them (their home and parity
+copies, 2 of 3 nodes): a restore from one node's backup loses the stray share only the other nodes held. That is
+accepted (a restore is rare; those are mail in transit, and the senders' apps keep theirs): restore from the node with
+the newest backup, and nothing merges several. The off-site copy has every node's backups (`<offsite>/<node>/`); the
+local pull (`backup pull`) takes the nodes it is told to, a convenience copy beside it. The restore test checks what a
+restore guarantees: the synced tables, complete and row for row.
 
 ### Tested
 
@@ -695,7 +700,8 @@ python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/
   ops/deploy/backup/oy-backup DIR_WITH_AGE_AND_RCLONE
 ```
 
-`dev/backup/restore-test.py`: restores a real backup (run e.g. weekly on the newest pulled or fetched backup) into a
+`dev/backup/restore-test.py`: restores a real backup of one node (run e.g. weekly on the newest pulled or fetched
+backup; the synced tables are compared, the stray share is not: see Several nodes above) into a
 fresh local mesh on `127.0.0.1` (`age` + `zstd` + `tar`, `oy backup export`, `oy migrate` into `hub-1`, then the
 other `--nodes` join through a throwaway operator key), waits until every node has caught up, checks that
 every table a restore carries is on every node with the snapshot's rows (row by row, every column; the joined nodes
@@ -709,14 +715,34 @@ python3 -I dev/backup/restore-test.py BACKUP.tar.zst.age ~/.config/oy-deploy/bac
 
 Weekly on the operator's machine, beside the pulls: `oy-restore-test.timer` (Sunday 06:00, `Persistent=true`) restores
 the newest pulled backup of one node (`NODE` in the unit, a node `backup pull` copies) with an `oy` of the release
-the nodes run (`OY`), into a 3-node test mesh; a backup that does not restore fails the unit.
+the nodes run (`OY`), into a 3-node test mesh; a backup that does not restore fails the unit, and its result goes to
+the admin page (below, `REPORT_TO`).
 
 ```sh
-cp dev/backup/restore-test.py ~/.local/share/oy-deploy/      # and that release's oy as ~/.local/share/oy-deploy/bin/oy
-cp ops/deploy/backup/oy-restore-test.{service,timer} ~/.config/systemd/user/   # NODE= in the service: a pulled node
+cp dev/backup/restore-test.py ops/deploy/backup/oy-report-remote ~/.local/share/oy-deploy/   # and that release's oy as ~/.local/share/oy-deploy/bin/oy
+cp ops/deploy/backup/oy-restore-test.{service,timer} ~/.config/systemd/user/   # NODE=, REPORT_TO= in the service
 systemctl --user daemon-reload && systemctl --user enable --now oy-restore-test.timer
 journalctl --user -u oy-restore-test                                # each run's checks and its summary
 ```
+
+### Checks in the admin page's Problems (`oy report`)
+
+Every backup and restore reports its result to the mesh (the synced `ops_report`: each check's last result and last
+success per node, `oy report CHECK ok|fail [REASON] [--node NAME]` through the running hub), and the admin page's
+Problems show what is wrong in red, counted in the Problems dial: a check that failed (its reason and time), one whose
+last success is too old, a node of the mesh with no backup reported at all, and no restore test ever.
+
+| Check | Reported by | Red when |
+|---|---|---|
+| `backup` | each node's `oy-backup`, every run (ok; or the step it failed in) | failed, or no success for 2 h; a node of the mesh that never reported one |
+| `offsite` | each node's `oy-backup` with `offsite` set | failed, or no success for 2 h |
+| `pull` | the operator's `oy-backup-pull` (`--node operator`, `REPORT_TO`) | failed, or no success for 3 h |
+| `restore-test` | the operator's `oy-restore-test` (`--node operator`, `REPORT_TO`) | failed, or no success for 8 days, or never |
+
+The operator's units report over SSH through `oy-report-remote` (their `ExecStopPost`): `REPORT_TO` names a node of the
+mesh (e.g. `root@hub-2`, the operator's own SSH config and keys), which runs `oy report` as the hub's user; empty, the
+unit reports nothing. A reason is shown as it is: a step's name or systemd's result, never a path, a host or a secret.
+A node's report needs this release's `oy`; a hub from before answers nothing and its node shows as never reported.
 
 ## Go-live rehearsal: Yo's hub into an Oy mesh
 

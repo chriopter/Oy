@@ -1900,6 +1900,30 @@ if (document.body.classList.contains("login")) {
       time: dated ? Date.UTC(+stamp.slice(0, 4), +stamp.slice(4, 6) - 1, +stamp.slice(6, 8),
         +stamp.slice(8, 10), +stamp.slice(10)) : d.first_seen };
   };
+  // The operator's checks that are problems now (users.py ops_problems): a backup, its off-site copy, the local pull or
+  // the restore test that failed, went stale or was never reported. Red, at the top of Problems, counted with them.
+  const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", pull: "Local pull", "restore-test": "Restore test" };
+  const opsProblems = (h) => h?.ops_problems || [];
+  const opsState = (p) => ({ failed: "failed", stale: "stale", missing: "never reported" })[p.kind] || p.kind;
+  const opsText = (p) => p.kind === "failed" ? `failed: ${p.reason || "no reason given"}`
+    : p.kind === "stale" ? `no success for ${p.last_ok ? rel(p.last_ok) : "ever"}` : "never reported";
+  const opsList = (rows) => {
+    const list = el("div", "diag-list ops-list");
+    for (const p of rows) {
+      const item = el("article", "diag-item ops-item"), title = el("div", "diag-title");
+      title.dataset.status = "Bad";
+      title.append(el("b", null, `${OPS_NAMES[p.check] || p.check} · ${p.node}`), el("span", null, opsText(p)));
+      item.append(title);
+      // A failure's time (its last success in the tooltip); a stale or missing one says it in its text.
+      if (p.kind === "failed") {
+        const when = el("small", "ops-when", `${rel(p.at)} ago`);
+        when.title = `${date(p.at)} · last success: ${p.last_ok ? date(p.last_ok) : "never"}`;
+        item.append(when);
+      }
+      list.append(item);
+    }
+    return list;
+  };
   const diagnosticList = (rows, previous) => {
     const list = el("div", "diag-list"), groups = new Map(), hub = which;
     const expanded = new Set([...previous.querySelectorAll("details[data-cause][open]")].map(d => d.dataset.cause));
@@ -2113,7 +2137,8 @@ if (document.body.classList.contains("login")) {
     const stillCauses = causeCount(stillProblemGroups(last?.[which]).filter(d => !openGroups.some(o => diagCause(o) === diagCause(d))));
     const openSupport = openSupportCount(last?.[which]), openReports = openReportCount(last?.[which]);
     const occurrences = openGroups.reduce((n, d) => n + (d.count || 0), 0);
-    const drawn = JSON.stringify([which, tableOpen, tableOpen === "v-services" && [whoShown, last?.[which]?.services], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
+    const opsCount = opsProblems(last?.[which]).length;
+    const drawn = JSON.stringify([which, tableOpen, opsProblems(last?.[which]), tableOpen === "v-services" && [whoShown, last?.[which]?.services], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
       (list.find((t) => t.name === (VIEW_TABLE[tableOpen] || tableOpen)) || {}).rows?.length, tableOpen === "name_reserved" ? list.find((t) => t.name === "name_reserved")?.rows : 0, Object.keys(srvNow?.table_types || {}).length]);
     if (drawn === tablesDrawn && box.childElementCount) return;
     tablesDrawn = drawn;
@@ -2127,7 +2152,7 @@ if (document.body.classList.contains("login")) {
     // The views count what is open, not their table's rows: unanswered conversations, open error groups.
     const viewCount = (key) => key === "v-support" ? openSupport
       : key === "v-reports" ? openReports
-      : key === "v-errors" ? (stillCauses ? `${num(openCauses)} · ${num(stillCauses)} still` : openCauses)
+      : key === "v-errors" ? (stillCauses ? `${num(openCauses + opsCount)} · ${num(stillCauses)} still` : openCauses + opsCount)
       : key === "v-services" ? (last?.[which]?.services?.bots.length || 0)
       : count(VIEW_TABLE[key]);
     for (const [key, label, ico, tip] of VIEWS) {
@@ -2135,7 +2160,7 @@ if (document.body.classList.contains("login")) {
       b.type = "button";
       if (key === "v-errors") {
         // Groups (a row per build and line), causes (what they are about) and reports (the sum of counts), open ones.
-        hint(b, { cap: 1, head: "Problems", rows: [{ label: "Groups", value: num(openGroups.length) }, { label: "Causes", value: num(openCauses) }, { label: "Occurrences", value: num(occurrences) }, { label: "Done, still reported in 24 h", value: num(stillCauses) }] });
+        hint(b, { cap: 1, head: "Problems", rows: [{ label: "Backups and restore", value: num(opsCount) }, { label: "Groups", value: num(openGroups.length) }, { label: "Causes", value: num(openCauses) }, { label: "Occurrences", value: num(occurrences) }, { label: "Done, still reported in 24 h", value: num(stillCauses) }] });
       } else b.title = tip;
       name.prepend(icon(ico));
       const n = viewCount(key);
@@ -2202,7 +2227,11 @@ if (document.body.classList.contains("login")) {
       if (chat) pane.append($("people"));
       if (usersView) pane.append($("all-users"));
       if (t.name === "name_reserved") pane.append(reservedBar());
-      if (tableOpen === "v-errors") pane.append(diagnosticList(last?.[which]?.diagnostics || [], box));
+      if (tableOpen === "v-errors") {
+        const ops = opsProblems(last?.[which]);
+        if (ops.length) pane.append(el("h3", "ops-head", "Backups and restore"), opsList(ops), el("h3", "ops-head", "App problems"));
+        pane.append(diagnosticList(last?.[which]?.diagnostics || [], box));
+      }
       else if (tableOpen === "v-reports") pane.append(reportList(last?.[which], box));
       else if (tableOpen === "v-services") pane.append(serviceList(last?.[which]));
       else if (view === "list") {
@@ -3775,14 +3804,14 @@ if (document.body.classList.contains("login")) {
       const period = range === H ? "in 1 h" : range === 1 ? "in 24 h" : range ? `in ${range} d` : "in total";
       const summary = (head, open, incoming) => ({ head, rows: [{ label: "Open", value: num(open) }, { label: `Came in ${period}`, value: num(incoming) }] });
       const userRows = [
-        (() => { const p = problemSplit(h), open = openProblemGroups(h);
-          const openCount = causeCount(open), reports = open.reduce((n, d) => n + (d.count || 0), 0);
+        (() => { const p = problemSplit(h), open = openProblemGroups(h), ops = opsProblems(h);
+          const openCount = causeCount(open) + ops.length, reports = open.reduce((n, d) => n + (d.count || 0), 0);
           const levels = p.er.map((v, i) => p.recorded[i] ? v + p.cr[i] : null);
           const names = p.names;
           const recorded = levels.filter(v => v != null);
           const rise = recorded.length ? recorded.at(-1) - recorded[0] : 0;
           const fast = recorded.length > 1 && rise >= Math.max(3, Math.ceil(recorded[0] * 0.5));
-          state("problem-dial", fast || open.some(d => d.kind === "crash") || p.cr.at(-1) > 0 ? "bad" : rise > 0 ? "warn" : null);
+          state("problem-dial", ops.length || fast || open.some(d => d.kind === "crash") || p.cr.at(-1) > 0 ? "bad" : rise > 0 ? "warn" : null);
           set("problem-n", openCount >= 1000 ? short(openCount) : num(openCount));
           const trend = historyPlot(levels, names, "warm");
           const peak = Math.max(1, ...recorded);
@@ -3794,7 +3823,7 @@ if (document.body.classList.contains("login")) {
           });
           $("problem-trend").replaceChildren(svg("path", { d: path }));
           const stillCount = causeCount(stillProblemGroups(h).filter(d => !open.some(o => diagCause(o) === diagCause(d))));
-          problemCard = { head: "Problems", nodes: [trend], rows: [{ label: "Open causes", value: num(openCount) }, { label: "Done, still reported in 24 h", value: num(stillCount) }],
+          problemCard = { head: "Problems", nodes: [trend], rows: [...ops.map((o) => ({ color: "var(--bad)", label: `${OPS_NAMES[o.check] || o.check} ${o.node}`, value: opsState(o) })), { label: "Open causes", value: num(openCount - ops.length) }, { label: "Done, still reported in 24 h", value: num(stillCount) }],
             note: "Occurrences of open problems, including crashes." };
           return { ico: "warn", label: "Problems", title: { cap: 1, head: "Problems", rows: [{ label: "Open causes", value: num(openCount) }, { label: "Done, still reported in 24 h", value: num(stillCount) }, { label: "Occurrences", value: num(reports) }, { label: "Phones affected in range", value: problemTotals?.installs != null && problemTotals.seen ? pctText((100 * problemTotals.installs) / problemTotals.seen) : "–" }, { label: "1  Occurrence", value: "from a phone" }, { label: "2  Fingerprint", value: "kind · code · line" }, { label: "3  Group", value: "same fingerprint, count goes up" }, { label: "4  Problem", value: "the cause: its groups together" }], note: "Ticked stays closed for the builds it was ticked in; a newer build reporting it opens it again." }, value: num(openCount), cls: openCount ? "warn" : "", values: p.er, top: p.cr, recorded: p.recorded, scls: "warm",
             tip: (i) => problemTip(p, i) }; })(),
