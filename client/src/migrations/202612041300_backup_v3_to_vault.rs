@@ -193,6 +193,9 @@ impl<C: AppContent> Client<C> {
         contents.recovery_key = pool.as_ref().map(|p| p.to_string());
         contents.profile_key = self.state.profile_key.map(|key| key.to_vec());
         contents.profile_key_gen = self.state.profile_key_gen;
+        // Migrated after day X with the storage under a vault's key already (a vault made again): said from the
+        // first write (spec 2.6).
+        contents.enforced = self.state.vault_enforced && self.state.storage_vault_only;
         let mut doors = vec![DoorSecret::keychain(&keychain)];
         doors.extend(pool.as_ref().map(DoorSecret::recovery_key));
         let now = wall_ms();
@@ -231,6 +234,7 @@ impl<C: AppContent> Client<C> {
         }
         let keychain: [u8; 32] = identity::random();
         let mut contents = held.contents.clone();
+        contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;
         contents.passkeys.clear();
         let recovery_key = contents.recovery_key.is_some();
         contents.doors.retain(|d| d.kind == wire::DOOR_RECOVERY_KEY && recovery_key);

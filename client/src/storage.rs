@@ -392,13 +392,25 @@ impl<C: AppContent> Client<C> {
             });
             if let Ok(theirs) = opened {
                 // Sealed under the vault's key: a device with the old path off wrote it (none does in the dry run),
-                // so it is off here too, and this device never writes it under the account key again.
+                // so it is off here too, and this device never writes it under the account key again, nor takes
+                // one in under it (`storage_vault_only`).
                 if !self.state.vault_enforced {
                     self.state.vault_enforced = true;
                 }
+                self.state.storage_vault_only = true;
                 return self.take_opened(version, theirs);
             }
-            // Under the account key: sealed anew under the vault's once this device writes it so.
+            // Once the storage was under the vault's key with the old path off, no other key opens it (spec 2.6):
+            // one under the account key now is the hub's or a removed device's. The vault's key of before (a vault
+            // made again) still does, until written anew.
+            if self.state.storage_vault_only {
+                let before = self.state.storage_key_before.and_then(|key| open_under(&key, &user, sealed).ok());
+                let theirs = before.ok_or(Error::Protocol("storage not under the vault's key"))?;
+                self.state.storage_dirty = true;
+                return self.take_opened(version, theirs);
+            }
+            // Under the account key (the dry run's, read once on day X): sealed anew under the vault's once this
+            // device writes it so.
             if self.sealing_storage_key().is_some() {
                 self.state.storage_dirty = true;
             }
@@ -537,6 +549,10 @@ impl<C: AppContent> Client<C> {
                     // Under this key now: the ones of before open nothing more.
                     self.state.legacy_storage_key = None;
                     self.state.storage_key_before = None;
+                    // Written under the vault's key with the old path off: from now on only that key opens it.
+                    if self.sealing_storage_key().is_some() {
+                        self.state.storage_vault_only = true;
+                    }
                     self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
                     self.persist()?;
                 }

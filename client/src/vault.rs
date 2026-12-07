@@ -325,6 +325,7 @@ impl<C: AppContent> Client<C> {
             if changed {
                 let admitting = self.state.vault.as_ref().map(|held| held.admitting.clone()).unwrap_or_default();
                 self.take_vault_profile_key(&contents);
+                self.latch_enforced(&contents);
                 self.state.vault = Some(Held { key: *key, serial: state.vault.serial, contents, admitting });
                 // A storage this device could not open (sealed under this key before it held it) is read again.
                 if self.state.storage_locked {
@@ -359,10 +360,25 @@ impl<C: AppContent> Client<C> {
         let (unlisted, gone) = self.roster_drift(&roster)?;
         let unlisted = unlisted && !self.state.vault_enforced;
         // A device gone takes the vault key with it: `write_vault` sees that itself.
-        if welcome || unlisted || gone || self.state.vault_profile_due {
+        // The old path off here, the storage under the vault's key, and neither yet in the vault: written in once, so
+        // no hub can take it back from a device that opens the vault later (a new phone, a linked one).
+        let unsealed_enforce = self.state.vault_enforced
+            && self.state.storage_vault_only
+            && self.state.vault.as_ref().is_some_and(|h| !h.contents.enforced);
+        if welcome || unlisted || gone || self.state.vault_profile_due || unsealed_enforce {
             self.write_vault(Change::default())?;
         }
         Ok(())
+    }
+
+    /// The vault says the old path is off (`Contents::enforced`, sealed by a device that knew it and had the storage
+    /// under the vault's key): latched here, for good, whatever the hub's well-known says; and no storage under
+    /// another key is taken in (spec 2.6).
+    pub(crate) fn latch_enforced(&mut self, contents: &Contents) {
+        if contents.enforced {
+            self.state.vault_enforced = true;
+            self.state.storage_vault_only = true;
+        }
     }
 
     /// The mailbox key of a waiting device this device may seal the vault key to (spec 2.6): an offer the account key
@@ -676,6 +692,8 @@ impl<C: AppContent> Client<C> {
             note.confirmed = true;
         }
         client.take_vault_profile_key(&contents);
+        // Before registering: a vault that says the old path is off makes this new device enforce it from the start.
+        client.latch_enforced(&contents);
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting: Vec::new() });
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
@@ -1016,6 +1034,9 @@ impl<C: AppContent> Client<C> {
             if let Some(recovery_key) = &change.recovery_key {
                 contents.recovery_key = Some(recovery_key.clone());
             }
+            // The old path off, sealed into the vault for good once the storage is under the vault's key too (spec
+            // 2.6): every device that opens it takes both over, and no storage under the account key is the account's.
+            contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;
             // The profile key: this device's when not older than the vault's (a block rotated it here).
             if self.state.profile_key.is_some() && self.state.profile_key_gen >= contents.profile_key_gen {
                 contents.profile_key = self.state.profile_key.map(|key| key.to_vec());

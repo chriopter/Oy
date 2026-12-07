@@ -499,6 +499,10 @@ pub struct State<C> {
     /// the account key and the backup of before stay the account's way back and nothing of them is deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vault_enforced: bool,
+    /// The storage was under the vault's key with the old path off (read or written so): from then on no other key
+    /// opens it (spec 2.6; one under the account key would be the hub's or a removed device's).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub storage_vault_only: bool,
 }
 
 fn is_zero<T: PartialEq + Default>(n: &T) -> bool {

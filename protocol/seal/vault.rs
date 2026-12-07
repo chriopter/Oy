@@ -240,6 +240,10 @@ pub struct Contents {
     /// Each passkey door's name and WebAuthn credential id, by door id (hex): only the account's devices read them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passkeys: BTreeMap<String, PasskeyNote>,
+    /// The old path is off for this account (`vault_enforce`, spec 2.6): once true, true for good. Sealed with the
+    /// rest, so the hub cannot take it back; a device that opens the vault takes it over, whatever the hub says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforced: bool,
     /// Fields of later versions, kept as they are.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,

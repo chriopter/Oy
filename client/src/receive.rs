@@ -259,7 +259,17 @@ impl<C: AppContent> Client<C> {
             None => username,
         };
         self.take_devices(user, found.account_key, &found.devices, username)?;
-        Ok(true)
+        // The hub's list is not enough (spec 2.6): the account's signed roster must list the device too.
+        Ok(self.roster_vouches(user, &payload.device_key))
+    }
+
+    /// Whether `user`'s signed roster lists device `key` (`vouched`), this account's own roster fetched again first
+    /// when it does not (a sibling let in since): content is never taken from a device it does not list (spec 2.6).
+    pub(super) fn roster_vouches(&mut self, user: &str, key: &Key) -> bool {
+        if !self.vouched(user, key) && user == self.state.user_id {
+            self.vault_sync_quietly();
+        }
+        self.vouched(user, key)
     }
 
     /// Whether a payload may make this device look `user` up now: once a minute a user, within the day's limit.
@@ -451,6 +461,11 @@ impl<C: AppContent> Client<C> {
             let current = found.devices.iter().any(|d| d.key == payload.device_key && d.id == payload.device_id);
             if found.account_key != payload.account_key || !current {
                 self.note("a message from a replaced device".into());
+                return Ok(());
+            }
+            // Listed by the hub, but content only from a device the account's signed roster lists (spec 2.6).
+            if !self.roster_vouches(&user, &payload.device_key) {
+                self.drop_one("a message from a device the signed roster does not list".into());
                 return Ok(());
             }
         }
