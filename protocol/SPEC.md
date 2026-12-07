@@ -314,7 +314,7 @@ A message is a `Frame`. OyIP defines the control types below, which every client
 - Sync kinds: 0 Read (`Read reads<V>`, 1–100; clears sibling notifications and lowers the sibling's unread count through `sent_at`) · 1 StorageChanged (§4.3) · unknown: skipped, kept.
 - A message counts as seen for the account once one of its devices shows it; senders learn nothing of it (a receipt, type 6, says only that a session moved on).
 - Receivers MUST reject an unknown version; unknown types and kinds follow §4.1.
-- A **shown** message is an app message a person sent (the app says which of its types, `AppContent::shown`); control messages are never shown. Shown messages are what carries the profile key (§3.3), is urgent (§4.2), counts as unread and gets a receipt. An app MAY reserve app types it does not use.
+- A **shown** message is an app message a person sent (the app says which of its types, `AppContent::shown`); control messages are never shown. Shown messages are what carries the profile key (§3.3), is urgent (§4.2; not their own-account copies), counts as unread and gets a receipt. An app MAY reserve app types it does not use.
 - Media a message names uses a fresh ChaCha20-Poly1305 key, zero nonce and empty AAD (§4.3); the blob holds only ciphertext. Receivers MUST check sizes against the decoded bytes.
 
 **Decryption errors.** The receiver asks the sender to start over. Senders resend only their own, still-held content (§5).
@@ -358,7 +358,7 @@ sequenceDiagram
 |---|---|
 | contact | you sent, chatted via lookup, added, accepted or replied |
 | removed | removal (`r`, §4.3), also after restore; adding or a shown message restores it |
-| request | any other inbound content; nothing goes back until accepted (see Requests below) |
+| request | any other inbound shown message; nothing goes back until accepted (see Requests below) |
 
 **Hub admission.** The hub MUST accept contact deliveries with a matching `🔑 access key` or endorsement, signed requests under §4.1, and deliveries to legacy recipients without a check. It MUST reject other unsigned deliveries with `403`.
 
@@ -366,7 +366,7 @@ sequenceDiagram
 - **`🔑 Access key`.** Senders MUST put the 16 bytes from `derive_access_key` as base64url in `Yo-Access` (their own for siblings). Each client MUST publish `AccessKey { check[32], uint8 requests_open, commitment<V> }` signed. The hub MUST store only `SHA-256("yo access key" || access key)` and compare in constant time.
 - **Identified contacts.** Clients SHOULD send them the current key first, at most hourly per key. On request `429` the sender MUST hold that recipient's envelopes until expiry or key arrival; the priority key MAY still go.
 - **Blocking.** Blocks are local. Clients MUST publish the new check at once, MUST discard blocked messages unseen and MUST pause sends until unblock. With `ro` off (default on, §4.3) they MUST drop strangers and unjoined groups silently; the hub is unchanged.
-- **Requests.** Clients MUST NOT send receipts, profile keys or errors to the sender of a request until it is accepted (accepting, adding or replying), except a decryption error (§3.2) to a sender none of whose messages opened yet.
+- **Requests.** Clients MUST NOT send receipts, profile keys or decryption errors to a sender whose shown message waits as a request, until it is accepted (accepting, adding or replying). A sender with no such message (none opened, only control messages, or a declined request) still gets decryption errors (§3.2), so its session heals.
 - **Rejection.** On keyed `403` the sender MUST forget the key and keep the envelope, SHOULD read the inbox, and retries with a fresh key or as a request. A request on `403` MUST be dropped.
 - **Restore.** Friends and keys come from storage; requests MUST NOT survive. Without an own key, clients MUST generate and send one as on block.
 ### 3.4 Groups
