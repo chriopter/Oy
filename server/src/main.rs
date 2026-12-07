@@ -890,7 +890,7 @@ async fn main() {
     // operator's machine over SSH (`--node operator`: its local pull, its restore test).
     if let ["report", name, result, rest @ ..] = words.as_slice() {
         const USAGE: &str =
-            "usage: oy report backup|offsite|pull|restore-test ok|fail [REASON] [--node NAME] [--config DIR]";
+            "usage: oy report backup|offsite|pull|restore-test ok|fail|skip [REASON] [--node NAME] [--config DIR]";
         let (mut reason, mut node, mut config_arg) = ("", "", None);
         let mut rest = rest.iter();
         while let Some(word) = rest.next() {

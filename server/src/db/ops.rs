@@ -1,6 +1,7 @@
 //! The operator's checks (`oy report`): each check's last result per node in the synced `ops_report`, for the admin
 //! page's Problems: the nodes' backups and their off-site copy, the operator's local pull and restore test. A check
-//! that failed, or whose last success is too old, shows red there.
+//! that failed, or whose last success is too old, shows red there. `ok`: 1 ok, 0 failed, 2 skipped (the off-site copy
+//! of a node that does not lead the mesh: only the leader uploads); a skip keeps the time of the last success.
 
 use super::Db;
 use crate::murmur::statement;
@@ -8,6 +9,14 @@ use rusqlite::params;
 
 /// The checks there are.
 pub const CHECKS: [&str; 4] = ["backup", "offsite", "pull", "restore-test"];
+/// A check's result as `ops_report` keeps it (its `ok` column).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Failed = 0,
+    Ok = 1,
+    Skipped = 2,
+}
+
 /// The most a reason may say: it is shown as it is (never a secret, a path or a host).
 pub const MOST_REASON: usize = 120;
 
@@ -25,14 +34,21 @@ CREATE TABLE IF NOT EXISTS ops_report (
 
 /// A check's result: the last one, and the time of the last success, which a failure leaves as it was.
 const REPORT: &str =
-    "INSERT INTO ops_report(name,node,ok,reason,at,last_ok) VALUES(?1,?2,?3,?4,?5,CASE WHEN ?3 THEN ?5 END)
+    "INSERT INTO ops_report(name,node,ok,reason,at,last_ok) VALUES(?1,?2,?3,?4,?5,CASE WHEN ?3 = 1 THEN ?5 END)
     ON CONFLICT(name,node) DO UPDATE SET ok=excluded.ok, reason=excluded.reason, at=excluded.at,
     last_ok=coalesce(excluded.last_ok, ops_report.last_ok)";
 
 impl Db {
     /// Records a check's result for `node` (through the leader: every node's admin page shows it).
-    pub async fn ops_report(&self, name: &str, node: &str, ok: bool, reason: &str, now: u64) -> rusqlite::Result<()> {
-        let at = now as i64;
+    pub async fn ops_report(
+        &self,
+        name: &str,
+        node: &str,
+        ok: Outcome,
+        reason: &str,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let (at, ok) = (now as i64, ok as i64);
         match &self.murm {
             Some(murm) => {
                 let report = statement(REPORT, params![name, node, ok, reason, at])?;
@@ -59,7 +75,7 @@ mod tests {
                     [name, node],
                     |r| {
                         Ok((
-                            r.get::<_, bool>(0)?,
+                            r.get::<_, i64>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, i64>(2)?,
                             r.get::<_, Option<i64>>(3)?,
@@ -68,12 +84,16 @@ mod tests {
                 )
                 .unwrap()
         };
-        run(db.ops_report("restore-test", "operator", false, "export failed", 10)).unwrap();
-        assert_eq!(row("restore-test", "operator"), (false, "export failed".into(), 10, None));
-        run(db.ops_report("restore-test", "operator", true, "", 20)).unwrap();
-        run(db.ops_report("restore-test", "operator", false, "decrypt failed", 30)).unwrap();
-        assert_eq!(row("restore-test", "operator"), (false, "decrypt failed".into(), 30, Some(20)));
-        run(db.ops_report("backup", "hub-12", true, "", 40)).unwrap();
-        assert_eq!(row("backup", "hub-12"), (true, String::new(), 40, Some(40)));
+        run(db.ops_report("restore-test", "operator", Outcome::Failed, "export failed", 10)).unwrap();
+        assert_eq!(row("restore-test", "operator"), (0, "export failed".into(), 10, None));
+        run(db.ops_report("restore-test", "operator", Outcome::Ok, "", 20)).unwrap();
+        run(db.ops_report("restore-test", "operator", Outcome::Failed, "decrypt failed", 30)).unwrap();
+        assert_eq!(row("restore-test", "operator"), (0, "decrypt failed".into(), 30, Some(20)));
+        run(db.ops_report("backup", "hub-12", Outcome::Ok, "", 40)).unwrap();
+        assert_eq!(row("backup", "hub-12"), (1, String::new(), 40, Some(40)));
+        // A node that does not lead skips the off-site copy: the time of its last upload stays.
+        run(db.ops_report("offsite", "hub-12", Outcome::Ok, "", 50)).unwrap();
+        run(db.ops_report("offsite", "hub-12", Outcome::Skipped, "follower", 60)).unwrap();
+        assert_eq!(row("offsite", "hub-12"), (2, "follower".into(), 60, Some(50)));
     }
 }

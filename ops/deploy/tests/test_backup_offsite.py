@@ -1,5 +1,5 @@
-"""[backup] offsite: each photo once (age-encrypted, by its SHA-256), the databases without photos; photos deleted off
-site some days after they left the node; `backup fetch --offsite` puts a snapshot back together."""
+"""[backup] offsite: the mesh's synced state only (app.db and etc; no photos, no envelopes), from the node that leads
+the mesh, the others skip; `backup fetch --offsite` brings the newest back for a restore."""
 import fcntl
 import hashlib
 import json
@@ -56,7 +56,7 @@ def test_install_sends_the_offsite_credentials_from_the_command_only(tmp_path, c
     assert "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/rclone.conf" in out
     assert "# stdin: offsite-rclone-conf (secret from the operator, not shown)" in out
     assert "rm -f /etc/yo/rclone.conf" not in out
-    assert "#   OY_BACKUP_OFFSITE='r2:yo-backups/oy'" in out and "#   OY_BACKUP_BLOB_GONE_DAYS=7" in out
+    assert "#   OY_BACKUP_OFFSITE='r2:yo-backups/oy'" in out and "BLOB_GONE" not in out
     assert "#   OY_BACKUP_OFFSITE_DELETE=1" in out
     s = config.load(str(path))
     plan = steps.backup_plan(s, s.node("hub-1"))
@@ -76,7 +76,8 @@ def test_offsite_delete_renders_into_backup_env(tmp_path, capsys):
 
 
 def template(tmp_path, photos):
-    """A snapshot as `oy backup snapshot` writes one: stray.db (records, message_blob) and blobs/<slot>."""
+    """A snapshot as `oy backup snapshot` writes one: app.db, stray.db (records, message_blob), local.db, blobs/<slot>,
+    the manifest and the marker."""
     t = tmp_path / "template"
     shutil.rmtree(t, ignore_errors=True)
     (t / "blobs").mkdir(parents=True)
@@ -94,145 +95,151 @@ def template(tmp_path, photos):
     for f in ("app.db", "local.db"):
         (t / f).write_bytes(os.urandom(1024))
     (t / "manifest.json").write_text(json.dumps({"accounts": 1, "blobs": len(photos)}))
+    (t / "restored-from-backup").write_text("never a data dir\n")
     return t
 
 
-def run_node(tmp_path, gone_days=7, offsite_delete=None):
-    etc = tmp_path / "etc"
-    etc.mkdir(exist_ok=True)
-    (etc / "murmur.toml").write_text('[node]\nid = "hub-1"\n')
-    shutil.copy(tmp_path / "pub", etc / "backup.age-recipients")
+def stub_oy(tmp_path, role="leader", calls=None, report_extra=""):
+    """`oy`: `backup snapshot` copies the template, `status --json` says the role ("" for a hub that does not answer),
+    `report` writes its words to `calls`."""
     stub = tmp_path / "oy"
-    stub.write_text(f'#!/bin/bash\n[ "$1 $2" = "backup snapshot" ] || exit 2\ncp -a {tmp_path / "template"} "$3"\n'
-                    'echo \'{"node":"hub-1"}\'\n')
+    report = (f'if [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; {report_extra}exit 0; fi\n' if calls else
+              'if [ "$1" = report ]; then exit 0; fi\n')
+    status = (f'if [ "$1 $2" = "status --json" ]; then echo \'{{"role":"{role}","lag":0}}\'; exit 0; fi\n' if role else
+              'if [ "$1" = status ]; then echo "no hub here" >&2; exit 1; fi\n')
+    stub.write_text(f'#!/bin/bash\n{report}{status}[ "$1 $2" = "backup snapshot" ] || exit 2\n'
+                    f'cp -a {tmp_path / "template"} "$3"\necho \'{{"node":"hub-1"}}\'\n')
     stub.chmod(0o755)
-    env = {"PATH": os.environ["PATH"], "OY_BIN": str(stub), "OY_ETC": str(etc), "OY_USER": "",
-           "OY_BACKUP_SPOOL": str(tmp_path / "spool"), "OY_BACKUP_LOCK": str(tmp_path / "lock"),
-           "OY_BACKUP_ENV": "/nonexistent", "OY_BACKUP_REMOTE": f"local:{tmp_path / 'out'}",
-           "OY_BACKUP_OFFSITE": f":local:{tmp_path / 'r2'}/oy", "OY_BACKUP_BLOB_GONE_DAYS": str(gone_days),
-           "OY_BACKUP_MIN_FREE_MB": "0", "RCLONE_CONFIG": "/dev/null"}
+    return stub
+
+
+def node_env(tmp_path, node="hub-1", offsite_delete=None, **extra):
+    etc = tmp_path / f"etc-{node}"
+    etc.mkdir(exist_ok=True)
+    (etc / "murmur.toml").write_text(f'[node]\nid = "{node}"\n')
+    shutil.copy(tmp_path / "pub", etc / "backup.age-recipients")
+    env = {"PATH": os.environ["PATH"], "OY_BIN": str(tmp_path / "oy"), "OY_ETC": str(etc), "OY_USER": "",
+           "OY_BACKUP_SPOOL": str(tmp_path / f"spool-{node}"), "OY_BACKUP_LOCK": str(tmp_path / f"lock-{node}"),
+           "OY_BACKUP_ENV": "/nonexistent", "OY_BACKUP_REMOTE": f"local:{tmp_path / 'out' / node}",
+           "OY_BACKUP_OFFSITE": f":local:{tmp_path / 'r2'}/oy", "OY_BACKUP_MIN_FREE_MB": "0",
+           "RCLONE_CONFIG": "/dev/null", **extra}
     if offsite_delete is not None:
         env["OY_BACKUP_OFFSITE_DELETE"] = "1" if offsite_delete else "0"
-    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    return env
+
+
+def run_node(tmp_path, node="hub-1", role="leader", offsite_delete=None):
+    stub_oy(tmp_path, role)
+    r = subprocess.run(["bash", str(SCRIPT)], env=node_env(tmp_path, node, offsite_delete), capture_output=True,
+                       text=True, check=False)
     assert r.returncode == 0, r.stderr
     subprocess.run(["sleep", "1.1"], check=True)  # one name per second
     return json.loads(r.stdout.strip().splitlines()[-1])
 
 
-@needs_tools
-def test_photos_go_once_the_databases_every_time_and_a_fetch_restores_both(tmp_path, capsys):
-    path = setup(tmp_path)
-    photos = {13: os.urandom(3000), 27: os.urandom(5000), 31: os.urandom(100)}
-    template(tmp_path, photos)
-    first = run_node(tmp_path)["offsite"]
-    assert (first["photos"], first["photos_uploaded"], first["photos_deleted"]) == (3, 3, 0)
-    blobs = tmp_path / "r2" / "oy" / "hub-1" / "blobs"
-    names = sorted(p.name for p in blobs.iterdir())
-    assert names == sorted(f"{hashlib.sha256(d).hexdigest()}.age" for d in photos.values())
-    for p in blobs.iterdir():  # encrypted: no photo's bytes there
-        assert p.read_bytes().startswith(b"age-encryption.org/v1") and all(d not in p.read_bytes() for d in photos.values())
-    second = run_node(tmp_path)["offsite"]
-    assert (second["photos"], second["photos_uploaded"]) == (3, 0)
-    dbs = sorted((tmp_path / "r2" / "oy" / "hub-1" / "db").iterdir())
-    assert len(dbs) == 2
-    listing = subprocess.run(f"age -d -i {tmp_path / 'key'} {dbs[-1]} | zstd -d -q | tar -t", shell=True, check=True,
-                             capture_output=True, text=True).stdout.split()
-    assert "snapshot/stray.db" in listing and "etc/murmur.toml" in listing
-    assert not [n for n in listing if n.startswith("snapshot/blobs")]  # the photos are only under blobs/
-    # one photo leaves the node: still off site for gone_days, then deleted
-    del photos[27]
-    template(tmp_path, photos)
-    third = run_node(tmp_path)["offsite"]
-    assert (third["photos"], third["photos_deleted"], third["photos_gone"]) == (2, 0, 1)
-    assert len(list(blobs.iterdir())) == 3
-    fourth = run_node(tmp_path, gone_days=0)["offsite"]
-    assert (fourth["photos_deleted"], fourth["photos_gone"]) == (1, 0)
-    assert len(list(blobs.iterdir())) == 2
-    # the newest db archive and its photos, back together
-    to = tmp_path / "fetched"
-    assert cli.main(["--config", path, "backup", "fetch", "hub-1", "--offsite", "--to", str(to)]) == 0
-    assert "photos: 2 of 2" in capsys.readouterr().out
-    for slot, data in photos.items():
-        assert (to / "snapshot" / "blobs" / str(slot)).read_bytes() == data
-    assert sorted(p.name for p in to.iterdir()) == ["etc", "snapshot"]
-    assert not list(Path("/tmp").glob("oy-offsite-*")), "the temporary credentials are gone"
+def listing(tmp_path, archive):
+    return subprocess.run(f"age -d -i {tmp_path / 'key'} {archive} | zstd -d -q | tar -t", shell=True, check=True,
+                          capture_output=True, text=True).stdout.split()
 
 
 @needs_tools
-def test_a_photo_missing_off_site_is_reported_not_invented(tmp_path, capsys):
+def test_the_leader_uploads_the_synced_state_only_and_a_fetch_restores_it(tmp_path, capsys):
     path = setup(tmp_path)
-    template(tmp_path, {5: b"x" * 50, 6: b"y" * 60})
+    photos = {13: os.urandom(3000), 27: os.urandom(5000)}
+    template(tmp_path, photos)
+    first = run_node(tmp_path)
+    assert first["offsite"]["role"] == "leader" and first["offsite"]["name"].startswith("oy-synced-")
+    # The node's own backup (pulled by the operator) is whole: photos and envelopes in it.
+    whole = listing(tmp_path, next((tmp_path / "out" / "hub-1").iterdir()))
+    assert "snapshot/stray.db" in whole and "snapshot/blobs/13" in whole
     run_node(tmp_path)
-    blobs = tmp_path / "r2" / "oy" / "hub-1" / "blobs"
-    (blobs / f"{hashlib.sha256(b'x' * 50).hexdigest()}.age").unlink()
-    assert cli.main(["--config", path, "backup", "fetch", "hub-1", "--offsite", "--to", str(tmp_path / "f")]) == 0
-    assert "photos: 1 of 2 (1 not off site" in capsys.readouterr().out
-    # the next backup uploads it again: whatever is missing there (also after the bucket's lifecycle rule) goes up
-    again = run_node(tmp_path)["offsite"]
-    assert again["photos_uploaded"] == 1 and len(list(blobs.iterdir())) == 2
+    synced = tmp_path / "r2" / "oy" / "synced"
+    archives = sorted(synced.iterdir())
+    assert len(archives) == 2 and sorted(p.name for p in (tmp_path / "r2" / "oy").iterdir()) == ["synced"]
+    names = listing(tmp_path, archives[-1])
+    assert {"snapshot/app.db", "snapshot/manifest.json", "snapshot/restored-from-backup", "etc/murmur.toml"} <= set(names)
+    assert not [n for n in names if n.startswith(("snapshot/stray.db", "snapshot/local.db", "snapshot/blobs"))]
+    for p in archives:  # encrypted: no photo's bytes there
+        assert p.read_bytes().startswith(b"age-encryption.org/v1") and all(d not in p.read_bytes() for d in photos.values())
+    # The mesh's newest, whoever wrote it, back here: etc/ and snapshot/app.db, what `restore --backup` takes.
+    to = tmp_path / "fetched"
+    assert cli.main(["--config", path, "backup", "fetch", "--offsite", "--to", str(to)]) == 0
+    assert "synced state only" in capsys.readouterr().out
+    assert sorted(p.name for p in to.iterdir()) == ["etc", "snapshot"]
+    assert (to / "snapshot" / "app.db").read_bytes() == (tmp_path / "template" / "app.db").read_bytes()
+    assert not (to / "snapshot" / "stray.db").exists()
+    assert not list(Path("/tmp").glob("oy-offsite-*")), "the temporary credentials are gone"
+    # A node id is not taken: the off-site copy is the mesh's.
+    with pytest.raises(SystemExit):
+        cli.main(["--config", path, "backup", "fetch", "hub-1", "--offsite", "--to", str(tmp_path / "f2")])
 
 
 @needs_tools
-def test_offsite_delete_false_keeps_old_db_archives_and_gone_photos(tmp_path):
+def test_a_node_that_does_not_lead_skips_and_keeps_its_last_upload(tmp_path):
     setup(tmp_path)
-    photos = {13: b"a" * 100, 27: b"b" * 120}
-    template(tmp_path, photos)
-    first = run_node(tmp_path, offsite_delete=False)["offsite"]
-    assert (first["photos_uploaded"], first["photos_deleted"]) == (2, 0)
-    db_dir = tmp_path / "r2" / "oy" / "hub-1" / "db"
-    blobs = tmp_path / "r2" / "oy" / "hub-1" / "blobs"
-    old_db = db_dir / "oy-hub-1-20200101T000000Z.tar.zst.age"
-    old_db.write_bytes(b"old")
-    gone_blob = blobs / f"{hashlib.sha256(photos.pop(27)).hexdigest()}.age"
-    template(tmp_path, photos)
-    # Switch off: neither the old db archive nor the gone photo past blob_gone_days is deleted.
-    kept = run_node(tmp_path, gone_days=0, offsite_delete=False)["offsite"]
-    assert (kept["photos_deleted"], kept["photos_gone"]) == (0, 1)
-    assert old_db.exists() and gone_blob.exists() and len(list(blobs.iterdir())) == 2
-    # A photo the bucket's lifecycle rule expired while still on the node still goes up again.
-    still_blob = blobs / f"{hashlib.sha256(photos[13]).hexdigest()}.age"
-    still_blob.unlink()
-    reup = run_node(tmp_path, gone_days=0, offsite_delete=False)["offsite"]
-    assert (reup["photos_uploaded"], reup["photos_deleted"]) == (1, 0)
-    assert old_db.exists() and gone_blob.exists() and still_blob.exists()
-    # Default (switch on): both the old db archive and the gone photo past blob_gone_days are deleted.
-    default = run_node(tmp_path, gone_days=0)["offsite"]
-    assert (default["photos_deleted"], default["photos_gone"]) == (1, 0)
-    assert not old_db.exists() and not gone_blob.exists() and len(list(blobs.iterdir())) == 1
+    template(tmp_path, {5: b"x" * 50})
+    led = run_node(tmp_path, "hub-1")["offsite"]
+    skipped = run_node(tmp_path, "hub-1", role="follower")["offsite"]
+    assert skipped["skipped"] == "follower" and "name" not in skipped
+    assert skipped["last_upload"]["name"] == led["name"]
+    other = run_node(tmp_path, "hub-2", role="learner")["offsite"]
+    assert other["skipped"] == "learner" and other["last_upload"] is None
+    assert len(list((tmp_path / "r2" / "oy" / "synced").iterdir())) == 1
+    # A new leader uploads beside the old one's archives; the names sort by time whichever node wrote them.
+    run_node(tmp_path, "hub-2")
+    names = sorted(p.name for p in (tmp_path / "r2" / "oy" / "synced").iterdir())
+    assert len(names) == 2 and names[-1].endswith("-hub-2.tar.zst.age")
+
+
+@needs_tools
+def test_offsite_delete_false_keeps_old_archives_and_the_default_keeps_the_retention(tmp_path):
+    setup(tmp_path)
+    template(tmp_path, {13: b"a" * 100})
+    synced = tmp_path / "r2" / "oy" / "synced"
+    run_node(tmp_path, offsite_delete=False)
+    old = synced / "oy-synced-20200101T000000Z-hub-9.tar.zst.age"  # an old leader's, years ago
+    old.write_bytes(b"old")
+    run_node(tmp_path, "hub-1", offsite_delete=False)
+    assert old.exists() and len(list(synced.iterdir())) == 3
+    run_node(tmp_path, "hub-1")  # default: retention over the mesh's archives, whichever node wrote them
+    assert not old.exists() and len(list(synced.iterdir())) == 3
 
 
 @needs_tools
 def test_each_run_reports_its_result_for_the_admin_page(tmp_path):
-    """`oy report` (the admin page's Problems): ok for the backup and its off-site copy at the end; a run that fails
-    reports the step it failed in, and an off-site failure reports the off-site copy too."""
+    """`oy report` (the admin page's Problems): ok for the backup and its off-site copy at the end, a skip from a node
+    that does not lead; a run that fails reports the step it failed in, and an off-site failure the off-site copy too,
+    also when the node's role cannot be read."""
     setup(tmp_path)
     template(tmp_path, {13: b"a" * 100})
     calls = tmp_path / "reports.txt"
-    etc = tmp_path / "etc"
-    etc.mkdir()
-    (etc / "murmur.toml").write_text('[node]\nid = "hub-1"\n')
-    shutil.copy(tmp_path / "pub", etc / "backup.age-recipients")
-    stub = tmp_path / "oy"
-    stub.write_text(f'#!/bin/bash\nif [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; exit 0; fi\n'
-                    f'[ "$1 $2" = "backup snapshot" ] || exit 2\ncp -a {tmp_path / "template"} "$3"\necho \'{{}}\'\n')
-    stub.chmod(0o755)
-    env = {"PATH": os.environ["PATH"], "OY_BIN": str(stub), "OY_ETC": str(etc), "OY_USER": "",
-           "OY_BACKUP_SPOOL": str(tmp_path / "spool"), "OY_BACKUP_LOCK": str(tmp_path / "lock"),
-           "OY_BACKUP_ENV": "/nonexistent", "OY_BACKUP_REMOTE": f"local:{tmp_path / 'out'}",
-           "OY_BACKUP_OFFSITE": f":local:{tmp_path / 'r2'}/oy", "OY_BACKUP_MIN_FREE_MB": "0", "RCLONE_CONFIG": "/dev/null"}
-    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+    env = node_env(tmp_path)
+
+    def run(role):
+        stub_oy(tmp_path, role, calls)
+        subprocess.run(["sleep", "1.1"], check=True)  # one name per second
+        return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+
+    r = run("leader")
     assert r.returncode == 0, r.stderr
     assert calls.read_text().splitlines() == ["backup ok --config", "offsite ok --config"]
     calls.unlink()
-    db_dir = tmp_path / "r2" / "oy" / "hub-1" / "db"
-    db_dir.chmod(0o500)  # the off-site copy cannot be written
+    r = run("follower")
+    assert r.returncode == 0, r.stderr
+    assert calls.read_text().splitlines() == ["backup ok --config", "offsite skip follower"]
+    calls.unlink()
+    synced = tmp_path / "r2" / "oy" / "synced"
+    synced.chmod(0o500)  # the off-site copy cannot be written
     try:
-        subprocess.run(["sleep", "1.1"], check=True)  # one name per second
-        r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+        r = run("leader")
     finally:
-        db_dir.chmod(0o700)
+        synced.chmod(0o700)
     assert r.returncode != 0
     assert calls.read_text().splitlines() == ["backup fail the off-site copy failed", "offsite fail the upload failed"]
+    calls.unlink()
+    r = run("")  # the hub does not say its role
+    assert r.returncode != 0
+    assert calls.read_text().splitlines() == ["backup fail the off-site copy failed", "offsite fail the role check failed"]
 
 
 @needs_tools

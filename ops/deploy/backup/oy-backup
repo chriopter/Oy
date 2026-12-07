@@ -10,9 +10,9 @@
 #      default 2; `oy-deploy backup pull` copies, checks and keeps them on the operator's machine), or rclone to
 #      $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS hours, the last
 #      of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
-#   4. off site too, beside 3 (OY_BACKUP_OFFSITE, an rclone remote path): each photo once (age-encrypted, by its
-#      SHA-256) under <node>/blobs/, then the snapshot without photos under <node>/db/ with the retention of 3; a photo
-#      is deleted there OY_BACKUP_BLOB_GONE_DAYS (7) days after it left the node (unless OY_BACKUP_OFFSITE_DELETE=0).
+#   4. off site too, beside 3 (OY_BACKUP_OFFSITE, an rclone remote path), from the mesh's leader only (the others
+#      skip): the synced state alone (app.db and etc, no photos, no envelopes) under synced/, with the retention of 3
+#      over the mesh's archives (unless OY_BACKUP_OFFSITE_DELETE=0).
 # Before anything, the free space beside the spool is checked against the last backup's size (OY_BACKUP_MIN_FREE_MB
 # on top, default 2048): a full disk would stop the node, a missed backup does not.
 #
@@ -20,7 +20,6 @@
 #   OY_BACKUP_REMOTE      required: "local:/var/lib/oy/backup/out" (kept here, pulled by the operator) or an rclone
 #                         remote path, e.g. "storagebox:oy"
 #   OY_BACKUP_OFFSITE     optional: an rclone remote path for the copy off site, e.g. "r2:yo-backups/oy"
-#   OY_BACKUP_BLOB_GONE_DAYS  7
 #   OY_BACKUP_OFFSITE_DELETE  1 (0 under an object lock: never delete off site; let the bucket's lifecycle rule expire)
 #   OY_BACKUP_RECIPIENTS  file of age public keys (default /etc/yo/backup.age-recipients)
 #   RCLONE_CONFIG         rclone's config with the remote's credentials (default /etc/yo/rclone.conf if present)
@@ -59,7 +58,7 @@ finish() {
   if [ -n "$work" ]; then rm -rf "$work"; fi
   if [ "$code" -ne 0 ] && [ -n "$step" ]; then
     report backup fail "$step failed"
-    if [ "$step" = "the off-site copy" ]; then report offsite fail "the upload failed"; fi
+    if [ "$step" = "the off-site copy" ]; then report offsite fail "${offsite_why:-the upload failed}"; fi
   fi
   exit "$code"
 }
@@ -129,13 +128,13 @@ tar -C "$work" -cf - snapshot etc \
 size=$(stat -c %s "$work/$name")
 
 # Retention in an rclone directory: names carry their UTC time; keep the last KEEP_HOURS hours, then the newest of
-# each day for KEEP_DAYS; the one just written always stays.
-retention() {  # DIR NEWEST
-  local dir=$1 keep=$2 now days="$work/days.$RANDOM"
+# each day for KEEP_DAYS; the one just written always stays. The names matching GLOB sort by their time.
+retention() {  # DIR NEWEST [GLOB]
+  local dir=$1 keep=$2 glob=${3:-"oy-$node-*.tar.zst.age"} now days="$work/days.$RANDOM"
   now=$(date -u +%s)
   : > "$days"
-  rclone lsf --files-only --include "oy-$node-*.tar.zst.age" "$dir" | sort -r | while read -r f; do
-    t=${f#oy-"$node"-}; t=${t%.tar.zst.age}
+  rclone lsf --files-only --include "$glob" "$dir" | sort -r | while read -r f; do
+    t=$(printf '%s\n' "$f" | grep -o '[0-9]\{8\}T[0-9]\{6\}Z' | head -1) || continue
     ts=$(date -u -d "${t:0:4}-${t:4:2}-${t:6:2} ${t:9:2}:${t:11:2}:${t:13:2}" +%s 2>/dev/null) || continue
     age_h=$(( (now - ts) / 3600 ))
     day=${t:0:8}
@@ -176,79 +175,49 @@ else
   where=$remote
 fi
 
-# Off site (OY_BACKUP_OFFSITE, an rclone remote path), beside the copy above, without the photos in every archive:
-#   OFFSITE/<node>/blobs/<sha256>.age  each photo file once, age-encrypted, named by its SHA-256 (Murmur's digest; a
-#       photo never changes); deleted there OY_BACKUP_BLOB_GONE_DAYS (7) days after it left the node
-#   OFFSITE/<node>/db/oy-<node>-<time>.tar.zst.age  the snapshot without its photos, and the etc; retention as above
-# A restore takes a db archive and the photos its stray.db names (records.digest): so the photos go up first.
-offsite_json=null
+# Off site (OY_BACKUP_OFFSITE, an rclone remote path), beside the copy above: the mesh's synced state only, for a
+# disaster (every node gone). One archive per run of the node that leads the mesh at that moment, the others skip:
+#   OFFSITE/synced/oy-synced-<UTC time>-<node>.tar.zst.age  the snapshot's app.db (the synced tables: accounts, keys,
+#       devices, names, groups, vaults, the services' state), its manifest and marker, and the etc (the keys a new
+#       node needs); no photos, no waiting envelopes, no node-local data (stray.db, local.db): a restore from it is
+#       a new mesh with every account and none of the Yos in flight.
+# Names sort by time whichever node wrote them; a leader change may write two in one hour (harmless). Retention as
+# above over all of them, unless OY_BACKUP_OFFSITE_DELETE=0 (under an object lock: the bucket's lifecycle rule).
+offsite_json=null offsite_result=""
 step="the off-site copy"
 if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
-  off="${OY_BACKUP_OFFSITE%/}/$node"
-  gone_days=${OY_BACKUP_BLOB_GONE_DAYS:-7}
+  off="${OY_BACKUP_OFFSITE%/}/synced"
   offsite_delete=${OY_BACKUP_OFFSITE_DELETE:-1}
-  python3 -I -c '
-import sqlite3, sys
-db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
-for slot, digest in db.execute(
-        "SELECT r.slot, lower(hex(r.digest)) FROM message_blob b JOIN records r "
-        "ON r.id = '"'"'message_blob'"'"' || char(0) || b.id "
-        "WHERE r.blob = 1 AND r.deleted IS NULL AND r.digest IS NOT NULL"):
-    print(slot, digest)
-' "$work/snapshot/stray.db" > "$work/blobs.txt"
-  # The photos here (with their file in the snapshot), and those already there.
-  while read -r slot digest; do
-    if [ -f "$work/snapshot/blobs/$slot" ]; then echo "$digest $slot"; fi
-  done < "$work/blobs.txt" | sort -u -k1,1 > "$work/here.txt"
-  cut -d' ' -f1 "$work/here.txt" > "$work/here.ids"
-  # A listing that fails stops the run (nothing is deleted on a listing we could not read).
-  rclone mkdir -q "$off/blobs"
-  list_there() { rclone lsf --files-only "$off/blobs" > "$work/there.raw" && sed -n 's/\.age$//p' "$work/there.raw" | sort -u; }
-  list_there > "$work/there.ids"
-  comm -23 "$work/here.ids" "$work/there.ids" > "$work/new.ids"
-  install -d -m 0700 "$work/up"
-  join "$work/new.ids" "$work/here.txt" | while read -r digest slot; do
-    age -R "$RECIPIENTS" -o "$work/up/$digest.age" "$work/snapshot/blobs/$slot"
-  done
-  uploaded=$(wc -l < "$work/new.ids")
-  if [ "$uploaded" -gt 0 ]; then
-    rclone copy --retries 5 --low-level-retries 10 --transfers 8 "$work/up" "$off/blobs"
-    list_there > "$work/there.ids"
-    missing=$(comm -23 "$work/new.ids" "$work/there.ids" | wc -l)
-    [ "$missing" -eq 0 ] || { echo "oy-backup: $missing photos not there after the upload" >&2; exit 1; }
-  fi
-  rm -rf "$work/up"
-  # Photos there but no longer here: deleted there once gone from the node for gone_days (the first sighting is kept).
-  gone_state="$SPOOL/offsite-gone.txt"
-  now=$(date -u +%s)
-  cut=$(( now - gone_days * 86400 ))
-  [ -f "$gone_state" ] || : > "$gone_state"
-  comm -13 "$work/here.ids" "$work/there.ids" > "$work/gone.ids"
-  awk -v now="$now" 'FILENAME == ARGV[1] { since[$1] = $2; next } { print $1, ($1 in since) ? since[$1] : now }' \
-    "$gone_state" "$work/gone.ids" > "$work/gone.txt"
-  if [ "$offsite_delete" = "0" ]; then
-    expired=0
-    mv "$work/gone.txt" "$gone_state"
-  else
-    awk -v cut="$cut" '$2 <= cut { print $1 ".age" }' "$work/gone.txt" > "$work/expired.txt"
-    expired=$(wc -l < "$work/expired.txt")
-    if [ "$expired" -gt 0 ]; then
-      rclone delete --files-from "$work/expired.txt" "$off/blobs"
-      echo "oy-backup: deleted $expired photos off site (gone from the node for $gone_days days)"
+  # The node's role now (Murmur's `status --json`): a hub that does not answer fails the off-site copy.
+  offsite_why="the role check failed"
+  role=$(as_node env YO_CONFIG="$OY_ETC/hub.toml" MURMUR_CONFIG="$OY_ETC/murmur.toml" "$OY_BIN" status --json \
+    | python3 -I -c 'import json, sys; r = json.load(sys.stdin).get("role"); print(r if isinstance(r, str) else "")')
+  role=${role//[^a-z]/}
+  [ -n "$role" ] || { echo "oy-backup: no role in the node's status" >&2; exit 1; }
+  offsite_why="the upload failed"
+  if [ "$role" = "leader" ]; then
+    offname="oy-synced-$stamp-$node.tar.zst.age"
+    tar -C "$work" -cf - snapshot/app.db snapshot/manifest.json snapshot/restored-from-backup etc \
+      | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/$offname"
+    offsize=$(stat -c %s "$work/$offname")
+    upload "$work/$offname" "$off" "$offname"
+    if [ "$offsite_delete" != "0" ]; then
+      retention "$off" "$offname" "oy-synced-*.tar.zst.age"
     fi
-    awk -v cut="$cut" '$2 > cut' "$work/gone.txt" > "$gone_state.new"
-    mv "$gone_state.new" "$gone_state"
+    rm -f "$work/$offname"
+    # This node's last upload, kept beside last.json: a node that leads no more still says when it last uploaded.
+    printf '{"name":"%s","at":"%s"}\n' "$offname" "$stamp" > "$SPOOL/offsite-last.json.new"
+    mv "$SPOOL/offsite-last.json.new" "$SPOOL/offsite-last.json"
+    offsite_json=$(printf '{"remote":"%s","name":"%s","bytes":%s,"role":"leader","last_upload":%s}' \
+      "$off" "$offname" "$offsize" "$(cat "$SPOOL/offsite-last.json")")
+    offsite_result=ok
+  else
+    echo "oy-backup: off site skipped: this node is a $role (the leader uploads)"
+    last_upload=null
+    if [ -s "$SPOOL/offsite-last.json" ]; then last_upload=$(cat "$SPOOL/offsite-last.json"); fi
+    offsite_json=$(printf '{"remote":"%s","skipped":"%s","role":"%s","last_upload":%s}' "$off" "$role" "$role" "$last_upload")
+    offsite_result=$role
   fi
-  # The databases and etc, without the photos (they are above).
-  tar -C "$work" -cf - --exclude=snapshot/blobs snapshot etc | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/db-$name"
-  dbsize=$(stat -c %s "$work/db-$name")
-  upload "$work/db-$name" "$off/db" "$name"
-  if [ "$offsite_delete" != "0" ]; then
-    retention "$off/db" "$name"
-  fi
-  rm -f "$work/db-$name"
-  offsite_json=$(printf '{"remote":"%s","db":"%s","db_bytes":%s,"photos":%s,"photos_uploaded":%s,"photos_deleted":%s,"photos_gone":%s}' \
-    "$off" "$name" "$dbsize" "$(wc -l < "$work/here.ids")" "$uploaded" "$expired" "$(wc -l < "$gone_state")")
 fi
 
 printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s,"offsite":%s}\n' \
@@ -256,4 +225,8 @@ printf '{"name":"%s","remote":"%s","bytes":%s,"at":"%s","snapshot":%s,"offsite":
 mv "$SPOOL/last.json.new" "$SPOOL/last.json"
 cat "$SPOOL/last.json"
 report backup ok
-if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then report offsite ok; fi
+case "$offsite_result" in
+  "") ;;
+  ok) report offsite ok ;;
+  *) report offsite skip "$offsite_result" ;;
+esac

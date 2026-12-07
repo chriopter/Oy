@@ -254,11 +254,14 @@ def attested_days(db, midnight):
 
 
 # The operator's checks (`oy report`, the synced ops_report): how old a check's last success may be before it is a
-# problem, in hours. A node's backup and its off-site copy run hourly, the local pull hourly, the restore test weekly.
+# problem, in hours. A node's backup and the mesh's off-site copy run hourly, the local pull hourly, the restore test
+# weekly.
 OPS_STALE_H = {"backup": 2, "offsite": 2, "pull": 3, "restore-test": 8 * 24}
 # The operator's machine reports as this node; its checks are expected once there is a mesh (never reported: red).
-# A node's off-site copy is optional (its row comes with its first report, a failed one too).
-OPERATOR, OPERATOR_CHECKS = "operator", ("pull", "restore-test")
+# The off-site copy is optional (its rows come with the first report) and the mesh's, not a node's: only the node that
+# leads uploads, the others report a skip (ok = 2, the time of their last upload kept). Problems are one row for the
+# mesh (MESH): no upload of any node for OPS_STALE_H, or a node's failure newer than the mesh's last upload.
+OPERATOR, OPERATOR_CHECKS, MESH = "operator", ("pull", "restore-test"), "mesh"
 
 
 def ops_problems(db, now: int, members=None) -> list:
@@ -273,9 +276,19 @@ def ops_problems(db, now: int, members=None) -> list:
         members = [n for (n,) in db.execute("SELECT node FROM node_app ORDER BY node")] if has_table(db, "node_app") else []
     counts = lambda node: node == OPERATOR or node in members
     out = []
+    offsite = [r for r in rows if r[0] == "offsite" and counts(r[1])]
+    if offsite:
+        newest = max((last_ok or 0 for *_, last_ok in offsite), default=0)
+        failed = [r for r in offsite if r[2] == 0 and r[4] > newest]
+        for _, node, _, reason, at, last_ok in failed:
+            out.append({"check": "offsite", "node": node, "kind": "failed", "reason": reason, "at": at,
+                        "last_ok": newest or None})
+        if not failed and now - newest > OPS_STALE_H["offsite"] * 3600 * 1000:
+            out.append({"check": "offsite", "node": MESH, "kind": "stale", "reason": "",
+                        "at": max(at for *_, at, _ in offsite), "last_ok": newest or None})
     for name, node, ok, reason, at, last_ok in rows:
         hours = OPS_STALE_H.get(name)
-        if not counts(node):
+        if not counts(node) or name == "offsite":
             continue
         if not ok:
             out.append({"check": name, "node": node, "kind": "failed", "reason": reason, "at": at, "last_ok": last_ok})

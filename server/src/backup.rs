@@ -8,7 +8,8 @@
 //! (it also carries the `restored-from-backup` marker, which the hub refuses).
 //!
 //! `oy backup export SNAPSHOT OUT`: the snapshot as a schema-12 store (`OUT/yo-hub.sqlite`, `OUT/blobs/`), read only,
-//! nothing started. `oy migrate --from OUT/yo-hub.sqlite` makes a new first node from it: a new key, a new mesh.
+//! nothing started. A snapshot of the synced state only (`app.db` without `stray.db` and `local.db`: the off-site copy)
+//! exports its accounts, devices, names, groups and the rest of the synced tables; no envelopes, no photos. `oy migrate --from OUT/yo-hub.sqlite` makes a new first node from it: a new key, a new mesh.
 //! That is the only way back (Murmur: a restored data dir never rejoins as the old node).
 use crate::blobs::hex;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -186,17 +187,28 @@ pub struct Exported {
     pub blobs: i64,
     /// Rows of the snapshot left out: messages of devices, photos of accounts no longer there, photos fetched by all.
     pub skipped: i64,
+    /// The snapshot had the synced state only (`app.db`): no envelopes, photos or node-local counters to carry.
+    pub synced_only: bool,
 }
 
 /// A snapshot (`snapshot`'s directory, decrypted and unpacked) as a schema-12 store in `out` (a new directory):
 /// `yo-hub.sqlite` and `blobs/`, the layout `oy migrate --from out/yo-hub.sqlite` reads. Opens nothing for writing
 /// in the snapshot.
 pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
-    for file in FILES {
-        if !snapshot.join(file).is_file() {
-            return Err(format!("{}: not a snapshot (no {file})", snapshot.display()).into());
-        }
+    let has = |file: &str| snapshot.join(file).is_file();
+    if !has("app.db") {
+        return Err(format!("{}: not a snapshot (no app.db)", snapshot.display()).into());
     }
+    // A whole snapshot, or the synced state alone: one of stray.db and local.db without the other is a broken one.
+    let synced_only = match (has("stray.db"), has("local.db")) {
+        (true, true) => false,
+        (false, false) => true,
+        _ => {
+            return Err(
+                format!("{}: not a snapshot (stray.db and local.db: both or neither)", snapshot.display()).into()
+            )
+        }
+    };
     if out.try_exists()? {
         return Err(format!("{}: exists; an export goes into a new directory", out.display()).into());
     }
@@ -214,7 +226,12 @@ pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
     }
     db.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA journal_mode = DELETE;")?;
     for (name, file) in [("s", "app.db"), ("l", "local.db"), ("t", "stray.db")] {
-        let uri = format!("file:{}?mode=ro&immutable=1", snapshot.join(file).to_str().ok_or("non-UTF-8 path")?);
+        let uri = if synced_only && name != "s" {
+            // Empty in place of the node's local and stray data: nothing of them to carry.
+            "file::memory:".to_owned()
+        } else {
+            format!("file:{}?mode=ro&immutable=1", snapshot.join(file).to_str().ok_or("non-UTF-8 path")?)
+        };
         db.execute("ATTACH DATABASE ?1 AS ?2", params![uri, name])?;
     }
     let tx = db.transaction()?;
@@ -264,6 +281,15 @@ pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
         tx.execute_batch(&format!("DROP TABLE IF EXISTS main.{table}"))?;
         tx.execute_batch(&sql)?;
         tx.execute(&format!("INSERT INTO main.{table} SELECT * FROM s.{table}"), [])?;
+    }
+    if synced_only {
+        let accounts = tx.query_row("SELECT count(*) FROM main.account", [], |r| r.get(0))?;
+        tx.commit()?;
+        for name in ["s", "l", "t"] {
+            db.execute("DETACH DATABASE ?1", [name])?;
+        }
+        db.execute_batch("PRAGMA user_version = 12")?;
+        return Ok(Exported { accounts, messages: 0, blobs: 0, skipped: 0, synced_only });
     }
     // Today's uploads per user: the mesh keeps them in stray.blob_day (user ids in hex).
     tx.execute(
@@ -347,7 +373,7 @@ pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
         db.execute("DETACH DATABASE ?1", [name])?;
     }
     db.execute_batch("PRAGMA user_version = 12")?;
-    Ok(Exported { accounts, messages, blobs, skipped })
+    Ok(Exported { accounts, messages, blobs, skipped, synced_only })
 }
 
 fn unhex_any(text: &str) -> Option<Vec<u8>> {
@@ -449,5 +475,54 @@ mod tests {
             assert_eq!(before.len(), 1, "{table}");
             assert_eq!(all(&new, table), before, "{table}");
         }
+    }
+
+    /// The off-site copy: the synced state alone (app.db, no stray.db, local.db or photos) makes a new first node with
+    /// every account and device; one of stray.db and local.db without the other is no snapshot.
+    #[test]
+    fn a_synced_only_snapshot_exports_and_migrates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = |id: &str, port: u16, data: &str| {
+            let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
+            cfg["node"]["id"] = id.into();
+            cfg["node"]["listen"] = format!("127.0.0.1:{port}").into();
+            cfg["node"]["data_dir"] = dir.path().join(data).to_str().unwrap().into();
+            let path = dir.path().join(format!("{id}.toml"));
+            fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
+            path
+        };
+        let old = config("hub-0", 0, "old");
+        let store = crate::murmur::Store::start(crate::murmur::load_config(&old).unwrap(), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let rows = [
+            "INSERT INTO account(id,account_key,created_at) VALUES(x'01',zeroblob(32),1)",
+            "INSERT INTO account_device(id,user_id,home_node,device_key,auth_key,push_platform,push_token,created_at,last_seen_at)
+             VALUES(x'03',x'01','hub-0',zeroblob(32),zeroblob(32),0,x'',1,5)",
+            "INSERT INTO account_vault(user_id,serial,data,roster,identity,identity_key,updated_at)
+             VALUES(x'01',7,x'aa',x'bb',x'cc',x'dd',2)",
+        ];
+        store.wait(store.batch(rows.iter().map(|sql| statement(sql, &[]).unwrap()).collect())).unwrap();
+        let snap = dir.path().join("snapshot");
+        snapshot(&old, &snap, "test").unwrap();
+        drop(store);
+        // As oy-backup sends it off site: app.db, the manifest and the marker; nothing of the node's own.
+        fs::remove_dir_all(snap.join("blobs")).unwrap();
+        fs::remove_file(snap.join("local.db")).unwrap();
+        let half = export(&snap, &dir.path().join("half")).unwrap_err().to_string();
+        assert!(half.contains("both or neither"), "{half}");
+        fs::remove_file(snap.join("stray.db")).unwrap();
+        let out = dir.path().join("export");
+        let exported = export(&snap, &out).unwrap();
+        assert!(exported.synced_only);
+        assert_eq!((exported.accounts, exported.messages, exported.blobs), (1, 0, 0));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        crate::migration::migrate(&out.join("yo-hub.sqlite"), &config("hub-1", port, "new"), &out.join("blobs"))
+            .unwrap();
+        let new = read_only(&dir.path().join("new/app.db")).unwrap();
+        let one = |sql: &str| new.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(one("SELECT count(*) FROM account WHERE id = x'01'"), 1);
+        assert_eq!(one("SELECT count(*) FROM account_device WHERE id = x'03' AND user_id = x'01'"), 1);
+        assert_eq!(one("SELECT serial FROM account_vault WHERE user_id = x'01'"), 7);
+        assert_eq!(one("SELECT count(*) FROM account_device WHERE home_node = 'hub-1'"), 1);
     }
 }

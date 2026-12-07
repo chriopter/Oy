@@ -7,6 +7,7 @@ import hashlib
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -363,10 +364,12 @@ def backup_pull(s: config.Settings, nodes: list[config.Node], dry_run: bool = Fa
 
 def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
     """Per node its last backup (from the node's last.json) and how old it is; with remote = "local" also the newest
-    checked copy on this machine, which then decides: exit 1 if any is missing or older than --max-age hours."""
+    checked copy on this machine, which then decides: exit 1 if any is missing or older than --max-age hours. With
+    `offsite`: each node's run decided (uploaded as the leader, or skipped), and the mesh's newest upload (whichever
+    node made it) no older than --max-age hours."""
     import datetime
     import subprocess
-    rows, ok = [], True
+    rows, ok, uploads = [], True, []
     for n in nodes:
         try:
             r = subprocess.run(run.argv(n, steps.backup_status_script(n)), capture_output=True, text=True, timeout=30,
@@ -385,8 +388,9 @@ def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
         newest = here["hours_ago"] if here else age
         stale = newest is None or newest > a.max_age
         off = last.get("offsite")
-        if s.backup.offsite:  # the off-site copy is made in the same run: missing there is stale too
-            stale = stale or not off or age is None or age > a.max_age
+        if s.backup.offsite:  # each run decides the off-site copy (the leader's upload, or a skip): none is stale
+            stale = stale or not isinstance(off, dict) or age is None or age > a.max_age
+            uploads += offsite_uploads(off)
         ok &= not stale
         rows.append({"id": n.id, "last": last.get("name"), "hours_ago": None if age is None else round(age, 1),
                      "bytes": last.get("bytes"), "remote": last.get("remote"), "stale": stale,
@@ -398,17 +402,38 @@ def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
             when = "never" if r["hours_ago"] is None else f"{r['hours_ago']} h ago"
             print(f"{r['id']}  {'STALE' if r['stale'] else 'ok':5}  node: {when:>12}  {r['bytes'] or '-':>12}  "
                   f"{r['last'] or '-'}  {r['remote'] or ''}")
-            if r["offsite"]:
+            if isinstance(r["offsite"], dict):
                 o = r["offsite"]
-                print(f"{'':<{len(r['id'])}}  {'':5}  off site: db {o['db_bytes']} bytes, {o['photos']} photos "
-                      f"(+{o['photos_uploaded']} new, -{o['photos_deleted']} deleted, {o['photos_gone']} gone from "
-                      f"the node) in {o['remote']}")
+                what = (f"skipped ({o['skipped']})" if o.get("skipped") else
+                        f"{o.get('name') or o.get('db')} {o.get('bytes') or o.get('db_bytes')} bytes")
+                print(f"{'':<{len(r['id'])}}  {'':5}  off site: {what} in {o.get('remote')}")
             if r["local"] is not None:
                 h = r["local"]
                 age = "none" if h["hours_ago"] is None else f"{h['hours_ago']} h ago"
                 print(f"{'':<{len(r['id'])}}  {'':5}  here: {age:>12}  {h['bytes']:>12}  {h['newest'] or '-'}  "
                       f"({h['copies']} copies in {h['dir']})")
+    if s.backup.offsite:
+        newest = max(uploads, default=None)
+        hours = None if newest is None else (datetime.datetime.now(datetime.UTC) - newest).total_seconds() / 3600
+        mesh_stale = hours is None or hours > a.max_age
+        ok &= not mesh_stale
+        if not a.json:  # --json: each row's offsite says it
+            when = "never" if hours is None else f"{round(hours, 1)} h ago"
+            print(f"off site (the mesh's synced state)  {'STALE' if mesh_stale else 'ok'}  newest upload: {when}")
     return 0 if ok else 1
+
+
+def offsite_uploads(off) -> list:
+    """The upload times a node's last.json `offsite` names: this run's (as the leader) and its last one before."""
+    import datetime
+    if not isinstance(off, dict):
+        return []
+    out = []
+    for name in (off.get("name"), (off.get("last_upload") or {}).get("name")):
+        t = re.search(r"\d{8}T\d{6}Z", name or "")
+        if t:
+            out.append(datetime.datetime.strptime(t.group(), "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC))
+    return out
 
 
 def backup_fetch(s: config.Settings, a) -> int:
@@ -418,16 +443,16 @@ def backup_fetch(s: config.Settings, a) -> int:
 
 
 def backup_fetch_offsite(s: config.Settings, a) -> int:
-    """`backup fetch NODE --offsite --to DIR`: the newest (or --name) db archive off site and the photos it names,
-    decrypted here into DIR/etc and DIR/snapshot (with blobs/): what `oy-deploy restore --backup DIR` takes."""
+    """`backup fetch --offsite --to DIR`: the mesh's newest (or --name) synced-state archive off site, decrypted here
+    into DIR/etc and DIR/snapshot (app.db only: no photos, no envelopes): what `oy-deploy restore --backup DIR` takes."""
     import shutil
 
     from . import offsite
     b = s.backup
     if not b.offsite:
         raise SystemExit("oy-deploy backup fetch --offsite: no [backup] offsite")
-    if not a.nodes or len(a.nodes) != 1 or not a.to:
-        raise SystemExit("oy-deploy backup fetch: one node id and --to DIR")
+    if a.nodes or not a.to:
+        raise SystemExit("oy-deploy backup fetch --offsite: --to DIR, no node id (the mesh's newest, whoever led)")
     for tool in ("rclone", "age", "zstd", "tar"):
         if not shutil.which(tool):
             raise SystemExit(f"oy-deploy backup fetch: {tool}: not installed here")
@@ -436,7 +461,7 @@ def backup_fetch_offsite(s: config.Settings, a) -> int:
         raise SystemExit(f"oy-deploy backup fetch: {dest}: not empty")
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        offsite.fetch(b, a.nodes[0], dest, a.name)
+        offsite.fetch(b, dest, a.name)
     except offsite.Failed as e:
         print(f"oy-deploy backup fetch: {e}", file=sys.stderr)
         return 1
@@ -683,10 +708,10 @@ def parser() -> argparse.ArgumentParser:
 
     bk = sub.add_parser("backup", help="hourly encrypted backups: install, now, status, fetch, pull")
     bk.add_argument("action", choices=["install", "now", "status", "fetch", "pull"])
-    bk.add_argument("nodes", nargs="*", help="node ids (default: every node; fetch: exactly one)")
+    bk.add_argument("nodes", nargs="*", help="node ids (default: every node; fetch: exactly one, none with --offsite)")
     bk.add_argument("--to", help="fetch: an empty local directory for the decrypted backup")
     bk.add_argument("--name", help="fetch: this backup file instead of the latest")
-    bk.add_argument("--offsite", action="store_true", help="fetch: from the off-site copy (db archive and its photos)")
+    bk.add_argument("--offsite", action="store_true", help="fetch: from the off-site copy (the mesh's synced state, no node id)")
     bk.add_argument("--json", action="store_true", help="status: JSON")
     bk.add_argument("--max-age", type=float, default=2.0, help="status: hours after which a backup is stale (2)")
     common(bk)
