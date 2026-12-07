@@ -218,7 +218,7 @@ fn an_account_from_before_migrates_and_comes_back_through_each_door() {
     minutes_later(&mut b, 1);
     text(&mut b, "from d");
     // A passkey's door added, then a phone through it.
-    d.set_passkey_door(&[42; 32]).unwrap();
+    d.add_passkey_door(&[42; 32], &[], "").unwrap();
     let mut e = through(transport.clone(), &DoorSecret::passkey(&[42; 32]), &zk);
     assert!(matches!(d.sync(0), Err(Error::Replaced)));
     e.send(b.user_id(), Demo::Text("from e".into())).unwrap();
@@ -491,4 +491,79 @@ fn without_the_vault_a_link_stays_v1() {
     assert!(linked.vault_key.is_none());
     let b = register(transport, &linked.username, Some(linked.account_secret), &zk);
     assert_eq!(b.user_id(), a.user_id());
+}
+
+/// Several passkeys, each its own door, one removed: adding keeps the vault key, removing draws a new one.
+#[test]
+fn several_passkeys_each_its_own_door_one_removed() {
+    let (url, zk) = hub();
+    let zk = zk.of("solo").to_vec();
+    let transport = ohttp(&url, "solo");
+    let mut a = register(transport.clone(), "KATEKATEKA", None, &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
+    assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+
+    // A non-32-byte PRF is refused; removing an unknown or non-passkey door id is refused.
+    assert!(matches!(a.add_passkey_door(&[1; 31], b"bad", "Short"), Err(Error::Protocol("passkey"))));
+    assert!(matches!(a.add_passkey_door(&[], b"bad", "Empty"), Err(Error::Protocol("passkey"))));
+    assert!(matches!(a.remove_passkey_door(&[99; 16]), Err(Error::Protocol("door"))));
+    assert!(matches!(a.remove_passkey_door(&DoorSecret::recovery_key(&pool).id()), Err(Error::Protocol("door"))));
+
+    // Two passkeys added: vault key unchanged, each opens the vault.
+    let key_before = a.vault_key_for_tests().unwrap();
+    let (prf1, prf2) = ([11; 32], [22; 32]);
+    let id1 = a.add_passkey_door(&prf1, b"cred-1", "YubiKey 1").unwrap();
+    let id2 = a.add_passkey_door(&prf2, b"cred-2", "YubiKey 2").unwrap();
+    assert_ne!(id1, id2);
+    assert_eq!(a.vault_key_for_tests().unwrap(), key_before, "adding passkeys keeps the vault key");
+    assert_eq!(a.vault_doors().iter().filter(|d| d.kind == wire::DOOR_PASSKEY).count(), 2);
+    assert!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf1)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf2)).is_ok());
+
+    // The same passkey again does not add a third door; it updates its note and keeps when it was made.
+    let made1 = a.vault_doors().iter().find(|d| d.id == id1).unwrap().created_ms;
+    let id1_again = a.add_passkey_door(&prf1, b"cred-1", "YubiKey Primary").unwrap();
+    assert_eq!(id1_again, id1);
+    assert_eq!(a.vault_doors().iter().filter(|d| d.kind == wire::DOOR_PASSKEY).count(), 2);
+    let note1 = a.passkey_notes().remove(&oy_client::state::hex(&id1)).expect("first passkey note");
+    assert_eq!(note1.name, "YubiKey Primary");
+    assert_eq!(note1.credential, b"cred-1");
+    assert_eq!(a.vault_doors().iter().find(|d| d.id == id1).unwrap().created_ms, made1);
+
+    // Rename shows in the notes and keeps the vault key and credential.
+    a.rename_passkey_door(&id2, "Spare Key").unwrap();
+    assert_eq!(a.vault_key_for_tests().unwrap(), key_before, "renaming keeps the vault key");
+    let note2 = a.passkey_notes().remove(&oy_client::state::hex(&id2)).expect("second passkey note");
+    assert_eq!(note2.name, "Spare Key");
+    assert_eq!(note2.credential, b"cred-2");
+
+    // Removing one draws a new vault key; the removed one gives NoSuchAccount, the old key opens nothing new,
+    // the other passkey and the recovery key door still open it, and backup_status stays Safe.
+    a.remove_passkey_door(&id1).unwrap();
+    assert_ne!(a.vault_key_for_tests().unwrap(), key_before, "removing draws a new vault key");
+    assert_eq!(a.vault_doors().iter().filter(|d| d.kind == wire::DOOR_PASSKEY).count(), 1);
+    assert!(!a.passkey_notes().contains_key(&oy_client::state::hex(&id1)), "removed note is gone");
+    assert!(matches!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf1)), Err(Error::NoSuchAccount)));
+    let state = vault_at_hub(&mut a);
+    assert!(
+        seal::open_vault(&key_before, &state.user_id, &state.vault).is_err(),
+        "the old key opens the current vault"
+    );
+    assert!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf2)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)).is_ok());
+    assert_eq!(a.backup_status(false), BackupStatus::Safe);
+    // A later write (a rename) keeps the new key: what the removed passkey could open stays the old vault.
+    a.rename_passkey_door(&id2, "Spare").unwrap();
+    let state = vault_at_hub(&mut a);
+    assert!(seal::open_vault(&key_before, &state.user_id, &state.vault).is_err(), "nor any vault after it");
+
+    // Up to MAX_PASSKEYS passkeys, room left for the recovery key and keychain doors; one more is refused.
+    for n in 1..oy_client::vault::MAX_PASSKEYS {
+        a.add_passkey_door(&[n as u8 + 100; 32], &[], "").unwrap();
+    }
+    assert_eq!(a.vault_doors().iter().filter(|d| d.kind == wire::DOOR_PASSKEY).count(), oy_client::vault::MAX_PASSKEYS);
+    assert!(matches!(a.add_passkey_door(&[250; 32], &[], ""), Err(Error::Protocol("passkeys"))));
+    // The same passkey again at the cap only updates its note.
+    a.add_passkey_door(&prf2, b"cred-2", "Spare again").unwrap();
 }

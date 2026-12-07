@@ -14,6 +14,7 @@ use crate::{sha256, Error, UserId, KEY_LEN};
 use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Signature, VerifyingKey};
 use ml_kem::{Decapsulate, KeyExport, MlKem1024};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tls_codec::{TlsDeserializeBytes, TlsSerialize, TlsSize, VLBytes};
 use zeroize::Zeroizing;
 
@@ -226,8 +227,11 @@ pub struct Contents {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub profile_key_gen: u32,
     /// The devices' names, by device key (hex): only the account's devices read them; the hub sees ciphertext.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub device_names: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub device_names: BTreeMap<String, String>,
+    /// Each passkey door's name and WebAuthn credential id, by door id (hex): only the account's devices read them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passkeys: BTreeMap<String, PasskeyNote>,
     /// Fields of later versions, kept as they are.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -274,6 +278,15 @@ pub struct DoorNote {
     /// the vault on another device.
     #[serde(default)]
     pub confirmed: bool,
+}
+
+/// A passkey door's own note in the vault: its name and WebAuthn credential id (for `excludeCredentials`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PasskeyNote {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "b64")]
+    pub credential: Vec<u8>,
 }
 
 /// Seals the vault's contents under the vault key at `serial` (padded as storage: 1, 4 or 16 KiB).
@@ -511,6 +524,32 @@ mod tests {
         later.other.insert("settings".into(), serde_json::json!({"x": 1}));
         let vault = seal_vault(&key, &USER, 4, &later, random()).unwrap();
         assert_eq!(open_vault(&key, &USER, &vault).unwrap().other["settings"]["x"], 1);
+    }
+
+    #[test]
+    fn passkey_notes_round_trip_and_stay_optional() {
+        let mut contents = Contents::new(&[1; 32], &[2; 32], "LEO");
+        // Without passkeys, the field is omitted and still parses back empty.
+        let without = serde_json::to_string(&contents).unwrap();
+        assert!(!without.contains("\"passkeys\""));
+        assert!(serde_json::from_str::<Contents>(&without).unwrap().passkeys.is_empty());
+        // Passkey notes round-trip, and empty fields stay omitted.
+        let note = PasskeyNote { name: "YubiKey".into(), credential: vec![1, 2, 3, 4] };
+        let empty = PasskeyNote { name: String::new(), credential: vec![] };
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+        assert_eq!(serde_json::from_str::<PasskeyNote>("{}").unwrap(), empty);
+        contents.passkeys.insert("0102".into(), note.clone());
+        contents.passkeys.insert("0304".into(), empty.clone());
+        // Unknown future fields survive alongside passkeys.
+        let mut value = serde_json::to_value(&contents).unwrap();
+        value["future"] = serde_json::json!({"n": 7});
+        let parsed: Contents = serde_json::from_value(value).unwrap();
+        let key = random();
+        let vault = seal_vault(&key, &USER, 1, &parsed, random()).unwrap();
+        let opened = open_vault(&key, &USER, &vault).unwrap();
+        assert_eq!(opened.passkeys.get("0102"), Some(&note));
+        assert_eq!(opened.passkeys.get("0304"), Some(&empty));
+        assert_eq!(opened.other["future"]["n"], 7);
     }
 
     #[test]

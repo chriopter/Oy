@@ -10,7 +10,9 @@
 use super::*;
 use ml_dsa::{MlDsa87, SigningKey};
 use oyip::net::vault::{self as wire, Mailbox, VaultState, VaultWrite};
-use oyip::seal::vault::{self as seal, Contents, DoorNote, DoorSecret, MailboxKey, Roster, RosterDevice, RosterDoor};
+use oyip::seal::vault::{
+    self as seal, Contents, DoorNote, DoorSecret, MailboxKey, PasskeyNote, Roster, RosterDevice, RosterDoor,
+};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -18,6 +20,8 @@ pub use crate::migrations::backup_v3_to_vault::Migrated;
 
 /// Writes tried before a vault change gives up (each `409` reads the hub's again).
 const WRITE_TRIES: usize = 4;
+/// Passkey doors an account may hold at once (room left for the recovery key and synced keychain doors).
+pub const MAX_PASSKEYS: usize = wire::MAX_DOORS - 2;
 
 /// The vault as this device holds it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,13 +123,23 @@ impl Drop for Opened {
     }
 }
 
+/// What a vault write does to one passkey's note.
+enum PasskeyEdit {
+    Set { id: Vec<u8>, note: PasskeyNote },
+    Rename { id: Vec<u8>, name: String },
+}
+
 /// A change to the vault, made by `write_vault` on the state the hub has.
 #[derive(Default)]
 struct Change {
-    /// A new vault key: on a new recovery key, a device taken out, a device in through a door.
+    /// A new vault key: on a new recovery key, a passkey removed, a device taken out, a device in through a door.
     new_key: bool,
-    /// Doors to add (a door of the same kind goes).
+    /// Doors to add (replaces doors of the same kind, except passkeys: only the same id).
     add_doors: Vec<DoorSecret>,
+    /// Passkey doors to take out, by door id.
+    remove_doors: Vec<Vec<u8>>,
+    /// Passkey note to set or rename.
+    passkey_note: Option<PasskeyEdit>,
     /// A device to take out, by its number.
     remove: Option<u8>,
     /// Doors to mark confirmed, by kind.
@@ -163,6 +177,11 @@ impl<C: AppContent> Client<C> {
     /// The doors the vault notes (spec 2.6): kind, when made, confirmed.
     pub fn vault_doors(&self) -> Vec<DoorNote> {
         self.state.vault.as_ref().map(|held| held.contents.doors.clone()).unwrap_or_default()
+    }
+
+    /// Each passkey door's name and WebAuthn credential id, by door id (hex).
+    pub fn passkey_notes(&self) -> BTreeMap<String, PasskeyNote> {
+        self.state.vault.as_ref().map(|held| held.contents.passkeys.clone()).unwrap_or_default()
     }
 
     /// The recovery key the vault keeps, to show it again.
@@ -320,9 +339,40 @@ impl<C: AppContent> Client<C> {
         })
     }
 
-    /// Adds a passkey's door (its PRF output), replacing a passkey door before.
-    pub fn set_passkey_door(&mut self, prf: &[u8]) -> Result<()> {
-        self.write_vault(Change { add_doors: vec![DoorSecret::passkey(prf)], ..Change::default() })
+    /// Adds a passkey door (32-byte PRF output), returning its door id; the same passkey again updates its note.
+    /// No new vault key: nothing loses access.
+    pub fn add_passkey_door(&mut self, prf: &[u8], credential: &[u8], name: &str) -> Result<Vec<u8>> {
+        if prf.len() != 32 {
+            return Err(Error::Protocol("passkey"));
+        }
+        let door = DoorSecret::passkey(prf);
+        let id = door.id().to_vec();
+        let note = PasskeyNote { name: trim_name(name), credential: credential.to_vec() };
+        self.write_vault(Change {
+            add_doors: vec![door],
+            passkey_note: Some(PasskeyEdit::Set { id: id.clone(), note }),
+            ..Change::default()
+        })?;
+        Ok(id)
+    }
+
+    /// Removes a passkey door by id, under a new vault key so its mailbox opens nothing written after.
+    pub fn remove_passkey_door(&mut self, id: &[u8]) -> Result<()> {
+        if id.len() != wire::DOOR_ID_LEN {
+            return Err(Error::Protocol("door"));
+        }
+        self.write_vault(Change { new_key: true, remove_doors: vec![id.to_vec()], ..Change::default() })
+    }
+
+    /// Renames a passkey door by id, in the vault (empty: no name); keeps the vault key.
+    pub fn rename_passkey_door(&mut self, id: &[u8], name: &str) -> Result<()> {
+        if id.len() != wire::DOOR_ID_LEN {
+            return Err(Error::Protocol("door"));
+        }
+        self.write_vault(Change {
+            passkey_note: Some(PasskeyEdit::Rename { id: id.to_vec(), name: trim_name(name) }),
+            ..Change::default()
+        })
     }
 
     /// A new keychain door (a compromised cloud account: only this door changes). Its secret, for the item.
@@ -681,25 +731,76 @@ impl<C: AppContent> Client<C> {
             let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
             let identity = Identity::from_seed(&seed);
             let now = wall_ms();
-            // Doors: the hub's, those of a kind added now replaced.
+            for id in &change.remove_doors {
+                if !state.mailboxes.iter().any(|m| m.kind == wire::DOOR_PASSKEY && m.id.as_slice() == id.as_slice()) {
+                    return Err(Error::Protocol("door"));
+                }
+            }
+            // Doors: the hub's, removed ones gone; added doors replace their kind, except passkeys (same id only).
+            let previous_notes = std::mem::take(&mut contents.doors);
             let mut doors: Vec<DoorParts> = state
                 .mailboxes
                 .iter()
-                .filter(|m| m.kind != wire::MAILBOX_DEVICE && !change.add_doors.iter().any(|d| d.kind == m.kind))
+                .filter(|m| {
+                    m.kind != wire::MAILBOX_DEVICE
+                        && !(m.kind == wire::DOOR_PASSKEY
+                            && change.remove_doors.iter().any(|id| id.as_slice() == m.id.as_slice()))
+                        && !change
+                            .add_doors
+                            .iter()
+                            .any(|d| d.kind == m.kind && (d.kind != wire::DOOR_PASSKEY || m.id.as_slice() == d.id()))
+                })
                 .map(|m| {
                     (m.kind, m.id.as_slice().to_vec(), m.public_key.as_slice().to_vec(), m.verifier.as_slice().to_vec())
                 })
                 .collect();
-            contents.doors.retain(|note| doors.iter().any(|(kind, id, _, _)| *kind == note.kind && *id == note.id));
+            contents.doors = previous_notes
+                .iter()
+                .filter(|note| doors.iter().any(|(kind, id, _, _)| *kind == note.kind && *id == note.id))
+                .cloned()
+                .collect();
             for door in &change.add_doors {
-                doors.push((door.kind, door.id().to_vec(), door.mailbox().public(), door.verifier().to_vec()));
-                contents.doors.push(DoorNote {
-                    kind: door.kind,
-                    id: door.id().to_vec(),
-                    created_ms: now,
-                    confirmed: false,
-                });
+                let id = door.id().to_vec();
+                doors.push((door.kind, id.clone(), door.mailbox().public(), door.verifier().to_vec()));
+                // The same passkey again keeps its note (when made, confirmed).
+                let kept =
+                    previous_notes.iter().find(|n| n.kind == wire::DOOR_PASSKEY && n.kind == door.kind && n.id == id);
+                let note = kept.cloned().unwrap_or(DoorNote { kind: door.kind, id, created_ms: now, confirmed: false });
+                contents.doors.push(note);
             }
+            if change.add_doors.iter().any(|d| d.kind == wire::DOOR_PASSKEY)
+                && doors.iter().filter(|(kind, _, _, _)| *kind == wire::DOOR_PASSKEY).count() > MAX_PASSKEYS
+            {
+                return Err(Error::Protocol("passkeys"));
+            }
+            if let Some(edit) = &change.passkey_note {
+                match edit {
+                    PasskeyEdit::Set { id, note } => {
+                        let key = hex(id);
+                        if note.name.is_empty() && note.credential.is_empty() {
+                            contents.passkeys.remove(&key);
+                        } else {
+                            contents.passkeys.insert(key, note.clone());
+                        }
+                    }
+                    PasskeyEdit::Rename { id, name } => {
+                        if !doors.iter().any(|(kind, door_id, _, _)| *kind == wire::DOOR_PASSKEY && door_id == id) {
+                            return Err(Error::Protocol("door"));
+                        }
+                        let key = hex(id);
+                        let credential = contents.passkeys.get(&key).map(|n| n.credential.clone()).unwrap_or_default();
+                        if name.is_empty() && credential.is_empty() {
+                            contents.passkeys.remove(&key);
+                        } else {
+                            contents.passkeys.insert(key, PasskeyNote { name: name.clone(), credential });
+                        }
+                    }
+                }
+            }
+            // Prune notes whose passkey door is gone (including any left by an older client's replace).
+            contents
+                .passkeys
+                .retain(|key, _| doors.iter().any(|(kind, id, _, _)| *kind == wire::DOOR_PASSKEY && hex(id) == *key));
             for note in contents.doors.iter_mut().filter(|n| change.confirm.contains(&n.kind)) {
                 note.confirmed = true;
             }
@@ -855,6 +956,11 @@ impl<C: AppContent> Client<C> {
         let (found, _) = self.lookup(&mine, 0, Vec::new())?;
         found.devices.iter().find(|d| d.id == number).map(|d| d.key).ok_or(Error::Refused(status::NOT_FOUND))
     }
+}
+
+/// Trims whitespace and caps a vault label at 32 characters.
+fn trim_name(name: &str) -> String {
+    name.trim().chars().take(32).collect()
 }
 
 /// A door's mailbox as a write carries it again: kind, id, public key, verifier.

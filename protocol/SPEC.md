@@ -72,7 +72,7 @@ libsignal is pinned in `Cargo.toml`. Sessions use PQXDH with Kyber-1024 and Doub
 | 🔑 Profile key | 32-byte zkgroup `ProfileKey` | until rotated | accepted contacts | access key, group membership (§3.3) |
 | 🔑 Group master key | 32 random bytes | per group | members | group state (§3.4) |
 | 🔑 Recovery key | 64 characters, libsignal `AccountEntropyPool` | until replaced | the person | opening the backup (§2.4) |
-| 🔐 Passkey | WebAuthn PRF | until removed | the password manager | opening the backup (§2.4) |
+| 🔐 Passkey | WebAuthn PRF | until removed | the password manager | opening the backup (§2.4) or vault (§2.6) |
 | 🎟️ Sender certificate | hub-signed | 24 h | recipients | sealed sender (§4.1) |
 | 🎟️ Group credentials | auth credential, endorsements | days | the hub | group requests and sends (§3.4) |
 ## 2. Identity
@@ -149,12 +149,12 @@ Without an old device, recovery (§2.4) remains. A device without a camera path 
 ### 2.6 Vault and doors
 Status: behind the app's `vault` setting (`[apps.NAME] vault`, default off). A hub serves the routes below, and changes registration for an account with a vault, only for an app with it on; elsewhere they are `404` and nothing of this section applies. Apps migrate only once `/.well-known/yo-hub` names `"vault": true`.
 
-The account has one root that never changes, its **identity**: an ML-DSA-87 key pair (FIPS 204), bound to the libsignal `🔐 account key`, which stays as libsignal designs it. A random **🔑 vault key** seals the identity's private keys and the account's own data at the hub. **Doors** open the vault: the `🔑 recovery key`, an optional `🔐 passkey`, the synced keychain; each door's secret derives an ML-KEM-1024 key pair (FIPS 203), whose public half is a **mailbox** at the hub holding the vault key sealed to it. Each signed-in device has a mailbox too. The identity signs the **roster**: which devices and doors the account has, with a serial.
+The account has one root that never changes, its **identity**: an ML-DSA-87 key pair (FIPS 204), bound to the libsignal `🔐 account key`, which stays as libsignal designs it. A random **🔑 vault key** seals the identity's private keys and the account's own data at the hub. **Doors** open the vault: the `🔑 recovery key`, `🔐 passkeys` (several, each its own door), the synced keychain; each door's secret derives an ML-KEM-1024 key pair (FIPS 203), whose public half is a **mailbox** at the hub holding the vault key sealed to it. Each signed-in device has a mailbox too. The identity signs the **roster**: which devices and doors the account has, with a serial.
 
 | Key | What | Kept |
 |---|---|---|
 | 🔐 identity | ML-DSA-87, seed ξ (32 random bytes) | inside the vault; the public key in the binding |
-| 🔑 vault key | 32 random bytes; new on suspicion, on every recovery key change, on every device taken out, and when a device comes in through a door | devices (state), sealed to every mailbox |
+| 🔑 vault key | 32 random bytes; new on suspicion, on every recovery key change, on every passkey removed, on every device taken out, and when a device comes in through a door | devices (state), sealed to every mailbox |
 | 🔑 storage key | HKDF(vault key, "yo storage v2"), §4.3 | derived |
 | 🔐 door mailbox | ML-KEM-1024 from HKDF(door secret, "yo door v1 mailbox KIND"), 64-byte seed (d ‖ z) | derived when needed |
 | 🔑 door token | HKDF(door secret, "yo door v1 token KIND"); the hub keeps SHA-256 of it (the verifier) | derived |
@@ -162,7 +162,7 @@ The account has one root that never changes, its **identity**: an ML-DSA-87 key 
 | 🔐 device mailbox | ML-KEM-1024, 64 random bytes | device state |
 | 🔑 hub password | 32 random bytes per device; the hub keeps its SHA-256 | device state |
 
-KIND is `recovery key` (secret: libsignal `BackupKey` of the `AccountEntropyPool`), `passkey` (the WebAuthn PRF output, salt as §2.4) or `keychain` (32 random bytes of its own in the synced keychain item, never the identity). Mailbox kinds: 0 device (id: its device key), 1 recovery key, 2 passkey, 3 keychain (id: the door id).
+KIND is `recovery key` (secret: libsignal `BackupKey` of the `AccountEntropyPool`), `passkey` (the WebAuthn PRF output, salt as §2.4; several, each its own door) or `keychain` (32 random bytes of its own in the synced keychain item, never the identity). Mailbox kinds: 0 device (id: its device key), 1 recovery key, 2 passkey, 3 keychain (id: the door id).
 ```
 sealed_key = ML-KEM-1024 ciphertext[1568] || nonce[12] || ChaCha20-Poly1305(k, vault key) [48]
              k   = HKDF(shared secret, "yo mailbox v1" || SHA-256(mailbox public key))
@@ -189,7 +189,7 @@ DoorOpen { opaque username<V>; VaultState state; }
 - **Hub password.** Inside OHTTP a device MAY send `Yo-Device` and `Yo-Password` instead of `Yo-Time` and `Yo-Signature` (§4.1); the hub compares SHA-256 in constant time. Never outside OHTTP (`401`). The device auth key stays until the cutoff (§5.2).
 - **Siblings and linking.** A device without the vault key offers its mailbox key (`PUT /vault/mailbox`). A device holding the vault seals the key to it only if the signed roster lists that device without a mailbox (a sibling from before the vault), or the device is not listed and this device opened an admit token within 10 minutes (linking, §2.5).
 - **Contacts.** A lookup with flag 8 (`LOOKUP_IDENTITY`, with 2+4) answers `LookupIdentity { LookupBot; optional<IdentityProof { BoundIdentity identity; SignedRoster roster; }> }` (a hub before it: `LookupBot`). Clients pin another account's identity on first sight, as its account key, and from then on refuse a lookup without it, with another identity, with a binding to another account or user, or with a roster older than seen. Clients MUST NOT encrypt to, and MUST NOT take content from, a contact's device its latest roster does not list; a `409 Devices` naming one makes them look the contact up again.
-- **Profile key and device names** are fields of the vault: `"profile_key"` (base64url) with `"profile_key_gen"`, the newer generation winning (a block rotates it, §3.3), and `"device_names"` by device key (hex). The hub sees neither.
+- **Profile key, device names and passkey notes** are fields of the vault: `"profile_key"` (base64url) with `"profile_key_gen"`, the newer generation winning (a block rotates it, §3.3), `"device_names"` by device key (hex), and `"passkeys"` by door id (hex), holding each passkey's name and WebAuthn credential id (base64url). Only devices read them; the hub sees ciphertext.
 - **Backup v3.** Once the vault holds, the device deletes the backup record (`DELETE /backup`, an account with a vault only) and writes none again; the doors replace it.
 - **Door fetch.** `GET /door/{id}` with `Yo-Door-Token`: anonymous, a failure `404` whatever failed, and it spends the address's expensive limit (§4.1).
 - **Backup status.** The vault notes its doors. A recovery key counts as safe once confirmed (typed back or its code saved), a passkey once made; the keychain door only "probably" (a cloud account signed in), confirmed once it opened the vault on another device.
