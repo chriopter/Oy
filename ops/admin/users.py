@@ -253,6 +253,35 @@ def attested_days(db, midnight):
         for i in range(13, -1, -1)]
 
 
+# The operator's checks (`oy report`, the synced ops_report): how old a check's last success may be before it is a
+# problem, in hours. A node's backup and its off-site copy run hourly, the local pull hourly, the restore test weekly.
+OPS_STALE_H = {"backup": 2, "offsite": 2, "pull": 3, "restore-test": 8 * 24}
+
+
+def ops_problems(db, now: int) -> list:
+    """The checks that are problems now, red on the page: one that failed (its reason, its time), one whose last success
+    is older than OPS_STALE_H allows, a node of the mesh (node_app) with no backup reported at all, and no restore
+    test ever. Each {"check", "node", "kind": "failed"|"stale"|"missing", "reason", "at", "last_ok"}."""
+    rows = db.execute("SELECT name, node, ok, reason, at, last_ok FROM ops_report ORDER BY name, node").fetchall() \
+        if has_table(db, "ops_report") else []
+    nodes = [n for (n,) in db.execute("SELECT node FROM node_app ORDER BY node")] if has_table(db, "node_app") else []
+    out = []
+    for name, node, ok, reason, at, last_ok in rows:
+        hours = OPS_STALE_H.get(name)
+        if not ok:
+            out.append({"check": name, "node": node, "kind": "failed", "reason": reason, "at": at, "last_ok": last_ok})
+        elif hours and now - (last_ok or 0) > hours * 3600 * 1000:
+            out.append({"check": name, "node": node, "kind": "stale", "reason": "", "at": at, "last_ok": last_ok})
+    reported = {(name, node) for name, node, *_ in rows}
+    for node in nodes:
+        if ("backup", node) not in reported:
+            out.append({"check": "backup", "node": node, "kind": "missing", "reason": "", "at": None, "last_ok": None})
+    if not any(name == "restore-test" for name, *_ in rows):
+        out.append({"check": "restore-test", "node": "operator", "kind": "missing", "reason": "", "at": None,
+                    "last_ok": None})
+    return out
+
+
 def has_table(db, table: str) -> bool:
     """A table (or the view standing in for it) by that name in any of the hub's databases."""
     return db.execute("SELECT count(*) FROM pragma_table_list WHERE type IN ('table', 'view') AND name = ?",
@@ -1293,6 +1322,8 @@ def hub(name: str, path: str) -> dict:
             # ones left out. "hours": at the end of each of the last 24 (the current one: now), "days": at the end of
             # each of the last 365 UTC days (today: now). Reports are added by the page (their ticks live there).
             "problems_open": part("problems_open", lambda: open_problems(db, now)),
+            # The operator's checks that are problems now (ops_problems): failed, stale or missing, red in Problems.
+            "ops_problems": part("ops_problems", lambda: ops_problems(db, now), []),
             # Sign-ups per UTC day since the first account, bots left out (every device one of bot_apps, as the
             # hub's db::is_bot_app), [[day, n], ...]: Sign-ups' bars and total.
             "week": part("week", lambda: week_series(db, hour, has_app, bots)),

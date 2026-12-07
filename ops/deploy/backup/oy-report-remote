@@ -1,0 +1,14 @@
+#!/bin/sh
+# oy-report-remote CHECK: run as a unit's ExecStopPost on the operator's machine (oy-restore-test, oy-backup-pull): the
+# unit's result, ok or how it failed (systemd's SERVICE_RESULT: exit-code, timeout, signal, ...), to the mesh for the
+# admin page's Problems (`oy report CHECK ... --node operator`), over SSH to a node of the mesh (REPORT_TO, e.g.
+# root@hub-2: the operator's own SSH config and keys). REPORT_TO empty: nothing is reported. Best effort.
+set -u
+[ -n "${REPORT_TO:-}" ] || exit 0
+check=$1
+case "${SERVICE_RESULT:-success}" in
+  success) result=ok reason= ;;
+  *) result=fail reason="the run failed: ${SERVICE_RESULT}" ;;
+esac
+exec ssh -o BatchMode=yes -o ConnectTimeout=20 "$REPORT_TO" \
+  "runuser -u yo -- /opt/yo/oy report $check $result '$reason' --node operator --config /etc/yo"

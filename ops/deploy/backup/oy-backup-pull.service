@@ -16,3 +16,7 @@ ExecStart=/bin/sh -c 'r=0; for c in %h/.config/oy-deploy/config.toml; do if [ ! 
 Nice=10
 IOSchedulingClass=idle
 TimeoutStartSec=2h
+# Its result to the mesh, red in the admin page's Problems when it failed (oy-report-remote, copied to
+# ~/.local/share/oy-deploy/): REPORT_TO a node of the mesh over SSH, e.g. root@hub-2; empty, nothing is reported.
+Environment=REPORT_TO=
+ExecStopPost=-/bin/sh %h/.local/share/oy-deploy/oy-report-remote pull
