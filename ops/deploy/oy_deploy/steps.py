@@ -25,6 +25,7 @@ from .config import (
     LEGACY_UNIT,
     SERVICE_CHECKOUT,
     SERVICE_PINS,
+    SERVICES_FILE,
     SERVICE_UNIT,
     TABLES_START,
     App,
@@ -188,8 +189,8 @@ if not s.get("Tags"):
 def service_files(s: Settings, n: Node) -> list[Step]:
     """The services checkout at the pinned commit (`git archive`, nothing of the working tree) as a release of its
     own, `/opt/oy-services.d/COMMIT` with its `COMMIT` file in it, then `/opt/oy-services` switched to it in one
-    rename (the release before is kept, for a step back); and each pin file beside hub.toml (NAME.oy-service.toml,
-    mode 0644, owned like hub.toml). Empty without [services]."""
+    rename (the release before is kept, for a step back); then the pins file, the runner's user and unit. Empty
+    without [services]."""
     if not s.services:
         return []
     svc = s.services
@@ -223,39 +224,26 @@ def service_files(s: Settings, n: Node) -> list[Step]:
              f"done\n",
              stdin=("tar", f"{Path(svc.checkout).expanduser()}@{svc.head}")),
     ]
-    # The pins, root's, where Oy and the runner read them (Oy's user owns none of them).
-    out.append(Step("node", "service pins directory", n, f"install -d -m 0755 -o root -g root {q(SERVICE_PINS)}\n"))
-    for pin in svc.loaded:
-        out.append(Step("node", f"service pin {pin.name}", n,
-                        put(f"{SERVICE_PINS}/{pin.name}.oy-service.toml", "0644", "root"),
-                        stdin=("text", pin.text)))
+    # The pins file, root's, where Oy and the runner read it (Oy's user owns none of it); replaced in one rename.
+    out.append(Step("node", "service pins", n,
+                    f"install -d -m 0755 -o root -g root {q(SERVICE_PINS)}\n"
+                    + put(f"{SERVICE_PINS}/{SERVICES_FILE}", "0644", "root"),
+                    stdin=("text", svc.text())))
     # The runner runs as oy-svc; Oy's unit is in its group (SupplementaryGroups=oy-svc): they share the runtime
-    # directory through it. An isolated pin's main runs as a user of its own, oy-svc-NAME.
-    users = " ".join(q(u) for u in ["oy-svc", *(f"oy-svc-{pin.name}" for pin in svc.loaded if pin.isolate)])
-    out.append(Step("node", "service users", n,
-                    f"for u in {users}; do\n"
-                    f"  id -u \"$u\" >/dev/null 2>&1 || useradd --system --user-group --no-create-home "
-                    f"--shell /usr/sbin/nologin \"$u\"\n"
-                    f"done\n"))
-    # A pin no longer in [services] goes: Oy, reading the pins again, stops its service on this node.
-    keep = " ".join(q(f"{SERVICE_PINS}/{pin.name}.oy-service.toml") for pin in svc.loaded)
-    out.append(Step("node", "service pins dropped", n,
-                    f"for f in {q(SERVICE_PINS)}/*.oy-service.toml; do\n"
-                    f"  [ -e \"$f\" ] || continue\n"
-                    f"  case \" {keep} \" in *\" $f \"*) ;; *) rm -f \"$f\" ;; esac\n"
-                    f"done\n"))
-    # The units, root's, written by oy itself ('oy service-units', the same text Oy checks for): the runner's, which
-    # runs every service, and an isolated pin's own. Oy's user may start, stop and restart exactly these units,
+    # directory through it.
+    out.append(Step("node", "service user", n,
+                    "id -u oy-svc >/dev/null 2>&1 || useradd --system --user-group --no-create-home "
+                    "--shell /usr/sbin/nologin oy-svc\n"))
+    # The unit, root's, written by oy itself ('oy service-units', the same text Oy checks for): the runner's, which
+    # runs every service. Oy's user may start, stop and restart exactly this unit,
     # nothing else: no unit of its own (systemd refuses a transient unit of a name that has a unit file), no property.
     # The rule first, naming only today's; a unit that went is stopped and masked (a link to /dev/null, kept): its
     # name never lacks a unit file.
     rule = units_rule(group)
     out.append(Step("node", "service units", n,
-                    f"set -- {q(SERVICE_PINS)}/*.oy-service.toml\n"
-                    f"[ -e \"$1\" ] || set --\n"
                     f"names=$({q(n.bin)} service-units --mode system --node {q(n.id)} --oy \"$(readlink -f {q(n.bin)})\" "
                     f"--pins {q(SERVICE_PINS)} --checkout {q(SERVICE_CHECKOUT)} "
-                    f"--runtime {q(f'/run/{n.service}/services')} --out /etc/systemd/system \"$@\")\n"
+                    f"--runtime {q(f'/run/{n.service}/services')} --out /etc/systemd/system)\n"
                     f"list=$(printf '\"%s\",' $names)\n"
                     f"install -d -m 0755 /etc/polkit-1/rules.d\n"
                     f"cat > /etc/polkit-1/rules.d/50-oy-services.rules.new <<EOF\n{rule}EOF\n"

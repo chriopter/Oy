@@ -66,13 +66,16 @@ APP_FILE_KEYS = {"push": ("apns_key_file", "fcm_service_account_file"),
                  "attestation": ("play_decrypt_key_file", "play_verify_key_file")}
 APP_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
 
-# Services on the mesh (protocol/SPEC.md §4.5): the checkout path on every node, pin validation rules.
+# Services on the mesh (protocol/SPEC.md §4.5): the checkout path on every node, and the pins directory with the one
+# file Oy and the runner read, root's (spec 4.5).
 SERVICE_CHECKOUT = "/opt/oy-services"
-# The pin files: root's, read by Oy and the runner (spec 4.5).
 SERVICE_PINS = "/etc/oy-services"
+SERVICES_FILE = "services.toml"
 SERVICE_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}\Z")
 SERVICE_COMMIT = re.compile(r"^[0-9a-fA-F]{7,}\Z")
-SERVICE_PIN_KEYS = frozenset({"app", "program", "args", "commit", "env_file", "process", "isolate"})
+SERVICE_DIR = re.compile(r"^[a-z0-9_-]+(/[a-z0-9_-]+)*\Z")
+PROCESS_NAME = re.compile(r"^[a-z0-9-]{1,16}\Z")
+PROCESS_KEYS = frozenset({"program", "argv", "env", "listen"})
 
 
 def git_head(checkout: str | Path) -> str:
@@ -102,119 +105,81 @@ def program_ok(program: object) -> bool:
 
 
 @dataclass
-class ServicePin:
-    """One validated pin file (`NAME.oy-service.toml`): its service name, fields, local path and raw TOML."""
-    name: str
-    app: str
-    program: str
-    args: list[list[str]]
-    commit: str
-    path: str
-    text: str
-    env_file: str | None = None
-    # Units of its own instead of the shared runner (spec 4.5); unused today.
-    isolate: bool = False
-
-
-def parse_pin(path: str, head: str) -> ServicePin:
-    """Reads and checks one pin file: exactly one [services.NAME] table, valid name, relative program, args as a
-    list of lists of strings, and a commit prefix matching the checkout's HEAD."""
-    p = Path(path).expanduser()
-    if not p.is_file():
-        raise SystemExit(f"oy-deploy: [services] pin {path}: not found")
-    text = p.read_text()
-    try:
-        doc = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as e:
-        raise SystemExit(f"oy-deploy: [services] {path}: {e}") from None
-    if list(doc) != ["services"] or not isinstance(doc["services"], dict) or len(doc["services"]) != 1:
-        raise SystemExit(f"oy-deploy: [services] {path}: expected exactly one [services.NAME] table")
-    name, body = next(iter(doc["services"].items()))
-    if not isinstance(body, dict):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] must be a table")
-    if not SERVICE_NAME.match(name):
-        raise SystemExit(f"oy-deploy: [services] {path}: service {name!r}: 2 to 16 of a-z, 0-9 and -, a letter first")
-    extra = set(body) - SERVICE_PIN_KEYS
-    if extra:
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}]: unknown keys {', '.join(sorted(extra))}")
-    app = body.get("app")
-    if not isinstance(app, str) or not app:
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] app: a non-empty string")
-    program = body.get("program")
-    processes = body.get("process")
-    if processes is not None:
-        # Several processes, each a unit (Oy checks them in full; here their names and programs).
-        ok = (isinstance(processes, dict) and "main" in processes and program is None
-              and all(isinstance(p, dict) and re.fullmatch(r"[a-z0-9-]{1,16}", proc)
-                      and isinstance(p.get("program"), str) and (p["program"].startswith("/") or program_ok(p["program"]))
-                      for proc, p in processes.items()))
-        if not ok:
-            raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}.process.*]: one of them main, each with a "
-                             "program, and no program beside them")
-        program = ""
-    elif not program_ok(program):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] program {program!r}: "
-                         "a relative path inside the checkout")
-    args = body.get("args", [])
-    if not isinstance(args, list) or not all(
-        isinstance(a, list) and all(isinstance(x, str) for x in a) for a in args
-    ):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] args: a list of lists of strings")
-    commit = body.get("commit")
-    if not isinstance(commit, str) or not SERVICE_COMMIT.match(commit):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] commit {commit!r}: at least 7 hex digits")
-    if not head.startswith(commit):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] commit {commit} does not match "
-                         f"checkout HEAD {head}")
-    env_file = body.get("env_file")
-    if env_file is not None and (not isinstance(env_file, str) or not env_file):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] env_file: a path string")
-    isolate = body.get("isolate", False)
-    if not isinstance(isolate, bool):
-        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] isolate: true or false")
-    if name == "runner":
-        raise SystemExit(f"oy-deploy: [services] {path}: no service is called runner (the runner's unit)")
-    return ServicePin(name=name, app=app, program=program, args=args, commit=commit, path=str(p), text=text,
-                      env_file=env_file, isolate=isolate)
-
-
-@dataclass
 class Services:
-    """[services]: a local checkout of the services repository and the pin files each node gets (spec 4.5)."""
+    """[services] (spec 4.5): a local checkout of the services repository, the services in it (each its folder), and
+    how every one of them starts, the same for all (`[services.process.PROC]`, `{dir}` and `{name}` put in). Each
+    node gets the checkout at its HEAD and one pins file, `services.toml`."""
     checkout: str
-    pins: list[str] = field(default_factory=list)
+    app: str
+    services: dict[str, str]
+    processes: dict[str, dict]
     head: str = ""
-    loaded: list[ServicePin] = field(default_factory=list)
 
     def check(self) -> None:
         checkout = Path(self.checkout).expanduser()
         if not checkout.is_dir():
             raise SystemExit(f"oy-deploy: [services] checkout {self.checkout}: not a directory")
         self.head = git_head(checkout)
-        loaded: list[ServicePin] = []
-        seen: set[str] = set()
-        for path in self.pins:
-            pin = parse_pin(path, self.head)
-            if pin.name in seen:
-                raise SystemExit(f"oy-deploy: [services] service {pin.name}: pinned twice")
-            seen.add(pin.name)
-            loaded.append(pin)
-        self.loaded = loaded
+        for name, folder in self.services.items():
+            if not SERVICE_NAME.match(name) or name == "runner":
+                raise SystemExit(f"oy-deploy: [services] service {name!r}: 2 to 16 of a-z, 0-9 and -, a letter "
+                                 "first, not runner")
+            if not isinstance(folder, str) or not SERVICE_DIR.match(folder) or ".." in folder.split("/"):
+                raise SystemExit(f"oy-deploy: [services] {name} = {folder!r}: a folder inside the checkout")
+            if not (checkout / folder).is_dir():
+                raise SystemExit(f"oy-deploy: [services] {name}: no folder {folder} in the checkout")
+        if "main" not in self.processes:
+            raise SystemExit("oy-deploy: [services.process.*]: one of them main")
+        for proc, body in self.processes.items():
+            where = f"oy-deploy: [services.process.{proc}]"
+            if not PROCESS_NAME.match(proc) or proc == "oy" or not isinstance(body, dict):
+                raise SystemExit(f"{where}: a name of a-z, 0-9 and -, not oy")
+            extra = set(body) - PROCESS_KEYS
+            if extra:
+                raise SystemExit(f"{where}: unknown keys {', '.join(sorted(extra))} (every service has the same "
+                                 "sandbox and limits)")
+            program = body.get("program")
+            if not isinstance(program, str) or not (program.startswith("/") or program_ok(program)):
+                raise SystemExit(f"{where} program: absolute, or a relative path inside the checkout")
+            argv, env = body.get("argv", []), body.get("env", {})
+            if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
+                raise SystemExit(f"{where} argv: a list of strings")
+            if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
+                raise SystemExit(f"{where} env: a table of strings")
+            if not isinstance(body.get("listen", False), bool) or (proc == "main" and body.get("listen")):
+                raise SystemExit(f"{where} listen: true or false, never main")
+
+    def text(self) -> str:
+        """The pins file every node gets: what Oy and the runner read."""
+        lines = ["# Written by oy-deploy from its [services] (Oy spec 4.5): every service of the checkout, started the",
+                 "# same way; written again with it, not edited.",
+                 f"app = {toml_value(self.app)}",
+                 f"commit = {toml_value(self.head)}",
+                 f"services = {toml_value(self.services)}"]
+        for proc, body in self.processes.items():
+            lines += ["", f"[process.{proc}]"] + [f"{k} = {toml_value(v)}" for k, v in body.items()]
+        return "\n".join(lines) + "\n"
 
 
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "pins"}
+    extra = set(raw) - {"checkout", "app", "services", "process"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
     if not isinstance(checkout, str) or not checkout:
         raise SystemExit("oy-deploy: [services] checkout: path to the services repository checkout")
-    pins = raw.get("pins", [])
-    if not isinstance(pins, list) or not all(isinstance(p, str) for p in pins):
-        raise SystemExit("oy-deploy: [services] pins: a list of pin file paths")
-    svc = Services(checkout=checkout, pins=list(pins))
+    app = raw.get("app")
+    if not isinstance(app, str) or not APP_NAME.match(app):
+        raise SystemExit("oy-deploy: [services] app: the services' app (an app's name)")
+    services = raw.get("services", {})
+    if not isinstance(services, dict):
+        raise SystemExit("oy-deploy: [services] services: a table, each service's name = its folder in the checkout")
+    processes = raw.get("process")
+    if not isinstance(processes, dict):
+        raise SystemExit("oy-deploy: [services.process.*]: how every service starts, one of them main")
+    svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes))
     svc.check()
     return svc
 
@@ -492,8 +457,6 @@ def relative(raw: dict, base: Path) -> dict:
         svc = dict(raw["services"])
         if isinstance(svc.get("checkout"), str) and svc["checkout"]:
             svc["checkout"] = at(svc["checkout"])
-        if isinstance(svc.get("pins"), list):
-            svc["pins"] = [at(p) if isinstance(p, str) and p else p for p in svc["pins"]]
         raw["services"] = svc
     return raw
 

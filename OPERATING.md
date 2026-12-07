@@ -274,22 +274,38 @@ with `oy zk new NAME/zk.params`; or both from the service seed (below, `--app NA
 
 ### Services
 
-An optional `[services]` section (`checkout`, a local checkout of the services repository, and `pins`, pin files each
-holding one `[services.NAME]`, both relative to the config file; each pin's commit is checked against the checkout's
-`HEAD` at load) puts that commit on every node: `git archive` of it, nothing of the working tree, as a release
-`/opt/oy-services.d/COMMIT` with its `COMMIT` file, then `/opt/oy-services` switched to it in one rename (the release
-before is kept). The pins go to `/etc/oy-services` (root's, `0644`), and `hub.toml` gets `service_checkout`,
-`service_state`, `service_pins`, `service_runtime` (`/run/oy/services`) and `service_sandbox = "system"`
-(protocol/SPEC.md §4.5). Oy reads the pins again while it runs. Then `oy service add NAME APP [ARGS]` on any node starts
+An optional `[services]` section puts a checkout of the services repository on every node and runs its services, all
+the same way (protocol/SPEC.md §4.5):
+
+```toml
+[services]
+checkout = "../yo-services"          # relative to this file; its HEAD goes to every node
+app = "yo"
+services = { ping = "yo/ping", yogpt = "yo/yogpt", ifttt = "partner/ifttt" }   # each service: its folder
+[services.process.script]            # how every service starts ({dir}, {name}, {checkout}, {state}, {runtime})
+program = "/usr/bin/python3"
+argv = ["-I", "-B", "{checkout}/runner.py", "{checkout}/{dir}/{name}.py"]
+listen = true
+[services.process.main]
+program = "/opt/yo/yo-services"
+argv = ["{checkout}/{dir}"]
+env = { YO_BIN = "/opt/yo/yo", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
+```
+
+The checkout's `HEAD` goes as `git archive`, nothing of the working tree, as a release `/opt/oy-services.d/COMMIT` with
+its `COMMIT` file, then `/opt/oy-services` switched to it in one rename (the release before is kept). The pins file
+`/etc/oy-services/services.toml` (root's, `0644`: the services, their folders, the start, that commit) goes beside it,
+and `hub.toml` gets `service_checkout`, `service_state`, `service_pins`, `service_runtime` (`/run/oy/services`) and
+`service_sandbox = "system"`. Oy reads the pins again while it runs. Then `oy service add NAME APP` on any node starts
 the service on every node that pins it (the first instance's account is registered once by hand, the others link
 themselves); secrets with `oy service secret set SERVICE NAME`, the value on stdin, never as an argument.
 
 All services of a node run in one sandboxed unit, the runner (`oy-svc-runner.service`, user `oy-svc`; `systemctl
-status`, `journalctl -u`, each line named `NAME/PROC`), each process in a cgroup of its own with its pin's limits.
-oy-deploy writes the runner's unit as root (`oy service-units`), makes the user `oy-svc` (Oy's unit gets
-`SupplementaryGroups=oy-svc`), and lets Oy's user start, stop and restart exactly that unit (a polkit rule naming it,
-`/etc/polkit-1/rules.d/50-oy-services.rules`; no unit of its own, no property). Oy refuses a unit that is not what it
-would write. A pin with `isolate = true` gets units of its own and a user `oy-svc-NAME` instead (unused today).
+status`, `journalctl -u`, each line named `NAME/PROC`), each process in a cgroup of its own with the same limits as
+every other (256M, no swap, 128 tasks). oy-deploy writes the runner's unit as root (`oy service-units`), makes the user
+`oy-svc` (Oy's unit gets `SupplementaryGroups=oy-svc`), and lets Oy's user start, stop and restart exactly that unit (a
+polkit rule naming it, `/etc/polkit-1/rules.d/50-oy-services.rules`; no unit of its own, no property). Oy refuses a unit
+that is not what it would write.
 
 ### The service seed (issue #20)
 
