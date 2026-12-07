@@ -17,10 +17,15 @@ pub type KeyedBy = ([u8; 32], u32);
 
 /// Attachment kinds OyIP reads on any app message: the group it goes to (spec 3.4: its master key and the revision
 /// the sender has), and the sender's profile key with its generation (spec 3.3: `opaque key[32]; uint32 generation`),
-/// as Signal's `DataMessage.profileKey`: a key missed or forgotten comes back with the next one. Kinds 1–5 and 8 and
+/// as Signal's `DataMessage.profileKey`: a key missed or forgotten comes back with the next one. Kinds 1–5 and 9 and
 /// up are the app's.
 pub const WITH_GROUP: u16 = 6;
 pub const WITH_PROFILE_KEY: u16 = 7;
+/// On a sent transcript to own devices only (spec 3.2): the recipient's username as the sending device knows it, so
+/// another device of the account that does not know the contact yet needs no lookup for its name. UTF-8, 1–64 bytes.
+pub const WITH_NAME: u16 = 8;
+/// The longest name `WITH_NAME` carries, in bytes (a username's most, spec 2.2).
+pub const MAX_WITH_NAME_LEN: usize = 64;
 
 /// Control types (spec 3.2). Types 1, 3–5, 7, 9 and 14 and up are the apps' (Yo's: 1 a Yo, 14 a service's
 /// connection).
@@ -207,6 +212,40 @@ pub fn group_in(with: &[With]) -> Result<Option<GroupTag>, Error> {
     with.iter().find(|w| w.kind == WITH_GROUP).map(|w| crate::decode::<GroupTag>(w.data.as_slice())).transpose()
 }
 
+/// A message frame with `name` added as `WITH_NAME` (spec 3.2), for a sent transcript; none for a frame that is not
+/// an app message whose body is a `With` list (empty or not) without one, or for a name it cannot carry.
+pub fn with_name(message: &[u8], name: &str) -> Option<Vec<u8>> {
+    let frame = Frame::decode(message).ok()?;
+    if is_control(frame.kind) || !carried_name(name) {
+        return None;
+    }
+    let with = attachments(frame.body.as_slice()).ok()?;
+    if with.iter().any(|w| w.kind == WITH_NAME) {
+        return None;
+    }
+    let mut items: Vec<(u16, Vec<u8>)> = with.into_iter().map(|w| (w.kind, w.data.as_slice().to_vec())).collect();
+    items.push((WITH_NAME, name.as_bytes().to_vec()));
+    items.sort_by_key(|(kind, _)| *kind);
+    Some(Frame::new(frame.sent_at, frame.kind, attach(items)).encode())
+}
+
+/// The name a message frame carries (`WITH_NAME`), if it is an app message with a well-formed one.
+pub fn name_in(message: &[u8]) -> Option<String> {
+    let frame = Frame::decode(message).ok()?;
+    if is_control(frame.kind) {
+        return None;
+    }
+    let with = attachments(frame.body.as_slice()).ok()?;
+    let data = with.iter().find(|w| w.kind == WITH_NAME)?.data.as_slice();
+    let name = std::str::from_utf8(data).ok()?;
+    carried_name(name).then(|| name.to_owned())
+}
+
+/// Whether `WITH_NAME` carries `name`: 1–64 bytes, no control characters.
+fn carried_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_WITH_NAME_LEN && !name.chars().any(char::is_control)
+}
+
 #[derive(TlsSerialize, TlsDeserializeBytes, TlsSize)]
 struct Text {
     text: VLBytes,
@@ -330,6 +369,41 @@ mod tests {
         let unsorted = attach(vec![(9, vec![1]), (4, vec![2])]);
         assert_eq!(attachments(&unsorted), Err(Error::Format));
         assert!(!format!("{tag:?}").contains("[3"));
+    }
+
+    #[test]
+    fn a_name_goes_into_an_app_message_in_order_and_nowhere_else() {
+        let key = (WITH_PROFILE_KEY, profile_key_data(([7; 32], 3)));
+        let photo = (4, vec![1, 2]);
+        let late = (16, vec![3]);
+        for items in [vec![], vec![key.clone()], vec![photo.clone(), key.clone(), late.clone()]] {
+            let message = Frame::new(5, 1, attach(items.clone())).encode();
+            assert_eq!(name_in(&message), None);
+            let named = with_name(&message, "Ann").unwrap();
+            assert_eq!(name_in(&named).as_deref(), Some("Ann"));
+            let frame = Frame::decode(&named).unwrap();
+            assert_eq!((frame.sent_at, frame.kind), (5, 1));
+            let mut kinds: Vec<u16> = items.iter().map(|(kind, _)| *kind).collect();
+            kinds.push(WITH_NAME);
+            kinds.sort();
+            let with = attachments(frame.body.as_slice()).unwrap();
+            assert_eq!(with.iter().map(|w| w.kind).collect::<Vec<_>>(), kinds);
+            assert_eq!(profile_key_in(&with), items.contains(&key).then_some(([7; 32], 3)));
+            assert_eq!(with_name(&named, "Bob"), None, "one name only");
+        }
+        let message = Frame::new(5, 1, Vec::new()).encode();
+        for bad in ["", "a\nb", &"x".repeat(MAX_WITH_NAME_LEN + 1)] {
+            assert_eq!(with_name(&message, bad), None);
+        }
+        assert!(with_name(&message, &"x".repeat(MAX_WITH_NAME_LEN)).is_some());
+        // Control messages, a body that is no `With` list, no frame: none.
+        let (kind, body) = Control::Profile { name: "Ann".into() }.encode().unwrap();
+        assert_eq!(with_name(&Frame::new(5, kind, body).encode(), "Ann"), None);
+        assert_eq!(with_name(&Frame::new(5, 14, [&[2][..], &[3; 32]].concat()).encode(), "Ann"), None);
+        assert_eq!(with_name(&[1, 2, 3], "Ann"), None);
+        // A name that is not text is none.
+        let raw = Frame::new(5, 1, attach(vec![(WITH_NAME, vec![0xff])])).encode();
+        assert_eq!(name_in(&raw), None);
     }
 
     #[test]

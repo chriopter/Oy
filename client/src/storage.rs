@@ -364,7 +364,8 @@ impl<C: AppContent> Client<C> {
             }
             if !removed && !blocked.value {
                 let new = crate::state::Contact { accepted: true, key_due: true, ..Default::default() };
-                self.state.contacts.entry(user).or_insert(new);
+                self.state.contacts.entry(user.clone()).or_insert(new);
+                self.named_from_sibling(&user);
             }
         }
         self.apply_keys();
