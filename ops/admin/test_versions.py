@@ -70,6 +70,43 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(b["ios/202611181859"]["state"], "current")
         self.assertEqual(b["ios/202611171622"]["state"], "update")
 
+    def test_watches_are_their_own_platforms(self):
+        for app, label, title in [("watchos/202611181859", "Apple Watch", "TestFlight build 202611181859"),
+                                  ("wearos/202611181859", "Wear OS", "Play build 202611181859"),
+                                  ("watchos/1", "Apple Watch", "Apple Watch dev build 1"),
+                                  ("wearos/0202611191257", "Wear OS", "Wear OS dev build 0202611191257")]:
+            r = self.c(app, None)
+            self.assertEqual((r["label"], r["state"]), (label, None), app)
+            self.assertTrue(r["title"].startswith(title), r["title"])
+        self.assertIn("no Apple Watch release yet", self.c("watchos/202611181859", None)["title"])
+        self.assertEqual(self.c("watchos/202611171622")["state"], "update")  # with a baseline: judged as any
+
+    def test_watch_builds_have_no_state_until_their_platform_has_a_release(self):
+        us = lambda *p: [{"id": i, "app": a, "device_list": []} for i, a in p]
+        out = {"live": {"users": us(("a", "watchos/202611160001"), ("b", "watchos/202611200930"), ("c", "watchos/202611200930"),
+                                    ("d", "wearos/202611200930"), ("e", "wearos/202611210930"), ("f", "ios/202611181859"))}}
+        b = users.app_builds(out)
+        self.assertEqual({a: x["state"] for a, x in b.items() if not a.startswith("ios/")},
+                         {"watchos/202611160001": None, "watchos/202611200930": None,
+                          "wearos/202611200930": None, "wearos/202611210930": None})
+        self.assertEqual(b["watchos/202611160001"]["label"], "Apple Watch")
+        self.assertEqual(b["ios/202611181859"]["state"], "current")  # the phones as before
+        # A release of the Apple Watch (a store build naming its version): its builds are judged, Wear OS's not yet.
+        out["live"]["app_versions"] = {"watchos/202611200930": "1.0.0", "wearos/1": "0.1"}
+        b = users.app_builds(out)
+        self.assertEqual([b[f"watchos/{n}"]["state"] for n in (202611160001, 202611200930)], ["update", "current"])
+        self.assertEqual({b["wearos/202611200930"]["state"], b["wearos/202611210930"]["state"]}, {None})
+
+    def test_watches_count_as_devices_in_the_versions_and_crash_figures(self):
+        self.assertEqual(users.version_day([["watchos/202611181859", 2], ["wearos/3", 1]],
+                                           {"watchos/202611181859": {"state": "current"}}, "wearos/5", BOTS),
+                         {"current": 2, "update": 0, "must": 1, "unknown": 0})
+        import sqlite3
+        db = sqlite3.connect(":memory:")
+        db.execute("CREATE TABLE account_device(app TEXT, last_seen_at INTEGER)")
+        db.executemany("INSERT INTO account_device VALUES(?, 1)", [("ios/1",), ("watchos/1",), ("wearos/1",), ("cli/1",), ("chatbot/1",)])
+        self.assertEqual(db.execute(f"SELECT count(*) FROM account_device WHERE {users.PHONE_APP.format('app')}").fetchone()[0], 3)
+
     def test_version_day_counts_todays_devices(self):
         builds = {"ios/202611181859": {"state": "current"}, "ios/202611171622": {"state": "update"},
                   "ios/202611100000": {"state": "update"}, "chatbot/202611182101": {"state": "current"},

@@ -1,5 +1,8 @@
 :root {
   --amethyst: #9B59B6;
+  /* The watches, next to their phones' colours: Apple Watch lilac by iOS's amethyst, Wear OS lime by Android's green. */
+  --watchos: #d39be6;
+  --wearos: #a6d84a;
   --amethyst-soft: #b98bd0;
   --bg: #16121c;
   --card: #201a29;
@@ -452,6 +455,7 @@ table.list { width: 100%; border-collapse: collapse; font-size: 13px; font-varia
 .stack.plats .p-ios { background: var(--amethyst); opacity: 1; } .stack.plats .p-android { background: var(--ok); opacity: 1; }
 .stack.plats .v-current { background: var(--ok); opacity: 1; } .stack.plats .v-update { background: var(--warn); opacity: 1; } .stack.plats .v-must { background: var(--bad); opacity: 1; }
 .stack.plats .p-bot { background: #8a8494; opacity: 1; } .stack.plats .p-cli { background: var(--warn); opacity: 1; }
+.stack.plats .p-watchos { background: var(--watchos); opacity: 1; } .stack.plats .p-wearos { background: var(--wearos); opacity: 1; }
 /* A name or id in a table, frosted with the eye: inline-block so the filter is drawn in every browser */
 .pii { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
 /* Database: the table list on the left, the rows on the right, a quiet footer with the blur switch */
@@ -978,6 +982,7 @@ body.dash { max-width: none; padding-left: 24px; padding-right: 24px; }
 .hc-plat { grid-template-columns: max-content minmax(60px, 1fr) max-content; }
 .hc-pbar.plats .p-ios { background: var(--amethyst); } .hc-pbar.plats .p-android { background: var(--ok); }
 .hc-pbar.plats .p-bot { background: #8a8494; } .hc-pbar.plats .p-cli { background: var(--warn); }
+.hc-pbar.plats .p-watchos { background: var(--watchos); } .hc-pbar.plats .p-wearos { background: var(--wearos); }
 /* The detail: closed by default; a click on a row, a service or a chart opens up to four cards about it here, between the
    range rule and the Database (4 in a row, 2 on a tablet, 1 on a phone). */
 .ov > .detail { grid-column: 1 / -1; margin: 8px 0 0; scroll-margin-top: 12px; }
