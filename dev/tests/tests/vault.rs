@@ -1466,6 +1466,34 @@ fn a_device_linked_by_ml_kem_takes_its_place_in_the_vault() {
     assert!(a.link_approve(&offer).is_err());
 }
 
+/// A link bundle whose vault key the roster does not commit to (issue #20, K2) is not taken: the new device offers
+/// its mailbox and gets the key of now from the device that let it in.
+#[test]
+fn a_linked_vault_key_the_roster_does_not_commit_to_is_not_taken() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "LINKCOMMIT", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    let request = oy_client::link::start(transport.as_ref()).unwrap();
+    let offer = oy_client::link::offer(&request.text).unwrap();
+    a.link_approve(&offer).unwrap();
+    let mut linked = oy_client::link::wait(transport.as_ref(), &request, 5).unwrap().expect("the bundle");
+    linked.vault_key = Some([7; 32]);
+    let store = Arc::new(Memory::<Demo>::default());
+    let mut b = ready(
+        Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none(), Some(scope(&zk)))
+            .unwrap(),
+        &zk,
+    );
+    assert!(!b.has_vault(), "the key not taken");
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault());
+    assert_eq!(a.vault_key_for_tests(), b.vault_key_for_tests());
+}
+
 /// After the migration the backup v3 record goes at the hub; one written later is not.
 #[test]
 fn the_backup_of_before_goes_with_the_migration() {
