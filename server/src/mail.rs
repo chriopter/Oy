@@ -40,6 +40,8 @@ pub(crate) struct Others {
     generation: u64,
     /// When an ask of the others last answered for a device that moved here (`Hub::caught_up`).
     caught_up: Option<Instant>,
+    /// When the last ask answered with nothing from every member, whole (`Hub::others_clean`).
+    clean: Option<Instant>,
     /// Acknowledged here while an ask was under way, and when: its answer may still have them (read before the
     /// delete). Kept no longer than such an ask can take.
     acked: HashMap<u64, Instant>,
@@ -65,6 +67,9 @@ const OTHERS_BYTES: usize = 64 << 20;
 const ASK_MOST: Duration = Duration::from_secs(5);
 /// How long a device's catching up after a move is kept (longer than `Db::inbox_since`'s 30 s).
 const MOVED_KEEP: Duration = Duration::from_secs(60);
+/// How long a clean answer of the others (`Hub::others_clean`) lets `split=1` answer whole: a Yo kept only elsewhere
+/// since comes with the next fetch, as it would after `split=2` (which waits for no ask).
+const CLEAN_KEEP: Duration = Duration::from_secs(60);
 
 impl OthersCache {
     /// Drops what is past use: answers older than `OTHERS_KEEP`, acknowledgements older than any ask under then.
@@ -80,6 +85,7 @@ impl OthersCache {
                 || !o.items.is_empty()
                 || !o.acked.is_empty()
                 || o.caught_up.is_some_and(|at| at.elapsed() < MOVED_KEEP)
+                || o.clean.is_some_and(|at| at.elapsed() < CLEAN_KEEP)
         });
         self.bytes -= freed;
     }
@@ -480,6 +486,13 @@ impl Hub {
         cache.devices.get(device).and_then(|o| o.caught_up).is_some_and(|at| at > noted)
     }
 
+    /// Whether the others' last ask for `device`, at most `CLEAN_KEEP` ago, found nothing at any member, every one
+    /// answering: then this node's own envelopes are all of them (as `split=2` would add only that ask's answer).
+    fn others_clean(&self, device: &DeviceId) -> bool {
+        let cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.devices.get(device).and_then(|o| o.clean).is_some_and(|at| at.elapsed() < CLEAN_KEEP)
+    }
+
     /// The others answered an ask for `device` started at `started`, after it moved here.
     fn caught_up_at(&self, device: DeviceId, started: Instant) {
         let mut cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -494,6 +507,7 @@ impl Hub {
             cache.bytes -= found.bytes();
             found.items.clear();
             found.at = None;
+            found.clean = None;
             found.generation += 1;
         }
     }
@@ -517,15 +531,20 @@ impl Hub {
         };
         let hub = self.clone();
         tokio::spawn(async move {
+            let started = Instant::now();
             let found = hub.db.fetch_elsewhere(&device, MAX_INBOX_FETCH, &HashSet::new()).await;
             let mut guard = hub.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let cache = &mut *guard;
             let entry = cache.devices.entry(device).or_default();
             entry.asking = false;
             let found = match found {
-                Ok((found, _)) if entry.generation == generation => found,
+                Ok((found, whole)) if entry.generation == generation => {
+                    entry.clean = (whole && found.is_empty()).then_some(started);
+                    found
+                }
                 Ok(_) => return,
                 Err(error) => {
+                    entry.clean = None;
                     drop(guard);
                     eprintln!("oy: asking the others for a device's envelopes: {error}");
                     return;
@@ -633,12 +652,17 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         match split {
             Some(1) if mesh => {
                 items = with_found(items);
+                // Clean: the others' last ask found nothing anywhere, so this answer is whole (`200`): the client
+                // sends no `split=2`. Read before the next ask starts, which may change it.
+                let clean = !moved_here && items.len() < MAX_INBOX_FETCH && hub.others_clean(&id);
                 // Just moved here: `split=2` asks the others and waits; a second ask now would only queue before it.
                 if !moved_here {
                     hub.ask_others(id);
                 }
-                hub.hand(id, items.iter().map(|(id, _, _)| *id).collect());
-                status = StatusCode::PARTIAL_CONTENT;
+                if !clean {
+                    hub.hand(id, items.iter().map(|(id, _, _)| *id).collect());
+                    status = StatusCode::PARTIAL_CONTENT;
+                }
             }
             // The rest (`split=2`, or a fetch without split): the device's Yos come here now, so what the others
             // hold is a few at most: theirs from the last ask, the next one in the background. A device that only

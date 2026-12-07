@@ -2776,6 +2776,46 @@ fn fetches_at(cluster: &MurmCluster, i: usize, phone: &Phone) -> String {
         .unwrap_or_default()
 }
 
+/// `split=1` answers whole (`200`, no `split=2` needed) once the others' last ask found nothing anywhere; a Yo kept
+/// only elsewhere since comes with the next fetch, and the answer is `206` again until an ask is clean again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn split_one_is_whole_when_the_others_were_clean() {
+    let cluster = MurmCluster::start_fetch_fast().await;
+    let (signup, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
+    let phone = Phone::register_with_prekeys(signup, "ines", [84; 16], 1).await;
+    assert!(phone.inbox(here, 0).await.items.is_empty());
+    wait_for("the device fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1")
+        .await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let split1 = async || {
+        let path = format!("{}&split=1", api::inbox_path(0));
+        let resp = phone.signed(here, reqwest::Method::GET, &path, vec![]).await;
+        let status = resp.status().as_u16();
+        let inbox: api::Inbox = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
+        (status, inbox.items.iter().map(|i| (i.id, i.envelope.as_slice()[1])).collect::<Vec<_>>())
+    };
+    split1().await;
+    let mut answer = split1().await;
+    let started = std::time::Instant::now();
+    while answer.0 != 200 {
+        assert!(started.elapsed() < Duration::from_secs(5), "clean: whole at once");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        answer = split1().await;
+    }
+    assert!(answer.1.is_empty());
+    // Kept only at hub-2: the next fetches have it, once.
+    Phone::deliver_to(far, &phone, 0x84).await;
+    let mut got = vec![];
+    let started = std::time::Instant::now();
+    while got.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "the next fetches have it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        got = split1().await.1;
+    }
+    assert_eq!(got.iter().map(|(_, m)| *m).collect::<Vec<_>>(), [0x84]);
+    phone.ack(here, got.iter().map(|(id, _)| *id).collect()).await;
+}
+
 /// Messages follow the reader: a Yo is kept where it was taken and where its device last fetched; a fetch answers
 /// with what its node holds at once and gathers the rest from the others in the background. A Yo held only by a far
 /// node (hub-2 keeps what it takes) comes with the next fetch, once, acknowledged there and gone everywhere; one held
