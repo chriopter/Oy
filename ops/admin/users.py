@@ -717,7 +717,17 @@ def diagnostics(db):
         hours.setdefault(str(key), [0] * 24)[23 - (now_h - hour)] += n
     for r in rows:
         r["builds"], r["hours_24h"] = builds.get(r["id"], []), hours.get(str(r["id"]), [0] * 24)
+        r["expected"] = expected_report(r.get("kind") or "", payload_dict(r.get("payload")))
     return with_causes(db, rows)
+
+
+def payload_dict(payload) -> dict:
+    """A report's payload as a dict ({} when it is none)."""
+    try:
+        p = json.loads(payload or "{}") if isinstance(payload, str) else payload
+    except ValueError:
+        return {}
+    return p if isinstance(p, dict) else {}
 
 
 def with_causes(db, rows):
@@ -745,6 +755,56 @@ def with_causes(db, rows):
     return rows
 
 
+# Reports the Problems view keeps under "Expected", whichever build sent them: what today's apps count as expected
+# themselves (iOS `Noise` and `Diagnostics.recordUnreported`, Android `CrashReports.noise`) and what is no fault of the
+# app (the network, the proxy in front of a hub, a hub's "later", a locked phone). An older build reports them as
+# problems; they say nothing an app change would fix. Each rule: domain, the codes (None: any), a pattern its place
+# must contain (None: any place), and optionally the first build (its number) that no longer sends it as a problem.
+EXPECTED_REPORTS = [
+    # Offline, timed out, cancelled, an answer broken on the way (a captive portal, a bad network).
+    ("NSURLErrorDomain", ("-999", "-1000", "-1001", "-1003", "-1004", "-1005", "-1006", "-1009", "-1017", "-1018",
+                          "-1020"), None),
+    # A broken TLS handshake: from builds before 26 Nov, which reported every one; since, only a refused certificate
+    # comes (a problem).
+    ("NSURLErrorDomain", ("-1200",), None, 202611261400),
+    ("NSPOSIXErrorDomain", None, None),
+    # The proxy in front of a hub (a restart, an origin that went away), a hub's "later", a limit, an update asked for.
+    ("HTTP", ("410", "426", "429", "502", "503", "504", "507", "520", "521", "522", "523", "524"), None),
+    # A delivery the recipient's hub refuses for its key or because they take no requests: the core sends it again
+    # identified, or drops a request (spec 3.3).
+    ("HTTP", ("403",), "POST v1/inbox"),
+    ("NotificationFallback", ("network", "busy", "timeout", "lockedBeforeFirstUnlock"), None),
+    ("Keychain", ("-25308",), None),  # not unlocked since a restart
+    ("SharedAccess", ("a slow request",), None),  # the network under a turn, not the turn
+    # No time from iOS for the database, the turn taken back, the state file replaced while opened: nothing written.
+    ("YoCore.YoError", ("Save/Busy", "Save/TurnEnded", "Save/Io/6922", "Replaced", "NotOnYo", "Blocked", "GroupEmpty",
+                        "Clock", "Protocol/protocol: not in this group"), None),
+    ("StateMigration", ("StateMigration V1 Io/6922",), None),
+    ("com.apple.AuthenticationServices.AuthorizationError", ("1004",), None),  # the sheet given up
+    ("LiveActivity", ("request visibility", "disabled"), None),
+    ("NSCocoaErrorDomain", ("513",), "Media.swift"),  # a protected file while the phone is locked: written later
+    ("attest", ("unrecognized_app",), None),  # a sideloaded or self-built Android app
+    # A push token of another app id (a development build signed in against this hub): the hub's push failures on
+    # the Mesh card still show a wrong topic for every token.
+    ("push", ("400 DeviceTokenNotForTopic",), None),
+]
+
+
+def expected_report(kind: str, payload: dict) -> bool:
+    """Whether a report is expected (`severity`, or one of EXPECTED_REPORTS); never a crash."""
+    if payload.get("severity") == "expected":
+        return True
+    if kind == "crash":
+        return False
+    domain, code, place = payload.get("domain", ""), str(payload.get("code", "")), str(payload.get("place", ""))
+    build = re.search(r"/(\d{12})$", str(payload.get("app", "")))
+    for d, codes, where, *before in EXPECTED_REPORTS:
+        if domain == d and (codes is None or code in codes) and (where is None or where in place):
+            if not before or (build is not None and int(build.group(1)) < before[0]):
+                return True
+    return False
+
+
 def problem_cause(kind: str, payload: dict):
     """What a crash or error group is about, without the build it came from or the line it was raised on: the hub keeps
     a group per build ("app") and per line, so every new build would open the same problem again."""
@@ -768,7 +828,7 @@ def open_problems(db, now: int) -> dict:
                 p = p if isinstance(p, dict) else {}
             except ValueError:
                 p = {}
-            if p.get("severity") != "expected":
+            if not expected_report(kind, p):
                 spans.append((first, last if done else None, problem_cause(kind, p)))
 
     def at(t):
