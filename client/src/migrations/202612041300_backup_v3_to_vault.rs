@@ -56,12 +56,11 @@ impl<C: AppContent> Client<C> {
     /// after it opens the vault the hub took. The keychain door's secret is handed out (`Made`) at every start until
     /// the app says it is in the synced keychain (`keychain_door_saved`); only then does the backup v3 record go.
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
-        if let Some(held) = &self.state.vault {
+        if self.state.vault.is_some() {
             if let Some(keychain) = self.state.keychain_door_due {
                 // Only while its door is still the vault's: a newer keychain door (renewed here or by a sibling)
                 // replaced it, and the app would write a dead secret over the working one.
-                let id = DoorSecret::keychain(&keychain).id();
-                if held.contents.doors.iter().any(|d| d.kind == wire::DOOR_KEYCHAIN && d.id.as_slice() == id) {
+                if self.keychain_door_current(&keychain) {
                     return Ok(Migrated::Made { keychain });
                 }
                 self.keychain_door_saved()?;
