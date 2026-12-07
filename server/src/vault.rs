@@ -79,11 +79,17 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
     }
     let user = device.user_id;
     hub.db.fresh().await?;
-    let identity_key = checked_identity(&hub, &user, &write)?;
+    let identity_key = checked_identity(&hub, &user, device.app.name(), &write)?;
     let roster = seal::verify_roster(&identity_key, &write.roster).map_err(|_| bad())?;
-    let serial = write.replaces.checked_add(1).ok_or_else(bad)?;
+    // A first write begins at the serial it names (a vault made again after a reset begins above the one before, so
+    // contacts that saw that one take it, spec 2.6); every later one at the next.
+    let serial = match write.replaces {
+        0 => write.vault.serial,
+        replaces => replaces.checked_add(1).ok_or_else(bad)?,
+    };
     let data = write.vault.data.as_slice();
-    if roster.user_id != user
+    if serial == 0
+        || roster.user_id != user
         || roster.serial != serial
         || write.vault.serial != serial
         || data.is_empty()
@@ -140,15 +146,19 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
 }
 
 /// The identity key a write is checked against: the stored one; for the first write, the bound identity it brings,
-/// both signatures checked, for this user and its libsignal account key.
-fn checked_identity(hub: &Hub, user: &UserId, write: &VaultWrite) -> Res<Vec<u8>> {
+/// both signatures checked, for this user, its libsignal account key and its app (the network's name is the clients'
+/// to check: a hub has none of its own).
+fn checked_identity(hub: &Hub, user: &UserId, app: &str, write: &VaultWrite) -> Res<Vec<u8>> {
     let stored = hub.db.identity_key(user)?;
     match (&write.identity, stored, write.replaces) {
         (None, Some(key), 1..) => Ok(key),
         (Some(bound), None, 0) => {
             let binding = seal::verify_binding(bound).map_err(|_| bad())?;
             let account_key = hub.db.account_key(user)?.ok_or_else(|| refuse(StatusCode::GONE))?;
-            if binding.user_id != *user || binding.account_key != account_key {
+            if binding.user_id != *user
+                || binding.account_key != account_key
+                || binding.app.as_slice() != app.as_bytes()
+            {
                 return Err(bad());
             }
             Ok(binding.identity_key.as_slice().to_vec())
@@ -305,4 +315,24 @@ pub(crate) fn registered_password(app: &crate::apps::App, headers: &HeaderMap) -
     let password =
         header_bytes::<{ wire::PASSWORD_LEN }>(headers, wire::HEADER_PASSWORD).filter(|_| app.config.vault)?;
     Some(sha256(&password))
+}
+
+impl Hub {
+    /// Deletes every vault of a test network's app (`oy vault reset`, spec 2.6): only where its `[apps.NAME]
+    /// vault_reset` says so, never for an app of real people. Each device makes its vault again (the client's
+    /// `remake_vault`). Answers how many went.
+    pub async fn reset_vaults(&self, app: &str) -> std::io::Result<String> {
+        use std::io::{Error, ErrorKind};
+        let Some(found) = self.apps().get(app).cloned() else {
+            return Err(Error::new(ErrorKind::InvalidInput, format!("no app {app} on this hub")));
+        };
+        if !found.config.vault_reset {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("[apps.{app}] vault_reset is off: vaults are reset only for a test network's app"),
+            ));
+        }
+        let gone = self.db.reset_vaults(app).await.map_err(Error::other)?;
+        Ok(format!("{gone} vaults of {app} deleted: each device makes its vault again with its next start"))
+    }
 }

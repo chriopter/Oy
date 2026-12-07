@@ -614,6 +614,8 @@ pub struct Client<C: AppContent> {
     connect_requests: Vec<connect::ConnectRequest>,
     /// The hub's public keys the app ships (spec 4.1): answers that hand out keys must be signed by one of them.
     hub_keys: Vec<Key>,
+    /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
+    vault_scope: Option<vault::VaultScope>,
     /// Sender-certificate trust roots (spec 4.1): none, nothing sealed opens or is sent.
     trust_roots: Vec<Key>,
     /// Lookups a day that unopened payloads may cause (`RECOVERY_LOOKUPS_PER_DAY`).
@@ -1080,6 +1082,7 @@ impl<C: AppContent> Client<C> {
             probe_wake: None,
             connect_requests: Vec::new(),
             hub_keys: Vec::new(),
+            vault_scope: None,
             trust_roots: test_trust_roots(),
             recovery_lookups_per_day: RECOVERY_LOOKUPS_PER_DAY,
             certificate_asked_at: 0,

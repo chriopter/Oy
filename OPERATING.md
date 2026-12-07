@@ -481,6 +481,27 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
   --operator-key - --node-pub KEYID --mesh MESH [--pin PIN ...] [--marker LABEL ...] [--valid 10m]` and `oy
   operator-key new|public`; on a node `oy grant --apply FILE|-` (the hub checks the seats, Murmur the signature)
 
+### A test network's vaults made again (`oy vault reset`)
+
+A new binding or roster format (spec 2.6) is read by new clients only: on a test network the operator deletes the
+app's vaults, and each device makes its vault again with the same identity (contacts keep their pin), its recovery key,
+a new keychain door and the last roster's devices (spec 2.6, "Made again"). Only for an app whose section says so:
+
+```toml
+[apps.dev]
+vault_reset = true     # never for an app of real people (or YO_VAULT_RESET=1 for a hub configured from the environment)
+```
+
+```sh
+# first the hub's new release and the apps' new builds (they pin the network and app, `set_vault_scope`), then:
+runuser -u yo -- oy vault reset --app dev --yes --config /etc/yo   # one write through the leader: vaults, mailboxes,
+                                                                  # waiting offers, admit tokens of the app
+```
+
+The accounts, devices, names and hub passwords stay. Until a device of an account starts again its contacts' lookups
+of it say "identity withheld" (they pinned one); its next start makes the vault, its siblings come in again with their
+next sync. A passkey's door goes and is added again. An app without `vault_reset` answers `vault_reset is off`.
+
 ### Try it locally
 
 `oy-deploy local up` runs a node on this machine (keys, `oy.toml`, `murmur.toml` and the test network's operator key

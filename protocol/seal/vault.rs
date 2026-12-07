@@ -30,8 +30,13 @@ pub const MAILBOX_CIPHERTEXT_LEN: usize = 1568;
 pub const MAILBOX_SEED_LEN: usize = 64;
 /// A sealed vault key: the ML-KEM ciphertext, then the key under ChaCha20-Poly1305 (nonce, 32 bytes, tag).
 pub const SEALED_KEY_LEN: usize = MAILBOX_CIPHERTEXT_LEN + 12 + 32 + 16;
-/// The format of `Binding` and the vault's contents.
+/// The format of the vault's contents.
 pub const FORMAT: u8 = 1;
+/// The format of `Binding`: 2 names the network and the app the identity is for; one of format 1 (neither) is read no
+/// more.
+pub const BINDING_FORMAT: u8 = 2;
+/// The longest network or app name a binding carries.
+pub const MAX_SCOPE_LEN: usize = 63;
 /// The format of `Roster`: 2 names each device's number; one of format 1 (no numbers) is read no more.
 pub const ROSTER_FORMAT: u8 = 2;
 
@@ -352,10 +357,14 @@ pub struct Roster {
     pub doors: Vec<RosterDoor>,
 }
 
-/// The account identity bound to the libsignal account key.
+/// The account identity bound to the libsignal account key, for one network and one app: `network` the name the
+/// network's apps pin for it (a domain, say), `app` the app's (`[apps.NAME]`, as the hub keeps it with the account).
+/// An identity bound on one network, or for one app, is no identity on another (`verify_binding_in`).
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct Binding {
     pub format: u8,
+    pub network: VLBytes,
+    pub app: VLBytes,
     pub user_id: UserId,
     pub account_key: [u8; KEY_LEN],
     pub identity_key: VLBytes,
@@ -380,11 +389,22 @@ pub fn identity_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     VerifyingKey::<MlDsa87>::decode(&key).verify_with_context(message, &[], &signature)
 }
 
-/// A bound identity checked: both signatures hold, its sizes are right. The binding.
+/// Whether `network` and `app` can name a binding's scope: 1 to `MAX_SCOPE_LEN` bytes of `a-z`, `0-9`, `.` and `-`.
+pub fn scope_name_valid(name: &str) -> bool {
+    (1..=MAX_SCOPE_LEN).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
+/// A bound identity checked: both signatures hold, its sizes and its scope's names are right. The binding, for any
+/// network and app: the hub checks the app; a client checks both (`verify_binding_in`).
 pub fn verify_binding(bound: &wire::BoundIdentity) -> Result<Binding, Error> {
     let binding: Binding = crate::decode(bound.binding.as_slice())?;
     let message = binding_to_be_signed(bound.binding.as_slice());
-    if binding.format != FORMAT || binding.identity_key.as_slice().len() != IDENTITY_KEY_LEN {
+    let names = [binding.network.as_slice(), binding.app.as_slice()];
+    if binding.format != BINDING_FORMAT
+        || binding.identity_key.as_slice().len() != IDENTITY_KEY_LEN
+        || !names.iter().all(|n| std::str::from_utf8(n).is_ok_and(scope_name_valid))
+    {
         return Err(Error::Unsupported);
     }
     let by_key = crate::xeddsa_verify(&binding.account_key, &message, bound.by_account_key.as_slice());
@@ -392,6 +412,16 @@ pub fn verify_binding(bound: &wire::BoundIdentity) -> Result<Binding, Error> {
     match by_key && by_identity {
         true => Ok(binding),
         false => Err(Error::Signature),
+    }
+}
+
+/// A bound identity checked (`verify_binding`) and for this network and this app: one bound elsewhere is
+/// `Unsupported`, as if it were none.
+pub fn verify_binding_in(bound: &wire::BoundIdentity, network: &str, app: &str) -> Result<Binding, Error> {
+    let binding = verify_binding(bound)?;
+    match binding.network.as_slice() == network.as_bytes() && binding.app.as_slice() == app.as_bytes() {
+        true => Ok(binding),
+        false => Err(Error::Unsupported),
     }
 }
 
@@ -564,6 +594,53 @@ mod tests {
         }
         decoded.by_account_key = vec![0; 64].into();
         assert!(verify_offered_mailbox(&account_key, &USER, &device, &crate::encode(&decoded)).is_err(), "unsigned");
+    }
+
+    /// A binding is for its network and its app: both signatures over both names; one for another network or app,
+    /// one of format 1 and one with a name out of the rules is none here.
+    #[test]
+    fn a_binding_is_for_its_network_and_app_only() {
+        use ml_dsa::signature::Keypair;
+        let account = libsignal_core::curve::KeyPair::generate(&mut rand::rng());
+        let account_key: [u8; KEY_LEN] = account.public_key.public_key_bytes().try_into().unwrap();
+        let identity = ml_dsa::SigningKey::<MlDsa87>::from_seed(&random::<32>().into());
+        let bound = |format: u8, network: &str, app: &str| {
+            let binding = crate::encode(&Binding {
+                format,
+                network: network.as_bytes().to_vec().into(),
+                app: app.as_bytes().to_vec().into(),
+                user_id: USER,
+                account_key,
+                identity_key: identity.verifying_key().encode().to_vec().into(),
+                created_ms: 1,
+            });
+            let message = binding_to_be_signed(&binding);
+            let by_identity = identity.expanded_key().sign_internal(&[&[0, 0], &message], &random::<32>().into());
+            wire::BoundIdentity {
+                binding: binding.into(),
+                by_account_key: account
+                    .private_key
+                    .calculate_signature(&message, &mut rand::rng())
+                    .unwrap()
+                    .to_vec()
+                    .into(),
+                by_identity: by_identity.encode().to_vec().into(),
+            }
+        };
+        let good = bound(BINDING_FORMAT, "hub.example", "yo");
+        assert_eq!(verify_binding_in(&good, "hub.example", "yo").unwrap().app.as_slice(), b"yo");
+        assert_eq!(verify_binding(&good).unwrap().network.as_slice(), b"hub.example");
+        assert_eq!(verify_binding_in(&good, "dev.example", "yo"), Err(Error::Unsupported), "another network");
+        assert_eq!(verify_binding_in(&good, "hub.example", "todo"), Err(Error::Unsupported), "another app");
+        assert_eq!(verify_binding(&bound(1, "hub.example", "yo")), Err(Error::Unsupported), "format 1");
+        assert_eq!(verify_binding(&bound(BINDING_FORMAT, "Hub", "yo")), Err(Error::Unsupported), "not a name");
+        assert_eq!(verify_binding(&bound(BINDING_FORMAT, "hub.example", "")), Err(Error::Unsupported), "no app");
+        // The names are signed: changed, neither signature holds.
+        let mut changed: Binding = crate::decode(good.binding.as_slice()).unwrap();
+        changed.network = b"dev.example".to_vec().into();
+        let forged = wire::BoundIdentity { binding: crate::encode(&changed).into(), ..good.clone() };
+        assert_eq!(verify_binding_in(&forged, "dev.example", "yo"), Err(Error::Signature));
+        assert!(scope_name_valid(&"a".repeat(MAX_SCOPE_LEN)) && !scope_name_valid(&"a".repeat(MAX_SCOPE_LEN + 1)));
     }
 
     #[test]

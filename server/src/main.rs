@@ -381,6 +381,7 @@ fn load_apps(
             vault_offer: section.vault_offer.unwrap_or(true),
             vault_min_app: parse_min_app(&section.vault_min_build.join(",")).map_err(what)?,
             vault_enforce: section.vault_enforce,
+            vault_reset: section.vault_reset,
             attest: attestation.enabled,
             play_keys,
             play_package: attestation.play_package.clone().unwrap_or_default(),
@@ -512,6 +513,7 @@ fn legacy_app(
         vault_offer: true,
         vault_min_app: Vec::new(),
         vault_enforce: var("YO_VAULT").as_deref() == Some("1"),
+        vault_reset: var("YO_VAULT_RESET").as_deref() == Some("1"),
         attest,
         play_keys,
         play_package: attestation
@@ -913,6 +915,28 @@ async fn main() {
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
+        println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
+        return;
+    }
+    // A test network's vaults deleted (`[apps.NAME] vault_reset`): each device makes its vault again.
+    if let ["vault", "reset", rest @ ..] = words.as_slice() {
+        const USAGE: &str = "usage: oy vault reset --app NAME --yes [--config DIR] (a test network's app only: \
+                             [apps.NAME] vault_reset)";
+        let (mut app, mut yes, mut config_arg, mut rest) = (None, false, None, rest);
+        loop {
+            rest = match rest {
+                [] => break,
+                ["--yes", more @ ..] => (yes = true, more).1,
+                ["--app", name, more @ ..] => (app = Some(*name), more).1,
+                ["--config", dir, more @ ..] => (config_arg = Some(*dir), more).1,
+                _ => return or_exit(Err(USAGE.into())),
+            };
+        }
+        let (Some(app), true) = (app, yes) else { return or_exit(Err(USAGE.into())) };
+        let path = or_exit(
+            node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
+        );
+        let command = ["vault-reset", app];
         println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
         return;
     }

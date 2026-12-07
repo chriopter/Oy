@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! oy-client [--state DIR] [--hub URL] [--hub-key B64]... [--trust-root B64]... [--zk-params B64]
-//!           [--ohttp-key B64]... [ACCOUNT] COMMAND
+//!           [--ohttp-key B64]... [--vault-scope NETWORK/APP] [ACCOUNT] COMMAND
 //!   register [NAME]   a new account named NAME (default: ACCOUNT) in the app demo
 //!   whoami            this account's user id, name and device
 //!   send TO TEXT      a text to a user id or a name
@@ -50,6 +50,13 @@ struct Config {
     trust_roots: Vec<[u8; 32]>,
     zk_params: Option<Vec<u8>>,
     ohttp_keys: Vec<Vec<u8>>,
+    /// `--vault-scope NETWORK/APP` (OY_VAULT_SCOPE): the network and app an account identity is bound to.
+    vault_scope: Option<oy_client::vault::VaultScope>,
+}
+
+fn vault_scope(what: &str, text: &str) -> oy_client::vault::VaultScope {
+    let scope = text.split_once('/').and_then(|(network, app)| oy_client::vault::VaultScope::new(network, app).ok());
+    scope.unwrap_or_else(|| fail(format!("{what}: NETWORK/APP, e.g. hub.example/yo")))
 }
 
 fn fail(message: impl Into<String>) -> ! {
@@ -82,6 +89,7 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
         trust_roots: env_list("OY_TRUST_ROOTS").iter().map(|k| key32("OY_TRUST_ROOTS", k)).collect(),
         zk_params: std::env::var("OY_ZK_PARAMS").ok().map(|p| b64("OY_ZK_PARAMS", &p)),
         ohttp_keys: env_list("OY_OHTTP_KEYS").iter().map(|k| b64("OY_OHTTP_KEYS", k)).collect(),
+        vault_scope: std::env::var("OY_VAULT_SCOPE").ok().map(|s| vault_scope("OY_VAULT_SCOPE", &s)),
     };
     let mut rest = Vec::new();
     let mut args = args.iter();
@@ -98,6 +106,7 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
             "--trust-root" => config.trust_roots.push(key32("--trust-root", &value())),
             "--zk-params" => config.zk_params = Some(b64("--zk-params", &value())),
             "--ohttp-key" => config.ohttp_keys.push(b64("--ohttp-key", &value())),
+            "--vault-scope" => config.vault_scope = Some(vault_scope("--vault-scope", &value())),
             _ => rest.push(arg.clone()),
         }
     }
@@ -177,6 +186,9 @@ fn configure(client: &mut Client, config: &Config) {
         client.set_hub_keys(config.hub_keys.clone());
     }
     client.set_trust_roots(config.trust_roots.clone());
+    if let Some(scope) = &config.vault_scope {
+        client.set_vault_scope(scope.clone());
+    }
     if let Some(params) = &config.zk_params {
         client.set_zk_params(params).unwrap_or_else(|e| fail(format!("--zk-params: {e}")));
     }
