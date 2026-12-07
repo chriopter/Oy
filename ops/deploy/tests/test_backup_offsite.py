@@ -1,5 +1,6 @@
 """[backup] offsite: the mesh's synced state only (app.db and etc; no photos, no envelopes), from the node that leads
 the mesh, the others skip; `backup fetch --offsite` brings the newest back for a restore."""
+import datetime
 import fcntl
 import hashlib
 import json
@@ -280,3 +281,61 @@ def test_a_report_never_holds_up_a_backup_and_a_setup_failure_is_reported(tmp_pa
     r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False, timeout=20)
     assert r.returncode != 0
     assert calls.read_text().splitlines() == ["backup fail the lock failed"]
+
+
+def test_an_older_config_with_blob_gone_days_still_loads(tmp_path):
+    (tmp_path / "pub").write_text("age1examplepublickey\n")
+    path = tmp_path / "oy-deploy.toml"
+    path.write_text(CFG.replace("PUB", str(tmp_path / "pub")).replace("KEY", str(tmp_path / "key"))
+                    .replace("OFFSITE", "r2:yo-backups/oy") + "blob_gone_days = 7\n")
+    s = config.load(str(path))
+    assert "BLOB_GONE" not in s.backup.env(s.node("hub-1"))
+
+
+TWO = """
+tailscale = false
+mesh_name = "test"
+operator_keys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+[[node]]
+id = "hub-1"
+zone = "eu"
+ssh = "local"
+data = "DATA/hub-1"
+[[node]]
+id = "hub-2"
+zone = "us"
+ssh = "local"
+data = "DATA/hub-2"
+[backup]
+remote = ":local:DATA/remote"
+recipients = "DATA/pub"
+offsite = "r2:yo-backups/oy"
+offsite_conf_command = ["true"]
+"""
+
+
+def test_status_checks_the_mesh_s_upload_whoever_made_it(tmp_path, capsys):
+    """`backup status hub-1` for a node that does not lead: the mesh's newest upload is the other node's."""
+    (tmp_path / "pub").write_text("age1examplepublickey\n")
+    path = tmp_path / "two.toml"
+    path.write_text(TWO.replace("DATA", str(tmp_path)))
+    now = datetime.datetime.now(datetime.UTC)
+    hour = f"{now - datetime.timedelta(minutes=30):%Y%m%dT%H%M%SZ}"
+    old = f"{now - datetime.timedelta(hours=30):%Y%m%dT%H%M%SZ}"
+
+    def last(node, offsite):
+        d = tmp_path / node / "backup"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "last.json").write_text(json.dumps({"name": f"oy-{node}-{hour}.tar.zst.age", "at": hour, "bytes": 1,
+                                                 "remote": "x", "offsite": offsite}))
+
+    last("hub-1", {"skipped": "follower", "role": "follower", "last_upload": None})
+    last("hub-2", {"name": f"oy-synced-{hour}-hub-2.tar.zst.age", "role": "leader", "bytes": 1,
+                   "last_upload": {"name": f"oy-synced-{hour}-hub-2.tar.zst.age", "at": hour}})
+    assert cli.main(["--config", str(path), "backup", "status", "hub-1"]) == 0
+    assert "skipped (follower)" in capsys.readouterr().out
+    # The leader's last upload a day ago, the follower never: the mesh's copy is stale.
+    last("hub-2", {"skipped": "follower", "role": "follower",
+                   "last_upload": {"name": f"oy-synced-{old}-hub-2.tar.zst.age", "at": old}})
+    assert cli.main(["--config", str(path), "backup", "status", "hub-1"]) == 1
+    assert "STALE  newest upload: 30.0 h ago" in capsys.readouterr().out

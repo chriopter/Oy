@@ -279,11 +279,12 @@ def ops_problems(db, now: int, members=None) -> list:
     offsite = [r for r in rows if r[0] == "offsite" and counts(r[1])]
     if offsite:
         newest = max((last_ok or 0 for *_, last_ok in offsite), default=0)
-        failed = [r for r in offsite if r[2] == 0 and r[4] > newest]
-        for _, node, _, reason, at, last_ok in failed:
-            out.append({"check": "offsite", "node": node, "kind": "failed", "reason": reason, "at": at,
-                        "last_ok": newest or None})
-        if not failed and now - newest > OPS_STALE_H["offsite"] * 3600 * 1000:
+        failed = sorted((r for r in offsite if r[2] == 0 and r[4] > newest), key=lambda r: r[4])
+        if failed:  # one row for the mesh: the newest failure, and which node had it
+            _, node, _, reason, at, _ = failed[-1]
+            out.append({"check": "offsite", "node": MESH, "kind": "failed", "reason": f"{node}: {reason}"[:120],
+                        "at": at, "last_ok": newest or None})
+        elif now - newest > OPS_STALE_H["offsite"] * 3600 * 1000:
             out.append({"check": "offsite", "node": MESH, "kind": "stale", "reason": "",
                         "at": max(at for *_, at, _ in offsite), "last_ok": newest or None})
     for name, node, ok, reason, at, last_ok in rows:
