@@ -300,11 +300,11 @@ impl Db {
         super::username_of(&self.conn(), user)
     }
 
-    /// The device keys of an account, as the roster must list them.
-    pub fn device_keys(&self, user: &UserId) -> rusqlite::Result<Vec<[u8; 32]>> {
+    /// The device keys of an account and their numbers, as the roster must list them.
+    pub fn device_slots(&self, user: &UserId) -> rusqlite::Result<Vec<([u8; 32], u8)>> {
         self.conn()
-            .prepare_cached("SELECT device_key FROM account_device WHERE user_id = ?1 ORDER BY device_key")?
-            .query_map([user], |r| super::array(r.get(0)?))?
+            .prepare_cached("SELECT device_key, number FROM account_device WHERE user_id = ?1 ORDER BY device_key")?
+            .query_map([user], |r| Ok((super::array(r.get(0)?)?, r.get(1)?)))?
             .collect()
     }
 

@@ -370,9 +370,18 @@ impl<C: AppContent> Client<C> {
         let held = self.state.vault.as_ref()?;
         let key = match number == self.state.device_number {
             true => self.state.device_key,
-            false => self.state.siblings.iter().find(|d| d.slot == number)?.key,
+            false => self.signed_device(number)?,
         };
         held.contents.device_names.get(&hex(&key)).cloned()
+    }
+
+    /// The device of `number`: as the signed roster numbers it where this device has one (a hub cannot map a number to
+    /// another device there), else as the hub lists the siblings.
+    pub(crate) fn signed_device(&self, number: u8) -> Option<Key> {
+        match self.state.roster_devices.is_empty() {
+            false => self.state.roster_devices.iter().find(|(_, slot)| *slot == number).map(|(key, _)| *key),
+            true => self.state.siblings.iter().find(|d| d.slot == number).map(|d| d.key),
+        }
     }
 
     /// `vault_sync` where it is a side matter: failures wait for the next call.
@@ -717,7 +726,15 @@ impl<C: AppContent> Client<C> {
 
     /// Whether `user`'s identity vouches for device `key`: yes for an account without one (from before the vault).
     pub(crate) fn vouched(&self, user: &str, key: &Key) -> bool {
-        user == self.state.user_id || self.state.identities.get(user).is_none_or(|pin| pin.devices.contains(key))
+        if user == self.state.user_id {
+            // This account's own: once the vault is enforced, the devices its signed roster lists (the hub could name
+            // one of its own); before, every device the account key let in.
+            let enforced = self.state.vault_enforced && self.state.vault.is_some();
+            return !enforced
+                || *key == self.state.device_key
+                || self.state.roster_devices.iter().any(|(k, _)| k == key);
+        }
+        self.state.identities.get(user).is_none_or(|pin| pin.devices.contains(key))
     }
 
     /// Before the safety number is shown (spec 2.3): the contact looked up again, so its identity is pinned (or
@@ -730,6 +747,13 @@ impl<C: AppContent> Client<C> {
 
     /// A contact whose devices the pinned identity does not all vouch for: looked up again (its roster may be newer).
     pub(crate) fn refresh_identity(&mut self, user: &str) {
+        // This account's own: the roster comes with the vault.
+        if user == self.state.user_id {
+            if self.devices_of(user).iter().any(|d| !self.vouched(user, &d.key)) {
+                self.vault_sync_quietly();
+            }
+            return;
+        }
         let unvouched = self.devices_of(user).iter().any(|d| !self.vouched(user, &d.key));
         if unvouched {
             if let Ok(id) = user_bytes(user) {
@@ -816,6 +840,7 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.state.roster_serial = roster.serial;
+        self.state.roster_devices = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
         Ok(roster)
     }
 
@@ -831,8 +856,14 @@ impl<C: AppContent> Client<C> {
             let roster = self.check_state(&state)?;
             let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
             let me = self.state.device_key;
-            // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox.
-            let (key, mut contents) = match state.mailboxes.iter().find(|m| m.kind == 0 && m.id.as_slice() == me) {
+            // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox. Newer
+            // and none for this device: it is out (taken out, or dropped by a hub), and writes nothing over the vault.
+            // (A device in through a door and not written in yet is not out: it joins with this write.)
+            let mine = state.mailboxes.iter().find(|m| m.kind == 0 && m.id.as_slice() == me);
+            if mine.is_none() && state.vault.serial != held.serial && !self.state.vault_join_due {
+                return Err(Error::Protocol("vault: this device is out"));
+            }
+            let (key, mut contents) = match mine {
                 Some(mine) if state.vault.serial != held.serial => {
                     let key = self.mailbox_key().open_key(&user, &me, mine.sealed_key.as_slice());
                     let key = key.ok_or(Error::Protocol("vault"))?;
@@ -930,18 +961,18 @@ impl<C: AppContent> Client<C> {
                     false => contents.device_names.insert(hex(device), name.clone()),
                 };
             }
-            // Devices: the account's at the hub, without the one going; each with its mailbox where it has one.
-            let gone = match change.remove {
-                Some(number) => Some(self.device_key_of_number(number)?),
-                None => None,
-            };
+            // The device going: by the number the signed roster gives it, never one the hub maps to another device. A
+            // number the roster does not list (a device registered and not let in, or a removal left half done) goes
+            // at the hub and changes no membership.
+            let gone =
+                change.remove.and_then(|number| roster.devices.iter().find(|d| d.slot == number)).map(|d| d.device_key);
             if let Some(gone) = gone {
                 contents.device_names.remove(&hex(&gone));
             }
-            let devices: Vec<Key> = self.account_devices()?.into_iter().filter(|d| Some(*d) != gone).collect();
+            let devices = self.members(&roster, &user, &state.pending, gone)?;
             // A device the roster listed and the account no longer has (taken out now, or by the old path) took the
             // vault key with it: a new one, whatever the change asked.
-            let dropped = roster.devices.iter().any(|d| !devices.contains(&d.device_key));
+            let dropped = roster.devices.iter().any(|d| !devices.iter().any(|(key, _)| *key == d.device_key));
             // The storage read under the key of now before a new one, as for `new_key` above: one left unread would
             // stay sealed under a key no device holds any more.
             if dropped && !change.new_key && !self.state.storage_fetched {
@@ -951,7 +982,7 @@ impl<C: AppContent> Client<C> {
             let key = if change.new_key || dropped { identity::random() } else { key };
             let mut mailboxes = Vec::new();
             let mut roster_devices = Vec::new();
-            for device in devices {
+            for (device, slot) in devices {
                 let public = if device == me {
                     Some(self.mailbox_key().public())
                 } else if let Some(m) = state.mailboxes.iter().find(|m| m.kind == 0 && m.id.as_slice() == device) {
@@ -963,9 +994,9 @@ impl<C: AppContent> Client<C> {
                 match public {
                     Some(public) => {
                         mailboxes.push(self.mailbox_for(&user, wire::MAILBOX_DEVICE, &device, &public, &[], &key)?);
-                        roster_devices.push(RosterDevice { device_key: device, mailbox: sha256(&public) });
+                        roster_devices.push(RosterDevice { device_key: device, slot, mailbox: sha256(&public) });
                     }
-                    None => roster_devices.push(RosterDevice { device_key: device, mailbox: [0; 32] }),
+                    None => roster_devices.push(RosterDevice { device_key: device, slot, mailbox: [0; 32] }),
                 }
             }
             let mut roster_doors = Vec::new();
@@ -975,8 +1006,13 @@ impl<C: AppContent> Client<C> {
                 roster_doors.push(RosterDoor { kind: *kind, id, mailbox: sha256(public) });
             }
             let serial = state.vault.serial + 1;
-            let roster =
-                Roster { format: seal::FORMAT, user_id: user, serial, devices: roster_devices, doors: roster_doors };
+            let roster = Roster {
+                format: seal::ROSTER_FORMAT,
+                user_id: user,
+                serial,
+                devices: roster_devices,
+                doors: roster_doors,
+            };
             let write = VaultWrite {
                 replaces: state.vault.serial,
                 vault: seal::seal_vault(&key, &user, serial, &contents, identity::random()).map_err(vault_error)?,
@@ -993,6 +1029,7 @@ impl<C: AppContent> Client<C> {
                     self.state.vault_profile_due = false;
                     self.state.vault = Some(Held { key, serial, contents, admitting });
                     self.state.roster_serial = serial;
+                    self.state.roster_devices = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
                     // The storage under the new vault key at once: the old key opens nothing new. One this device could
                     // not open before is read again first (it stays locked unless it opens now).
                     if rekeyed {
@@ -1076,16 +1113,50 @@ impl<C: AppContent> Client<C> {
 
     /// The account's device keys as the hub lists them now (a lookup of the own account key).
     pub(crate) fn account_devices(&mut self) -> Result<Vec<Key>> {
-        let mine = Handle::account_key(&self.my_account_key());
-        let (found, _) = self.lookup(&mine, 0, Vec::new())?;
-        Ok(found.devices.iter().map(|d| d.key).collect())
+        Ok(self.account_slots()?.into_iter().map(|(key, _)| key).collect())
     }
 
-    /// The device key of the account's device `number`.
-    fn device_key_of_number(&mut self, number: u8) -> Result<Key> {
+    /// The devices a vault write lists (spec 2.6), each with its number, without `gone`. In the dry run the account's
+    /// as the hub lists them: they come and go by the old path too. Once enforced: the signed roster's (those the hub
+    /// still has: one it no longer lists is out, and takes the vault key with it), this device, and a device this one
+    /// lets in now (`welcome`); a device the hub lists beyond those is not taken in, and the hub's lookup names none.
+    fn members(
+        &mut self,
+        roster: &Roster,
+        user: &oyip::UserId,
+        pending: &[wire::PendingMailbox],
+        gone: Option<Key>,
+    ) -> Result<Vec<(Key, u8)>> {
+        let listed = self.account_slots()?;
+        let kept = |key: &Key| Some(*key) != gone;
+        if !self.state.vault_enforced {
+            return Ok(listed.into_iter().filter(|(key, _)| kept(key)).collect());
+        }
+        let has = |key: &Key| listed.iter().any(|(k, _)| k == key);
+        let me = self.state.device_key;
+        let mut members: Vec<(Key, u8)> = roster
+            .devices
+            .iter()
+            .filter(|d| kept(&d.device_key) && (d.device_key == me || has(&d.device_key)))
+            .map(|d| (d.device_key, d.slot))
+            .collect();
+        if !members.iter().any(|(key, _)| *key == me) {
+            members.push((me, self.state.device_number));
+        }
+        for (key, slot) in &listed {
+            let new = kept(key) && !members.iter().any(|(k, _)| k == key);
+            if new && pending.iter().any(|p| p.device_key == *key && self.welcome(roster, user, p).is_some()) {
+                members.push((*key, *slot));
+            }
+        }
+        Ok(members)
+    }
+
+    /// The account's devices as the hub lists them now, each with its number.
+    pub(crate) fn account_slots(&mut self) -> Result<Vec<(Key, u8)>> {
         let mine = Handle::account_key(&self.my_account_key());
         let (found, _) = self.lookup(&mine, 0, Vec::new())?;
-        found.devices.iter().find(|d| d.id == number).map(|d| d.key).ok_or(Error::Refused(status::NOT_FOUND))
+        Ok(found.devices.iter().map(|d| (d.key, d.id)).collect())
     }
 }
 
@@ -1143,10 +1214,10 @@ mod tests {
             wire::PendingMailbox { device_key: device, public_key: encode(&offered).into() }
         };
         let devices = vec![
-            RosterDevice { device_key: [2; 32], mailbox: [0; 32] },
-            RosterDevice { device_key: [3; 32], mailbox: [9; 32] },
+            RosterDevice { device_key: [2; 32], slot: 2, mailbox: [0; 32] },
+            RosterDevice { device_key: [3; 32], slot: 3, mailbox: [9; 32] },
         ];
-        let roster = Roster { format: seal::FORMAT, user_id: user, serial: 5, devices, doors: vec![] };
+        let roster = Roster { format: seal::ROSTER_FORMAT, user_id: user, serial: 5, devices, doors: vec![] };
         let welcome = |c: &Client<crate::demo::Demo>, p: &wire::PendingMailbox| c.welcome(&roster, &user, p).is_some();
         assert!(welcome(&c, &offer([2; 32], 5, [0; 32], &public)), "a sibling listed without a mailbox");
         assert!(!welcome(&c, &offer([2; 32], 4, [0; 32], &public)), "its offer for an older vault");
@@ -1169,6 +1240,38 @@ mod tests {
     }
 
     /// Another account's identity proof: its binding by `secret` and `seed`, a roster at `serial` of `devices`.
+    /// A device's name (and so the device a removal picks) goes by the number the signed roster gives it, not by the
+    /// numbers the hub lists the siblings with.
+    #[test]
+    fn device_names_go_by_the_rosters_numbers() {
+        let mut c = phone();
+        let mut contents = Contents::default();
+        contents.device_names.insert(hex(&[2; 32]), "B".into());
+        contents.device_names.insert(hex(&[3; 32]), "C".into());
+        c.state.vault = Some(Held { key: [0; 32], serial: 1, contents, admitting: vec![] });
+        c.state.siblings = vec![Slot { key: [2; 32], slot: 3 }, Slot { key: [3; 32], slot: 2 }];
+        assert_eq!(c.device_name(2).as_deref(), Some("C"), "before the vault: as the hub lists them");
+        c.state.roster_devices = vec![([2; 32], 2), ([3; 32], 3)];
+        assert_eq!(c.device_name(2).as_deref(), Some("B"));
+        assert_eq!(c.signed_device(3), Some([3; 32]));
+    }
+
+    /// A roster of format 1 (no device numbers) is read no more, signed or not; one of format 2 names each number.
+    #[test]
+    fn a_roster_names_each_devices_number() {
+        let identity = Identity::from_seed(&[5; 32]);
+        let devices = vec![RosterDevice { device_key: [2; 32], slot: 3, mailbox: [0; 32] }];
+        let roster = Roster { format: seal::ROSTER_FORMAT, user_id: [1; 16], serial: 2, devices, doors: vec![] };
+        let signed = sign_roster(&identity, &roster);
+        assert_eq!(seal::verify_roster(&identity.public(), &signed).unwrap(), roster);
+        let old = sign_roster(&identity, &Roster { format: 1, ..roster.clone() });
+        assert!(matches!(seal::verify_roster(&identity.public(), &old), Err(oyip::Error::Unsupported)));
+        let mut moved = roster.clone();
+        moved.devices[0].slot = 4;
+        let tampered = wire::SignedRoster { roster: encode(&moved).into(), ..signed };
+        assert!(seal::verify_roster(&identity.public(), &tampered).is_err(), "a number is signed with its device");
+    }
+
     fn proof(user: UserId, secret: &[u8; 32], seed: u8, serial: u64, devices: &[Key]) -> api::IdentityProof {
         let identity = Identity::from_seed(&[seed; 32]);
         let account = identity::account_pair(secret).unwrap();
@@ -1180,8 +1283,8 @@ mod tests {
             created_ms: 1,
         });
         let message = seal::binding_to_be_signed(&binding);
-        let devices = devices.iter().map(|k| RosterDevice { device_key: *k, mailbox: [0; 32] }).collect();
-        let roster = Roster { format: seal::FORMAT, user_id: user, serial, devices, doors: vec![] };
+        let devices = devices.iter().map(|k| RosterDevice { device_key: *k, slot: k[0], mailbox: [0; 32] }).collect();
+        let roster = Roster { format: seal::ROSTER_FORMAT, user_id: user, serial, devices, doors: vec![] };
         api::IdentityProof {
             identity: wire::BoundIdentity {
                 binding: binding.into(),
@@ -1221,7 +1324,15 @@ mod tests {
         assert!(matches!(c.check_identity(&found(them, &secret), None), Err(Error::Protocol("identity withheld"))));
         let other = proof([3; 16], &[3; 32], 7, 1, &[]);
         assert!(c.check_identity(&found(them, &secret), Some(&other)).is_err(), "bound to another account");
-        assert!(c.vouched(&hex(&[1; 16]), &[9; 32]), "this account's own: the vault checks them");
+        assert!(c.vouched(&hex(&[1; 16]), &[9; 32]), "this account's own, before the vault: the account key's");
+        // Once enforced, this account's own are the devices its signed roster lists: not one the hub adds.
+        let contents = Contents::default();
+        c.state.vault = Some(Held { key: [0; 32], serial: 1, contents, admitting: vec![] });
+        c.state.vault_enforced = true;
+        c.state.roster_devices = vec![([7; 32], 2)];
+        assert!(c.vouched(&hex(&[1; 16]), &[7; 32]));
+        assert!(c.vouched(&hex(&[1; 16]), &c.state.device_key.clone()), "this device itself");
+        assert!(!c.vouched(&hex(&[1; 16]), &[9; 32]), "a device of the hub's");
     }
 
     #[test]

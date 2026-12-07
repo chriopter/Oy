@@ -1,7 +1,7 @@
 //! The account's vault, doors and roster (spec 2.6), for an app with `vault` on; `404` everywhere else, as on a hub
 //! from before. The hub stores ciphertext, public keys and hashes, and checks what it can: the bound identity's two
-//! signatures (first write only, never replaced), every roster's signature by that identity, that the roster lists
-//! the account's devices as they are and exactly the mailboxes written, and a write's serial.
+//! signatures (first write only, never replaced), every roster's signature by that identity, that each device the
+//! roster lists is the account's (with its number), exactly the mailboxes written, and a write's serial.
 
 use crate::db::vault::{NewVault, Put};
 use crate::error::{refuse, Refusal, Res};
@@ -98,19 +98,18 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
     {
         return Err(bad());
     }
-    // The roster names the account's devices as they are, without the one this write takes out.
+    // Each device the roster names is the account's, with its number, and not the one this write takes out. The hub
+    // may have more: a device registered and not let in yet (its offer to come), or one a removal left half done.
     let own = hub.db.own_device_key(&device.device_id)?.ok_or_else(|| refuse(StatusCode::GONE))?;
-    let mut devices = hub.db.device_keys(&user)?;
+    let mut devices = hub.db.device_slots(&user)?;
     if let Some(number) = write.remove {
         let gone = hub.db.device_key_of(&user, number)?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
         if gone == own {
             return Err(bad());
         }
-        devices.retain(|key| *key != gone);
+        devices.retain(|(key, _)| *key != gone);
     }
-    let mut listed: Vec<[u8; 32]> = roster.devices.iter().map(|d| d.device_key).collect();
-    listed.sort();
-    if listed != devices {
+    if !roster.devices.iter().all(|d| devices.contains(&(d.device_key, d.slot))) {
         return Err(Refusal(StatusCode::CONFLICT, b"devices".to_vec()));
     }
     let bound = write.identity.as_ref().map(|bound| (bound, identity_key.as_slice()));

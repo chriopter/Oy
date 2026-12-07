@@ -458,6 +458,11 @@ pub struct State<C> {
     /// The highest roster serial this device saw: an older one is the hub going back (spec 2.6).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub roster_serial: u64,
+    /// The devices this account's signed roster lists (spec 2.6), each with its number, as last checked or written:
+    /// once the vault is enforced, the only own devices this one encrypts to or takes from, and the numbers its device
+    /// names and removals go by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roster_devices: Vec<(Key, u8)>,
     /// The hash of the admit token this device registered with (linking, spec 2.6): its mailbox offer names it, so the
     /// device that let it in takes the offer as this one's.
     #[serde(default, skip_serializing_if = "Option::is_none")]

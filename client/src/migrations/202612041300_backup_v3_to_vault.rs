@@ -101,10 +101,15 @@ impl<C: AppContent> Client<C> {
                 migrating
             }
         };
-        let write = encode(&self.first_write(&migrating)?);
-        let response = self.signed("PUT", wire::VAULT, &write)?;
+        let first = self.first_write(&migrating)?;
+        let response = self.signed("PUT", wire::VAULT, &encode(&first))?;
         match response.status {
-            status::NO_CONTENT => self.finish_migration(migrating),
+            status::NO_CONTENT => {
+                // The first roster as this device signed it: its devices and numbers, gone by from now on (spec 2.6).
+                let roster: Roster = decode(first.roster.roster.as_slice())?;
+                self.state.roster_devices = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
+                self.finish_migration(migrating)
+            }
             // Another write was first: its vault is the account's, unless it is this device's own from before.
             status::CONFLICT => match decode::<VaultState>(&response.body) {
                 Ok(state) => self.made_elsewhere_or_here(&state),
@@ -210,10 +215,12 @@ impl<C: AppContent> Client<C> {
             by_identity: identity.sign(&message).into(),
         };
         let mine = self.mailbox_key();
-        let devices = self.account_devices()?;
+        // The account's devices as the hub lists them, with their numbers: the vault's first roster takes them as they
+        // are (the account key let each in); from then on the roster decides (`members`).
+        let devices = self.account_slots()?;
         let mut mailboxes = Vec::new();
         let mut roster_devices = Vec::new();
-        for key in devices {
+        for (key, slot) in devices {
             match key == self.state.device_key {
                 true => {
                     mailboxes.push(self.mailbox_for(
@@ -224,10 +231,10 @@ impl<C: AppContent> Client<C> {
                         &[],
                         &held.key,
                     )?);
-                    roster_devices.push(RosterDevice { device_key: key, mailbox: sha256(&mine.public()) });
+                    roster_devices.push(RosterDevice { device_key: key, slot, mailbox: sha256(&mine.public()) });
                 }
                 // A sibling from before: listed, its mailbox comes when it offers one (`vault_sync`).
-                false => roster_devices.push(RosterDevice { device_key: key, mailbox: [0; 32] }),
+                false => roster_devices.push(RosterDevice { device_key: key, slot, mailbox: [0; 32] }),
             }
         }
         let mut roster_doors = Vec::new();
@@ -236,8 +243,13 @@ impl<C: AppContent> Client<C> {
             mailboxes.push(self.mailbox_for(&user, door.kind, &door.id(), &public, &door.verifier(), &held.key)?);
             roster_doors.push(RosterDoor { kind: door.kind, id: door.id(), mailbox: sha256(&public) });
         }
-        let roster =
-            Roster { format: seal::FORMAT, user_id: user, serial: 1, devices: roster_devices, doors: roster_doors };
+        let roster = Roster {
+            format: seal::ROSTER_FORMAT,
+            user_id: user,
+            serial: 1,
+            devices: roster_devices,
+            doors: roster_doors,
+        };
         Ok(VaultWrite {
             replaces: 0,
             vault: seal::seal_vault(&held.key, &user, 1, &held.contents, identity::random()).map_err(vault_error)?,
