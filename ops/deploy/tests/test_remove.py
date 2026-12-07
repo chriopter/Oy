@@ -171,3 +171,96 @@ def test_the_plan_with_tailscale_keeps_the_mesh_rule_and_drops_only_the_forwardi
     fw = [st for st in plan if st.title.startswith("firewall")]
     assert [st.node.id for st in fw] == ["hub-1"] and "port 7400" not in fw[0].script
     assert "from 100.64.0.4 to any port 8081" in fw[0].script
+
+
+CLOUDFLARE = {"account": "acc123", "zone": "example.org", "tunnel": "example",
+              "routes": [{"hostname": "hub.example.org", "port": 8080}]}
+
+
+def test_remove_cleans_up_at_cloudflare_then_deletes_the_server_and_its_tailnet_device(fake, no_provider, monkeypatch):
+    import fake_api
+    from oy_deploy import cloudflare
+    monkeypatch.setenv(cloudflare.TOKEN_ENV, "FAKE-cloudflare-token")
+    monkeypatch.setenv("OY_DEPLOY_TS_OAUTH_CLIENT_ID", "FAKE-client-id")
+    monkeypatch.setenv("OY_DEPLOY_TS_OAUTH_CLIENT_SECRET", "ksecret")
+    s = fake.settings
+    s.tailscale, s.cloudflare = True, cloudflare.parse_cloudflare(CLOUDFLARE)
+    s.node("hub-4").mesh = "100.64.0.4:7400"
+    api = fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-done", "cloudflare-connections", "tailscale", **{
+        f"PUT {cloudflare.API}/accounts/acc123/cfd_tunnel/tun-1111/configurations": {"success": True, "result": {}}})
+    monkeypatch.setattr(addnode, "node_connector", lambda s, n, server, dry_run: ("conn-a", {"192.0.2.4"}))
+    order = []
+    monkeypatch.setattr(provider.Vultr, "delete", lambda self, node_id: order.append(len(api.calls)) or True)
+    fake.members(member("hub-1", "1"), member("hub-4", "4"))
+    remove(fake)
+    writes = [(m, u.split("/")[-1]) for m, u, _ in api.writes()]
+    # the config lists one route of the recorded three: the others go
+    assert writes == [("PUT", "configurations"), ("DELETE", "connections?client_id=conn-a"), ("POST", "token"),
+                      ("DELETE", "dev-4")]
+    assert api.calls[order[0]][1].endswith("/oauth/token"), "the tailnet after the server"
+
+
+def test_a_member_still_listed_keeps_its_tailnet_device(fake, no_provider, monkeypatch):
+    import fake_api
+    monkeypatch.setenv("OY_DEPLOY_TS_OAUTH_CLIENT_ID", "FAKE-client-id")
+    monkeypatch.setenv("OY_DEPLOY_TS_OAUTH_CLIENT_SECRET", "ksecret")
+    fake.settings.tailscale = True
+    api = fake_api.install(monkeypatch, "tailscale")
+    fake.members(member("hub-1", "1"), member("hub-4", "4"), stuck=True)
+    with pytest.raises(run.Failed):
+        remove(fake)
+    assert api.calls == []
+
+
+def test_a_cloudflare_failure_is_left_and_the_rest_is_done(fake, no_provider, monkeypatch):
+    import fake_api
+    from oy_deploy import api as api_, cloudflare
+    monkeypatch.setenv(cloudflare.TOKEN_ENV, "FAKE-cloudflare-token")
+    fake.settings.cloudflare = cloudflare.parse_cloudflare({**CLOUDFLARE, "access": {"emails": ["o@example.org"]},
+                                                           "routes": [{"hostname": "a.example.org", "port": 8081,
+                                                                       "access": True}]})
+    fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-connections", **{
+        f"GET {cloudflare.API}/accounts/acc123/access/apps?domain=a.example.org": api_.Failed("403")})
+    monkeypatch.setattr(addnode, "node_connector", lambda s, n, server, dry_run: ("conn-a", {"192.0.2.4"}))
+    fake.members(member("hub-1", "1"))
+    with pytest.raises(run.Failed, match="left: Cloudflare's Access, routes and DNS\\. Repeat"):
+        remove(fake)
+    assert no_provider == ["hub-4"], "the server goes all the same: its connector is cleaned up"
+
+
+def test_the_connector_read_on_the_node_and_its_addresses(tmp_path, monkeypatch):
+    from oy_deploy import config
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "journalctl").write_text("#!/bin/sh\necho 'INF Starting tunnel tunnelID=t'\n"
+                                        "echo 'INF Generated Connector ID: 00000000-0000-4000-8000-000000000001'\n"
+                                        "echo 'INF Generated Connector ID: 00000000-0000-4000-8000-000000000002'\n")
+    (bin_dir / "ip").write_text("#!/bin/sh\necho '2: eth0    inet 192.0.2.40/23 brd 192.0.2.255 scope global'\n"
+                                "echo '2: eth0    inet6 2001:db8::40/64 scope global'\n")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    s = network()
+    n = config.Node("hub-4", "nrt", "local")
+    assert addnode.node_connector(s, n, None, dry_run=False) == ("00000000-0000-4000-8000-000000000002",
+                                                                {"192.0.2.40", "2001:db8::40"})
+    (bin_dir / "journalctl").write_text("#!/bin/sh\nexit 0\n")
+    assert addnode.node_connector(s, n, None, dry_run=False) == ("", {"192.0.2.40", "2001:db8::40"})
+    server = provider.Server("i", "oy-hub-4", "192.0.2.41", "2001:db8::41", "active", "nrt", "p", [])
+    assert addnode.node_connector(s, config.Node("hub-4", "nrt", "root@192.0.2.4"), server, dry_run=True) == (
+        "", {"192.0.2.4", "192.0.2.41", "2001:db8::41"}), "a dry run reads nothing on the node"
+
+
+def test_a_failed_connector_cleanup_keeps_the_server_for_the_re_run(fake, no_provider, monkeypatch):
+    import fake_api
+    from oy_deploy import api as api_, cloudflare
+    monkeypatch.setenv(cloudflare.TOKEN_ENV, "FAKE-cloudflare-token")
+    fake.settings.cloudflare = cloudflare.parse_cloudflare(CLOUDFLARE)
+    fake_api.install(monkeypatch, "cloudflare-ids", "cloudflare-done", **{
+        f"PUT {cloudflare.API}/accounts/acc123/cfd_tunnel/tun-1111/configurations": {"success": True, "result": {}},
+        f"GET {cloudflare.API}/accounts/acc123/cfd_tunnel/tun-1111/connections": api_.Failed("503")})
+    monkeypatch.setattr(addnode, "node_connector", lambda s, n, server, dry_run: ("conn-a", set()))
+    fake.members(member("hub-1", "1"))
+    with pytest.raises(run.Failed, match="connector cleaned up at Cloudflare; server .* \\(once its connector is cleaned up\\)"):
+        remove(fake)
+    assert no_provider == [], "the server stays until its connector is cleaned up"

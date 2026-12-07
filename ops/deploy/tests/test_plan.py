@@ -50,7 +50,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     phases = [h.split("]")[0][3:] for h in headers]
     assert phases == sorted(phases, key=["base", "tailscale", "node", "join", "online", "sync", "media"].index)
     assert "apt-get -o DPkg::Lock::Timeout=900 install -yq curl ca-certificates ufw unattended-upgrades jq" in out
-    assert 'Unattended-Upgrade::Automatic-Reboot-Time "03:40";' in out
+    assert 'Unattended-Upgrade::Automatic-Reboot "false";' in out and "Automatic-Reboot-Time" not in out
     assert "ufw allow in on tailscale0" in out
     assert "--hostname=hub-3 --advertise-tags=tag:oy-deploy" in out
     assert "# stdin: tailscale-auth-key (secret from the operator, not shown)" in out
@@ -208,7 +208,7 @@ def test_status_script_against_a_fake_hub(tmp_path):
     hub.chmod(0o755)
     n = config.Node("hub-1", "local", "local", bin=str(hub), run_as="", listen="127.0.0.1:1")
     got = run.probe(n)
-    assert got == {"reachable": True, "healthy": False, "status": {"role": "leader", "lag": 0}}
+    assert got == {"reachable": True, "healthy": False, "status": {"role": "leader", "lag": 0}, "version": ""}
     row = run.row(n)
     assert row["role"] == "leader" and row["reachable"] and not row["healthy"]
     assert "hub-1" in run.table([row])

@@ -14,6 +14,9 @@ mesh_port = 7400                 # Murmur sync service, reachable over the tailn
 binary = "target/release/oy" # what add and update install
 timezone = "UTC"
 tailscale_tags = ""              # e.g. "tag:oy-deploy"
+# remove: the device out of the tailnet with an OAuth client (devices:core): its id and secret, one read (else
+# $OY_DEPLOY_TS_OAUTH_CLIENT_ID and $OY_DEPLOY_TS_OAUTH_CLIENT_SECRET)
+# tailscale_oauth_command = ["op", "item", "get", "ITEM", "--vault", "VAULT", "--fields", "username,credential", "--reveal"]
 public_ssh = true                # false: SSH only over the tailnet once it is up
 trust_cloudflare = true          # cloudflared on each node: client addresses from CF-Connecting-IP (default)
 
@@ -30,12 +33,24 @@ id = "hub-1"
 zone = "eu"
 ssh = "root@192.0.2.10"
 # mesh = "hub-1:7400"            # what the others dial; default <id>:<mesh_port> (MagicDNS)
-# reboot = "03:00"               # unattended-upgrades reboot time; default staggered 20 min per node
 
 [[node]]
 id = "hub-2"
 zone = "us"
 ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
+
+# The tunnel's side at Cloudflare through its API (OPERATING.md, Cloudflare and Tailscale): routes, DNS, Access. add,
+# remove, rotate and `oy-deploy cloudflare` make it so; --dry-run prints the writes.
+# [cloudflare]
+# account = "ACCOUNT_ID"
+# zone = "example.org"
+# tunnel = "example"
+# token_command = ["op", "read", "op://Vault/Cloudflare oy-deploy/credential"]   # else $OY_DEPLOY_CLOUDFLARE_TOKEN
+# access = { emails = ["me@example.org"], session = "24h" }
+# routes = [
+#   { hostname = "hub.example.org", port = 8080, keepalive = 86400 },
+#   { hostname = "admin.example.org", port = 8081, access = true },
+# ]
 
 # Hourly encrypted backups of every node (OPERATING.md, Backups). The private age key never leaves this machine.
 # [backup]

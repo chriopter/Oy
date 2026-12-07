@@ -99,6 +99,8 @@ class Add:
             out.append(f"ingress: {ig.mode} tunnel connector ({ig.unit}) after the health check"
                        + (f"; ports {', '.join(map(str, ig.forward))} passed to {ig.forward_to}" if ig.forward else "")
                        + ("" if self.rotation else "; OUT of rotation until `rotate " + n.id + " on`"))
+            if s.cloudflare and ig.mode == "token":
+                out.append(f"cloudflare: tunnel {s.cloudflare.tunnel}'s routes, DNS and Access as configured")
         return out
 
     # --- 1. preflight: everything from the operator's side before anything is created ---
@@ -204,11 +206,16 @@ class Add:
         self.mesh_address(r)
         self.log(f"{self.n.id}: mesh address {self.n.mesh}")
         r.run(self.stage2())
+        if self.s.cloudflare and self.n.ingress and self.s.ingress and self.s.ingress.mode == "token":
+            left = cloudflare_sync(self.s, self.log, self.dry_run)
+            if left:
+                raise run.Failed(f"{self.n.id} is in the mesh; left: " + "; ".join(left)
+                                 + f". Repeat `oy-deploy add {self.n.id}` (every step is idempotent)")
         return self.n
 
 
 def snippet(n: config.Node) -> str:
-    keys = ["id", "zone", "role", "provider", "region", "plan", "ssh", "mesh", "reboot", "ingress"]
+    keys = ["id", "zone", "role", "provider", "region", "plan", "ssh", "mesh", "ingress"]
     out = ["[[node]]"]
     for k in keys:
         v = getattr(n, k)
@@ -225,7 +232,7 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
     re-run of `remove` finishes it."""
     n = s.node(name)
     src = source_of(s, n, source)
-    reachable = True
+    reachable, found = True, None
     if n.provider and n.ssh in ("", "auto"):
         found = provider.Vultr(s.providers[n.provider], log=log, dry_run=dry_run).find(n.id)
         if found:
@@ -233,6 +240,8 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
         else:
             reachable = False
             log(f"{n.id}: no server at {n.provider} any more: nothing to stop on it")
+    connector = s.cloudflare is not None and n.ingress and s.ingress is not None and s.ingress.mode == "token"
+    who = node_connector(s, n, found, dry_run) if connector and reachable else None  # before its connector stops
     r = run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log)
     member = steps.member_out(src, n).title
     left: list[str] = []
@@ -243,31 +252,114 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
             left.append(f"{st.title} ({st.node.id})")
             if st.title == member:
                 break
+    member_left = bool(left) and left[-1].startswith(member)
+    connector_left = None
+    if connector:
+        left += cloudflare_sync(s, log, dry_run)
+        connector_left = connector_cleanup(s, n, who, log, dry_run) if who else None
+        left += [connector_left] if connector_left else []
     if delete_server and n.provider:
         api = provider.Vultr(s.providers[n.provider], log=log, dry_run=dry_run)
         gone = f"server {api.label(n.id)} deleted at {n.provider}"
-        if left and left[-1].startswith(member):
+        if member_left:
             left.append(gone + " (once it is no member)")
+        elif connector_left:  # kept: a re-run reads its connector there again
+            left.append(gone + " (once its connector is cleaned up)")
         else:
             try:
                 log(f"{api.label(n.id)}: " + ("deleted" if api.delete(n.id) else "no such server"))
             except (Exception, SystemExit) as e:  # the API refused (token, IP list): the rest is done
                 log(f"{api.label(n.id)}: not deleted: {e}")
                 left.append(gone)
+            else:
+                if s.tailscale:  # the server's device goes with it (an adopted or kept server keeps its own)
+                    from . import tailnet
+                    try:
+                        tailnet.remove_device(s, n, log=log, dry_run=dry_run)
+                    except tailnet.api.Failed as e:
+                        log(f"{n.id}: device not deleted from the tailnet: {e}")
+                        left.append(f"{n.id}'s device deleted from the tailnet")
     if left:
         raise run.Failed(f"{n.id} not removed completely; left: " + "; ".join(left)
                          + f". Repeat `oy-deploy remove {n.id}`: it continues where this stopped.")
 
 
 def rotate(s: config.Settings, name: str, on: bool, dry_run: bool, timeout: float, log=print, observer=None) -> None:
-    """A node's tunnel connector into rotation (after its health check) or out of it (the operator's marker)."""
+    """A node's tunnel connector into rotation (after its health check) or out of it (the operator's marker); then
+    Cloudflare's side as the config says, and out of rotation its connector's connections there gone."""
     n = s.node(name)
     if not (n.ingress and s.ingress):
         raise SystemExit(f"oy-deploy rotate: {name} has no ingress")
     if n.provider and n.ssh in ("", "auto"):
         resolve(s)
+    cloudflare = s.cloudflare is not None and s.ingress.mode == "token"
+    who = node_connector(s, n, None, dry_run) if cloudflare and not on else None  # before it stops
     run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log).run(
         [steps.rotation(s, n, on), steps.final_check(s, n)])
+    if cloudflare:
+        left = cloudflare_sync(s, log, dry_run)
+        cleanup = connector_cleanup(s, n, who, log, dry_run) if who else None
+        left += [cleanup] if cleanup else []
+        if left:
+            raise run.Failed(f"{n.id} is {'in' if on else 'out of'} rotation; left: " + "; ".join(left))
+
+
+def connector_script(unit: str) -> str:
+    """On the node: its connector's id (the last cloudflared start's, from the journal) on the first line, then its
+    global addresses (those it reaches Cloudflare from), one per line."""
+    return (f"journalctl -u {steps.q(unit)} -o cat --no-pager 2>/dev/null"
+            " | sed -n 's/.*Generated Connector ID: \\([0-9a-f-]*\\).*/\\1/p' | tail -1 | grep . || echo -\n"
+            "ip -o addr show scope global | awk '{print $4}' | cut -d/ -f1\n")
+
+
+def node_connector(s: config.Settings, n: config.Node, server: provider.Server | None,
+                   dry_run: bool) -> tuple[str, set[str]]:
+    """The node's connector at Cloudflare: its id (read on the node; "" if unknown) and the addresses it may connect
+    from (its SSH host if that is an address, its server's at the provider, and what the node has). Not read in a dry
+    run."""
+    import ipaddress
+    addresses = {a for a in (server.ip, server.ipv6) if a} if server else set()
+    host = n.ssh.rsplit("@", 1)[-1].strip("[]")
+    try:
+        ipaddress.ip_address(host)
+        addresses.add(host)
+    except ValueError:
+        pass
+    connector = ""
+    if not dry_run and n.ssh not in ("", "auto"):
+        try:
+            r = subprocess.run(run.argv(n, connector_script(s.ingress.unit)), capture_output=True, text=True,
+                               timeout=30)
+            lines = [line.strip() for line in r.stdout.splitlines() if line.strip()] if r.returncode == 0 else []
+        except subprocess.TimeoutExpired:
+            lines = []
+        if lines:
+            connector = "" if lines[0] == "-" else lines[0]
+            addresses |= set(lines[1:])
+    return connector, addresses
+
+
+def cloudflare_sync(s: config.Settings, log, dry_run: bool) -> list[str]:
+    """Cloudflare's side (cloudflare.py): Access, the routes and DNS as the config says. What failed, for the caller's
+    "left" (the node's own steps are done)."""
+    from . import api, cloudflare
+    try:
+        cloudflare.Client(s.cloudflare, log=log, dry_run=dry_run).sync()
+    except api.Failed as e:
+        log(f"cloudflare: {e}")
+        return ["Cloudflare's Access, routes and DNS"]
+    return []
+
+
+def connector_cleanup(s: config.Settings, n: config.Node, who: tuple[str, set[str]], log, dry_run: bool) -> str | None:
+    """The node's connector cleaned up at Cloudflare (its connector stopped on the node first); what is left, or None."""
+    from . import api, cloudflare
+    try:
+        cloudflare.Client(s.cloudflare, log=log, dry_run=dry_run).connector_gone(n.id, *who)
+    except api.Failed as e:
+        log(f"cloudflare: {e}")
+        return f"{n.id}'s connector cleaned up at Cloudflare"
+    return None
 
 
 def resolve(s: config.Settings) -> None:

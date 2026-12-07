@@ -1,4 +1,4 @@
-"""oy-deploy add | found | update | apps | admin | backup | restore | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
+"""oy-deploy add | remove | rotate | found | update | reboot | apps | admin | backup | restore | cloudflare | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
 
 from __future__ import annotations
 
@@ -48,8 +48,7 @@ def new_node(s: config.Settings, ssh: str, ident: str, zone: str) -> config.Node
 
 
 def snippet(n: config.Node) -> str:
-    return (f'[[node]]\nid = "{n.id}"\nzone = "{n.zone}"\nssh = "{n.ssh}"\nmesh = "{n.mesh}"\n'
-            f'reboot = "{n.reboot}"\n')
+    return f'[[node]]\nid = "{n.id}"\nzone = "{n.zone}"\nssh = "{n.ssh}"\nmesh = "{n.mesh}"\n'
 
 
 def use_tui(a) -> bool:
@@ -491,9 +490,51 @@ def cmd_status(s: config.Settings, a) -> int:
     if a.watch and use_tui(a):
         from .tui import RunApp
         return RunApp(s, [], "status").run() or 0
-    rows = [run.row(n) for n in s.nodes]
+    price = monthly(s)
+    rows = [run.row(n, s.ingress.unit if n.ingress and s.ingress else "", price.get(n.plan) if n.provider else None)
+            for n in s.nodes]
     print(json.dumps(rows, indent=2) if a.json else run.table(rows))
     return 0 if all(r["reachable"] and r["healthy"] for r in rows) else 1
+
+
+def monthly(s: config.Settings) -> dict[str, float]:
+    """Each plan's monthly price at the provider (Vultr's public plan list: one call, nothing cached); {} without a
+    provider's node, or when the call fails (a note on stderr: the table shows "-")."""
+    if not any(n.provider == "vultr" for n in s.nodes):
+        return {}
+    from . import api, provider
+    try:
+        return provider.prices()
+    except (api.Failed, KeyError, ValueError) as e:
+        print(f"oy-deploy status: no prices from vultr: {e}", file=sys.stderr)
+        return {}
+
+
+def cmd_reboot(s: config.Settings, a) -> int:
+    """`reboot [NODE ...]`: the nodes that need it, one at a time, the leader last (reboot.py)."""
+    from . import reboot
+    if any(n.provider and n.ssh in ("", "auto") for n in s.nodes):
+        from . import addnode
+        addnode.resolve(s)
+    names = a.nodes or [n.id for n in s.nodes if not n.planned]
+    print("oy-deploy reboot:")
+    if not a.dry_run:
+        confirm([f"{', '.join(names)}: each that needs a reboot" + (" (--force: each)" if a.force else "")
+                 + ", one at a time, the followers first, the leader last (after a handover); the mesh healthy "
+                 "(lag 0, every node reachable) before each"], "Reboot?", a.yes)
+    done = reboot.reboot(s, a.nodes, a.force, run.Runner(dry_run=a.dry_run, timeout=a.timeout))
+    if not a.dry_run:
+        print(f"rebooted: {', '.join(done) or 'none'}")
+    return 0
+
+
+def cmd_cloudflare(s: config.Settings, a) -> int:
+    """`cloudflare`: the tunnel's routes, DNS and Access as [cloudflare] says (what add, remove and rotate do too)."""
+    if s.cloudflare is None:
+        raise SystemExit("oy-deploy cloudflare: no [cloudflare] in the config")
+    from . import addnode
+    left = addnode.cloudflare_sync(s, print, a.dry_run)
+    return 1 if left else 0
 
 
 def parser() -> argparse.ArgumentParser:
@@ -601,7 +642,19 @@ def parser() -> argparse.ArgumentParser:
     rs.add_argument("--binary", help="the oy binary to install")
     common(rs)
 
-    st = sub.add_parser("status", help="table of nodes: reachable, ping, Raft role, sync lag")
+    rb = sub.add_parser("reboot", help="the nodes that need a reboot, one at a time: followers first, the leader last "
+                        "after a handover, the mesh healthy (lag 0) between them")
+    rb.add_argument("nodes", nargs="*", help="node ids (default: every node)")
+    rb.add_argument("--force", action="store_true", help="reboot each named node, needed or not")
+    rb.add_argument("--yes", action="store_true", help="no confirmation")
+    common(rb)
+
+    cf = sub.add_parser("cloudflare", help="the tunnel's routes, DNS and Access as [cloudflare] says (add, remove and "
+                        "rotate do it too)")
+    common(cf)
+
+    st = sub.add_parser("status", help="table of nodes: reachable, ping, Raft role, sync lag, oy version, rotation, "
+                        "monthly price")
     st.add_argument("--json", action="store_true")
     st.add_argument("--watch", action="store_true", help="refresh in the TUI")
     st.add_argument("--plain", action="store_true", help=argparse.SUPPRESS)
@@ -630,7 +683,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "promote": cmd_promote, "found": cmd_found,
                 "update": cmd_update, "murmur": cmd_murmur, "apps": cmd_apps,
-                "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status}[a.command](s, a)
+                "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status,
+                "reboot": cmd_reboot, "cloudflare": cmd_cloudflare}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1

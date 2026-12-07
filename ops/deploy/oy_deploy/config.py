@@ -249,7 +249,6 @@ class Node:
     mesh: str = ""  # host:port the other nodes dial; default "<id>:<mesh_port>" (MagicDNS)
     listen: str = "127.0.0.1:8080"
     mesh_listen: str = ""  # default 0.0.0.0:<mesh_port>; the firewall keeps it to the tailnet
-    reboot: str = ""  # HH:MM local time; default staggered by position, so nodes never reboot together
     etc: str = "/etc/yo"
     data: str = "/var/lib/yo"
     bin: str = "/opt/yo/oy"
@@ -401,11 +400,18 @@ class Settings:
     tailscale_auth_key_command: list = field(default_factory=list)
     # The node's tailnet name is this prefix + its id (a rehearsal's throwaway servers never take a production name).
     tailscale_hostname_prefix: str = ""
+    # A command that prints a Tailscale OAuth client's id and secret (devices:core; else $OY_DEPLOY_TS_OAUTH_CLIENT_ID
+    # and $OY_DEPLOY_TS_OAUTH_CLIENT_SECRET): `remove` deletes the node's device from the tailnet with it, once its
+    # server is deleted (tailnet.py). None: the device is left, with a note.
+    tailscale_oauth_command: list = field(default_factory=list)
+    tailnet: str = "-"  # the tailnet's name for the API ("-": the token's own)
     # The operator's SSH public keys for a new server (cloud-init): this command's lines (default `ssh-add -L`).
     ssh_keys_command: list = field(default_factory=lambda: ["ssh-add", "-L"])
     swap_mb: int = 1024
     providers: dict = field(default_factory=dict)  # name -> provider.Provider
     ingress: Ingress | None = None
+    # [cloudflare]: the tunnel's routes, DNS and Access through Cloudflare's API (cloudflare.py); None: by hand.
+    cloudflare: object = None
     # [admin]: how the admin page shows this service (oy-deploy admin; ops/admin/admin.example.toml): name, label,
     # node_stats_port, bot_apps, baseline, formerly, services, release_names; tunnel_unit and reboot_timer of the
     # admin's server when this is the first (default) environment.
@@ -422,7 +428,6 @@ ID = re.compile(r"^hub-([0-9]|[1-9][0-9]{1,2}|10[01][0-9]|102[0-3])$")
 PIN = re.compile(r"^[0-9a-f]{64}$")
 MESH = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
 VALID = re.compile(r"^[1-9][0-9]*[smhd]$")
-HHMM = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
 
 
 def config_path(arg: str | None) -> Path | None:
@@ -470,23 +475,29 @@ def load(arg: str | None = None) -> Settings:
 
 
 def parse(raw: dict) -> Settings:
+    from .cloudflare import parse_cloudflare
     from .provider import Provider
     raw = dict(raw)
     # [secrets.*]: where each secret lives (references for the operator, never values); oy-deploy reads none of it.
     raw.pop("secrets", None)
     # [apps.NAME]: this network's values for an app, over its [[app]] section; only with an [[app]] of that name.
     values = raw.pop("apps", {})
+    for n in raw.get("node", []):
+        if "reboot" in n:
+            raise SystemExit(f"oy-deploy: {n.get('id')}: reboot = {n['reboot']!r}: no fixed reboot times any more; "
+                             "`oy-deploy reboot` reboots the nodes one at a time, the leader last (take the line out)")
     nodes = [Node(**n) for n in raw.pop("node", [])]
     apps = [App(**a, values=values.get(a.get("name"), {})) for a in raw.pop("app", [])]
     backup = Backup(**raw.pop("backup")) if "backup" in raw else None
     services = parse_services(raw.pop("services")) if "services" in raw else None
     providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
     ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
+    cloudflare = parse_cloudflare(raw.pop("cloudflare")) if "cloudflare" in raw else None
     if "voters" in raw:
         raise SystemExit("oy-deploy: voters = N is now [murmur] redundancy = N: the voters, and the copies of the stray "
                          "tables (Murmur's redundancy)")
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup,
-                 services=services, providers=providers, ingress=ingress)
+                 services=services, providers=providers, ingress=ingress, cloudflare=cloudflare)
     # Checked here where Oy's table list is at hand already, and again for every murmur.toml written.
     s.voters = murmur_tables(s)[0] if Path(s.tables).is_file() else s.murmur.get("redundancy", 3)
     for p in providers.values():
@@ -538,11 +549,6 @@ def fill(s: Settings, n: Node, index: int) -> Node:
     # 0.0.0.0: Murmur advertises the node by resolving its id (MagicDNS on the tailnet); without a tailnet it
     # listens on its mesh address itself (an IP:port: Murmur's listen is a socket address).
     n.mesh_listen = n.mesh_listen or (f"0.0.0.0:{s.mesh_port}" if s.tailscale else n.mesh)
-    if not n.reboot:
-        minutes = (3 * 60 + 20 * index) % (24 * 60)  # 03:00, 03:20, 03:40, ...
-        n.reboot = f"{minutes // 60:02d}:{minutes % 60:02d}"
-    if not HHMM.match(n.reboot):
-        raise SystemExit(f"oy-deploy: {n.id}: reboot {n.reboot!r}: expected HH:MM")
     if n.role not in ("voter", "learner"):
         raise SystemExit(f"oy-deploy: {n.id}: role {n.role!r}: voter or learner")
     if n.provider and n.provider not in s.providers:

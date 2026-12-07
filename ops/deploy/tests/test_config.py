@@ -14,7 +14,7 @@ RAW = {
     "modules": {"support": True},
     "node": [
         {"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"},
-        {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20", "mesh": "198.51.100.2:7400", "reboot": "04:30"},
+        {"id": "hub-2", "zone": "us", "ssh": "admin@192.0.2.20", "mesh": "198.51.100.2:7400"},
     ],
 }
 
@@ -23,13 +23,10 @@ def settings():
     return config.parse(RAW)
 
 
-def test_defaults_and_staggered_reboots():
+def test_defaults():
     s = settings()
     one, two = s.nodes
     assert one.mesh == "hub-1:7400" and one.mesh_listen == "0.0.0.0:7400"
-    assert one.reboot == "03:00" and two.reboot == "04:30"
-    third = config.fill(s, config.Node(id="hub-3", zone="asia", ssh="root@192.0.2.30"), 2)
-    assert third.reboot == "03:40"
     assert not one.sudo and two.sudo and not config.Node("hub-4", "x", "local").sudo
 
 
@@ -37,7 +34,7 @@ def test_defaults_and_staggered_reboots():
     {"id": "node-1", "zone": "eu", "ssh": "x"},
     {"id": "hub-1024", "zone": "eu", "ssh": "x"},
     {"id": "hub-1", "zone": "EU!", "ssh": "x"},
-    {"id": "hub-1", "zone": "eu", "ssh": "x", "reboot": "25:00"},
+    {"id": "hub-1", "zone": "eu", "ssh": "x", "reboot": "04:30"},  # no fixed reboot times: oy-deploy reboot
 ])
 def test_rejects_bad_nodes(node):
     with pytest.raises(SystemExit):

@@ -193,7 +193,7 @@ def test_preflight_reads_every_secret_the_plan_needs(monkeypatch, tmp_path):
                 backup={"remote": "local", "recipients": "r", "local_dir": str(tmp_path), "offsite": "r2:b/oy",
                         "offsite_conf_command": ["op", "read", "x"]})
     monkeypatch.setattr(cli, "operator_key", lambda s: "op-key")
-    monkeypatch.setattr(addnode, "first_line", lambda c, w: "tskey-auth-x")
+    monkeypatch.setattr(addnode, "first_line", lambda c, w: "FAKE-auth-key")
     monkeypatch.setattr(offsite, "conf", lambda b: "[r2]\n")
     monkeypatch.setattr(addnode, "tunnel_token", lambda ig: "eyJ" + "a" * 60)
     a = addnode.Add(s, "hub-4")

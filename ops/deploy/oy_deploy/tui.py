@@ -66,7 +66,7 @@ class Board(App):
 
     def on_mount(self) -> None:
         self.query_one("#nodes", DataTable).add_columns("node", "zone", "ping", "reach", "health", "role", "lag",
-                                                        "sync")
+                                                        "sync", "oy", "rotation")
         self.set_interval(5, self.probe)
         self.probe()
         if self.plan:
@@ -74,7 +74,8 @@ class Board(App):
 
     @work(thread=True, exclusive=True, group="probe")
     def probe(self) -> None:
-        rows = [run.row(n) for n in self.nodes]
+        unit = self.s.ingress.unit if self.s.ingress else ""
+        rows = [run.row(n, unit if n.ingress else "") for n in self.nodes]
         self.call_from_thread(self.show_rows, rows)
 
     def show_rows(self, rows: list[dict]) -> None:
@@ -83,7 +84,7 @@ class Board(App):
         for r in rows:
             t.add_row(r["id"], r["zone"], f"{r['ping']:.1f} ms" if r["ping"] is not None else "-",
                       "yes" if r["reachable"] else "NO", "ok" if r["healthy"] else "down", str(r["role"]),
-                      str(r["lag"]), r["sync"])
+                      str(r["lag"]), r["sync"], r["version"] or "?", r["rotation"] or "-")
 
     def start(self) -> None:
         self.state = dict.fromkeys((st.phase for st in self.plan), "wait")
