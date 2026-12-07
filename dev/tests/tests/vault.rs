@@ -178,6 +178,9 @@ fn an_account_from_before_migrates_and_comes_back_through_each_door() {
     let recovery = oy_client::backup::new_recovery_key().to_string();
     let Migrated::Made { keychain } = a.migrate_to_vault(Some(&recovery)).unwrap() else { panic!("not made") };
     assert!(a.has_vault());
+    // The keychain door's secret again at every start until the app saved it, then done.
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Made { keychain });
+    a.keychain_door_saved().unwrap();
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done, "once only");
     assert_eq!(a.vault_recovery_key().as_deref(), Some(recovery.as_str()));
     // A recovery key never typed back: the keychain is all that counts, with a cloud account signed in.
@@ -411,6 +414,52 @@ fn an_admit_token_outlives_the_device_limit() {
     assert!(matches!(again, Err(Error::Refused(403))), "{:?}", again.err());
 }
 
+/// A transport whose answer to the first vault write is lost (the hub took it), as when the app is killed then.
+struct LostAnswer {
+    inner: Arc<dyn Transport>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for LostAnswer {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let response = self.inner.request(method, path, headers, body)?;
+        if method == "PUT" && path == wire::VAULT && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("cut off".into());
+        }
+        Ok(response)
+    }
+}
+
+/// A migration cut off after the hub took the vault (spec 2.6, issue #20): the next start opens that vault with the
+/// secrets saved before the write and finishes; the keychain door's secret is the one written into the vault.
+#[test]
+fn a_migration_cut_off_after_the_write_is_taken_up_at_the_next_start() {
+    let (url, zk) = hub();
+    let zk = zk.of("solo").to_vec();
+    let transport = ohttp(&url, "solo");
+    let lost = Arc::new(LostAnswer { inner: transport.clone(), armed: true.into() });
+    let mut a = register(lost.clone(), "KARLKARLKA", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None), Err(Error::Network(_))));
+    assert!(!a.has_vault());
+    // What the app had saved when it was killed (saved before the write; nothing since): the hub holds the vault.
+    let saved = a.saved();
+    drop(a);
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    a.vault_sync().unwrap();
+    assert!(!a.has_vault(), "vault_sync leaves the migration to migrate_to_vault");
+    let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("not taken up") };
+    assert!(a.has_vault());
+    let opened = Client::open_door(transport.as_ref(), &DoorSecret::keychain(&keychain)).unwrap();
+    assert_eq!(opened.account_secret(), a.account_secret());
+    assert_eq!(vault_at_hub(&mut a).vault.serial, 1, "the vault of the first write, not a new one");
+    assert!(a.hub_password_for_tests().is_some());
+    // Handed out again until saved; and a restart before that hands out the same secret.
+    let mut b = ready(Client::restore(transport.clone(), &a.saved()).unwrap(), &zk);
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Made { keychain });
+    b.keychain_door_saved().unwrap();
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Done);
+}
+
 /// The hub password: inside OHTTP it signs a device in; a direct request with it is refused.
 #[test]
 fn the_hub_password_counts_only_inside_ohttp() {
@@ -531,6 +580,9 @@ fn the_backup_of_before_goes_with_the_migration() {
     let door = oyip::seal::backup::Door::Code(&code);
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some());
     assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
+    // Kept until the keychain door is saved: until then the backup of before is the account's way back too.
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some(), "not yet");
+    a.keychain_door_saved().unwrap();
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "gone");
     a.put_backup(&backup).unwrap();
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "never again");

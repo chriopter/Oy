@@ -209,6 +209,10 @@ impl<C: AppContent> Client<C> {
     /// Brings this device's vault in line with the hub's: a newer vault key opened from its own mailbox, a device it
     /// let in (or a sibling the roster lists without a mailbox) given the vault key. Nothing to do: nothing asked.
     pub fn vault_sync(&mut self) -> Result<()> {
+        // A migration this device began is finished by `migrate_to_vault` (its hub password, its keychain door).
+        if self.state.vault.is_none() && self.state.vault_migrating.is_some() {
+            return Ok(());
+        }
         let Some(Some(state)) = self.vault_get()? else { return Ok(()) };
         let roster = self.check_state(&state)?;
         let user = user_bytes(&self.state.user_id)?;

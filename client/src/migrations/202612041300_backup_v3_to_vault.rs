@@ -4,8 +4,30 @@
 
 use crate::vault::{sign_roster, vault_error, Held, Identity};
 use crate::*;
-use oyip::net::vault::{self as wire, VaultWrite};
+use oyip::net::vault::{self as wire, VaultState, VaultWrite};
 use oyip::seal::vault::{self as seal, Contents, DoorNote, DoorSecret, Roster, RosterDevice, RosterDoor};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
+
+/// A migration begun on this device (spec 2.6), kept before its vault goes to the hub: an interrupted one is taken up
+/// with the same secrets, so a vault the hub holds already is opened, never lost or made anew.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Migrating {
+    pub(crate) held: Held,
+    pub(crate) keychain: [u8; 32],
+}
+
+impl Drop for Migrating {
+    fn drop(&mut self) {
+        self.keychain.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Migrating {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Migrating").finish_non_exhaustive()
+    }
+}
 
 /// What the migration did (`Client::migrate_to_vault`).
 #[derive(Debug, PartialEq, Eq)]
@@ -13,7 +35,8 @@ pub enum Migrated {
     /// The hub keeps no vaults for this app: nothing changed; asked again later.
     NotOffered,
     /// This device made the account's vault. The app writes the keychain door's secret into the synced keychain
-    /// item (`keychain::Item::door`) in place of the account key; only then is the old item gone.
+    /// item (`keychain::Item::door`) in place of the account key, then calls `keychain_door_saved`; until then every
+    /// start hands it out again.
     Made { keychain: [u8; 32] },
     /// Another device of the account made it first: this device's mailbox waits for it (`vault_sync`).
     Waiting,
@@ -28,25 +51,73 @@ impl<C: AppContent> Client<C> {
     /// account key, a random vault key, the keychain door, the recovery key's door when it is given), writes it,
     /// checks at the hub that it is there and opens through the keychain door, and sets its hub password. Fails:
     /// nothing changed here, the next start tries again. Another device was first: this one waits for it.
+    ///
+    /// Resumable: the vault's secrets (and this device's mailbox) are saved here before the write, so a start cut off
+    /// after it opens the vault the hub took. The keychain door's secret is handed out (`Made`) at every start until
+    /// the app says it is in the synced keychain (`keychain_door_saved`); only then does the backup v3 record go.
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
         if self.state.vault.is_some() {
+            if let Some(keychain) = self.state.keychain_door_due {
+                return Ok(Migrated::Made { keychain });
+            }
             self.drop_backup_v3_quietly();
             return Ok(Migrated::Done);
         }
         let Some(found) = self.vault_get()? else { return Ok(Migrated::NotOffered) };
         if let Some(state) = found {
-            self.check_state(&state)?;
-            self.offer_mailbox()?;
-            return Ok(Migrated::Waiting);
+            return self.made_elsewhere_or_here(&state);
         }
+        let migrating = match self.state.vault_migrating.clone() {
+            Some(migrating) => migrating,
+            None => {
+                let migrating = self.new_migration(recovery_key)?;
+                self.state.vault_migrating = Some(migrating.clone());
+                // This device's mailbox is made now too: it is saved with the rest before anything goes out.
+                let _ = self.mailbox_key();
+                self.persist()?;
+                migrating
+            }
+        };
+        let write = encode(&self.first_write(&migrating)?);
+        let response = self.signed("PUT", wire::VAULT, &write)?;
+        match response.status {
+            status::NO_CONTENT => self.finish_migration(migrating),
+            // Another write was first: its vault is the account's, unless it is this device's own from before.
+            status::CONFLICT => match decode::<VaultState>(&response.body) {
+                Ok(state) => self.made_elsewhere_or_here(&state),
+                Err(_) => {
+                    self.offer_mailbox()?;
+                    Ok(Migrated::Waiting)
+                }
+            },
+            _ => Err(refused(&response)),
+        }
+    }
+
+    /// The hub holds a vault: this device's own from an interrupted start (opened with the saved key, finished), or
+    /// another device's (this one waits for it, and what it had begun goes).
+    fn made_elsewhere_or_here(&mut self, state: &VaultState) -> Result<Migrated> {
+        self.check_state(state)?;
+        if let Some(migrating) = self.state.vault_migrating.clone() {
+            let user = user_bytes(&self.state.user_id)?;
+            if seal::open_vault(&migrating.held.key, &user, &state.vault).is_ok() {
+                return self.finish_migration(migrating);
+            }
+            self.state.vault_migrating = None;
+            self.persist()?;
+        }
+        self.offer_mailbox()?;
+        Ok(Migrated::Waiting)
+    }
+
+    /// A new migration's secrets: the identity, the vault key, the keychain door's secret, the recovery key's door.
+    fn new_migration(&mut self, recovery_key: Option<&str>) -> Result<Migrating> {
         let pool = match recovery_key {
             Some(text) => Some(oyip::seal::backup::parse_recovery_key(text).ok_or(Error::Protocol("recovery key"))?),
             None => None,
         };
-        let user = user_bytes(&self.state.user_id)?;
         let username = self.state.username.clone().unwrap_or_default();
         let identity_seed: [u8; 32] = identity::random();
-        let identity = Identity::from_seed(&identity_seed);
         let keychain: [u8; 32] = identity::random();
         let mut contents = Contents::new(&self.state.account_secret, &identity_seed, &username);
         contents.recovery_key = pool.as_ref().map(|p| p.to_string());
@@ -63,7 +134,21 @@ impl<C: AppContent> Client<C> {
                 confirmed: false,
             });
         }
-        let mut held = Held { key: identity::random(), serial: 1, contents, admitting_until: 0 };
+        Ok(Migrating { held: Held { key: identity::random(), serial: 1, contents, admitting_until: 0 }, keychain })
+    }
+
+    /// A migration's first vault write: the binding, the mailboxes of this device and of the doors, the roster.
+    fn first_write(&mut self, migrating: &Migrating) -> Result<VaultWrite> {
+        let user = user_bytes(&self.state.user_id)?;
+        let held = &migrating.held;
+        let seed: [u8; 32] = held.contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
+        let identity = Identity::from_seed(&seed);
+        let mut doors = vec![DoorSecret::keychain(&migrating.keychain)];
+        if let Some(text) = &held.contents.recovery_key {
+            let pool = oyip::seal::backup::parse_recovery_key(text).ok_or(Error::Protocol("recovery key"))?;
+            doors.push(DoorSecret::recovery_key(&pool));
+        }
+        let now = wall_ms();
         // The binding: the account key and the new identity vouch for each other.
         let binding = encode(&seal::Binding {
             format: seal::FORMAT,
@@ -108,41 +193,49 @@ impl<C: AppContent> Client<C> {
         }
         let roster =
             Roster { format: seal::FORMAT, user_id: user, serial: 1, devices: roster_devices, doors: roster_doors };
-        let write = VaultWrite {
+        Ok(VaultWrite {
             replaces: 0,
             vault: seal::seal_vault(&held.key, &user, 1, &held.contents, identity::random()).map_err(vault_error)?,
             roster: sign_roster(&identity, &roster),
             identity: Some(bound),
             mailboxes,
             remove: None,
-        };
-        let response = self.signed("PUT", wire::VAULT, &encode(&write))?;
-        match response.status {
-            status::NO_CONTENT => {}
-            // Another device of the account was first: its vault is the account's.
-            status::CONFLICT => {
-                self.offer_mailbox()?;
-                return Ok(Migrated::Waiting);
-            }
-            _ => return Err(refused(&response)),
-        }
-        // Checked: at the hub, and it opens through the keychain door alone (what a new phone has).
-        let opened = Self::open_door(self.transport.as_ref(), &DoorSecret::keychain(&keychain))?;
+        })
+    }
+
+    /// The migration's vault is at the hub: checked (it opens through the keychain door alone, what a new phone
+    /// has), the hub password set, held here; the keychain door's secret kept for the app until it saved it.
+    fn finish_migration(&mut self, migrating: Migrating) -> Result<Migrated> {
+        let user = user_bytes(&self.state.user_id)?;
+        let opened = Self::open_door(self.transport.as_ref(), &DoorSecret::keychain(&migrating.keychain))?;
+        let mut held = migrating.held.clone();
         if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
             return Err(Error::Protocol("vault"));
         }
         self.set_hub_password()?;
-        // The backup of before goes: the vault's doors replace it (spec 2.6), retried until the hub took it.
-        self.state.backup_v3_due = true;
         held.serial = opened.serial;
         self.state.roster_serial = held.serial;
         self.state.vault = Some(held);
+        self.state.vault_migrating = None;
+        self.state.keychain_door_due = Some(migrating.keychain);
+        // The backup of before goes once the keychain door is saved (`keychain_door_saved`), retried until done.
+        self.state.backup_v3_due = true;
         // The storage goes under the vault's key with the next write.
         self.state.storage_dirty = true;
         self.persist()?;
-        self.drop_backup_v3_quietly();
         let _ = self.sync_storage_quietly();
-        Ok(Migrated::Made { keychain })
+        Ok(Migrated::Made { keychain: migrating.keychain })
+    }
+
+    /// The app saved the keychain door's secret in the synced keychain (a device without one: it keeps no copy):
+    /// it is not handed out again, and the backup v3 record goes (spec 2.6).
+    pub fn keychain_door_saved(&mut self) -> Result<()> {
+        if let Some(mut keychain) = self.state.keychain_door_due.take() {
+            keychain.zeroize();
+            self.persist()?;
+        }
+        self.drop_backup_v3_quietly();
+        Ok(())
     }
 
     // ---- the backup of before ----
