@@ -16,7 +16,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra03",
+       "colo_name": "colo-1",
        "id": "FAKE-conn-c-15",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:54.603159Z",
@@ -26,7 +26,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra19",
+       "colo_name": "colo-2",
        "id": "FAKE-conn-c-aa",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:54.812970Z",
@@ -36,7 +36,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra15",
+       "colo_name": "colo-3",
        "id": "FAKE-conn-c-0c",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:55.812420Z",
@@ -46,7 +46,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra03",
+       "colo_name": "colo-1",
        "id": "FAKE-conn-c-96",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:56.835052Z",
@@ -66,7 +66,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt14",
+       "colo_name": "colo-4",
        "id": "FAKE-conn-a-3d",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:39:42.881514Z",
@@ -76,7 +76,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt12",
+       "colo_name": "colo-5",
        "id": "FAKE-conn-a-73",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:17:07.811284Z",
@@ -86,7 +86,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt14",
+       "colo_name": "colo-4",
        "id": "FAKE-conn-a-3d",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T17:48:42.519210Z",
@@ -96,7 +96,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt10",
+       "colo_name": "colo-6",
        "id": "FAKE-conn-a-72",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:44:59.947123Z",
@@ -116,7 +116,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord10",
+       "colo_name": "colo-7",
        "id": "FAKE-conn-b-dc",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:43.469879Z",
@@ -126,7 +126,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord11",
+       "colo_name": "colo-8",
        "id": "FAKE-conn-b-7b",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:48.691138Z",
@@ -136,7 +136,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord02",
+       "colo_name": "colo-9",
        "id": "FAKE-conn-b-0a",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:48.686954Z",
@@ -146,7 +146,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord11",
+       "colo_name": "colo-8",
        "id": "FAKE-conn-b-a0",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:48.788870Z",
@@ -703,7 +703,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt14",
+       "colo_name": "colo-4",
        "id": "FAKE-conn-a-3d",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:39:42.881514Z",
@@ -713,7 +713,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt12",
+       "colo_name": "colo-5",
        "id": "FAKE-conn-a-73",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:17:07.811284Z",
@@ -723,7 +723,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt14",
+       "colo_name": "colo-4",
        "id": "FAKE-conn-a-3d",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T17:48:42.519210Z",
@@ -733,7 +733,7 @@
       {
        "client_id": "conn-a",
        "client_version": "2026.12.0",
-       "colo_name": "nrt10",
+       "colo_name": "colo-6",
        "id": "FAKE-conn-a-72",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:44:59.947123Z",
@@ -743,7 +743,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord10",
+       "colo_name": "colo-7",
        "id": "FAKE-conn-b-dc",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:43.469879Z",
@@ -753,7 +753,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord11",
+       "colo_name": "colo-8",
        "id": "FAKE-conn-b-7b",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:48.691138Z",
@@ -763,7 +763,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord02",
+       "colo_name": "colo-9",
        "id": "FAKE-conn-b-0a",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:48.686954Z",
@@ -773,7 +773,7 @@
       {
        "client_id": "conn-b",
        "client_version": "2026.12.0",
-       "colo_name": "ord11",
+       "colo_name": "colo-8",
        "id": "FAKE-conn-b-a0",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-07T14:37:48.788870Z",
@@ -783,7 +783,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra03",
+       "colo_name": "colo-1",
        "id": "FAKE-conn-c-15",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:54.603159Z",
@@ -793,7 +793,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra19",
+       "colo_name": "colo-2",
        "id": "FAKE-conn-c-aa",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:54.812970Z",
@@ -803,7 +803,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra15",
+       "colo_name": "colo-3",
        "id": "FAKE-conn-c-0c",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:55.812420Z",
@@ -813,7 +813,7 @@
       {
        "client_id": "conn-c",
        "client_version": "2026.12.0",
-       "colo_name": "fra03",
+       "colo_name": "colo-1",
        "id": "FAKE-conn-c-96",
        "is_pending_reconnect": false,
        "opened_at": "2026-12-05T16:29:56.835052Z",
