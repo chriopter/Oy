@@ -134,7 +134,8 @@ pub struct SyncedOnly {
 }
 
 /// The off-site copy of `snapshot` into `out` (a new directory): `app.db` without the one-time prekeys, compacted
-/// (`VACUUM INTO`), `manifest.json` and the refusal marker. Reads the snapshot only.
+/// (`VACUUM INTO`), `manifest.json` and the refusal marker. Reads the snapshot only. Made in a temporary directory
+/// beside `out`, deleted on any failure (it holds the whole database while it works), renamed to `out` when done.
 pub fn synced_only(snapshot: &Path, out: &Path) -> Result<SyncedOnly> {
     let app = snapshot.join("app.db");
     if !app.is_file() {
@@ -143,10 +144,12 @@ pub fn synced_only(snapshot: &Path, out: &Path) -> Result<SyncedOnly> {
     if out.try_exists()? {
         return Err(format!("{}: exists; the off-site copy goes into a new directory", out.display()).into());
     }
-    fs::create_dir_all(out)?;
-    let stage = out.join(".stage.db");
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let work = tempfile::Builder::new().prefix(".oy-synced-").tempdir_in(parent)?;
+    let stage = work.path().join(".stage.db");
     fs::copy(&app, &stage)?;
-    let target = out.join("app.db");
+    let target = work.path().join("app.db");
     let (accounts, one_time_prekeys, prekeys_kept) = {
         let db = Connection::open(&stage)?;
         db.execute_batch("PRAGMA journal_mode = DELETE")?;
@@ -159,10 +162,11 @@ pub fn synced_only(snapshot: &Path, out: &Path) -> Result<SyncedOnly> {
     fs::remove_file(&stage)?;
     for file in ["manifest.json", crate::murmur::RESTORED_MARKER] {
         if snapshot.join(file).is_file() {
-            fs::copy(snapshot.join(file), out.join(file))?;
+            fs::copy(snapshot.join(file), work.path().join(file))?;
         }
     }
     let bytes = fs::metadata(&target)?.len();
+    fs::rename(work.keep(), out)?;
     Ok(SyncedOnly { accounts, one_time_prekeys, prekeys_kept, bytes })
 }
 
@@ -581,6 +585,17 @@ mod tests {
         };
         assert_eq!(kinds(&snap.join("app.db")), [0, 1, 2, 2, 3], "the snapshot is untouched");
         assert_eq!(kinds(&off.join("app.db")), [0, 1]);
+        // A snapshot whose app.db cannot be read leaves nothing behind: no OUT, no temporary copy beside it.
+        let broken = dir.path().join("broken");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join("app.db"), b"not a database").unwrap();
+        assert!(synced_only(&broken, &dir.path().join("broken-out")).is_err());
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".oy-synced-") || n == "broken-out")
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
         let out = dir.path().join("export");
         let exported = export(&off, &out).unwrap();
         assert!(exported.synced_only);

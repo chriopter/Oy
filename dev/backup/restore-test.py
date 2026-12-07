@@ -16,7 +16,7 @@ Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [-
   envelope. With --client (oy-client, the reference app on libsignal): two test accounts on the restored mesh talk,
   its synced state goes through `oy backup synced` into one more new node, and there a brand-new account starts a
   session with one of them from its signed and last-resort prekeys alone (PQXDH, read by that account's client), the
-  old session goes on, and the client refills its one-time prekeys at its next sync.
+  old session goes on, and the client refills its one-time prekeys at its next start (`oy-client maintain`).
   Always stops the nodes and deletes WORKDIR unless --keep. Run with python3 -I.
   Prints one line per check and a JSON summary at the end; exit 1 on the first failure."""
 
