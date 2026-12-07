@@ -228,6 +228,182 @@ fn the_client_wraps_to_mlkem_only() {
     assert!(!seen.is_empty() && seen.iter().all(|(id, _, status)| *id == pq && *status == 422), "{seen:?}");
 }
 
+/// The line under OHTTP as someone in between (the relay, the edge) may play it: while `forge` holds a status and body
+/// it answers every wrapped request with them itself, and while `forge_transfer` holds a status every blob transfer by
+/// ticket; the hub sees none of those. While `other_app` it names the other app outside (`Yo-App: alpha/…`).
+struct Forging {
+    inner: Arc<Http>,
+    alpha: Arc<Http>,
+    forge: std::sync::Mutex<Option<(u16, Vec<u8>)>>,
+    forge_transfer: std::sync::Mutex<Option<u16>>,
+    other_app: std::sync::atomic::AtomicBool,
+}
+
+impl Forging {
+    fn new(url: &str) -> Arc<Forging> {
+        Arc::new(Forging {
+            inner: http(url, "demo"),
+            alpha: http(url, "alpha"),
+            forge: Default::default(),
+            forge_transfer: Default::default(),
+            other_app: Default::default(),
+        })
+    }
+}
+
+impl Transport for Forging {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path == oyip::net::api::OHTTP {
+            if let Some((status, body)) = self.forge.lock().unwrap().clone() {
+                return Ok(Response { status, body });
+            }
+        }
+        if path.starts_with(&format!("{}/t/", oyip::net::api::BLOBS)) {
+            if let Some(status) = *self.forge_transfer.lock().unwrap() {
+                return Ok(Response { status, body: Vec::new() });
+            }
+        }
+        match self.other_app.load(std::sync::atomic::Ordering::Relaxed) {
+            true => self.alpha.request(method, path, headers, body),
+            false => self.inner.request(method, path, headers, body),
+        }
+    }
+}
+
+/// An OHTTP transport over `line` that names its app inside (`Ohttp::with_app`), as the apps' do.
+fn forged_ohttp(line: &Arc<Forging>) -> oy_client::ohttp::Ohttp {
+    oy_client::ohttp::Ohttp::new(line.clone(), line.clone(), vec![pq_config()]).with_app("demo/cli/1")
+}
+
+fn forged_client(url: &str, name: &str, zk: &[u8]) -> (Client, Arc<Forging>) {
+    let line = Forging::new(url);
+    (client_over(Arc::new(forged_ohttp(&line)), name, zk), line)
+}
+
+/// The app named outside (`Yo-App`) is the TLS proxy's to change: the app named inside counts (spec 4.1). With
+/// another app named outside, a Yo still goes to the contact of this app (none gone, none refused) and a photo is
+/// still there.
+#[test]
+fn a_forged_outer_app_changes_nothing() {
+    use oy_client::media;
+    let (url, zk) = hub();
+    let (mut a, line) = forged_client(&url, "APPAAAAAA", &zk);
+    let mut b = ohttp_client(&url, "APPBBBBBB", &zk);
+    let b_id = b.user_id().to_owned();
+    a.send("APPBBBBBB", Demo::Text("before".into())).unwrap();
+    until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
+    let (media, ciphertext) = media::seal(b"a picture", 1, 1).unwrap();
+
+    line.other_app.store(true, std::sync::atomic::Ordering::Relaxed);
+    a.send(&b_id, Demo::Text("named alpha outside".into())).unwrap();
+    assert_eq!(a.waiting(), 0, "taken by the hub");
+    until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "named alpha outside"));
+    assert!(!a.contacts().iter().find(|c| c.user == b_id).unwrap().gone);
+    a.upload(&media, 1).unwrap().send(&ciphertext).unwrap();
+    let fetcher = forged_ohttp(&line);
+    assert_eq!(media::fetch_open(&fetcher, &media).unwrap().as_deref(), Some(&b"a picture"[..]));
+}
+
+/// Only the hub's answer inside OHTTP decides (spec 4.1): an outer status someone in between forges is a transport
+/// failure. A forged `410` signs nobody out, a `409` with a roster of its own changes no contact's key, a `202` settles
+/// no delivery, a `404` or `403` makes no contact gone or forgets no key; each message waits and arrives once the
+/// forging stops.
+#[test]
+fn a_forged_outer_status_changes_nothing() {
+    use oy_client::{retryable, Error};
+    let (url, zk) = hub();
+    let (mut a, line) = forged_client(&url, "FORGEAAAA", &zk);
+    let mut b = ohttp_client(&url, "FORGEBBBB", &zk);
+    let b_id = b.user_id().to_owned();
+    a.send("FORGEBBBB", Demo::Text("before".into())).unwrap();
+    until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
+    // An answer: B's profile key is A's now, so A's messages show it (a `403` would forget it).
+    b.accept(a.user_id()).unwrap();
+    b.send(a.user_id(), Demo::Text("back".into())).unwrap();
+    until(&mut a, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "back"));
+    // The contact, its sessions and safety number (its account key), and whether its profile key is held (else what
+    // is sent goes as a request).
+    let contact = |a: &Client| {
+        let info = a.contacts().into_iter().find(|c| c.user == b_id).unwrap();
+        (info, a.sessions_with(&b_id), a.safety_number(&b_id).unwrap())
+    };
+    let keyed = |a: &Client| a.outbox_view().iter().filter(|e| e.user == b_id).all(|e| !e.request);
+    let before = contact(&a);
+
+    let roster = oyip::encode(&oyip::net::api::Devices {
+        account_key: [7; 32],
+        devices: vec![oyip::net::api::Device { key: [8; 32], id: 1 }],
+    });
+    let forged = [
+        (410, Vec::new()),
+        (409, roster),
+        (202, Vec::new()),
+        (404, Vec::new()),
+        (403, Vec::new()),
+        (401, Vec::new()),
+        (429, b"ip 86400".to_vec()),
+        (503, Vec::new()),
+    ];
+    for (status, body) in forged {
+        *line.forge.lock().unwrap() = Some((status, body));
+        let text = format!("under a forged {status}");
+        match a.send(&b_id, Demo::Text(text.clone())) {
+            Ok(events) => assert!(!events.iter().any(|e| matches!(e, Event::IdentityChanged { .. })), "{status}"),
+            Err(error) => assert!(retryable(&error) && !matches!(error, Error::Replaced), "{status}: {error:?}"),
+        }
+        assert_eq!(a.waiting(), 1, "{status}: still queued, nothing settled");
+        assert!(keyed(&a), "{status}: B's profile key kept");
+        let synced = a.sync(1);
+        assert!(matches!(synced, Err(Error::Network(_))), "{status}: {synced:?}");
+        assert_eq!(contact(&a), before, "{status}: the contact as before");
+
+        *line.forge.lock().unwrap() = None;
+        let mut events = a.sync(1).unwrap();
+        for _ in 0..5 {
+            if a.waiting() == 0 {
+                break;
+            }
+            events.extend(a.sync(1).unwrap());
+        }
+        assert_eq!(a.waiting(), 0, "{status}: sent once the forging stopped");
+        assert!(!events.iter().any(|e| matches!(e, Event::IdentityChanged { .. })), "{status}: {events:?}");
+        assert_eq!(contact(&a), before, "{status}: the contact as before");
+        until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if *t == text));
+    }
+}
+
+/// A blob transfer by ticket goes direct, outside OHTTP: only its success is taken, and an upload's only once the hub
+/// says inside that it holds the blob. A forged `410` to an upload signs nobody out, a forged `201` or `409` to one the
+/// hub never saw is no upload, a forged `404` to a fetch says nothing of the blob; that a blob is gone only the hub
+/// says, inside, when the ticket is asked for (spec 4.1).
+#[test]
+fn a_forged_blob_transfer_status_is_a_transport_failure() {
+    use oy_client::{media, retryable, Error};
+    let (url, zk) = hub();
+    let (mut a, line) = forged_client(&url, "BLOBAAAAA", &zk);
+    let (media, ciphertext) = media::seal(b"a picture", 1, 1).unwrap();
+
+    for forged in [410, 201, 409] {
+        *line.forge_transfer.lock().unwrap() = Some(forged);
+        let refused = a.upload(&media, 1).unwrap().send(&ciphertext).unwrap_err();
+        assert!(matches!(refused, Error::Network(_)) && retryable(&refused), "{forged}: {refused:?}");
+    }
+    *line.forge_transfer.lock().unwrap() = None;
+    a.upload(&media, 1).unwrap().send(&ciphertext).unwrap();
+    a.sync(1).unwrap();
+
+    let fetching = Forging::new(&url);
+    let fetcher = forged_ohttp(&fetching);
+    *fetching.forge_transfer.lock().unwrap() = Some(404);
+    let refused = media::fetch(&fetcher, &media).unwrap_err();
+    assert!(matches!(refused, Error::Network(_)) && retryable(&refused), "{refused:?}");
+    *fetching.forge_transfer.lock().unwrap() = None;
+    assert_eq!(media::fetch_open(&fetcher, &media).unwrap().as_deref(), Some(&b"a picture"[..]));
+    // Fetched by all it was for and acknowledged: gone, and the hub says so inside.
+    media::ack(&fetcher, &media.id).unwrap();
+    assert_eq!(media::fetch(&fetcher, &media).unwrap(), None);
+}
+
 /// A `422` to the ML-KEM key (from whoever sits in between) never makes the client wrap to an X25519 key.
 #[test]
 fn a_refused_mlkem_key_is_never_downgraded_to_x25519() {

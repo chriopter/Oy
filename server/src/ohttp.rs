@@ -404,6 +404,21 @@ async fn unwrapped(
         if !blob {
             return Err(StatusCode::BAD_REQUEST);
         }
+        // A blob gone is said here, inside, where the answer is the hub's: the direct transfer's status is not (a
+        // client takes only its success, spec 4.1).
+        if method == Method::GET {
+            let id = path.rsplit('/').next().and_then(|id| crate::request::path_id(id).ok());
+            let app = hub.request_app(&headers).map_err(|refusal| refusal.0)?;
+            let fetchable = match id {
+                Some(id) => crate::blobs::fetchable(hub, &app, &id)
+                    .await
+                    .map_err(|error| crate::error::Refusal::from(error).0)?,
+                None => false,
+            };
+            if !fetchable {
+                return Ok(Some((StatusCode::NOT_FOUND, vec![("cache-control".into(), b"no-store".to_vec())], vec![])));
+            }
+        }
         hub.count_reported_rtt(&headers);
         headers.remove(api::HEADER_RTT);
         headers.remove("cf-ray");
@@ -793,8 +808,8 @@ mod tests {
     #[tokio::test]
     async fn a_ticket_works_once_in_its_direction() {
         let hub = hub(Config::for_tests());
-        let (wrapped, opener) =
-            wrap("GET", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &[(api::HEADER_TICKET, "1")], std::time::SystemTime::now());
+        let upload = [(api::HEADER_TICKET, "1"), (api::HEADER_BLOB_LENGTH, "1")];
+        let (wrapped, opener) = wrap("PUT", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &upload, std::time::SystemTime::now());
         let (status, ticket) = open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await;
         assert_eq!(status, 200);
         let path = api::ticket_path(std::str::from_utf8(&ticket).unwrap());
@@ -803,12 +818,11 @@ mod tests {
             request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
             hub.router().oneshot(request)
         };
-        assert_eq!(transfer(Method::PUT).await.unwrap().status(), StatusCode::NOT_FOUND, "the other direction");
-        let (wrapped, opener) =
-            wrap("GET", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &[(api::HEADER_TICKET, "1")], std::time::SystemTime::now());
+        assert_eq!(transfer(Method::GET).await.unwrap().status(), StatusCode::NOT_FOUND, "the other direction");
+        let (wrapped, opener) = wrap("PUT", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &upload, std::time::SystemTime::now());
         let (_, ticket) = open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await;
         let path = api::ticket_path(std::str::from_utf8(&ticket).unwrap());
-        let mut request = Request::get(&path).body(Body::empty()).unwrap();
+        let mut request = Request::put(&path).header(CONTENT_LENGTH, "1").body(Body::from(vec![0])).unwrap();
         request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
         let first = hub.router().oneshot(request).await.unwrap();
         assert_eq!(first.headers()[CACHE_CONTROL], "no-store");
@@ -853,8 +867,8 @@ mod tests {
             let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &headers, now);
             open(post_with_header(&hub, wrapped, ip, ray).await, opener).await;
         }
-        let headers = [(api::HEADER_RTT, "1"), (api::HEADER_TICKET, "1")];
-        let (wrapped, opener) = wrap("GET", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &headers, now);
+        let headers = [(api::HEADER_RTT, "1"), (api::HEADER_TICKET, "1"), (api::HEADER_BLOB_LENGTH, "1")];
+        let (wrapped, opener) = wrap("PUT", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &headers, now);
         let (status, ticket) =
             open(post_with_header(&hub, wrapped, ip, Some(("cf-ray", "abc-FRA"))).await, opener).await;
         assert_eq!(status, 200);
@@ -873,10 +887,24 @@ mod tests {
         let expected = [("rtt-as-2".to_owned(), 1), ("rtt-eu-1".to_owned(), 1)];
         assert_eq!(counts(), expected);
         let path = api::ticket_path(std::str::from_utf8(&ticket).unwrap());
-        let mut request = Request::get(path).body(Body::empty()).unwrap();
+        let mut request = Request::put(path).header(CONTENT_LENGTH, "1").body(Body::from(vec![0])).unwrap();
         request.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 1))));
         hub.router().oneshot(request).await.unwrap();
         assert_eq!(counts(), expected);
+    }
+
+    /// A blob that is not there (never was, or gone) is said inside, to the ticket's ask, where the answer is the
+    /// hub's: no ticket, so the direct transfer's status never has to tell it (spec 4.1).
+    #[tokio::test]
+    async fn a_fetch_ticket_for_a_blob_not_there_is_refused_inside() {
+        let hub = hub(Config::for_tests());
+        let (wrapped, opener) =
+            wrap("GET", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA", &[(api::HEADER_TICKET, "1")], std::time::SystemTime::now());
+        let answer = post(&hub, wrapped, [192, 0, 2, 1]).await;
+        assert_eq!(answer.status(), StatusCode::OK, "wrapped");
+        let (status, body) = open(answer, opener).await;
+        assert_eq!((status, body.is_empty()), (404, true));
+        assert!(hub.ohttp.as_ref().unwrap().tickets.lock().unwrap().is_empty(), "no ticket");
     }
 
     #[test]
