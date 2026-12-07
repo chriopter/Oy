@@ -152,7 +152,7 @@ pub(crate) const EXTRA_SYNCED: [&str; 15] = [
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 16] = [
+const NOT_RESTORED: [(&str, &str); 17] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
@@ -166,6 +166,7 @@ const NOT_RESTORED: [(&str, &str); 16] = [
     ("stat_hist", "per node of the old mesh"),
     ("stat_hist_day", "per node of the old mesh"),
     ("mesh_diag_backfill", "no longer written"),
+    ("ops_report", "the old mesh's checks: the new one reports its own"),
     ("service_instance", "per node of the old mesh; each new node links its own"),
     ("service_claim", "short-lived leases"),
     ("service_guard", "always empty, a write's check"),
@@ -361,6 +362,15 @@ mod tests {
     use super::*;
     use crate::murmur::statement;
     use std::collections::BTreeSet;
+
+    /// The restore test (dev/backup/restore-test.py) leaves out the same tables a restore does.
+    #[test]
+    fn the_restore_test_knows_what_is_not_restored() {
+        let script = include_str!("../../dev/backup/restore-test.py");
+        for (table, _) in NOT_RESTORED {
+            assert!(script.contains(&format!("\"{table}\"")), "{table}: missing in restore-test.py's NOT_RESTORED");
+        }
+    }
 
     #[test]
     fn every_synced_table_is_classified_once() {

@@ -123,6 +123,17 @@ CREATE TABLE IF NOT EXISTS account_ip_day (
 ) WITHOUT ROWID;
 -- Each node's apps ([apps.*] of its oy.toml) and their digest, written at its start and at every reload: a node that
 -- does not know an app another serves answers its requests "later", and `oy status` shows nodes that differ.
+-- The operator's checks (db/ops.rs, `oy report`): each check's last result per node (a node's backup and its off-site
+-- copy; the operator's local pull and restore test, as `operator`), and its last success.
+CREATE TABLE IF NOT EXISTS ops_report (
+    name TEXT NOT NULL,
+    node TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    last_ok INTEGER,
+    PRIMARY KEY (name, node)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS node_app (
     node TEXT PRIMARY KEY,
     names TEXT NOT NULL,
