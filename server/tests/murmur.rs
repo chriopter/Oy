@@ -2823,7 +2823,8 @@ async fn split_one_is_whole_when_the_others_were_clean() {
         answer = split1().await;
     }
     assert!(answer.1.is_empty());
-    // Kept only at hub-2: the next fetches have it, once.
+    // Taken at hub-2, which keeps it to itself (a second copy follows where redundancy puts it, maybe hub-1): the next
+    // fetches have it, once, either way.
     Phone::deliver_to(far, &phone, 0x84).await;
     let mut got = vec![];
     let started = std::time::Instant::now();
@@ -2866,9 +2867,12 @@ async fn a_yo_on_a_far_node_comes_with_the_next_fetch_once_and_a_node_down_holds
     wait_for("acknowledged, gone everywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &device) == 0)
         .await;
 
-    // Only at hub-2: the next fetch at hub-1 has it (the one before asked the others), once.
+    // Taken at hub-2, which keeps it to itself; the mesh's redundancy (2 copies in 2 zones) adds a second copy in the
+    // background where the row's id puts it, hub-0 or hub-1: both settled first, then the next fetches at hub-1 have
+    // it (the one before asked the others, or it is here), once, either way.
     Phone::deliver_to(far, &phone, 0x81).await;
-    assert_eq!((copies(1), copies(2)), (0, 1));
+    assert_eq!(copies(2), 1, "its first copy where it was taken, before the 202");
+    wait_for("its second copy", Duration::from_secs(10), || cluster.stray_rows(WAITING, &device) == 2).await;
     let started = std::time::Instant::now();
     let mut got = phone.inbox(here, 0).await.items;
     while got.is_empty() {
@@ -2882,7 +2886,10 @@ async fn a_yo_on_a_far_node_comes_with_the_next_fetch_once_and_a_node_down_holds
     let again = phone.inbox(here, 0).await.items;
     assert!(again.len() <= 1 && again.iter().all(|i| i.id == got[0].id), "not twice");
     phone.ack(here, got.iter().map(|i| i.id).collect()).await;
-    wait_for("acknowledged at hub-1, gone at hub-2", Duration::from_secs(10), || copies(2) == 0).await;
+    wait_for("acknowledged at hub-1, gone everywhere", Duration::from_secs(10), || {
+        cluster.stray_rows(WAITING, &device) == 0
+    })
+    .await;
     assert!(phone.inbox(here, 0).await.items.is_empty(), "not again");
 
     // A long poll at hub-1 with nothing here: what the others hold wakes it.
@@ -2892,6 +2899,10 @@ async fn a_yo_on_a_far_node_comes_with_the_next_fetch_once_and_a_node_down_holds
     assert_eq!(got.len(), 1, "the long poll has it");
     assert!(started.elapsed() < Duration::from_secs(5), "at once, not at its end: {:?}", started.elapsed());
     phone.ack(here, got.iter().map(|i| i.id).collect()).await;
+    wait_for("the long poll's Yo gone everywhere", Duration::from_secs(10), || {
+        cluster.stray_rows(WAITING, &device) == 0
+    })
+    .await;
 
     // hub-2 stopped: a fetch at hub-1 answers at once with what is here; hub-2's Yo comes once it is back.
     Phone::deliver_to(far, &phone, 0x83).await;
