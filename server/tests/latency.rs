@@ -1807,6 +1807,13 @@ async fn a_leader_restart_under_load_fails_and_loses_nothing() {
             writes.extend(task.await.unwrap());
         }
         let failed = writes.iter().filter(|(status, _)| *status != 204).count();
+        // Each failed one: what it got (0: no answer) and when, for a failure to say.
+        for (status, at) in writes.iter().filter(|(status, _)| *status != 204) {
+            eprintln!(
+                "synced write failed: {status}, {} ms after the restart began",
+                ms(at.saturating_duration_since(started))
+            );
+        }
         let mut ok: Vec<Instant> =
             writes.iter().filter(|(s, at)| *s == 204 && *at >= started).map(|(_, at)| *at).collect();
         ok.sort();
