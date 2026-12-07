@@ -1,6 +1,6 @@
 [project]
 name = "oy-deploy"
-version = "0.6.0"
+version = "0.6.1"
 description = "Provision, update and watch Oy servers (Murmur nodes) over SSH"
 requires-python = ">=3.11"
 license = "AGPL-3.0-only"
