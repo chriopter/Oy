@@ -319,11 +319,16 @@ impl<C: AppContent> Client<C> {
         if let Some(mine) = state.mailboxes.iter().find(|m| m.kind == wire::MAILBOX_DEVICE && m.id.as_slice() == me) {
             let key =
                 self.mailbox_key().open_key(&user, &me, mine.sealed_key.as_slice()).ok_or(Error::Protocol("vault"))?;
+            // Only the vault key the signed roster commits to: a hub can seal one of its own to the mailbox, never
+            // sign for it (issue #20, K2).
+            if seal::vault_commit(&key) != roster.vault_commit {
+                return Err(Error::Protocol("vault key"));
+            }
             let mut contents = seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?;
             self.check_contents(&state, &contents)?;
             // A recovery key a device of an older build kept in the vault (and so on every device): never taken into
             // this device's state, and out of the vault with a write below (issue #20, K1).
-            legacy_recovery_key = drop_legacy_recovery_key(&mut contents, &user);
+            legacy_recovery_key = drop_legacy_recovery_key(&mut contents);
             let changed =
                 self.state.vault.as_ref().is_none_or(|held| held.key != *key || held.serial != state.vault.serial);
             if changed {
@@ -631,25 +636,6 @@ impl<C: AppContent> Client<C> {
     /// identity (for `scope`, the app's network and app) and its roster. `NoSuchAccount`: no such door, or the token
     /// does not open it.
     pub fn open_door(transport: &dyn Transport, scope: &VaultScope, door: &DoorSecret) -> Result<Opened> {
-        let opened = Self::open_door_unbound(transport, scope, door)?;
-        // The door bound to this identity by its own secret (issue #20, K3a): a vault the hub made up for the door,
-        // consistent in itself under an identity of its own, carries no such binding.
-        let seed: [u8; 32] = opened.contents.identity_seed.as_slice().try_into().expect("checked when opened");
-        let bound = door.binding(&opened.user_id, &Identity::from_seed(&seed).public());
-        let note = opened.contents.doors.iter().find(|n| n.kind == door.kind && n.id == door.id());
-        if note.and_then(|n| n.binding.as_deref()) != Some(&bound[..]) {
-            return Err(Error::Protocol("door binding"));
-        }
-        Ok(opened)
-    }
-
-    /// `open_door` without the door's binding: only for a vault this device knows otherwise to be its own (a
-    /// migration's, by the vault key it drew).
-    pub(crate) fn open_door_unbound(
-        transport: &dyn Transport,
-        scope: &VaultScope,
-        door: &DoorSecret,
-    ) -> Result<Opened> {
         let token = door.token();
         let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*token))];
         let response = transport.request("GET", &wire::door_path(&door.id()), &headers, &[]).map_err(Error::Network)?;
@@ -664,9 +650,16 @@ impl<C: AppContent> Client<C> {
         if binding.user_id != state.user_id
             || roster.user_id != state.user_id
             || roster.serial != state.vault.serial
-            || !roster.doors.iter().any(|d| d.kind == door.kind && d.id == door.id())
+            || roster.vault_hash != sha256(state.vault.data.as_slice())
         {
             return Err(Error::Protocol("vault"));
+        }
+        // The door bound to this identity by its own secret (issue #20, K3a): a roster the hub made up for the door,
+        // consistent in itself under an identity of its own, carries no such binding.
+        let listed =
+            roster.doors.iter().find(|d| d.kind == door.kind && d.id == door.id()).ok_or(Error::Protocol("vault"))?;
+        if listed.binding != door.binding(&state.user_id, binding.identity_key.as_slice()) {
+            return Err(Error::Protocol("door binding"));
         }
         let mailbox = state
             .mailboxes
@@ -677,6 +670,10 @@ impl<C: AppContent> Client<C> {
             .mailbox()
             .open_key(&state.user_id, &door.id(), mailbox.sealed_key.as_slice())
             .ok_or(Error::Protocol("vault"))?;
+        // The vault key the roster commits to, none the hub sealed to the door's public half (issue #20, K2).
+        if seal::vault_commit(&key) != roster.vault_commit {
+            return Err(Error::Protocol("vault key"));
+        }
         let contents = seal::open_vault(&key, &state.user_id, &state.vault).map_err(vault_error)?;
         let secret: [u8; 32] = contents.account_secret.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
         if identity::public_of(&secret) != binding.account_key || contents.identity_seed.len() != 32 {
@@ -729,7 +726,7 @@ impl<C: AppContent> Client<C> {
         // Before registering: a vault that says the old path is off makes this new device enforce it from the start.
         client.latch_enforced(&contents);
         // A recovery key kept in the vault by an older build: not kept here; the write after the registration drops it.
-        drop_legacy_recovery_key(&mut contents, &opened.user_id);
+        drop_legacy_recovery_key(&mut contents);
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting: Vec::new() });
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
@@ -952,6 +949,10 @@ impl<C: AppContent> Client<C> {
         if !seal::mailboxes_match(&roster, &state.mailboxes) {
             return Err(Error::Protocol("vault mailboxes"));
         }
+        // The vault the roster names, none the hub put in its place (issue #20, K2).
+        if roster.vault_hash != sha256(state.vault.data.as_slice()) {
+            return Err(Error::Protocol("vault"));
+        }
         if let Some(held) = &self.state.vault {
             if Identity::from_seed(held.contents.identity_seed.as_slice().try_into().expect("32")).public()
                 != binding.identity_key.as_slice()
@@ -1001,6 +1002,9 @@ impl<C: AppContent> Client<C> {
                 Some(mine) if state.vault.serial != held.serial => {
                     let key = self.mailbox_key().open_key(&user, &me, mine.sealed_key.as_slice());
                     let key = key.ok_or(Error::Protocol("vault"))?;
+                    if seal::vault_commit(&key) != roster.vault_commit {
+                        return Err(Error::Protocol("vault key"));
+                    }
                     (*key, seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?)
                 }
                 _ => (held.key, held.contents.clone()),
@@ -1032,33 +1036,34 @@ impl<C: AppContent> Client<C> {
                             .any(|d| d.kind == m.kind && (d.kind != wire::DOOR_PASSKEY || m.id.as_slice() == d.id()))
                 })
                 .map(|m| {
-                    (m.kind, m.id.as_slice().to_vec(), m.public_key.as_slice().to_vec(), m.verifier.as_slice().to_vec())
+                    // Its binding as the roster carries it (the identity never changes; `mailboxes_match` saw it there).
+                    let binding = roster
+                        .doors
+                        .iter()
+                        .find(|d| d.kind == m.kind && d.id.as_slice() == m.id.as_slice())
+                        .map_or([0; 32], |d| d.binding);
+                    let (id, public) = (m.id.as_slice().to_vec(), m.public_key.as_slice().to_vec());
+                    (m.kind, id, public, m.verifier.as_slice().to_vec(), binding)
                 })
                 .collect();
             contents.doors = previous_notes
                 .iter()
-                .filter(|note| doors.iter().any(|(kind, id, _, _)| *kind == note.kind && *id == note.id))
+                .filter(|note| doors.iter().any(|(kind, id, ..)| *kind == note.kind && *id == note.id))
                 .cloned()
                 .collect();
             for door in &change.add_doors {
                 let id = door.id().to_vec();
-                doors.push((door.kind, id.clone(), door.mailbox().public(), door.verifier().to_vec()));
+                // Bound to this account's identity, which only the door's secret can (issue #20, K3a).
+                let binding = door.binding(&user, &identity.public());
+                doors.push((door.kind, id.clone(), door.mailbox().public(), door.verifier().to_vec(), binding));
                 // The same passkey again keeps its note (when made, confirmed).
                 let kept =
                     previous_notes.iter().find(|n| n.kind == wire::DOOR_PASSKEY && n.kind == door.kind && n.id == id);
-                let mut note = kept.cloned().unwrap_or(DoorNote {
-                    kind: door.kind,
-                    id,
-                    created_ms: now,
-                    confirmed: false,
-                    binding: None,
-                });
-                // Bound to this account's identity, which only the door's secret can (issue #20, K3a).
-                note.binding = Some(door.binding(&user, &identity.public()).to_vec());
+                let note = kept.cloned().unwrap_or(DoorNote { kind: door.kind, id, created_ms: now, confirmed: false });
                 contents.doors.push(note);
             }
             if change.add_doors.iter().any(|d| d.kind == wire::DOOR_PASSKEY)
-                && doors.iter().filter(|(kind, _, _, _)| *kind == wire::DOOR_PASSKEY).count() > MAX_PASSKEYS
+                && doors.iter().filter(|(kind, ..)| *kind == wire::DOOR_PASSKEY).count() > MAX_PASSKEYS
             {
                 return Err(Error::Protocol("passkeys"));
             }
@@ -1073,7 +1078,7 @@ impl<C: AppContent> Client<C> {
                         }
                     }
                     PasskeyEdit::Rename { id, name } => {
-                        if !doors.iter().any(|(kind, door_id, _, _)| *kind == wire::DOOR_PASSKEY && door_id == id) {
+                        if !doors.iter().any(|(kind, door_id, ..)| *kind == wire::DOOR_PASSKEY && door_id == id) {
                             return Err(Error::Protocol("door"));
                         }
                         let key = hex(id);
@@ -1089,13 +1094,13 @@ impl<C: AppContent> Client<C> {
             // Prune notes whose passkey door is gone (including any left by an older client's replace).
             contents
                 .passkeys
-                .retain(|key, _| doors.iter().any(|(kind, id, _, _)| *kind == wire::DOOR_PASSKEY && hex(id) == *key));
+                .retain(|key, _| doors.iter().any(|(kind, id, ..)| *kind == wire::DOOR_PASSKEY && hex(id) == *key));
             for note in contents.doors.iter_mut().filter(|n| change.confirm.contains(&n.kind)) {
                 note.confirmed = true;
             }
             // The recovery key older builds kept (kept to show it again) goes, its door bound first: the door's public
             // half is all a new vault key needs (issue #20, K1).
-            drop_legacy_recovery_key(&mut contents, &user);
+            drop_legacy_recovery_key(&mut contents);
             // The old path off, sealed into the vault for good once the storage is under the vault's key too (spec
             // 2.6): every device that opens it takes both over, and no storage under the account key is the account's.
             contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;
@@ -1149,22 +1154,28 @@ impl<C: AppContent> Client<C> {
                 }
             }
             let mut roster_doors = Vec::new();
-            for (kind, id, public, verifier) in &doors {
+            for (kind, id, public, verifier, binding) in &doors {
                 mailboxes.push(self.mailbox_for(&user, *kind, id, public, verifier, &key)?);
                 let id: [u8; wire::DOOR_ID_LEN] = id.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
-                roster_doors.push(RosterDoor { kind: *kind, id, mailbox: sha256(public) });
+                roster_doors.push(RosterDoor { kind: *kind, id, mailbox: sha256(public), binding: *binding });
             }
             let serial = state.vault.serial + 1;
+            let vault = seal::seal_vault(&key, &user, serial, &contents, identity::random()).map_err(vault_error)?;
+            // The one truth of the account: the vault key and the vault committed to, after the roster it replaces.
             let roster = Roster {
                 format: seal::ROSTER_FORMAT,
                 user_id: user,
                 serial,
+                identity: sha256(&identity.public()),
+                previous: sha256(state.roster.roster.as_slice()),
+                vault_commit: seal::vault_commit(&key),
+                vault_hash: sha256(vault.data.as_slice()),
                 devices: roster_devices,
                 doors: roster_doors,
             };
             let write = VaultWrite {
                 replaces: state.vault.serial,
-                vault: seal::seal_vault(&key, &user, serial, &contents, identity::random()).map_err(vault_error)?,
+                vault,
                 roster: sign_roster(&identity, &roster),
                 identity: None,
                 mailboxes,
@@ -1314,8 +1325,8 @@ fn trim_name(name: &str) -> String {
     name.trim().chars().take(32).collect()
 }
 
-/// A door's mailbox as a write carries it again: kind, id, public key, verifier.
-type DoorParts = (u8, Vec<u8>, Vec<u8>, Vec<u8>);
+/// A door's mailbox as a write carries it again: kind, id, public key, verifier, its binding (K3a).
+type DoorParts = (u8, Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32]);
 
 /// A roster signed by the identity.
 pub(crate) fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedRoster {
@@ -1324,20 +1335,10 @@ pub(crate) fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedR
     wire::SignedRoster { roster: bytes.into(), signature: signature.into() }
 }
 
-/// A recovery key an older build kept in the vault (issue #20, K1): out of the contents, its door bound with it first
-/// where the vault is from before the door bindings (K3a; the one chance, as no device keeps the key after). Whether
-/// there was one.
-pub(crate) fn drop_legacy_recovery_key(contents: &mut Contents, user: &UserId) -> bool {
-    let Some(text) = contents.recovery_key.take() else { return false };
-    let seed: Option<[u8; 32]> = contents.identity_seed.as_slice().try_into().ok();
-    if let (Some(pool), Some(seed)) = (oyip::seal::backup::parse_recovery_key(&text), seed) {
-        let door = DoorSecret::recovery_key(&pool);
-        let (id, identity_key) = (door.id(), Identity::from_seed(&seed).public());
-        for note in contents.doors.iter_mut().filter(|n| n.kind == door.kind && n.id == id && n.binding.is_none()) {
-            note.binding = Some(door.binding(user, &identity_key).to_vec());
-        }
-    }
-    true
+/// A recovery key an older build kept in the vault (issue #20, K1): out of the contents (its door stays, bound in the
+/// roster). Whether there was one.
+pub(crate) fn drop_legacy_recovery_key(contents: &mut Contents) -> bool {
+    contents.recovery_key.take().is_some()
 }
 
 #[cfg(test)]
@@ -1386,7 +1387,7 @@ mod tests {
             RosterDevice { device_key: [2; 32], slot: 2, mailbox: [0; 32] },
             RosterDevice { device_key: [3; 32], slot: 3, mailbox: [9; 32] },
         ];
-        let roster = Roster { format: seal::ROSTER_FORMAT, user_id: user, serial: 5, devices, doors: vec![] };
+        let roster = test_roster(user, 5, devices, &[0; 32]);
         let welcome = |c: &Client<crate::demo::Demo>, p: &wire::PendingMailbox| c.welcome(&roster, &user, p).is_some();
         assert!(welcome(&c, &offer([2; 32], 5, [0; 32], &public)), "a sibling listed without a mailbox");
         assert!(!welcome(&c, &offer([2; 32], 4, [0; 32], &public)), "its offer for an older vault");
@@ -1425,20 +1426,40 @@ mod tests {
         assert_eq!(c.signed_device(3), Some([3; 32]));
     }
 
-    /// A roster of format 1 (no device numbers) is read no more, signed or not; one of format 2 names each number.
+    /// A roster of format 1 (no device numbers) or 2 (no commitments, no door bindings) is read no more, signed or not;
+    /// one of format 3 names each number, and the identity that signs it.
     #[test]
     fn a_roster_names_each_devices_number() {
         let identity = Identity::from_seed(&[5; 32]);
         let devices = vec![RosterDevice { device_key: [2; 32], slot: 3, mailbox: [0; 32] }];
-        let roster = Roster { format: seal::ROSTER_FORMAT, user_id: [1; 16], serial: 2, devices, doors: vec![] };
+        let roster = test_roster([1; 16], 2, devices, &identity.public());
         let signed = sign_roster(&identity, &roster);
         assert_eq!(seal::verify_roster(&identity.public(), &signed).unwrap(), roster);
-        let old = sign_roster(&identity, &Roster { format: 1, ..roster.clone() });
-        assert!(matches!(seal::verify_roster(&identity.public(), &old), Err(oyip::Error::Unsupported)));
+        for format in [1, 2] {
+            let old = sign_roster(&identity, &Roster { format, ..roster.clone() });
+            assert!(matches!(seal::verify_roster(&identity.public(), &old), Err(oyip::Error::Unsupported)));
+        }
+        let other = sign_roster(&identity, &Roster { identity: [7; 32], ..roster.clone() });
+        assert!(seal::verify_roster(&identity.public(), &other).is_err(), "it names the identity that signs it");
         let mut moved = roster.clone();
         moved.devices[0].slot = 4;
         let tampered = wire::SignedRoster { roster: encode(&moved).into(), ..signed };
         assert!(seal::verify_roster(&identity.public(), &tampered).is_err(), "a number is signed with its device");
+    }
+
+    /// A roster without a vault or doors, for the identity `identity_key`.
+    fn test_roster(user: UserId, serial: u64, devices: Vec<RosterDevice>, identity_key: &[u8]) -> Roster {
+        Roster {
+            format: seal::ROSTER_FORMAT,
+            user_id: user,
+            serial,
+            identity: sha256(identity_key),
+            previous: [0; 32],
+            vault_commit: [0; 32],
+            vault_hash: [0; 32],
+            devices,
+            doors: vec![],
+        }
     }
 
     fn proof(user: UserId, secret: &[u8; 32], seed: u8, serial: u64, devices: &[Key]) -> api::IdentityProof {
@@ -1466,7 +1487,7 @@ mod tests {
         });
         let message = seal::binding_to_be_signed(&binding);
         let devices = devices.iter().map(|k| RosterDevice { device_key: *k, slot: k[0], mailbox: [0; 32] }).collect();
-        let roster = Roster { format: seal::ROSTER_FORMAT, user_id: user, serial, devices, doors: vec![] };
+        let roster = test_roster(user, serial, devices, &identity.public());
         api::IdentityProof {
             identity: wire::BoundIdentity {
                 binding: binding.into(),

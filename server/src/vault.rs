@@ -101,8 +101,24 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
             .iter()
             .all(|m| seal::mailbox_well_formed(m) && seal::mailbox_key_usable(m.public_key.as_slice()))
         || !seal::mailboxes_match(&roster, &write.mailboxes)
+        || roster.vault_hash != oyip::sha256(data)
     {
         return Err(bad());
+    }
+    // The chain of rosters (issue #20; what a transparency log takes, #9): a first one (or one made again) follows
+    // none; every later one the roster it replaces. One that names another is refused; a vault moved on meanwhile is
+    // the `409` below.
+    match write.replaces {
+        0 if roster.previous != [0; 32] => return Err(bad()),
+        0 => {}
+        replaces => {
+            if let Some(current) = hub.db.vault_state(&user)? {
+                if current.vault.serial == replaces && roster.previous != oyip::sha256(current.roster.roster.as_slice())
+                {
+                    return Err(bad());
+                }
+            }
+        }
     }
     // Each device the roster names is the account's, with its number, and not the one this write takes out. The hub
     // may have more: a device registered and not let in yet (its offer to come), or one a removal left half done.
