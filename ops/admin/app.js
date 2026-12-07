@@ -174,7 +174,9 @@ const seenDayOf = (ms, now) => {
     ...(new Date(ms).getUTCFullYear() !== new Date(now).getUTCFullYear() ? { year: "numeric" } : {}) });
 };
 // @end
-// A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden.
+// A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden:
+// the report says so (its severity), or the collector's rules do (users.py EXPECTED_REPORTS, as `d.expected`).
+// @diag-info
 const diagPayload = (d) => {
   try { return JSON.parse(d.payload) ?? {}; } catch { return d.payload ?? {}; }
 };
@@ -188,8 +190,9 @@ const diagInfo = (d) => {
     || (/^5\d\d$/.test(code) ? "Server error" : "HTTP request failed");
   const title = d.kind === "crash" ? [p.exception, p.termination].filter(Boolean).join(" · ") || "Crash"
     : code ? `${name} (${code})` : name;
-  return { title, expected: p.severity === "expected" };
+  return { title, expected: p.severity === "expected" || d.expected === true };
 };
+// @end
 // Match the collector's cause key across builds and source line changes.
 const diagCause = (d) => {
   const p = diagPayload(d);
