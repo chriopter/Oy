@@ -266,6 +266,9 @@ pub struct AppSection {
     /// The old path off (day X): registration only by a door or a signed-in device, removal only with a new vault
     /// key, the backup of before deleted, link v2. Off (the default): a silent dry run, the old path is the account's.
     pub vault_enforce: bool,
+    /// A test network's app: `oy vault reset` may delete its vaults (for a new binding or roster format; each device
+    /// makes its vault again with the same identity). Never on for an app of real people.
+    pub vault_reset: bool,
     pub names: NamesSection,
     pub limits: AppLimits,
     pub totals: TotalsSection,
@@ -412,6 +415,8 @@ pub struct AppConfig {
     pub vault_min_app: Vec<(String, u64)>,
     /// The old path off (`vault_enforce`); off: a silent dry run.
     pub vault_enforce: bool,
+    /// `oy vault reset` may delete its vaults (`vault_reset`: a test network's app only).
+    pub vault_reset: bool,
     pub attest: bool,
     pub play_keys: Option<PlayKeys>,
     pub play_package: String,
@@ -492,6 +497,7 @@ impl AppConfig {
             vault_offer: true,
             vault_min_app: Vec::new(),
             vault_enforce: false,
+            vault_reset: false,
             attest: false,
             play_keys: None,
             play_package: "app.justyo.android".into(),

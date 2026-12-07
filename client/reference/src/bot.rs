@@ -345,9 +345,16 @@ fn account(config: &Config, socket: &Path) -> Client {
             match oy_client::link::wait(transport.as_ref(), &request, 20) {
                 Ok(Some(linked)) => {
                     let store = Arc::new(DbStore::new(db.clone(), None, None));
-                    let mut client =
-                        Client::register_linked(transport.clone(), store, key, &linked, None, Push::none())
-                            .unwrap_or_else(|e| fail(format!("registering the linked device: {e}")));
+                    let mut client = Client::register_linked(
+                        transport.clone(),
+                        store,
+                        key,
+                        &linked,
+                        None,
+                        Push::none(),
+                        config.vault_scope.clone(),
+                    )
+                    .unwrap_or_else(|e| fail(format!("registering the linked device: {e}")));
                     configure(&mut client, config);
                     let device = client.device_number();
                     let _ = call(socket, "POST", "/instance", Some(&json!({"device": device})));

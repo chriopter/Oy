@@ -538,6 +538,8 @@ impl Admin {
                 ["names-import", path, app] => import_name_rules(hub, path, app).await,
                 // A check's result for the admin page's Problems (`oy report`): this node's, or `node`'s.
                 ["report", name, result, node, reason] => report(hub, store, name, result, node, reason).await,
+                // Every vault of a test network's app deleted (`oy vault reset`).
+                ["vault-reset", app] => hub.reset_vaults(app).await,
                 // An operator's role change (`oy grant --apply`), checked here and at the leader.
                 ["grant", text] => apply_grant(store, text).await,
                 // The services of the mesh (`oy service …`, spec 4.5).

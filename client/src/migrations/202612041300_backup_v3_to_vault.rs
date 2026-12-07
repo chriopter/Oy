@@ -15,7 +15,15 @@ use zeroize::Zeroize;
 pub struct Migrating {
     pub(crate) held: Held,
     pub(crate) keychain: [u8; 32],
+    /// A vault made again (`remake_vault`): the devices of the last roster this device checked, with their numbers.
+    /// Empty: a first migration, which takes the account's devices as the hub lists them.
+    #[serde(default)]
+    pub(crate) roster: Vec<(Key, u8)>,
 }
+
+/// How far above the highest roster serial this device saw a vault made again begins: above any a sibling or a
+/// contact may have seen meanwhile (contacts refuse an older roster than they saw, `check_identity`).
+const REMADE_SERIAL_GAP: u64 = 1000;
 
 impl Drop for Migrating {
     fn drop(&mut self) {
@@ -135,7 +143,7 @@ impl<C: AppContent> Client<C> {
             // heard the answer): still this device's where the keychain door made here opens it to the identity made
             // here. Taken as it is now.
             let door = DoorSecret::keychain(&migrating.keychain);
-            match Self::open_door(self.transport.as_ref(), &door) {
+            match Self::open_door(self.transport.as_ref(), self.scope()?, &door) {
                 Ok(opened)
                     if opened.user_id == user
                         && opened.contents.identity_seed == migrating.held.contents.identity_seed =>
@@ -146,7 +154,7 @@ impl<C: AppContent> Client<C> {
                         contents: opened.contents.clone(),
                         admitting: Vec::new(),
                     };
-                    return self.finish_migration(Migrating { held, keychain: migrating.keychain });
+                    return self.finish_migration(Migrating { held, keychain: migrating.keychain, roster: Vec::new() });
                 }
                 // Another device's vault, or this door gone from it: what this device had begun goes.
                 Ok(_) | Err(Error::NoSuchAccount) => {}
@@ -184,7 +192,39 @@ impl<C: AppContent> Client<C> {
                 confirmed: false,
             });
         }
-        Ok(Migrating { held: Held { key: identity::random(), serial: 1, contents, admitting: Vec::new() }, keychain })
+        let held = Held { key: identity::random(), serial: 1, contents, admitting: Vec::new() };
+        Ok(Migrating { held, keychain, roster: Vec::new() })
+    }
+
+    /// The hub keeps no vault for this account, and this device holds one: the operator reset the vaults of a test
+    /// network (`oy vault reset`, for a new binding or roster format). The vault is made again by the migration (its
+    /// next `migrate_to_vault`, which hands out the new keychain door): the same identity, account secret, recovery key
+    /// and contents, so contacts keep their pin of it; a new vault key and keychain door; a passkey's door goes (its
+    /// secret is the passkey's: added again); the devices are the last checked roster's, never the hub's alone; the
+    /// serial above the highest seen. A sibling that does the same and comes second waits for this one's vault.
+    pub(crate) fn remake_vault(&mut self) -> Result<()> {
+        let Some(held) = self.state.vault.clone() else { return Ok(()) };
+        let keychain: [u8; 32] = identity::random();
+        let mut contents = held.contents.clone();
+        contents.passkeys.clear();
+        let recovery_key = contents.recovery_key.is_some();
+        contents.doors.retain(|d| d.kind == wire::DOOR_RECOVERY_KEY && recovery_key);
+        contents.doors.push(DoorNote {
+            kind: wire::DOOR_KEYCHAIN,
+            id: DoorSecret::keychain(&keychain).id().to_vec(),
+            created_ms: wall_ms(),
+            confirmed: false,
+        });
+        let serial = self.state.roster_serial.max(held.serial).saturating_add(REMADE_SERIAL_GAP);
+        let held = Held { key: identity::random(), serial, contents, admitting: Vec::new() };
+        let roster = self.state.roster_devices.clone();
+        self.state.vault_migrating = Some(Migrating { held, keychain, roster });
+        self.state.vault = None;
+        self.state.keychain_door_due = None;
+        let _ = self.mailbox_key();
+        self.persist()?;
+        self.note("vault: the hub has none, made again with the next migration".to_owned());
+        Ok(())
     }
 
     /// A migration's first vault write: the binding, the mailboxes of this device and of the doors, the roster.
@@ -200,8 +240,11 @@ impl<C: AppContent> Client<C> {
         }
         let now = wall_ms();
         // The binding: the account key and the new identity vouch for each other.
+        let scope = self.scope()?;
         let binding = encode(&seal::Binding {
-            format: seal::FORMAT,
+            format: seal::BINDING_FORMAT,
+            network: scope.network.as_bytes().to_vec().into(),
+            app: scope.app.as_bytes().to_vec().into(),
             user_id: user,
             account_key: self.my_account_key(),
             identity_key: identity.public().into(),
@@ -216,8 +259,12 @@ impl<C: AppContent> Client<C> {
         };
         let mine = self.mailbox_key();
         // The account's devices as the hub lists them, with their numbers: the vault's first roster takes them as they
-        // are (the account key let each in); from then on the roster decides (`members`).
-        let devices = self.account_slots()?;
+        // are (the account key let each in); from then on the roster decides (`members`). A vault made again takes
+        // the last checked roster's that the hub still has (one it no longer lists drops out, as in `members`).
+        let mut devices = self.account_slots()?;
+        if !migrating.roster.is_empty() {
+            devices.retain(|d| migrating.roster.contains(d));
+        }
         let mut mailboxes = Vec::new();
         let mut roster_devices = Vec::new();
         for (key, slot) in devices {
@@ -246,13 +293,14 @@ impl<C: AppContent> Client<C> {
         let roster = Roster {
             format: seal::ROSTER_FORMAT,
             user_id: user,
-            serial: 1,
+            serial: held.serial,
             devices: roster_devices,
             doors: roster_doors,
         };
         Ok(VaultWrite {
             replaces: 0,
-            vault: seal::seal_vault(&held.key, &user, 1, &held.contents, identity::random()).map_err(vault_error)?,
+            vault: seal::seal_vault(&held.key, &user, held.serial, &held.contents, identity::random())
+                .map_err(vault_error)?,
             roster: sign_roster(&identity, &roster),
             identity: Some(bound),
             mailboxes,
@@ -264,7 +312,8 @@ impl<C: AppContent> Client<C> {
     /// has), the hub password set, held here; the keychain door's secret kept for the app until it saved it.
     fn finish_migration(&mut self, migrating: Migrating) -> Result<Migrated> {
         let user = user_bytes(&self.state.user_id)?;
-        let opened = Self::open_door(self.transport.as_ref(), &DoorSecret::keychain(&migrating.keychain))?;
+        let door = DoorSecret::keychain(&migrating.keychain);
+        let opened = Self::open_door(self.transport.as_ref(), self.scope()?, &door)?;
         let mut held = migrating.held.clone();
         if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
             return Err(Error::Protocol("vault"));

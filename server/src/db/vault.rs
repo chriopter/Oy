@@ -207,7 +207,8 @@ impl Db {
     /// Writes the vault anew (`NewVault`), its mailboxes replacing the ones before; pending mailbox keys now in it go.
     pub async fn put_vault(&self, new: &NewVault<'_>) -> rusqlite::Result<Put> {
         let user = blob(&new.user);
-        let serial = new.replaces + 1;
+        // The handler checked it: the next after `replaces`, or the first write's own.
+        let serial = new.vault.serial;
         let mut statements: Vec<(&str, Vec<Value>)> = vec![(GUARD, vec![user.clone(), int(new.replaces)])];
         let roster = blob(&encode(new.roster));
         let data = blob(new.vault.data.as_slice());
@@ -253,6 +254,23 @@ impl Db {
     /// The account's backup v3 record gone (its vault's doors replace it).
     pub async fn delete_backup(&self, user: &UserId) -> rusqlite::Result<()> {
         self.write_all(vec![("DELETE FROM account_backup WHERE user_id=?1", vec![blob(user)])]).await.map(drop)
+    }
+
+    /// Every vault of `app` gone, in one write (`oy vault reset`, a test network's app only): the vaults with their
+    /// bound identities and rosters, the mailboxes, the waiting mailbox keys and the admit tokens. The accounts, their
+    /// devices and hub passwords stay; each device makes its vault again (spec 2.6). How many vaults went.
+    pub async fn reset_vaults(&self, app: &str) -> rusqlite::Result<u64> {
+        const ITS: &str = "user_id IN (SELECT id FROM account WHERE app=?1)";
+        let app = || vec![Value::Text(app.to_owned())];
+        let changes = self
+            .write_all(vec![
+                (&format!("DELETE FROM account_mailbox_pending WHERE {ITS}"), app()),
+                (&format!("DELETE FROM account_admit WHERE {ITS}"), app()),
+                ("DELETE FROM account_mailbox WHERE app=?1", app()),
+                (&format!("DELETE FROM account_vault WHERE {ITS}"), app()),
+            ])
+            .await?;
+        Ok(changes.last().copied().unwrap_or(0))
     }
 
     /// A device's mailbox key, waiting for a device that holds the vault; a newer one replaces it.

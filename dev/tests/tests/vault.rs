@@ -4,7 +4,7 @@
 //! with a new vault key it never sees. An app without the setting sees none of it.
 
 use oy_client::demo::Demo;
-use oy_client::vault::{BackupStatus, Migrated};
+use oy_client::vault::{BackupStatus, Migrated, VaultScope};
 use oy_client::{Error, Event, Memory, Push, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
@@ -28,6 +28,7 @@ fn hub() -> (String, Zk) {
             demo.vault = true;
             demo.vault_enforce = true;
             demo.add_devices = true;
+            demo.vault_reset = true;
             let mut solo = AppConfig::for_tests("solo");
             solo.vault = true;
             solo.vault_enforce = true;
@@ -44,11 +45,12 @@ fn hub() -> (String, Zk) {
             config.apps = vec![demo, solo, alpha, duo, dry];
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tx.send((format!("http://{}", listener.local_addr().unwrap()), zk)).unwrap();
+            tx.send(((format!("http://{}", listener.local_addr().unwrap()), zk), hub.clone())).unwrap();
             hub.serve(listener, std::future::pending::<()>()).await
         })
     });
-    let (url, zk): (String, Vec<(String, Vec<u8>)>) = rx.recv().unwrap();
+    let ((url, zk), running): (TestHub, Arc<Hub>) = rx.recv().unwrap();
+    RUNNING.with(|hub| *hub.borrow_mut() = Some(running));
     let public = |zk: &[u8]| {
         let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(zk).expect("the app's zk params");
         zkgroup::serialize(&secret.get_public_params())
@@ -67,6 +69,14 @@ type TestHub = (String, Vec<(String, Vec<u8>)>);
 
 thread_local! {
     static HUB: std::cell::RefCell<Option<TestHub>> = const { std::cell::RefCell::new(None) };
+    /// This test's hub itself, for what its operator does (`oy vault reset`).
+    static RUNNING: std::cell::RefCell<Option<Arc<Hub>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `oy vault reset --app APP` on this test's hub.
+fn reset(app: &str) -> std::io::Result<String> {
+    let hub = RUNNING.with(|hub| hub.borrow().clone()).expect("a hub of this test");
+    tokio::runtime::Runtime::new().unwrap().block_on(hub.reset_vaults(app))
 }
 
 impl Zk {
@@ -122,9 +132,17 @@ fn ohttp_as(url: &str, app: &'static str, build: &'static str) -> Arc<dyn Transp
     Arc::new(oy_client::ohttp::Ohttp::new(http_as(url, app, build), http_as(url, app, build), vec![config]))
 }
 
+/// The test network's name, and the app of these zk params (`[apps.NAME]` of this test's hub): what an app pins.
+fn scope(zk: &[u8]) -> VaultScope {
+    let (_, apps) = HUB.with(|hub| hub.borrow().clone()).expect("a hub of this test");
+    let app = apps.iter().find(|(_, params)| params.as_slice() == zk).map(|(name, _)| name.clone()).expect("its app");
+    VaultScope::new("test.example", &app).unwrap()
+}
+
 fn ready(mut client: Client, zk: &[u8]) -> Client {
     client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
+    client.set_vault_scope(scope(zk));
     // The hub's mode, as an app takes it at each start (`/.well-known/yo-hub` direct, with its `Yo-App`): the old
     // path off for `demo` and `solo`, a dry run for `dry`.
     let (url, apps) = HUB.with(|hub| hub.borrow().clone()).expect("a hub of this test");
@@ -142,7 +160,7 @@ fn register(transport: Arc<dyn Transport>, name: &str, secret: Option<[u8; 32]>,
 
 /// A new phone through a door: opened, registered, saved to memory.
 fn through(transport: Arc<dyn Transport>, door: &DoorSecret, zk: &[u8]) -> Client {
-    let opened = Client::open_door(transport.as_ref(), door).unwrap();
+    let opened = Client::open_door(transport.as_ref(), &scope(zk), door).unwrap();
     let store = Arc::new(Memory::<Demo>::default());
     let client = Client::register_through_door(transport, store, [9; 32], opened, door, None, Push::none()).unwrap();
     ready(client, zk)
@@ -246,6 +264,7 @@ fn the_roster_not_the_hub_names_the_accounts_devices() {
     // 1. A device of the hub's own in the lookup: the write goes through without it.
     let added = lying(Box::new(|devices| devices.push(oyip::net::api::Device { key: [0xF0; 32], id: 99 })), vec![]);
     let mut fooled = Client::restore(added, &a.saved()).unwrap();
+    fooled.set_vault_scope(scope(&zk));
     fooled.set_device_name("phone").unwrap();
     assert!(!roster_keys(&mut a).iter().any(|(key, _)| *key == [0xF0; 32]), "the hub's device is not taken in");
     a.vault_sync().unwrap();
@@ -265,6 +284,7 @@ fn the_roster_not_the_hub_names_the_accounts_devices() {
         vec![],
     );
     let mut fooled = Client::restore(swapped, &a.saved()).unwrap();
+    fooled.set_vault_scope(scope(&zk));
     fooled.remove_device(b_number).unwrap();
     let listed = roster_keys(&mut a);
     assert!(!listed.iter().any(|(key, _)| *key == b_key), "b is out");
@@ -277,6 +297,7 @@ fn the_roster_not_the_hub_names_the_accounts_devices() {
         vec![b_offer],
     );
     let mut fooled = Client::restore(again, &a.saved()).unwrap();
+    fooled.set_vault_scope(scope(&zk));
     fooled.vault_sync().unwrap();
     fooled.set_device_name("phone 2").unwrap();
     let state = vault_at_hub(&mut a);
@@ -322,6 +343,7 @@ fn a_device_not_let_in_yet_blocks_nothing_and_one_out_writes_nothing() {
         admit,
         None,
         Push::none(),
+        scope(&zk),
     );
     assert!(stuck.is_err(), "its offer did not go out");
     a.set_device_name("phone a").unwrap();
@@ -344,7 +366,7 @@ fn a_device_not_let_in_yet_blocks_nothing_and_one_out_writes_nothing() {
     // A new phone opens the keychain door, a sibling writes meanwhile, then the phone registers through the door: it
     // joins (it is not out, it was never in).
     let door = DoorSecret::keychain(&keychain);
-    let opened = Client::open_door(transport.as_ref(), &door).unwrap();
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &door).unwrap();
     a.set_device_name("phone a, again").unwrap();
     let store = Arc::new(Memory::<Demo>::default());
     let mut phone =
@@ -386,7 +408,7 @@ fn an_app_without_the_setting_sees_nothing_of_the_vault() {
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::NotOffered);
     assert!(!a.has_vault());
     let door = DoorSecret::keychain(&[1; 32]);
-    assert!(matches!(Client::open_door(transport.as_ref(), &door), Err(Error::NoSuchAccount)));
+    assert!(matches!(Client::open_door(transport.as_ref(), &scope(&zk), &door), Err(Error::NoSuchAccount)));
     // Restoring on the account key goes on as before.
     let again = register(transport, "ERINERIN", Some(a.account_secret()), &zk);
     assert_eq!(again.user_id(), a.user_id());
@@ -462,7 +484,7 @@ fn an_account_from_before_migrates_and_comes_back_through_each_door() {
     minutes_later(&mut b, 2);
     text(&mut b, "from e");
     // A wrong secret opens nothing, and says nothing more than "no such account".
-    let wrong = Client::open_door(transport.as_ref(), &DoorSecret::passkey(&[43; 32]));
+    let wrong = Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::passkey(&[43; 32]));
     assert!(matches!(wrong, Err(Error::NoSuchAccount)));
     // A new recovery key replaces the old one's door, under a new vault key.
     let key = e.vault_key_for_tests().unwrap();
@@ -470,11 +492,11 @@ fn an_account_from_before_migrates_and_comes_back_through_each_door() {
     e.set_recovery_key_door(&new_recovery).unwrap();
     assert_ne!(e.vault_key_for_tests().unwrap(), key);
     assert!(matches!(
-        Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)),
+        Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&pool)),
         Err(Error::NoSuchAccount)
     ));
     let new_pool = oyip::seal::backup::parse_recovery_key(&new_recovery).unwrap();
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&new_pool)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&new_pool)).is_ok());
 }
 
 /// A sibling from before the vault gets the key once it offers its mailbox; a device a signed-in one lets in
@@ -509,6 +531,7 @@ fn siblings_join_the_vault_and_a_device_taken_out_never_sees_the_new_key() {
         admit,
         None,
         Push::none(),
+        scope(&zk),
     )
     .unwrap();
     // The token is spent: the same token lets nobody else in.
@@ -521,6 +544,7 @@ fn siblings_join_the_vault_and_a_device_taken_out_never_sees_the_new_key() {
         admit,
         None,
         Push::none(),
+        scope(&zk),
     );
     assert!(matches!(again, Err(Error::Refused(403))), "{:?}", again.err());
     a.vault_sync().unwrap();
@@ -615,7 +639,17 @@ fn an_admit_token_outlives_the_device_limit() {
     assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     let admitted = |a: &mut Client, store: Arc<Memory<Demo>>, admit: [u8; 32]| {
         let secret = a.account_secret();
-        Client::register_admitted(transport.clone(), store, [8; 32], "DORADORA", secret, admit, None, Push::none())
+        Client::register_admitted(
+            transport.clone(),
+            store,
+            [8; 32],
+            "DORADORA",
+            secret,
+            admit,
+            None,
+            Push::none(),
+            scope(&zk),
+        )
     };
     for _ in 1..oyip::net::limits::MAX_DEVICES {
         let admit = a.admit_device().unwrap();
@@ -671,7 +705,7 @@ fn the_dry_run_keeps_the_old_path() {
     assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
     // A keychain door renewed before the first was saved: the first is not handed out again (it opens nothing).
     let renewed = a.renew_keychain_door().unwrap();
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::keychain(&renewed)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&renewed)).is_ok());
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
     let (locator, door) = (oyip::seal::backup::locator(&code), oyip::seal::backup::Door::Code(&code));
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some(), "kept");
@@ -865,7 +899,7 @@ fn a_migration_cut_off_after_the_write_is_taken_up_at_the_next_start() {
     assert!(!a.has_vault(), "vault_sync leaves the migration to migrate_to_vault");
     let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("not taken up") };
     assert!(a.has_vault());
-    let opened = Client::open_door(transport.as_ref(), &DoorSecret::keychain(&keychain)).unwrap();
+    let opened = Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&keychain)).unwrap();
     assert_eq!(opened.account_secret(), a.account_secret());
     assert_eq!(vault_at_hub(&mut a).vault.serial, 1, "the vault of the first write, not a new one");
     assert!(a.hub_password_for_tests().is_some());
@@ -964,8 +998,11 @@ fn a_device_linked_by_ml_kem_takes_its_place_in_the_vault() {
     let linked = oy_client::link::wait(transport.as_ref(), &request, 5).unwrap().expect("the bundle");
     assert!(linked.vault_key.is_some() && linked.admit.is_some());
     let store = Arc::new(Memory::<Demo>::default());
-    let mut b =
-        ready(Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none()).unwrap(), &zk);
+    let mut b = ready(
+        Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none(), Some(scope(&zk)))
+            .unwrap(),
+        &zk,
+    );
     assert_eq!(b.user_id(), a.user_id());
     assert!(b.has_vault());
     a.vault_sync().unwrap();
@@ -1007,7 +1044,7 @@ fn the_backup_of_before_goes_with_the_migration() {
     assert_eq!(put.status, 409);
     // The recovery key's door opens the vault instead.
     let pool = oyip::seal::backup::parse_recovery_key(&code.to_string()).unwrap();
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&pool)).is_ok());
 }
 
 /// Without the vault a link stays v1 (the hub ignores the ML-KEM key the new device sends along) and works as before.
@@ -1051,8 +1088,8 @@ fn several_passkeys_each_its_own_door_one_removed() {
     assert_ne!(id1, id2);
     assert_eq!(a.vault_key_for_tests().unwrap(), key_before, "adding passkeys keeps the vault key");
     assert_eq!(a.vault_doors().iter().filter(|d| d.kind == wire::DOOR_PASSKEY).count(), 2);
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf1)).is_ok());
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf2)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::passkey(&prf1)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::passkey(&prf2)).is_ok());
 
     // The same passkey again does not add a third door; it updates its note and keeps when it was made.
     let made1 = a.vault_doors().iter().find(|d| d.id == id1).unwrap().created_ms;
@@ -1077,14 +1114,17 @@ fn several_passkeys_each_its_own_door_one_removed() {
     assert_ne!(a.vault_key_for_tests().unwrap(), key_before, "removing draws a new vault key");
     assert_eq!(a.vault_doors().iter().filter(|d| d.kind == wire::DOOR_PASSKEY).count(), 1);
     assert!(!a.passkey_notes().contains_key(&oy_client::state::hex(&id1)), "removed note is gone");
-    assert!(matches!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf1)), Err(Error::NoSuchAccount)));
+    assert!(matches!(
+        Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::passkey(&prf1)),
+        Err(Error::NoSuchAccount)
+    ));
     let state = vault_at_hub(&mut a);
     assert!(
         seal::open_vault(&key_before, &state.user_id, &state.vault).is_err(),
         "the old key opens the current vault"
     );
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::passkey(&prf2)).is_ok());
-    assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::passkey(&prf2)).is_ok());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&pool)).is_ok());
     assert_eq!(a.backup_status(false), BackupStatus::Safe);
     // A later write (a rename) keeps the new key: what the removed passkey could open stays the old vault.
     a.rename_passkey_door(&id2, "Spare").unwrap();
@@ -1099,4 +1139,79 @@ fn several_passkeys_each_its_own_door_one_removed() {
     assert!(matches!(a.add_passkey_door(&[250; 32], &[], ""), Err(Error::Protocol("passkeys"))));
     // The same passkey again at the cap only updates its note.
     a.add_passkey_door(&prf2, b"cred-2", "Spare again").unwrap();
+}
+
+/// A test network's vaults reset (`oy vault reset`, only for an app with `vault_reset`): each account's vault is made
+/// again by its devices with the same identity, so a contact's pin of it holds; the recovery key and the new keychain
+/// door open it, and a sibling comes in again.
+#[test]
+fn a_reset_vault_is_made_again_with_the_same_identity() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut b = register(transport.clone(), "RHEARHEA", None, &zk);
+    let mut a = register(transport.clone(), "RESETRESET", None, &zk);
+    let mut sibling = register(transport.clone(), "RESETRESET", Some(a.account_secret()), &zk);
+    let recovery = oy_client::backup::new_recovery_key().to_string();
+    assert!(matches!(a.migrate_to_vault(Some(&recovery)).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    assert_eq!(sibling.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    sibling.vault_sync().unwrap();
+    assert!(sibling.has_vault());
+    // The contact pins a's identity and its roster's serial.
+    b.send(a.user_id(), Demo::Text("before".into())).unwrap();
+    text(&mut a, "before");
+    let before = vault_at_hub(&mut a);
+    let identity = seal::verify_binding(&before.identity).unwrap().identity_key;
+
+    assert!(reset("solo").is_err(), "an app without vault_reset keeps its vaults");
+    assert!(reset("demo").unwrap().starts_with("1 vaults of demo deleted"));
+    // The next sync finds none at the hub; the next start makes it again and hands out the new keychain door. Its
+    // devices are the last roster's: one the hub adds to the lookup now is not taken in.
+    a.vault_sync().unwrap();
+    assert!(!a.has_vault());
+    let devices: Rewrite = Box::new(|devices| devices.push(oyip::net::api::Device { key: [0xF0; 32], id: 99 }));
+    let added = Arc::new(Lying { inner: transport.clone(), user: hex_user(a.user_id()), devices, pending: vec![] });
+    let mut fooled = ready(Client::restore(added, &a.saved()).unwrap(), &zk);
+    let Migrated::Made { keychain } = fooled.migrate_to_vault(None).unwrap() else { panic!("made again") };
+    fooled.keychain_door_saved().unwrap();
+    let mut a = ready(Client::restore(transport.clone(), &fooled.saved()).unwrap(), &zk);
+    let after = vault_at_hub(&mut a);
+    let binding = seal::verify_binding_in(&after.identity, "test.example", "demo").unwrap();
+    assert_eq!(binding.identity_key, identity, "the same identity");
+    assert!(after.vault.serial > before.vault.serial, "above the serial contacts saw");
+    let roster = seal::verify_roster(identity.as_slice(), &after.roster).unwrap();
+    let keys: Vec<_> = roster.devices.iter().map(|d| d.device_key).collect();
+    assert_eq!(keys.len(), 2, "a and its sibling, not the hub's device: {keys:?}");
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&keychain)).is_ok());
+    let elsewhere = VaultScope::new("other.example", "demo").unwrap();
+    assert!(matches!(
+        Client::open_door(transport.as_ref(), &elsewhere, &DoorSecret::keychain(&keychain)),
+        Err(Error::Protocol(_))
+    ));
+    let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::recovery_key(&pool)).is_ok());
+    // The sibling finds itself listed without a mailbox: it offers one and is let in again.
+    sibling.vault_sync().unwrap();
+    assert!(!sibling.has_vault());
+    a.vault_sync().unwrap();
+    sibling.vault_sync().unwrap();
+    assert_eq!(sibling.vault_key_for_tests(), a.vault_key_for_tests());
+    // The contact looks a up again: the same identity, a newer roster.
+    minutes_later(&mut b, 2);
+    b.send(a.user_id(), Demo::Text("after".into())).unwrap();
+    text(&mut a, "after");
+}
+
+/// The hub takes a binding only for the app the account is of: one made for another app is refused.
+#[test]
+fn a_binding_for_another_app_is_refused() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let mut a = register(ohttp(&url, "demo"), "OTTOOTTO", None, &zk);
+    a.set_vault_scope(VaultScope::new("test.example", "solo").unwrap());
+    assert!(matches!(a.migrate_to_vault(None), Err(Error::Refused(400))));
+    a.set_vault_scope(scope(&zk));
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
 }

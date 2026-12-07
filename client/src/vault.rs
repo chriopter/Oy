@@ -68,6 +68,30 @@ mod pin_b64 {
     }
 }
 
+/// The network and the app an account identity is bound to (spec 2.6): the app pins both, as it pins the hub's keys,
+/// `network` its name for the network (a domain, say: the same for all of the network's apps, another for a test
+/// network) and `app` its name there (`[apps.NAME]`). A binding made here names them; one another names is none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultScope {
+    pub network: String,
+    pub app: String,
+}
+
+impl VaultScope {
+    /// The scope, its names checked (`seal::vault::scope_name_valid`: `a-z`, `0-9`, `.`, `-`, at most 63 bytes).
+    pub fn new(network: &str, app: &str) -> Result<VaultScope> {
+        match seal::scope_name_valid(network) && seal::scope_name_valid(app) {
+            true => Ok(VaultScope { network: network.to_owned(), app: app.to_owned() }),
+            false => Err(Error::Protocol("vault scope")),
+        }
+    }
+
+    /// A bound identity checked for this network and app (`seal::vault::verify_binding_in`).
+    pub(crate) fn binding(&self, bound: &wire::BoundIdentity) -> Result<seal::Binding> {
+        seal::verify_binding_in(bound, &self.network, &self.app).map_err(vault_error)
+    }
+}
+
 /// The account identity (ML-DSA-87, FIPS 204) from its seed: it signs the roster and the binding.
 pub struct Identity(SigningKey<MlDsa87>);
 
@@ -106,6 +130,8 @@ pub enum BackupStatus {
 pub struct Opened {
     pub user_id: UserId,
     pub username: String,
+    /// The network and app it was checked for (`open_door`): the registration through the door goes by it.
+    pub(crate) scope: VaultScope,
     pub(crate) key: [u8; 32],
     pub(crate) serial: u64,
     pub(crate) contents: Contents,
@@ -199,6 +225,18 @@ impl<C: AppContent> Client<C> {
         })
     }
 
+    /// Pins the network and app an account identity is bound to (`VaultScope`), as the app does at each start with the
+    /// hub's keys. Without it there is no vault here: no migration, no door opened, no identity of a contact or of
+    /// this account taken (each is refused as `Protocol("vault scope")`).
+    pub fn set_vault_scope(&mut self, scope: VaultScope) {
+        self.vault_scope = Some(scope);
+    }
+
+    /// The pinned scope (`set_vault_scope`).
+    pub(crate) fn scope(&self) -> Result<&VaultScope> {
+        self.vault_scope.as_ref().ok_or(Error::Protocol("vault scope"))
+    }
+
     /// The hub's mode (`vault_mode`): the old path off, or the dry run. Saved; the app sets it at each start. Once off
     /// it stays off here (day X is one way): a later "dry run" (an older answer, a hub rolled back) changes nothing,
     /// so the storage is never sealed under the account key again.
@@ -260,7 +298,12 @@ impl<C: AppContent> Client<C> {
         if self.state.vault.is_none() && self.state.vault_migrating.is_some() {
             return Ok(());
         }
-        let Some(Some(state)) = self.vault_get()? else { return Ok(()) };
+        let state = match self.vault_get()? {
+            Some(Some(state)) => state,
+            // None for an account whose vault this device holds: the operator's reset of a test network.
+            Some(None) if write && self.state.vault.is_some() => return self.remake_vault(),
+            _ => return Ok(()),
+        };
         let roster = self.check_state(&state)?;
         let user = user_bytes(&self.state.user_id)?;
         let me = self.state.device_key;
@@ -282,6 +325,13 @@ impl<C: AppContent> Client<C> {
             }
         } else if self.state.vault.is_none() {
             // Not in yet: the mailbox offered again (a newer hub may have dropped it), for a vault holder.
+            return self.offer_mailbox();
+        } else if roster.devices.iter().any(|d| d.device_key == me && d.mailbox == [0; 32]) {
+            // The vault made again by a sibling (`remake_vault`, after a reset) with the same identity: it lists this
+            // device without a mailbox, as a first roster lists the siblings. The vault held here is gone by; this
+            // device waits for the new one like a sibling at the migration.
+            self.state.vault = None;
+            self.persist()?;
             return self.offer_mailbox();
         }
         // Within a storage read only read: a vault write may begin with a storage read (a new key), which would ask
@@ -539,8 +589,9 @@ impl<C: AppContent> Client<C> {
     // ---- a new device ----
 
     /// Opens the vault behind a door (spec 2.6): the account, its username and the vault, checked against the bound
-    /// identity and its roster. `NoSuchAccount`: no such door, or the token does not open it.
-    pub fn open_door(transport: &dyn Transport, door: &DoorSecret) -> Result<Opened> {
+    /// identity (for `scope`, the app's network and app) and its roster. `NoSuchAccount`: no such door, or the token
+    /// does not open it.
+    pub fn open_door(transport: &dyn Transport, scope: &VaultScope, door: &DoorSecret) -> Result<Opened> {
         let token = door.token();
         let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*token))];
         let response = transport.request("GET", &wire::door_path(&door.id()), &headers, &[]).map_err(Error::Network)?;
@@ -550,7 +601,7 @@ impl<C: AppContent> Client<C> {
         };
         let open: wire::DoorOpen = decode(&response.body)?;
         let state = &open.state;
-        let binding = seal::verify_binding(&state.identity).map_err(vault_error)?;
+        let binding = scope.binding(&state.identity)?;
         let roster = seal::verify_roster(binding.identity_key.as_slice(), &state.roster).map_err(vault_error)?;
         if binding.user_id != state.user_id
             || roster.user_id != state.user_id
@@ -581,6 +632,7 @@ impl<C: AppContent> Client<C> {
         Ok(Opened {
             user_id: state.user_id,
             username: String::from_utf8_lossy(open.username.as_slice()).into_owned(),
+            scope: scope.clone(),
             key: *key,
             serial: state.vault.serial,
             contents,
@@ -602,6 +654,7 @@ impl<C: AppContent> Client<C> {
     ) -> Result<Client<C>> {
         let secret = opened.account_secret();
         let mut client = Client::registering(transport, &opened.username, Some(secret), None, name, push, None)?;
+        client.set_vault_scope(opened.scope.clone());
         let password: [u8; 32] = identity::random();
         let token = door.token();
         let pending = client.state.registering.as_mut().expect("registering");
@@ -624,7 +677,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Registers this device with an admit token from a signed-in device of the account (linking, spec 2.5, 2.6),
-    /// and offers its mailbox for that device to let it into the vault.
+    /// and offers its mailbox for that device to let it into the vault (`scope`, the app's: `set_vault_scope`).
     #[allow(clippy::too_many_arguments)]
     pub fn register_admitted(
         transport: Arc<dyn Transport>,
@@ -635,8 +688,10 @@ impl<C: AppContent> Client<C> {
         admit: [u8; 32],
         name: Option<String>,
         push: Push,
+        scope: VaultScope,
     ) -> Result<Client<C>> {
         let mut client = Client::registering(transport, username, Some(account_secret), None, name, push, None)?;
+        client.set_vault_scope(scope);
         let password: [u8; 32] = identity::random();
         let pending = client.state.registering.as_mut().expect("registering");
         pending.vault_headers = vec![
@@ -653,7 +708,8 @@ impl<C: AppContent> Client<C> {
 
     /// Registers a device linked by v2 (spec 2.5): with the bundle's account secret, and for an account with a vault
     /// its admit token and a new hub password; the link key stays as this device's mailbox. Once in, it opens the
-    /// vault with the bundle's vault key and takes its place in it under a new vault key, by itself.
+    /// vault with the bundle's vault key and takes its place in it under a new vault key, by itself. `scope`: the app's
+    /// (`set_vault_scope`); none, a bundle with a vault key is refused (`Protocol("vault scope")`).
     pub fn register_linked(
         transport: Arc<dyn Transport>,
         store: Arc<dyn Store<C>>,
@@ -661,6 +717,7 @@ impl<C: AppContent> Client<C> {
         linked: &crate::link::Linked,
         name: Option<String>,
         push: Push,
+        scope: Option<VaultScope>,
     ) -> Result<Client<C>> {
         let mut client = Client::registering(
             transport,
@@ -671,6 +728,7 @@ impl<C: AppContent> Client<C> {
             push,
             None,
         )?;
+        client.vault_scope = scope;
         client.state.mailbox_seed = linked.mailbox_seed.map(|seed| seed.to_vec());
         if let Some(admit) = linked.admit {
             client.state.admit_hash = Some(sha256(&admit));
@@ -782,7 +840,7 @@ impl<C: AppContent> Client<C> {
                 false => Ok(()),
             };
         };
-        let binding = seal::verify_binding(&proof.identity).map_err(vault_error)?;
+        let binding = self.scope()?.binding(&proof.identity)?;
         if binding.user_id != found.user_id || binding.account_key != found.account_key {
             return Err(Error::Protocol("identity of another account"));
         }
@@ -821,7 +879,7 @@ impl<C: AppContent> Client<C> {
     /// the vault's serial and not older than this device saw. The roster.
     pub(crate) fn check_state(&mut self, state: &VaultState) -> Result<Roster> {
         let user = user_bytes(&self.state.user_id)?;
-        let binding = seal::verify_binding(&state.identity).map_err(vault_error)?;
+        let binding = self.scope()?.binding(&state.identity)?;
         if binding.user_id != user || state.user_id != user || binding.account_key != self.my_account_key() {
             return Err(Error::Protocol("vault"));
         }
@@ -1191,8 +1249,12 @@ mod tests {
         state.user_id = hex(&[1; 16]);
         state.account_secret = [1; 32];
         let records = Records::new(&Default::default(), &state.account_secret, 100).unwrap();
-        Client::with(Arc::new(NoNetwork), records, state)
+        let mut c = Client::with(Arc::new(NoNetwork), records, state);
+        c.set_vault_scope(VaultScope::new(NETWORK, "yo").unwrap());
+        c
     }
+
+    const NETWORK: &str = "test.example";
 
     /// A waiting mailbox gets the vault key only as this account's key offered it for the vault of now: a sibling the
     /// roster lists without a mailbox; a device it does not list, in the dry run, or once enforced only with the hash of
@@ -1273,10 +1335,23 @@ mod tests {
     }
 
     fn proof(user: UserId, secret: &[u8; 32], seed: u8, serial: u64, devices: &[Key]) -> api::IdentityProof {
+        proof_in(NETWORK, user, secret, seed, serial, devices)
+    }
+
+    fn proof_in(
+        network: &str,
+        user: UserId,
+        secret: &[u8; 32],
+        seed: u8,
+        serial: u64,
+        devices: &[Key],
+    ) -> api::IdentityProof {
         let identity = Identity::from_seed(&[seed; 32]);
         let account = identity::account_pair(secret).unwrap();
         let binding = encode(&seal::Binding {
-            format: seal::FORMAT,
+            format: seal::BINDING_FORMAT,
+            network: network.as_bytes().to_vec().into(),
+            app: b"yo".to_vec().into(),
             user_id: user,
             account_key: identity::account_key(&account),
             identity_key: identity.public().into(),
@@ -1324,6 +1399,19 @@ mod tests {
         assert!(matches!(c.check_identity(&found(them, &secret), None), Err(Error::Protocol("identity withheld"))));
         let other = proof([3; 16], &[3; 32], 7, 1, &[]);
         assert!(c.check_identity(&found(them, &secret), Some(&other)).is_err(), "bound to another account");
+        // An identity bound on another network is none here; without a scope pinned, none is taken.
+        let (stranger, secret3) = ([4; 16], [4; 32]);
+        let elsewhere = proof_in("dev.example", stranger, &secret3, 8, 1, &[]);
+        assert!(matches!(c.check_identity(&found(stranger, &secret3), Some(&elsewhere)), Err(Error::Protocol(_))));
+        assert!(!c.state.identities.contains_key(&hex(&stranger)), "nothing pinned");
+        c.vault_scope = None;
+        let here = proof(stranger, &secret3, 8, 1, &[]);
+        assert!(matches!(
+            c.check_identity(&found(stranger, &secret3), Some(&here)),
+            Err(Error::Protocol("vault scope"))
+        ));
+        c.set_vault_scope(VaultScope::new(NETWORK, "yo").unwrap());
+        assert!(VaultScope::new("Hub", "yo").is_err() && VaultScope::new(NETWORK, "").is_err());
         assert!(c.vouched(&hex(&[1; 16]), &[9; 32]), "this account's own, before the vault: the account key's");
         // Once enforced, this account's own are the devices its signed roster lists: not one the hub adds.
         let contents = Contents::default();
