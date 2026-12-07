@@ -37,8 +37,9 @@ pub const FORMAT: u8 = 1;
 pub const BINDING_FORMAT: u8 = 2;
 /// The longest network or app name a binding carries.
 pub const MAX_SCOPE_LEN: usize = 63;
-/// The format of `Roster`: 2 names each device's number; one of format 1 (no numbers) is read no more.
-pub const ROSTER_FORMAT: u8 = 2;
+/// The format of `Roster`: 3 commits to the vault key and the vault, binds each door to the identity and chains to the
+/// roster before (issue #20, K2/K3a); one of format 2 or 1 is read no more (a test network makes its vaults again).
+pub const ROSTER_FORMAT: u8 = 3;
 
 const MAILBOX_LABEL: &[u8] = b"yo mailbox v1";
 const VAULT_LABEL: &[u8] = b"yo vault v1";
@@ -98,7 +99,7 @@ impl DoorSecret {
     }
 
     /// The door's binding to its account (issue #20, K3a): HKDF(HKDF(secret, "yo door v1 binding KIND"),
-    /// "yo door binding v1" ‖ user id ‖ SHA-256(identity key)), noted in the vault beside the door. Only who holds the
+    /// "yo door binding v1" ‖ user id ‖ SHA-256(identity key)), in the signed roster beside the door. Only who holds the
     /// door's secret makes it: a vault a hub makes up for this door under an identity of its own cannot carry it.
     pub fn binding(&self, user: &UserId, identity_key: &[u8]) -> [u8; 32] {
         let key = self.derive::<32>("binding");
@@ -300,10 +301,6 @@ pub struct DoorNote {
     /// the vault on another device.
     #[serde(default)]
     pub confirmed: bool,
-    /// `DoorSecret::binding` for this account's user id and identity, made when the door was: a device opening the
-    /// vault through the door takes it only with this (issue #20, K3a).
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "b64_option")]
-    pub binding: Option<Vec<u8>>,
 }
 
 /// A passkey door's own note in the vault: its name and WebAuthn credential id (for `excludeCredentials`).
@@ -356,23 +353,44 @@ pub struct RosterDevice {
     pub mailbox: [u8; 32],
 }
 
-/// A door of the account: its kind, id and the SHA-256 of its mailbox key.
+/// A door of the account: its kind, id, the SHA-256 of its mailbox key, and its binding to this account's user id and
+/// identity (`DoorSecret::binding`), which only the door's secret makes: a device opening the vault through the door
+/// takes it only with that (issue #20, K3a). Carried over unchanged by every write (the identity never changes).
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct RosterDoor {
     pub kind: u8,
     pub id: [u8; DOOR_ID_LEN],
     pub mailbox: [u8; 32],
+    pub binding: [u8; 32],
 }
 
-/// Which devices and doors the account has (spec 2.6), signed by the account identity. `serial` is the vault's:
-/// devices keep the highest they saw and refuse an older one.
+/// The one truth of the account (spec 2.6), signed by its identity: which devices and doors it has, which vault key
+/// and which vault are its now, and which roster this one follows. `serial` is the vault's: devices keep the highest
+/// they saw and refuse an older one. A device takes a vault key (from its mailbox or a door's) and a vault only as the
+/// roster commits to them (issue #20, K2): a hub can seal a key of its own to a mailbox, never sign for it.
+/// Self-contained for a transparency log (#9): user, identity, serial, the chain, the commitments.
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct Roster {
     pub format: u8,
     pub user_id: UserId,
     pub serial: u64,
+    /// SHA-256 of the identity's public key, the one that signs this roster.
+    pub identity: [u8; 32],
+    /// SHA-256 of the roster before (its encoded bytes, as signed); zeros for a first one (or one made again).
+    pub previous: [u8; 32],
+    /// `vault_commit` of the vault key.
+    pub vault_commit: [u8; 32],
+    /// SHA-256 of the vault's ciphertext (`Vault::data`).
+    pub vault_hash: [u8; 32],
     pub devices: Vec<RosterDevice>,
     pub doors: Vec<RosterDoor>,
+}
+
+/// The vault key's commitment in the roster: HKDF(vault key, "yo vault commit v1").
+pub fn vault_commit(vault_key: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0; 32];
+    hkdf(vault_key, b"yo vault commit v1", &mut out);
+    out
 }
 
 /// The account identity bound to the libsignal account key, for one network and one app: `network` the name the
@@ -498,8 +516,12 @@ pub fn verify_offered_mailbox(
 
 /// A signed roster checked against the identity key: the roster.
 pub fn verify_roster(identity_key: &[u8], signed: &wire::SignedRoster) -> Result<Roster, Error> {
+    // A roster of an older format first: its fields differ, so the format byte decides before anything else.
+    if signed.roster.as_slice().first() != Some(&ROSTER_FORMAT) {
+        return Err(Error::Unsupported);
+    }
     let roster: Roster = crate::decode(signed.roster.as_slice())?;
-    if roster.format != ROSTER_FORMAT {
+    if roster.format != ROSTER_FORMAT || roster.identity != sha256(identity_key) {
         return Err(Error::Unsupported);
     }
     match identity_verify(identity_key, &roster_to_be_signed(signed.roster.as_slice()), signed.signature.as_slice()) {
@@ -759,11 +781,20 @@ mod tests {
             format: ROSTER_FORMAT,
             user_id: USER,
             serial: 1,
+            identity: [0; 32],
+            previous: [0; 32],
+            vault_commit: [0; 32],
+            vault_hash: [0; 32],
             devices: vec![
                 RosterDevice { device_key: [2; 32], slot: 1, mailbox: sha256(&device.public()) },
                 RosterDevice { device_key: [3; 32], slot: 2, mailbox: [0; 32] },
             ],
-            doors: vec![RosterDoor { kind: wire::DOOR_KEYCHAIN, id: [1; 16], mailbox: sha256(&door.public()) }],
+            doors: vec![RosterDoor {
+                kind: wire::DOOR_KEYCHAIN,
+                id: [1; 16],
+                mailbox: sha256(&door.public()),
+                binding: [0; 32],
+            }],
         };
         assert!(mailboxes_match(&roster, &boxes));
         assert!(!mailboxes_match(&roster, &boxes[..1]), "a device's mailbox missing");
