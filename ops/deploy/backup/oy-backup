@@ -11,7 +11,8 @@
 #      $OY_BACKUP_REMOTE/<node id>/, then retention there: every backup of the last OY_BACKUP_KEEP_HOURS hours, the last
 #      of each day for OY_BACKUP_KEEP_DAYS days, nothing older. This node's directory only.
 #   4. off site too, beside 3 (OY_BACKUP_OFFSITE, an rclone remote path), from the mesh's leader only (the others
-#      skip): the synced state alone (app.db and etc, no photos, no envelopes) under synced/, with the retention of 3
+#      skip): the synced state alone (app.db without one-time prekeys, and etc; no photos, no envelopes) under synced/,
+#      with the retention of 3
 #      over the mesh's archives (unless OY_BACKUP_OFFSITE_DELETE=0).
 # Before anything, the free space beside the spool is checked against the last backup's size (OY_BACKUP_MIN_FREE_MB
 # on top, default 2048): a full disk would stop the node, a missed backup does not.
@@ -177,8 +178,9 @@ fi
 
 # Off site (OY_BACKUP_OFFSITE, an rclone remote path), beside the copy above: the mesh's synced state only, for a
 # disaster (every node gone). One archive per run of the node that leads the mesh at that moment, the others skip:
-#   OFFSITE/synced/oy-synced-<UTC time>-<node>.tar.zst.age  the snapshot's app.db (the synced tables: accounts, keys,
-#       devices, names, groups, vaults, the services' state), its manifest and marker, and the etc (the keys a new
+#   OFFSITE/synced/oy-synced-<UTC time>-<node>.tar.zst.age  `oy backup synced`: the snapshot's app.db (the synced
+#       tables: accounts, keys, devices, names, groups, vaults, the services' state) without the one-time prekeys (the
+#       apps refill them; signed and last-resort prekeys stay), its manifest and marker, and the etc (the keys a new
 #       node needs); no photos, no waiting envelopes, no node-local data (stray.db, local.db): a restore from it is
 #       a new mesh with every account and none of the Yos in flight.
 # Names sort by time whichever node wrote them; a leader change may write two in one hour (harmless). Retention as
@@ -197,8 +199,10 @@ if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
   offsite_why="the upload failed"
   if [ "$role" = "leader" ]; then
     offname="oy-synced-$stamp-$node.tar.zst.age"
-    tar -C "$work" -cf - snapshot/app.db snapshot/manifest.json snapshot/restored-from-backup etc \
-      | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/$offname"
+    install -d -m 0700 ${OY_USER:+-o "$OY_USER"} "$work/synced"
+    as_node "$OY_BIN" backup synced "$work/snapshot" "$work/synced/snapshot" > "$work/synced.json"
+    tar -cf - -C "$work/synced" snapshot -C "$work" etc | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/$offname"
+    rm -rf "$work/synced/snapshot"
     offsize=$(stat -c %s "$work/$offname")
     upload "$work/$offname" "$off" "$offname"
     if [ "$offsite_delete" != "0" ]; then
@@ -208,8 +212,8 @@ if [ -n "${OY_BACKUP_OFFSITE:-}" ]; then
     # This node's last upload, kept beside last.json: a node that leads no more still says when it last uploaded.
     printf '{"name":"%s","at":"%s"}\n' "$offname" "$stamp" > "$SPOOL/offsite-last.json.new"
     mv "$SPOOL/offsite-last.json.new" "$SPOOL/offsite-last.json"
-    offsite_json=$(printf '{"remote":"%s","name":"%s","bytes":%s,"role":"leader","last_upload":%s}' \
-      "$off" "$offname" "$offsize" "$(cat "$SPOOL/offsite-last.json")")
+    offsite_json=$(printf '{"remote":"%s","name":"%s","bytes":%s,"role":"leader","synced":%s,"last_upload":%s}' \
+      "$off" "$offname" "$offsize" "$(cat "$work/synced.json")" "$(cat "$SPOOL/offsite-last.json")")
     offsite_result=ok
   else
     echo "oy-backup: off site skipped: this node is a $role (the leader uploads)"

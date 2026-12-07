@@ -804,7 +804,8 @@ async fn main() {
         return or_exit(oy_hub::migration::migrate(source, node.as_ref(), &blobs).map_err(|e| e.to_string()));
     }
     if args.first().is_some_and(|s| s == "backup") {
-        const USAGE: &str = "usage: oy backup snapshot DIR | oy backup export SNAPSHOT_DIR OUT_DIR";
+        const USAGE: &str =
+            "usage: oy backup snapshot DIR | oy backup synced SNAPSHOT_DIR OUT_DIR | oy backup export SNAPSHOT_DIR OUT_DIR";
         let result = match args.iter().map(String::as_str).collect::<Vec<_>>()[1..] {
             ["snapshot", out] => {
                 let node = var("MURMUR_CONFIG")
@@ -816,6 +817,9 @@ async fn main() {
                 })
                 .and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string()))
             }
+            ["synced", snapshot, out] => oy_hub::backup::synced_only(snapshot.as_ref(), out.as_ref())
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string())),
             ["export", snapshot, out] => oy_hub::backup::export(snapshot.as_ref(), out.as_ref())
                 .map_err(|e| e.to_string())
                 .and_then(|s| serde_json::to_string(&s).map_err(|e| e.to_string())),

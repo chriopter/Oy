@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Restore a real backup into a fresh local mesh and check it.
 
-Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [--synced-only] [--keep]
+Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [--synced-only [--client OY_CLIENT]]
+                      [--keep]
   Decrypts BACKUP.tar.zst.age into WORKDIR (0700; refused if non-empty), exports the snapshot, migrates it into a new
   first node ("hub-1") on 127.0.0.1 with a throwaway operator key, checks the migrated app.db against the snapshot
   (every restored table, row by row, every column; device activity aside),
@@ -9,9 +10,13 @@ Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [-
   nodes, and compares every joined node's app.db with hub-1 row by row on every restored table.
   Uses only the backup's key files — never oy.env, hub.toml, or push/admin/peer credentials: a test node sends no push
   and talks to no other server.
-  The off-site copy (oy-synced-*.tar.zst.age: the synced state alone, no stray.db, local.db or photos) restores the
-  same way; --synced-only makes one of a whole backup (those removed after the unpack) and checks that the new mesh
-  has every synced row and no envelope.
+  The off-site copy (oy-synced-*.tar.zst.age: `oy backup synced`, the synced state without the one-time prekeys; no
+  stray.db, local.db or photos) restores the same way; --synced-only makes one of a whole backup with `oy backup
+  synced` and checks that the new mesh has every synced row (each device its signed and last-resort prekeys) and no
+  envelope. With --client (oy-client, the reference app on libsignal): two test accounts on the restored mesh talk,
+  its synced state goes through `oy backup synced` into one more new node, and there a brand-new account starts a
+  session with one of them from its signed and last-resort prekeys alone (PQXDH, read by that account's client), the
+  old session goes on, and the client refills its one-time prekeys at its next sync.
   Always stops the nodes and deletes WORKDIR unless --keep. Run with python3 -I.
   Prints one line per check and a JSON summary at the end; exit 1 on the first failure."""
 
@@ -217,6 +222,7 @@ def main():
     ap.add_argument("--nodes", type=int, default=2, help="Number of local nodes in the test mesh (default 2)")
     ap.add_argument("--synced-only", action="store_true",
                     help="Restore the synced state only, as the off-site copy has it (stray.db, local.db, photos removed)")
+    ap.add_argument("--client", help="oy-client: the session and refill proof after a synced-only restore")
     ap.add_argument("--keep", action="store_true", help="Keep WORKDIR after the run (holds decrypted data and keys)")
     args = ap.parse_args()
 
@@ -250,6 +256,50 @@ def main():
     procs, logs = [], []
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
 
+    if args.client and not args.synced_only:
+        print("FAILED: --client goes with --synced-only", flush=True)
+        sys.exit(1)
+    client_bin = Path(args.client).resolve() if args.client else None
+    if client_bin and not client_bin.is_file():
+        print(f"FAILED: oy-client not found: {client_bin}", flush=True)
+        sys.exit(1)
+
+    def app_config(d):
+        """--client: the reference client's app alone (demo: a throwaway trust root, its certificate and zk params);
+        a network has one trust root, which the backup's app's is not here. The restored accounts stay as they are."""
+        if not client_bin:
+            return
+        demo = workdir / "demo"
+        if not demo.is_dir():
+            demo.mkdir()
+            run([oy_bin, "trust-root", "new", "root.key"], env={"PATH": PATH}, cwd=demo)
+            run([oy_bin, "trust-root", "server", "root.key", "1", "server.cert"], env={"PATH": PATH}, cwd=demo)
+            run([oy_bin, "zk", "new", "zk.params"], env={"PATH": PATH}, cwd=demo)
+        files = lambda at: f'server_certificate = "{at / "server.cert"}"\nzk_params = "{at / "zk.params"}"\n'
+        (d / "oy.toml").write_text(f"[mail]\nenabled = true\n\n[apps.demo]\nlink = true\n{files(demo)}")
+
+    def client(account, hub, *words):
+        env = {"PATH": PATH, "XDG_DATA_HOME": str(workdir / "clients"), "OY_LOCAL": str(workdir / "no-local")}
+        r = run([client_bin, "--hub", hub, account, *words], env=env, ok=False)
+        try:
+            out = json.loads(r.stdout.strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError):
+            out = {}
+        if not out.get("ok"):
+            print(f"oy-client {account} {' '.join(words)}: {r.stdout.strip()} {r.stderr.strip()}"[-600:], flush=True)
+        return out
+
+    def texts(out):
+        return [e.get("content", {}).get("text") for e in out.get("events", []) if e.get("event") == "message"]
+
+    def device_prekeys(db, name):
+        """The kinds of prekeys of the demo account `name`'s device: {kind: count}."""
+        with closing(open_ro(db)) as con:
+            return dict(con.execute(
+                "SELECT p.kind, count(*) FROM account_prekey p JOIN account_device d ON d.id = p.device_id "
+                "JOIN account_name n ON n.user_id = d.user_id WHERE n.app = 'demo' AND ?1 IN (n.value, n.spelling) "
+                "GROUP BY p.kind", (name,)).fetchall())
+
     def start_node(d, etc, extra):
         http_port = port()
         env = {**node_env(etc), "MURMUR_CONFIG": str(d / "murmur.toml"),
@@ -279,10 +329,20 @@ def main():
         snap, etc = unpacked / "snapshot", unpacked / "etc"
         check(snap.is_dir() and (snap / "app.db").is_file() and etc.is_dir(),
               "backup contains snapshot/app.db and etc/")
-        if args.synced_only:  # as oy-backup sends it off site: app.db, its manifest and marker, the etc
-            for name in ("stray.db", "local.db"):
-                (snap / name).unlink(missing_ok=True)
-            shutil.rmtree(snap / "blobs", ignore_errors=True)
+        if args.synced_only:  # as oy-backup sends it off site: `oy backup synced`, the etc beside it
+            whole = snap
+            snap = unpacked / "synced"
+            made = json.loads(run([oy_bin, "backup", "synced", whole, snap], env={"PATH": PATH}).stdout)
+            SUMMARY["synced"] = made
+            with closing(open_ro(whole / "app.db")) as w, closing(open_ro(snap / "app.db")) as o:
+                kinds = lambda con: dict(con.execute("SELECT kind, count(*) FROM account_prekey GROUP BY kind").fetchall())
+                before, after = kinds(w), kinds(o)
+                lacking = "SELECT count(*) FROM account_device d WHERE NOT EXISTS (SELECT 1 FROM account_prekey p " \
+                          "WHERE p.device_id = d.id AND p.kind = ?1)"
+                bare = [w.execute(lacking, (k,)).fetchone()[0] == o.execute(lacking, (k,)).fetchone()[0] for k in (0, 1)]
+            check(set(after) <= {0, 1} and all(after.get(k) == before.get(k) for k in (0, 1)) and all(bare),
+                  f"oy backup synced: {made['one_time_prekeys']} one-time prekeys out, signed and last resort kept "
+                  f"({after}), {made['bytes']} bytes")
         synced_only = not (snap / "stray.db").exists() and not (snap / "local.db").exists()
         SUMMARY["synced_only"] = synced_only
         if synced_only:
@@ -406,6 +466,64 @@ def main():
                         check(ok, f"{ident} {table} == hub-1: {detail}")
                     SUMMARY["nodes"].append({"id": ident, "role": s_i.get("role"), "lag": s_i.get("lag"),
                                              "counts": hub1_counts})
+
+        if client_bin:
+            step("9. the same restore on a node of its own: two test accounts, then its synced state off site")
+
+            def node_from(name, export):
+                d = workdir / "nodes" / name
+                d.mkdir(parents=True)
+                app_config(d)
+                murmur_toml(d / "murmur.toml", "hub-1", port(), pin, [])
+                run([oy_bin, "migrate", "--from", export / "yo-hub.sqlite"],
+                    env={**node_env(etc), "MURMUR_CONFIG": str(d / "murmur.toml")}, cwd=d)
+                return d
+
+            def serve(d):
+                p, url = start_node(d, etc, {})
+                ok = wait_http(url + "/", p, 120)
+                if not ok:
+                    print(log_tail(d), flush=True)
+                check(ok, f"{d.name} serves")
+                return url
+
+            seed = node_from("seed", export_dir)
+            url = serve(seed)
+            reg = {who: client(who, url, "register") for who in ("alice", "bob")}
+            check(all(r.get("ok") for r in reg.values()), f"alice and bob registered (app demo): {reg}")
+            alice = client("alice", url, "whoami").get("user")
+            check(bool(alice), f"alice's user id: {alice}")
+            check(client("bob", url, "send", alice, "before")["ok"], "bob sent alice a text")
+            check("before" in texts(client("alice", url, "sync", "5")), "alice read it")
+            check(device_prekeys(seed / "data" / "app.db", "alice").get(2, 0) > 0, "alice's one-time prekeys are up")
+            proof_snap = workdir / "proof-snapshot"
+            run([oy_bin, "backup", "snapshot", proof_snap],
+                env={"MURMUR_CONFIG": str(seed / "murmur.toml"), "PATH": PATH}, cwd=seed)
+            stop_all(procs)
+            run([oy_bin, "backup", "synced", proof_snap, workdir / "proof-synced"], env={"PATH": PATH})
+            shutil.rmtree(proof_snap)
+            check(True, "its snapshot through oy backup synced")
+
+            step("10. one more new node from that copy: a new contact, the old session, the refill")
+            proof_export = workdir / "proof-export"
+            run([oy_bin, "backup", "export", workdir / "proof-synced", proof_export], env={"PATH": PATH})
+            p9 = node_from("proof", proof_export)
+            got = device_prekeys(p9 / "data" / "app.db", "alice")
+            check(set(got) == {0, 1}, f"alice's device restored with its signed and last-resort prekeys only: {got}")
+            url9 = serve(p9)
+            check(client("carol", url9, "register")["ok"], "carol, a brand-new account, registered there")
+            check(client("carol", url9, "send", alice, "after")["ok"],
+                  "carol sent alice a text: a session from alice's signed and last-resort prekeys (PQXDH)")
+            check(client("bob", url9, "send", alice, "again")["ok"], "bob sent alice a text on the old session")
+            got = texts(client("alice", url9, "sync", "5"))
+            check("after" in got and "again" in got, f"alice read both: {got}")
+            # Her app's next start (oy-client maintain: what an app runs coming to the foreground): the hub's count of
+            # her one-time prekeys was 0 in that sync's answer, so the client uploads new ones.
+            check(client("alice", url9, "maintain")["ok"], "alice's client started again (maintenance)")
+            stop_all(procs)
+            got = device_prekeys(p9 / "data" / "app.db", "alice")
+            check(got.get(2, 0) > 0 and got.get(3, 0) > 0, f"alice's client refilled her one-time prekeys: {got}")
+            SUMMARY["proof"] = {"refilled": got}
     finally:
         stop_all(procs)
         for log in logs:

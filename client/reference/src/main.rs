@@ -9,6 +9,7 @@
 //!   send TO TEXT      a text to a user id or a name
 //!   ping TO           a message with nothing
 //!   sync [WAIT_S]     what came (events), waiting up to WAIT_S seconds for the first
+//!   maintain          what an app runs when it starts or comes to the foreground: receive, answer, refill prekeys
 //!   contacts          the contacts
 //!   serve             run as a service on the mesh (spec 4.5): Oy starts it so (bot.rs)
 //! ```
@@ -238,7 +239,7 @@ fn events(events: Vec<Event<Demo>>) -> Value {
 }
 
 /// The commands; a first word that is none of them names an account (`oy-client alice register`).
-const COMMANDS: [&str; 7] = ["register", "whoami", "send", "ping", "sync", "contacts", "serve"];
+const COMMANDS: [&str; 8] = ["register", "whoami", "send", "ping", "sync", "maintain", "contacts", "serve"];
 
 /// `[ACCOUNT] COMMAND ...`: the account, if the first word names one, and the command's words.
 fn split_account<'a>(words: &'a [&'a str]) -> (Option<&'a str>, &'a [&'a str]) {
@@ -325,6 +326,11 @@ fn main() {
             client.acknowledge_only(|_| true);
             json!({ "ok": true, "events": events(got) })
         }
+        ["maintain"] => {
+            let mut client = open(&config);
+            let got = client.maintenance().unwrap_or_else(|e| fail(e.to_string()));
+            json!({ "ok": true, "events": events(got) })
+        }
         ["serve"] => bot::serve(config),
         ["contacts"] => {
             let client = open(&config);
@@ -336,7 +342,7 @@ fn main() {
             json!({ "ok": true, "contacts": list })
         }
         _ => {
-            fail("usage: oy-client [flags] [ACCOUNT] register [NAME] | whoami | send TO TEXT | ping TO | sync [WAIT_S] | contacts | serve")
+            fail("usage: oy-client [flags] [ACCOUNT] register [NAME] | whoami | send TO TEXT | ping TO | sync [WAIT_S] | maintain | contacts | serve")
         }
     };
     println!("{out}");
