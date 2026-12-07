@@ -88,6 +88,8 @@ pub struct Blobs {
     uploads: Arc<Places>,
     /// Blob ids whose upload is under way, from its check until its row is written.
     claimed: Arc<Places>,
+    /// Refused uploads whose body is read before the answer (`drained`), by user: as many as uploads, no more.
+    draining: Arc<Places>,
 }
 
 /// An upload under way of a user; its place is given back when it is dropped.
@@ -160,6 +162,7 @@ impl Blobs {
             admission: Mutex::default(),
             uploads: Arc::default(),
             claimed: Arc::default(),
+            draining: Arc::default(),
         })
     }
 
@@ -171,6 +174,12 @@ impl Blobs {
     /// A place for one more upload of `user`, within `UPLOADS_PER_USER` and `UPLOADS`.
     pub fn uploading(&self, user: UserId) -> Option<Slot<'_>> {
         take_place(&self.uploads, user, UPLOADS_PER_USER, Some(UPLOADS))
+    }
+
+    /// A place for one more refused upload of `user` whose body is read before its answer, within `UPLOADS_PER_USER`
+    /// and `UPLOADS`; without one it is answered at once (and the connection closed under the body).
+    pub fn draining(&self, user: UserId) -> Option<Place> {
+        take_place(&self.draining, user, UPLOADS_PER_USER, Some(UPLOADS))
     }
 
     /// A blob's file: in one of 256 directories, named with when it was stored, so uploads under one id never meet.
@@ -412,8 +421,8 @@ async fn admit_upload(
     Ok((device, quota, claim, slot, room, file, incoming))
 }
 
-/// The rest of a refused upload's body, read and dropped: at most the `size` it announced, within `UPLOAD_TIME`. The
-/// answer then comes on a connection that stays open, as the client and every proxy in front expect.
+/// The rest of a refused upload's body, read and dropped: up to the `size` it announced, within `UPLOAD_TIME`. Its
+/// answer then comes after the whole request, on a connection that stays open, as a proxy in front expects.
 async fn drained(body: axum::body::Body, size: u64) {
     use futures_util::StreamExt;
     let mut stream = body.into_data_stream();
@@ -464,11 +473,15 @@ pub(crate) async fn put_blob(
     // Signed: from here a refusal takes the rest of the body first (`drained`). Answered while the body still came,
     // the connection was closed under it, and Cloudflare's tunnel answered 502 in its place: the app never saw its 409
     // ("there already", after a lost answer) and sent the same upload again, and again.
+    // Within a budget of their own (`Blobs::draining`): a refused upload holds no upload's place meanwhile.
+    let user = device.user_id;
     let admitted = admit_upload(&hub, id, size, fetches, device).await;
     let (device, quota, _claim, _slot, room, mut file, incoming) = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => {
-            drained(body, size).await;
+            if let Some(_place) = hub.blobs.draining(user) {
+                drained(body, size).await;
+            }
             return Err(refusal);
         }
     };
@@ -1018,6 +1031,20 @@ mod tests {
         drop(claim);
         assert!(blobs.claim([7; 16]).is_some(), "let go");
         assert!(blobs.claimed.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(blobs.dir());
+    }
+
+    #[test]
+    fn a_user_has_a_few_refused_uploads_read_at_once_apart_from_uploads() {
+        let blobs = Arc::new(Blobs::open(&crate::config::BlobConfig::for_tests()).unwrap());
+        let uploads: Vec<_> = (0..UPLOADS_PER_USER).map(|_| blobs.uploading([1; 16]).expect("a place")).collect();
+        let draining: Vec<_> =
+            (0..UPLOADS_PER_USER).map(|_| blobs.draining([1; 16]).expect("its own budget")).collect();
+        assert!(blobs.draining([1; 16]).is_none(), "no more than uploads");
+        assert!(blobs.draining([2; 16]).is_some(), "another user");
+        drop(draining);
+        assert!(blobs.draining([1; 16]).is_some(), "let go");
+        drop(uploads);
         let _ = std::fs::remove_dir_all(blobs.dir());
     }
 
