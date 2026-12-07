@@ -236,6 +236,8 @@ pub struct HubConfigFile {
     pub service_runtime: Option<PathBuf>,
     /// Where their unit files are (default: the system's, or this user's runtime ones).
     pub service_units: Option<PathBuf>,
+    /// Where the pin files are (default: beside this file).
+    pub service_pins: Option<PathBuf>,
 }
 
 /// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.

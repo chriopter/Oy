@@ -163,9 +163,10 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert script.index("COMMIT") < script.index("mv -Tf"), "COMMIT is there before the switch"
     assert 'prev=$(readlink /opt/oy-services || true)' in script and "ls -1dt" not in script
     users = by_title["service users"].script
-    assert "oy-svc-ping" in users and "useradd --system" in users
+    assert "for u in oy-svc; do" in users and "useradd --system --user-group" in users, "one runner user, no per-pin one"
     units = by_title["service units"].script
     assert "service-units --mode system --node hub-3" in units and "--out /etc/systemd/system" in units
+    assert "--pins /etc/oy-services" in units and '--oy "$(readlink -f /opt/yo/oy)"' in units
     assert "systemctl daemon-reload" in units and "/etc/polkit-1/rules.d/50-oy-services.rules" in units
     assert 'units.indexOf(action.lookup("unit")) >= 0' in units and '["start", "stop", "restart"]' in units
     assert 'indexOf("oy-svc-")' not in units, "no rule by a name's prefix"
@@ -173,13 +174,15 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert units.index("50-oy-services.rules\n") < units.index("ln -sfn /dev/null"), "the rule first, then the masks"
     assert "rm -f" not in units, "a unit of a pin that went is masked, never removed"
     assert 'service_sandbox = "system"' in by_title["hub.toml"].stdin[1]
+    assert 'service_pins = "/etc/oy-services"' in by_title["hub.toml"].stdin[1]
+    assert "SupplementaryGroups=oy-svc" in by_title["systemd unit"].stdin[1], "Oy shares the runtime with the runner"
     dropped = by_title["service pins dropped"].script
-    assert "/etc/yo/ping.oy-service.toml" in dropped and 'rm -f "$f"' in dropped
+    assert "/etc/oy-services/ping.oy-service.toml" in dropped and 'rm -f "$f"' in dropped
     assert release_step.stdin == ("tar", f"{Path(s.services.checkout).expanduser()}@{HEAD}")
 
-    # Pin file beside hub.toml as NAME.oy-service.toml, mode 0644, owned like hub.toml
+    # Pin file in the pins directory as NAME.oy-service.toml, mode 0644, root's
     pin_step = by_title["service pin ping"]
-    assert "install -D -m 0644 -o root -g yo /dev/stdin /etc/yo/ping.oy-service.toml" in pin_step.script
+    assert "install -D -m 0644 -o root -g root /dev/stdin /etc/oy-services/ping.oy-service.toml" in pin_step.script
     assert pin_step.stdin == ("text", PIN)
 
     # hub.toml carries the two top-level keys
@@ -201,7 +204,7 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert "# [node] services release -- hub-3" in out
     assert "(git archive)" in out
     assert "# [node] service pin ping -- hub-3" in out
-    assert '/etc/yo/ping.oy-service.toml' in out
+    assert '/etc/oy-services/ping.oy-service.toml' in out
     assert '#   service_checkout = "/opt/oy-services"' in out
     assert '#   service_state = "/var/lib/yo/services"' in out
 
@@ -215,14 +218,15 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert "service_checkout" not in plain_text and "service_state" not in plain_text
 
 
-def test_pin_file_uses_node_group_and_etc(tmp_path, monkeypatch):
+def test_pins_are_root_s_and_the_rule_names_the_node_s_user(tmp_path, monkeypatch):
     cfg, _, _ = setup_services(tmp_path, monkeypatch)
     s = config.load(cfg)
     dev = config.Node(id="hub-1", zone="eu", ssh="root@192.0.2.10", etc="/etc/oy-dev", data="/var/lib/oy-dev",
                       run_as="yo-dev")
     plan = steps.service_files(s, dev)
     pin_step = next(st for st in plan if st.title == "service pin ping")
-    assert "install -D -m 0644 -o root -g yo-dev /dev/stdin /etc/oy-dev/ping.oy-service.toml" in pin_step.script
+    assert "install -D -m 0644 -o root -g root /dev/stdin /etc/oy-services/ping.oy-service.toml" in pin_step.script
+    assert 'subject.user == "yo-dev"' in next(st for st in plan if st.title == "service units").script
     hub = tomllib.loads(config.hub_toml(s, dev))
     assert hub["service_checkout"] == "/opt/oy-services" and hub["service_state"] == "/var/lib/oy-dev/services"
 
@@ -258,7 +262,7 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before_and_drops_old_pin
     cfg, _, _ = setup_services(tmp_path, monkeypatch)
     s = config.load(cfg)
     root = tmp_path / "root"
-    etc = root / "etc"
+    etc = root / "etc" / "oy-services"
     etc.mkdir(parents=True)
     n = config.Node(id="hub-1", zone="eu", ssh="local", etc=str(etc), data=str(root / "data"))
     (root / "opt").mkdir()
@@ -271,7 +275,8 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before_and_drops_old_pin
         for step in steps.service_files(s, n):
             if step.title in ("service users", "service units"):
                 continue
-            script = step.script.replace("/opt/", f"{root}/opt/").replace("-o root -g root ", "")
+            script = step.script.replace("/opt/", f"{root}/opt/").replace("/etc/oy-services", str(etc))
+            script = script.replace("-o root -g root ", "")
             script = script.replace("install -D -m 0644 -o root -g yo ", "install -D -m 0644 ")
             data = b"" if step.stdin is None else (step.stdin[1].encode() if step.stdin[0] == "text" else tar_of("ping/run"))
             subprocess.run(["bash", "-c", "set -eu\n" + script], input=data, check=True, capture_output=True)
@@ -311,3 +316,15 @@ def test_the_units_rule_names_units_and_verbs_and_nothing_else():
     rule = steps.units_rule("yo")
     assert 'subject.user == "yo"' in rule and "var units = [$list];" in rule
     assert '["start", "stop", "restart"]' in rule and 'indexOf("oy-svc-")' not in rule
+
+
+def test_an_isolated_pin_gets_a_user_of_its_own(tmp_path, monkeypatch):
+    cfg, _, pin = setup_services(tmp_path, monkeypatch)
+    pin.write_text(PIN + "isolate = true\n")
+    s = config.load(cfg)
+    assert s.services.loaded[0].isolate
+    users = next(st for st in steps.service_files(s, s.nodes[0]) if st.title == "service users").script
+    assert "for u in oy-svc oy-svc-ping; do" in users
+    pin.write_text(PIN.replace("services.ping", "services.runner"))
+    with pytest.raises(SystemExit, match="runner"):
+        config.load(cfg)

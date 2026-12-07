@@ -68,9 +68,11 @@ APP_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
 
 # Services on the mesh (protocol/SPEC.md §4.5): the checkout path on every node, pin validation rules.
 SERVICE_CHECKOUT = "/opt/oy-services"
+# The pin files: root's, read by Oy and the runner (spec 4.5).
+SERVICE_PINS = "/etc/oy-services"
 SERVICE_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}\Z")
 SERVICE_COMMIT = re.compile(r"^[0-9a-fA-F]{7,}\Z")
-SERVICE_PIN_KEYS = frozenset({"app", "program", "args", "commit", "env_file", "process"})
+SERVICE_PIN_KEYS = frozenset({"app", "program", "args", "commit", "env_file", "process", "isolate"})
 
 
 def git_head(checkout: str | Path) -> str:
@@ -110,6 +112,8 @@ class ServicePin:
     path: str
     text: str
     env_file: str | None = None
+    # Units of its own instead of the shared runner (spec 4.5); unused today.
+    isolate: bool = False
 
 
 def parse_pin(path: str, head: str) -> ServicePin:
@@ -165,8 +169,13 @@ def parse_pin(path: str, head: str) -> ServicePin:
     env_file = body.get("env_file")
     if env_file is not None and (not isinstance(env_file, str) or not env_file):
         raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] env_file: a path string")
+    isolate = body.get("isolate", False)
+    if not isinstance(isolate, bool):
+        raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] isolate: true or false")
+    if name == "runner":
+        raise SystemExit(f"oy-deploy: [services] {path}: no service is called runner (the runner's unit)")
     return ServicePin(name=name, app=app, program=program, args=args, commit=commit, path=str(p), text=text,
-                      env_file=env_file)
+                      env_file=env_file, isolate=isolate)
 
 
 @dataclass
@@ -666,7 +675,8 @@ def hub_toml(s: Settings, n: Node) -> str:
                 f"service_state = {toml_value(f'{n.data}/services')}",
                 # Each process a transient unit of the system manager, with the full sandbox (Oy spec 4.5).
                 'service_sandbox = "system"',
-                f"service_runtime = {toml_value(f'/run/{n.service}/services')}"]
+                f"service_runtime = {toml_value(f'/run/{n.service}/services')}",
+                f"service_pins = {toml_value(SERVICE_PINS)}"]
     out += ["", "[limits]"]
     out += [f"{k} = {toml_value(v)}" for k, v in s.limits.items()]
     for module, on in s.modules.items():
@@ -785,7 +795,7 @@ After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
-User={n.run_as or "root"}
+User={n.run_as or "root"}{chr(10) + "SupplementaryGroups=oy-svc" if s and s.services else ""}
 ExecStart={n.bin} --config {n.etc}/hub.toml
 # The server's secrets and operator settings (YO_ADMIN_TOKEN, YO_BOT_ACCOUNTS, ...), root-only, optional.
 EnvironmentFile=-{n.etc}/{ENV_FILE}

@@ -227,12 +227,18 @@ fn service_config(
         hub_url: None,
         config_pins: file.map(|f| f.services.clone()).unwrap_or_default(),
         // A config named without a directory (`--config oy.toml`) is in the working directory.
-        pin_dir: Some(if base.as_os_str().is_empty() { ".".into() } else { base.to_path_buf() }),
+        // The pin files: `service_pins` (oy-deploy's, a directory the runner reads too), else beside this file.
+        pin_dir: Some(match file.and_then(|f| f.service_pins.as_ref()) {
+            Some(dir) => base.join(dir),
+            None if base.as_os_str().is_empty() => ".".into(),
+            None => base.to_path_buf(),
+        }),
         sandbox: file.and_then(|f| f.service_sandbox).unwrap_or_default(),
         runtime: file.and_then(|f| f.service_runtime.as_ref()).map(|p| base.join(p)),
         units: file.and_then(|f| f.service_units.as_ref()).map(|p| base.join(p)),
     };
-    services.read_pin_files(base)?;
+    let pin_dir = services.pin_dir.clone().unwrap_or_default();
+    services.read_pin_files(&pin_dir)?;
     // Absolute: an instance runs in its own directory.
     for dir in [&mut services.checkout, &mut services.state, &mut services.pin_dir, &mut services.runtime]
         .into_iter()
@@ -768,6 +774,10 @@ async fn main() {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         // The unit files of services' pins (spec 4.5), as oy-deploy writes them on a node, as root.
+        // The runner of a node's services (spec 4.5): what its unit runs, sandboxed, as user oy-svc.
+        ["service-runner", rest @ ..] => {
+            return or_exit(oy_hub::runner::run(rest));
+        }
         ["service-units", rest @ ..] => {
             println!("{}", or_exit(oy_hub::services::write_units(rest)));
             return;

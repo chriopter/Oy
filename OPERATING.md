@@ -278,11 +278,18 @@ An optional `[services]` section (`checkout`, a local checkout of the services r
 holding one `[services.NAME]`, both relative to the config file; each pin's commit is checked against the checkout's
 `HEAD` at load) puts that commit on every node: `git archive` of it, nothing of the working tree, as a release
 `/opt/oy-services.d/COMMIT` with its `COMMIT` file, then `/opt/oy-services` switched to it in one rename (the release
-before is kept). Each pin goes beside `hub.toml` as `NAME.oy-service.toml` (mode `0644`), and `hub.toml` gets
-`service_checkout` and `service_state` (protocol/SPEC.md §4.5). Oy reads the pins again while it runs. Then
-`oy service add NAME APP [ARGS]` on any node starts the service on every node that pins it (the first instance's
-account is registered once by hand, the others link themselves); secrets with `oy service secret set SERVICE NAME`,
-the value on stdin, never as an argument. Each process of a service runs as a unit of its own, written from its pin as root by oy-deploy (`oy service-units`: `/etc/systemd/system/oy-svc-NAME.service`, `oy-svc-NAME_PROC.service` and `.socket`; `systemctl status`, `journalctl -u`), with Oy's sandbox and the pin's properties; units of pins that went are stopped and removed. oy-deploy makes the user `oy-svc-NAME` of each pin, lets Oy's user start, stop and restart exactly those units (a polkit rule naming each, `/etc/polkit-1/rules.d/50-oy-services.rules`; no unit of its own, no property), and sets `service_sandbox = "system"` and `service_runtime` (`/run/oy/services`) in `hub.toml`. Oy refuses a unit that is not what its pin gives: a pin and its units change together, by oy-deploy.
+before is kept). The pins go to `/etc/oy-services` (root's, `0644`), and `hub.toml` gets `service_checkout`,
+`service_state`, `service_pins`, `service_runtime` (`/run/oy/services`) and `service_sandbox = "system"`
+(protocol/SPEC.md §4.5). Oy reads the pins again while it runs. Then `oy service add NAME APP [ARGS]` on any node starts
+the service on every node that pins it (the first instance's account is registered once by hand, the others link
+themselves); secrets with `oy service secret set SERVICE NAME`, the value on stdin, never as an argument.
+
+All services of a node run in one sandboxed unit, the runner (`oy-svc-runner.service`, user `oy-svc`; `systemctl
+status`, `journalctl -u`, each line named `NAME/PROC`), each process in a cgroup of its own with its pin's limits.
+oy-deploy writes the runner's unit as root (`oy service-units`), makes the user `oy-svc` (Oy's unit gets
+`SupplementaryGroups=oy-svc`), and lets Oy's user start, stop and restart exactly that unit (a polkit rule naming it,
+`/etc/polkit-1/rules.d/50-oy-services.rules`; no unit of its own, no property). Oy refuses a unit that is not what it
+would write. A pin with `isolate = true` gets units of its own and a user `oy-svc-NAME` instead (unused today).
 
 ### The service seed (issue #20)
 
