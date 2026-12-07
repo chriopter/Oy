@@ -86,6 +86,13 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # [services.process.main]
 # program = "/opt/yo/yo-services"
 # argv = ["{checkout}/{dir}"]
+# A program of theirs from a release, pinned (optional): downloaded here, its sha256 checked here and on the node,
+# installed at path.d/VERSION-SHA with path a link to it; the pins name that file, so a new release restarts them.
+# [services.executor]
+# url = "https://github.com/OWNER/REPO/releases/download/{version}/NAME-linux-x86_64"
+# version = "v0.1.0"
+# sha256 = "…"                      # 64 hex digits, lower case: the release's NAME.sha256
+# path = "/opt/yo/yo-services"      # the program a [services.process.*] names
 #
 # How the admin page shows this service (`oy-deploy --config THIS.toml admin NODE [--with OTHER.toml]`): an
 # environment of the admin on that node, the first --config the default. All optional (OPERATING.md, admin).

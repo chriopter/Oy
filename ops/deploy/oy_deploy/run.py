@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import shlex
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 
 from .config import Node
@@ -32,6 +34,28 @@ def git_archive(spec: str) -> bytes:
     if r.returncode != 0:
         raise Failed(f"git archive {commit} in {checkout}: {r.stderr.decode(errors='replace').strip()}")
     return r.stdout
+
+
+# A download (a services executor): at most this large, this long.
+DOWNLOAD_MAX = 256 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 300
+
+
+def download(url: str, sha256: str) -> bytes:
+    """`url` (https), its body only if its SHA-256 is `sha256`: nothing else goes to a node."""
+    if not url.startswith("https://"):
+        raise Failed(f"download {url}: https only")
+    try:
+        with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT) as r:
+            body = r.read(DOWNLOAD_MAX + 1)
+    except OSError as e:
+        raise Failed(f"download {url}: {e}") from None
+    if len(body) > DOWNLOAD_MAX:
+        raise Failed(f"download {url}: larger than {DOWNLOAD_MAX} bytes")
+    got = hashlib.sha256(body).hexdigest()
+    if got != sha256:
+        raise Failed(f"download {url}: sha256 {got}, the config pins {sha256}")
+    return body
 
 
 def argv(n: Node, script: str) -> list[str]:
@@ -69,6 +93,8 @@ class Runner:
         self.timeout = timeout
         self.out = out
         self.voters = voters
+        # Downloads, once per run for all nodes: (url, sha256) -> body.
+        self.downloads: dict[tuple[str, str], bytes] = {}
 
     def run(self, steps: list[Step]) -> None:
         for step in steps:
@@ -108,6 +134,9 @@ class Runner:
                     if kind == "text":
                         self.out("# stdin:\n" + "\n".join("#   " + line for line in value.splitlines()))
                         continue
+                    if kind == "url":
+                        self.out(f"# stdin: {value[0]} (downloaded here, sha256 {value[1]} checked)")
+                        continue
                     what = {"file": "local file", "tar": "a commit of a local checkout (git archive)",
                             "secret": "secret from the operator, not shown",
                             "value": "from an earlier step, not shown"}[kind]
@@ -131,6 +160,10 @@ class Runner:
             return Path(value).read_bytes()
         if kind == "tar":
             return git_archive(value)
+        if kind == "url":
+            if tuple(value) not in self.downloads:
+                self.downloads[tuple(value)] = download(*value)
+            return self.downloads[tuple(value)]
         source = self.secrets if kind == "secret" else self.values
         if value not in source:
             raise Failed(f"missing {kind} {value}")
