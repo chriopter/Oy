@@ -234,6 +234,8 @@ pub struct HubConfigFile {
     pub service_sandbox: Option<crate::services::Sandbox>,
     /// Where the services' sockets are (default: `run` in `service_state`).
     pub service_runtime: Option<PathBuf>,
+    /// Where their unit files are (default: the system's, or this user's runtime ones).
+    pub service_units: Option<PathBuf>,
 }
 
 /// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.

@@ -233,9 +233,6 @@ def service_files(s: Settings, n: Node) -> list[Step]:
                     f"for u in {users}; do\n"
                     f"  id -u \"$u\" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin \"$u\"\n"
                     f"done\n"))
-    out.append(Step("node", "services may be started by oy", n,
-                    put("/etc/polkit-1/rules.d/50-oy-services.rules", "0644", "root"),
-                    stdin=("text", polkit_rule(group))))
     # A pin no longer in [services] goes: Oy, reading the pins again, stops its service on this node.
     keep = " ".join(q(f"{n.etc}/{pin.name}.oy-service.toml") for pin in svc.loaded)
     out.append(Step("node", "service pins dropped", n,
@@ -243,20 +240,44 @@ def service_files(s: Settings, n: Node) -> list[Step]:
                     f"  [ -e \"$f\" ] || continue\n"
                     f"  case \" {keep} \" in *\" $f \"*) ;; *) rm -f \"$f\" ;; esac\n"
                     f"done\n"))
+    # The units of the pins, root's, written from them by oy itself ('oy service-units', the same sandbox Oy checks
+    # for). Oy's user may start, stop and restart exactly these units, nothing else: no unit of its own (systemd
+    # refuses a transient unit of a name that has a unit file), no property. The rule first, naming only today's; a
+    # unit of a pin that went is stopped and masked (a link to /dev/null, kept): its name never lacks a unit file.
+    rule = units_rule(group)
+    out.append(Step("node", "service units", n,
+                    f"set -- {q(n.etc)}/*.oy-service.toml\n"
+                    f"names=\n"
+                    f"if [ -e \"$1\" ]; then\n"
+                    f"  names=$({q(n.bin)} service-units --mode system --node {q(n.id)} --checkout {q(SERVICE_CHECKOUT)} "
+                    f"--runtime {q(f'/run/{n.service}/services')} --out /etc/systemd/system \"$@\")\n"
+                    f"fi\n"
+                    f"list=$(printf '\"%s\",' $names)\n"
+                    f"install -d -m 0755 /etc/polkit-1/rules.d\n"
+                    f"cat > /etc/polkit-1/rules.d/50-oy-services.rules.new <<EOF\n{rule}EOF\n"
+                    f"chmod 0644 /etc/polkit-1/rules.d/50-oy-services.rules.new\n"
+                    f"mv /etc/polkit-1/rules.d/50-oy-services.rules.new /etc/polkit-1/rules.d/50-oy-services.rules\n"
+                    f"for f in /etc/systemd/system/oy-svc-*.service /etc/systemd/system/oy-svc-*.socket; do\n"
+                    f"  [ -e \"$f\" ] && [ ! -L \"$f\" ] || continue\n"
+                    f"  case \" $(echo $names) \" in *\" ${{f##*/}} \"*) ;; "
+                    f"*) systemctl stop \"${{f##*/}}\" || true; ln -sfn /dev/null \"$f\" ;; esac\n"
+                    f"done\n"
+                    f"systemctl daemon-reload\n"))
     return out
 
 
-def polkit_rule(user: str) -> str:
-    """Oy's user may manage the system's units oy-svc-* (its services' transient units, Oy spec 4.5), no other."""
-    return (f'// Written by oy-deploy: {user} starts and stops its services (oy-svc-*) as transient units.\n'
-            'polkit.addRule(function(action, subject) {\n'
-            f'    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "{user}") {{\n'
-            '        var unit = action.lookup("unit") || "";\n'
-            '        if (unit.indexOf("oy-svc-") == 0) {\n'
-            '            return polkit.Result.YES;\n'
-            '        }\n'
-            '    }\n'
-            '});\n')
+def units_rule(user: str) -> str:
+    """The polkit rule (in a here-document: $list is the units' names, each quoted, a comma after each): Oy's user
+    may start, stop and restart its services' units, exactly those (Oy spec 4.5)."""
+    return (f"// Written by oy-deploy: {user} starts, stops and restarts its services' units, these and no other.\n"
+            "polkit.addRule(function(action, subject) {\n"
+            "    var units = [$list];\n"
+            f'    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "{user}" &&\n'
+            '        units.indexOf(action.lookup("unit")) >= 0 &&\n'
+            '        ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {\n'
+            "        return polkit.Result.YES;\n"
+            "    }\n"
+            "});\n")
 
 
 def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Step]:

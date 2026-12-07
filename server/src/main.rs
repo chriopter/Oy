@@ -230,6 +230,7 @@ fn service_config(
         pin_dir: Some(if base.as_os_str().is_empty() { ".".into() } else { base.to_path_buf() }),
         sandbox: file.and_then(|f| f.service_sandbox).unwrap_or_default(),
         runtime: file.and_then(|f| f.service_runtime.as_ref()).map(|p| base.join(p)),
+        units: file.and_then(|f| f.service_units.as_ref()).map(|p| base.join(p)),
     };
     services.read_pin_files(base)?;
     // Absolute: an instance runs in its own directory.
@@ -237,7 +238,19 @@ fn service_config(
         .into_iter()
         .flatten()
     {
-        *dir = std::path::absolute(&*dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Absolute and without `..` (as unit files take paths), links not resolved (a release's link stays one).
+        let absolute = std::path::absolute(&*dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut clean = std::path::PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    clean.pop();
+                }
+                std::path::Component::CurDir => {}
+                other => clean.push(other),
+            }
+        }
+        *dir = clean;
     }
     Ok(services)
 }
@@ -754,6 +767,11 @@ async fn main() {
     // The operator's machine: the operator key and the join authorizations it signs (no node config).
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
+        // The unit files of services' pins (spec 4.5), as oy-deploy writes them on a node, as root.
+        ["service-units", rest @ ..] => {
+            println!("{}", or_exit(oy_hub::services::write_units(rest)));
+            return;
+        }
         ["service-keys", rest @ ..] => {
             println!("{}", or_exit(oy_hub::service_keys::command(rest)));
             return;

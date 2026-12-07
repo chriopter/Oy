@@ -70,7 +70,7 @@ APP_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}$")
 SERVICE_CHECKOUT = "/opt/oy-services"
 SERVICE_NAME = re.compile(r"^[a-z][a-z0-9-]{1,15}\Z")
 SERVICE_COMMIT = re.compile(r"^[0-9a-fA-F]{7,}\Z")
-SERVICE_PIN_KEYS = frozenset({"app", "program", "args", "commit", "env_file"})
+SERVICE_PIN_KEYS = frozenset({"app", "program", "args", "commit", "env_file", "process"})
 
 
 def git_head(checkout: str | Path) -> str:
@@ -137,7 +137,18 @@ def parse_pin(path: str, head: str) -> ServicePin:
     if not isinstance(app, str) or not app:
         raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] app: a non-empty string")
     program = body.get("program")
-    if not program_ok(program):
+    processes = body.get("process")
+    if processes is not None:
+        # Several processes, each a unit (Oy checks them in full; here their names and programs).
+        ok = (isinstance(processes, dict) and "main" in processes and program is None
+              and all(isinstance(p, dict) and re.fullmatch(r"[a-z0-9-]{1,16}", proc)
+                      and isinstance(p.get("program"), str) and (p["program"].startswith("/") or program_ok(p["program"]))
+                      for proc, p in processes.items()))
+        if not ok:
+            raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}.process.*]: one of them main, each with a "
+                             "program, and no program beside them")
+        program = ""
+    elif not program_ok(program):
         raise SystemExit(f"oy-deploy: [services] {path}: [services.{name}] program {program!r}: "
                          "a relative path inside the checkout")
     args = body.get("args", [])

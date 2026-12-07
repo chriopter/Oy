@@ -164,9 +164,14 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
     assert 'prev=$(readlink /opt/oy-services || true)' in script and "ls -1dt" not in script
     users = by_title["service users"].script
     assert "oy-svc-ping" in users and "useradd --system" in users
-    rule = by_title["services may be started by oy"]
-    assert "/etc/polkit-1/rules.d/50-oy-services.rules" in rule.script
-    assert 'subject.user == "yo"' in rule.stdin[1] and 'indexOf("oy-svc-") == 0' in rule.stdin[1]
+    units = by_title["service units"].script
+    assert "service-units --mode system --node hub-3" in units and "--out /etc/systemd/system" in units
+    assert "systemctl daemon-reload" in units and "/etc/polkit-1/rules.d/50-oy-services.rules" in units
+    assert 'units.indexOf(action.lookup("unit")) >= 0' in units and '["start", "stop", "restart"]' in units
+    assert 'indexOf("oy-svc-")' not in units, "no rule by a name's prefix"
+    assert subprocess.run(["bash", "-n", "-c", units]).returncode == 0, "the script parses"
+    assert units.index("50-oy-services.rules\n") < units.index("ln -sfn /dev/null"), "the rule first, then the masks"
+    assert "rm -f" not in units, "a unit of a pin that went is masked, never removed"
     assert 'service_sandbox = "system"' in by_title["hub.toml"].stdin[1]
     dropped = by_title["service pins dropped"].script
     assert "/etc/yo/ping.oy-service.toml" in dropped and 'rm -f "$f"' in dropped
@@ -264,7 +269,7 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before_and_drops_old_pin
     def deploy(head: str) -> None:
         s.services.head = head
         for step in steps.service_files(s, n):
-            if step.title in ("service users", "services may be started by oy"):
+            if step.title in ("service users", "service units"):
                 continue
             script = step.script.replace("/opt/", f"{root}/opt/").replace("-o root -g root ", "")
             script = script.replace("install -D -m 0644 -o root -g yo ", "install -D -m 0644 ")
@@ -288,3 +293,21 @@ def tar_of(name: str) -> bytes:
         info.size, info.mode = len(body), 0o755
         tf.addfile(info, io.BytesIO(body))
     return buf.getvalue()
+
+
+def test_a_pin_of_several_processes_is_taken(tmp_path, monkeypatch):
+    setup_services(tmp_path, monkeypatch)
+    pin = tmp_path / "multi.oy-service.toml"
+    pin.write_text(f'[services.multi]\napp = "yo"\ncommit = "{HEAD[:7]}"\nargs = [["yo/ping", "ping"]]\n'
+                   '[services.multi.process.script]\nprogram = "/usr/bin/python3"\nlisten = true\n'
+                   '[services.multi.process.main]\nprogram = "/opt/yo/yo-services"\n')
+    assert config.parse_pin(str(pin), HEAD).name == "multi"
+    pin.write_text(f'[services.multi]\napp = "yo"\ncommit = "{HEAD[:7]}"\n[services.multi.process.helper]\nprogram = "x"\n')
+    with pytest.raises(SystemExit, match="one of them main"):
+        config.parse_pin(str(pin), HEAD)
+
+
+def test_the_units_rule_names_units_and_verbs_and_nothing_else():
+    rule = steps.units_rule("yo")
+    assert 'subject.user == "yo"' in rule and "var units = [$list];" in rule
+    assert '["start", "stop", "restart"]' in rule and 'indexOf("oy-svc-")' not in rule

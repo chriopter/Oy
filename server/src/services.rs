@@ -118,11 +118,12 @@ pub enum Network {
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Sandbox {
-    /// Transient units of the system manager, each process as user `oy-svc-NAME` (main) or a dynamic user, with the
-    /// full sandbox. Oy needs the right to start `oy-svc-*` units (oy-deploy installs it).
+    /// Units of the system manager that oy-deploy writes from the pins (`oy service-units`), each process as user
+    /// `oy-svc-NAME` (main) or a dynamic user, with the full sandbox. Oy may only start and stop those units.
     #[default]
     System,
-    /// Transient units of Oy's user's own manager: what an unprivileged sandbox has (no users, no address filter).
+    /// Units of Oy's user's own manager, which Oy writes itself: what an unprivileged sandbox has (no users, no address
+    /// filter).
     User,
     /// Plain children, no sandbox: tests and machines without systemd; one process per service only.
     None,
@@ -145,6 +146,8 @@ pub struct ServicesConfig {
     pub sandbox: Sandbox,
     /// Where the services' sockets and environment files are (`service_runtime`, default `run` in `service_state`).
     pub runtime: Option<PathBuf>,
+    /// Where their unit files are (`service_units`): default the system's, or this user's runtime ones.
+    pub units: Option<PathBuf>,
 }
 
 /// A `NAME.oy-service.toml`: one `[services.NAME]`.
@@ -979,6 +982,315 @@ fn limits_guard(service: &str) -> Result<Vec<Statement>, Refused> {
     )?])
 }
 
+// ---- the unit files ----
+
+/// Where a node's services live, as their unit files name it.
+#[derive(Debug, Clone)]
+pub struct UnitPlace {
+    pub sandbox: Sandbox,
+    pub node: String,
+    /// The services checkout (`service_checkout`).
+    pub checkout: PathBuf,
+    /// `service_state`: where an instance's state is without the system's state directories.
+    pub state: PathBuf,
+    /// `service_runtime`: the services' sockets and environment files, a directory each.
+    pub runtime: PathBuf,
+}
+
+impl UnitPlace {
+    /// A service's main unit (`oy-svc-NAME`; with this user's systemd `oy-svc-NODE-NAME`: several nodes of a local
+    /// mesh share one), and a helper's (`_PROC` after it: `_` is in no service's or process's name).
+    pub fn unit(&self, name: &str, proc: &str) -> String {
+        let base = match self.sandbox {
+            Sandbox::System => format!("oy-svc-{name}"),
+            _ => format!("oy-svc-{}-{name}", self.node),
+        };
+        match proc {
+            "main" => base,
+            _ => format!("{base}_{proc}"),
+        }
+    }
+
+    pub fn state_dir(&self, name: &str) -> PathBuf {
+        match self.sandbox {
+            Sandbox::System => PathBuf::from("/var/lib/oy-svc").join(name),
+            _ => self.state.join(name),
+        }
+    }
+
+    pub fn runtime_dir(&self, name: &str) -> PathBuf {
+        self.runtime.join(name)
+    }
+}
+
+/// Oy's sandbox, in every unit of a service (spec 4.5).
+const SANDBOX: [&str; 24] = [
+    "KillMode=control-group",
+    "TimeoutStopSec=10",
+    "NoNewPrivileges=yes",
+    "ProtectSystem=strict",
+    "ProtectHome=tmpfs",
+    "PrivateTmp=yes",
+    "PrivateDevices=yes",
+    "ProtectKernelTunables=yes",
+    "ProtectKernelModules=yes",
+    "ProtectKernelLogs=yes",
+    "ProtectControlGroups=yes",
+    "ProtectClock=yes",
+    "ProtectHostname=yes",
+    "RestrictNamespaces=yes",
+    "RestrictRealtime=yes",
+    "RestrictSUIDSGID=yes",
+    "LockPersonality=yes",
+    "MemoryDenyWriteExecute=yes",
+    "SystemCallArchitectures=native",
+    "SystemCallFilter=@system-service",
+    "SystemCallErrorNumber=EPERM",
+    "UMask=0077",
+    "MemoryMax=256M",
+    "TasksMax=128",
+];
+
+/// A word of a unit file's command line: as it is, `$` and `%` doubled (systemd expands neither then); one with
+/// space, a quote, a backslash or a lone `;` is refused (a pin's arguments are words).
+fn word(text: &str) -> Result<String, String> {
+    let odd = |c: char| c.is_whitespace() || c.is_control() || c == '"' || c == '\'' || c == '\\';
+    if text.is_empty() || text == ";" || text.chars().any(odd) {
+        return Err(format!("{text:?}: an argument of a unit is one word without quotes or backslashes"));
+    }
+    Ok(text.replace('$', "$$").replace('%', "%%"))
+}
+
+/// A path in a unit file (`%` doubled).
+fn unit_path(path: &Path) -> Result<String, String> {
+    let text = path.to_str().ok_or("a path that is not UTF-8")?;
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{text}: a path of a unit has no spaces"));
+    }
+    Ok(text.replace('%', "%%"))
+}
+
+/// An argument of a process: its placeholders put in (`{checkout}`, `{state}`, `{runtime}` now, `{1}`…`{9}` as
+/// `${OY_ARG_N}`, from its environment file at each start).
+fn unit_arg(arg: &str, place: &UnitPlace, name: &str) -> Result<String, String> {
+    let text = arg
+        .replace("{checkout}", &place.checkout.to_string_lossy())
+        .replace("{state}", &place.state_dir(name).to_string_lossy())
+        .replace("{runtime}", &place.runtime_dir(name).to_string_lossy());
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find('{') {
+        let n = rest[at + 1..].chars().next().filter(|c| ('1'..='9').contains(c));
+        match (n, rest.get(at + 2..at + 3)) {
+            (Some(n), Some("}")) => {
+                if at > 0 {
+                    out.push_str(&word(&rest[..at])?);
+                }
+                out.push_str(&format!("${{OY_ARG_{n}}}"));
+                rest = &rest[at + 3..];
+            }
+            _ => {
+                out.push_str(&word(&rest[..=at])?);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    if !rest.is_empty() {
+        out.push_str(&word(rest)?);
+    }
+    Ok(out)
+}
+
+/// An environment value of a unit: placeholders put in, quoted (`\` and `"` escaped, `%` doubled).
+fn unit_env(value: &str, place: &UnitPlace, name: &str) -> Result<String, String> {
+    if value.contains(['\n', '\r', '\0']) || (1..=9).any(|n| value.contains(&format!("{{{n}}}"))) {
+        return Err(format!("{value:?}: an environment value is one line, without the row's arguments"));
+    }
+    let text = value
+        .replace("{checkout}", &place.checkout.to_string_lossy())
+        .replace("{state}", &place.state_dir(name).to_string_lossy())
+        .replace("{runtime}", &place.runtime_dir(name).to_string_lossy());
+    Ok(text.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%"))
+}
+
+/// The unit files of a service as its pin says (name, text): a service unit per process, a socket unit for one that
+/// listens. oy-deploy writes them, root's, for the system (`oy service-units`); Oy writes them for this user's own
+/// systemd, and with the system's only checks that they are these. What changes from start to start (the row's
+/// arguments, the secrets) comes from each process's environment file, `{runtime}/PROC.env`.
+pub fn unit_files(name: &str, pin: &Pin, place: &UnitPlace) -> Result<Vec<(String, String)>, String> {
+    let system = place.sandbox == Sandbox::System;
+    let processes: Vec<(String, Process)> = match pin.processes.is_empty() {
+        true => vec![("main".into(), Process { program: pin.program.clone(), ..Process::default() })],
+        false => pin.processes.iter().map(|(n, p)| (n.clone(), p.clone())).collect(),
+    };
+    for args in &pin.args {
+        for arg in args {
+            word(arg)?;
+        }
+    }
+    let header =
+        format!("# Written from the pin of the Oy service {name} (Oy spec 4.5); written again with it, not edited.");
+    let (state, runtime) = (place.state_dir(name), place.runtime_dir(name));
+    let mut out = Vec::new();
+    for (proc, p) in &processes {
+        let main = proc == "main";
+        let unit = place.unit(name, proc);
+        let program = match p.program.starts_with('/') {
+            true => PathBuf::from(&p.program),
+            false => place.checkout.join(&p.program),
+        };
+        let mut exec = vec![unit_path(&program)?];
+        match pin.processes.is_empty() {
+            // One program: the row's arguments, as many as it has (each one word).
+            true => exec.push("$OY_ARGS".into()),
+            false => {
+                for arg in &p.argv {
+                    exec.push(unit_arg(arg, place, name)?);
+                }
+            }
+        }
+        let mut lines = vec![
+            header.clone(),
+            "[Unit]".into(),
+            format!("Description=Oy service {name} ({proc})"),
+            String::new(),
+            "[Service]".into(),
+            format!("ExecStart={}", exec.join(" ")),
+            format!("EnvironmentFile=-{}", unit_path(&runtime.join(format!("{proc}.env")))?),
+        ];
+        for (key, value) in &p.env {
+            if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(format!("{key}: an environment variable of A–Z 0–9 _"));
+            }
+            lines.push(format!("Environment=\"{key}={}\"", unit_env(value, place, name)?));
+        }
+        lines.extend(SANDBOX.map(str::to_owned));
+        if system {
+            lines.extend(["ProtectProc=invisible", "ProcSubset=pid", "CapabilityBoundingSet="].map(str::to_owned));
+            match main {
+                true => lines.extend([
+                    format!("User=oy-svc-{name}"),
+                    format!("StateDirectory=oy-svc/{name}"),
+                    "StateDirectoryMode=0700".into(),
+                ]),
+                false => lines.push("DynamicUser=yes".into()),
+            }
+        } else if main {
+            lines.push(format!("BindPaths={}", unit_path(&state)?));
+        }
+        match main {
+            true => {
+                lines.push(format!("WorkingDirectory={}", unit_path(&state)?));
+                lines.push(format!("BindPaths={}", unit_path(&runtime)?));
+            }
+            false => lines.push("WorkingDirectory=/".into()),
+        }
+        // The checkout and the program, wherever they are (a tmpfs over the homes, a /tmp of its own).
+        lines.push(format!("BindReadOnlyPaths={}", unit_path(&place.checkout)?));
+        if p.program.starts_with('/') && !p.program.starts_with("/usr/") {
+            lines.push(format!("BindReadOnlyPaths={}", unit_path(&program)?));
+        }
+        match p.network {
+            Network::Localhost => {
+                lines.push("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".into());
+                if system {
+                    lines.extend(["IPAddressDeny=any", "IPAddressAllow=localhost"].map(str::to_owned));
+                }
+            }
+            Network::Any => lines.push("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".into()),
+            Network::None => lines.extend(["PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX"].map(str::to_owned)),
+        }
+        // The operator's own, on top.
+        for property in &p.properties {
+            if property.contains(['\n', '\r', '\0']) || !property.contains('=') {
+                return Err(format!("{property:?}: a property is one Key=Value line"));
+            }
+            lines.push(property.clone());
+        }
+        out.push((format!("{unit}.service"), lines.join("\n") + "\n"));
+        if p.listen {
+            let mut socket = vec![
+                header.clone(),
+                "[Unit]".into(),
+                format!("Description=Oy service {name} ({proc}), its socket"),
+                String::new(),
+                "[Socket]".into(),
+                format!("ListenStream={}", unit_path(&runtime.join(format!("{proc}.sock")))?),
+                "SocketMode=0600".into(),
+            ];
+            if system {
+                socket.push(format!("SocketUser=oy-svc-{name}"));
+            }
+            socket.push(format!("Service={unit}.service"));
+            out.push((format!("{unit}.socket"), socket.join("\n") + "\n"));
+        }
+    }
+    Ok(out)
+}
+
+/// `oy service-units --mode system|user --node NODE --checkout DIR --runtime DIR [--state DIR] --out DIR PIN_FILE …`:
+/// the unit files of the pins into DIR (`0644`), their names printed, one a line. oy-deploy runs it as root on a node.
+pub fn write_units(args: &[&str]) -> Result<String, String> {
+    const USAGE: &str = "usage: oy service-units --mode system|user --node NODE --checkout DIR --runtime DIR \
+         [--state DIR] --out DIR PIN_FILE ...";
+    let mut place = UnitPlace {
+        sandbox: Sandbox::System,
+        node: String::new(),
+        checkout: PathBuf::new(),
+        state: PathBuf::new(),
+        runtime: PathBuf::new(),
+    };
+    let (mut out, mut files) = (None, Vec::new());
+    let mut rest = args;
+    while let [flag, tail @ ..] = rest {
+        match (*flag, tail) {
+            ("--mode", [mode, tail @ ..]) => {
+                place.sandbox = match *mode {
+                    "system" => Sandbox::System,
+                    "user" => Sandbox::User,
+                    _ => return Err(USAGE.into()),
+                };
+                rest = tail;
+            }
+            ("--node", [v, tail @ ..]) => (place.node, rest) = ((*v).to_owned(), tail),
+            ("--checkout", [v, tail @ ..]) => (place.checkout, rest) = (PathBuf::from(v), tail),
+            ("--runtime", [v, tail @ ..]) => (place.runtime, rest) = (PathBuf::from(v), tail),
+            ("--state", [v, tail @ ..]) => (place.state, rest) = (PathBuf::from(v), tail),
+            ("--out", [v, tail @ ..]) => (out, rest) = (Some(PathBuf::from(v)), tail),
+            (file, tail) if !file.starts_with("--") => {
+                files.push(PathBuf::from(file));
+                rest = tail;
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let out = out.ok_or(USAGE)?;
+    if place.checkout.as_os_str().is_empty() || place.runtime.as_os_str().is_empty() || files.is_empty() {
+        return Err(USAGE.into());
+    }
+    let mut names = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        let pins: PinFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        let config = ServicesConfig { pins: pins.services, ..Default::default() };
+        config.check()?;
+        for (name, pin) in &config.pins {
+            for (unit, text) in unit_files(name, pin, &place)? {
+                let path = out.join(&unit);
+                // Written beside it and renamed over it in one step: the name always has a unit file (a mask of
+                // before, a link to /dev/null, is replaced, never written through, never removed first).
+                let new = out.join(format!(".{unit}.new"));
+                std::fs::write(&new, text).map_err(|e| format!("{}: {e}", new.display()))?;
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
+                std::fs::rename(&new, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+                names.push(unit);
+            }
+        }
+    }
+    Ok(names.join("\n"))
+}
+
 // ---- the instances ----
 
 /// A web call waiting for its instance (`/v1/svc/NAME/hook/…`).
@@ -1146,6 +1458,9 @@ impl axum::serve::Listener for Checked {
 /// What a row asks of this node (`Services::wanted`).
 struct Wanted {
     with: String,
+    /// The pin and the row's arguments, for the unit files and their environment.
+    pin: Pin,
+    args: Vec<String>,
     /// The main process's secrets and its node's `env_file`.
     env: BTreeMap<String, String>,
     plan: Vec<Planned>,
@@ -1323,15 +1638,23 @@ impl Services {
         use sha2::{Digest, Sha256};
         let secrets = Sha256::digest(serde_json::to_vec(&env).unwrap_or_default());
         let with = format!("{plan:?} {} {}", commit.trim(), crate::blobs::hex(&secrets));
-        Ok(Wanted { with, env, plan })
+        Ok(Wanted { with, env, plan, pin, args: args.to_vec() })
     }
 
-    /// An instance's own directory (`OY_SVC_STATE`): the system's state directory of its unit, or one in `service_state`.
-    fn instance_state(&self, name: &str) -> PathBuf {
-        match self.config.sandbox {
-            Sandbox::System => PathBuf::from("/var/lib/oy-svc").join(format!("{}-{name}", self.tables.node())),
-            _ => self.config.state.clone().unwrap_or_default().join(name),
+    /// Where this node's services live, for their unit files.
+    fn place(&self) -> UnitPlace {
+        UnitPlace {
+            sandbox: self.config.sandbox,
+            node: self.tables.node().to_owned(),
+            checkout: self.config.checkout.clone().unwrap_or_default(),
+            state: self.config.state.clone().unwrap_or_default(),
+            runtime: self.runtime_root(),
         }
+    }
+
+    /// An instance's own directory (`OY_SVC_STATE`): its unit's state directory, or one in `service_state`.
+    fn instance_state(&self, name: &str) -> PathBuf {
+        self.place().state_dir(name)
     }
 
     /// Where the services' sockets and environment files are.
@@ -1339,92 +1662,26 @@ impl Services {
         self.config.runtime.clone().unwrap_or_else(|| self.config.state.clone().unwrap_or_default().join("run"))
     }
 
-    /// A service's sockets: Oy's (`oy.sock`) and its processes' (`PROC.sock`).
+    /// A service's sockets (Oy's `oy.sock`, its processes' `PROC.sock`) and its processes' environment files.
     fn runtime_dir(&self, name: &str) -> PathBuf {
         self.runtime_root().join(name)
     }
 
-    /// The unit of a process (`oy-svc-NODE-NAME`, `oy-svc-NODE-NAME-PROC`): one name per node, several nodes may share
-    /// a machine.
-    fn unit(&self, name: &str, proc: &str) -> String {
-        match proc {
-            "main" => format!("oy-svc-{}-{name}", self.tables.node()),
-            // `_` is in no service's or process's name: no two of them meet in one unit name.
-            _ => format!("oy-svc-{}-{name}_{proc}", self.tables.node()),
+    /// Where the unit files are: the system's (oy-deploy writes them), or this user's runtime ones (Oy writes them).
+    fn units_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.config.units {
+            return dir.clone();
         }
-    }
-
-    /// The sandbox of one process's unit: Oy's own, then the pin's properties.
-    fn properties(&self, name: &str, p: &Planned, state: &Path, runtime: &Path) -> Vec<String> {
-        let system = self.config.sandbox == Sandbox::System;
-        let main = p.name == "main";
-        let mut out: Vec<String> = [
-            "KillMode=control-group",
-            "TimeoutStopSec=10",
-            "NoNewPrivileges=yes",
-            "ProtectSystem=strict",
-            "ProtectHome=tmpfs",
-            "PrivateTmp=yes",
-            "PrivateDevices=yes",
-            "ProtectKernelTunables=yes",
-            "ProtectKernelModules=yes",
-            "ProtectKernelLogs=yes",
-            "ProtectControlGroups=yes",
-            "ProtectClock=yes",
-            "ProtectHostname=yes",
-            "RestrictNamespaces=yes",
-            "RestrictRealtime=yes",
-            "RestrictSUIDSGID=yes",
-            "LockPersonality=yes",
-            "MemoryDenyWriteExecute=yes",
-            "SystemCallArchitectures=native",
-            "SystemCallFilter=@system-service",
-            "SystemCallErrorNumber=EPERM",
-            "UMask=0077",
-            "MemoryMax=256M",
-            "TasksMax=128",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        out.push(format!("Description=Oy service {name} ({})", p.name));
-        if system {
-            out.extend(["ProtectProc=invisible", "ProcSubset=pid", "CapabilityBoundingSet="].map(str::to_owned));
-            if main {
-                out.push(format!("User=oy-svc-{name}"));
-                out.push(format!("StateDirectory=oy-svc/{}-{name}", self.tables.node()));
-                out.push("StateDirectoryMode=0700".into());
-            } else {
-                out.push("DynamicUser=yes".into());
-            }
-        } else if main {
-            out.push(format!("BindPaths={}", state.display()));
-        }
-        if main {
-            out.push(format!("WorkingDirectory={}", state.display()));
-            // Its socket's directory, wherever `service_runtime` is (a tmpfs over the homes, a /tmp of its own).
-            out.push(format!("BindPaths={}", runtime.display()));
-        } else {
-            out.push("WorkingDirectory=/".into());
-        }
-        // The checkout and the program, wherever they are (a tmpfs over the homes, a /tmp of its own).
-        if let Some(checkout) = self.config.checkout.as_ref().and_then(|c| c.canonicalize().ok()) {
-            out.push(format!("BindReadOnlyPaths={}", checkout.display()));
-            if !p.program.starts_with(&checkout) && !p.program.starts_with("/usr") {
-                out.push(format!("BindReadOnlyPaths={}", p.program.display()));
+        match self.config.sandbox {
+            Sandbox::System => PathBuf::from("/etc/systemd/system"),
+            _ => {
+                let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(|| {
+                    // SAFETY: getuid cannot fail.
+                    PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }))
+                });
+                runtime.join("systemd/user")
             }
         }
-        match p.process.network {
-            Network::Localhost => {
-                out.push("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".into());
-                if system {
-                    out.extend(["IPAddressDeny=any", "IPAddressAllow=localhost"].map(str::to_owned));
-                }
-            }
-            Network::Any => out.push("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".into()),
-            Network::None => out.extend(["PrivateNetwork=yes", "RestrictAddressFamilies=AF_UNIX"].map(str::to_owned)),
-        }
-        out.extend(p.process.properties.iter().cloned());
-        out
     }
 
     /// The uid that may use a service's socket: its main's (`oy-svc-NAME`), or Oy's own without system units.
@@ -1443,7 +1700,7 @@ impl Services {
         let mut swept = Instant::now();
         let mut said = None;
         // Units an Oy of before left running (it was killed): stopped, the instances start anew.
-        if self.config.sandbox != Sandbox::None {
+        if self.config.sandbox == Sandbox::User {
             let pattern = format!("oy-svc-{}-*", self.tables.node());
             let _ =
                 systemctl(self.config.sandbox, &["stop", &format!("{pattern}.service"), &format!("{pattern}.socket")])
@@ -1600,9 +1857,16 @@ impl Services {
         match sandbox {
             // What an instance of before left running (an Oy that was killed): ended first.
             Sandbox::None => end_left_over(&state),
+            // Its units as an Oy of before left them (it was killed): stopped first.
             _ => {
-                let main = self.unit(name, "main");
-                let _ = systemctl(sandbox, &["stop", &format!("{main}.service"), &format!("{main}_*")]).await;
+                let place = self.place();
+                let mut units = Vec::new();
+                for (file, _) in unit_files(name, &wanted.pin, &place)? {
+                    units.push(file);
+                }
+                let mut args = vec!["stop"];
+                args.extend(units.iter().map(String::as_str));
+                let _ = systemctl(sandbox, &args).await;
             }
         }
         let socket = runtime.join("oy.sock");
@@ -1636,59 +1900,78 @@ impl Services {
             env.extend(p.process.env.clone());
             return self.spawn(instance, &p.program, &p.argv, env, &state, &wanted.with);
         }
-        // Units: those started by their sockets first, main last.
+        // The units: written here (this user's own), or checked against what oy-deploy wrote (the system's): Oy creates
+        // none of the system's and sets nothing of them, it only starts and stops them.
+        let place = self.place();
+        let files = unit_files(name, &wanted.pin, &place)?;
+        let dir = self.units_dir();
+        match sandbox {
+            Sandbox::User => {
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let mut changed = false;
+                for (file, text) in &files {
+                    let path = dir.join(file);
+                    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+                        std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    systemctl(sandbox, &["daemon-reload"]).await?;
+                }
+            }
+            _ => {
+                for (file, text) in &files {
+                    let path = dir.join(file);
+                    if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+                        return Err(format!("{} is not as its pin says: oy-deploy writes it", path.display()));
+                    }
+                }
+            }
+        }
+        // What changes from start to start goes in environment files: the row's arguments, Oy's few and, of main
+        // only, the secrets.
         let mut plan = wanted.plan;
         plan.sort_by_key(|p| (p.name == "main", !p.process.listen));
+        let mut args: BTreeMap<String, String> = BTreeMap::new();
+        args.insert("OY_ARGS".into(), wanted.args.join(" "));
+        for (i, arg) in wanted.args.iter().enumerate().take(9) {
+            args.insert(format!("OY_ARG_{}", i + 1), arg.clone());
+        }
         for p in &plan {
-            let unit = self.unit(name, &p.name);
             let mut own: BTreeMap<String, String> = match p.name.as_str() {
                 "main" => env.clone(),
                 _ => [("PATH".to_owned(), "/usr/local/bin:/usr/bin:/bin".to_owned())].into(),
             };
-            own.extend(p.process.env.clone());
-            let file = self.runtime_root().join(format!("{unit}.env"));
-            write_env(&file, &own)?;
-            let mut command = tokio::process::Command::new("systemd-run");
-            if sandbox == Sandbox::User {
-                command.arg("--user");
-            }
-            command.args(["--quiet", "--collect", &format!("--unit={unit}")]);
-            for property in self.properties(name, p, &state, &runtime) {
-                command.arg("-p").arg(property);
-            }
-            command.arg("-p").arg(format!("EnvironmentFile={}", file.display()));
-            if p.process.listen {
-                command.arg(format!(
-                    "--socket-property=ListenStream={}",
-                    runtime.join(format!("{}.sock", p.name)).display()
-                ));
-                command.arg("--socket-property=SocketMode=0600");
-                if sandbox == Sandbox::System {
-                    command.arg(format!("--socket-property=SocketUser=oy-svc-{name}"));
-                }
-            }
-            // Literal arguments: systemd would expand `$NAME` in them (a secret, even); `$$` is a `$`.
-            command.arg("--").arg(&p.program).args(p.argv.iter().map(|a| a.replace('$', "$$")));
-            let done = command.output().await.map_err(|e| format!("systemd-run: {e}"))?;
-            {
-                let mut run = instance.lock_run();
+            own.extend(args.clone());
+            // The pin's own environment (in the unit) is never overridden from here.
+            own.retain(|key, _| !p.process.env.contains_key(key));
+            write_env(&runtime.join(format!("{}.env", p.name)), &own)?;
+        }
+        let mut starting = Vec::new();
+        {
+            let mut run = instance.lock_run();
+            for p in &plan {
+                let unit = place.unit(name, &p.name);
                 run.units.push(format!("{unit}.service"));
                 // Watched: main and every helper (one started by its socket: the socket).
-                match p.process.listen {
+                let first = match p.process.listen {
                     true => {
                         run.units.push(format!("{unit}.socket"));
-                        run.watched.push(format!("{unit}.socket"));
+                        format!("{unit}.socket")
                     }
-                    false => run.watched.push(format!("{unit}.service")),
-                }
+                    false => format!("{unit}.service"),
+                };
+                run.watched.push(first.clone());
+                starting.push(first);
             }
-            if !done.status.success() {
-                return Err(format!("systemd-run {unit}: {}", String::from_utf8_lossy(&done.stderr).trim()));
-            }
+        }
+        for unit in &starting {
+            systemctl(sandbox, &["start", unit]).await.map_err(|e| format!("starting {unit}: {e}"))?;
         }
         eprintln!("oy: service {name}: started ({} units)", plan.len());
         let mut run = instance.lock_run();
-        run.main_unit = Some(format!("{}.service", self.unit(name, "main")));
+        run.main_unit = Some(format!("{}.service", place.unit(name, "main")));
         run.started_with = Some(wanted.with);
         run.started_at = Some(Instant::now());
         run.next_start = None;
@@ -1912,9 +2195,11 @@ impl Instance {
                 run.why = Some(format!("its units did not stop: {error}"));
                 return false;
             }
-            let mut reset = vec!["reset-failed"];
-            reset.extend(units.iter().map(String::as_str));
-            let _ = systemctl(sandbox, &reset).await;
+            if sandbox == Sandbox::User {
+                let mut reset = vec!["reset-failed"];
+                reset.extend(units.iter().map(String::as_str));
+                let _ = systemctl(sandbox, &reset).await;
+            }
         }
         if let Some(mut child) = child {
             if let Some(group) = group {
@@ -2358,5 +2643,171 @@ mod tests {
         assert!(matches!(state_writes("bot", &[twice.clone(), twice]), Err(Refused::Bad(_))));
         let timer = TimerChange { id: String::new(), due: Some(1), data: None, generation: None };
         assert!(matches!(timer_writes("bot", "hub-1", &[timer]), Err(Refused::Bad(_))));
+    }
+}
+
+#[cfg(test)]
+mod units {
+    use super::*;
+
+    fn pin() -> Pin {
+        let text = r#"
+[services.ping]
+app = "yo"
+commit = "abcdef1"
+args = [["yo/ping", "ping"]]
+[services.ping.process.script]
+program = "/usr/bin/python3"
+argv = ["-I", "{checkout}/runner.py", "{checkout}/{1}/{2}.py"]
+listen = true
+network = "none"
+properties = ["MemoryMax=128M", "PrivateIPC=yes"]
+[services.ping.process.main]
+program = "/opt/yo/yo-services"
+argv = ["{checkout}/{1}"]
+env = { YO_STATE = "{state}/account", SCRIPT_SOCKET = "{runtime}/script.sock" }
+"#;
+        toml::from_str::<PinFile>(text).unwrap().services.remove("ping").unwrap()
+    }
+
+    fn place(sandbox: Sandbox) -> UnitPlace {
+        UnitPlace {
+            sandbox,
+            node: "hub-1".into(),
+            checkout: "/opt/oy-services".into(),
+            state: "/srv/state".into(),
+            runtime: "/run/oy/services".into(),
+        }
+    }
+
+    #[test]
+    fn system_units_bake_the_sandbox_in_and_take_only_arguments_and_secrets_from_outside() {
+        let files: BTreeMap<String, String> =
+            unit_files("ping", &pin(), &place(Sandbox::System)).unwrap().into_iter().collect();
+        assert_eq!(
+            files.keys().collect::<Vec<_>>(),
+            ["oy-svc-ping.service", "oy-svc-ping_script.service", "oy-svc-ping_script.socket"]
+        );
+        let main = &files["oy-svc-ping.service"];
+        for line in [
+            "ExecStart=/opt/yo/yo-services /opt/oy-services/${OY_ARG_1}",
+            "EnvironmentFile=-/run/oy/services/ping/main.env",
+            "Environment=\"SCRIPT_SOCKET=/run/oy/services/ping/script.sock\"",
+            "Environment=\"YO_STATE=/var/lib/oy-svc/ping/account\"",
+            "User=oy-svc-ping",
+            "StateDirectory=oy-svc/ping",
+            "IPAddressDeny=any",
+            "IPAddressAllow=localhost",
+            "ProtectProc=invisible",
+            "CapabilityBoundingSet=",
+            "ProtectSystem=strict",
+            "NoNewPrivileges=yes",
+            "BindReadOnlyPaths=/opt/yo/yo-services",
+        ] {
+            assert!(main.lines().any(|l| l == line), "{line} in\n{main}");
+        }
+        let script = &files["oy-svc-ping_script.service"];
+        assert!(script.contains(
+            "ExecStart=/usr/bin/python3 -I /opt/oy-services/runner.py /opt/oy-services/${OY_ARG_1}/${OY_ARG_2}.py"
+        ));
+        assert!(script.contains("\nDynamicUser=yes\n") && script.contains("\nPrivateNetwork=yes\n"));
+        assert!(script.ends_with("MemoryMax=128M\nPrivateIPC=yes\n"), "the pin's on top, last");
+        assert!(!script.contains("BindReadOnlyPaths=/usr/bin/python3"));
+        let socket = &files["oy-svc-ping_script.socket"];
+        assert!(socket
+            .contains("ListenStream=/run/oy/services/ping/script.sock\nSocketMode=0600\nSocketUser=oy-svc-ping\n"));
+        assert!(socket.contains("Service=oy-svc-ping_script.service"));
+    }
+
+    #[test]
+    fn user_units_have_what_an_unprivileged_sandbox_has_and_a_node_in_their_names() {
+        let files = unit_files("ping", &pin(), &place(Sandbox::User)).unwrap();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            ["oy-svc-hub-1-ping.service", "oy-svc-hub-1-ping_script.service", "oy-svc-hub-1-ping_script.socket"]
+        );
+        let main = &files[0].1;
+        assert!(main.contains("\nBindPaths=/srv/state/ping\n") && main.contains("\nProtectHome=tmpfs\n"));
+        for absent in ["User=", "DynamicUser", "StateDirectory", "IPAddressDeny", "ProtectProc", "SocketUser"] {
+            assert!(files.iter().all(|(_, text)| !text.contains(absent)), "{absent}");
+        }
+    }
+
+    #[test]
+    fn one_program_takes_the_row_s_arguments_and_nothing_is_expanded_by_systemd() {
+        let pin = Pin {
+            app: "demo".into(),
+            program: "bin/bot".into(),
+            args: vec![vec!["serve".into()]],
+            commit: "abcdef1".into(),
+            ..Pin::default()
+        };
+        let files = unit_files("bot", &pin, &place(Sandbox::System)).unwrap();
+        assert!(files[0].1.contains("\nExecStart=/opt/oy-services/bin/bot $OY_ARGS\n"));
+        assert_eq!(word("a$b%c").unwrap(), "a$$b%%c");
+        for bad in ["a b", "a\"b", "a'b", "a\\b", ";", ""] {
+            assert!(word(bad).is_err(), "{bad:?}");
+        }
+        let spaced = Pin { args: vec![vec!["two words".into()]], ..pin.clone() };
+        assert!(unit_files("bot", &spaced, &place(Sandbox::System)).is_err(), "an allowed argument is one word");
+        let mut odd = pin;
+        odd.processes.insert(
+            "main".into(),
+            Process {
+                program: "/x".into(),
+                properties: vec!["A=1\nExecStartPre=/bin/sh".into()],
+                ..Process::default()
+            },
+        );
+        odd.program.clear();
+        assert!(unit_files("bot", &odd, &place(Sandbox::System)).is_err(), "a property is one line");
+    }
+
+    #[test]
+    fn oy_service_units_writes_the_pins_units() {
+        let dir = std::env::temp_dir().join(format!("oy-units-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pin = "[services.bot]\napp = \"demo\"\nprogram = \"bin/bot\"\nargs = [[\"serve\"]]\ncommit = \"abcdef1\"\n";
+        std::fs::write(dir.join("bot.oy-service.toml"), pin).unwrap();
+        let file = dir.join("bot.oy-service.toml");
+        let out = dir.to_str().unwrap();
+        let names = write_units(&[
+            "--mode",
+            "system",
+            "--node",
+            "hub-1",
+            "--checkout",
+            "/opt/oy-services",
+            "--runtime",
+            "/run/oy/services",
+            "--out",
+            out,
+            file.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert_eq!(names, "oy-svc-bot.service");
+        assert!(std::fs::read_to_string(dir.join("oy-svc-bot.service")).unwrap().contains("User=oy-svc-bot"));
+        assert!(write_units(&["--mode", "root", "--out", out]).is_err());
+        // Pinned again after it was masked: written in place of the link, not into /dev/null.
+        std::fs::remove_file(dir.join("oy-svc-bot.service")).unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.join("oy-svc-bot.service")).unwrap();
+        write_units(&[
+            "--mode",
+            "system",
+            "--node",
+            "hub-1",
+            "--checkout",
+            "/opt/oy-services",
+            "--runtime",
+            "/run/oy/services",
+            "--out",
+            out,
+            file.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(!dir.join("oy-svc-bot.service").is_symlink());
+        assert!(std::fs::read_to_string(dir.join("oy-svc-bot.service")).unwrap().contains("User=oy-svc-bot"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
