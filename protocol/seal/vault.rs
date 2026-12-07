@@ -30,8 +30,10 @@ pub const MAILBOX_CIPHERTEXT_LEN: usize = 1568;
 pub const MAILBOX_SEED_LEN: usize = 64;
 /// A sealed vault key: the ML-KEM ciphertext, then the key under ChaCha20-Poly1305 (nonce, 32 bytes, tag).
 pub const SEALED_KEY_LEN: usize = MAILBOX_CIPHERTEXT_LEN + 12 + 32 + 16;
-/// The format of `Roster`, `Binding` and the vault's contents.
+/// The format of `Binding` and the vault's contents.
 pub const FORMAT: u8 = 1;
+/// The format of `Roster`: 2 names each device's number; one of format 1 (no numbers) is read no more.
+pub const ROSTER_FORMAT: u8 = 2;
 
 const MAILBOX_LABEL: &[u8] = b"yo mailbox v1";
 const VAULT_LABEL: &[u8] = b"yo vault v1";
@@ -321,10 +323,13 @@ pub fn open_vault(vault_key: &[u8; 32], user: &UserId, vault: &wire::Vault) -> R
 
 // ---- the roster and the identity (ML-DSA-87) ----
 
-/// A device of the account: its device key and the SHA-256 of its mailbox key (zeros: none yet).
+/// A device of the account: its device key, its number among the account's devices (the hub's, signed here so a
+/// device is taken out by the number the roster gives it, never by one the hub maps to another), and the SHA-256 of
+/// its mailbox key (zeros: none yet).
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct RosterDevice {
     pub device_key: [u8; 32],
+    pub slot: u8,
     pub mailbox: [u8; 32],
 }
 
@@ -446,7 +451,7 @@ pub fn verify_offered_mailbox(
 /// A signed roster checked against the identity key: the roster.
 pub fn verify_roster(identity_key: &[u8], signed: &wire::SignedRoster) -> Result<Roster, Error> {
     let roster: Roster = crate::decode(signed.roster.as_slice())?;
-    if roster.format != FORMAT {
+    if roster.format != ROSTER_FORMAT {
         return Err(Error::Unsupported);
     }
     match identity_verify(identity_key, &roster_to_be_signed(signed.roster.as_slice()), signed.signature.as_slice()) {
@@ -656,12 +661,12 @@ mod tests {
         ];
         assert!(boxes.iter().all(mailbox_well_formed));
         let roster = Roster {
-            format: FORMAT,
+            format: ROSTER_FORMAT,
             user_id: USER,
             serial: 1,
             devices: vec![
-                RosterDevice { device_key: [2; 32], mailbox: sha256(&device.public()) },
-                RosterDevice { device_key: [3; 32], mailbox: [0; 32] },
+                RosterDevice { device_key: [2; 32], slot: 1, mailbox: sha256(&device.public()) },
+                RosterDevice { device_key: [3; 32], slot: 2, mailbox: [0; 32] },
             ],
             doors: vec![RosterDoor { kind: wire::DOOR_KEYCHAIN, id: [1; 16], mailbox: sha256(&door.public()) }],
         };

@@ -174,6 +174,204 @@ fn text(c: &mut Client, wanted: &str) {
 }
 
 /// The hub's vault of an account, read as a device of it.
+/// How a lying hub rewrites an account's devices in a lookup.
+type Rewrite = Box<dyn Fn(&mut Vec<oyip::net::api::Device>) + Send + Sync>;
+
+/// A hub that lies to one device as a taken-over node could: the lookups of `user` list its devices as `devices`
+/// rewrites them (one added, numbers swapped), and the vault state carries the offers in `pending` besides its own.
+struct Lying {
+    inner: Arc<dyn Transport>,
+    user: [u8; 16],
+    devices: Rewrite,
+    pending: Vec<wire::PendingMailbox>,
+}
+
+impl Transport for Lying {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let mut response = self.inner.request(method, path, headers, body)?;
+        if response.status == 200 && path == oyip::net::api::LOOKUP {
+            let mut answer = oyip::net::api::LookupIdentity::read(&response.body).unwrap();
+            if answer.bot.named.found.user_id == self.user {
+                (self.devices)(&mut answer.bot.named.found.devices);
+                response.body = oyip::encode(&answer);
+            }
+        }
+        if response.status == 200 && method == "GET" && path == wire::VAULT {
+            let mut state: wire::VaultState = oyip::decode(&response.body).unwrap();
+            state.pending.extend(self.pending.iter().cloned());
+            response.body = oyip::encode(&state);
+        }
+        Ok(response)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inner.authenticated()
+    }
+}
+
+/// Once the vault is enforced the signed roster says who the account's devices are, not the hub's lookup: a device
+/// the hub adds is not taken in, a removal takes out the device the roster numbers so (whatever numbers the hub
+/// gives), and a removed device the hub lists again, with its old offer, gets nothing.
+#[test]
+fn the_roster_not_the_hub_names_the_accounts_devices() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "NINANINA", None, &zk);
+    let mut b = register(transport.clone(), "NINANINA", Some(a.account_secret()), &zk);
+    let mut c = register(transport.clone(), "NINANINA", Some(a.account_secret()), &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    for sibling in [&mut b, &mut c] {
+        assert_eq!(sibling.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    }
+    let b_offer =
+        vault_at_hub(&mut a).pending.into_iter().find(|p| p.device_key == b.saved().state.device_key).unwrap();
+    a.vault_sync().unwrap();
+    for sibling in [&mut b, &mut c] {
+        sibling.vault_sync().unwrap();
+        assert!(sibling.has_vault());
+        sibling.set_vault_enforced(true).unwrap();
+    }
+    a.set_vault_enforced(true).unwrap();
+    let user = hex_user(a.user_id());
+    let lying = |devices: Rewrite, pending: Vec<wire::PendingMailbox>| {
+        Arc::new(Lying { inner: transport.clone(), user, devices, pending })
+    };
+    let roster_keys = |a: &mut Client| {
+        let state = vault_at_hub(a);
+        let identity = seal::verify_binding(&state.identity).unwrap().identity_key;
+        let roster = seal::verify_roster(identity.as_slice(), &state.roster).unwrap();
+        roster.devices.iter().map(|d| (d.device_key, d.slot)).collect::<Vec<_>>()
+    };
+    // 1. A device of the hub's own in the lookup: the write goes through without it.
+    let added = lying(Box::new(|devices| devices.push(oyip::net::api::Device { key: [0xF0; 32], id: 99 })), vec![]);
+    let mut fooled = Client::restore(added, &a.saved()).unwrap();
+    fooled.set_device_name("phone").unwrap();
+    assert!(!roster_keys(&mut a).iter().any(|(key, _)| *key == [0xF0; 32]), "the hub's device is not taken in");
+    a.vault_sync().unwrap();
+    // 2. b's and c's numbers swapped in the lookup: taking out b's number takes out b, by the roster's numbers.
+    let (b_key, b_number, c_key, c_number) =
+        (b.saved().state.device_key, b.device_number(), c.saved().state.device_key, c.device_number());
+    let swapped = lying(
+        Box::new(move |devices| {
+            for device in devices.iter_mut() {
+                device.id = match device.key {
+                    key if key == b_key => c_number,
+                    key if key == c_key => b_number,
+                    _ => device.id,
+                };
+            }
+        }),
+        vec![],
+    );
+    let mut fooled = Client::restore(swapped, &a.saved()).unwrap();
+    fooled.remove_device(b_number).unwrap();
+    let listed = roster_keys(&mut a);
+    assert!(!listed.iter().any(|(key, _)| *key == b_key), "b is out");
+    assert!(listed.contains(&(c_key, c_number)), "c stays, with its number");
+    assert!(matches!(b.sync(0), Err(Error::Replaced)));
+    a.vault_sync().unwrap();
+    // 3. b listed again with its old offer: nothing for it.
+    let again = lying(
+        Box::new(move |devices| devices.push(oyip::net::api::Device { key: b_key, id: b_number })),
+        vec![b_offer],
+    );
+    let mut fooled = Client::restore(again, &a.saved()).unwrap();
+    fooled.vault_sync().unwrap();
+    fooled.set_device_name("phone 2").unwrap();
+    let state = vault_at_hub(&mut a);
+    assert!(!state.mailboxes.iter().any(|m| m.id.as_slice() == b_key), "no mailbox for the removed b");
+    assert!(!roster_keys(&mut a).iter().any(|(key, _)| *key == b_key));
+    assert!(c.sync(0).is_ok() && c.vault_sync().is_ok(), "c goes on");
+}
+
+/// A device registered with an admit token that has not offered its mailbox yet blocks no write of the vault, and can
+/// be taken out by its number though the roster does not list it. A write's own roster is this device's at once, and
+/// a device taken out (or dropped) writes nothing over the vault after.
+#[test]
+fn a_device_not_let_in_yet_blocks_nothing_and_one_out_writes_nothing() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "OLGAOLGA", None, &zk);
+    let mut b = register(transport.clone(), "OLGAOLGA", Some(a.account_secret()), &zk);
+    let keychain = match a.migrate_to_vault(None).unwrap() {
+        Migrated::Made { keychain } => keychain,
+        other => panic!("{other:?}"),
+    };
+    let b_key = b.saved().state.device_key;
+    let first: Vec<_> = a.saved().state.roster_devices.iter().map(|(key, _)| *key).collect();
+    assert!(first.contains(&b_key), "the first roster's devices, as signed, right after the migration");
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault());
+    for device in [&mut a, &mut b] {
+        device.set_vault_enforced(true).unwrap();
+    }
+    assert!(a.saved().state.roster_devices.iter().any(|(key, _)| *key == b_key), "the roster a wrote, at once");
+    // A device registers with an admit token but has not offered yet (its offer is cut off here).
+    let admit = a.admit_device().unwrap();
+    let silent = Arc::new(NoOffer(transport.clone()));
+    let stuck = Client::register_admitted(
+        silent,
+        Arc::new(Memory::default()),
+        [8; 32],
+        "OLGAOLGA",
+        a.account_secret(),
+        admit,
+        None,
+        Push::none(),
+    );
+    assert!(stuck.is_err(), "its offer did not go out");
+    a.set_device_name("phone a").unwrap();
+    assert_eq!(a.device_name(a.device_number()).as_deref(), Some("phone a"), "written beside the device not let in");
+    // Taken out by its number, though the roster does not list it.
+    let pending = a
+        .own_devices()
+        .unwrap()
+        .into_iter()
+        .map(|d| d.number)
+        .find(|n| *n != a.device_number() && *n != b.device_number())
+        .unwrap();
+    a.remove_device(pending).unwrap();
+    assert!(!a.own_devices().unwrap().iter().any(|d| d.number == pending));
+    // b taken out: it writes nothing over the vault any more.
+    a.remove_device(b.device_number()).unwrap();
+    let serial = vault_at_hub(&mut a).vault.serial;
+    assert!(b.set_device_name("still here").is_err());
+    assert_eq!(vault_at_hub(&mut a).vault.serial, serial, "nothing written by b");
+    // A new phone opens the keychain door, a sibling writes meanwhile, then the phone registers through the door: it
+    // joins (it is not out, it was never in).
+    let door = DoorSecret::keychain(&keychain);
+    let opened = Client::open_door(transport.as_ref(), &door).unwrap();
+    a.set_device_name("phone a, again").unwrap();
+    let store = Arc::new(Memory::<Demo>::default());
+    let mut phone =
+        Client::register_through_door(transport.clone(), store, [9; 32], opened, &door, None, Push::none()).unwrap();
+    phone.set_vault_enforced(true).unwrap();
+    phone.vault_sync().unwrap();
+    assert!(phone.has_vault());
+    let phone_key = phone.saved().state.device_key;
+    assert!(vault_at_hub(&mut a).mailboxes.iter().any(|m| m.id.as_slice() == phone_key), "in the vault");
+}
+
+/// A transport that drops a device's mailbox offer (as a device cut off right after it registered).
+struct NoOffer(Arc<dyn Transport>);
+
+impl Transport for NoOffer {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path == wire::VAULT_MAILBOX {
+            return Err("cut off".into());
+        }
+        self.0.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
 fn vault_at_hub(c: &mut Client) -> wire::VaultState {
     let found = c.vault_state_for_tests().unwrap();
     found.expect("a vault at the hub")
