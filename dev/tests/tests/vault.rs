@@ -740,6 +740,9 @@ fn the_backup_of_before_goes_with_the_migration() {
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "gone");
     a.put_backup(&backup).unwrap();
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "never again");
+    // Nor by an app that would write one anyway: the hub refuses it once the old path is off.
+    let put = a.signed_for_tests("PUT", oyip::net::api::BACKUP, &oyip::encode(&backup)).unwrap();
+    assert_eq!(put.status, 409);
     // The recovery key's door opens the vault instead.
     let pool = oyip::seal::backup::parse_recovery_key(&code.to_string()).unwrap();
     assert!(Client::open_door(transport.as_ref(), &DoorSecret::recovery_key(&pool)).is_ok());
