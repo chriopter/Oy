@@ -101,14 +101,17 @@ def template(tmp_path, photos):
 
 
 def stub_oy(tmp_path, role="leader", calls=None, report_extra=""):
-    """`oy`: `backup snapshot` copies the template, `status --json` says the role ("" for a hub that does not answer),
-    `report` writes its words to `calls`."""
+    """`oy`: `backup snapshot` copies the template, `backup synced` its app.db, manifest and marker (the real one also
+    leaves out the one-time prekeys: server/src/backup.rs), `status --json` says the role ("" for a hub that does not
+    answer), `report` writes its words to `calls`."""
     stub = tmp_path / "oy"
     report = (f'if [ "$1" = report ]; then echo "$2 $3 $4" >> {calls}; {report_extra}exit 0; fi\n' if calls else
               'if [ "$1" = report ]; then exit 0; fi\n')
     status = (f'if [ "$1 $2" = "status --json" ]; then echo \'{{"role":"{role}","lag":0}}\'; exit 0; fi\n' if role else
               'if [ "$1" = status ]; then echo "no hub here" >&2; exit 1; fi\n')
-    stub.write_text(f'#!/bin/bash\n{report}{status}[ "$1 $2" = "backup snapshot" ] || exit 2\n'
+    synced = ('if [ "$1 $2" = "backup synced" ]; then mkdir -p "$4" && cp "$3/app.db" "$3/manifest.json" '
+              '"$3/restored-from-backup" "$4/" && echo \'{"accounts":1,"one_time_prekeys":0}\'; exit 0; fi\n')
+    stub.write_text(f'#!/bin/bash\n{report}{status}{synced}[ "$1 $2" = "backup snapshot" ] || exit 2\n'
                     f'cp -a {tmp_path / "template"} "$3"\necho \'{{"node":"hub-1"}}\'\n')
     stub.chmod(0o755)
     return stub
@@ -150,6 +153,7 @@ def test_the_leader_uploads_the_synced_state_only_and_a_fetch_restores_it(tmp_pa
     template(tmp_path, photos)
     first = run_node(tmp_path)
     assert first["offsite"]["role"] == "leader" and first["offsite"]["name"].startswith("oy-synced-")
+    assert first["offsite"]["synced"] == {"accounts": 1, "one_time_prekeys": 0}
     # The node's own backup (pulled by the operator) is whole: photos and envelopes in it.
     whole = listing(tmp_path, next((tmp_path / "out" / "hub-1").iterdir()))
     assert "snapshot/stray.db" in whole and "snapshot/blobs/13" in whole

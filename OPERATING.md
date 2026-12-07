@@ -749,11 +749,15 @@ need their own `local_dir` (e.g. `~/oy-backups` and `~/oy-backups/dev`).
 operator's pulled copies gone): the mesh's **synced state only**, one archive an hour from the node that **leads the
 mesh** at that moment.
 
-- `oy/synced/oy-synced-<UTC time>-<node>.tar.zst.age`: the snapshot's `app.db` (every synced table: accounts, keys,
-  devices, names, prekeys, groups, vaults and mailboxes, the services' state), its `manifest.json` and refusal marker,
-  and the node's etc (the hub's keys a new node needs), `age`-encrypted to the operator's key. No photos, no waiting
-  envelopes, nothing node-local (`stray.db`, `local.db`): a restore from it is a new mesh with every account and none
-  of the Yos in flight. The names sort by time whichever node wrote them.
+- `oy/synced/oy-synced-<UTC time>-<node>.tar.zst.age`: `oy backup synced` of the snapshot: its `app.db` (every synced
+  table: accounts, keys, devices, names, groups, vaults and mailboxes, the services' state) **without the one-time
+  prekeys** (EC and Kyber, most of `app.db`; each device keeps its signed and last-resort prekeys), compacted, its
+  `manifest.json` and refusal marker, and the node's etc (the hub's keys a new node needs), `age`-encrypted to the
+  operator's key. No photos, no waiting envelopes, nothing node-local (`stray.db`, `local.db`): a restore from it is a
+  new mesh with every account and none of the Yos in flight. A new contact starts its session with a restored device
+  from the signed and last-resort prekeys (PQXDH with the last-resort Kyber key), and each app uploads new one-time
+  prekeys at its next start (the hub tells it it has none left). The node's own snapshot is never changed. The names
+  sort by time whichever node wrote them.
 - Each node's `oy-backup` asks its hub for its role (`oy status --json`) at that moment: the leader uploads, the others
   skip (`last.json`: `"offsite": {"skipped": "follower", "last_upload": …}`, and `oy report offsite skip follower`).
   During a leader change two nodes may upload in one hour, or none for one run: both harmless. A hub that does not
@@ -784,8 +788,8 @@ oy-deploy backup fetch --offsite --to DIR   # the mesh's newest synced-state arc
 wrote even from that node's own credentials, which can read and write but not change the lock. Set
 `offsite_delete = false` first (`OY_BACKUP_OFFSITE_DELETE=0`): the node then never deletes off site (each hourly
 archive stays) and the bucket's lifecycle rule does the retention, set a little longer than the lock (e.g. 43 days;
-the lock wins anyway). Size: the compressed `app.db` (most of it prekeys), e.g. ~260 MB at 4,400 accounts; hourly for
-43 days is ~1,000 archives (~270 GB there). On Cloudflare R2 an account
+the lock wins anyway). Size: 19.5 MB at 4,400 accounts (7 Dec; `app.db` 57 MB without the one-time prekeys, 722 MB
+with them); hourly for 43 days is ~1,000 archives (~20 GB there). On Cloudflare R2 an account
 admin (or any token with R2 storage write) can remove a lock rule at any time; it holds against the nodes'
 credentials, not against the account.
 
@@ -893,7 +897,7 @@ services' leases and write check (`service_claim`, `service_guard`) and the reti
 node's local counters and diagnostics (`local.db`), envelopes waiting (of devices still there) with their ids, and
 photos not yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's
 SHA-256 (never `node.key` or the Raft state). From the off-site copy (`app.db` alone, no `stray.db` or `local.db`):
-the same synced tables, no envelopes, photos or local counters (`oy backup export` says `"synced_only": true`); a
+the same synced tables (without the one-time prekeys), no envelopes, photos or local counters (`oy backup export` says `"synced_only": true`); a
 snapshot with one of `stray.db` and `local.db` but not the other is refused.
 
 **Several nodes.** Each node backs itself up. The synced tables are on every node, so any one node's backup has them
@@ -932,17 +936,23 @@ python3 -I dev/backup/restore-test.py BACKUP.tar.zst.age ~/.config/oy-deploy/bac
   target/release/oy ~/oy-restore-test
 ```
 
-An off-site archive (`oy-synced-…`) restores the same way; `--synced-only` makes one of a whole backup (its
-`stray.db`, `local.db` and photos removed after the unpack) and checks that the new mesh has every synced row and no
-envelope or photo.
+An off-site archive (`oy-synced-…`) restores the same way; `--synced-only` makes one of a whole backup (`oy backup
+synced`: every device's signed and last-resort prekeys kept, the one-time ones out) and checks that the new mesh has
+every synced row and no envelope or photo. With `--client OY_CLIENT` (the reference client, `-p oy-cli --bin
+oy-client`, real libsignal) it also proves the restore works for the apps: on a node of its own made from the same
+restore (app `demo` only), alice and bob register and talk; that node's snapshot goes through `oy backup synced` into
+one more new node, where alice's device has its signed and last-resort prekeys only; carol, a new account, sends her a
+text (a session from those, PQXDH), bob sends on the old session, alice reads both, and at her client's next start
+(`oy-client maintain`, what an app runs coming to the foreground) her one-time prekeys are back.
 
 Weekly on the operator's machine, beside the pulls: `oy-restore-test.timer` (Sunday 06:00, `Persistent=true`) restores
 the newest pulled backup of one node (`NODE` in the unit, a node `backup pull` copies) with an `oy` of the release
-the nodes run (`OY`), into a 3-node test mesh, then once more as the off-site copy has it (`--synced-only`, 2 nodes);
+the nodes run (`OY`), into a 3-node test mesh, then once more as the off-site copy has it (`--synced-only`, 2 nodes,
+with that release's `oy-client` as `CLIENT` for the session and refill proof);
 a backup that does not restore fails the unit, and its result goes to the admin page (below, `REPORT_TO`).
 
 ```sh
-cp dev/backup/restore-test.py ops/deploy/backup/oy-report-remote ~/.local/share/oy-deploy/   # and that release's oy as ~/.local/share/oy-deploy/bin/oy
+cp dev/backup/restore-test.py ops/deploy/backup/oy-report-remote ~/.local/share/oy-deploy/   # and that release's oy and oy-client in ~/.local/share/oy-deploy/bin/
 cp ops/deploy/backup/oy-restore-test.{service,timer} ~/.config/systemd/user/   # NODE=, REPORT_TO= in the service
 systemctl --user daemon-reload && systemctl --user enable --now oy-restore-test.timer
 journalctl --user -u oy-restore-test                                # each run's checks and its summary

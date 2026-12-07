@@ -7,6 +7,10 @@
 //! and never `synchronized.db` (the Raft log, the votes, the marks): a snapshot is no data dir and cannot become one
 //! (it also carries the `restored-from-backup` marker, which the hub refuses).
 //!
+//! `oy backup synced SNAPSHOT OUT`: the off-site copy of a snapshot: its `app.db` without the one-time prekeys (EC and
+//! Kyber; each device keeps its signed and last-resort prekeys, and the apps refill the one-time ones at their next
+//! start), compacted, with the manifest and the marker; no `stray.db`, `local.db` or photos. The snapshot is untouched.
+//!
 //! `oy backup export SNAPSHOT OUT`: the snapshot as a schema-12 store (`OUT/yo-hub.sqlite`, `OUT/blobs/`), read only,
 //! nothing started. A snapshot of the synced state only (`app.db` without `stray.db` and `local.db`: the off-site copy)
 //! exports its accounts, devices, names, groups and the rest of the synced tables; no envelopes, no photos. `oy migrate --from OUT/yo-hub.sqlite` makes a new first node from it: a new key, a new mesh.
@@ -112,6 +116,54 @@ pub fn snapshot(node_config: &Path, out: &Path, version: &str) -> Result<Summary
     fs::rename(&stage, out)?;
     fs::File::open(parent)?.sync_all()?;
     Ok(summary)
+}
+
+/// Prekey kinds the off-site copy leaves out (db.rs: 2 one-time EC, 3 one-time Kyber): handed out once, refilled by
+/// the apps; most of `app.db`. The signed (0) and last-resort (1) ones stay: a session can start without the others.
+pub const ONE_TIME_PREKEYS: [i64; 2] = [2, 3];
+
+/// What `synced_only` wrote.
+#[derive(Debug, serde::Serialize)]
+pub struct SyncedOnly {
+    pub accounts: i64,
+    /// One-time prekeys left out.
+    pub one_time_prekeys: i64,
+    /// Signed and last-resort prekeys kept.
+    pub prekeys_kept: i64,
+    pub bytes: u64,
+}
+
+/// The off-site copy of `snapshot` into `out` (a new directory): `app.db` without the one-time prekeys, compacted
+/// (`VACUUM INTO`), `manifest.json` and the refusal marker. Reads the snapshot only.
+pub fn synced_only(snapshot: &Path, out: &Path) -> Result<SyncedOnly> {
+    let app = snapshot.join("app.db");
+    if !app.is_file() {
+        return Err(format!("{}: not a snapshot (no app.db)", snapshot.display()).into());
+    }
+    if out.try_exists()? {
+        return Err(format!("{}: exists; the off-site copy goes into a new directory", out.display()).into());
+    }
+    fs::create_dir_all(out)?;
+    let stage = out.join(".stage.db");
+    fs::copy(&app, &stage)?;
+    let target = out.join("app.db");
+    let (accounts, one_time_prekeys, prekeys_kept) = {
+        let db = Connection::open(&stage)?;
+        db.execute_batch("PRAGMA journal_mode = DELETE")?;
+        let kinds = ONE_TIME_PREKEYS.map(|k| k.to_string()).join(",");
+        let one_time = db.execute(&format!("DELETE FROM account_prekey WHERE kind IN ({kinds})"), [])? as i64;
+        db.execute("VACUUM INTO ?1", [target.to_str().ok_or("non-UTF-8 path")?])?;
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0));
+        (count("SELECT count(*) FROM account")?, one_time, count("SELECT count(*) FROM account_prekey")?)
+    };
+    fs::remove_file(&stage)?;
+    for file in ["manifest.json", crate::murmur::RESTORED_MARKER] {
+        if snapshot.join(file).is_file() {
+            fs::copy(snapshot.join(file), out.join(file))?;
+        }
+    }
+    let bytes = fs::metadata(&target)?.len();
+    Ok(SyncedOnly { accounts, one_time_prekeys, prekeys_kept, bytes })
 }
 
 /// The synced tables `oy migrate` imports, in its order, and the local ones.
@@ -477,8 +529,9 @@ mod tests {
         }
     }
 
-    /// The off-site copy: the synced state alone (app.db, no stray.db, local.db or photos) makes a new first node with
-    /// every account and device; one of stray.db and local.db without the other is no snapshot.
+    /// The off-site copy (`synced_only`): the synced state alone (app.db without the one-time prekeys; no stray.db,
+    /// local.db or photos) makes a new first node with every account and device, each with its signed and last-resort
+    /// prekeys; one of stray.db and local.db without the other is no snapshot.
     #[test]
     fn a_synced_only_snapshot_exports_and_migrates() {
         let dir = tempfile::tempdir().unwrap();
@@ -500,19 +553,36 @@ mod tests {
              VALUES(x'03',x'01','hub-0',zeroblob(32),zeroblob(32),0,x'',1,5)",
             "INSERT INTO account_vault(user_id,serial,data,roster,identity,identity_key,updated_at)
              VALUES(x'01',7,x'aa',x'bb',x'cc',x'dd',2)",
+            // Signed (0), last resort (1), one-time EC (2) and Kyber (3): the off-site copy keeps 0 and 1.
+            "INSERT INTO account_prekey(device_id,kind,id,key,signature) VALUES(x'03',0,1,x'10',x'20'),
+             (x'03',1,2,x'11',x'21'),(x'03',2,3,x'12',x''),(x'03',2,4,x'13',x''),(x'03',3,5,x'14',x'24')",
         ];
         store.wait(store.batch(rows.iter().map(|sql| statement(sql, &[]).unwrap()).collect())).unwrap();
         let snap = dir.path().join("snapshot");
         snapshot(&old, &snap, "test").unwrap();
         drop(store);
-        // As oy-backup sends it off site: app.db, the manifest and the marker; nothing of the node's own.
-        fs::remove_dir_all(snap.join("blobs")).unwrap();
-        fs::remove_file(snap.join("local.db")).unwrap();
-        let half = export(&snap, &dir.path().join("half")).unwrap_err().to_string();
-        assert!(half.contains("both or neither"), "{half}");
-        fs::remove_file(snap.join("stray.db")).unwrap();
+        let half = dir.path().join("half");
+        fs::create_dir(&half).unwrap();
+        fs::copy(snap.join("app.db"), half.join("app.db")).unwrap();
+        fs::copy(snap.join("stray.db"), half.join("stray.db")).unwrap();
+        let refused = export(&half, &dir.path().join("half-out")).unwrap_err().to_string();
+        assert!(refused.contains("both or neither"), "{refused}");
+        // As oy-backup sends it off site.
+        let off = dir.path().join("offsite");
+        let made = synced_only(&snap, &off).unwrap();
+        assert_eq!((made.accounts, made.one_time_prekeys, made.prekeys_kept), (1, 3, 2));
+        let mut files: Vec<_> = fs::read_dir(&off).unwrap().map(|e| e.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["app.db", "manifest.json", crate::murmur::RESTORED_MARKER]);
+        let kinds = |db: &Path| -> Vec<i64> {
+            let db = read_only(db).unwrap();
+            let mut q = db.prepare("SELECT kind FROM account_prekey ORDER BY kind").unwrap();
+            q.query_map([], |r| r.get(0)).unwrap().map(|k| k.unwrap()).collect()
+        };
+        assert_eq!(kinds(&snap.join("app.db")), [0, 1, 2, 2, 3], "the snapshot is untouched");
+        assert_eq!(kinds(&off.join("app.db")), [0, 1]);
         let out = dir.path().join("export");
-        let exported = export(&snap, &out).unwrap();
+        let exported = export(&off, &out).unwrap();
         assert!(exported.synced_only);
         assert_eq!((exported.accounts, exported.messages, exported.blobs), (1, 0, 0));
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
@@ -524,5 +594,7 @@ mod tests {
         assert_eq!(one("SELECT count(*) FROM account_device WHERE id = x'03' AND user_id = x'01'"), 1);
         assert_eq!(one("SELECT serial FROM account_vault WHERE user_id = x'01'"), 7);
         assert_eq!(one("SELECT count(*) FROM account_device WHERE home_node = 'hub-1'"), 1);
+        assert_eq!(one("SELECT count(*) FROM account_prekey WHERE device_id = x'03' AND kind IN (0, 1)"), 2);
+        assert_eq!(one("SELECT count(*) FROM account_prekey WHERE kind IN (2, 3)"), 0);
     }
 }
