@@ -384,15 +384,35 @@ impl Mesh {
     async fn wait_serving(&mut self, i: usize) {
         let url = self.urls[i].clone();
         let started = Instant::now();
+        // Each try bounded: a connection that hangs must not outlast the wait.
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
         loop {
             let hub = self.hubs[i].as_mut().unwrap();
-            assert!(hub.try_wait().unwrap().is_none(), "{} exited; see its log in {:?}", NODES[i].0, self.root);
-            if reqwest::get(&url).await.is_ok_and(|r| r.status().is_success()) {
-                return;
+            if hub.try_wait().unwrap().is_some() {
+                panic!("{} exited\n{}", NODES[i].0, self.log_tail(i));
             }
-            assert!(started.elapsed() < Duration::from_secs(60), "{} does not serve", NODES[i].0);
+            let last = match client.get(&url).send().await {
+                Ok(r) if r.status().is_success() => return,
+                Ok(r) => format!("answered {}", r.status()),
+                Err(e) => format!("{e:?}"),
+            };
+            if started.elapsed() > Duration::from_secs(60) {
+                panic!(
+                    "{} does not serve after {:?}; last try: {last}\n{}",
+                    NODES[i].0,
+                    started.elapsed(),
+                    self.log_tail(i)
+                );
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    /// The end of node `i`'s log, for a failure to say what the node did (the mesh's directory goes with it).
+    fn log_tail(&self, i: usize) -> String {
+        let log = fs::read_to_string(self.root.join(format!("{}.log", NODES[i].0))).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        format!("{}'s log, last lines:\n{}", NODES[i].0, lines[lines.len().saturating_sub(40)..].join("\n"))
     }
 
     fn kill(&mut self, i: usize) {
@@ -1466,11 +1486,15 @@ async fn a_link_is_the_meshs() {
     }
 }
 
-/// A rolling update from `OY_BIN_OLD` (a release that keeps links in each node's memory, as v0.3.0; its murmur.toml
-/// as today's, Oy's tables built in) to this build, three voters, node by node in the live order. At each step every
-/// way a link can take (opened at one node, answered at one, waited for at one: 27), v1 and v2: a link goes through
-/// exactly when all three are new nodes, or all three are one old node (an old node's links are its memory). What
-/// fails meanwhile is printed; once every node is new, every way goes through.
+/// A rolling update from `OY_BIN_OLD` (a release's oy; its murmur.toml as today's, Oy's tables built in) to this
+/// build, three voters, node by node in the live order. At each step every way a link can take (opened at one node,
+/// answered at one, waited for at one: 27), v1 and v2. What the old release does decides what is expected, found
+/// before the update by one link across all three old nodes:
+/// - its links are the mesh's (v0.6 on): every way goes through at every step, none fails;
+/// - its links are each node's memory (as v0.3.0): a link goes through exactly when all three are new nodes, or all
+///   three are one old node.
+///
+/// What fails meanwhile is printed; once every node is new, every way goes through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn links_during_a_rolling_update() {
     if !netem() {
@@ -1485,6 +1509,11 @@ async fn links_during_a_rolling_update() {
     mesh.wait_roles("three voters", 60, healthy).await;
     let (phone, _) = Phone::register(&mesh.urls[0], &format!("rolling{}", std::process::id() % 10000)).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    let mesh_wide = link_once(&mesh.urls, &phone, (0, 1, 2), false, 3).await.is_ok();
+    eprintln!(
+        "links_during_a_rolling_update: the old release's links are {}",
+        if mesh_wide { "the mesh's: every way goes through throughout" } else { "each node's memory" }
+    );
     for step in 0..=NODES.len() {
         if step > 0 {
             let i = step - 1;
@@ -1506,7 +1535,8 @@ async fn links_during_a_rolling_update() {
                 for wait in 0..NODES.len() {
                     for v2 in [false, true] {
                         let way = (open, answer, wait);
-                        let expected = [open, answer, wait].iter().all(|&n| new(n))
+                        let expected = mesh_wide
+                            || [open, answer, wait].iter().all(|&n| new(n))
                             || (open == answer && answer == wait && !new(open));
                         let linked = link_once(&mesh.urls, &phone, way, v2, 3).await;
                         let label = format!(
