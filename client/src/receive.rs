@@ -540,6 +540,12 @@ impl<C: AppContent> Client<C> {
         self.remember(copy.message.as_slice());
         if let Some(Unpinned { account_key, username, roster }) = unpinned {
             self.take_devices(&user, account_key, &roster, username)?;
+            // A first contact too: content only from a device the account's signed roster lists (spec 2.6), as the
+            // identity just pinned says.
+            if !self.roster_vouches(&user, &payload.device_key) {
+                self.drop_one("a message from a device the signed roster does not list".into());
+                return Ok(());
+            }
         }
         self.note_updated(&user);
         let plain: Plain = decode(&plaintext)?;

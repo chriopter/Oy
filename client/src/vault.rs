@@ -315,10 +315,15 @@ impl<C: AppContent> Client<C> {
         let roster = self.check_state(&state)?;
         let user = user_bytes(&self.state.user_id)?;
         let me = self.state.device_key;
+        let mut legacy_recovery_key = false;
         if let Some(mine) = state.mailboxes.iter().find(|m| m.kind == wire::MAILBOX_DEVICE && m.id.as_slice() == me) {
             let key =
                 self.mailbox_key().open_key(&user, &me, mine.sealed_key.as_slice()).ok_or(Error::Protocol("vault"))?;
-            let contents = seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?;
+            let mut contents = seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?;
+            self.check_contents(&state, &contents)?;
+            // A recovery key a device of an older build kept in the vault (and so on every device): never taken into
+            // this device's state, and out of the vault with a write below (issue #20, K1).
+            legacy_recovery_key = contents.recovery_key.take().is_some();
             let changed =
                 self.state.vault.as_ref().is_none_or(|held| held.key != *key || held.serial != state.vault.serial);
             if changed {
@@ -364,9 +369,9 @@ impl<C: AppContent> Client<C> {
         let unsealed_enforce = self.state.vault_enforced
             && self.state.storage_vault_only
             && self.state.vault.as_ref().is_some_and(|h| !h.contents.enforced);
-        // A recovery key a device of an older build kept in the vault (and so on every device): out with a write now, from
-        // the vault and this device's state (issue #20, K1).
-        let stored_recovery_key = self.state.vault.as_ref().is_some_and(|h| h.contents.recovery_key.is_some());
+        // A held copy from before this check too (a state an older build saved).
+        let stored_recovery_key =
+            legacy_recovery_key || self.state.vault.as_ref().is_some_and(|h| h.contents.recovery_key.is_some());
         if welcome || unlisted || gone || self.state.vault_profile_due || unsealed_enforce || stored_recovery_key {
             self.write_vault(Change::default())?;
         }
@@ -947,6 +952,20 @@ impl<C: AppContent> Client<C> {
         Ok(roster)
     }
 
+    /// A vault's contents as opened from this device's mailbox: the identity the binding names and this account's
+    /// secret. (A hub that seals a vault key of its own to the mailbox gets no other identity or account in; that it
+    /// can seal one at all is a known limit, spec 5.1.)
+    fn check_contents(&self, state: &VaultState, contents: &Contents) -> Result<()> {
+        let binding = self.scope()?.binding(&state.identity)?;
+        let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
+        if Identity::from_seed(&seed).public() != binding.identity_key.as_slice()
+            || contents.account_secret.as_slice() != self.state.account_secret.as_slice()
+        {
+            return Err(Error::Protocol("vault identity"));
+        }
+        Ok(())
+    }
+
     /// The change made to the hub's vault and written, read again on `409`.
     fn write_vault(&mut self, change: Change) -> Result<()> {
         let user = user_bytes(&self.state.user_id)?;
@@ -974,6 +993,10 @@ impl<C: AppContent> Client<C> {
                 }
                 _ => (held.key, held.contents.clone()),
             };
+            // A sibling's newer vault: its identity and account the bound ones, and a day X it says latched here before
+            // the members are chosen (spec 2.6).
+            self.check_contents(&state, &contents)?;
+            self.latch_enforced(&contents);
             let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
             let identity = Identity::from_seed(&seed);
             let now = wall_ms();

@@ -19,10 +19,32 @@ pub struct Migrating {
     /// Empty: a first migration, which takes the account's devices as the hub lists them.
     #[serde(default)]
     pub(crate) roster: Vec<(Key, u8)>,
-    /// The recovery key its door is made from, held only until the migration is done (a start cut off makes the same
-    /// door again); never in the vault (issue #20, K1). A migration saved before kept it in the contents.
+    /// The recovery key's door as the first write needs it, its public parts only: the recovery key itself is kept
+    /// nowhere (issue #20, K1). A migration an older build saved kept the key in the contents instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) recovery_key: Option<String>,
+    pub(crate) recovery_door: Option<PreparedDoor>,
+}
+
+/// A door's public parts, made from its secret once: what a vault write needs of it, and its binding (K3a).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PreparedDoor {
+    kind: u8,
+    id: [u8; 16],
+    public: Vec<u8>,
+    verifier: [u8; 32],
+    binding: Vec<u8>,
+}
+
+impl PreparedDoor {
+    fn new(door: &DoorSecret, user: &UserId, identity_key: &[u8]) -> Self {
+        PreparedDoor {
+            kind: door.kind,
+            id: door.id(),
+            public: door.mailbox().public(),
+            verifier: door.verifier(),
+            binding: door.binding(user, identity_key).to_vec(),
+        }
+    }
 }
 
 /// How far above the highest roster serial this device saw a vault made again begins: above any a sibling or a
@@ -32,9 +54,6 @@ const REMADE_SERIAL_GAP: u64 = 1000;
 impl Drop for Migrating {
     fn drop(&mut self) {
         self.keychain.zeroize();
-        if let Some(key) = self.recovery_key.as_mut() {
-            key.zeroize();
-        }
     }
 }
 
@@ -168,7 +187,12 @@ impl<C: AppContent> Client<C> {
                         admitting: Vec::new(),
                     };
                     let keychain = migrating.keychain;
-                    return self.finish_migration(Migrating { held, keychain, roster: Vec::new(), recovery_key: None });
+                    return self.finish_migration(Migrating {
+                        held,
+                        keychain,
+                        roster: Vec::new(),
+                        recovery_door: None,
+                    });
                 }
                 // Another device's vault, or this door gone from it: what this device had begun goes.
                 Ok(_) | Err(Error::NoSuchAccount) => {}
@@ -203,22 +227,24 @@ impl<C: AppContent> Client<C> {
         // Migrated after day X with the storage under a vault's key already (a vault made again): said from the
         // first write (spec 2.6).
         contents.enforced = self.state.vault_enforced && self.state.storage_vault_only;
-        let mut doors = vec![DoorSecret::keychain(&keychain)];
-        doors.extend(pool.as_ref().map(DoorSecret::recovery_key));
         let now = wall_ms();
-        // Each door bound to the new identity by its own secret (issue #20, K3a).
+        // Each door bound to the new identity by its own secret (issue #20, K3a); of the recovery key's only its public
+        // parts are kept (K1).
         let (user, identity_key) = (user_bytes(&self.state.user_id)?, Identity::from_seed(&identity_seed).public());
-        for door in &doors {
+        let keychain_door = PreparedDoor::new(&DoorSecret::keychain(&keychain), &user, &identity_key);
+        let recovery_door =
+            pool.as_ref().map(|p| PreparedDoor::new(&DoorSecret::recovery_key(p), &user, &identity_key));
+        for door in std::iter::once(&keychain_door).chain(recovery_door.as_ref()) {
             contents.doors.push(DoorNote {
                 kind: door.kind,
-                id: door.id().to_vec(),
+                id: door.id.to_vec(),
                 created_ms: now,
                 confirmed: false,
-                binding: Some(door.binding(&user, &identity_key).to_vec()),
+                binding: Some(door.binding.clone()),
             });
         }
         let held = Held { key: identity::random(), serial: 1, contents, admitting: Vec::new() };
-        Ok(Migrating { held, keychain, roster: Vec::new(), recovery_key: pool.as_ref().map(|p| p.to_string()) })
+        Ok(Migrating { held, keychain, roster: Vec::new(), recovery_door })
     }
 
     /// The hub keeps no vault for this account, and this device holds one: on a test network's build
@@ -252,12 +278,15 @@ impl<C: AppContent> Client<C> {
         contents.doors.retain(|d| d.kind == wire::DOOR_RECOVERY_KEY && recovery_key.is_some());
         let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
         let (user, identity_key) = (user_bytes(&self.state.user_id)?, Identity::from_seed(&seed).public());
-        // A recovery key's door kept: bound (again) to the identity, as every door (issue #20, K3a).
-        if let Some(pool) = recovery_key.as_deref().and_then(oyip::seal::backup::parse_recovery_key) {
-            let door = DoorSecret::recovery_key(&pool);
-            for note in contents.doors.iter_mut().filter(|n| n.kind == wire::DOOR_RECOVERY_KEY) {
-                note.binding = Some(door.binding(&user, &identity_key).to_vec());
-            }
+        // A recovery key's door kept: bound (again) to the identity, as every door (issue #20, K3a); only its public
+        // parts kept (K1).
+        let recovery_door = recovery_key
+            .as_deref()
+            .and_then(oyip::seal::backup::parse_recovery_key)
+            .map(|pool| PreparedDoor::new(&DoorSecret::recovery_key(&pool), &user, &identity_key));
+        contents.doors.retain(|n| n.kind != wire::DOOR_RECOVERY_KEY || recovery_door.is_some());
+        for note in contents.doors.iter_mut().filter(|n| n.kind == wire::DOOR_RECOVERY_KEY) {
+            note.binding = recovery_door.as_ref().map(|d| d.binding.clone());
         }
         let door = DoorSecret::keychain(&keychain);
         contents.doors.push(DoorNote {
@@ -271,7 +300,7 @@ impl<C: AppContent> Client<C> {
         let held = Held { key: identity::random(), serial, contents, admitting: Vec::new() };
         let roster = self.state.roster_devices.clone();
         // A keychain door still handed out (`keychain_door_due`) stays until the vault made again replaces it.
-        self.state.vault_migrating = Some(Migrating { held, keychain, roster, recovery_key });
+        self.state.vault_migrating = Some(Migrating { held, keychain, roster, recovery_door });
         let _ = self.mailbox_key();
         self.persist()?;
         self.note("vault: the hub has none, made again with the next migration".to_owned());
@@ -284,20 +313,41 @@ impl<C: AppContent> Client<C> {
         self.state.vault_migrating.as_ref().map(|m| m.keychain)
     }
 
+    /// What a migration writes: its contents without a recovery key (K1), each door bound (K3a), and its doors' public
+    /// parts. A migration an older build saved kept the recovery key in its contents and no bindings: made up here.
+    fn migration_written(&self, migrating: &Migrating) -> Result<(Contents, Vec<PreparedDoor>)> {
+        let user = user_bytes(&self.state.user_id)?;
+        let mut contents = migrating.held.contents.clone();
+        let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
+        let identity_key = Identity::from_seed(&seed).public();
+        let legacy = contents.recovery_key.take();
+        let recovery = match (&migrating.recovery_door, legacy) {
+            (Some(door), _) => Some(door.clone()),
+            (None, Some(text)) => {
+                let pool = oyip::seal::backup::parse_recovery_key(&text).ok_or(Error::Protocol("recovery key"))?;
+                Some(PreparedDoor::new(&DoorSecret::recovery_key(&pool), &user, &identity_key))
+            }
+            (None, None) => None,
+        };
+        let doors: Vec<PreparedDoor> =
+            std::iter::once(PreparedDoor::new(&DoorSecret::keychain(&migrating.keychain), &user, &identity_key))
+                .chain(recovery)
+                .collect();
+        for note in contents.doors.iter_mut() {
+            if let Some(door) = doors.iter().find(|d| d.kind == note.kind && d.id.as_slice() == note.id.as_slice()) {
+                note.binding = Some(door.binding.clone());
+            }
+        }
+        Ok((contents, doors))
+    }
+
     /// A migration's first vault write: the binding, the mailboxes of this device and of the doors, the roster.
     fn first_write(&mut self, migrating: &Migrating) -> Result<VaultWrite> {
         let user = user_bytes(&self.state.user_id)?;
         let held = &migrating.held;
         let seed: [u8; 32] = held.contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
         let identity = Identity::from_seed(&seed);
-        let mut doors = vec![DoorSecret::keychain(&migrating.keychain)];
-        if let Some(text) = migrating.recovery_key.as_ref().or(held.contents.recovery_key.as_ref()) {
-            let pool = oyip::seal::backup::parse_recovery_key(text).ok_or(Error::Protocol("recovery key"))?;
-            doors.push(DoorSecret::recovery_key(&pool));
-        }
-        // The vault keeps no recovery key (issue #20, K1), also from a migration saved before that kept it.
-        let mut contents = held.contents.clone();
-        contents.recovery_key = None;
+        let (contents, doors) = self.migration_written(migrating)?;
         let now = wall_ms();
         // The binding: the account key and the new identity vouch for each other.
         let scope = self.scope()?;
@@ -346,9 +396,8 @@ impl<C: AppContent> Client<C> {
         }
         let mut roster_doors = Vec::new();
         for door in &doors {
-            let public = door.mailbox().public();
-            mailboxes.push(self.mailbox_for(&user, door.kind, &door.id(), &public, &door.verifier(), &held.key)?);
-            roster_doors.push(RosterDoor { kind: door.kind, id: door.id(), mailbox: sha256(&public) });
+            mailboxes.push(self.mailbox_for(&user, door.kind, &door.id, &door.public, &door.verifier, &held.key)?);
+            roster_doors.push(RosterDoor { kind: door.kind, id: door.id, mailbox: sha256(&door.public) });
         }
         let roster = Roster {
             format: seal::ROSTER_FORMAT,
@@ -375,8 +424,8 @@ impl<C: AppContent> Client<C> {
         let door = DoorSecret::keychain(&migrating.keychain);
         let opened = Self::open_door(self.transport.as_ref(), self.scope()?, &door)?;
         let mut held = migrating.held.clone();
-        // A migration saved by an older build kept the recovery key in its contents; the vault written has none (K1).
-        held.contents.recovery_key = None;
+        // As written: no recovery key, each door bound (a migration an older build saved had neither).
+        held.contents = self.migration_written(&migrating)?.0;
         if opened.key != held.key || opened.contents != held.contents || opened.user_id != user {
             return Err(Error::Protocol("vault"));
         }
