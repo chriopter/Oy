@@ -365,9 +365,15 @@ impl MurmCluster {
     }
 
     /// Waits until all three are voters (a joined hub starts as a learner): only then do two make a majority.
+    /// Until the mesh has three voters as every node knows it: a leader and two followers, and three voters in each
+    /// node's own seats (a follower may call itself one before the leader's new membership is everywhere: until then
+    /// the leader alone may still be a majority).
     async fn three_voters(&self) {
         wait_for("three voters", Duration::from_secs(30), || {
-            (0..3).filter(|&i| self.status(i)["role"] == "follower").count() == 2
+            let status: Vec<_> = (0..3).map(|i| self.status(i)).collect();
+            status.iter().filter(|s| s["role"] == "follower").count() == 2
+                && status.iter().filter(|s| s["role"] == "leader").count() == 1
+                && status.iter().all(|s| s["seats"]["voters"].as_array().is_some_and(|v| v.len() == 3))
         })
         .await;
     }
@@ -1475,6 +1481,8 @@ async fn every_nodes_counts_and_reports_are_the_meshs() {
 async fn a_devices_build_and_day_reach_every_node() {
     let cluster = MurmCluster::start_counting().await;
     let phone = Phone::register_with_prekeys(&cluster.urls[0], "seenhere", [0x5e; 16], 1).await;
+    known_at(&cluster, 1, &phone).await;
+    known_at(&cluster, 2, &phone).await;
     let ask = |at: usize, app: &'static str| {
         let path = api::inbox_path(0);
         let headers = phone.headers("GET", &path, &[]);
@@ -1583,7 +1591,17 @@ async fn a_users_requests_of_an_hour_reach_every_node_after_it() {
     })
     .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!((0..3).map(|at| request(at, hour)).collect::<Vec<_>>(), [None, None, None], "the running hour: not yet");
+    let running = (0..3).map(|at| request(at, hour)).collect::<Vec<_>>();
+    // The hour this test began in: still running, so in no node's statistics yet; ended meanwhile (a run across the
+    // hour's end), so finished and there as any other.
+    if (now_ms() / 3_600_000) as i64 == hour {
+        assert_eq!(running, [None, None, None], "the running hour: not yet");
+    } else {
+        wait_for("the hour that ended meanwhile at every node", Duration::from_secs(30), || {
+            (0..3).all(|at| request(at, hour) == Some(3))
+        })
+        .await;
+    }
 }
 
 /// A node down (no leave): new photos still go up on the others, whichever node their id hashes to, and come down
@@ -1599,6 +1617,12 @@ async fn a_photo_goes_up_while_a_node_is_down() {
     .await;
     cluster.hubs[1].kill().unwrap();
     cluster.hubs[1].wait().unwrap();
+    // The node killed may have led: until the other two elect one of them, a write is "later" (`503`), as it should
+    // be. Two of three elect only with both votes, so hub-0 then knows the leader.
+    wait_for("a leader among the nodes up", Duration::from_secs(20), || {
+        [0, 2].into_iter().any(|i| cluster.status(i)["role"] == "leader")
+    })
+    .await;
     // Ids that hash to each node, the dead one among them.
     for target in ["hub-0", "hub-1", "hub-2"] {
         let id = (0..=255)
@@ -2820,6 +2844,14 @@ async fn operator_grant_promotes_a_learner_and_swaps_a_voter_keeping_three_voter
     }
 }
 
+/// Until hub `i`'s copy has the device: a hub that has not replicated a device registered elsewhere a moment ago
+/// answers it "later" (`503`, `Hub::authenticate`: the leader knows it), as it should; a test that fetches there next
+/// waits for the device first.
+async fn known_at(cluster: &MurmCluster, i: usize, phone: &Phone) {
+    wait_for("the device in this hub's copy", Duration::from_secs(10), || !fetches_at(cluster, i, phone).is_empty())
+        .await;
+}
+
 /// Where a device fetches, as the mesh has it (`account_device.inbox_node`, at hub `i`).
 fn fetches_at(cluster: &MurmCluster, i: usize, phone: &Phone) -> String {
     cluster
@@ -2839,6 +2871,7 @@ async fn split_one_is_whole_when_the_others_were_clean() {
     let cluster = MurmCluster::start_fetch_fast().await;
     let (signup, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
     let phone = Phone::register_with_prekeys(signup, "ines", [84; 16], 1).await;
+    known_at(&cluster, 1, &phone).await;
     assert!(phone.inbox(here, 0).await.items.is_empty());
     wait_for("the device fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1")
         .await;
@@ -2882,6 +2915,7 @@ async fn a_yo_on_a_far_node_comes_with_the_next_fetch_once_and_a_node_down_holds
     let cluster = MurmCluster::start_fetch_fast().await;
     let (signup, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
     let phone = Phone::register_with_prekeys(signup, "faye", [80; 16], 1).await;
+    known_at(&cluster, 1, &phone).await;
     let device = hex(&phone.device);
     assert!(phone.inbox(here, 0).await.items.is_empty());
     wait_for("the device fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1")
@@ -2970,6 +3004,8 @@ async fn the_fetch_node_follows_the_device_and_a_flapping_one_writes_little() {
     let phone = Phone::register_with_prekeys(&urls[0], "gus", [81; 16], 1).await;
     let device = hex(&phone.device);
     assert_eq!(fetches_at(&cluster, 0, &phone), "hub-0", "at first where it signed up");
+    known_at(&cluster, 1, &phone).await;
+    known_at(&cluster, 2, &phone).await;
     phone.inbox(&urls[1], 0).await;
     wait_for("hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1").await;
     phone.inbox(&urls[2], 0).await;
