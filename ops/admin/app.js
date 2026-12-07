@@ -1936,16 +1936,30 @@ if (document.body.classList.contains("login")) {
   };
   // The operator's checks that are problems now (users.py ops_problems): a backup, its off-site copy, the local pull or
   // the restore test that failed, went stale or was never reported. Red, at the top of Problems, counted with them.
-  const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", pull: "Local pull", "restore-test": "Restore test" };
-  const opsProblems = (h) => h?.ops_problems || [];
+  const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", pull: "Local pull", "restore-test": "Restore test",
+    verify: "Mesh verify" };
+  // Murmur's checks of what members say (`[cluster] verify`), one row for the mesh: each node's count since its start
+  // (oy_node_stats.py, `oy status`). Yellow while every node only warns, red once one enforces.
+  const verifyProblem = (nodes) => {
+    const counted = (nodes || []).filter((n) => n.verify_warnings > 0);
+    if (!counted.length) return [];
+    const enforce = counted.some((n) => n.verify === "enforce");
+    return [{ check: "verify", node: counted.map((n) => `${n.name} ${n.verify_warnings}`).join(", "),
+      kind: enforce ? "refused" : "warn" }];
+  };
+  const opsProblems = (h) => [...(h?.ops_problems || []), ...(srvNow?.env === which ? verifyProblem(srvNow?.nodes) : [])];
   const opsState = (p) => ({ failed: "failed", stale: "stale", missing: "never reported" })[p.kind] || p.kind;
-  const opsText = (p) => p.kind === "failed" ? `failed: ${p.reason || "no reason given"}`
+  const opsText = (p) => p.check === "verify" ? (p.kind === "refused"
+      ? "refused what did not check (verify = enforce): a member without its authorization? see the node's log"
+      : "taken what did not check (verify = warn): nodes without their authorization yet; 0 before enforce")
+    : p.kind === "failed" ? `failed: ${p.reason || "no reason given"}`
     : p.kind === "stale" ? `no success for ${p.last_ok ? rel(p.last_ok) : "ever"}` : "never reported";
   const opsList = (rows) => {
     const list = el("div", "diag-list ops-list");
     for (const p of rows) {
       const item = el("article", "diag-item ops-item"), title = el("div", "diag-title");
-      title.dataset.status = "Bad";
+      title.dataset.status = p.kind === "warn" ? "Warn" : "Bad";
+      if (p.kind === "warn") item.classList.add("warn-item");
       title.append(el("b", null, `${OPS_NAMES[p.check] || p.check} · ${p.node}`), el("span", null, opsText(p)));
       item.append(title);
       // A failure's time (its last success in the tooltip); a stale or missing one says it in its text.
@@ -2197,7 +2211,7 @@ if (document.body.classList.contains("login")) {
       b.type = "button";
       if (key === "v-errors") {
         // Groups (a row per build and line), causes (what they are about) and reports (the sum of counts), open ones.
-        hint(b, { cap: 1, head: "Problems", rows: [{ label: "Backups and restore", value: num(opsCount) }, { label: "Groups", value: num(openGroups.length) }, { label: "Causes", value: num(openCauses) }, { label: "Occurrences", value: num(occurrences) }, { label: "Done, still reported in 24 h", value: num(stillCauses) }] });
+        hint(b, { cap: 1, head: "Problems", rows: [{ label: "Backups, restore and mesh", value: num(opsCount) }, { label: "Groups", value: num(openGroups.length) }, { label: "Causes", value: num(openCauses) }, { label: "Occurrences", value: num(occurrences) }, { label: "Done, still reported in 24 h", value: num(stillCauses) }] });
       } else b.title = tip;
       name.prepend(icon(ico));
       const n = viewCount(key);
@@ -2266,7 +2280,7 @@ if (document.body.classList.contains("login")) {
       if (t.name === "name_reserved") pane.append(reservedBar());
       if (tableOpen === "v-errors") {
         const ops = opsProblems(last?.[which]);
-        if (ops.length) pane.append(el("h3", "ops-head", "Backups and restore"), opsList(ops), el("h3", "ops-head", "App problems"));
+        if (ops.length) pane.append(el("h3", "ops-head", "Backups, restore and mesh"), opsList(ops), el("h3", "ops-head", "App problems"));
         pane.append(diagnosticList(last?.[which]?.diagnostics || [], box));
       }
       else if (tableOpen === "v-reports") pane.append(reportList(last?.[which], box));
