@@ -799,7 +799,9 @@ def main():
              "hub-4": {"send": [6100, 2, 6, 25], "fetch": [12000, 1, 255, 400], "lookup": [3300, 0, 250, 360], **ping(21400, 71, 132, 280, 45, 22)},
              "hub-5": {"send": [2300, 3, 6, 10], "fetch": [5000, 110, 140, 170], "lookup": [1200, 0, 110, 220], **ping(8500, 64, 118, 240, 38, 20)},
              "": {"send": [12600, 2, 5, 24], "fetch": [26100, 4, 250, 400], "lookup": [6600, 1, 216, 360], **ping(45300, 66, 121, 260, 40, 22)}}
-    collector_module.answer_ranges = lambda db, hour: {r: times for r in ("1", "7", "30", "0")}
+    collector_module.answer_ranges = lambda db, hour: {r: times for r in ("1", "7", "30", "0", "-1")}
+    collector_module.node_hour = lambda db, now_ms: {"hub-1": {"yo_in": 77, "yo_out": 75}, "hub-4": {"yo_in": 110, "yo_out": 104},
+                                                     "hub-5": {"yo_in": 40, "yo_out": 41}}
     collector_module.node_24h = lambda db, hour, hours=24: {
         "hub-1": {"yo_in": 1840, "yo_out": 1795, "rtt": [120, 260, 90, 30, 12]},
         "hub-4": {"yo_in": 2630, "yo_out": 2580, "rtt": [40, 180, 210, 120, 40]},

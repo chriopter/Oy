@@ -619,23 +619,39 @@ if (document.body.classList.contains("login")) {
     $(`${key}-spark`).replaceChildren(...bars(values, 140, 28, scale));
     sparkData[key] = { values, names, tip, scale, fmt: FMT[key] };
   };
-  // The one range of Usage and Attention (1, 7 or 30 days, or 0: since the start), kept in this browser; the switch
-  // next to the logo.
-  const RANGES = [1, 7, 30, 0];
+  // The one range of Usage and Attention (H: the last hour; 1, 7 or 30 days; 0: since the start), kept in this browser;
+  // the switch next to the logo.
+  const H = -1;
+  const RANGES = [H, 1, 7, 30, 0];
   let range = 7;
   try {
     const saved = localStorage.getItem("range");
-    if (saved === "-1") range = 1;
-    else if (saved !== null && RANGES.includes(+saved)) range = +saved;
+    if (saved !== null && RANGES.includes(+saved)) range = +saved;
   } catch {}
   const today0 = () => Math.floor(Date.now() / 86400000);
+  // 1H: the last 60 minutes from the hub's per-minute counts (an event's `minutes`, the running minute last), in 12
+  // bars of five minutes. What the hub keeps per hour or day only has no 1H value: "–".
+  const last60 = (v) => (Array.isArray(v) ? v.slice(-60) : null);
+  const fiveMin = () => {
+    const m0 = Math.floor(Date.now() / 60000) - 59;
+    return Array.from({ length: 12 }, (_, b) => [`${clock((m0 + b * 5) * 60000)} – ${clock((m0 + b * 5 + 5) * 60000)}`, null, null, [0, 1, 2, 3, 4].map((i) => b * 5 + i)]);
+  };
   // A list of the last days' values (today last) as a map by UTC day.
   const year = (arr) => (Array.isArray(arr) ? new Map(arr.map((v, i) => [today0() - arr.length + 1 + i, v])) : new Map());
   // A row in the range: the total with its trend against the range before, and bars (a day each; a month each for a
   // year). out: a second count for the hover. bad: more is worse (Attention: red bars, a rise in red).
   // hours: the last 24 hours (the current one last) for the 1-day range: a bar per four hours, the total of those 24 hours;
   // a row without hours (the hub keeps errors per day only) shows today's count and no bars.
-  const rangeRow = (key, perDay, word, tip, out, bad, hours, outHours, total) => {
+  const rangeRow = (key, perDay, word, tip, out, bad, hours, outHours, total, minutes) => {
+    if (range === H) {
+      // Twelve bars of five minutes; a row the hub keeps per hour or day only: "–", no bars.
+      const has = Array.isArray(minutes), m = last60(minutes) || [], slots = fiveMin();
+      $(`${key}-spark`).toggleAttribute("hidden", !has);
+      const values = has ? slots.map((s) => s[3].reduce((n, i) => n + (m[i] || 0), 0)) : Array(12).fill(null);
+      spark(key, has ? values.reduce((n, v) => n + v, 0) : undefined, values, slots.map(([n]) => n), (i, v) => `${(FMT[key] || num)(v)}${word ? ` ${word}` : ""}`, `${tip} · ${has ? "last hour" : "not counted per minute"}`);
+      $(`c-${key}`).classList.toggle("bad-up", !!bad);
+      return;
+    }
     // No bars where there is nothing to draw (a row kept per day only, over the last 24 hours).
     $(`${key}-spark`).toggleAttribute("hidden", range === 1 && !Array.isArray(hours));
     if (range === 1) {
@@ -681,6 +697,7 @@ if (document.body.classList.contains("login")) {
   };
   // The range's bars as rangeRow draws them: [name, days] each, or for 1 day [name, null, its 4 of the last 24 hours].
   const rangeSlots = (perDay) => {
+    if (range === H) return fiveMin();
     if (range === 1) {
       const h0 = Math.floor(Date.now() / 3600000) - 23;
       return Array.from({ length: 6 }, (_, b) => [`${clock((h0 + b * 4) * 3600000)} – ${clock((h0 + b * 4 + 4) * 3600000)}`, null, [0, 1, 2, 3].map((i) => b * 4 + i)]);
@@ -695,7 +712,9 @@ if (document.body.classList.contains("login")) {
     }
     return Array.from({ length: range }, (_, i) => today0() - range + 1 + i).map((d) => [dayName(d), [d]]);
   };
-  const slotSum = ([, ds, hs], perDay, hours) => (hs ? hs.reduce((n, i) => n + ((hours || []).slice(-24)[i] || 0), 0)
+  // A slot's count: its minutes (1H), its hours (1D) or its days. 1H without minutes: null ("–").
+  const slotSum = ([, ds, hs, ms], perDay, hours, minutes) => (ms ? (Array.isArray(minutes) ? ms.reduce((n, i) => n + (last60(minutes)[i] || 0), 0) : null)
+    : hs ? hs.reduce((n, i) => n + ((hours || []).slice(-24)[i] || 0), 0)
     : ds.reduce((n, d) => n + (perDay?.get(d) || 0), 0));
   const weekStarts = () => Array.from({ length: 28 }, (_, i) => hubNow.week.start + i * 6);
   const weekNames = () => weekStarts().map(h => new Date(h * 3600000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric" }));
@@ -713,10 +732,10 @@ if (document.body.classList.contains("login")) {
   const LAT_NAME = ["Within 1 s", "1–5 s", "5–60 s", "Later (phone offline)"];
   let speedData = null, healthData = null, pushData = null;
   const areaSub = {};
-  const healthRows = (h, ym, yh) => {
-    const span = range === 1 ? "last 24 hours" : range ? `${range} days` : "since the start";
+  const healthRows = (h, ym, yh, yn) => {
+    const span = range === H ? "last hour" : range === 1 ? "last 24 hours" : range ? `${range} days` : "since the start";
     const all = (key) => ym(key), yo = ym("yo-out"), weekly = range === 7 && h.week?.events, names24 = hourNames(), slots = range === 1 ? names24.map((n, i) => [n, null, [i]]) : rangeSlots(yo), names = weekly ? weekNames() : slots.map(([n]) => n);
-    const sums = (keys) => weekly ? names.map((_, i) => keys.map(k => h.week.events[k]?.[i] || 0)) : slots.map((s) => keys.map((k) => slotSum(s, all(k), yh(k))));
+    const sums = (keys) => weekly ? names.map((_, i) => keys.map(k => h.week.events[k]?.[i] || 0)) : slots.map((s) => keys.map((k) => slotSum(s, all(k), yh(k), yn(k)) || 0));
     const whole = (rows) => rows.reduce((a, r) => a.map((v, i) => v + r[i]), rows[0].map(() => 0));
     const none = (key, what) => { sparkData[key].empty = `No data yet: the hub has counted no ${what} in this range`; $(`c-${key}`).dataset.tip = "no data yet"; };
     // Speed: per bar the share of Yos on the friend's phone within 1 s (higher is better); the hover splits them all.
@@ -751,7 +770,8 @@ if (document.body.classList.contains("login")) {
     // Problems' detail: crash-free installs (est.) in the range, the installs with a crash against the phones seen in it.
     const cf = h.crash_free?.[String(range)] || null, crashInstalls = cf ? cf[0] : null, seen = cf ? cf[1] : 0;
     const pi = h.problem_installs?.[String(range)] || null, days = { 1: 2, 7: 7, 30: 30, 0: 90 }[range], from = today0() - days + 1;
-    const reports = (kind) => (h.diagnostic_days || []).filter((r) => r.day >= from && (!kind || r.kind === kind)).reduce((n, r) => n + r.count, 0);
+    // Reports are kept per day: none for the last hour.
+    const reports = (kind) => (days ? (h.diagnostic_days || []).filter((r) => r.day >= from && (!kind || r.kind === kind)).reduce((n, r) => n + r.count, 0) : null);
     const cb = h.current_build_installs || null;
     problemTotals = { current: cb ? [[cb[0], cb[1]], [cb[2], cb[3]], [cb[4], cb[5]]] : null, reports: reports(), installs: pi ? pi[1] : null, seen, errInstalls: pi ? pi[0] : null, crashInstalls, platforms: pi ? [["iOS", pi[2], pi[3], pi[4]], ["Android", pi[5], pi[6], pi[7]]] : [] };
     healthData = { span, ps, psAll, he, heAll, names, crashInstalls, seen, free: crashFree(crashInstalls, seen), gone, dau, mau, stick, heRate: rate(heAll) };
@@ -759,10 +779,17 @@ if (document.body.classList.contains("login")) {
   // The two chart widgets: a running total over the range (a point an hour, a day, or for Total up to 60 points),
   // ending at the total since the start; a click opens their detail.
   const areaData = {};
-  const runningTotal = (perDay, hours, total, week) => {
+  const runningTotal = (perDay, hours, total, week, minutes) => {
     let names, incs, hourStarts, hourEnds;
     const nowH = Math.floor(Date.now() / 3600000);
-    if (range === 1) {
+    if (range === H) {
+      // Twelve stretches of five minutes, each named by its end.
+      const slots = fiveMin(), m0 = Math.floor(Date.now() / 60000) - 59;
+      names = slots.map((_, b) => clock((m0 + b * 5 + 5) * 60000));
+      incs = slots.map((s) => slotSum(s, null, null, minutes) || 0);
+      hourStarts = slots.map(() => nowH);
+      hourEnds = slots.map(() => nowH + 1);
+    } else if (range === 1) {
       const h0 = nowH - 23;
       hourStarts = Array.from({ length: 24 }, (_, i) => h0 + i);
       hourEnds = hourStarts.map(h => h + 1);
@@ -784,7 +811,7 @@ if (document.body.classList.contains("login")) {
     }
     const values = []; let v = total;
     for (let i = incs.length - 1; i >= 0; i--) { values[i] = v; v -= incs[i]; }
-    return { names, incs, hourStarts, hourEnds, values: [Math.max(0, v), ...values], labels: [range === 1 ? "24 hours ago" : "before", ...names] };
+    return { names, incs, hourStarts, hourEnds, values: [Math.max(0, v), ...values], labels: [range === H ? "an hour ago" : range === 1 ? "24 hours ago" : "before", ...names] };
   };
   // The hover popup of every chart: the slot under the pointer with its values (text "slot · value · value"; the first
   // line bold), beside the pointer; mark(i) highlights that slot in the chart (-1 when the pointer leaves).
@@ -803,7 +830,7 @@ if (document.body.classList.contains("login")) {
     return r;
   };
   const SERIES = { "": "var(--ok)", cool: "#5dade2", bad: "#e67e22", acc: "var(--amethyst-soft)" };
-  const slotWord = () => (range === 1 ? "This hour" : range ? "This day" : "This stretch");
+  const slotWord = () => (range === H ? "These five minutes" : range === 1 ? "This hour" : range ? "This day" : "This stretch");
   let tipAnchor, tipX, tipY;
   const showTip = (t, x, y, node) => {
     if (typeof t === "string") {
@@ -918,6 +945,8 @@ if (document.body.classList.contains("login")) {
   // (the bars the detail cards drew), disk with its sizes, updates and services with what they hold.
   const serverSeries = (col) => {
     const s = srvNow || {}, now = Date.now();
+    // The server's samples are hourly at the finest: none for the last hour.
+    if (range === H) return { values: [], names: [] };
     // One point a day for 7 and 30 days (and Total): its day number stands for its UTC midnight.
     const [pts, size, count] = range === 1 ? [s.history_day || [], 3600000, 24]
       : [(s.history_days || []).map((p) => [p[0] * 86400000, ...p.slice(1)]), 86400000, range || Math.max(1, today0() - (s.history_days?.[0]?.[0] ?? today0()) + 1)];
@@ -1157,7 +1186,7 @@ if (document.body.classList.contains("login")) {
       if (last) render();
     }));
   };
-  const areaChart = (key, total, perDay, hours, today, week) => {
+  const areaChart = (key, total, perDay, hours, today, week, minutes) => {
     set(`${key}-n`, num(total));
     if (!areaTips[key] && $(`${key}-svg`)) {
       areaTips[key] = true;
@@ -1171,8 +1200,9 @@ if (document.body.classList.contains("login")) {
           ...(active ? [{ color: "var(--ok)", line: true, label: "Active", value: `${Math.round(active.percent)} % (${num(active.count)} of ${num(active.total)})` }] : [])] } : "";
       }, (i) => { areaHover[key] = i; drawArea(key); });
     }
-    areaData[key] = { ...runningTotal(perDay, hours, total || 0, week), overlay: OVERLAY[key] || null, word: WORD[key] };
-    if (key === "uc") areaData[key].active = activeSlots(areaData[key], hubNow?.active48 || []);
+    areaData[key] = { ...runningTotal(perDay, hours, total || 0, week, minutes), overlay: OVERLAY[key] || null, word: WORD[key] };
+    // Active is kept per hour: no line over five-minute stretches.
+    if (key === "uc" && range !== H) areaData[key].active = activeSlots(areaData[key], hubNow?.active48 || []);
     drawArea(key);
     // Under the chart, its activity as bars: per hour (1 day), per six hours (7), per day (30), per stretch of days (Total).
     const st = $(`${key}-strip`), inc = areaData[key].incs, top = Math.max(1, ...inc), sl = 140 / inc.length;
@@ -1188,7 +1218,7 @@ if (document.body.classList.contains("login")) {
       }
       // The growth over the range is the big number (a day: the last 24 hours), the total small under it.
       const grow = range === 1 || !range ? (today ?? 0) : inc.reduce((a, v) => a + v, 0);
-      set(`${key}-t`, num(grow)); set(`${key}-w`, range === 7 ? "in 7 d" : range === 30 ? "in 30 d" : "in 24 h");
+      set(`${key}-t`, num(grow)); set(`${key}-w`, range === H ? "in 1 h" : range === 7 ? "in 7 d" : range === 30 ? "in 30 d" : "in 24 h");
       return;
     }
     const bars = inc.map((v, i) => {
@@ -1211,7 +1241,7 @@ if (document.body.classList.contains("login")) {
     }
     box.previousElementSibling.querySelector("b").textContent = `${num(today ?? 0)} today`;
     box.querySelector(".sfrom").textContent = range === 1 ? clock((Math.floor(Date.now() / 3600000) - 23) * 3600000) : names[0] || "";
-    box.querySelector(".sto").textContent = range === 1 ? "now" : names[names.length - 1] || "";
+    box.querySelector(".sto").textContent = range === 1 || range === H ? "now" : names[names.length - 1] || "";
     for (const [k, d] of Object.entries(areaData)) if (d?.overlay === key) drawArea(k);
   };
   // Active: one value per day, drawn over Accounts.
@@ -1309,24 +1339,24 @@ if (document.body.classList.contains("login")) {
     if (ok) {
       // Usage, in the chosen range: totals and bars. Yos and Media count what went in (sent, uploaded; a bot's inbox
       // left out since the hub counts it apart); what went out (fetched) is in the hover.
-      const ev = h.events, ym = (k) => year(ev?.[k]?.year), yh = (k) => ev?.[k]?.hours, yt = (k) => ev?.[k]?.total;
+      const ev = h.events, ym = (k) => year(ev?.[k]?.year), yh = (k) => ev?.[k]?.hours, yt = (k) => ev?.[k]?.total, yn = (k) => ev?.[k]?.minutes;
       // Media: the volume uploaded (the hub's media-in-bytes, per hour and day, kept for good); the count is the
       // second line of the Yos chart.
-      rangeRow("md", ym("media-in-bytes"), "", "Media: photos and videos uploaded", null, false, yh("media-in-bytes"), null, yt("media-in-bytes"));
+      rangeRow("md", ym("media-in-bytes"), "", "Media: photos and videos uploaded", null, false, yh("media-in-bytes"), null, yt("media-in-bytes"), yn("media-in-bytes"));
       // Media's running total over Yos on its own scale; in the hover with its share of Yos.
-      const mdTotal = yt("media-in") ?? 0, md = runningTotal(ym("media-in"), yh("media-in"), mdTotal, weekEvent("media-in"));
+      const mdTotal = yt("media-in") ?? 0, md = runningTotal(ym("media-in"), yh("media-in"), mdTotal, weekEvent("media-in"), yn("media-in"));
       seriesChart("ym", { values: md.values, labels: md.labels, word: "media", share: true },
         null);
-      rangeRow("gr", ym("group-create"), "made", "Groups: made", null, false, yh("group-create"), null, yt("group-create"));
-      part(() => healthRows(h, ym, yh));
+      rangeRow("gr", ym("group-create"), "made", "Groups: made", null, false, yh("group-create"), null, yt("group-create"), yn("group-create"));
+      part(() => healthRows(h, ym, yh, yn));
       // Running totals: Yos into users' inboxes (a bot's inbox apart), accounts without bots.
       // Sent (into inboxes) or Delivered (acknowledged by a device): the pill in the header chooses, the choice is kept.
       const yk = sentMode === "sent" ? "yo-in" : "yo-out";
       drawSentPill();
-      areaChart("yc", yt(yk) ?? 0, ym(yk), yh(yk), last24(yh(yk)).reduce((n, v) => n + (v || 0), 0), weekEvent(yk));
+      areaChart("yc", yt(yk) ?? 0, ym(yk), yh(yk), last24(yh(yk)).reduce((n, v) => n + (v || 0), 0), weekEvent(yk), yn(yk));
       const sud = new Map(h.signup_days || []);
-      areaChart("uc", [...sud.values()].reduce((a, v) => a + v, 0), sud, h.signups_hours, last24(h.signups_hours).reduce((n, v) => n + (v || 0), 0), h.week?.signups);
-      const signups = range ? sumOf(perSlot(sud, h.signups_hours)) : [...sud.values()].reduce((a, v) => a + v, 0);
+      areaChart("uc", [...sud.values()].reduce((a, v) => a + v, 0), sud, h.signups_hours, last24(h.signups_hours).reduce((n, v) => n + (v || 0), 0), h.week?.signups, h.signup_minutes);
+      const signups = range ? sumOf(perSlot(sud, h.signups_hours, h.signup_minutes)) : [...sud.values()].reduce((a, v) => a + v, 0);
       const dn14 = days14().map(dayName);
       // Health: secured (of each sign-up day's accounts, the share with a backup now), active (per UTC day), and the
       // app versions per platform as one stacked bar (current, update out, unknown).
@@ -2723,9 +2753,10 @@ if (document.body.classList.contains("login")) {
       ends = (i) => Math.min(h1, (t + 1) * 24 - (n - 1 - i) * stepH);
       name = (x) => { const d = Math.floor((x - 1) / 24); return x === h1 ? "today" : dayName(d); };
     } else {
-      stepH = range === 30 ? 4 : 1; n = (range === 1 ? 24 : range * 24) / stepH;
+      // 1H: the levels are hourly, so the latest one alone.
+      stepH = range === 30 ? 4 : 1; n = range === H ? 1 : (range === 1 ? 24 : range * 24) / stepH;
       ends = (i) => h1 - (n - 1 - i) * stepH;
-      name = range === 1
+      name = range === 1 || range === H
         ? (x) => `${new Date(x * 3600000).toDateString() === new Date().toDateString() ? "" : "yesterday "}${time(x)}`
         : (x) => `${dayName(Math.floor(x / 24))} ${time(x)}`;
     }
@@ -3042,7 +3073,7 @@ if (document.body.classList.contains("login")) {
   const sayOf = (d) => (i) => `${d.names[i]} · ${d.values[i] == null ? "–" : d.tip ? d.tip(i, d.values[i]) : (d.fmt || num)(d.values[i])}`;
   // The total large, under it what came today (green), as on the overview's tiles.
   const dnums = (big, sub, cls = "", bigCls = "") => { const v = el("span", "dnums"); v.append(el("b", bigCls ? `dval ${bigCls}` : "dval", big)); if (sub) v.append(el("small", cls || null, sub)); return v; };
-  const todayOf = (vals) => (range === 1 ? vals.slice(-(new Date().getUTCHours() + 1)) : vals.slice(-1)).reduce((a, v) => a + (v || 0), 0);
+  const todayOf = (vals) => (range === H ? vals : range === 1 ? vals.slice(-(new Date().getUTCHours() + 1)) : vals.slice(-1)).reduce((a, v) => a + (v || 0), 0);
   // Levels (open problems, CPU, shares): bars only.
   const chartCard = (title, value, d, cls, ...more) => {
     if (!d?.values?.length) return dcard(title, value, note("No data yet."), ...more);
@@ -3069,14 +3100,19 @@ if (document.body.classList.contains("login")) {
       ...(moreAll ? moreAll(i) : []),
     ] });
     // The growth is the big green number (the range's, a day: the last 24 hours), the total small and muted under it.
-    const grown = d.values.reduce((a, v) => a + (v || 0), 0), word = range === 7 || range === 30 ? `in ${range} d` : d.day24 != null ? "in 24 h" : "today";
-    const big = sub !== undefined ? null : `+${fmt(range === 7 || range === 30 ? grown : d.day24 ?? todayOf(d.values))} ${word}`;
+    const grown = d.values.reduce((a, v) => a + (v || 0), 0), word = range === H ? "in 1 h" : range === 7 || range === 30 ? `in ${range} d` : d.day24 != null ? "in 24 h" : "today";
+    const big = sub !== undefined ? null : `+${fmt(range === H || range === 7 || range === 30 ? grown : d.day24 ?? todayOf(d.values))} ${word}`;
     return dcard(title, big ? dnums(big, `${lf(end)} total`, "muted", "grow") : dnums(lf(end), sub, subCls),
       liveChart({ line, bars: d.values.map((v) => v || 0), ...axisOf(d.names) }, cls, foot, say), foot);
   };
   // The queue: Yos waiting for offline phones (the line) and the size of the photos and videos waiting (the bars), as
   // the hub keeps them (users.py from its levels: per hour for the week, then per day, now live).
   const queueSlots = (h) => {
+    // The queue's levels are hourly: 1H shows the latest.
+    if (range === H) {
+      const h1 = Math.floor(Date.now() / 3600000);
+      return { names: ["now"], rows: [h.queue_hours?.[h1] || h.queue_hours?.[h1 - 1] || null] };
+    }
     if (range === 1) {
       const h1 = Math.floor(Date.now() / 3600000), q = h.queue_hours || {}, hrs = Array.from({ length: 24 }, (_, i) => h1 - 23 + i);
       return { names: hrs.map((x) => clock(x * 3600000)), rows: hrs.map((x) => q[x] || null) };
@@ -3200,9 +3236,12 @@ if (document.body.classList.contains("login")) {
     // The page's range (1D, 7D, 30D, Total): each node's Yos (users.py node_ranges) and its own answer times over it
     // (users.py answer_ranges: per node and kind [answers, p50, p90, p99] in ms, the node measuring itself; "" the
     // mesh's, all nodes' histograms merged).
+    // 1H: Yos over the last 60 minutes (per-minute counts); the ping's histograms are per finished hour: the last one.
     const day = h?.node_ranges?.[String(range)] || (range === 1 ? h?.node_24h : null) || {};
     const answers = h?.answer_ranges?.[String(range)] || {};
-    const span = range === 1 ? "24 h" : range ? `${range} days` : "all time";
+    const span = range === H ? "last hour" : range === 1 ? "24 h" : range ? `${range} days` : "all time";
+    const pingSpan = range === H ? "last full hour" : span;
+    const pingAny = Object.values(h?.answer_ranges || {}).some((r) => Object.values(r || {}).some((x) => x?.ping));
     const ANSWER_KINDS = { send: "Yo send", fetch: "Fetch", lookup: "Lookup", register: "Register", "blob-up": "Photo up", "blob-down": "Photo down", other: "Other" };
     // Every ms figure of the card is a p90 ([answers, p50, p90, p99]); the hover adds p50 and p99.
     const msOf = (a) => (a ? `${num(a[2])} ms` : "–");
@@ -3210,7 +3249,7 @@ if (document.body.classList.contains("login")) {
     const cols = [
       { key: "yos24", label: "Yos", title: `Yos taken, ${span}`, get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
       // Ping, phone ↔ node (Cloudflare's headers, hub answer_time.rs): shown once a node has any (optional in Oy).
-      { key: "ms", hide: !Object.values(answers).some((x) => x?.ping), label: "Ping p90", title: `Ping, phone ↔ node, p90 (Yo send, fetch, lookup), ${span}`, get: (x, n) => answers[n.id]?.ping?.[2],
+      { key: "ms", hide: !pingAny, label: "Ping p90", title: `Ping, phone ↔ node, p90 (Yo send, fetch, lookup), ${pingSpan}`, get: (x, n) => answers[n.id]?.ping?.[2],
         mesh: answers[""]?.ping?.[2] ?? null, fmt: (v) => (v == null ? "–" : num(v)), full: (v) => (v == null ? "–" : `${num(v)} ms`), any: true, nobar: true },
       { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
       { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
@@ -3249,9 +3288,9 @@ if (document.body.classList.contains("login")) {
       const own = answers[n.id] || {};
       box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
         { label: `Yos taken, ${span}`, value: v("yos24") }, { label: `Yos handed out, ${span}`, value: day[n.id] ? num(day[n.id].yo_out) : "–" },
-        ...(own.ping ? [{ section: "Ping, phone ↔ node" }, { label: "p50 · p90 · p99", value: spread(own.ping) }, { label: "Requests", value: num(own.ping[0]) },
+        ...(own.ping ? [{ section: range === H ? "Ping, phone ↔ node, last full hour" : "Ping, phone ↔ node" }, { label: "p50 · p90 · p99", value: spread(own.ping) }, { label: "Requests", value: num(own.ping[0]) },
           { label: "Phone ↔ Cloudflare p90", value: msOf(own["ping-client"]) }, { label: "Cloudflare ↔ node p90", value: msOf(own["ping-edge"]) }] : []),
-        ...(own.send ? [{ section: "Server, the node's own time" }, { label: "Yo send p90", value: msOf(own.send) }, { label: "Yo send p50 · p90 · p99", value: spread(own.send) },
+        ...(own.send ? [{ section: range === H ? "Server, the node's own time, last full hour" : "Server, the node's own time" }, { label: "Yo send p90", value: msOf(own.send) }, { label: "Yo send p50 · p90 · p99", value: spread(own.send) },
           ...Object.entries(ANSWER_KINDS).filter(([k]) => k !== "send" && own[k]).map(([k, label]) => ({ label: `${label} p90`, value: `${msOf(own[k])} (${num(own[k][0])})` }))] : []),
         { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
         { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },
@@ -3266,7 +3305,7 @@ if (document.body.classList.contains("login")) {
     if (nodeStatsOn) return;
     const events = h?.events || {}, weekly = range === 7 && h?.week?.events;
     const days = new Map(), daily = {};
-    if (!weekly && range !== 1) {
+    if (!weekly && range !== 1 && range !== H) {
       for (const [key, event] of Object.entries(events)) if (key.startsWith("rtt-")) {
         daily[key] = year(event.year);
         for (const [d, count] of daily[key]) if (count) days.set(d, 1);
@@ -3279,7 +3318,7 @@ if (document.body.classList.contains("login")) {
     $("mesh-users").replaceChildren(...Object.entries(RTT_REGIONS).flatMap(([region, label]) => {
       const buckets = names.map((_, i) => RTT_BUCKETS.map((_, b) => {
         const key = `rtt-${region}-${b}`;
-        return weekly ? weekly[key]?.[i] || 0 : range === 1 ? events[key]?.hours?.[i] || 0 : slotSum(slots[i], daily[key]);
+        return weekly ? weekly[key]?.[i] || 0 : range === 1 ? events[key]?.hours?.[i] || 0 : slotSum(slots[i], daily[key], null, events[key]?.minutes) || 0;
       }));
       const { values, tip } = userRttView(buckets, names, label, pctText);
       const all = buckets.reduce((sum, b) => sum.map((n, j) => n + b[j]), RTT_BUCKETS.map(() => 0));
@@ -3410,22 +3449,23 @@ if (document.body.classList.contains("login")) {
     return [liveChart({ line: vals, from: dayName(ds[0]), to: "today" }, "", foot, (i) => `${dayName(ds[i])} · ${vals[i] == null ? "–" : vals[i].toFixed(1)}`), foot];
   };
   const shareBar = (f, cls) => { const b = el("span", "hc-pbar dbar"), x = el("span", cls || "current"); x.style.width = `${Math.max(0, Math.min(1, f || 0)) * 100}%`; b.append(x); return b; };
-  const spanWord = () => (range === 1 ? "last 24 hours" : range ? `last ${range} days` : "since the start");
+  const spanWord = () => (range === H ? "last hour" : range === 1 ? "last 24 hours" : range ? `last ${range} days` : "since the start");
   // A count kept per day (and per hour for the last 24) over the range: an hour each (1), a day each (7, 30), up to 12
   // stretches (Total).
-  const perSlot = (perDay, hours) => {
+  const perSlot = (perDay, hours, minutes) => {
     if (range === 1) return { names: hourNames(), values: last24(hours).map((v) => v || 0) };
     const slots = rangeSlots(perDay);
-    return { names: slots.map(([n]) => n), values: slots.map((s) => slotSum(s, perDay, hours)) };
+    return { names: slots.map(([n]) => n), values: slots.map((s) => slotSum(s, perDay, hours, minutes)) };
   };
   // The last 24 hours of an event kind, rolling (not since UTC midnight): the "in 24 h" sub-lines.
   const last24sum = (k) => last24(hubNow?.events?.[k]?.hours).reduce((a, v) => a + (v || 0), 0);
-  const evSlots = (k) => ({ ...(range === 7 && hubNow?.week ? { values: weekEvent(k), names: weekNames() } : perSlot(year(hubNow?.events?.[k]?.year), hubNow?.events?.[k]?.hours)), day24: last24sum(k) });
+  const evSlots = (k) => ({ ...(range === 7 && hubNow?.week ? { values: weekEvent(k), names: weekNames() } : perSlot(year(hubNow?.events?.[k]?.year), hubNow?.events?.[k]?.hours, hubNow?.events?.[k]?.minutes)), day24: last24sum(k) });
   const rangeCount = (key, slots = evSlots(key)) => range ? sumOf(slots) : hubNow?.events?.[key]?.total ?? sumOf(slots);
   const sumOf = (d) => d.values.reduce((a, v) => a + (v || 0), 0);
   // Users seen in the range: today (1), 7 days (7), 30 days (30, Total).
-  const activeIn = () => (range === 1 ? hubNow?.active_day : range === 7 ? hubNow?.active_users : hubNow?.active_month) ?? 0;
-  const activeWord = () => (range === 1 ? "today" : range === 7 ? "in 7 days" : "in 30 days");
+  // Users seen are counted per day at the finest: none for the last hour.
+  const activeIn = () => (range === H ? null : (range === 1 ? hubNow?.active_day : range === 7 ? hubNow?.active_users : hubNow?.active_month) ?? 0);
+  const activeWord = () => (range === H ? "in the last hour (not counted)" : range === 1 ? "today" : range === 7 ? "in 7 days" : "in 30 days");
   // Users seen per day over a 7 or 30 day range (kept by admin.py), today's at least the hub's own count.
   const activeDays = () => {
     if (range !== 7 && range !== 30) return null;
@@ -3437,6 +3477,12 @@ if (document.body.classList.contains("login")) {
   // yet: the last 7 days, today's count as the number.
   const crashSlots = (h) => {
     const ev = h.events?.crash, t0 = today0(), perDay = (d) => (h.diagnostic_days || []).filter((r) => r.kind === "crash" && r.day === d).reduce((a, r) => a + r.count, 0);
+    if (range === H) {
+      // The hub's crash events per minute; a hub without them: "–".
+      const slots = fiveMin(), values = slots.map((s) => slotSum(s, null, null, ev?.minutes));
+      const has = Array.isArray(ev?.minutes);
+      return { values: values.map((v) => v || 0), names: slots.map(([n]) => n), total: has ? values.reduce((a, v) => a + (v || 0), 0) : null, what: "last hour" };
+    }
     if (range === 1 && ev?.total > 0) {
       const h1 = Math.floor(Date.now() / 3600000), values = last24(ev.hours).map((v) => v || 0);
       return { values, names: values.map((_, i) => clock((h1 - 23 + i) * 3600000)), total: values.reduce((a, v) => a + v, 0), what: "last 24 hours" };
@@ -3453,7 +3499,7 @@ if (document.body.classList.contains("login")) {
     { color: "var(--bad)", label: "Crashes", value: num(p.cr[i]) },
   ] } : null;
   const problemSplit = (h) => {
-    const hourly = range === 1, weekly = range === 7 && h.week, size = hourly ? 3600000 : weekly ? 21600000 : 86400000, count = hourly ? 24 : weekly ? 28 : range || Math.max(1, today0() - Math.floor((h.open_report_history?.[0]?.t ?? Date.now()) / size) + 1);
+    const hourly = range === 1 || range === H, weekly = range === 7 && h.week, size = hourly ? 3600000 : weekly ? 21600000 : 86400000, count = range === H ? 1 : hourly ? 24 : weekly ? 28 : range || Math.max(1, today0() - Math.floor((h.open_report_history?.[0]?.t ?? Date.now()) / size) + 1);
     const first = weekly ? h.week.start * 3600000 : (Math.floor(Date.now() / size) - count + 1) * size;
     const slots = Array(count).fill(null);
     for (const point of h.open_report_history || []) {
@@ -3465,9 +3511,10 @@ if (document.body.classList.contains("login")) {
   };
   // Problems that came in over the range, by kind (errors per day only: today for the last 24 hours).
   const problemKinds = (h) => {
-    const from = range === 1 ? Date.now() - 86400000 : range ? (today0() - range + 1) * 86400000 : 0, d0 = range === 1 ? today0() : Math.floor(from / 86400000);
-    const fb = range === 1 ? last24(h.support_hours).reduce((a, v) => a + (v || 0), 0) : [...year(h.support_days)].filter(([d]) => d >= d0).reduce((a, [, v]) => a + (v || 0), 0);
-    const diag = (kind) => (h.diagnostic_days || []).filter((r) => r.kind === kind && r.day >= d0).reduce((a, r) => a + r.count, 0);
+    // 1H: support is kept per hour and problems per day: "–"; reports by their time.
+    const from = range === H ? Date.now() - 3600000 : range === 1 ? Date.now() - 86400000 : range ? (today0() - range + 1) * 86400000 : 0, d0 = range === 1 ? today0() : Math.floor(from / 86400000);
+    const fb = range === H ? null : range === 1 ? last24(h.support_hours).reduce((a, v) => a + (v || 0), 0) : [...year(h.support_days)].filter(([d]) => d >= d0).reduce((a, [, v]) => a + (v || 0), 0);
+    const diag = (kind) => (range === H ? null : (h.diagnostic_days || []).filter((r) => r.kind === kind && r.day >= d0).reduce((a, r) => a + r.count, 0));
     return [["Support", fb], ["Crashes", crashSlots(h).total], ["Problems without crashes", diag("error")], ["Reports", (h.reports || []).filter((r) => r.at >= from).length]];
   };
   const DETAIL = {
@@ -3602,7 +3649,7 @@ if (document.body.classList.contains("login")) {
     // Yos per user, which drawUsageRows puts at the top of the right card), each with its history in the hover.
     const statsRows = (h) => {
       const mau = h.active_month || 0, dau = h.active_today ?? 0, t = today0();
-      const days = range || 30, ds = Array.from({ length: days }, (_, i) => t - days + 1 + i), kept = h.active_days || {}, yo = year(h.events?.["yo-in"]?.year);
+      const days = range > 0 ? range : 30, ds = Array.from({ length: days }, (_, i) => t - days + 1 + i), kept = h.active_days || {}, yo = year(h.events?.["yo-in"]?.year);
       const activeOn = d => d === t ? Math.max(kept[d] || 0, h.active_day || 0) : kept[d] || 0;
       const yoN = h.events ? rangeCount("yo-in") : null;
       const usersInRange = ({ 1: h.active_today, 7: h.active_users, 30: h.active_month })[range];
@@ -3652,6 +3699,7 @@ if (document.body.classList.contains("login")) {
           shareRow({ ico: "shield", label: "Attested", head: "Attested, all accounts", n: h.attested, days: h.attested_days, series: h.share_series?.attested, tracked: true, more: attestedBy, levels: h.attested_levels }),
           { ico: "user", label: "Yos / user", keepValueColumn: true, value: mean(yoN, usersInRange), values: per.some(v => v != null) ? per : null,
             title: { ...meanTip(spanWord(), yoN, usersInRange), note: !range ? "The hub has no all-time count of distinct active accounts." :
+              range === H ? "Active accounts are counted per day at the finest: none for the last hour." :
               daily ? "Accepted Yos divided by distinct active accounts in the range. Each bar uses that day’s counts." :
               "Accepted Yos divided by distinct active accounts in the range. Account activity is unavailable for individual slots." },
             tip: (i) => meanTip(dayName(ds[i]), yo.get(ds[i]), activeOn(ds[i]) || null) },
@@ -3706,17 +3754,18 @@ if (document.body.classList.contains("login")) {
     DETAIL.pr = () => {
       const h = hubNow, kinds = Object.fromEntries(problemKinds(h));
       // Feedback: what users sent, as the overview's rows: feedback and reports per slot, crashes and crash-free (est.).
-      const h1 = Math.floor(Date.now() / 3600000), t0 = today0(), span = range === 1 ? 24 : range || 30;
-      const slots = Array.from({ length: span }, (_, i) => (range === 1 ? h1 - span + 1 + i : t0 - span + 1 + i));
-      const slotName = (x) => (range === 1 ? clock(x * 3600000) : dayName(x)), unitMs = range === 1 ? 3600000 : 86400000;
+      // 1H: the running hour, the finest the hub keeps support and the error-free levels.
+      const hourly = range === 1 || range === H, h1 = Math.floor(Date.now() / 3600000), t0 = today0(), span = range === H ? 1 : range === 1 ? 24 : range || 30;
+      const slots = Array.from({ length: span }, (_, i) => (hourly ? h1 - span + 1 + i : t0 - span + 1 + i));
+      const slotName = (x) => (hourly ? clock(x * 3600000) : dayName(x)), unitMs = hourly ? 3600000 : 86400000;
       const fbDays = year(h.support_days), fbHours = last24(h.support_hours);
       const weekly = range === 7 && h.week?.feedback;
       const names = weekly ? weekNames() : slots.map(slotName);
-      const fb = weekly || slots.map((x, i) => (range === 1 ? fbHours[i] || 0 : fbDays.get(x) || 0));
+      const fb = weekly || slots.map((x, i) => (hourly ? fbHours[24 - span + i] || 0 : fbDays.get(x) || 0));
       const rp = weekly ? weekStarts().map(h0 => (h.reports || []).filter(r => r.at >= h0 * 3600000 && r.at < (h0 + 6) * 3600000).length) : slots.map((x) => (h.reports || []).filter((r) => Math.floor(r.at / unitMs) === x).length);
       const supportCount = openSupportCount(h);
       const openReports = openReportCount(h);
-      const period = range === 1 ? "in 24 h" : range ? `in ${range} d` : "in total";
+      const period = range === H ? "in 1 h" : range === 1 ? "in 24 h" : range ? `in ${range} d` : "in total";
       const summary = (head, open, incoming) => ({ head, rows: [{ label: "Open", value: num(open) }, { label: `Came in ${period}`, value: num(incoming) }] });
       const userRows = [
         (() => { const p = problemSplit(h), open = openProblemGroups(h);
@@ -3750,7 +3799,7 @@ if (document.body.classList.contains("login")) {
           const explanation = "Share of the phones seen in the 24 hours before each point that sent no error or crash in those 24 hours (the network's own errors left out). The value is the latest point.";
           // Every point counts only the phones seen in the 24 hours before it, and of them those without a report in the same
           // 24 hours (the hub's hourly levels, per platform): as many bars as the other graphs, an empty one where there is no level.
-          const efl = h.error_free_levels || {}, hourly = range === 1;
+          const efl = h.error_free_levels || {};
           const share = (l) => (l && l[0] ? 100 * Math.max(0, l[0] - l[1]) / l[0] : null);
           const upTo = (hi, lo, at) => { for (let hh = Math.min(hi, h1); hh > lo; hh--) if (efl[hh]?.[at] != null) return efl[hh].slice(at, at + 2); return null; };
           const mk = (seen, any, crash) => { const b = el("span", "hc-pbar error-free-split"); for (const [k, v] of [["current", Math.max(0, seen - any)], ["warm", Math.max(0, any - crash)], ["must", crash]]) if (v) { const x = el("span", k); x.style.flexGrow = v; b.append(x); } return b; };
@@ -3847,11 +3896,11 @@ if (document.body.classList.contains("login")) {
   window.addEventListener("popstate", landing);
   const typing = (t) => t instanceof Element && (t.isContentEditable || t.closest("textarea, select, [contenteditable]")
     || (t.closest("input") && !["checkbox", "radio", "button", "submit"].includes(t.closest("input").type)));
-  // Keys: 0 switches the hub; 1, 2, 3, 4 the range (1 day, 7 days, 30 days, since the start).
+  // Keys: 0 switches the hub; 1, 2, 3, 4, 5 the range (1 hour, 1 day, 7 days, 30 days, since the start).
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || typing(e.target)) return;
     if (e.key === "Escape" && location.pathname.startsWith("/detail/")) { closeDetail(); return; }
-    const n = /^Digit[0-4]$/.test(e.code) ? Number(e.code.slice(5)) : /^[0-4]$/.test(e.key) ? Number(e.key) : null;
+    const n = /^Digit[0-5]$/.test(e.code) ? Number(e.code.slice(5)) : /^[0-5]$/.test(e.key) ? Number(e.key) : null;
     if (n == null) return;
     e.preventDefault();
     if (n === 0) { switchHub(); return; }

@@ -235,13 +235,33 @@ class MurmurTest(unittest.TestCase):
         self.assertEqual(r["1"]["hub-5"]["ping"], [10, 80, 80, 140])  # the ping kinds as any other
         self.assertEqual(r["1"][""]["ping"], [10, 80, 80, 140])
         self.assertEqual(r["0"]["hub-4"]["send"], [105, 20, 300, 5000])  # with its day's five beyond 5 s: the 53rd of 105 is 20 ms
+        # 1H: the histograms are per finished hour, so the last ones (after hour - 2), never the hours before.
+        self.assertEqual(r["-1"]["hub-4"]["send"], [100, 10, 20, 300])
+        self.assertEqual(r["-1"][""]["ping"], [10, 80, 80, 140])
         app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
         app.execute("DROP TABLE stat_hist")
         app.commit()
         app.close()
         db.close()
         db = users.murmur_db(self.dir.name)
-        self.assertEqual(users.answer_ranges(db, hour), {"1": {}, "7": {}, "30": {}, "0": {}})
+        self.assertEqual(users.answer_ranges(db, hour), {"1": {}, "7": {}, "30": {}, "0": {}, "-1": {}})
+        db.close()
+
+    def test_each_nodes_yos_of_the_last_hour_from_its_minutes(self):
+        """1H: each node's Yos in the last 60 minutes, the running one in, from stat_mesh_minute; none without it."""
+        now = 30_000_000 * 60_000 + 30_000
+        minute = now // 60_000
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.execute("CREATE TABLE IF NOT EXISTS stat_mesh_minute (node TEXT, minute INTEGER, kind TEXT, n INTEGER, "
+                    "PRIMARY KEY (node, minute, kind))")
+        app.executemany("INSERT INTO stat_mesh_minute VALUES (?, ?, ?, ?)", [
+            ("hub-4", minute, "yo-in", 3), ("hub-4", minute - 59, "yo-in", 2), ("hub-4", minute - 60, "yo-in", 100),
+            ("hub-4", minute - 10, "yo-out", 4), ("hub-5", minute - 1, "yo-in", 1), ("hub-5", minute, "http", 50)])
+        app.commit()
+        app.close()
+        db = users.murmur_db(self.dir.name)
+        self.assertEqual(users.node_hour(db, now), {"hub-4": {"yo_in": 5, "yo_out": 4}, "hub-5": {"yo_in": 1, "yo_out": 0}})
+        self.assertEqual(users.node_ranges(db, now // 3_600_000, now)["-1"], users.node_hour(db, now))
         db.close()
 
     def test_not_a_data_dir(self):

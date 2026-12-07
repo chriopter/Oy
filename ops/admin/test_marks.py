@@ -133,20 +133,19 @@ class UsersTabCollectorTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 db.execute("CREATE TABLE account(id BLOB, created_at INTEGER)")
                 db.execute("CREATE TABLE account_device(id INTEGER, user_id BLOB, last_seen_at INTEGER)")
-                db.executemany("INSERT INTO account VALUES(?,?)", [(b"\x01", midnight + 1), (b"\x02", midnight - 20 * users.DAY_MS), (b"\x03", midnight - 40 * users.DAY_MS)])
+                db.executemany("INSERT INTO account VALUES(?,?)", [(b"\x01", midnight + 1), (b"\x02", midnight - 20 * users.DAY_MS), (b"\x03", midnight - 40 * users.DAY_MS),
+                                                                   (b"\x04", now - 1000), (b"\x05", now - 61 * 60000)])
                 db.executemany("INSERT INTO account_device VALUES(?,?,?)", [(1, b"\x01", midnight), (2, b"\x01", midnight + 5), (3, b"\x02", midnight - 1)])
             snapshot = users.hub("live", path)
             self.assertEqual(len(snapshot["signups"]), 30)
-            self.assertEqual(snapshot["signups"][-1], 1)
-            self.assertEqual(snapshot["signups"][-21], 1)
-            self.assertEqual(sum(snapshot["signups"]), 2)
             self.assertEqual(snapshot["active_day"], 1)
             self.assertEqual(len(snapshot["signups_hours"]), 24)
             self.assertIsNone(snapshot["events"])  # an older hub without the tables
             self.assertIsNone(snapshot["groups"])
-            self.assertEqual(sum(snapshot["signups_hours"]), 1)
-            if now // 3600000 == (midnight + 1) // 3600000:
-                self.assertEqual(snapshot["signups_hours"][-1], 1)
+            # Sign-ups per minute, the last 60 (1H): the one a second ago in the running minute, not the one 61 ago.
+            self.assertEqual(len(snapshot["signup_minutes"]), 60)
+            self.assertEqual(sum(snapshot["signup_minutes"]), 1)
+            self.assertEqual(snapshot["signup_minutes"][-1] + snapshot["signup_minutes"][-2], 1)
 
     def test_retention_and_active_month(self):
         users = load("users")

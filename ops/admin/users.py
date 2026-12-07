@@ -1040,17 +1040,34 @@ def answer_times(db, hour: int, hours: int | None) -> dict:
 
 
 def answer_ranges(db, hour: int) -> dict:
-    """answer_times for each of the page's ranges ("1", "7", "30" days; "0" all)."""
+    """answer_times for each of the page's ranges ("1", "7", "30" days; "0" all; "-1" the last hour: the histograms are
+    kept per finished hour, so the last finished one)."""
     out = {str(d): answer_times(db, hour, d * 24) for d in (1, 7, 30)}
     out["0"] = answer_times(db, hour, None)
+    out["-1"] = answer_times(db, hour, 2)  # the hours after hour - 2: the last finished one (the running one is not in)
     return out
 
 
-def node_ranges(db, hour: int) -> dict:
+def node_ranges(db, hour: int, now_ms: int | None = None) -> dict:
     """node_24h for each of the page's ranges: "1", "7", "30" days (by the hour) and "0" (everything: the hours kept
-    and the days before them, stat_mesh_day)."""
+    and the days before them, stat_mesh_day); "-1" the last 60 minutes (node_hour), with `now_ms`."""
     out = {str(d): node_24h(db, hour, d * 24) for d in (1, 7, 30)}
     out["0"] = node_24h(db, hour, None)
+    if now_ms is not None:
+        out["-1"] = node_hour(db, now_ms)
+    return out
+
+
+def node_hour(db, now_ms: int) -> dict:
+    """Per node of the mesh, its Yos taken ("yo-in") and handed out ("yo-out") in the last 60 minutes, the running
+    one included, from each node's per-minute counts (stat_mesh_minute). {} without the table."""
+    if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_mesh_minute'").fetchone()[0]:
+        return {}
+    minute, out = now_ms // 60_000, {}
+    for node, kind, n in db.execute("SELECT node, kind, sum(n) FROM synchronized.stat_mesh_minute WHERE minute > ? "
+                                    "AND kind IN ('yo-in', 'yo-out') GROUP BY 1, 2", (minute - 60,)):
+        out.setdefault(node, {"yo_in": 0, "yo_out": 0})["yo_in" if kind == "yo-in" else "yo_out"] = n
     return out
 
 
@@ -1279,7 +1296,7 @@ def hub(name: str, path: str) -> dict:
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
             "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
-            "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000), {}),
+            "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000, now), {}),
             "answer_ranges": part("answer_ranges", lambda: answer_ranges(db, now // 3_600_000), {}),
             "vault": part("vault", lambda: vault_summary(db, name, now, doors)),
             "active_users": part("active_users", lambda: one(
@@ -1298,6 +1315,10 @@ def hub(name: str, path: str) -> dict:
                 "SELECT count(*) FROM account WHERE created_at >= ? AND created_at < ?",
                 midnight - i * DAY_MS, midnight - (i - 1) * DAY_MS) for i in range(29, -1, -1)]),
             # Sign-ups per hour, the last 24 (the current hour last), for the overview's chart.
+            # Sign-ups per minute, the last 60 (the running one last): the page's 1H.
+            "signup_minutes": part("signup_minutes", lambda: (lambda counts: [counts.get(m, 0) for m in range(now // 60000 - 59, now // 60000 + 1)])(
+                dict(db.execute("SELECT created_at / 60000, count(*) FROM account WHERE created_at >= ? GROUP BY 1",
+                                ((now // 60000 - 59) * 60000,)).fetchall()))),
             "signups_hours": part("signups_hours", lambda: [one(
                 "SELECT count(*) FROM account WHERE created_at >= ? AND created_at < ?",
                 h * 3600000, (h + 1) * 3600000) for h in range(now // 3600000 - 23, now // 3600000 + 1)]),
