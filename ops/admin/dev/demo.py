@@ -402,6 +402,7 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
               ("pull", "operator", 1, "", now - 40 * 60_000, now - 40 * 60_000),
               ("restore-test", "operator", 0, "the export failed", now - 26 * HOUR, now - 8 * DAY)] if live else [
              ("backup", "hub-1", 1, "", now - 10 * 60_000, now - 10 * 60_000),
+             ("pull", "operator", 1, "", now - 30 * 60_000, now - 30 * 60_000),
              ("restore-test", "operator", 1, "", now - 2 * DAY, now - 2 * DAY)]
     db.executemany("INSERT INTO ops_report VALUES (?,?,?,?,?,?)", checks)
     # Reserved names.

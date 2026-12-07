@@ -854,7 +854,10 @@ async fn main() {
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
         let command = ["report", name, result, node, reason];
-        println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
+        // Bounded: a backup or a unit waiting on it never hangs on a hub that does not answer.
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(20), oy_hub::ops::request(&command, &path));
+        let answer = answer.await.map_err(|_| "the hub did not answer in 20 s".to_owned());
+        println!("{}", or_exit(answer.and_then(|r| r.map_err(|e| e.to_string()))));
         return;
     }
     // This node's Murmur key, made on its machine before it joins (its key id is what an authorization names).
