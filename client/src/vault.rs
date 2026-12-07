@@ -169,7 +169,8 @@ impl<C: AppContent> Client<C> {
         Ok(features["vault"] == true)
     }
 
-    /// What the hub says of the vault for this app (`/.well-known/yo-hub`, sent with the app's `Yo-App`): `None`
+    /// What the hub says of the vault for this app (`/.well-known/yo-hub`, sent with the app's `Yo-App`; the direct
+    /// transport: OHTTP carries only `/v1/`): `None`
     /// not shown to this build; `Some(enforce)` offered, `enforce` the old path off (else a dry run). For
     /// `set_vault_enforced`.
     pub fn vault_mode(transport: &dyn Transport) -> Result<Option<bool>> {
@@ -197,9 +198,11 @@ impl<C: AppContent> Client<C> {
         })
     }
 
-    /// The hub's mode (`vault_mode`): the old path off, or the dry run. Saved; the app sets it at each start.
+    /// The hub's mode (`vault_mode`): the old path off, or the dry run. Saved; the app sets it at each start. Once off
+    /// it stays off here (day X is one way): a later "dry run" (an older answer, a hub rolled back) changes nothing,
+    /// so the storage is never sealed under the account key again.
     pub fn set_vault_enforced(&mut self, enforced: bool) -> Result<()> {
-        if self.state.vault_enforced != enforced {
+        if enforced && !self.state.vault_enforced {
             self.state.vault_enforced = enforced;
             self.persist()?;
         }
@@ -251,7 +254,7 @@ impl<C: AppContent> Client<C> {
 
     /// `vault_sync`; `keep_roster`: the roster kept to the account's devices too (not from within a storage read,
     /// which a vault write with a new key begins with).
-    fn follow_vault(&mut self, keep_roster: bool) -> Result<()> {
+    pub(crate) fn follow_vault(&mut self, keep_roster: bool) -> Result<()> {
         // A migration this device began is finished by `migrate_to_vault` (its hub password, its keychain door).
         if self.state.vault.is_none() && self.state.vault_migrating.is_some() {
             return Ok(());
@@ -280,15 +283,25 @@ impl<C: AppContent> Client<C> {
             // Not in yet: the mailbox offered again (a newer hub may have dropped it), for a vault holder.
             return self.offer_mailbox();
         }
-        // Devices waiting for the key that this device may let in.
+        // Devices waiting for the key that this device may let in: by an offer the account key signed (the hub can
+        // make none), from a device the account still has (one gone leaves its offer behind).
         let now = wall_ms();
         let admitting = self.state.vault.as_ref().is_some_and(|held| now < held.admitting_until);
         // In the dry run the account key lets devices in (registration, link v1): every device of the account is.
         let open = admitting || !self.state.vault_enforced;
-        let welcome = state.pending.iter().any(|p| {
-            let listed = roster.devices.iter().any(|d| d.device_key == p.device_key && d.mailbox == [0; 32]);
-            listed || (open && !roster.devices.iter().any(|d| d.device_key == p.device_key))
-        });
+        let waiting: Vec<Key> = state
+            .pending
+            .iter()
+            .filter(|p| {
+                let listed = roster.devices.iter().any(|d| d.device_key == p.device_key && d.mailbox == [0; 32]);
+                listed || (open && !roster.devices.iter().any(|d| d.device_key == p.device_key))
+            })
+            .filter(|p| self.offered_mailbox(&user, p).is_some())
+            .map(|p| p.device_key)
+            .collect();
+        let welcome = self.state.vault.is_some()
+            && !waiting.is_empty()
+            && self.account_devices()?.iter().any(|d| waiting.contains(d));
         if self.state.vault.is_none() || !keep_roster {
             if welcome || (self.state.vault_profile_due && self.state.vault.is_some()) {
                 self.write_vault(Change::default())?;
@@ -301,10 +314,17 @@ impl<C: AppContent> Client<C> {
         // hub lists unasked is not added here.
         let (unlisted, gone) = self.roster_drift(&roster)?;
         let unlisted = unlisted && !self.state.vault_enforced;
+        // A device gone takes the vault key with it: `write_vault` sees that itself.
         if welcome || unlisted || gone || self.state.vault_profile_due {
-            self.write_vault(Change { new_key: gone, ..Change::default() })?;
+            self.write_vault(Change::default())?;
         }
         Ok(())
+    }
+
+    /// A waiting device's mailbox key, where the account key signed its offer for that device (spec 2.6).
+    fn offered_mailbox(&self, user: &oyip::UserId, pending: &wire::PendingMailbox) -> Option<Vec<u8>> {
+        let account_key = self.my_account_key();
+        seal::verify_offered_mailbox(&account_key, user, &pending.device_key, pending.public_key.as_slice()).ok()
     }
 
     /// Whether the account has devices the roster does not list, and whether it lists devices the account no longer
@@ -814,7 +834,6 @@ impl<C: AppContent> Client<C> {
                 }
                 _ => (held.key, held.contents.clone()),
             };
-            let key = if change.new_key { identity::random() } else { key };
             let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
             let identity = Identity::from_seed(&seed);
             let now = wall_ms();
@@ -914,9 +933,14 @@ impl<C: AppContent> Client<C> {
                 contents.device_names.remove(&hex(&gone));
             }
             let admitting = self.state.vault.as_ref().is_some_and(|held| now < held.admitting_until);
+            let devices: Vec<Key> = self.account_devices()?.into_iter().filter(|d| Some(*d) != gone).collect();
+            // A device the roster listed and the account no longer has (taken out now, or by the old path) took the
+            // vault key with it: a new one, whatever the change asked.
+            let dropped = roster.devices.iter().any(|d| !devices.contains(&d.device_key));
+            let key = if change.new_key || dropped { identity::random() } else { key };
             let mut mailboxes = Vec::new();
             let mut roster_devices = Vec::new();
-            for device in self.account_devices()?.into_iter().filter(|d| Some(*d) != gone) {
+            for device in devices {
                 let listed = roster.devices.iter().find(|d| d.device_key == device);
                 let public = if device == me {
                     Some(self.mailbox_key().public())
@@ -930,7 +954,7 @@ impl<C: AppContent> Client<C> {
                         .pending
                         .iter()
                         .find(|p| p.device_key == device && welcome)
-                        .map(|p| p.public_key.as_slice().to_vec())
+                        .and_then(|p| self.offered_mailbox(&user, p))
                 };
                 match public {
                     Some(public) => {
@@ -1017,8 +1041,15 @@ impl<C: AppContent> Client<C> {
     /// Offers this device's mailbox key at the hub, for a device that holds the vault.
     pub(crate) fn offer_mailbox(&mut self) -> Result<()> {
         let public = self.mailbox_key().public();
+        let user = user_bytes(&self.state.user_id)?;
+        let account = identity::account_pair(&self.state.account_secret)?;
+        let message = seal::mailbox_to_be_signed(&user, &self.state.device_key, &public);
+        let offered = seal::OfferedMailbox {
+            public_key: public.into(),
+            by_account_key: identity::sign(&account, &message).to_vec().into(),
+        };
         self.persist()?;
-        let response = self.signed("PUT", wire::VAULT_MAILBOX, &public)?;
+        let response = self.signed("PUT", wire::VAULT_MAILBOX, &encode(&offered))?;
         expect(response, status::NO_CONTENT).map(drop)
     }
 

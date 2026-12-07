@@ -212,10 +212,10 @@ pub(crate) async fn post_report(State(hub): Hubs, headers: HeaderMap, Auth(devic
 /// `PUT /v1/vault/mailbox`: the signing device's mailbox key, for a vault holder to seal the vault key to.
 pub(crate) async fn put_mailbox(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
     on(&device.app, &headers)?;
-    if !seal::mailbox_key_usable(&body) {
-        return Err(bad());
-    }
     let key = hub.db.own_device_key(&device.device_id)?.ok_or_else(|| refuse(StatusCode::GONE))?;
+    // Signed by the account key for this device (the holder checks it too: the hub's check only keeps junk out).
+    let account_key = hub.db.account_key(&device.user_id)?.ok_or_else(|| refuse(StatusCode::GONE))?;
+    seal::verify_offered_mailbox(&account_key, &device.user_id, &key, &body).map_err(|_| bad())?;
     hub.db.put_pending_mailbox(&device.user_id, &key, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -37,6 +37,7 @@ const MAILBOX_LABEL: &[u8] = b"yo mailbox v1";
 const VAULT_LABEL: &[u8] = b"yo vault v1";
 const ROSTER_LABEL: &[u8] = b"yo roster v1";
 const IDENTITY_LABEL: &[u8] = b"yo identity v1";
+const OFFER_LABEL: &[u8] = b"yo vault mailbox offer v1";
 
 // ---- doors ----
 
@@ -385,6 +386,40 @@ pub fn verify_binding(bound: &wire::BoundIdentity) -> Result<Binding, Error> {
     let by_identity = identity_verify(binding.identity_key.as_slice(), &message, bound.by_identity.as_slice());
     match by_key && by_identity {
         true => Ok(binding),
+        false => Err(Error::Signature),
+    }
+}
+
+/// A device's mailbox as it offers it for the vault key (`PUT /v1/vault/mailbox`, spec 2.6): its ML-KEM-1024 public
+/// key and the account key's signature (XEdDSA) over `mailbox_to_be_signed`. A vault holder seals the vault key only
+/// to an offer the account key signed: the hub, which lists the devices and keeps the offers, cannot make one.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct OfferedMailbox {
+    pub public_key: VLBytes,
+    pub by_account_key: VLBytes,
+}
+
+/// What the account key signs for a device's mailbox: "yo vault mailbox offer v1" ‖ user id ‖ device key ‖ public key.
+pub fn mailbox_to_be_signed(user: &UserId, device_key: &[u8; KEY_LEN], public_key: &[u8]) -> Vec<u8> {
+    [OFFER_LABEL, user.as_slice(), device_key.as_slice(), public_key].concat()
+}
+
+/// An offered mailbox (`OfferedMailbox`, encoded) checked: a usable key, signed by `account_key` for this user and
+/// device. Its public key.
+pub fn verify_offered_mailbox(
+    account_key: &[u8; KEY_LEN],
+    user: &UserId,
+    device_key: &[u8; KEY_LEN],
+    offered: &[u8],
+) -> Result<Vec<u8>, Error> {
+    let offered: OfferedMailbox = crate::decode(offered)?;
+    let public = offered.public_key.as_slice();
+    if !mailbox_key_usable(public) {
+        return Err(Error::Unsupported);
+    }
+    let message = mailbox_to_be_signed(user, device_key, public);
+    match crate::xeddsa_verify(account_key, &message, offered.by_account_key.as_slice()) {
+        true => Ok(public.to_vec()),
         false => Err(Error::Signature),
     }
 }
