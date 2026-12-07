@@ -1683,6 +1683,48 @@ async fn rolling_upgrade() {
         eprintln!("  {line}");
     }
     assert_eq!((lost, twice), (0, 0));
+    // Murmur's checks of what members say (`[cluster] verify = "warn"`): the nodes of the release before show no
+    // operator authorization, so they are counted (never refused). The operator's step before `enforce`: one grant per
+    // node (its key id, name and role), applied on that node itself, and a restart; then nothing counts any more.
+    let warned: Vec<u64> = (0..NODES.len()).map(|i| mesh.status(i)["verify_warnings"].as_u64().unwrap_or(0)).collect();
+    eprintln!("mesh verify warnings per node after the update (no grants yet): {warned:?}");
+    let operator = mesh.root.join("operator.key");
+    for i in 0..NODES.len() {
+        let status = mesh.status(i);
+        let members = status["members"].as_array().unwrap();
+        let me = members.iter().find(|m| m["id"].as_str() == Some(NODES[i].0)).unwrap();
+        let role = me["role"].as_str().unwrap().to_owned();
+        let file = mesh.root.join(format!("grant-{}", NODES[i].0));
+        let args = [
+            "grant",
+            NODES[i].0,
+            &role,
+            "--operator-key",
+            operator.to_str().unwrap(),
+            "--node-pub",
+            status["key_id"].as_str().unwrap(),
+            "--mesh",
+            &mesh.mesh,
+            "--out",
+            file.to_str().unwrap(),
+        ];
+        mesh.run(None, &args);
+        mesh.run(Some(i), &["grant", "--apply", file.to_str().unwrap()]);
+    }
+    for i in 0..NODES.len() {
+        mesh.restart(i).await;
+        mesh.wait_roles("three voters after the grants", 60, healthy).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let before: Vec<u64> = (0..NODES.len()).map(|i| mesh.status(i)["verify_warnings"].as_u64().unwrap_or(0)).collect();
+    for (n, url) in mesh.urls.iter().enumerate() {
+        Phone::register(url, &format!("rg{n}x{}", std::process::id() % 10000)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let after: Vec<u64> = (0..NODES.len()).map(|i| mesh.status(i)["verify_warnings"].as_u64().unwrap_or(0)).collect();
+    eprintln!("mesh verify warnings per node with every grant: {before:?} -> {after:?} (the last restarted: 0)");
+    assert_eq!(before, after, "counted with every node's grant shown");
+    assert_eq!(after[NODES.len() - 1], 0);
 }
 
 /// murmur#1: a node whose link to the leader alone is cut (the others fine) stops serving on its own within Murmur's

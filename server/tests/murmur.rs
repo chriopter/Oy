@@ -2787,9 +2787,10 @@ async fn operator_grant_promotes_a_learner_and_swaps_a_voter_keeping_three_voter
     })
     .await;
     assert_eq!(voters(leader), ["hub-0", "hub-1", "hub-2"]);
-    // The same again (a new signature, the same role): done already.
+    // The same again (a new signature, the same role): done already; applied on hub-3 itself, it keeps the
+    // authorization to show from its next start on (Murmur's `[cluster] verify`).
     let (code, out, _) = grant(3, "voter", 3);
-    assert_eq!((code, out.trim()), (Some(0), "ok: hub-3 is voter already"));
+    assert_eq!((code, out.trim()), (Some(0), "ok: hub-3 is voter already; on that node its authorization is kept"));
 
     // The swap, while a sampler counts the seats as each member sees them.
     let root = cluster.root.clone();

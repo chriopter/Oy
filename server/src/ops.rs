@@ -457,7 +457,12 @@ async fn apply_grant(store: &crate::murmur::Store, text: &str) -> io::Result<Str
     node.read_barrier().await?;
     let voters = match check_grant(&node.members(), store.voters, &grant.name, grant.role, &grant.markers) {
         Err(why) => return Err(io::Error::new(ErrorKind::PermissionDenied, why)),
-        Ok(None) => return Ok(format!("ok: {} is {} already", grant.name, grant.role)),
+        // The same role: nothing changes, but on the member itself Murmur keeps the authorization to show in its
+        // certificate from its next start on (`[cluster] verify`): how a node that joined before gets one.
+        Ok(None) => {
+            node.apply_grant(&authorization).await?;
+            return Ok(format!("ok: {} is {} already; on that node its authorization is kept", grant.name, grant.role));
+        }
         Ok(Some(voters)) => voters,
     };
     node.apply_grant(&authorization).await?;
@@ -707,6 +712,8 @@ impl Admin {
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),
             "serving": serving.serving, "stale_reason": serving.stale_reason, "seats": seats, "tables": tables,
             "read_barrier_failed": barrier, "upgrade": upgrade,
+            // Members' words that did not check and were taken, as `[cluster] verify = "warn"` asks: 0 before `enforce`.
+            "verify_warnings": node.verify_warnings(),
             "pending_parity_copies": pending,
             "media": {"starts_in": 0, "done": media - distributing, "total": media},
             "apps": apps_status(hub)
