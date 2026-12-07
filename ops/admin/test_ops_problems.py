@@ -75,7 +75,13 @@ class OpsProblemTests(unittest.TestCase):
         failed = [("offsite", "hub-12", 2, "follower", NOW, NOW - H), ("offsite", "hub-14", 0, "the upload failed", NOW, None)]
         problems = users.ops_problems(db(backups + failed), NOW)
         self.assertEqual([(p["check"], p["node"], p["kind"], p["reason"]) for p in problems],
-                         [("offsite", "hub-14", "failed", "the upload failed")])
+                         [("offsite", "mesh", "failed", "hub-14: the upload failed")])
+        # Two nodes failed (a leader change in between): still one row, the newest failure.
+        two = [("offsite", "hub-12", 0, "the role check failed", NOW - 1, NOW - 3 * H),
+               ("offsite", "hub-14", 0, "the upload failed", NOW, None)]
+        problems = users.ops_problems(db(backups + two), NOW)
+        self.assertEqual([(p["check"], p["node"], p["kind"], p["reason"]) for p in problems],
+                         [("offsite", "mesh", "failed", "hub-14: the upload failed")])
         # An old leader's failure before the new leader's upload is over.
         over = [("offsite", "hub-12", 0, "the upload failed", NOW - 2 * H, NOW - 3 * H), ("offsite", "hub-14", 1, "", NOW - H, NOW - H)]
         self.assertEqual(kinds(backups + over), set())

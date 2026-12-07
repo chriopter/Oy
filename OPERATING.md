@@ -762,7 +762,14 @@ mesh** at that moment.
 - Retention there: every archive of the last `keep_hours` hours, then the newest of each day for `keep_days`, over the
   mesh's archives (the leader of the run prunes); none with `offsite_delete = false` (below).
 - `backup status`: each node's run decided (an upload or a skip), and the mesh's newest upload (whichever node made it,
-  from the nodes' `last.json`) no older than 2 h. The admin page: one off-site row for the mesh (below).
+  from every node's `last.json`, also with only some nodes named) no older than 2 h. The admin page: one off-site row
+  for the mesh (below).
+- **Switching over** from the per-node off-site copy (`<offsite>/<node>/db/`, `<offsite>/<node>/blobs/`, before this
+  release): roll the release out (the nodes' `oy` takes `oy report … skip`), then the admin page (`oy-deploy admin`:
+  an older page reads a skip as a success that never came and shows the node's off-site copy stale), then
+  `backup install` on every node (the new script). Until then the new page counts the old script's uploads as the
+  mesh's (they are off-site copies too). The old per-node directories are no longer written or pruned by anything
+  but the bucket's lifecycle rule: delete them by hand once the new copy runs (`rclone purge …/oy/<node>`).
 
 The off-site credentials never touch the operator's disk: `offsite_conf_command` prints the remote's rclone.conf
 (e.g. `["op", "read", "op://Vault/Item/rclone.conf"]`); `backup install` sends it over SSH stdin to the node
@@ -777,7 +784,8 @@ oy-deploy backup fetch --offsite --to DIR   # the mesh's newest synced-state arc
 wrote even from that node's own credentials, which can read and write but not change the lock. Set
 `offsite_delete = false` first (`OY_BACKUP_OFFSITE_DELETE=0`): the node then never deletes off site (each hourly
 archive stays) and the bucket's lifecycle rule does the retention, set a little longer than the lock (e.g. 43 days;
-the lock wins anyway). An archive is a few MB to some hundred: hourly for 43 days is small. On Cloudflare R2 an account
+the lock wins anyway). Size: the compressed `app.db` (most of it prekeys), e.g. ~260 MB at 4,400 accounts; hourly for
+43 days is ~1,000 archives (~270 GB there). On Cloudflare R2 an account
 admin (or any token with R2 storage write) can remove a lock rule at any time; it holds against the nodes'
 credentials, not against the account.
 

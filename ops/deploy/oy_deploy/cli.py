@@ -369,14 +369,21 @@ def backup_status(s: config.Settings, nodes: list[config.Node], a) -> int:
     node made it) no older than --max-age hours."""
     import datetime
     import subprocess
-    rows, ok, uploads = [], True, []
-    for n in nodes:
+
+    def last_of(n):
         try:
             r = subprocess.run(run.argv(n, steps.backup_status_script(n)), capture_output=True, text=True, timeout=30,
                                check=False)
-            last = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
+            return json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else {}
         except (subprocess.TimeoutExpired, json.JSONDecodeError, IndexError):
-            last = {}
+            return {}
+
+    rows, ok, uploads = [], True, []
+    # The mesh's off-site uploads come from every node, also those not asked about (the leader may be another one).
+    for n in (m for m in s.nodes if s.backup.offsite and m not in nodes and not m.planned):
+        uploads += offsite_uploads(last_of(n).get("offsite"))
+    for n in nodes:
+        last = last_of(n)
         age = None
         if last.get("at"):
             at = datetime.datetime.strptime(last["at"], "%Y%m%dT%H%M%SZ").replace(tzinfo=datetime.UTC)

@@ -353,6 +353,7 @@ class Backup:
     min_free_gb: int = 20  # remote = "local": a pull stops before the local disk has less free than this
     offsite: str = ""  # an rclone remote path for the copy off site; "" for none
     offsite_conf_command: list = field(default_factory=list)  # prints the offsite's rclone.conf (a secret)
+    blob_gone_days: int = 7  # no longer used (the off-site copy holds no photos): accepted, so older configs load
     offsite_delete: bool = True  # false under an object lock: never delete off site; the bucket's lifecycle rule expires
 
     @property
