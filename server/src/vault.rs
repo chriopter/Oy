@@ -14,9 +14,25 @@ use oyip::seal::vault as seal;
 use oyip::{decode, encode, sha256, unb64, UserId};
 use subtle::ConstantTimeEq;
 
-/// The app's vault is on, else `404` (spec 2.6: nothing of it shows where it is off).
-fn on(app: &crate::apps::App) -> Res<()> {
-    match app.config.vault {
+/// The vault shown to this request (spec 2.6): on for the app, and the request's build (`Yo-App`) not before the
+/// app's `vault_min_build` for its platform. A request that names no build sees it only where no first build is set.
+pub(crate) fn seen(app: &crate::apps::App, headers: &HeaderMap) -> bool {
+    let config = &app.config;
+    if !config.vault {
+        return false;
+    }
+    if config.vault_min_app.is_empty() {
+        return true;
+    }
+    match crate::request::named_app(headers).and_then(|(_, named, _)| crate::config::app(named)) {
+        Some((platform, build)) => config.vault_min_app.iter().all(|(p, first)| *p != platform || build >= *first),
+        None => false,
+    }
+}
+
+/// The vault shown to this request (`seen`), else `404` (spec 2.6: nothing of it shows where it is off).
+fn on(app: &crate::apps::App, headers: &HeaderMap) -> Res<()> {
+    match seen(app, headers) {
         true => Ok(()),
         false => Err(refuse(StatusCode::NOT_FOUND)),
     }
@@ -27,22 +43,39 @@ fn header_bytes<const N: usize>(headers: &HeaderMap, name: &str) -> Option<[u8; 
     header(headers, name).and_then(|text| unb64(text).ok()).and_then(|bytes| bytes.try_into().ok())
 }
 
-/// `GET /v1/vault`: the account's vault as the hub holds it; `204` none yet.
-pub(crate) async fn get_vault(State(hub): Hubs, Auth(device, _): Auth) -> Res<axum::response::Response> {
+/// `GET /v1/vault`: the account's vault as the hub holds it; `204` none yet (a migration offered). `404` where the
+/// vault is not shown to this build (counted, `vault-not-offered`), or, while new migrations are paused
+/// (`vault_offer` off), for an account without one. `Yo-Vault-Enforce: 1` once the old path is off.
+pub(crate) async fn get_vault(
+    State(hub): Hubs,
+    headers: HeaderMap,
+    Auth(device, _): Auth,
+) -> Res<axum::response::Response> {
     use axum::response::IntoResponse;
-    on(&device.app)?;
+    if device.app.config.vault && !seen(&device.app, &headers) {
+        hub.count(crate::Event::VaultNotOffered, 1);
+    }
+    on(&device.app, &headers)?;
     // A copy behind the others would hand out an older vault, or none for one just written.
     hub.db.fresh().await?;
-    Ok(match hub.db.vault_state(&device.user_id)? {
+    let mut response = match hub.db.vault_state(&device.user_id)? {
         Some(state) => encode(&state).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
-    })
+        None if device.app.config.vault_offer => StatusCode::NO_CONTENT.into_response(),
+        None => return Err(refuse(StatusCode::NOT_FOUND)),
+    };
+    if device.app.config.vault_enforce {
+        response.headers_mut().insert(wire::HEADER_ENFORCE, axum::http::HeaderValue::from_static("1"));
+    }
+    Ok(response)
 }
 
-/// `PUT /v1/vault`: the vault anew (`VaultWrite`).
-pub(crate) async fn put_vault(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
-    on(&device.app)?;
+/// `PUT /v1/vault`: the vault anew (`VaultWrite`). A first one only while migrations are offered.
+pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
+    on(&device.app, &headers)?;
     let write: VaultWrite = decode(&body)?;
+    if write.replaces == 0 && !device.app.config.vault_offer {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     let user = device.user_id;
     hub.db.fresh().await?;
     let identity_key = checked_identity(&hub, &user, &write)?;
@@ -136,9 +169,13 @@ fn stale(hub: &Hub, user: &UserId) -> Refusal {
 }
 
 /// `DELETE /v1/backup` (spec 2.6): the backup v3 record of an account with a vault, whose doors replace it; `404`
-/// unless the app has the vault on, `409` an account without one.
-pub(crate) async fn delete_backup(State(hub): Hubs, Auth(device, _): Auth) -> Res<StatusCode> {
-    on(&device.app)?;
+/// unless the app has the vault on, `409` an account without one, or while the old path is the account's
+/// (`vault_enforce` off: the dry run deletes nothing).
+pub(crate) async fn delete_backup(State(hub): Hubs, headers: HeaderMap, Auth(device, _): Auth) -> Res<StatusCode> {
+    on(&device.app, &headers)?;
+    if !device.app.config.vault_enforce {
+        return Err(refuse(StatusCode::CONFLICT));
+    }
     hub.db.fresh().await?;
     if !hub.db.has_vault(&device.user_id)? {
         return Err(refuse(StatusCode::CONFLICT));
@@ -147,9 +184,33 @@ pub(crate) async fn delete_backup(State(hub): Hubs, Auth(device, _): Auth) -> Re
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /v1/vault/report`: how the signing device's migration went (`REPORT_*`, a failure's reason after it):
+/// counted (`vault-migrated`, `vault-failed`), a failure's reason into the diagnostics (domain `vault`, as an
+/// attestation's). Measured only: nothing depends on it.
+pub(crate) async fn post_report(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
+    on(&device.app, &headers)?;
+    hub.limit_signed(&device, "vault-report", &device.device_id, 20, crate::request::HOUR)?;
+    let (outcome, reason) = body.split_first().ok_or_else(bad)?;
+    let reason = std::str::from_utf8(reason).map_err(|_| bad())?;
+    let reason_ok = reason.len() <= wire::MAX_REPORT_REASON
+        && reason.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    match (*outcome, reason_ok) {
+        (wire::REPORT_MIGRATED, true) if reason.is_empty() => hub.count(crate::Event::VaultMigrated, 1),
+        (wire::REPORT_FAILED, true) if !reason.is_empty() => {
+            hub.count(crate::Event::VaultFailed, 1);
+            let place = crate::request::named_app(&headers).map(|(_, named, _)| named.to_owned());
+            let payload = serde_json::json!({"severity":"expected","domain":"vault","code":reason,
+                "place":place.as_deref().unwrap_or("unknown"),"app":device.app.name()});
+            hub.db.diagnostic("error", &payload, None, now_ms())?;
+        }
+        _ => return Err(bad()),
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `PUT /v1/vault/mailbox`: the signing device's mailbox key, for a vault holder to seal the vault key to.
-pub(crate) async fn put_mailbox(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
-    on(&device.app)?;
+pub(crate) async fn put_mailbox(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
+    on(&device.app, &headers)?;
     if !seal::mailbox_key_usable(&body) {
         return Err(bad());
     }
@@ -159,8 +220,8 @@ pub(crate) async fn put_mailbox(State(hub): Hubs, Auth(device, body): Auth) -> R
 }
 
 /// `POST /v1/vault/admit`: an admit token's hash, open `ADMIT_MS`, for an account with a vault.
-pub(crate) async fn post_admit(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
-    on(&device.app)?;
+pub(crate) async fn post_admit(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
+    on(&device.app, &headers)?;
     let hash: [u8; 32] = body.as_ref().try_into().map_err(|_| bad())?;
     hub.db.fresh().await?;
     if !hub.db.has_vault(&device.user_id)? {
@@ -171,8 +232,8 @@ pub(crate) async fn post_admit(State(hub): Hubs, Auth(device, body): Auth) -> Re
 }
 
 /// `PUT /v1/vault/password`: the signing device's hub password, kept as its SHA-256.
-pub(crate) async fn put_password(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
-    on(&device.app)?;
+pub(crate) async fn put_password(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
+    on(&device.app, &headers)?;
     let password: [u8; wire::PASSWORD_LEN] = body.as_ref().try_into().map_err(|_| bad())?;
     hub.db.set_password(&device.device_id, &sha256(&password)).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -187,7 +248,7 @@ pub(crate) async fn get_door(
     Path(id): Path<String>,
 ) -> Res<Vec<u8>> {
     let app = hub.request_app(&headers)?;
-    on(&app)?;
+    on(&app, &headers)?;
     let not_found = || match hub.limit_expensive(peer, &headers) {
         Ok(_) => refuse(StatusCode::NOT_FOUND),
         Err(limited) => limited,
@@ -205,17 +266,19 @@ pub(crate) async fn get_door(
 }
 
 /// For `POST /v1/register` to an account with a vault: a door of that account (`Yo-Door: ID.TOKEN`) or an open admit
-/// token (`Yo-Admit`); else `403`. An account without a vault, or an app without it, registers as before. The admit
-/// token's hash is returned: the registration's write consumes it with the device (`Db::register_within`), so one
-/// refused for the device limit keeps it for the try that names the device to go. One sent again after it was written
-/// finds the token spent (`403`): the app looks itself up before it sends a registration again (`finish_registration`).
+/// token (`Yo-Admit`); else `403`. An account without a vault, or an app without it or in its dry run, registers as
+/// before. The admit token's hash is returned: the registration's write consumes it with the device
+/// (`Db::register_within`), so one refused for the device limit keeps it for the try that names the device to go. One
+/// sent again after it was written finds the token spent (`403`): the app looks itself up before it sends a
+/// registration again (`finish_registration`).
 pub(crate) async fn admit_registration(
     hub: &Hub,
     app: &crate::apps::App,
     user: &UserId,
     headers: &HeaderMap,
 ) -> Res<Option<[u8; 32]>> {
-    if !app.config.vault || !hub.db.has_vault(user)? {
+    // In the dry run (`vault_enforce` off) the old path is the account's: its key alone still registers a device.
+    if !app.config.vault || !app.config.vault_enforce || !hub.db.has_vault(user)? {
         return Ok(None);
     }
     let forbidden = || refuse(StatusCode::FORBIDDEN);

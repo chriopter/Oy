@@ -19,6 +19,17 @@ pub const VAULT_PASSWORD: &str = "/v1/vault/password";
 /// `GET {DOOR}/{id}` with `HEADER_DOOR_TOKEN`, anonymous: the `DoorOpen` of the door with that id (`200`); a wrong
 /// token or no such door `404`, and a failed try spends the address's expensive limit (spec 4.1).
 pub const DOOR: &str = "/v1/door";
+/// `POST`, signed: how this device's migration went, `REPORT_*` then for a failure its reason (`[a-z0-9-]`, at most
+/// `MAX_REPORT_REASON` bytes). Counted by the hub and shown to the operator; measured, never acted on (`204`).
+pub const VAULT_REPORT: &str = "/v1/vault/report";
+/// The migration made the vault and it opened through the keychain door.
+pub const REPORT_MIGRATED: u8 = 0;
+/// The migration failed; the reason follows.
+pub const REPORT_FAILED: u8 = 1;
+pub const MAX_REPORT_REASON: usize = 32;
+/// On `GET /v1/vault`: `1` once the old path is off (the app's `vault_enforce`); without it a dry run, where the
+/// account's key and backup of before stay its way back and nothing of them is deleted.
+pub const HEADER_ENFORCE: &str = "yo-vault-enforce";
 
 /// The token that opens a door's mailbox at the hub: base64url of `TOKEN_LEN` bytes.
 pub const HEADER_DOOR_TOKEN: &str = "yo-door-token";

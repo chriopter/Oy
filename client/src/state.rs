@@ -478,6 +478,10 @@ pub struct State<C> {
     /// The keychain door's secret from the migration, until the app says it saved it (`keychain_door_saved`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain_door_due: Option<[u8; 32]>,
+    /// The hub has the old path off for this app (`vault_enforce`, from `vault_mode`): until then a dry run, where
+    /// the account key and the backup of before stay the account's way back and nothing of them is deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_enforced: bool,
 }
 
 fn is_zero<T: PartialEq + Default>(n: &T) -> bool {

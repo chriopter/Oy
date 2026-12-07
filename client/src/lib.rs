@@ -922,8 +922,9 @@ impl<C: AppContent> Client<C> {
     /// Stores the backup record at the hub, replacing the one before (spec 2.4). `409`: another account's locator.
     pub fn put_backup(&mut self, backup: &api::Backup) -> Result<()> {
         backup.check()?;
-        // With the vault its doors are the backup (spec 2.6): no record of before is written again.
-        if self.state.vault.is_some() {
+        // With the vault its doors are the backup (spec 2.6): no record of before is written again. In the dry run
+        // (`vault_enforced` off) the record of before stays the account's way back and is kept up.
+        if self.state.vault.is_some() && self.state.vault_enforced {
             return Ok(());
         }
         let response = self.signed("PUT", api::BACKUP, &encode(backup))?;

@@ -368,7 +368,12 @@ pub(crate) async fn post_lookup(
         (true, true) if asked(api::LOOKUP_IDENTITY) => {
             // The identity and its signed roster (spec 2.6), where the account has a vault: contacts check its devices.
             let bot = api::LookupBot { named: named(result), bot: found.bot.into() };
-            encode(&api::LookupIdentity { bot, identity: hub.db.identity_proof(&found.user_id)? })
+            // Only to a build the vault is shown to: an older one could not check it (spec 2.6, `vault_min_build`).
+            let identity = match crate::vault::seen(&device.app, &headers) {
+                true => hub.db.identity_proof(&found.user_id)?,
+                false => None,
+            };
+            encode(&api::LookupIdentity { bot, identity })
         }
         (true, true) => encode(&api::LookupBot { named: named(result), bot: found.bot.into() }),
     };
@@ -428,8 +433,9 @@ pub(crate) async fn delete_device(
     axum::extract::Path(number): axum::extract::Path<u8>,
     Auth(device, _): Auth,
 ) -> Res<StatusCode> {
-    // With a vault (spec 2.6) a device goes only with a new vault key: `PUT /v1/vault` with `remove`.
-    if device.app.config.vault && hub.db.has_vault(&device.user_id)? {
+    // With a vault (spec 2.6) a device goes only with a new vault key: `PUT /v1/vault` with `remove`. In the dry
+    // run the old path is the account's: a device goes as before.
+    if device.app.config.vault && device.app.config.vault_enforce && hub.db.has_vault(&device.user_id)? {
         return Err(Refusal(StatusCode::CONFLICT, b"vault".to_vec()));
     }
     match hub.db.remove_own_device(&device.device_id, number, now_ms()).await?.done()? {

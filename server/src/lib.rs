@@ -154,11 +154,17 @@ pub(crate) enum Event {
     Latency24h,
     /// A request served inside OHTTP (each also in `Http`): their share of all.
     Ohttp,
+    /// A device asked for the vault (spec 2.6) and was not shown it: its build before `vault_min_build`.
+    VaultNotOffered,
+    /// A device reported its vault migration done (`POST /v1/vault/report`): the vault made, checked to open.
+    VaultMigrated,
+    /// A device reported its vault migration failed (each reason in the diagnostics, domain `vault`).
+    VaultFailed,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 30] = [
+    const KINDS: [&str; 33] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -189,6 +195,9 @@ impl Event {
         "latency-6h",
         "latency-24h",
         "ohttp",
+        "vault-not-offered",
+        "vault-migrated",
+        "vault-failed",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.
@@ -376,7 +385,7 @@ impl Hub {
             reloading: Mutex::default(),
             deliveries,
             queued_bytes: Arc::default(),
-            events: Default::default(),
+            events: std::array::from_fn(|_| AtomicU64::new(0)),
             rtt: Default::default(),
             answer: Default::default(),
             colos: Mutex::default(),
@@ -491,6 +500,7 @@ impl Hub {
             .route(oyip::net::vault::VAULT_ADMIT, post(vault::post_admit))
             .route(oyip::net::vault::VAULT_PASSWORD, put(vault::put_password))
             .route("/v1/door/{id}", get(vault::get_door))
+            .route(oyip::net::vault::VAULT_REPORT, post(vault::post_report))
             .merge(admin::routes(self))
             .route_layer(from_fn_with_state(self.clone(), off_workers))
             .route_layer(from_fn_with_state(self.clone(), admit));
@@ -1044,9 +1054,13 @@ async fn features(State(hub): Hubs, headers: HeaderMap) -> error::Res<axum::Json
     let app = hub.request_app(&headers)?;
     let apps = hub.apps();
     let mut features = serde_json::json!({ "link": app.config.add_devices, "apps": apps.names() });
-    // Named only where it is on (spec 2.6): an app sees the vault only on a hub that keeps it for it.
-    if app.config.vault {
+    // Named only where it is on and offered (spec 2.6), to a build it is shown to (`vault_min_build`); with
+    // `vault_enforce` once the old path is off.
+    if vault::seen(&app, &headers) && app.config.vault_offer {
         features["vault"] = true.into();
+        if app.config.vault_enforce {
+            features["vault_enforce"] = true.into();
+        }
     }
     Ok(axum::Json(features))
 }

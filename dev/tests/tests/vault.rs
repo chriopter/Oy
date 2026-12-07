@@ -26,15 +26,22 @@ fn hub() -> (String, Zk) {
             let mut config = Config::for_tests();
             let mut demo = AppConfig::for_tests("demo");
             demo.vault = true;
+            demo.vault_enforce = true;
             demo.add_devices = true;
             let mut solo = AppConfig::for_tests("solo");
             solo.vault = true;
+            solo.vault_enforce = true;
+            // The dry run: the vault on, the old path the account's; shown to iOS from build 100 on.
+            let mut dry = AppConfig::for_tests("dry");
+            dry.vault = true;
+            dry.add_devices = true;
+            dry.vault_min_app = vec![("ios".into(), 100)];
             let alpha = AppConfig::for_tests("alpha");
             let mut duo = AppConfig::for_tests("duo");
             duo.add_devices = true;
             let zk: Vec<(String, Vec<u8>)> =
-                [&demo, &solo, &alpha, &duo].iter().map(|a| (a.name.clone(), a.zk_params.clone())).collect();
-            config.apps = vec![demo, solo, alpha, duo];
+                [&demo, &solo, &alpha, &duo, &dry].iter().map(|a| (a.name.clone(), a.zk_params.clone())).collect();
+            config.apps = vec![demo, solo, alpha, duo, dry];
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send((format!("http://{}", listener.local_addr().unwrap()), zk)).unwrap();
@@ -61,6 +68,7 @@ impl Zk {
 struct Http {
     base: String,
     app: &'static str,
+    build: &'static str,
     client: reqwest::blocking::Client,
 }
 
@@ -71,7 +79,7 @@ impl Transport for Http {
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        request = request.header(oyip::net::api::HEADER_APP, format!("{}/cli/1", self.app));
+        request = request.header(oyip::net::api::HEADER_APP, format!("{}/{}", self.app, self.build));
         let response = request.send().map_err(|e| e.to_string())?;
         let status = response.status().as_u16();
         let mut body = Vec::new();
@@ -81,22 +89,34 @@ impl Transport for Http {
 }
 
 fn http(url: &str, app: &'static str) -> Arc<Http> {
+    http_as(url, app, "cli/1")
+}
+
+/// As a build of a platform (`Yo-App` `APP/PLATFORM/BUILD`).
+fn http_as(url: &str, app: &'static str, build: &'static str) -> Arc<Http> {
     Arc::new(Http {
         base: url.to_owned(),
         app,
+        build,
         client: reqwest::blocking::Client::builder().timeout(Duration::from_secs(30)).build().unwrap(),
     })
 }
 
 /// Every request wrapped in OHTTP to the hub's test key, as the apps send them: the hub password goes only there.
 fn ohttp(url: &str, app: &'static str) -> Arc<dyn Transport> {
+    ohttp_as(url, app, "cli/1")
+}
+
+fn ohttp_as(url: &str, app: &'static str, build: &'static str) -> Arc<dyn Transport> {
     let config = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
-    Arc::new(oy_client::ohttp::Ohttp::new(http(url, app), http(url, app), vec![config]))
+    Arc::new(oy_client::ohttp::Ohttp::new(http_as(url, app, build), http_as(url, app, build), vec![config]))
 }
 
 fn ready(mut client: Client, zk: &[u8]) -> Client {
     client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
+    // The old path off, as `demo` and `solo` have it; the dry run's tests say otherwise.
+    client.set_vault_enforced(true).unwrap();
     client
 }
 
@@ -412,6 +432,68 @@ fn an_admit_token_outlives_the_device_limit() {
     // Spent now: it lets nobody else in.
     let again = admitted(&mut a, Arc::new(Memory::default()), admit);
     assert!(matches!(again, Err(Error::Refused(403))), "{:?}", again.err());
+}
+
+/// The dry run (`vault_enforce` off, issue #20): a device migrates, but the old path stays the account's: the backup of
+/// before is kept and written, the account key alone still registers a device, a device goes without a new vault
+/// key, and links stay v1, approved also by a device that holds the vault.
+#[test]
+fn the_dry_run_keeps_the_old_path() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp(&url, "dry");
+    let mut a = register(transport.clone(), "LENALENALE", None, &zk);
+    a.set_vault_enforced(false).unwrap();
+    let code = oy_client::backup::new_recovery_key();
+    let backup =
+        oy_client::backup::make(&oy_client::backup::new_k(), b"sealed", &code, oyip::seal::backup::PasskeyDoor::None)
+            .unwrap();
+    a.put_backup(&backup).unwrap();
+    assert_eq!(Client::vault_mode(http(&url, "dry").as_ref()).unwrap(), Some(false), "offered, a dry run");
+    assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
+    let (locator, door) = (oyip::seal::backup::locator(&code), oyip::seal::backup::Door::Code(&code));
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some(), "kept");
+    a.put_backup(&backup).unwrap();
+    let deleted = a.signed_for_tests("DELETE", oyip::net::api::BACKUP, &[]).unwrap();
+    assert_eq!(deleted.status, 409, "the hub deletes nothing of the old path in the dry run");
+    // The account key alone still brings a device in, and a device goes without a new vault key.
+    let mut b = register(transport.clone(), "LENALENALE", Some(a.account_secret()), &zk);
+    b.set_vault_enforced(false).unwrap();
+    assert_eq!(b.user_id(), a.user_id());
+    let plain = b.signed_for_tests("DELETE", &oyip::net::api::device_path(a.device_number()), &[]).unwrap();
+    assert_eq!(plain.status, 204);
+    // Links stay v1 (every app reads them), and a device that holds the vault approves one.
+    let mut c = register(transport.clone(), "MIRAMIRAMI", None, &zk);
+    c.set_vault_enforced(false).unwrap();
+    assert!(matches!(c.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let request = oy_client::link::start(transport.as_ref()).unwrap();
+    assert!(!request.pq, "v1 in the dry run");
+    c.link_approve(&oy_client::link::offer(&request.text).unwrap()).unwrap();
+}
+
+/// The vault is shown only from the app's first build per platform (`vault_min_build`): an older one is offered
+/// nothing and gets no identity proofs (it could not check them); a platform not listed sees it.
+#[test]
+fn the_vault_is_shown_only_from_the_first_build() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    assert_eq!(Client::vault_mode(http_as(&url, "dry", "ios/99").as_ref()).unwrap(), None);
+    assert_eq!(Client::vault_mode(http_as(&url, "dry", "ios/100").as_ref()).unwrap(), Some(false));
+    assert_eq!(Client::vault_mode(http(&url, "demo").as_ref()).unwrap(), Some(true), "the old path off");
+    let mut old = register(ohttp_as(&url, "dry", "ios/99"), "NINANINANI", None, &zk);
+    assert_eq!(old.migrate_to_vault(None).unwrap(), Migrated::NotOffered);
+    let mut new = register(ohttp_as(&url, "dry", "ios/100"), "OLGAOLGAOL", None, &zk);
+    assert!(matches!(new.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let mut cli = register(ohttp(&url, "dry"), "PAULPAULPA", None, &zk);
+    let user = new.user_id().to_owned();
+    old.refresh_contact_identity(&user).unwrap();
+    assert!(!old.identity_pinned_for_tests(&user), "no identity proof for an older build");
+    cli.refresh_contact_identity(&user).unwrap();
+    assert!(cli.identity_pinned_for_tests(&user), "a platform not listed sees it");
+    old.send(&user, Demo::Text("still".into())).unwrap();
+    text(&mut new, "still");
 }
 
 /// A transport whose answer to the first vault write is lost (the hub took it), as when the app is killed then.

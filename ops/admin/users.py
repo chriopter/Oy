@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import sqlite3
+import tomllib
 import time
 import subprocess
 import shlex
@@ -347,7 +348,7 @@ def push_backlog(name: str) -> int:
 EVENT_KINDS = ("yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes",
                "latency-1s", "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail",
                "http", "http-4xx", "http-429", "http-5xx", "account-gone", "push-folded", "push-paced", "crash", "error",
-               "latency-10m", "latency-1h", "latency-6h", "latency-24h")
+               "latency-10m", "latency-1h", "latency-6h", "latency-24h", "vault-not-offered", "vault-migrated", "vault-failed")
 EVENT_KINDS += tuple(f"rtt-{c}-{b}" for c in ("eu", "am", "as", "other") for b in range(5))  # spec 4.1
 # The same event metrics in each history, without reading the other hourly summaries.
 EVENT_FILTER = "(metric IN (" + ",".join("?" for _ in EVENT_KINDS) + ") OR metric GLOB 'bot-*') AND key = ''"
@@ -378,7 +379,7 @@ COUNTER_KINDS = (
     "yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes", "latency-1s",
     "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail", "http", "http-4xx", "http-429", "http-5xx",
     "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
-    "latency-1h", "latency-6h", "latency-24h", "deliveries")
+    "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed")
 COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER_KINDS) + ") OR metric GLOB 'bot-media:*'"
                " OR metric GLOB 'rtt-*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 
@@ -877,6 +878,29 @@ def vault_doors(db) -> dict:
     return out
 
 
+def vault_setting(name: str) -> dict:
+    """The hub's vault setting (spec 2.6): "enabled" ([apps.NAME] vault in its YO_CONFIG, or YO_VAULT=1 of a hub
+    configured from the environment, which also has the old path off), "enforce" (vault_enforce: the old path off,
+    else the dry run), "offer" (vault_offer, default on) and "min_build" (vault_min_build), of any app that has it."""
+    out = {"enabled": False, "enforce": False, "offer": True, "min_build": []}
+    if env_value(name, "YO_VAULT") == "1":
+        return {**out, "enabled": True, "enforce": True}
+    path = env_value(name, "YO_CONFIG")
+    if path and os.path.isdir(path):
+        path = next((os.path.join(path, f) for f in ("oy.toml", "hub.toml") if os.path.isfile(os.path.join(path, f))), None)
+    try:
+        with open(path or "", "rb") as f:
+            apps = (tomllib.load(f).get("apps") or {})
+    except (OSError, tomllib.TOMLDecodeError):
+        return out
+    for section in apps.values():
+        if isinstance(section, dict) and section.get("vault") is True:
+            return {"enabled": True, "enforce": section.get("vault_enforce") is True,
+                    "offer": section.get("vault_offer") is not False,
+                    "min_build": [str(b) for b in section.get("vault_min_build") or []]}
+    return out
+
+
 def vault_summary(db, name: str, now: int, doors: dict) -> dict | None:
     """The accounts by where their way back is: a vault, the old backup only, neither; of the vaults, those with
     exactly one door (no second way back) and with none, and those changed in 24 hours. "enabled": the hub's YO_VAULT
@@ -888,7 +912,8 @@ def vault_summary(db, name: str, now: int, doors: dict) -> dict | None:
                              "(SELECT 1 FROM account_vault v WHERE v.user_id = b.user_id)").fetchone()[0] \
         if has_table(db, "account_backup") else 0
     ways = [sum(n for k, n in d["kinds"].items() if k != "device") for d in doors.values()]
-    return {"enabled": env_value(name, "YO_VAULT") == "1", "total": total, "vault": len(doors),
+    setting = vault_setting(name)
+    return {**setting, "total": total, "vault": len(doors),
             "backup_only": backup_only, "neither": max(0, total - len(doors) - backup_only),
             "one_door": ways.count(1), "no_door": ways.count(0),
             "updated_24h": sum(1 for d in doors.values() if d["updated_at"] and d["updated_at"] > now - DAY_MS)}

@@ -3731,7 +3731,14 @@ if (document.body.classList.contains("login")) {
       const v = h.vault;
       if (!v || (!v.enabled && !v.vault)) return null;
       const pct = (n) => (v.total ? pctText((100 * n) / v.total) : "–");
-      return { ico: "key", label: v.enabled ? "Vault" : "Vault (off)", value: pct(v.vault), bar: v.total ? v.vault / v.total : 0,
+      // Migrations as devices reported them (counted, measured only): in the dry run the old path is still theirs.
+      const ev = (k) => h.events?.[k]?.total || 0, mig = ev("vault-migrated"), fail = ev("vault-failed"), not = ev("vault-not-offered");
+      const mode = !v.enabled ? null : v.enforce ? "old path off" : "dry run";
+      const runs = v.enabled ? [{ section: `Migrations · ${mode}${v.offer === false ? " · paused" : ""}` },
+        { label: "Migrated (reported)", value: num(mig) }, { label: "Failed (reported, reasons in Problems)", value: num(fail) },
+        { label: "Not offered (build too old)", value: num(not) },
+        ...(v.min_build?.length ? [{ label: "First build", value: v.min_build.join(", ") }] : [])] : [];
+      return { ico: "key", label: v.enabled ? (v.enforce ? "Vault" : "Vault (dry run)") : "Vault (off)", value: pct(v.vault), bar: v.total ? v.vault / v.total : 0,
         cls: v.enabled ? null : "muted",
         title: { cap: 1, head: "Vault, all accounts", rows: [
           { label: "With a vault", value: `${num(v.vault)} · ${pct(v.vault)}` },
@@ -3739,8 +3746,8 @@ if (document.body.classList.contains("login")) {
           { label: "Neither", value: `${num(v.neither)} · ${pct(v.neither)}` },
           { section: "Of the vaults" },
           { label: "One way back only", value: num(v.one_door) }, { label: "No way back (devices only)", value: num(v.no_door) },
-          { label: "Changed in 24 h", value: num(v.updated_24h) }],
-          note: v.enabled ? "Ways back: recovery key, passkey, keychain. Counts only, nothing sealed." : "The vault is off on this hub (YO_VAULT)." } };
+          { label: "Changed in 24 h", value: num(v.updated_24h) }, ...runs],
+          note: v.enabled ? "Ways back: recovery key, passkey, keychain. Counts only, nothing sealed." : "The vault is off on this hub ([apps.NAME] vault)." } };
     };
     // Secured: accounts with a backup, this week's new ones, and the share per sign-up day.
     const securedCard = () => {
