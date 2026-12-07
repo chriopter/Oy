@@ -224,10 +224,12 @@ def service_files(s: Settings, n: Node) -> list[Step]:
              f"done\n",
              stdin=("tar", f"{Path(svc.checkout).expanduser()}@{svc.head}")),
     ]
-    # The pins file, root's, where Oy and the runner read it (Oy's user owns none of it); replaced in one rename.
+    # The pins file, root's, where Oy and the runner read it (Oy's user owns none of it); written beside it and renamed
+    # over it in one step (a reader never sees it half or gone).
+    pins, new = f"{SERVICE_PINS}/{SERVICES_FILE}", f"{SERVICE_PINS}/.{SERVICES_FILE}.new"
     out.append(Step("node", "service pins", n,
                     f"install -d -m 0755 -o root -g root {q(SERVICE_PINS)}\n"
-                    + put(f"{SERVICE_PINS}/{SERVICES_FILE}", "0644", "root"),
+                    + put(new, "0644", "root") + f"\nmv -f {q(new)} {q(pins)}\n",
                     stdin=("text", svc.text())))
     # The runner runs as oy-svc; Oy's unit is in its group (SupplementaryGroups=oy-svc): they share the runtime
     # directory through it.

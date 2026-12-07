@@ -67,6 +67,19 @@ def test_one_standard_for_every_service_and_relative_paths(tmp_path, monkeypatch
     assert pins["services"] == {"ping": "yo/ping", "ifttt": "partner/ifttt"}
     assert pins["process"]["script"]["argv"][3] == "{checkout}/{dir}/{name}.py" and pins["process"]["script"]["listen"]
     assert pins["process"]["main"]["env"] == {"YO_STATE": "{state}/account"}
+    # Whatever the operator's strings hold, the pins file is TOML that reads back the same.
+    odd = "a\rb\tc\x01d\"e\\f\x7f"
+    s.services.processes["main"]["env"]["ODD"] = odd
+    assert tomllib.loads(s.services.text())["process"]["main"]["env"]["ODD"] == odd
+
+
+def test_a_folder_that_links_out_of_the_checkout_is_refused(tmp_path, monkeypatch):
+    cfg, checkout = setup_services(tmp_path, monkeypatch)
+    (tmp_path / "elsewhere").mkdir()
+    (checkout / "yo" / "ping").rmdir()
+    (checkout / "yo" / "ping").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(SystemExit, match="links resolved"):
+        config.load(cfg)
 
 
 @pytest.mark.parametrize("name", ["Ping", "a", "1abc", "a" * 17, "bad_name", "-abc", "runner"])
@@ -162,7 +175,8 @@ def test_planned_node_steps_include_services_only_when_configured(tmp_path, monk
 
     # One pins file, services.toml, mode 0644, root's
     pin_step = by_title["service pins"]
-    assert "install -D -m 0644 -o root -g root /dev/stdin /etc/oy-services/services.toml" in pin_step.script
+    assert "install -D -m 0644 -o root -g root /dev/stdin /etc/oy-services/.services.toml.new" in pin_step.script
+    assert "mv -f /etc/oy-services/.services.toml.new /etc/oy-services/services.toml" in pin_step.script
     assert pin_step.stdin == ("text", s.services.text())
 
     # hub.toml carries the two top-level keys
@@ -205,7 +219,7 @@ def test_pins_are_root_s_and_the_rule_names_the_node_s_user(tmp_path, monkeypatc
                       run_as="yo-dev")
     plan = steps.service_files(s, dev)
     pin_step = next(st for st in plan if st.title == "service pins")
-    assert "install -D -m 0644 -o root -g root /dev/stdin /etc/oy-services/services.toml" in pin_step.script
+    assert "mv -f /etc/oy-services/.services.toml.new /etc/oy-services/services.toml" in pin_step.script
     assert 'subject.user == "yo-dev"' in next(st for st in plan if st.title == "service units").script
     hub = tomllib.loads(config.hub_toml(s, dev))
     assert hub["service_checkout"] == "/opt/oy-services" and hub["service_state"] == "/var/lib/oy-dev/services"
