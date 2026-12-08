@@ -5,11 +5,13 @@ landed in [killswitch]; the running hub never read the file again, the next bina
   python3 nodeconf.py check NEW SERVICE FALLBACK      NEW's `oy check-config` as the unit would start it
   python3 nodeconf.py keys SERVICE FALLBACK K=V...    top-level keys into that hub.toml, TOML-aware
 
-The unit (`systemctl cat SERVICE`, its drop-ins too): ExecStart's --config, against its WorkingDirectory, else
-YO_CONFIG from its environment, else the working directory's oy.toml or hub.toml (a directory: its oy.toml, else
-hub.toml), as `oy` resolves it; its Environment= and EnvironmentFile= values, a credential path (%d/NAME,
-/run/credentials/UNIT/NAME) read from the file its LoadCredential= names. FALLBACK: the file when there is no unit.
-Secrets only in the environment of the check, never on a command line.
+What the unit starts the hub with comes from systemd itself, never from parsing unit files here: `systemctl show`
+(its ExecStart, Environment with specifiers expanded, EnvironmentFiles; drop-ins applied), and the environment files
+read by systemd (a transient `systemd-run … env -0`). The unit must start oy as oy-deploy writes it, `BIN --config
+FILE` with an absolute FILE (a directory: its oy.toml, else hub.toml); anything else is refused, to be checked by hand.
+A credential (/run/credentials/UNIT/NAME) is read from where oy-deploy's unit loads it, the config's directory
+(LoadCredential=NAME:ETC/NAME). FALLBACK only when systemd says there is no such unit; any other failure to read the
+unit refuses. Secrets only in the check's environment, never on a command line or in what is printed.
 
 `keys`: a key at the top level with the same value is left; with another value, or inside a table, refused (the
 operator decides). The missing ones go at the start of the document (top level whatever follows), written only when
@@ -23,126 +25,100 @@ import subprocess
 import sys
 import tomllib
 
+OLD_OY = "usage: oy [--config oy.toml]"  # what an oy before check-config says to it (and starts nothing)
+
 
 class Refused(Exception):
     pass
 
 
-# --- the unit ----------------------------------------------------------------------------------------------------
+# --- the unit, as systemd has it ----------------------------------------------------------------------------------
 
-def unit_text(service: str) -> str:
+def show(service: str) -> dict:
+    """`systemctl show SERVICE`'s LoadState, ExecStart, Environment and EnvironmentFiles (a list)."""
     try:
-        run = subprocess.run(["systemctl", "cat", service], capture_output=True, text=True, timeout=20)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return run.stdout if run.returncode == 0 else ""
-
-
-def settings(text: str) -> dict:
-    """[Service]'s settings of a unit's text (every file `systemctl cat` shows, in order): the last ExecStart, the
-    last WorkingDirectory, every Environment, EnvironmentFile and LoadCredential (an empty assignment resets)."""
-    out = {"exec": None, "workdir": None, "env": [], "env_files": [], "creds": {}}
-    section = None
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line[0] in "#;":
-            continue
-        if line.startswith("[") and line.endswith("]"):
-            section = line[1:-1]
-            continue
-        if section != "Service" or "=" not in line:
-            continue
-        key, value = (part.strip() for part in line.split("=", 1))
-        if key == "ExecStart":
-            out["exec"] = value or None
-        elif key == "WorkingDirectory":
-            out["workdir"] = value.lstrip("-") or None
-        elif key == "Environment":
-            out["env"] = [] if not value else out["env"] + shlex.split(value)
-        elif key == "EnvironmentFile":
-            out["env_files"] = [] if not value else out["env_files"] + [value]
-        elif key == "LoadCredential" and ":" in value:
-            name, path = value.split(":", 1)
-            out["creds"][name] = path
-    return out
-
-
-def env_file(path: str) -> list[str]:
-    """KEY=VALUE lines of a systemd environment file (comments, `export`, quotes)."""
-    out = []
-    with open(path) as f:
-        for line in f:
-            line = line.strip()
-            if not line or line[0] in "#;" or "=" not in line:
-                continue
+        run = subprocess.run(["systemctl", "show", service, "-p", "LoadState", "-p", "ExecStart", "-p", "Environment",
+                              "-p", "EnvironmentFiles"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"systemctl show {service}: {e}")
+    if run.returncode != 0:
+        raise Refused(f"systemctl show {service}: {run.stderr.strip()[:200]}")
+    out = {"EnvironmentFiles": []}
+    for line in run.stdout.splitlines():
+        if "=" in line:
             key, value = line.split("=", 1)
-            key, value = key.removeprefix("export ").strip(), value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            out.append(f"{key}={value}")
+            if key == "EnvironmentFiles":
+                out[key].append(value)
+            else:
+                out[key] = value
     return out
 
 
-def started(service: str, fallback: str, text: str | None = None) -> tuple[list[str], dict, str]:
-    """What the unit starts the hub with: (its arguments after the binary, its environment, its working directory)."""
-    s = settings(unit_text(service) if text is None else text)
-    workdir = s["workdir"] or "/"
-    if s["exec"] is None:
-        return ["--config", fallback], {}, workdir
-    args = shlex.split(s["exec"].lstrip("@-:+!"))[1:]
-    assigned = list(s["env"])
-    for item in s["env_files"]:
-        optional, path = item.startswith("-"), item.lstrip("-")
-        try:
-            assigned += env_file(path)
-        except OSError:
-            if not optional:
-                raise Refused(f"EnvironmentFile {path} does not read")
-    creds = s["creds"]
-    unit = service if service.endswith(".service") else service + ".service"
-
-    def resolved(value: str) -> str:
-        for prefix in ("%d/", f"/run/credentials/{unit}/"):
-            if value.startswith(prefix) and value[len(prefix):] in creds:
-                return creds[value[len(prefix):]]
-        return value.replace("%%", "%")
-
-    env = {}
-    for item in assigned:
-        if "=" in item:
-            key, value = item.split("=", 1)
-            env[key] = resolved(value)
-    return args, env, workdir
+def env_files(specs: list[str]) -> dict:
+    """The environment files as systemd reads them (its grammar, its globs, `-` optional): a transient unit that
+    prints its environment. `specs`: `systemctl show`'s "PATH (ignore_errors=yes|no)"."""
+    if not specs:
+        return {}
+    props = []
+    for spec in specs:
+        m = re.fullmatch(r"(.*) \(ignore_errors=(yes|no)\)", spec)
+        if not m:
+            raise Refused(f"EnvironmentFiles: {spec!r} not understood")
+        props += ["-p", f"EnvironmentFile={'-' if m[2] == 'yes' else ''}{m[1]}"]
+    try:
+        run = subprocess.run(["systemd-run", "--wait", "--pipe", "--quiet", "--collect", *props, "/usr/bin/env", "-0"],
+                             capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"the unit's environment files: {e}")
+    if run.returncode != 0:
+        raise Refused(f"the unit's environment files do not read (systemd-run exit {run.returncode})")
+    return dict(item.split("=", 1) for item in run.stdout.decode().split("\0") if "=" in item)
 
 
-def config_file(args: list[str], env: dict, workdir: str) -> str:
-    """The file `oy` reads: --config, else YO_CONFIG, else the working directory's; a directory: oy.toml, else
-    hub.toml in it (main.rs hub_config_path)."""
-    named = args[args.index("--config") + 1] if "--config" in args[:-1] else env.get("YO_CONFIG")
-    path = os.path.join(workdir, named) if named else workdir
+def started(service: str, fallback: str, with_env: bool = True, props: dict | None = None) -> tuple[str, dict]:
+    """The file the unit starts the hub with, and its environment (credentials read from their source)."""
+    p = show(service) if props is None else props
+    state = p.get("LoadState")
+    if state == "not-found":
+        return fallback, {}
+    if state != "loaded":
+        raise Refused(f"unit {service}: LoadState={state}")
+    m = re.search(r"argv\[\]=(.*?) ;", p.get("ExecStart", ""))
+    argv = m[1].split(" ") if m else []
+    if len(argv) != 3 or argv[1] != "--config" or not argv[2].startswith("/"):
+        raise Refused(f"unit {service} does not start oy as oy-deploy writes it (BIN --config FILE): ExecStart "
+                      f"{' '.join(argv) or '(none)'}; check it by hand with `oy check-config`")
+    path = argv[2]
     if os.path.isdir(path):
         oy = os.path.join(path, "oy.toml")
         path = oy if os.path.isfile(oy) else os.path.join(path, "hub.toml")
-    return path
+    if not with_env:
+        return path, {}
+    try:
+        env = dict(item.split("=", 1) for item in shlex.split(p.get("Environment", "")) if "=" in item)
+    except ValueError as e:
+        raise Refused(f"unit {service}: Environment not understood: {e}")
+    env.update(env_files(p["EnvironmentFiles"]))
+    unit = service if service.endswith(".service") else service + ".service"
+    creds, etc = f"/run/credentials/{unit}/", os.path.dirname(path)
+    return path, {k: os.path.join(etc, v[len(creds):]) if v.startswith(creds) else v for k, v in env.items()}
 
 
 def check(new: str, service: str, fallback: str) -> int:
-    """NEW's `oy check-config` with the unit's file, environment and working directory: 0 ok (or NEW has no
-    check-config, an oy before 0.6.13), 1 refused."""
+    """NEW's `oy check-config` with the unit's file and environment: 0 ok (or NEW is an oy before check-config),
+    1 refused (also when the unit cannot be read)."""
     try:
-        args, env, workdir = started(service, fallback)
-    except Refused as e:
+        path, env = started(service, fallback)
+        run = subprocess.run([new, "check-config", "--config", path], capture_output=True, text=True, cwd="/",
+                             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", **env}, timeout=120)
+    except (Refused, OSError, subprocess.SubprocessError) as e:
         print(f"refused: config: {e}", file=sys.stderr)
         return 1
-    path = config_file(args, env, workdir)
-    env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", **env}
-    run = subprocess.run([new, "check-config", "--config", path], capture_output=True, text=True, env=env,
-                         cwd=workdir if os.path.isdir(workdir) else "/", timeout=120)
     said = (run.stdout + run.stderr).strip()
     if run.returncode == 0:
         print(said)
         return 0
-    if "usage: oy [--config" in said:
+    if said.endswith(OLD_OY):
         print("skipped: this oy has no check-config (before 0.6.13)")
         return 0
     print(f"refused: config: {said}", file=sys.stderr)
@@ -218,11 +194,11 @@ def main(argv: list[str]) -> int:
         return check(argv[1], argv[2], argv[3])
     if len(argv) >= 4 and argv[0] == "keys" and all("=" in a for a in argv[3:]):
         try:
-            args, env, workdir = started(argv[1], argv[2])
+            path, _ = started(argv[1], argv[2], with_env=False)
         except Refused as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
-        return write_keys(config_file(args, env, workdir), dict(a.split("=", 1) for a in argv[3:]))
+        return write_keys(path, dict(a.split("=", 1) for a in argv[3:]))
     print(__doc__, file=sys.stderr)
     return 2
 

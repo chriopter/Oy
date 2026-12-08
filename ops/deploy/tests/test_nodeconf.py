@@ -3,6 +3,7 @@ working directory the check uses, and [services]' keys written into an existing 
 (8 Dec: put by hand in front of [limits], they landed in [killswitch], and the next start refused, 72 times)."""
 
 import os
+import re
 import subprocess
 import tomllib
 
@@ -74,69 +75,92 @@ def test_written_through_a_link_to_its_target_keeping_its_mode(tmp_path):
 
 # --- the unit -------------------------------------------------------------------------------------------------------
 
-DEPLOYED = """# /etc/systemd/system/oy.service
-[Unit]
-Description=Oy
-[Service]
-User=yo
-ExecStart=/opt/yo/oy --config /etc/yo/hub.toml
-EnvironmentFile=-/etc/yo/oy.env
-Environment=YO_DB=/var/lib/yo/yo-hub.sqlite YO_BLOB_DIR=/var/lib/yo/blobs
-Environment=YO_HUB_KEY_FILE=%d/hub.key YO_SERVER_CERT_FILE=%d/server.cert
-LoadCredential=hub.key:/etc/yo/hub.key
-LoadCredential=server.cert:/etc/yo/server.cert
-"""
+def shown(config="/etc/yo/hub.toml", env="YO_DB=/var/lib/yo/yo-hub.sqlite "
+          "YO_HUB_KEY_FILE=/run/credentials/oy.service/hub.key YO_SERVER_CERT_FILE=/run/credentials/oy.service/server.cert",
+          files=("/etc/yo/oy.env (ignore_errors=yes)",), state="loaded", argv=None):
+    """`systemctl show oy` as systemd prints it for oy-deploy's unit (Environment's %d expanded by systemd)."""
+    argv = argv or f"/opt/yo/oy --config {config}"
+    return {"LoadState": state, "Environment": env, "EnvironmentFiles": list(files),
+            "ExecStart": f"{{ path=/opt/yo/oy ; argv[]={argv} ; ignore_errors=no ; start_time=[n/a] ; pid=0 }}"}
 
 
-def test_the_deployed_units_file_and_credentials(tmp_path):
-    args, env, workdir = nodeconf.started("oy", "/fallback/hub.toml", DEPLOYED)
-    assert nodeconf.config_file(args, env, workdir) == "/etc/yo/hub.toml"
-    assert env["YO_SERVER_CERT_FILE"] == "/etc/yo/server.cert", "%d/NAME: the file LoadCredential reads"
-    assert env["YO_DB"] == "/var/lib/yo/yo-hub.sqlite"
+def test_the_units_file_and_credentials_from_systemd(monkeypatch):
+    """Codex: a legacy node's credentials are named in its environment file (/run/credentials/UNIT/NAME); they are
+    read from where oy-deploy's unit loads them (the config's directory). The environment files are systemd's to read
+    (its grammar: multi-line values, globs, `-`), never parsed here."""
+    asked = []
+    monkeypatch.setattr(nodeconf, "env_files", lambda specs: asked.append(specs) or {
+        "YO_ZK_PARAMS_FILE": "/run/credentials/oy.service/zk.params", "YO_ADMIN_TOKEN": "first\nsecond"})
+    path, env = nodeconf.started("oy", "/fallback/hub.toml", props=shown())
+    assert path == "/etc/yo/hub.toml"
+    assert env["YO_SERVER_CERT_FILE"] == "/etc/yo/server.cert" and env["YO_ZK_PARAMS_FILE"] == "/etc/yo/zk.params"
+    assert env["YO_ADMIN_TOKEN"] == "first\nsecond" and env["YO_DB"] == "/var/lib/yo/yo-hub.sqlite"
+    assert asked == [["/etc/yo/oy.env (ignore_errors=yes)"]]
 
 
-def test_a_legacy_unit_its_env_file_credentials_working_directory_and_a_directory_config(tmp_path):
-    """Codex: credentials named in an environment file (/run/credentials/UNIT/NAME), not beside hub.toml; a relative
-    --config against WorkingDirectory; a directory config (its oy.toml, else hub.toml)."""
-    (tmp_path / "etc").mkdir()
-    (tmp_path / "etc" / "hub.toml").write_text("")
-    envf = tmp_path / "oy.env"
-    envf.write_text("# from hub.env\nexport YO_SERVER_CERT_FILE=/run/credentials/oy.service/server-cert\n"
-                    "YO_ADMIN_TOKEN='s3cret'\n")
-    unit = (f"[Service]\nWorkingDirectory={tmp_path}\nExecStart=/opt/yo/oy --config etc\n"
-            f"EnvironmentFile={envf}\nLoadCredential=server-cert:/etc/yo/server.cert\n")
-    args, env, workdir = nodeconf.started("oy", "/fallback/hub.toml", unit)
-    assert env["YO_SERVER_CERT_FILE"] == "/etc/yo/server.cert" and env["YO_ADMIN_TOKEN"] == "s3cret"
-    assert nodeconf.config_file(args, env, workdir) == f"{tmp_path}/etc/hub.toml"
-    (tmp_path / "etc" / "oy.toml").write_text("")
-    assert nodeconf.config_file(args, env, workdir) == f"{tmp_path}/etc/oy.toml"
+def test_a_directory_config_and_no_unit(tmp_path):
+    (tmp_path / "hub.toml").write_text("")
+    assert nodeconf.started("oy", "/f", with_env=False, props=shown(config=str(tmp_path)))[0] == f"{tmp_path}/hub.toml"
+    (tmp_path / "oy.toml").write_text("")
+    assert nodeconf.started("oy", "/f", with_env=False, props=shown(config=str(tmp_path)))[0] == f"{tmp_path}/oy.toml"
+    assert nodeconf.started("oy", "/f/hub.toml", props={"LoadState": "not-found"}) == ("/f/hub.toml", {})
 
 
-def test_yo_config_without_config_and_a_missing_required_env_file(tmp_path):
-    unit = "[Service]\nExecStart=/opt/yo/oy\nEnvironment=YO_CONFIG=/srv/oy/hub.toml\n"
-    args, env, workdir = nodeconf.started("oy", "/fallback/hub.toml", unit)
-    assert nodeconf.config_file(args, env, workdir) == "/srv/oy/hub.toml"
-    with pytest.raises(nodeconf.Refused, match="EnvironmentFile"):
-        nodeconf.started("oy", "/f", f"[Service]\nExecStart=/opt/yo/oy\nEnvironmentFile={tmp_path}/none\n")
-    assert nodeconf.started("oy", "/f/hub.toml", "")[0] == ["--config", "/f/hub.toml"], "no unit: the fallback"
+@pytest.mark.parametrize("props, why", [
+    # Codex: anything but `BIN --config /ABSOLUTE` is not guessed at (WorkingDirectory, YO_CONFIG, ${VAR}, specifiers)
+    (shown(argv="/opt/yo/oy --config hub.toml"), "does not start oy as oy-deploy writes it"),
+    (shown(argv="/opt/yo/oy --config ${YO_CONFIG}"), "does not start oy as oy-deploy writes it"),
+    (shown(argv="/opt/yo/oy"), "does not start oy as oy-deploy writes it"),
+    ({"LoadState": "masked"}, "LoadState=masked"),
+    (shown(files=("/etc/yo/oy.env",)), "not understood"),
+])
+def test_what_is_not_oy_deploys_unit_is_refused_not_guessed(props, why):
+    with pytest.raises(nodeconf.Refused, match=re.escape(why)):
+        nodeconf.started("oy", "/f", props=props)
 
 
-def test_the_check_runs_the_new_binary_with_the_units_environment_and_no_secret_in_its_arguments(tmp_path):
+def test_systemd_reads_the_environment_files(monkeypatch):
+    """The files go to a transient unit as the unit has them (`-` where optional); its `env -0` is the environment,
+    a multi-line value whole (Codex: line by line here it made another variable of a secret's second line)."""
+    ran = []
+    def run(argv, **kw):
+        ran.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b"PATH=/usr/bin\0YO_ADMIN_TOKEN=first\nYO_CONFIG=x\nlast\0", b"")
+    monkeypatch.setattr(nodeconf.subprocess, "run", run)
+    env = nodeconf.env_files(["/etc/yo/oy.env (ignore_errors=yes)", "/run/oy-deploy/join.env (ignore_errors=no)"])
+    assert ran[0][:5] == ["systemd-run", "--wait", "--pipe", "--quiet", "--collect"]
+    assert ran[0][5:9] == ["-p", "EnvironmentFile=-/etc/yo/oy.env", "-p", "EnvironmentFile=/run/oy-deploy/join.env"]
+    assert env == {"PATH": "/usr/bin", "YO_ADMIN_TOKEN": "first\nYO_CONFIG=x\nlast"}
+
+
+def test_a_unit_that_does_not_read_is_refused_never_the_fallback(monkeypatch):
+    """Codex: a timeout or failure of `systemctl show` is no "no unit": only systemd's not-found is."""
+    def slow(*a, **kw):
+        raise subprocess.TimeoutExpired("systemctl", 30)
+    monkeypatch.setattr(nodeconf.subprocess, "run", slow)
+    with pytest.raises(nodeconf.Refused, match="systemctl show oy"):
+        nodeconf.started("oy", "/f")
+
+
+def test_the_check_runs_the_new_binary_with_the_units_environment_and_no_secret_in_its_arguments(tmp_path, monkeypatch,
+                                                                                                  capsys):
     new, seen = tmp_path / "oy.new", tmp_path / "seen"
-    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nenv >> {seen}\necho ok\n")
+    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nenv >> {seen}\necho 'oy: hub.toml: unknown field' >&2\nexit 1\n")
     new.chmod(0o755)
-    envf = tmp_path / "oy.env"
-    envf.write_text("YO_ADMIN_TOKEN=s3cret\n")
-    unit = f"[Service]\nExecStart=/opt/yo/oy --config {tmp_path}/hub.toml\nEnvironmentFile={envf}\n"
-    original = nodeconf.unit_text
-    try:
-        nodeconf.unit_text = lambda service: unit
-        assert nodeconf.check(str(new), "oy", "/f") == 0
-    finally:
-        nodeconf.unit_text = original
+    monkeypatch.setattr(nodeconf, "show", lambda service: shown(config=f"{tmp_path}/hub.toml"))
+    monkeypatch.setattr(nodeconf, "env_files", lambda specs: {"YO_ADMIN_TOKEN": "s3cret"})
+    assert nodeconf.check(str(new), "oy", "/f") == 1
     first, *env = seen.read_text().splitlines()
-    assert first == f"check-config --config {tmp_path}/hub.toml" and "s3cret" not in first
+    assert first == f"check-config --config {tmp_path}/hub.toml"
     assert "YO_ADMIN_TOKEN=s3cret" in env
+    said = capsys.readouterr()
+    assert "unknown field" in said.err and "s3cret" not in said.out + said.err
+    # an oy before check-config: its usage, and the update goes on
+    new.write_text("#!/bin/sh\necho 'oy: usage: oy [--config oy.toml]' >&2\nexit 1\n")
+    assert nodeconf.check(str(new), "oy", "/f") == 0 and "skipped" in capsys.readouterr().out
+    # the unit not readable: refused, the binary never run
+    monkeypatch.setattr(nodeconf, "show", lambda service: (_ for _ in ()).throw(nodeconf.Refused("systemctl show oy: x")))
+    assert nodeconf.check(str(new), "oy", "/f") == 1
 
 
 # --- the step on a node ---------------------------------------------------------------------------------------------
