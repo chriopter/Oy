@@ -207,25 +207,24 @@ if not s.get("Tags"):
     ]
 
 
-def unit_config(n: Node) -> str:
-    """Shell: `cfg`, the hub.toml the node's unit starts with (ExecStart's --config; a node set up before oy-deploy
-    may keep it elsewhere), else etc/hub.toml."""
-    return (f"cfg=$(systemctl show -p ExecStart --value {q(n.service)} 2>/dev/null | "
-            f"sed -n 's/.* --config \\([^ ;]*\\).*/\\1/p' | head -1)\n"
-            f"[ -n \"$cfg\" ] || cfg={q(n.etc + '/hub.toml')}\n")
+def nodeconf(n: Node, args: str) -> str:
+    """Shell: nodeconf.py on the node (python3 -I, its source in a quoted heredoc) for the node's unit, its hub.toml
+    the fallback when there is no unit."""
+    code = (Path(__file__).parent / "nodeconf.py").read_text()
+    assert "\nEOF\n" not in code
+    return f"python3 -I - {args} <<'EOF'\n{code}EOF\n"
 
 
 HUB_SERVICE_KEYS = "service keys in hub.toml (top level, TOML-aware)"
 
 
 def hub_service_keys(n: Node) -> Step:
-    """[services]' keys into the node's hub.toml, written by oy-deploy and never by hand (hubtoml.py: before the first
-    table, refused when one sits in a table or has another value). The running hub reads them at its next start; an
-    update checks that start first (config_check)."""
+    """[services]' keys into the hub.toml the node's unit starts with, written by oy-deploy and never by hand
+    (nodeconf.py keys: at the top, refused when one sits in a table or has another value). The running hub reads them
+    at its next start; an update checks that start first (config_check)."""
     pairs = " ".join(q(f"{k}={v}") for k, v in service_keys(n).items())
-    code = (Path(__file__).parent / "hubtoml.py").read_text()
     return Step("node", HUB_SERVICE_KEYS, n,
-                unit_config(n) + f"python3 -I - \"$cfg\" {pairs} <<'EOF'\n{code}EOF\n")
+                nodeconf(n, f"keys {q(n.service)} {q(n.etc + '/hub.toml')} {pairs}"))
 
 
 def service_files(s: Settings, n: Node) -> list[Step]:
@@ -1420,16 +1419,12 @@ CONFIG_CHECK = "the new binary reads this node's configuration (else nothing is 
 
 def config_check(n: Node, new: str) -> str:
     """The new binary reads the node's configuration as its start will (`oy check-config`, Oy 0.6.13 on), before it is
-    swapped in: the file its unit starts with (ExecStart's --config, else etc/hub.toml), in an empty environment as
-    root (the key files beside it are what the unit loads as credentials). Refused, the new binary removed and nothing
-    restarted, when it would not start (8 Dec: service keys under [killswitch] looped a node's restarts 72 times). A
-    binary before 0.6.13 has no check-config: said, and the update goes on as before."""
-    return unit_config(n) + f"""if out=$(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin {new} check-config --config "$cfg" 2>&1); then echo "$out"; exit 0; fi
-case "$out" in *"usage: oy [--config"*) echo "skipped: this oy has no check-config (before 0.6.13)"; exit 0 ;; esac
-rm -f {new}
-echo "refused: config: $out" >&2
-exit 1
-"""
+    swapped in, as the unit would start it (nodeconf.py check: its --config against its working directory, else
+    YO_CONFIG; its environment, a credential read from the file its LoadCredential names), as root. Refused, the new
+    binary removed and nothing restarted, when it would not start (8 Dec: service keys under [killswitch] looped a
+    node's restarts 72 times). A binary before 0.6.13 has no check-config: said, and the update goes on as before."""
+    run = nodeconf(n, f"check {new} {q(n.service)} {q(n.etc + '/hub.toml')}")
+    return f"if ! {run}then\n  rm -f {new}\n  exit 1\nfi\n"
 
 
 def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False,
