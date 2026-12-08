@@ -82,3 +82,12 @@ CREATE TABLE IF NOT EXISTS local.diag_pending(seq INTEGER PRIMARY KEY,kind TEXT 
 CREATE INDEX IF NOT EXISTS stray.message_deleted_device ON __murm_deleted_message(to_node,device);
 CREATE INDEX IF NOT EXISTS stray.message_deleted_by_device ON __murm_deleted_message(device);
 CREATE INDEX IF NOT EXISTS stray.report_deleted_target ON __murm_deleted_support_report(reported_id);
+-- Registrations refused by a limit at this node (db/short_names.rs): the client's address, app and reason, for the
+-- operator; deleted after 7 days.
+CREATE TABLE IF NOT EXISTS local.registration_refused (
+    at INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    app TEXT NOT NULL,
+    node TEXT NOT NULL,
+    reason TEXT NOT NULL
+);

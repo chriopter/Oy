@@ -3,7 +3,10 @@
 //! `LIMITED_MIN` for the rest of the UTC day. Kept under a hash salted with the app and the day, never the token or the
 //! key id: rows of two days never link, and only today's and yesterday's stay. A challenge whose registration was
 //! refused for it is noted the same way, so the name check that names it answers the higher minimum too.
+//! The client's address counts too, by its bucket of the day (`Db::account_ip_bucket`, as `account_ip_day`).
 //! Push tokens the operator banned (`push_banned`, by their SHA-256) register no account.
+//! Registrations refused by a limit are noted on the node that refused them (`registration_refused`, local) with the
+//! client's address, app and reason, for the operator, and deleted after `REFUSED_KEPT_DAYS`.
 
 use super::Db;
 use crate::murmur::statement;
@@ -24,6 +27,19 @@ CREATE TABLE IF NOT EXISTS name_short_day (
     PRIMARY KEY (app, day, key)
 ) WITHOUT ROWID;";
 
+/// How long a refused registration's note stays (`registration_refused`).
+pub const REFUSED_KEPT_DAYS: u64 = 7;
+
+/// The refused registrations of a standalone store (`schema::upgrade`); on a mesh in db/local.sql.
+pub(super) const REFUSED: &str = "
+CREATE TABLE IF NOT EXISTS registration_refused (
+    at INTEGER NOT NULL,
+    ip TEXT NOT NULL,
+    app TEXT NOT NULL,
+    node TEXT NOT NULL,
+    reason TEXT NOT NULL
+);";
+
 /// The tables in a standalone store (`schema::upgrade`); on a mesh they come with db/synced.sql.
 pub(super) const BANNED: &str = "
 CREATE TABLE IF NOT EXISTS push_banned (
@@ -35,20 +51,27 @@ const ADD: &str = "INSERT INTO name_short_day(app, day, key, n) VALUES (?1, ?2, 
     ON CONFLICT(app, day, key) DO UPDATE SET n = n + excluded.n";
 const OLD: &str = "DELETE FROM name_short_day WHERE day < ?1";
 
-/// What a key stands for: an App Attest key, a push token, or a challenge a registration was refused with.
+/// What a key stands for: an App Attest key, a push token, the client's address bucket of the day
+/// (`Db::account_ip_bucket`), or a challenge a registration was refused with.
 #[derive(Clone, Copy)]
 pub enum Short<'a> {
     Device(&'a [u8; 32]),
     Token(&'a [u8]),
+    Address(i64),
     Challenge(&'a [u8]),
 }
 
 impl Short<'_> {
     /// Its key in `name_short_day` for `app` on UTC `day`: 16 bytes of a salted hash.
     fn key(self, app: &str, day: u64) -> [u8; 16] {
+        let bucket;
         let (kind, id): (&str, &[u8]) = match self {
             Short::Device(key) => ("device", key),
             Short::Token(token) => ("token", token),
+            Short::Address(b) => {
+                bucket = b.to_be_bytes();
+                ("address", &bucket)
+            }
             Short::Challenge(challenge) => ("challenge", challenge),
         };
         let salt = format!("oy short names\0{app}\0{day}\0{kind}\0");
@@ -86,6 +109,20 @@ impl Db {
 }
 
 impl Db {
+    /// Notes a registration refused by a limit (`reason`) at this node, with the client's address `ip` and `app`;
+    /// the notes past `REFUSED_KEPT_DAYS` go with it.
+    pub fn note_refused(&self, ip: &str, app: &str, reason: &str, now: u64) -> rusqlite::Result<()> {
+        let node = self.murm.as_ref().map_or("hub".to_owned(), |m| m.node_id().to_owned());
+        let old = now.saturating_sub(REFUSED_KEPT_DAYS * super::DAY_MS) as i64;
+        self.local_write(|tx| {
+            tx.execute(
+                "INSERT INTO registration_refused(at, ip, app, node, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![now as i64, ip, app, node, reason],
+            )?;
+            tx.execute("DELETE FROM registration_refused WHERE at < ?1", [old]).map(drop)
+        })
+    }
+
     /// Whether the operator banned push token `token` (`push_banned`, by its SHA-256).
     pub fn push_banned(&self, token: &[u8]) -> rusqlite::Result<bool> {
         self.conn().prepare_cached("SELECT 1 FROM push_banned WHERE hash = ?1")?.exists([oyip::sha256(token)])
@@ -161,6 +198,22 @@ mod tests {
         count(Short::Device(&b), 12, 1);
         assert_eq!(db.short_names("yo", Short::Device(&a), 10).unwrap(), 0, "before yesterday: gone");
         assert_eq!(db.short_names("yo", Short::Device(&b), 12).unwrap(), 1);
+        count(Short::Address(46076), 12, 3);
+        assert_eq!(db.short_names("yo", Short::Address(46076), 12).unwrap(), 3);
+        assert_eq!(db.short_names("yo", Short::Address(46077), 12).unwrap(), 0);
+        // Refused registrations: noted here, gone after 7 days.
+        let day = super::super::DAY_MS;
+        db.note_refused("192.0.2.1", "yo", "short-names", 10 * day).unwrap();
+        db.note_refused("192.0.2.2", "yo", "ip-limit", 17 * day + 1).unwrap();
+        let noted: Vec<String> = db
+            .conn()
+            .prepare("SELECT ip FROM registration_refused")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(noted, vec!["192.0.2.2".to_owned()], "the first is past 7 days");
         count(Short::Token(b"token"), 12, 2);
         assert_eq!(db.short_names("yo", Short::Token(b"token"), 12).unwrap(), 2);
         assert_eq!(db.short_names("yo", Short::Challenge(b"token"), 12).unwrap(), 0, "a token is not a challenge");
