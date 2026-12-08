@@ -25,3 +25,4 @@ diag_pending       = { type = "local" }
 blob_cleanup       = { type = "local" }
 device_activity    = { type = "local" }
 stat_answer        = { type = "local" }
+registration_refused = { type = "local" }

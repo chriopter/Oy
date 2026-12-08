@@ -3130,7 +3130,9 @@ impl Db {
             // goes on), never the local part below.
             let messages = murm.wait(murm.prune_local_messages(&cutoffs, earliest));
             let kept = now.saturating_sub(DIAGNOSTICS_KEPT_DAYS * DAY_MS);
+            let refused = now.saturating_sub(short_names::REFUSED_KEPT_DAYS * DAY_MS) as i64;
             self.local_write(|tx| {
+                tx.execute("DELETE FROM local.registration_refused WHERE at < ?1", [refused])?;
                 tx.execute("DELETE FROM local.device_activity WHERE id IN (SELECT id FROM account_device_gone)", [])?;
                 tx.execute("DELETE FROM diag WHERE last_seen < ?1", [kept as i64])?;
                 tx.execute("DELETE FROM diag_build WHERE diagnostic_id NOT IN (SELECT id FROM diag)", [])?;
@@ -3155,6 +3157,9 @@ impl Db {
         messages += conn.execute("DELETE FROM message WHERE received_at<?", [earliest as i64])?;
         // Attestation challenges past their time (on a mesh the leader clears them, `settle_cleanups`).
         conn.execute(challenge::CLEAR, [now as i64])?;
+        // Refused registrations' notes past their days (with the client's address).
+        let refused = now.saturating_sub(short_names::REFUSED_KEPT_DAYS * DAY_MS) as i64;
+        conn.execute("DELETE FROM registration_refused WHERE at < ?1", [refused])?;
         // Crash and error groups not seen for 90 days go, with their uuids and installs (spec 4).
         let kept = now.saturating_sub(DIAGNOSTICS_KEPT_DAYS * DAY_MS);
         conn.execute("DELETE FROM diag WHERE last_seen < ?1", [kept as i64])?;
