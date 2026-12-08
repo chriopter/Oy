@@ -339,21 +339,29 @@ impl<C: AppContent> Client<C> {
     /// phone) become accepted contacts due the profile key (3.3); a known one keeps its own say.
     fn apply_storage(&mut self) {
         let me = self.state.user_id.clone();
-        let friends: Vec<(String, Field<bool>, bool)> = self
+        // Each friend: its block, whether it is removed, and whether a device said yes to it (`keep_friend`).
+        let friends: Vec<(String, Field<bool>, bool, bool)> = self
             .state
             .storage
             .friends
             .iter()
             .filter(|(user, _)| **user != me)
-            .map(|(user, f)| (user.clone(), f.blocked.clone(), f.removed.value))
+            .map(|(user, f)| (user.clone(), f.blocked.clone(), f.removed.value, !f.removed.unset()))
             .collect();
-        for (user, blocked, removed) in friends {
+        for (user, blocked, removed, said_yes) in friends {
             if blocked.at > 0 {
                 self.apply_block(&user, blocked.value);
             }
             if !removed && !blocked.value {
                 let new = crate::state::Contact { accepted: true, key_due: true, ..Default::default() };
-                self.state.contacts.entry(user.clone()).or_insert(new);
+                let contact = self.state.contacts.entry(user.clone()).or_insert(new);
+                // Another device of the account said yes to one this device has as a request (its first message
+                // came before the storage): a friend here too, as there (a service connected there, say).
+                if said_yes && !contact.accepted && !contact.probe_service {
+                    contact.accepted = true;
+                    contact.key_due = true;
+                    contact.receipt_due = contact.chat;
+                }
                 self.named_from_sibling(&user);
             }
         }
