@@ -89,6 +89,59 @@ async fn until(url: &str, app: &str, want: impl Fn(u16, &serde_json::Value) -> b
     features(url, app).await
 }
 
+/// `oy check-config` in `dir`: its exit status and what it said (stdout, else stderr).
+fn check_config(dir: &Path) -> (bool, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_oy"))
+        .current_dir(dir)
+        .env_clear()
+        .args(["check-config", "--config", "oy.toml"])
+        .output()
+        .unwrap();
+    let said = if out.status.success() { &out.stdout } else { &out.stderr };
+    (out.status.success(), String::from_utf8_lossy(said).into_owned())
+}
+
+/// 8 Dec: the service keys went into a live hub.toml below `[killswitch]`, so they were that table's; the running hub
+/// never read the file again, and the next binary refused to start, 72 times. `oy check-config` reads the files as the
+/// start does and says so before anything restarts.
+#[test]
+fn check_config_refuses_what_the_start_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    oy(dir, &["trust-root", "new", "root.key"]);
+    app_keys(dir, "yo", "1");
+    app_keys(dir, "alpha", "2");
+    let base = BASE.replace("LISTEN", "127.0.0.1:1");
+    fs::write(dir.join("oy.toml"), &base).unwrap();
+    let mut murmur: toml::Table = toml::from_str(include_str!("fixtures/node.toml")).unwrap();
+    murmur["node"].as_table_mut().unwrap().insert("data_dir".into(), "data".into());
+    fs::write(dir.join("murmur.toml"), toml::to_string(&murmur).unwrap()).unwrap();
+
+    let (ok, said) = check_config(dir);
+    assert!(ok, "{said}");
+    assert!(said.starts_with("ok: ") && said.contains("apps: alpha, yo") && said.contains("node hub-1"), "{said}");
+    assert!(!dir.join("data").exists(), "nothing opened or made");
+
+    // The incident: top-level keys written after a table header are that table's.
+    let broken = format!("{base}\n[killswitch]\nenabled = false\nservice_checkout = \"services/checkout\"\n");
+    fs::write(dir.join("oy.toml"), &broken).unwrap();
+    let (ok, said) = check_config(dir);
+    assert!(!ok && said.contains("unknown field `service_checkout`"), "{said}");
+    // The same keys at the top level, before the first table: as the start reads them.
+    fs::write(dir.join("oy.toml"), format!("service_checkout = \"services/checkout\"\n{base}")).unwrap();
+    let (ok, said) = check_config(dir);
+    assert!(ok, "{said}");
+
+    // An app's key file missing, and a murmur.toml that does not read: refused too, naming what.
+    fs::rename(dir.join("alpha/zk.params"), dir.join("zk.params.away")).unwrap();
+    let (ok, said) = check_config(dir);
+    assert!(!ok && said.contains("zk.params"), "{said}");
+    fs::rename(dir.join("zk.params.away"), dir.join("alpha/zk.params")).unwrap();
+    fs::write(dir.join("murmur.toml"), "[node]\nid = 3\n").unwrap();
+    let (ok, said) = check_config(dir);
+    assert!(!ok && said.contains("murmur.toml"), "{said}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     let dir = tempfile::tempdir().unwrap();

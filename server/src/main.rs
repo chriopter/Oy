@@ -268,6 +268,33 @@ fn service_config(
     Ok(services)
 }
 
+/// `oy check-config`: the node's configuration files read exactly as a start reads them (`config`): hub.toml strict
+/// (an unknown key, or one in the wrong table, refuses), its `[apps.*]` with their key files, the services' pins and
+/// their files, murmur.toml with Oy's tables. Nothing started, nothing written. Values the unit passes in its
+/// environment (the hub key, OHTTP keys as credentials) are its own and not read here. oy-deploy runs a new binary's
+/// check-config on the node before it swaps the binary in (an unknown key in hub.toml looped a node's restarts).
+fn check_config(config_arg: Option<&str>) -> Result<String, String> {
+    let path = hub_config_path(config_arg)
+        .ok_or_else(|| "no configuration file: --config DIR|FILE or YO_CONFIG".to_owned())?;
+    if !path.is_file() {
+        return Err(format!("{}: no such file", path.display()));
+    }
+    let file = read_file_config(&path)?;
+    let base = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+    let apps = load_apps(Some(&file), &base)?;
+    let services = service_config(Some(&file), &base)?;
+    let node = node_config_path(Some(&path)).ok_or_else(|| "no murmur.toml".to_owned())?;
+    let id = oy_hub::ops::check_node_config(&node).map_err(|e| e.to_string())?;
+    let names: Vec<&str> = services.pins.keys().map(String::as_str).collect();
+    Ok(format!(
+        "ok: {} (apps: {}; services: {}), {} (node {id})",
+        path.display(),
+        apps.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "),
+        if names.is_empty() { "none".to_owned() } else { names.join(", ") },
+        node.display()
+    ))
+}
+
 fn read_file_config(path: &std::path::Path) -> Result<oy_hub::config::HubConfigFile, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     toml::from_str::<oy_hub::config::HubConfigFile>(&raw).map_err(|e| format!("{}: {e}", path.display()))
@@ -880,6 +907,16 @@ async fn main() {
             if !text.is_empty() {
                 println!("{text}");
             }
+            return;
+        }
+        // The configuration files as a start reads them, without starting: oy-deploy's check before a restart.
+        ["check-config", rest @ ..] => {
+            let config_arg = match rest {
+                [] => None,
+                ["--config", path] => Some(*path),
+                _ => return or_exit(Err("usage: oy check-config [--config DIR|FILE]".into())),
+            };
+            println!("{}", or_exit(check_config(config_arg)));
             return;
         }
         ["invite", ..] => {
