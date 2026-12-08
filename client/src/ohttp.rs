@@ -184,7 +184,9 @@ impl Ohttp {
             plain.resize(limits::ohttp_pq_request_padded(plain.len()).ok_or("request too large")?, 0);
             let (request, opener) = self.configs[i].encapsulate(&plain).map_err(|e| e.to_string())?;
             let wrapped = started.elapsed();
-            let response = line.request("POST", api::OHTTP, &outer, &request)?;
+            // A relay's failure sends it again only if the request inside is safe to take twice (relay.rs).
+            let safe = crate::relay::idempotent(method, path.split('?').next().unwrap_or(path));
+            let response = crate::relay::marked(safe, || line.request("POST", api::OHTTP, &outer, &request))?;
             let answered = started.elapsed();
             match response.status {
                 200 => {

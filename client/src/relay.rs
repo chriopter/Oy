@@ -3,8 +3,9 @@
 //! of that node alone). The client keeps it (`Relay`, also across restarts by a file of the app's) and sends there what
 //! it sends wrapped in OHTTP and its ticket transfers (`Relayed`), nothing else: discovery, help, every direct request
 //! and everything that binds the hub's identity (its pinned OHTTP keys, trust roots, the vault's scope) stay with the
-//! shared host. A relay that fails (no answer, a timeout, a `5xx`) is left for a while and the same request goes once
-//! more to the shared host, whose answer names the next relay.
+//! shared host. A relay that fails is left for a while; the same request goes once more to the shared host (whose
+//! answer names the next relay) only when no hub can have taken it, or when taking it twice changes nothing
+//! (`idempotent`): nothing is lost or taken twice by the relay.
 //!
 //! The platform's transport reaches the relay by `HEADER_HOST` on the request: never sent, it swaps the base URL's host
 //! for that one and keeps everything else (scheme, path, connection pools by line). A transport that does not know the
@@ -33,13 +34,47 @@ pub fn relayed_path(method: &str, path: &str) -> bool {
 /// A line's answer with its headers, or its transport failure.
 type Answered = Result<(Response, Vec<(String, String)>), String>;
 
-/// Whether the relay's answer says it is not the relay's to answer: no answer, an outer `5xx` (its connector or node
-/// down), or the proxy's "not here" (`403`, `404`, `421`: a host name not, or no longer, routed). Then the shared host.
-fn not_there(answer: &Answered) -> bool {
+/// What a relay's answer says of the request.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    /// Its answer (the hub's, or a refusal of the hub's like a `429`).
+    Answered,
+    /// Provably never reached a hub: the proxy's "not here" (`403`, `404`, `421`: a host name not, or no longer,
+    /// routed), no connection to the node (`521`–`523`, `530`), or refused before unwrapping (`503`).
+    NotTaken,
+    /// No answer (a timeout, a lost connection) or another `5xx`: a hub may have taken and processed it.
+    Unknown,
+}
+
+fn judged(answer: &Answered) -> Outcome {
     match answer {
-        Err(_) => true,
-        Ok((response, _)) => response.status >= 500 || matches!(response.status, 403 | 404 | 421),
+        Err(_) => Outcome::Unknown,
+        Ok((r, _)) if matches!(r.status, 403 | 404 | 421 | 503 | 521 | 522 | 523 | 530) => Outcome::NotTaken,
+        Ok((r, _)) if r.status >= 500 => Outcome::Unknown,
+        Ok(_) => Outcome::Answered,
     }
+}
+
+std::thread_local! {
+    /// Whether the request this thread sends now is safe to send twice (`marked`): set by `Ohttp` from the request
+    /// inside its wrapping, which the line does not see.
+    static SAFE_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `send` with the request it sends marked safe to send twice or not (`idempotent`).
+pub(crate) fn marked<T>(safe: bool, send: impl FnOnce() -> T) -> T {
+    let before = SAFE_AGAIN.with(|s| s.replace(safe));
+    let out = send();
+    SAFE_AGAIN.with(|s| s.set(before));
+    out
+}
+
+/// Whether a request inside OHTTP changes nothing when a hub takes it twice: a read (`GET`, `HEAD`: a fetch hands out
+/// again what was not acknowledged, a blob's ticket ask spends nothing) or an acknowledgement. Every other request (a
+/// delivery above all: each node keeps what it takes under its own id) is not sent again without knowing it was not
+/// taken.
+pub fn idempotent(method: &str, path: &str) -> bool {
+    matches!(method, "GET" | "HEAD") || (method == "POST" && path == api::INBOX_ACK)
 }
 
 /// The host part of a URL or host (`https://hub.example.org:443/x` → `hub.example.org`), lower case.
@@ -187,13 +222,21 @@ impl Transport for Relayed {
             let mut via = plain.clone();
             via.push((HEADER_HOST.to_owned(), host.clone()));
             let answer = self.line.request_headers(method, path, &via, body);
-            if !not_there(&answer) {
+            let outcome = judged(&answer);
+            if outcome == Outcome::Answered {
                 if let Ok((_, headers)) = &answer {
                     self.relay.learn(headers);
                 }
                 return answer;
             }
             self.relay.failed(&host, Instant::now());
+            // Nothing lost or taken twice: once more to the shared host only when no hub took it, or when taking it
+            // twice changes nothing (a ticket transfer by its blob id, a read or acknowledgement inside OHTTP).
+            // Else the relay's failure is the request's, as without a relay; the next request goes to the shared host.
+            let safe = path != api::OHTTP || SAFE_AGAIN.with(std::cell::Cell::get);
+            if outcome == Outcome::Unknown && !safe {
+                return answer;
+            }
         }
         let (response, answer) = self.line.request_headers(method, path, &plain, body)?;
         self.relay.learn(&answer);
@@ -319,10 +362,43 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_relay_sends_once_more_to_the_shared_host_and_rests() {
-        // No answer, the connector or node down (502, 530), a host name not routed (404 from the proxy).
-        for failure in [Err("timed out".to_owned()), Ok((502, None)), Ok((530, None)), Ok((404, None))] {
-            let failure = Arc::new(failure);
+    fn a_relay_that_never_passed_it_on_sends_once_more_to_the_shared_host_and_rests() {
+        // The name not routed (404, 421), the node not reached (530), refused before unwrapping (503): no hub took it.
+        for failure in [404u16, 421, 503, 530] {
+            let line = Line::new(move |host| match host {
+                Some(_) => Ok((failure, None)),
+                None => Ok((200, Some("hub-2.example.org"))),
+            });
+            let (relayed, relay) = relayed(&line, None);
+            relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+            line.sent();
+            // A delivery (not marked safe): still once more, as nothing took it.
+            let answer = relayed.request("POST", "/v1/ohttp", &[], b"x").unwrap();
+            assert_eq!(answer.status, 200, "{failure}: the shared host's answer");
+            let to = Some("hub-2.example.org".to_owned());
+            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to), ("/v1/ohttp".to_owned(), None)], "{failure}");
+            // Named again by that answer, it rests: the shared host meanwhile, then the relay again.
+            relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), None)], "{failure}: resting");
+            assert_eq!(relay.current(Instant::now() + RESTING).as_deref(), Some("hub-2.example.org"));
+        }
+        // The shared host failing too: that failure is the caller's, as without a relay; two tries, no more.
+        let line = Line::new(|host| match host {
+            Some(_) => Ok((530, None)),
+            None => Err("offline".into()),
+        });
+        let (relayed, relay) = relayed(&line, None);
+        relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
+        assert_eq!(relayed.request("POST", "/v1/ohttp", &[], b"").unwrap_err(), "offline");
+        assert_eq!(line.sent().len(), 2);
+    }
+
+    #[test]
+    fn a_relay_that_may_have_passed_it_on_sends_again_only_what_is_safe_twice() {
+        let to = || Some("hub-2.example.org".to_owned());
+        // No answer (a timeout, a lost connection) or a 5xx after the hub may have taken it.
+        for failure in [Err("timed out".to_owned()), Ok((502, None)), Ok((504, None)), Ok((524, None))] {
+            let failure: Arc<Answer> = Arc::new(failure);
             let line = {
                 let failure = failure.clone();
                 Line::new(move |host| match host {
@@ -330,28 +406,43 @@ mod tests {
                     None => Ok((200, Some("hub-2.example.org"))),
                 })
             };
-            let (relayed, relay) = relayed(&line, None);
-            relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
-            line.sent();
-            let answer = relayed.request("POST", "/v1/ohttp", &[], b"x").unwrap();
-            assert_eq!(answer.status, 200, "{failure:?}: the shared host's answer");
-            let to = Some("hub-2.example.org".to_owned());
-            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to), ("/v1/ohttp".to_owned(), None)], "{failure:?}");
-            // Named again by that answer, it rests: the shared host meanwhile, then the relay again.
-            relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
-            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), None)], "{failure:?}: resting");
-            let later = Instant::now() + RESTING;
-            assert_eq!(relay.current(later).as_deref(), Some("hub-2.example.org"));
+            let fresh = || {
+                let (relayed, relay) = relayed(&line, None);
+                relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
+                (relayed, relay)
+            };
+            // A delivery (or any other change inside OHTTP): the relay's failure is the request's, never sent twice.
+            let (relayed, relay) = fresh();
+            let got = relayed.request("POST", "/v1/ohttp", &[], b"x");
+            assert!(got.as_ref().map_or(true, |r| r.status >= 500), "{failure:?}: {:?}", got.map(|r| r.status));
+            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to())], "{failure:?}: once only");
+            assert_eq!(relay.current(Instant::now()), None, "{failure:?}: resting, the next goes to the shared host");
+            // A read inside OHTTP (`Ohttp` marks it), a ticket transfer: once more to the shared host.
+            let (relayed, _) = fresh();
+            let got = marked(true, || relayed.request("POST", "/v1/ohttp", &[], b"x")).unwrap();
+            assert_eq!(got.status, 200, "{failure:?}");
+            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to()), ("/v1/ohttp".to_owned(), None)]);
+            for method in ["GET", "PUT"] {
+                let (relayed, _) = fresh();
+                assert_eq!(relayed.request(method, "/v1/blobs/t/abc", &[], b"x").unwrap().status, 200);
+                assert_eq!(line.sent().len(), 2, "{failure:?} {method}: a ticket transfer, by its blob id");
+            }
         }
-        // The shared host failing too: that failure is the caller's, as without a relay; two tries, no more.
-        let line = Line::new(|host| match host {
-            Some(_) => Ok((502, None)),
-            None => Err("offline".into()),
-        });
-        let (relayed, relay) = relayed(&line, None);
-        relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
-        assert_eq!(relayed.request("POST", "/v1/ohttp", &[], b"").unwrap_err(), "offline");
-        assert_eq!(line.sent().len(), 2);
+        // What the inside is safe to take twice: reads and acknowledgements; deliveries and every other change not.
+        for (method, path, safe) in [
+            ("GET", "/v1/inbox?wait=0", true),
+            ("GET", "/v1/certificate", true),
+            ("POST", "/v1/inbox/ack", true),
+            ("POST", "/v1/inbox/abc", false),
+            ("POST", "/v1/register", false),
+            ("PUT", "/v1/storage", false),
+            ("POST", "/v1/groups/abc", false),
+            ("PUT", "/v1/blobs/abc", false),
+            ("DELETE", "/v1/blobs/abc", false),
+        ] {
+            assert_eq!(idempotent(method, path.split('?').next().unwrap()), safe, "{method} {path}");
+        }
+        assert!(!SAFE_AGAIN.with(std::cell::Cell::get), "unmarked again after `marked`");
     }
 
     #[test]
