@@ -1224,14 +1224,25 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
         }
         assert_eq!(got.len(), want, "round {round}: the device in use got every Yo");
     }
-    // The dead ones hold no more than their inbox's room from each hub that takes Yos (each counts what it holds).
-    for dead in &phones[1..] {
+    // The dead ones hold no more than their room of what each hub took (each counts what it holds itself); where
+    // one fetched last (where it signed up) gets a copy of every hub's.
+    for (inbox, dead) in phones.iter().enumerate().skip(1) {
         let hex = hex(&dead.device);
         for i in 0..3 {
             let held: i64 = cluster.db(i, "stray").query_row(WAITING, [&hex], |r| r.get(0)).unwrap();
-            assert!(held <= 3 * i64::from(MOST), "hub-{i} holds {held} for a dead device");
+            let room = if i == inbox { 3 * i64::from(MOST) } else { i64::from(MOST) };
+            assert!(held <= room, "hub-{i} holds {held} for a dead device");
         }
     }
+    // Sent at once (the hub's writer takes them together): the device in use has room for MOST, each counted once
+    // whether stored in one batch or apart; the rest is `507`, never `202` for nothing.
+    let burst = (0..2 * MOST).map(|_| definite(async || deliver_status(&cluster.urls[0], &user, &hash).await));
+    let mut statuses = futures_util::future::join_all(burst).await;
+    statuses.sort_unstable();
+    assert_eq!(statuses.iter().filter(|s| **s == 202).count(), MOST as usize, "{statuses:?}");
+    assert!(statuses.iter().all(|s| *s == 202 || *s == 507), "{statuses:?}");
+    let waiting: i64 = cluster.db(0, "stray").query_row(WAITING, [&hex(&alive.device)], |r| r.get(0)).unwrap();
+    assert_eq!(waiting, i64::from(MOST));
     // A Yo no device has room for is `507` to its sender: nothing stored is never `202`.
     let (only_dead, hash) = devices_of_one_account(&cluster, "alldead", &[1, 2]).await;
     let user = only_dead[0].user;
