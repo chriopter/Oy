@@ -1790,7 +1790,7 @@ if (document.body.classList.contains("login")) {
       cell(tr, rel(u.created), "group", date(u.created));
       cell(tr, seenDay(u.last_seen), null, u.last_seen ? `${new Date(u.last_seen).toLocaleDateString(undefined, { timeZone: "UTC" })} (UTC day)` : "never seen");
     }
-    if (!list.length) cell(body.insertRow(), !d ? "Loading…" : people.q ? "Nobody by that name." : h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
+    if (!list.length) cell(body.insertRow(), !d ? "Loading…" : people.q ? "Nobody by that name." : people.only ? "No stale accounts." : h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
   };
 
   // ---- reports: handled is kept by the admin page (done.json); ticked in a user's details
