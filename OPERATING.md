@@ -579,6 +579,16 @@ ssh root@NODE /opt/yo/oy admin GET /v1/admin/push-banned
 ssh root@NODE /opt/yo/oy admin DELETE /v1/admin/push-banned/SHA256_HEX
 ```
 
+Registrations a limit refused (new accounts per address, short names per device or address; spec 2.2) are kept at the
+node that refused them for 7 days, with the client's address, app and reason, in the local table
+`registration_refused` (`local.db`, so also in that node's local backups while they are kept; never in the off-site
+copy, which is `app.db` alone); the log says only the reason and app. Read on the node:
+
+```sh
+ssh root@NODE "sqlite3 -readonly /var/lib/SERVICE/murmur/local.db \
+  \"SELECT datetime(at/1000,'unixepoch'), ip, app, reason FROM registration_refused ORDER BY at DESC LIMIT 50\""
+```
+
 `YO_ADMIN_TOKEN` is still accepted while it is set (the hub says so at its start) and goes by configuration. Who used it,
 and what each does now:
 

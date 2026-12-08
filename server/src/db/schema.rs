@@ -33,6 +33,7 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     // Short names per attested device and day (db/short_names.rs), likewise.
     conn.execute_batch(super::short_names::TABLE)?;
     conn.execute_batch(super::short_names::BANNED)?;
+    conn.execute_batch(super::short_names::REFUSED)?;
     skeletons_of_today(conn)
 }
 

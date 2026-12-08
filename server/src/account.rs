@@ -44,16 +44,29 @@ impl Hub {
     }
 
     /// Whether a device is past its short names for today (spec 2.2): `SHORT_NAMES_PER_DEVICE` of them taken by its
-    /// App Attest key `key` or its push token `token`, or a registration with `challenge` refused for that. It then
+    /// App Attest key, its push token or its address, or a registration with its challenge refused for that. It then
     /// gets `LIMITED_MIN` for the rest of the UTC day.
-    fn past_short_names(&self, app: &crate::apps::App, said: [Option<Short<'_>>; 3]) -> Res<bool> {
+    fn past_short_names(&self, app: &crate::apps::App, said: &[Option<Short<'_>>]) -> Res<bool> {
         let day = self.clock_ms() / DAY_MS;
-        for what in said.into_iter().flatten() {
-            if self.db.short_names(app.name(), what, day)? >= SHORT_NAMES_PER_DEVICE {
+        for what in said.iter().flatten() {
+            if self.db.short_names(app.name(), *what, day)? >= SHORT_NAMES_PER_DEVICE {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    /// The client's address as short names count it: its bucket of the day (`Db::account_ip_bucket`), in an app whose
+    /// name minimum attestation decides (`names.attest`); none for the server's own services.
+    fn address(
+        &self,
+        app: &crate::apps::App,
+        peer: std::net::SocketAddr,
+        headers: &HeaderMap,
+    ) -> Option<Short<'static>> {
+        let day = self.clock_ms() / DAY_MS;
+        let counted = app.config.name_attest && !self.own_service(peer, headers);
+        counted.then(|| Short::Address(db::Db::account_ip_bucket(app.name(), day, &self.ip(peer, headers))))
     }
 
     /// A username at least `least` long; shorter is `400`. Only new names are measured: a name someone has from
@@ -214,17 +227,26 @@ async fn register(
         let key = checked.as_ref().and_then(|c| c.key.filter(|_| c.result.is_ok()));
         let token = Some(device.push.token.as_slice()).filter(|token| !token.is_empty());
         let short = new_account && Hub::short(name);
+        let address = hub.address(app, peer, headers);
         if new_account {
             let least = Hub::name_min(app, attested);
-            let said =
-                [key.as_ref().map(Short::Device), token.map(Short::Token), open.as_deref().map(Short::Challenge)];
-            let past = short && hub.past_short_names(app, said)?;
+            let said = [
+                key.as_ref().map(Short::Device),
+                token.map(Short::Token),
+                address,
+                open.as_deref().map(Short::Challenge),
+            ];
+            let past = short && hub.past_short_names(app, &said)?;
             if let Err(refused) = Hub::long_enough(name, if past { least.max(LIMITED_MIN) } else { least }) {
-                // Refused for its short names alone: the challenge says so to the name checks that name it.
-                if let Some(challenge) = open.as_deref().filter(|_| past && Hub::long_enough(name, least).is_ok()) {
-                    let day = hub.clock_ms() / DAY_MS;
-                    let what = Short::Challenge(challenge);
-                    hub.db.count_short_names(app.name(), what, day, SHORT_NAMES_PER_DEVICE).await?;
+                // Refused for its short names alone: noted for the operator, and the challenge says so to the name
+                // checks that name it.
+                if past && Hub::long_enough(name, least).is_ok() {
+                    hub.refused_registration(app, peer, headers, "short-names");
+                    if let Some(challenge) = open.as_deref() {
+                        let day = hub.clock_ms() / DAY_MS;
+                        let what = Short::Challenge(challenge);
+                        hub.db.count_short_names(app.name(), what, day, SHORT_NAMES_PER_DEVICE).await?;
+                    }
                 }
                 return Err(refused);
             }
@@ -238,7 +260,9 @@ async fn register(
                 if let (db::Write::Done(_), true) = (&registered, short) {
                     // Counted once the account is written; a count that fails costs no account.
                     let day = hub.clock_ms() / DAY_MS;
-                    for what in [key.as_ref().map(Short::Device), token.map(Short::Token)].into_iter().flatten() {
+                    for what in
+                        [key.as_ref().map(Short::Device), token.map(Short::Token), address].into_iter().flatten()
+                    {
                         if let Err(error) = hub.db.count_short_names(app.name(), what, day, 1).await {
                             eprintln!("oy: short names per device: {error}");
                         }
@@ -355,10 +379,14 @@ pub(crate) async fn get_username(
         if let Some(challenge) = crate::attest::named_challenge(&headers).filter(|_| app.config.name_attest) {
             if hub.challenge_open(&app, &challenge).await? {
                 least = Hub::name_min(&app, true);
-                if hub.past_short_names(&app, [None, None, Some(Short::Challenge(&challenge))])? {
+                if hub.past_short_names(&app, &[Some(Short::Challenge(&challenge))])? {
                     least = least.max(LIMITED_MIN);
                 }
             }
+        }
+        // An address past its short names today: the same higher minimum (spec 2.2).
+        if hub.past_short_names(&app, &[hub.address(&app, peer, &headers)])? {
+            least = least.max(LIMITED_MIN);
         }
         oyip::net::handle::check_username_form(&name)?;
         // Taken before too short: a name someone has from before a higher least is found, not refused.
@@ -671,10 +699,22 @@ mod short_names {
         Hub::new(config, Arc::new(push::Recorder::default())).unwrap()
     }
 
-    async fn send(hub: &Arc<Hub>, req: axum::http::request::Builder, body: Vec<u8>) -> (u16, Option<String>, Vec<u8>) {
+    /// Each call another client address (192.0.2.x), unless `from` names one.
+    fn address(from: Option<u8>) -> std::net::SocketAddr {
+        static NEXT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(100);
+        let last = from.unwrap_or_else(|| NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        std::net::SocketAddr::from(([192, 0, 2, last], 1))
+    }
+
+    async fn send(
+        hub: &Arc<Hub>,
+        req: axum::http::request::Builder,
+        body: Vec<u8>,
+        from: Option<u8>,
+    ) -> (u16, Option<String>, Vec<u8>) {
         let req = req
             .header(api::HEADER_APP, "ios/100")
-            .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1))))
+            .extension(ConnectInfo(address(from)))
             .body(Body::from(body))
             .unwrap();
         let response = hub.router().oneshot(req).await.unwrap();
@@ -683,21 +723,36 @@ mod short_names {
     }
 
     async fn challenge(hub: &Arc<Hub>) -> Vec<u8> {
-        let (status, _, body) = send(hub, Request::get(api::ATTEST_CHALLENGE), vec![]).await;
+        let (status, _, body) = send(hub, Request::get(api::ATTEST_CHALLENGE), vec![], None).await;
         assert_eq!(status, 200);
         decode::<api::AttestChallenge>(&body).unwrap().challenge.as_slice().to_vec()
     }
 
     /// The name check of `name` naming `challenge`: its status and `Yo-Name-Min`.
     async fn check(hub: &Arc<Hub>, name: &str, challenge: &[u8]) -> (u16, String) {
+        check_from(hub, name, challenge, None).await
+    }
+
+    async fn check_from(hub: &Arc<Hub>, name: &str, challenge: &[u8], from: Option<u8>) -> (u16, String) {
         let req = Request::get(api::username_path(name)).header(api::HEADER_ATTEST_CHALLENGE, oyip::b64(challenge));
-        let (status, min, _) = send(hub, req, vec![]).await;
+        let (status, min, _) = send(hub, req, vec![], from).await;
         (status, min.unwrap())
     }
 
     /// A new account named `name` with push token `token` (none: empty), attested by the App Attest key `key` over
     /// `challenge`: its status.
     async fn register(hub: &Arc<Hub>, name: &str, key: &rcgen::KeyPair, token: &[u8], challenge: &[u8]) -> u16 {
+        register_from(hub, name, key, token, challenge, None).await
+    }
+
+    async fn register_from(
+        hub: &Arc<Hub>,
+        name: &str,
+        key: &rcgen::KeyPair,
+        token: &[u8],
+        challenge: &[u8],
+        from: Option<u8>,
+    ) -> u16 {
         let payload = testing::attestation(crate::attest::test_ca(), key, "test.app", PRODUCTION, challenge);
         let (account, auth) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
         let device_key = public(&KeyPair::generate(&mut rand::rng()));
@@ -733,7 +788,7 @@ mod short_names {
             },
         });
         let req = Request::post(api::REGISTER).header(api::HEADER_ATTEST_CHALLENGE, oyip::b64(challenge));
-        send(hub, req, body).await.0
+        send(hub, req, body, from).await.0
     }
 
     /// Spec 2.2: a device takes 3 short names (4 to 7) a UTC day, counted by its App Attest key and by its push token;
@@ -780,6 +835,24 @@ mod short_names {
         assert_eq!(register(&hub, "Jklmnopqrs", &testing::device_key(), b"token-2", &c).await, 403);
         hub.db.set_push_bans(&[oyip::sha256(b"token-2")], false, 1).await.unwrap();
         assert_eq!(register(&hub, "Jklmnopqrs", &testing::device_key(), b"token-2", &c).await, 200);
+        // One address, a new key and no token each time: the address holds it, its name check says 8, and the
+        // refusal is noted with the address; another address is free.
+        for (i, name) in ["Laaa", "Lbbb", "Lccc", "Lddd"].into_iter().enumerate() {
+            let c = challenge(&hub).await;
+            let want = if i < 3 { 200 } else { 400 };
+            assert_eq!(register_from(&hub, name, &testing::device_key(), b"", &c, Some(7)).await, want, "{name}");
+        }
+        let c = challenge(&hub).await;
+        assert_eq!(check_from(&hub, "Lddd", &c, Some(7)).await, (400, "8".into()));
+        assert_eq!(check_from(&hub, "Lddd", &c, Some(8)).await, (204, "4".into()));
+        let noted: (String, String) = hub
+            .db
+            .conn()
+            .query_row("SELECT ip, reason FROM registration_refused WHERE ip = '192.0.2.7'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(noted, ("192.0.2.7".into(), "short-names".into()));
         // The next UTC day: short names again.
         hub.shift_clock(DAY_MS as i64);
         let c = challenge(&hub).await;
