@@ -1,0 +1,427 @@
+//! The nearest node (spec 4.1 Relay): transport only. A hub's answers that came through its proxy name the mesh's
+//! live node nearest the proxy's data centre the request came in through (`Oy-Relay`, a host name of its own in front
+//! of that node alone). The client keeps it (`Relay`, also across restarts by a file of the app's) and sends there what
+//! it sends wrapped in OHTTP and its ticket transfers (`Relayed`), nothing else: discovery, help, every direct request
+//! and everything that binds the hub's identity (its pinned OHTTP keys, trust roots, the vault's scope) stay with the
+//! shared host. A relay that fails (no answer, a timeout, a `5xx`) is left for a while and the same request goes once
+//! more to the shared host, whose answer names the next relay.
+//!
+//! The platform's transport reaches the relay by `HEADER_HOST` on the request: never sent, it swaps the base URL's host
+//! for that one and keeps everything else (scheme, path, connection pools by line). A transport that does not know the
+//! header sends it along to the shared host, which ignores it: the request goes as before.
+
+use crate::net::{Response, Transport};
+use oyip::net::api;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// On a request to the platform's transport only, never sent: the host to send it to instead of the base URL's.
+pub const HEADER_HOST: &str = "oy-relay-host";
+/// How long a relay that failed is left before it is tried again (named again meanwhile or not).
+pub const RESTING: Duration = Duration::from_secs(300);
+
+/// Whether a request may go to a relay: an OHTTP post or a ticket transfer, nothing else (spec 4.1 Relay). Every
+/// direct request stays with the shared host whatever the relay.
+pub fn relayed_path(method: &str, path: &str) -> bool {
+    // A ticket is one base64url segment: nothing else under the prefix (no `/`, no `..`, no query).
+    let ticket = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    (method == "POST" && path == api::OHTTP)
+        || (matches!(method, "PUT" | "GET")
+            && path.strip_prefix(api::TICKETS).and_then(|t| t.strip_prefix('/')).is_some_and(ticket))
+}
+
+/// A line's answer with its headers, or its transport failure.
+type Answered = Result<(Response, Vec<(String, String)>), String>;
+
+/// Whether the relay's answer says it is not the relay's to answer: no answer, an outer `5xx` (its connector or node
+/// down), or the proxy's "not here" (`403`, `404`, `421`: a host name not, or no longer, routed). Then the shared host.
+fn not_there(answer: &Answered) -> bool {
+    match answer {
+        Err(_) => true,
+        Ok((response, _)) => response.status >= 500 || matches!(response.status, 403 | 404 | 421),
+    }
+}
+
+/// The host part of a URL or host (`https://hub.example.org:443/x` → `hub.example.org`), lower case.
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', ':', '?']).next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// A relay `Oy-Relay` may name for the shared host `shared`: one label under the same parent domain
+/// (`hub.example.org` → `hub-2.example.org`), never the shared host itself, never anywhere else.
+pub fn acceptable(shared: &str, relay: &str) -> bool {
+    let shared = host_of(shared);
+    let Some((_, parent)) = shared.split_once('.') else { return false };
+    let Some((label, under)) = relay.split_once('.') else { return false };
+    relay != shared
+        && under == parent
+        && parent.contains('.')
+        && (1..=63).contains(&label.len())
+        && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+#[derive(Default)]
+struct State {
+    /// The relay named last, if acceptable.
+    host: Option<String>,
+    /// When each relay last failed (`RESTING`), whether named now or not: one named again within its rest still
+    /// rests. Only failures within `RESTING` are kept.
+    failed: Vec<(String, Instant)>,
+}
+
+/// Each process's temporary files of a store (`Relay::keep`) apart from each other's.
+static KEEPING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The relay of one shared host: what the hub named last, kept in memory and in `store` (one line: the shared host
+/// and the relay).
+pub struct Relay {
+    shared: String,
+    store: Option<std::path::PathBuf>,
+    state: Mutex<State>,
+}
+
+impl Relay {
+    /// For the shared host `shared` (its URL or host), with the relay kept in `store` from before if it is one of
+    /// this shared host's.
+    pub fn new(shared: &str, store: Option<std::path::PathBuf>) -> Relay {
+        let shared = host_of(shared);
+        let kept = store.as_ref().and_then(|path| std::fs::read_to_string(path).ok()).unwrap_or_default();
+        // "SHARED RELAY": another shared host's relay (a hub of another mesh under the same domain) is not this one's.
+        let host = match kept.split_whitespace().collect::<Vec<_>>()[..] {
+            [of, host] if of == shared && acceptable(&shared, host) => Some(host.to_owned()),
+            _ => None,
+        };
+        Relay { shared, store, state: Mutex::new(State { host, failed: Vec::new() }) }
+    }
+
+    /// Whether this is the relay of the shared host `url` (its URL or host).
+    pub fn serves(&self, url: &str) -> bool {
+        host_of(url) == self.shared
+    }
+
+    /// The relay to send to now: the one named last, unless it failed within `RESTING`.
+    pub fn current(&self, now: Instant) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let host = state.host.as_ref()?;
+        let resting = state.failed.iter().any(|(h, at)| h == host && now.saturating_duration_since(*at) < RESTING);
+        (!resting).then(|| host.clone())
+    }
+
+    /// The relay named last, rested or not (what the app keeps).
+    pub fn named(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).host.clone()
+    }
+
+    /// An answer's headers (lower case names): a new acceptable `Oy-Relay` is taken, and kept in `store`.
+    pub fn learn(&self, headers: &[(String, String)]) {
+        let Some((_, named)) = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(api::HEADER_RELAY)) else {
+            return;
+        };
+        let named = named.trim().to_ascii_lowercase();
+        if !acceptable(&self.shared, &named) {
+            return;
+        }
+        // Taken and kept under one lock: two answers at once never keep the older one last.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.host.as_deref() == Some(named.as_str()) {
+            return;
+        }
+        state.host = Some(named.clone());
+        self.keep(&named);
+    }
+
+    /// `host` failed (no answer, a timeout, a `5xx`): left for `RESTING`, named now or later.
+    pub fn failed(&self, host: &str, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.failed.retain(|(h, at)| h != host && now.saturating_duration_since(*at) < RESTING);
+        state.failed.push((host.to_owned(), now));
+    }
+
+    /// Into `store`, beside it first (a file of this process's and this write's own) and then renamed over it: a
+    /// reader sees the old line or the new one.
+    fn keep(&self, host: &str) {
+        let Some(path) = &self.store else { return };
+        let n = KEEPING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let next = path.with_extension(format!("next-{}-{n}", std::process::id()));
+        if std::fs::write(&next, format!("{} {host}\n", self.shared)).is_ok() && std::fs::rename(&next, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&next);
+    }
+}
+
+/// A line of the platform's transport whose OHTTP posts and ticket transfers go to the relay (`Relay`), every other
+/// request as before; every answer's `Oy-Relay` learned. A relay's failure (an error, a `5xx`) sends the same request
+/// once more without it, to the shared host.
+pub struct Relayed {
+    line: Arc<dyn Transport>,
+    relay: Arc<Relay>,
+}
+
+impl Relayed {
+    pub fn new(line: Arc<dyn Transport>, relay: Arc<Relay>) -> Relayed {
+        Relayed { line, relay }
+    }
+}
+
+impl Transport for Relayed {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        self.request_headers(method, path, headers, body).map(|(response, _)| response)
+    }
+
+    fn request_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(Response, Vec<(String, String)>), String> {
+        // Nobody else names the relay: a header of that name from a caller is dropped, never followed.
+        let plain: Vec<(String, String)> =
+            headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(HEADER_HOST)).cloned().collect();
+        let relay = relayed_path(method, path).then(|| self.relay.current(Instant::now())).flatten();
+        if let Some(host) = relay {
+            let mut via = plain.clone();
+            via.push((HEADER_HOST.to_owned(), host.clone()));
+            let answer = self.line.request_headers(method, path, &via, body);
+            if !not_there(&answer) {
+                if let Ok((_, headers)) = &answer {
+                    self.relay.learn(headers);
+                }
+                return answer;
+            }
+            self.relay.failed(&host, Instant::now());
+        }
+        let (response, answer) = self.line.request_headers(method, path, &plain, body)?;
+        self.relay.learn(&answer);
+        Ok((response, answer))
+    }
+
+    fn authenticated(&self) -> bool {
+        self.line.authenticated()
+    }
+
+    fn warm(&self) {
+        self.line.warm()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A status and the relay it names, or a transport failure.
+    type Answer = Result<(u16, Option<&'static str>), String>;
+    /// How a line answers, by the relay host a request went to (none: the shared host).
+    type Answers = Box<dyn Fn(Option<&str>) -> Answer + Send + Sync>;
+
+    /// A line that records each request (path and the relay header) and answers by the host it went to.
+    struct Line {
+        sent: Mutex<Vec<(String, Option<String>)>>,
+        answer: Answers,
+    }
+
+    impl Line {
+        fn new(answer: impl Fn(Option<&str>) -> Answer + Send + Sync + 'static) -> Arc<Line> {
+            Arc::new(Line { sent: Mutex::default(), answer: Box::new(answer) })
+        }
+
+        fn sent(&self) -> Vec<(String, Option<String>)> {
+            std::mem::take(&mut self.sent.lock().unwrap())
+        }
+    }
+
+    impl Transport for Line {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> Result<Response, String> {
+            unreachable!("Relayed asks for the headers")
+        }
+
+        fn request_headers(
+            &self,
+            _: &str,
+            path: &str,
+            headers: &[(String, String)],
+            _: &[u8],
+        ) -> Result<(Response, Vec<(String, String)>), String> {
+            let host = headers.iter().find(|(n, _)| n == HEADER_HOST).map(|(_, v)| v.clone());
+            self.sent.lock().unwrap().push((path.to_owned(), host.clone()));
+            let (status, named) = (self.answer)(host.as_deref())?;
+            let answer = named.map(|n| vec![(api::HEADER_RELAY.to_owned(), n.to_owned())]).unwrap_or_default();
+            Ok((Response { status, body: vec![] }, answer))
+        }
+    }
+
+    const SHARED: &str = "https://hub.example.org";
+
+    fn relayed(line: &Arc<Line>, store: Option<std::path::PathBuf>) -> (Relayed, Arc<Relay>) {
+        let relay = Arc::new(Relay::new(SHARED, store));
+        (Relayed::new(line.clone(), relay.clone()), relay)
+    }
+
+    #[test]
+    fn the_relay_named_is_learned_and_ohttp_and_tickets_go_there() {
+        let line = Line::new(|_| Ok((200, Some("hub-2.example.org"))));
+        let (relayed, relay) = relayed(&line, None);
+        relayed.request("POST", "/v1/ohttp", &[], b"x").unwrap();
+        assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), None)], "none known: the shared host");
+        assert_eq!(relay.named().as_deref(), Some("hub-2.example.org"));
+        relayed.request("POST", "/v1/ohttp", &[], b"x").unwrap();
+        relayed.request("PUT", "/v1/blobs/t/abc", &[], b"x").unwrap();
+        relayed.request("GET", "/v1/blobs/t/abc", &[], b"").unwrap();
+        let to = Some("hub-2.example.org".to_owned());
+        assert_eq!(
+            line.sent(),
+            [
+                ("/v1/ohttp".to_owned(), to.clone()),
+                ("/v1/blobs/t/abc".to_owned(), to.clone()),
+                ("/v1/blobs/t/abc".to_owned(), to)
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_outside_ohttp_ever_goes_to_a_relay() {
+        let line = Line::new(|_| Ok((200, Some("hub-2.example.org"))));
+        let (relayed, _) = relayed(&line, None);
+        relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+        line.sent();
+        // Direct OyIP routes, discovery, help, admin, a blob by id, the OHTTP keys: the shared host, always; a caller's
+        // own relay header is dropped.
+        let smuggled = [(HEADER_HOST.to_owned(), "hub-2.example.org".to_owned())];
+        for (method, path) in [
+            ("POST", "/v1/inbox/abc"),
+            ("GET", "/v1/inbox?wait=30"),
+            ("POST", "/v1/lookup"),
+            ("POST", "/v1/register"),
+            ("GET", "/.well-known/yo-hub"),
+            ("GET", "/.well-known/yo-ohttp"),
+            ("GET", "/.well-known/yo-trust-root"),
+            ("POST", "/v1/help/messages"),
+            ("GET", "/v1/admin/users"),
+            ("PUT", "/v1/blobs/abc"),
+            ("GET", "/v1/blobs/abc"),
+            ("DELETE", "/v1/blobs/t/abc"),
+            ("GET", "/v1/ohttp"),
+            ("POST", "/v1/ohttpx"),
+            ("POST", "/v1/ohttp?x=1"),
+            ("PUT", "/v1/blobs/t/"),
+            ("GET", "/v1/blobs/t/a/../../inbox"),
+            ("GET", "/v1/blobs/t/abc?wait=1"),
+            ("GET", "/v1/blobs/tabc"),
+        ] {
+            relayed.request(method, path, &smuggled, b"").unwrap();
+            assert_eq!(line.sent(), [(path.to_owned(), None)], "{method} {path}");
+            assert!(!relayed_path(method, path), "{method} {path}");
+        }
+    }
+
+    #[test]
+    fn a_failing_relay_sends_once_more_to_the_shared_host_and_rests() {
+        // No answer, the connector or node down (502, 530), a host name not routed (404 from the proxy).
+        for failure in [Err("timed out".to_owned()), Ok((502, None)), Ok((530, None)), Ok((404, None))] {
+            let failure = Arc::new(failure);
+            let line = {
+                let failure = failure.clone();
+                Line::new(move |host| match host {
+                    Some(_) => (*failure).clone(),
+                    None => Ok((200, Some("hub-2.example.org"))),
+                })
+            };
+            let (relayed, relay) = relayed(&line, None);
+            relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+            line.sent();
+            let answer = relayed.request("POST", "/v1/ohttp", &[], b"x").unwrap();
+            assert_eq!(answer.status, 200, "{failure:?}: the shared host's answer");
+            let to = Some("hub-2.example.org".to_owned());
+            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to), ("/v1/ohttp".to_owned(), None)], "{failure:?}");
+            // Named again by that answer, it rests: the shared host meanwhile, then the relay again.
+            relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), None)], "{failure:?}: resting");
+            let later = Instant::now() + RESTING;
+            assert_eq!(relay.current(later).as_deref(), Some("hub-2.example.org"));
+        }
+        // The shared host failing too: that failure is the caller's, as without a relay; two tries, no more.
+        let line = Line::new(|host| match host {
+            Some(_) => Ok((502, None)),
+            None => Err("offline".into()),
+        });
+        let (relayed, relay) = relayed(&line, None);
+        relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
+        assert_eq!(relayed.request("POST", "/v1/ohttp", &[], b"").unwrap_err(), "offline");
+        assert_eq!(line.sent().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_relay_rests_even_when_named_again_after_another() {
+        let relay = Relay::new(SHARED, None);
+        let (now, named) = (Instant::now(), |host: &str| vec![("oy-relay".to_owned(), host.to_owned())]);
+        relay.learn(&named("hub-2.example.org"));
+        relay.failed("hub-2.example.org", now);
+        relay.learn(&named("hub-4.example.org"));
+        assert_eq!(relay.current(now).as_deref(), Some("hub-4.example.org"));
+        relay.learn(&named("hub-2.example.org"));
+        assert_eq!(relay.current(now + RESTING / 2), None, "still resting");
+        assert_eq!(relay.current(now + RESTING).as_deref(), Some("hub-2.example.org"));
+        // A failure of one not named now (a request under way when another was learned) counts too.
+        relay.failed("hub-4.example.org", now);
+        relay.learn(&named("hub-4.example.org"));
+        assert_eq!(relay.current(now), None);
+    }
+
+    #[test]
+    fn a_relays_own_refusal_below_500_is_its_answer() {
+        let line = Line::new(|_| Ok((429, Some("hub-2.example.org"))));
+        let (relayed, relay) = relayed(&line, None);
+        relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
+        assert_eq!(relayed.request("POST", "/v1/ohttp", &[], b"").unwrap().status, 429);
+        assert_eq!(line.sent().len(), 1, "not sent twice");
+    }
+
+    #[test]
+    fn only_a_sibling_of_the_shared_host_is_taken() {
+        for good in ["hub-2.example.org", "hub-14.example.org", "a.example.org"] {
+            assert!(acceptable(SHARED, good), "{good}");
+        }
+        for bad in [
+            "hub.example.org",
+            "x.hub.example.org",
+            "hub-2.example.net",
+            "evil.org",
+            "hub-2.example.org.evil.org",
+            "-a.example.org",
+            "hub_2.example.org",
+            "Hub-2.example.org",
+            "",
+            "example.org",
+        ] {
+            assert!(!acceptable(SHARED, bad), "{bad}");
+        }
+        assert!(!acceptable("localhost", "a.localhost"), "no parent domain");
+        assert!(!acceptable("hub.org", "a.org"), "a parent that is a top-level domain");
+        let line = Line::new(|_| Ok((200, Some("evil.org"))));
+        let (relayed, relay) = relayed(&line, None);
+        relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+        assert_eq!(relay.named(), None);
+    }
+
+    #[test]
+    fn the_relay_is_kept_across_restarts_for_its_shared_host_only() {
+        let dir = std::env::temp_dir().join(format!("oy-relay-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("relay");
+        let relay = Relay::new(SHARED, Some(store.clone()));
+        relay.learn(&[("Oy-Relay".into(), " HUB-5.example.org ".into())]);
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), "hub.example.org hub-5.example.org\n");
+        assert_eq!(Relay::new(SHARED, Some(store.clone())).named().as_deref(), Some("hub-5.example.org"));
+        // Another hub's, even under the same domain (a test network beside the live one): not this one's.
+        assert_eq!(Relay::new("https://dev.example.org", Some(store.clone())).named(), None, "another hub's");
+        for bad in ["hub.example.org evil.org\n", "hub-5.example.org\n", "", "hub.example.org a.example.org x\n"] {
+            std::fs::write(&store, bad).unwrap();
+            assert_eq!(Relay::new(SHARED, Some(store.clone())).named(), None, "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

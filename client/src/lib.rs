@@ -33,6 +33,7 @@ mod outbox;
 mod prekeys;
 mod probe;
 mod receive;
+pub mod relay;
 pub mod sealed;
 pub mod security;
 pub mod shared;
