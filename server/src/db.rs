@@ -718,6 +718,10 @@ const RESERVED_KIND: &str = "ALTER TABLE name_reserved ADD COLUMN kind TEXT NOT 
 /// `name_reserved.kind`, once for the mesh by the first hub that knows it, through the leader.
 const INBOX_NODE: &str = "ALTER TABLE account_device ADD COLUMN inbox_node TEXT";
 
+/// When a service's state row was removed (`services::Tables::sweep`: the row goes a day later); none while it holds a
+/// value, or for a row removed by a node of before (the sweep gives it one). Added as `name_reserved.kind`.
+const STATE_GONE_AT: &str = "ALTER TABLE service_state ADD COLUMN gone_at INTEGER";
+
 /// Name rules written per transaction (`Db::add_name_rules`): an import of thousands is many small log entries.
 const RULES_PER_BATCH: usize = 200;
 
@@ -826,9 +830,11 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             }
             // Columns added since the tables were made, once for the mesh: another node may add one first (the
             // leader then refuses this one), so what counts is that it is here before the hub serves.
-            for (table, column, add) in
-                [("name_reserved", "kind", RESERVED_KIND), ("account_device", "inbox_node", INBOX_NODE)]
-            {
+            for (table, column, add) in [
+                ("name_reserved", "kind", RESERVED_KIND),
+                ("account_device", "inbox_node", INBOX_NODE),
+                ("service_state", "gone_at", STATE_GONE_AT),
+            ] {
                 let has = |db: &rusqlite::Connection| {
                     db.query_row(
                         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1, 'synchronized') WHERE name=?2)",
@@ -898,6 +904,21 @@ impl Db {
             [],
         )?;
         Ok(Db { murm: None, conn: Mutex::new(conn), add_devices: false, linking: Default::default() })
+    }
+
+    /// A single-node mesh in `dir` (its own leader), its synced tables made (unit tests).
+    #[cfg(test)]
+    pub(crate) fn test_mesh(dir: &std::path::Path) -> Self {
+        let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
+        let node = cfg["node"].as_table_mut().unwrap();
+        node.insert("id".into(), "hub-0".into());
+        node.insert("listen".into(), "127.0.0.1:0".into());
+        node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
+        let config = murmur::Config::from_parts(crate::murmur::TABLES, &toml::to_string(&cfg).unwrap()).unwrap();
+        let store = crate::murmur::Store::start(config, None, true).unwrap();
+        initialize(&store).unwrap();
+        let conn = store.read().unwrap();
+        Db { murm: Some(store), conn: Mutex::new(conn), add_devices: false, linking: Default::default() }
     }
 
     pub(crate) fn configured(config: &crate::config::Config) -> rusqlite::Result<Self> {

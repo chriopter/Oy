@@ -745,7 +745,7 @@ Every node runs its own instance of every service, as a separate linked device (
 ```
 oy (one process per node)
 ├─ hub        §4.1–4.4, and /v1/svc/NAME/hook/… for web calls
-├─ murmur     synced: service, service_instance, service_claim, service_state, service_timer, service_secret
+├─ murmur     synced: service, service_instance, service_claim, service_state(_floor), service_timer, service_secret
 └─ services   one child per enabled, pinned service; one local socket each
 ```
 
@@ -754,7 +754,8 @@ oy (one process per node)
 | `service` | name, app, args, enabled | `oy service add`, `args`, `enable`, `disable`, `remove` on any node |
 | `service_instance` | service, node, device number, link code, link until, seen at | each node's Oy, for its own instance |
 | `service_claim` | service, id, node, round, lease, until, done | Oy, for an instance (`/claim`) |
-| `service_state` | service, key, value, version | Oy, for an instance (`PUT /state`, a done write) |
+| `service_state` | service, key, value, version, removed at | Oy, for an instance (`PUT /state`, a done write); removed rows go after a day (the floor) |
+| `service_state_floor` | service, version | Oy, as removed state rows go |
 | `service_timer` | service, id, due, node, generation, data | Oy, for an instance (a done write) |
 | `service_secret` | service, name, value | `oy service secret set`, `rm` |
 - A service's name follows an app's (§4.4); `args` is a list of strings. No table holds a program, a path or a command.
@@ -815,7 +816,7 @@ Waits are at most 60 s; `503` (no leader) is asked again.
 - `until` is 30 s ahead; the holder renews while it works, every ≤ 10 s.
 - **Jobs.** The instance keeps each trigger until it is decided (the client core keeps handed-out messages until acknowledged, §3.2), and resumes them at start; asking `/claim` again gives its own round back (`200`, or `done` if it finished). It marks the claim done, then queues its answer (§3.2). A crash between the two loses that answer, never doubles it.
 - Clocks: Oy assumes its nodes' clocks within 2 s (NTP). Safety never rests on them; a fast clock takes over or fires early, a slow one late.
-- Claim rows go 1 day after `until`. State and timers: ≤ 100 000 keys, 64 MiB, 100 000 timers per service; a key or timer id ≤ 128 bytes, a value ≤ 4 KiB; ≤ 64 changes in one done write.
+- Claim rows go 1 day after `until`. A removed state key (`null`) keeps its row, its version and no value, so a write at an older version is refused; 1 day after its removal the row goes too (its key may name a user), as one write through the leader like any other, so every node drops it. Its version stays as the service's **floor**: the version of every key without a row (0 before any went), so a writer still holding a version it read before (the key's, or 0 of a key that was not there yet) is refused (`409`, `412`), at any node; a key written again starts after the floor. State and timers: ≤ 100 000 keys, 64 MiB, 100 000 timers per service; a key or timer id ≤ 128 bytes, a value ≤ 4 KiB; ≤ 64 changes in one done write.
 
 **Timers** (reminders, retries, polls). A job sets one in its done write, with an id of its choosing (setting the same id again replaces it) and data (≤ 4 KiB); each setting is a new occurrence with a random generation, so an occurrence never repeats, also after its id went. Its origin is the node that set it, so the message rule applies: it fires there once due, elsewhere 3 s later, at once anywhere when the setter's instance is not there. The row is synced: a timer outlives its node. `/timers/due` hands an instance the occurrences it may claim, with their claim ids; the occurrence's job ends it (`due: null`) or moves it (a new `due`), with its `generation`, in its done write; an occurrence set again or cancelled meanwhile is nobody's to fire: its claim is `409`, its done write `410`, and nothing of it is written.
 
