@@ -1774,6 +1774,9 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .area svg .line.acc { stroke: var(--amethyst-soft); } .area svg .dot.acc { fill: var(--amethyst-soft); }
 .area svg .line:is(.yos, .acc) { fill: none; stroke-width: 2; }
 .area svg text.scale.yos { fill: var(--ok); } .area svg text.scale.acc { fill: var(--amethyst-soft); }
+/* Over the card's own green (#t-yc .line, .dot): each series its colour. */
+#t-yc .area svg .line.acc { stroke: var(--amethyst-soft); } #t-yc .area svg .dot.acc { fill: var(--amethyst-soft); }
+#t-yc .area svg .line.yos { stroke: var(--ok); } #t-yc .area svg .dot.yos { fill: var(--ok); }
 #t-yc .sa-legend { margin-top: 6px; }
 #t-yc .sa-legend .l-main::before { background: var(--ok); height: 2px; }
 #t-yc .sa-legend .l-bar::before { background: var(--ok); opacity: .45; }
