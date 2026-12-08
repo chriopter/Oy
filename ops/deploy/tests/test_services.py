@@ -71,6 +71,15 @@ def test_one_standard_for_every_service_and_relative_paths(tmp_path, monkeypatch
     assert pins["process"]["script"]["argv"][3] == "{checkout}/{dir}/{name}.py" and pins["process"]["script"]["listen"]
     assert pins["process"]["main"]["env"] == {"YO_STATE": "{state}/account"}
     # Whatever the operator's strings hold, the pins file is TOML that reads back the same.
+    # The services' API host goes into hub.toml with the other service keys; a bad one is refused.
+    assert "service_api_host" not in config.service_keys(s.nodes[0], s.services)
+    s.services.api_host = "api.example.org"
+    s.services.check()
+    assert config.service_keys(s.nodes[0], s.services)["service_api_host"] == "api.example.org"
+    s.services.api_host = "API example"
+    with pytest.raises(SystemExit, match="api_host"):
+        s.services.check()
+    s.services.api_host = ""
     # Oy itself as every service's program, no release beside it (spec 4.5).
     s.services.processes["main"] = {"program": "{oy}", "argv": ["service-host", "{checkout}/{dir}"], "env": {}}
     s.services.check()

@@ -418,7 +418,10 @@ address from outside, at every node: `/v1/svc/NAME/hook/…`, and with `service_
 
 `[services.executor]` (a program of the services repository's releases, pinned by version and SHA-256) is what ran
 the services before Oy did; it stays for a rolling update: a node with it and a node with `{oy}` share accounts,
-claims and state. Without it a program is the node's own. With it oy-deploy downloads
+claims and state. The order: every node on an Oy with `{oy}` and its runner restarted (`systemctl restart
+oy-svc-runner`: the runner resolves `{oy}` itself, and a runner of before knows no `{oy}`); then node by node the pins to
+`{oy}`, the checkout as it was; only then a checkout whose definitions say `external` (the executor of before refuses
+the field). After an Oy update the services keep the oy they started with until the runner starts again. Without it a program is the node's own. With it oy-deploy downloads
 the release (`{version}` put in), refuses it unless its SHA-256 is the pinned one, uploads it, checks it again on the
 node, and installs it as `PATH.d/VERSION-SHA` (root's) with `PATH` a link switched to it in one rename (the one
 before is kept). The pins file names that file itself, not the link: another release is another start, and Oy

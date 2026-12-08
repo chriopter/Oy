@@ -10,6 +10,7 @@ description = "A service on an Oy mesh (spec 4.5): the account, the script, its 
 ab_glyph = "=0.2.32"
 base64 = { workspace = true }
 getrandom = { workspace = true }
+libc = "=0.2.191"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
 qrcode = { version = "=0.15.0", default-features = false }
 reqwest = { workspace = true, features = ["blocking"] }
