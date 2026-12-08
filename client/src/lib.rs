@@ -258,6 +258,12 @@ pub struct SessionInfo {
 /// Where the state goes after every operation. A failed save stops the operation before anything leaves (3.2).
 pub trait Store<C>: Send + Sync {
     fn save_state(&self, state: &State<C>, records: signal::Entries) -> std::result::Result<(), String>;
+
+    /// `save_state` with libsignal's records as the client holds them: a store that keeps what it wrote last writes
+    /// only those `records.changed()` names (`DbStore`), instead of a copy of them all each time.
+    fn save_records(&self, state: &State<C>, records: &signal::Records) -> std::result::Result<(), String> {
+        self.save_state(state, records.export())
+    }
 }
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -1042,7 +1048,7 @@ impl<C: AppContent> Client<C> {
     ) -> Result<(Client<C>, bool)> {
         let discarded = state.discard_profiles();
         if guest {
-            let records = Records::new(&entries, &state.account_secret, state.registration_id)?;
+            let records = Records::from_entries(entries, &state.account_secret, state.registration_id)?;
             let mut client = Client::with(transport, records, state);
             client.guest_events = Some(client.state.events.len());
             return Ok((client, discarded));
@@ -1051,7 +1057,7 @@ impl<C: AppContent> Client<C> {
         let handed = std::mem::take(&mut state.handed);
         let changed = discarded || !handed.is_empty();
         state.events.splice(0..0, handed);
-        let records = Records::new(&entries, &state.account_secret, state.registration_id)?;
+        let records = Records::from_entries(entries, &state.account_secret, state.registration_id)?;
         Ok((Client::with(transport, records, state), changed))
     }
 
@@ -1200,7 +1206,7 @@ impl<C: AppContent> Client<C> {
         if state.user_id != self.state.user_id || state.device_id != self.state.device_id {
             return Err(Error::State);
         }
-        self.records = Records::new(&entries, &state.account_secret, state.registration_id)?;
+        self.records = Records::from_entries(entries, &state.account_secret, state.registration_id)?;
         self.state = state;
         self.state.discard_profiles();
         // Left to the hub's repeat: the state taken in says whether they are seen.
@@ -1226,12 +1232,14 @@ impl<C: AppContent> Client<C> {
 
     /// Saves the sealed state to `store` after every operation from now on, and now.
     pub fn persist_to(&mut self, store: Arc<dyn Store<C>>, key: [u8; 32]) -> Result<()> {
+        self.records.all_changed();
         self.store = Some((store, key));
         self.persist()
     }
 
     /// Saves to `store` after every operation from now on, not now (opened from it, unchanged).
     pub fn keep_in(&mut self, store: Arc<dyn Store<C>>, key: [u8; 32]) {
+        self.records.all_changed();
         self.store = Some((store, key));
     }
 
@@ -1419,7 +1427,8 @@ impl<C: AppContent> Client<C> {
     fn persist(&self) -> Result<()> {
         if let Some((store, _)) = &self.store {
             let started = std::time::Instant::now();
-            store.save_state(&self.state, self.records.export()).map_err(Error::Save)?;
+            store.save_records(&self.state, &self.records).map_err(Error::Save)?;
+            self.records.saved();
             if timing::on() {
                 timing::note(&format!("persist {:?}", started.elapsed()));
             }

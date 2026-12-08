@@ -5,10 +5,36 @@ use crate::{error::Error, signal::Entries, state::State};
 use rusqlite::{params, Connection};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroize;
 
 type Object = Map<String, Value>;
-/// (kind, owner, entry) → the row's plain value.
+/// (kind, owner, entry) → the row's plain value; as held between steps (`statedb::Snapshot`), its SHA-256 only
+/// (`digest`): the client holds the state and the records itself, and a large account's are not to be held twice.
 pub(super) type Rows = BTreeMap<(String, String, String), Vec<u8>>;
+
+/// libsignal's records for a write: as entries (`Store::save_state`, every one compared), or as the client holds them
+/// (`Store::save_records`, only those changed since its last save, when the rows held are the database's).
+pub(super) enum Signal<'a> {
+    Entries(&'a Entries),
+    Held(&'a crate::signal::Records),
+}
+
+/// What the rows held between steps keep of a value.
+fn digest(value: &[u8]) -> Vec<u8> {
+    oyip::sha256(value).to_vec()
+}
+
+/// The rows as held between steps: each its digest (libsignal's records are, from `load`).
+fn held(mut rows: Rows) -> Rows {
+    for ((kind, owner, _), value) in rows.iter_mut() {
+        if !(kind == SIGNAL && owner.is_empty()) {
+            let held = digest(value);
+            value.zeroize();
+            *value = held;
+        }
+    }
+    rows
+}
 
 #[derive(Clone, Copy)]
 enum Shape {
@@ -106,15 +132,21 @@ fn split(rows: &mut Rows, kind: &str, owner: &str, fields: &mut Object, parts: &
     }
 }
 
+/// The rows of libsignal's records as the rows held have them (their digests), and the Kyber replays (tests).
+#[cfg(test)]
 fn signal_rows(rows: &mut Rows, records: &Entries) {
     for (key, value) in records {
         if key == "seen" {
-            for (index, replay) in value.chunks(REPLAY_LEN).enumerate() {
-                put(rows, REPLAYS, "", &ordinal(index), replay.to_vec());
-            }
+            replay_rows(rows, value);
         } else {
-            put(rows, SIGNAL, "", key, value.clone());
+            put(rows, SIGNAL, "", key, digest(value));
         }
+    }
+}
+
+fn replay_rows(rows: &mut Rows, replays: &[u8]) {
+    for (index, replay) in replays.chunks(REPLAY_LEN).enumerate() {
+        put(rows, REPLAYS, "", &ordinal(index), replay.to_vec());
     }
 }
 
@@ -137,51 +169,48 @@ fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
     rows
 }
 
-/// Whether two values are the same bytes, compared eight at a time. `==` on byte slices calls the C library's
-/// `memcmp`, which musl (the static builds the bots run) does a byte at a time, and a save compares megabytes of
-/// unchanged records: a fifth of a bot's processor went there.
-fn same(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let ((words_a, rest_a), (words_b, rest_b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
-    let differ = words_a
-        .iter()
-        .zip(words_b)
-        .fold(0, |differ, (x, y)| differ | (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)));
-    differ == 0 && rest_a.iter().zip(rest_b).all(|(x, y)| x == y)
+fn signal_row(name: &str) -> Key {
+    (SIGNAL.to_owned(), String::new(), name.to_owned())
 }
 
-/// libsignal's records against their rows, side by side (both in key order): the rows of records gone, and the
-/// records new or changed as rows. Unchanged ones, nearly all, are neither copied nor kept twice.
-fn signal_changes(rows: &Rows, records: &Entries) -> (Vec<Key>, Vec<(Key, Vec<u8>)>) {
-    let first = (SIGNAL.to_owned(), String::new(), String::new());
-    let mut held =
-        rows.range(first..).take_while(|((kind, owner, _), _)| kind == SIGNAL && owner.is_empty()).peekable();
-    let mut now = records.iter().filter(|(name, _)| *name != "seen").peekable();
-    let (mut gone, mut changed) = (Vec::new(), Vec::new());
-    let row = |name: &str| (SIGNAL.to_owned(), String::new(), name.to_owned());
-    loop {
-        match (held.peek(), now.peek()) {
-            (None, None) => break,
-            (Some(((_, _, was), _)), Some((is, _))) if was == *is => {
-                let ((_, value_was), (name, value)) = (held.next().expect("peeked"), now.next().expect("peeked"));
-                if !same(value_was, value) {
-                    changed.push((row(name), value.clone()));
+/// The names of the records the rows hold.
+fn signal_names(rows: &Rows) -> Vec<String> {
+    under(rows, SIGNAL, "").map(|(name, _)| name.to_owned()).collect()
+}
+
+/// libsignal's records written where they differ from the rows: every one (`all`), or only those named changed.
+fn write_signal(writer: &mut Writer<'_>, rows: &mut Rows, records: &Signal, all: bool) -> crate::Result<()> {
+    let changed = match records {
+        Signal::Held(held) if !all => held.changed(),
+        _ => None,
+    };
+    match (records, changed) {
+        (Signal::Held(held), Some(names)) => {
+            for name in names {
+                match held.get(&name) {
+                    Some(value) => writer.put_record(rows, &name, value)?,
+                    None => writer.remove(rows, &signal_row(&name))?,
                 }
             }
-            (Some(((_, _, was), _)), Some((is, _))) if was.as_str() > is.as_str() => {
-                let (name, value) = now.next().expect("peeked");
-                changed.push((row(name), value.clone()));
+        }
+        (Signal::Held(held), None) => {
+            for name in signal_names(rows).into_iter().filter(|name| held.get(name).is_none()) {
+                writer.remove(rows, &signal_row(&name))?;
             }
-            (None, Some(_)) => {
-                let (name, value) = now.next().expect("peeked");
-                changed.push((row(name), value.clone()));
+            for (name, value) in held.each() {
+                writer.put_record(rows, &name, value)?;
             }
-            _ => gone.push(held.next().expect("peeked").0.clone()),
+        }
+        (Signal::Entries(entries), _) => {
+            for name in signal_names(rows).into_iter().filter(|name| !entries.contains_key(name)) {
+                writer.remove(rows, &signal_row(&name))?;
+            }
+            for (name, value) in entries.iter().filter(|(name, _)| *name != "seen") {
+                writer.put_record(rows, name, value)?;
+            }
         }
     }
-    (gone, changed)
+    Ok(())
 }
 
 /// The rows of `kind` under `owner`, in key order.
@@ -233,8 +262,8 @@ fn sql(error: rusqlite::Error) -> Error {
     super::cipher::sqlite_error(error)
 }
 
-/// Every row opened.
-fn load(db: &Connection, key: &[u8; 32]) -> crate::Result<Rows> {
+/// Every row opened, libsignal's records as their digests; the records themselves into `records` (else let go).
+fn load(db: &Connection, key: &[u8; 32], mut records: Option<&mut Entries>) -> crate::Result<Rows> {
     #[cfg(test)]
     LOADS.with(|loads| loads.set(loads.get() + 1));
     let mut stmt = db.prepare_cached("SELECT kind, owner, entry, value FROM rows").map_err(sql)?;
@@ -244,7 +273,15 @@ fn load(db: &Connection, key: &[u8; 32]) -> crate::Result<Rows> {
         let (kind, owner, entry): (String, String, String) =
             (row.get(0).map_err(sql)?, row.get(1).map_err(sql)?, row.get(2).map_err(sql)?);
         let sealed: Vec<u8> = row.get(3).map_err(sql)?;
-        let value = super::cipher::unseal(key, aad(&kind, &owner, &entry), &sealed)?;
+        let mut value = super::cipher::unseal(key, aad(&kind, &owner, &entry), &sealed)?;
+        if kind == SIGNAL && owner.is_empty() {
+            let held = digest(&value);
+            match records.as_deref_mut() {
+                Some(records) => drop(records.insert(entry.clone(), value)),
+                None => value.zeroize(),
+            }
+            value = held;
+        }
         rows.insert((kind, owner, entry), value);
     }
     Ok(rows)
@@ -302,19 +339,32 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn put(&mut self, rows: &mut Rows, row: Key, mut value: Vec<u8>) -> crate::Result<()> {
-        match rows.get_mut(&row) {
-            Some(was) if same(was, &value) => zeroize::Zeroize::zeroize(&mut value),
-            was => {
-                let sealed = super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), &value)?;
-                self.upsert.execute(params![row.0, row.1, row.2, sealed]).map_err(sql)?;
-                match was {
-                    Some(was) => zeroize::Zeroize::zeroize(&mut std::mem::replace(was, value)),
-                    None => drop(rows.insert(row, value)),
-                }
-            }
+    /// A libsignal record, written if the rows have it otherwise; the rows hold its digest.
+    fn put_record(&mut self, rows: &mut Rows, name: &str, value: &[u8]) -> crate::Result<()> {
+        let row = signal_row(name);
+        let held = digest(value);
+        if rows.get(&row).is_some_and(|was| *was == held) {
+            return Ok(());
         }
+        let sealed = super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), value)?;
+        self.upsert.execute(params![row.0, row.1, row.2, sealed]).map_err(sql)?;
+        rows.insert(row, held);
         Ok(())
+    }
+
+    /// A row, written if the rows held have it otherwise; they hold its digest.
+    fn put(&mut self, rows: &mut Rows, row: Key, mut value: Vec<u8>) -> crate::Result<()> {
+        let held = digest(&value);
+        let result = match rows.get(&row) {
+            Some(was) if *was == held => Ok(()),
+            _ => super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), &value).and_then(|sealed| {
+                self.upsert.execute(params![row.0, row.1, row.2, sealed]).map_err(sql)?;
+                rows.insert(row, held);
+                Ok(())
+            }),
+        };
+        value.zeroize();
+        result
     }
 
     /// `fresh` in place of the rows `old` (the keys of those it replaces).
@@ -372,13 +422,13 @@ pub(super) fn write<C: AppContent>(
     db: &Connection,
     key: &[u8; 32],
     state: &State<C>,
-    records: &Entries,
+    records: &Signal,
     (rows, written): (&mut Rows, &mut Written),
     known: bool,
 ) -> crate::Result<()> {
     if !known {
         rows.values_mut().for_each(zeroize::Zeroize::zeroize);
-        *rows = load(db, key)?;
+        *rows = held(load(db, key, None)?);
         written.clear();
     }
     let mut writer = Writer {
@@ -388,18 +438,14 @@ pub(super) fn write<C: AppContent>(
             .prepare_cached("INSERT OR REPLACE INTO rows (kind, owner, entry, value) VALUES (?1, ?2, ?3, ?4)")
             .map_err(sql)?,
     };
-    // libsignal's records, those that changed.
-    let (gone, changed) = signal_changes(rows, records);
-    for row in &gone {
-        writer.remove(rows, row)?;
-    }
-    for (row, value) in changed {
-        writer.put(rows, row, value)?;
-    }
+    // libsignal's records, those that changed (all compared when the rows were read again).
+    write_signal(&mut writer, rows, records, !known)?;
     // Everything else but the contacts, encoded whole (the Kyber replays with it).
     let mut rest = crate::state::without_contacts(|| encode_state(state));
-    let replays = records.iter().filter(|(name, _)| *name == "seen");
-    signal_rows(&mut rest, &replays.map(|(name, value)| (name.clone(), value.clone())).collect());
+    match records {
+        Signal::Entries(entries) => replay_rows(&mut rest, entries.get("seen").map_or(&[], Vec::as_slice)),
+        Signal::Held(held) => replay_rows(&mut rest, &held.replays()),
+    }
     let old = rest_keys(rows).filter(|row| !rest.contains_key(*row)).cloned().collect();
     writer.replace(rows, rest, old)?;
     // The contacts gone, and their rows.
@@ -433,14 +479,17 @@ pub(super) fn write<C: AppContent>(
 
 /// The state and libsignal's records, with the rows they came from.
 pub(super) fn read<C: AppContent>(db: &Connection, key: &[u8; 32]) -> crate::Result<(State<C>, Entries, Rows)> {
-    let rows = load(db, key)?;
-    let (_, root) = under(&rows, ROOT, "").next().ok_or(Error::State)?;
-    let mut root: Object = parse(root)?;
-    join(&rows, "", "", &mut root, STATE)?;
-    let state = serde_json::from_value(Value::Object(root)).map_err(|_| Error::State)?;
-    let mut records: Entries = under(&rows, SIGNAL, "").map(|(k, v)| (k.to_owned(), v.to_vec())).collect();
+    let mut records = Entries::new();
+    let rows = load(db, key, Some(&mut records)).inspect_err(|_| records.values_mut().for_each(Zeroize::zeroize))?;
+    let state = (|| {
+        let (_, root) = under(&rows, ROOT, "").next().ok_or(Error::State)?;
+        let mut root: Object = parse(root)?;
+        join(&rows, "", "", &mut root, STATE)?;
+        serde_json::from_value(Value::Object(root)).map_err(|_| Error::State)
+    })();
+    let state = state.inspect_err(|_| records.values_mut().for_each(Zeroize::zeroize))?;
     records.insert("seen".into(), under(&rows, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
-    Ok((state, records, rows))
+    Ok((state, records, held(rows)))
 }
 
 pub(super) fn clear(db: &Connection) -> rusqlite::Result<()> {
@@ -488,6 +537,10 @@ mod tests {
         let records = Entries::from([("session".into(), vec![8]), ("seen".into(), Vec::new())]);
         let key = [0; 32];
         let mut rows = encode(&state, &records);
+        // In the database the records themselves, not the digests the rows held keep.
+        for (name, value) in records.iter().filter(|(name, _)| *name != "seen") {
+            rows.insert(signal_row(name), value.clone());
+        }
         for ((kind, owner, entry), value) in &mut rows {
             let mut fields: Value = serde_json::from_slice(value).unwrap_or(Value::Null);
             match kind.as_str() {
@@ -574,7 +627,7 @@ mod tests {
 
     /// The rows in the database, opened.
     fn stored(db: &Connection) -> Rows {
-        load(db, &KEY).unwrap()
+        load(db, &KEY, None).unwrap()
     }
 
     /// A small deterministic random sequence (xorshift).
@@ -585,20 +638,6 @@ mod tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             (self.0 % n as u64) as usize
-        }
-    }
-
-    #[test]
-    fn same_is_byte_equality() {
-        let a: Vec<u8> = (0..100u8).collect();
-        for len in [0, 1, 7, 8, 9, 64, 100] {
-            assert!(same(&a[..len], &a[..len]));
-            assert!(!same(&a[..len], &a[..len.saturating_sub(1)]) || len == 0);
-            for at in 0..len {
-                let mut b = a[..len].to_vec();
-                b[at] ^= 1;
-                assert!(!same(&a[..len], &b), "{len} {at}");
-            }
         }
     }
 
@@ -621,7 +660,7 @@ mod tests {
         let db = db();
         let (mut state, mut records) = bot(40);
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
         for round in 0..400u32 {
             let users: Vec<String> = state.contacts.keys().cloned().collect();
@@ -654,14 +693,57 @@ mod tests {
             if !known {
                 held.1.clear();
             }
-            write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), known).unwrap();
+            write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), known).unwrap();
             let everything = encode(&state, &records);
-            assert_eq!(held.0, everything, "round {round}: rows held");
+            assert_eq!(held.0, super::held(everything.clone()), "round {round}: rows held");
             assert_eq!(stored(&db), everything, "round {round}: rows stored");
         }
         let (read_back, read_records, _) = read::<C>(&db, &KEY).unwrap();
         assert_eq!(read_back.contacts, state.contacts);
         assert_eq!(read_records, records);
+    }
+
+    /// libsignal's records as the client holds them: a save that writes only those changed since the last one leaves
+    /// the rows a save of every entry leaves, whatever changes (put, removed, put back by a rollback), after a read
+    /// (the rows read back) and with every record compared again; the rows held keep no record's bytes.
+    #[test]
+    fn a_save_of_the_records_changed_writes_what_a_save_of_all_writes() {
+        let db = db();
+        let (state, entries) = bot(40);
+        let names: Vec<String> = entries.keys().filter(|name| *name != "seen").cloned().collect();
+        let mut records = crate::signal::Records::from_entries(entries, &[5; 32], 1).unwrap();
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &Signal::Held(&records), (&mut held.0, &mut held.1), false).unwrap();
+        records.saved();
+        let mut dice = Dice(0x2545_F491_4F6C_DD1D);
+        for round in 0..400u32 {
+            let name = match dice.roll(4) {
+                0 => format!("s/{:032x}.2", dice.roll(60)),
+                _ => names[dice.roll(names.len())].clone(),
+            };
+            match dice.roll(6) {
+                0 => records.set(&name, None),
+                1 => {
+                    records.begin();
+                    records.set(&name, Some(round.to_be_bytes().to_vec()));
+                    records.rollback();
+                }
+                2 => records.all_changed(),
+                _ => records.set(&name, Some(vec![round as u8; 1 + dice.roll(3000)])),
+            }
+            let known = dice.roll(10) != 0;
+            if !known {
+                held.1.clear();
+            }
+            write(&db, &KEY, &state, &Signal::Held(&records), (&mut held.0, &mut held.1), known).unwrap();
+            records.saved();
+            let everything = encode(&state, &records.export());
+            assert_eq!(held.0, super::held(everything.clone()), "round {round}: rows held");
+            assert_eq!(stored(&db), everything, "round {round}: rows stored");
+            assert!(held.0.values().all(|value| value.len() == 32), "round {round}: digests only");
+        }
+        let (_, read_records, _) = read::<C>(&db, &KEY).unwrap();
+        assert_eq!(read_records, records.export());
     }
 
     /// A save after one contact changed writes that contact's rows, and none of the others'.
@@ -670,11 +752,11 @@ mod tests {
         let db = db();
         let (mut state, records) = bot(200);
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
         let user = state.contacts.keys().nth(17).unwrap().clone();
         state.contacts.get_mut(&user).unwrap().sent.push_back(vec![7; 150]);
         let before = db.total_changes();
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), true).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true).unwrap();
         // The contact's new `sent` row.
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(stored(&db), encode(&state, &records));
@@ -693,7 +775,7 @@ mod tests {
         state.unread_at.insert(t2.clone(), Unread { older: 0, at: vec![150] });
 
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
         let stored_rows = stored(&db);
         assert_eq!(stored_rows, encode(&state, &records));
         assert!(stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t1.clone())));
@@ -707,7 +789,7 @@ mod tests {
         // Changing one thread writes only that thread's row.
         state.unread_at.get_mut(&t1).unwrap().at.push(300);
         let before = db.total_changes();
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), true).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true).unwrap();
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(stored(&db), encode(&state, &records));
         let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
@@ -716,7 +798,7 @@ mod tests {
         // Removing a thread deletes only its row.
         state.unread_at.remove(&t1);
         let before = db.total_changes();
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), true).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true).unwrap();
         assert_eq!(db.total_changes() - before, 1);
         let stored_rows = stored(&db);
         assert_eq!(stored_rows, encode(&state, &records));
@@ -734,7 +816,7 @@ mod tests {
         let db = db();
         let (mut state, mut records) = bot(1800);
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &records, (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
         let users: Vec<String> = state.contacts.keys().cloned().collect();
         let rounds = 20;
         let start = std::time::Instant::now();
@@ -743,7 +825,7 @@ mod tests {
             state.contacts.get_mut(user).unwrap().sent.push_back(vec![round as u8; 150]);
             records.insert(format!("s/{user}.1"), vec![round as u8; 2200]);
             let exported = records.clone(); // `Records::export` copies every entry
-            write(&db, &KEY, &state, &exported, (&mut held.0, &mut held.1), true).unwrap();
+            write(&db, &KEY, &state, &Signal::Entries(&exported), (&mut held.0, &mut held.1), true).unwrap();
         }
         let each = start.elapsed() / rounds as u32;
         println!("one save of a bot (1 800 contacts, {} rows): {each:?}", held.0.len());
@@ -771,7 +853,15 @@ mod tests {
         }
         let (read_back, _, baseline) = read::<C>(&db, &KEY).unwrap();
         assert_eq!((&read_back.seen, &read_back.received), (&state.seen, &state.received));
-        write(&db, &KEY, &read_back, &Entries::new(), (&mut baseline.clone(), &mut Written::new()), true).unwrap();
+        write(
+            &db,
+            &KEY,
+            &read_back,
+            &Signal::Entries(&Entries::new()),
+            (&mut baseline.clone(), &mut Written::new()),
+            true,
+        )
+        .unwrap();
         let count = |kind: &str| -> i64 {
             db.query_row("SELECT count(*) FROM rows WHERE kind = ?1", [kind], |row| row.get(0)).unwrap()
         };

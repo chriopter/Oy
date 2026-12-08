@@ -208,7 +208,7 @@ impl StateDb {
         &self,
         known: Option<&str>,
         state: &crate::state::State<C>,
-        records: &crate::signal::Entries,
+        records: tables::Signal<'_>,
         held: Option<&dyn Fn() -> bool>,
     ) -> Result<String> {
         self.on_cipher(|cipher, conn, guarded| {
@@ -229,7 +229,7 @@ impl StateDb {
                 rows: tables::Rows::new(),
                 written: tables::Written::new(),
             });
-            tables::write(&tx, &cipher.key, state, records, (&mut snapshot.rows, &mut snapshot.written), known)?;
+            tables::write(&tx, &cipher.key, state, &records, (&mut snapshot.rows, &mut snapshot.written), known)?;
             let word = new_word();
             cipher::Cipher::set_word(&tx, Some(&word))?;
             if held.is_some_and(|held| !held()) {
@@ -271,7 +271,8 @@ pub(crate) fn round_trip<C: AppContent>(
     let mut conn = Connection::open_in_memory().map_err(cipher::sqlite_error)?;
     conn.execute_batch(include_str!("statedb/schema.sql")).map_err(cipher::sqlite_error)?;
     let tx = conn.transaction().map_err(cipher::sqlite_error)?;
-    tables::write(&tx, &[0; 32], state, records, (&mut tables::Rows::new(), &mut tables::Written::new()), false)?;
+    let records = tables::Signal::Entries(records);
+    tables::write(&tx, &[0; 32], state, &records, (&mut tables::Rows::new(), &mut tables::Written::new()), false)?;
     tables::read(&tx, &[0; 32]).map(|(state, records, _)| (state, records))
 }
 
@@ -334,7 +335,19 @@ impl<C: AppContent> Store<C> for DbStore {
     ) -> std::result::Result<(), String> {
         self.save_with(|known| {
             let held = self.held.as_deref().map(|held| held as &dyn Fn() -> bool);
-            self.db.write_tables(known, state, &records, held)
+            self.db.write_tables(known, state, tables::Signal::Entries(&records), held)
+        })
+    }
+
+    /// Only the records changed since the client's last save are written (and compared): none is copied.
+    fn save_records(
+        &self,
+        state: &crate::state::State<C>,
+        records: &crate::signal::Records,
+    ) -> std::result::Result<(), String> {
+        self.save_with(|known| {
+            let held = self.held.as_deref().map(|held| held as &dyn Fn() -> bool);
+            self.db.write_tables(known, state, tables::Signal::Held(records), held)
         })
     }
 }
@@ -395,7 +408,7 @@ mod tests {
     }
 
     fn write(db: &StateDb, known: Option<&str>, state: &crate::state::State<C>) -> Result<String> {
-        db.write_tables(known, state, &Default::default(), None)
+        db.write_tables(known, state, tables::Signal::Entries(&Default::default()), None)
     }
 
     fn read(db: &StateDb) -> (String, crate::state::State<C>) {
@@ -500,10 +513,11 @@ mod tests {
         let first = write(&db, None, &state).unwrap();
         state.next_seq += 1;
         write(&db, Some(&first), &state).unwrap();
-        let ended = db.write_tables(Some(&first), &state, &Default::default(), Some(&|| false));
+        let ended =
+            db.write_tables(Some(&first), &state, tables::Signal::Entries(&Default::default()), Some(&|| false));
         assert!(matches!(ended, Err(Error::Save(kind)) if kind == TURN_ENDED));
         assert!(kinds.lock().unwrap().is_empty());
-        let stale = db.write_tables(Some(&first), &state, &Default::default(), Some(&|| true));
+        let stale = db.write_tables(Some(&first), &state, tables::Signal::Entries(&Default::default()), Some(&|| true));
         assert!(matches!(stale, Err(Error::Save(kind)) if kind == STALE));
         assert_eq!(*kinds.lock().unwrap(), ["Stale"]);
     }
