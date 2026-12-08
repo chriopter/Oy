@@ -782,6 +782,7 @@ impl<C: AppContent> Client<C> {
             }
             return Ok(());
         }
+        self.take_trail(user)?;
         let Some(contact) = self.state.contacts.get(user) else { return Ok(()) };
         let intended = contact.sent_devices.get(&sent_at).is_none_or(|keys| keys.contains(&device));
         let kept = contact

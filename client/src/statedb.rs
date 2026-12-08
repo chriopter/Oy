@@ -53,6 +53,9 @@ pub struct StateDb {
     /// with them instead of reading every row back (each word is one state's). With the number of clears: a read or
     /// write begun before a clear never puts its rows back.
     snapshot: Mutex<(Option<Snapshot>, u64)>,
+    /// The kinds of the contacts' own rows the database had when read on demand (`load_backed`): what a write there
+    /// deletes of a contact it rewrites.
+    contact_kinds: Mutex<Vec<String>>,
 }
 
 struct Snapshot {
@@ -60,6 +63,8 @@ struct Snapshot {
     rows: tables::Rows,
     /// The contacts the rows were written from (none after a read: the next write compares each once).
     written: tables::Written,
+    /// Without the records read on demand (`load_backed`): a write of every record reads them all first.
+    lazy: bool,
 }
 
 impl Drop for Snapshot {
@@ -96,7 +101,14 @@ impl StateDb {
     pub fn open_fresh(path: impl Into<PathBuf>, key: [u8; 32], report: Report) -> Result<Self> {
         let path = path.into();
         let cipher = cipher::Cipher::open_fresh(&path, key, report)?;
-        Ok(Self { path, cipher, access: Mutex::new(None), kept: Mutex::new(None), snapshot: Mutex::new((None, 0)) })
+        Ok(Self {
+            path,
+            cipher,
+            access: Mutex::new(None),
+            kept: Mutex::new(None),
+            snapshot: Mutex::new((None, 0)),
+            contact_kinds: Mutex::new(Vec::new()),
+        })
     }
 
     /// Every later access runs within `access` (none: unguarded, a process that is never suspended).
@@ -155,6 +167,23 @@ impl StateDb {
     }
 
     pub fn load<C: AppContent>(&self, known: Option<&str>, key: &[u8; 32]) -> Result<Loaded<C>> {
+        self.load_with(known, key, false)
+    }
+
+    /// `load` without the sessions and identities: the records' `backing` reads them one at a time when needed
+    /// (`signal::Records::backed`). Only for a database this process alone writes (the CLI's, locked by its
+    /// directory): a large account's sessions are most of its state, and none is held in memory unless used.
+    pub fn load_backed<C: AppContent>(
+        self: &Arc<Self>,
+        key: &[u8; 32],
+    ) -> Result<(Loaded<C>, Arc<dyn crate::signal::Backing>)> {
+        if self.access.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            return Err(Error::Internal("records on demand need a database this process alone writes"));
+        }
+        Ok((self.load_with(None, key, true)?, Arc::new(Backed(self.clone()))))
+    }
+
+    fn load_with<C: AppContent>(&self, known: Option<&str>, key: &[u8; 32], lazy: bool) -> Result<Loaded<C>> {
         self.on_cipher(|cipher, conn, _| {
             if key != &*cipher.key {
                 return Err(Error::State);
@@ -164,9 +193,17 @@ impl StateDb {
             Ok(match cipher::Cipher::word(&tx)? {
                 None => Loaded::Gone,
                 Some(word) if Some(word.as_str()) == known => Loaded::Same,
+                // Nothing held: each write compares with the database or writes what is noted changed.
+                Some(word) if lazy => {
+                    let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
+                    self.forget();
+                    *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
+                    Loaded::Newer { word, state: Box::new(state), records }
+                }
                 Some(word) => {
-                    let (state, records, rows) = tables::read(&tx, &cipher.key)?;
-                    self.keep(clears, Snapshot { word: word.clone(), rows, written: tables::Written::new() });
+                    let (state, records, rows) = tables::read(&tx, &cipher.key, false)?;
+                    let written = tables::Written::new();
+                    self.keep(clears, Snapshot { word: word.clone(), rows, written, lazy });
                     Loaded::Newer { word, state: Box::new(state), records }
                 }
             })
@@ -221,15 +258,37 @@ impl StateDb {
             if cipher::Cipher::word(&tx)?.as_deref() != known {
                 return Err(Error::Save(STALE.into()));
             }
-            // The rows of the state replaced, if they are the ones known here (checked against the word above).
-            let baseline = self.snapshot().0.take().filter(|s| Some(s.word.as_str()) == known);
+            // The rows of the state replaced, if they are the ones known here (checked against the word above), and
+            // hold the records this write compares (none read on demand: a write of all of them reads them first).
+            let id = self as *const StateDb as usize;
+            if let tables::Signal::Held(on_demand) = &records {
+                if on_demand.backing() == Some(id) {
+                    self.forget();
+                    let kinds = self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    tables::write_lazy(&tx, &cipher.key, state, on_demand, id, &kinds)?;
+                    let word = new_word();
+                    cipher::Cipher::set_word(&tx, Some(&word))?;
+                    if held.is_some_and(|held| !held()) {
+                        return Err(Error::Save(TURN_ENDED.into()));
+                    }
+                    tx.commit().map_err(cipher::sqlite_error)?;
+                    if guarded {
+                        checkpoint(conn);
+                    }
+                    return Ok(word);
+                }
+            }
+            let lazy = false;
+            let baseline = self.snapshot().0.take().filter(|s| Some(s.word.as_str()) == known && (lazy || !s.lazy));
             let known = baseline.is_some();
             let mut snapshot = baseline.unwrap_or_else(|| Snapshot {
                 word: String::new(),
                 rows: tables::Rows::new(),
                 written: tables::Written::new(),
+                lazy,
             });
-            tables::write(&tx, &cipher.key, state, &records, (&mut snapshot.rows, &mut snapshot.written), known)?;
+            snapshot.lazy = lazy;
+            tables::write(&tx, &cipher.key, state, &records, (&mut snapshot.rows, &mut snapshot.written), known, id)?;
             let word = new_word();
             cipher::Cipher::set_word(&tx, Some(&word))?;
             if held.is_some_and(|held| !held()) {
@@ -272,8 +331,25 @@ pub(crate) fn round_trip<C: AppContent>(
     conn.execute_batch(include_str!("statedb/schema.sql")).map_err(cipher::sqlite_error)?;
     let tx = conn.transaction().map_err(cipher::sqlite_error)?;
     let records = tables::Signal::Entries(records);
-    tables::write(&tx, &[0; 32], state, &records, (&mut tables::Rows::new(), &mut tables::Written::new()), false)?;
-    tables::read(&tx, &[0; 32]).map(|(state, records, _)| (state, records))
+    tables::write(&tx, &[0; 32], state, &records, (&mut tables::Rows::new(), &mut tables::Written::new()), false, 0)?;
+    tables::read(&tx, &[0; 32], false).map(|(state, records, _)| (state, records))
+}
+
+/// The database as the records' backing: a session or identity read when used (`StateDb::load_backed`).
+struct Backed(Arc<StateDb>);
+
+impl crate::signal::Backing for Backed {
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        self.0.on_cipher(|cipher, conn, _| tables::read_record(conn, &cipher.key, name))
+    }
+
+    fn all(&self, prefix: &str) -> Result<crate::signal::Entries> {
+        self.0.on_cipher(|cipher, conn, _| tables::read_records(conn, &cipher.key, prefix))
+    }
+
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
 }
 
 /// A client's `Store` on a `StateDb`: a save replaces the state this client read or wrote last in one transaction,
@@ -349,6 +425,10 @@ impl<C: AppContent> Store<C> for DbStore {
             let held = self.held.as_deref().map(|held| held as &dyn Fn() -> bool);
             self.db.write_tables(known, state, tables::Signal::Held(records), held)
         })
+    }
+
+    fn trail(&self, user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {
+        self.db.on_cipher(|cipher, conn, _| tables::read_trail(conn, &cipher.key, user)).map_err(|e| e.to_string())
     }
 }
 
@@ -569,9 +649,9 @@ mod tests {
         let mut reader = db.cipher.connect(&db.path, false).unwrap();
         let tx = reader.transaction().unwrap();
         let word = cipher::Cipher::word(&tx).unwrap().unwrap();
-        let (_, _, rows) = tables::read::<C>(&tx, &db.cipher.key).unwrap();
+        let (_, _, rows) = tables::read::<C>(&tx, &db.cipher.key, false).unwrap();
         db.clear().unwrap();
-        db.keep(clears, Snapshot { word, rows, written: tables::Written::new() });
+        db.keep(clears, Snapshot { word, rows, written: tables::Written::new(), lazy: false });
         drop(tx);
         assert!(!held(&db), "the reader's rows are not kept");
         // A failed clear (another process writing) forgets them as well.
@@ -676,5 +756,341 @@ mod tests {
         cipher::report_failure(&report, &cipher::sqlite_error(failure(rusqlite::ffi::SQLITE_IOERR_SHMMAP)));
         cipher::report_failure(&report, &Error::Save("something else".into()));
         assert_eq!(*reported.lock().unwrap(), ["Io/5386", "Write"]);
+    }
+
+    /// Records read on demand (`load_backed`): whatever changes (put, removed, put back by a rollback, a failed save
+    /// in between), the database ends as a save of every record would leave it, and the records read back are the
+    /// ones the client has; nothing of the sessions is held after a save.
+    #[test]
+    fn records_on_demand_save_what_changed_and_read_what_was_saved() {
+        let dir = Dir::new("backed");
+        let path = dir.0.join("state.sqlite");
+        let db = Arc::new(open(&path));
+        let state = initial();
+        let mut mirror = crate::signal::Entries::new();
+        for i in 0..50u32 {
+            mirror.insert(format!("s/{i:032x}.1"), vec![i as u8; 300]);
+            mirror.insert(format!("i/{i:032x}"), vec![1; 33]);
+        }
+        mirror.insert("sp/1".into(), vec![9; 40]);
+        mirror.insert("seen".into(), Vec::new());
+        DbStore::new(db.clone(), None, None).save_state(&state, mirror.clone()).unwrap();
+        let (Loaded::Newer { word, state, records: entries }, backing) = db.load_backed::<C>(&KEY).unwrap() else {
+            panic!("a state")
+        };
+        assert!(entries.keys().all(|name| !tables::lazy_name(name)), "no session read: {:?}", entries.keys());
+        let mut records = crate::signal::Records::backed(backing, entries, &[5; 32], 1).unwrap();
+        let store = DbStore::new(db.clone(), Some(word), None);
+        let mut dice = 0x9E37_79B9_7F4A_7C15u64;
+        let mut roll = |n: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice % n) as usize
+        };
+        for round in 0..300u32 {
+            let name = match roll(5) {
+                0 => format!("i/{:032x}", roll(60)),
+                1 => format!("sp/{}", 1 + roll(3)),
+                _ => format!("s/{:032x}.{}", roll(60), 1 + roll(2)),
+            };
+            match roll(6) {
+                0 => {
+                    records.set(&name, None);
+                    mirror.remove(&name);
+                }
+                1 => {
+                    records.begin();
+                    records.set(&name, Some(round.to_be_bytes().to_vec()));
+                    records.rollback();
+                }
+                2 => {
+                    // An operation that stands, inside one rolled back: both undone.
+                    records.begin();
+                    records.set(&name, Some(vec![1]));
+                    records.begin();
+                    records.set(&name, None);
+                    records.commit();
+                    records.rollback();
+                }
+                3 => {
+                    // Saved in the middle of an operation that is then rolled back: what it put back is what was there
+                    // before it, not what the save wrote.
+                    records.begin();
+                    records.set(&name, Some(vec![7; 3]));
+                    records.before_save().unwrap();
+                    <DbStore as Store<C>>::save_records(&store, &state, &records).unwrap();
+                    records.saved();
+                    records.rollback();
+                }
+                _ => {
+                    let value = vec![round as u8; 1 + roll(500)];
+                    records.set(&name, Some(value.clone()));
+                    mirror.insert(name.clone(), value);
+                }
+            }
+            if roll(4) != 0 {
+                records.before_save().unwrap();
+                <DbStore as Store<C>>::save_records(&store, &state, &records).unwrap();
+                records.saved();
+                let Loaded::Newer { records: back, .. } = db.load::<C>(None, &KEY).unwrap() else { panic!() };
+                assert_eq!(back, mirror, "round {round}: what the database has");
+                // The snapshot read just now is a full one: the next save of the backed records reads nothing back.
+                let _ = db.load_with::<C>(None, &KEY, true).unwrap();
+                assert!(records.changed(Some(Arc::as_ptr(&db) as usize)).unwrap().is_empty());
+            }
+            for (name, value) in &mirror {
+                if name != "seen" {
+                    assert_eq!(records.get(name).unwrap().as_deref(), Some(value.as_slice()), "round {round}: {name}");
+                }
+            }
+        }
+        assert_eq!(records.export().unwrap(), mirror);
+    }
+
+    /// A state read on demand (`load_backed`): contacts changed through `Contacts` (each noted), their trails taken in
+    /// before a change and let go after each save, the rest changed freely, saves failing now and then (another
+    /// writer): the database ends as a save of the whole state would leave it, each time.
+    #[test]
+    fn a_state_read_on_demand_saves_what_a_save_of_everything_saves() {
+        use crate::state::{Contact, Slot};
+        let dir = Dir::new("lazy");
+        let path = dir.0.join("state.sqlite");
+        let db = Arc::new(open(&path));
+        let mut truth = initial();
+        for i in 0..40u32 {
+            let user = crate::state::hex(&u128::from(i).to_be_bytes());
+            let key = oyip::sha256(user.as_bytes());
+            let contact = Contact {
+                account_key: key,
+                handles: vec![format!("p{i}")],
+                devices: vec![Slot { key, slot: 1 }],
+                sent: (0..3u8).map(|n| vec![n; 20]).collect(),
+                sent_devices: (0..3u64).map(|n| (n, vec![key])).collect(),
+                ..Default::default()
+            };
+            truth.contacts.insert(user, contact);
+        }
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&truth, entries).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let mut lazy = *state;
+        assert!(lazy.contacts.values().all(|c| c.trail_out && c.sent.is_empty() && c.sent_devices.is_empty()));
+        let records = crate::signal::Records::backed(backing, records, &[5; 32], 1).unwrap();
+        let store = DbStore::new(db.clone(), Some(word), None);
+        let mut dice = 0x2545_F491_4F6C_DD1Du64;
+        let mut roll = |n: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice % n) as usize
+        };
+        let mut taken = Vec::new();
+        for state in [&mut truth, &mut lazy] {
+            for i in 0..20u32 {
+                let user = crate::state::hex(&u128::from(i).to_be_bytes());
+                state.storage.friends.insert(user.clone(), Default::default());
+                state.storage.groups.insert(
+                    format!("g{i}"),
+                    oyip::seal::storage::GroupEntry { key: format!("k{i}"), ..Default::default() },
+                );
+            }
+        }
+        for round in 0..400u32 {
+            let user = crate::state::hex(&(roll(45) as u128).to_be_bytes());
+            // As the client does: the trail in before what touches it.
+            let take = |lazy: &mut crate::state::State<C>, taken: &mut Vec<String>| {
+                if lazy.contacts.get(&user).is_some_and(|c| c.trail_out) {
+                    let trail = <DbStore as Store<C>>::trail(&store, &user).unwrap().unwrap();
+                    let contact = lazy.contacts.unnoted(&user).unwrap();
+                    (contact.sent, contact.sent_devices, contact.trail_out) = (trail.sent, trail.sent_devices, false);
+                    taken.push(user.clone());
+                }
+            };
+            match roll(9) {
+                0 => {
+                    take(&mut lazy, &mut taken);
+                    for state in [&mut truth, &mut lazy] {
+                        if let Some(c) = state.contacts.get_mut(&user) {
+                            c.sent.push_back(round.to_be_bytes().to_vec());
+                            c.sent_devices.insert(u64::from(round), vec![[round as u8; 32]]);
+                            if c.sent.len() > 5 {
+                                c.sent.pop_front();
+                            }
+                        }
+                    }
+                }
+                1 => {
+                    for state in [&mut truth, &mut lazy] {
+                        if let Some(c) = state.contacts.get_mut(&user) {
+                            c.receipt_due = !c.receipt_due;
+                            c.handles.push(format!("h{round}"));
+                        }
+                    }
+                }
+                2 => {
+                    for state in [&mut truth, &mut lazy] {
+                        state.contacts.remove(&user);
+                    }
+                }
+                3 => {
+                    for state in [&mut truth, &mut lazy] {
+                        state
+                            .contacts
+                            .insert(user.clone(), Contact { name: Some(format!("n{round}")), ..Default::default() });
+                    }
+                }
+                4 => {
+                    for state in [&mut truth, &mut lazy] {
+                        for contact in state.contacts.values_mut() {
+                            contact.key_resent_at = u64::from(round);
+                        }
+                    }
+                }
+                5 => {
+                    // A rolled back operation: the contacts as before it, what it changed noted still.
+                    let before = lazy.contacts.clone();
+                    if let Some(c) = lazy.contacts.get_mut(&user) {
+                        c.blocked = !c.blocked;
+                    }
+                    lazy.contacts = lazy.contacts.rolled_back(before);
+                }
+                6 => {
+                    let at = u64::from(round);
+                    for state in [&mut truth, &mut lazy] {
+                        let friend = oyip::seal::storage::Friend {
+                            name: (Some(format!("f{round}")), at).into(),
+                            ..Default::default()
+                        };
+                        state.storage.friends.insert(user.clone(), friend);
+                        state.storage.keys.insert(user.clone(), (Some(format!("k{round}")), at).into());
+                        if round % 3 == 0 {
+                            state.storage.friends.remove(&user);
+                            state.storage.icon = (Some(format!("i{round}")), at).into();
+                        }
+                    }
+                }
+                _ => {
+                    let asked = format!("{:x}", roll(30));
+                    for state in [&mut truth, &mut lazy] {
+                        state.next_seq += 1;
+                        state.seen.push_back([round as u8; 32]);
+                        state.roster_asked.insert(asked.clone(), u64::from(round));
+                    }
+                }
+            }
+            if roll(10) == 0 {
+                // Another writer: this save fails (stale), the next goes through.
+                let word = db.word().unwrap();
+                let (_, other) = read(&db);
+                write(&db, word.as_deref(), &other).unwrap();
+                assert!(<DbStore as Store<C>>::save_records(&store, &lazy, &records).is_err());
+                store.took(db.word().unwrap());
+            }
+            if roll(3) == 0 {
+                <DbStore as Store<C>>::save_records(&store, &lazy, &records).unwrap();
+                lazy.contacts.saved();
+                for user in taken.drain(..) {
+                    if let Some(c) = lazy.contacts.unnoted(&user) {
+                        (c.sent, c.sent_devices, c.trail_out) = (Default::default(), Default::default(), true);
+                    }
+                }
+                let (_, saved) = read(&db);
+                assert_eq!(saved.contacts, truth.contacts, "round {round}: contacts");
+                assert_eq!(
+                    (saved.next_seq, &saved.seen, &saved.roster_asked),
+                    (truth.next_seq, &truth.seen, &truth.roster_asked)
+                );
+                assert_eq!(saved.storage, truth.storage, "round {round}: storage");
+                // And read on demand again: the same.
+                let (Loaded::Newer { state: again, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+                assert_eq!(again.storage, truth.storage, "round {round}: storage read on demand");
+                assert_eq!(again.contacts.keys().collect::<Vec<_>>(), truth.contacts.keys().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// `OY_SHAPE=contacts,sent,sent_bytes,sent_devices,sessions,session_bytes [OY_LAZY=1] cargo test -p oy-client --lib
+    /// open_peak -- --ignored --nocapture`: the memory of opening and saving a state of that shape (a bot's: YoGPT's is
+    /// 3781,7,200,7,4180,4200), in a process of its own (`OY_DB`); `OY_LAZY` reads its records on demand.
+    #[test]
+    #[ignore = "a measurement"]
+    fn open_peak() {
+        let peak = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kb = |name: &str| {
+                let line = status.lines().find_map(|l| l.strip_prefix(name)).unwrap().to_owned();
+                line.trim().trim_end_matches("kB").trim().parse::<u64>().unwrap() >> 10
+            };
+            format!("{}/{}/anon {}", kb("VmHWM:"), kb("VmRSS:"), kb("RssAnon:"))
+        };
+        if std::env::var_os("OY_DB").is_some() {
+            println!("PEAK start {}", peak());
+        }
+        if let Ok(path) = std::env::var("OY_DB") {
+            let db = Arc::new(StateDb::open_fresh(&path, KEY, Arc::new(|_| {})).unwrap());
+            let lazy = std::env::var_os("OY_LAZY").is_some();
+            let (loaded, backing) = match lazy {
+                true => db.load_backed::<C>(&KEY).map(|(l, b)| (l, Some(b))).unwrap(),
+                false => (db.load::<C>(None, &KEY).unwrap(), None),
+            };
+            let Loaded::Newer { word, state, records } = loaded else { panic!() };
+            println!("PEAK loaded {}", peak());
+            let (mut client, _) = match backing {
+                Some(backing) => Client::from_backed_snapshot(Arc::new(Offline), *state, records, backing).unwrap(),
+                None => Client::from_snapshot(Arc::new(Offline), *state, records, false).unwrap(),
+            };
+            println!("PEAK client {}", peak());
+            client.persist_to(Arc::new(DbStore::new(db, Some(word), None)), KEY).unwrap();
+            println!("PEAK saved {}", peak());
+            return;
+        }
+        let shape: Vec<usize> =
+            std::env::var("OY_SHAPE").unwrap().split(',').map(|n| n.trim().parse().unwrap()).collect();
+        let [contacts, sent, sent_bytes, sent_devices, sessions, session_bytes] = shape[..] else { panic!() };
+        let dir = Dir::new("peak");
+        let path = dir.0.join("state.sqlite");
+        {
+            let mut state = initial();
+            let mut records = crate::signal::Entries::new();
+            for i in 0..contacts {
+                let user = crate::state::hex(&(i as u128).to_be_bytes());
+                let key = oyip::sha256(user.as_bytes());
+                let contact = crate::state::Contact {
+                    account_key: key,
+                    probe_reply_tag: key,
+                    handles: vec![format!("person{i:06}")],
+                    devices: vec![crate::state::Slot { key, slot: 1 }],
+                    chat: true,
+                    accepted: true,
+                    profile_key: Some(key),
+                    sent: (0..sent).map(|n| vec![n as u8; sent_bytes]).collect(),
+                    sent_devices: (0..sent_devices as u64).map(|n| (1_700_000_000_000 + n, vec![key])).collect(),
+                    ..Default::default()
+                };
+                state.contacts.insert(user.clone(), contact);
+                records.insert(format!("i/{user}"), vec![5; 33]);
+                let name = (Some(format!("Person {i}")), 1_700_000_000_000).into();
+                let friend = oyip::seal::storage::Friend { name, ..Default::default() };
+                state.storage.friends.insert(user.clone(), friend);
+                let key = (Some(oyip::b64(&key)), 1_700_000_000_000).into();
+                state.storage.keys.insert(user.clone(), key);
+            }
+            for i in 0..sessions {
+                records.insert(format!("s/{:032x}.1", i), vec![(i % 251) as u8; session_bytes]);
+            }
+            records.insert("seen".into(), Vec::new());
+            let db = Arc::new(open(&path));
+            DbStore::new(db, None, None).save_state(&state, records).unwrap();
+        }
+        let size = std::fs::metadata(&path).unwrap().len() >> 20;
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "statedb::tests::open_peak", "--nocapture"])
+            .env("OY_DB", &path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let peaks: Vec<&str> = text.lines().filter(|l| l.starts_with("PEAK")).collect();
+        println!("SHAPE {shape:?} db {size} MB: {peaks:?}");
     }
 }

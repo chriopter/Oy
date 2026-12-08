@@ -104,13 +104,225 @@ impl<'de> Deserialize<'de> for SentCache {
 
 thread_local! {
     static CONTACTS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STORAGE_LISTS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The contacts, and which changed since the last save took them (`saved`): read through the map (`Deref`), changed
+/// only through the methods here, each of which notes whom it may change. A save writes those alone (`statedb`). Each
+/// contact is shared until changed: a transaction's copy before it (`Client::atomic`) costs a pointer per contact.
+#[derive(Debug, Clone, Default)]
+pub struct Contacts {
+    map: BTreeMap<String, Arc<Contact>>,
+    changed: BTreeSet<String>,
+    /// Any of them may have changed (`iter_mut`, `values_mut`): every one is written.
+    all_changed: bool,
+    /// Saves so far: a transaction rolled back over a save notes every one (`Client::atomic`).
+    saves: u64,
+}
+
+use std::sync::Arc;
+
+/// The same contacts, whatever is noted of them.
+impl PartialEq for Contacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl Eq for Contacts {}
+
+impl std::ops::Deref for Contacts {
+    type Target = BTreeMap<String, Arc<Contact>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<'a> IntoIterator for &'a Contacts {
+    type Item = (&'a String, &'a Arc<Contact>);
+    type IntoIter = std::collections::btree_map::Iter<'a, String, Arc<Contact>>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl FromIterator<(String, Contact)> for Contacts {
+    fn from_iter<T: IntoIterator<Item = (String, Contact)>>(iter: T) -> Self {
+        let map = iter.into_iter().map(|(user, contact)| (user, Arc::new(contact))).collect();
+        Contacts { map, changed: BTreeSet::new(), all_changed: true, saves: 0 }
+    }
+}
+
+impl From<BTreeMap<String, Contact>> for Contacts {
+    fn from(map: BTreeMap<String, Contact>) -> Self {
+        map.into_iter().collect()
+    }
+}
+
+/// A contact's place in `Contacts::entry`: what is there, or what is put there.
+pub struct ContactEntry<'a>(std::collections::btree_map::Entry<'a, String, Arc<Contact>>);
+
+impl<'a> ContactEntry<'a> {
+    pub fn or_insert_with(self, make: impl FnOnce() -> Contact) -> &'a mut Contact {
+        Arc::make_mut(self.0.or_insert_with(|| Arc::new(make())))
+    }
+
+    pub fn or_insert(self, contact: Contact) -> &'a mut Contact {
+        self.or_insert_with(|| contact)
+    }
+
+    pub fn or_default(self) -> &'a mut Contact {
+        self.or_insert_with(Contact::default)
+    }
+}
+
+impl Contacts {
+    fn note(&mut self, user: &str) {
+        if !self.all_changed && !self.changed.contains(user) {
+            self.changed.insert(user.to_owned());
+        }
+    }
+
+    pub fn get_mut(&mut self, user: &str) -> Option<&mut Contact> {
+        if self.map.contains_key(user) {
+            self.note(user);
+        }
+        self.map.get_mut(user).map(Arc::make_mut)
+    }
+
+    pub fn entry(&mut self, user: String) -> ContactEntry<'_> {
+        self.note(&user);
+        ContactEntry(self.map.entry(user))
+    }
+
+    pub fn insert(&mut self, user: String, contact: Contact) -> Option<Contact> {
+        self.note(&user);
+        self.map.insert(user, Arc::new(contact)).map(Arc::unwrap_or_clone)
+    }
+
+    pub fn remove(&mut self, user: &str) -> Option<Contact> {
+        self.note(user);
+        self.map.remove(user).map(Arc::unwrap_or_clone)
+    }
+
+    pub fn extend(&mut self, contacts: impl IntoIterator<Item = (String, Contact)>) {
+        for (user, contact) in contacts {
+            self.insert(user, contact);
+        }
+    }
+
+    /// May change any of them: every one is noted.
+    pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut Contact) -> bool) {
+        self.all_changed = true;
+        self.map.retain(|user, contact| keep(user, Arc::make_mut(contact)));
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut Contact)> {
+        self.all_changed = true;
+        self.map.iter_mut().map(|(user, contact)| (user, Arc::make_mut(contact)))
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Contact> {
+        self.all_changed = true;
+        self.map.values_mut().map(Arc::make_mut)
+    }
+
+    /// Those changed since the last save (`None`: any may have).
+    pub fn changed(&self) -> Option<&BTreeSet<String>> {
+        (!self.all_changed).then_some(&self.changed)
+    }
+
+    /// A store has them all as they are now.
+    pub fn saved(&mut self) {
+        self.changed.clear();
+        self.all_changed = false;
+        self.saves += 1;
+    }
+
+    /// Rolled back to `before` (a copy taken before an operation): what the operation changed is noted still, as the
+    /// contacts it changed are back as they were; every one if a save went between.
+    pub(crate) fn rolled_back(&mut self, mut before: Contacts) -> Contacts {
+        if before.saves != self.saves || self.all_changed {
+            before.all_changed = true;
+        } else {
+            before.changed.append(&mut self.changed);
+        }
+        before.saves = self.saves;
+        before
+    }
+
+    /// The next save writes every one (a store it never saved to).
+    pub fn all_changed(&mut self) {
+        self.all_changed = true;
+    }
+
+    /// One without noting it (taken in from the store: unchanged).
+    pub(crate) fn taken_in(&mut self, user: String, contact: Contact) {
+        self.map.insert(user, Arc::new(contact));
+    }
+
+    /// A contact's own mutable access without noting a change (the resend trail taken in from the store, or let go
+    /// once saved: its rows are as they were).
+    pub(crate) fn unnoted(&mut self, user: &str) -> Option<&mut Contact> {
+        self.map.get_mut(user).map(Arc::make_mut)
+    }
+}
+
+impl Serialize for Contacts {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_map(self.map.iter().map(|(user, contact)| (user, &**contact)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Contacts {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        BTreeMap::<String, Contact>::deserialize(d).map(Contacts::from)
+    }
+}
+
+/// A part of the state shared until changed: a transaction's copy before it (`Client::atomic`) costs a pointer.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Shared<T>(Arc<T>);
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(self.0.clone())
+    }
+}
+
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T> From<T> for Shared<T> {
+    fn from(value: T) -> Self {
+        Shared(Arc::new(value))
+    }
+}
+
+impl<T: Serialize> Serialize for Shared<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        T::deserialize(d).map(Shared::from)
+    }
 }
 
 /// The contacts, or none while `without_contacts` runs on this thread.
-fn contacts_unless_apart<S: serde::Serializer>(
-    contacts: &BTreeMap<String, Contact>,
-    s: S,
-) -> std::result::Result<S::Ok, S::Error> {
+fn contacts_unless_apart<S: serde::Serializer>(contacts: &Contacts, s: S) -> std::result::Result<S::Ok, S::Error> {
     if CONTACTS_APART.get() {
         BTreeMap::<String, Contact>::new().serialize(s)
     } else {
@@ -129,6 +341,53 @@ pub(crate) fn without_contacts<T>(encode: impl FnOnce() -> T) -> T {
     }
     let _back = Back(CONTACTS_APART.replace(true));
     encode()
+}
+
+/// `without_contacts`, and the storage's friends, profile keys and groups serialized as none too: the tables encode
+/// them one entry at a time (`statedb::tables::write_lazy`), never the whole storage as one tree.
+pub(crate) fn without_contacts_and_storage_lists<T>(encode: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            STORAGE_LISTS_APART.set(self.0);
+        }
+    }
+    let _back = Back(STORAGE_LISTS_APART.replace(true));
+    without_contacts(encode)
+}
+
+/// The storage, or while `without_contacts_and_storage_lists` runs on this thread the storage without its friends,
+/// profile keys and groups (each field named: one added to the storage is a compile error here until it is decided).
+fn storage_unless_apart<S: serde::Serializer>(
+    storage: &Shared<crate::storage::Storage>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if !STORAGE_LISTS_APART.get() {
+        return storage.serialize(s);
+    }
+    let crate::storage::Storage {
+        version,
+        friends: _,
+        icon,
+        left_handed,
+        requests_open,
+        profile_key,
+        profile_key_gen,
+        keys: _,
+        groups: _,
+        extra,
+    } = &**storage;
+    let light = crate::storage::Storage {
+        version: *version,
+        icon: icon.clone(),
+        left_handed: left_handed.clone(),
+        requests_open: requests_open.clone(),
+        profile_key: profile_key.clone(),
+        profile_key_gen: profile_key_gen.clone(),
+        extra: extra.clone(),
+        ..Default::default()
+    };
+    light.serialize(s)
 }
 
 /// Read both the current list and the optional single value saved by earlier installs.
@@ -203,6 +462,19 @@ pub struct Contact {
     pub key_resent_at: u64,
     /// The latest generation of their profile key seen: an older carried key is not taken.
     pub key_gen: u32,
+    /// Its resend trail (`sent`, `sent_devices`) is in the store, not here (records read on demand, `statedb`):
+    /// taken in when used (`Client::take_trail`), let go once saved.
+    #[serde(skip)]
+    pub trail_out: bool,
+}
+
+/// A contact's resend trail as the store has it (`Store::trail`).
+#[derive(Debug, Default, Deserialize)]
+pub struct Trail {
+    #[serde(default)]
+    pub sent: SentCache,
+    #[serde(default)]
+    pub sent_devices: BTreeMap<u64, Vec<Key>>,
 }
 
 /// A `DecryptionErrorMessage` (as libsignal's `PlaintextContent`) due to a contact's device (spec 3.2).
@@ -350,7 +622,7 @@ pub struct State<C> {
     pub name: Option<String>,
     /// Written apart from the rest by the state's tables, contact by contact (`statedb::tables`).
     #[serde(serialize_with = "contacts_unless_apart")]
-    pub contacts: BTreeMap<String, Contact>,
+    pub contacts: Contacts,
     /// This account's other devices, as the hub lists them (spec 3.2).
     #[serde(default)]
     pub siblings: Vec<Slot>,
@@ -393,7 +665,8 @@ pub struct State<C> {
     /// The time of the last signed request: the next is later, whichever process signs it (spec 4.1).
     pub signed_until: u64,
     /// The account's storage (spec 4.3), merged with the hub's.
-    pub storage: crate::storage::Storage,
+    #[serde(serialize_with = "storage_unless_apart")]
+    pub storage: Shared<crate::storage::Storage>,
     pub storage_version: u64,
     pub storage_dirty: bool,
     /// When the hub last held all of it (wall clock, ms; 0: not yet).

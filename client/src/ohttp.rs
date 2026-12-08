@@ -297,6 +297,31 @@ impl Transport for Ohttp {
         self.request_headers(method, path, headers, body).map(|(response, _)| response)
     }
 
+    /// A blob's fetch: its ticket inside OHTTP, then the transfer direct into `sink` (spec 4.1); else as `request`.
+    fn get_into(&self, path: &str, sink: &mut dyn std::io::Write) -> Result<u16, String> {
+        if !path.starts_with(&format!("{}/", api::BLOBS)) {
+            let response = self.request("GET", path, &[], &[])?;
+            if response.status == 200 {
+                sink.write_all(&response.body).map_err(|e| e.to_string())?;
+            }
+            return Ok(response.status);
+        }
+        let mut asking = vec![(api::HEADER_TICKET.to_owned(), "1".to_owned())];
+        if let Some(app) = &self.app {
+            asking.push((api::HEADER_APP.to_owned(), app.clone()));
+        }
+        let line = self.anonymous.as_ref();
+        let (answer, _) = self.wrapped(line, "GET", path, &asking, &[])?;
+        if answer.status != 200 {
+            return Ok(answer.status);
+        }
+        let ticket = std::str::from_utf8(&answer.body).map_err(|_| "ohttp: no ticket")?;
+        match line.get_into(&api::ticket_path(ticket), sink)? {
+            200 => Ok(200),
+            status => Err(format!("ohttp: blob transfer answered {status}, no answer of the hub's")),
+        }
+    }
+
     fn request_headers(
         &self,
         method: &str,

@@ -115,6 +115,217 @@ impl Drop for Journaled {
     }
 }
 
+/// Where the sessions and identities are when not held here: the database, read one row at a time (`statedb`). Only
+/// for a database this process alone writes (the CLI's, locked): a row read later is the state's own.
+pub trait Backing: Send + Sync {
+    /// The entry `name` (as in `export`, `s/…`), if there is one.
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>>;
+    /// Every entry under `prefix/` (names as in `export`).
+    fn all(&self, prefix: &str) -> Result<Entries>;
+    /// Which database (`statedb::StateDb`'s address): a save there writes only what changed.
+    fn id(&self) -> usize;
+}
+
+/// A record's bytes, held here or read for this use (wiped when dropped).
+pub enum Held<'a> {
+    Here(&'a [u8]),
+    Read(zeroize::Zeroizing<Vec<u8>>),
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Held::Here(bytes) => bytes,
+            Held::Read(bytes) => bytes,
+        }
+    }
+}
+
+/// A part read on demand: with a backing, `entries` holds only what was put since the last save (`gone`: removed);
+/// everything else is the backing's. Without one, all of it is held, as `Journaled`.
+#[derive(Default)]
+pub struct Lazy {
+    entries: Entries,
+    gone: BTreeSet<String>,
+    backing: Option<(std::sync::Arc<dyn Backing>, &'static str)>,
+    undo: Vec<BTreeMap<String, Old>>,
+    changed: BTreeSet<String>,
+}
+
+/// What an entry was before an operation changed it: a value (or none) held here, or the backing's (nothing held
+/// here for it then: a rollback lets go of what the operation put, and the backing's is the entry again).
+enum Old {
+    Here(Option<Vec<u8>>),
+    Backing,
+}
+
+impl Old {
+    fn wipe(self) {
+        if let Old::Here(Some(mut old)) = self {
+            old.zeroize();
+        }
+    }
+}
+
+impl From<Entries> for Lazy {
+    fn from(entries: Entries) -> Self {
+        Lazy { entries, gone: BTreeSet::new(), backing: None, undo: Vec::new(), changed: BTreeSet::new() }
+    }
+}
+
+impl Lazy {
+    fn backed(backing: std::sync::Arc<dyn Backing>, prefix: &'static str) -> Self {
+        Lazy {
+            entries: Entries::new(),
+            gone: BTreeSet::new(),
+            backing: Some((backing, prefix)),
+            undo: Vec::new(),
+            changed: BTreeSet::new(),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<Held<'_>>> {
+        if let Some(value) = self.entries.get(key) {
+            return Ok(Some(Held::Here(value)));
+        }
+        match &self.backing {
+            Some(_) if self.gone.contains(key) => Ok(None),
+            Some((backing, prefix)) => {
+                Ok(backing.read(&format!("{prefix}/{key}"))?.map(|v| Held::Read(zeroize::Zeroizing::new(v))))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn note(&mut self, key: &str) {
+        if !self.changed.contains(key) {
+            self.changed.insert(key.to_owned());
+        }
+        if self.undo.last().is_some_and(|undo| !undo.contains_key(key)) {
+            let old = match self.entries.get(key) {
+                Some(value) => Old::Here(Some(value.clone())),
+                None if self.backing.is_some() && !self.gone.contains(key) => Old::Backing,
+                None => Old::Here(None),
+            };
+            self.undo.last_mut().expect("checked").insert(key.to_owned(), old);
+        }
+    }
+
+    pub fn insert(&mut self, key: String, value: Vec<u8>) {
+        self.note(&key);
+        self.gone.remove(&key);
+        if let Some(mut old) = self.entries.insert(key, value) {
+            old.zeroize();
+        }
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.note(key);
+        if let Some(mut old) = self.entries.remove(key) {
+            old.zeroize();
+        }
+        if self.backing.is_some() {
+            self.gone.insert(key.to_owned());
+        }
+    }
+
+    fn put_back(&mut self, key: String, old: Old) {
+        if !self.changed.contains(&key) {
+            self.changed.insert(key.clone());
+        }
+        let now = match old {
+            Old::Here(Some(old)) => {
+                self.gone.remove(&key);
+                self.entries.insert(key, old)
+            }
+            Old::Here(None) => {
+                if self.backing.is_some() {
+                    self.gone.insert(key.clone());
+                }
+                self.entries.remove(&key)
+            }
+            Old::Backing => {
+                self.gone.remove(&key);
+                self.entries.remove(&key)
+            }
+        };
+        if let Some(mut now) = now {
+            now.zeroize();
+        }
+    }
+
+    fn begin(&mut self) {
+        self.undo.push(BTreeMap::new());
+    }
+
+    fn commit(&mut self) {
+        let Some(undo) = self.undo.pop() else { return };
+        for (key, old) in undo {
+            match self.undo.last_mut() {
+                Some(outer) if !outer.contains_key(&key) => {
+                    outer.insert(key, old);
+                }
+                _ => old.wipe(),
+            }
+        }
+    }
+
+    fn rollback(&mut self) {
+        for (key, old) in self.undo.pop().unwrap_or_default() {
+            self.put_back(key, old);
+        }
+    }
+
+    /// Every entry, with its name under `prefix`: a backing's read whole (a save elsewhere, `export`).
+    fn each(&self, prefix: &str) -> Result<Vec<(String, Held<'_>)>> {
+        let mut out = Vec::new();
+        if let Some((backing, _)) = &self.backing {
+            for (name, value) in backing.all(prefix)? {
+                let key = name.strip_prefix(prefix).and_then(|k| k.strip_prefix('/')).unwrap_or(&name);
+                if !self.entries.contains_key(key) && !self.gone.contains(key) {
+                    out.push((name.clone(), Held::Read(zeroize::Zeroizing::new(value))));
+                }
+            }
+        }
+        out.extend(self.entries.iter().map(|(key, value)| (format!("{prefix}/{key}"), Held::Here(value.as_slice()))));
+        Ok(out)
+    }
+
+    /// Before a save while operations are open: what they would put back as the backing's is read now, while the
+    /// backing still has it (the save writes over it).
+    fn pin_undo(&mut self) -> Result<()> {
+        let Some((backing, prefix)) = &self.backing else { return Ok(()) };
+        for frame in &mut self.undo {
+            for (key, old) in frame.iter_mut() {
+                if matches!(old, Old::Backing) {
+                    *old = Old::Here(backing.read(&format!("{prefix}/{key}"))?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Saved: a backed part lets go of what it held (the backing has it now).
+    fn saved(&mut self) {
+        self.changed.clear();
+        if self.backing.is_some() {
+            wipe(&mut self.entries);
+            self.entries.clear();
+            self.gone.clear();
+        }
+    }
+}
+
+impl Drop for Lazy {
+    fn drop(&mut self) {
+        wipe(&mut self.entries);
+        while !self.undo.is_empty() {
+            self.commit();
+        }
+    }
+}
+
 /// Runs one of libsignal's store operations: they are `async`, but the store is in memory and never waits.
 pub fn now<F: Future>(future: F) -> F::Output {
     match pin!(future).as_mut().poll(&mut Context::from_waker(Waker::noop())) {
@@ -152,7 +363,7 @@ pub struct Records {
     all_changed: Cell<bool>,
 }
 
-pub struct Sessions(Journaled);
+pub struct Sessions(Lazy);
 pub struct OneTime(Journaled);
 
 impl OneTime {
@@ -164,7 +375,7 @@ impl OneTime {
 pub struct Signed(Journaled);
 
 pub struct Identities {
-    seen: Journaled,
+    seen: Lazy,
     pair: IdentityKeyPair,
     registration_id: u32,
     /// The identity the next operation must see at an address (by name, the user): the pinned account key's.
@@ -258,37 +469,91 @@ impl Records {
         })
     }
 
-    /// The parts with their prefixes, in `PREFIXES`' order.
-    fn parts(&self) -> [(&'static str, &Journaled); 5] {
-        let [s, i, p, sp, k] = PREFIXES;
-        [
-            (s, &self.sessions.0),
-            (i, &self.identities.seen),
-            (p, &self.prekeys.0),
-            (sp, &self.signed.0),
-            (k, &self.kyber.keys),
-        ]
+    /// The records with the sessions and identities read from `backing` on demand (`LAZY`): `entries` has the rest
+    /// (prekeys and the replay list), as `from_entries` takes them.
+    pub fn backed(
+        backing: std::sync::Arc<dyn Backing>,
+        entries: Entries,
+        account_secret: &[u8; 32],
+        registration_id: u32,
+    ) -> Result<Self> {
+        let mut records = Self::from_entries(entries, account_secret, registration_id)?;
+        debug_assert!(records.sessions.0.entries.is_empty() && records.identities.seen.entries.is_empty());
+        records.sessions = Sessions(Lazy::backed(backing.clone(), "s"));
+        records.identities.seen = Lazy::backed(backing, "i");
+        Ok(records)
+    }
+
+    /// The database the sessions are read from, if they are (`backed`).
+    pub fn backing(&self) -> Option<usize> {
+        self.sessions.0.backing.as_ref().map(|(backing, _)| backing.id())
+    }
+
+    /// The eager parts with their prefixes (prekeys).
+    fn eager(&self) -> [(&'static str, &Journaled); 3] {
+        let [_, _, p, sp, k] = PREFIXES;
+        [(p, &self.prekeys.0), (sp, &self.signed.0), (k, &self.kyber.keys)]
+    }
+
+    /// The parts read on demand (sessions, identities).
+    fn lazy(&self) -> [(&'static str, &Lazy); 2] {
+        let [s, i, ..] = PREFIXES;
+        [(s, &self.sessions.0), (i, &self.identities.seen)]
     }
 
     /// The entries to seal.
-    pub fn export(&self) -> Entries {
-        let mut out: Entries = self.each().map(|(name, value)| (name, value.to_vec())).collect();
+    pub fn export(&self) -> Result<Entries> {
+        let mut out: Entries = self.each()?.into_iter().map(|(name, value)| (name, value.to_vec())).collect();
         out.insert(SEEN.into(), self.replays());
-        out
+        Ok(out)
     }
 
-    /// Every entry but the replay list, by its name in `export`, without copying it.
-    pub fn each(&self) -> impl Iterator<Item = (String, &[u8])> {
-        self.parts().into_iter().flat_map(|(prefix, journal)| {
+    /// Every entry but the replay list, by its name in `export`: those held here not copied; a backing's read whole.
+    pub fn each(&self) -> Result<Vec<(String, Held<'_>)>> {
+        let mut out = Vec::new();
+        for (prefix, lazy) in self.lazy() {
+            out.extend(lazy.each(prefix)?);
+        }
+        for (prefix, journal) in self.eager() {
+            out.extend(
+                journal.entries.iter().map(|(key, value)| (format!("{prefix}/{key}"), Held::Here(value.as_slice()))),
+            );
+        }
+        Ok(out)
+    }
+
+    /// The entry named `name` in `export` (not the replay list).
+    pub fn get(&self, name: &str) -> Result<Option<Held<'_>>> {
+        let Some((prefix, key)) = name.split_once('/') else { return Ok(None) };
+        if let Some((_, lazy)) = self.lazy().into_iter().find(|(p, _)| *p == prefix) {
+            return lazy.get(key);
+        }
+        let Some((_, journal)) = self.eager().into_iter().find(|(p, _)| *p == prefix) else { return Ok(None) };
+        Ok(journal.entries.get(key).map(|value| Held::Here(value.as_slice())))
+    }
+
+    /// The prekeys' entries (all held here), by their names in `export`.
+    pub fn each_held(&self) -> impl Iterator<Item = (String, &[u8])> {
+        self.eager().into_iter().flat_map(|(prefix, journal)| {
             journal.entries.iter().map(move |(key, value)| (format!("{prefix}/{key}"), value.as_slice()))
         })
     }
 
-    /// The entry named `name` in `export` (not the replay list).
-    pub fn get(&self, name: &str) -> Option<&[u8]> {
+    /// What is held of the entry `name` without reading a backing: put (`Some(Some)`), removed (`Some(None)`), or as
+    /// the backing has it (`None`).
+    pub fn pending(&self, name: &str) -> Option<Option<&[u8]>> {
         let (prefix, key) = name.split_once('/')?;
-        let (_, journal) = self.parts().into_iter().find(|(p, _)| *p == prefix)?;
-        journal.entries.get(key).map(Vec::as_slice)
+        if let Some((_, lazy)) = self.lazy().into_iter().find(|(p, _)| *p == prefix) {
+            if let Some(value) = lazy.entries.get(key) {
+                return Some(Some(value));
+            }
+            return match lazy.backing.is_some() && !lazy.gone.contains(key) {
+                true => None,
+                false => Some(None),
+            };
+        }
+        let (_, journal) = self.eager().into_iter().find(|(p, _)| *p == prefix)?;
+        Some(journal.entries.get(key).map(Vec::as_slice))
     }
 
     /// The replay list's entry in `export`.
@@ -298,24 +563,37 @@ impl Records {
     }
 
     /// The names (as in `export`) of the entries changed, added or removed since the last save (`saved`), the replay
-    /// list aside; None: any may have, every one is compared.
-    pub fn changed(&self) -> Option<Vec<String>> {
-        if self.all_changed.get() {
+    /// list aside; None: any may have, every one is compared. `backing`: the database saved to, where the records
+    /// read on demand are (only what changed is written there, whatever else happened).
+    pub fn changed(&self, backing: Option<usize>) -> Option<Vec<String>> {
+        if self.all_changed.get() && (backing.is_none() || backing != self.backing()) {
             return None;
         }
-        let parts = self.parts();
-        let names = parts.iter().flat_map(|(prefix, journal)| {
-            journal.changed.borrow().iter().map(|key| format!("{prefix}/{key}")).collect::<Vec<_>>()
-        });
-        Some(names.collect())
+        let mut names = Vec::new();
+        for (prefix, lazy) in self.lazy() {
+            names.extend(lazy.changed.iter().map(|key| format!("{prefix}/{key}")));
+        }
+        for (prefix, journal) in self.eager() {
+            names.extend(journal.changed.borrow().iter().map(|key| format!("{prefix}/{key}")));
+        }
+        Some(names)
     }
 
-    /// A store has them all as they are now: the next save writes what changes from here.
-    pub fn saved(&self) {
+    /// Before a save: an operation open over it can still be rolled back to what the database has now.
+    pub fn before_save(&mut self) -> Result<()> {
+        self.sessions.0.pin_undo()?;
+        self.identities.seen.pin_undo()
+    }
+
+    /// A store has them all as they are now: the next save writes what changes from here; the records read on demand
+    /// are let go.
+    pub fn saved(&mut self) {
         self.all_changed.set(false);
-        for (_, journal) in self.parts() {
+        for (_, journal) in self.eager() {
             journal.changed.borrow_mut().clear();
         }
+        self.sessions.0.saved();
+        self.identities.seen.saved();
     }
 
     /// The next save compares every entry (a store it never saved to).
@@ -327,7 +605,19 @@ impl Records {
     #[cfg(test)]
     pub(crate) fn set(&mut self, name: &str, value: Option<Vec<u8>>) {
         let (prefix, key) = name.split_once('/').expect("a part's entry");
-        let at = PREFIXES.iter().position(|p| *p == prefix).expect("a known part");
+        let lazy = match prefix {
+            "s" => Some(&mut self.sessions.0),
+            "i" => Some(&mut self.identities.seen),
+            _ => None,
+        };
+        if let Some(lazy) = lazy {
+            match value {
+                Some(value) => lazy.insert(key.to_owned(), value),
+                None => lazy.remove(key),
+            }
+            return;
+        }
+        let at = PREFIXES[2..].iter().position(|p| *p == prefix).expect("a known part");
         let journal = self.journals().into_iter().nth(at).expect("one per prefix");
         match value {
             Some(value) => drop(journal.insert(key.to_owned(), value)),
@@ -340,6 +630,8 @@ impl Records {
         for journaled in self.journals() {
             journaled.begin();
         }
+        self.sessions.0.begin();
+        self.identities.seen.begin();
         self.kyber.seen_before.push(None);
     }
 
@@ -347,6 +639,8 @@ impl Records {
         for journaled in self.journals() {
             journaled.commit();
         }
+        self.sessions.0.commit();
+        self.identities.seen.commit();
         if let Some(before) = self.kyber.seen_before.pop() {
             // The one around it keeps its own older copy, if it made one.
             if let (Some(seen), Some(outer @ None)) = (before, self.kyber.seen_before.last_mut()) {
@@ -360,13 +654,15 @@ impl Records {
         for journaled in self.journals() {
             journaled.rollback();
         }
+        self.sessions.0.rollback();
+        self.identities.seen.rollback();
         if let Some(Some(seen)) = self.kyber.seen_before.pop() {
             self.kyber.seen = seen;
         }
     }
 
-    fn journals(&mut self) -> [&mut Journaled; 5] {
-        [&mut self.sessions.0, &mut self.identities.seen, &mut self.prekeys.0, &mut self.signed.0, &mut self.kyber.keys]
+    fn journals(&mut self) -> [&mut Journaled; 3] {
+        [&mut self.prekeys.0, &mut self.signed.0, &mut self.kyber.keys]
     }
 
     /// Trusts `identity` at the addresses of `address`'s user for the next operation, and nothing else.
@@ -382,8 +678,8 @@ impl Records {
     /// `ratchet_key`, so the next message starts a new one. Whether it did.
     pub fn archive_if_current(&mut self, address: &ProtocolAddress, ratchet_key: &PublicKey) -> bool {
         let key = session_key(address);
-        let Some(mut record) = self.sessions.0.get(&key).and_then(|bytes| SessionRecord::deserialize(bytes).ok())
-        else {
+        let held = self.sessions.0.get(&key).ok().flatten();
+        let Some(mut record) = held.and_then(|bytes| SessionRecord::deserialize(&bytes).ok()) else {
             return false;
         };
         if !record.current_ratchet_key_matches(ratchet_key).unwrap_or(false) || record.archive_current_state().is_err()
@@ -396,16 +692,12 @@ impl Records {
     /// Whether a message can go to `address` now: a session whose sending chain is good, made with PQXDH.
     pub fn usable(&self, address: &ProtocolAddress) -> bool {
         use libsignal_protocol::SessionUsabilityRequirements as Needs;
-        self.sessions.0.get(&session_key(address)).and_then(|bytes| SessionRecord::deserialize(bytes).ok()).is_some_and(
-            |record| {
-                record
-                    .has_usable_sender_chain(
-                        std::time::SystemTime::now(),
-                        Needs::NotStale | Needs::EstablishedWithPqxdh,
-                    )
-                    .unwrap_or(false)
-            },
-        )
+        let held = self.sessions.0.get(&session_key(address)).ok().flatten();
+        held.and_then(|bytes| SessionRecord::deserialize(&bytes).ok()).is_some_and(|record| {
+            record
+                .has_usable_sender_chain(std::time::SystemTime::now(), Needs::NotStale | Needs::EstablishedWithPqxdh)
+                .unwrap_or(false)
+        })
     }
 
     /// The ids of the signed (`sp`) or last resort Kyber (`kl`) prekeys, oldest first (ids only grow).
@@ -479,6 +771,11 @@ impl Records {
 
 type R<T> = std::result::Result<T, SignalProtocolError>;
 
+/// A record that could not be read or kept (the database): the operation fails and is rolled back.
+fn store(error: Error) -> SignalProtocolError {
+    SignalProtocolError::InvalidState("store", error.to_string())
+}
+
 #[async_trait::async_trait(?Send)]
 impl IdentityKeyStore for Identities {
     async fn get_identity_key_pair(&self) -> R<IdentityKeyPair> {
@@ -491,7 +788,7 @@ impl IdentityKeyStore for Identities {
 
     async fn save_identity(&mut self, address: &ProtocolAddress, identity: &IdentityKey) -> R<IdentityChange> {
         let bytes = identity.serialize().to_vec();
-        let changed = self.seen.get(address.name()).is_some_and(|known| *known != bytes);
+        let changed = self.seen.get(address.name()).map_err(store)?.is_some_and(|known| *known != *bytes);
         self.seen.insert(address.name().to_owned(), bytes);
         Ok(IdentityChange::from_changed(changed))
     }
@@ -502,14 +799,14 @@ impl IdentityKeyStore for Identities {
     }
 
     async fn get_identity(&self, address: &ProtocolAddress) -> R<Option<IdentityKey>> {
-        self.seen.get(address.name()).map(|bytes| IdentityKey::decode(bytes)).transpose()
+        self.seen.get(address.name()).map_err(store)?.map(|bytes| IdentityKey::decode(&bytes)).transpose()
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl SessionStore for Sessions {
     async fn load_session(&self, address: &ProtocolAddress) -> R<Option<SessionRecord>> {
-        self.0.get(&session_key(address)).map(|bytes| SessionRecord::deserialize(bytes)).transpose()
+        self.0.get(&session_key(address)).map_err(store)?.map(|bytes| SessionRecord::deserialize(&bytes)).transpose()
     }
 
     async fn store_session(&mut self, address: &ProtocolAddress, record: &SessionRecord) -> R<()> {
@@ -641,25 +938,25 @@ mod tests {
         let mut records = Records::from_entries(entries.clone(), &[7; 32], 1).unwrap();
         let mut expected = entries.clone();
         expected.remove("unknown");
-        assert_eq!((copied.export(), records.export()), (expected.clone(), expected));
-        assert_eq!(records.get("k/kl/1"), Some(&[3][..]));
-        assert_eq!(records.get("s/a.2"), None);
-        assert_eq!(records.changed(), None, "taken in: all compared");
+        assert_eq!((copied.export().unwrap(), records.export().unwrap()), (expected.clone(), expected));
+        assert_eq!(records.get("k/kl/1").unwrap().map(|v| v.to_vec()), Some(vec![3]));
+        assert_eq!(records.get("s/a.2").unwrap().map(|v| v.to_vec()), None);
+        assert_eq!(records.changed(None), None, "taken in: all compared");
         records.saved();
-        assert_eq!(records.changed(), Some(vec![]));
+        assert_eq!(records.changed(None), Some(vec![]));
         records.set("s/b.1", Some(vec![6]));
         records.set("sp/1", None);
         records.begin();
         records.set("i/a", Some(vec![8]));
         records.rollback();
-        let mut changed = records.changed().unwrap();
+        let mut changed = records.changed(None).unwrap();
         changed.sort();
         assert_eq!(changed, ["i/a", "s/b.1", "sp/1"]);
-        assert_eq!(records.get("i/a"), Some(&[4][..]), "put back");
+        assert_eq!(records.get("i/a").unwrap().map(|v| v.to_vec()), Some(vec![4]), "put back");
         records.saved();
-        assert_eq!(records.changed(), Some(vec![]));
+        assert_eq!(records.changed(None), Some(vec![]));
         records.all_changed();
-        assert_eq!(records.changed(), None);
+        assert_eq!(records.changed(None), None);
     }
 
     #[test]

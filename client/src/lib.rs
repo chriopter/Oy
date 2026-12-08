@@ -262,7 +262,12 @@ pub trait Store<C>: Send + Sync {
     /// `save_state` with libsignal's records as the client holds them: a store that keeps what it wrote last writes
     /// only those `records.changed()` names (`DbStore`), instead of a copy of them all each time.
     fn save_records(&self, state: &State<C>, records: &signal::Records) -> std::result::Result<(), String> {
-        self.save_state(state, records.export())
+        self.save_state(state, records.export().map_err(|e| e.to_string())?)
+    }
+
+    /// A contact's resend trail as saved, for a client that keeps it there (`Contact::trail_out`).
+    fn trail(&self, _user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {
+        Ok(None)
     }
 }
 
@@ -652,6 +657,8 @@ pub struct Client<C: AppContent> {
     key_pause: (u64, u64),
     /// Deliveries the hub took on a group send endorsement alone (`endorsed_deliveries`).
     endorsed_sent: u64,
+    /// Contacts whose resend trail was taken in from the store since the last save (`take_trail`).
+    trails: Vec<String>,
 }
 
 /// Request headers with the nonce a signed answer is asked for (spec 4.1), if any.
@@ -1061,6 +1068,22 @@ impl<C: AppContent> Client<C> {
         Ok((Client::with(transport, records, state), changed))
     }
 
+    /// `from_snapshot` of a `StateDb::load_backed`: the sessions and identities stay in the database, read one at a
+    /// time when used, and a save to that database writes only what changed.
+    pub fn from_backed_snapshot(
+        transport: Arc<dyn Transport>,
+        mut state: State<C>,
+        entries: signal::Entries,
+        backing: Arc<dyn signal::Backing>,
+    ) -> Result<(Client<C>, bool)> {
+        let discarded = state.discard_profiles();
+        let handed = std::mem::take(&mut state.handed);
+        let changed = discarded || !handed.is_empty();
+        state.events.splice(0..0, handed);
+        let records = Records::backed(backing, entries, &state.account_secret, state.registration_id)?;
+        Ok((Client::with(transport, records, state), changed))
+    }
+
     fn with(transport: Arc<dyn Transport>, records: Records, state: State<C>) -> Client<C> {
         Client {
             transport,
@@ -1109,6 +1132,7 @@ impl<C: AppContent> Client<C> {
             group_auth: None,
             key_pause: (0, 0),
             endorsed_sent: 0,
+            trails: Vec::new(),
         }
     }
 
@@ -1321,7 +1345,7 @@ impl<C: AppContent> Client<C> {
             .or_else(|| self.contact_wait.get(user).copied().filter(|until| *until > mono))
             .or_else(|| Some(self.held_until.deliveries).filter(|until| *until > mono))
             .map(|until| now + until.saturating_sub(mono));
-        let contact = |flag: fn(&Contact) -> bool| self.state.contacts.get(user).is_some_and(flag);
+        let contact = |flag: fn(&Contact) -> bool| self.state.contacts.get(user).is_some_and(|c| flag(c));
         let reason = match self.last_answer.get(user).copied() {
             _ if self.delivering.contains(user) => OutboxReason::Sending,
             _ if wait.is_some() => return (OutboxReason::RateLimited, wait),
@@ -1424,11 +1448,35 @@ impl<C: AppContent> Client<C> {
         told.is_some()
     }
 
-    fn persist(&self) -> Result<()> {
-        if let Some((store, _)) = &self.store {
+    /// A contact's resend trail taken in from the store if it is there (`Contact::trail_out`): before what reads or
+    /// changes `sent` or `sent_devices`. Let go again after the next save.
+    pub(crate) fn take_trail(&mut self, user: &str) -> Result<()> {
+        if !self.state.contacts.get(user).is_some_and(|c| c.trail_out) {
+            return Ok(());
+        }
+        let Some((store, _)) = self.store.clone() else { return Err(Error::Internal("a trail without its store")) };
+        let trail = store.trail(user).map_err(Error::Save)?.ok_or(Error::Internal("a trail not in its store"))?;
+        let contact = self.state.contacts.unnoted(user).expect("checked");
+        (contact.sent, contact.sent_devices, contact.trail_out) = (trail.sent, trail.sent_devices, false);
+        self.trails.push(user.to_owned());
+        Ok(())
+    }
+
+    fn persist(&mut self) -> Result<()> {
+        if let Some((store, _)) = self.store.clone() {
             let started = std::time::Instant::now();
+            self.records.before_save()?;
             store.save_records(&self.state, &self.records).map_err(Error::Save)?;
             self.records.saved();
+            self.state.contacts.saved();
+            // The trails taken in are saved: they go back to the store.
+            for user in std::mem::take(&mut self.trails) {
+                if let Some(contact) = self.state.contacts.unnoted(&user) {
+                    contact.sent = Default::default();
+                    contact.sent_devices = Default::default();
+                    contact.trail_out = true;
+                }
+            }
             if timing::on() {
                 timing::note(&format!("persist {:?}", started.elapsed()));
             }
@@ -1502,6 +1550,8 @@ impl<C: AppContent> Client<C> {
             self.records.rollback();
             // The recovery lookup limits hold though the payload that used them failed (spec 3.2).
             let (asked, lookups) = (std::mem::take(&mut self.state.roster_asked), self.state.recovery_lookups);
+            let mut state = state;
+            state.contacts = self.state.contacts.rolled_back(std::mem::take(&mut state.contacts));
             self.state = state;
             self.state.roster_asked = asked;
             self.state.recovery_lookups = lookups;
@@ -1688,6 +1738,7 @@ impl<C: AppContent> Client<C> {
                 }
                 self.state.siblings = devices;
             } else {
+                self.take_trail(user)?;
                 let contact = self.state.contacts.get_mut(user).expect("pinned");
                 // Kept permanently (a migration of local data): saves from before multi-device keep no devices per
                 // sent message; theirs are the devices known now.
@@ -1939,6 +1990,9 @@ impl<C: AppContent> Client<C> {
         if payloads.is_empty() {
             return Err(Error::Protocol("no devices"));
         }
+        if !plaintext && audience.is_empty() && self.state.contacts.get(user).is_some_and(|c| c.trail_out) {
+            self.take_trail(user)?;
+        }
         if !plaintext && audience.is_empty() {
             if let Some(sent) = self.state.contacts.get_mut(user).and_then(|c| c.sent_devices.get_mut(&sent_at)) {
                 *sent = keys;
@@ -1983,8 +2037,16 @@ impl<C: AppContent> Client<C> {
                 }
             }
         }
-        for (other, contact) in self.state.contacts.iter_mut() {
-            if other != user {
+        // Only those that had the name change (each noted as changed).
+        let had: Vec<String> = self
+            .state
+            .contacts
+            .iter()
+            .filter(|(other, c)| *other != user && c.handles.iter().any(|h| same_name(h, &shown)))
+            .map(|(other, _)| other.clone())
+            .collect();
+        for other in had {
+            if let Some(contact) = self.state.contacts.get_mut(&other) {
                 contact.handles.retain(|h| !same_name(h, &shown));
             }
         }

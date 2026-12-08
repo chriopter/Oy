@@ -32,6 +32,16 @@ pub trait Transport: Send + Sync {
         false
     }
 
+    /// A `GET` whose answer's body goes into `sink` as it comes, its status back (a blob's: never held whole by a
+    /// transport that streams). The body only of a `200`.
+    fn get_into(&self, path: &str, sink: &mut dyn std::io::Write) -> Result<u16, String> {
+        let response = self.request("GET", path, &[], &[])?;
+        if response.status == 200 {
+            sink.write_all(&response.body).map_err(|e| e.to_string())?;
+        }
+        Ok(response.status)
+    }
+
     /// Readies the anonymous line ahead of its first Yo (a listener's start): its connection open, where the transport
     /// keeps one, with at most a request naming nobody. Its own failure is the next request's.
     fn warm(&self) {}
