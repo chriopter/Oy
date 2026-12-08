@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .config import (
     BACKUP_SCRIPT,
+    DATA,
     ENV_FILE,
     KEYS,
     LEGACY_APP_FILES,
@@ -38,6 +39,7 @@ from .config import (
     backup_units,
     hub_toml,
     murmur_toml,
+    source,
     trust,
     unit,
 )
@@ -778,7 +780,7 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
 # hub's admin token is copied on the node from that hub's oy.env into the admin's token file (root only, read by
 # systemd).
 
-ADMIN_SRC = Path(__file__).resolve().parents[2] / "admin"
+ADMIN_SRC = source(Path(__file__).resolve().parents[2] / "admin", DATA / "admin")  # installed: the wheel's copy
 ADMIN_DIR = "/opt/yo/admin"
 # What the node runs (tests, docs and dev tools stay in the repo).
 ADMIN_FILES = ("admin.py", "users.py", "envs.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js",

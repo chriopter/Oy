@@ -19,5 +19,21 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["oy_deploy"]
 
+# What oy-deploy sends to nodes from beside the package (config.source: the repository's in a checkout, these
+# installed). tests/test_wheel.py installs the wheel and checks every one of them is there.
+[tool.hatch.build.targets.wheel.force-include]
+"backup/oy-backup" = "oy_deploy/data/backup/oy-backup"
+"../admin/admin.py" = "oy_deploy/data/admin/admin.py"
+"../admin/users.py" = "oy_deploy/data/admin/users.py"
+"../admin/envs.py" = "oy_deploy/data/admin/envs.py"
+"../admin/oy_status.py" = "oy_deploy/data/admin/oy_status.py"
+"../admin/oy_node_stats.py" = "oy_deploy/data/admin/oy_node_stats.py"
+"../admin/dashboard.html" = "oy_deploy/data/admin/dashboard.html"
+"../admin/login.html" = "oy_deploy/data/admin/login.html"
+"../admin/app.css" = "oy_deploy/data/admin/app.css"
+"../admin/app.js" = "oy_deploy/data/admin/app.js"
+"../admin/icon.svg" = "oy_deploy/data/admin/icon.svg"
+"../admin/systemd" = "oy_deploy/data/admin/systemd"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

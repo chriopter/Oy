@@ -777,7 +777,17 @@ def murmur_toml(s: Settings, n: Node, peers: list[Node]) -> str:
     return "\n".join(out) + "\n" + ("\n" + tables if tables else "")
 
 
-BACKUP_SCRIPT = HERE.parent / "backup" / "oy-backup"
+# Files oy-deploy sends to nodes that live beside the package in the repository (ops/deploy/backup, ops/admin): in a
+# checkout the repository's own, installed from the wheel the copies packaged into oy_deploy/data (pyproject.toml,
+# force-include; tests/test_wheel.py installs the wheel and checks each is there).
+DATA = HERE / "data"
+
+
+def source(repo: Path, packaged: Path) -> Path:
+    return repo if repo.exists() else packaged
+
+
+BACKUP_SCRIPT = source(HERE.parent / "backup" / "oy-backup", DATA / "backup" / "oy-backup")
 BACKUP_UNIT = "oy-backup"
 
 
