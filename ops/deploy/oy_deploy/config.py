@@ -186,8 +186,9 @@ class Services:
                 raise SystemExit(f"{where}: unknown keys {', '.join(sorted(extra))} (every service has the same "
                                  "sandbox and limits)")
             program = body.get("program")
-            if not isinstance(program, str) or not (program.startswith("/") or program_ok(program)):
-                raise SystemExit(f"{where} program: absolute, or a relative path inside the checkout")
+            # `{oy}`: Oy itself (`oy service-host`, `oy service-script`), whatever path the node has it at.
+            if not isinstance(program, str) or not (program == "{oy}" or program.startswith("/") or program_ok(program)):
+                raise SystemExit(f"{where} program: {{oy}}, absolute, or a relative path inside the checkout")
             argv, env = body.get("argv", []), body.get("env", {})
             if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv):
                 raise SystemExit(f"{where} argv: a list of strings")

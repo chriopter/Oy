@@ -71,6 +71,10 @@ def test_one_standard_for_every_service_and_relative_paths(tmp_path, monkeypatch
     assert pins["process"]["script"]["argv"][3] == "{checkout}/{dir}/{name}.py" and pins["process"]["script"]["listen"]
     assert pins["process"]["main"]["env"] == {"YO_STATE": "{state}/account"}
     # Whatever the operator's strings hold, the pins file is TOML that reads back the same.
+    # Oy itself as every service's program, no release beside it (spec 4.5).
+    s.services.processes["main"] = {"program": "{oy}", "argv": ["service-host", "{checkout}/{dir}"], "env": {}}
+    s.services.check()
+    assert tomllib.loads(s.services.text())["process"]["main"]["program"] == "{oy}"
     odd = "a\rb\tc\x01d\"e\\f\x7f"
     s.services.processes["main"]["env"]["ODD"] = odd
     assert tomllib.loads(s.services.text())["process"]["main"]["env"]["ODD"] == odd

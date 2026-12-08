@@ -83,10 +83,15 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # checkout = "../services"
 # app = "yo"
 # services = { ping = "yo/ping" }
-# [services.process.main]
-# program = "/opt/yo/yo-services"
-# argv = ["{checkout}/{dir}"]
-# A program of theirs from a release, pinned (optional): downloaded here, its sha256 checked here and on the node,
+# [services.process.main]           # Oy runs every service itself: {oy} is this node's oy
+# program = "{oy}"
+# argv = ["service-host", "{checkout}/{dir}"]
+# env = { YO_BIN = "/opt/yo/yo-svc", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
+# [services.process.script]
+# program = "{oy}"
+# argv = ["service-script", "{checkout}/{dir}/{name}.py"]
+# listen = true
+# A program of theirs from a release, pinned (optional; before Oy ran services itself): downloaded here, its sha256 checked here and on the node,
 # installed at path.d/VERSION-SHA with path a link to it; the pins name that file, so a new release restarts them.
 # [services.executor]
 # url = "https://github.com/OWNER/REPO/releases/download/{version}/NAME-linux-x86_64"

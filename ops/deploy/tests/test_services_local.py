@@ -33,6 +33,7 @@ COMMIT = "abcdef1234567890"
 # The pins file as oy-deploy writes it (spec 4.5): one service, its folder, how every service starts.
 PINS = (f'app = "demo"\ncommit = "{COMMIT[:7]}"\nservices = {{ bot = "bin" }}\n'
         '[process.main]\nprogram = "{dir}/oy-client"\nargv = ["serve"]\n')
+API_HOST = "api.services.test"
 EPOCH_50US = 1_767_225_600 * 20_000
 
 
@@ -118,6 +119,8 @@ class Mesh:
         (checkout / "bin").mkdir(parents=True)
         (checkout / "COMMIT").write_text(COMMIT + "\n")
         shutil.copy2(CLIENT, checkout / "bin" / "oy-client")  # inside the checkout: Oy refuses a link out of it
+        # Its definition: it has an address from outside (`external`); without it its web calls are `404`.
+        (checkout / "bin" / "bin.toml").write_text('names = ["BIN"]\nabout = "a"\ntriggers = ["yo"]\nexternal = true\n')
         pins = PINS.replace('{ bot = "bin" }', "{ " + ", ".join(f'{n} = "bin"' for n in names) + " }")
         for i in range(1, nodes + 1):
             (self.local.dir(self.node(i)) / "services.toml").write_text(pins)
@@ -126,6 +129,10 @@ class Mesh:
             first = self.local.dir(self.node(1)) / "services" / name / "client"
             self.client("--state", first, "--node", 1, "register", name)
         self.local.down(purge=False)
+        # The services' API host: `/NAME/…` there is that service's web call (spec 4.5). A top-level key, first.
+        for i in range(1, nodes + 1):
+            config = self.local.dir(self.node(i)) / "oy.toml"
+            config.write_text(f'service_api_host = "{API_HOST}"\n' + config.read_text())
         self.local.up()  # pins are read at start
         for name in names:
             assert f"ok: {name} added" in self.oy(1, "service", "add", name, "demo")
@@ -254,9 +261,26 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         m.wait_for("alice", "hook: ping1", 30)
         time.sleep(4)
         assert len([t for t in m.texts("alice") if t.startswith("hook: ping1")]) == 1, m.seen
-        with pytest.raises(urllib.error.HTTPError) as unknown:
-            urllib.request.urlopen(m.local.url(m.node(3)) + "/v1/svc/nobody/hook/x", timeout=5)
-        assert unknown.value.code == 503
+        # The same call through the API host, at another node: `/bot/…` there is `/v1/svc/bot/hook/…`.
+        deadline = time.monotonic() + 60
+        while True:
+            request = urllib.request.Request(m.local.url(m.node(2)) + "/bot/tok?a=1", data=b"ping2", method="POST",
+                                             headers={"host": API_HOST})
+            try:
+                with urllib.request.urlopen(request, timeout=30) as answer:
+                    assert answer.status == 200 and json.loads(answer.read())["ok"] is True
+                    break
+            except urllib.error.HTTPError as refused:
+                assert refused.code == 503 and time.monotonic() < deadline, refused
+                time.sleep(1)
+        m.wait_for("alice", "hook: ping2", 30)
+        # Not pinned, or the hub's own routes on the API host: `404`, nothing of them told.
+        for url, host in [("/v1/svc/nobody/hook/x", None), ("/nobody/x", API_HOST), ("/", API_HOST),
+                          ("/v1/hub-key", API_HOST)]:
+            with pytest.raises(urllib.error.HTTPError) as unknown:
+                headers = {"host": host} if host else {}
+                urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(3)) + url, headers=headers), timeout=5)
+            assert unknown.value.code == 404, url
         m.local.up()
 
         # Secrets: names only in the list; the instances restart with them.

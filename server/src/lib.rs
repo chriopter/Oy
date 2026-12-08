@@ -577,6 +577,10 @@ impl Hub {
         if self.config.killswitch_enabled {
             router = router.layer(axum::middleware::from_fn(killswitch::admit));
         }
+        // The services' API host (spec 4.5): `/NAME/…` there is that service's web call, nothing else answers. Around
+        // the whole router, so its path is rewritten before routing (a router's own layers run after it).
+        let rewrite = from_fn_with_state(self.clone(), services::api_host);
+        let router = Router::new().fallback_service(tower::Layer::layer(&rewrite, router));
         // Outermost: phone → node on every request's arrival, the OHTTP ones too.
         router.layer(from_fn_with_state(self.clone(), request::phone))
     }
