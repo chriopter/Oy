@@ -171,6 +171,37 @@ const meshSystem = (nodes, now) => {
   return { rows, cpu: top("cpu"), mem: top("mem"), disk: top("disk"), rx: sum("rx"), tx: sum("tx") };
 };
 // </node-stats-view>
+// <sent-accounts-view> The Sent & Accounts card's chart, pure (ops/admin/test_sent_accounts.py runs it in node): per
+// slot two bars side by side, Yos (green, left) and new accounts (purple, right), each on its own scale in the lower
+// half; over them two running totals with their dots, Yos on the left scale, accounts on the right, each from its
+// lowest to its highest value. `yos` and `acc`: runningTotal's { values (slots + 1, the first the total before), incs }.
+const sentAccountsPlot = ({ yos, acc, W, H }) => {
+  const pad = 6, padTop = 14, B = H - 16, slots = Math.max(1, yos.incs.length, acc.incs.length), gap = (W - 2 * pad) / slots;
+  const room = (B - padTop) * 0.5, bw = Math.max(0.5, (gap - 2) / 2);
+  const height = (v, top) => (v ? Math.max(2, (v / top) * room) : 1.5);
+  const tops = { yos: Math.max(1, ...yos.incs.map((v) => v || 0)), acc: Math.max(1, ...acc.incs.map((v) => v || 0)) };
+  const bars = [];
+  for (let i = 0; i < slots; i++) {
+    for (const [kind, s, dx] of [["yos", yos, 0], ["acc", acc, bw + 1]]) {
+      const v = s.incs[i] || 0, h = height(v, tops[kind]);
+      bars.push({ i, kind, v, x: pad + i * gap + 0.5 + dx, w: bw, y: B - h, h });
+    }
+  }
+  const line = (values) => {
+    const have = values.filter((v) => v != null), lo = have.length ? Math.min(...have) : 0, hi = have.length ? Math.max(...have) : 0, n = values.length;
+    const x = (i) => pad + (n === slots + 1 ? i * gap : (i * (W - 2 * pad)) / Math.max(1, n - 1));
+    const y = (v) => padTop + (B - padTop - 3) * (hi === lo ? 0.5 : 1 - (v - lo) / (hi - lo));
+    return { lo, hi, points: values.map((v, i) => (v == null ? null : [x(i), y(v)])) };
+  };
+  return { pad, padTop, B, slots, gap, bars, yos: line(yos.values), acc: line(acc.values) };
+};
+// Daily active (the Active card's row): today's count and the change against yesterday (users.py active_days, per UTC
+// day; today's the larger of the kept count and the live one).
+const dailyActive = (kept, activeDay, today) => {
+  const now = Math.max(kept?.[today] || 0, activeDay || 0), before = kept?.[today - 1];
+  return { today: now, yesterday: before ?? null, change: before == null ? null : now - before };
+};
+// </sent-accounts-view>
 // <mesh-globe-view> The Mesh card's globe, its data (pure; ops/admin/test_mesh_globe.py runs it in node): the
 // environment's members from their node stats (stats.json "nodes") and from yo-mesh's status here (meshView's nodes,
 // named by zone), each placed by its zone (ZONE_LL; an unknown zone at a place of its own, the same each time), its
@@ -1527,7 +1558,7 @@ if (document.body.classList.contains("login")) {
   // The two chart widgets: a running total over the range (a point an hour, a day, or for Total up to 60 points),
   // ending at the total since the start; a click opens their detail.
   const areaData = {};
-  const runningTotal = (perDay, hours, total, week, minutes) => {
+  const runningTotal = (perDay, hours, total, week, minutes, first0) => {
     let names, incs, hourStarts, hourEnds;
     const nowH = Math.floor(Date.now() / 3600000);
     if (range === H) {
@@ -1549,7 +1580,7 @@ if (document.body.classList.contains("login")) {
       hourStarts = weekStarts();
       hourEnds = hourStarts.map(h => Math.min(h + 6, nowH));
     } else {
-      const first = range ? today0() - range + 1 : Math.min(today0() - 6, ...[...(perDay?.keys() || [])].filter((d) => perDay.get(d) > 0));
+      const first = range ? today0() - range + 1 : first0 ?? Math.min(today0() - 6, ...[...(perDay?.keys() || [])].filter((d) => perDay.get(d) > 0));
       const span = today0() - first + 1, step = Math.max(1, Math.ceil(span / 60)), n = Math.ceil(span / step);
       const ends = Array.from({ length: n }, (_, i) => today0() - (n - 1 - i) * step);
       names = ends.map(dayName);
@@ -1909,6 +1940,7 @@ if (document.body.classList.contains("login")) {
       extra.push(svg("path", { class: "line overlay", d: `M${op.join(" L")}` }));
     }
     node.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    if (key === "yc" && areaData.uc) { paintSentAccounts(node, d, areaData.uc, areaHover.yc ?? -1); return; }
     if (combo) {
       const hv = areaHover[key] ?? -1;
       paintCombo(node, { line: d.values, line2: d.active && [null, ...d.active.map(slot => slot?.percent)], bars: d.incs, pick: hv, hover: hv, from: range === 1 ? "24 hours ago" : d.names[0], to: range === 1 ? "now" : d.names[d.names.length - 1] });
@@ -1917,28 +1949,54 @@ if (document.body.classList.contains("login")) {
     // No numbers in the plot: the total is the title's, the time is on the axis under the bars.
     node.replaceChildren(fill, line, ...extra, ...dots);
   };
+  // Sent & Accounts (sentAccountsPlot): Yos green and new accounts purple as bars, both running totals as lines with
+  // their dots, each on its own scale: Yos' highest at the left, accounts' at the right; the slot under the pointer marked.
+  const paintSentAccounts = (node, yos, acc, hover) => {
+    const W = node.clientWidth, H = node.clientHeight;
+    if (!W || !H) return;
+    const p = sentAccountsPlot({ yos, acc, W, H }), out = [], pick = hover >= 0 ? hover : p.slots - 1;
+    for (const b of p.bars) out.push(svg("rect", { x: b.x.toFixed(1), width: b.w.toFixed(1), y: b.y.toFixed(1), height: b.h.toFixed(1), rx: 1.5,
+      class: `cb ${b.kind}${b.v ? "" : " zero"}${b.i === pick ? " now" : ""}` }));
+    for (const kind of ["acc", "yos"]) {
+      const pts = p[kind].points.filter(Boolean), n = p[kind].points.length, every = Math.max(1, Math.ceil(n / 16));
+      if (pts.length > 1) out.push(svg("path", { class: `line ${kind}`, d: `M${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" L")}` }));
+      p[kind].points.forEach((q, i) => { if (q) out.push(svg("circle", { class: `dot ${kind}${i % every && i !== n - 1 && i !== pick + 1 ? " hide" : ""}`, cx: q[0].toFixed(1), cy: q[1].toFixed(1), r: 2.6 })); });
+    }
+    if (hover >= 0) { const hx = (p.pad + hover * p.gap + p.gap / 2).toFixed(1); out.push(svg("line", { x1: hx, x2: hx, y1: p.padTop - 6, y2: p.B, class: "hmark" })); }
+    const text = (x, y, s, anchor, cls) => { const t = svg("text", { x, y, "text-anchor": anchor, class: cls }); t.textContent = s || ""; return t; };
+    node.setAttribute("viewBox", `0 0 ${W} ${H}`);
+    node.replaceChildren(svg("line", { x1: p.pad, x2: W - p.pad, y1: p.B, y2: p.B, stroke: "var(--line)" }), ...out,
+      text(p.pad, p.padTop - 4, num(p.yos.hi), "start", "ax scale yos"), text(W - p.pad, p.padTop - 4, num(p.acc.hi), "end", "ax scale acc"),
+      text(p.pad, H - 2, range === 1 ? "24 hours ago" : yos.names[0], "start", "ax"), text(W - p.pad, H - 2, range === 1 ? "now" : yos.names[yos.names.length - 1], "end", "ax"));
+  };
   // A second series drawn over a chart: Active over Accounts, Media over Yos (on the Yos' scale).
   const OVERLAY = {}, SAME = {}, COMBO = { yc: true, uc: true }, WORD = { yc: "Yos", uc: "accounts" };
   // Each curve's legend, under it: what its two lines are.
-  const LEGEND = { yc: [["Total", "l-main"], ["Sent", "l-bar"]], uc: [["Total", "l-main"], ["Sign-ups", "l-bar"], ["Active (48 h)", "l-act"]] };
+  const LEGEND = { yc: [["Yos total", "l-main"], ["Yos sent", "l-bar"], ["Accounts total", "l-acc"], ["New accounts", "l-accbar"]], uc: [] };
   const areaTips = {}, areaHover = {};
   let sentMode = (() => { try { return localStorage.getItem("sentMode") === "delivered" ? "delivered" : "sent"; } catch { return "sent"; } })();
   // The Sent card's pill: ↑ sent, ↓ delivered.
   const drawSentPill = () => {
     const head = $("t-yc").querySelector(".gh");
     head.querySelector(".pill-toggle")?.remove();
-    head.children[1].textContent = sentMode === "sent" ? "Sent" : "Delivered";
+    head.children[1].textContent = sentMode === "sent" ? "Sent & Accounts" : "Delivered & Accounts";
+    $("t-yc").querySelector(".cfoot .l-bar")?.replaceChildren(sentMode === "sent" ? "Yos sent" : "Yos delivered");
     head.children[1].after(pillOf([["sent", "↑", "Sent"], ["delivered", "↓", "Delivered"]], sentMode, (v) => {
       sentMode = v; try { localStorage.setItem("sentMode", v); } catch {}
       if (last) render();
     }));
   };
-  const areaChart = (key, total, perDay, hours, today, week, minutes) => {
+  const areaChart = (key, total, perDay, hours, today, week, minutes, first) => {
     set(`${key}-n`, num(total));
     if (!areaTips[key] && $(`${key}-svg`)) {
       areaTips[key] = true;
       hoverTip($(`${key}-svg`), () => areaData[key]?.incs?.length || 0, (i) => {
-        const d = areaData[key], what = { yc: sentMode === "sent" ? "sent" : "delivered", uc: "signed up" }[key] || "";
+        const d = areaData[key], what = { yc: sentMode === "sent" ? "sent" : "delivered", uc: "signed up" }[key] || "", a = areaData.uc;
+        if (key === "yc" && d && a) return { head: d.names[i], rows: [{ section: range === 7 && d.incs.length === 28 ? "These six hours" : slotWord() },
+          { color: "var(--ok)", label: `Yos ${what}`, value: num(d.incs[i]) }, { color: "var(--amethyst-soft)", label: "New accounts", value: num(a.incs[i] ?? 0) },
+          { section: "In all" }, { color: "var(--ok)", line: true, label: "Yos total", value: num(d.values[i + 1]) },
+          { color: "var(--amethyst-soft)", line: true, label: "Accounts total", value: num(a.values[i + 1]) },
+          ...(sentMode !== "sent" ? [{ section: "One per device; before 2026-11-21 incl. bots" }] : [])] };
         const active = d?.active?.[i];
         const c = key === "uc" ? "var(--amethyst-soft)" : "var(--ok)";
         return d ? { head: d.names[i], rows: [{ section: range === 7 && d.incs.length === 28 ? "These six hours" : slotWord() }, { color: c, label: what[0].toUpperCase() + what.slice(1), value: num(d.incs[i]) },
@@ -1947,25 +2005,24 @@ if (document.body.classList.contains("login")) {
           ...(active ? [{ color: "var(--ok)", line: true, label: "Active", value: `${Math.round(active.percent)} % (${num(active.count)} of ${num(active.total)})` }] : [])] } : "";
       }, (i) => { areaHover[key] = i; drawArea(key); });
     }
-    areaData[key] = { ...runningTotal(perDay, hours, total || 0, week, minutes), overlay: OVERLAY[key] || null, word: WORD[key] };
-    // Active is kept per hour: no line over five-minute stretches.
-    if (key === "uc" && range !== H) areaData[key].active = activeSlots(areaData[key], hubNow?.active48 || []);
+    areaData[key] = { ...runningTotal(perDay, hours, total || 0, week, minutes, first), overlay: OVERLAY[key] || null, word: WORD[key] };
     drawArea(key);
+    // The growth over the range is the big number (a day: the last 24 hours), the total small under it.
+    const grown = range === 1 || !range ? (today ?? 0) : areaData[key].incs.reduce((a, v) => a + v, 0);
+    if ($(`${key}-t`)) { set(`${key}-t`, num(grown)); set(`${key}-w`, `${WORD[key]} · ${range === H ? "1 h" : range === 7 ? "7 d" : range === 30 ? "30 d" : "24 h"}`); }
+    // Accounts are drawn in the Sent & Accounts card: it again, with them.
+    if (key === "uc") drawArea("yc");
     // Under the chart, its activity as bars: per hour (1 day), per six hours (7), per day (30), per stretch of days (Total).
     const st = $(`${key}-strip`), inc = areaData[key].incs, top = Math.max(1, ...inc), sl = 140 / inc.length;
     if (!st) return;
     if (COMBO[key]) {
       st.style.display = "none";
-      // The legend only on hover, over the chart's top left; today and the total are in the title.
-      let legend = $(`${key}-area`).querySelector(".cfoot");
-      if (!legend?.classList.contains("cfoot")) {
-        legend = el("div", "cfoot");
+      // The legend under the chart: the two series of each colour.
+      if (!$(`${key}-area`).nextElementSibling?.classList.contains("cfoot")) {
+        const legend = el("div", "cfoot sa-legend");
         for (const [t, c] of LEGEND[key] || []) legend.append(el("span", `key ${c}`, t));
-        $(`${key}-area`).append(legend);
+        $(`${key}-area`).after(legend);
       }
-      // The growth over the range is the big number (a day: the last 24 hours), the total small under it.
-      const grow = range === 1 || !range ? (today ?? 0) : inc.reduce((a, v) => a + v, 0);
-      set(`${key}-t`, num(grow)); set(`${key}-w`, range === H ? "in 1 h" : range === 7 ? "in 7 d" : range === 30 ? "in 30 d" : "in 24 h");
       return;
     }
     const bars = inc.map((v, i) => {
@@ -1999,7 +2056,7 @@ if (document.body.classList.contains("login")) {
     for (const [k, d] of Object.entries(areaData)) if (d?.overlay === key) drawArea(k);
   };
   let platData = null;
-  const charts = ["yc", "uc"];
+  const charts = ["yc"];  // Accounts are drawn in it (Sent & Accounts)
   if (window.ResizeObserver) { const ro = new ResizeObserver(() => charts.forEach(drawArea)); charts.forEach((k) => ro.observe($(`${k}-area`))); }
   const drawRange = () => {
     for (const b of $("range").querySelectorAll("button[data-r]")) { b.classList.toggle("on", +b.dataset.r === range); b.setAttribute("aria-pressed", String(+b.dataset.r === range)); }
@@ -2102,9 +2159,11 @@ if (document.body.classList.contains("login")) {
       // Sent (into inboxes) or Delivered (acknowledged by a device): the pill in the header chooses, the choice is kept.
       const yk = sentMode === "sent" ? "yo-in" : "yo-out";
       drawSentPill();
-      areaChart("yc", yt(yk) ?? 0, ym(yk), yh(yk), last24(yh(yk)).reduce((n, v) => n + (v || 0), 0), weekEvent(yk), yn(yk));
-      const sud = new Map(h.signup_days || []);
-      areaChart("uc", [...sud.values()].reduce((a, v) => a + v, 0), sud, h.signups_hours, last24(h.signups_hours).reduce((n, v) => n + (v || 0), 0), h.week?.signups, h.signup_minutes);
+      const sud = new Map(h.signup_days || []), yd = ym(yk), weekBoth = weekEvent(yk) && h.week?.signups;
+      const firstDay = (m) => Math.min(...[...m.keys()].filter((d) => m.get(d) > 0));
+      const first = range ? null : Math.min(today0() - 6, firstDay(yd), firstDay(sud));
+      areaChart("yc", yt(yk) ?? 0, yd, yh(yk), last24(yh(yk)).reduce((n, v) => n + (v || 0), 0), weekBoth ? weekEvent(yk) : null, yn(yk), first);
+      areaChart("uc", [...sud.values()].reduce((a, v) => a + v, 0), sud, h.signups_hours, last24(h.signups_hours).reduce((n, v) => n + (v || 0), 0), weekBoth ? h.week.signups : null, h.signup_minutes, first);
       const signups = range ? sumOf(perSlot(sud, h.signups_hours, h.signup_minutes)) : [...sud.values()].reduce((a, v) => a + v, 0);
       const dn14 = days14().map(dayName);
       // Health: secured (of each sign-up day's accounts, the share with a backup now), active (per UTC day), and the
@@ -4409,6 +4468,16 @@ if (document.body.classList.contains("login")) {
         const a = h.attestation[key] || {}, all = h.accounts_by_platform?.[key] ?? 0;
         return { ico: key, label, value: `${num(a.attested || 0)} of ${num(all)}${a.failed ? ` · ${num(a.failed)} failed` : ""}` };
       })];
+      // Daily active: today's users (UTC day) and the change against yesterday, the last 14 days as bars.
+      const da = dailyActive(kept, h.active_day, t), d14 = days14();
+      const change = (c) => (c == null ? "" : ` ${c >= 0 ? "+" : "−"}${num(Math.abs(c))}`);
+      const dailyRow = { ico: "user", label: "Daily active", keepValueColumn: true, value: `${num(da.today)}${change(da.change)}`, cls: da.change == null ? "" : da.change >= 0 ? "ok" : "warn",
+        values: d14.map((d) => (d === t || kept[d] != null ? activeOn(d) : null)),
+        tip: (i) => { const d = d14[i], prev = kept[d - 1]; return { head: dayName(d), rows: [{ color: "var(--ok)", label: "Active that day", value: num(activeOn(d)) },
+          { label: "Against the day before", value: prev == null ? "–" : change(activeOn(d) - prev).trim() }] }; },
+        title: { cap: 1, head: "Daily active", nodes: [historyPlot(d14.map((d) => (d === t || kept[d] != null ? activeOn(d) : null)), d14.map(dayName), "")],
+          rows: [{ label: "Today (UTC day)", value: num(da.today) }, { label: "Yesterday", value: num(da.yesterday) }, { label: "Change", value: change(da.change).trim() || "–" }],
+          note: "Accounts seen per UTC day; today's count grows through the day." } };
       return [
           { ico: "chart", label: "Active", value: pctText(mau ? (100 * dau) / mau : null), bar: mau ? dau / mau : 0,
             title: { cap: 1, head: "Active users", nodes: [historyPlot(days14().map(d => d === t || kept[d] != null ? activeOn(d) : null), days14().map(dayName), "")], note: "Bars: users seen per day, the last 14 days", rows: [{ label: "DAU (last 24 h)", value: num(dau) }, { label: "MAU (last 30 days)", value: num(mau) }, { label: "Stickiness DAU / MAU", value: pctText(mau ? (100 * dau) / mau : null) },
@@ -4421,6 +4490,7 @@ if (document.body.classList.contains("login")) {
               daily ? "Accepted Yos divided by distinct active accounts in the range. Each bar uses that day’s counts." :
               "Accepted Yos divided by distinct active accounts in the range. Account activity is unavailable for individual slots." },
             tip: (i) => meanTip(dayName(ds[i]), yo.get(ds[i]), activeOn(ds[i]) || null) },
+          dailyRow,
       ];
     };
     drawUsageRows = (h) => {
@@ -4437,9 +4507,9 @@ if (document.body.classList.contains("login")) {
       const media = row("image", "Media", "media-in", h.events?.["media-in"]?.total ?? 0, true);
       const groups = row("user", "Groups", "group-create", h.groups ?? 0, false);
       // Yos / user heads the right card, above Speed.
-      const [active, secured, attested, yos] = statsRows(h);
+      const [active, secured, attested, yos, daily] = statsRows(h);
       const vault = vaultRow(h), sources = sourceRow(h);
-      $("uc-rows").replaceChildren(sparkRows([active, secured, ...(vault ? [vault] : []), attested, deviceRow(), ...(sources ? [sources] : []), groups, ...(pushData ? [pushRow(h)] : [])], true));
+      $("uc-rows").replaceChildren(sparkRows([active, daily, secured, ...(vault ? [vault] : []), attested, deviceRow(), ...(sources ? [sources] : []), groups, ...(pushData ? [pushRow(h)] : [])], true));
       $("delivery-rows").replaceChildren(sparkRows([yos, ...perfRows(h), media, ...botCards(h)], true));
     };
     // Vault (spec 2.6), under Secured: the share of accounts with a vault; the hover splits all accounts into vault,
@@ -4582,7 +4652,7 @@ if (document.body.classList.contains("login")) {
       if (location.pathname.startsWith("/detail/")) history.replaceState(history.state, "", path);
       else navigate(path, { from: location.pathname + location.search });
     }
-    const target = { yc: "t-yc", uc: "t-uc", md: "t-yc", gr: "t-uc", sc: "t-uc", pl: "t-uc", vr: "grp-vr",
+    const target = { yc: "t-yc", uc: "t-yc", md: "t-yc", gr: "uc-rows", sc: "uc-rows", pl: "uc-rows", vr: "grp-vr",
       pr: "grp-pr", ps: "uc-rows", dl: "delivery-rows", server: "detail", svc: "detail", upd: "detail" }[TOPIC(key)];
     if (target) $(target).scrollIntoView({ behavior: "smooth", block: "start" });
   };

@@ -1761,3 +1761,21 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
   .mg-nc, .mg-nc.show, .mg-nc.sheet, .mg-nc.sheet.show, .mg-scrim, .mg-scrim.show { transition: none; }
   .mg-nc:not(.sheet) { transform: none; }
 }
+
+/* Sent & Accounts (app.js paintSentAccounts): Yos green, accounts purple; each a bar per slot and its running total
+   as a line with dots, two scales (Yos' highest at the left, accounts' at the right); both numbers in the header. */
+#t-yc .sa-nums { margin-left: auto; display: flex; gap: 18px; align-items: flex-start; }
+#t-yc .sa-nums .gnums { margin-left: 0; }
+#t-yc .gnums.acc .gtoday { color: var(--amethyst-soft); }
+/* The series' colours also in the chart's copy in a hover (outside the card). */
+.area svg .cb.yos:not(.zero) { fill: var(--ok); }
+.area svg .cb.acc:not(.zero) { fill: var(--amethyst-soft); }
+.area svg .line.yos { stroke: var(--ok); } .area svg .dot.yos { fill: var(--ok); }
+.area svg .line.acc { stroke: var(--amethyst-soft); } .area svg .dot.acc { fill: var(--amethyst-soft); }
+.area svg .line:is(.yos, .acc) { fill: none; stroke-width: 2; }
+.area svg text.scale.yos { fill: var(--ok); } .area svg text.scale.acc { fill: var(--amethyst-soft); }
+#t-yc .sa-legend { margin-top: 6px; }
+#t-yc .sa-legend .l-main::before { background: var(--ok); height: 2px; }
+#t-yc .sa-legend .l-bar::before { background: var(--ok); opacity: .45; }
+#t-yc .sa-legend .l-acc::before { background: var(--amethyst-soft); height: 2px; }
+#t-yc .sa-legend .l-accbar::before { background: var(--amethyst-soft); opacity: .45; }
