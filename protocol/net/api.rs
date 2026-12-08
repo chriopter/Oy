@@ -133,6 +133,10 @@ pub const HEADER_APP: &str = "yo-app";
 pub const HEADER_RTT: &str = "yo-rtt";
 /// On every answer of a node of a mesh: the node that answered (its Murmur id), so a client can tell which one did.
 pub const HEADER_NODE: &str = "oy-node";
+/// On an answer that came through the proxy: the host name of the mesh's live node nearest the proxy's data centre the
+/// request came in through (spec 4.1 Relay). Transport only: a client sends there only what it would send through
+/// OHTTP and ticket transfers, and keeps the hub's identity on the shared host.
+pub const HEADER_RELAY: &str = "oy-relay";
 
 /// The requests that name no account (sealed deliveries, blobs, help by install id, groups by their zkgroup proof): the
 /// only ones a client sends on its anonymous connections; every other request, signed or not (a registration, a

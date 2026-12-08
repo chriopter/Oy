@@ -654,6 +654,7 @@ mod tests {
             if cloudflare {
                 request = request
                     .header("cf-connecting-ip", "192.0.2.7")
+                    .header("cf-ray", "8f1e2d3c4b5a6978-NRT")
                     .header("oy-client-tcp-rtt", "40")
                     .header("oy-client-quic-rtt", "0")
                     .header("oy-edge-ts-sec", sec.as_str())
@@ -667,7 +668,12 @@ mod tests {
         let trusted = Config { trust_cloudflare: true, ..Config::for_tests() };
         let hub = send(hub(trusted.clone()), "/v1/username/Somebody", true, [127, 0, 0, 1]).await;
         let got = pings(&hub);
-        assert_eq!(got.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["ping", "ping-client", "ping-edge"]);
+        // And by the region of the data centre it came in through (`CF-Ray`'s, Asia).
+        assert_eq!(
+            got.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            ["ping", "ping-client", "ping-edge", "ping-as", "ping-edge-as"]
+        );
+        assert_eq!((&got[3].1, &got[4].1), (&got[0].1, &got[2].1), "the same times, by region");
         let ms = |text: &str| decode(text)[0].0 as u64;
         let (whole, client, edge) = (ms(&got[0].1), ms(&got[1].1), ms(&got[2].1));
         assert_eq!(client, 40);

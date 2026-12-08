@@ -240,6 +240,51 @@ pub struct HubConfigFile {
     pub service_pins: Option<PathBuf>,
     /// The services' API host (spec 4.5), e.g. `api.example.org`: `/NAME/…` there is service NAME's web call.
     pub service_api_host: Option<String>,
+    /// This node's own host name in front of it alone (spec 4.1 Relay): named to the apps as `Oy-Relay`.
+    pub relay: RelaySection,
+}
+
+/// `[relay]`: the host name that reaches this node alone, through the same proxy (spec 4.1 Relay). `host` names it;
+/// else `domain` makes it the node's name under it (`hub-2` and `example.org`: `hub-2.example.org`), so every node's
+/// file may say the same. `colo`: the IATA code of the proxy's data centre nearest the node (default its Murmur zone).
+/// Without `host` and `domain` the node names no relay, and its answers carry no `Oy-Relay`.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RelaySection {
+    pub host: Option<String>,
+    pub domain: Option<String>,
+    pub colo: Option<String>,
+}
+
+impl RelaySection {
+    /// A host name of letters, digits, `-` and `.` (a port after `:` for tests), a known data centre.
+    pub fn check(&self) -> Result<(), String> {
+        let name = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 253
+                && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+                && !s.starts_with(['.', '-'])
+                && !s.ends_with(['.', '-'])
+        };
+        if let Some(host) = &self.host {
+            let (bare, port) = host.split_once(':').unwrap_or((host, "1"));
+            if !name(bare) || port.parse::<u16>().is_err() {
+                return Err(format!("[relay] host {host:?}: a host name, lower case"));
+            }
+        }
+        if let Some(domain) = self.domain.as_ref().filter(|d| !name(d)) {
+            return Err(format!("[relay] domain {domain:?}: a domain name, lower case"));
+        }
+        if let Some(colo) = self.colo.as_ref().filter(|c| crate::colo::place(c).is_none()) {
+            return Err(format!("[relay] colo {colo:?}: not a data centre of Cloudflare's list"));
+        }
+        Ok(())
+    }
+
+    /// This node's relay host: `host`, else its name under `domain` (none without a node name).
+    pub fn host_of(&self, node: Option<&str>) -> Option<String> {
+        self.host.clone().or_else(|| Some(format!("{}.{}", node?.to_ascii_lowercase(), self.domain.as_ref()?)))
+    }
 }
 
 /// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.
@@ -619,6 +664,8 @@ pub struct Config {
     /// The services this node may run and where (spec 4.5): `[services.NAME]` pins, `service_checkout`,
     /// `service_state`.
     pub services: crate::services::ServicesConfig,
+    /// `[relay]` (spec 4.1 Relay).
+    pub relay: RelaySection,
 }
 
 /// `YO_BOT_ACCOUNTS`: comma separated `LABEL:USER`, the label letters and digits (at most 16), the user id 32 hex.
@@ -790,6 +837,7 @@ impl Config {
             direct_gone: false,
             bots: Vec::new(),
             services: Default::default(),
+            relay: RelaySection::default(),
         }
     }
 }

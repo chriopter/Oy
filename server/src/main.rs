@@ -210,12 +210,28 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
         bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
         services,
+        relay: relay_config(file_config.as_ref()),
     };
+    config.relay.check()?;
     let listen =
         file_config.and_then(|c| c.listen).or_else(|| var("YO_LISTEN")).unwrap_or_else(|| "127.0.0.1:8080".into());
     let mut config = config;
     config.services.hub_url = Some(format!("http://{}", listen.replace("0.0.0.0", "127.0.0.1")));
     Ok((config, listen, path))
+}
+
+/// `[relay]` of the file (spec 4.1 Relay), each key overridden by its variable: `YO_RELAY_DOMAIN` (the mesh's, the
+/// same on every node: oy-deploy's oy.env), `YO_RELAY_HOST`, `YO_RELAY_COLO`. An empty variable unsets its key.
+fn relay_config(file: Option<&oy_hub::config::HubConfigFile>) -> oy_hub::config::RelaySection {
+    let mut relay = file.map(|f| f.relay.clone()).unwrap_or_default();
+    for (name, key) in
+        [("YO_RELAY_DOMAIN", &mut relay.domain), ("YO_RELAY_HOST", &mut relay.host), ("YO_RELAY_COLO", &mut relay.colo)]
+    {
+        if let Ok(value) = std::env::var(name) {
+            *key = Some(value.trim().to_owned()).filter(|v| !v.is_empty());
+        }
+    }
+    relay
 }
 
 /// The services this node may run (spec 4.5): `[services.NAME]` of the file and those of `services.toml` in the pins

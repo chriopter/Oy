@@ -88,14 +88,39 @@ pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> R
 /// The ping's parts (`answer_time::phone_parts`) of a request through Cloudflare's tunnel (a loopback peer with
 /// `CF-Connecting-IP`, the hub trusting Cloudflare), taken on its arrival, kept with it until its kind is known
 /// (`counted`; inside OHTTP, unwrapped). Nothing of who; without Cloudflare's headers, nothing.
+/// The region of the data centre it came in through (`CF-Ray`) goes with them: the ping per region.
 pub(crate) async fn phone(State(hub): Hubs, mut request: Request, next: Next) -> Response {
-    let tunnel = hub.config.trust_cloudflare
-        && request.headers().contains_key("cf-connecting-ip")
-        && request.extensions().get::<Peer>().is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
-    if let Some(parts) = tunnel.then(|| crate::answer_time::phone_parts(request.headers(), crate::now_ms())).flatten() {
+    let parts = through_proxy(&hub, &request)
+        .then(|| crate::answer_time::phone_parts(request.headers(), crate::now_ms()))
+        .flatten()
+        .map(|parts| crate::answer_time::Phone {
+            region: header(request.headers(), "cf-ray").map_or(3, crate::colo::continent),
+            ..parts
+        });
+    if let Some(parts) = parts {
         request.extensions_mut().insert(parts);
     }
     next.run(request).await
+}
+
+/// Whether a request came through Cloudflare's tunnel: the hub trusting it, a loopback peer, `CF-Connecting-IP`.
+fn through_proxy(hub: &Hub, request: &Request) -> bool {
+    hub.config.trust_cloudflare
+        && request.headers().contains_key("cf-connecting-ip")
+        && request.extensions().get::<Peer>().is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+}
+
+/// `Oy-Relay` on every answer to a request that came through the proxy (spec 4.1 Relay): the live node nearest the
+/// data centre it came in through (`Hub::relay_for`). None on a node without `[relay]`, or without Cloudflare.
+pub(crate) async fn relay(State(hub): Hubs, request: Request, next: Next) -> Response {
+    let relay = through_proxy(&hub, &request).then(|| hub.relay_for(request.headers())).flatten();
+    let mut response = next.run(request).await;
+    // Only this one names a relay: one a route behind it set (a service's web call) is dropped.
+    response.headers_mut().remove(api::HEADER_RELAY);
+    if let Some(host) = relay {
+        response.headers_mut().insert(api::HEADER_RELAY, host);
+    }
+    response
 }
 
 /// A path as a 429's log line shows it: its first two parts, the rest `*`.

@@ -211,13 +211,14 @@ pub(crate) const EXTRA_SYNCED: [&str; 17] = [
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 18] = [
+const NOT_RESTORED: [(&str, &str); 19] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
     ("account_cleanup", "the export leaves out the stray rows of gone devices and accounts"),
     ("node_app", "each node writes its own at start"),
     ("node_feature", "each node writes its own at start and every hour, by its member id"),
+    ("node_relay", "each node writes its own once its relay host answers, and every hour, by its member id"),
     ("account_ip_day", "a day's counts per address bucket"),
     ("name_short_day", "a day's short names per attested device"),
     ("stat_mesh", "per node of the old mesh"),

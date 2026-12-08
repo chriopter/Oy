@@ -47,7 +47,14 @@ struct MurmCluster {
     accounts_per_ip: Option<u32>,
     /// `[limits] max_pending_per_device` in every hub's config.
     pending: Option<u32>,
+    /// Each hub behind "Cloudflare" with a relay host of its own (spec 4.1 Relay): `YO_TRUST_CLOUDFLARE=1`, `[relay]
+    /// host` its own address (asked over plain HTTP, `YO_TEST_RELAY_SCHEME`), `colo` the data centre of `RELAY_COLOS`.
+    /// Taken by the hubs started after it is set.
+    relay: bool,
 }
+
+/// Where each hub of a relay cluster is: hub-0 in Europe, hub-1 in America, hub-2 in Asia.
+const RELAY_COLOS: [&str; 3] = ["FRA", "ORD", "NRT"];
 
 impl Drop for MurmCluster {
     fn drop(&mut self) {
@@ -168,6 +175,7 @@ impl MurmCluster {
             old_fetch,
             accounts_per_ip,
             pending,
+            relay: false,
         };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
@@ -266,8 +274,12 @@ impl MurmCluster {
         if !limits.is_empty() {
             limits = format!("[limits]\n{limits}");
         }
+        let relay = match self.relay {
+            true => format!("[relay]\nhost = \"{addr}\"\ncolo = \"{}\"\n", RELAY_COLOS[i]),
+            false => String::new(),
+        };
         let config = format!(
-            "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}"
+            "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}"
         );
         fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
@@ -297,6 +309,9 @@ impl MurmCluster {
         }
         if self.vault {
             cmd.env("YO_VAULT", "1");
+        }
+        if self.relay {
+            cmd.env("YO_TRUST_CLOUDFLARE", "1").env("YO_TEST_RELAY_SCHEME", "http");
         }
         if self.old_fetch && i == 2 {
             cmd.env("YO_TEST_OLD_FETCH", "1");
@@ -3320,4 +3335,69 @@ async fn a_ticket_asked_at_one_hub_is_taken_at_every_hub() {
     *changed.last_mut().unwrap() ^= 1;
     assert_eq!(transfer_upload(url_b, &oyip::b64(&changed), &payload).await, 404);
     assert_eq!(transfer_upload(url_c, &ticket, &payload).await, 201, "the real one still goes");
+}
+
+/// Every answer through the proxy names the mesh's live node nearest the data centre the request came in through
+/// (`Oy-Relay`, spec 4.1 Relay), whichever node answers it; a node down is named no more, and again once back. Each
+/// hub's relay host is its own address here (`[relay] host`), checked by the hub itself before it is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_answer_names_the_live_node_nearest_its_data_centre() {
+    let mut cluster = MurmCluster::start(false).await;
+    // None before `[relay]`: a node without one names nobody.
+    assert_eq!(relay_named(&cluster.urls[0], "AMS").await, None);
+    // `[relay]` node by node, as an operator rolls it out.
+    cluster.relay = true;
+    for i in 0..3 {
+        cluster.kill(i);
+        cluster.restart(i).await;
+    }
+    cluster.three_voters().await;
+    let host = |url: &str| url.trim_start_matches("http://").to_owned();
+    // From AMS the European node, from LAX the American, from KIX the Asian: asked at any node.
+    for (ray, node) in [("AMS", 0), ("LAX", 1), ("KIX", 2)] {
+        for url in &cluster.urls {
+            named_soon(url, ray, Some(&host(&cluster.urls[node]))).await;
+        }
+    }
+    // The European node down: AMS gets the next nearest (America), from the nodes still up.
+    cluster.kill(0);
+    for url in &cluster.urls[1..] {
+        named_soon(url, "AMS", Some(&host(&cluster.urls[1]))).await;
+        named_soon(url, "KIX", Some(&host(&cluster.urls[2]))).await;
+    }
+    // Back (at a new address, its own relay host): named again, by every node.
+    cluster.restart(0).await;
+    cluster.three_voters().await;
+    for url in &cluster.urls {
+        named_soon(url, "AMS", Some(&host(&cluster.urls[0]))).await;
+    }
+    // Not through the proxy (no CF-Connecting-IP): nothing.
+    let plain = reqwest::get(format!("{}/.well-known/yo-hub", cluster.urls[1])).await.unwrap();
+    assert!(plain.headers().get(api::HEADER_RELAY).is_none());
+}
+
+/// `GET /.well-known/yo-hub` as through Cloudflare from data centre `colo`: the answer's `Oy-Relay`.
+async fn relay_named(url: &str, colo: &str) -> Option<String> {
+    let answer = reqwest::Client::new()
+        .get(format!("{url}/.well-known/yo-hub"))
+        .header("cf-ray", format!("8f1e2d3c4b5a6978-{colo}"))
+        .header("cf-connecting-ip", "192.0.2.7")
+        .send()
+        .await
+        .unwrap();
+    assert!(answer.status().is_success());
+    answer.headers().get(api::HEADER_RELAY).map(|v| v.to_str().unwrap().to_owned())
+}
+
+/// Until `url` names `want` for data centre `colo` (a node's row and its liveness take seconds to reach every node).
+async fn named_soon(url: &str, colo: &str, want: Option<&str>) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        let named = relay_named(url, colo).await;
+        if named.as_deref() == want {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{url} from {colo}: {named:?}, not {want:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

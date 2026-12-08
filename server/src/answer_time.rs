@@ -21,33 +21,66 @@ use std::time::Duration;
 
 /// 1000 buckets of 1 ms (0–999 ms), 400 of 10 ms (1–5 s), one beyond.
 pub(crate) const BUCKETS: usize = 1401;
-/// The kinds of request, in the order of their counters.
-pub(crate) const KINDS: [&str; 10] =
-    ["send", "fetch", "lookup", "register", "blob-up", "blob-down", "other", "ping", "ping-client", "ping-edge"];
-/// The ping kinds' counters (`Phone`): the whole round trip, the phone's to the edge, the edge's to this node.
+/// The kinds of request, in the order of their counters; then the ping and its edge part per region of the data
+/// centre a request came in through (`ping-eu` … `ping-other`, `ping-edge-eu` …, as `colo::continent`).
+pub(crate) const KINDS: [&str; 19] = [
+    "send",
+    "fetch",
+    "lookup",
+    "register",
+    "blob-up",
+    "blob-down",
+    "other",
+    "ping",
+    "ping-client",
+    "ping-edge",
+    "ping-eu",
+    "ping-am",
+    "ping-as",
+    "ping-other",
+    "ping-edge-eu",
+    "ping-edge-am",
+    "ping-edge-as",
+    "ping-edge-other",
+    "colo-km10",
+];
+/// The ping kinds' counters (`Phone`): the whole round trip, the phone's to the edge, the edge's to this node; the
+/// first of the four regions' whole round trips, and of their edge parts.
 pub(crate) const PING: usize = 7;
 pub(crate) const PING_CLIENT: usize = 8;
 pub(crate) const PING_EDGE: usize = 9;
+pub(crate) const PING_REGION: usize = 10;
+pub(crate) const PING_EDGE_REGION: usize = 14;
+/// Not a time: the distance from the data centre a request came in through to this node, the node that answered it,
+/// in tens of km as if ms (`Recorder::record_km`): 10 km buckets below 10 000 km, 100 km to 50 000 km. Every request
+/// through the proxy, counts only (spec 4.1 Relay).
+pub(crate) const COLO_KM10: usize = 18;
 /// Beyond this a part is taken for a wrong value, not a time (ms).
 const PHONE_MOST_MS: u64 = 10_000;
 
 /// A request's two parts from Cloudflare's headers, taken on its arrival here (`request::phone`), recorded by its
 /// kind once known (`request::counted`; inside OHTTP, unwrapped): the phone's round trip to the edge, and the edge's
-/// receiving it to its arrival here, in ms.
+/// receiving it to its arrival here, in ms; and the region of that data centre (`colo::continent`: 0 eu, 1 am, 2 as,
+/// 3 other).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Phone {
     pub(crate) rtt: u64,
     pub(crate) edge: u64,
+    pub(crate) region: usize,
 }
 
 impl Phone {
-    /// Into the ping histograms, for a Yo send, fetch or lookup only (small requests: a blob's body would be in it).
+    /// Into the ping histograms, for a Yo send, fetch or lookup only (small requests: a blob's body would be in it):
+    /// all, and its region's.
     pub(crate) fn record(self, answer: &Recorder, kind: usize) {
         if kind <= 2 {
             let ms = Duration::from_millis;
+            let region = self.region.min(3);
             answer.record(PING, ms(self.rtt + 2 * self.edge));
             answer.record(PING_CLIENT, ms(self.rtt));
             answer.record(PING_EDGE, ms(2 * self.edge));
+            answer.record(PING_REGION + region, ms(self.rtt + 2 * self.edge));
+            answer.record(PING_EDGE_REGION + region, ms(2 * self.edge));
         }
     }
 }
@@ -62,7 +95,7 @@ pub(crate) fn phone_parts(headers: &HeaderMap, now_ms: u64) -> Option<Phone> {
         return None;
     }
     let edge = now_ms.checked_sub(sec.checked_mul(1000)?.checked_add(msec)?)?;
-    (edge <= PHONE_MOST_MS).then_some(Phone { rtt, edge })
+    (edge <= PHONE_MOST_MS).then_some(Phone { rtt, edge, region: 3 })
 }
 
 /// A duration's bucket.
@@ -126,6 +159,11 @@ impl Default for Recorder {
 impl Recorder {
     pub(crate) fn record(&self, kind: usize, elapsed: Duration) {
         self.counts[kind * BUCKETS + bucket(elapsed)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A request's distance from its data centre to this node (`COLO_KM10`).
+    pub(crate) fn record_km(&self, km: f64) {
+        self.record(COLO_KM10, Duration::from_millis((km.max(0.0) / 10.0).round() as u64));
     }
 
     /// What was counted since the last call, per kind that has any: its histogram as text (`encode`).
@@ -246,14 +284,14 @@ mod tests {
             ("oy-edge-ts-sec", "1796589084"),
             ("oy-edge-ts-msec", "134"),
         ];
-        assert_eq!(phone_parts(&headers(&good), now), Some(Phone { rtt: 41, edge: 48 }));
+        assert_eq!(phone_parts(&headers(&good), now), Some(Phone { rtt: 41, edge: 48, region: 3 }));
         let quic = [
             ("oy-client-tcp-rtt", "0"),
             ("oy-client-quic-rtt", "30"),
             ("oy-edge-ts-sec", "1796589084"),
             ("oy-edge-ts-msec", "182"),
         ];
-        assert_eq!(phone_parts(&headers(&quic), now), Some(Phone { rtt: 30, edge: 0 }));
+        assert_eq!(phone_parts(&headers(&quic), now), Some(Phone { rtt: 30, edge: 0, region: 3 }));
         for bad in [
             &good[..2],                                                                       // no edge time
             &[("oy-client-tcp-rtt", "0"), ("oy-client-quic-rtt", "0"), good[2], good[3]][..], // no RTT
@@ -270,15 +308,40 @@ mod tests {
     #[test]
     fn a_ping_is_the_phones_round_trip_and_the_edges_twice_for_sends_fetches_lookups_only() {
         let rec = Recorder::default();
-        let phone = Phone { rtt: 41, edge: 48 };
+        let phone = Phone { rtt: 41, edge: 48, region: 1 };
         for kind in 0..KINDS.len() {
             phone.record(&rec, kind);
         }
         let taken: Vec<(&str, String)> = rec.take();
         assert_eq!(
             taken,
-            vec![("ping", "137:3".to_owned()), ("ping-client", "41:3".to_owned()), ("ping-edge", "96:3".to_owned())]
+            vec![
+                ("ping", "137:3".to_owned()),
+                ("ping-client", "41:3".to_owned()),
+                ("ping-edge", "96:3".to_owned()),
+                ("ping-am", "137:3".to_owned()),
+                ("ping-edge-am", "96:3".to_owned())
+            ]
         );
+        // A region beyond the four (none known) counts as other.
+        Phone { rtt: 1, edge: 1, region: 9 }.record(&rec, 0);
+        let other: Vec<&str> = rec.take().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(other, ["ping", "ping-client", "ping-edge", "ping-other", "ping-edge-other"]);
+    }
+
+    #[test]
+    fn a_distance_is_kept_in_tens_of_km() {
+        let rec = Recorder::default();
+        for km in [0.0, 4.0, 396.0, 9_350.0, 12_345.0, 60_000.0] {
+            rec.record_km(km);
+        }
+        let taken = rec.take();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].0, "colo-km10");
+        let hist = decode(&taken[0].1);
+        // 0 and 4 km: 0; 396 km: 40 (tens); 9 350 km: 935; 12 345 km: 1 000 + 23; beyond 50 000 km the last.
+        assert_eq!(hist, vec![(0, 2), (40, 1), (935, 1), (1023, 1), (1400, 1)]);
+        assert_eq!(quantile(&hist, 0.5).map(|t| t * 10), Some(400));
     }
 
     #[test]
