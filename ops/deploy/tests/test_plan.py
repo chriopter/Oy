@@ -137,8 +137,9 @@ def test_an_update_keeps_the_murmur_wire_version(tmp_path, old, new, allowed):
 @pytest.mark.parametrize("answer, code, allowed, said", [
     ("ok: /etc/oy/hub.toml (apps: yo; services: none), /etc/oy/murmur.toml (node hub-1)", 0, True, "ok: "),
     # 8 Dec: what v0.6.12 said at its start, 72 times
+    # (its words in the node's root-only reason file, never in the output: oy may quote a secret)
     ("oy: hub.toml: TOML parse error at line 9\nunknown field `service_checkout`, expected `enabled`", 1, False,
-     "refused: config: oy: hub.toml: TOML parse error"),
+     "refused: config: the new oy would not start with this node's configuration"),
     # a binary before 0.6.13 (its usage for any other words; it never starts with them)
     ("oy: usage: oy [--config oy.toml]", 1, True, "skipped: this oy has no check-config"),
 ])
@@ -148,13 +149,17 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), service="oy-test-nosuch")
     new = tmp_path / "oy.new"
     seen = tmp_path / "args"
-    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nprintf '%s\\n' '{answer}' >&2\nexit {code}\n")
+    to = "" if code == 0 else " >&2"  # oy says ok on stdout, the rest on stderr
+    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nprintf '%s\\n' '{answer}'{to}\nexit {code}\n")
     new.chmod(0o755)
+    reason = tmp_path / "reason"
     run = subprocess.run(["bash", "-c", "set -eu\n" + steps.config_check(n, str(new))], capture_output=True, text=True,
-                         env=nounit.env(tmp_path))
+                         env={**nounit.env(tmp_path), "OY_CHECK_REASON": str(reason)})
     assert (run.returncode == 0) == allowed, run.stderr
     assert said in (run.stdout + run.stderr)
     assert new.exists() == allowed
+    if not allowed:
+        assert "unknown field" not in run.stdout + run.stderr and "unknown field" in reason.read_text()
     assert seen.read_text().split() == ["check-config", "--config", f"{tmp_path}/hub.toml"]
     plan = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
     assert plan.index(steps.CONFIG_CHECK) < plan.index("swap binary (the one before kept as .prev)") < plan.index("restart")
