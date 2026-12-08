@@ -2860,13 +2860,19 @@ impl Db {
             // Read each recipient's roster locally, then put each envelope through the mesh.
             let mut to_put = Vec::new();
             let mut outcomes = Vec::with_capacity(items.len());
+            let mut left_out_by_batch = Vec::with_capacity(items.len());
             {
                 let conn = self.conn();
                 // Two copies (where it is taken, where the device fetches) once every member fetches from all; a
                 // third at the device's home while one of a release before is in the mesh.
                 let two_copies = self.all_fetch_all(&conn)?;
+                // What this batch adds to its devices' inboxes, before it is stored; the devices this hub already
+                // holds a full inbox for.
                 let mut counts = std::collections::HashMap::<DeviceId, u32>::new();
+                let mut full_here = std::collections::HashSet::<DeviceId>::new();
                 for (index, item) in items.iter().enumerate() {
+                    // A device left out for what an earlier delivery of the batch would store (`by_batch`).
+                    let mut by_batch = false;
                     let mut prepare = || -> rusqlite::Result<Delivered> {
                         // The roster, its hash and its devices from one snapshot: not across a replacement that
                         // gives the old device's number to the new one.
@@ -2888,13 +2894,22 @@ impl Db {
                         }
                         let mut room = Vec::with_capacity(devices.len());
                         for (number, mut device) in devices {
+                            if full_here.contains(&device.device_id) {
+                                continue;
+                            }
                             let waiting = match counts.get(&device.device_id) {
-                                Some(count) => *count,
+                                Some(&count) if count >= most => {
+                                    by_batch = true;
+                                    continue;
+                                }
+                                Some(&count) => count,
                                 None => murm.message_count(&device.device_id, most, &conn)?,
                             };
                             if waiting < most {
                                 device.waiting = waiting.saturating_add(1);
                                 room.push((number, device));
+                            } else {
+                                full_here.insert(device.device_id);
                             }
                         }
                         let mut devices = room;
@@ -2942,6 +2957,7 @@ impl Db {
                         Ok(Delivered::Stored(devices.into_iter().map(|(_, w)| w).collect()))
                     };
                     outcomes.push(prepare().unwrap_or_else(Delivered::Failed));
+                    left_out_by_batch.push(by_batch);
                 }
             }
             let writes = to_put.into_iter().map(|(index, device, id, holders, envelope)| async move {
@@ -2959,6 +2975,16 @@ impl Db {
                 }
             }
             if failed {
+                // A delivery of this batch counted the failed ones as waiting: its "full", or a device it left out
+                // for that, may be wrong. It is "later" too, sent again, rather than a device missing its copy.
+                for (outcome, by_batch) in outcomes.iter_mut().zip(&left_out_by_batch) {
+                    if matches!(outcome, Delivered::Full) || (*by_batch && matches!(outcome, Delivered::Stored(_))) {
+                        *outcome = Delivered::Failed(crate::murmur::sql_err(std::io::Error::new(
+                            std::io::ErrorKind::NotConnected,
+                            "an earlier delivery of the batch was not stored",
+                        )));
+                    }
+                }
                 // A delivery answered "later" is sent again, perhaps through another hub: the copies it already
                 // stored for some of its devices go, or those devices get it twice (best effort: one left is a
                 // duplicate, not a loss).
@@ -2967,16 +2993,6 @@ impl Db {
                         if let Err(error) = murm.delete_found("message", &id.to_string()).await {
                             eprintln!("oy: taking back a partly stored delivery: {error}");
                         }
-                    }
-                }
-                // A later delivery of this batch counted the failed ones as waiting: its "full" may be wrong (a
-                // device it left out for that misses one copy; one with no device left is sent again).
-                for outcome in &mut outcomes {
-                    if matches!(outcome, Delivered::Full) {
-                        *outcome = Delivered::Failed(crate::murmur::sql_err(std::io::Error::new(
-                            std::io::ErrorKind::NotConnected,
-                            "an earlier delivery of the batch was not stored",
-                        )));
                     }
                 }
             }
@@ -4684,8 +4700,13 @@ mod tests {
         for n in 2..=3 {
             assert_eq!(db.fetch(&device(n).device_id, 10).wait().unwrap().len(), 2, "no more than its room");
         }
-        // Device 1 stops fetching too: no device has room, and the sender hears it.
-        assert_eq!(stored(deliver()), [alive]);
+        // A copy for a full device alone is `Full`, whoever else has room.
+        let to_two = Incoming { user: [1; 16], devices_hash, from: None, copies: Copies::Each(vec![(2, b"yo")]) };
+        assert!(matches!(db.deliver(&[to_two], 0, 2).wait().unwrap()[0], Delivered::Full));
+        // Device 1 stops fetching too: of two sent together one has room, the other none, and the sender hears it.
+        let item = || Incoming { user: [1; 16], devices_hash, from: None, copies: Copies::Legacy(b"yo") };
+        let both = db.deliver(&[item(), item()], 0, 2).wait().unwrap();
+        assert!(matches!(&both[..], [Delivered::Stored(woken), Delivered::Full] if woken.len() == 1));
         assert!(matches!(deliver(), Delivered::Full));
     }
 
