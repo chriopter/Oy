@@ -140,10 +140,13 @@ async fn import_name_rules(hub: &Hub, path: &str, app: &str) -> io::Result<Strin
 /// `oy names check FILE [NAME ...]`, without a hub: each name (else each line of stdin) a rule of FILE matches,
 /// with the rule, a line each; the folded form too with one name.
 /// A node's murmur.toml read as the hub's start reads it (`Store::open`: with Oy's tables and their stray schemas),
-/// for `oy check-config`; nothing opened or started. Its node id, for the answer.
+/// and the node key it names read (as `oy node-key public`: never made here), for `oy check-config`; nothing opened
+/// or started. Its node id, for the answer.
 pub fn check_node_config(path: &Path) -> io::Result<String> {
     let mut config = load_config(path)?;
     crate::murmur::register_stray(&mut config)?;
+    let key = crate::murmur::node_key_path(&config);
+    murmur::node_key_id(&key).map_err(|e| io::Error::new(e.kind(), format!("node key {}: {e}", key.display())))?;
     Ok(config.node.id.to_string())
 }
 

@@ -116,11 +116,23 @@ fn check_config_refuses_what_the_start_refuses() {
     let mut murmur: toml::Table = toml::from_str(include_str!("fixtures/node.toml")).unwrap();
     murmur["node"].as_table_mut().unwrap().insert("data_dir".into(), "data".into());
     fs::write(dir.join("murmur.toml"), toml::to_string(&murmur).unwrap()).unwrap();
+    // The node key the start reads: missing, refused (the start would refuse it for good); made, as `oy node-key new`.
+    let (ok, said) = check_config(dir);
+    assert!(!ok && said.contains("node key"), "{said}");
+    oy(dir, &["node-key", "new", "--config", "oy.toml"]);
 
     let (ok, said) = check_config(dir);
     assert!(ok, "{said}");
     assert!(said.starts_with("ok: ") && said.contains("apps: alpha, yo") && said.contains("node hub-1"), "{said}");
-    assert!(!dir.join("data").exists(), "nothing opened or made");
+    let made: Vec<_> = fs::read_dir(dir.join("data")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(made, ["node.key"], "nothing opened or made");
+
+    // Two apps with one key id: `Hub::open` refuses it, so does the check.
+    fs::copy(dir.join("alpha/server.cert"), dir.join("alpha/server.cert.mine")).unwrap();
+    fs::copy(dir.join("yo/server.cert"), dir.join("alpha/server.cert")).unwrap();
+    let (ok, said) = check_config(dir);
+    assert!(!ok && said.contains("key id"), "{said}");
+    fs::rename(dir.join("alpha/server.cert.mine"), dir.join("alpha/server.cert")).unwrap();
 
     // The incident: top-level keys written after a table header are that table's.
     let broken = format!("{base}\n[killswitch]\nenabled = false\nservice_checkout = \"services/checkout\"\n");
