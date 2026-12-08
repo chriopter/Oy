@@ -2864,6 +2864,45 @@ mod tests {
         assert_eq!(tables.state("bot", "never").unwrap(), (None, 7), "the floor only rises");
         assert_eq!(moved(put("rem:bob", Some("z"), 3)), 7);
 
+        // A node of before (a rolling update): its compare and set knows no floor, its upsert no removal time. A key it
+        // read absent at 0 before rows went is still refused (the trigger), nothing written.
+        let old_put = |key: &str, value: Option<&str>, version: i64| {
+            let batch = vec![
+                statement(
+                    "INSERT INTO service_guard(ok) SELECT coalesce((SELECT version FROM service_state
+                     WHERE service='bot' AND key=?1), 0)=?2",
+                    params![key, version],
+                )
+                .unwrap(),
+                statement(
+                    "INSERT INTO service_state(service, key, value, version) VALUES('bot', ?1, ?2, ?3)
+                     ON CONFLICT(service, key) DO UPDATE SET value=excluded.value, version=excluded.version",
+                    params![key, value, version + 1],
+                )
+                .unwrap(),
+                statement("DELETE FROM service_guard", params![]).unwrap(),
+            ];
+            store.wait(tables.batch(batch)).map(drop)
+        };
+        assert!(old_put("never", Some("y"), 0).is_err(), "below the floor");
+        assert!(row("never").is_none());
+        // It sets a value on a removed row and removes it again: timed anew, not by the first removal.
+        assert_eq!(put("rem:carol", Some("r"), 7).unwrap(), 8);
+        assert_eq!(put("rem:carol", None, 8).unwrap(), 9);
+        assert!(row("rem:carol").unwrap().2.is_some());
+        old_put("rem:carol", Some("again"), 9).unwrap();
+        assert_eq!(row("rem:carol").unwrap(), (Some("again".into()), 10, None), "a value has no removal time");
+        old_put("rem:carol", None, 10).unwrap();
+        assert_eq!(row("rem:carol").unwrap(), (None, 11, None));
+        let later = now_ms() + 3 * 24 * 3_600_000;
+        assert_eq!(store.wait(tables.sweep(later)).unwrap().state, 0, "kept a day from its own removal");
+        assert_eq!(row("rem:carol").unwrap(), (None, 11, Some(later as i64)));
+        // A row that is there it changes as before; a new key it cannot make until it runs this release.
+        old_put("rem:carol", Some("x"), 11).unwrap();
+        assert_eq!(row("rem:carol").unwrap(), (Some("x".into()), 12, None));
+        assert!(old_put("fresh", Some("f"), 0).is_err());
+        assert_eq!(put("fresh", Some("f"), 7).unwrap(), 8);
+
         // `--purge`: the floor goes with the service's state.
         assert!(!store.wait(tables.remove("bot", true)).unwrap(), "no service row, its tables emptied");
         assert_eq!(tables.state("bot", "never").unwrap(), (None, 0));

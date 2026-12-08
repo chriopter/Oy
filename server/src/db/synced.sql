@@ -350,7 +350,7 @@ BEGIN SELECT RAISE(ABORT,'retired device'); END;
 -- Services on the mesh (spec 4.5). `service`: what runs (names and arguments, never a program); `service_instance`:
 -- each node's instance (its device, a link code it offers, when it was last seen running); `service_claim`: which
 -- instance handles a trigger (round and lease fence a takeover, done ends it); `service_state`: what a service
--- remembers (a removed key keeps its row and version, value NULL, for a day: `gone_at`, added by db.rs);
+-- remembers (a removed key keeps its row and version, value NULL, for a day: `gone_at` and its triggers, by db.rs);
 -- `service_state_floor`: the highest version of a service's removed rows that went, an absent key's version;
 -- `service_timer`: its timers (generation: each setting a new occurrence); `service_secret`: its secrets, plain, handed
 -- to its instances as environment variables; `service_guard`: never holds a row, a check that fails a whole write.
