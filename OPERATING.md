@@ -211,11 +211,20 @@ hands its rows over; when the operator knows every such node is stopped after it
 its unit and socket disabled, its Murmur port unreachable), `--removed-stopped` (on `update` and `murmur`) lets those
 removals alone pass, and names them; any other reason still stops the plan. A binary other than the config's `binary_sha256` is refused before
 anything runs. Then: the binary uploaded beside the old one and its SHA-256 checked on the node; in a mesh of more
-than one node, a binary built with another Murmur refused (that update stops every node at once, above); the old
-binary kept as `BIN.prev`; the new one swapped in; an ingress node out of rotation (below); restart; wait until
-healthy and caught up; back into rotation.
+than one node, a binary built with another Murmur refused (that update stops every node at once, above); the new
+binary reads the node's configuration as its start will (`oy check-config`, below) and the update is refused, the
+new binary removed and nothing restarted, if it would not start; the old binary kept as `BIN.prev`; the new one
+swapped in; an ingress node out of rotation (below); restart; wait until healthy and caught up; back into rotation.
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
+
+`oy check-config [--config DIR|FILE]` (Oy 0.6.13 on) reads hub.toml strictly (an unknown key, or a top-level key that
+landed in a table, refuses), its `[apps.*]` with their key files, the services' pins and murmur.toml, exactly as the
+start does, and starts nothing; exit 1 with the reason. Run it after every change by hand, before a restart (8 Dec:
+service keys put in front of `[limits]` landed in `[killswitch]`; the running hub never read the file again, the next
+binary refused it 72 times). Values the unit passes in its environment are not read. A hub that never comes up stops
+after 10 starts in 15 minutes (the unit's start limit, the restarts in a row waiting up to a minute) and shows as
+"Hub down" in the admin's Problems: `journalctl -u oy`, fix, `systemctl reset-failed oy`, start.
 
 ### reboot
 
@@ -378,7 +387,10 @@ with `oy zk new NAME/zk.params`; or both from the service seed (below, `--app NA
 ### Services
 
 An optional `[services]` section puts a checkout of the services repository on every node and runs its services, all
-the same way (protocol/SPEC.md §4.5):
+the same way (protocol/SPEC.md §4.5). Its paths in hub.toml (`service_checkout`, `service_state`, `service_sandbox`,
+`service_runtime`, `service_pins`) are oy-deploy's: a new node's hub.toml has them, and `services push` writes them into
+an existing one, at the top level and TOML-aware, refusing when one sits in a table or has another value; never by
+hand:
 
 ```toml
 [services]

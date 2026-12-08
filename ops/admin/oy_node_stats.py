@@ -171,14 +171,14 @@ _edge = {"conn": None}
 
 
 def units(names: str) -> dict:
-    """OY_NODE_UNITS "oy.service cloudflared-oy.service" -> {unit: {state, sub, since, restarts}} (systemctl show,
+    """OY_NODE_UNITS "oy.service cloudflared-oy.service" -> {unit: {state, sub, since, restarts, result}} (systemctl show,
     no privileges needed): the admin's Status lists the mesh's services from these. The units after the first (the
     hub's) are its tunnel connector: stopped while the node is out of rotation (ROTATION_OFF) it is "off", not down."""
     out = {}
     for i, name in enumerate(names.split()):
         try:
             text = subprocess.run(["systemctl", "show", name, "--timestamp=unix", "-p",
-                                   "ActiveState,SubState,ActiveEnterTimestamp,NRestarts,LoadState"],
+                                   "ActiveState,SubState,ActiveEnterTimestamp,NRestarts,LoadState,Result"],
                                   capture_output=True, text=True, timeout=5).stdout
         except (OSError, subprocess.SubprocessError) as e:
             out[name] = {"state": None, "error": str(e)[:120]}
@@ -187,7 +187,9 @@ def units(names: str) -> dict:
         since = d.get("ActiveEnterTimestamp", "")
         out[name] = {"state": d.get("ActiveState") if d.get("LoadState") != "not-found" else "not-found",
                      "sub": d.get("SubState"), "since": int(since[1:]) if since.startswith("@") else None,
-                     "restarts": int(d["NRestarts"]) if d.get("NRestarts", "").isdigit() else None}
+                     "restarts": int(d["NRestarts"]) if d.get("NRestarts", "").isdigit() else None,
+                     # why it is not running: "start-limit-hit" once the unit's start limit stopped a restart loop
+                     "result": d.get("Result") or None}
         if i > 0 and out[name]["state"] != "active" and os.path.exists(ROTATION_OFF):
             out[name]["off"] = "off: not in rotation"
     return out
