@@ -61,7 +61,8 @@ class ViewTests(unittest.TestCase):
         self.assertEqual(n["hub-4"]["client"], [9, 30, 100, 300])
         self.assertEqual((n["hub-4"]["gb"], n["hub-4"]["req"], n["hub-4"]["restarts"], n["hub-4"]["cf"]), (2, 2400, 1, "active"))
         self.assertEqual(len(n["hub-4"]["taken"]), 24)
-        self.assertEqual(v["total"], {"yos": 1000, "ping": 330, "gb": 3.3})
+        self.assertEqual(v["total"], {"yos": 1000, "ping": 330, "gb": 3.3, "km": None,
+                                      "regions": {"eu": None, "am": None, "as": None, "other": None}})
         self.assertEqual((n["hub-5"]["backup"], n["hub-4"]["backup"]), ("problem", "ok"))
         self.assertEqual((n["hub-2"]["ver"], n["hub-4"]["ver"]), ("oy 0.6.15", None), "the version known only here")
         self.assertEqual(v["span"], "7 days")
@@ -107,6 +108,23 @@ class ViewTests(unittest.TestCase):
         self.assertEqual({(p["a"], p["b"]): p["rtt"] for p in v["pairs"]}[("fra", "nrt")], 250, "yo-mesh's round trip")
         self.assertIsNone(view(stats=None, mesh=None))
         self.assertEqual(view(mesh=None)["status"]["text"], "3/3 online", "without the mesh's view: the node stats'")
+
+    def test_the_distance_to_the_node_in_km_and_the_ping_by_region(self):
+        """The hub keeps the distance from the Cloudflare data centre to the node in tens of km (`colo-km10`, Oy spec
+        4.1 Relay): shown in km, per node and for the mesh; the ping per region of that data centre (`ping-eu` …)."""
+        answers = {"hub-4": {"ping": [9, 120, 340, 900], "colo-km10": [9, 1, 880, 935], "ping-as": [5, 40, 90, 200]},
+                   "": {"ping": [30, 140, 330, 990], "colo-km10": [30, 3, 640, 930], "ping-eu": [20, 60, 120, 400],
+                        "ping-as": [5, 40, 90, 200]}}
+        v = view(h={**H, "answer_ranges": {"7": answers}})
+        n = by_id(v)
+        self.assertEqual(n["hub-4"]["km"], [9, 10, 8800, 9350])
+        self.assertEqual(n["hub-4"]["regions"], {"eu": None, "am": None, "as": [5, 40, 90, 200], "other": None})
+        self.assertIsNone(n["hub-2"]["km"])
+        self.assertEqual(v["total"]["km"], [30, 30, 6400, 9300])
+        self.assertEqual(v["total"]["regions"]["eu"], [20, 60, 120, 400])
+        # The card shows them: the hover's latency rows and the summary line.
+        for shown in ["CF entry → node", "Ping, ${label}", "CF → node "]:
+            self.assertIn(shown, CARD)
 
     def test_the_range_picks_yos_and_ping(self):
         day = by_id(view(range=1))
