@@ -1,6 +1,6 @@
 [package]
 name = "oy-tests"
-version = "0.6.15"
+version = "0.6.16"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
