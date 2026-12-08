@@ -422,6 +422,71 @@ fn content_only_from_devices_the_signed_roster_lists() {
     }
 }
 
+/// The friends an account keeps in its storage come along to every new device of it, whichever way it came in (each
+/// door, a link v2), as a watch opens an account: the registration, then `vault_sync`, nothing else (found on dev: a
+/// watch linked into an account the CLI made showed "No friends yet"). In the old path's dry run and enforced; the
+/// friend added before the vault (the CLI's `yo add`, then `yo vault migrate`) or after it.
+#[test]
+fn a_new_device_has_the_accounts_friends_whichever_way_it_came_in() {
+    let (url, zk_all) = hub();
+    for (n, (app, before)) in [("demo", false), ("demo", true), ("dry", false), ("dry", true)].into_iter().enumerate() {
+        let zk = zk_all.of(app).to_vec();
+        let transport = ohttp(&url, app);
+        let name = format!("FRIENDS{n}AA");
+        let mut a = register(transport.clone(), &name, None, &zk);
+        let bob = register(transport.clone(), &format!("FRIENDS{n}BB"), None, &zk);
+        // A friend added as the apps and the CLI do: kept, then the storage written.
+        let add = |a: &mut Client| {
+            a.set_friend(bob.user_id(), bob.username().map(str::to_owned), None).unwrap();
+            a.write_storage().unwrap();
+        };
+        if before {
+            add(&mut a);
+        }
+        let recovery = oy_client::backup::new_recovery_key().to_string();
+        let Migrated::Made { keychain } = a.migrate_to_vault(Some(&recovery)).unwrap() else { panic!("not made") };
+        a.keychain_door_saved().unwrap();
+        let prf = [40 + n as u8; 32];
+        a.add_passkey_door(&prf, b"cred", "Spare").unwrap();
+        if !before {
+            add(&mut a);
+        }
+        let app = format!("{app}, the friend added {}", if before { "before the vault" } else { "with it" });
+        let friends_of = |c: &Client| c.friends().into_iter().map(|f| f.user).collect::<Vec<_>>();
+        assert_eq!(friends_of(&a), vec![bob.user_id().to_owned()]);
+        let pool = oyip::seal::backup::parse_recovery_key(&recovery).unwrap();
+        let doors = [
+            ("keychain", DoorSecret::keychain(&keychain)),
+            ("recovery key", DoorSecret::recovery_key(&pool)),
+            ("passkey", DoorSecret::passkey(&prf)),
+        ];
+        for (kind, door) in doors {
+            let mut phone = through(transport.clone(), &door, &zk);
+            phone.vault_sync().unwrap();
+            assert_eq!(friends_of(&phone), vec![bob.user_id().to_owned()], "{app}: in through the {kind} door");
+            // The door's own device is now in the vault; the old one follows it.
+            a.vault_sync().unwrap();
+        }
+        // Linked (v2) by a device of the account.
+        let request = oy_client::link::start(transport.as_ref()).unwrap();
+        let offer = oy_client::link::offer(&request.text).unwrap();
+        a.link_approve(&offer).unwrap();
+        let linked = oy_client::link::wait(transport.as_ref(), &request, 5).unwrap().expect("the bundle");
+        let store = Arc::new(Memory::<Demo>::default());
+        let mut w = ready(
+            Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none(), Some(scope(&zk)))
+                .unwrap(),
+            &zk,
+        );
+        w.vault_sync().unwrap();
+        assert_eq!(friends_of(&w), vec![bob.user_id().to_owned()], "{app}: linked");
+        assert!(!w.saved().state.storage_locked, "{app}: the storage opened on the linked device");
+        // And the account's storage still holds them: a new phone after the link sees them too.
+        let after = through(transport.clone(), &DoorSecret::keychain(&keychain), &zk);
+        assert_eq!(friends_of(&after), vec![bob.user_id().to_owned()], "{app}: after the link");
+    }
+}
+
 /// Day X sealed into the vault (spec 2.6): a device with the old path off and its storage under the vault's key writes
 /// it into the vault; a new phone through a door takes it over whatever the hub's well-known says (here: dry run), and
 /// refuses storage put under the account key (the hub with a removed device), which a device of before took.
