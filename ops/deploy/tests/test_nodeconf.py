@@ -87,19 +87,26 @@ SHOWN = {"LoadState": "loaded", "WorkingDirectory": "",
          "EnvironmentFiles": ["/etc/yo/oy.env (ignore_errors=yes)", "/run/oy-deploy/join.env (ignore_errors=yes)"]}
 
 
+def fake_env(files: dict):
+    """service_env as systemd would answer for the unit's entries and files that set `files` (files win)."""
+    return lambda items, specs: {"PATH": "/usr/bin", **dict(i.split("=", 1) for i in items), **files}
+
+
 def test_oy_deploys_unit_its_file_and_its_loaded_credentials(monkeypatch):
     """A legacy node's oy.env names credentials too (/run/credentials/oy.service/NAME): read from ETC/NAME, where the
     unit loads them; one the unit does not load stays as the start would find it (not there)."""
     assert EXEC in UNIT.splitlines()
-    monkeypatch.setattr(nodeconf, "env_files", lambda specs: {
+    monkeypatch.setattr(nodeconf, "service_env", fake_env({
         "YO_ZK_PARAMS_FILE": "/run/credentials/oy.service/zk.params", "YO_APNS_KEY_FILE": "/run/credentials/oy.service/x",
-        "YO_ADMIN_TOKEN": "first\nsecond"})
-    path, env = nodeconf.started("oy", EXEC, props=SHOWN, text=UNIT)
+        "YO_ADMIN_TOKEN": "first\nsecond"}))
+    path, env, printable = nodeconf.started("oy", EXEC, props=SHOWN, text=UNIT)
     assert path == "/etc/yo/hub.toml"
     assert env["YO_SERVER_CERT_FILE"] == "/etc/yo/server.cert" and env["YO_ZK_PARAMS_FILE"] == "/etc/yo/zk.params"
     assert env["YO_APNS_KEY_FILE"] == "/run/credentials/oy.service/x", "not loaded by the unit"
     assert env["YO_ADMIN_TOKEN"] == "first\nsecond" and env["YO_DB"] == "/var/lib/yo/yo-hub.sqlite"
-    assert nodeconf.started("oy", EXEC, props={"LoadState": "not-found"}) == ("/etc/yo/hub.toml", {})
+    assert "/etc/yo/server.cert" in printable and "/var/lib/yo/yo-hub.sqlite" in printable
+    assert "first\nsecond" not in printable
+    assert nodeconf.started("oy", EXEC, props={"LoadState": "not-found"}) == ("/etc/yo/hub.toml", {}, set())
 
 
 SECRET = "s3cret-token"
@@ -130,25 +137,23 @@ def test_anything_but_oy_deploys_unit_is_refused_and_says_no_secret(text, props,
     assert SECRET not in str(refused.value)
 
 
-def test_the_environment_files_are_systemds_to_read(monkeypatch):
-    """What the files add to a bare transient unit's environment, nothing of the manager's own defaults (Codex 3: a
-    DefaultEnvironment must not win over the unit's Environment); `-` where optional; a multi-line value whole."""
+def test_systemd_puts_the_environment_together(monkeypatch):
+    """One transient unit with the unit's own entries and its files: systemd's precedence and defaults (Codex 4: a
+    file value equal to a manager default must not vanish); `-` where optional; a multi-line value whole."""
     ran = []
 
     def run(argv, **kw):
         ran.append(argv)
-        out = b"PATH=/usr/bin\0YO_SERVER_CERT_FILE=/etc/yo/good.cert\0"
-        if "-p" in argv:  # the run with the files
-            out += b"YO_ADMIN_TOKEN=first\nYO_CONFIG=x\nlast\0"
-        return subprocess.CompletedProcess(argv, 0, out, b"")
+        return subprocess.CompletedProcess(argv, 0, b"PATH=/usr/bin\0YO_NAME_MIN=0\0YO_ADMIN_TOKEN=first\nYO_CONFIG=x\nl\0",
+                                           b"")
     monkeypatch.setattr(nodeconf.subprocess, "run", run)
-    added = nodeconf.env_files(["/etc/yo/oy.env (ignore_errors=yes)", "/run/oy-deploy/join.env (ignore_errors=no)"])
-    assert added == {"YO_ADMIN_TOKEN": "first\nYO_CONFIG=x\nlast"}
-    assert ran[0] == ["systemd-run", "--wait", "--pipe", "--quiet", "--collect", "/usr/bin/env", "-0"]
-    assert ran[1][5:9] == ["-p", "EnvironmentFile=-/etc/yo/oy.env", "-p", "EnvironmentFile=/run/oy-deploy/join.env"]
-    monkeypatch.setattr(nodeconf, "env_files", lambda specs: added)
-    _, env = nodeconf.started("oy", EXEC, props={**SHOWN, "Environment": "YO_SERVER_CERT_FILE=/missing.cert"}, text=UNIT)
-    assert env["YO_SERVER_CERT_FILE"] == "/missing.cert", "the unit's own, as at the start"
+    env = nodeconf.service_env(["YO_DB=/var/lib/yo/yo-hub.sqlite"],
+                               ["/etc/yo/oy.env (ignore_errors=yes)", "/run/oy-deploy/join.env (ignore_errors=no)"])
+    assert env == {"PATH": "/usr/bin", "YO_NAME_MIN": "0", "YO_ADMIN_TOKEN": "first\nYO_CONFIG=x\nl"}
+    assert ran == [["systemd-run", "--wait", "--pipe", "--quiet", "--collect",
+                    "-p", "Environment=YO_DB=/var/lib/yo/yo-hub.sqlite",
+                    "-p", "EnvironmentFile=-/etc/yo/oy.env", "-p", "EnvironmentFile=/run/oy-deploy/join.env",
+                    "/usr/bin/env", "-0"]]
 
 
 def test_a_unit_that_does_not_read_is_refused_never_the_fallback(monkeypatch):
@@ -160,24 +165,27 @@ def test_a_unit_that_does_not_read_is_refused_never_the_fallback(monkeypatch):
         nodeconf.started("oy", EXEC)
 
 
-def test_the_check_runs_the_new_binary_with_the_units_environment_and_no_secret_in_its_arguments(tmp_path, monkeypatch,
-                                                                                                  capsys):
+def test_the_check_runs_the_new_binary_with_the_units_environment_and_prints_no_secret(tmp_path, monkeypatch, capsys):
     new, seen = tmp_path / "oy.new", tmp_path / "seen"
-    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nenv >> {seen}\necho 'oy: hub.toml: unknown field' >&2\nexit 1\n")
+    # as the real check quotes a value it refuses (Codex 4: YO_MIN_APP from oy.env)
+    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nenv >> {seen}\n"
+                   f"echo \"oy: YO_MIN_APP: $YO_MIN_APP is no build; server certificate: $YO_SERVER_CERT_FILE\" >&2\nexit 1\n")
     new.chmod(0o755)
     monkeypatch.setattr(nodeconf, "show", lambda service: SHOWN)
     monkeypatch.setattr(nodeconf, "systemctl", lambda *args: UNIT)
-    monkeypatch.setattr(nodeconf, "env_files", lambda specs: {"YO_ADMIN_TOKEN": SECRET})
+    monkeypatch.setattr(nodeconf, "service_env", fake_env({"YO_MIN_APP": SECRET}))
     assert nodeconf.check(str(new), "oy", EXEC) == 1
     first, *env = seen.read_text().splitlines()
     assert first == "check-config --config /etc/yo/hub.toml"
-    assert f"YO_ADMIN_TOKEN={SECRET}" in env
+    assert f"YO_MIN_APP={SECRET}" in env
     said = capsys.readouterr()
-    assert "unknown field" in said.err and SECRET not in said.out + said.err
+    assert SECRET not in said.out + said.err
+    assert "YO_MIN_APP: [redacted] is no build" in said.err and "/etc/yo/server.cert" in said.err, said.err
     # an oy before check-config: its usage, and the update goes on
     new.write_text("#!/bin/sh\necho 'oy: usage: oy [--config oy.toml]' >&2\nexit 1\n")
     assert nodeconf.check(str(new), "oy", EXEC) == 0 and "skipped" in capsys.readouterr().out
-    # a unit not as oy-deploy writes it: refused, the binary never run
+    # a unit not as oy-deploy writes it: refused, the binary never run (the fake marks every run)
+    new.write_text(f"#!/bin/sh\ntouch {seen}\nexit 0\n")
     seen.unlink()
     monkeypatch.setattr(nodeconf, "systemctl", lambda *args: UNIT.replace(EXEC, EXEC + " --verbose"))
     assert nodeconf.check(str(new), "oy", EXEC) == 1 and not seen.exists()
