@@ -1,0 +1,57 @@
+"""The unit settings oy-deploy owns (the start limit, the growing restart delay) reach every node with every update, in
+one drop-in of its own over the hub unit: 8 Dec, v0.6.13's new limits never reached the nodes, as an update only
+swapped the binary, and the release session wrote the drop-in by hand. The base unit is never rewritten."""
+
+import os
+import subprocess
+
+from oy_deploy import cli, config, steps
+
+HAND_WRITTEN = "[Unit]\nStartLimitIntervalSec=900\nStartLimitBurst=10\n[Service]\nRestartSteps=5\n"
+
+
+def run_step(tmp_path, n):
+    """The step's script as on a node, /etc/systemd/system under tmp_path, systemctl recorded (not run)."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    (bin_ / "systemctl").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/systemctl.log\n")
+    (bin_ / "systemctl").chmod(0o755)
+    st = steps.unit_settings(n)
+    script = st.script.replace("/etc/systemd/system", f"{tmp_path}/systemd").replace("-o root -g root ", "")
+    return subprocess.run(["bash", "-c", "set -eu\n" + script], input=st.stdin[1], text=True, capture_output=True,
+                          env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+
+
+def test_an_update_writes_its_drop_in_before_the_restart_and_never_the_base_unit():
+    n = config.Node("hub-4", "eu", "root@192.0.2.40")
+    titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
+    assert titles.index("swap binary (the one before kept as .prev)") < titles.index(steps.UNIT_SETTINGS) \
+        < titles.index("restart"), "after the config check and swap (a refused update writes nothing), before restart"
+    st = steps.update_plan(n, "oy", "0" * 64, alone=False)[titles.index(steps.UNIT_SETTINGS)]
+    assert "/etc/systemd/system/oy.service.d/oy-deploy-restart.conf" in st.script
+    assert "/etc/systemd/system/oy.service " not in st.script and not st.script.rstrip().endswith("oy.service")
+
+
+def test_the_drop_in_takes_over_a_hand_written_one_of_its_name_and_reloads(tmp_path):
+    n = config.Node("hub-2", "eu", "root@192.0.2.2", service="oy-dev")
+    d = tmp_path / "systemd" / "oy-dev.service.d"
+    d.mkdir(parents=True)
+    (d / config.RESTART_DROPIN).write_text(HAND_WRITTEN)
+    (d / "admin-socket.conf").write_text("[Service]\nSupplementaryGroups=yo-admin\n")
+    run = run_step(tmp_path, n)
+    assert run.returncode == 0, run.stderr
+    assert sorted(p.name for p in d.iterdir()) == ["admin-socket.conf", config.RESTART_DROPIN], "one, no duplicate"
+    assert (d / config.RESTART_DROPIN).read_text() == config.restart_dropin(n), "taken over"
+    assert (d / "admin-socket.conf").read_text().startswith("[Service]"), "the others untouched"
+    assert (tmp_path / "systemctl.log").read_text().splitlines() == ["daemon-reload"]
+    # Again (the next update): the same, still one.
+    assert run_step(tmp_path, n).returncode == 0
+    assert sorted(p.name for p in d.iterdir()) == ["admin-socket.conf", config.RESTART_DROPIN]
+
+
+def test_a_new_node_gets_it_too():
+    from test_plan import TRUST  # the plan tests' network config
+    s = config.parse({**TRUST, "node": [{"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"}]})
+    n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
+    titles = [st.title for st in steps.add_plan(s, s.nodes[0], n, "oy")]
+    assert titles.index("systemd unit") < titles.index(steps.UNIT_SETTINGS)

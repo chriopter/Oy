@@ -853,6 +853,29 @@ def exec_start(n: Node) -> str:
     return f"ExecStart={n.bin} --config {n.etc}/hub.toml"
 
 
+RESTART_DROPIN = "oy-deploy-restart.conf"
+
+
+def restart_dropin(n: Node) -> str:
+    """The unit settings oy-deploy owns over any hub unit, its own or a hand-written one: one drop-in
+    (/etc/systemd/system/SERVICE.service.d/RESTART_DROPIN), written by add and by every update, never the base unit.
+    8 Dec: a hub that never came up (a hub.toml it refused) restarted 72 times in an hour, and an update that only
+    swaps the binary never brought the unit's new limits to the nodes."""
+    return f"""# Written by oy-deploy (add, update): its unit settings over this hub unit. Changed by oy-deploy only.
+[Unit]
+# A hub that never comes up stops, failed, after 10 starts in 15 minutes instead of looping: with the growing delay
+# below that is ~6 min of a real fault; a passing one (the mesh or the network not there yet) is ridden out. The
+# admin's Problems show it; then `journalctl -u {n.service}`, fix, `systemctl reset-failed {n.service}`, start.
+StartLimitIntervalSec=900
+StartLimitBurst=10
+
+[Service]
+# Each restart in a row waits longer, up to a minute (systemd 254 on).
+RestartSteps=5
+RestartMaxDelaySec=60
+"""
+
+
 def unit(n: Node, s: Settings | None = None) -> str:
     """The systemd unit: the hub as user yo, keys as credentials, state in StateDirectory."""
     files = {**KEYS, **{c: CREDENTIALS[c] for c in (s.credentials if s else [])}}
@@ -863,12 +886,7 @@ def unit(n: Node, s: Settings | None = None) -> str:
 Description=Oy, a Murmur node (oy-deploy)
 After=network-online.target tailscaled.service
 Wants=network-online.target
-# A hub that never comes up (8 Dec: a hub.toml it refused, 72 restarts in an hour) stops, failed, after 10 starts in 15
-# minutes instead of looping: with the growing delay below that is ~6 min of a real fault; a passing one (the mesh or
-# the network not there yet) is ridden out. The admin's Problems show it (oy_node_stats.py units); then
-# `journalctl -u {n.service}`, fix, `systemctl reset-failed {n.service}`, start.
-StartLimitIntervalSec=900
-StartLimitBurst=10
+# The restart limits are oy-deploy's drop-in (restart_dropin, RESTART_DROPIN), written by add and by every update.
 
 [Service]
 User={n.run_as or "root"}{chr(10) + "SupplementaryGroups=oy-svc" if s and s.services else ""}
@@ -891,10 +909,6 @@ Environment=YO_ADMIN_SOCKET={admin_socket(n)}
 UMask=0077
 Restart=always
 RestartSec=2
-# Each restart in a row waits longer, up to a minute (systemd 254 on; an older one ignores both and restarts every 2 s,
-# the start limit above still ends a loop).
-RestartSteps=5
-RestartMaxDelaySec=60
 # 78: Murmur refused this node for good (an older copy of its data dir, removed, a key whose disk is gone). Starting
 # again asks the mesh the same every two seconds; the operator has to act (journalctl says what).
 RestartPreventExitStatus=78

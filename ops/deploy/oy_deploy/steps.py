@@ -38,7 +38,9 @@ from .config import (
     admin_socket,
     live_socket,
     backup_units,
+    RESTART_DROPIN,
     exec_start,
+    restart_dropin,
     hub_toml,
     murmur_toml,
     service_keys,
@@ -90,6 +92,19 @@ v=$({q(n.bin)} --version 2>/dev/null | head -1 | tr -d '"\\\\') || v=""
 
 def put(path: str, mode: str = "0640", group: str = "yo") -> str:
     return f"install -D -m {mode} -o root -g {group} /dev/stdin {q(path)}"
+
+
+UNIT_SETTINGS = "unit settings oy-deploy owns (its drop-in)"
+
+
+def unit_settings(n: Node) -> Step:
+    """oy-deploy's drop-in over the hub unit (config.restart_dropin), written anew, renamed over one of the same name
+    (also one written there by hand: taken over, never a second), then daemon-reload. The base unit is left as it is;
+    systemd takes the settings at the hub's next start."""
+    path = f"/etc/systemd/system/{n.service}.service.d/{RESTART_DROPIN}"
+    return Step("node", UNIT_SETTINGS, n,
+                f"{put(path + '.new', '0644', 'root')}\nmv -f {q(path + '.new')} {q(path)}\nsystemctl daemon-reload\n",
+                stdin=("text", restart_dropin(n)))
 
 
 # --- add: a bare Ubuntu server, end to end -----------------------------------------------------------------------
@@ -369,6 +384,7 @@ def node_files(s: Settings, n: Node, peers: list[Node], binary: str) -> list[Ste
              stdin=("text", murmur_toml(s, n, peers))),
         Step("node", "systemd unit", n, put(f"/etc/systemd/system/{n.service}.service", "0644", "root")
              + f"\nsystemctl daemon-reload\nsystemctl enable {n.service}\n", stdin=("text", unit(n, s))),
+        unit_settings(n),
     ] + service_files(s, n)
 
 
@@ -1450,6 +1466,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     steps.append(Step("update", CONFIG_CHECK, n, config_check(n, new)))
     steps += [
         Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
+        unit_settings(n),
         *around[0],
         handoff(n),
         # A hub the start limit stopped (unit: StartLimitBurst) starts again only once its failure is cleared.
@@ -1536,6 +1553,7 @@ fi
 systemctl enable -q --now {n.service}.socket
 systemctl enable -q {n.service}.service
 """, stdin=("text", socketed(unit(n, s), n))),
+        unit_settings(n),
     ] + service_files(s, n)
 
 
