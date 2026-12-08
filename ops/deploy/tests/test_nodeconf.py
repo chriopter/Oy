@@ -228,3 +228,48 @@ def test_the_step_writes_the_file_keeping_its_mode_and_refuses_the_incident(tmp_
     assert hub.read_text() == broken
 
 
+# A live node's unit as `systemctl cat oy` prints it: oy-deploy's unit in its socket form, and the admin page's
+# drop-in (oy-deploy admin, hub-4). The node check on hub-2 and hub-4 captures the real text (merge/node-check.sh).
+LIVE_CAT = ("# /etc/systemd/system/oy.service\n" + steps.socketed(config.unit(NODE), NODE)
+            + "\n# /etc/systemd/system/oy.service.d/admin-socket.conf\n[Service]\nSupplementaryGroups=yo-admin\n"
+            "Environment=YO_ADMIN_SOCKET_GID=998\n")
+LIVE_SHOW = ("LoadState=loaded\nWorkingDirectory=\n"
+             "Environment=YO_DB=/var/lib/yo/yo-hub.sqlite YO_BLOB_DIR=/var/lib/yo/blobs "
+             "YO_HUB_KEY_FILE=/run/credentials/oy.service/hub.key "
+             "YO_SERVER_CERT_FILE=/run/credentials/oy.service/server.cert YO_ADMIN_SOCKET_GID=998\n"
+             "EnvironmentFiles=/etc/yo/oy.env (ignore_errors=yes)\n"
+             "EnvironmentFiles=/run/oy-deploy/join.env (ignore_errors=yes)\n")
+
+
+def test_the_update_steps_exact_call_on_a_live_nodes_unit(tmp_path):
+    """8 Dec, the node check: a caller that passed hub.toml where nodeconf.py takes the ExecStart line was refused on
+    every node. Here the update's own step script (steps.config_check, as `oy-deploy update` sends it) runs against a
+    live node's unit text, through stand-ins for systemctl and systemd-run: it must pass, with the unit's file and
+    environment, the credentials read from /etc/yo."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (tmp_path / "cat.txt").write_text(LIVE_CAT)
+    (tmp_path / "show.txt").write_text(LIVE_SHOW)
+    (bin_ / "systemctl").write_text(f'#!/bin/sh\ncase "$1" in cat) cat {tmp_path}/cat.txt ;; '
+                                    f'show) cat {tmp_path}/show.txt ;; *) exit 1 ;; esac\n')
+    # systemd-run --wait --pipe --quiet --collect -p Environment=X ... -p EnvironmentFile=... /usr/bin/env -0
+    (bin_ / "systemd-run").write_text('#!/bin/sh\nprintf "PATH=/usr/bin\\0"\nwhile [ $# -gt 0 ]; do\n'
+                                      '  case "$2" in Environment=*) printf "%s\\0" "${2#Environment=}" ;; esac\n'
+                                      '  [ "$1" = -p ] && shift 2 || shift\ndone\n')
+    for f in ("systemctl", "systemd-run"):
+        (bin_ / f).chmod(0o755)
+    new, seen = tmp_path / "oy.new", tmp_path / "seen"
+    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nenv >> {seen}\n"
+                   "echo 'ok: /etc/yo/hub.toml (apps: yo; services: none), /etc/yo/murmur.toml (node hub-4)'\n")
+    new.chmod(0o755)
+    script = steps.config_check(NODE, str(new))
+    run = subprocess.run(["bash", "-c", "set -eu\n" + script], capture_output=True, text=True,
+                         env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
+    assert run.returncode == 0, run.stderr
+    assert "ok: /etc/yo/hub.toml" in run.stdout and new.exists()
+    first, *env = seen.read_text().splitlines()
+    assert first == "check-config --config /etc/yo/hub.toml"
+    assert "YO_SERVER_CERT_FILE=/etc/yo/server.cert" in env and "YO_HUB_KEY_FILE=/etc/yo/hub.key" in env
+    assert "YO_ADMIN_SOCKET_GID=998" in env
+
+
