@@ -123,7 +123,7 @@ pub(crate) enum Event {
     LatencySlow,
     /// A push the service took (APNs or FCM answered 200).
     PushOk,
-    /// A push that failed (an error answer, or none); a dead token is not counted, it is forgotten.
+    /// A push that failed (an error answer, or none); a dead token is `PushTokenRejected`, not this.
     PushFail,
     /// Every answer to a request, and those of a class: 4xx but 429, 429 apart, 5xx.
     Http,
@@ -160,11 +160,14 @@ pub(crate) enum Event {
     VaultMigrated,
     /// A device reported its vault migration failed (each reason in the diagnostics, domain `vault`).
     VaultFailed,
+    /// A push token the service called dead (410, `Unregistered`, `BadDeviceToken`, `DeviceTokenNotForTopic`, …) or
+    /// one malformed here: forgotten (each service and reason in the diagnostics, domain `push`, as expected).
+    PushTokenRejected,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 33] = [
+    const KINDS: [&str; 34] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -198,6 +201,7 @@ impl Event {
         "vault-not-offered",
         "vault-migrated",
         "vault-failed",
+        "push-token-rejected",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.
@@ -1865,9 +1869,15 @@ mod tests {
         hub.clone().push(wake(), false).await;
         *recorder.device_status.lock().unwrap() = Some(410);
         hub.clone().push(wake(), true).await;
-        assert_eq!(counted(&hub), kinds(&[("push-fail", 2), ("push-ok", 1)]));
+        assert_eq!(counted(&hub), kinds(&[("push-fail", 2), ("push-ok", 1), ("push-token-rejected", 1)]));
         let diagnostics = hub.db.diagnostics().unwrap();
-        let rows = diagnostics.as_array().unwrap();
+        let rows: Vec<_> = diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !r["payload"].as_str().unwrap().contains("expected"))
+            .cloned()
+            .collect();
         assert_eq!(rows.len(), 1, "one entry for the same service and reason");
         assert_eq!((rows[0]["kind"].as_str(), rows[0]["count"].as_i64()), (Some("error"), Some(2)));
         assert_eq!(rows[0]["app"].as_str(), Some("hub"));
@@ -1875,6 +1885,83 @@ mod tests {
         assert_eq!((payload["domain"].as_str(), payload["code"].as_str()), (Some("push"), Some("500")));
         assert_eq!(payload["place"].as_str(), Some("APNs"));
         assert!(!rows[0]["payload"].as_str().unwrap().contains("a1b2c3"), "no token");
+    }
+
+    /// A dead token (APNs `DeviceTokenNotForTopic`, 410): forgotten, counted as `push-token-rejected` (not a failure),
+    /// and a diagnostic per service and reason marked expected (a count, not an open problem), nothing of the device.
+    #[tokio::test]
+    async fn a_dead_token_is_forgotten_counted_and_noted() {
+        let apns = config::ApnsConfig {
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
+            key_id: "KEYID12345".into(),
+            team_id: "TEAMID1234".into(),
+            topic: "co.justyo.app".into(),
+        };
+        let recorder = Arc::new(push::Recorder::default());
+        let hub = Hub::new(
+            {
+                let mut c = Config { ..Config::for_tests() };
+                c.yo_mut().apns = Some(apns);
+                c
+            },
+            recorder.clone(),
+        )
+        .unwrap();
+        let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
+        for n in [1u8, 2] {
+            let device = NewDevice {
+                device_id: [n; 16],
+                device_key: [n; 32],
+                auth_key: [n; 32],
+                registration_id: 1,
+                push_platform: api::PUSH_APNS,
+                push_token: format!("a1b2c{n}").into_bytes(),
+                app: None,
+                version: None,
+            };
+            let name = format!("LEO{n}");
+            hub.db
+                .register("yo", name.as_bytes(), &name, &[n; 16], &[n; 32], &device, &prekeys, 10, None, 0)
+                .wait()
+                .unwrap();
+        }
+        let wake = |n: u8| db::Wake {
+            app: "yo".into(),
+            device_id: [n; 16],
+            push_platform: api::PUSH_APNS,
+            push_token: format!("a1b2c{n}").into_bytes(),
+            bot: false,
+            waiting: 0,
+        };
+        *recorder.device_status.lock().unwrap() = Some(400);
+        *recorder.device_body.lock().unwrap() = Some(br#"{"reason":"DeviceTokenNotForTopic"}"#.to_vec());
+        hub.clone().push(wake(1), true).await;
+        *recorder.device_status.lock().unwrap() = Some(410);
+        *recorder.device_body.lock().unwrap() = Some(br#"{"reason":"Unregistered"}"#.to_vec());
+        hub.clone().push(wake(2), true).await;
+        assert_eq!(counted(&hub), kinds(&[("push-token-rejected", 2)]));
+        let token = |n: u8| -> Vec<u8> {
+            hub.db
+                .conn()
+                .query_row("SELECT push_token FROM account_device WHERE id = ?1", [[n; 16]], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((token(1), token(2)), (Vec::new(), Vec::new()), "both forgotten");
+        let diagnostics = hub.db.diagnostics().unwrap();
+        let mut codes: Vec<_> = diagnostics
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                assert!(!r["payload"].as_str().unwrap().contains("a1b2c"), "no token");
+                let p: serde_json::Value = serde_json::from_str(r["payload"].as_str().unwrap()).unwrap();
+                assert_eq!((p["domain"].as_str(), p["place"].as_str()), (Some("push"), Some("APNs")));
+                assert_eq!(p["severity"].as_str(), Some("expected"));
+                p["code"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        codes.sort();
+        assert_eq!(codes, ["token 400 DeviceTokenNotForTopic", "token 410 Unregistered"]);
     }
 
     #[test]

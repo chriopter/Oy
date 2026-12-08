@@ -425,27 +425,45 @@ impl Hub {
                 if let Err(error) = self.db.clear_push(&wake.device_id, &wake.push_token).await {
                     eprintln!("oy: clear push: {error}");
                 }
+                // Counted, and each service and reason in the diagnostics as expected (a count, not an open
+                // problem): an app that uninstalled is normal, a wave of them is not.
+                self.count(crate::Event::PushTokenRejected, 1);
+                let (service, reason, detail) = match outcome {
+                    push::Outcome::TokenRejected(failure) => (failure.service, failure.reason, failure.detail),
+                    _ => (push::service_name(wake.push_platform), "invalid".to_owned(), "token malformed".to_owned()),
+                };
+                eprintln!("oy: push token rejected, forgotten: {detail}");
+                self.push_diagnostic(serde_json::json!({
+                    "domain": "push", "code": format!("token {reason}"), "place": service, "app": "hub",
+                    "details": detail, "severity": "expected",
+                }))
+                .await;
             }
             push::Outcome::Failed(failure) => {
                 eprintln!("oy: push: {}", failure.detail);
                 self.count(crate::Event::PushFail, 1);
                 // An error as the apps report theirs (domain "push", the reason as its code, the service as its
                 // place, app "hub"): grouped by those, nothing of the device; the operator's Errors.
-                let payload = serde_json::json!({
+                self.push_diagnostic(serde_json::json!({
                     "domain": "push", "code": failure.reason, "place": failure.service, "app": "hub",
                     "details": failure.detail,
-                });
-                let now = self.clock_ms();
-                if !self.config.diag_enabled {
-                    return;
-                }
-                let noted = self.blocking(move |hub| hub.db.diagnostic("error", &payload, None, now));
-                if let Ok(Err(error)) = noted.await {
-                    eprintln!("oy: push diagnostic: {error}");
-                }
+                }))
+                .await;
             }
             push::Outcome::Sent => self.count(crate::Event::PushOk, 1),
             push::Outcome::Skipped => {}
+        }
+    }
+
+    /// A push's diagnostic of the hub's own (an error, grouped by its domain, code and place), when diagnostics are on.
+    async fn push_diagnostic(self: &Arc<Self>, payload: serde_json::Value) {
+        if !self.config.diag_enabled {
+            return;
+        }
+        let now = self.clock_ms();
+        let noted = self.blocking(move |hub| hub.db.diagnostic("error", &payload, None, now));
+        if let Ok(Err(error)) = noted.await {
+            eprintln!("oy: push diagnostic: {error}");
         }
     }
 }

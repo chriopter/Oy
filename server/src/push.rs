@@ -118,6 +118,8 @@ pub struct Recorder {
     pub sent: Mutex<Vec<Request>>,
     /// The status pushes to devices are answered with; 200 when unset.
     pub device_status: Mutex<Option<u16>>,
+    /// The body they are answered with; empty when unset.
+    pub device_body: Mutex<Option<Vec<u8>>>,
 }
 
 impl Transport for Recorder {
@@ -125,7 +127,10 @@ impl Transport for Recorder {
         let answer = if request.url.contains("oauth2") {
             (200, br#"{"access_token":"test","expires_in":3600}"#.to_vec())
         } else {
-            (self.device_status.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(200), Vec::new())
+            (
+                self.device_status.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or(200),
+                self.device_body.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default(),
+            )
         };
         self.sent.lock().unwrap_or_else(PoisonError::into_inner).push(request);
         Box::pin(async move { Ok(answer) })
@@ -234,6 +239,22 @@ fn outcome(
     } else {
         Outcome::Failed(failure)
     }
+}
+
+/// A push platform's service, as a `Failure` names it.
+pub(crate) fn service_name(platform: u8) -> &'static str {
+    match platform {
+        PUSH_APNS | PUSH_APNS_SANDBOX => "APNs",
+        PUSH_FCM => "FCM",
+        PUSH_UNIFIEDPUSH => "UnifiedPush",
+        _ => "other",
+    }
+}
+
+/// An APNs answer that names a dead token: gone (410), malformed (`BadDeviceToken`), or one of another app's bundle
+/// (`DeviceTokenNotForTopic`: it never takes this app's pushes, sent again with every Yo it would only fail again).
+fn apns_dead(status: u16, body: &str) -> bool {
+    status == 410 || (status == 400 && (body.contains("BadDeviceToken") || body.contains("DeviceTokenNotForTopic")))
 }
 
 fn reason(status: u16, unregistered: bool) -> &'static str {
@@ -463,8 +484,7 @@ impl Pusher {
             ],
             body: body.to_string().into_bytes(),
         };
-        let dead = |status: u16, body: &str| status == 410 || (status == 400 && body.contains("BadDeviceToken"));
-        outcome("APNs", self.transport.send(request).await, token, dead)
+        outcome("APNs", self.transport.send(request).await, token, apns_dead)
     }
 
     async fn fcm_access(&self, fcm: &Fcm) -> Result<String, Failure> {
@@ -579,6 +599,28 @@ mod tests {
             let outcome = outcome("test", Ok((400, body.as_bytes().into())), "test-token", |_, _| false);
             assert!(matches!(outcome, Outcome::Failed(f) if f.category=="unregistered" && f.status==400));
         }
+    }
+
+    /// APNs: gone, malformed and another bundle's token are dead (forgotten); the others a failure that stays.
+    #[test]
+    fn apns_dead_tokens() {
+        for (status, body, dead) in [
+            (410, r#"{"reason":"Unregistered"}"#, true),
+            (400, r#"{"reason":"BadDeviceToken"}"#, true),
+            (400, r#"{"reason":"DeviceTokenNotForTopic"}"#, true),
+            (400, r#"{"reason":"BadTopic"}"#, false),
+            (403, r#"{"reason":"InvalidProviderToken"}"#, false),
+            (500, r#"{"reason":"InternalServerError"}"#, false),
+        ] {
+            let outcome = outcome("APNs", Ok((status, body.as_bytes().into())), "test-token", apns_dead);
+            assert_eq!(matches!(outcome, Outcome::TokenRejected(_)), dead, "{status} {body}");
+        }
+        let Outcome::TokenRejected(failure) =
+            outcome("APNs", Ok((400, br#"{"reason":"DeviceTokenNotForTopic"}"#.to_vec())), "t", apns_dead)
+        else {
+            panic!("dead");
+        };
+        assert_eq!((failure.service, failure.reason.as_str()), ("APNs", "400 DeviceTokenNotForTopic"));
     }
 
     #[tokio::test]
