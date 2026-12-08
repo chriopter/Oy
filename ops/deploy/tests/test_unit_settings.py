@@ -10,13 +10,13 @@ from oy_deploy import cli, config, steps
 HAND_WRITTEN = "[Unit]\nStartLimitIntervalSec=900\nStartLimitBurst=10\n[Service]\nRestartSteps=5\n"
 
 
-def run_step(tmp_path, n):
+def run_step(tmp_path, n, new=""):
     """The step's script as on a node, /etc/systemd/system under tmp_path, systemctl recorded (not run)."""
     bin_ = tmp_path / "bin"
     bin_.mkdir(exist_ok=True)
     (bin_ / "systemctl").write_text(f"#!/bin/sh\necho \"$@\" >> {tmp_path}/systemctl.log\n")
     (bin_ / "systemctl").chmod(0o755)
-    st = steps.unit_settings(n)
+    st = steps.unit_settings(n, new)
     script = st.script.replace("/etc/systemd/system", f"{tmp_path}/systemd").replace("-o root -g root ", "")
     return subprocess.run(["bash", "-c", "set -eu\n" + script], input=st.stdin[1], text=True, capture_output=True,
                           env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"})
@@ -25,9 +25,11 @@ def run_step(tmp_path, n):
 def test_an_update_writes_its_drop_in_before_the_restart_and_never_the_base_unit():
     n = config.Node("hub-4", "eu", "root@192.0.2.40")
     titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
-    assert titles.index("swap binary (the one before kept as .prev)") < titles.index(steps.UNIT_SETTINGS) \
-        < titles.index("restart"), "after the config check and swap (a refused update writes nothing), before restart"
+    assert titles.index(steps.CONFIG_CHECK) < titles.index(steps.UNIT_SETTINGS) \
+        < titles.index("swap binary (the one before kept as .prev)") < titles.index("restart"), \
+        "after the config check, before the swap: refused, nothing on the node changed"
     st = steps.update_plan(n, "oy", "0" * 64, alone=False)[titles.index(steps.UNIT_SETTINGS)]
+    assert "rm -f /opt/yo/oy.new" in st.script, "a refusal removes the new binary"
     assert "/etc/systemd/system/oy.service.d/oy-deploy-restart.conf" in st.script
     assert "/etc/systemd/system/oy.service " not in st.script and not st.script.rstrip().endswith("oy.service")
 
@@ -47,6 +49,22 @@ def test_the_drop_in_takes_over_a_hand_written_one_of_its_name_and_reloads(tmp_p
     # Again (the next update): the same, still one.
     assert run_step(tmp_path, n).returncode == 0
     assert sorted(p.name for p in d.iterdir()) == ["admin-socket.conf", config.RESTART_DROPIN]
+
+
+def test_one_of_its_name_holding_more_is_refused_not_dropped(tmp_path):
+    """Codex: a hand-written drop-in of this name with an Environment= (a credential path the hub needs) would be
+    dropped by the takeover and the restart fail. Refused instead: the file, the new binary's removal, no reload."""
+    n = config.Node("hub-4", "eu", "root@192.0.2.40")
+    d = tmp_path / "systemd" / "oy.service.d"
+    d.mkdir(parents=True)
+    held = HAND_WRITTEN + "Environment=YO_SERVER_CERT_FILE=/srv/keys/server.cert\n"
+    (d / config.RESTART_DROPIN).write_text(held)
+    new = tmp_path / "oy.new"
+    new.write_text("")
+    run = run_step(tmp_path, n, str(new))
+    assert run.returncode == 1 and "holds more than oy-deploy's unit settings" in run.stderr
+    assert (d / config.RESTART_DROPIN).read_text() == held and not new.exists()
+    assert not (tmp_path / "systemctl.log").exists() and sorted(p.name for p in d.iterdir()) == [config.RESTART_DROPIN]
 
 
 def test_a_new_node_gets_it_too():
