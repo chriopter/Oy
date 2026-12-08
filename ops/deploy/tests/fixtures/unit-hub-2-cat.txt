@@ -1,0 +1,67 @@
+# /etc/systemd/system/oy-dev.service
+[Unit]
+Description=Oy, the mesh's first node, in place of yo-hub-full-dev (inplace.sh)
+After=network-online.target tailscaled.service oy-dev.socket
+Requires=oy-dev.socket
+Wants=network-online.target
+Conflicts=yo-hub-full-dev.service
+[Service]
+ExecStart=/opt/yo/oy-dev --config /etc/oy-dev/hub.toml
+EnvironmentFile=/etc/oy-dev/oy.env
+# Never the legacy paths: Oy's state is its Murmur data dir in /var/lib/oy-dev (the legacy database and blobs stay as they are
+# for a rollback).
+Environment=YO_DB=/var/lib/oy-dev/oy-unused.sqlite YO_BLOB_DIR=/var/lib/oy-dev/blobs YO_LISTEN=REDACTED
+Environment=YO_TRUST_CLOUDFLARE=1
+LoadCredential=hub.key:/etc/oy-dev/hub.key
+LoadCredential=server.cert:/etc/oy-dev/server.cert
+LoadCredential=zk.params:/etc/oy-dev/zk.params
+LoadCredential=ohttp.key:/etc/oy-dev/ohttp.key
+LoadCredential=apns.p8:/etc/oy-dev/apns.p8
+LoadCredential=fcm.json:/etc/oy-dev/fcm.json
+LoadCredential=assetlinks.json:/etc/oy-dev/assetlinks.json
+LoadCredential=ohttp-pq.key:/etc/oy-dev/ohttp-pq.key
+Environment= YO_HUB_KEY_FILE=REDACTED YO_SERVER_CERT_FILE=REDACTED YO_ZK_PARAMS_FILE=REDACTED YO_OHTTP_KEY_FILE=REDACTED YO_APNS_KEY_FILE=REDACTED YO_FCM_SERVICE_ACCOUNT_FILE=REDACTED YO_OHTTP_PQ_KEY_FILE=REDACTED
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=78
+TimeoutStopSec=60
+LimitNOFILE=65536
+User=yo-dev
+Group=yo-dev
+StateDirectory=oy-dev
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryHigh=512M
+MemoryMax=768M
+[Install]
+WantedBy=multi-user.target
+
+# /run/systemd/system.control/oy-dev.service.d/50-CPUQuota.conf
+# This is a drop-in unit file extension, created via "systemctl set-property"
+# or an equivalent operation. Do not edit.
+[Service]
+CPUQuota=
+
+# /etc/systemd/system/oy-dev.service.d/admin-socket.conf
+[Service]
+SupplementaryGroups=yo-admin
+Environment=YO_ADMIN_SOCKET_GID=979
+
+# /etc/systemd/system/oy-dev.service.d/join.conf
+[Service]
+EnvironmentFile=-/run/oy-deploy/join-dev.env
+
+# /etc/systemd/system/oy-dev.service.d/sockets.conf
+[Service]
+RuntimeDirectory=oy-dev
+RuntimeDirectoryMode=0711
+Environment=YO_LIVE_SOCKET=/run/oy-dev/live.sock YO_ADMIN_SOCKET=/run/oy-dev/admin.sock
