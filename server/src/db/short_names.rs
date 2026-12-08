@@ -6,7 +6,8 @@
 //! The client's address counts too, by its bucket of the day (`Db::account_ip_bucket`, as `account_ip_day`).
 //! Push tokens the operator banned (`push_banned`, by their SHA-256) register no account.
 //! Registrations refused by a limit are noted on the node that refused them (`registration_refused`, local) with the
-//! client's address, app and reason, for the operator, and deleted after `REFUSED_KEPT_DAYS`.
+//! client's address, app and reason, for the operator, and deleted after `REFUSED_KEPT_DAYS` (at each note and each
+//! prune).
 
 use super::Db;
 use crate::murmur::statement;
@@ -214,6 +215,10 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(noted, vec!["192.0.2.2".to_owned()], "the first is past 7 days");
+        // The prune clears them too, refusals or not.
+        db.prune(25 * day, &[]).unwrap();
+        let left: i64 = db.conn().query_row("SELECT count(*) FROM registration_refused", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "past 7 days at the prune");
         count(Short::Token(b"token"), 12, 2);
         assert_eq!(db.short_names("yo", Short::Token(b"token"), 12).unwrap(), 2);
         assert_eq!(db.short_names("yo", Short::Challenge(b"token"), 12).unwrap(), 0, "a token is not a challenge");
