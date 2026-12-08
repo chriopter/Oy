@@ -99,14 +99,12 @@ def test_oy_deploys_unit_its_file_and_its_loaded_credentials(monkeypatch):
     monkeypatch.setattr(nodeconf, "service_env", fake_env({
         "YO_ZK_PARAMS_FILE": "/run/credentials/oy.service/zk.params", "YO_APNS_KEY_FILE": "/run/credentials/oy.service/x",
         "YO_ADMIN_TOKEN": "first\nsecond"}))
-    path, env, printable = nodeconf.started("oy", EXEC, props=SHOWN, text=UNIT)
+    path, env = nodeconf.started("oy", EXEC, props=SHOWN, text=UNIT)
     assert path == "/etc/yo/hub.toml"
     assert env["YO_SERVER_CERT_FILE"] == "/etc/yo/server.cert" and env["YO_ZK_PARAMS_FILE"] == "/etc/yo/zk.params"
     assert env["YO_APNS_KEY_FILE"] == "/run/credentials/oy.service/x", "not loaded by the unit"
     assert env["YO_ADMIN_TOKEN"] == "first\nsecond" and env["YO_DB"] == "/var/lib/yo/yo-hub.sqlite"
-    assert "/etc/yo/server.cert" in printable and "/var/lib/yo/yo-hub.sqlite" in printable
-    assert "first\nsecond" not in printable
-    assert nodeconf.started("oy", EXEC, props={"LoadState": "not-found"}) == ("/etc/yo/hub.toml", {}, set())
+    assert nodeconf.started("oy", EXEC, props={"LoadState": "not-found"}) == ("/etc/yo/hub.toml", {})
 
 
 SECRET = "s3cret-token"
@@ -165,23 +163,30 @@ def test_a_unit_that_does_not_read_is_refused_never_the_fallback(monkeypatch):
         nodeconf.started("oy", EXEC)
 
 
-def test_the_check_runs_the_new_binary_with_the_units_environment_and_prints_no_secret(tmp_path, monkeypatch, capsys):
-    new, seen = tmp_path / "oy.new", tmp_path / "seen"
-    # as the real check quotes a value it refuses (Codex 4: YO_MIN_APP from oy.env)
+def test_the_check_runs_the_new_binary_with_the_units_environment_and_prints_nothing_it_says_to_a_refusal(
+        tmp_path, monkeypatch, capsys):
+    """Codex 5: oy quotes part of a value it refuses (YO_MIN_APP=ios/1,SECRET → only SECRET), short or escaped:
+    no redaction catches all of that, so a refusal's words stay in a root-only file on the node, never in the output."""
+    new, seen, reason = tmp_path / "oy.new", tmp_path / "seen", tmp_path / "reason"
     new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nenv >> {seen}\n"
-                   f"echo \"oy: YO_MIN_APP: $YO_MIN_APP is no build; server certificate: $YO_SERVER_CERT_FILE\" >&2\nexit 1\n")
+                   f"echo \"oy: [apps.yo] min_build: \\\"${{YO_MIN_APP#ios/1,}}\\\" is no build\" >&2\nexit 1\n")
     new.chmod(0o755)
+    monkeypatch.setattr(nodeconf, "REASON", str(reason))
     monkeypatch.setattr(nodeconf, "show", lambda service: SHOWN)
     monkeypatch.setattr(nodeconf, "systemctl", lambda *args: UNIT)
-    monkeypatch.setattr(nodeconf, "service_env", fake_env({"YO_MIN_APP": SECRET}))
+    monkeypatch.setattr(nodeconf, "service_env", fake_env({"YO_MIN_APP": f"ios/1,{SECRET}", "YO_APNS_TOPIC": "oy.toml"}))
     assert nodeconf.check(str(new), "oy", EXEC) == 1
     first, *env = seen.read_text().splitlines()
-    assert first == "check-config --config /etc/yo/hub.toml"
-    assert f"YO_MIN_APP={SECRET}" in env
+    assert first == "check-config --config /etc/yo/hub.toml" and SECRET not in first
+    assert f"YO_MIN_APP=ios/1,{SECRET}" in env
     said = capsys.readouterr()
-    assert SECRET not in said.out + said.err
-    assert "YO_MIN_APP: [redacted] is no build" in said.err and "/etc/yo/server.cert" in said.err, said.err
-    # an oy before check-config: its usage, and the update goes on
+    assert SECRET not in said.out + said.err and "s3cret" not in said.out + said.err
+    assert f"refused: config: the new oy would not start" in said.err and str(reason) in said.err
+    assert f'"{SECRET}" is no build' in reason.read_text() and os.stat(reason).st_mode & 0o777 == 0o600
+    # ok: oy's own line (from the files), printed
+    new.write_text("#!/bin/sh\necho 'ok: /etc/yo/hub.toml (apps: yo; services: none), /etc/yo/murmur.toml (node hub-4)'\n")
+    assert nodeconf.check(str(new), "oy", EXEC) == 0 and "ok: /etc/yo/hub.toml" in capsys.readouterr().out
+    # an oy before check-config: its usage, also with "oy.toml" a value of the environment (Codex 5), and on it goes
     new.write_text("#!/bin/sh\necho 'oy: usage: oy [--config oy.toml]' >&2\nexit 1\n")
     assert nodeconf.check(str(new), "oy", EXEC) == 0 and "skipped" in capsys.readouterr().out
     # a unit not as oy-deploy writes it: refused, the binary never run (the fake marks every run)

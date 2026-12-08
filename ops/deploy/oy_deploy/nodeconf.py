@@ -10,8 +10,9 @@ emulated here). EXEC is the one ExecStart line oy-deploy writes (`ExecStart=BIN 
 systemd has it (`systemctl cat`, its drop-ins too) must hold exactly that one ExecStart line, no WorkingDirectory,
 LoadCredential lines only as oy-deploy writes them (NAME:ETC/NAME), and an Environment (`systemctl show`) of plain
 NAME=value entries. The process environment is systemd's own: a transient `systemd-run … env -0` with the unit's
-Environment entries and environment files, put together by systemd (its precedence, the manager's defaults). What the
-check prints has every value but the unit's own entries and the credential paths cut out. A loaded credential
+Environment entries and environment files, put together by systemd (its precedence, the manager's defaults). A
+refusal's reason (oy may quote a secret of the environment) goes to a root-only file on the node, never to the
+output; only oy's own ok line is printed. A loaded credential
 (/run/credentials/UNIT/NAME) is read from its ETC/NAME. ETC/hub.toml is the file. No unit at all (systemd says
 not-found): ETC/hub.toml, nothing else; a unit that does not read: refused. Secrets only in the check's environment,
 never on a command line or in what is printed.
@@ -83,9 +84,8 @@ def service_env(items: list[str], specs: list[str]) -> dict:
 
 
 def started(service: str, exec_line: str, with_env: bool = True, props: dict | None = None,
-            text: str | None = None) -> tuple[str, dict, set]:
-    """The file the unit starts the hub with, its environment (credentials read from their source), and the values of
-    it that may be printed (the unit's own entries and the credential paths; any other may be a secret)."""
+            text: str | None = None) -> tuple[str, dict]:
+    """The file the unit starts the hub with, and its environment (credentials read from their source)."""
     m = re.fullmatch(r"ExecStart=/\S+ --config (/\S+)/hub\.toml", exec_line)
     if not m:
         raise Refused(f"not oy-deploy's ExecStart: {exec_line}")
@@ -93,7 +93,7 @@ def started(service: str, exec_line: str, with_env: bool = True, props: dict | N
     path = f"{etc}/hub.toml"
     p = show(service) if props is None else props
     if p.get("LoadState") == "not-found":
-        return path, {}, set()
+        return path, {}
     if p.get("LoadState") != "loaded":
         raise Refused(f"unit {service}: LoadState={p.get('LoadState')}")
     lines = [line.strip() for line in (systemctl("cat", service) if text is None else text).splitlines()]
@@ -110,7 +110,7 @@ def started(service: str, exec_line: str, with_env: bool = True, props: dict | N
                 raise Refused(f"unit {service}: a LoadCredential not as oy-deploy writes it (NAME:{etc}/NAME){hand}")
             creds.add(name)
     if not with_env:
-        return path, {}, set()
+        return path, {}
     items = p.get("Environment", "").split()
     if not all(PLAIN.fullmatch(item) for item in items):
         raise Refused(f"unit {service}: an Environment entry not plain NAME=value{hand}")
@@ -120,37 +120,41 @@ def started(service: str, exec_line: str, with_env: bool = True, props: dict | N
     def source(value: str) -> str:
         name = value[len(loaded):] if value.startswith(loaded) else None
         return f"{etc}/{name}" if name in creds else value  # not loaded: as the start finds it (not there)
-    env = {k: source(v) for k, v in env.items()}
-    printable = {item.split("=", 1)[1] for item in items} | {f"{etc}/{name}" for name in creds}
-    return path, env, printable
+    return path, {k: source(v) for k, v in env.items()}
 
 
-def redacted(text: str, env: dict, printable: set) -> str:
-    """`text` with every value of `env` that may be a secret (any but `printable`) cut out: oy quotes a value it
-    refuses, and this goes to the operator's terminal and logs."""
-    for value in sorted({v for v in env.values() if v not in printable and len(v) >= 4}, key=len, reverse=True):
-        text = text.replace(value, "[redacted]")
-    return text
+# Where a refusal's reason stays, root's only, on the node: oy may quote a value of the environment it refuses (a
+# secret of oy.env, whole or in part), so its words never go to the operator's terminal or logs.
+REASON = os.environ.get("OY_CHECK_REASON") or "/root/oy-check-config.out"  # another only in tests
 
 
 def check(new: str, service: str, exec_line: str) -> int:
     """NEW's `oy check-config` with the unit's file and environment: 0 ok (or NEW is an oy before check-config),
-    1 refused (also when the unit is not oy-deploy's or does not read)."""
+    1 refused (also when the unit is not oy-deploy's or does not read). Printed: oy's own ok line (paths, apps,
+    services, node: from the files, nothing of the environment), never what it says to a refusal."""
     try:
-        path, env, printable = started(service, exec_line)
+        path, env = started(service, exec_line)
         run = subprocess.run([new, "check-config", "--config", path], capture_output=True, text=True, cwd="/",
                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", **env}, timeout=120)
     except (Refused, OSError, subprocess.SubprocessError) as e:
         print(f"refused: config: {e}", file=sys.stderr)
         return 1
-    said = redacted((run.stdout + run.stderr).strip(), env, printable)
     if run.returncode == 0:
-        print(said)
+        print(run.stdout.strip())
         return 0
+    said = (run.stdout + run.stderr).strip()
     if said.endswith(OLD_OY):
         print("skipped: this oy has no check-config (before 0.6.13)")
         return 0
-    print(f"refused: config: {said}", file=sys.stderr)
+    try:
+        fd = os.open(REASON, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(said + "\n")
+        where = f"why (it may quote a secret, so only there): {REASON} on the node"
+    except OSError as e:
+        where = f"its reason not kept ({REASON}: {e.strerror}); run `oy check-config` on the node by hand"
+    print(f"refused: config: the new oy would not start with this node's configuration; {where}", file=sys.stderr)
     return 1
 
 
@@ -223,7 +227,7 @@ def main(argv: list[str]) -> int:
         return check(argv[1], argv[2], argv[3])
     if len(argv) >= 4 and argv[0] == "keys" and all("=" in a for a in argv[3:]):
         try:
-            path, _, _ = started(argv[1], argv[2], with_env=False)
+            path, _ = started(argv[1], argv[2], with_env=False)
         except Refused as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
