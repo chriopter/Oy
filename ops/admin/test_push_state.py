@@ -134,12 +134,15 @@ class HubTests(unittest.TestCase):
 
 class PageTests(unittest.TestCase):
     def test_tags_and_the_share(self):
-        tags, share, empty = run(block("push-state") + (
+        tags, share, empty, title = run(block("push-state") + (
             "console.log(JSON.stringify([[true, false, null, 'token', 'connection', 'off', 'x'].map(pushTag),"
             " pushShareOf({platforms: {ios: {token: 9, connection: 0, off: 1}, android: {token: 3, connection: 40, off: 1}},"
-            " bots: 2}), pushShareOf(null)]))"))
-        self.assertEqual(tags, [["on", "ok"], ["off", "muted"], ["off", "muted"], ["on", "ok"], ["connection", "info"],
+            " bots: 2}), pushShareOf(null), PUSH_CON_TITLE]))"))
+        # "con": a narrow pill; its hover says it in full.
+        self.assertEqual(tags, [["on", "ok"], ["off", "muted"], ["off", "muted"], ["on", "ok"], ["con", "info"],
                                 ["off", "muted"], ["off", "muted"]])
+        self.assertIn("Persistent connection", title)
+        self.assertIn("F-Droid or GitHub build without FCM", title)
         self.assertEqual((share["token"], share["off"], share["connection"], share["bots"]), (12, 2, 40, 2))
         self.assertAlmostEqual(share["share"], 100 * 12 / 14)
         self.assertEqual([r["share"] for r in share["rows"]], [90, 75])
