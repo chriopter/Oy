@@ -97,12 +97,22 @@ def put(path: str, mode: str = "0640", group: str = "yo") -> str:
 UNIT_SETTINGS = "unit settings oy-deploy owns (its drop-in)"
 
 
-def unit_settings(n: Node) -> Step:
+OWNED = r"^[[:space:]]*($|#|\[Unit\]|\[Service\]|(StartLimitIntervalSec|StartLimitBurst|RestartSteps|RestartMaxDelaySec)=)"
+
+
+def unit_settings(n: Node, new: str = "") -> Step:
     """oy-deploy's drop-in over the hub unit (config.restart_dropin), written anew, renamed over one of the same name
     (also one written there by hand: taken over, never a second), then daemon-reload. The base unit is left as it is;
-    systemd takes the settings at the hub's next start."""
+    systemd takes the settings at the hub's next start. One of that name holding anything but those settings (an
+    Environment=, a credential …) is refused, never dropped: the hub may need it to start; in an update the new binary
+    `new` is then removed and nothing changed."""
     path = f"/etc/systemd/system/{n.service}.service.d/{RESTART_DROPIN}"
+    drop = f"rm -f {new}; " if new else ""
     return Step("node", UNIT_SETTINGS, n,
+                f"if [ -e {q(path)} ] && grep -qvE {q(OWNED)} {q(path)}; then\n"
+                f"  {drop}echo \"refused: {path} holds more than oy-deploy's unit settings: move the rest to a drop-in \""
+                f"\"of its own name by hand (only the start limit and restart delay stay in this one)\" >&2; exit 1\n"
+                f"fi\n"
                 f"{put(path + '.new', '0644', 'root')}\nmv -f {q(path + '.new')} {q(path)}\nsystemctl daemon-reload\n",
                 stdin=("text", restart_dropin(n)))
 
@@ -1465,8 +1475,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
     steps.append(Step("update", CONFIG_CHECK, n, config_check(n, new)))
     steps += [
+        unit_settings(n, new),  # before the swap: refused, nothing on the node changed
         Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
-        unit_settings(n),
         *around[0],
         handoff(n),
         # A hub the start limit stopped (unit: StartLimitBurst) starts again only once its failure is cleared.
