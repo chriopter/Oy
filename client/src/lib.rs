@@ -9,10 +9,10 @@ uniffi::setup_scaffolding!("oy");
 
 mod aead;
 pub mod app;
+pub mod app_only;
 pub mod backup;
 #[cfg(feature = "ffi")]
 pub mod bindings;
-pub mod connect;
 mod contacts;
 pub mod demo;
 #[cfg(test)]
@@ -173,8 +173,9 @@ pub enum Event<C> {
     /// The hub lists a device more for this account (`user`: its own id), as Signal tells of a newly linked one; not
     /// one in place of another, and never for a contact. For the app to show ("A new device was added").
     DeviceAdded { user: String },
-    /// A service (user id) answered, or another device of the account changed its connection: `connections()` has it.
-    ConnectionChanged { user: String },
+    /// An app's storage field (`key`) changed, by app content as it came or by another device's storage; `user`: the
+    /// key within it that changed (an object's), else empty. For the app to read it again.
+    AppChanged { key: String, user: String },
     /// Another device of this account sent `content` to `user` (Signal's sent transcript): the thread shows it as
     /// sent ("Sent Yo!"), and the contact is accepted.
     Sent { user: String, sent_at_ms: u64, content: C },
@@ -611,7 +612,8 @@ pub struct Client<C: AppContent> {
     probe_requests: Vec<(String, [u8; 32])>,
     /// Wakes a waiting `Probe::receive` when another inbox fetch processes its reply.
     probe_wake: Option<(String, [u8; 32], std::sync::mpsc::Sender<Option<Answer>>)>,
-    connect_requests: Vec<connect::ConnectRequest>,
+    /// App content for the app to take (`take_app_requests`).
+    app_requests: Vec<(String, C)>,
     /// The hub's public keys the app ships (spec 4.1): answers that hand out keys must be signed by one of them.
     hub_keys: Vec<Key>,
     /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
@@ -688,7 +690,8 @@ pub(crate) fn passed(now: u64, at: u64, every: u64) -> bool {
     now < at || now >= at.saturating_add(every)
 }
 
-fn wall_ms() -> u64 {
+/// The wall clock (ms since 1970), as the client takes it: for an app's storage fields' times (`[value, at]`).
+pub fn wall_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
@@ -1085,7 +1088,7 @@ impl<C: AppContent> Client<C> {
             replaced: std::cell::Cell::new(false),
             probe_requests: Vec::new(),
             probe_wake: None,
-            connect_requests: Vec::new(),
+            app_requests: Vec::new(),
             hub_keys: Vec::new(),
             vault_scope: None,
             vault_remake: false,

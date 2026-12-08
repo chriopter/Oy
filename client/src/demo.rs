@@ -15,8 +15,6 @@ pub const APP: &str = "demo";
 pub const TYPE_MESSAGE: u16 = 1;
 pub const WITH_MEDIA: u16 = 4;
 pub const WITH_TEXT: u16 = 16;
-/// A service connection: `uint8 kind` and its 32-byte code.
-pub const TYPE_CONNECT: u16 = 14;
 /// The longest text, in bytes.
 pub const MAX_TEXT: usize = 1000;
 
@@ -27,10 +25,6 @@ pub enum Demo {
     Ping,
     Text(String),
     Media(Media),
-    Connect {
-        kind: u8,
-        code: [u8; 32],
-    },
     /// One of OyIP's control messages.
     Control(Control),
     /// A type this version does not know.
@@ -84,17 +78,6 @@ impl AppContent for Demo {
         }
     }
 
-    fn connection(&self) -> Option<(u8, [u8; 32])> {
-        match self {
-            Demo::Connect { kind, code } => Some((*kind, *code)),
-            _ => None,
-        }
-    }
-
-    fn connect(kind: u8, code: [u8; 32]) -> Option<Self> {
-        Some(Demo::Connect { kind, code })
-    }
-
     fn encode(&self, sent_at_ms: u64, group: Option<GroupTag>, key: Option<KeyedBy>) -> Result<Vec<u8>, Error> {
         if group.is_some() && !self.shown() {
             return Err(Error::Format);
@@ -123,7 +106,6 @@ impl AppContent for Demo {
                 with.sort_by_key(|(kind, _)| *kind);
                 (TYPE_MESSAGE, control::attach(with))
             }
-            Demo::Connect { kind, code } => (TYPE_CONNECT, [&[*kind][..], code].concat()),
             Demo::Control(control) => control.encode()?,
             Demo::Unknown(_) => return Err(Error::Unsupported),
         };
@@ -161,10 +143,6 @@ impl AppContent for Demo {
                 }
                 content
             }
-            TYPE_CONNECT => {
-                let (kind, code) = body.split_first().ok_or(Error::Format)?;
-                Demo::Connect { kind: *kind, code: code.try_into().map_err(|_| Error::Format)? }
-            }
             other => match Control::decode(other, body)? {
                 Some(control) => Demo::Control(control),
                 None => Demo::Unknown(other),
@@ -195,7 +173,6 @@ mod tests {
             (Demo::Ping, None),
             (Demo::Text("hello".into()), Some(tag)),
             (Demo::Media(media), Some(tag)),
-            (Demo::Connect { kind: 2, code: [5; 32] }, None),
             (Demo::Control(Control::Receipt), None),
         ] {
             let message = Message { sent_at_ms: 7, group, content };

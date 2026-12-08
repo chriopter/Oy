@@ -334,7 +334,7 @@ Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 GroupTag { opaque key[32]; uint32 revision; }
 Read { optional<UserId> user; optional<GroupIdentifier> group; uint64 through_sent_at; }
 ```
-A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and three attachment kinds every client reads on an app message. Every other type, and every other attachment kind, is the app's (§4.4): Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection).
+A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and three attachment kinds every client reads on an app message. Every other type, and every other attachment kind, is the app's (§4.4): Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection). A type the app takes itself (one-to-one, once; Yo's 14) never shows as a message: the client hands it to the app with the app's storage fields (§4.3), and keeps nothing of it.
 
 | Type / kind | Body | Shown | Rule |
 |---|---|---|---|
@@ -702,7 +702,7 @@ JSON = { "version": n,
        // every field is [value, ms when set]; other fields are the app's, kept as unknown fields (§4.1)
 ```
 - `PUT` MUST carry the current version. On `409` clients SHOULD merge the returned record and retry ≤ 4 times per call, then SHOULD send `Sync` StorageChanged (§3.2). Receivers SHOULD merge after the inbox read.
-- Clients MUST merge objects field by field and friends by union; per `[value, ms]` the newest wins, ties go to the bytewise larger JSON. Clients MUST set the own `🔑 profile key`'s time past the stored one.
+- Clients MUST merge objects field by field and friends by union; per `[value, ms]` the newest wins, ties go to the bytewise larger JSON. Clients MUST set the own `🔑 profile key`'s time past the stored one. The app's fields (Yo's `s`) merge by the same rule; the client tells the app which of them (and which key of an object) another device changed.
 - Readers MUST ignore a different version or a record that fails to open. They MUST accept unpadded JSON (first byte ≠ 1). Writers MUST pad storage and backups.
 - Groups are kept as in Signal's `GroupV2Record` with `🔑 master key` and restored on first sync. Clients MUST mark left groups `r`, also when the hub denies membership. `ro` is absent until first set, then shared by all devices (§3.3).
 - Names MUST be ≤ 64 bytes. Above 60 KiB writers SHOULD shed entries and MUST keep all blocked ones.
