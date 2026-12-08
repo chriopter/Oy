@@ -5,6 +5,8 @@ import io
 import subprocess
 import tarfile
 import tomllib
+
+import nounit
 from pathlib import Path
 
 import pytest
@@ -280,7 +282,8 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before(tmp_path, monkeyp
             script = script.replace("-o root -g root ", "")
             script = script.replace("install -D -m 0644 -o root -g yo ", "install -D -m 0644 ")
             data = b"" if step.stdin is None else (step.stdin[1].encode() if step.stdin[0] == "text" else tar_of("ping/run"))
-            subprocess.run(["bash", "-c", "set -eu\n" + script], input=data, check=True, capture_output=True)
+            subprocess.run(["bash", "-c", "set -eu\n" + script], input=data, check=True, capture_output=True,
+                           env=nounit.env(tmp_path))
 
     for head in ("a" * 40, "b" * 40, "c" * 40, "c" * 40):
         deploy(head)
