@@ -171,6 +171,724 @@ const meshSystem = (nodes, now) => {
   return { rows, cpu: top("cpu"), mem: top("mem"), disk: top("disk"), rx: sum("rx"), tx: sum("tx") };
 };
 // </node-stats-view>
+// <mesh-globe-view> The Mesh card's globe, its data (pure; ops/admin/test_mesh_globe.py runs it in node): the
+// environment's members from their node stats (stats.json "nodes") and from yo-mesh's status here (meshView's nodes,
+// named by zone), each placed by its zone (ZONE_LL; an unknown zone at a place of its own, the same each time), its
+// state as the header counts it (nodeState: "ok", "nostats" online without node stats, "down" not reachable), its
+// Yos in the page's range (users.py node_ranges), its ping (answer_ranges), its holding, health and units; and a line
+// for every pair with the round trip between them (each node's mesh probe, both directions averaged, else yo-mesh's).
+// A node that joins or leaves the mesh is there or gone with the next stats.
+const ZONE_LL = { fsn1: [50.5, 12.4], nbg1: [49.5, 11.1], hel1: [60.2, 24.9], ash: [39, -77.5], hil: [45.5, -122.9],
+  sin: [1.35, 103.8], nrt: [35.7, 139.7], ord: [41.9, -87.6], fra: [50.1, 8.7], ams: [52.4, 4.9], lax: [34, -118.2],
+  ewr: [40.7, -74.2], sjc: [37.3, -121.9], syd: [-33.9, 151.2], lhr: [51.5, -0.1], cdg: [48.9, 2.4], icn: [37.5, 126.9],
+  bom: [19.1, 72.9] };
+const zoneLL = (zone) => {
+  const z = String(zone || "?").toLowerCase(), at = ZONE_LL[z.split("/")[0]];
+  let hash = 2166136261;
+  for (const c of z) hash = Math.imul(hash ^ c.charCodeAt(0), 16777619) >>> 0;
+  // A second member of a zone ("nbg1/hub-7"): a little beside the first, so both show.
+  if (at) return z.includes("/") ? [at[0] + 1.5 + (hash % 3), at[1] + 2 + (hash % 4)] : at;
+  return [-35 + (hash % 9000) / 100, -180 + ((hash >>> 9) % 36000) / 100];
+};
+const meshSpan = (range) => (range === -1 ? "last hour" : range === 1 ? "24 h" : range ? `${range} days` : "all time");
+const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
+  const sum = (a) => (a || []).reduce((x, y) => x + (y || 0), 0);
+  const list = (stats || []).filter(Boolean), meshNodes = mesh?.nodes || [];
+  const members = list.map((n) => ({ raw: n, id: String(n.id || n.name || "?"), zone: n.zone || null }));
+  for (const m of meshNodes) if (!members.some((x) => x.zone === m.name || x.id === m.name)) members.push({ raw: null, id: m.name, zone: m.name });
+  if (!members.length) return null;
+  const end = Math.max(0, ...list.map((n) => n.hour || 0));
+  const hourly = (n, kind) => Array.from({ length: 24 }, (_, i) => n.counts?.[kind]?.[i + end - (n.hour || end)] || 0);
+  const day = h?.node_ranges?.[String(range)] || (range === 1 ? h?.node_24h : null) || null;
+  const answers = h?.answer_ranges?.[String(range)] || {};
+  const ops = Array.isArray(h?.ops_problems) ? h.ops_problems : null;
+  const nodes = members.map((m, i) => {
+    const n = m.raw || { id: m.id, zone: m.zone, unreachable: "no node stats" };
+    const stale = !!m.raw && !n.unreachable && now - (n.at_ms || 0) > 180000;
+    const st = nodeState({ ...n, stale }, meshNodes);
+    const stats = st.online && !st.statsDown;
+    const [lat, lon] = zoneLL(m.zone || m.id);
+    const units = Object.entries(n.units || {}), hub = units.find(([u]) => !/cloudflared/.test(u))?.[1];
+    const cf = units.find(([u]) => /cloudflared/.test(u))?.[1];
+    const sys = n.system || {}, mem = sys.memory, disk = sys.disk, own = answers[m.id] || {}, d = day?.[m.id];
+    const taken = hourly(n, "yo-in"), fetched = hourly(n, "yo-out");
+    return { id: m.id, zone: m.zone, city: zoneCity(m.zone || m.id), lat, lon, seed: 7 + 13 * i,
+      state: !st.online ? "down" : st.statsDown ? "nostats" : "ok",
+      role: n.role === "leader" ? "leader" : n.role === "learner" ? "learner" : n.role ? "voter" : null,
+      yos: d ? d.yo_in || 0 : range === 1 && stats ? sum(taken) : null, yosOut: d ? d.yo_out || 0 : range === 1 && stats ? sum(fetched) : null,
+      taken, fetched, req: sum(hourly(n, "http")), e4: sum(hourly(n, "http-4xx")), errs: sum(hourly(n, "error")),
+      ping: own.ping || null, client: own["ping-client"] || null, edge: own["ping-edge"] || null, send: own.send || null,
+      pingP90: own.ping?.[2] ?? null, gb: n.holding?.blob_bytes != null ? n.holding.blob_bytes / 1e9 : null,
+      lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, serving: n.serving ?? null, verify: n.verify_warnings ?? null,
+      cpu: sys.cpu ?? null, cores: sys.cores ?? null,
+      ramPct: mem?.total ? Math.round((100 * (mem.total - mem.available)) / mem.total) : null,
+      diskPct: disk?.total ? Math.round((100 * disk.used) / disk.total) : null,
+      since: hub?.since ?? null, restarts: hub?.restarts ?? null, cf: cf ? cf.state || null : null,
+      backup: ops ? (ops.some((o) => o.check === "backup" && o.node === m.id) ? "problem" : "ok") : null,
+      ver: version && here && (m.zone === here || m.id === here) ? version : null,
+      error: m.raw ? n.unreachable || (stale ? "no news for 3 minutes" : null) : null, at: n.at_ms || null,
+      probes: n.probe?.last?.mesh || {} };
+  });
+  const key = (a, b) => [a, b].sort().join("|");
+  const edge = (a, b) => (mesh?.edges || []).find((e) => key(e.a, e.b) === key(a.zone || a.id, b.zone || b.id));
+  const pairs = [];
+  nodes.forEach((a, i) => nodes.slice(i + 1).forEach((b) => {
+    const probed = [a.probes[b.id], b.probes[a.id]].filter((x) => typeof x === "number" && x > 0), e = edge(a, b);
+    pairs.push({ a: a.id, b: b.id, rtt: probed.length ? probed.reduce((x, y) => x + y) / probed.length : e?.rtt ?? null,
+      down: a.state === "down" || b.state === "down" || e?.state === "bad" });
+  }));
+  for (const n of nodes) delete n.probes;
+  const up = nodes.filter((n) => n.state !== "down").length;
+  return { span: meshSpan(range), pingSpan: range === -1 ? "last full hour" : meshSpan(range),
+    status: { up, total: nodes.length, text: `${up}/${nodes.length} online`,
+      cls: up < nodes.length ? "bad" : nodes.some((n) => n.state === "nostats") ? "warn" : "ok" },
+    total: { yos: nodes.some((n) => n.yos != null) ? sum(nodes.map((n) => n.yos)) : null, ping: answers[""]?.ping?.[2] ?? null,
+      gb: h?.blobs?.[1] != null ? h.blobs[1] / 1e9 : nodes.some((n) => n.gb != null) ? sum(nodes.map((n) => n.gb)) : null },
+    nodes, pairs };
+};
+// </mesh-globe-view>
+// <mesh-globe> The Mesh card's globe (canvas, no library, nothing fetched): a globe of dots, the hubs on it by zone,
+// an arc for each pair (brighter and thicker the shorter its round trip, red and dashed when one end is not
+// reachable), Yo packets along them at the pace of the hubs' share of the Yos (and one for each Yo the live stream
+// names), a ring circling the leader, a halo as wide as the hub's ping p90. Below it a row per hub; hover (or a tap:
+// a bottom sheet on a phone) opens the hub's card. Dragging turns the globe. No motion with prefers-reduced-motion;
+// nothing drawn while the tab is hidden or the card off screen. set(view) takes meshGlobeView's output.
+const meshGlobeCard = (root) => {
+  const TAU = Math.PI * 2, DEG = Math.PI / 180;
+  const css = getComputedStyle(document.documentElement);
+  const color = (name, fallback) => { const v = css.getPropertyValue(name).trim(); return /^#[0-9a-f]{6}$/i.test(v) ? v : fallback; };
+  const COL = { card: color("--card", "#201a29"), accent: color("--amethyst-soft", "#b98bd0"), green: color("--ok", "#2ecc71"),
+    yellow: color("--warn", "#f1c40f"), red: color("--bad", "#e74c3c"), text: color("--text", "#f4f0f8"), muted: color("--muted", "#9a90a8"),
+    land: "#d2b6f0", ocean: "#7d6c95" };
+  const FONT = getComputedStyle(document.body).fontFamily || "system-ui, sans-serif";
+  const mqReduce = matchMedia("(prefers-reduced-motion: reduce)"), mqSheet = matchMedia("(max-width: 640px)");
+  let reduced = mqReduce.matches;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const fmt = (n) => (n == null ? "–" : Math.round(n).toLocaleString("en-US"));
+  const easeInOut = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+  const DPR = () => Math.min(2.5, window.devicePixelRatio || 1);
+  const hexA = (hex, a) => { const n = parseInt(hex.slice(1), 16); return `rgba(${(n >> 16) & 255},${(n >> 8) & 255},${n & 255},${a})`; };
+  const mix = (a, b, t) => { const A = parseInt(a.slice(1), 16), B = parseInt(b.slice(1), 16); const c = (s) => Math.round(((A >> s) & 255) + (((B >> s) & 255) - ((A >> s) & 255)) * t); return "#" + ((1 << 24) | (c(16) << 16) | (c(8) << 8) | c(0)).toString(16).slice(1); };
+  // Fast: bright lavender; slow: a muted grey-purple. Green stays for "ok" alone.
+  const latColor = (ms) => { const t = clamp(((ms ?? 250) - 90) / 160, 0, 1); return t < 0.5 ? mix("#d6b8f2", "#b48ad8", t * 2) : mix("#b48ad8", "#6f6480", (t - 0.5) * 2); };
+  const pingColor = (t) => latColor(90 + t * 160);  // t: the ping p90 from 0 (fast) to 1 (slow)
+  const stateColor = (s) => (s === "down" ? COL.red : s === "nostats" ? COL.yellow : COL.green);
+  const stateCls = (s) => (s === "down" ? "bad" : s === "nostats" ? "warn" : "ok");
+  const stateText = (s) => (s === "down" ? "not reachable" : s === "nostats" ? "online · no node stats" : "online");
+  const hasStats = (n) => n && n.state === "ok";
+  const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+  // ---- the land: coarse continent outlines [lon, lat, ...], rasterised once to a 2° grid
+  const POLYS = [
+    [-168,66,-162,70,-140,70,-125,70,-95,72,-80,73,-62,66,-55,52,-66,45,-70,42,-76,35,-81,31,-80,25,-82,28,-84,30,-90,29,-97,27,-97,22,-92,18,-87,21,-88,16,-83,10,-78,8,-80,7,-86,12,-92,15,-105,20,-110,24,-112,30,-117,32,-121,35,-124,40,-124,47,-130,55,-140,60,-152,58,-165,55,-160,60,-166,62],
+    [-73,78,-60,82,-30,83,-20,80,-20,70,-40,60,-50,62,-55,68,-70,76], [-24,64,-14,64,-14,66.5,-22,66.5],
+    [-80,8,-72,12,-62,10,-52,5,-35,-5,-38,-13,-41,-22,-48,-26,-53,-34,-58,-38,-65,-42,-68,-50,-70,-55,-74,-50,-73,-40,-71,-30,-70,-18,-76,-14,-81,-5,-80,0,-77,4],
+    [-10,36,-9,43,-2,44,-4,48,2,51,8,54,10,57,5,58,5,62,14,68,25,71,40,68,45,68,60,70,70,73,80,73,100,78,115,74,140,72,160,70,180,68,180,65,170,60,160,55,163,60,155,59,142,59,135,54,141,48,130,42,127,38,126,35,122,40,118,38,122,30,120,23,110,20,108,15,109,11,105,9,100,13,99,8,103,1,98,8,98,16,94,17,90,22,86,20,80,15,77,8,73,17,70,22,66,25,57,25,56,27,50,30,48,29,51,24,56,26,59,22,52,16,43,13,39,21,35,28,34,31,35,36,27,37,26,40,23,38,22,37,19,42,13,45,18,40,16,38,12,42,8,44,3,43,-1,37,-6,36],
+    [-17,21,-16,28,-10,30,-6,36,10,37,11,33,20,31,32,31,34,28,38,18,43,12,51,12,49,6,40,-3,40,-15,35,-24,32,-29,27,-34,20,-35,18,-32,15,-27,12,-17,13,-8,9,-1,9,4,5,6,-4,5,-8,4,-13,8,-17,14],
+    [44,-25,47,-25,50,-15,49,-12,44,-17], [-5,50,1,51,2,53,-2,57,-5,59,-6,56,-3,54,-5,52], [-10,52,-6,52,-6,55,-9,55],
+    [130,31,136,34,140,35,142,40,141,45,145,44,140,41,138,37,132,35], [95,5,106,-6,104,-5,98,2], [109,2,117,7,119,1,116,-4,110,-3],
+    [105,-6,115,-8,114,-9,106,-7], [131,-1,141,-3,150,-10,143,-9,138,-8], [120,18,122,18,126,7,125,6,121,13],
+    [114,-22,122,-18,130,-12,137,-12,136,-15,141,-11,146,-19,153,-26,150,-37,141,-38,135,-35,131,-31,116,-35,114,-26],
+    [172,-34,178,-38,174,-41,171,-45,167,-46,172,-41],
+  ];
+  const HOLES = [[-95,58,-82,56,-77,62,-80,66,-90,64], [47,37,54,37,53,45,47,46], [27,41,41,41,41,46,28,46]];
+  const pip = (p, x, y) => {
+    let c = false;
+    for (let i = 0, j = p.length - 2; i < p.length; j = i, i += 2) {
+      const xi = p[i], yi = p[i + 1], xj = p[j], yj = p[j + 1];
+      if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  };
+  const MASK = new Uint8Array(180 * 90);
+  for (let gy = 0; gy < 90; gy++) for (let gx = 0; gx < 180; gx++) {
+    const lon = -179 + gx * 2, lat = -89 + gy * 2;
+    let land = lat < -68;
+    for (let k = 0; !land && k < POLYS.length; k++) land = pip(POLYS[k], lon, lat);
+    if (land) for (const hole of HOLES) if (pip(hole, lon, lat)) land = false;
+    MASK[gy * 180 + gx] = land ? 1 : 0;
+  }
+  const isLand = (lat, lon) => MASK[clamp(Math.floor((lat + 90) / 2), 0, 89) * 180 + ((Math.floor((lon + 180) / 2) % 180) + 180) % 180] === 1;
+  const spheres = {};
+  const sphere = (N) => {
+    if (spheres[N]) return spheres[N];
+    const ga = Math.PI * (3 - Math.sqrt(5)), d = { n: N, x: new Float32Array(N), y: new Float32Array(N), z: new Float32Array(N), land: new Uint8Array(N) };
+    for (let i = 0; i < N; i++) {
+      const y = 1 - ((i + 0.5) / N) * 2, r = Math.sqrt(1 - y * y), th = i * ga, x = Math.cos(th) * r, z = Math.sin(th) * r;
+      d.x[i] = x; d.y[i] = y; d.z[i] = z; d.land[i] = isLand(Math.asin(y) / DEG, Math.atan2(x, z) / DEG) ? 1 : 0;
+    }
+    return (spheres[N] = d);
+  };
+  const llVec = (lat, lon) => [Math.cos(lat * DEG) * Math.sin(lon * DEG), Math.sin(lat * DEG), Math.cos(lat * DEG) * Math.cos(lon * DEG)];
+  const STEPS = 56;
+  const arcs = new Map();
+  const buildArc = (a, b) => {
+    const k = `${a.lat},${a.lon}|${b.lat},${b.lon}`;
+    if (arcs.has(k)) return arcs.get(k);
+    const A = llVec(a.lat, a.lon), B = llVec(b.lat, b.lon);
+    const om = Math.max(1e-4, Math.acos(clamp(A[0] * B[0] + A[1] * B[1] + A[2] * B[2], -1, 1)));
+    const lift = 0.05 + (0.16 * om) / Math.PI, pts = new Float32Array((STEPS + 1) * 3);
+    for (let i = 0; i <= STEPS; i++) {
+      const t = i / STEPS, s1 = Math.sin((1 - t) * om) / Math.sin(om), s2 = Math.sin(t * om) / Math.sin(om), hh = 1 + lift * Math.sin(Math.PI * t);
+      for (let c = 0; c < 3; c++) pts[i * 3 + c] = (A[c] * s1 + B[c] * s2) * hh;
+    }
+    arcs.set(k, pts);
+    return pts;
+  };
+  const sprites = {};
+  const glow = (c) => {
+    if (sprites[c]) return sprites[c];
+    const s = document.createElement("canvas"); s.width = s.height = 64;
+    const g = s.getContext("2d"), gr = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    gr.addColorStop(0, hexA(c, 0.9)); gr.addColorStop(0.18, hexA(c, 0.45)); gr.addColorStop(0.5, hexA(c, 0.12)); gr.addColorStop(1, hexA(c, 0));
+    g.fillStyle = gr; g.fillRect(0, 0, 64, 64);
+    return (sprites[c] = s);
+  };
+  const overlaps = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  const free = (r, list) => !list.some((o) => overlaps(r, o));
+  const softText = (ctx, text, x, y, c, alpha) => {
+    ctx.globalAlpha = alpha; ctx.shadowColor = "rgba(10,8,14,.95)"; ctx.shadowBlur = 4;
+    ctx.fillStyle = c; ctx.fillText(text, x, y); ctx.fillText(text, x, y);
+    ctx.shadowBlur = 0; ctx.shadowColor = "transparent"; ctx.globalAlpha = 1;
+  };
+
+  // ---- the card's parts
+  root.replaceChildren();
+  const canvas = mk("canvas", "mg-canvas"), ctx = canvas.getContext("2d");
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", "Mesh globe: the hubs and the round trips between them; drag to turn");
+  const sumEl = mk("div", "mg-sum"), hubsEl = mk("div", "mg-hubs"), empty = mk("div", "mg-empty", "No status from yo-mesh on this server");
+  root.append(canvas, sumEl, hubsEl, empty);
+  const scrim = mk("div", "mg-scrim"), card = mk("div", "mg-nc");
+  card.setAttribute("role", "dialog");
+  card.setAttribute("aria-label", "Hub details");
+  document.body.append(scrim, card);
+
+  const G = { view: null, nodes: [], pairs: [], total: {}, W: 460, H: 330, cx: 230, cy: 165, R: 100, zone: { top: 30, bottom: 260 },
+    yaw: 0.2, pitch: 0.5, vyaw: 0, spin: 0.13, spinNow: reduced ? 0 : 0.13, hover: false, drag: null, focus: null, hot: null,
+    proj: {}, pulses: [], acc: {}, t: 0, onScreen: true, d: sphere(1900), big: false, dpr: 1 };
+  G.sx = new Float32Array(G.d.n); G.sy = new Float32Array(G.d.n); G.sz = new Float32Array(G.d.n); G.bk = new Int8Array(G.d.n);
+  const node = (id) => G.nodes.find((n) => n.id === id);
+  const pair = (a, b) => G.pairs.find((p) => (p.a === a && p.b === b) || (p.a === b && p.b === a));
+  // What a hub's card shows: the hub, the others' cities and states, its round trips, the total and the range.
+  const cardKey = (id) => JSON.stringify([node(id), G.nodes.map((m) => [m.id, m.city, m.state]),
+    G.pairs.filter((p) => p.a === id || p.b === id).map((p) => [p.a, p.b, p.rtt && Math.round(p.rtt), p.down]), G.total, G.view?.span]);
+
+  // ---- layout: the summary line on top, the hub row at the bottom, the globe between them
+  const layoutFor = (avail, count) => {
+    const W = Math.max(240, avail), big = W >= 600, cols = Math.max(1, Math.min(count || 1, 4)), rows = Math.max(1, Math.ceil((count || 1) / 4));
+    const H = big ? Math.round(clamp(W * 0.6, 380, 470)) + (rows - 1) * 78 : Math.round(Math.max(300, W * 0.72)) + (rows - 1) * 66;
+    const headH = 22, hubH = (big ? 74 : 62) * rows, zoneTop = headH + 4, hubTop = H - hubH, zoneBottom = hubTop - 6;
+    const R = Math.min((zoneBottom - zoneTop) / 2 / 1.1, (W - 40) / 2 / 1.12);
+    return { W, H, big, cols, cx: W / 2, cy: (zoneTop + zoneBottom) / 2 + R * 0.04, R, zone: { top: zoneTop, bottom: zoneBottom }, hubTop };
+  };
+  let lastLayout = "";
+  const layout = () => {
+    const L = layoutFor(Math.round(root.clientWidth || 460), G.nodes.length), key = `${L.W}/${L.H}/${L.cols}`;
+    if (key === lastLayout) return;
+    lastLayout = key;
+    Object.assign(G, { W: L.W, H: L.H, cx: L.cx, cy: L.cy, R: L.R, zone: L.zone, big: L.big });
+    root.style.height = `${L.H}px`;
+    root.classList.toggle("lg", L.big);
+    root.classList.toggle("nr", L.W < 420 || L.W / L.cols < 125);  // narrow columns: the leader by its ring alone
+    hubsEl.style.top = `${L.hubTop}px`;
+    hubsEl.style.gridTemplateColumns = `repeat(${L.cols}, minmax(0, 1fr))`;
+    canvas.style.width = `${L.W}px`; canvas.style.height = `${L.H}px`;
+    resize();
+    kick();
+  };
+  const resize = () => { G.dpr = DPR(); canvas.width = Math.round(G.W * G.dpr); canvas.height = Math.round(G.H * G.dpr); };
+
+  // ---- interaction
+  const local = (e) => { const r = canvas.getBoundingClientRect(); return { x: ((e.clientX - r.left) * G.W) / (r.width || 1), y: ((e.clientY - r.top) * G.H) / (r.height || 1) }; };
+  const inDisc = (p) => { const dx = p.x - G.cx, dy = p.y - G.cy, r = G.R * 1.12; return dx * dx + dy * dy < r * r; };
+  const hit = (p, rad) => {
+    let best = null, bd = rad * rad;
+    for (const n of G.nodes) { const q = G.proj[n.id]; if (!q || q.occ) continue; const d = (q.x - p.x) ** 2 + (q.y - p.y) ** 2; if (d < bd) { bd = d; best = n.id; } }
+    return best;
+  };
+  const setHot = (id) => {
+    if (G.hot === id) return;
+    G.hot = id;
+    hubsEl.classList.toggle("dim", !!id);
+    for (const c of hubsEl.children) c.classList.toggle("hot", c.dataset.id === id);
+    kick();
+  };
+  const focusNode = (id) => {
+    const n = node(id);
+    if (!n) return;
+    let d = -n.lon * DEG - G.yaw; d = (((d + Math.PI) % TAU) + TAU) % TAU - Math.PI;
+    const tp = clamp(n.lat * DEG * 0.75, -1.1, 1.1);
+    if (reduced) { G.yaw += d; G.pitch = tp; kick(); return; }
+    G.focus = { y0: G.yaw, y1: G.yaw + d, p0: G.pitch, p1: tp, t: 0 }; G.vyaw = 0;
+    kick();
+  };
+  canvas.addEventListener("touchstart", (e) => { const t = e.touches[0]; if (t && inDisc(local(t))) e.preventDefault(); }, { passive: false });
+  canvas.addEventListener("touchmove", (e) => { if (G.drag) e.preventDefault(); }, { passive: false });
+  canvas.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") G.hover = true; });
+  canvas.addEventListener("pointerleave", (e) => {
+    if (e.pointerType !== "mouse") return;
+    G.hover = false; canvas.classList.remove("onnode");
+    if (!NC.pinned && NC.id) NC.closeSoon(); else if (!NC.id) setHot(null);
+    kick();
+  });
+  canvas.addEventListener("pointerdown", (e) => {
+    const p = local(e);
+    if (e.pointerType !== "mouse" && !inDisc(p)) { if (NC.id) NC.close(); return; }
+    canvas.setPointerCapture(e.pointerId);
+    G.drag = { x: p.x, y: p.y, moved: 0, t: performance.now() };
+    G.vyaw = 0; G.focus = null; canvas.classList.add("dragging");
+    kick();
+  });
+  canvas.addEventListener("pointermove", (e) => {
+    const p = local(e);
+    if (G.drag) {
+      const dx = p.x - G.drag.x, dy = p.y - G.drag.y, at = performance.now(), dt = Math.max(1, at - G.drag.t) / 1000, k = 1 / G.R;
+      G.drag.moved += Math.abs(dx) + Math.abs(dy);
+      G.yaw += dx * k; G.pitch = clamp(G.pitch + dy * k, -1.25, 1.25);
+      G.vyaw = G.vyaw * 0.6 + ((dx * k) / dt) * 0.4;
+      G.drag.x = p.x; G.drag.y = p.y; G.drag.t = at;
+      if (G.drag.moved > 6 && !NC.pinned && NC.id) NC.closeSoon();
+      kick();
+      return;
+    }
+    if (e.pointerType === "mouse") {
+      const id = hit(p, 16);
+      canvas.classList.toggle("onnode", !!id);
+      if (id) NC.open(id, false); else if (!NC.pinned && NC.id) NC.closeSoon();
+    }
+  });
+  canvas.addEventListener("pointerup", (e) => {
+    if (!G.drag) return;
+    const tap = G.drag.moved < 8;
+    G.drag = null; canvas.classList.remove("dragging");
+    if (reduced || tap) G.vyaw = 0;
+    if (tap) { const id = hit(local(e), e.pointerType === "mouse" ? 16 : 26); if (id) NC.open(id, true); else if (NC.id) NC.close(); }
+    kick();
+  });
+  canvas.addEventListener("pointercancel", () => { G.drag = null; canvas.classList.remove("dragging"); });
+
+  // ---- motion
+  const update = (dt) => {
+    G.t += dt;
+    const paused = G.hover || NC.id || G.drag || reduced || G.hot;
+    G.spinNow += ((paused ? 0 : G.spin) - G.spinNow) * (1 - Math.exp(-dt * 2.5));
+    if (G.focus) {
+      const f = G.focus; f.t = Math.min(1, f.t + dt / 0.85); const e = easeInOut(f.t);
+      G.yaw = f.y0 + (f.y1 - f.y0) * e; G.pitch = f.p0 + (f.p1 - f.p0) * e;
+      if (f.t >= 1) G.focus = null;
+    } else if (!G.drag) {
+      G.yaw += (G.vyaw + G.spinNow) * dt; G.vyaw *= Math.exp(-dt * 3.2);
+      if (!G.hover && !NC.id) G.pitch += (0.5 - G.pitch) * (1 - Math.exp(-dt * 0.6));
+    }
+    if (reduced) { G.pulses = []; return; }
+    const total = G.total.yos || 0;
+    for (const pr of G.pairs) {
+      const A = node(pr.a), B = node(pr.b);
+      if (!hasStats(A) || !hasStats(B) || !total) continue;
+      const k = pr.a + "|" + pr.b, rate = (6 * ((A.yos || 0) + (B.yos || 0))) / total / 2;
+      G.acc[k] = (G.acc[k] == null ? Math.random() : G.acc[k]) + dt * rate;
+      while (G.acc[k] >= 1) { G.acc[k] -= 1; packet(pr, Math.random() < (A.yos || 0) / ((A.yos || 0) + (B.yos || 0) || 1) ? 1 : -1); }
+    }
+    for (const p of G.pulses) p.t += dt * p.speed;
+    G.pulses = G.pulses.filter((p) => p.t < 1 && hasStats(node(p.pr.a)) && hasStats(node(p.pr.b)));
+  };
+  const packet = (pr, dir) => {
+    if (G.pulses.length < 60) G.pulses.push({ pr, t: 0, dir, speed: ((0.6 * 110) / (pr.rtt || 150)) * (0.92 + Math.random() * 0.16) });
+  };
+  const rot = (x, y, z, out) => {
+    const ca = Math.cos(G.yaw), sa = Math.sin(G.yaw), cp = Math.cos(G.pitch), sp = Math.sin(G.pitch);
+    const x1 = x * ca + z * sa, z1 = z * ca - x * sa;
+    out[0] = x1; out[1] = y * cp - z1 * sp; out[2] = y * sp + z1 * cp; return out;
+  };
+  const arcPoint = (pr, i, out) => { const p = pr.pts; rot(p[i * 3], p[i * 3 + 1], p[i * 3 + 2], out); out[0] = G.cx + out[0] * G.R; out[1] = G.cy - out[1] * G.R; return out; };
+  const hidden = (px, py, z) => { if (z >= 0) return false; const dx = px - G.cx, dy = py - G.cy; return dx * dx + dy * dy < G.R * G.R; };
+
+  // ---- drawing
+  const draw = () => {
+    const R = G.R, cx = G.cx, cy = G.cy, d = G.d, n = d.n, W = G.W, H = G.H;
+    ctx.setTransform(G.dpr, 0, 0, G.dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    if (!G.nodes.length) return;
+    let g = ctx.createRadialGradient(cx - R * 0.35, cy - R * 0.4, R * 0.1, cx, cy, R * 1.02);
+    g.addColorStop(0, hexA(COL.accent, 0.085)); g.addColorStop(1, hexA(COL.accent, 0.015));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.fill();
+    g = ctx.createRadialGradient(cx, cy, R * 0.9, cx, cy, R * 1.14);
+    g.addColorStop(0, hexA(COL.accent, 0)); g.addColorStop(0.42, hexA(COL.accent, 0.1)); g.addColorStop(1, hexA(COL.accent, 0));
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R * 1.14, 0, TAU); ctx.fill();
+    const ca = Math.cos(G.yaw), sa = Math.sin(G.yaw), cp = Math.cos(G.pitch), sp = Math.sin(G.pitch);
+    const B = 10, sx = G.sx, sy = G.sy, sz = G.sz, bk = G.bk;
+    for (let i = 0; i < n; i++) {
+      const x = d.x[i], y = d.y[i], z = d.z[i], x1 = x * ca + z * sa, z1 = z * ca - x * sa;
+      const y2 = y * cp - z1 * sp, z2 = y * sp + z1 * cp;
+      sx[i] = cx + x1 * R; sy[i] = cy - y2 * R; sz[i] = z2;
+      bk[i] = z2 <= 0 ? -1 : Math.min(B - 1, (z2 * B) | 0);
+    }
+    const base = (R / 100) * (2200 / n) ** 0.5;
+    ctx.fillStyle = COL.land; ctx.globalAlpha = 0.05; ctx.beginPath();
+    { const r = base * 0.42; for (let i = 0; i < n; i++) if (bk[i] === -1 && d.land[i]) { ctx.moveTo(sx[i] + r, sy[i]); ctx.arc(sx[i], sy[i], r, 0, TAU); } }
+    ctx.fill();
+    for (let b = 0; b < B; b++) {
+      const zc = (b + 0.5) / B;
+      ctx.fillStyle = COL.ocean; ctx.globalAlpha = 0.05 + 0.24 * zc; ctx.beginPath();
+      for (let i = 0; i < n; i++) if (bk[i] === b && !d.land[i]) { const r = base * (0.28 + 0.42 * sz[i]); ctx.moveTo(sx[i] + r, sy[i]); ctx.arc(sx[i], sy[i], r, 0, TAU); }
+      ctx.fill();
+      ctx.fillStyle = COL.land; ctx.globalAlpha = 0.16 + 0.84 * Math.pow(zc, 1.25); ctx.beginPath();
+      for (let i = 0; i < n; i++) if (bk[i] === b && d.land[i]) { const r = base * (0.42 + 1.02 * sz[i]); ctx.moveTo(sx[i] + r, sy[i]); ctx.arc(sx[i], sy[i], r, 0, TAU); }
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    const v = [0, 0, 0];
+    for (const nd of G.nodes) { const p = llVec(nd.lat, nd.lon); rot(p[0], p[1], p[2], v); G.proj[nd.id] = { x: cx + v[0] * R, y: cy - v[1] * R, z: v[2], occ: v[2] < 0 }; }
+    ctx.save(); ctx.beginPath(); ctx.rect(0, G.zone.top, W, G.zone.bottom - G.zone.top); ctx.clip();
+    drawArcs(); drawPulses();
+    ctx.restore();
+    drawNodes(); drawLabels();
+    if (NC.id) NC.follow();
+  };
+  const drawArcs = () => {
+    const q = [0, 0, 0], prev = [0, 0, 0], s = clamp(G.R / 110, 0.8, 1.5);
+    ctx.lineCap = "round";
+    for (const pr of G.pairs) {
+      const touches = G.hot && (G.hot === pr.a || G.hot === pr.b);
+      let c = pr.color, width = pr.width * s, alpha = G.hot ? (touches ? 1 : 0.3) : 0.78;
+      if (pr.down) { c = COL.red; alpha *= 0.55; width = 1.1; ctx.setLineDash([3, 4]); } else ctx.setLineDash([]);
+      ctx.strokeStyle = c;
+      for (const pass of [0, 1, 2]) {
+        if (pass === 2 && pr.down) continue;
+        ctx.lineWidth = pass === 2 ? width * 3.2 : width;
+        ctx.globalAlpha = pass === 1 ? alpha : alpha * 0.12;
+        ctx.beginPath();
+        arcPoint(pr, 0, prev); let ph = hidden(prev[0], prev[1], prev[2]);
+        for (let i = 1; i <= STEPS; i++) {
+          arcPoint(pr, i, q); const hh = hidden(q[0], q[1], q[2]);
+          if ((pass === 0) === (hh || ph)) { ctx.moveTo(prev[0], prev[1]); ctx.lineTo(q[0], q[1]); }
+          prev[0] = q[0]; prev[1] = q[1]; prev[2] = q[2]; ph = hh;
+        }
+        ctx.stroke();
+      }
+    }
+    ctx.setLineDash([]); ctx.globalAlpha = 1;
+  };
+  const drawPulses = () => {
+    const a = [0, 0, 0], b = [0, 0, 0], s = G.R / 115;
+    for (const p of G.pulses) {
+      const spr = glow(p.pr.color), dim = G.hot && G.hot !== p.pr.a && G.hot !== p.pr.b ? 0.3 : 1;
+      for (let k = 0; k < 5; k++) {
+        const t = p.t - k * 0.02; if (t < 0) break;
+        const fi = (p.dir > 0 ? t : 1 - t) * STEPS, i0 = Math.min(STEPS - 1, Math.floor(fi)), f = fi - i0;
+        arcPoint(p.pr, i0, a); arcPoint(p.pr, i0 + 1, b);
+        const x = a[0] + (b[0] - a[0]) * f, y = a[1] + (b[1] - a[1]) * f, z = a[2] + (b[2] - a[2]) * f;
+        if (hidden(x, y, z)) continue;
+        const fade = Math.sin(Math.PI * clamp(p.t, 0, 1)) ** 0.6 * dim, size = (k ? 7 - k : 15) * s;
+        ctx.globalAlpha = fade * (k ? 0.5 - k * 0.08 : 1);
+        ctx.drawImage(spr, x - size / 2, y - size / 2, size, size);
+        if (!k) { ctx.fillStyle = "#fff"; ctx.globalAlpha = fade * 0.95; ctx.beginPath(); ctx.arc(x, y, 1.15 * Math.max(1, s), 0, TAU); ctx.fill(); }
+      }
+    }
+    ctx.globalAlpha = 1;
+  };
+  const drawNodes = () => {
+    const order = G.nodes.slice().sort((a, b) => G.proj[a.id].z - G.proj[b.id].z), k = clamp(G.R / 110, 0.85, 1.4);
+    for (const nd of order) {
+      const q = G.proj[nd.id], c = stateColor(nd.state), vis = q.occ ? 0.16 : 0.45 + 0.55 * clamp(q.z * 1.6, 0, 1);
+      const sc = (q.occ ? 0.6 : 0.75 + 0.35 * clamp(q.z, 0, 1)) * k, hot = G.hot === nd.id;
+      // The halo and its dashed ring grow with the ping p90 (60 ms small, 460 ms and more the largest).
+      const ping = hasStats(nd) && nd.pingP90 != null ? clamp((nd.pingP90 - 60) / 400, 0, 1) : null;
+      const hs = ping != null ? 14 + 30 * ping : 22, hcol = ping != null ? pingColor(ping) : c;
+      ctx.globalAlpha = vis * (hot ? 1 : 0.8);
+      const size = hs * sc * (hot ? 1.2 : 1);
+      ctx.drawImage(glow(hcol), q.x - size, q.y - size, size * 2, size * 2);
+      if (ping != null && !q.occ) {
+        ctx.globalAlpha = vis * 0.7; ctx.strokeStyle = hexA(hcol, 0.8); ctx.lineWidth = 1; ctx.setLineDash([2, 3]);
+        ctx.beginPath(); ctx.arc(q.x, q.y, (5 + 12 * ping) * sc, 0, TAU); ctx.stroke(); ctx.setLineDash([]);
+      }
+      if (!reduced && nd.state !== "down" && !q.occ) {
+        const ph = (G.t * 0.55 + nd.seed * 0.13) % 1;
+        ctx.strokeStyle = c; ctx.lineWidth = 1; ctx.globalAlpha = vis * (1 - ph) * 0.45;
+        ctx.beginPath(); ctx.arc(q.x, q.y, (4 + ph * 15) * sc, 0, TAU); ctx.stroke();
+      }
+      if (nd.role === "leader" && nd.state !== "down") {
+        const a0 = reduced ? 0 : G.t * 1.4;
+        ctx.globalAlpha = vis; ctx.strokeStyle = COL.accent; ctx.lineWidth = 1.7; ctx.lineCap = "round";
+        for (let j = 0; j < 3; j++) { ctx.beginPath(); ctx.arc(q.x, q.y, 10 * sc, a0 + (j * TAU) / 3, a0 + (j * TAU) / 3 + 1.4); ctx.stroke(); }
+        const ax = q.x + Math.cos(-a0 * 0.7) * 14 * sc, ay = q.y + Math.sin(-a0 * 0.7) * 14 * sc;
+        ctx.fillStyle = COL.accent; ctx.beginPath(); ctx.arc(ax, ay, 1.6 * sc, 0, TAU); ctx.fill();
+        ctx.globalAlpha = vis * 0.28; ctx.lineWidth = 1; ctx.beginPath(); ctx.arc(q.x, q.y, 14 * sc, 0, TAU); ctx.stroke();
+      }
+      ctx.globalAlpha = vis; ctx.fillStyle = c; ctx.beginPath(); ctx.arc(q.x, q.y, (hot ? 4.3 : 3.5) * sc, 0, TAU); ctx.fill();
+      ctx.fillStyle = "#fff"; ctx.globalAlpha = vis * 0.85; ctx.beginPath(); ctx.arc(q.x - 0.6 * sc, q.y - 0.6 * sc, 1.2 * sc, 0, TAU); ctx.fill();
+      if (nd.state === "down") {
+        ctx.strokeStyle = COL.card; ctx.lineWidth = 1.3; ctx.globalAlpha = vis; const r = 1.8 * sc;
+        ctx.beginPath(); ctx.moveTo(q.x - r, q.y - r); ctx.lineTo(q.x + r, q.y + r); ctx.moveTo(q.x + r, q.y - r); ctx.lineTo(q.x - r, q.y + r); ctx.stroke();
+      }
+      if (hot) { ctx.globalAlpha = vis; ctx.strokeStyle = "#ffffffcc"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(q.x, q.y, 18 * sc, 0, TAU); ctx.stroke(); }
+    }
+    ctx.globalAlpha = 1;
+  };
+  // The cities first, then the round trips on the front arcs; each tries a few places, and stays out where all collide.
+  const drawLabels = () => {
+    const W = G.W, z = G.zone, placed = [{ x: 0, y: 0, w: W, h: z.top - 2 }, { x: 0, y: z.bottom + 2, w: W, h: G.H }];
+    const inside = (r) => r.x >= 4 && r.x + r.w <= W - 4, k = clamp(G.R / 110, 0.85, 1.4);
+    for (const n of G.nodes) { const q = G.proj[n.id]; if (!q.occ) placed.push({ x: q.x - 7 * k, y: q.y - 7 * k, w: 14 * k, h: 14 * k }); }
+    const fs = G.big ? 11.5 : 10.5;
+    ctx.font = `600 ${fs}px ${FONT}`; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+    const cities = G.nodes.filter((n) => G.proj[n.id].z > -0.12).sort((a, b) => (b.id === G.hot) - (a.id === G.hot) || G.proj[b.id].z - G.proj[a.id].z);
+    for (const n of cities) {
+      const q = G.proj[n.id], w = ctx.measureText(n.city).width, h = fs + 3, gap = 15 * k;
+      for (const [x, y] of [[q.x + gap, q.y - h / 2], [q.x - gap - w, q.y - h / 2], [q.x - w / 2, q.y + gap - 3], [q.x - w / 2, q.y - gap - h + 3]]) {
+        const r = { x: x - 2, y, w: w + 4, h };
+        if (!inside(r) || !free(r, placed)) continue;
+        placed.push(r);
+        const a = clamp((q.z + 0.12) / 0.35, 0, 1) * (G.hot && G.hot !== n.id ? 0.5 : 1);
+        softText(ctx, n.city, x, y + h / 2, n.state === "ok" ? COL.text : stateColor(n.state), a * 0.92);
+        break;
+      }
+    }
+    const rs = G.big ? 10.5 : 9.5;
+    ctx.font = `600 ${rs}px ${FONT}`;
+    const m = [0, 0, 0], m2 = [0, 0, 0];
+    const front = G.pairs.map((pr) => { arcPoint(pr, STEPS / 2, m); return { pr, z: m[2] }; }).filter((o) => o.z > 0.08)
+      .sort((a, b) => (b.pr.a === G.hot || b.pr.b === G.hot) - (a.pr.a === G.hot || a.pr.b === G.hot) || b.z - a.z);
+    for (const { pr } of front) {
+      if (!pr.down && pr.rtt == null) continue;
+      const text = pr.down ? "timeout" : `${Math.round(pr.rtt)} ms`, w = ctx.measureText(text).width, h = rs + 3;
+      const touches = !G.hot || G.hot === pr.a || G.hot === pr.b;
+      let done = false;
+      for (const ti of [28, 24, 32, 20, 36]) {
+        arcPoint(pr, ti, m); arcPoint(pr, ti + 1, m2);
+        if (hidden(m[0], m[1], m[2]) || m[2] < 0.05) continue;
+        let nx = -(m2[1] - m[1]), ny = m2[0] - m[0]; const l = Math.hypot(nx, ny) || 1; nx /= l; ny /= l;
+        for (const side of [1, -1]) {
+          const off = (6 + pr.width * 1.5) * side, lx = m[0] + nx * (off + side * h * 0.35), ly = m[1] + ny * (off + side * h * 0.35);
+          const r = { x: lx - w / 2 - 2, y: ly - h / 2, w: w + 4, h };
+          if (!inside(r) || !free(r, placed)) continue;
+          placed.push(r);
+          softText(ctx, text, lx - w / 2, ly, pr.down ? COL.red : pr.color, clamp((m[2] - 0.05) / 0.3, 0, 1) * (touches ? 0.95 : 0.35));
+          done = true; break;
+        }
+        if (done) break;
+      }
+    }
+    ctx.textBaseline = "alphabetic";
+  };
+
+  // ---- the hub's card (a popover beside the hub; a bottom sheet on a phone)
+  const NC = { id: null, pinned: false, timer: 0, key: "",
+    get sheet() { return mqSheet.matches; },
+    open(id, pinned) {
+      clearTimeout(this.timer);
+      const changed = this.id !== id, was = this.pinned;
+      this.id = id; this.pinned = pinned || (this.pinned && !changed) || this.sheet;
+      setHot(id);
+      card.classList.toggle("sheet", this.sheet); card.classList.toggle("pinned", this.pinned);
+      scrim.classList.toggle("show", this.sheet);
+      if (changed || was !== this.pinned || !card.classList.contains("show")) this.render();
+      this.follow();
+      requestAnimationFrame(() => card.classList.add("show"));
+      kick();
+    },
+    closeSoon() { clearTimeout(this.timer); this.timer = setTimeout(() => this.close(), 140); },
+    close() {
+      clearTimeout(this.timer);
+      setHot(null);
+      card.classList.remove("show", "pinned"); scrim.classList.remove("show");
+      this.id = null; this.pinned = false; this.key = "";
+      kick();
+    },
+    follow() {
+      if (!this.id || this.sheet) return;
+      const q = G.proj[this.id]; if (!q) return;
+      const r = canvas.getBoundingClientRect(), px = r.left + (q.x * r.width) / G.W, py = r.top + (q.y * r.height) / G.H;
+      const w = card.offsetWidth, h = card.offsetHeight, vw = document.documentElement.clientWidth, vh = window.innerHeight;
+      let left = px + 24; if (left + w > vw - 10) left = px - 24 - w;
+      card.style.left = `${clamp(left, 10, Math.max(10, vw - w - 10)).toFixed(1)}px`;
+      card.style.top = `${clamp(py - h * 0.3, 10, Math.max(10, vh - h - 10)).toFixed(1)}px`;
+    },
+    render() {
+      const n = node(this.id); if (!n) return this.close();
+      this.key = cardKey(this.id);
+      const st = hasStats(n), on = n.state !== "down", D = "–", v = (x) => (st ? x : D), view = G.view;
+      const row = (k, val, c) => { const r = mk("div"), b = mk("b", null, val); if (c) b.style.color = c; r.append(mk("span", null, k), b); return r; };
+      const sec = (title, sub, rows, wide) => {
+        const s = mk("div", `sec${wide ? " wide" : ""}`), h4 = mk("h4", null, title);
+        if (sub) h4.append(mk("small", null, sub));
+        const kv = mk("div", "kv"); kv.append(...rows); s.append(h4, kv); return s;
+      };
+      const chip = (cls, text, dot) => { const c = mk("span", `chip ${cls || ""}`.trim()); if (dot) c.append(mk("span", "dot")); c.append(text); return c; };
+      const pp = (a) => (a ? `${fmt(a[1])} / ${fmt(a[2])} ms` : D);
+      const head = mk("div", "hd2"), left = mk("div", "hl"), ttl = mk("div", "ttl"), chips = mk("div", "chips");
+      const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 24 24"); icon.setAttribute("class", "mg-ico"); icon.setAttribute("aria-hidden", "true");
+      for (const [tag, attrs] of [["circle", { cx: 12, cy: 12, r: 9 }], ["ellipse", { cx: 12, cy: 12, rx: 3.8, ry: 9 }], ["path", { d: "M3.5 9h17M3.5 15h17" }]]) {
+        const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+        for (const [a, val] of Object.entries(attrs)) e.setAttribute(a, val);
+        icon.append(e);
+      }
+      ttl.append(icon, mk("span", null, n.city), mk("small", null, [n.id, n.zone, on ? n.ver : null].filter((x, i, a) => x && a.indexOf(x) === i).join(" · ")));
+      if (n.role) chips.append(chip(n.role === "leader" ? "leader" : "", n.role));
+      chips.append(chip(stateCls(n.state), stateText(n.state), true));
+      if (st && n.serving != null) chips.append(chip(n.serving ? "ok" : "warn", n.serving ? "serving" : "not serving"));
+      if (n.cf) chips.append(chip(n.cf === "active" ? "" : "bad", `cloudflared ${on ? n.cf : "down"}`));
+      left.append(ttl, chips);
+      const big = mk("div", "bign"), share = view?.total.yos ? (100 * (n.yos || 0)) / view.total.yos : null;
+      big.append(mk("div", "n", n.yos != null ? fmt(n.yos) : D),
+        mk("div", `s${n.yos != null ? "" : " mut"}`, n.yos != null ? `${share == null ? "–" : share.toFixed(1)} % of ${fmt(view.total.yos)} Yos, ${view.span}` : n.state === "down" ? "not reachable" : "sends no node stats"));
+      head.append(left, big);
+      const chart = mk("div", "chart"), cv = mk("canvas"), axis = mk("div", "axis"), legend = mk("span", "lg");
+      const key = (cls, text) => { const s = mk("span"); s.append(mk("i", cls), text); return s; };
+      legend.append(key(null, "Yos in / h"), key("b", "Yos out / h"));
+      axis.append(mk("span", null, "24 hours ago"), legend, mk("span", null, "now"));
+      chart.append(cv, axis);
+      const others = G.nodes.filter((m) => m.id !== n.id);
+      const up = st && n.since ? Math.max(0, Math.round(Date.now() / 1000 - n.since)) : null;
+      const cols = mk("div", "cols");
+      cols.append(
+        sec("Traffic · 24 h", null, [row("Yos in", v(fmt(n.taken.reduce((a, b) => a + b, 0)))), row("Yos out", v(fmt(n.fetched.reduce((a, b) => a + b, 0)))),
+          row("Requests", v(fmt(n.req))), row("HTTP 4xx", v(fmt(n.e4))), row("Errors", v(fmt(n.errs)), st && n.errs > 300 ? COL.yellow : ""),
+          row("Photo data", n.gb != null && st ? `${n.gb.toFixed(2)} GB` : D)]),
+        sec("Latency", ` p50 / p90, ${view?.pingSpan || ""}`, [row("Ping", pp(n.ping)), row("Phone ↔ CF", pp(n.client)), row("CF ↔ node", pp(n.edge)),
+          row("Yo send", pp(n.send)), row("Answers", n.ping ? fmt(n.ping[0]) : D)]),
+        sec("Health", null, [row("CPU", st && n.cpu != null ? `${Math.round(n.cpu)} %${n.cores ? ` · ${n.cores} ${n.cores > 1 ? "cores" : "core"}` : ""}` : D),
+          row("RAM · Disk", st && n.ramPct != null ? `${n.ramPct} · ${n.diskPct ?? "–"} %` : D, st && n.diskPct > 80 ? COL.yellow : ""),
+          row("Uptime", up != null ? `${Math.floor(up / 3600)} h ${Math.floor((up % 3600) / 60)} m · ${n.restarts ?? 0}×` : D, st && n.restarts ? COL.yellow : ""),
+          row("Verify warn.", v(n.verify ?? D), st && n.verify ? COL.yellow : ""),
+          row("Backup", n.backup === "problem" ? "problem" : n.backup === "ok" ? "ok" : D, n.backup === "problem" ? COL.red : "")]),
+        sec("Mesh", null, [row("Raft lag", v(n.lag ?? D), st && n.lag ? COL.yellow : ""),
+          row("Leader heard", st ? (n.role === "leader" ? "self" : n.heard == null ? D : `${fmt(n.heard)} ms ago`) : D),
+          ...others.map((m) => { const p = pair(n.id, m.id); return row(`RTT → ${m.city}`, p?.down ? "timeout" : p?.rtt != null ? `${Math.round(p.rtt)} ms` : D, p?.down ? COL.red : p?.rtt != null ? latColor(p.rtt) : ""); })]));
+      const close = mk("button", "x", "×");
+      close.type = "button"; close.setAttribute("aria-label", "Close");
+      close.addEventListener("click", () => this.close());
+      const parts = [mk("div", "grab"), close, head, chart, cols];
+      if (n.error && n.state !== "ok") parts.push(mk("div", "err", n.error));
+      card.replaceChildren(...parts);
+      drawChart(cv, n);
+    },
+  };
+  document.addEventListener("pointerdown", (e) => {
+    if (!NC.id || !NC.pinned || card.contains(e.target) || e.target === canvas || hubsEl.contains(e.target)) return;
+    NC.close();
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && NC.id) NC.close(); });
+  scrim.addEventListener("click", () => NC.close());
+  mqSheet.addEventListener?.("change", () => { if (NC.id) NC.close(); });
+  const drawChart = (cv, n) => {
+    const dpr = DPR(), w = Math.max(200, cv.parentNode.clientWidth || 348), h = 78, c = cv.getContext("2d");
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.height = `${h}px`;
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const top = 5, bot = h - 3, L = 2, Rr = w - 2;
+    c.strokeStyle = "rgba(255,255,255,.05)"; c.lineWidth = 1;
+    for (let k = 0; k < 4; k++) { const y = Math.round(top + ((bot - top) * k) / 3) + 0.5; c.beginPath(); c.moveTo(L, y); c.lineTo(Rr, y); c.stroke(); }
+    const max = Math.max(1, ...n.taken, ...n.fetched) * 1.14;
+    if (!hasStats(n) || max <= 1.14) {
+      c.setLineDash([3, 4]); c.strokeStyle = hexA(stateColor(n.state), 0.5);
+      c.beginPath(); c.moveTo(L, bot - 1); c.lineTo(Rr, bot - 1); c.stroke(); c.setLineDash([]);
+      c.font = `500 11px ${FONT}`; c.fillStyle = COL.muted; c.textAlign = "center";
+      c.fillText(hasStats(n) ? "no Yos in 24 h" : stateText(n.state), w / 2, h / 2 + 2);
+      return;
+    }
+    const step = (Rr - L) / 24, X = (i) => L + step * (i + 0.5), Y = (val) => bot - ((bot - top) * val) / max;
+    c.fillStyle = hexA(COL.green, 0.26);
+    n.fetched.forEach((val, i) => { const bw = step * 0.56, y = Y(val); c.fillRect(X(i) - bw / 2, y, bw, bot - y); });
+    const g = c.createLinearGradient(0, top, 0, bot); g.addColorStop(0, hexA(COL.green, 0.22)); g.addColorStop(1, hexA(COL.green, 0));
+    c.beginPath(); c.moveTo(X(0), bot); n.taken.forEach((val, i) => c.lineTo(X(i), Y(val))); c.lineTo(X(23), bot); c.closePath(); c.fillStyle = g; c.fill();
+    c.beginPath(); n.taken.forEach((val, i) => (i ? c.lineTo(X(i), Y(val)) : c.moveTo(X(i), Y(val))));
+    c.strokeStyle = COL.green; c.lineWidth = 1.7; c.lineJoin = "round"; c.stroke();
+    n.taken.forEach((val, i) => { c.beginPath(); c.arc(X(i), Y(val), i === 23 ? 3.2 : 1.8, 0, TAU); c.fillStyle = i === 23 ? COL.green : COL.card; c.fill(); c.lineWidth = 1.3; c.strokeStyle = COL.green; c.stroke(); });
+    const pk = n.taken.indexOf(Math.max(...n.taken));
+    c.font = `600 10px ${FONT}`; c.fillStyle = COL.muted; c.textAlign = pk > 18 ? "right" : "left";
+    c.fillText(`peak ${fmt(n.taken[pk])}/h`, X(pk) + (pk > 18 ? -7 : 7), Y(n.taken[pk]) + 3);
+  };
+
+  // ---- the hub row and the summary line
+  const hubCol = (n) => {
+    const c = mk("div", "hc"), leader = n.role === "leader" && n.state !== "down";
+    c.dataset.id = n.id; c.tabIndex = 0; c.setAttribute("role", "button"); c.setAttribute("aria-label", `${n.city}: ${stateText(n.state)}`);
+    const c1 = mk("div", "c1"), dot = mk("span", `dot ${stateCls(n.state)}${leader ? " leader" : ""}`);
+    c1.append(dot, mk("span", "city", n.city));
+    if (leader) c1.append(mk("span", "ldr", "leader"));
+    c.append(c1);
+    const bar = mk("div", "bar"), fill = mk("i");
+    bar.append(fill);
+    if (!hasStats(n)) {
+      c.append(mk("div", "pc", "–"), bar, mk("div", `m ${stateCls(n.state)}`, n.state === "down" ? "not reachable" : "no node stats"));
+    } else {
+      const share = G.total.yos ? (100 * (n.yos || 0)) / G.total.yos : null, pc = mk("div", "pc", share == null ? "–" : `${share.toFixed(0)}%`);
+      pc.append(mk("small", null, fmt(n.yos)));
+      fill.style.width = `${share || 0}%`;
+      const m = mk("div", "m");
+      m.append(mk("b", null, n.pingP90 == null ? "–" : fmt(n.pingP90)), " ms · ", mk("b", null, n.gb == null ? "–" : n.gb.toFixed(1)), " GB");
+      c.append(pc, bar, m);
+    }
+    c.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") setHot(n.id); });
+    c.addEventListener("pointerleave", (e) => { if (e.pointerType === "mouse" && !NC.id) setHot(null); });
+    c.addEventListener("click", () => { focusNode(n.id); NC.open(n.id, true); });
+    c.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); focusNode(n.id); NC.open(n.id, true); } });
+    if (n.id === G.hot) c.classList.add("hot");
+    return c;
+  };
+  let drawnRow = "";
+  const renderRow = () => {
+    const t = G.total, s = mk("span");
+    s.append(mk("b", null, fmt(t.yos)), " Yos · p90 ", mk("b", null, t.ping == null ? "–" : fmt(t.ping)), " ms · ", mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB");
+    sumEl.replaceChildren(s, mk("span", "span", G.view.span));
+    const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.pingP90, n.gb && n.gb.toFixed(1), n.city]), t.yos]);
+    if (key === drawnRow) return;
+    drawnRow = key;
+    hubsEl.replaceChildren(...G.nodes.map(hubCol));
+    hubsEl.classList.toggle("dim", !!G.hot);
+  };
+
+  // ---- the loop: frames while something moves, the card on screen and the tab visible; none otherwise
+  let raf = 0, lastFrame = 0;
+  const moving = () => !reduced || G.drag || G.focus || Math.abs(G.vyaw) > 1e-3;
+  const frame = (at) => {
+    raf = 0;
+    const dt = Math.min(0.05, lastFrame ? (at - lastFrame) / 1000 : 0); lastFrame = at;
+    if (DPR() !== G.dpr) resize();
+    update(dt);
+    if (G.onScreen || NC.id) draw();
+    if (document.visibilityState === "visible" && G.onScreen && moving()) raf = requestAnimationFrame(frame);
+    else lastFrame = 0;
+  };
+  const kick = () => { if (!raf && document.visibilityState === "visible") raf = requestAnimationFrame(frame); };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") { if (raf) cancelAnimationFrame(raf); raf = 0; lastFrame = 0; } else kick();
+  });
+  mqReduce.addEventListener?.("change", (e) => { reduced = e.matches; G.spinNow = reduced ? 0 : G.spinNow; kick(); });
+  if ("IntersectionObserver" in window) new IntersectionObserver((es) => es.forEach((e) => { G.onScreen = e.isIntersecting; kick(); })).observe(root);
+  if ("ResizeObserver" in window) new ResizeObserver(() => layout()).observe(root); else addEventListener("resize", layout);
+
+  return {
+    // The view (meshGlobeView), or null: nothing known of the mesh here.
+    set(view) {
+      G.view = view;
+      G.nodes = view?.nodes || [];
+      G.total = view?.total || {};
+      G.pairs = (view?.pairs || []).map((p) => {
+        const A = node(p.a), B = node(p.b);
+        return { ...p, pts: buildArc(A, B), color: latColor(p.rtt), width: p.rtt == null ? 1.2 : 1 + 3 * clamp((250 - p.rtt) / 160, 0, 1) };
+      });
+      G.pulses = G.pulses.filter((p) => G.pairs.some((q) => q.a === p.pr.a && q.b === p.pr.b));
+      for (const p of G.pulses) p.pr = G.pairs.find((q) => q.a === p.pr.a && q.b === p.pr.b);
+      root.classList.toggle("none", !G.nodes.length);
+      empty.hidden = !!G.nodes.length;
+      layout();
+      if (view) renderRow(); else { sumEl.replaceChildren(); hubsEl.replaceChildren(); drawnRow = ""; }
+      if (NC.id) { const n = node(NC.id); if (!n) NC.close(); else if (cardKey(NC.id) !== NC.key) NC.render(); }
+      kick();
+    },
+    // A Yo the live stream says `id` took: a packet from it along one of its lines.
+    yo(id) {
+      if (reduced || document.visibilityState !== "visible") return;
+      const mine = G.pairs.filter((p) => !p.down && (p.a === id || p.b === id));
+      const p = mine[Math.floor(Math.random() * mine.length)];
+      if (p) { packet(p, p.a === id ? 1 : -1); kick(); }
+    },
+  };
+};
+// </mesh-globe>
 // @seen-day
 // Last seen is kept to the day (the hub's device_seen: a UTC day; the synced row and a node's own: the hour), so it
 // shows as a day: "today" and "yesterday" by the UTC day, then the date; "–" without any.
@@ -414,7 +1132,7 @@ if (document.body.classList.contains("login")) {
     try { localStorage.setItem("range", String(range)); } catch {}
     drawRange();
     if (last) render();
-    if (srvNow?.nodes) part(() => drawNodeStats(srvNow.nodes));
+    part(drawGlobe);
   };
   $("range").addEventListener("click", (e) => { const b = e.target.closest("button[data-r]"); if (b) setRange(+b.dataset.r); });
 
@@ -489,48 +1207,19 @@ if (document.body.classList.contains("login")) {
     svcInfo.bots = { parts };
     OTHER_HUBS = Object.entries(hubs || {}).map(([name, u]) => { service(`hub:${name}`, u); return [`hub:${name}`, `Hub ${envOf(name).label}`]; });
   }
-  let meshNow = null, meshPending = false;
-  const MESH_AT = [[150, 50], [56, 150], [244, 150]];
-  const renderMesh = () => {
-    meshPending = false;
-    const face = $("mesh-svg"), count = $("mesh-n"), v = meshNow;
-    count.textContent = v ? `${v.up}/${v.total} online` : "–";
-    count.className = v ? (v.up === v.total ? "ok" : "bad") : "";
-    face.replaceChildren();
-    if (!v) return;
-    const at = Object.fromEntries(v.nodes.map((n, i) => [n.name, MESH_AT[i % 3]]));
-    for (const e of v.edges) {
-      const [x1, y1] = at[e.a], [x2, y2] = at[e.b];
-      const edge = svg("g", { class: "mesh-edge" });
-      edge.append(svg("line", { x1, y1, x2, y2, class: "mesh-hit" }), svg("line", { x1, y1, x2, y2, class: `mesh-line ${e.state}` }));
-      const t = svg("text", { x: (x1 + x2) / 2 + (y1 === y2 ? 0 : (x1 < x2) === (y1 < y2) ? 22 : -22), y: (y1 + y2) / 2 + (y1 === y2 ? 14 : 0), class: "mesh-rtt" });
-      t.textContent = e.state === "bad" ? "✕" : e.rtt == null ? "–" : `${e.rtt} ms`;
-      edge.append(t);
-      face.append(hint(edge, e.tip));
-    }
-    // Each node a circle around its city (the zone small under it), as wide as the name needs.
-    for (const n of v.nodes) {
-      const [x, y] = at[n.name], circle = svg("circle", { cx: x, cy: y, r: 20, class: `mesh-node ${n.state}` });
-      const t = svg("text", { x, y: n.zone ? y + 1 : y + 4, class: "mesh-label" });
-      t.textContent = n.label;
-      face.append(circle, t);
-      let width = 0;
-      try { width = t.getComputedTextLength(); } catch { width = 0; }
-      if (n.zone) {
-        const z = svg("text", { x, y: y + 12, class: "mesh-zone" });
-        z.textContent = n.zone;
-        face.append(z);
-      }
-      circle.setAttribute("r", Math.max(20, (width || n.label.length * 6.6) / 2 + 7).toFixed(1));
-    }
+  let meshNow = null, globe = null;
+  // The Mesh card: the globe (meshGlobeCard) from yo-mesh's status here, every node's stats (stats.json) and the
+  // environment's collected numbers (users.json) in the page's range; the header counts online as its rows do.
+  const drawGlobe = () => {
+    globe ||= meshGlobeCard($("mesh-globe"));
+    const v = meshGlobeView({ stats: srvNow?.nodes, mesh: meshNow, h: last?.[which], range, now: Date.now(),
+      version: srvNow?.hub?.version || null, here: srvNow?.mesh?.node || null });
+    const count = $("mesh-n");
+    count.textContent = v ? v.status.text : "–";
+    count.className = v ? v.status.cls : "";
+    globe.set(v);
   };
-  const drawMesh = (m) => {
-    meshNow = meshView(m, Date.now());
-    const face = $("mesh-svg");
-    if (face.childElementCount && ((matchMedia("(any-hover: hover)").matches && $("t-mesh").matches(":hover")) || (pinned && face.contains(pinned)))) { meshPending = true; return; }
-    renderMesh();
-  };
-  $("t-mesh").addEventListener("pointerleave", () => { if (meshPending) renderMesh(); });
+  const drawMesh = (m) => { meshNow = meshView(m, Date.now()); drawGlobe(); };
   let statsBusy = false, slowAt = 0, slow = null, typesSeen = "null";
   async function tick() {
     if (document.hidden || statsBusy) return;
@@ -596,7 +1285,6 @@ if (document.body.classList.contains("login")) {
       if (people != null && svcInfo.bot0?.ok) svcInfo.bot0.rows.push(["Knows", `${num(people)} people`]);
     });
     part(() => drawMesh(s.mesh));
-    part(() => drawNodeStats(s.nodes));
     part(() => meshServices(s.nodes));
     if (hub !== which) tick();
     redrawDetail(["server", "svc"]);
@@ -1036,7 +1724,6 @@ if (document.body.classList.contains("login")) {
   let problemCard;
   const serverHints = () => {
     hint($("problem-dial"), () => problemCard || { head: "Problems", note: "Waiting for data" });
-    hint($("mesh-svg"), () => meshNow ? { head: "Mesh, round trips", rows: meshNow.rows } : { head: "Mesh", note: "No status from yo-mesh on this server" });
     const pct = (v) => `${Math.round(v)} %`;
     // Each node's figure under a dial's own (meshSystem), the busiest marked; none on a server without node stats.
     const perNode = (key, fmt) => {
@@ -1395,7 +2082,7 @@ if (document.body.classList.contains("login")) {
 
     // Users: ten, by the chosen column (last seen first); a click opens the user in the Users tab.
 
-    part(() => drawUserRtt(ok ? h : null));
+    part(drawGlobe);
 
     // Activity: active users and the sign-ups of the last 24 hours, each value on hover.
     if (ok) {
@@ -2570,7 +3257,7 @@ if (document.body.classList.contains("login")) {
       if (!mine()) return;
       let bot = false, node = null;
       try { const d = JSON.parse(e.data); bot = d.k === "bot"; node = d.n || null; } catch { /* an old hub's event: a person's Yo */ }
-      if (node) meshBlink(node);
+      if (node) { meshBlink(node); globe?.yo(node); }
       liveHeard = Date.now();
       liveOpen = true;
       const minute = Math.floor(Date.now() / 60000);
@@ -3354,163 +4041,6 @@ if (document.body.classList.contains("login")) {
   };
   // Every node's numbers (stats.json "nodes"): the app-reported round trips per continent over all nodes, then per
   // node its requests, errors and lag, its continents, and its probes. Without node stats the section stays as it was.
-  let nodeStatsOn = false, previousNodeStats;
-  const drawNodeStats = (list) => {
-    const v = nodeStatsView(list, Date.now());
-    nodeStatsOn = !!v;
-    if (!v) {
-      // An environment without node stats (or none answers): the card's own rows again, from the collector's counts.
-      if (previousNodeStats !== undefined) {
-        previousNodeStats = undefined;
-        $("t-mesh").classList.remove("calm");
-        $("mesh-users").replaceChildren();
-        $("mesh-users-box").hidden = true;
-        $("mesh-users-box").querySelector("h3").textContent = "User round trips under 100 ms";
-        if (last) part(() => drawUserRtt(last[which]));
-      }
-      return;
-    }
-    const key = JSON.stringify([list, (meshNow?.nodes || []).map((m) => [m.name, m.state]), range, last?.[which]?.node_ranges, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
-    if (key === previousNodeStats) return;
-    previousNodeStats = key;
-    // One table: per node its city with its role and a check under it (red not serving, amber lagging), and what it
-    // holds; its details (serving, lag, traffic, probes) and its exact numbers in the row's hover.
-    const ms = (x) => (x == null ? "–" : `${Math.round(x)} ms`);
-    const ROLE = { leader: "leader", follower: "voter", learner: "learner" };
-    const rows = v.nodes.map((n) => {
-      // Online as the header counts it (nodeState); node stats that do not answer only leave its numbers out.
-      const { online, statsDown } = nodeState(n, meshNow?.nodes);
-      const serving = online && (statsDown || n.serving !== false);
-      const lagging = !statsDown && (n.lag ?? 0) > 0;
-      const state = !online || !serving ? "bad" : statsDown || lagging ? "warn" : "ok";
-      const role = !online ? (n.unreachable ? "not reachable" : "no news")
-        : statsDown ? "online · no node stats" : `${ROLE[n.role] || n.role || "–"}${lagging ? ` · lag ${num(n.lag)}` : ""}`;
-      const regions = n.regions.map((r) => ({ label: `${r.label}, under 100 ms`, value: `${pctText(r.share)} of ${num(r.reports)}` }));
-      return { n, role, state, leader: n.role === "leader" && !statsDown, check: !online || !serving ? "✕" : "✓",
-        title: { cap: 1, head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [
-          { label: "Role", value: n.role || "–" }, { label: "Serving", value: n.serving == null ? "–" : n.serving ? "yes" : "no", cls: n.serving === false ? "bad" : "" },
-          { label: "Lag", value: n.lag ?? "–" }, { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },
-          { section: "Traffic" }, { label: "Yos taken here", value: num(n.yosIn) }, { label: "Yos fetched here", value: num(n.yosOut) },
-          { label: "Requests", value: num(n.requests) }, { label: "4xx", value: num(n.e4xx) }, { label: "5xx", value: num(n.e5xx), cls: n.e5xx ? "bad" : "" },
-          { label: "App error reports", value: num(n.appErrors) },
-          ...(regions.length ? [{ section: "User round trips (proxy region)" }, ...regions] : []),
-          { section: "Probes from this node" },
-          { label: `Edge ${n.edge.colo || ""}`.trim(), value: n.edge.error ? "fail" : ms(n.edge.last), cls: n.edge.error || n.edge.fails ? "bad" : "" },
-          ...(n.mesh ? [{ label: `Mesh → ${n.mesh.to}`, value: ms(n.mesh.last), cls: n.mesh.fails ? "bad" : "" }] : []),
-          ...n.peers.map((p) => ({ label: `TCP → ${p.label}`, value: p.ms == null ? "down" : ms(p.ms), cls: p.ms == null ? "bad" : "" })),
-          { label: "Numbers from", value: n.at ? clock(n.at) + (n.stale ? " (stale)" : "") : "–", cls: n.stale ? "bad" : "" },
-          ...Object.entries(n.errors).map(([k, e]) => ({ label: `Error (${k})`, value: e, cls: "bad" }))] } };
-    });
-    $("mesh-users").replaceChildren(meshData(rows, last?.[which]));
-    $("mesh-users-box").querySelector("h3").textContent = "";
-    $("mesh-users-box").hidden = false;
-    $("t-mesh").classList.add("calm");
-  };
-  // Where the data lives: per node its copies of the stray rows (each row on two nodes or more: copies, not rows) and
-  // the photos' bytes, and its synced database; the mesh's own count of each, every row once, above. Bars scaled per
-  // column; the exact numbers in each row's hover.
-  const meshData = (nodes, h) => {
-    const box = el("div", "mdata");
-    if (!nodes.length) return box;
-    const count = (name) => (h?.tables || []).find((t) => t.name === name)?.count;
-    const gb = (b) => (b == null ? "–" : (b / 1e9).toFixed(b < 1e10 ? 1 : 0));
-    // Per node its last 24 hours (users.py node_24h, the synced statistics): Yos taken, and the round trip its users
-    // reported (the apps time requests they send anyway, in 5 buckets): the median bucket.
-    // The page's range (1D, 7D, 30D, Total): each node's Yos (users.py node_ranges) and its own answer times over it
-    // (users.py answer_ranges: per node and kind [answers, p50, p90, p99] in ms, the node measuring itself; "" the
-    // mesh's, all nodes' histograms merged).
-    // 1H: Yos over the last 60 minutes (per-minute counts); the ping's histograms are per finished hour: the last one.
-    const day = h?.node_ranges?.[String(range)] || (range === 1 ? h?.node_24h : null) || {};
-    const answers = h?.answer_ranges?.[String(range)] || {};
-    const span = range === H ? "last hour" : range === 1 ? "24 h" : range ? `${range} days` : "all time";
-    const pingSpan = range === H ? "last full hour" : span;
-    const pingAny = Object.values(h?.answer_ranges || {}).some((r) => Object.values(r || {}).some((x) => x?.ping));
-    const ANSWER_KINDS = { send: "Yo send", fetch: "Fetch", lookup: "Lookup", register: "Register", "blob-up": "Photo up", "blob-down": "Photo down", other: "Other" };
-    // Every ms figure of the card is a p90 ([answers, p50, p90, p99]); the hover adds p50 and p99.
-    const msOf = (a) => (a ? `${num(a[2])} ms` : "–");
-    const spread = (a) => (a ? `${num(a[1])} · ${num(a[2])} · ${num(a[3])} ms` : "–");
-    const cols = [
-      { key: "yos24", label: "Yos", title: `Yos taken, ${span}`, get: (x, n) => day[n.id]?.yo_in, mesh: Object.keys(day).length ? Object.values(day).reduce((x, d) => x + (d.yo_in || 0), 0) : null, fmt: num, any: true },
-      // Ping, phone ↔ node (Cloudflare's headers, hub answer_time.rs): shown once a node has any (optional in Oy).
-      { key: "ms", hide: !pingAny, label: "Ping p90", title: `Ping, phone ↔ node, p90 (Yo send, fetch, lookup), ${pingSpan}`, get: (x, n) => answers[n.id]?.ping?.[2],
-        mesh: answers[""]?.ping?.[2] ?? null, fmt: (v) => (v == null ? "–" : num(v)), full: (v) => (v == null ? "–" : `${num(v)} ms`), any: true, nobar: true },
-      { key: "queue", label: "Queue", title: "Yos waiting (copies)", get: (x) => x.rows?.message, mesh: h?.messages, fmt: num, hide: true },
-      { key: "photos", hide: true, label: "Photos", title: "Photos (copies)", get: (x) => x.rows?.message_blob, mesh: h?.blobs?.[0], fmt: num },
-      { key: "gb", nobar: true, label: "GB", title: "Photo data (copies)", get: (x) => x.blob_bytes, mesh: h?.blobs?.[1], fmt: gb, full: bytes },
-      { key: "reports", hide: true, label: "Reports", title: "Reports (copies)", get: (x) => x.rows?.support_report, mesh: count("support_report"), fmt: num },
-      { key: "db", hide: true, label: "DB", title: "Synced database", get: (x) => x.synced_bytes, mesh: null, fmt: (b) => (b == null ? "–" : bytes(b).replace(/ ([KMGT])B$/, "$1").replace(/ B$/, "")), full: bytes },
-    ];
-    const head = el("div", "mdata-row mdata-head");
-    const shown = cols.filter((c) => !c.hide);
-    box.style.setProperty("--mcols", shown.length);
-    head.append(el("span", "mdata-name"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.label)));
-    const total = el("div", "mdata-row mdata-total");
-    total.append(el("span", "mdata-name", "Total"), ...shown.map((c) => el("span", `mdata-col c-${c.key}`, c.mesh == null ? "–" : c.fmt(c.mesh))));
-    box.append(head, hint(total, { head: "The mesh · each row once", note: "Yos: the Yos all nodes took in the page's range. Ping: p90 of the round trip between the phone and the node for Yo sends, fetches and lookups: the phone ↔ Cloudflare round trip as Cloudflare measured it, plus twice Cloudflare → node (all nodes merged). Queue, photos and reports each live on two nodes or more: the rows below are copies. The synced database is the same on each node.",
-      rows: cols.filter((c) => !c.gone).map((c) => ({ label: c.title, value: c.mesh == null ? "same on each node" : (c.full || c.fmt)(c.mesh) })) }));
-    const val = (c, n) => (c.any ? c.get(n.holding || {}, n) : n.holding ? c.get(n.holding, n) : null);
-    const max = cols.map((c) => Math.max(1, ...nodes.map(({ n }) => val(c, n) || 0)));
-    for (const node of nodes) {
-      const n = node.n, held = n.holding || {};
-      const row = el("div", `mdata-row is-${node.state}`), name = el("span", "mdata-name"), sub = el("small", `mrole${node.leader ? " leader" : ""}`);
-      sub.append(`${node.role} `, el("b", `mcheck ${node.state}`, node.check));
-      // A violet dot that blinks for each Yo this node takes (the live stream names the node).
-      const blink = el("i", "mblink");
-      blink.dataset.node = n.id;
-      const city = el("span", "mcity", n.label);
-      city.append(blink);
-      name.append(city, sub);
-      row.append(name, ...shown.map((c) => { const i = cols.indexOf(c);
-        const v = val(c, n), cell = el("span", `mdata-col c-${c.key}`), bar = el("span", `mbar${c.nobar ? " none" : ""}`), fill = el("span");
-        fill.style.width = `${Math.max(v ? 3 : 0, (100 * (v || 0)) / max[i])}%`;
-        bar.append(fill);
-        cell.append(bar, el("span", "mdata-n", v == null ? "–" : c.fmt(v)));
-        return cell;
-      }));
-      const v = (key) => { const c = cols.find((x) => x.key === key), x = val(c, n); return x == null ? "–" : (c.full || c.fmt)(x); };
-      const own = answers[n.id] || {};
-      box.append(hint(row, { head: `${n.label} · ${node.role}`, rows: [
-        { label: `Yos taken, ${span}`, value: v("yos24") }, { label: `Yos handed out, ${span}`, value: day[n.id] ? num(day[n.id].yo_out) : "–" },
-        ...(own.ping ? [{ section: range === H ? "Ping, phone ↔ node, last full hour" : "Ping, phone ↔ node" }, { label: "p50 · p90 · p99", value: spread(own.ping) }, { label: "Requests", value: num(own.ping[0]) },
-          { label: "Phone ↔ Cloudflare p90", value: msOf(own["ping-client"]) }, { label: "Cloudflare ↔ node p90", value: msOf(own["ping-edge"]) }] : []),
-        ...(own.send ? [{ section: range === H ? "Server, the node's own time, last full hour" : "Server, the node's own time" }, { label: "Yo send p90", value: msOf(own.send) }, { label: "Yo send p50 · p90 · p99", value: spread(own.send) },
-          ...Object.entries(ANSWER_KINDS).filter(([k]) => k !== "send" && own[k]).map(([k, label]) => ({ label: `${label} p90`, value: `${msOf(own[k])} (${num(own[k][0])})` }))] : []),
-        { section: "Holds (copies)" }, { label: "Yos waiting", value: v("queue") }, { label: "Photos", value: v("photos") },
-        { label: "Photo data", value: v("gb") }, { label: "Reports", value: v("reports") }, { label: "Synced database", value: v("db") },
-        { section: "State" }, ...node.title.rows.filter((x) => ["Serving", "Lag", "Leader heard", "Numbers from"].includes(x.label)),
-        ...node.title.rows.filter((x) => String(x.label).startsWith("Error"))],
-        note: own.ping || own.send ? "Ping: the phone's round trip to Cloudflare (measured by Cloudflare) plus Cloudflare → node twice (one way, doubled). Server: the node's own time from a request arriving to its answer being ready, not in the ping." : undefined,
-}));
-    }
-    return box;
-  };
-  const drawUserRtt = h => {
-    if (nodeStatsOn) return;
-    const events = h?.events || {}, weekly = range === 7 && h?.week?.events;
-    const days = new Map(), daily = {};
-    if (!weekly && range !== 1 && range !== H) {
-      for (const [key, event] of Object.entries(events)) if (key.startsWith("rtt-")) {
-        daily[key] = year(event.year);
-        for (const [d, count] of daily[key]) if (count) days.set(d, 1);
-      }
-    }
-    const slots = range === 1 || weekly ? [] : rangeSlots(days);
-    const names = weekly ? weekNames() : range === 1 ? hourNames() : slots.map(([name]) => name);
-    // A region without reports stays out, the section with none too; the share over the range stands next to the
-    // bars, as a bar at 0 % draws nothing.
-    $("mesh-users").replaceChildren(...Object.entries(RTT_REGIONS).flatMap(([region, label]) => {
-      const buckets = names.map((_, i) => RTT_BUCKETS.map((_, b) => {
-        const key = `rtt-${region}-${b}`;
-        return weekly ? weekly[key]?.[i] || 0 : range === 1 ? events[key]?.hours?.[i] || 0 : slotSum(slots[i], daily[key], null, events[key]?.minutes) || 0;
-      }));
-      const { values, tip } = userRttView(buckets, names, label, pctText);
-      const all = buckets.reduce((sum, b) => sum.map((n, j) => n + b[j]), RTT_BUCKETS.map(() => 0));
-      const reports = all.reduce((a, b) => a + b, 0);
-      if (!reports) return [];
-      return [meshSeries(label, pctText(100 * (all[0] + all[1]) / reports), sparkBars(values, "", tip, null, null, 100))];
-    }));
-    $("mesh-users-box").hidden = !$("mesh-users").children.length;
-  };
   // A sparkline of stacked bars: per slot the series (each 0 to 100) one on the other from the bottom.
   const stackBars = (series, colors, tip) => {
     const n = Math.max(1, series[0]?.length || 1), W = 140, H = 28, sl = W / n, s = svg("svg", { class: "spark", viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none", "aria-hidden": "true" });
