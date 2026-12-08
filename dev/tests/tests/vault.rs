@@ -487,6 +487,52 @@ fn a_new_device_has_the_accounts_friends_whichever_way_it_came_in() {
     }
 }
 
+/// A migration cut off after the hub took its vault; meanwhile a phone comes in through the keychain door (a new vault
+/// key, the storage sealed under it) and the cut-off device reads the storage it cannot open. Taken up again, it
+/// finishes with the vault of now and reads the storage under it: the account's friends are there.
+#[test]
+fn a_migration_taken_up_reads_the_storage_it_could_not_open() {
+    struct NoDoor(Arc<dyn Transport>);
+    impl Transport for NoDoor {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match path.contains("/door/") {
+                true => Err("cut off".into()),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+        fn authenticated(&self) -> bool {
+            self.0.authenticated()
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "LOCKEDLOCK", None, &zk);
+    let bob = register(transport.clone(), "LOCKEDBOBB", None, &zk);
+    a.set_friend(bob.user_id(), bob.username().map(str::to_owned), None).unwrap();
+    a.write_storage().unwrap();
+    let mut cut = ready(Client::restore(Arc::new(NoDoor(transport.clone())), &a.saved()).unwrap(), &zk);
+    assert!(cut.migrate_to_vault(None).is_err(), "cut off after the hub took the vault");
+    let keychain = DoorSecret::keychain(&cut.migrating_keychain_for_tests().unwrap());
+    // A phone in through the keychain door: a new vault key, the storage written under it.
+    let mut phone = through(transport.clone(), &keychain, &zk);
+    phone.set_app_icon(Some("red".into())).unwrap();
+    phone.write_storage().unwrap();
+    // The cut-off device reads it (as one that had not read the storage since), without the key.
+    let mut saved = serde_json::to_value(cut.saved()).unwrap();
+    saved["state"]["storage_fetched"] = serde_json::Value::Bool(false);
+    let saved: oy_client::Saved<Demo> = serde_json::from_value(saved).unwrap();
+    let mut resumed = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    resumed.write_storage().unwrap();
+    assert!(resumed.saved().state.storage_locked, "not opened before the migration finished");
+    assert!(matches!(resumed.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    resumed.sync(0).unwrap();
+    assert!(!resumed.saved().state.storage_locked, "opened under the vault of now");
+    let friends: Vec<String> = resumed.friends().into_iter().map(|f| f.user).collect();
+    assert_eq!(friends, vec![bob.user_id().to_owned()]);
+    assert_eq!(resumed.app_icon(), Some("red".into()));
+}
+
 /// Day X sealed into the vault (spec 2.6): a device with the old path off and its storage under the vault's key writes
 /// it into the vault; a new phone through a door takes it over whatever the hub's well-known says (here: dry run), and
 /// refuses storage put under the account key (the hub with a removed device), which a device of before took.
