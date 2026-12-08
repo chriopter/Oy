@@ -174,6 +174,19 @@ const seenDayOf = (ms, now) => {
     ...(new Date(ms).getUTCFullYear() !== new Date(now).getUTCFullYear() ? { year: "numeric" } : {}) });
 };
 // @end
+// @push-state
+// An account's push (users.py push_state): a token ("on"), F-Droid's or GitHub's build woken by its own connection
+// ("connection"), or none ("off"); true/false from a collector before. Its tag's text and class.
+const PUSH_TAGS = { token: ["on", "ok"], connection: ["connection", "info"], off: ["off", "muted"] };
+const pushTag = (p) => PUSH_TAGS[p === true ? "token" : p === false || p == null ? "off" : p] || PUSH_TAGS.off;
+// The push share (users.py push_share): token of token and off, per platform and all; F-Droid/GitHub builds
+// (connection) and bots/CLI are counted apart, never in it.
+const pushShareOf = (ps) => {
+  const rows = Object.entries(ps?.platforms || {}).map(([p, r]) => ({ platform: p, ...r, share: r.token + r.off ? (100 * r.token) / (r.token + r.off) : null }));
+  const sum = (k) => rows.reduce((a, r) => a + r[k], 0), token = sum("token"), off = sum("off");
+  return { rows, token, off, connection: sum("connection"), bots: ps?.bots || 0, share: token + off ? (100 * token) / (token + off) : null };
+};
+// @end
 // A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden:
 // the report says so (its severity), or the collector's rules do (users.py EXPECTED_REPORTS, as `d.expected`).
 // @diag-info
@@ -806,7 +819,7 @@ if (document.body.classList.contains("login")) {
     const reports = (kind) => (days ? (h.diagnostic_days || []).filter((r) => r.day >= from && (!kind || r.kind === kind)).reduce((n, r) => n + r.count, 0) : null);
     const cb = h.current_build_installs || null;
     problemTotals = { current: cb ? [[cb[0], cb[1]], [cb[2], cb[3]], [cb[4], cb[5]]] : null, reports: reports(), installs: pi ? pi[1] : null, seen, errInstalls: pi ? pi[0] : null, crashInstalls, platforms: pi ? [["iOS", pi[2], pi[3], pi[4]], ["Android", pi[5], pi[6], pi[7]]] : [] };
-    healthData = { span, ps, psAll, he, heAll, names, crashInstalls, seen, free: crashFree(crashInstalls, seen), gone, dau, mau, stick, heRate: rate(heAll) };
+    healthData = { span, ps, psAll, psRejected: whole(sums(["push-token-rejected"]))[0], he, heAll, names, crashInstalls, seen, free: crashFree(crashInstalls, seen), gone, dau, mau, stick, heRate: rate(heAll) };
   };
   // The two chart widgets: a running total over the range (a point an hour, a day, or for Total up to 60 points),
   // ending at the total since the start; a click opens their detail.
@@ -1746,7 +1759,8 @@ if (document.body.classList.contains("login")) {
           note: ways < 2 ? (ways ? "One way back only: no second." : "No way back but a signed-in device.") : null });
         cell(tr, d, ways < 2 ? "num warn" : "num");
       }
-      cell(tr, u.push ? tag("on", "ok") : tag("off", "muted"));
+      const [pushText, pushCls] = pushTag(u.push);
+      cell(tr, hint(tag(pushText, pushCls), pushText === "connection" ? "F-Droid or GitHub build: no push token, woken by its own connection" : null));
       cell(tr, u.queued ? num(u.queued) : "–", "num muted group");
       // Signed requests to strangers in 24 h (spec 3.3): a flood by a stranger stands out; contacts' are never counted.
       cell(tr, u.requests_24h ? num(u.requests_24h) : "–", u.requests_24h >= 100 ? "num bad" : "num muted");
@@ -3022,6 +3036,18 @@ if (document.body.classList.contains("login")) {
         { label: "Last", value: r.last ? new Date(r.last).toLocaleString() : "none yet" }]),
         note: "Unknown counts phone accounts seen within 48 hours without a verdict." }));
     }
+    if (h.push_share) {
+      // Push (accounts seen in 30 days): a token of those that could have one; F-Droid/GitHub builds (woken by their
+      // connection, by design without a token) and bots/CLI counted apart, never in the share.
+      const p = pushShareOf(h.push_share), label = (k) => PLATFORM[k] || k;
+      chips.push(chip("Push " + pctText(p.share), p.share, { head: `Push token (seen in ${h.push_share.days} days)`, rows: [
+        ...p.rows.map((r) => ({ label: label(r.platform), value: `${num(r.token)} of ${num(r.token + r.off)} · ${pctText(r.share)}` })),
+        { label: "All", value: `${num(p.token)} of ${num(p.token + p.off)}` },
+        { section: "Left out" },
+        { label: "Connection (F-Droid, GitHub)", value: num(p.connection) },
+        { label: "Bots and CLI", value: num(p.bots) }],
+        note: "On: a device has a push token (APNs, FCM, UnifiedPush). F-Droid and GitHub builds have none by design." }));
+    }
     if (!chips.length) return null;
     const row = el("div", "goals");
     row.append(...chips);
@@ -3681,10 +3707,12 @@ if (document.body.classList.contains("login")) {
     },
     ps: () => {
       const hd = healthData;
-      if (!hd || !(hd.psAll[0] + hd.psAll[1])) return [dcard("Push", null, note(sparkData.ps?.empty || "No data yet."))];
+      if (!hd || !(hd.psAll[0] + hd.psAll[1] + (hd.psRejected || 0))) return [dcard("Push", null, note(sparkData.ps?.empty || "No data yet."))];
       const [ok, bad] = hd.psAll, all = ok + bad;
       return [
-        dcard("Push taken", pctText((100 * ok) / all), shareBar(ok / all), kvRows([["Taken", num(ok), "ok"], ["Failed", num(bad), bad ? "bad" : ""], ["Sent", num(all)]])),
+        dcard("Push taken", all ? pctText((100 * ok) / all) : "–", shareBar(all ? ok / all : 0), kvRows([["Taken", num(ok), "ok"], ["Failed", num(bad), bad ? "bad" : ""], ["Sent", num(all)],
+          // Dead tokens the services named (gone, another app's): forgotten, out of the share; a wave of them stands out.
+          ["Tokens forgotten", num(hd.psRejected || 0), hd.psRejected > Math.max(10, all / 100) ? "warn" : ""]])),
         comboCard("Pushes", { names: hd.names, values: hd.ps.map(([a, b]) => a + b) }, { cls: "cool" }),
       ];
     },

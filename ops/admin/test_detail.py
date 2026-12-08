@@ -71,7 +71,7 @@ class SplitTests(unittest.TestCase):
         self.assertEqual(hostile["total"], 252)
         anna = next(u for u in by_name["users"] if u["name"] == "Anna")
         self.assertIsInstance(anna["device_list"], list)
-        self.assertIs(anna["push"], True)
+        self.assertEqual(anna["push"], "token")
 
     def test_a_tables_rows_when_it_is_opened(self):
         t = self.admin.table_rows("live", "account")

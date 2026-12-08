@@ -281,7 +281,7 @@ def users_body(path, hub=None):
 PEOPLE_PAGE = 100
 PEOPLE_SORTS = {"name": "name_key", "platform": "platform", "app": "app", "secured": "secured", "attested":
                 "CASE attest WHEN 'attested' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END", "doors": "coalesce(doors, -1)",
-                "push": "push", "queued": "queued", "requests_24h": "requests_24h", "created": "created",
+                "push": "CASE push WHEN 'token' THEN 2 WHEN 1 THEN 2 WHEN 'connection' THEN 1 ELSE 0 END", "queued": "queued", "requests_24h": "requests_24h", "created": "created",
                 "last_seen": "coalesce(last_seen, 0)"}
 
 
@@ -310,8 +310,10 @@ def people(hub: str, offset: int = 0, sort: str = "created", desc: bool = True, 
             u.pop("name_key", None)
             for k in ("door_kinds", "device_list"):
                 u[k] = json.loads(u[k]) if u.get(k) else None
-            for k in ("push", "secured"):
-                u[k] = bool(u.get(k))
+            u["secured"] = bool(u.get("secured"))
+            # Push: "token", "connection" or "off" (a detail database from before: 1 or 0).
+            if not isinstance(u.get("push"), str):
+                u["push"] = "token" if u.get("push") else "off"
             out.append(u)
         return {"total": total, "offset": max(0, offset), "page": PEOPLE_PAGE, "users": out, "at": at // 1_000_000}
     finally:

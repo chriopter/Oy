@@ -66,6 +66,49 @@ ORDER BY r.created_at DESC LIMIT ?
 """
 REASONS = {1: "spam", 2: "abuse", 3: "other"}
 PUSH = {0: None, 1: "APNs", 2: "APNs (sandbox)", 3: "FCM", 4: "UnifiedPush"}
+# Push, three ways per account: "token" (a device has one: APNs, FCM or UnifiedPush), "connection" (none, but an
+# Android build without Google's services, F-Droid's or the GitHub APK: it is woken by its own connection, by design
+# without a token), "off" (none at all: notifications refused, or no token yet).
+FLOSS_SOURCES = ("fdroid", "github")
+PUSH_SHARE_MS = 30 * DAY_MS  # the share counts accounts seen in this window
+
+
+def floss_device(app, version, play_seen: bool) -> bool:
+    """An Android build without FCM: its version names F-Droid or GitHub as its source (Yo-App's `+source`), or, with
+    no source named, an account Play Integrity never saw (the Play build asks it at sign-up; the others never do)."""
+    if not str(app or "").startswith("android/"):
+        return False
+    version = str(version or "")
+    if "+" in version:
+        return version.rpartition("+")[2] in FLOSS_SOURCES
+    return not play_seen
+
+
+def push_state(devices, play_seen: bool) -> str:
+    """An account's push (PUSH_STATES) from its devices: (app, version, has a token)."""
+    if any(token for _, _, token in devices):
+        return "token"
+    if any(floss_device(app, version, play_seen) for app, version, _ in devices):
+        return "connection"
+    return "off"
+
+
+def push_share(users, bot_ids, bots, now) -> dict:
+    """The accounts seen within PUSH_SHARE_MS by push state, per platform (of the account's build): "on" is token of
+    token and off. F-Droid's and GitHub's builds (connection) and bots and the CLI (every device one of bot_apps or
+    the CLI, or marked) are counted apart, never in the share."""
+    out, left_out = {}, 0
+    for u in users:
+        if not u.get("last_seen") or u["last_seen"] < now - PUSH_SHARE_MS:
+            continue
+        platforms = {str(d.get("app") or "").split("/")[0] for d in u.get("device_list") or []}
+        if bytes.fromhex(u["id"]) in bot_ids or (platforms and platforms <= set(bots) | {"cli"}):
+            left_out += 1
+            continue
+        platform = str(u.get("app") or "").split("/")[0] or "unknown"
+        row = out.setdefault(platform, {"token": 0, "connection": 0, "off": 0})
+        row[u["push"]] += 1
+    return {"platforms": out, "bots": left_out, "days": PUSH_SHARE_MS // DAY_MS}
 
 
 def text(v):
@@ -398,7 +441,8 @@ def push_backlog(name: str) -> int:
 EVENT_KINDS = ("yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes",
                "latency-1s", "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail",
                "http", "http-4xx", "http-429", "http-5xx", "account-gone", "push-folded", "push-paced", "crash", "error",
-               "latency-10m", "latency-1h", "latency-6h", "latency-24h", "vault-not-offered", "vault-migrated", "vault-failed")
+               "latency-10m", "latency-1h", "latency-6h", "latency-24h", "vault-not-offered", "vault-migrated", "vault-failed",
+               "push-token-rejected")
 EVENT_KINDS += tuple(f"rtt-{c}-{b}" for c in ("eu", "am", "as", "other") for b in range(5))  # spec 4.1
 # The same event metrics in each history, without reading the other hourly summaries.
 EVENT_FILTER = "(metric IN (" + ",".join("?" for _ in EVENT_KINDS) + ") OR metric GLOB 'bot-*') AND key = ''"
@@ -429,7 +473,7 @@ COUNTER_KINDS = (
     "yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes", "latency-1s",
     "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail", "http", "http-4xx", "http-429", "http-5xx",
     "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
-    "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed")
+    "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed", "push-token-rejected")
 COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER_KINDS) + ") OR metric GLOB 'bot-media:*'"
                " OR metric GLOB 'rtt-*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 
@@ -1371,18 +1415,34 @@ def hub(name: str, path: str) -> dict:
         for u in users:
             state, reason, at = verdicts.get(bytes.fromhex(u["id"]), (None, None, None))
             u["attest"], u["attest_reason"], u["attest_at"] = state, text(reason) if reason else None, at
-        # Each user's devices, for the user panel: when added, last seen (to the day), push service, app build.
+        # Accounts Play Integrity saw (an Android verdict, attested or failed): a Play build's, never F-Droid's or GitHub's.
+        play_seen = set(part("play_seen", lambda: [uid for (uid,) in db.execute(
+            "SELECT user_id FROM account_attestation WHERE platform = 'android'")] if has_table(db, "account_attestation") else [], []))
+        has_version = part("version", lambda: one(
+            "SELECT count(*) FROM pragma_table_info('account_device') WHERE name = 'version'"), 0)
+        # Each user's devices, for the user panel: when added, last seen (to the day), push service, app build; an
+        # F-Droid or GitHub build without a token as "connection".
         device_list = part("device_list", lambda: [
-            (uid.hex(), {"created": created, "last_seen": seen, "push": PUSH.get(platform, str(platform)) if has_token else None,
-                         "app": text(app)})
-            for uid, created, seen, platform, has_token, app in db.execute(
+            (uid, {"created": created, "last_seen": seen, "app": text(app),
+                   "push": PUSH.get(platform, str(platform)) if has_token
+                   else "connection" if floss_device(text(app), text(version), uid in play_seen) else None},
+             (text(app), text(version), bool(has_token)))
+            for uid, created, seen, platform, has_token, app, version in db.execute(
                 "SELECT user_id, created_at, last_seen_at, push_platform, length(push_token) > 0, "
-                + ("app" if has_app else "NULL") + " FROM account_device ORDER BY last_seen_at DESC")], [])
-        by_user = {}
-        for uid, d in device_list:
-            by_user.setdefault(uid, []).append(d)
+                + ("app" if has_app else "NULL") + ", " + ("version" if has_version else "NULL")
+                + " FROM account_device ORDER BY last_seen_at DESC")], [])
+        by_user, push_of = {}, {}
+        for uid, d, p in device_list:
+            by_user.setdefault(uid.hex(), []).append(d)
+            push_of.setdefault(uid.hex(), (uid in play_seen, []))[1].append(p)
         for u in users:
             u["device_list"] = by_user.get(u["id"], [])
+            if u["id"] in push_of:
+                u["push"] = push_state(push_of[u["id"]][1], push_of[u["id"]][0])
+            else:
+                u["push"] = "token" if u["push"] else "off"
+        bot_ids = set(part("bot_ids", lambda: [uid for (uid,) in db.execute("SELECT id FROM account WHERE bot = 1")]
+                           if one("SELECT count(*) FROM pragma_table_info('account') WHERE name = 'bot'") else [], []))
         bot_filter = ("WHERE NOT EXISTS (SELECT 1 FROM account WHERE id = r.reported_id AND bot = 1)"
                       if one("SELECT count(*) FROM pragma_table_info('account') WHERE name = 'bot'") else "")
         reports = part("reports", lambda: [
@@ -1451,6 +1511,7 @@ def hub(name: str, path: str) -> dict:
                                                       " WHERE name = 'kind'").fetchone()[0] else ""))),
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
+            "push_share": part("push_share", lambda: push_share(users, bot_ids, bots, now)),
             "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
             "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000, now), {}),
             "answer_ranges": part("answer_ranges", lambda: answer_ranges(db, now // 3_600_000), {}),
