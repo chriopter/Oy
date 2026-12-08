@@ -328,21 +328,25 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
 }
 
 fn deliver_local(tx: &Connection, item: &Incoming<'_>, now: u64, most: u32) -> rusqlite::Result<Delivered> {
-    let mut devices = match delivery_targets(tx, item)? {
+    let devices = match delivery_targets(tx, item)? {
         Targets::Skip(outcome) => return Ok(outcome),
         Targets::Devices(devices) => devices,
     };
     let copies = &item.copies;
-    // Only the last allowed slot matters: an index probe, no count.
+    // Only the last allowed slot matters: an index probe, no count. A device without room gets no copy, the others
+    // theirs; `507` only when none has room (`Db::deliver`).
     let mut slot = tx.prepare_cached("SELECT 1 FROM inbox_message WHERE device_id = ?1 LIMIT 1 OFFSET ?2")?;
-    let mut full = most == 0;
-    for (_, device) in &devices {
-        if full {
-            break;
-        }
-        full = slot.exists(params![device.device_id, most - 1])?;
+    if most == 0 {
+        return Ok(Delivered::Full);
     }
-    if full {
+    let mut room = Vec::with_capacity(devices.len());
+    for (number, device) in devices {
+        if !slot.exists(params![device.device_id, most - 1])? {
+            room.push((number, device));
+        }
+    }
+    let mut devices = room;
+    if devices.is_empty() {
         return Ok(Delivered::Full);
     }
     let mut waiting = tx.prepare_cached("SELECT COUNT(*) FROM inbox_message WHERE device_id = ?1")?;
@@ -2872,24 +2876,29 @@ impl Db {
                             snapshot.commit()?;
                             targets
                         };
-                        let mut devices = match targets {
+                        let devices = match targets {
                             Targets::Skip(outcome) => return Ok(outcome),
                             Targets::Devices(devices) => devices,
                         };
                         let Incoming { copies, .. } = item;
-                        let mut full = most == 0;
-                        for (_, device) in &mut devices {
-                            if full {
-                                break;
-                            }
+                        // A device without room (one that never fetches: a phone thrown away) gets no copy; the
+                        // others get theirs. `507` only when none of them has room: nothing stored is never `202`.
+                        if most == 0 {
+                            return Ok(Delivered::Full);
+                        }
+                        let mut room = Vec::with_capacity(devices.len());
+                        for (number, mut device) in devices {
                             let waiting = match counts.get(&device.device_id) {
                                 Some(count) => *count,
                                 None => murm.message_count(&device.device_id, most, &conn)?,
                             };
-                            device.waiting = waiting.saturating_add(1);
-                            full = waiting >= most;
+                            if waiting < most {
+                                device.waiting = waiting.saturating_add(1);
+                                room.push((number, device));
+                            }
                         }
-                        if full {
+                        let mut devices = room;
+                        if devices.is_empty() {
                             return Ok(Delivered::Full);
                         }
                         // Its first copy here, the hub that takes it (Murmur confirms a stray row once its first
@@ -2960,7 +2969,8 @@ impl Db {
                         }
                     }
                 }
-                // A later delivery of this batch counted the failed ones as waiting: its "full" may be wrong.
+                // A later delivery of this batch counted the failed ones as waiting: its "full" may be wrong (a
+                // device it left out for that misses one copy; one with no device left is sent again).
                 for outcome in &mut outcomes {
                     if matches!(outcome, Delivered::Full) {
                         *outcome = Delivered::Failed(crate::murmur::sql_err(std::io::Error::new(
@@ -4637,6 +4647,46 @@ mod tests {
             .unwrap();
         assert!(matches!(replaced, Write::Done((_, _, 1))));
         assert_eq!(db.lookup("yo", KIND_USER, &[1; 16], false, &[]).wait().unwrap().unwrap().devices.len(), 1);
+    }
+
+    /// A device that never fetches fills its inbox; the account's others still get every Yo, and only when none has
+    /// room is the delivery `Full` (`507`): nothing stored is never "stored".
+    #[test]
+    fn a_full_device_gets_no_copy_and_holds_up_no_other() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.add_devices = true;
+        for n in 1..=3 {
+            db.register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(n), &prekeys(0), 100, None, 0)
+                .wait()
+                .unwrap();
+        }
+        let keys = (1..=3).map(|n| device(n).device_key).collect::<Vec<_>>();
+        let devices_hash = oyip::net::devices::hash(&[2; 32], &keys);
+        let deliver = || {
+            let item = Incoming { user: [1; 16], devices_hash, from: None, copies: Copies::Legacy(b"yo") };
+            db.deliver(&[item], 0, 2).wait().unwrap().remove(0)
+        };
+        let stored = |outcome: Delivered| match outcome {
+            Delivered::Stored(woken) => woken.iter().map(|w| w.device_id).collect::<Vec<_>>(),
+            _ => panic!("not stored"),
+        };
+        let alive = device(1).device_id;
+        for _ in 0..2 {
+            assert_eq!(stored(deliver()).len(), 3);
+        }
+        // Devices 2 and 3 never fetch: full. Device 1 fetches, and goes on getting each one.
+        for _ in 0..3 {
+            let ids: Vec<u64> = db.fetch(&alive, 10).wait().unwrap().iter().map(|(id, _, _)| *id).collect();
+            assert!(!ids.is_empty());
+            db.ack(&alive, &ids).wait().unwrap();
+            assert_eq!(stored(deliver()), [alive], "only the device with room, and it");
+        }
+        for n in 2..=3 {
+            assert_eq!(db.fetch(&device(n).device_id, 10).wait().unwrap().len(), 2, "no more than its room");
+        }
+        // Device 1 stops fetching too: no device has room, and the sender hears it.
+        assert_eq!(stored(deliver()), [alive]);
+        assert!(matches!(deliver(), Delivered::Full));
     }
 
     #[test]

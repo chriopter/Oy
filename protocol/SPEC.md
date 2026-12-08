@@ -605,7 +605,7 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | signed, per device | 1200/min, every signed request (`signed_per_device_minute`) | `429 device` |
 | `🔐 prekeys`, per device | 5000/day, lookups handing out `🔐 prekeys` (`lookup_per_device_day`) | `429` |
 | attestation, per device | 20/h | `429` |
-| inbox, per recipient | 5000 waiting per device (`max_pending_per_device`); 50 MiB burst + 50 MiB/h from contacts (`recipient_bytes_*`) | `507`; `429 recipient` |
+| inbox, per recipient | 5000 waiting per device (`max_pending_per_device`): a device without room gets no copy, its account's others theirs; `507` only when no addressed device has room. 50 MiB burst + 50 MiB/h from contacts (`recipient_bytes_*`) | `507`; `429 recipient` |
 | request, sender → recipient | 10, +1/h (`requests_per_pair`) | `429 pair 3600` |
 | request, new recipients per sender | 20, +1/h (`request_recipients_per_sender`) | `429 new` |
 | request, to one recipient | 1000, +1000/day (`requests_per_recipient`) | `429 recipient` |

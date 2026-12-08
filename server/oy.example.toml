@@ -12,6 +12,7 @@ listen = "127.0.0.1:8080"
 accounts_per_ip_per_day = 10
 new_contacts_per_day = 20
 storage_per_user = 1073741824  # bytes
+# max_pending_per_device = 5000  # envelopes one device holds; a full one gets no copy, its account's others do
 
 [mail]
 enabled = true

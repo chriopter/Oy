@@ -45,6 +45,8 @@ struct MurmCluster {
     old_fetch: bool,
     /// `[limits] accounts_per_ip_per_day` in every hub's config (the others unlimited).
     accounts_per_ip: Option<u32>,
+    /// `[limits] max_pending_per_device` in every hub's config.
+    pending: Option<u32>,
 }
 
 impl Drop for MurmCluster {
@@ -107,11 +109,16 @@ impl MurmCluster {
 
     /// `start` with `fetch_fast`.
     async fn start_fetch_fast() -> Self {
-        Self::start_inner(false, false, false, None, false, true, false, None).await
+        Self::start_inner(false, false, false, None, false, true, false, None, None).await
     }
 
     async fn start_full(add_devices: bool, attest: bool, counting: bool, quiet: Option<usize>, vault: bool) -> Self {
-        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false, None).await
+        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false, None, None).await
+    }
+
+    /// `start` adding devices, every hub's `[limits] max_pending_per_device` at `most`.
+    async fn start_pending(most: u32) -> Self {
+        Self::start_inner(true, false, false, None, false, false, false, None, Some(most)).await
     }
 
     /// `start` with every hub's `[limits] accounts_per_ip_per_day`.
@@ -123,7 +130,7 @@ impl MurmCluster {
         vault: bool,
         accounts_per_ip: Option<u32>,
     ) -> Self {
-        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false, accounts_per_ip).await
+        Self::start_inner(add_devices, attest, counting, quiet, vault, false, false, accounts_per_ip, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -136,6 +143,7 @@ impl MurmCluster {
         fetch_fast: bool,
         old_fetch: bool,
         accounts_per_ip: Option<u32>,
+        pending: Option<u32>,
     ) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
@@ -159,6 +167,7 @@ impl MurmCluster {
             fetch_fast,
             old_fetch,
             accounts_per_ip,
+            pending,
         };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
@@ -247,8 +256,16 @@ impl MurmCluster {
         let hub_config = config_dir.join("hub.toml");
         let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
         let diag = if self.counting { "[diag]\nenabled = true\n" } else { "" };
-        let limits =
-            self.accounts_per_ip.map_or(String::new(), |n| format!("[limits]\naccounts_per_ip_per_day = {n}\n"));
+        let mut limits = String::new();
+        if let Some(n) = self.accounts_per_ip {
+            limits += &format!("accounts_per_ip_per_day = {n}\n");
+        }
+        if let Some(n) = self.pending {
+            limits += &format!("max_pending_per_device = {n}\n");
+        }
+        if !limits.is_empty() {
+            limits = format!("[limits]\n{limits}");
+        }
         let config = format!(
             "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}"
         );
@@ -1135,6 +1152,95 @@ async fn three_hubs_enforce_device_limits_network_wide() {
     let resp = client.post(format!("{}{}", cluster.urls[2], api::REGISTER)).body(body).send().await.unwrap();
     assert_eq!(resp.status(), 409);
     assert!(resp.bytes().await.unwrap().starts_with(api::DEVICE_LIMIT));
+}
+
+/// An account's devices registered at hubs `at` (one each), the same account key: each device's phone, and the
+/// hash of the whole roster.
+async fn devices_of_one_account(cluster: &MurmCluster, name: &str, at: &[usize]) -> (Vec<Phone>, [u8; 32]) {
+    let account = KeyPair::generate(&mut rand::rng());
+    let client = reqwest::Client::new();
+    let (mut phones, mut keys) = (Vec::new(), Vec::new());
+    for (n, &i) in at.iter().enumerate() {
+        let auth = KeyPair::generate(&mut rand::rng());
+        let device_key = public(&KeyPair::generate(&mut rand::rng()));
+        let device_id: [u8; 16] = rand::random();
+        let body = build_register_body(&account, &auth, device_id, device_key, name, prekeys());
+        let resp = client.post(format!("{}{}", cluster.urls[i], api::REGISTER)).body(body).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "device {n} at hub-{i}");
+        let user = oyip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap().user_id;
+        keys.push(device_key);
+        phones.push(Phone { user, device: device_id, hash: [0; 32], auth, last_time: AtomicU64::new(0) });
+    }
+    let hash = devices::hash(&public(&account), &keys);
+    for phone in &mut phones {
+        phone.hash = hash;
+    }
+    // Every hub knows all of them before a delivery reads its roster.
+    let user = phones[0].user;
+    wait_for("the roster on every hub", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            cluster
+                .db(i, "app")
+                .query_row("SELECT count(*) FROM account_device WHERE user_id=?1", [&user], |r| r.get::<_, i64>(0))
+                .unwrap()
+                == at.len() as i64
+        })
+    })
+    .await;
+    (phones, hash)
+}
+
+/// A device that never fetches (a phone thrown away, an instance never started) fills its inbox; its account's other
+/// devices go on getting every Yo, through every hub, and the senders hear `202`. Before, one full device made every
+/// delivery to the account `507` at the hubs that held its envelopes (where it signed up, where it fetched last), and
+/// nothing was stored for any device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
+    const MOST: u32 = 4;
+    let cluster = MurmCluster::start_pending(MOST).await;
+    // The one in use at hub-0; two dead ones that signed up at hub-1 and hub-2.
+    let (phones, hash) = devices_of_one_account(&cluster, "deadphones", &[0, 1, 2]).await;
+    let (alive, user) = (&phones[0], phones[0].user);
+    let mut got = HashSet::new();
+    let mut sent = 0;
+    for round in 0..MOST + 2 {
+        for (hub, url) in cluster.urls.iter().enumerate() {
+            let status = definite(async || deliver_status(url, &user, &hash).await).await;
+            assert_eq!(status, 202, "round {round} through hub-{hub}: a dead device held up the delivery");
+            sent += 1;
+        }
+        // The device in use fetches all of them, wherever they were taken.
+        let want = sent;
+        for _ in 0..100 {
+            let inbox = alive.inbox(&cluster.urls[0], 1).await;
+            let ids: Vec<u64> = inbox.items.iter().map(|i| i.id).collect();
+            got.extend(ids.iter().copied());
+            if !ids.is_empty() {
+                alive.ack(&cluster.urls[0], ids).await;
+            }
+            if got.len() >= want {
+                break;
+            }
+        }
+        assert_eq!(got.len(), want, "round {round}: the device in use got every Yo");
+    }
+    // The dead ones hold no more than their inbox's room from each hub that takes Yos (each counts what it holds).
+    for dead in &phones[1..] {
+        let hex = hex(&dead.device);
+        for i in 0..3 {
+            let held: i64 = cluster.db(i, "stray").query_row(WAITING, [&hex], |r| r.get(0)).unwrap();
+            assert!(held <= 3 * i64::from(MOST), "hub-{i} holds {held} for a dead device");
+        }
+    }
+    // A Yo no device has room for is `507` to its sender: nothing stored is never `202`.
+    let (only_dead, hash) = devices_of_one_account(&cluster, "alldead", &[1, 2]).await;
+    let user = only_dead[0].user;
+    let mut statuses = Vec::new();
+    for _ in 0..MOST + 2 {
+        statuses.push(definite(async || deliver_status(&cluster.urls[1], &user, &hash).await).await);
+    }
+    assert_eq!(statuses[..MOST as usize], [202; MOST as usize]);
+    assert!(statuses[MOST as usize..].iter().all(|s| *s == 507), "{statuses:?}");
 }
 
 /// A registration whose answer was lost (a follower's 5xx after the leader committed it) is sent again with the same
@@ -3028,7 +3134,7 @@ async fn the_fetch_node_follows_the_device_and_a_flapping_one_writes_little() {
 /// `a_device_fetches_where_it_is_and_its_yos_come_there`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_yo_keeps_its_home_copy_while_a_node_of_a_release_before_is_in_the_mesh() {
-    let cluster = MurmCluster::start_inner(false, false, false, None, false, false, true, None).await;
+    let cluster = MurmCluster::start_inner(false, false, false, None, false, false, true, None, None).await;
     let phone = Phone::register_with_prekeys(&cluster.urls[0], "hal", [82; 16], 1).await;
     let device = hex(&phone.device);
     wait_for("the account on hub-1", Duration::from_secs(10), || fetches_at(&cluster, 1, &phone) == "hub-0").await;
