@@ -1,9 +1,9 @@
 //! An account and what its devices ask for themselves (spec 4.1, 4.2): registration, username, prekeys, lookup,
 //! sender certificates, push token, access key, storage (4.3), backup (2.4), deletion.
 
-use crate::db::{self, Key, NewDevice};
+use crate::db::{self, Key, NewDevice, Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
 use crate::error::{refuse, Refusal, Res};
-use crate::request::{bad, named_app, path_id, signature_of, Auth, Hubs, Peer, DAY};
+use crate::request::{bad, named_app, path_id, signature_of, Auth, Hubs, Peer, DAY, DAY_MS};
 use crate::{now_ms, Hub};
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -36,6 +36,24 @@ impl Hub {
         }
         self.db.fresh().await?;
         Ok(self.db.challenge_open(app.name(), challenge, self.clock_ms())?)
+    }
+
+    /// Whether a new name is short (spec 2.2): below `LIMITED_MIN`.
+    fn short(name: &[u8]) -> bool {
+        oyip::net::handle::username_len(std::str::from_utf8(name).unwrap_or_default()) < LIMITED_MIN
+    }
+
+    /// Whether a device is past its short names for today (spec 2.2): `SHORT_NAMES_PER_DEVICE` of them taken by its
+    /// App Attest key `key` or its push token `token`, or a registration with `challenge` refused for that. It then
+    /// gets `LIMITED_MIN` for the rest of the UTC day.
+    fn past_short_names(&self, app: &crate::apps::App, said: [Option<Short<'_>>; 3]) -> Res<bool> {
+        let day = self.clock_ms() / DAY_MS;
+        for what in said.into_iter().flatten() {
+            if self.db.short_names(app.name(), what, day)? >= SHORT_NAMES_PER_DEVICE {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// A username at least `least` long; shorter is `400`. Only new names are measured: a name someone has from
@@ -154,6 +172,11 @@ async fn register(
         None => None,
     };
     if new_account {
+        // A push token the operator banned registers no account (spec 2.2).
+        let token = device.push.token.as_slice();
+        if !token.is_empty() && hub.db.push_banned(token)? {
+            return Err(refuse(StatusCode::FORBIDDEN));
+        }
         hub.limit_account_creation(app, peer, headers)?;
         hub.allowed_name(app.name(), std::str::from_utf8(request.username.as_slice()).map_err(|_| bad())?)?;
         // An app at its `totals.accounts`: no new account, whoever asks.
@@ -185,8 +208,26 @@ async fn register(
             _ => None,
         };
         let attested = checked.as_ref().is_some_and(|c| c.result.is_ok());
+        let name = request.username.as_slice();
+        // A device's short names (spec 2.2): by its push token, and by its App Attest key where one held (Play
+        // Integrity names no device). One without either is not counted.
+        let key = checked.as_ref().and_then(|c| c.key.filter(|_| c.result.is_ok()));
+        let token = Some(device.push.token.as_slice()).filter(|token| !token.is_empty());
+        let short = new_account && Hub::short(name);
         if new_account {
-            Hub::long_enough(request.username.as_slice(), Hub::name_min(app, attested))?;
+            let least = Hub::name_min(app, attested);
+            let said =
+                [key.as_ref().map(Short::Device), token.map(Short::Token), open.as_deref().map(Short::Challenge)];
+            let past = short && hub.past_short_names(app, said)?;
+            if let Err(refused) = Hub::long_enough(name, if past { least.max(LIMITED_MIN) } else { least }) {
+                // Refused for its short names alone: the challenge says so to the name checks that name it.
+                if let Some(challenge) = open.as_deref().filter(|_| past && Hub::long_enough(name, least).is_ok()) {
+                    let day = hub.clock_ms() / DAY_MS;
+                    let what = Short::Challenge(challenge);
+                    hub.db.count_short_names(app.name(), what, day, SHORT_NAMES_PER_DEVICE).await?;
+                }
+                return Err(refused);
+            }
         }
         match write_account(hub, app, headers, request, replace, account_key, open.as_deref(), admit.as_ref(), now)
             .await?
@@ -194,6 +235,15 @@ async fn register(
             // Another registration consumed the challenge meanwhile (or it expired): this one counts as unattested.
             db::Write::Refused(db::Conflict::ChallengeGone) => continue,
             registered => {
+                if let (db::Write::Done(_), true) = (&registered, short) {
+                    // Counted once the account is written; a count that fails costs no account.
+                    let day = hub.clock_ms() / DAY_MS;
+                    for what in [key.as_ref().map(Short::Device), token.map(Short::Token)].into_iter().flatten() {
+                        if let Err(error) = hub.db.count_short_names(app.name(), what, day, 1).await {
+                            eprintln!("oy: short names per device: {error}");
+                        }
+                    }
+                }
                 let answer = answer_registered(hub, request, headers, account_key, registered, &checked, now).await?;
                 return Ok(answer);
             }
@@ -287,7 +337,8 @@ async fn answer_registered(
 /// `400` no username or too short; by skeleton. Every answer carries `Yo-Name-Min`, the minimum for this caller:
 /// with `YO_NAME_ATTEST` on, `YO_NAME_MIN_ATTESTED` (4) while the unsigned challenge it names in
 /// `Yo-Attest-Challenge` is open anywhere in the mesh (the client attests over it and sends the result with
-/// `Register`, which decides), else `YO_NAME_MIN_UNATTESTED` (8).
+/// `Register`, which decides), else `YO_NAME_MIN_UNATTESTED` (8); at least `LIMITED_MIN` (8) once a registration with
+/// that challenge was refused for its device's short names today.
 pub(crate) async fn get_username(
     State(hub): Hubs,
     ConnectInfo(peer): Peer,
@@ -304,6 +355,9 @@ pub(crate) async fn get_username(
         if let Some(challenge) = crate::attest::named_challenge(&headers).filter(|_| app.config.name_attest) {
             if hub.challenge_open(&app, &challenge).await? {
                 least = Hub::name_min(&app, true);
+                if hub.past_short_names(&app, [None, None, Some(Short::Challenge(&challenge))])? {
+                    least = least.max(LIMITED_MIN);
+                }
             }
         }
         oyip::net::handle::check_username_form(&name)?;
@@ -588,5 +642,159 @@ pub(crate) async fn get_backup(
             Ok(hub.signed_answer(&headers, uri.path(), &[], record))
         }
         _ => Err(not_found()),
+    }
+}
+
+#[cfg(test)]
+mod short_names {
+    use super::*;
+    use crate::attest::ios::testing;
+    use crate::{config::Config, push};
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use libsignal_protocol::KeyPair;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const PRODUCTION: &[u8; 16] = b"appattest\0\0\0\0\0\0\0";
+
+    fn public(pair: &KeyPair) -> [u8; 32] {
+        pair.public_key.public_key_bytes().try_into().unwrap()
+    }
+
+    /// A hub whose app `yo` decides the name minimum by attestation, with the test CA standing in for Apple's.
+    fn hub() -> Arc<Hub> {
+        crate::attest::test_ca();
+        let mut config = Config::for_tests();
+        let app = config.yo_mut();
+        (app.attest, app.name_attest, app.apple_app_ids) = (true, true, vec!["test.app".into()]);
+        Hub::new(config, Arc::new(push::Recorder::default())).unwrap()
+    }
+
+    async fn send(hub: &Arc<Hub>, req: axum::http::request::Builder, body: Vec<u8>) -> (u16, Option<String>, Vec<u8>) {
+        let req = req
+            .header(api::HEADER_APP, "ios/100")
+            .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1))))
+            .body(Body::from(body))
+            .unwrap();
+        let response = hub.router().oneshot(req).await.unwrap();
+        let min = response.headers().get(api::HEADER_NAME_MIN).map(|v| v.to_str().unwrap().to_owned());
+        (response.status().as_u16(), min, to_bytes(response.into_body(), 1 << 16).await.unwrap().to_vec())
+    }
+
+    async fn challenge(hub: &Arc<Hub>) -> Vec<u8> {
+        let (status, _, body) = send(hub, Request::get(api::ATTEST_CHALLENGE), vec![]).await;
+        assert_eq!(status, 200);
+        decode::<api::AttestChallenge>(&body).unwrap().challenge.as_slice().to_vec()
+    }
+
+    /// The name check of `name` naming `challenge`: its status and `Yo-Name-Min`.
+    async fn check(hub: &Arc<Hub>, name: &str, challenge: &[u8]) -> (u16, String) {
+        let req = Request::get(api::username_path(name)).header(api::HEADER_ATTEST_CHALLENGE, oyip::b64(challenge));
+        let (status, min, _) = send(hub, req, vec![]).await;
+        (status, min.unwrap())
+    }
+
+    /// A new account named `name` with push token `token` (none: empty), attested by the App Attest key `key` over
+    /// `challenge`: its status.
+    async fn register(hub: &Arc<Hub>, name: &str, key: &rcgen::KeyPair, token: &[u8], challenge: &[u8]) -> u16 {
+        let payload = testing::attestation(crate::attest::test_ca(), key, "test.app", PRODUCTION, challenge);
+        let (account, auth) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
+        let device_key = public(&KeyPair::generate(&mut rand::rng()));
+        let device_id: [u8; 16] = rand::random();
+        let handle = Handle { kind: KIND_USERNAME, value: name.as_bytes().to_vec().into() };
+        let sign =
+            |m: &[u8]| (*account.private_key.calculate_signature(m, &mut rand::rng()).unwrap()).try_into().unwrap();
+        let certificate = DeviceCertificate {
+            account_key: public(&account),
+            signature: sign(&oyip::net::cert::to_be_signed(&device_key)),
+        };
+        let prekey = |id| api::SignedPrekey { id, key: vec![5; 32].into(), signature: vec![0x5a; 64].into() };
+        let body = encode(&api::Register {
+            username: handle.value.clone(),
+            attest: Some(api::Attest { platform: api::ATTEST_IOS, payload: payload.into() }),
+            device: api::NewDevice {
+                device_id,
+                device_key,
+                auth_key: public(&auth),
+                certificate: certificate.to_bytes().into(),
+                push: match token {
+                    [] => api::Push::none(),
+                    token => api::Push { platform: api::PUSH_APNS, token: token.to_vec().into() },
+                },
+                registration_id: 1,
+                proof: sign(&api::registration_to_be_signed(&handle, &device_id, &device_key, &public(&auth))),
+                prekeys: api::Prekeys {
+                    signed: Some(prekey(1)),
+                    last_resort: Some(prekey(2)),
+                    one_time: Vec::new(),
+                    kyber: Vec::new(),
+                },
+            },
+        });
+        let req = Request::post(api::REGISTER).header(api::HEADER_ATTEST_CHALLENGE, oyip::b64(challenge));
+        send(hub, req, body).await.0
+    }
+
+    /// Spec 2.2: a device takes 3 short names (4 to 7) a UTC day, counted by its App Attest key and by its push token;
+    /// then 8 for it until the day ends, which the name check naming the challenge of its refused registration says
+    /// too. Long names never count; another device counts its own; one without a token and with a new key each time
+    /// is not held (the limit's known gap). A banned token registers nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_device_takes_three_short_names_a_day() {
+        let hub = hub();
+        let (phone, other) = (testing::device_key(), testing::device_key());
+        for name in ["Abcd", "Bcdefgh", "Cdefghijk", "Defg"] {
+            let c = challenge(&hub).await;
+            assert_eq!(check(&hub, name, &c).await, (204, "4".into()));
+            assert_eq!(register(&hub, name, &phone, b"", &c).await, 200, "{name}: a long name does not count");
+        }
+        // The fourth short name of the key: refused, and the challenge it named shows 8 from now on.
+        let c = challenge(&hub).await;
+        assert_eq!(check(&hub, "Efgh", &c).await, (204, "4".into()), "the device is not known before Register");
+        assert_eq!(register(&hub, "Efgh", &phone, b"", &c).await, 400);
+        assert_eq!(check(&hub, "Efgh", &c).await, (400, "8".into()));
+        assert_eq!(check(&hub, "Efghijkl", &c).await, (204, "8".into()));
+        assert_eq!(register(&hub, "Efghijkl", &phone, b"", &c).await, 200, "8 and more: still free");
+        // Even with another device's key, a challenge refused once stays at 8.
+        let c = challenge(&hub).await;
+        assert_eq!(register(&hub, "Fghi", &phone, b"", &c).await, 400);
+        assert_eq!(register(&hub, "Fghij", &other, b"", &c).await, 400);
+        // A new key for every account (as today's apps make), the same push token: the token holds it.
+        for (i, name) in ["Gaaa", "Gbbb", "Gccc", "Gddd"].into_iter().enumerate() {
+            let c = challenge(&hub).await;
+            let want = if i < 3 { 200 } else { 400 };
+            assert_eq!(register(&hub, name, &testing::device_key(), b"token-1", &c).await, want, "{name}");
+        }
+        // Without a token and with a new key each time: not held.
+        for name in ["Haaa", "Hbbb", "Hccc", "Hddd"] {
+            let c = challenge(&hub).await;
+            assert_eq!(register(&hub, name, &testing::device_key(), b"", &c).await, 200, "{name}");
+        }
+        // Another device counts its own.
+        let c = challenge(&hub).await;
+        assert_eq!(register(&hub, "Ijkl", &other, b"token-2", &c).await, 200);
+        // A banned token registers nothing, whatever the name; lifted, as before.
+        hub.db.set_push_bans(&[oyip::sha256(b"token-2")], true, 1).await.unwrap();
+        let c = challenge(&hub).await;
+        assert_eq!(register(&hub, "Jklmnopqrs", &testing::device_key(), b"token-2", &c).await, 403);
+        hub.db.set_push_bans(&[oyip::sha256(b"token-2")], false, 1).await.unwrap();
+        assert_eq!(register(&hub, "Jklmnopqrs", &testing::device_key(), b"token-2", &c).await, 200);
+        // The next UTC day: short names again.
+        hub.shift_clock(DAY_MS as i64);
+        let c = challenge(&hub).await;
+        assert_eq!(check(&hub, "Kaaa", &c).await, (204, "4".into()));
+        assert_eq!(register(&hub, "Kaaa", &phone, b"token-1", &c).await, 200);
+        // Never the key id: only salted hashes of 16 bytes.
+        let keys: Vec<Vec<u8>> = hub
+            .db
+            .conn()
+            .prepare("SELECT key FROM name_short_day")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!keys.is_empty() && keys.iter().all(|k| k.len() == 16));
     }
 }

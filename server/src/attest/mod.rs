@@ -7,10 +7,11 @@
 //! Attest: consumes the challenge once; an unknown platform or a payload over 16 KiB is `400`.
 //! Verdicts: attested 1, failed 2, unjudged 3; unjudged leaves the record unchanged, a success persists through
 //! later failures. Tokens, attestation certificates and key ids are never stored; a challenge only until it is used or
-//! expired.
+//! expired. An App Attest key counts its short names for the day only as a hash salted with the app and the day
+//! (`Db::short_names`, spec 2.2).
 
 mod android;
-mod ios;
+pub(crate) mod ios;
 
 use crate::error::{refuse, Res};
 use crate::request::{bad, Auth, Hubs, Peer, HOUR};
@@ -28,11 +29,31 @@ pub(crate) fn named_challenge(headers: &HeaderMap) -> Option<Vec<u8>> {
     oyip::unb64(headers.get(api::HEADER_ATTEST_CHALLENGE)?.to_str().ok()?).ok()
 }
 
-/// A checked attestation: its platform, Android level, and the failure reason if it does not hold.
+/// A checked attestation: its platform, Android level, and the failure reason if it does not hold; the attested App
+/// Attest key's id where it holds (Play Integrity names no device).
 pub(crate) struct Checked {
     pub platform: &'static str,
     pub level: Option<&'static str>,
     pub result: Result<(), &'static str>,
+    pub key: Option<[u8; 32]>,
+}
+
+/// The root App Attest chains end in: Apple's, or in the hub's own tests their private CA's once one is made.
+fn apple_root() -> &'static [u8] {
+    #[cfg(test)]
+    if let Some(ca) = TEST_CA.get() {
+        return &ca.root;
+    }
+    ios::ROOT
+}
+
+#[cfg(test)]
+static TEST_CA: std::sync::OnceLock<ios::testing::TestCa> = std::sync::OnceLock::new();
+
+/// The test CA standing in for Apple's from now on in this test binary (Apple's own sample is checked directly).
+#[cfg(test)]
+pub(crate) fn test_ca() -> &'static ios::testing::TestCa {
+    TEST_CA.get_or_init(ios::testing::test_ca)
 }
 
 /// Verifies an attestation over `challenge` as `POST /attest` does: `Err` `400` for a malformed one, `Ok(None)`
@@ -54,21 +75,18 @@ pub(crate) fn check(
     };
     let Some(challenge) = challenge else { return Ok(None) };
     let mut level = None;
-    let result = if att.platform == api::ATTEST_IOS {
+    let (result, key) = if att.platform == api::ATTEST_IOS {
         let ids = &app.config.apple_app_ids;
-        ios::verify(
-            att.payload.as_slice(),
-            &oyip::sha256(&challenge),
-            ids,
-            app.config.apple_development,
-            ios::ROOT,
-            now,
-        )
+        let development = app.config.apple_development;
+        match ios::verify(att.payload.as_slice(), &oyip::sha256(&challenge), ids, development, apple_root(), now) {
+            Ok(key) => (Ok(()), Some(key)),
+            Err(reason) => (Err(reason), None),
+        }
     } else {
         let Some(keys) = &app.config.play_keys else { return Ok(None) };
-        android::verify(att.payload.as_slice(), keys, &challenge, &app.config.play_package, now, &mut level)
+        (android::verify(att.payload.as_slice(), keys, &challenge, &app.config.play_package, now, &mut level), None)
     };
-    Ok(Some(Checked { platform, level, result }))
+    Ok(Some(Checked { platform, level, result, key }))
 }
 
 /// Reports a failed attestation to the operator's diagnostics.

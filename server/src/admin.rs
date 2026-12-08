@@ -40,6 +40,8 @@ pub(crate) fn routes(hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/v1/admin/names/import", post(post_names_import))
         .route("/v1/admin/names/test", post(post_names_test))
         .route("/v1/admin/names/report", get(get_names_report))
+        .route("/v1/admin/push-banned", get(get_push_banned).post(post_push_banned))
+        .route("/v1/admin/push-banned/{hash}", delete(delete_push_banned))
         .route_layer(axum::middleware::from_fn_with_state(hub.clone(), admin_only))
 }
 
@@ -100,6 +102,55 @@ async fn delete_user(State(hub): Hubs, Path(user): Path<String>) -> Res<StatusCo
     for blob in &blobs {
         hub.blobs.remove(blob);
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- banned push tokens (spec 2.2) ----
+
+/// A token's SHA-256 in a path or a list: 64 hex digits.
+fn token_hash(text: &str) -> Res<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+        return Err(bad());
+    }
+    let byte = |i: usize| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad());
+    let mut hash = [0; 32];
+    for (i, b) in hash.iter_mut().enumerate() {
+        *b = byte(i)?;
+    }
+    Ok(hash)
+}
+
+/// The banned tokens' hashes, newest first.
+async fn get_push_banned(State(hub): Hubs) -> Res<Json<Value>> {
+    hub.db.fresh().await?;
+    let bans = hub.db.push_bans()?;
+    Ok(Json(json!(bans.iter().map(|(h, at)| json!({"hash": blobs::hex(h), "at": at})).collect::<Vec<_>>())))
+}
+
+/// Bans push tokens: `{"hash": "<SHA-256 of the token, hex>"}`, or `{"user": "<user id>"}` for the tokens its devices
+/// have now (a squatter's newest account holds the token its next one takes). The tokens themselves never leave the
+/// hub. Answers how many hashes it banned.
+async fn post_push_banned(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
+    let entries: Vec<Value> = serde_json::from_slice(&body).map_err(|_| bad())?;
+    if entries.is_empty() || entries.len() > 1000 {
+        return Err(bad());
+    }
+    hub.db.fresh().await?;
+    let mut hashes = Vec::new();
+    for entry in entries {
+        match (entry.get("hash").and_then(Value::as_str), entry.get("user").and_then(Value::as_str)) {
+            (Some(hash), None) => hashes.push(token_hash(hash)?),
+            (None, Some(user)) => hashes.extend(hub.db.push_token_hashes(&user_id(user)?)?),
+            _ => return Err(bad()),
+        }
+    }
+    hub.db.set_push_bans(&hashes, true, now_ms()).await?;
+    Ok(Json(json!({"banned": hashes.len()})))
+}
+
+async fn delete_push_banned(State(hub): Hubs, Path(hash): Path<String>) -> Res<StatusCode> {
+    hub.db.set_push_bans(&[token_hash(&hash)?], false, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
