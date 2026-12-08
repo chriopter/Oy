@@ -1,4 +1,4 @@
-"""oy-deploy add | remove | rotate | found | update | reboot | apps | services | admin | backup | restore | cloudflare | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
+"""oy-deploy add | remove | rotate | found | update | reboot | apps | services | admin | backup | restore | cloudflare | relay | status. The TUI on a terminal; --plain for scripts, --dry-run prints every command."""
 
 from __future__ import annotations
 
@@ -605,6 +605,33 @@ def cmd_cloudflare(s: config.Settings, a) -> int:
     return 1 if left else 0
 
 
+def cmd_relay(s: config.Settings, a) -> int:
+    """`relay [NAME...]`: each ingress node's own tunnel and host name (Oy spec 4.1 Relay), its connector, oy.env's
+    YO_RELAY_DOMAIN, and the cache rule over the relay hosts."""
+    from . import addnode
+    if s.relay is None:
+        raise SystemExit("oy-deploy relay: no [relay] in the config")
+    if a.off:
+        if not a.names:
+            raise SystemExit("oy-deploy relay --off: name the nodes")
+        print(f"oy-deploy relay --off {' '.join(a.names)}:")
+        if not a.dry_run:
+            confirm([f"{x}: {s.relay.unit} off, YO_RELAY_DOMAIN out of oy.env (its hub's next start names none), then "
+                     f"{s.relay.host(s.node(x))} and tunnel {s.relay.tunnel_name(s, s.node(x))} gone at Cloudflare"
+                     for x in a.names], "Go?", a.yes)
+        addnode.relay_off(s, a.names, a.dry_run, a.timeout)
+        return 0
+    names = a.names or [n.id for n in s.nodes if n.ingress and not n.planned]
+    print(f"oy-deploy relay {' '.join(names)}:")
+    if not a.dry_run:
+        confirm([f"{x}: tunnel {s.relay.tunnel_name(s, s.node(x))} and {s.relay.host(s.node(x))} at Cloudflare, its "
+                 f"connector {s.relay.unit} beside {s.ingress.unit}, YO_RELAY_DOMAIN in oy.env" for x in names]
+                + ["the cache rule over the relay hosts", "each hub takes it at its next start (oy-deploy update)"],
+                "Go?", a.yes)
+    addnode.relay(s, a.names, a.dry_run, a.timeout)
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="oy-deploy", description="Provision, update and watch Oy servers.")
     p.add_argument("--config", help="local config (default: $OY_DEPLOY_CONFIG, ./oy-deploy.toml, "
@@ -744,6 +771,14 @@ def parser() -> argparse.ArgumentParser:
                         "rotate do it too)")
     common(cf)
 
+    rl = sub.add_parser("relay", help="each ingress node's own tunnel and host name (Oy spec 4.1 Relay) at Cloudflare, "
+                        "its connector beside the main one, YO_RELAY_DOMAIN; the hubs take it at their next start")
+    rl.add_argument("names", nargs="*", help="the nodes (default: every ingress node)")
+    rl.add_argument("--off", action="store_true", help="the way back for the nodes named: connector, oy.env line, "
+                    "host name and tunnel gone")
+    rl.add_argument("--yes", action="store_true", help="no confirmation")
+    common(rl)
+
     st = sub.add_parser("status", help="table of nodes: reachable, ping, Raft role, sync lag, oy version, rotation, "
                         "monthly price")
     st.add_argument("--json", action="store_true")
@@ -775,7 +810,7 @@ def main(argv: list[str] | None = None) -> int:
         return {"add": cmd_add, "remove": cmd_remove, "rotate": cmd_rotate, "promote": cmd_promote, "found": cmd_found,
                 "update": cmd_update, "murmur": cmd_murmur, "grant-apply": cmd_grant_apply, "apps": cmd_apps, "services": cmd_services,
                 "admin": cmd_admin, "backup": cmd_backup, "restore": cmd_restore, "status": cmd_status,
-                "reboot": cmd_reboot, "cloudflare": cmd_cloudflare}[a.command](s, a)
+                "reboot": cmd_reboot, "cloudflare": cmd_cloudflare, "relay": cmd_relay}[a.command](s, a)
     except run.Failed as e:
         print(f"oy-deploy: failed: {e}", file=sys.stderr)
         return 1

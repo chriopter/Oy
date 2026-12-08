@@ -211,6 +211,11 @@ class Add:
             if left:
                 raise run.Failed(f"{self.n.id} is in the mesh; left: " + "; ".join(left)
                                  + f". Repeat `oy-deploy add {self.n.id}` (every step is idempotent)")
+        if self.s.relay and self.n.ingress:  # its own tunnel and host name (Oy spec 4.1 Relay), the hub's at its next start
+            try:
+                relay(self.s, [self.n.id], self.dry_run, self.timeout, self.log)
+            except run.Failed as e:
+                raise run.Failed(f"{self.n.id} is in the mesh; its relay left ({e}): `oy-deploy relay {self.n.id}`")
         return self.n
 
 
@@ -258,6 +263,10 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
         left += cloudflare_sync(s, log, dry_run)
         connector_left = connector_cleanup(s, n, who, log, dry_run) if who else None
         left += [connector_left] if connector_left else []
+    if s.relay and n.ingress:
+        relay_left = relay_gone(s, n, log, dry_run)
+        left += [relay_left] if relay_left else []
+        connector_left = connector_left or relay_left
     if delete_server and n.provider:
         api = provider.Vultr(s.providers[n.provider], log=log, dry_run=dry_run)
         gone = f"server {api.label(n.id)} deleted at {n.provider}"
@@ -359,6 +368,78 @@ def connector_cleanup(s: config.Settings, n: config.Node, who: tuple[str, set[st
     except api.Failed as e:
         log(f"cloudflare: {e}")
         return f"{n.id}'s connector cleaned up at Cloudflare"
+    return None
+
+
+def relay_hosts(s: config.Settings, without: str | None = None) -> list[str]:
+    """The relay host of every ingress node of the config (not planned; `without` left out): the cache rule's."""
+    return [s.relay.host(n) for n in s.nodes if n.ingress and not n.planned and n.id != without]
+
+
+def relay(s: config.Settings, names: list[str], dry_run: bool, timeout: float, log=print, observer=None) -> None:
+    """`oy-deploy relay [NAME...]` (Oy spec 4.1 Relay): for each ingress node named (default all), its own tunnel,
+    route and host name at Cloudflare, then on the node its connector (with the main one) and `YO_RELAY_DOMAIN` in
+    oy.env; last the cache rule over every relay host. The hubs take the domain at their next start (oy-deploy update)
+    and name a node's host only once it answers as that node: safe before, during and after. Safe to repeat."""
+    from . import api, cloudflare
+    if s.relay is None:
+        raise SystemExit("oy-deploy relay: no [relay] in the config")
+    nodes = [s.node(x) for x in names] if names else [n for n in s.nodes if n.ingress and not n.planned]
+    for n in nodes:
+        if not n.ingress:
+            raise SystemExit(f"oy-deploy relay: {n.id} has no ingress")
+    if any(n.provider and n.ssh in ("", "auto") for n in nodes):
+        resolve(s)
+    client = cloudflare.Client(s.cloudflare, log=log, dry_run=dry_run)
+    runner = run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log)
+    for n in nodes:
+        host, tunnel = s.relay.host(n), s.relay.tunnel_name(s, n)
+        try:
+            token = client.relay(tunnel, host, f"http://{n.listen}")
+        except api.Failed as e:
+            raise run.Failed(f"{n.id}: its relay at Cloudflare: {e}") from None
+        runner.secrets["relay-token"] = token or "<the tunnel's token, once made>"
+        runner.run(steps.relay_plan(s, n))
+    try:
+        # Every ingress node's host, and those just made (a node `add` brings in while still planned).
+        client.relay_cache(list(dict.fromkeys(relay_hosts(s) + [s.relay.host(n) for n in nodes])))
+    except api.Failed as e:
+        raise run.Failed(f"the relay hosts' cache rule (the token needs Zone Cache Rules Edit): {e}") from None
+
+
+def relay_off(s: config.Settings, names: list[str], dry_run: bool, timeout: float, log=print, observer=None) -> None:
+    """`oy-deploy relay --off NODE...`: the way back, node by node. On the node its relay connector, token and oy.env
+    line off (the hub names none from its next start; the others stop naming it within a minute, once its host no
+    longer answers); then at Cloudflare its host name and tunnel gone, and its host out of the cache rule."""
+    if s.relay is None:
+        raise SystemExit("oy-deploy relay: no [relay] in the config")
+    if not names:
+        raise SystemExit("oy-deploy relay --off: name the nodes")
+    nodes = [s.node(x) for x in names]
+    if any(n.provider and n.ssh in ("", "auto") for n in nodes):
+        resolve(s)
+    runner = run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log)
+    left = []
+    for n in nodes:
+        runner.run([steps.relay_off(s, n)])
+        gone = relay_gone(s, n, log, dry_run)
+        left += [gone] if gone else []
+    if left:
+        raise run.Failed("left: " + "; ".join(left) + ". Repeat `oy-deploy relay --off`: it continues from there.")
+
+
+def relay_gone(s: config.Settings, n: config.Node, log, dry_run: bool) -> str | None:
+    """The node's relay at Cloudflare gone (its connector stopped on the node first, remove_plan): its host name, its
+    tunnel, its host out of the cache rule. What is left, or None."""
+    from . import api, cloudflare
+    client = cloudflare.Client(s.cloudflare, log=log, dry_run=dry_run)
+    try:
+        client.relay_gone(s.relay.tunnel_name(s, n), s.relay.host(n))
+        # The others' hosts stay in the cache rule; this one's goes (a node turned off, or removed).
+        client.relay_cache([h for h in relay_hosts(s) if h != s.relay.host(n)])
+    except api.Failed as e:
+        log(f"cloudflare: {e}")
+        return f"{n.id}'s relay tunnel and host name gone at Cloudflare"
     return None
 
 

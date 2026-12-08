@@ -1848,6 +1848,106 @@ systemctl enable -q --now {WATCH}.timer
     return out
 
 
+def relay_unit(s: Settings, n: Node) -> str:
+    """The relay's connector (Oy spec 4.1 Relay): the node's own tunnel, light, and bound to the main connector:
+    started with it (enabled into its wants), stopped with it however that stops, failed included (BindsTo), restarted
+    with it (PartOf). So rotation, a restart's way out and back, the watch and remove move both, and nothing of the
+    relay runs while the node is out."""
+    r, ig = s.relay, s.ingress
+    return f"""[Unit]
+Description=Cloudflare Tunnel connector of Oy node {n.id}'s own host {r.host(n)} (oy-deploy): with {ig.unit}
+After=network-online.target {ig.unit}.service
+Wants=network-online.target
+BindsTo={ig.unit}.service
+PartOf={ig.unit}.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=+{CHECK}
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:{int(r.metrics)} --grace-period 30s run --token-file %d/token
+LoadCredential=token:/etc/cloudflared/{r.unit}.token
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=40
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax={r.memory_max}
+
+[Install]
+WantedBy={ig.unit}.service
+"""
+
+
+def relay_plan(s: Settings, n: Node) -> list[Step]:
+    """The node's relay (its tunnel and host name made at Cloudflare first, addnode.relay): the connector's token
+    (root only, stdin secret "relay-token"), its unit, enabled with the main connector and started if that runs; and
+    `YO_RELAY_DOMAIN` in oy.env, which the hub reads at its next start (oy-deploy update): from then on it names the
+    nearest node's host once its own answers as it. Safe to repeat."""
+    r, ig = s.relay, s.ingress
+    env = f"{n.etc}/{ENV_FILE}"
+    line = f"YO_RELAY_DOMAIN={r.domain}"
+    return [
+        Step("relay", "the relay tunnel's token (root only)", n,
+             f"v=$(cat)\n[ -n \"$v\" ] || {{ echo 'refused: no relay tunnel token' >&2; exit 1; }}\n"
+             f"f=/etc/cloudflared/{r.unit}.token\n"
+             f"if [ -f \"$f\" ] && [ \"$(cat \"$f\")\" = \"$v\" ]; then echo 'token unchanged'; exit 0; fi\n"
+             f"printf '%s' \"$v\" | install -D -m 0600 -o root -g root /dev/stdin \"$f\"\n"
+             f"echo 'token written'\n"
+             f"if systemctl is-active --quiet {r.unit}; then systemctl restart {r.unit}; echo '{r.unit} restarted with the new token'; fi\n",
+             stdin=("secret", "relay-token")),
+        Step("relay", f"{r.unit}.service (with {ig.unit})", n,
+             f"u=/etc/systemd/system/{r.unit}.service\nwas=$(sha256sum \"$u\" 2>/dev/null || true)\n"
+             + put(f"/etc/systemd/system/{r.unit}.service", "0644", "root") + f"""
+systemctl daemon-reload
+systemctl enable -q {r.unit}
+if systemctl is-active --quiet {ig.unit}; then
+  # A changed unit (its memory, its metrics port) takes effect: restarted; else started if it is not running.
+  if [ "$was" != "$(sha256sum "$u")" ]; then systemctl restart {r.unit}; else systemctl start {r.unit}; fi
+  for i in $(seq 60); do
+    x=$(curl -fsS --max-time 2 http://127.0.0.1:{int(r.metrics)}/ready 2>/dev/null || true)
+    case "$x" in *'"readyConnections":'[1-9]*) echo "{r.unit} ready: $x"; exit 0 ;; esac
+    sleep 1
+  done
+  journalctl -u {r.unit} -n 20 --no-pager >&2
+  echo "refused: {r.unit} has no connection to Cloudflare after 60 s" >&2; exit 1
+fi
+echo "{ig.unit} not running: {r.unit} starts with it"
+""", stdin=("text", relay_unit(s, n))),
+        Step("relay", f"{line} in oy.env (the hub's next start)", n, f"""umask 077  # its copy holds the node's secrets
+f={q(env)}
+[ -f "$f" ] || install -m 0600 -o root -g root /dev/null "$f"
+if grep -qx {q(line)} "$f"; then echo "oy.env: {line} already"; exit 0; fi
+grep -v '^YO_RELAY_DOMAIN=' "$f" > "$f.new" || true
+printf '%s\\n' {q(line)} >> "$f.new"
+chmod --reference="$f" "$f.new"; chown --reference="$f" "$f.new"; mv -f "$f.new" "$f"
+echo "oy.env: {line} (taken at the hub's next start: oy-deploy update)"
+"""),
+    ]
+
+
+def relay_off(s: Settings, n: Node) -> Step:
+    """The node's relay off on the node (before its tunnel goes at Cloudflare): the connector stopped and gone, its
+    token, `YO_RELAY_DOMAIN` out of oy.env (the hub's next start names none). Safe to repeat."""
+    r = s.relay
+    return Step("relay", f"{n.id}'s relay connector off", n, f"""umask 077  # oy.env's copy holds the node's secrets
+systemctl disable --now {r.unit} 2>/dev/null || true
+rm -f /etc/systemd/system/{r.unit}.service /etc/cloudflared/{r.unit}.token
+systemctl daemon-reload
+f={q(n.etc + '/' + ENV_FILE)}
+if [ -f "$f" ] && grep -q '^YO_RELAY_DOMAIN=' "$f"; then
+  grep -v '^YO_RELAY_DOMAIN=' "$f" > "$f.new" || true
+  chmod --reference="$f" "$f.new"; chown --reference="$f" "$f.new"; mv -f "$f.new" "$f"
+fi
+echo "{r.unit}: $(systemctl is-active {r.unit} 2>/dev/null || true)"
+""")
+
+
 def rotation(s: Settings, n: Node, on: bool) -> Step:
     """Into the tunnel's rotation (the marker gone, the health check passed, the connector up with a connection to
     Cloudflare), or out of it (the marker set, the connector stopped: cloudflared's grace period lets requests under
@@ -2017,6 +2117,8 @@ def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True) -> list
     if reachable and n.ingress and s.ingress:
         out.append(Step("remove", "out of rotation", n,
                         f"systemctl disable --now {WATCH}.timer 2>/dev/null || true\nsystemctl stop {s.ingress.unit} 2>/dev/null || true\n"))
+        if s.relay:  # its own tunnel's connector too (its tunnel and host name go at Cloudflare: addnode.removal)
+            out.append(relay_off(s, n))
     out.append(member_out(src, n))
     if reachable:
         out.append(Step("remove", f"{n.id}'s hub off", n, f"systemctl disable --now {n.service} 2>/dev/null || true\n"))
