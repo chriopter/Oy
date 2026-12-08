@@ -39,6 +39,7 @@ from .config import (
     backup_units,
     hub_toml,
     murmur_toml,
+    service_keys,
     source,
     trust,
     unit,
@@ -206,6 +207,27 @@ if not s.get("Tags"):
     ]
 
 
+def unit_config(n: Node) -> str:
+    """Shell: `cfg`, the hub.toml the node's unit starts with (ExecStart's --config; a node set up before oy-deploy
+    may keep it elsewhere), else etc/hub.toml."""
+    return (f"cfg=$(systemctl show -p ExecStart --value {q(n.service)} 2>/dev/null | "
+            f"sed -n 's/.* --config \\([^ ;]*\\).*/\\1/p' | head -1)\n"
+            f"[ -n \"$cfg\" ] || cfg={q(n.etc + '/hub.toml')}\n")
+
+
+HUB_SERVICE_KEYS = "service keys in hub.toml (top level, TOML-aware)"
+
+
+def hub_service_keys(n: Node) -> Step:
+    """[services]' keys into the node's hub.toml, written by oy-deploy and never by hand (hubtoml.py: before the first
+    table, refused when one sits in a table or has another value). The running hub reads them at its next start; an
+    update checks that start first (config_check)."""
+    pairs = " ".join(q(f"{k}={v}") for k, v in service_keys(n).items())
+    code = (Path(__file__).parent / "hubtoml.py").read_text()
+    return Step("node", HUB_SERVICE_KEYS, n,
+                unit_config(n) + f"python3 -I - \"$cfg\" {pairs} <<'EOF'\n{code}EOF\n")
+
+
 def service_files(s: Settings, n: Node) -> list[Step]:
     """The services checkout at the pinned commit (`git archive`, nothing of the working tree) as a release of its
     own, `/opt/oy-services.d/COMMIT` with its `COMMIT` file in it, then `/opt/oy-services` switched to it in one
@@ -217,7 +239,8 @@ def service_files(s: Settings, n: Node) -> list[Step]:
     dest, releases = SERVICE_CHECKOUT, SERVICE_CHECKOUT + ".d"
     release = f"{releases}/{svc.head}"
     group = n.run_as or "yo"
-    out = executor_files(svc.executor, n) if svc.executor else []
+    out = [hub_service_keys(n)]
+    out += executor_files(svc.executor, n) if svc.executor else []
     out += [
         Step("node", "services release", n,
              f"install -d -m 0755 -o root -g root {q(releases)}\n"
@@ -1392,6 +1415,23 @@ exit 1
 """
 
 
+CONFIG_CHECK = "the new binary reads this node's configuration (else nothing is swapped or restarted)"
+
+
+def config_check(n: Node, new: str) -> str:
+    """The new binary reads the node's configuration as its start will (`oy check-config`, Oy 0.6.13 on), before it is
+    swapped in: the file its unit starts with (ExecStart's --config, else etc/hub.toml), in an empty environment as
+    root (the key files beside it are what the unit loads as credentials). Refused, the new binary removed and nothing
+    restarted, when it would not start (8 Dec: service keys under [killswitch] looped a node's restarts 72 times). A
+    binary before 0.6.13 has no check-config: said, and the update goes on as before."""
+    return unit_config(n) + f"""if out=$(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin {new} check-config --config "$cfg" 2>&1); then echo "$out"; exit 0; fi
+case "$out" in *"usage: oy [--config"*) echo "skipped: this oy has no check-config (before 0.6.13)"; exit 0 ;; esac
+rm -f {new}
+echo "refused: config: $out" >&2
+exit 1
+"""
+
+
 def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False,
                 around: tuple[list[Step], list[Step]] = ([], [])) -> list[Step]:
     """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
@@ -1399,7 +1439,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
     version refused, since nodes of two wire versions refuse each other: that update stops every node at once
     (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. The binary before
-    stays beside it (`.prev`) for a rollback by hand."""
+    stays beside it (`.prev`) for a rollback by hand. Before the swap the new binary reads the node's configuration
+    (`config_check`): one it would not start with refuses the update."""
     new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
     steps = [upgrade_check(n, removed_stopped)]
     steps.append(Step("update", "upload binary (checksum checked on the node)", n,
@@ -1409,11 +1450,14 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
                       stdin=("file", binary)))
     if not alone:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
+    steps.append(Step("update", CONFIG_CHECK, n, config_check(n, new)))
     steps += [
         Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
         *around[0],
         handoff(n),
-        Step("update", "restart", n, f"systemctl restart {n.service}\n"),
+        # A hub the start limit stopped (unit: StartLimitBurst) starts again only once its failure is cleared.
+        Step("update", "restart", n, f"systemctl reset-failed {n.service} 2>/dev/null || true\n"
+                                     f"systemctl restart {n.service}\n"),
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
         *around[1],

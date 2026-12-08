@@ -695,17 +695,23 @@ def tables_text(s: Settings) -> str:
     return "\n".join(out) + "\n"
 
 
+def service_keys(n: Node) -> dict[str, str]:
+    """hub.toml's top-level keys for [services]: written with a new node's hub.toml, and into an existing one by
+    `services push` (steps.service_keys, TOML-aware: never by hand)."""
+    return {"service_checkout": SERVICE_CHECKOUT,
+            "service_state": f"{n.data}/services",
+            # Each process a transient unit of the system manager, with the full sandbox (Oy spec 4.5).
+            "service_sandbox": "system",
+            "service_runtime": f"/run/{n.service}/services",
+            "service_pins": SERVICE_PINS}
+
+
 def hub_toml(s: Settings, n: Node) -> str:
     """hub.toml: Oy only (listen, limits, modules), each app's [apps.NAME] as its section says, and the services
     paths when [services] is set."""
     out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}"]
     if s.services:
-        out += [f"service_checkout = {toml_value(SERVICE_CHECKOUT)}",
-                f"service_state = {toml_value(f'{n.data}/services')}",
-                # Each process a transient unit of the system manager, with the full sandbox (Oy spec 4.5).
-                'service_sandbox = "system"',
-                f"service_runtime = {toml_value(f'/run/{n.service}/services')}",
-                f"service_pins = {toml_value(SERVICE_PINS)}"]
+        out += [f"{k} = {toml_value(v)}" for k, v in service_keys(n).items()]
     out += ["", "[limits]"]
     out += [f"{k} = {toml_value(v)}" for k, v in s.limits.items()]
     for module, on in s.modules.items():
@@ -842,6 +848,12 @@ def unit(n: Node, s: Settings | None = None) -> str:
 Description=Oy, a Murmur node (oy-deploy)
 After=network-online.target tailscaled.service
 Wants=network-online.target
+# A hub that never comes up (8 Dec: a hub.toml it refused, 72 restarts in an hour) stops, failed, after 10 starts in 15
+# minutes instead of looping: with the growing delay below that is ~6 min of a real fault; a passing one (the mesh or
+# the network not there yet) is ridden out. The admin's Problems show it (oy_node_stats.py units); then
+# `journalctl -u {n.service}`, fix, `systemctl reset-failed {n.service}`, start.
+StartLimitIntervalSec=900
+StartLimitBurst=10
 
 [Service]
 User={n.run_as or "root"}{chr(10) + "SupplementaryGroups=oy-svc" if s and s.services else ""}
@@ -864,6 +876,10 @@ Environment=YO_ADMIN_SOCKET={admin_socket(n)}
 UMask=0077
 Restart=always
 RestartSec=2
+# Each restart in a row waits longer, up to a minute (systemd 254 on; an older one ignores both and restarts every 2 s,
+# the start limit above still ends a loop).
+RestartSteps=5
+RestartMaxDelaySec=60
 # 78: Murmur refused this node for good (an older copy of its data dir, removed, a key whose disk is gone). Starting
 # again asks the mesh the same every two seconds; the operator has to act (journalctl says what).
 RestartPreventExitStatus=78

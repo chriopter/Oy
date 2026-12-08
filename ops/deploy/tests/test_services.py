@@ -224,6 +224,10 @@ def test_pins_are_root_s_and_the_rule_names_the_node_s_user(tmp_path, monkeypatc
     assert 'subject.user == "yo-dev"' in next(st for st in plan if st.title == "service units").script
     hub = tomllib.loads(config.hub_toml(s, dev))
     assert hub["service_checkout"] == "/opt/oy-services" and hub["service_state"] == "/var/lib/oy-dev/services"
+    # An existing node's hub.toml gets the same keys from `services push` itself, first (never by hand).
+    assert plan[0].title == steps.HUB_SERVICE_KEYS
+    assert {k: hub[k] for k in config.service_keys(dev)} == config.service_keys(dev)
+    assert " service_state=/var/lib/oy-dev/services " in plan[0].script
 
 
 def test_the_checkout_goes_as_its_commit_and_nothing_of_the_working_tree(tmp_path):
@@ -263,13 +267,16 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before(tmp_path, monkeyp
     (root / "opt").mkdir()
     (root / "opt" / "oy-services").mkdir()  # from before releases
     (root / "opt" / "oy-services" / "old.txt").write_text("old\n")
+    (etc / "hub.toml").write_text('listen = "127.0.0.1:8080"\n\n[killswitch]\nenabled = false\n')
 
     def deploy(head: str) -> None:
         s.services.head = head
         for step in steps.service_files(s, n):
             if step.title in ("service user", "service units"):
                 continue
-            script = step.script.replace("/opt/", f"{root}/opt/").replace("/etc/oy-services", str(etc))
+            script = step.script.replace("/opt/", f"{root}/opt/")
+            if step.title != steps.HUB_SERVICE_KEYS:  # its hub.toml is the node's etc, here already under root
+                script = script.replace("/etc/oy-services", str(etc))
             script = script.replace("-o root -g root ", "")
             script = script.replace("install -D -m 0644 -o root -g yo ", "install -D -m 0644 ")
             data = b"" if step.stdin is None else (step.stdin[1].encode() if step.stdin[0] == "text" else tar_of("ping/run"))
@@ -282,6 +289,9 @@ def test_a_release_switches_in_one_rename_keeps_the_one_before(tmp_path, monkeyp
     releases = sorted(p.name for p in (root / "opt" / "oy-services.d").iterdir() if not p.name.startswith("."))
     assert releases == ["b" * 40, "c" * 40], "the one before stays, also when the same is pushed again"
     assert tomllib.loads((etc / "services.toml").read_text())["commit"] == "c" * 40
+    hub = tomllib.loads((etc / "hub.toml").read_text())
+    assert hub["service_state"] == f"{root}/data/services" and hub["killswitch"] == {"enabled": False}, \
+        "the keys at the top level, written once, [killswitch] as it was"
 
 
 def tar_of(name: str) -> bytes:
@@ -325,8 +335,9 @@ def test_an_executor_is_pinned_by_version_and_sha256_and_the_pins_name_its_relea
 
     plan = steps.service_files(s, s.nodes[0])
     titles = [st.title for st in plan]
-    assert titles[0] == "services executor (checksum checked on the node)" and titles.index("service pins") > 0
-    step = plan[0]
+    assert titles[:2] == [steps.HUB_SERVICE_KEYS, "services executor (checksum checked on the node)"]
+    assert titles.index("service pins") > 1
+    step = plan[1]
     assert step.stdin == ("url", (e.source, FAKE_SHA))
     assert f'echo "{FAKE_SHA}  {e.installed}.new" | sha256sum -c --quiet -' in step.script
     assert subprocess.run(["bash", "-n", "-c", step.script]).returncode == 0
@@ -406,7 +417,9 @@ def test_services_push_dry_run_goes_node_by_node(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     first, second = out.index("services executor (checksum checked on the node) -- hub-1"), out.index("-- hub-6")
     assert first < second and out.count("# [node] service pins --") == 2
-    assert out.count("(downloaded here, sha256") == 2 and "hub.toml" not in out
+    # hub.toml only through its keys step, TOML-aware; never written whole by a push
+    assert out.count("(downloaded here, sha256") == 2 and out.count(f"# [node] {steps.HUB_SERVICE_KEYS} --") == 2
+    assert "hub.toml.new" not in out and "/hub.toml\n" not in out.replace('cfg=/etc/yo/hub.toml\n', '')
     plain, _ = setup_services(tmp_path / "plain", monkeypatch, "")
     with pytest.raises(SystemExit, match="no \\[services\\]"):
         cli.main(["--config", plain, "services", "push", "--plain", "--dry-run"])
