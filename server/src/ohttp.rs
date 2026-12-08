@@ -289,15 +289,24 @@ struct Inside;
 #[derive(Clone, Copy)]
 pub(crate) struct Arrived(pub(crate) std::time::Instant);
 
+/// What stays direct after the cutoff (spec 4.1, "Outside OHTTP"): all but OyIP's `/v1/` routes, admin, support, and
+/// services' web calls (`/v1/svc/NAME/hook/…`, spec 4.5): another server makes those, never an app, and has no OHTTP.
+fn stays_direct(path: &str) -> bool {
+    let hook = path
+        .strip_prefix("/v1/svc/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(name, rest)| !name.is_empty() && (rest == "hook" || rest.starts_with("hook/")));
+    !path.starts_with("/v1/") || path.starts_with("/v1/admin") || path.starts_with("/v1/help/") || hook
+}
+
 /// After the cutoff (`Config::direct_gone`): a direct OyIP request is answered `426`, as an app below the minimum,
-/// so an app before OHTTP learns it must update. Discovery, admin and support stay direct.
+/// so an app before OHTTP learns it must update. Discovery, admin, support and services' web calls stay direct.
 pub(crate) async fn direct_gone(
     axum::extract::State(hub): crate::request::Hubs,
     request: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let path = request.uri().path();
-    let stays = !path.starts_with("/v1/") || path.starts_with("/v1/admin") || path.starts_with("/v1/help/");
+    let stays = stays_direct(request.uri().path());
     if hub.config.direct_gone && !stays && request.extensions().get::<Inside>().is_none() {
         return crate::request::refused_before(&hub, request, outer(StatusCode::UPGRADE_REQUIRED)).await;
     }
@@ -983,6 +992,20 @@ mod tests {
         assert_eq!(keys.status(), StatusCode::OK);
         let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &[], std::time::SystemTime::now());
         assert_ne!(open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await.0, 426);
+        // A service's web call comes from another server (IFTTT), which has no OHTTP: it stays direct (spec 4.1,
+        // "Outside OHTTP"). Only the hook: the service's other paths, or a hook without a name, are OyIP's.
+        for (path, stays) in [
+            ("/v1/svc/ifttt/hook/ifttt/v1/status", true),
+            ("/v1/svc/ifttt/hook", true),
+            ("/v1/svc/ifttt/hookx", false),
+            ("/v1/svc/ifttt/other", false),
+            ("/v1/svc//hook/x", false),
+        ] {
+            assert_eq!(stays_direct(path), stays, "{path}");
+        }
+        let mut hook = Request::get("/v1/svc/ifttt/hook/ifttt/v1/status").body(Body::empty()).unwrap();
+        hook.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+        assert_ne!(hub.router().oneshot(hook).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
     }
 
     #[tokio::test]
