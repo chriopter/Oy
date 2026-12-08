@@ -291,15 +291,19 @@ def detail_db(hub: str):
     return sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True, timeout=5), os.stat(path).st_mtime_ns
 
 
-def people(hub: str, offset: int = 0, sort: str = "created", desc: bool = True, q: str = "") -> dict:
-    """A page of the environment's users (PEOPLE_PAGE), sorted and searched here: by name (or id) containing `q`."""
+def people(hub: str, offset: int = 0, sort: str = "created", desc: bool = True, q: str = "", only: str = "") -> dict:
+    """A page of the environment's users (PEOPLE_PAGE), sorted and searched here: by name (or id) containing `q`;
+    `only` "stale": the stale ones alone (users.py is_stale; none in a detail database from before)."""
     db, at = detail_db(hub)
     try:
         cols = [r[1] for r in db.execute("PRAGMA table_info(users)")]
-        where, args = "", []
+        terms, args = [], []
         if q:
-            where, args = "WHERE name_key LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'", [
-                "%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"] * 2
+            terms.append("(name_key LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')")
+            args += ["%" + q.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"] * 2
+        if only == "stale":
+            terms.append("stale = 1" if "stale" in cols else "0")
+        where = "WHERE " + " AND ".join(terms) if terms else ""
         total = db.execute(f"SELECT count(*) FROM users {where}", args).fetchone()[0]
         order = f"{PEOPLE_SORTS.get(sort, 'created')} {'DESC' if desc else 'ASC'}, created DESC"
         rows = db.execute(f"SELECT * FROM users {where} ORDER BY {order} LIMIT ? OFFSET ?",
@@ -311,6 +315,7 @@ def people(hub: str, offset: int = 0, sort: str = "created", desc: bool = True, 
             for k in ("door_kinds", "device_list"):
                 u[k] = json.loads(u[k]) if u.get(k) else None
             u["secured"] = bool(u.get("secured"))
+            u["stale"] = bool(u.get("stale"))
             # Push: "token", "connection" or "off" (a detail database from before: 1 or 0).
             if not isinstance(u.get("push"), str):
                 u["push"] = "token" if u.get("push") else "off"
@@ -1292,7 +1297,8 @@ class Admin(BaseHTTPRequestHandler):
             try:
                 if path == "/people.json":
                     data = people(hub, int(query.get("offset", ["0"])[0]), query.get("sort", ["created"])[0],
-                                  query.get("dir", ["desc"])[0] != "asc", query.get("q", [""])[0][:64])
+                                  query.get("dir", ["desc"])[0] != "asc", query.get("q", [""])[0][:64],
+                                  query.get("only", [""])[0][:16])
                 elif path == "/diag.json":
                     data = diag_payloads(hub, [i[:64] for i in query.get("ids", [""])[0].split(",") if i][:200])
                 else:
