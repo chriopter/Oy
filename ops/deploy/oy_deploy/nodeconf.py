@@ -9,8 +9,9 @@ Only oy-deploy's own unit (config.unit), exactly; anything else is refused, to b
 emulated here). EXEC is the one ExecStart line oy-deploy writes (`ExecStart=BIN --config ETC/hub.toml`); the unit as
 systemd has it (`systemctl cat`, its drop-ins too) must hold exactly that one ExecStart line, no WorkingDirectory,
 LoadCredential lines only as oy-deploy writes them (NAME:ETC/NAME), and an Environment (`systemctl show`) of plain
-NAME=value entries. Its environment files are read by systemd itself (a transient `systemd-run … env -0`; what they
-add to a bare transient unit's environment wins over the unit's own, as at the start). A loaded credential
+NAME=value entries. The process environment is systemd's own: a transient `systemd-run … env -0` with the unit's
+Environment entries and environment files, put together by systemd (its precedence, the manager's defaults). What the
+check prints has every value but the unit's own entries and the credential paths cut out. A loaded credential
 (/run/credentials/UNIT/NAME) is read from its ETC/NAME. ETC/hub.toml is the file. No unit at all (systemd says
 not-found): ETC/hub.toml, nothing else; a unit that does not read: refused. Secrets only in the check's environment,
 never on a command line or in what is printed.
@@ -60,36 +61,31 @@ def show(service: str) -> dict:
     return out
 
 
-def systemd_env(props: list[str]) -> dict:
-    """The environment of a bare transient unit with `props` (`-p EnvironmentFile=…`), as systemd makes it."""
-    try:
-        run = subprocess.run(["systemd-run", "--wait", "--pipe", "--quiet", "--collect", *props, "/usr/bin/env", "-0"],
-                             capture_output=True, timeout=60)
-    except (OSError, subprocess.SubprocessError) as e:
-        raise Refused(f"the unit's environment files: {e}")
-    if run.returncode != 0:
-        raise Refused(f"the unit's environment files do not read (systemd-run exit {run.returncode})")
-    return dict(item.split("=", 1) for item in run.stdout.decode().split("\0") if "=" in item)
-
-
-def env_files(specs: list[str]) -> dict:
-    """What the environment files set, read by systemd (its grammar, `-` optional): a transient unit's environment
-    with them, less that of one without. `specs`: `systemctl show`'s "PATH (ignore_errors=yes|no)"."""
-    if not specs:
-        return {}
-    props = []
+def service_env(items: list[str], specs: list[str]) -> dict:
+    """The environment systemd gives the unit's process: a transient unit with the unit's Environment entries (plain
+    paths and switches, no secret: `items`) and its environment files (`specs`: `systemctl show`'s "PATH
+    (ignore_errors=yes|no)"), all put together by systemd itself (its file grammar, its precedence, the manager's
+    defaults)."""
+    props = [arg for item in items for arg in ("-p", f"Environment={item}")]
     for spec in specs:
         m = re.fullmatch(r"(/\S+) \(ignore_errors=(yes|no)\)", spec)
         if not m:
             raise Refused("EnvironmentFiles not as oy-deploy writes them")
         props += ["-p", f"EnvironmentFile={'-' if m[2] == 'yes' else ''}{m[1]}"]
-    bare, files = systemd_env([]), systemd_env(props)
-    return {k: v for k, v in files.items() if bare.get(k) != v}
+    try:
+        run = subprocess.run(["systemd-run", "--wait", "--pipe", "--quiet", "--collect", *props, "/usr/bin/env", "-0"],
+                             capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise Refused(f"the unit's environment: {e}")
+    if run.returncode != 0:
+        raise Refused(f"the unit's environment does not read (systemd-run exit {run.returncode})")
+    return dict(item.split("=", 1) for item in run.stdout.decode().split("\0") if "=" in item)
 
 
 def started(service: str, exec_line: str, with_env: bool = True, props: dict | None = None,
-            text: str | None = None) -> tuple[str, dict]:
-    """The file the unit starts the hub with, and its environment (credentials read from their source)."""
+            text: str | None = None) -> tuple[str, dict, set]:
+    """The file the unit starts the hub with, its environment (credentials read from their source), and the values of
+    it that may be printed (the unit's own entries and the credential paths; any other may be a secret)."""
     m = re.fullmatch(r"ExecStart=/\S+ --config (/\S+)/hub\.toml", exec_line)
     if not m:
         raise Refused(f"not oy-deploy's ExecStart: {exec_line}")
@@ -97,7 +93,7 @@ def started(service: str, exec_line: str, with_env: bool = True, props: dict | N
     path = f"{etc}/hub.toml"
     p = show(service) if props is None else props
     if p.get("LoadState") == "not-found":
-        return path, {}
+        return path, {}, set()
     if p.get("LoadState") != "loaded":
         raise Refused(f"unit {service}: LoadState={p.get('LoadState')}")
     lines = [line.strip() for line in (systemctl("cat", service) if text is None else text).splitlines()]
@@ -114,30 +110,40 @@ def started(service: str, exec_line: str, with_env: bool = True, props: dict | N
                 raise Refused(f"unit {service}: a LoadCredential not as oy-deploy writes it (NAME:{etc}/NAME){hand}")
             creds.add(name)
     if not with_env:
-        return path, {}
+        return path, {}, set()
     items = p.get("Environment", "").split()
     if not all(PLAIN.fullmatch(item) for item in items):
         raise Refused(f"unit {service}: an Environment entry not plain NAME=value{hand}")
-    env = {**dict(item.split("=", 1) for item in items), **env_files(p["EnvironmentFiles"])}
+    env = service_env(items, p["EnvironmentFiles"])
     loaded = f"/run/credentials/{service if service.endswith('.service') else service + '.service'}/"
 
     def source(value: str) -> str:
         name = value[len(loaded):] if value.startswith(loaded) else None
         return f"{etc}/{name}" if name in creds else value  # not loaded: as the start finds it (not there)
-    return path, {k: source(v) for k, v in env.items()}
+    env = {k: source(v) for k, v in env.items()}
+    printable = {item.split("=", 1)[1] for item in items} | {f"{etc}/{name}" for name in creds}
+    return path, env, printable
+
+
+def redacted(text: str, env: dict, printable: set) -> str:
+    """`text` with every value of `env` that may be a secret (any but `printable`) cut out: oy quotes a value it
+    refuses, and this goes to the operator's terminal and logs."""
+    for value in sorted({v for v in env.values() if v not in printable and len(v) >= 4}, key=len, reverse=True):
+        text = text.replace(value, "[redacted]")
+    return text
 
 
 def check(new: str, service: str, exec_line: str) -> int:
     """NEW's `oy check-config` with the unit's file and environment: 0 ok (or NEW is an oy before check-config),
     1 refused (also when the unit is not oy-deploy's or does not read)."""
     try:
-        path, env = started(service, exec_line)
+        path, env, printable = started(service, exec_line)
         run = subprocess.run([new, "check-config", "--config", path], capture_output=True, text=True, cwd="/",
                              env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", **env}, timeout=120)
     except (Refused, OSError, subprocess.SubprocessError) as e:
         print(f"refused: config: {e}", file=sys.stderr)
         return 1
-    said = (run.stdout + run.stderr).strip()
+    said = redacted((run.stdout + run.stderr).strip(), env, printable)
     if run.returncode == 0:
         print(said)
         return 0
@@ -217,7 +223,7 @@ def main(argv: list[str]) -> int:
         return check(argv[1], argv[2], argv[3])
     if len(argv) >= 4 and argv[0] == "keys" and all("=" in a for a in argv[3:]):
         try:
-            path, _ = started(argv[1], argv[2], with_env=False)
+            path, _, _ = started(argv[1], argv[2], with_env=False)
         except Refused as e:
             print(f"refused: {e}", file=sys.stderr)
             return 1
