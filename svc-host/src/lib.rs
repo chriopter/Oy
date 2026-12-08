@@ -54,13 +54,23 @@ const RUNNER: &str = include_str!("runner.py");
 /// Whether the definition in `dir` (its `NAME.toml`, the folder's name) declares an address from outside.
 pub fn external(dir: &Path) -> bool {
     let Some(folder) = dir.file_name().and_then(|n| n.to_str()) else { return false };
-    let file = dir.join(format!("{folder}.toml"));
-    // A definition is small: one that is not, or not a file, is none.
-    match std::fs::metadata(&file) {
-        Ok(m) if m.is_file() && m.len() <= 64 * 1024 => {}
-        _ => return false,
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    // A file of its own (no link followed), checked and read through the one handle, 64 KiB at most.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        // Nor waits: a pipe there is no definition.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(format!("{folder}.toml")));
+    let Ok(file) = opened else { return false };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
     }
-    std::fs::read_to_string(file).is_ok_and(|text| gatekeeper::header::external(&text, folder))
+    let mut text = String::new();
+    match file.take(64 * 1024 + 1).read_to_string(&mut text) {
+        Ok(n) if n <= 64 * 1024 => gatekeeper::header::external(&text, folder),
+        _ => false,
+    }
 }
 
 /// `oy service-script FILE [SECONDS]`: the script's runner, Python started in its place (`exec`), its listening socket

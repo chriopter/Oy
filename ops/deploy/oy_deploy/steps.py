@@ -33,6 +33,7 @@ from .config import (
     App,
     Executor,
     Node,
+    Services,
     Settings,
     admin_socket,
     live_socket,
@@ -219,11 +220,11 @@ def nodeconf(n: Node, args: str) -> str:
 HUB_SERVICE_KEYS = "service keys in hub.toml (top level, TOML-aware)"
 
 
-def hub_service_keys(n: Node) -> Step:
+def hub_service_keys(n: Node, svc: Services | None = None) -> Step:
     """[services]' keys into the hub.toml the node's unit starts with, written by oy-deploy and never by hand
     (nodeconf.py keys: at the top, refused when one sits in a table or has another value). The running hub reads them
     at its next start; an update checks that start first (config_check)."""
-    pairs = " ".join(q(f"{k}={v}") for k, v in service_keys(n).items())
+    pairs = " ".join(q(f"{k}={v}") for k, v in service_keys(n, svc).items())
     return Step("node", HUB_SERVICE_KEYS, n,
                 nodeconf(n, f"keys {q(n.service)} {q(exec_start(n))} {pairs}"))
 
@@ -239,7 +240,7 @@ def service_files(s: Settings, n: Node) -> list[Step]:
     dest, releases = SERVICE_CHECKOUT, SERVICE_CHECKOUT + ".d"
     release = f"{releases}/{svc.head}"
     group = n.run_as or "yo"
-    out = [hub_service_keys(n)]
+    out = [hub_service_keys(n, svc)]
     out += executor_files(svc.executor, n) if svc.executor else []
     out += [
         Step("node", "services release", n,

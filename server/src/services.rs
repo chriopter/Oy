@@ -297,7 +297,9 @@ pub fn steers_a_program(name: &str) -> bool {
         "GIT_",
         "RUST",
     ];
-    const NAMES: [&str; 13] = [
+    const NAMES: [&str; 14] = [
+        // The service host's Python (`oy service-script`): only a pin's own `env` names it.
+        "OY_SVC_PYTHON",
         "PATH",
         "HOME",
         "ENV",
@@ -1286,6 +1288,18 @@ pub fn runner_unit(place: &UnitPlace) -> Result<(String, String), String> {
     Ok((format!("{}.service", place.runner()), lines.join("\n") + "\n"))
 }
 
+/// This program's path as it was started (the unit's absolute `ExecStart`), else as the kernel says, without the
+/// ` (deleted)` it says once an update replaced the file: what `{oy}` names is the file at that path now.
+pub fn own_program() -> Option<PathBuf> {
+    let started = std::env::args_os().next().map(PathBuf::from).filter(|p| p.is_absolute());
+    let exe = || {
+        let exe = std::env::current_exe().ok()?;
+        let text = exe.to_str()?;
+        Some(PathBuf::from(text.strip_suffix(" (deleted)").unwrap_or(text)))
+    };
+    started.or_else(exe)
+}
+
 /// A pin's program that is Oy itself (spec 4.5): every service as `{oy} service-host` and `{oy} service-script`.
 pub const OY_PROGRAM: &str = "{oy}";
 
@@ -1318,7 +1332,7 @@ pub fn plan_processes(
         // `{oy}`: this Oy's own program (`oy service-host`, `oy service-script`): no program of a release beside it.
         if program == OY_PROGRAM {
             let oy = match place.oy.as_os_str().is_empty() {
-                true => std::env::current_exe().map_err(|e| format!("{OY_PROGRAM}: {e}"))?,
+                true => own_program().ok_or_else(|| format!("{OY_PROGRAM}: this program's path is not known"))?,
                 false => place.oy.clone(),
             };
             return oy.canonicalize().map_err(|e| format!("{OY_PROGRAM}: {e}"));
@@ -1747,6 +1761,9 @@ pub struct Services {
     hooks_open: std::sync::atomic::AtomicUsize,
     /// What the runner is to run (spec 4.5), shared with the instances, which take themselves out of it.
     plan: Arc<RunnerPlan>,
+    /// The services with an address from outside, as their pins and definitions say: read with the pins, never per
+    /// web call.
+    externals: Mutex<HashSet<String>>,
 }
 
 impl Services {
@@ -1755,7 +1772,25 @@ impl Services {
         let pins = Mutex::new(config.pins.clone());
         let runtime = config.runtime.clone().unwrap_or_else(|| config.state.clone().unwrap_or_default().join("run"));
         let plan = Arc::new(RunnerPlan { path: runtime.join("runner.plan"), services: Mutex::default() });
-        Some(Arc::new(Self { config, pins, tables, instances: Mutex::default(), hooks_open: Default::default(), plan }))
+        let services = Self {
+            config,
+            pins,
+            tables,
+            instances: Mutex::default(),
+            hooks_open: Default::default(),
+            plan,
+            externals: Mutex::default(),
+        };
+        services.read_externals();
+        Some(Arc::new(services))
+    }
+
+    /// Which pinned services declare an address from outside (`pin_external`), read again with the pins.
+    fn read_externals(&self) {
+        let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let checkout = self.config.checkout.as_deref();
+        let names = pins.iter().filter(|(_, pin)| pin_external(pin, checkout)).map(|(name, _)| name.clone()).collect();
+        *self.externals.lock().unwrap_or_else(PoisonError::into_inner) = names;
     }
 
     pub fn tables(&self) -> &Tables {
@@ -1847,7 +1882,7 @@ impl Services {
             checkout: self.config.checkout.clone().unwrap_or_default(),
             state: self.config.state.clone().unwrap_or_default(),
             runtime: self.runtime_root(),
-            oy: std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_default(),
+            oy: own_program().and_then(|p| p.canonicalize().ok()).unwrap_or_default(),
             pins: self.config.pin_dir.clone().unwrap_or_default(),
         }
     }
@@ -1918,6 +1953,7 @@ impl Services {
                 break;
             }
             self.reload_pins(&mut said);
+            self.read_externals();
             match self.tables.services() {
                 Ok(rows) => {
                     let mut listed = HashSet::new();
@@ -2309,8 +2345,7 @@ impl Services {
     /// Whether `name` has an address from outside (spec 4.5): its pin says so, or its definition in the checkout
     /// (`FOLDER/NAME.toml`, `external = true`). A service not pinned here has none.
     pub fn external(&self, name: &str) -> bool {
-        let pin = self.pins.lock().unwrap_or_else(PoisonError::into_inner).get(name).cloned();
-        pin.is_some_and(|pin| pin_external(&pin, self.config.checkout.as_deref()))
+        self.externals.lock().unwrap_or_else(PoisonError::into_inner).contains(name)
     }
 
     /// `/v1/svc/NAME/hook/…` on the hub: handed to this node's instance, its answer once its claim is done. A service
@@ -2854,7 +2889,13 @@ async fn post_instance(State(i): Inst, Json(body): Json<InstanceBody>) -> Respon
 fn pin_external(pin: &Pin, checkout: Option<&Path>) -> bool {
     match (&pin.folder, checkout) {
         _ if pin.external => true,
-        (Some(folder), Some(checkout)) if dir_ok(folder) => oy_svc_host::external(&checkout.join(folder)),
+        // Its folder, links resolved, inside the checkout, as `plan_processes` takes it.
+        (Some(folder), Some(checkout)) if dir_ok(folder) => {
+            match (checkout.canonicalize(), checkout.join(folder).canonicalize()) {
+                (Ok(root), Ok(dir)) => dir.starts_with(&root) && oy_svc_host::external(&dir),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -2870,17 +2911,15 @@ pub(crate) async fn hook_route(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(services) = hub.services.get().filter(|_| name_ok(&name)) else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    if !services.external(&name) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+    // The limit first, whatever the name: a `429` tells nothing of which services there are.
     let peer = peer.map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), |p| (p.0).0);
     let key = format!("svc-hook:{}", hub.ip(peer, &headers));
     if !hub.limiter.allow(key, HOOKS_PER_IP_MINUTE, Duration::from_secs(60)) {
         return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], "").into_response();
     }
+    let Some(services) = hub.services.get().filter(|_| name_ok(&name)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
     services.hook(&name, &method, &uri, &headers, body).await
 }
 
@@ -2893,13 +2932,22 @@ pub(crate) async fn api_host(
     next: axum::middleware::Next,
 ) -> Response {
     let Some(host) = hub.config.services.api_host.as_deref() else { return next.run(request).await };
+    // More than one `Host`: none is believed.
+    if request.headers().get_all(axum::http::header::HOST).iter().nth(1).is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // The request's own authority first (an absolute URI, HTTP/2's `:authority`), else its `Host`; without a port,
+    // without a final dot.
     let asked = request
-        .headers()
-        .get(axum::http::header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .or_else(|| request.uri().host())
-        .map(|h| h.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(h, |(h, _)| h));
-    if !asked.is_some_and(|h| h.eq_ignore_ascii_case(host)) {
+        .uri()
+        .host()
+        .map(str::to_owned)
+        .or_else(|| request.headers().get(axum::http::header::HOST).and_then(|h| h.to_str().ok()).map(str::to_owned))
+        .map(|h| {
+            let h = h.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(&*h, |(h, _)| h);
+            h.trim_end_matches('.').to_owned()
+        });
+    if !asked.is_some_and(|h| h.eq_ignore_ascii_case(host.trim_end_matches('.'))) {
         return next.run(request).await;
     }
     match api_path(request.uri()) {
@@ -2991,6 +3039,10 @@ mod tests {
         assert_eq!(status(ask("API.example.org", "/ifttt/connect")).await, StatusCode::NOT_FOUND);
         // Another host is the hub as it was.
         assert_eq!(status(ask("hub.example.org", "/")).await, StatusCode::OK);
+        // A final dot, or the host in the request's own URI (absolute form; HTTP/2's authority), is that host.
+        assert_eq!(status(ask("api.example.org.", "/")).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(ask("hub.example.org", "http://api.example.org/v1/hub-key")).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(ask("api.example.org", "http://hub.example.org/")).await, StatusCode::OK);
     }
 
     #[test]
@@ -3011,6 +3063,18 @@ mod tests {
         assert!(!pin_external(&pin(Some("hooked"), false), None), "no checkout");
         assert!(!pin_external(&pin(Some("wrong"), false), at), "a definition that does not read");
         assert!(!pin_external(&pin(Some("gone"), false), at));
+        // A definition that is a link (to one that says so) is none; nor a folder that links out of the checkout.
+        std::fs::create_dir(dir.path().join("linked")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("hooked/hooked.toml"), dir.path().join("linked/linked.toml"))
+            .unwrap();
+        assert!(!pin_external(&pin(Some("linked"), false), at));
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("out")).unwrap();
+        std::fs::write(outside.path().join("out/out.toml"), format!("names = [\"OUT\"]\n{base}external = true\n"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("out"), dir.path().join("out")).unwrap();
+        assert!(oy_svc_host::external(&outside.path().join("out")), "it says so where it is");
+        assert!(!pin_external(&pin(Some("out"), false), at), "but not inside the checkout");
         assert!(!pin_external(&pin(Some("../hooked"), false), at));
         assert!(pin_external(&pin(None, true), at), "a pin of the configuration");
         assert!(!pin_external(&pin(None, false), at));

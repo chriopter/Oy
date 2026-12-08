@@ -160,6 +160,8 @@ class Services:
     processes: dict[str, dict]
     head: str = ""
     executor: Executor | None = None
+    # The services' API host (hub.toml's service_api_host, Oy spec 4.5): /NAME/… there is service NAME's web call.
+    api_host: str = ""
 
     def check(self) -> None:
         checkout = Path(self.checkout).expanduser()
@@ -175,6 +177,8 @@ class Services:
             path = (checkout / folder).resolve()
             if not path.is_dir() or not path.is_relative_to(checkout.resolve()):
                 raise SystemExit(f"oy-deploy: [services] {name}: no folder {folder} in the checkout (links resolved)")
+        if self.api_host and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", self.api_host):
+            raise SystemExit(f"oy-deploy: [services] api_host {self.api_host!r}: a host name, lower case")
         if "main" not in self.processes:
             raise SystemExit("oy-deploy: [services.process.*]: one of them main")
         for proc, body in self.processes.items():
@@ -218,7 +222,7 @@ class Services:
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "app", "services", "process", "executor"}
+    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
@@ -234,7 +238,11 @@ def parse_services(raw: object) -> Services:
     if not isinstance(processes, dict):
         raise SystemExit("oy-deploy: [services.process.*]: how every service starts, one of them main")
     executor = parse_executor(raw["executor"]) if "executor" in raw else None
-    svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor)
+    api_host = raw.get("api_host", "")
+    if not isinstance(api_host, str):
+        raise SystemExit("oy-deploy: [services] api_host: a host name")
+    svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor,
+                   api_host=api_host)
     svc.check()
     return svc
 
@@ -696,7 +704,7 @@ def tables_text(s: Settings) -> str:
     return "\n".join(out) + "\n"
 
 
-def service_keys(n: Node) -> dict[str, str]:
+def service_keys(n: Node, svc: "Services | None" = None) -> dict[str, str]:
     """hub.toml's top-level keys for [services]: written with a new node's hub.toml, and into an existing one by
     `services push` (steps.service_keys, TOML-aware: never by hand)."""
     return {"service_checkout": SERVICE_CHECKOUT,
@@ -704,7 +712,8 @@ def service_keys(n: Node) -> dict[str, str]:
             # Each process a transient unit of the system manager, with the full sandbox (Oy spec 4.5).
             "service_sandbox": "system",
             "service_runtime": f"/run/{n.service}/services",
-            "service_pins": SERVICE_PINS}
+            "service_pins": SERVICE_PINS,
+            **({"service_api_host": svc.api_host} if svc and svc.api_host else {})}
 
 
 def hub_toml(s: Settings, n: Node) -> str:
@@ -712,7 +721,7 @@ def hub_toml(s: Settings, n: Node) -> str:
     paths when [services] is set."""
     out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}"]
     if s.services:
-        out += [f"{k} = {toml_value(v)}" for k, v in service_keys(n).items()]
+        out += [f"{k} = {toml_value(v)}" for k, v in service_keys(n, s.services).items()]
     out += ["", "[limits]"]
     out += [f"{k} = {toml_value(v)}" for k, v in s.limits.items()]
     for module, on in s.modules.items():
