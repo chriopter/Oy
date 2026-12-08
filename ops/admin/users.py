@@ -125,7 +125,10 @@ def push_share(users, bot_ids, bots, now) -> dict:
         if not_a_person(u, bot_ids, bots):
             left_out += 1
             continue
-        platform = str(u.get("app") or "").split("/")[0] or "unknown"
+        # The platform of a device of the person's own (a person also on YoGPT or the CLI: their phone's), else the
+        # account's build's.
+        own = [p for d in u.get("device_list") or [] if (p := str(d.get("app") or "").split("/")[0]) and p not in set(bots) | {"cli"}]
+        platform = (own[0] if own else str(u.get("app") or "").split("/")[0]) or "unknown"
         row = out.setdefault(platform, {"token": 0, "connection": 0, "off": 0})
         row[u["push"]] += 1
     return {"platforms": out, "bots": left_out, "days": PUSH_SHARE_MS // DAY_MS}

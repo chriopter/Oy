@@ -60,6 +60,9 @@ class StateTests(unittest.TestCase):
         self.assertEqual(out["platforms"], {"ios": {"token": 1, "connection": 0, "off": 1},
                                             "android": {"token": 1, "connection": 2, "off": 0}})
         self.assertEqual((out["bots"], out["days"]), (3, 30))
+        # A person also on a bot app (YoGPT) counts under their phone's platform, not the bot app's.
+        mixed = users.push_share([u(11, "yogpt/1", "token", apps=["ios/1", "yogpt/1"])], set(), ["yogpt", "cli"], now)
+        self.assertEqual(mixed["platforms"], {"ios": {"token": 1, "connection": 0, "off": 0}})
         # The CLI is left out even where bot_apps does not name it.
         bare = users.push_share([u(6, "cli/1", "off"), u(1, "ios/1", "token")], set(), [], now)
         self.assertEqual((bare["platforms"], bare["bots"]), ({"ios": {"token": 1, "connection": 0, "off": 0}}, 1))
