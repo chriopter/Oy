@@ -87,7 +87,7 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     out = dry(tmp_path, capsys, "update", "hub-6", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
-                      steps.SAME_WIRE, "swap binary (the one before kept as .prev)",
+                      steps.SAME_WIRE, steps.CONFIG_CHECK, "swap binary (the one before kept as .prev)",
                       "hand leadership over (if it leads)", "restart", "wait healthy", "catch up"]
     assert "-- hub-1" not in out, "only the node named"
     assert " leave" not in out, "never oy leave: it is final"
@@ -131,6 +131,31 @@ def test_an_update_keeps_the_murmur_wire_version(tmp_path, old, new, allowed):
     assert nxt.exists() == allowed
     if not allowed:
         assert "update every node at once" in run.stderr
+
+
+@pytest.mark.parametrize("answer, code, allowed, said", [
+    ("ok: /etc/oy/hub.toml (apps: yo; services: none), /etc/oy/murmur.toml (node hub-1)", 0, True, "ok: "),
+    # 8 Dec: what v0.6.12 said at its start, 72 times
+    ("oy: hub.toml: TOML parse error at line 9\nunknown field `service_checkout`, expected `enabled`", 1, False,
+     "refused: config: oy: hub.toml: TOML parse error"),
+    # a binary before 0.6.13 (its usage for any other words; it never starts with them)
+    ("oy: usage: oy [--config oy.toml]", 1, True, "skipped: this oy has no check-config"),
+])
+def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, answer, code, allowed, said):
+    """The new binary reads the node's configuration before it is swapped in; refused, it is removed and the plan
+    stops there (the old binary runs on, nothing restarted)."""
+    n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), service="oy-test-nosuch")
+    new = tmp_path / "oy.new"
+    seen = tmp_path / "args"
+    new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nprintf '%s\\n' '{answer}' >&2\nexit {code}\n")
+    new.chmod(0o755)
+    run = subprocess.run(["bash", "-c", "set -eu\n" + steps.config_check(n, str(new))], capture_output=True, text=True)
+    assert (run.returncode == 0) == allowed, run.stderr
+    assert said in (run.stdout + run.stderr)
+    assert new.exists() == allowed
+    assert seen.read_text().split() == ["check-config", "--config", f"{tmp_path}/hub.toml"]
+    plan = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
+    assert plan.index(steps.CONFIG_CHECK) < plan.index("swap binary (the one before kept as .prev)") < plan.index("restart")
 
 
 def test_no_secret_on_any_command_line():
