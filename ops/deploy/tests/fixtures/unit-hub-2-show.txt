@@ -1,0 +1,5 @@
+Environment=YO_DB=/var/lib/oy-dev/oy-unused.sqlite YO_BLOB_DIR=/var/lib/oy-dev/blobs YO_LISTEN=REDACTED YO_TRUST_CLOUDFLARE=1 YO_HUB_KEY_FILE=/run/credentials/oy-dev.service/hub.key YO_SERVER_CERT_FILE=/run/credentials/oy-dev.service/server.cert YO_ZK_PARAMS_FILE=/run/credentials/oy-dev.service/zk.params YO_OHTTP_KEY_FILE=/run/credentials/oy-dev.service/ohttp.key YO_APNS_KEY_FILE=/run/credentials/oy-dev.service/apns.p8 YO_FCM_SERVICE_ACCOUNT_FILE=/run/credentials/oy-dev.service/fcm.json YO_OHTTP_PQ_KEY_FILE=/run/credentials/oy-dev.service/ohttp-pq.key YO_ADMIN_SOCKET_GID=979 YO_LIVE_SOCKET=/run/oy-dev/live.sock YO_ADMIN_SOCKET=/run/oy-dev/admin.sock
+EnvironmentFiles=/etc/oy-dev/oy.env (ignore_errors=no)
+EnvironmentFiles=/run/oy-deploy/join-dev.env (ignore_errors=yes)
+WorkingDirectory=
+LoadState=loaded

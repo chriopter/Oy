@@ -1,0 +1,60 @@
+# /etc/systemd/system/oy.service
+[Unit]
+Description=Oy, a Murmur node (oy-deploy)
+After=network-online.target tailscaled.service oy.socket
+Requires=oy.socket
+Wants=network-online.target
+
+[Service]
+User=yo
+ExecStart=/opt/yo/oy --config /etc/yo/hub.toml
+# The server's secrets and operator settings (YO_ADMIN_TOKEN, YO_BOT_ACCOUNTS, ...), root-only, optional.
+EnvironmentFile=-/etc/yo/oy.env
+EnvironmentFile=-/run/oy-deploy/join.env
+Environment=YO_DB=/var/lib/yo/yo-hub.sqlite YO_BLOB_DIR=/var/lib/yo/blobs
+Environment=YO_HUB_KEY_FILE=REDACTED YO_SERVER_CERT_FILE=REDACTED YO_ZK_PARAMS_FILE=REDACTED YO_OHTTP_KEY_FILE=REDACTED YO_APNS_KEY_FILE=REDACTED YO_FCM_SERVICE_ACCOUNT_FILE=REDACTED YO_ASSET_LINKS_FILE=REDACTED YO_OHTTP_PQ_KEY_FILE=REDACTED
+Environment=YO_TRUST_CLOUDFLARE=1
+LoadCredential=hub.key:/etc/yo/hub.key
+LoadCredential=server.cert:/etc/yo/server.cert
+LoadCredential=zk.params:/etc/yo/zk.params
+LoadCredential=ohttp.key:/etc/yo/ohttp.key
+LoadCredential=apns.p8:/etc/yo/apns.p8
+LoadCredential=fcm.json:/etc/yo/fcm.json
+LoadCredential=assetlinks.json:/etc/yo/assetlinks.json
+LoadCredential=ohttp-pq.key:/etc/yo/ohttp-pq.key
+StateDirectory=yo
+UMask=0077
+Restart=always
+RestartSec=2
+# 78: Murmur refused this node for good (an older copy of its data dir, removed, a key whose disk is gone). Starting
+# again asks the mesh the same every two seconds; the operator has to act (journalctl says what).
+RestartPreventExitStatus=78
+TimeoutStopSec=60
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target
+
+# /etc/systemd/system/oy.service.d/services.conf
+[Service]
+SupplementaryGroups=oy-svc
+
+# /etc/systemd/system/oy.service.d/sockets.conf
+[Service]
+RuntimeDirectory=oy
+RuntimeDirectoryMode=0711
+Environment=YO_LIVE_SOCKET=/run/oy/live.sock YO_ADMIN_SOCKET=/run/oy/admin.sock
