@@ -67,6 +67,18 @@ def test_one_of_its_name_holding_more_is_refused_not_dropped(tmp_path):
     assert not (tmp_path / "systemctl.log").exists() and sorted(p.name for p in d.iterdir()) == [config.RESTART_DROPIN]
 
 
+def test_one_of_its_name_with_only_the_owned_settings_in_any_layout_is_taken_over(tmp_path):
+    """Codex: spaced `KEY = VALUE`, `;` comments, indentation, CRLF are still only the owned settings: taken over."""
+    n = config.Node("hub-4", "eu", "root@192.0.2.40")
+    d = tmp_path / "systemd" / "oy.service.d"
+    d.mkdir(parents=True)
+    (d / config.RESTART_DROPIN).write_text("; by hand, 8 Dec\r\n[Unit]\r\n  StartLimitIntervalSec = 900\r\n"
+                                           "StartLimitBurst=10\r\n\r\n[Service] \r\n\tRestartSteps = 5\r\n# end\r\n")
+    run = run_step(tmp_path, n)
+    assert run.returncode == 0, run.stderr
+    assert (d / config.RESTART_DROPIN).read_text() == config.restart_dropin(n)
+
+
 def test_a_new_node_gets_it_too():
     from test_plan import TRUST  # the plan tests' network config
     s = config.parse({**TRUST, "node": [{"id": "hub-1", "zone": "eu", "ssh": "root@192.0.2.10"}]})

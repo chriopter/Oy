@@ -97,7 +97,10 @@ def put(path: str, mode: str = "0640", group: str = "yo") -> str:
 UNIT_SETTINGS = "unit settings oy-deploy owns (its drop-in)"
 
 
-OWNED = r"^[[:space:]]*($|#|\[Unit\]|\[Service\]|(StartLimitIntervalSec|StartLimitBurst|RestartSteps|RestartMaxDelaySec)=)"
+# A line systemd reads as one of the owned settings, a comment (# or ;), a section header or blank: anything else in a
+# drop-in of that name is refused (unit_settings).
+OWNED = (r"^[[:space:]]*($|[#;]|\[(Unit|Service)\][[:space:]]*$"
+         r"|(StartLimitIntervalSec|StartLimitBurst|RestartSteps|RestartMaxDelaySec)[[:space:]]*=)")
 
 
 def unit_settings(n: Node, new: str = "") -> Step:
