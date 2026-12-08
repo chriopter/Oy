@@ -121,6 +121,20 @@ CREATE TABLE IF NOT EXISTS account_ip_day (
     n INTEGER NOT NULL,
     PRIMARY KEY (app, day, bucket)
 ) WITHOUT ROWID;
+-- Short names per attested device (or refused challenge) and UTC day (db/short_names.rs, spec 2.2): a hash salted with
+-- the app and the day, never the key id; today's and yesterday's only.
+CREATE TABLE IF NOT EXISTS name_short_day (
+    app TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    key BLOB NOT NULL,
+    n INTEGER NOT NULL,
+    PRIMARY KEY (app, day, key)
+) WITHOUT ROWID;
+-- Push tokens the operator banned (db/short_names.rs): their SHA-256 only; a registration carrying one is refused.
+CREATE TABLE IF NOT EXISTS push_banned (
+    hash BLOB PRIMARY KEY,
+    created_at INTEGER NOT NULL
+) WITHOUT ROWID;
 -- Each node's apps ([apps.*] of its oy.toml) and their digest, written at its start and at every reload: a node that
 -- does not know an app another serves answers its requests "later", and `oy status` shows nodes that differ.
 -- The operator's checks (db/ops.rs, `oy report`): each check's last result per node (a node's backup and its off-site

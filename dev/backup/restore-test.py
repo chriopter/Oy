@@ -39,8 +39,8 @@ CORE_TABLES = ("account", "account_name", "grp", "account_device")
 # Keep in step with server/src/backup.rs NOT_RESTORED.
 NOT_RESTORED = frozenset({
     "attest_challenge", "device_link", "account_admit", "account_cleanup", "node_app", "node_feature",
-    "account_ip_day", "stat_mesh", "stat_mesh_day", "stat_mesh_minute", "stat_hist", "stat_hist_day",
-    "mesh_diag_backfill", "ops_report", "service_instance", "service_claim", "service_guard",
+    "account_ip_day", "name_short_day", "stat_mesh", "stat_mesh_day", "stat_mesh_minute", "stat_hist",
+    "stat_hist_day", "mesh_diag_backfill", "ops_report", "service_instance", "service_claim", "service_guard",
 })
 # Export merges device activity from local.db, and migrate rewrites home_node; inbox_node is per-mesh routing.
 DEVICE_SKIP_COLS = frozenset({"home_node", "inbox_node", "last_seen_at", "ohttp_at", "app", "version"})

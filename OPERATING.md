@@ -569,6 +569,16 @@ echo '{"signature":"…"}' | ssh root@NODE /opt/yo/oy admin PUT /v1/admin/diagno
 ssh root@NODE /opt/yo/oy admin DELETE /v1/admin/users/USER_ID_HEX
 ```
 
+Banned push tokens (spec 2.2): a new account carrying one gets `403`. The hub keeps only their SHA-256. Ban by an
+account (the tokens its devices have now; a squatter's newest account holds the token its next one takes) or by a hash;
+list and lift:
+
+```sh
+echo '[{"user":"USER_ID_HEX"}]' | ssh root@NODE /opt/yo/oy admin POST /v1/admin/push-banned -
+ssh root@NODE /opt/yo/oy admin GET /v1/admin/push-banned
+ssh root@NODE /opt/yo/oy admin DELETE /v1/admin/push-banned/SHA256_HEX
+```
+
 `YO_ADMIN_TOKEN` is still accepted while it is set (the hub says so at its start) and goes by configuration. Who used it,
 and what each does now:
 

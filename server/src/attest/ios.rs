@@ -24,6 +24,7 @@ fn cert(bytes: &[u8]) -> Result<X509Certificate<'_>, &'static str> {
     rest.is_empty().then_some(cert).ok_or("chain")
 }
 
+/// The attested key's id (SHA-256 of its public key, as the app's `keyId`) if the attestation holds.
 pub(super) fn verify(
     mut payload: &[u8],
     client_data_hash: &[u8],
@@ -31,7 +32,7 @@ pub(super) fn verify(
     development: bool,
     root: &[u8],
     now: u64,
-) -> Result<(), &'static str> {
+) -> Result<[u8; 32], &'static str> {
     let obj: Value = ciborium::de::from_reader_with_recursion_limit(&mut payload, 12).map_err(|_| "format")?;
     if !payload.is_empty() || field(&obj, "fmt")?.as_text() != Some("apple-appattest") {
         return Err("format");
@@ -94,18 +95,27 @@ pub(super) fn verify(
     if data[33..37] != [0; 4] {
         return Err("counter");
     }
+    let key_id = sha256(point);
     match &data[37..53] {
-        b"appattest\0\0\0\0\0\0\0" => Ok(()),
-        b"appattestdevelop" if development => Ok(()),
+        b"appattest\0\0\0\0\0\0\0" => Ok(key_id),
+        b"appattestdevelop" if development => Ok(key_id),
         b"appattestdevelop" => Err("development"),
         _ => Err("aaguid"),
     }
 }
 
+/// Attestations as a device makes them, under a private test CA (the hub's tests: no test has Apple's keys).
 #[cfg(test)]
-mod tests {
+pub(crate) mod testing {
     use super::*;
     use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
+
+    /// A root and an intermediate, as Apple's.
+    pub(crate) struct TestCa {
+        pub root: Vec<u8>,
+        intermediate: Vec<u8>,
+        issuer: Issuer<'static, KeyPair>,
+    }
 
     fn ca(name: &str) -> (CertificateParams, KeyPair) {
         let mut params = CertificateParams::default();
@@ -114,57 +124,93 @@ mod tests {
         (params, KeyPair::generate().unwrap())
     }
 
-    #[test]
-    fn attestation_chain_nonce_app_and_environment() {
+    pub(crate) fn test_ca() -> TestCa {
         let (params, key) = ca("root");
         let root = params.self_signed(&key).unwrap();
         let root_issuer = Issuer::new(params, key);
         let (params, key) = ca("intermediate");
         let intermediate = params.signed_by(&key, &root_issuer).unwrap();
-        let issuer = Issuer::new(params, key);
-        // The credential is a P-256 key, as the device's (rcgen's default is P-384 since 0.14.11).
-        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        TestCa {
+            root: root.der().to_vec(),
+            intermediate: intermediate.der().to_vec(),
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    /// A device's App Attest key: P-256, as the Secure Enclave's (rcgen's default is P-384 since 0.14.11).
+    pub(crate) fn device_key() -> KeyPair {
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap()
+    }
+
+    /// `key`'s attestation object for `app_id` over `challenge`, with `aaguid`.
+    pub(crate) fn attestation(
+        ca: &TestCa,
+        key: &KeyPair,
+        app_id: &str,
+        aaguid: &[u8; 16],
+        challenge: &[u8],
+    ) -> Vec<u8> {
+        let mut auth = sha256(app_id.as_bytes()).to_vec();
+        auth.extend([0x40, 0, 0, 0, 0]);
+        auth.extend(aaguid);
+        auth.extend([0, 32]);
+        auth.extend(sha256(key.public_key_raw()));
+        let nonce = sha256(&[auth.as_slice(), &sha256(challenge)].concat());
+        let mut ext = vec![0x30, 0x24, 0xa1, 0x22, 0x04, 0x20];
+        ext.extend(nonce);
+        let mut params = CertificateParams::default();
+        params.custom_extensions.push(CustomExtension::from_oid_content(&[1, 2, 840, 113635, 100, 8, 2], ext));
+        let leaf = params.signed_by(key, &ca.issuer).unwrap();
+        let stmt = Value::Map(vec![
+            (
+                "x5c".into(),
+                Value::Array(vec![Value::Bytes(leaf.der().to_vec()), Value::Bytes(ca.intermediate.clone())]),
+            ),
+            ("receipt".into(), Value::Bytes(vec![])),
+        ]);
+        let obj = Value::Map(vec![
+            ("fmt".into(), "apple-appattest".into()),
+            ("attStmt".into(), stmt),
+            ("authData".into(), Value::Bytes(auth)),
+        ]);
+        let mut payload = Vec::new();
+        ciborium::into_writer(&obj, &mut payload).unwrap();
+        payload
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attestation_chain_nonce_app_and_environment() {
+        let ca = testing::test_ca();
+        let key = testing::device_key();
         let ids = ["test.app".into()];
         let challenge = b"fresh challenge";
         let now = crate::now_ms();
+        let key_id: [u8; 32] = sha256(key.public_key_raw());
         // Development builds' AAGUID only where the app allows it (a dev hub); production's everywhere.
         for (aaguid, development, expected) in [
-            (b"appattest\0\0\0\0\0\0\0", false, Ok(())),
-            (b"appattest\0\0\0\0\0\0\0", true, Ok(())),
+            (b"appattest\0\0\0\0\0\0\0", false, Ok(key_id)),
+            (b"appattest\0\0\0\0\0\0\0", true, Ok(key_id)),
             (b"appattestdevelop", false, Err("development")),
-            (b"appattestdevelop", true, Ok(())),
+            (b"appattestdevelop", true, Ok(key_id)),
             (b"appattestfoobarr", true, Err("aaguid")),
         ] {
-            let mut auth = sha256(b"test.app").to_vec();
-            auth.extend([0x40, 0, 0, 0, 0]);
-            auth.extend(aaguid);
-            auth.extend([0, 32]);
-            auth.extend(sha256(key.public_key_raw()));
-            let nonce = sha256(&[auth.as_slice(), &sha256(challenge)].concat());
-            let mut ext = vec![0x30, 0x24, 0xa1, 0x22, 0x04, 0x20];
-            ext.extend(nonce);
-            let mut params = CertificateParams::default();
-            params.custom_extensions.push(CustomExtension::from_oid_content(&[1, 2, 840, 113635, 100, 8, 2], ext));
-            let leaf = params.signed_by(&key, &issuer).unwrap();
-            let stmt = Value::Map(vec![
-                (
-                    "x5c".into(),
-                    Value::Array(vec![Value::Bytes(leaf.der().to_vec()), Value::Bytes(intermediate.der().to_vec())]),
-                ),
-                ("receipt".into(), Value::Bytes(vec![])),
-            ]);
-            let obj = Value::Map(vec![
-                ("fmt".into(), "apple-appattest".into()),
-                ("attStmt".into(), stmt),
-                ("authData".into(), Value::Bytes(auth)),
-            ]);
-            let mut payload = Vec::new();
-            ciborium::into_writer(&obj, &mut payload).unwrap();
-            assert_eq!(verify(&payload, &sha256(challenge), &ids, development, root.der(), now), expected);
-            assert_eq!(verify(&payload, &sha256(b"other"), &ids, development, root.der(), now), Err("nonce"));
-            assert_eq!(verify(&payload, &sha256(challenge), &[], development, root.der(), now), Err("rp_id"));
+            let payload = testing::attestation(&ca, &key, "test.app", aaguid, challenge);
+            let root = ca.root.as_slice();
+            assert_eq!(verify(&payload, &sha256(challenge), &ids, development, root, now), expected);
+            assert_eq!(verify(&payload, &sha256(b"other"), &ids, development, root, now), Err("nonce"));
+            assert_eq!(verify(&payload, &sha256(challenge), &[], development, root, now), Err("rp_id"));
             assert_eq!(verify(&payload, &sha256(challenge), &ids, development, ROOT, now), Err("chain"));
         }
+        // Another key, another id: the id is the key's, not the app's or the challenge's.
+        let other =
+            testing::attestation(&ca, &testing::device_key(), "test.app", b"appattest\0\0\0\0\0\0\0", challenge);
+        let id = verify(&other, &sha256(challenge), &ids, false, &ca.root, now).unwrap();
+        assert_ne!(id, key_id);
     }
 
     /// Apple's own sample (developer documentation, "Validating apps that connect to your server"), at a time its
@@ -174,7 +220,7 @@ mod tests {
         let payload = include_bytes!("apple-sample.cbor");
         let hash = b"example_server_challenge";
         let ids = ["1234567890.com.example.myapp".to_string()];
-        assert_eq!(verify(payload, hash, &ids, false, ROOT, 1_776_772_800_000), Ok(()));
+        assert!(verify(payload, hash, &ids, false, ROOT, 1_776_772_800_000).is_ok());
         assert_eq!(verify(payload, &sha256(b"other"), &ids, false, ROOT, 1_776_772_800_000), Err("nonce"));
     }
 }

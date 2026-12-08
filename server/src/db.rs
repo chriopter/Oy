@@ -14,6 +14,8 @@ pub use link::LinkPut;
 #[path = "migrations/mod.rs"]
 pub(crate) mod migrations;
 mod schema;
+pub(crate) mod short_names;
+pub(crate) use short_names::{Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
 pub(crate) mod vault;
 use crate::murmur::{field, statement};
 

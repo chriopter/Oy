@@ -190,7 +190,7 @@ pub(crate) const SYNCED: [&str; 15] = [
 ];
 const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
 /// Oy's own synced tables, restored where present in the snapshot (foreign-key-safe order after `SYNCED`).
-pub(crate) const EXTRA_SYNCED: [&str; 16] = [
+pub(crate) const EXTRA_SYNCED: [&str; 17] = [
     "account_slot_gone",
     "grp_change",
     "account_vault",
@@ -207,10 +207,11 @@ pub(crate) const EXTRA_SYNCED: [&str; 16] = [
     "service_state",
     "service_state_floor",
     "service_timer",
+    "push_banned",
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 17] = [
+const NOT_RESTORED: [(&str, &str); 18] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
@@ -218,6 +219,7 @@ const NOT_RESTORED: [(&str, &str); 17] = [
     ("node_app", "each node writes its own at start"),
     ("node_feature", "each node writes its own at start and every hour, by its member id"),
     ("account_ip_day", "a day's counts per address bucket"),
+    ("name_short_day", "a day's short names per attested device"),
     ("stat_mesh", "per node of the old mesh"),
     ("stat_mesh_day", "per node of the old mesh"),
     ("stat_mesh_minute", "per node of the old mesh"),
