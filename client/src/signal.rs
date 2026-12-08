@@ -10,7 +10,8 @@ use libsignal_protocol::{
     ProtocolAddress, PublicKey, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
     SignedPreKeyStore, Timestamp,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -29,6 +30,9 @@ pub type Entries = BTreeMap<String, Vec<u8>>;
 pub struct Journaled {
     entries: Entries,
     undo: Vec<BTreeMap<String, Option<Vec<u8>>>>,
+    /// The keys changed (or put back by a rollback) since the last save took them (`Records::saved`): a save writes
+    /// those, not every record.
+    changed: RefCell<BTreeSet<String>>,
 }
 
 impl std::ops::Deref for Journaled {
@@ -40,12 +44,20 @@ impl std::ops::Deref for Journaled {
 
 impl From<Entries> for Journaled {
     fn from(entries: Entries) -> Self {
-        Journaled { entries, undo: Vec::new() }
+        Journaled { entries, undo: Vec::new(), changed: RefCell::default() }
     }
 }
 
 impl Journaled {
+    fn changed(&mut self, key: &str) {
+        let changed = self.changed.get_mut();
+        if !changed.contains(key) {
+            changed.insert(key.to_owned());
+        }
+    }
+
     fn note(&mut self, key: &str) {
+        self.changed(key);
         if let Some(undo) = self.undo.last_mut() {
             if !undo.contains_key(key) {
                 undo.insert(key.to_owned(), self.entries.get(key).cloned());
@@ -82,6 +94,7 @@ impl Journaled {
 
     fn rollback(&mut self) {
         for (key, old) in self.undo.pop().unwrap_or_default() {
+            self.changed(&key);
             let now = match old {
                 Some(old) => self.entries.insert(key, old),
                 None => self.entries.remove(&key),
@@ -134,6 +147,9 @@ pub struct Records {
     pub prekeys: OneTime,
     pub signed: Signed,
     pub kyber: Kyber,
+    /// Every record may differ from what the store holds (made, taken in, or a store not saved to yet): the next save
+    /// compares them all, not only those `changed`.
+    all_changed: Cell<bool>,
 }
 
 pub struct Sessions(Journaled);
@@ -185,11 +201,10 @@ fn session_key(address: &ProtocolAddress) -> String {
     format!("{}.{}", address.name(), u32::from(address.device_id()))
 }
 
-/// The entries under `prefix/`, without it.
-fn part(entries: &Entries, prefix: &str) -> Entries {
-    let prefix = format!("{prefix}/");
-    entries.iter().filter_map(|(k, v)| Some((k.strip_prefix(&prefix)?.to_owned(), v.clone()))).collect()
-}
+/// The parts of the entries, by the prefix of their names (`s/…`), in `Records::parts`' order.
+const PREFIXES: [&str; 5] = ["s", "i", "p", "sp", "k"];
+/// The Kyber replay list's entry.
+const SEEN: &str = "seen";
 
 fn wipe(entries: &mut Entries) {
     for value in entries.values_mut() {
@@ -199,47 +214,125 @@ fn wipe(entries: &mut Entries) {
 
 impl Records {
     pub fn new(entries: &Entries, account_secret: &[u8; 32], registration_id: u32) -> Result<Self> {
+        Self::from_entries(entries.clone(), account_secret, registration_id)
+    }
+
+    /// `new`, taking the entries over: a large state is not held twice while it opens.
+    pub fn from_entries(mut entries: Entries, account_secret: &[u8; 32], registration_id: u32) -> Result<Self> {
+        let pair = match crate::identity::account_pair(account_secret) {
+            Ok(pair) => pair,
+            Err(error) => {
+                wipe(&mut entries);
+                return Err(error);
+            }
+        };
+        let seen = entries
+            .remove(SEEN)
+            .map(|mut seen| {
+                let parsed = seen
+                    .chunks(37)
+                    .filter(|c| c.len() == 37)
+                    .map(|c| (u32::from_be_bytes([c[0], c[1], c[2], c[3]]), c[4..].to_vec()))
+                    .collect();
+                seen.zeroize();
+                parsed
+            })
+            .unwrap_or_default();
+        let mut parts: [Entries; 5] = Default::default();
+        for (name, mut value) in std::mem::take(&mut entries) {
+            let part =
+                name.split_once('/').and_then(|(prefix, key)| Some((PREFIXES.iter().position(|p| *p == prefix)?, key)));
+            match part {
+                Some((at, key)) => drop(parts[at].insert(key.to_owned(), value)),
+                None => value.zeroize(),
+            }
+        }
+        let [sessions, identities, prekeys, signed, kyber] = parts;
         Ok(Records {
-            sessions: Sessions(part(entries, "s").into()),
-            identities: Identities {
-                seen: part(entries, "i").into(),
-                pair: crate::identity::account_pair(account_secret)?,
-                registration_id,
-                trusted: None,
-            },
-            prekeys: OneTime(part(entries, "p").into()),
-            signed: Signed(part(entries, "sp").into()),
-            kyber: Kyber {
-                seen_before: Vec::new(),
-                keys: part(entries, "k").into(),
-                seen: entries
-                    .get("seen")
-                    .map(|seen| {
-                        seen.chunks(37)
-                            .filter(|c| c.len() == 37)
-                            .map(|c| (u32::from_be_bytes([c[0], c[1], c[2], c[3]]), c[4..].to_vec()))
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            },
+            sessions: Sessions(sessions.into()),
+            identities: Identities { seen: identities.into(), pair, registration_id, trusted: None },
+            prekeys: OneTime(prekeys.into()),
+            signed: Signed(signed.into()),
+            kyber: Kyber { seen_before: Vec::new(), keys: kyber.into(), seen },
+            all_changed: Cell::new(true),
         })
+    }
+
+    /// The parts with their prefixes, in `PREFIXES`' order.
+    fn parts(&self) -> [(&'static str, &Journaled); 5] {
+        let [s, i, p, sp, k] = PREFIXES;
+        [
+            (s, &self.sessions.0),
+            (i, &self.identities.seen),
+            (p, &self.prekeys.0),
+            (sp, &self.signed.0),
+            (k, &self.kyber.keys),
+        ]
     }
 
     /// The entries to seal.
     pub fn export(&self) -> Entries {
-        let mut out = Entries::new();
-        for (prefix, entries) in [
-            ("s", &*self.sessions.0),
-            ("i", &*self.identities.seen),
-            ("p", &*self.prekeys.0),
-            ("sp", &*self.signed.0),
-            ("k", &*self.kyber.keys),
-        ] {
-            out.extend(entries.iter().map(|(k, v)| (format!("{prefix}/{k}"), v.clone())));
-        }
-        let seen = self.kyber.seen.iter().flat_map(|(id, key)| id.to_be_bytes().into_iter().chain(key.iter().copied()));
-        out.insert("seen".into(), seen.collect());
+        let mut out: Entries = self.each().map(|(name, value)| (name, value.to_vec())).collect();
+        out.insert(SEEN.into(), self.replays());
         out
+    }
+
+    /// Every entry but the replay list, by its name in `export`, without copying it.
+    pub fn each(&self) -> impl Iterator<Item = (String, &[u8])> {
+        self.parts().into_iter().flat_map(|(prefix, journal)| {
+            journal.entries.iter().map(move |(key, value)| (format!("{prefix}/{key}"), value.as_slice()))
+        })
+    }
+
+    /// The entry named `name` in `export` (not the replay list).
+    pub fn get(&self, name: &str) -> Option<&[u8]> {
+        let (prefix, key) = name.split_once('/')?;
+        let (_, journal) = self.parts().into_iter().find(|(p, _)| *p == prefix)?;
+        journal.entries.get(key).map(Vec::as_slice)
+    }
+
+    /// The replay list's entry in `export`.
+    pub fn replays(&self) -> Vec<u8> {
+        let seen = self.kyber.seen.iter().flat_map(|(id, key)| id.to_be_bytes().into_iter().chain(key.iter().copied()));
+        seen.collect()
+    }
+
+    /// The names (as in `export`) of the entries changed, added or removed since the last save (`saved`), the replay
+    /// list aside; None: any may have, every one is compared.
+    pub fn changed(&self) -> Option<Vec<String>> {
+        if self.all_changed.get() {
+            return None;
+        }
+        let parts = self.parts();
+        let names = parts.iter().flat_map(|(prefix, journal)| {
+            journal.changed.borrow().iter().map(|key| format!("{prefix}/{key}")).collect::<Vec<_>>()
+        });
+        Some(names.collect())
+    }
+
+    /// A store has them all as they are now: the next save writes what changes from here.
+    pub fn saved(&self) {
+        self.all_changed.set(false);
+        for (_, journal) in self.parts() {
+            journal.changed.borrow_mut().clear();
+        }
+    }
+
+    /// The next save compares every entry (a store it never saved to).
+    pub fn all_changed(&self) {
+        self.all_changed.set(true);
+    }
+
+    /// An entry put or (`None`) removed by its name in `export`, as libsignal's stores do (tests).
+    #[cfg(test)]
+    pub(crate) fn set(&mut self, name: &str, value: Option<Vec<u8>>) {
+        let (prefix, key) = name.split_once('/').expect("a part's entry");
+        let at = PREFIXES.iter().position(|p| *p == prefix).expect("a known part");
+        let journal = self.journals().into_iter().nth(at).expect("one per prefix");
+        match value {
+            Some(value) => drop(journal.insert(key.to_owned(), value)),
+            None => drop(journal.remove(key)),
+        }
     }
 
     /// Starts an operation `rollback` can undo (`commit` ends it; they nest).
@@ -530,6 +623,43 @@ mod tests {
         kyber.keys.remove("kl/1");
         now(kyber.mark_kyber_pre_key_used(two, signed, &base)).unwrap();
         assert!(kyber.seen.iter().all(|(id, _)| *id == 2), "the gone prekey's markers went");
+    }
+
+    /// Taken over or copied, the records are the same; what changed after a save is named, also what a rollback put
+    /// back, and nothing once saved.
+    #[test]
+    fn records_name_what_changed_since_their_last_save() {
+        let entries = Entries::from([
+            ("s/a.1".into(), vec![1]),
+            ("sp/1".into(), vec![2]),
+            ("k/kl/1".into(), vec![3]),
+            ("i/a".into(), vec![4]),
+            ("seen".into(), vec![9; 37]),
+            ("unknown".into(), vec![5]),
+        ]);
+        let copied = Records::new(&entries, &[7; 32], 1).unwrap();
+        let mut records = Records::from_entries(entries.clone(), &[7; 32], 1).unwrap();
+        let mut expected = entries.clone();
+        expected.remove("unknown");
+        assert_eq!((copied.export(), records.export()), (expected.clone(), expected));
+        assert_eq!(records.get("k/kl/1"), Some(&[3][..]));
+        assert_eq!(records.get("s/a.2"), None);
+        assert_eq!(records.changed(), None, "taken in: all compared");
+        records.saved();
+        assert_eq!(records.changed(), Some(vec![]));
+        records.set("s/b.1", Some(vec![6]));
+        records.set("sp/1", None);
+        records.begin();
+        records.set("i/a", Some(vec![8]));
+        records.rollback();
+        let mut changed = records.changed().unwrap();
+        changed.sort();
+        assert_eq!(changed, ["i/a", "s/b.1", "sp/1"]);
+        assert_eq!(records.get("i/a"), Some(&[4][..]), "put back");
+        records.saved();
+        assert_eq!(records.changed(), Some(vec![]));
+        records.all_changed();
+        assert_eq!(records.changed(), None);
     }
 
     #[test]
