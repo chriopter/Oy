@@ -29,6 +29,20 @@ pub const CLOCK_MARGIN_MS: u64 = 2_000;
 pub const MESSAGE_AGE_MS: u64 = 10 * 60_000;
 /// Claim rows are deleted this long after their `until`.
 pub const CLAIM_KEPT_MS: u64 = 24 * 3_600_000;
+/// A removed state row (value none, its key and version kept) goes this long after its removal (spec 4.5): its key may
+/// name a user. `YO_TEST_SVC_GONE_MS` the tests' shorter, never set on a hub.
+fn state_gone_kept_ms() -> u64 {
+    static KEPT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| test_ms("YO_TEST_SVC_GONE_MS").unwrap_or(24 * 3_600_000))
+}
+/// How often a node sweeps old claims and removed state rows: hourly; `YO_TEST_SVC_SWEEP_MS` the tests' shorter.
+fn sweep_every() -> Duration {
+    static EVERY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| Duration::from_millis(test_ms("YO_TEST_SVC_SWEEP_MS").unwrap_or(3_600_000)))
+}
+fn test_ms(var: &str) -> Option<u64> {
+    std::env::var(var).ok().and_then(|ms| ms.parse().ok())
+}
 /// An origin node's instance counts as there while it was seen this recently (`service_instance.seen_at`).
 pub const ALIVE_MS: u64 = 30_000;
 /// How often a node notes its running instances (`seen_at`).
@@ -429,20 +443,45 @@ pub struct Tables {
     node: String,
 }
 
-/// The store, behind the hub (which owns it).
-pub struct StoreRef(Weak<Hub>);
+/// The store, behind the hub (which owns it); in unit tests a database of its own.
+pub enum StoreRef {
+    Hub(Weak<Hub>),
+    #[cfg(test)]
+    Db(Arc<crate::db::Db>),
+}
+
+/// The database behind a `StoreRef`, held while it is used.
+enum Held {
+    Hub(Arc<Hub>),
+    #[cfg(test)]
+    Db(Arc<crate::db::Db>),
+}
+
+impl Held {
+    fn store(&self) -> rusqlite::Result<&Store> {
+        let db = match self {
+            Held::Hub(hub) => &hub.db,
+            #[cfg(test)]
+            Held::Db(db) => db,
+        };
+        db.murm.as_ref().ok_or(rusqlite::Error::InvalidQuery)
+    }
+}
 
 impl StoreRef {
-    fn with<T>(&self, f: impl FnOnce(&Store) -> T) -> Option<T> {
-        let hub = self.0.upgrade()?;
-        hub.db.murm.as_ref().map(f)
+    fn hold(&self) -> rusqlite::Result<Held> {
+        match self {
+            StoreRef::Hub(hub) => hub.upgrade().map(Held::Hub).ok_or(rusqlite::Error::InvalidQuery),
+            #[cfg(test)]
+            StoreRef::Db(db) => Ok(Held::Db(db.clone())),
+        }
     }
 }
 
 impl Tables {
     pub fn new(hub: &Arc<Hub>) -> Option<Self> {
         let node = hub.db.murm.as_ref()?.node_id().to_owned();
-        Some(Self { store: Arc::new(StoreRef(Arc::downgrade(hub))), node })
+        Some(Self { store: Arc::new(StoreRef::Hub(Arc::downgrade(hub))), node })
     }
 
     pub fn node(&self) -> &str {
@@ -450,20 +489,18 @@ impl Tables {
     }
 
     fn read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-        let conn = self.store.with(|s| s.read()).ok_or(rusqlite::Error::InvalidQuery)??;
+        let conn = self.store.hold()?.store()?.read()?;
         f(&conn)
     }
 
     async fn batch(&self, statements: Vec<Statement>) -> rusqlite::Result<Vec<murmur::WriteResult>> {
-        let hub = self.store.0.upgrade().ok_or(rusqlite::Error::InvalidQuery)?;
-        let store = hub.db.murm.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
-        store.batch(statements).await
+        let held = self.store.hold()?;
+        held.store()?.batch(statements).await
     }
 
     async fn fresh(&self) -> rusqlite::Result<()> {
-        let hub = self.store.0.upgrade().ok_or(rusqlite::Error::InvalidQuery)?;
-        let store = hub.db.murm.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
-        store.fresh().await
+        let held = self.store.hold()?;
+        held.store()?.fresh().await
     }
 
     // -- services --
@@ -516,7 +553,14 @@ impl Tables {
     pub async fn remove(&self, name: &str, purge: bool) -> rusqlite::Result<bool> {
         let mut batch = vec![statement("DELETE FROM service WHERE name=?1", params![name])?];
         if purge {
-            for table in ["service_claim", "service_state", "service_timer", "service_secret", "service_instance"] {
+            for table in [
+                "service_claim",
+                "service_state",
+                "service_state_floor",
+                "service_timer",
+                "service_secret",
+                "service_instance",
+            ] {
                 batch.push(statement(&format!("DELETE FROM {table} WHERE service=?1"), params![name])?);
             }
         }
@@ -832,16 +876,24 @@ impl Tables {
 
     // -- state --
 
-    /// A state row: its value (none: absent) and version (0: never written).
+    /// A state row: its value (none: absent) and version; a key without a row has the service's floor (0 until a
+    /// removed row went, `sweep`).
     pub fn state(&self, service: &str, key: &str) -> rusqlite::Result<(Option<String>, i64)> {
         self.read(|c| {
-            c.query_row(
-                "SELECT value, version FROM service_state WHERE service=?1 AND key=?2",
-                params![service, key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map(|row| row.unwrap_or((None, 0)))
+            let row = c
+                .query_row(
+                    "SELECT value, version FROM service_state WHERE service=?1 AND key=?2",
+                    params![service, key],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match row {
+                Some(row) => Ok(row),
+                None => c
+                    .query_row("SELECT version FROM service_state_floor WHERE service=?1", [service], |r| r.get(0))
+                    .optional()
+                    .map(|floor| (None, floor.unwrap_or(0))),
+            }
         })
     }
 
@@ -932,15 +984,36 @@ impl Tables {
         self.read(|c| c.query_row("SELECT count(*) FROM service_timer WHERE service=?1", [service], |r| r.get(0)))
     }
 
-    /// Claims past `CLAIM_KEPT_MS` go.
-    pub async fn sweep(&self, now: u64) -> rusqlite::Result<u64> {
-        let sql = "DELETE FROM service_claim WHERE until<?1";
-        Ok({
-            let stmt = statement(sql, params![now.saturating_sub(CLAIM_KEPT_MS) as i64])?;
-            self.batch(vec![stmt]).await
-        }?[0]
-            .changes)
+    /// Claims past `CLAIM_KEPT_MS` go; so do state rows removed more than a day ago (`state_gone_kept_ms`), as one
+    /// write through the leader: every node drops them. Their highest version stays as the service's floor, the
+    /// version of a key without a row, so a writer that read one of them before is refused as before (it never
+    /// matches again). A removed row without a time (removed by a node of before) gets one now.
+    pub async fn sweep(&self, now: u64) -> rusqlite::Result<Swept> {
+        let gone_before = now.saturating_sub(state_gone_kept_ms()) as i64;
+        let batch = vec![
+            statement("DELETE FROM service_claim WHERE until<?1", params![now.saturating_sub(CLAIM_KEPT_MS) as i64])?,
+            statement(
+                "INSERT INTO service_state_floor(service, version)
+                 SELECT service, max(version) FROM service_state WHERE value IS NULL AND gone_at<?1 GROUP BY service
+                 ON CONFLICT(service) DO UPDATE SET version=max(version, excluded.version)",
+                params![gone_before],
+            )?,
+            statement("DELETE FROM service_state WHERE value IS NULL AND gone_at<?1", params![gone_before])?,
+            statement(
+                "UPDATE service_state SET gone_at=?1 WHERE value IS NULL AND gone_at IS NULL",
+                params![now as i64],
+            )?,
+        ];
+        let done = self.batch(batch).await?;
+        Ok(Swept { claims: done[0].changes, state: done[2].changes })
     }
+}
+
+/// What a sweep deleted: claims, removed state rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Swept {
+    pub claims: u64,
+    pub state: u64,
 }
 
 /// A statement that fails the whole write unless its query is true (`service_guard`'s check).
@@ -961,16 +1034,20 @@ fn state_writes(service: &str, changes: &[StateChange]) -> Result<Vec<Statement>
         if !keys.insert(change.key.as_str()) || change.version < 0 {
             return Err(Refused::Bad("each key once, a version from 0".into()));
         }
+        // A key without a row has the service's floor (`Tables::sweep`).
         out.push(guard(
-            "SELECT coalesce((SELECT version FROM service_state WHERE service=?1 AND key=?2), 0)=?3",
+            "SELECT coalesce((SELECT version FROM service_state WHERE service=?1 AND key=?2),
+                             (SELECT version FROM service_state_floor WHERE service=?1), 0)=?3",
             params![service, change.key, change.version],
         )?);
-        // A removed key keeps its row (value NULL) and its version: an old version never holds again.
+        // A removed key keeps its row (value NULL) and its version for a day: an old version never holds again.
+        let gone_at = change.value.is_none().then(|| now_ms() as i64);
         out.push(
             statement(
-                "INSERT INTO service_state(service, key, value, version) VALUES(?1, ?2, ?3, ?4)
-                 ON CONFLICT(service, key) DO UPDATE SET value=excluded.value, version=excluded.version",
-                params![service, change.key, change.value, change.version + 1],
+                "INSERT INTO service_state(service, key, value, version, gone_at) VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(service, key) DO UPDATE SET value=excluded.value, version=excluded.version,
+                     gone_at=excluded.gone_at",
+                params![service, change.key, change.value, change.version + 1, gone_at],
             )
             .map_err(|e| Refused::Bad(e.to_string()))?,
         );
@@ -1829,10 +1906,10 @@ impl Services {
                     }
                 }
             }
-            if swept.elapsed() >= Duration::from_secs(3600) {
+            if swept.elapsed() >= sweep_every() {
                 swept = Instant::now();
                 if let Err(error) = self.tables.sweep(now_ms()).await {
-                    eprintln!("oy: services: sweeping old claims: {error}");
+                    eprintln!("oy: services: sweeping old claims and removed state: {error}");
                 }
             }
             tokio::select! {
@@ -2708,6 +2785,88 @@ mod tests {
         assert!(program_ok("yo/ping/run") && !program_ok("/bin/sh") && !program_ok("../x") && !program_ok("a/../b"));
         assert!(secret_name_ok("OPENAI_API_KEY") && !secret_name_ok("OY_SVC_NAME") && !secret_name_ok("lower"));
         assert!(claim_id_ok(&"0a".repeat(16)) && !claim_id_ok(&"0A".repeat(16)) && !claim_id_ok("00"));
+    }
+
+    /// A removed state row keeps its key and version for a day, then goes through the leader; the service's floor keeps
+    /// its version, so a writer holding that or any older version is refused as before, the row's own or another
+    /// absent key's. A row a node of before removed (no time) gets one and goes a day later.
+    #[test]
+    fn a_removed_state_row_goes_after_a_day_and_an_old_version_never_holds_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::db::Db::test_mesh(dir.path()));
+        let tables = Tables { store: Arc::new(StoreRef::Db(db.clone())), node: "hub-0".into() };
+        let store = db.murm.as_ref().unwrap();
+        let put = |key: &str, value: Option<&str>, version: i64| {
+            let change = StateChange { key: key.into(), value: value.map(Into::into), version };
+            store.wait(tables.put_state("bot", &change))
+        };
+        let row = |key: &str| -> Option<(Option<String>, i64, Option<i64>)> {
+            tables
+                .read(|c| {
+                    c.query_row(
+                        "SELECT value, version, gone_at FROM service_state WHERE service='bot' AND key=?1",
+                        [key],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                })
+                .unwrap()
+        };
+        let moved = |result: Result<i64, Refused>| match result {
+            Err(Refused::Moved { version, .. }) => version,
+            other => panic!("not refused as moved: {other:?}"),
+        };
+        assert_eq!(put("kept:alice", Some("[1]"), 0).unwrap(), 1);
+        assert_eq!(put("kept:alice", Some("[1,2]"), 1).unwrap(), 2);
+        assert_eq!(put("other", Some("x"), 0).unwrap(), 1);
+        assert_eq!(put("kept:alice", None, 2).unwrap(), 3);
+        let (value, version, gone_at) = row("kept:alice").unwrap();
+        assert_eq!((value, version), (None, 3), "a tombstone: its key and version");
+        let removed = gone_at.expect("its time") as u64;
+        assert!(removed.abs_diff(now_ms()) < 60_000);
+
+        // Within the day: the row stays.
+        let swept = store.wait(tables.sweep(removed + 3_600_000)).unwrap();
+        assert_eq!(swept.state, 0);
+        assert_eq!(tables.state("bot", "kept:alice").unwrap(), (None, 3));
+
+        // A day later: gone, its version the floor.
+        let day = removed + 24 * 3_600_000 + 1;
+        assert_eq!(store.wait(tables.sweep(day)).unwrap().state, 1);
+        assert!(row("kept:alice").is_none(), "no key left");
+        assert_eq!(tables.state("bot", "kept:alice").unwrap(), (None, 3));
+        assert_eq!(tables.state("bot", "never").unwrap(), (None, 3), "every absent key has the floor");
+        assert_eq!(tables.state("bot", "other").unwrap(), (Some("x".into()), 1), "a row with a value stays");
+        assert_eq!(tables.state("elsewhere", "x").unwrap(), (None, 0), "another service's floor is its own");
+
+        // A stale writer: any version it read before is refused, also 0 (read before the key was there).
+        for stale in [0, 1, 2] {
+            assert_eq!(moved(put("kept:alice", Some("[9]"), stale)), 3, "version {stale}");
+        }
+        assert_eq!(moved(put("never", Some("y"), 0)), 3);
+        assert!(row("kept:alice").is_none(), "nothing written back");
+        // The current version holds: the next after the floor.
+        assert_eq!(put("kept:alice", Some("[3]"), 3).unwrap(), 4);
+        assert_eq!(row("kept:alice").unwrap(), (Some("[3]".into()), 4, None), "a value has no removal time");
+        assert_eq!(moved(put("kept:alice", None, 3)), 4);
+
+        // A tombstone a node of before wrote (no time): timed at the next sweep, gone a day after that.
+        let old = statement(
+            "INSERT INTO service_state(service, key, value, version) VALUES('bot', 'rem:bob', NULL, 7)",
+            params![],
+        )
+        .unwrap();
+        store.wait(tables.batch(vec![old])).unwrap();
+        assert_eq!(store.wait(tables.sweep(day)).unwrap().state, 0);
+        assert_eq!(row("rem:bob").unwrap(), (None, 7, Some(day as i64)));
+        assert_eq!(store.wait(tables.sweep(day + 24 * 3_600_000 + 1)).unwrap().state, 1);
+        assert!(row("rem:bob").is_none());
+        assert_eq!(tables.state("bot", "never").unwrap(), (None, 7), "the floor only rises");
+        assert_eq!(moved(put("rem:bob", Some("z"), 3)), 7);
+
+        // `--purge`: the floor goes with the service's state.
+        assert!(!store.wait(tables.remove("bot", true)).unwrap(), "no service row, its tables emptied");
+        assert_eq!(tables.state("bot", "never").unwrap(), (None, 0));
     }
 
     #[test]

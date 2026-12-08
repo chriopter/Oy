@@ -1,13 +1,15 @@
 """Oy's services (spec 4.5) on a local mesh of three nodes, with the real binaries: `oy-client serve` as the service,
 pinned on every node, linking itself through its node. A message is answered once; a claim held by a node that dies
 is taken over; a timer set by a node that dies fires once elsewhere; a web call goes to any node that is up; two nodes
-writing one state row: one wins. Skipped without the binaries, as test_local.py's mesh test (CI builds them)."""
+writing one state row: one wins; a removed state row goes from every node a while later, and a writer holding an old
+version stays refused. Skipped without the binaries, as test_local.py's mesh test (CI builds them)."""
 
 import json
 import os
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import time
 import urllib.error
@@ -106,28 +108,51 @@ class Mesh:
     def log(self, i: int) -> str:
         return (self.local.dir(self.node(i)) / "oy.log").read_text(errors="replace")
 
+    def start_bot(self) -> None:
+        """Three nodes, the service `bot` pinned on each and added; its first account made by hand on hub-1."""
+        self.local.up()
+        self.local.add()
+        self.local.add()
+        # The services checkout: its commit and the program; the pin on every node.
+        checkout = self.root / "services"
+        (checkout / "bin").mkdir(parents=True)
+        (checkout / "COMMIT").write_text(COMMIT + "\n")
+        shutil.copy2(CLIENT, checkout / "bin" / "oy-client")  # inside the checkout: Oy refuses a link out of it
+        for i in (1, 2, 3):
+            (self.local.dir(self.node(i)) / "services.toml").write_text(PINS)
+        # The first instance's account, made by hand on hub-1; the others link themselves.
+        first = self.local.dir(self.node(1)) / "services" / "bot" / "client"
+        self.client("--state", first, "--node", 1, "register", "bot")
+        self.local.down(purge=False)
+        self.local.up()  # pins are read at start
+        assert "ok: bot added" in self.oy(1, "service", "add", "bot", "demo")
+
+    def rows(self, i: int, sql: str, *args) -> list[tuple]:
+        """What node `i`'s copy of the synced tables holds (read only)."""
+        path = self.local.dir(self.node(i)) / "murmur-data" / "app.db"
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        try:
+            return db.execute(sql, args).fetchall()
+        finally:
+            db.close()
+
+    def finish(self) -> None:
+        self.local.down(purge=False)
+        if local.sandbox() == "user":  # units of a node that was killed and not started again
+            subprocess.run(["systemctl", "--user", "stop", "oy-svc-hub-*"], capture_output=True)
+        for i in (1, 2, 3):
+            try:
+                print(f"--- hub-{i} ---\n" + self.log(i)[-3000:])
+            except (FileNotFoundError, IndexError):
+                pass
+
 
 @pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
                     reason="needs oy and oy-client built (cargo build)")
 def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
     m = Mesh(tmp_path)
     try:
-        m.local.up()
-        m.local.add()
-        m.local.add()
-        # The services checkout: its commit and the program; the pin on every node.
-        checkout = m.root / "services"
-        (checkout / "bin").mkdir(parents=True)
-        (checkout / "COMMIT").write_text(COMMIT + "\n")
-        shutil.copy2(CLIENT, checkout / "bin" / "oy-client")  # inside the checkout: Oy refuses a link out of it
-        for i in (1, 2, 3):
-            (m.local.dir(m.node(i)) / "services.toml").write_text(PINS)
-        # The first instance's account, made by hand on hub-1; the others link themselves.
-        first = m.local.dir(m.node(1)) / "services" / "bot" / "client"
-        m.client("--state", first, "--node", 1, "register", "bot")
-        m.local.down(purge=False)
-        m.local.up()  # pins are read at start
-        assert "ok: bot added" in m.oy(1, "service", "add", "bot", "demo")
+        m.start_bot()
 
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
@@ -239,12 +264,62 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         listed = m.oy(1, "service", "list")
         assert "API_KEY" in listed and "s3cret" not in listed
     finally:
-        m.local.down(purge=False)
-        if local.sandbox() == "user":  # units of a node that was killed and not started again
-            subprocess.run(["systemctl", "--user", "stop", "oy-svc-hub-*"], capture_output=True)
-        for i in (1, 2, 3):
+        m.finish()
+
+
+@pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
+                    reason="needs oy and oy-client built (cargo build)")
+def test_a_removed_state_row_goes_from_every_node_and_a_stale_writer_is_refused(tmp_path, monkeypatch):
+    """A removed key keeps its row (its key, value null, its version) a while, then every node drops it, through the
+    mesh like any write; a writer still holding an old version is refused at any node, nothing written back."""
+    monkeypatch.setenv("YO_TEST_SVC_GONE_MS", "8000")  # a day on a hub
+    monkeypatch.setenv("YO_TEST_SVC_SWEEP_MS", "1000")  # an hour on a hub
+    m = Mesh(tmp_path)
+    try:
+        m.start_bot()
+        def answers(i: int) -> bool:  # a socket file alone may be an earlier run's
             try:
-                print(f"--- hub-{i} ---\n" + m.log(i)[-3000:])
-            except (FileNotFoundError, IndexError):
-                pass
+                return m.socket(i, "GET", "/state/kept:alice")[0] == 404
+            except OSError:
+                return False
+
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline and not all(answers(i) for i in (1, 2, 3)):
+            time.sleep(0.5)
+        assert all(answers(i) for i in (1, 2, 3)), "an instance on every node"
+        rows = ("SELECT key, value, version, gone_at IS NOT NULL FROM service_state "
+                "WHERE service='bot' AND key='kept:alice'")
+
+        def everywhere(sql: str, want, timeout: float = 10) -> None:
+            deadline = time.monotonic() + timeout
+            while True:
+                got = [m.rows(i, sql) for i in (1, 2, 3)]
+                if all(g == want for g in got):
+                    return
+                assert time.monotonic() < deadline, (want, got)
+                time.sleep(0.2)
+
+        assert m.socket(1, "PUT", "/state/kept:alice", {"value": "[1]", "version": 0}) == (200, {"version": 1})
+        everywhere(rows, [("kept:alice", "[1]", 1, 0)])
+        # Removed at hub-2: a tombstone on every node, its key and version kept, then gone from every node.
+        assert m.socket(2, "PUT", "/state/kept:alice", {"value": None, "version": 1}) == (200, {"version": 2})
+        everywhere(rows, [("kept:alice", None, 2, 1)], timeout=5)
+        assert m.socket(3, "GET", "/state/kept:alice") == (404, {"version": 2})
+        everywhere(rows, [], timeout=30)
+        everywhere("SELECT version FROM service_state_floor WHERE service='bot'", [(2,)])
+        for i in (1, 2, 3):
+            assert m.socket(i, "GET", "/state/kept:alice") == (404, {"version": 2}), f"hub-{i}"
+        # A stale writer, at any node: refused with the current version, nothing written back.
+        for i, stale in ((1, 1), (3, 0), (2, 1)):
+            assert m.socket(i, "PUT", "/state/kept:alice", {"value": "[9]", "version": stale}) == (
+                409, {"value": None, "version": 2}), (i, stale)
+        status, answer = m.socket(1, "PUT", "/state/never", {"value": "x", "version": 0})
+        assert (status, answer["version"]) == (409, 2), "a key read absent before any went"
+        time.sleep(1)
+        everywhere(rows, [])
+        # The current version holds.
+        assert m.socket(3, "PUT", "/state/kept:alice", {"value": "[2]", "version": 2}) == (200, {"version": 3})
+        everywhere(rows, [("kept:alice", "[2]", 3, 0)])
+    finally:
+        m.finish()
 

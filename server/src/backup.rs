@@ -190,7 +190,7 @@ pub(crate) const SYNCED: [&str; 15] = [
 ];
 const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
 /// Oy's own synced tables, restored where present in the snapshot (foreign-key-safe order after `SYNCED`).
-pub(crate) const EXTRA_SYNCED: [&str; 15] = [
+pub(crate) const EXTRA_SYNCED: [&str; 16] = [
     "account_slot_gone",
     "grp_change",
     "account_vault",
@@ -205,6 +205,7 @@ pub(crate) const EXTRA_SYNCED: [&str; 15] = [
     "service",
     "service_secret",
     "service_state",
+    "service_state_floor",
     "service_timer",
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
