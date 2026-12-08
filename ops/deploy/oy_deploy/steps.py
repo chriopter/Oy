@@ -1419,8 +1419,9 @@ CONFIG_CHECK = "the new binary reads this node's configuration (else nothing is 
 
 def config_check(n: Node, new: str) -> str:
     """The new binary reads the node's configuration as its start will (`oy check-config`, Oy 0.6.13 on), before it is
-    swapped in, as the unit would start it (nodeconf.py check: its --config against its working directory, else
-    YO_CONFIG; its environment, a credential read from the file its LoadCredential names), as root. Refused, the new
+    swapped in, as the unit would start it (nodeconf.py check: the unit as systemd has it, `BIN --config FILE`, its
+    environment with its files read by systemd, a credential read where oy-deploy's unit loads it), as root; a unit
+    otherwise, or one that does not read, refused. Refused, the new
     binary removed and nothing restarted, when it would not start (8 Dec: service keys under [killswitch] looped a
     node's restarts 72 times). A binary before 0.6.13 has no check-config: said, and the update goes on as before."""
     run = nodeconf(n, f"check {new} {q(n.service)} {q(n.etc + '/hub.toml')}")
