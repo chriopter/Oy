@@ -223,6 +223,12 @@ const zoneLL = (zone) => {
   return [-35 + (hash % 9000) / 100, -180 + ((hash >>> 9) % 36000) / 100];
 };
 const meshSpan = (range) => (range === -1 ? "last hour" : range === 1 ? "24 h" : range ? `${range} days` : "all time");
+// The hub's distance histogram (`colo-km10`, Oy spec 4.1 Relay: from the Cloudflare data centre a request came in
+// through to the node that took it) is kept in tens of km: [answers, p50, p90, p99] in km.
+const meshKm = (a) => (a ? [a[0], a[1] * 10, a[2] * 10, a[3] * 10] : null);
+// The ping by the continent of that data centre (`ping-eu` …), and its labels.
+const MESH_REGIONS = [["eu", "Europe"], ["am", "Americas"], ["as", "Asia"], ["other", "Other"]];
+const meshRegions = (own) => Object.fromEntries(MESH_REGIONS.map(([r]) => [r, own[`ping-${r}`] || null]));
 const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
   const sum = (a) => (a || []).reduce((x, y) => x + (y || 0), 0);
   const list = (stats || []).filter(Boolean), meshNodes = mesh?.nodes || [];
@@ -251,6 +257,7 @@ const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
       taken, fetched, req: sum(hourly(n, "http")), e4: sum(hourly(n, "http-4xx")), errs: sum(hourly(n, "error")),
       ping: own.ping || null, client: own["ping-client"] || null, edge: own["ping-edge"] || null, send: own.send || null,
       pingP90: own.ping?.[2] ?? null, gb: n.holding?.blob_bytes != null ? n.holding.blob_bytes / 1e9 : null,
+      km: meshKm(own["colo-km10"]), regions: meshRegions(own),
       lag: n.lag ?? null, heard: n.leader_heard_ms ?? null, serving: n.serving ?? null, verify: n.verify_warnings ?? null,
       cpu: sys.cpu ?? null, cores: sys.cores ?? null,
       ramPct: mem?.total ? Math.round((100 * (mem.total - mem.available)) / mem.total) : null,
@@ -275,6 +282,7 @@ const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
     status: { up, total: nodes.length, text: `${up}/${nodes.length} online`,
       cls: up < nodes.length ? "bad" : nodes.some((n) => n.state === "nostats") ? "warn" : "ok" },
     total: { yos: nodes.some((n) => n.yos != null) ? sum(nodes.map((n) => n.yos)) : null, ping: answers[""]?.ping?.[2] ?? null,
+      km: meshKm(answers[""]?.["colo-km10"]), regions: meshRegions(answers[""] || {}),
       gb: h?.blobs?.[1] != null ? h.blobs[1] / 1e9 : nodes.some((n) => n.gb != null) ? sum(nodes.map((n) => n.gb)) : null },
     nodes, pairs };
 };
@@ -784,7 +792,11 @@ const meshGlobeCard = (root) => {
           row("Requests", v(fmt(n.req))), row("HTTP 4xx", v(fmt(n.e4))), row("Errors", v(fmt(n.errs)), st && n.errs > 300 ? COL.yellow : ""),
           row("Photo data", n.gb != null && st ? `${n.gb.toFixed(2)} GB` : D)]),
         sec("Latency", ` p50 / p90, ${view?.pingSpan || ""}`, [row("Ping", pp(n.ping)), row("Phone ↔ CF", pp(n.client)), row("CF ↔ node", pp(n.edge)),
-          row("Yo send", pp(n.send)), row("Answers", n.ping ? fmt(n.ping[0]) : D)]),
+          ...MESH_REGIONS.filter(([r]) => n.regions?.[r]).map(([r, label]) => row(`Ping, ${label}`, pp(n.regions[r]))),
+          row("Yo send", pp(n.send)), row("Answers", n.ping ? fmt(n.ping[0]) : D),
+          // From the Cloudflare data centre a request came in through to this node: small once each app goes to its
+          // nearest node (Oy spec 4.1 Relay).
+          row("CF entry → node", n.km ? `${fmt(n.km[1])} / ${fmt(n.km[2])} / ${fmt(n.km[3])} km` : D)]),
         sec("Health", null, [row("CPU", st && n.cpu != null ? `${Math.round(n.cpu)} %${n.cores ? ` · ${n.cores} ${n.cores > 1 ? "cores" : "core"}` : ""}` : D),
           row("RAM · Disk", st && n.ramPct != null ? `${n.ramPct} · ${n.diskPct ?? "–"} %` : D, st && n.diskPct > 80 ? COL.yellow : ""),
           row("Uptime", up != null ? `${Math.floor(up / 3600)} h ${Math.floor((up % 3600) / 60)} m · ${n.restarts ?? 0}×` : D, st && n.restarts ? COL.yellow : ""),
@@ -868,6 +880,10 @@ const meshGlobeCard = (root) => {
   const renderRow = () => {
     const t = G.total, s = mk("span");
     s.append(mk("b", null, fmt(t.yos)), " Yos · p90 ", mk("b", null, t.ping == null ? "–" : fmt(t.ping)), " ms · ", mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB");
+    // How far requests travel from their Cloudflare data centre to the node (p50 / p90 / p99), and the ping by region.
+    if (t.km) s.append(" · CF → node ", mk("b", null, `${fmt(t.km[1])} / ${fmt(t.km[2])} / ${fmt(t.km[3])}`), " km");
+    const regions = MESH_REGIONS.filter(([r]) => t.regions?.[r]);
+    if (regions.length) s.append(" · p90 ", ...regions.flatMap(([r, label], i) => [i ? " " : "", `${label} `, mk("b", null, fmt(t.regions[r][2]))]), " ms");
     sumEl.replaceChildren(s, mk("span", "span", G.view.span));
     const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.pingP90, n.gb && n.gb.toFixed(1), n.city]), t.yos]);
     if (key === drawnRow) return;
