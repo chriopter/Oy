@@ -910,6 +910,9 @@ impl<C: AppContent> Client<C> {
         // Media already sent to some members (a lost answer, sent again) goes only to the rest (spec 3.2).
         let users: Vec<String> = match content.media() {
             Some(media) => {
+                for user in users {
+                    self.take_trail(user)?;
+                }
                 let in_group = group.as_ref().map(|g| &g.key);
                 users.iter().filter(|user| !self.sent_media(user, &media.id, in_group)).cloned().collect()
             }
@@ -933,6 +936,7 @@ impl<C: AppContent> Client<C> {
         for user in &users {
             self.enqueue(user, encode(&oyip::seal::envelope::Plain { to: None, content: message.clone().into() }));
             if keep {
+                self.take_trail(user)?;
                 if let Some(contact) = self.state.contacts.get_mut(user) {
                     contact.sent.push_back(message.clone());
                     contact.sent_devices.insert(sent_at_ms, Vec::new());

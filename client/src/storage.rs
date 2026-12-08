@@ -463,7 +463,7 @@ impl<C: AppContent> Client<C> {
         // The hub's version is the one to write over, also an older one (its database restored from a backup).
         self.state.storage_version = version;
         // What this device had and the hub's did not (or had older) goes back up.
-        if self.state.storage != (Storage { version: self.state.storage.version, ..theirs }) {
+        if *self.state.storage != (Storage { version: self.state.storage.version, ..theirs }) {
             self.state.storage_dirty = true;
         }
         self.apply_storage();

@@ -47,7 +47,7 @@ impl<C: AppContent> Store<C> for Memory<C> {
 impl<C: AppContent> Client<C> {
     /// The state as saved now.
     pub fn saved(&self) -> Saved<C> {
-        Saved::of(&self.state, &self.records.export())
+        Saved::of(&self.state, &self.records.export().expect("the records read"))
     }
 
     /// The client a restart opens from `saved`.

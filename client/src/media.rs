@@ -41,6 +41,42 @@ pub fn fetch(transport: &dyn Transport, media: &Media) -> Result<Option<Vec<u8>>
     }
 }
 
+/// `fetch` without holding the blob: its bytes counted and hashed as they come, then dropped. Whether they were the
+/// ones the Yo named (`Some`), none (gone at the hub); a blob of other bytes is an error, as for `fetch`.
+pub fn fetch_checked(transport: &dyn Transport, media: &Media) -> Result<Option<()>> {
+    use sha2::Digest;
+    struct Check {
+        hash: sha2::Sha256,
+        len: u64,
+        limit: u64,
+    }
+    impl std::io::Write for Check {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.len += bytes.len() as u64;
+            if self.len > self.limit {
+                return Err(std::io::Error::other("more than the Yo named"));
+            }
+            self.hash.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut check = Check { hash: sha2::Sha256::new(), len: 0, limit: u64::from(media.size) };
+    match transport.get_into(&api::blob_path(&media.id), &mut check) {
+        Ok(status::OK) if check.len == u64::from(media.size) && check.hash.finalize()[..] == media.sha256 => {
+            Ok(Some(()))
+        }
+        Ok(status::OK) => Err(Error::Protocol("media hash")),
+        Ok(status::NOT_FOUND) => Ok(None),
+        Ok(other) => Err(Error::Refused(other)),
+        // More bytes than the Yo named: the sink refused them.
+        Err(_) if check.len > check.limit => Err(Error::Protocol("media hash")),
+        Err(error) => Err(Error::Network(error)),
+    }
+}
+
 /// Acknowledges a durably stored blob anonymously. A lost answer can consume another fetch on retry.
 pub fn ack(transport: &dyn Transport, id: &oyip::seal::control::BlobId) -> Result<()> {
     let response = transport.request("DELETE", &api::blob_path(id), &[], &[]).map_err(Error::Network)?;
@@ -171,6 +207,37 @@ mod tests {
     use std::sync::Mutex;
 
     type Call = (String, Vec<(String, String)>);
+
+    /// A transport that streams a blob's answer in small pieces, as one that never holds it does.
+    struct Pieces(u16, Vec<u8>);
+    impl Transport for Pieces {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+            unreachable!("a blob's fetch streams")
+        }
+        fn get_into(&self, _: &str, sink: &mut dyn std::io::Write) -> std::result::Result<u16, String> {
+            if self.0 == 200 {
+                for piece in self.1.chunks(7) {
+                    sink.write_all(piece).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(self.0)
+        }
+    }
+
+    /// A blob checked as it comes: the bytes the Yo named, none at the hub, other bytes, more bytes than named.
+    #[test]
+    fn a_blob_is_checked_as_it_streams() {
+        let (media, sealed) = seal(&[5; 1000], 1, 1).unwrap();
+        assert_eq!(fetch_checked(&Pieces(200, sealed.clone()), &media).unwrap(), Some(()));
+        assert_eq!(fetch_checked(&Pieces(404, Vec::new()), &media).unwrap(), None);
+        let mut other = sealed.clone();
+        other[3] ^= 1;
+        assert!(matches!(fetch_checked(&Pieces(200, other), &media), Err(Error::Protocol(_))));
+        let mut longer = sealed.clone();
+        longer.extend_from_slice(&[0; 64]);
+        assert!(matches!(fetch_checked(&Pieces(200, longer), &media), Err(Error::Protocol(_))));
+        assert!(matches!(fetch_checked(&Pieces(200, sealed[..500].to_vec()), &media), Err(Error::Protocol(_))));
+    }
 
     struct Wire {
         response: Response,

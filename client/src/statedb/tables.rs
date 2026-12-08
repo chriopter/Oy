@@ -178,27 +178,57 @@ fn signal_names(rows: &Rows) -> Vec<String> {
     under(rows, SIGNAL, "").map(|(name, _)| name.to_owned()).collect()
 }
 
+/// Whether a record is one read on demand (`signal::Records::backed`): sessions and identities.
+pub(super) fn lazy_name(name: &str) -> bool {
+    name.starts_with("s/") || name.starts_with("i/")
+}
+
 /// libsignal's records written where they differ from the rows: every one (`all`), or only those named changed.
-fn write_signal(writer: &mut Writer<'_>, rows: &mut Rows, records: &Signal, all: bool) -> crate::Result<()> {
+/// `db`: the database written; where the records read on demand are, only what changed is written (the database
+/// has the rest), and the rows held keep nothing of them.
+fn write_signal(writer: &mut Writer<'_>, rows: &mut Rows, records: &Signal, all: bool, db: usize) -> crate::Result<()> {
+    if let Signal::Held(held) = records {
+        if held.backing() == Some(db) {
+            // Never read from the database here (its connection is this write's): what is held of each.
+            let names = held.changed(Some(db)).ok_or(Error::Internal("changed records"))?;
+            for name in names {
+                match held.pending(&name) {
+                    // Put back by a rollback: as the database has it.
+                    None => {}
+                    Some(Some(value)) if lazy_name(&name) => writer.put_lazy(&name, value)?,
+                    Some(Some(value)) => writer.put_record(rows, &name, value)?,
+                    Some(None) => writer.remove(rows, &signal_row(&name))?,
+                }
+            }
+            if all {
+                for (name, value) in held.each_held() {
+                    writer.put_record(rows, &name, value)?;
+                }
+            }
+            return Ok(());
+        }
+    }
     let changed = match records {
-        Signal::Held(held) if !all => held.changed(),
+        Signal::Held(held) if !all => held.changed(None),
         _ => None,
     };
     match (records, changed) {
         (Signal::Held(held), Some(names)) => {
             for name in names {
-                match held.get(&name) {
-                    Some(value) => writer.put_record(rows, &name, value)?,
+                match held.get(&name)? {
+                    Some(value) => writer.put_record(rows, &name, &value)?,
                     None => writer.remove(rows, &signal_row(&name))?,
                 }
             }
         }
         (Signal::Held(held), None) => {
-            for name in signal_names(rows).into_iter().filter(|name| held.get(name).is_none()) {
+            let each = held.each()?;
+            let now: BTreeSet<&str> = each.iter().map(|(name, _)| name.as_str()).collect();
+            for name in signal_names(rows).into_iter().filter(|name| !now.contains(name.as_str())) {
                 writer.remove(rows, &signal_row(&name))?;
             }
-            for (name, value) in held.each() {
-                writer.put_record(rows, &name, value)?;
+            for (name, value) in &each {
+                writer.put_record(rows, name, value)?;
             }
         }
         (Signal::Entries(entries), _) => {
@@ -263,10 +293,19 @@ fn sql(error: rusqlite::Error) -> Error {
 }
 
 /// Every row opened, libsignal's records as their digests; the records themselves into `records` (else let go).
-fn load(db: &Connection, key: &[u8; 32], mut records: Option<&mut Entries>) -> crate::Result<Rows> {
+/// `lazy`: the records read on demand (`lazy_name`) are neither read nor held.
+fn load(db: &Connection, key: &[u8; 32], mut records: Option<&mut Entries>, lazy: bool) -> crate::Result<Rows> {
     #[cfg(test)]
     LOADS.with(|loads| loads.set(loads.get() + 1));
-    let mut stmt = db.prepare_cached("SELECT kind, owner, entry, value FROM rows").map_err(sql)?;
+    // `/` sorts just before `0`: `s/` ≤ entry < `s0` is every entry `s/…`.
+    let query = match lazy {
+        false => "SELECT kind, owner, entry, value FROM rows",
+        true => {
+            "SELECT kind, owner, entry, value FROM rows WHERE NOT (kind = 'signal' AND owner = '' AND \
+             ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0')))"
+        }
+    };
+    let mut stmt = db.prepare_cached(query).map_err(sql)?;
     let mut found = stmt.query([]).map_err(sql)?;
     let mut rows = Rows::new();
     while let Some(row) = found.next().map_err(sql)? {
@@ -297,11 +336,13 @@ thread_local! {
 /// it had, so a save neither encodes nor compares them. Most of a bot's state is its thousands of contacts, of which a
 /// message changes one or two: a save of everything each time took a bot ~0.3 s of the processor. (The copies share
 /// the sent plaintexts with the state; like the state itself they are not wiped, the rows are.)
-pub(super) type Written = BTreeMap<String, crate::state::Contact>;
+pub(super) type Written = BTreeMap<String, std::sync::Arc<crate::state::Contact>>;
 
 type Key = (String, String, String);
 
 const CONTACTS: &str = "contacts";
+/// A contact's resend plaintexts (`Contact::sent`).
+const SENT: &str = "contacts.sent";
 /// A contact's own parts, split as `STATE` splits them.
 const CONTACT_PARTS: &[Part] = &[("handles", List), ("sent", List), ("decryption_errors", List)];
 
@@ -336,6 +377,22 @@ impl Writer<'_> {
         if let Some(mut value) = rows.remove(row) {
             zeroize::Zeroize::zeroize(&mut value);
         }
+        Ok(())
+    }
+
+    /// A row written as it is (`write_lazy`), its plain value wiped.
+    fn put_lazy_row(&mut self, row: &Key, mut value: Vec<u8>) -> crate::Result<()> {
+        let sealed = super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), &value);
+        value.zeroize();
+        self.upsert.execute(params![row.0, row.1, row.2, sealed?]).map_err(sql)?;
+        Ok(())
+    }
+
+    /// A record read on demand, written as it is: the rows held keep nothing of it.
+    fn put_lazy(&mut self, name: &str, value: &[u8]) -> crate::Result<()> {
+        let row = signal_row(name);
+        let sealed = super::cipher::seal(self.key, aad(&row.0, &row.1, &row.2), value)?;
+        self.upsert.execute(params![row.0, row.1, row.2, sealed]).map_err(sql)?;
         Ok(())
     }
 
@@ -425,10 +482,12 @@ pub(super) fn write<C: AppContent>(
     records: &Signal,
     (rows, written): (&mut Rows, &mut Written),
     known: bool,
+    db_id: usize,
 ) -> crate::Result<()> {
+    let lazy = matches!(records, Signal::Held(held) if held.backing() == Some(db_id));
     if !known {
         rows.values_mut().for_each(zeroize::Zeroize::zeroize);
-        *rows = held(load(db, key, None)?);
+        *rows = held(load(db, key, None, lazy)?);
         written.clear();
     }
     let mut writer = Writer {
@@ -439,7 +498,7 @@ pub(super) fn write<C: AppContent>(
             .map_err(sql)?,
     };
     // libsignal's records, those that changed (all compared when the rows were read again).
-    write_signal(&mut writer, rows, records, !known)?;
+    write_signal(&mut writer, rows, records, !known, db_id)?;
     // Everything else but the contacts, encoded whole (the Kyber replays with it).
     let mut rest = crate::state::without_contacts(|| encode_state(state));
     match records {
@@ -477,19 +536,390 @@ pub(super) fn write<C: AppContent>(
     Ok(())
 }
 
-/// The state and libsignal's records, with the rows they came from.
-pub(super) fn read<C: AppContent>(db: &Connection, key: &[u8; 32]) -> crate::Result<(State<C>, Entries, Rows)> {
+/// `write` for records and resend trails read on demand (`read_lazy`): nothing held between writes. libsignal's records
+/// as noted changed; the contacts noted changed, each rewritten whole (its trail kept as the database has it while it
+/// is out); everything else compared with the database's rows as it goes, one at a time. `kinds`: of the contacts'
+/// own rows (`read_lazy`).
+pub(super) fn write_lazy<C: AppContent>(
+    db: &Connection,
+    key: &[u8; 32],
+    state: &State<C>,
+    records: &crate::signal::Records,
+    db_id: usize,
+    kinds: &[String],
+) -> crate::Result<()> {
+    let mut writer = Writer {
+        key,
+        remove: db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?,
+        upsert: db
+            .prepare_cached("INSERT OR REPLACE INTO rows (kind, owner, entry, value) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(sql)?,
+    };
+    write_signal(&mut writer, &mut Rows::new(), &Signal::Held(records), false, db_id)?;
+    // Everything else but the contacts (the Kyber replays with it), against the database's rows.
+    let mut rest = crate::state::without_contacts_and_storage_lists(|| encode_state(state));
+    replay_rows(&mut rest, &records.replays());
+    let mut gone = Vec::new();
+    each_row(db, key, REST_LIGHT, [], |row, mut value| {
+        match rest.get(&row) {
+            Some(now) if *now == value => drop(rest.remove(&row).map(|mut v| v.zeroize())),
+            Some(_) => {}
+            None => gone.push(row),
+        }
+        value.zeroize();
+        Ok(())
+    })?;
+    for row in &gone {
+        writer.remove(&mut Rows::new(), row)?;
+    }
+    for (row, value) in rest {
+        writer.put_lazy_row(&row, value)?;
+    }
+    write_storage_lists(db, key, &mut writer, state)?;
+    // The contacts noted changed (all: every one in the database too, those gone with them).
+    let users: Vec<String> = match state.contacts.changed() {
+        Some(changed) => changed.iter().cloned().collect(),
+        None => {
+            let mut stmt =
+                db.prepare_cached("SELECT entry FROM rows WHERE kind = 'contacts' AND owner = ''").map_err(sql)?;
+            let found = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(sql)?;
+            let mut users: BTreeSet<String> = found.collect::<rusqlite::Result<_>>().map_err(sql)?;
+            users.extend(state.contacts.keys().cloned());
+            users.into_iter().collect()
+        }
+    };
+    let mut kinds: BTreeSet<&str> = kinds.iter().map(String::as_str).collect();
+    kinds.extend(CONTACT_PARTS.iter().map(|(field, _)| match *field {
+        "handles" => "contacts.handles",
+        "sent" => SENT,
+        _ => "contacts.decryption_errors",
+    }));
+    let mut drop_kind = db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2").map_err(sql)?;
+    for user in &users {
+        let contact = state.contacts.get(user);
+        let out = contact.is_some_and(|c| c.trail_out);
+        // Its trail while out: the database's `sent_devices` (in its own row) and `sent` rows stay.
+        let devices = match out {
+            true => read_value(db, key, &(CONTACTS.to_owned(), String::new(), user.clone()))?
+                .and_then(|mut fields: Object| fields.remove("sent_devices")),
+            false => None,
+        };
+        for kind in kinds.iter().filter(|kind| !(out && **kind == SENT)) {
+            drop_kind.execute(params![kind, user]).map_err(sql)?;
+        }
+        writer.remove(&mut Rows::new(), &(CONTACTS.to_owned(), String::new(), user.clone()))?;
+        let Some(contact) = contact else { continue };
+        let mut fresh = Rows::new();
+        contact_rows(&mut fresh, user, contact);
+        if let Some(devices) = devices {
+            let own = (CONTACTS.to_owned(), String::new(), user.clone());
+            let mut fields: Object = parse(&fresh[&own])?;
+            fields.insert("sent_devices".into(), devices);
+            fresh.insert(own, json(&Value::Object(fields)));
+        }
+        for (row, value) in fresh {
+            writer.put_lazy_row(&row, value)?;
+        }
+    }
+    Ok(())
+}
+
+/// The storage's friends, profile keys and groups against the database's rows, side by side (both in key order),
+/// one entry at a time: those that differ from the rows `split` would write are written, the rows of those gone go.
+fn write_storage_lists<C: AppContent>(
+    db: &Connection,
+    key: &[u8; 32],
+    writer: &mut Writer<'_>,
+    state: &State<C>,
+) -> crate::Result<()> {
+    let storage = &state.storage;
+    let encode = |value: &dyn erased::Encode| json(&value.value());
+    write_list(db, key, writer, FRIENDS, storage.friends.iter().map(|(k, v)| (k, encode(v))))?;
+    write_list(db, key, writer, KEYS, storage.keys.iter().map(|(k, v)| (k, encode(v))))?;
+    write_list(db, key, writer, GROUPS, storage.groups.iter().map(|(k, v)| (k, encode(v))))
+}
+
+/// One list (`kind`, owner none) as `now` has it, in key order (SQLite's text order is the bytes', as `String`'s):
+/// written where the database's row differs.
+fn write_list<'a>(
+    db: &Connection,
+    key: &[u8; 32],
+    writer: &mut Writer<'_>,
+    kind: &str,
+    now: impl Iterator<Item = (&'a String, Vec<u8>)>,
+) -> crate::Result<()> {
+    let mut now = now.peekable();
+    let (mut put, mut gone) = (Vec::new(), Vec::new());
+    let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = '' ORDER BY entry";
+    each_row(db, key, query, [kind], |row, mut was| {
+        while now.peek().is_some_and(|(entry, _)| entry.as_str() < row.2.as_str()) {
+            let (entry, value) = now.next().expect("peeked");
+            put.push((entry.clone(), value));
+        }
+        match now.peek() {
+            Some((entry, _)) if **entry == row.2 => {
+                let (entry, value) = now.next().expect("peeked");
+                if value != was {
+                    put.push((entry.clone(), value));
+                }
+            }
+            _ => gone.push(row.2),
+        }
+        was.zeroize();
+        Ok(())
+    })?;
+    put.extend(now.map(|(entry, value)| (entry.clone(), value)));
+    for entry in gone {
+        writer.remove(&mut Rows::new(), &(kind.to_owned(), String::new(), entry))?;
+    }
+    for (entry, value) in put {
+        writer.put_lazy_row(&(kind.to_owned(), String::new(), entry), value)?;
+    }
+    Ok(())
+}
+
+/// The storage's lists' kinds (`STATE`'s `storage` part).
+const FRIENDS: &str = "storage.friends";
+const KEYS: &str = "storage.k";
+const GROUPS: &str = "storage.g";
+
+mod erased {
+    /// A value to encode as `split` does (its JSON value), whatever its type.
+    pub(super) trait Encode {
+        fn value(&self) -> serde_json::Value;
+    }
+    impl<T: serde::Serialize> Encode for T {
+        fn value(&self) -> serde_json::Value {
+            serde_json::to_value(self).expect("a storage entry encodes")
+        }
+    }
+}
+
+/// The storage's lists taken in one entry at a time (`read_into`).
+fn read_storage_lists<C: AppContent>(db: &Connection, key: &[u8; 32], state: &mut State<C>) -> crate::Result<()> {
+    let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ''";
+    let storage = &mut *state.storage;
+    each_row(db, key, query, [FRIENDS], |row, value| {
+        storage.friends.insert(row.2, parse(&value)?);
+        Ok(())
+    })?;
+    each_row(db, key, query, [KEYS], |row, value| {
+        storage.keys.insert(row.2, parse(&value)?);
+        Ok(())
+    })?;
+    each_row(db, key, query, [GROUPS], |row, value| {
+        storage.groups.insert(row.2, parse(&value)?);
+        Ok(())
+    })
+}
+
+/// Everything but the contacts and libsignal's records.
+const REST: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
+                    AND NOT (kind >= 'contacts.' AND kind < 'contacts/')";
+
+/// `REST` without the storage's lists (`read_storage_lists`).
+const REST_LIGHT: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
+                          AND NOT (kind >= 'contacts.' AND kind < 'contacts/') \
+                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g')";
+
+/// A row opened and parsed, if there is one.
+fn read_value<T: serde::de::DeserializeOwned>(db: &Connection, key: &[u8; 32], row: &Key) -> crate::Result<Option<T>> {
+    let mut stmt =
+        db.prepare_cached("SELECT value FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?;
+    let mut found = stmt.query(params![row.0, row.1, row.2]).map_err(sql)?;
+    let Some(found) = found.next().map_err(sql)? else { return Ok(None) };
+    let sealed = found.get_ref(0).map_err(sql)?.as_blob().map_err(|_| Error::State)?;
+    let mut value = super::cipher::unseal(key, aad(&row.0, &row.1, &row.2), sealed)?;
+    let parsed = parse(&value);
+    value.zeroize();
+    parsed.map(Some)
+}
+
+/// A contact's resend trail as the database has it (`Contact::trail_out`); none without the contact.
+pub(super) fn read_trail(db: &Connection, key: &[u8; 32], user: &str) -> crate::Result<Option<crate::state::Trail>> {
+    let own = (CONTACTS.to_owned(), String::new(), user.to_owned());
+    let Some(mut fields) = read_value::<Object>(db, key, &own)? else { return Ok(None) };
+    let mut trail = Object::new();
+    if let Some(devices) = fields.remove("sent_devices") {
+        trail.insert("sent_devices".into(), devices);
+    }
+    let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
+    let sent = select(db, key, query, [SENT, user])?;
+    join(&sent, CONTACTS, user, &mut trail, &[("sent", List)])?;
+    sent.into_values().for_each(|mut v| v.zeroize());
+    serde_json::from_value(Value::Object(trail)).map(Some).map_err(|_| Error::State)
+}
+
+/// The state and libsignal's records, with the rows they came from (as held, `held`). Without the whole state in
+/// memory twice: everything but the contacts and libsignal's records (small) is joined as before; each contact is read
+/// with its own rows and taken in as it is, one at a time; the records go into their entries (those read on demand
+/// stay in the database with `lazy`).
+pub(super) fn read<C: AppContent>(
+    db: &Connection,
+    key: &[u8; 32],
+    lazy: bool,
+) -> crate::Result<(State<C>, Entries, Rows)> {
     let mut records = Entries::new();
-    let rows = load(db, key, Some(&mut records)).inspect_err(|_| records.values_mut().for_each(Zeroize::zeroize))?;
-    let state = (|| {
-        let (_, root) = under(&rows, ROOT, "").next().ok_or(Error::State)?;
+    let result = read_into(db, key, lazy, &mut records);
+    result.map(|(state, rows, _)| (state, records, rows))
+}
+
+/// `read` for records and resend trails read on demand: no rows held (each write compares with the database or writes
+/// what is noted changed), the contacts' trails left in the database (`Contact::trail_out`). With the kinds of the
+/// contacts' own rows in the database (also of another build's).
+pub(super) fn read_lazy<C: AppContent>(
+    db: &Connection,
+    key: &[u8; 32],
+) -> crate::Result<(State<C>, Entries, Vec<String>)> {
+    let mut records = Entries::new();
+    let result = read_into(db, key, true, &mut records);
+    result.map(|(state, _, kinds)| (state, records, kinds))
+}
+
+fn read_into<C: AppContent>(
+    db: &Connection,
+    key: &[u8; 32],
+    lazy: bool,
+    records: &mut Entries,
+) -> crate::Result<(State<C>, Rows, Vec<String>)> {
+    let wipe = |records: &mut Entries| records.values_mut().for_each(Zeroize::zeroize);
+    #[cfg(test)]
+    LOADS.with(|loads| loads.set(loads.get() + 1));
+    // Everything but the contacts and the records: the root and its small parts.
+    let rest = select(db, key, if lazy { REST_LIGHT } else { REST }, [])?;
+    let mut state: State<C> = (|| {
+        let (_, root) = under(&rest, ROOT, "").next().ok_or(Error::State)?;
         let mut root: Object = parse(root)?;
-        join(&rows, "", "", &mut root, STATE)?;
+        join(&rest, "", "", &mut root, STATE)?;
         serde_json::from_value(Value::Object(root)).map_err(|_| Error::State)
-    })();
-    let state = state.inspect_err(|_| records.values_mut().for_each(Zeroize::zeroize))?;
-    records.insert("seen".into(), under(&rows, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
-    Ok((state, records, held(rows)))
+    })()?;
+    records.insert("seen".into(), under(&rest, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
+    if lazy {
+        read_storage_lists(db, key, &mut state)?;
+    }
+    let mut held_rows = if lazy { Rows::new() } else { held(rest) };
+    // libsignal's records (those read on demand not).
+    let query = match lazy {
+        false => "SELECT kind, owner, entry, value FROM rows WHERE kind = 'signal' AND owner = ''",
+        true => {
+            "SELECT kind, owner, entry, value FROM rows WHERE kind = 'signal' AND owner = '' \
+             AND NOT ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0'))"
+        }
+    };
+    let found = each_row(db, key, query, [], |row, value| {
+        if !lazy {
+            held_rows.insert(row.clone(), digest(&value));
+        }
+        records.insert(row.2, value);
+        Ok(())
+    });
+    found.inspect_err(|_| wipe(records))?;
+    // The contacts, each with its own rows.
+    let kinds: Vec<String> = {
+        let mut stmt = db
+            .prepare_cached("SELECT DISTINCT kind FROM rows WHERE kind >= 'contacts.' AND kind < 'contacts/'")
+            .map_err(sql)?;
+        let found = stmt.query_map([], |row| row.get(0)).map_err(sql)?;
+        found.collect::<rusqlite::Result<_>>().map_err(sql)?
+    };
+    let mut users = Vec::new();
+    each_row(
+        db,
+        key,
+        "SELECT kind, owner, entry, value FROM rows WHERE kind = 'contacts' AND owner = ''",
+        [],
+        |row, value| {
+            if !lazy {
+                held_rows.insert(row.clone(), digest(&value));
+            }
+            let mut fields: Object = parse(&value)?;
+            let user = row.2;
+            let mut own = Rows::new();
+            for kind in kinds.iter().filter(|kind| !(lazy && kind.as_str() == SENT)) {
+                let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
+                own.extend(select(db, key, query, [kind.as_str(), user.as_str()])?);
+            }
+            if lazy {
+                fields.remove("sent_devices");
+            }
+            join(&own, CONTACTS, &user, &mut fields, CONTACT_PARTS)?;
+            if !lazy {
+                held_rows.extend(held(own));
+            }
+            let mut contact: crate::state::Contact =
+                serde_json::from_value(Value::Object(fields)).map_err(|_| Error::State)?;
+            contact.trail_out = lazy;
+            users.push((user, contact));
+            Ok(())
+        },
+    )
+    .inspect_err(|_| wipe(records))?;
+    for (user, contact) in users {
+        state.contacts.taken_in(user, contact);
+    }
+    state.contacts.saved();
+    Ok((state, held_rows, kinds))
+}
+
+/// The rows a query finds (kind, owner, entry, value), opened.
+fn select<P: rusqlite::Params>(db: &Connection, key: &[u8; 32], query: &str, params: P) -> crate::Result<Rows> {
+    let mut rows = Rows::new();
+    each_row(db, key, query, params, |row, value| {
+        rows.insert(row, value);
+        Ok(())
+    })
+    .inspect_err(|_| rows.values_mut().for_each(Zeroize::zeroize))?;
+    Ok(rows)
+}
+
+/// Each row a query finds (kind, owner, entry, value), opened, one at a time.
+fn each_row<P: rusqlite::Params>(
+    db: &Connection,
+    key: &[u8; 32],
+    query: &str,
+    params: P,
+    mut each: impl FnMut(Key, Vec<u8>) -> crate::Result<()>,
+) -> crate::Result<()> {
+    let mut stmt = db.prepare_cached(query).map_err(sql)?;
+    let mut found = stmt.query(params).map_err(sql)?;
+    while let Some(row) = found.next().map_err(sql)? {
+        let (kind, owner, entry): (String, String, String) =
+            (row.get(0).map_err(sql)?, row.get(1).map_err(sql)?, row.get(2).map_err(sql)?);
+        let sealed = row.get_ref(3).map_err(sql)?.as_blob().map_err(|_| Error::State)?;
+        let value = super::cipher::unseal(key, aad(&kind, &owner, &entry), sealed)?;
+        each((kind, owner, entry), value)?;
+    }
+    Ok(())
+}
+
+/// One libsignal record (its name as in `Records::export`), opened.
+pub(super) fn read_record(db: &Connection, key: &[u8; 32], name: &str) -> crate::Result<Option<Vec<u8>>> {
+    let mut stmt =
+        db.prepare_cached("SELECT value FROM rows WHERE kind = 'signal' AND owner = '' AND entry = ?1").map_err(sql)?;
+    let mut found = stmt.query([name]).map_err(sql)?;
+    let Some(row) = found.next().map_err(sql)? else { return Ok(None) };
+    let sealed: Vec<u8> = row.get(0).map_err(sql)?;
+    super::cipher::unseal(key, aad(SIGNAL, "", name), &sealed).map(Some)
+}
+
+/// Every libsignal record under `prefix/`, opened.
+pub(super) fn read_records(db: &Connection, key: &[u8; 32], prefix: &str) -> crate::Result<Entries> {
+    let (from, to) = (format!("{prefix}/"), format!("{prefix}0"));
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT entry, value FROM rows WHERE kind = 'signal' AND owner = '' AND entry >= ?1 AND entry < ?2",
+        )
+        .map_err(sql)?;
+    let mut found = stmt.query([from, to]).map_err(sql)?;
+    let mut out = Entries::new();
+    while let Some(row) = found.next().map_err(sql)? {
+        let entry: String = row.get(0).map_err(sql)?;
+        let sealed: Vec<u8> = row.get(1).map_err(sql)?;
+        let value = super::cipher::unseal(key, aad(SIGNAL, "", &entry), &sealed);
+        let value = value.inspect_err(|_| out.values_mut().for_each(Zeroize::zeroize))?;
+        out.insert(entry, value);
+    }
+    Ok(out)
 }
 
 pub(super) fn clear(db: &Connection) -> rusqlite::Result<()> {
@@ -562,7 +992,7 @@ mod tests {
             let sealed = super::super::cipher::seal(&key, aad(kind, owner, entry), value).unwrap();
             db.execute("INSERT INTO rows VALUES (?1, ?2, ?3, ?4)", params![kind, owner, entry, sealed]).unwrap();
         }
-        let (loaded, sessions, _) = read::<C>(&db, &key).unwrap();
+        let (loaded, sessions, _) = read::<C>(&db, &key, false).unwrap();
         assert_eq!(loaded.contacts[&user], state.contacts[&user]);
         assert_eq!(loaded.outbox[0], queued);
         assert_eq!(sessions, records);
@@ -627,7 +1057,7 @@ mod tests {
 
     /// The rows in the database, opened.
     fn stored(db: &Connection) -> Rows {
-        load(db, &KEY, None).unwrap()
+        load(db, &KEY, None, false).unwrap()
     }
 
     /// A small deterministic random sequence (xorshift).
@@ -660,7 +1090,7 @@ mod tests {
         let db = db();
         let (mut state, mut records) = bot(40);
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
         for round in 0..400u32 {
             let users: Vec<String> = state.contacts.keys().cloned().collect();
@@ -693,12 +1123,12 @@ mod tests {
             if !known {
                 held.1.clear();
             }
-            write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), known).unwrap();
+            write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), known, 0).unwrap();
             let everything = encode(&state, &records);
             assert_eq!(held.0, super::held(everything.clone()), "round {round}: rows held");
             assert_eq!(stored(&db), everything, "round {round}: rows stored");
         }
-        let (read_back, read_records, _) = read::<C>(&db, &KEY).unwrap();
+        let (read_back, read_records, _) = read::<C>(&db, &KEY, false).unwrap();
         assert_eq!(read_back.contacts, state.contacts);
         assert_eq!(read_records, records);
     }
@@ -713,7 +1143,7 @@ mod tests {
         let names: Vec<String> = entries.keys().filter(|name| *name != "seen").cloned().collect();
         let mut records = crate::signal::Records::from_entries(entries, &[5; 32], 1).unwrap();
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &Signal::Held(&records), (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Held(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
         records.saved();
         let mut dice = Dice(0x2545_F491_4F6C_DD1D);
         for round in 0..400u32 {
@@ -735,15 +1165,15 @@ mod tests {
             if !known {
                 held.1.clear();
             }
-            write(&db, &KEY, &state, &Signal::Held(&records), (&mut held.0, &mut held.1), known).unwrap();
+            write(&db, &KEY, &state, &Signal::Held(&records), (&mut held.0, &mut held.1), known, 0).unwrap();
             records.saved();
-            let everything = encode(&state, &records.export());
+            let everything = encode(&state, &records.export().unwrap());
             assert_eq!(held.0, super::held(everything.clone()), "round {round}: rows held");
             assert_eq!(stored(&db), everything, "round {round}: rows stored");
             assert!(held.0.values().all(|value| value.len() == 32), "round {round}: digests only");
         }
-        let (_, read_records, _) = read::<C>(&db, &KEY).unwrap();
-        assert_eq!(read_records, records.export());
+        let (_, read_records, _) = read::<C>(&db, &KEY, false).unwrap();
+        assert_eq!(read_records, records.export().unwrap());
     }
 
     /// A save after one contact changed writes that contact's rows, and none of the others'.
@@ -752,11 +1182,11 @@ mod tests {
         let db = db();
         let (mut state, records) = bot(200);
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
         let user = state.contacts.keys().nth(17).unwrap().clone();
         state.contacts.get_mut(&user).unwrap().sent.push_back(vec![7; 150]);
         let before = db.total_changes();
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true, 0).unwrap();
         // The contact's new `sent` row.
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(stored(&db), encode(&state, &records));
@@ -775,7 +1205,7 @@ mod tests {
         state.unread_at.insert(t2.clone(), Unread { older: 0, at: vec![150] });
 
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
         let stored_rows = stored(&db);
         assert_eq!(stored_rows, encode(&state, &records));
         assert!(stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t1.clone())));
@@ -783,28 +1213,28 @@ mod tests {
         let root: Object = parse(&stored_rows[&(ROOT.to_owned(), String::new(), String::new())]).unwrap();
         assert!(!root.contains_key("unread_at"));
 
-        let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
+        let (loaded, _, _) = read::<C>(&db, &KEY, false).unwrap();
         assert_eq!(loaded.unread_at, state.unread_at);
 
         // Changing one thread writes only that thread's row.
         state.unread_at.get_mut(&t1).unwrap().at.push(300);
         let before = db.total_changes();
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true, 0).unwrap();
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(stored(&db), encode(&state, &records));
-        let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
+        let (loaded, _, _) = read::<C>(&db, &KEY, false).unwrap();
         assert_eq!(loaded.unread_at, state.unread_at);
 
         // Removing a thread deletes only its row.
         state.unread_at.remove(&t1);
         let before = db.total_changes();
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), true, 0).unwrap();
         assert_eq!(db.total_changes() - before, 1);
         let stored_rows = stored(&db);
         assert_eq!(stored_rows, encode(&state, &records));
         assert!(!stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t1)));
         assert!(stored_rows.contains_key(&("unread_at".to_owned(), String::new(), t2)));
-        let (loaded, _, _) = read::<C>(&db, &KEY).unwrap();
+        let (loaded, _, _) = read::<C>(&db, &KEY, false).unwrap();
         assert_eq!(loaded.unread_at, state.unread_at);
     }
 
@@ -816,7 +1246,7 @@ mod tests {
         let db = db();
         let (mut state, mut records) = bot(1800);
         let mut held = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
         let users: Vec<String> = state.contacts.keys().cloned().collect();
         let rounds = 20;
         let start = std::time::Instant::now();
@@ -825,7 +1255,7 @@ mod tests {
             state.contacts.get_mut(user).unwrap().sent.push_back(vec![round as u8; 150]);
             records.insert(format!("s/{user}.1"), vec![round as u8; 2200]);
             let exported = records.clone(); // `Records::export` copies every entry
-            write(&db, &KEY, &state, &Signal::Entries(&exported), (&mut held.0, &mut held.1), true).unwrap();
+            write(&db, &KEY, &state, &Signal::Entries(&exported), (&mut held.0, &mut held.1), true, 0).unwrap();
         }
         let each = start.elapsed() / rounds as u32;
         println!("one save of a bot (1 800 contacts, {} rows): {each:?}", held.0.len());
@@ -851,7 +1281,7 @@ mod tests {
             )
             .unwrap();
         }
-        let (read_back, _, baseline) = read::<C>(&db, &KEY).unwrap();
+        let (read_back, _, baseline) = read::<C>(&db, &KEY, false).unwrap();
         assert_eq!((&read_back.seen, &read_back.received), (&state.seen, &state.received));
         write(
             &db,
@@ -860,13 +1290,14 @@ mod tests {
             &Signal::Entries(&Entries::new()),
             (&mut baseline.clone(), &mut Written::new()),
             true,
+            0,
         )
         .unwrap();
         let count = |kind: &str| -> i64 {
             db.query_row("SELECT count(*) FROM rows WHERE kind = ?1", [kind], |row| row.get(0)).unwrap()
         };
         assert_eq!((count("seen"), count("received"), count("seen.all"), count("received.all")), (0, 0, 1, 1));
-        let (again, _, _) = read::<C>(&db, &KEY).unwrap();
+        let (again, _, _) = read::<C>(&db, &KEY, false).unwrap();
         assert_eq!((&again.seen, &again.received), (&state.seen, &state.received));
     }
 }
