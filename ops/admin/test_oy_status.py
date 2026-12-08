@@ -1,4 +1,8 @@
+import os
+import stat
+import tempfile
 import unittest
+from unittest import mock
 
 import oy_status
 
@@ -26,6 +30,38 @@ class OyStatusTest(unittest.TestCase):
     def test_a_node_no_longer_in_its_member_list(self):
         m = oy_status.mesh({"id": "hub-9", "zone": "x", "members": []}, 1, {}, None)
         self.assertEqual((m["node"], m["peers"]), ("x", {}))
+
+    def test_an_upgraded_oy_shows_its_new_version_in_the_next_round(self):
+        """After an oy upgrade the page showed the version the unit started with until the unit was restarted."""
+        with tempfile.TemporaryDirectory() as d:
+            oy = os.path.join(d, "oy")
+
+            def install(ver: str):  # as an upgrade does: a new file moved over the old one
+                new = oy + ".new"
+                with open(new, "w") as f:
+                    f.write(f"#!/bin/sh\necho 'oy {ver} (oy abc{ver.replace('.', '')}) murmur f369b91 wire 2'\n")
+                os.chmod(new, stat.S_IRWXU)
+                os.replace(new, oy)
+
+            def shown() -> str:
+                with open(os.path.join(d, "version")) as f:
+                    return f.read().strip()
+
+            install("0.6.10")
+            with mock.patch.object(oy_status, "OY", oy):
+                ver = oy_status.Version(d)
+                self.assertEqual(ver.current(), "abc0610 (oy 0.6.10, murmur f369b91)")
+                self.assertEqual(shown(), "abc0610 (oy 0.6.10, murmur f369b91)")
+                with mock.patch.object(oy_status, "version", wraps=oy_status.version) as run:
+                    ver.current()
+                    run.assert_not_called()  # unchanged binary: a stat only, no `oy --version` every round
+                install("0.6.11")
+                self.assertEqual(ver.current(), "abc0611 (oy 0.6.11, murmur f369b91)")
+                self.assertEqual(shown(), "abc0611 (oy 0.6.11, murmur f369b91)")
+                os.remove(oy)  # mid-replace: the last version stays, and it is tried again next round
+                self.assertEqual(ver.current(), "abc0611 (oy 0.6.11, murmur f369b91)")
+                install("0.6.12")
+                self.assertEqual(ver.current(), "abc0612 (oy 0.6.12, murmur f369b91)")
 
 
 if __name__ == "__main__":
