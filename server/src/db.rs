@@ -722,6 +722,19 @@ const INBOX_NODE: &str = "ALTER TABLE account_device ADD COLUMN inbox_node TEXT"
 /// value, or for a row removed by a node of before (the sweep gives it one). Added as `name_reserved.kind`.
 const STATE_GONE_AT: &str = "ALTER TABLE service_state ADD COLUMN gone_at INTEGER";
 
+/// What holds a removed state row's rules also against a node of before (its own compare and set knows no floor, its
+/// upsert no `gone_at`), in every node's database alike: a row made at or below the service's floor (a version read
+/// before rows went) fails the whole write; a row that holds a value has no removal time, so one a node of before
+/// removes is timed anew by the next sweep, never by an earlier removal.
+const STATE_TRIGGERS: &str = "
+CREATE TRIGGER IF NOT EXISTS service_state_above_floor BEFORE INSERT ON service_state
+WHEN NOT EXISTS (SELECT 1 FROM service_state WHERE service=NEW.service AND key=NEW.key)
+ AND NEW.version <= coalesce((SELECT version FROM service_state_floor WHERE service=NEW.service), 0)
+BEGIN SELECT RAISE(ABORT, 'service state at or below its floor'); END;
+CREATE TRIGGER IF NOT EXISTS service_state_live AFTER UPDATE OF value ON service_state
+WHEN NEW.value IS NOT NULL AND NEW.gone_at IS NOT NULL
+BEGIN UPDATE service_state SET gone_at=NULL WHERE service=NEW.service AND key=NEW.key; END;";
+
 /// Name rules written per transaction (`Db::add_name_rules`): an import of thousands is many small log entries.
 const RULES_PER_BATCH: usize = 200;
 
@@ -853,6 +866,28 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
                 while !has(&db)? {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(std::io::Error::other(format!("waiting for {table}.{column}")));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            // The removed state rows' rules, after their column: once for the mesh, as the columns.
+            let triggers = |db: &rusqlite::Connection| {
+                db.query_row(
+                    "SELECT count(*)=2 FROM synchronized.sqlite_schema WHERE type='trigger'
+                     AND name IN ('service_state_above_floor', 'service_state_live')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(std::io::Error::other)
+            };
+            if !triggers(&db)? {
+                if let Err(error) = node.execute_synced(STATE_TRIGGERS, &[]).await {
+                    eprintln!("oy: adding the service state triggers: {error} (another node may have added them)");
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while !triggers(&db)? {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::other("waiting for the service state triggers"));
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
