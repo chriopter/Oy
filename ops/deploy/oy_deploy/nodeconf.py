@@ -147,10 +147,13 @@ def check(new: str, service: str, exec_line: str) -> int:
         print("skipped: this oy has no check-config (before 0.6.13)")
         return 0
     try:
-        fd = os.open(REASON, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # A new file of its own (never through what is at REASON: a link, another's file), renamed over it.
+        tmp = f"{REASON}.{os.getpid()}.new"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:
             os.fchmod(f.fileno(), 0o600)
             f.write(said + "\n")
+        os.replace(tmp, REASON)
         where = f"why (it may quote a secret, so only there): {REASON} on the node"
     except OSError as e:
         where = f"its reason not kept ({REASON}: {e.strerror}); run `oy check-config` on the node by hand"
