@@ -140,6 +140,15 @@ const nodeStatsView = (nodes, now) => {
   });
   return { end, regions, nodes: rows };
 };
+// One truth for "online", the Mesh card's header's (`oy status`, meshView's nodes): a node the mesh sees is online
+// even when its node stats do not answer (its numbers then missing, and said so); without the mesh's view, the node
+// stats' own. { online, statsDown }.
+const nodeState = (n, meshNodes) => {
+  // The mesh names its members by zone (fra, nrt, ord), the node stats by id: either.
+  const seen = (meshNodes || []).find((m) => (n.zone && m.name === n.zone) || m.name === n.id);
+  const statsDown = !!(n.unreachable || n.stale);
+  return { online: seen ? seen.state === "ok" : !statsDown, statsDown };
+};
 // What each node finds wrong with itself (oy_node_stats.py's health: a disk over 80 %, a clock not NTP-synchronized
 // or more than 1 s off), for the Status: [{ label, text }]; a node not heard from in 3 minutes says nothing here (its
 // services are down as a whole already).
@@ -177,7 +186,9 @@ const seenDayOf = (ms, now) => {
 // @push-state
 // An account's push (users.py push_state): a token ("on"), F-Droid's or GitHub's build woken by its own connection
 // ("connection"), or none ("off"); true/false from a collector before. Its tag's text and class.
-const PUSH_TAGS = { token: ["on", "ok"], connection: ["connection", "info"], off: ["off", "muted"] };
+// "con" for connection: the pill stays narrow; its hover says what it is (PUSH_CON_TITLE).
+const PUSH_TAGS = { token: ["on", "ok"], connection: ["con", "info"], off: ["off", "muted"] };
+const PUSH_CON_TITLE = "Persistent connection: an F-Droid or GitHub build without FCM, no push token, woken by its own connection";
 const pushTag = (p) => PUSH_TAGS[p === true ? "token" : p === false || p == null ? "off" : p] || PUSH_TAGS.off;
 // The push share (users.py push_share): token of token and off, per platform and all; F-Droid/GitHub builds
 // (connection) and bots/CLI are counted apart, never in it.
@@ -1783,7 +1794,7 @@ if (document.body.classList.contains("login")) {
         cell(tr, d, ways < 2 ? "num warn" : "num");
       }
       const [pushText, pushCls] = pushTag(u.push);
-      cell(tr, hint(tag(pushText, pushCls), pushText === "connection" ? "F-Droid or GitHub build: no push token, woken by its own connection" : null));
+      cell(tr, hint(tag(pushText, pushCls), pushText === PUSH_TAGS.connection[0] ? PUSH_CON_TITLE : null));
       cell(tr, u.queued ? num(u.queued) : "–", "num muted group");
       // Signed requests to strangers in 24 h (spec 3.3): a flood by a stranger stands out; contacts' are never counted.
       cell(tr, u.requests_24h ? num(u.requests_24h) : "–", u.requests_24h >= 100 ? "num bad" : "num muted");
@@ -3338,7 +3349,7 @@ if (document.body.classList.contains("login")) {
       }
       return;
     }
-    const key = JSON.stringify([list, range, last?.[which]?.node_ranges, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
+    const key = JSON.stringify([list, (meshNow?.nodes || []).map((m) => [m.name, m.state]), range, last?.[which]?.node_ranges, last?.[which]?.messages, last?.[which]?.blobs, (last?.[which]?.tables || []).length]);
     if (key === previousNodeStats) return;
     previousNodeStats = key;
     // One table: per node its city with its role and a check under it (red not serving, amber lagging), and what it
@@ -3346,12 +3357,15 @@ if (document.body.classList.contains("login")) {
     const ms = (x) => (x == null ? "–" : `${Math.round(x)} ms`);
     const ROLE = { leader: "leader", follower: "voter", learner: "learner" };
     const rows = v.nodes.map((n) => {
-      const down = n.unreachable || n.stale, serving = !down && n.serving !== false;
-      const lagging = (n.lag ?? 0) > 0;
-      const state = down || !serving ? "bad" : lagging ? "warn" : "ok";
-      const role = down ? (n.unreachable ? "not reachable" : "no news") : `${ROLE[n.role] || n.role || "–"}${lagging ? ` · lag ${num(n.lag)}` : ""}`;
+      // Online as the header counts it (nodeState); node stats that do not answer only leave its numbers out.
+      const { online, statsDown } = nodeState(n, meshNow?.nodes);
+      const serving = online && (statsDown || n.serving !== false);
+      const lagging = !statsDown && (n.lag ?? 0) > 0;
+      const state = !online || !serving ? "bad" : statsDown || lagging ? "warn" : "ok";
+      const role = !online ? (n.unreachable ? "not reachable" : "no news")
+        : statsDown ? "online · no node stats" : `${ROLE[n.role] || n.role || "–"}${lagging ? ` · lag ${num(n.lag)}` : ""}`;
       const regions = n.regions.map((r) => ({ label: `${r.label}, under 100 ms`, value: `${pctText(r.share)} of ${num(r.reports)}` }));
-      return { n, role, state, leader: n.role === "leader" && !down, check: down || !serving ? "✕" : "✓",
+      return { n, role, state, leader: n.role === "leader" && !statsDown, check: !online || !serving ? "✕" : "✓",
         title: { cap: 1, head: `${n.label} (${[n.zone, n.id].filter(Boolean).join(", ")}) · 24 h`, rows: [
           { label: "Role", value: n.role || "–" }, { label: "Serving", value: n.serving == null ? "–" : n.serving ? "yes" : "no", cls: n.serving === false ? "bad" : "" },
           { label: "Lag", value: n.lag ?? "–" }, { label: "Leader heard", value: n.heard == null ? "–" : `${num(n.heard)} ms ago` },

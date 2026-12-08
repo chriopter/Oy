@@ -810,7 +810,9 @@ def mesh(hub: str) -> dict | None:
 # file (stats "local": the environment's node_stats), the other members' from their oy-node-stats socket over the
 # mesh's network (stats "HOST:PORT"; each socket admits this server only). Fetched at most every 30 s, all at once; a
 # node that does not answer is listed with its error. Counts and milliseconds only.
-def fetch_node(name: str, addr: str, local: str = "", key: list[str] | None = None) -> dict:
+def fetch_node(name: str, addr: str, local: str = "", key: list[str] | None = None, zone: str | None = None) -> dict:
+    """A node's numbers; one that does not answer is listed with its error and its configured zone (its city on the
+    card, as when it answers)."""
     try:
         if addr == "local":
             data = json.loads(read_bytes(local))
@@ -821,18 +823,19 @@ def fetch_node(name: str, addr: str, local: str = "", key: list[str] | None = No
             raise ValueError("not an object")
         return {"name": data.get("id") or name, **data}
     except (OSError, ValueError) as e:
-        return {"name": name, "id": name, "unreachable": str(getattr(e, "reason", e))[:120]}
+        return {"name": name, "id": name, **({"zone": zone} if zone else {}),
+                "unreachable": str(getattr(e, "reason", e))[:120]}
 
 
 @lru_cache(maxsize=8)
 def _nodes(hub: str, slot: int) -> list[dict]:
     env = envs.get(hub)
-    peers = [(n.get("id", "?"), n["stats"]) for n in env.get("nodes", []) if n.get("stats")]
+    peers = [(n.get("id", "?"), n["stats"], n.get("zone")) for n in env.get("nodes", []) if n.get("stats")]
     out = [None] * len(peers)
     key = stats_key(hub)
 
-    def one(i, name, addr):
-        out[i] = fetch_node(name, addr, env.get("node_stats", ""), key)
+    def one(i, name, addr, zone):
+        out[i] = fetch_node(name, addr, env.get("node_stats", ""), key, zone)
     threads = [threading.Thread(target=one, args=(i, *p)) for i, p in enumerate(peers)]
     for t in threads:
         t.start()

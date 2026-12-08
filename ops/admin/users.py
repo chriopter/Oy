@@ -192,12 +192,12 @@ def services(name: str, now: int):
     at = now // 1000
     with contextlib.closing(sqlite3.connect(f"file:{book}?mode=ro", uri=True, timeout=5)) as db:
         bots = db.execute("""
-            SELECT bot, sum(way = 'received' AND at > ?1 - 86400), sum(way = 'sent' AND at > ?1 - 86400),
+            SELECT bot, sum(way = 'received' AND at > :now - 86400), sum(way = 'sent' AND at > :now - 86400),
                    sum(way = 'received'), sum(way = 'sent'), max(at),
-                   sum(coalesce(cron_done IS NULL AND cron_due > ?1 - 86400, 0)),
-                   min(CASE WHEN cron_done IS NULL AND cron_due > ?1 - 86400 THEN cron_due END),
-                   sum(cron_done IS NOT NULL), sum(coalesce(cron_done IS NULL AND cron_due <= ?1 - 86400, 0))
-            FROM services_yos GROUP BY bot ORDER BY bot""", (at,)).fetchall()
+                   sum(coalesce(cron_done IS NULL AND cron_due > :now - 86400, 0)),
+                   min(CASE WHEN cron_done IS NULL AND cron_due > :now - 86400 THEN cron_due END),
+                   sum(cron_done IS NOT NULL), sum(coalesce(cron_done IS NULL AND cron_due <= :now - 86400, 0))
+            FROM services_yos GROUP BY bot ORDER BY bot""", {"now": at}).fetchall()
         reminders = db.execute("""
             SELECT bot, user, at, cron_due, cron_done FROM services_yos WHERE cron_due IS NOT NULL
             ORDER BY cron_done IS NOT NULL, coalesce(-cron_done, cron_due) LIMIT ?""", (LIMIT,)).fetchall()
