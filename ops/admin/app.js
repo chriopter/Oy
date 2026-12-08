@@ -1985,7 +1985,7 @@ if (document.body.classList.contains("login")) {
   // The operator's checks that are problems now (users.py ops_problems): a backup, its off-site copy, the local pull or
   // the restore test that failed, went stale or was never reported. Red, at the top of Problems, counted with them.
   const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", pull: "Local pull", "restore-test": "Restore test",
-    verify: "Mesh verify" };
+    verify: "Mesh verify", restart: "Hub down" };
   // Murmur's checks of what members say (`[cluster] verify`), one row for the mesh: each node's count since its start
   // (oy_node_stats.py, `oy status`). Yellow while every node only warns, red once one enforces.
   const verifyProblem = (nodes) => {
@@ -1995,9 +1995,30 @@ if (document.body.classList.contains("login")) {
     return [{ check: "verify", node: counted.map((n) => `${n.name} ${n.verify_warnings}`).join(", "),
       kind: enforce ? "refused" : "warn" }];
   };
-  const opsProblems = (h) => [...(h?.ops_problems || []), ...(srvNow?.env === which ? verifyProblem(srvNow?.nodes) : [])];
+  // <restart-problem>
+  // A hub that does not come up, from its node's own stats (oy_node_stats.py, a unit of its own: it reports while the
+  // hub is down; its first unit is the hub's): restarting in a loop (systemd's auto-restart, a few restarts in), or
+  // stopped by the unit's start limit (StartLimitBurst) or failed. 8 Dec: a hub.toml it refused, 72 restarts unseen.
+  // A hub stopped on purpose (inactive) or one restart of an update is no problem.
+  const restartProblem = (nodes, now) => (nodes || []).flatMap((n) => {
+    if (n.unreachable || now - (n.at_ms || 0) > 180000) return [];
+    const [unit, u] = Object.entries(n.units || {})[0] || [];
+    if (!u) return [];
+    const journal = `journalctl -u ${unit.replace(/\.service$/, "")}`;
+    if (u.state === "failed") {
+      const why = u.result === "start-limit-hit" ? `stopped after ${u.restarts ?? "too many"} restarts (start limit)`
+        : `failed (${u.result || "see its log"})`;
+      return [{ check: "restart", node: n.name, kind: "down", reason: `${why}: ${journal}; fixed, systemctl reset-failed and start` }];
+    }
+    if (u.sub === "auto-restart" && (u.restarts || 0) >= 3)
+      return [{ check: "restart", node: n.name, kind: "down", reason: `restarting in a loop (${u.restarts} restarts): ${journal}` }];
+    return [];
+  });
+  // </restart-problem>
+  const opsProblems = (h) => [...(h?.ops_problems || []),
+    ...(srvNow?.env === which ? [...verifyProblem(srvNow?.nodes), ...restartProblem(srvNow?.nodes, Date.now())] : [])];
   const opsState = (p) => ({ failed: "failed", stale: "stale", missing: "never reported" })[p.kind] || p.kind;
-  const opsText = (p) => p.check === "verify" ? (p.kind === "refused"
+  const opsText = (p) => p.check === "restart" ? p.reason : p.check === "verify" ? (p.kind === "refused"
       ? "refused what did not check (verify = enforce): a member without its authorization? see the node's log"
       : "taken what did not check (verify = warn): nodes without their authorization yet; 0 before enforce")
     : p.kind === "failed" ? `failed: ${p.reason || "no reason given"}`

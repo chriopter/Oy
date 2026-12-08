@@ -39,12 +39,16 @@ class CountsTests(unittest.TestCase):
         self.assertEqual(c["http"][23], 100)
 
     def test_units_states_and_a_unit_that_is_not_there(self):
-        shows = {"oy.service": "LoadState=loaded\nActiveState=active\nSubState=running\nActiveEnterTimestamp=@1700000000\nNRestarts=2\n",
-                 "gone.service": "LoadState=not-found\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\nNRestarts=0\n"}
+        shows = {"oy.service": "LoadState=loaded\nActiveState=active\nSubState=running\nActiveEnterTimestamp=@1700000000\nNRestarts=2\nResult=success\n",
+                 "gone.service": "LoadState=not-found\nActiveState=inactive\nSubState=dead\nActiveEnterTimestamp=\nNRestarts=0\n",
+                 # stopped by its start limit after a restart loop (the unit's StartLimitBurst)
+                 "loop.service": "LoadState=loaded\nActiveState=failed\nSubState=failed\nActiveEnterTimestamp=@1700000000\nNRestarts=10\nResult=start-limit-hit\n"}
         run = lambda args, **kw: type("R", (), {"stdout": shows[args[2]]})  # noqa: E731
         with patch.object(ns.subprocess, "run", run):
-            u = ns.units("oy.service gone.service")
-        self.assertEqual(u["oy.service"], {"state": "active", "sub": "running", "since": 1700000000, "restarts": 2})
+            u = ns.units("oy.service gone.service loop.service")
+        self.assertEqual(u["oy.service"], {"state": "active", "sub": "running", "since": 1700000000, "restarts": 2,
+                                           "result": "success"})
+        self.assertEqual((u["loop.service"]["state"], u["loop.service"]["result"]), ("failed", "start-limit-hit"))
         self.assertEqual(u["gone.service"]["state"], "not-found")
         self.assertEqual(ns.units(""), {})
 
