@@ -822,6 +822,12 @@ impl<C: AppContent> Client<C> {
                 Some(Held { key: vault_key, serial: state.vault.serial, contents, admitting: Vec::new() });
             // Checked again with the vault held: its identity is the one bound to this account key.
             client.check_state(&state)?;
+            // The registration read the storage before the vault key was here: under the vault's key (the old path
+            // off) it stayed locked. Read again now, under this key, before the write draws a new one (which reads the
+            // storage first): else the account's friends, blocks and settings never came to this device.
+            if client.state.storage_locked {
+                client.state.storage_fetched = false;
+            }
             client.write_vault(Change { new_key: true, ..Change::default() })?;
         }
         Ok(client)
