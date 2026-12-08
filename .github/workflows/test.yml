@@ -52,7 +52,7 @@ jobs:
 
   python:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: oy-deploy
@@ -63,3 +63,9 @@ jobs:
       - name: admin (some tests run app.js's pure parts in node)
         working-directory: ops/admin
         run: python3 -m unittest discover -p 'test_*.py'
+      - name: admin in WebKit (Safari's engine) and Chromium, every range and environment, no console error
+        working-directory: ops/admin
+        run: |
+          npm install --no-save --no-package-lock --silent playwright@1
+          npx playwright install --with-deps webkit chromium
+          OY_ADMIN_BROWSER=1 python3 -m unittest -v test_browser

@@ -1161,6 +1161,13 @@ def page(name: str) -> bytes:
         from html import escape
         body = body.replace(b'<body class="dash">', b'<body class="dash" data-envs="'
                             + escape(json.dumps(envs.public()), quote=True).encode() + b'">', 1)
+    if name in ("dashboard.html", "login.html"):
+        # Its script and style by their content (?v=): a page never runs with a cached app.js of another release
+        # (8 Dec: Safari kept the one before, which died on the new page's cards and showed nothing).
+        for asset in (b"/app.js", b"/app.css"):
+            with open(under(HERE, asset[1:].decode()), "rb") as f:
+                version = hashlib.sha256(f.read()).hexdigest()[:12].encode()
+            body = body.replace(b'"' + asset + b'"', b'"' + asset + b"?v=" + version + b'"')
     return body
 
 
