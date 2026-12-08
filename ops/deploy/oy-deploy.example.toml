@@ -52,6 +52,14 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 #   { hostname = "admin.example.org", port = 8081, access = true },
 # ]
 
+# A host name per ingress node (OPERATING.md, A host name per node; Oy spec 4.1 Relay): hub-2.example.org on a tunnel
+# of its own (example-hub-2), its connector beside the main one; the hubs name the nearest live node's host on their
+# answers. `oy-deploy relay` makes it, add and remove follow. Needs [cloudflare]; its token also Zone Cache Rules Edit.
+# [relay]
+# domain = "example.org"            # node hub-2: hub-2.example.org (one label under it: the universal certificate)
+# tunnel = ""                       # the tunnels' name prefix (default "<[cloudflare] tunnel>-")
+# memory_max = "64M"
+
 # Hourly encrypted backups of every node (OPERATING.md, Backups). The private age key never leaves this machine.
 # [backup]
 # remote = "local"                                  # kept on each node, pulled here (`backup pull`); or an rclone remote

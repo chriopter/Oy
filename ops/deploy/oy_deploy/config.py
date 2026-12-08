@@ -407,6 +407,27 @@ class Ingress:
     mode: str = "token"
 
 
+@dataclass
+class Relay:
+    """[relay] (Oy spec 4.1 Relay): each ingress node's own host name `<node id>.<domain>` (hub-2.example.org) on a
+    tunnel of its own (`<tunnel><node id>`, default `<[cloudflare] tunnel>-`), beside the shared one. Its connector is a
+    second, light cloudflared unit that follows the node's main connector (started and stopped with it: rotation,
+    restarts, the watch). The hub names the nearest live node's host on its answers once that host answers as it;
+    `YO_RELAY_DOMAIN` in oy.env tells it its own. Needs [cloudflare] (the tunnels, DNS and a cache rule through its
+    API) and [ingress] with a token."""
+    domain: str = ""
+    tunnel: str = ""  # the tunnels' name prefix; "" -> "<[cloudflare] tunnel>-"
+    unit: str = "cloudflared-oy-relay"
+    metrics: int = 20242  # the relay connector's metrics port (the main one has 20241)
+    memory_max: str = "64M"
+
+    def host(self, n: "Node") -> str:
+        return f"{n.id}.{self.domain}"
+
+    def tunnel_name(self, s: "Settings", n: "Node") -> str:
+        return f"{self.tunnel or (s.cloudflare.tunnel + '-')}{n.id}"
+
+
 def shell_value(v: str) -> str:
     """A value for a file that bash sources: single-quoted."""
     return "'" + v.replace("'", "'\\''") + "'"
@@ -474,6 +495,8 @@ class Settings:
     ingress: Ingress | None = None
     # [cloudflare]: the tunnel's routes, DNS and Access through Cloudflare's API (cloudflare.py); None: by hand.
     cloudflare: object = None
+    # [relay]: each ingress node's own tunnel and host name (Oy spec 4.1 Relay); None: the shared host alone.
+    relay: Relay | None = None
     # [admin]: how the admin page shows this service (oy-deploy admin; ops/admin/admin.example.toml): name, label,
     # node_stats_port, bot_apps, baseline, formerly, services, release_names; tunnel_unit and reboot_timer of the
     # admin's server when this is the first (default) environment.
@@ -555,11 +578,31 @@ def parse(raw: dict) -> Settings:
     providers = {name: Provider(name=name, **p) for name, p in raw.pop("provider", {}).items()}
     ingress = Ingress(**raw.pop("ingress")) if "ingress" in raw else None
     cloudflare = parse_cloudflare(raw.pop("cloudflare")) if "cloudflare" in raw else None
+    try:
+        relay = Relay(**raw.pop("relay")) if "relay" in raw else None
+    except TypeError as e:
+        raise SystemExit(f"oy-deploy: [relay]: {e}") from None
+    if relay:
+        if not (cloudflare and ingress and ingress.mode == "token"):
+            raise SystemExit("oy-deploy: [relay] needs [cloudflare] and [ingress] with a token (mode = \"token\")")
+        if relay.domain != cloudflare.zone and not relay.domain.endswith("." + cloudflare.zone):
+            raise SystemExit(f"oy-deploy: [relay] domain {relay.domain!r}: in the zone {cloudflare.zone}")
+        # The apps take a relay one label under the shared host's parent only (hub.example.org: *.example.org).
+        parent = ingress.hostname.split(".", 1)[1] if "." in ingress.hostname else ""
+        if ingress.hostname and relay.domain != parent:
+            raise SystemExit(f"oy-deploy: [relay] domain {relay.domain!r}: the shared host's ({ingress.hostname}) "
+                             f"parent, {parent!r}: the apps take a relay only beside it")
+        if not MESH.match(relay.domain) or not re.match(r"^[a-z0-9-]*$", relay.tunnel or "x"):
+            raise SystemExit("oy-deploy: [relay] domain, tunnel: lowercase letters, digits, dots and dashes")
+        if relay.unit == ingress.unit or not re.match(r"^[a-z0-9-]+$", relay.unit) or not 1024 < relay.metrics < 65536:
+            raise SystemExit("oy-deploy: [relay] unit: another unit than [ingress]'s; metrics: a port")
+        if not re.match(r"^[1-9][0-9]*[KMG]$", relay.memory_max):
+            raise SystemExit(f"oy-deploy: [relay] memory_max {relay.memory_max!r}: e.g. 64M")
     if "voters" in raw:
         raise SystemExit("oy-deploy: voters = N is now [murmur] redundancy = N: the voters, and the copies of the stray "
                          "tables (Murmur's redundancy)")
     s = Settings(**{k: v for k, v in raw.items() if k not in ("limits", "modules")}, backup=backup,
-                 services=services, providers=providers, ingress=ingress, cloudflare=cloudflare)
+                 services=services, providers=providers, ingress=ingress, cloudflare=cloudflare, relay=relay)
     # Checked here where Oy's table list is at hand already, and again for every murmur.toml written.
     s.voters = murmur_tables(s)[0] if Path(s.tables).is_file() else s.murmur.get("redundancy", 3)
     for p in providers.values():

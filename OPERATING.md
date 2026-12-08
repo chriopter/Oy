@@ -140,6 +140,37 @@ connector is cleaned up by its id only, read from the node's journal before it s
 connected from the node's addresses is left for the operator (it may be another node's behind the same address).
 `remove` deletes the server only once that is done, so a re-run can still find it.
 
+### A host name per node (`[relay]`, Oy spec 4.1 Relay)
+
+Cloudflare hands a request that enters at a data centre with a connector of the tunnel to that connector; one from any
+other data centre goes to any connector, often across an ocean. With `[relay]` each ingress node gets a tunnel and a
+host name of its own beside the shared one: `<node id>.<domain>` (hub-2.example.org, one label under the zone, so
+Cloudflare's universal certificate covers it) on tunnel `<[cloudflare] tunnel>-<node id>`, one route to the node's hub,
+a proxied `CNAME`. Its connector is a second cloudflared unit (`cloudflared-oy-relay`, 64 MB at most) that follows the
+main one: enabled into its wants and `PartOf` it, so rotation, the way out and back around a restart, the watch and
+`remove` move both, and nothing of the relay runs while the node is out. `YO_RELAY_DOMAIN` in each node's oy.env tells
+the hub its own host (at its next start: `oy-deploy update`). The hub asks its host every minute through Cloudflare and
+notes it in the mesh only while it answers as that node (`Oy-Node`); every answer through Cloudflare then names the
+live node nearest the request's data centre (`Oy-Relay`). Apps from Yo 1.1 send their OHTTP posts and ticket transfers
+there, and fall back to the shared host on any failure; everything else, and the hub's identity, stays on the shared
+host. Old apps ignore the header.
+
+```toml
+[relay]
+domain = "example.org"
+```
+
+`oy-deploy relay [NODE...] [--dry-run]` makes it (`--off NODE...` takes it back) for every ingress node (or those
+named): at Cloudflare the tunnel, its route and the `CNAME` (never a name that points elsewhere), then on the node the
+connector's token (root only) and unit, and the oy.env line; last a cache rule of oy-deploy's own over every relay host
+(`oy_relay_no_cache_<tunnel>`, this network's own, beside any rule of the operator's, none of which it touches). `add`
+does the same for its node; `remove` takes the connector, the token and the line off the node first, then the `CNAME`
+(only one to that tunnel), the tunnel's connections and the tunnel, and the host out of the cache rule. The token needs
+Zone › Cache Rules › Edit too. Safe to repeat; safe before, during and after a hub release that knows it: a hub without
+`YO_RELAY_DOMAIN`, or whose host does not answer as it, names nothing. Off again for a node: `oy-deploy relay --off
+NODE`; the other hubs stop naming it within a minute (its host no longer answers as it), its own hub from its next start,
+and the apps go back to the shared host at their next request there.
+
 **A learner stays a learner.** The node's `role` is signed into its join authorization (`oy authorize --role`) and
 Murmur keeps it in the member record: a `learner` never gets a voter seat (not among the first members, not when a
 voter is removed or leaves); a `voter` takes a free seat. `add` still checks the role once the node is online.

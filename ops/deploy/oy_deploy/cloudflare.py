@@ -291,6 +291,129 @@ class Client:
         changed = self.access()
         return changed + self.routes() + self.dns()
 
+    # --- a node's relay (Oy spec 4.1 Relay): a tunnel of its own, its host name, never another's ---
+    def find_tunnel(self, name: str) -> str | None:
+        """The id of the tunnel of that name (not deleted); None if there is none."""
+        found = [t for t in self.get(f"/accounts/{self.cf.account}/cfd_tunnel?name={quote(name)}&is_deleted=false")
+                 or [] if t.get("name") == name and not t.get("deleted_at")]
+        if len(found) > 1:
+            raise api.Failed(f"tunnel {name}: {len(found)} found, expected one")
+        return found[0]["id"] if found else None
+
+    def cname(self, host: str, tunnel_id: str, tunnel: str) -> int:
+        """`host` a proxied CNAME to the tunnel; one to anything else is never taken over."""
+        zone, target = self.zone_id(), f"{tunnel_id}.cfargotunnel.com"
+        records = [r for r in self.get(f"/zones/{zone}/dns_records?name={quote(host)}") or [] if r.get("name") == host]
+        cnames = [r for r in records if r.get("type") == "CNAME"]
+        if records and not cnames:
+            raise api.Failed(f"{host}: a {records[0]['type']} record is there: take it out by hand, then again")
+        if not cnames:
+            self.write("POST", f"/zones/{zone}/dns_records",
+                       {"type": "CNAME", "name": host, "content": target, "proxied": True, "ttl": 1,
+                        "comment": "oy-deploy: tunnel " + tunnel}, f"{host}: CNAME to tunnel {tunnel}")
+            return 1
+        if cnames[0].get("content") != target:
+            raise api.Failed(f"{host}: a CNAME to {cnames[0].get('content')}, not to tunnel {tunnel}: by hand, then again")
+        if not cnames[0].get("proxied"):
+            self.write("PATCH", f"/zones/{zone}/dns_records/{cnames[0]['id']}", {"proxied": True},
+                       f"{host}: CNAME to tunnel {tunnel}, proxied")
+            return 1
+        return 0
+
+    def relay(self, tunnel: str, host: str, service: str) -> str:
+        """The node's relay as configured: its tunnel (made if missing, remotely managed), its one route (`host` to the
+        hub, `service`; everything else 404), `host` a proxied CNAME to it. Its connector token; "" in a dry run of a
+        tunnel not made yet."""
+        acct = f"/accounts/{self.cf.account}/cfd_tunnel"
+        tid = self.find_tunnel(tunnel)
+        if tid is None:
+            if self.dry_run:
+                self.write("POST", acct, {"name": tunnel, "config_src": "cloudflare"}, f"tunnel {tunnel} made")
+                self.log(f"then its route {host} -> {service}, and {host}: CNAME to it")
+                return ""
+            r = api.call("POST", API + acct, self.token(), {"name": tunnel, "config_src": "cloudflare"})
+            if not r.get("success", True) or not (r.get("result") or {}).get("id"):
+                raise api.Failed(f"POST {acct}: {r.get('errors')}")
+            tid = r["result"]["id"]
+            self.log(f"tunnel {tunnel} made")
+        path = f"{acct}/{tid}/configurations"
+        config = (self.get(path) or {}).get("config") or {}
+        rules = [norm(r) for r in config.get("ingress") or []]
+        current = next((r for r in rules if r.get("hostname") == host), None)
+        want = [Route(hostname=host, port=0, keepalive=86400).rule(current) | {"service": service},
+                {"service": "http_status:404"}]
+        if rules != want:
+            self.write("PUT", path, {"config": {**config, "ingress": want}}, f"tunnel {tunnel}: route {host} -> {service}")
+        else:
+            self.log(f"tunnel {tunnel}: route {host} as configured")
+        self.cname(host, tid, tunnel)
+        token = self.get(f"{acct}/{tid}/token")
+        if not isinstance(token, str) or len(token) < 40:
+            raise api.Failed(f"tunnel {tunnel}: no connector token")
+        return token
+
+    def relay_gone(self, tunnel: str, host: str) -> int:
+        """The node's relay at Cloudflare gone: `host`'s CNAME (only one to that tunnel), the tunnel's connections, the
+        tunnel. Each part already gone is skipped: safe to repeat."""
+        acct = f"/accounts/{self.cf.account}/cfd_tunnel"
+        tid, zone, changed = self.find_tunnel(tunnel), self.zone_id(), 0
+        records = [r for r in self.get(f"/zones/{zone}/dns_records?name={quote(host)}") or [] if r.get("name") == host]
+        for r in records:
+            if tid and r.get("type") == "CNAME" and r.get("content") == f"{tid}.cfargotunnel.com":
+                self.write("DELETE", f"/zones/{zone}/dns_records/{r['id']}", None, f"{host}: CNAME gone")
+                changed += 1
+            else:
+                self.log(f"{host}: a {r.get('type')} record not to tunnel {tunnel}: left, by hand")
+        if tid is None:
+            self.log(f"tunnel {tunnel}: none (gone already)")
+            return changed
+        self.write("DELETE", f"{acct}/{tid}/connections", None, f"tunnel {tunnel}: connections closed")
+        self.write("DELETE", f"{acct}/{tid}", None, f"tunnel {tunnel} gone")
+        return changed + 2
+
+    CACHE_PHASE = "http_request_cache_settings"
+
+    def cache_ref(self) -> str:
+        """The cache rule's reference: this deployment's own (by its tunnel), so another network in the same zone (a
+        test network beside the live one) keeps its own rule."""
+        return "oy_relay_no_cache_" + "".join(c if c.isalnum() else "_" for c in self.cf.tunnel)
+
+    def relay_cache(self, hosts: list[str]) -> int:
+        """A cache rule of oy-deploy's own for this deployment (`cache_ref`): nothing of the relay hosts cached, as the
+        shared one's rule does for it. Made, or its host list set to `hosts` (taken out with none); no other rule
+        touched."""
+        zone = self.zone_id()
+        entry = f"/zones/{zone}/rulesets/phases/{self.CACHE_PHASE}/entrypoint"
+        try:
+            ruleset = self.get(entry) or {}
+        except api.Failed as e:
+            if "404" not in str(e) and "could not find" not in str(e).lower():
+                raise
+            ruleset = {}
+        mine = next((r for r in ruleset.get("rules") or [] if r.get("ref") == self.cache_ref()), None)
+        if not hosts:
+            if mine:
+                self.write("DELETE", f"/zones/{zone}/rulesets/{ruleset['id']}/rules/{mine['id']}", None,
+                           "cache rule of the relay hosts gone")
+                return 1
+            return 0
+        rule = {"ref": self.cache_ref(),
+                "description": f"oy-deploy ({self.cf.tunnel}): the relay hosts never cached (Oy spec 4.1 Relay)",
+                "expression": "(http.host in {" + " ".join(f'"{h}"' for h in sorted(hosts)) + "})",
+                "action": "set_cache_settings", "action_parameters": {"cache": False}, "enabled": True}
+        if mine and all(mine.get(k) == v for k, v in rule.items()):
+            self.log(f"cache rule: {len(hosts)} relay hosts not cached")
+            return 0
+        if not ruleset.get("id"):
+            self.write("PUT", entry, {"rules": [rule]}, "cache rule of the relay hosts made")
+        elif mine:
+            self.write("PATCH", f"/zones/{zone}/rulesets/{ruleset['id']}/rules/{mine['id']}", rule,
+                       f"cache rule: {', '.join(sorted(hosts))} not cached")
+        else:
+            self.write("POST", f"/zones/{zone}/rulesets/{ruleset['id']}/rules", rule,
+                       f"cache rule: {', '.join(sorted(hosts))} not cached")
+        return 1
+
     # --- a node's connector ---
     def connector_gone(self, node_id: str, connector: str, addresses: set[str]) -> int:
         """The connections at Cloudflare of the node's connector closed (Cloudflare's clean-up of a connector that went
