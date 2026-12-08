@@ -282,9 +282,10 @@ impl Lazy {
         let mut out = Vec::new();
         if let Some((backing, _)) = &self.backing {
             for (name, value) in backing.all(prefix)? {
+                let value = zeroize::Zeroizing::new(value);
                 let key = name.strip_prefix(prefix).and_then(|k| k.strip_prefix('/')).unwrap_or(&name);
                 if !self.entries.contains_key(key) && !self.gone.contains(key) {
-                    out.push((name.clone(), Held::Read(zeroize::Zeroizing::new(value))));
+                    out.push((name.clone(), Held::Read(value)));
                 }
             }
         }
@@ -676,28 +677,34 @@ impl Records {
 
     /// Signal's answer to a `DecryptionErrorMessage` (spec 3.2): archives the session if it still sends with
     /// `ratchet_key`, so the next message starts a new one. Whether it did.
-    pub fn archive_if_current(&mut self, address: &ProtocolAddress, ratchet_key: &PublicKey) -> bool {
+    /// A session that could not be read (the database) is an error: never taken as none.
+    pub fn archive_if_current(&mut self, address: &ProtocolAddress, ratchet_key: &PublicKey) -> Result<bool> {
         let key = session_key(address);
-        let held = self.sessions.0.get(&key).ok().flatten();
+        let held = self.sessions.0.get(&key)?;
         let Some(mut record) = held.and_then(|bytes| SessionRecord::deserialize(&bytes).ok()) else {
-            return false;
+            return Ok(false);
         };
         if !record.current_ratchet_key_matches(ratchet_key).unwrap_or(false) || record.archive_current_state().is_err()
         {
-            return false;
+            return Ok(false);
         }
-        record.serialize().map(|bytes| self.sessions.0.insert(key, bytes)).is_ok()
+        Ok(record.serialize().map(|bytes| self.sessions.0.insert(key, bytes)).is_ok())
     }
 
     /// Whether a message can go to `address` now: a session whose sending chain is good, made with PQXDH.
     pub fn usable(&self, address: &ProtocolAddress) -> bool {
+        self.usable_checked(address).unwrap_or(false)
+    }
+
+    /// `usable`, a session that could not be read (the database) an error: before a new session would replace it.
+    pub fn usable_checked(&self, address: &ProtocolAddress) -> Result<bool> {
         use libsignal_protocol::SessionUsabilityRequirements as Needs;
-        let held = self.sessions.0.get(&session_key(address)).ok().flatten();
-        held.and_then(|bytes| SessionRecord::deserialize(&bytes).ok()).is_some_and(|record| {
+        let held = self.sessions.0.get(&session_key(address))?;
+        Ok(held.and_then(|bytes| SessionRecord::deserialize(&bytes).ok()).is_some_and(|record| {
             record
                 .has_usable_sender_chain(std::time::SystemTime::now(), Needs::NotStale | Needs::EstablishedWithPqxdh)
                 .unwrap_or(false)
-        })
+        }))
     }
 
     /// The ids of the signed (`sp`) or last resort Kyber (`kl`) prekeys, oldest first (ids only grow).

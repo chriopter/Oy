@@ -557,12 +557,12 @@ pub(super) fn write_lazy<C: AppContent>(
     };
     write_signal(&mut writer, &mut Rows::new(), &Signal::Held(records), false, db_id)?;
     // Everything else but the contacts (the Kyber replays with it), against the database's rows.
-    let mut rest = crate::state::without_contacts_and_storage_lists(|| encode_state(state));
-    replay_rows(&mut rest, &records.replays());
+    let mut rest = Plain(crate::state::without_contacts_and_storage_lists(|| encode_state(state)));
+    replay_rows(&mut rest.0, &records.replays());
     let mut gone = Vec::new();
     each_row(db, key, REST_LIGHT, [], |row, mut value| {
-        match rest.get(&row) {
-            Some(now) if *now == value => drop(rest.remove(&row).map(|mut v| v.zeroize())),
+        match rest.0.get(&row) {
+            Some(now) if *now == value => drop(rest.0.remove(&row).map(|mut v| v.zeroize())),
             Some(_) => {}
             None => gone.push(row),
         }
@@ -572,7 +572,7 @@ pub(super) fn write_lazy<C: AppContent>(
     for row in &gone {
         writer.remove(&mut Rows::new(), row)?;
     }
-    for (row, value) in rest {
+    while let Some((row, value)) = rest.0.pop_first() {
         writer.put_lazy_row(&row, value)?;
     }
     write_storage_lists(db, key, &mut writer, state)?;
@@ -609,15 +609,17 @@ pub(super) fn write_lazy<C: AppContent>(
         }
         writer.remove(&mut Rows::new(), &(CONTACTS.to_owned(), String::new(), user.clone()))?;
         let Some(contact) = contact else { continue };
-        let mut fresh = Rows::new();
-        contact_rows(&mut fresh, user, contact);
+        let mut fresh = Plain(Rows::new());
+        contact_rows(&mut fresh.0, user, contact);
         if let Some(devices) = devices {
             let own = (CONTACTS.to_owned(), String::new(), user.clone());
-            let mut fields: Object = parse(&fresh[&own])?;
+            let mut fields: Object = parse(&fresh.0[&own])?;
             fields.insert("sent_devices".into(), devices);
-            fresh.insert(own, json(&Value::Object(fields)));
+            if let Some(mut old) = fresh.0.insert(own, json(&Value::Object(fields))) {
+                old.zeroize();
+            }
         }
-        for (row, value) in fresh {
+        while let Some((row, value)) = fresh.0.pop_first() {
             writer.put_lazy_row(&row, value)?;
         }
     }
@@ -648,8 +650,8 @@ fn write_list<'a>(
     kind: &str,
     now: impl Iterator<Item = (&'a String, Vec<u8>)>,
 ) -> crate::Result<()> {
-    let mut now = now.peekable();
-    let (mut put, mut gone) = (Vec::new(), Vec::new());
+    let mut now = now.map(|(entry, value)| (entry, zeroize::Zeroizing::new(value))).peekable();
+    let (mut put, mut gone) = (Vec::<(String, zeroize::Zeroizing<Vec<u8>>)>::new(), Vec::new());
     let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = '' ORDER BY entry";
     each_row(db, key, query, [kind], |row, mut was| {
         while now.peek().is_some_and(|(entry, _)| entry.as_str() < row.2.as_str()) {
@@ -659,7 +661,7 @@ fn write_list<'a>(
         match now.peek() {
             Some((entry, _)) if **entry == row.2 => {
                 let (entry, value) = now.next().expect("peeked");
-                if value != was {
+                if *value != was {
                     put.push((entry.clone(), value));
                 }
             }
@@ -673,7 +675,7 @@ fn write_list<'a>(
         writer.remove(&mut Rows::new(), &(kind.to_owned(), String::new(), entry))?;
     }
     for (entry, value) in put {
-        writer.put_lazy_row(&(kind.to_owned(), String::new(), entry), value)?;
+        writer.put_lazy_row(&(kind.to_owned(), String::new(), entry), value.to_vec())?;
     }
     Ok(())
 }
@@ -700,15 +702,15 @@ fn read_storage_lists<C: AppContent>(db: &Connection, key: &[u8; 32], state: &mu
     let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ''";
     let storage = &mut *state.storage;
     each_row(db, key, query, [FRIENDS], |row, value| {
-        storage.friends.insert(row.2, parse(&value)?);
+        storage.friends.insert(row.2, parse(&zeroize::Zeroizing::new(value))?);
         Ok(())
     })?;
     each_row(db, key, query, [KEYS], |row, value| {
-        storage.keys.insert(row.2, parse(&value)?);
+        storage.keys.insert(row.2, parse(&zeroize::Zeroizing::new(value))?);
         Ok(())
     })?;
     each_row(db, key, query, [GROUPS], |row, value| {
-        storage.groups.insert(row.2, parse(&value)?);
+        storage.groups.insert(row.2, parse(&zeroize::Zeroizing::new(value))?);
         Ok(())
     })
 }
@@ -744,9 +746,9 @@ pub(super) fn read_trail(db: &Connection, key: &[u8; 32], user: &str) -> crate::
         trail.insert("sent_devices".into(), devices);
     }
     let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
-    let sent = select(db, key, query, [SENT, user])?;
-    join(&sent, CONTACTS, user, &mut trail, &[("sent", List)])?;
-    sent.into_values().for_each(|mut v| v.zeroize());
+    let sent = Plain(select(db, key, query, [SENT, user])?);
+    join(&sent.0, CONTACTS, user, &mut trail, &[("sent", List)])?;
+    drop(sent);
     serde_json::from_value(Value::Object(trail)).map(Some).map_err(|_| Error::State)
 }
 
@@ -786,18 +788,19 @@ fn read_into<C: AppContent>(
     #[cfg(test)]
     LOADS.with(|loads| loads.set(loads.get() + 1));
     // Everything but the contacts and the records: the root and its small parts.
-    let rest = select(db, key, if lazy { REST_LIGHT } else { REST }, [])?;
+    let mut rest = Plain(select(db, key, if lazy { REST_LIGHT } else { REST }, [])?);
     let mut state: State<C> = (|| {
-        let (_, root) = under(&rest, ROOT, "").next().ok_or(Error::State)?;
+        let (_, root) = under(&rest.0, ROOT, "").next().ok_or(Error::State)?;
         let mut root: Object = parse(root)?;
-        join(&rest, "", "", &mut root, STATE)?;
+        join(&rest.0, "", "", &mut root, STATE)?;
         serde_json::from_value(Value::Object(root)).map_err(|_| Error::State)
     })()?;
-    records.insert("seen".into(), under(&rest, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
+    records.insert("seen".into(), under(&rest.0, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
     if lazy {
         read_storage_lists(db, key, &mut state)?;
     }
-    let mut held_rows = if lazy { Rows::new() } else { held(rest) };
+    let mut held_rows = if lazy { Rows::new() } else { held(std::mem::take(&mut rest.0)) };
+    drop(rest);
     // libsignal's records (those read on demand not).
     let query = match lazy {
         false => "SELECT kind, owner, entry, value FROM rows WHERE kind = 'signal' AND owner = ''",
@@ -829,22 +832,23 @@ fn read_into<C: AppContent>(
         "SELECT kind, owner, entry, value FROM rows WHERE kind = 'contacts' AND owner = ''",
         [],
         |row, value| {
+            let value = zeroize::Zeroizing::new(value);
             if !lazy {
                 held_rows.insert(row.clone(), digest(&value));
             }
             let mut fields: Object = parse(&value)?;
             let user = row.2;
-            let mut own = Rows::new();
+            let mut own = Plain(Rows::new());
             for kind in kinds.iter().filter(|kind| !(lazy && kind.as_str() == SENT)) {
                 let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
-                own.extend(select(db, key, query, [kind.as_str(), user.as_str()])?);
+                own.0.extend(select(db, key, query, [kind.as_str(), user.as_str()])?);
             }
             if lazy {
                 fields.remove("sent_devices");
             }
-            join(&own, CONTACTS, &user, &mut fields, CONTACT_PARTS)?;
+            join(&own.0, CONTACTS, &user, &mut fields, CONTACT_PARTS)?;
             if !lazy {
-                held_rows.extend(held(own));
+                held_rows.extend(held(std::mem::take(&mut own.0)));
             }
             let mut contact: crate::state::Contact =
                 serde_json::from_value(Value::Object(fields)).map_err(|_| Error::State)?;
@@ -859,6 +863,15 @@ fn read_into<C: AppContent>(
     }
     state.contacts.saved();
     Ok((state, held_rows, kinds))
+}
+
+/// Rows opened, wiped when dropped (also on an error's way out).
+struct Plain(Rows);
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        self.0.values_mut().for_each(Zeroize::zeroize);
+    }
 }
 
 /// The rows a query finds (kind, owner, entry, value), opened.
@@ -912,13 +925,16 @@ pub(super) fn read_records(db: &Connection, key: &[u8; 32], prefix: &str) -> cra
         .map_err(sql)?;
     let mut found = stmt.query([from, to]).map_err(sql)?;
     let mut out = Entries::new();
-    while let Some(row) = found.next().map_err(sql)? {
-        let entry: String = row.get(0).map_err(sql)?;
-        let sealed: Vec<u8> = row.get(1).map_err(sql)?;
-        let value = super::cipher::unseal(key, aad(SIGNAL, "", &entry), &sealed);
-        let value = value.inspect_err(|_| out.values_mut().for_each(Zeroize::zeroize))?;
-        out.insert(entry, value);
-    }
+    let read = (|| {
+        while let Some(row) = found.next().map_err(sql)? {
+            let entry: String = row.get(0).map_err(sql)?;
+            let sealed: Vec<u8> = row.get(1).map_err(sql)?;
+            let value = super::cipher::unseal(key, aad(SIGNAL, "", &entry), &sealed)?;
+            out.insert(entry, value);
+        }
+        Ok(())
+    })();
+    read.inspect_err(|_: &Error| out.values_mut().for_each(Zeroize::zeroize))?;
     Ok(out)
 }
 
