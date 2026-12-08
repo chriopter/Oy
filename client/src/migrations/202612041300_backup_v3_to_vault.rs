@@ -449,6 +449,11 @@ impl<C: AppContent> Client<C> {
         self.state.roster_serial = self.state.roster_serial.max(held.serial);
         self.state.vault = Some(held);
         self.state.vault_migrating = None;
+        // A storage this device could not open before (a sibling or a phone in through the keychain door sealed it under
+        // this vault's key while the migration waited) is read again now, under it.
+        if self.state.storage_locked {
+            self.state.storage_fetched = false;
+        }
         self.state.keychain_door_due = Some(migrating.keychain);
         // The backup of before goes once the keychain door is saved (`keychain_door_saved`), retried until done.
         self.state.backup_v3_due = true;
