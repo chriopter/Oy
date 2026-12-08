@@ -773,7 +773,10 @@ impl<C: AppContent> Client<C> {
             self.drop_one("a decryption error for another device".into());
             return Ok(());
         }
-        let archived = error.ratchet_key().is_some_and(|key| self.records.archive_if_current(address, key));
+        let archived = match error.ratchet_key() {
+            Some(key) => self.records.archive_if_current(address, key)?,
+            None => false,
+        };
         let sent_at = error.timestamp().epoch_millis();
         // A sibling's: syncs are not kept to resend; a receipt starts the new session, as for a contact.
         if user == self.state.user_id {

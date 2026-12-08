@@ -427,6 +427,10 @@ impl<C: AppContent> Store<C> for DbStore {
         })
     }
 
+    fn backing_id(&self) -> Option<usize> {
+        Some(Arc::as_ptr(&self.db) as usize)
+    }
+
     fn trail(&self, user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {
         self.db.on_cipher(|cipher, conn, _| tables::read_trail(conn, &cipher.key, user)).map_err(|e| e.to_string())
     }
@@ -846,6 +850,22 @@ mod tests {
             }
         }
         assert_eq!(records.export().unwrap(), mirror);
+    }
+
+    /// A client whose records are read on demand saves only to their own database: another store would get none of
+    /// what stayed there, and letting go of what it saved would lose a session's steps.
+    #[test]
+    fn records_on_demand_are_saved_only_to_their_database() {
+        let dir = Dir::new("own");
+        let db = Arc::new(open(&dir.0.join("state.sqlite")));
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&initial(), entries).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let (mut client, _) = Client::from_backed_snapshot(Arc::new(Offline), *state, records, backing).unwrap();
+        let elsewhere = Arc::new(crate::testing::Memory::<C>::default());
+        assert!(matches!(client.persist_to(elsewhere.clone(), KEY), Err(Error::Internal(_))));
+        assert!(elsewhere.last().is_none(), "nothing saved there");
+        client.persist_to(Arc::new(DbStore::new(db, Some(word), None)), KEY).unwrap();
     }
 
     /// A state read on demand (`load_backed`): contacts changed through `Contacts` (each noted), their trails taken in

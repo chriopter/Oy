@@ -265,6 +265,12 @@ pub trait Store<C>: Send + Sync {
         self.save_state(state, records.export().map_err(|e| e.to_string())?)
     }
 
+    /// The database this store writes (`statedb::StateDb`'s address), if it is one: records read on demand
+    /// (`signal::Records::backed`) are saved only there.
+    fn backing_id(&self) -> Option<usize> {
+        None
+    }
+
     /// A contact's resend trail as saved, for a client that keeps it there (`Contact::trail_out`).
     fn trail(&self, _user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {
         Ok(None)
@@ -659,6 +665,10 @@ pub struct Client<C: AppContent> {
     endorsed_sent: u64,
     /// Contacts whose resend trail was taken in from the store since the last save (`take_trail`).
     trails: Vec<String>,
+    /// Transactions open (`atomic`), and a save asked for inside one, made once the outermost stands (records read on
+    /// demand: a rollback never goes back over a save, which would have to take back what stayed in the database).
+    atomic_depth: usize,
+    save_due: bool,
 }
 
 /// Request headers with the nonce a signed answer is asked for (spec 4.1), if any.
@@ -1133,6 +1143,8 @@ impl<C: AppContent> Client<C> {
             key_pause: (0, 0),
             endorsed_sent: 0,
             trails: Vec::new(),
+            atomic_depth: 0,
+            save_due: false,
         }
     }
 
@@ -1463,8 +1475,17 @@ impl<C: AppContent> Client<C> {
     }
 
     fn persist(&mut self) -> Result<()> {
+        if self.atomic_depth > 0 && self.records.backing().is_some() {
+            self.save_due = true;
+            return Ok(());
+        }
         if let Some((store, _)) = self.store.clone() {
             let started = std::time::Instant::now();
+            // Read on demand from one database, the records and trails are saved only there: what another store
+            // would get misses what stayed in it, and letting go of what was saved would lose a ratchet's steps.
+            if self.records.backing().is_some_and(|backing| store.backing_id() != Some(backing)) {
+                return Err(Error::Internal("records read on demand are saved only to their own database"));
+            }
             self.records.before_save()?;
             store.save_records(&self.state, &self.records).map_err(Error::Save)?;
             self.records.saved();
@@ -1543,7 +1564,15 @@ impl<C: AppContent> Client<C> {
         let state = self.state.clone();
         // The records keep aside only what the operation changes (they nest as these transactions do).
         self.records.begin();
-        let result = f(self);
+        self.atomic_depth += 1;
+        let mut result = f(self);
+        self.atomic_depth -= 1;
+        // A save asked for inside: made now that the outermost stood; one that fails takes it back as well.
+        if result.is_ok() && self.atomic_depth == 0 && std::mem::take(&mut self.save_due) {
+            if let Err(error) = self.persist() {
+                result = Err(error);
+            }
+        }
         if result.is_ok() {
             self.records.commit();
         } else {
@@ -1815,7 +1844,8 @@ impl<C: AppContent> Client<C> {
                 continue;
             };
             let address = self.address(user, slot)?;
-            if self.records.usable(&address) {
+            // Never a new session over one that could not be read.
+            if self.records.usable_checked(&address)? {
                 continue;
             }
             let key = |bytes: &[u8]| libsignal_protocol::PublicKey::deserialize(bytes);
@@ -1877,12 +1907,16 @@ impl<C: AppContent> Client<C> {
     /// A new session with the user's device from a bundle the hub hands out (a usable session is named as had, so no
     /// prekey is spent), its device taken in on the way.
     fn fetch_bundles(&mut self, user: &str) -> Result<()> {
-        let mut have: Vec<Key> = self
-            .devices_of(user)
-            .iter()
-            .filter(|d| self.address(user, d.slot).is_ok_and(|a| self.records.usable(&a)))
-            .map(|d| d.key)
-            .collect();
+        let mut have: Vec<Key> = Vec::new();
+        for device in self.devices_of(user).iter() {
+            let usable = match self.address(user, device.slot) {
+                Ok(address) => self.records.usable_checked(&address)?,
+                Err(_) => false,
+            };
+            if usable {
+                have.push(device.key);
+            }
+        }
         if user == self.state.user_id {
             have.push(self.state.device_key);
         }
