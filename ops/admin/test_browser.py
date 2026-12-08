@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -46,7 +47,7 @@ class BrowserTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.demo.terminate()
+        cls.demo.send_signal(signal.SIGINT)  # its own exit: the demo's temporary world removed (atexit)
         cls.demo.wait(10)
 
     def check(self, engine):
@@ -70,6 +71,7 @@ class BrowserTests(unittest.TestCase):
                 self.assertNotIn(s["mesh"], (None, "–"))
                 self.assertGreater(s["bars"], 0)
                 self.assertEqual(s["lines"], 2)
+                self.assertEqual(s["area"], 1, "the new accounts' area behind the bars")
                 self.assertGreater(s["hubs"], 0)
                 self.assertGreater(s["rows"], 0)
                 self.assertEqual(s["order"][:3], ["t-yc", "t-mesh", "grp-vr"])

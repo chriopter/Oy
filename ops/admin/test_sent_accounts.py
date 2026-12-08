@@ -1,5 +1,5 @@
-"""Sent & Accounts (app.js sentAccountsPlot, dailyActive, run in node): Yos and new accounts as bars side by side,
-both running totals as lines, each on its own scale; Daily active in the Active card; the cards' order on the page."""
+"""Sent & Accounts (app.js sentAccountsPlot, dailyActive, run in node): Yos as bars in front of the new accounts
+as an area, both running totals as lines, each on its own scale; Daily active in the Active card; the cards' order on the page."""
 import json
 import re
 import shutil
@@ -23,18 +23,20 @@ ACC = {"values": [50, 50, 52, 60], "incs": [0, 2, 8]}
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class PlotTests(unittest.TestCase):
-    def test_bars_side_by_side_each_on_its_scale(self):
+    def test_yos_bars_in_front_of_the_accounts_area(self):
         p = run(f"sentAccountsPlot({{yos: {json.dumps(YOS)}, acc: {json.dumps(ACC)}, W: 312, H: 170}})")
-        self.assertEqual((p["slots"], len(p["bars"])), (3, 6))
-        bars = {(b["i"], b["kind"]): b for b in p["bars"]}
-        # Each series' highest bar is as tall as the other's: two scales, not one.
-        self.assertAlmostEqual(bars[(2, "yos")]["h"], bars[(2, "acc")]["h"])
-        self.assertEqual(bars[(0, "acc")]["h"], 1.5, "none: a faint dash")
-        for i in range(3):  # green left, purple right, inside the slot
-            self.assertLess(bars[(i, "yos")]["x"], bars[(i, "acc")]["x"])
-            self.assertLessEqual(bars[(i, "acc")]["x"] + bars[(i, "acc")]["w"], 6 + (i + 1) * p["gap"] + 0.6)
-        # Bars in the lower half, under the lines' top.
-        self.assertTrue(all(b["y"] >= p["padTop"] + (p["B"] - p["padTop"]) * 0.5 - 0.01 for b in p["bars"]))
+        self.assertEqual((p["slots"], len(p["bars"])), (3, 3), "one bar a slot, Yos only")
+        self.assertEqual({b["kind"] for b in p["bars"]}, {"yos"})
+        for b in p["bars"]:  # the slot's width less a gap, no pairing
+            self.assertAlmostEqual(b["w"], p["gap"] - 1)
+            self.assertAlmostEqual(b["x"], 6 + b["i"] * p["gap"] + 0.5)
+        # The area: closed on the foot, a point at each slot's middle, the highest slot as high as the highest bar.
+        pts = p["area"]["points"]
+        self.assertEqual(len(pts), 3 + 4)
+        self.assertEqual((pts[0][1], pts[-1][1]), (p["B"], p["B"]))
+        self.assertAlmostEqual(pts[2][1], p["B"], msg="no new accounts in the first slot: on the foot")
+        self.assertAlmostEqual(min(y for _, y in pts), min(b["y"] for b in p["bars"]), msg="two scales, the same room")
+        self.assertTrue(all(b["y"] >= p["padTop"] + (p["B"] - p["padTop"]) * 0.45 - 0.01 for b in p["bars"]), "in the lower part")
 
     def test_two_lines_from_lowest_to_highest(self):
         p = run(f"sentAccountsPlot({{yos: {json.dumps(YOS)}, acc: {json.dumps(ACC)}, W: 312, H: 170}})")
@@ -71,7 +73,7 @@ class PageTests(unittest.TestCase):
         self.assertIn("Sent &amp; Accounts", html)
 
     def test_the_legend_and_daily_active(self):
-        self.assertIn('[["Yos total", "l-main"], ["Yos sent", "l-bar"], ["Accounts total", "l-acc"], ["New accounts", "l-accbar"]]', SOURCE)
+        self.assertIn('[["Yos", "l-yos"], ["Accounts", "l-accs"]]', SOURCE)
         self.assertIn('label: "Daily active"', SOURCE)
         self.assertNotIn("Active (48 h)", SOURCE, "the green line left the chart")
 
