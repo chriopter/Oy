@@ -29,6 +29,7 @@ pub mod names;
 pub mod ohttp;
 pub mod ops;
 pub mod push;
+mod relay;
 mod request;
 pub mod runner;
 pub mod service_keys;
@@ -163,11 +164,14 @@ pub(crate) enum Event {
     /// A push token the service called dead (410, `Unregistered`, `BadDeviceToken`, `DeviceTokenNotForTopic`, …) or
     /// one malformed here: forgotten (each service and reason in the diagnostics, domain `push`, as expected).
     PushTokenRejected,
+    /// A request through the proxy whose data centre (`CF-Ray`) is missing or not in `colo`'s list: no `Oy-Relay`, no
+    /// distance (spec 4.1 Relay). Its code is in the `colo` counts; `dev/colos.py` adds it.
+    RelayColoUnknown,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 34] = [
+    const KINDS: [&str; 35] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -202,6 +206,7 @@ impl Event {
         "vault-migrated",
         "vault-failed",
         "push-token-rejected",
+        "relay-colo-unknown",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.
@@ -261,6 +266,8 @@ pub struct Hub {
     /// The requests since the last flush per Cloudflare data centre they came in through (`CF-Ray`'s suffix):
     /// counts only, where the mesh's users reach it.
     pub(crate) colos: Mutex<std::collections::HashMap<String, u64>>,
+    /// The nodes that may be named as the relay (spec 4.1 Relay), kept by `keep_relays`.
+    pub(crate) relays: relay::Relays,
     /// Each Yo (`yo-in`, `media-in`; bots left out) the moment it is counted, for the operator's live strip
     /// (`/v1/admin/live`): its kind only, nothing of who. Bounded: a stream that falls behind skips what it missed.
     live: tokio::sync::broadcast::Sender<Event>,
@@ -398,6 +405,7 @@ impl Hub {
             rtt: Default::default(),
             answer: Default::default(),
             colos: Mutex::default(),
+            relays: Default::default(),
             bot_media: config.bots.iter().map(|_| AtomicU64::new(0)).collect(),
             live: tokio::sync::broadcast::channel(LIVE_QUEUE).0,
             closing: tokio::sync::watch::channel(false).0,
@@ -582,7 +590,9 @@ impl Hub {
         let rewrite = from_fn_with_state(self.clone(), services::api_host);
         let router = Router::new().fallback_service(tower::Layer::layer(&rewrite, router));
         // Outermost: phone → node on every request's arrival, the OHTTP ones too.
-        router.layer(from_fn_with_state(self.clone(), request::phone))
+        router
+            .layer(from_fn_with_state(self.clone(), request::relay))
+            .layer(from_fn_with_state(self.clone(), request::phone))
     }
 
     /// The live stream alone for the live socket (`Config::live_socket`): `GET /v1/admin/live` without the admin
@@ -634,6 +644,8 @@ impl Hub {
             _ => None,
         };
         let watcher = self.db.murm.is_some().then(|| tokio::spawn(self.clone().watch_node()));
+        // The nearest node's host on the answers (spec 4.1 Relay): this node's own checked and noted every minute.
+        let relayer = Some(tokio::spawn(self.clone().keep_relays()));
         // A recent read point for the deliveries (`mail::READ_POINT_AGE`): no round trip to the leader in a send.
         let keeper = self.db.murm.is_some().then(|| {
             let hub = self.clone();
@@ -682,7 +694,7 @@ impl Hub {
             // It stops the instances once the hub closes; it is given the time to.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), supervisor).await;
         }
-        for task in [watcher, keeper].into_iter().flatten() {
+        for task in [watcher, keeper, relayer].into_iter().flatten() {
             task.abort();
         }
         match self.halted.get() {

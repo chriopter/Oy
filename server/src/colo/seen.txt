@@ -1,0 +1,8 @@
+# The data centres requests came in through at a running mesh, 7 days to 2026-12-08 (each node's `stat` metric `colo`):
+# every one must be in places.rs (the test `every_data_centre_seen_has_a_place`). A gap shows on a hub as the counter
+# `relay-colo-unknown`; add what it names here and run dev/colos.py again.
+ACC ADL AKL ALA AMS ARN ATH ATL AUS BAH BCN BEG BGW BKK BLR BNA BNE BOD BOM BOS BRU BTS BUD CDG CFC CLT CMH CPH CWB DAC
+DEL DEN DFW DME DOH DTW DUB DUS EBB EBL EVN EWR EZE FCO FRA GDL GIG GOT GRU GVA GYD GYE HAM HEL HKG HYD IAD ICN IST JAX
+JIB JNB KBP KEF KHI KIX KUL LAS LAX LCA LHR LIS LYS MAA MAD MAN MCI MEL MEM MIA MRS MSP MUC MXP NQZ NRT ORD OSL OTP PDX
+PER PHL PHX PIT PRG QRO RIX SAN SEA SIN SJC SJU SLC SMF SOF STL SYD TBS TIA TLL TLV TPE TXL UDI VIE VNO WAW WRO YHZ YUL
+YVR YYZ ZAG ZRH

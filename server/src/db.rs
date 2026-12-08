@@ -3334,6 +3334,18 @@ impl Db {
         Some(m.handle.members().into_iter().filter(|m| !m.retired).map(|m| m.name).collect())
     }
 
+    /// Each node's relay row written since `since` (ms): node, member id, host, data centre (spec 4.1 Relay). With
+    /// Murmur only.
+    pub(crate) fn relays(&self, since: u64) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+        if self.murm.is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached("SELECT node, member, host, colo FROM node_relay WHERE at >= ?1")?;
+        let rows = stmt.query_map([since as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect();
+        rows
+    }
+
     /// Each node's apps and their digest (`oy status`): equal digests, equal `[apps.*]`.
     pub fn nodes_apps(&self) -> rusqlite::Result<Vec<(String, String, String)>> {
         if self.murm.is_none() {

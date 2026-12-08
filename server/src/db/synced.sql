@@ -163,6 +163,16 @@ CREATE TABLE IF NOT EXISTS node_feature (
     fetch_all INTEGER NOT NULL,
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- Each node's relay host (spec 4.1 Relay), its own row: written once the host answered as this node and every hour,
+-- removed once it stops answering so (`member` the Murmur member id it was written by, `colo` the data centre where
+-- the node is, `at` when).
+CREATE TABLE IF NOT EXISTS node_relay (
+    node TEXT PRIMARY KEY,
+    member TEXT NOT NULL,
+    host TEXT NOT NULL,
+    colo TEXT NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_attestation (
     user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
     state TEXT NOT NULL CHECK(state IN ('attested','failed')),
