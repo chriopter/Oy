@@ -269,7 +269,8 @@ fn ticket_aad(head: [u8; 2]) -> Vec<u8> {
     [TICKET_INFO, &head].concat()
 }
 
-/// The inner routes OHTTP serves (spec 4.1): OyIP's, not admin, support, discovery, tickets or OHTTP itself.
+/// The inner routes OHTTP serves (spec 4.1): OyIP's, not admin, support, discovery, tickets or OHTTP itself. A route
+/// that stays outside OHTTP goes into the spec's closed list first (4.1, "Outside OHTTP").
 pub fn served_inside(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     path.starts_with("/v1/")
