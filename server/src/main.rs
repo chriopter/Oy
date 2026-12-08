@@ -330,6 +330,9 @@ fn server_limits(file_config: Option<&oy_hub::config::HubConfigFile>) -> Limits 
         if let Some(n) = c.limits.storage_per_user {
             limits.blob_bytes_stored_per_user = n;
         }
+        if let Some(n) = c.limits.max_pending_per_device {
+            limits.max_pending_per_device = n;
+        }
     }
     limits
 }

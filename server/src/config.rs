@@ -559,6 +559,8 @@ pub struct OperatorLimits {
     pub accounts_per_ip_per_day: Option<u32>,
     pub new_contacts_per_day: Option<u32>,
     pub storage_per_user: Option<u64>,
+    /// Envelopes one device holds at most (`Limits::max_pending_per_device`).
+    pub max_pending_per_device: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
