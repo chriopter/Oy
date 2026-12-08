@@ -171,29 +171,30 @@ const meshSystem = (nodes, now) => {
   return { rows, cpu: top("cpu"), mem: top("mem"), disk: top("disk"), rx: sum("rx"), tx: sum("tx") };
 };
 // </node-stats-view>
-// <sent-accounts-view> The Sent & Accounts card's chart, pure (ops/admin/test_sent_accounts.py runs it in node): per
-// slot two bars side by side, Yos (green, left) and new accounts (purple, right), each on its own scale in the lower
-// half; over them two running totals with their dots, Yos on the left scale, accounts on the right, each from its
-// lowest to its highest value. `yos` and `acc`: runningTotal's { values (slots + 1, the first the total before), incs }.
+// <sent-accounts-view> The Sent & Accounts card's chart, pure (ops/admin/test_sent_accounts.py runs it in node): the new
+// accounts per slot as a soft area at the back (its own scale, the right one), the Yos per slot as one bar a slot in
+// front (the left scale), both in the lower part; over them the two running totals with their dots, Yos on the left
+// scale, accounts on the right, each from its lowest to its highest value. `yos` and `acc`: runningTotal's { values
+// (slots + 1, the first the total before), incs }.
 const sentAccountsPlot = ({ yos, acc, W, H }) => {
   const pad = 6, padTop = 14, B = H - 16, slots = Math.max(1, yos.incs.length, acc.incs.length), gap = (W - 2 * pad) / slots;
-  const room = (B - padTop) * 0.5, bw = Math.max(0.5, (gap - 2) / 2);
-  const height = (v, top) => (v ? Math.max(2, (v / top) * room) : 1.5);
+  const room = (B - padTop) * 0.55;
   const tops = { yos: Math.max(1, ...yos.incs.map((v) => v || 0)), acc: Math.max(1, ...acc.incs.map((v) => v || 0)) };
   const bars = [];
   for (let i = 0; i < slots; i++) {
-    for (const [kind, s, dx] of [["yos", yos, 0], ["acc", acc, bw + 1]]) {
-      const v = s.incs[i] || 0, h = height(v, tops[kind]);
-      bars.push({ i, kind, v, x: pad + i * gap + 0.5 + dx, w: bw, y: B - h, h });
-    }
+    const v = yos.incs[i] || 0, h = v ? Math.max(2, (v / tops.yos) * room) : 1.5;
+    bars.push({ i, kind: "yos", v, x: pad + i * gap + 0.5, w: Math.max(0.5, gap - 1), y: B - h, h });
   }
-  const line = (values) => {
+  // The area: a point at each slot's middle, closed along the foot from the first slot's start to the last one's end.
+  const mid = Array.from({ length: slots }, (_, i) => [pad + (i + 0.5) * gap, B - ((acc.incs[i] || 0) / tops.acc) * room]);
+  const area = { points: [[pad, B], [pad, mid[0][1]], ...mid, [W - pad, mid[slots - 1][1]], [W - pad, B]], top: tops.acc };
+const line = (values) => {
     const have = values.filter((v) => v != null), lo = have.length ? Math.min(...have) : 0, hi = have.length ? Math.max(...have) : 0, n = values.length;
     const x = (i) => pad + (n === slots + 1 ? i * gap : (i * (W - 2 * pad)) / Math.max(1, n - 1));
     const y = (v) => padTop + (B - padTop - 3) * (hi === lo ? 0.5 : 1 - (v - lo) / (hi - lo));
     return { lo, hi, points: values.map((v, i) => (v == null ? null : [x(i), y(v)])) };
   };
-  return { pad, padTop, B, slots, gap, bars, yos: line(yos.values), acc: line(acc.values) };
+  return { pad, padTop, B, slots, gap, bars, area, yos: line(yos.values), acc: line(acc.values) };
 };
 // Daily active (the Active card's row): today's count and the change against yesterday (users.py active_days, per UTC
 // day; today's the larger of the kept count and the live one).
@@ -406,20 +407,24 @@ const meshGlobeCard = (root) => {
     G.pairs.filter((p) => p.a === id || p.b === id).map((p) => [p.a, p.b, p.rtt && Math.round(p.rtt), p.down]), G.total, G.view?.span]);
 
   // ---- layout: the summary line on top, the hub row at the bottom, the globe between them
-  const layoutFor = (avail, count) => {
+  const layoutFor = (avail, count, room = 0) => {
     const W = Math.max(240, avail), big = W >= 600, cols = Math.max(1, Math.min(count || 1, 4)), rows = Math.max(1, Math.ceil((count || 1) / 4));
-    const H = big ? Math.round(clamp(W * 0.6, 380, 470)) + (rows - 1) * 78 : Math.round(Math.max(300, W * 0.72)) + (rows - 1) * 66;
+    const natural = big ? Math.round(clamp(W * 0.6, 380, 470)) + (rows - 1) * 78 : Math.round(Math.max(300, W * 0.72)) + (rows - 1) * 66;
+    // The card's whole height where its row is higher (another card taller), up to half as much again.
+    const H = Math.round(clamp(room, natural, natural * 1.5));
     const headH = 22, hubH = (big ? 74 : 62) * rows, zoneTop = headH + 4, hubTop = H - hubH, zoneBottom = hubTop - 6;
     const R = Math.min((zoneBottom - zoneTop) / 2 / 1.1, (W - 40) / 2 / 1.12);
-    return { W, H, big, cols, cx: W / 2, cy: (zoneTop + zoneBottom) / 2 + R * 0.04, R, zone: { top: zoneTop, bottom: zoneBottom }, hubTop };
+    return { W, H, natural, big, cols, cx: W / 2, cy: (zoneTop + zoneBottom) / 2 + R * 0.04, R, zone: { top: zoneTop, bottom: zoneBottom }, hubTop };
   };
   let lastLayout = "";
   const layout = () => {
-    const L = layoutFor(Math.round(root.clientWidth || 460), G.nodes.length), key = `${L.W}/${L.H}/${L.cols}`;
+    const L = layoutFor(Math.round(root.clientWidth || 460), G.nodes.length, Math.round(root.clientHeight)), key = `${L.W}/${L.H}/${L.cols}`;
     if (key === lastLayout) return;
     lastLayout = key;
     Object.assign(G, { W: L.W, H: L.H, cx: L.cx, cy: L.cy, R: L.R, zone: L.zone, big: L.big });
-    root.style.height = `${L.H}px`;
+    // Its own height a minimum only: the card grows it (flex) where its row is higher; a resize lays it out again.
+    root.style.height = "";
+    root.style.minHeight = `${L.natural}px`;
     root.classList.toggle("lg", L.big);
     root.classList.toggle("nr", L.W < 420 || L.W / L.cols < 125);  // narrow columns: the leader by its ring alone
     hubsEl.style.top = `${L.hubTop}px`;
@@ -1955,6 +1960,8 @@ if (document.body.classList.contains("login")) {
     const W = node.clientWidth, H = node.clientHeight;
     if (!W || !H) return;
     const p = sentAccountsPlot({ yos, acc, W, H }), out = [], pick = hover >= 0 ? hover : p.slots - 1;
+    // Back to front: the accounts' area, the Yos' bars, the two totals.
+    out.push(svg("polygon", { class: "acc-area", points: p.area.points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") }));
     for (const b of p.bars) out.push(svg("rect", { x: b.x.toFixed(1), width: b.w.toFixed(1), y: b.y.toFixed(1), height: b.h.toFixed(1), rx: 1.5,
       class: `cb ${b.kind}${b.v ? "" : " zero"}${b.i === pick ? " now" : ""}` }));
     for (const kind of ["acc", "yos"]) {
@@ -1966,13 +1973,12 @@ if (document.body.classList.contains("login")) {
     const text = (x, y, s, anchor, cls) => { const t = svg("text", { x, y, "text-anchor": anchor, class: cls }); t.textContent = s || ""; return t; };
     node.setAttribute("viewBox", `0 0 ${W} ${H}`);
     node.replaceChildren(svg("line", { x1: p.pad, x2: W - p.pad, y1: p.B, y2: p.B, stroke: "var(--line)" }), ...out,
-      text(p.pad, p.padTop - 4, num(p.yos.hi), "start", "ax scale yos"), text(W - p.pad, p.padTop - 4, num(p.acc.hi), "end", "ax scale acc"),
       text(p.pad, H - 2, range === 1 ? "24 hours ago" : yos.names[0], "start", "ax"), text(W - p.pad, H - 2, range === 1 ? "now" : yos.names[yos.names.length - 1], "end", "ax"));
   };
   // A second series drawn over a chart: Active over Accounts, Media over Yos (on the Yos' scale).
   const OVERLAY = {}, SAME = {}, COMBO = { yc: true, uc: true }, WORD = { yc: "Yos", uc: "accounts" };
   // Each curve's legend, under it: what its two lines are.
-  const LEGEND = { yc: [["Yos total", "l-main"], ["Yos sent", "l-bar"], ["Accounts total", "l-acc"], ["New accounts", "l-accbar"]], uc: [] };
+  const LEGEND = { yc: [["Yos", "l-yos"], ["Accounts", "l-accs"]], uc: [] };  // the colours only: the hover tells the rest
   const areaTips = {}, areaHover = {};
   let sentMode = (() => { try { return localStorage.getItem("sentMode") === "delivered" ? "delivered" : "sent"; } catch { return "sent"; } })();
   // The Sent card's pill: ↑ sent, ↓ delivered.
@@ -1980,7 +1986,6 @@ if (document.body.classList.contains("login")) {
     const head = $("t-yc").querySelector(".gh");
     head.querySelector(".pill-toggle")?.remove();
     head.children[1].textContent = sentMode === "sent" ? "Sent & Accounts" : "Delivered & Accounts";
-    $("t-yc").querySelector(".cfoot .l-bar")?.replaceChildren(sentMode === "sent" ? "Yos sent" : "Yos delivered");
     head.children[1].after(pillOf([["sent", "↑", "Sent"], ["delivered", "↓", "Delivered"]], sentMode, (v) => {
       sentMode = v; try { localStorage.setItem("sentMode", v); } catch {}
       if (last) render();
@@ -2009,7 +2014,7 @@ if (document.body.classList.contains("login")) {
     drawArea(key);
     // The growth over the range is the big number (a day: the last 24 hours), the total small under it.
     const grown = range === 1 || !range ? (today ?? 0) : areaData[key].incs.reduce((a, v) => a + v, 0);
-    if ($(`${key}-t`)) { set(`${key}-t`, num(grown)); set(`${key}-w`, `${WORD[key]} · ${range === H ? "1 h" : range === 7 ? "7 d" : range === 30 ? "30 d" : "24 h"}`); }
+    if ($(`${key}-t`)) { set(`${key}-t`, num(grown)); set(`${key}-w`, range === H ? "in 1 h" : range === 7 ? "in 7 d" : range === 30 ? "in 30 d" : "in 24 h"); }
     // Accounts are drawn in the Sent & Accounts card: it again, with them.
     if (key === "uc") drawArea("yc");
     // Under the chart, its activity as bars: per hour (1 day), per six hours (7), per day (30), per stretch of days (Total).

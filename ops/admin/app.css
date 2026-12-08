@@ -1764,12 +1764,14 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 
 /* Sent & Accounts (app.js paintSentAccounts): Yos green, accounts purple; each a bar per slot and its running total
    as a line with dots, two scales (Yos' highest at the left, accounts' at the right); both numbers in the header. */
-#t-yc .sa-nums { margin-left: auto; display: flex; gap: 18px; align-items: flex-start; }
+#t-yc .sa-nums { margin-left: auto; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
 #t-yc .sa-nums .gnums { margin-left: 0; }
 #t-yc .gnums.acc .gtoday { color: var(--amethyst-soft); }
+#t-yc .gnums.acc .gtoday.big { font-size: 17px; }
 /* The series' colours also in the chart's copy in a hover (outside the card). */
 .area svg .cb.yos:not(.zero) { fill: var(--ok); }
-.area svg .cb.acc:not(.zero) { fill: var(--amethyst-soft); }
+/* The new accounts: a soft area at the back, the Yos' bars in front of it. */
+.area svg .acc-area { fill: var(--amethyst-soft); opacity: .25; stroke: none; }
 .area svg .line.yos { stroke: var(--ok); } .area svg .dot.yos { fill: var(--ok); }
 .area svg .line.acc { stroke: var(--amethyst-soft); } .area svg .dot.acc { fill: var(--amethyst-soft); }
 .area svg .line:is(.yos, .acc) { fill: none; stroke-width: 2; }
@@ -1778,7 +1780,13 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 #t-yc .area svg .line.acc { stroke: var(--amethyst-soft); } #t-yc .area svg .dot.acc { fill: var(--amethyst-soft); }
 #t-yc .area svg .line.yos { stroke: var(--ok); } #t-yc .area svg .dot.yos { fill: var(--ok); }
 #t-yc .sa-legend { margin-top: 6px; }
-#t-yc .sa-legend .l-main::before { background: var(--ok); height: 2px; }
-#t-yc .sa-legend .l-bar::before { background: var(--ok); opacity: .45; }
-#t-yc .sa-legend .l-acc::before { background: var(--amethyst-soft); height: 2px; }
-#t-yc .sa-legend .l-accbar::before { background: var(--amethyst-soft); opacity: .45; }
+#t-yc .sa-legend .l-yos::before { background: var(--ok); }
+#t-yc .sa-legend .l-accs::before { background: var(--amethyst-soft); }
+
+/* The chart cards use their whole height where their row is higher (another card taller): the chart grows, its
+   legend and chips stay at the bottom; stacked (a phone) each keeps its own height. */
+.overview-grid > #t-yc .area { flex: 1 1 auto; height: auto !important; min-height: 170px !important; max-height: 460px; }
+.overview-grid > #t-mesh .mglobe { flex: 1 1 auto; }
+#grp-vr > .dcard { height: 100%; }
+#grp-vr .rchart { height: auto; flex: 1 1 132px; min-height: 132px; max-height: 360px; }
+#grp-vr .rchart * { vector-effect: non-scaling-stroke; }

@@ -36,7 +36,7 @@ for (const name of engines.split(",")) {
       env: document.querySelector("[role=tab][aria-selected=true]")?.textContent?.trim(),
       cpu: document.getElementById("cpu-n")?.textContent?.trim(), yos: document.getElementById("yc-t")?.textContent?.trim(),
       accounts: document.getElementById("uc-t")?.textContent?.trim(), mesh: document.getElementById("mesh-n")?.textContent?.trim(),
-      bars: document.querySelectorAll("#yc-svg .cb").length, lines: document.querySelectorAll("#yc-svg path.line").length,
+      bars: document.querySelectorAll("#yc-svg .cb").length, lines: document.querySelectorAll("#yc-svg path.line").length, area: document.querySelectorAll("#yc-svg .acc-area").length,
       hubs: document.querySelectorAll("#mesh-globe .hc").length, rows: document.querySelectorAll("#uc-rows .srow").length,
       order: [...document.getElementById("detail").children].filter((x) => x.offsetParent).map((x) => x.id),
     }));
