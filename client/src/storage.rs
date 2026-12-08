@@ -428,14 +428,24 @@ impl<C: AppContent> Client<C> {
         let before = self.state.storage.extra.clone();
         self.state.storage.merge(&theirs);
         // The app's fields another device changed: for the app to read again, an object's by its changed keys.
+        // What a field holds, without its time: a later time alone changes nothing the app shows.
+        fn held(value: &serde_json::Value) -> &serde_json::Value {
+            match value {
+                serde_json::Value::Array(pair) if pair.len() == 2 && pair[1].is_u64() => &pair[0],
+                other => other,
+            }
+        }
         let mut changed = Vec::new();
         for (key, value) in &self.state.storage.extra {
-            match (before.get(key), value) {
-                (Some(old), new) if old == new => {}
-                (Some(serde_json::Value::Object(old)), serde_json::Value::Object(new)) => {
-                    let keys = new.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, _)| k.clone());
-                    changed.extend(keys.map(|user| (key.clone(), user)));
+            let old = before.get(key);
+            match (old, value) {
+                // An object (by user, say): the keys whose value changed, also all of one there first now.
+                (None | Some(serde_json::Value::Object(_)), serde_json::Value::Object(new)) => {
+                    let old = old.and_then(serde_json::Value::as_object);
+                    let differs = |k: &String, v| old.and_then(|o| o.get(k)).map(held) != Some(held(v));
+                    changed.extend(new.iter().filter(|(k, v)| differs(k, v)).map(|(k, _)| (key.clone(), k.clone())));
                 }
+                (Some(old), new) if held(old) == held(new) => {}
                 _ => changed.push((key.clone(), String::new())),
             }
         }

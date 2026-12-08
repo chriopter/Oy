@@ -30,16 +30,20 @@ impl AppStorage<'_> {
         self.extra.get(key)
     }
 
-    /// Set (none: gone); saved and written up with the storage.
-    pub fn set(&mut self, key: &str, value: Option<Value>) {
+    /// Set (none: gone); saved and written up with the storage. Never one of Oy's own fields (spec 4.3): refused, false.
+    pub fn set(&mut self, key: &str, value: Option<Value>) -> bool {
+        if OY_FIELDS.contains(&key) {
+            return false;
+        }
         if self.extra.get(key) == value.as_ref() {
-            return;
+            return true;
         }
         match value {
             Some(value) => drop(self.extra.insert(key.to_owned(), value)),
             None => drop(self.extra.remove(key)),
         }
         *self.dirty = true;
+        true
     }
 }
 
@@ -51,6 +55,9 @@ pub trait AppHost<C> {
     /// Kept for the app to take (`take_app_requests`): at most 256 waiting, none of a user this account blocked.
     fn request(&mut self, user: &str, content: C);
 }
+
+/// The storage's fields that are Oy's (`oyip::seal::storage::Storage`): no app field takes their name.
+const OY_FIELDS: [&str; 9] = ["version", "friends", "icon", "left_handed", "ro", "pk", "pg", "k", "g"];
 
 /// Most app requests waiting to be taken.
 const MOST_REQUESTS: usize = 256;
@@ -80,10 +87,11 @@ impl<C: AppContent> Client<C> {
         self.state.storage.extra.get(key)
     }
 
-    /// Changes the app's storage fields and saves them; written up with the storage.
-    pub fn update_app_storage(&mut self, change: impl FnOnce(&mut AppStorage)) -> Result<()> {
+    /// Changes the app's storage fields and saves them (written up with the storage); the events waiting, as a send's.
+    pub fn update_app_storage(&mut self, change: impl FnOnce(&mut AppStorage)) -> Result<Vec<Event<C>>> {
         change(&mut Host(self).storage());
-        self.persist()
+        let saved = self.persist();
+        self.finish_sent(saved)
     }
 
     /// What app content came for the app to take (`AppHost::request`), in order; never messages.
