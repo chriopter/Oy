@@ -172,6 +172,11 @@ def test_the_check_runs_the_new_binary_with_the_units_environment_and_prints_not
                    f"echo \"oy: [apps.yo] min_build: \\\"${{YO_MIN_APP#ios/1,}}\\\" is no build\" >&2\nexit 1\n")
     new.chmod(0o755)
     monkeypatch.setattr(nodeconf, "REASON", str(reason))
+    # Codex 6: something already at REASON (a link to stdout or to another's file) is replaced, never written through
+    other = tmp_path / "others-file"
+    other.write_text("")
+    other.chmod(0o644)
+    reason.symlink_to(other)
     monkeypatch.setattr(nodeconf, "show", lambda service: SHOWN)
     monkeypatch.setattr(nodeconf, "systemctl", lambda *args: UNIT)
     monkeypatch.setattr(nodeconf, "service_env", fake_env({"YO_MIN_APP": f"ios/1,{SECRET}", "YO_APNS_TOPIC": "oy.toml"}))
@@ -183,6 +188,8 @@ def test_the_check_runs_the_new_binary_with_the_units_environment_and_prints_not
     assert SECRET not in said.out + said.err and "s3cret" not in said.out + said.err
     assert f"refused: config: the new oy would not start" in said.err and str(reason) in said.err
     assert f'"{SECRET}" is no build' in reason.read_text() and os.stat(reason).st_mode & 0o777 == 0o600
+    assert not reason.is_symlink() and other.read_text() == "", "the link replaced, its target untouched"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith("reason.")] == [], "no temporary file left"
     # ok: oy's own line (from the files), printed
     new.write_text("#!/bin/sh\necho 'ok: /etc/yo/hub.toml (apps: yo; services: none), /etc/yo/murmur.toml (node hub-4)'\n")
     assert nodeconf.check(str(new), "oy", EXEC) == 0 and "ok: /etc/yo/hub.toml" in capsys.readouterr().out
