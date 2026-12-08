@@ -231,7 +231,9 @@ impl Mesh {
     }
 
     async fn start_inner(voters: u64, attest: bool, bin: String, tables: Option<String>, link: bool) -> Self {
-        let root = std::env::temp_dir().join(format!("oy-latency-{}-{voters}", std::process::id()));
+        // Unique per mesh: in latency-mesh.sh's PID namespace every run has the same small process id.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("oy-latency-{}-{nanos}-{voters}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());

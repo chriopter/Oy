@@ -11,13 +11,19 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 cargo test -p oy-hub --test latency --locked --no-run
 # A PID namespace too: whatever ends the run (a failed test, a signal to cargo or to this script), every hub it started
-# goes with it. Its init is this bash (not exec'd into cargo: an init takes no SIGTERM from outside); once cargo test
-# ends, bash ends and the kernel kills what is left in the namespace; --kill-child does the same if unshare is killed.
-# 8 Dec: hubs of a killed run outlived it for an hour, holding the build slot locks they had inherited.
-exec unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc bash -euo pipefail -c '
+# goes with it. Its init is the inner bash, kept so by `exit "$?"` after cargo (as the last command bash would exec
+# cargo, and an init takes no SIGTERM from outside); once cargo test ends, bash ends and the kernel kills what is left
+# in the namespace. unshare (--fork) ignores SIGTERM: a signal to this script becomes a SIGKILL to it, and
+# --kill-child then kills the namespace's init. 8 Dec: hubs of a killed run outlived it for an hour, holding the build
+# slot locks they had inherited.
+unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc bash -euo pipefail -c '
 ip link set lo up
 ip link add br0 type bridge
 ip addr add 10.9.0.254/24 dev br0
 ip link set br0 up
 OY_NETEM=1 cargo test -p oy-hub --test latency --locked --offline -- --nocapture --test-threads 1 "$@"
-' latency-mesh "$@"
+exit "$?"
+' latency-mesh "$@" &
+run=$!
+trap 'kill -KILL "$run" 2>/dev/null; wait "$run" || true; exit 143' TERM INT HUP
+wait "$run"
