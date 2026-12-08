@@ -42,6 +42,31 @@ def version() -> str | None:
     return f"{m[2]} (oy {m[1]}, murmur {m[3]})" if m else out or None
 
 
+class Version:
+    """The oy version in OUT_DIR/version, read again whenever the binary changed: an upgrade replaces it (another inode,
+    time or size), so the page never shows the release the unit started with. Only a stat per round otherwise."""
+
+    def __init__(self, out_dir: str):
+        self.path = os.path.join(out_dir, "version")
+        self.key = None
+        self.rev = None
+
+    def current(self) -> str | None:
+        try:
+            st = os.stat(OY)
+            key = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            key = None
+        if key is not None and key == self.key:
+            return self.rev
+        rev = version()
+        if rev:
+            if rev != self.rev:
+                write(self.path, rev + "\n")
+            self.key, self.rev = key, rev  # not taken while it fails (mid-replace): tried again next round
+        return self.rev
+
+
 def names(members: list) -> dict:
     """Member id -> the card's name: its zone, or zone/id where a zone has more than one member."""
     zones = {}
@@ -116,15 +141,13 @@ def main(argv: list) -> int:
         print(__doc__, file=sys.stderr)
         return 2
     out_dir = args[0]
-    rev = version()
-    if rev:
-        write(os.path.join(out_dir, "version"), rev + "\n")
+    ver = Version(out_dir)
     last_ok = {}
     if not loop:
-        return 0 if once(out_dir, last_ok, rev) else 1
+        return 0 if once(out_dir, last_ok, ver.current()) else 1
     while True:
         started = time.monotonic()
-        once(out_dir, last_ok, rev)
+        once(out_dir, last_ok, ver.current())
         time.sleep(max(0.5, EVERY - (time.monotonic() - started)))
 
 
