@@ -47,6 +47,7 @@ jobs:
           export XDG_RUNTIME_DIR=/run/user/$(id -u)
           for i in $(seq 1 30); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 1; done
           systemctl --user show-environment >/dev/null && echo "user systemd: yes" || echo "user systemd: no (plain children)"
+          OY_BIN=$PWD/target/debug/oy python3 -B -m unittest svc-host/test_runner.py
           cd ops/deploy && OY_LOCAL_E2E=1 python3 -m pytest -q tests/test_local.py tests/test_services_local.py
 
   python:
@@ -57,6 +58,8 @@ jobs:
       - name: oy-deploy
         working-directory: ops/deploy
         run: python3 -m pip install -q --break-system-packages pytest textual && python3 -m pytest -q
+      - name: a service's script runner (runner.py directly; the rust job runs it through oy service-script)
+        run: python3 -B -m unittest svc-host/test_runner.py
       - name: admin (some tests run app.js's pure parts in node)
         working-directory: ops/admin
         run: python3 -m unittest discover -p 'test_*.py'

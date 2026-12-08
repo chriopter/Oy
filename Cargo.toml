@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["protocol", "client", "client/reference", "server", "dev/tests"]
+members = ["protocol", "client", "client/reference", "server", "svc-host", "dev/tests"]
 
 [workspace.package]
 edition = "2021"

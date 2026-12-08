@@ -238,6 +238,8 @@ pub struct HubConfigFile {
     pub service_units: Option<PathBuf>,
     /// Where the pin files are (default: beside this file).
     pub service_pins: Option<PathBuf>,
+    /// The services' API host (spec 4.5), e.g. `api.example.org`: `/NAME/…` there is service NAME's web call.
+    pub service_api_host: Option<String>,
 }
 
 /// `[apps.NAME]`: what sets one app apart. Files are named relative to the configuration file.

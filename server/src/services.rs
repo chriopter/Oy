@@ -90,6 +90,10 @@ pub struct Pin {
     /// Its folder in the checkout (a service of `services.toml`): it, links resolved, never leaves the checkout.
     #[serde(skip)]
     pub folder: Option<String>,
+    /// Whether it has an address from outside (`/v1/svc/NAME/hook/…`, the API host's `/NAME/…`), for a pin of the
+    /// configuration. A service of `services.toml` says so in its own definition (`FOLDER/NAME.toml`: `external`).
+    #[serde(default)]
+    pub external: bool,
 }
 
 /// One process of a service (`[process.PROC]`), run by the node's runner with the same sandbox and limits as every
@@ -145,6 +149,9 @@ pub struct ServicesConfig {
     pub runtime: Option<PathBuf>,
     /// Where their unit files are (`service_units`): default the system's, or this user's runtime ones.
     pub units: Option<PathBuf>,
+    /// The services' API host (`service_api_host`, e.g. `api.example.org`): its `/NAME/REST` is
+    /// `/v1/svc/NAME/hook/REST`, and nothing else is served there.
+    pub api_host: Option<String>,
 }
 
 /// `services.toml` in the pins directory, oy-deploy's (root's): the checkout's services, each its folder, all started
@@ -200,6 +207,7 @@ impl ServicesConfig {
                 args: Vec::new(),
                 commit: file.commit.clone(),
                 folder: Some(folder.clone()),
+                external: false,
             };
             if self.pins.insert(name.clone(), pin).is_some() {
                 return Err(format!("{}: service {name} is pinned twice", path.display()));
@@ -1278,6 +1286,9 @@ pub fn runner_unit(place: &UnitPlace) -> Result<(String, String), String> {
     Ok((format!("{}.service", place.runner()), lines.join("\n") + "\n"))
 }
 
+/// A pin's program that is Oy itself (spec 4.5): every service as `{oy} service-host` and `{oy} service-script`.
+pub const OY_PROGRAM: &str = "{oy}";
+
 /// The processes of a service as its pin says, for these arguments: programs resolved (in the checkout, links and
 /// all, or the node's own absolute ones), placeholders put in. And the checkout's commit, which the pin's must begin.
 pub fn plan_processes(
@@ -1304,6 +1315,14 @@ pub fn plan_processes(
     let runtime = place.runtime_dir(name);
     // A program: absolute (the node's own), or in the checkout, links resolved, never leaving it.
     let resolve = |program: &str| -> Result<PathBuf, String> {
+        // `{oy}`: this Oy's own program (`oy service-host`, `oy service-script`): no program of a release beside it.
+        if program == OY_PROGRAM {
+            let oy = match place.oy.as_os_str().is_empty() {
+                true => std::env::current_exe().map_err(|e| format!("{OY_PROGRAM}: {e}"))?,
+                false => place.oy.clone(),
+            };
+            return oy.canonicalize().map_err(|e| format!("{OY_PROGRAM}: {e}"));
+        }
         let path = if program.starts_with('/') { PathBuf::from(program) } else { checkout.join(program) };
         let path = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
         if !program.starts_with('/') && !path.starts_with(&checkout) {
@@ -1427,6 +1446,9 @@ pub struct HookAnswer {
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
+
+/// Web calls to services from one address (IPv6 by /64), per minute, at one node: more are `429`.
+pub const HOOKS_PER_IP_MINUTE: u32 = 120;
 
 /// The headers an instance may set on its answer to a web call, besides `content_type` and `location`.
 const HOOK_HEADERS: [&str; 5] = [
@@ -2284,9 +2306,20 @@ impl Services {
         Ok(json!({"node": self.tables.node(), "services": out}))
     }
 
-    /// `/v1/svc/NAME/hook/…` on the hub: handed to this node's instance, its answer once its claim is done.
+    /// Whether `name` has an address from outside (spec 4.5): its pin says so, or its definition in the checkout
+    /// (`FOLDER/NAME.toml`, `external = true`). A service not pinned here has none.
+    pub fn external(&self, name: &str) -> bool {
+        let pin = self.pins.lock().unwrap_or_else(PoisonError::into_inner).get(name).cloned();
+        pin.is_some_and(|pin| pin_external(&pin, self.config.checkout.as_deref()))
+    }
+
+    /// `/v1/svc/NAME/hook/…` on the hub: handed to this node's instance, its answer once its claim is done. A service
+    /// that declares no address from outside has none (`404`).
     pub async fn hook(&self, name: &str, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
         use std::sync::atomic::Ordering::Relaxed;
+        if !self.external(name) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
         let Some(instance) = self.running(name) else {
             return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
         };
@@ -2817,24 +2850,171 @@ async fn post_instance(State(i): Inst, Json(body): Json<InstanceBody>) -> Respon
     }
 }
 
-/// The hub's route for web calls to a service (`/v1/svc/{name}/hook/{*rest}`).
+/// Whether a pin's service has an address from outside: the pin says so, or its definition in the checkout.
+fn pin_external(pin: &Pin, checkout: Option<&Path>) -> bool {
+    match (&pin.folder, checkout) {
+        _ if pin.external => true,
+        (Some(folder), Some(checkout)) if dir_ok(folder) => oy_svc_host::external(&checkout.join(folder)),
+        _ => false,
+    }
+}
+
+/// The hub's route for web calls to a service (`/v1/svc/{name}/hook/{*rest}`): `404` for a service that is not here
+/// or declares no address from outside, `429` past `HOOKS_PER_IP_MINUTE` from one address.
 pub(crate) async fn hook_route(
     State(hub): State<Arc<Hub>>,
     UrlPath((name, _rest)): UrlPath<(String, String)>,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    match hub.services.get() {
-        Some(services) if name_ok(&name) => services.hook(&name, &method, &uri, &headers, body).await,
-        _ => StatusCode::NOT_FOUND.into_response(),
+    let Some(services) = hub.services.get().filter(|_| name_ok(&name)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !services.external(&name) {
+        return StatusCode::NOT_FOUND.into_response();
     }
+    let peer = peer.map_or(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), |p| (p.0).0);
+    let key = format!("svc-hook:{}", hub.ip(peer, &headers));
+    if !hub.limiter.allow(key, HOOKS_PER_IP_MINUTE, Duration::from_secs(60)) {
+        return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "60")], "").into_response();
+    }
+    services.hook(&name, &method, &uri, &headers, body).await
+}
+
+/// The services' API host (`service_api_host`): on it, `/NAME/REST` is the service's web call
+/// (`/v1/svc/NAME/hook/REST`) and every other path `404`, so none of the hub's own routes answers there. Another host
+/// passes as it is. One rule for every service: a new one needs nothing of the tunnel.
+pub(crate) async fn api_host(
+    State(hub): State<Arc<Hub>>,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(host) = hub.config.services.api_host.as_deref() else { return next.run(request).await };
+    let asked = request
+        .headers()
+        .get(axum::http::header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| request.uri().host())
+        .map(|h| h.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(h, |(h, _)| h));
+    if !asked.is_some_and(|h| h.eq_ignore_ascii_case(host)) {
+        return next.run(request).await;
+    }
+    match api_path(request.uri()) {
+        Some(uri) => {
+            *request.uri_mut() = uri;
+            next.run(request).await
+        }
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `/NAME/REST?QUERY` on the API host as the hub's `/v1/svc/NAME/hook/REST?QUERY`; None for anything else.
+fn api_path(uri: &Uri) -> Option<Uri> {
+    let (name, rest) = uri.path().strip_prefix('/')?.split_once('/')?;
+    if !name_ok(name) {
+        return None;
+    }
+    let query = uri.query().map(|q| format!("?{q}")).unwrap_or_default();
+    format!("/v1/svc/{name}/hook/{rest}{query}").parse().ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_s_program_may_be_oy_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("COMMIT"), "abcdef1\n").unwrap();
+        std::fs::create_dir(dir.path().join("ping")).unwrap();
+        let process = |argv: &[&str]| Process {
+            program: OY_PROGRAM.into(),
+            argv: argv.iter().map(|a| (*a).to_owned()).collect(),
+            ..Process::default()
+        };
+        let pin = Pin {
+            app: "demo".into(),
+            processes: [("main".to_owned(), process(&["service-host", "{checkout}/ping"]))].into(),
+            commit: "abcdef1".into(),
+            folder: Some("ping".into()),
+            ..Pin::default()
+        };
+        // The runner's place: no oy named, its own program.
+        let mut place = UnitPlace {
+            sandbox: Sandbox::User,
+            node: "hub-1".into(),
+            checkout: dir.path().to_owned(),
+            state: dir.path().join("state"),
+            runtime: dir.path().join("run"),
+            oy: PathBuf::new(),
+            pins: dir.path().to_owned(),
+        };
+        let (plan, _) = plan_processes("ping", &pin, &[], &place).unwrap();
+        assert_eq!(plan[0].program, std::env::current_exe().unwrap().canonicalize().unwrap(), "the runner's own");
+        assert!(plan[0].argv[1].ends_with("/ping"));
+        place.oy = dir.path().join("COMMIT");
+        assert_eq!(plan_processes("ping", &pin, &[], &place).unwrap().0[0].program, place.oy.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn the_api_host_s_paths_are_a_service_s_web_calls_and_nothing_else() {
+        let path = |p: &str| api_path(&p.parse().unwrap()).map(|u| u.to_string());
+        assert_eq!(path("/ifttt/connect?state=7").as_deref(), Some("/v1/svc/ifttt/hook/connect?state=7"));
+        assert_eq!(path("/ifttt/ifttt/v1/status").as_deref(), Some("/v1/svc/ifttt/hook/ifttt/v1/status"));
+        assert_eq!(path("/ifttt/").as_deref(), Some("/v1/svc/ifttt/hook/"));
+        // Never the hub's own route: `/v1/…` there is a web call of a service named v1 (none declares it: `404`).
+        assert_eq!(path("/v1/inbox/x").as_deref(), Some("/v1/svc/v1/hook/inbox/x"));
+        for bad in ["/", "/ifttt", "/IFTTT/x", "/a/x", "/../x"] {
+            assert_eq!(path(bad), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn on_the_api_host_only_a_service_answers() {
+        use tower::ServiceExt;
+        let mut config = crate::config::Config::for_tests();
+        config.services.api_host = Some("api.example.org".into());
+        let hub = Hub::new(config, Arc::new(crate::push::Recorder::default())).unwrap();
+        let ask = |host: &str, path: &str| {
+            axum::http::Request::get(path).header("host", host).body(axum::body::Body::empty()).unwrap()
+        };
+        let status = |r: axum::http::Request<axum::body::Body>| {
+            let router = hub.router();
+            async move { router.oneshot(r).await.unwrap().status() }
+        };
+        // The hub's own routes are not there; a service not here is `404` (nothing of it is told).
+        assert_eq!(status(ask("api.example.org", "/")).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(ask("api.example.org:443", "/v1/hub-key")).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(ask("API.example.org", "/ifttt/connect")).await, StatusCode::NOT_FOUND);
+        // Another host is the hub as it was.
+        assert_eq!(status(ask("hub.example.org", "/")).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn only_a_service_that_says_so_has_an_address_from_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let def = |folder: &str, text: &str| {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join(format!("{folder}.toml")), text).unwrap();
+        };
+        let base = "about = \"a\"\ntriggers = [\"yo\"]\n";
+        def("ping", &format!("names = [\"PING\"]\n{base}"));
+        def("hooked", &format!("names = [\"HOOKED\"]\n{base}external = true\n"));
+        def("wrong", &format!("names = [\"OTHER\"]\n{base}external = true\n"));
+        let pin = |folder: Option<&str>, external| Pin { folder: folder.map(Into::into), external, ..Pin::default() };
+        let at = Some(dir.path());
+        assert!(!pin_external(&pin(Some("ping"), false), at));
+        assert!(pin_external(&pin(Some("hooked"), false), at));
+        assert!(!pin_external(&pin(Some("hooked"), false), None), "no checkout");
+        assert!(!pin_external(&pin(Some("wrong"), false), at), "a definition that does not read");
+        assert!(!pin_external(&pin(Some("gone"), false), at));
+        assert!(!pin_external(&pin(Some("../hooked"), false), at));
+        assert!(pin_external(&pin(None, true), at), "a pin of the configuration");
+        assert!(!pin_external(&pin(None, false), at));
+    }
 
     #[test]
     fn an_inbox_id_names_its_node_and_time() {

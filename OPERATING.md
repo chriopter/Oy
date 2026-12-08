@@ -401,21 +401,24 @@ checkout = "../yo-services"          # relative to this file; its HEAD goes to e
 app = "yo"
 services = { ping = "yo/ping", yogpt = "yo/yogpt", ifttt = "partner/ifttt" }   # each service: its folder
 [services.process.script]            # how every service starts ({dir}, {name}, {checkout}, {state}, {runtime})
-program = "/usr/bin/python3"
-argv = ["-I", "-B", "{checkout}/runner.py", "{checkout}/{dir}/{name}.py"]
+program = "{oy}"                     # the node's own oy: no program of another release beside it
+argv = ["service-script", "{checkout}/{dir}/{name}.py"]
 listen = true
 [services.process.main]
-program = "/opt/yo/yo-services"
-argv = ["{checkout}/{dir}"]
+program = "{oy}"
+argv = ["service-host", "{checkout}/{dir}"]
 env = { YO_BIN = "/opt/yo/yo", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
-[services.executor]                  # Yo's executor, a release of the services repository, pinned
-url = "https://github.com/YoAgain/yo-services/releases/download/{version}/yo-services-linux-x86_64"
-version = "v0.1.0"
-sha256 = "…"                         # the release's yo-services-linux-x86_64.sha256
-path = "/opt/yo/yo-services"
 ```
 
-`[services.executor]` is optional: without it the program at `path` is the node's own. With it oy-deploy downloads
+The services repository holds only each service's definition and script (`DIR/NAME.toml`, `DIR/NAME.py`, assets): Oy
+runs them all (`oy service-host`, `oy service-script`, spec 4.5). A service that declares `external = true` gets an
+address from outside, at every node: `/v1/svc/NAME/hook/…`, and with `service_api_host = "api.example.org"` in
+`hub.toml` also `https://api.example.org/NAME/…`. The proxy needs one rule for that host, to every node, path kept
+(oy-deploy `[cloudflare] routes`: `{ hostname = "api.example.org", port = 8080 }`, the hub's port); a new service needs nothing there. Every other service, and every other path on that host: `404`.
+
+`[services.executor]` (a program of the services repository's releases, pinned by version and SHA-256) is what ran
+the services before Oy did; it stays for a rolling update: a node with it and a node with `{oy}` share accounts,
+claims and state. Without it a program is the node's own. With it oy-deploy downloads
 the release (`{version}` put in), refuses it unless its SHA-256 is the pinned one, uploads it, checks it again on the
 node, and installs it as `PATH.d/VERSION-SHA` (root's) with `PATH` a link switched to it in one rename (the one
 before is kept). The pins file names that file itself, not the link: another release is another start, and Oy

@@ -243,6 +243,7 @@ fn service_config(
         sandbox: file.and_then(|f| f.service_sandbox).unwrap_or_default(),
         runtime: file.and_then(|f| f.service_runtime.as_ref()).map(|p| base.join(p)),
         units: file.and_then(|f| f.service_units.as_ref()).map(|p| base.join(p)),
+        api_host: file.and_then(|f| f.service_api_host.clone()).filter(|h| !h.is_empty()),
     };
     let pin_dir = services.pin_dir.clone().unwrap_or_default();
     services.read_pin_files(&pin_dir)?;
@@ -876,6 +877,20 @@ async fn main() {
         // The runner of a node's services (spec 4.5): what its unit runs, sandboxed, as user oy-svc.
         ["service-runner", rest @ ..] => {
             return or_exit(oy_hub::runner::run(rest));
+        }
+        // A service as every node runs it (spec 4.5): its account and its script, outside this async runtime (it
+        // blocks, and runs runtimes of its own).
+        ["service-host" | "service-script", ..] => {
+            let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            let run = move || {
+                let rest: Vec<&str> = words[1..].iter().map(String::as_str).collect();
+                match words[0].as_str() {
+                    "service-host" => oy_svc_host::host(&rest),
+                    _ => oy_svc_host::script(&rest),
+                }
+            };
+            let _ = std::thread::spawn(run).join();
+            std::process::exit(1);
         }
         ["service-units", rest @ ..] => {
             println!("{}", or_exit(oy_hub::services::write_units(rest)));
