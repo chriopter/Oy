@@ -4,6 +4,7 @@ import subprocess
 
 import pytest
 
+import nounit
 from oy_deploy import cli, config, run, steps
 
 PIN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -149,7 +150,8 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     seen = tmp_path / "args"
     new.write_text(f"#!/bin/sh\necho \"$@\" > {seen}\nprintf '%s\\n' '{answer}' >&2\nexit {code}\n")
     new.chmod(0o755)
-    run = subprocess.run(["bash", "-c", "set -eu\n" + steps.config_check(n, str(new))], capture_output=True, text=True)
+    run = subprocess.run(["bash", "-c", "set -eu\n" + steps.config_check(n, str(new))], capture_output=True, text=True,
+                         env=nounit.env(tmp_path))
     assert (run.returncode == 0) == allowed, run.stderr
     assert said in (run.stdout + run.stderr)
     assert new.exists() == allowed

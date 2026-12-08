@@ -838,6 +838,11 @@ def admin_socket(n: Node) -> str:
     return f"/run/{n.service}/admin.sock"
 
 
+def exec_start(n: Node) -> str:
+    """The hub unit's one ExecStart line; the pre-update check (nodeconf.py) accepts a unit only with exactly this."""
+    return f"ExecStart={n.bin} --config {n.etc}/hub.toml"
+
+
 def unit(n: Node, s: Settings | None = None) -> str:
     """The systemd unit: the hub as user yo, keys as credentials, state in StateDirectory."""
     files = {**KEYS, **{c: CREDENTIALS[c] for c in (s.credentials if s else [])}}
@@ -857,7 +862,7 @@ StartLimitBurst=10
 
 [Service]
 User={n.run_as or "root"}{chr(10) + "SupplementaryGroups=oy-svc" if s and s.services else ""}
-ExecStart={n.bin} --config {n.etc}/hub.toml
+{exec_start(n)}
 # The server's secrets and operator settings (YO_BOT_ACCOUNTS, ...; YO_ADMIN_TOKEN until the admin socket replaced
 # it), root-only, optional.
 EnvironmentFile=-{n.etc}/{ENV_FILE}

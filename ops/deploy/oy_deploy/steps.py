@@ -37,6 +37,7 @@ from .config import (
     admin_socket,
     live_socket,
     backup_units,
+    exec_start,
     hub_toml,
     murmur_toml,
     service_keys,
@@ -208,8 +209,8 @@ if not s.get("Tags"):
 
 
 def nodeconf(n: Node, args: str) -> str:
-    """Shell: nodeconf.py on the node (python3 -I, its source in a quoted heredoc) for the node's unit, its hub.toml
-    the fallback when there is no unit."""
+    """Shell: nodeconf.py on the node (python3 -I, its source in a quoted heredoc) for the node's unit, which must be
+    exactly oy-deploy's (config.exec_start)."""
     code = (Path(__file__).parent / "nodeconf.py").read_text()
     assert "\nEOF\n" not in code
     return f"python3 -I - {args} <<'EOF'\n{code}EOF\n"
@@ -224,7 +225,7 @@ def hub_service_keys(n: Node) -> Step:
     at its next start; an update checks that start first (config_check)."""
     pairs = " ".join(q(f"{k}={v}") for k, v in service_keys(n).items())
     return Step("node", HUB_SERVICE_KEYS, n,
-                nodeconf(n, f"keys {q(n.service)} {q(n.etc + '/hub.toml')} {pairs}"))
+                nodeconf(n, f"keys {q(n.service)} {q(exec_start(n))} {pairs}"))
 
 
 def service_files(s: Settings, n: Node) -> list[Step]:
@@ -1419,12 +1420,11 @@ CONFIG_CHECK = "the new binary reads this node's configuration (else nothing is 
 
 def config_check(n: Node, new: str) -> str:
     """The new binary reads the node's configuration as its start will (`oy check-config`, Oy 0.6.13 on), before it is
-    swapped in, as the unit would start it (nodeconf.py check: the unit as systemd has it, `BIN --config FILE`, its
-    environment with its files read by systemd, a credential read where oy-deploy's unit loads it), as root; a unit
-    otherwise, or one that does not read, refused. Refused, the new
+    swapped in, as the unit would start it (nodeconf.py check: only oy-deploy's own unit, exactly, its environment
+    files read by systemd; any other unit, or one that does not read, refused, to be checked by hand). Refused, the new
     binary removed and nothing restarted, when it would not start (8 Dec: service keys under [killswitch] looped a
     node's restarts 72 times). A binary before 0.6.13 has no check-config: said, and the update goes on as before."""
-    run = nodeconf(n, f"check {new} {q(n.service)} {q(n.etc + '/hub.toml')}")
+    run = nodeconf(n, f"check {new} {q(n.service)} {q(exec_start(n))}")
     return f"if ! {run}then\n  rm -f {new}\n  exit 1\nfi\n"
 
 
