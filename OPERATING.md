@@ -229,6 +229,11 @@ environment files read by systemd itself); any other unit is refused, to be chec
 after 10 starts in 15 minutes (the unit's start limit, the restarts in a row waiting up to a minute) and shows as
 "Hub down" in the admin's Problems: `journalctl -u oy`, fix, `systemctl reset-failed oy`, start.
 
+The unit settings oy-deploy owns (that start limit and the growing restart delay) are one drop-in of its own,
+`/etc/systemd/system/SERVICE.service.d/oy-deploy-restart.conf`, written by `add` and by every `update` (before its
+restart, then `daemon-reload`), also over a hand-written base unit; one by that name written by hand is taken over.
+The base unit itself is never rewritten by an update. Change those settings only in oy-deploy.
+
 ### reboot
 
 Nodes never reboot by themselves: unattended-upgrades installs every origin's updates daily and leaves the reboot

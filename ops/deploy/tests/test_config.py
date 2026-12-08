@@ -74,12 +74,16 @@ def test_unit_passes_every_key_as_credential():
 
 def test_a_hub_that_never_comes_up_stops_instead_of_looping():
     """8 Dec: a hub.toml the hub refused looped 72 restarts. The start limit is [Unit]'s (in [Service] systemd ignores
-    it); the restarts in a row wait longer, so a passing fault is ridden out before the limit ends a real one."""
-    unit, service = config.unit(settings().nodes[0]).split("\n[Service]\n", 1)
-    assert "StartLimitIntervalSec=900" in unit and "StartLimitBurst=10" in unit
-    assert "StartLimit" not in service.split("\n[Install]")[0]
-    for line in ("Restart=always", "RestartSec=2", "RestartSteps=5", "RestartMaxDelaySec=60", "RestartPreventExitStatus=78"):
-        assert f"\n{line}\n" in service
+    it); the restarts in a row wait longer, so a passing fault is ridden out before the limit ends a real one. Both are
+    oy-deploy's drop-in (over any hub unit, also a hand-written one), never the base unit: once there, never twice."""
+    n = settings().nodes[0]
+    unit, service = config.restart_dropin(n).split("\n[Service]\n", 1)
+    assert "\n[Unit]\n" in unit and "StartLimitIntervalSec=900" in unit and "StartLimitBurst=10" in unit
+    assert "StartLimit" not in service and "RestartSteps=5" in service and "RestartMaxDelaySec=60" in service
+    base = config.unit(n)
+    assert "StartLimit" not in base and "RestartSteps" not in base and "RestartMaxDelaySec" not in base
+    for line in ("Restart=always", "RestartSec=2", "RestartPreventExitStatus=78"):
+        assert f"\n{line}\n" in base
 
 
 def test_unit_trusts_cloudflared_unless_the_network_says_not():

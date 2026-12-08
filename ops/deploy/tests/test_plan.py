@@ -89,6 +89,7 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
                       steps.SAME_WIRE, steps.CONFIG_CHECK, "swap binary (the one before kept as .prev)",
+                      steps.UNIT_SETTINGS,
                       "hand leadership over (if it leads)", "restart", "wait healthy", "catch up"]
     assert "-- hub-1" not in out, "only the node named"
     assert " leave" not in out, "never oy leave: it is final"
