@@ -1445,6 +1445,7 @@ fn ok_status() -> u16 {
 pub struct Instance {
     name: String,
     plan: Arc<RunnerPlan>,
+    sandbox: Sandbox,
     /// What the runner says of it (`status.json`).
     status: PathBuf,
     tables: Arc<Tables>,
@@ -1473,6 +1474,9 @@ struct Run {
     watched: Vec<String>,
     /// In the runner's plan.
     in_runner: bool,
+    /// The run of the runner it was put in (its unit's `InvocationID`): a runner that started anew (it crashed, was
+    /// stopped, restarted, replaced) knows nothing of it, so it is started again, and a status of before is not true.
+    runner_id: Option<String>,
 }
 
 impl Run {
@@ -1582,9 +1586,32 @@ async fn systemctl(sandbox: Sandbox, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// A unit's `ActiveState` (empty: not there).
-async fn unit_state(sandbox: Sandbox, unit: &str) -> String {
-    systemctl(sandbox, &["show", "-p", "ActiveState", "--value", unit]).await.unwrap_or_default()
+/// A unit's `ActiveState` (empty: not there) and `InvocationID` (this run of it; empty without one).
+async fn unit_run(sandbox: Sandbox, unit: &str) -> (String, String) {
+    let shown = systemctl(sandbox, &["show", "-p", "ActiveState", "-p", "InvocationID", unit]).await;
+    unit_run_from(&shown.unwrap_or_default())
+}
+
+/// `ActiveState` and `InvocationID` of `systemctl show`'s lines, in whatever order.
+fn unit_run_from(shown: &str) -> (String, String) {
+    let field = |key: &str| {
+        shown.lines().find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('='))).unwrap_or_default().to_owned()
+    };
+    (field("ActiveState"), field("InvocationID"))
+}
+
+/// A unit whose processes may run: not yet, or no longer, inactive.
+fn unit_runs(state: &str) -> bool {
+    matches!(state, "active" | "activating" | "deactivating" | "reloading")
+}
+
+/// Whether a status was said by this run of the runner (`runner`: its unit's `InvocationID`). One of a runner before
+/// is not (its processes went with it); one without a run named (a runner that names none) is taken as it is.
+fn said_by(status: &Value, runner: Option<&str>) -> bool {
+    match (runner.filter(|id| !id.is_empty()), status["runner"].as_str()) {
+        (Some(now), Some(said)) => now == said,
+        _ => true,
+    }
 }
 
 /// An environment file for a unit (`EnvironmentFile=`), `0600`: values quoted, so nothing in them is read as more.
@@ -1721,6 +1748,7 @@ impl Services {
                 Arc::new(Instance {
                     name: name.to_owned(),
                     plan: self.plan.clone(),
+                    sandbox: self.config.sandbox,
                     status: self.runtime_dir(name).join("status.json"),
                     tables: self.tables.clone(),
                     hooks: Mutex::default(),
@@ -1894,8 +1922,11 @@ impl Services {
                     instances
                         .values()
                         .filter(|i| {
-                            let in_runner = i.lock_run().in_runner;
-                            i.lock_run().running() && (!in_runner || i.runner_running())
+                            let (running, in_runner, runner_id) = {
+                                let run = i.lock_run();
+                                (run.running(), run.in_runner, run.runner_id.clone())
+                            };
+                            running && (!in_runner || i.runner_running(runner_id.as_deref()))
                         })
                         .map(|i| i.name.clone())
                         .collect()
@@ -1935,19 +1966,25 @@ impl Services {
             }
         };
         // One lock, taken and given back here (a second one in the same statement would wait for itself).
-        let watched = {
+        let (watched, runner_id) = {
             let run = instance.lock_run();
             if run.in_runner {
-                run.watched.clone()
+                (run.watched.clone(), run.runner_id.clone())
             } else {
-                Vec::new()
+                (Vec::new(), None)
             }
         };
         let mut unit_ended = None;
         for unit in watched {
-            let state = unit_state(self.config.sandbox, &unit).await;
-            if !matches!(state.as_str(), "active" | "activating" | "deactivating" | "reloading") {
+            let (state, now) = unit_run(self.config.sandbox, &unit).await;
+            if !unit_runs(&state) {
                 unit_ended = Some(format!("its unit {unit} is {}", if state.is_empty() { "gone" } else { &state }));
+                break;
+            }
+            // The runner started anew: its plan of now has it no more (it went out at the first stop), or it runs
+            // it without Oy having started it; out of the plan, and started again after its backoff.
+            if runner_id.as_ref().is_some_and(|id| !now.is_empty() && *id != now) {
+                unit_ended = Some(format!("its unit {unit} started anew"));
                 break;
             }
         }
@@ -1982,8 +2019,18 @@ impl Services {
                 if same || waiting {
                     return;
                 }
-                if instance.lock_run().running() {
-                    eprintln!("oy: service {}: restarting (its row, pin or secrets changed)", instance.name);
+                let (running, stopped_short) = {
+                    let run = instance.lock_run();
+                    (run.running(), run.started_with.is_none())
+                };
+                if running {
+                    match stopped_short {
+                        // A stop before did not finish (`stop`): asked again.
+                        true => eprintln!("oy: service {}: stopping it again before it starts", instance.name),
+                        false => {
+                            eprintln!("oy: service {}: restarting (its row, pin or secrets changed)", instance.name)
+                        }
+                    }
                     // Never a second set of processes beside one that did not stop: again at the next turn.
                     if !instance.stop().await {
                         return;
@@ -2092,7 +2139,9 @@ impl Services {
         }
         systemctl(sandbox, &["start", &unit]).await.map_err(|e| format!("starting {unit}: {e}"))?;
         eprintln!("oy: service {name}: in the runner ({unit})");
+        let (_, runner_id) = unit_run(sandbox, &unit).await;
         let mut run = instance.lock_run();
+        run.runner_id = (!runner_id.is_empty()).then_some(runner_id);
         run.started_with = Some(wanted.with);
         run.started_at = Some(Instant::now());
         run.next_start = None;
@@ -2216,7 +2265,8 @@ impl Services {
                     let run = i.lock_run();
                     match run.running() {
                         true if run.in_runner => json!({"running": true, "runner": run.watched,
-                                       "status": i.runner_status(), "failures": run.failures}),
+                                       "status": i.runner_status(run.runner_id.as_deref()),
+                                       "failures": run.failures}),
                         true => json!({"running": true, "pid": run.child.as_ref().and_then(|c| c.id()),
                                        "failures": run.failures}),
                         false => json!({"running": false, "why": run.why, "failures": run.failures}),
@@ -2338,19 +2388,26 @@ impl Instance {
         self.run.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the runner says of this service (`status.json`), if it said anything.
-    fn runner_status(&self) -> Option<Value> {
-        serde_json::from_str(&std::fs::read_to_string(&self.status).ok()?).ok()
+    /// What the runner says of this service (`status.json`), if this run of it (`runner`, its unit's
+    /// `InvocationID`) said anything: a status a runner before left is not true any more.
+    fn runner_status(&self, runner: Option<&str>) -> Option<Value> {
+        let status: Value = serde_json::from_str(&std::fs::read_to_string(&self.status).ok()?).ok()?;
+        said_by(&status, runner).then_some(status)
     }
 
     /// Whether the runner runs its processes now, all of them.
-    fn runner_running(&self) -> bool {
-        self.runner_status().is_some_and(|s| s["running"] == true)
+    fn runner_running(&self, runner: Option<&str>) -> bool {
+        self.runner_status(runner).is_some_and(|s| s["running"] == true)
     }
 
-    /// Whether any process of it is still alive in the runner (stopping waits for none).
-    fn runner_alive(&self) -> bool {
-        self.runner_status().is_some_and(|s| s["alive"] == true)
+    /// Whether any process of it may still be alive in the runner (stopping waits for none): the runner's unit runs,
+    /// and this run of it says so. A unit that no longer runs took every process with it (its whole cgroup).
+    async fn runner_alive(&self) -> bool {
+        let Some(unit) = self.lock_run().watched.first().cloned() else {
+            return self.runner_status(None).is_some_and(|s| s["alive"] == true);
+        };
+        let (state, now) = unit_run(self.sandbox, &unit).await;
+        unit_runs(&state) && self.runner_status(Some(&now)).is_some_and(|s| s["alive"] == true)
     }
 
     /// Stops the child: `SIGTERM`, then `SIGKILL` after `STOP_GRACE`; its socket closes.
@@ -2361,18 +2418,26 @@ impl Instance {
             // Out of the plan; the runner stops its processes (SIGTERM, SIGKILL after its grace) and says so.
             if let Err(error) = self.plan.set(&self.name, None) {
                 eprintln!("oy: service {}: out of the runner's plan: {error}", self.name);
-                self.lock_run().in_runner = true;
+                let mut run = self.lock_run();
+                run.in_runner = true;
+                // Out of the plan Oy holds (a later write takes it out of the file too): stopped again first.
+                run.started_with = None;
                 return false;
             }
             // Until the runner says it stopped them (it stops a service's processes at once, SIGKILL after its
             // grace); not said in time: kept, the next stop asks again.
             let until = Instant::now() + STOP_GRACE + Duration::from_secs(5);
-            while self.runner_alive() && Instant::now() < until {
+            let mut alive = self.runner_alive().await;
+            while alive && Instant::now() < until {
                 tokio::time::sleep(Duration::from_millis(200)).await;
+                alive = self.runner_alive().await;
             }
-            if self.runner_alive() {
+            if alive {
                 eprintln!("oy: service {}: the runner did not stop it in time", self.name);
-                self.lock_run().in_runner = true;
+                let mut run = self.lock_run();
+                run.in_runner = true;
+                // Not what was started any more: the next turn stops it again before anything starts.
+                run.started_with = None;
                 return false;
             }
         }
@@ -2380,6 +2445,7 @@ impl Instance {
             let mut run = self.lock_run();
             run.started_with = None;
             run.watched.clear();
+            run.runner_id = None;
             (run.child.take(), run.socket.take(), run.group.take())
         };
         if let Some(mut child) = child {
@@ -3013,6 +3079,78 @@ mod units {
             oy: "/opt/yo/oy".into(),
             pins: "/etc/oy-services".into(),
         }
+    }
+
+    #[test]
+    fn a_status_a_runner_before_left_is_not_true_any_more() {
+        let old = json!({"running": true, "alive": true, "runner": "aaaa"});
+        assert!(said_by(&old, Some("aaaa")), "this run's own");
+        assert!(!said_by(&old, Some("bbbb")), "a runner that started anew did not say it");
+        assert!(said_by(&old, None) && said_by(&old, Some("")), "no run known: taken as it is");
+        assert!(said_by(&json!({"alive": true}), Some("bbbb")), "a runner that names no run");
+    }
+
+    /// `bot` in the runner's plan (`{dir}/runner.plan`), its status saying a runner `old` runs it; its runner's unit is
+    /// none that exists (it no longer runs).
+    fn in_a_gone_runner(dir: &Path, plan_at: &Path) -> Instance {
+        std::fs::create_dir_all(dir.join("bot")).unwrap();
+        let plan = Arc::new(RunnerPlan { path: plan_at.to_owned(), services: Mutex::default() });
+        let _ = plan.set("bot", Some(&[]));
+        let status = dir.join("bot").join("status.json");
+        std::fs::write(&status, json!({"running": true, "alive": true, "runner": "old"}).to_string()).unwrap();
+        Instance {
+            name: "bot".into(),
+            plan,
+            sandbox: Sandbox::User,
+            status,
+            tables: Arc::new(Tables { store: Arc::new(StoreRef::Hub(std::sync::Weak::new())), node: "hub-1".into() }),
+            hooks: Mutex::default(),
+            hook_waiters: Mutex::default(),
+            hook_came: Notify::new(),
+            handed_codes: Mutex::default(),
+            run: Mutex::new(Run {
+                in_runner: true,
+                watched: vec!["oy-svc-none-such-runner-for-a-test.service".into()],
+                runner_id: Some("old".into()),
+                started_with: Some("x".into()),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stop_that_did_not_finish_is_asked_again() {
+        // The plan cannot be written: not stopped, and not taken as what runs (the next turn stops it again).
+        let temp = tempfile::tempdir().unwrap();
+        let instance = in_a_gone_runner(temp.path(), &temp.path().join("missing").join("runner.plan"));
+        assert!(!instance.stop().await);
+        let run = instance.lock_run();
+        assert!(run.in_runner && run.started_with.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_service_in_a_runner_that_started_anew_is_stopped_at_once() {
+        // The runner's unit is not there (no such unit for this test): its processes went with it. Its status says
+        // they run: a stop does not wait for it, and the service is out of the plan.
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let instance = in_a_gone_runner(dir, &dir.join("runner.plan"));
+        assert!(std::fs::read_to_string(dir.join("runner.plan")).unwrap().contains("bot"));
+        let started = Instant::now();
+        assert!(instance.stop().await, "stopped");
+        assert!(started.elapsed() < STOP_GRACE, "without waiting for a status of a runner before");
+        let run = instance.lock_run();
+        assert!(!run.in_runner && run.started_with.is_none() && run.runner_id.is_none());
+        assert!(!std::fs::read_to_string(dir.join("runner.plan")).unwrap().contains("bot"));
+    }
+
+    #[test]
+    fn a_unit_s_run_is_read_from_systemctl_show() {
+        let shown = "InvocationID=0f1e2d3c\nActiveState=active\n";
+        assert_eq!(unit_run_from(shown), ("active".into(), "0f1e2d3c".into()));
+        assert_eq!(unit_run_from("ActiveState=inactive\nInvocationID=\n"), ("inactive".into(), String::new()));
+        assert_eq!(unit_run_from(""), (String::new(), String::new()));
+        assert!(unit_runs("deactivating") && !unit_runs("failed") && !unit_runs("inactive") && !unit_runs(""));
     }
 
     #[test]

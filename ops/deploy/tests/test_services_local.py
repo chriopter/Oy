@@ -108,24 +108,27 @@ class Mesh:
     def log(self, i: int) -> str:
         return (self.local.dir(self.node(i)) / "oy.log").read_text(errors="replace")
 
-    def start_bot(self) -> None:
+    def start_bot(self, nodes: int = 3, names: tuple[str, ...] = ("bot",)) -> None:
         """Three nodes, the service `bot` pinned on each and added; its first account made by hand on hub-1."""
         self.local.up()
-        self.local.add()
-        self.local.add()
+        for _ in range(nodes - 1):
+            self.local.add()
         # The services checkout: its commit and the program; the pin on every node.
         checkout = self.root / "services"
         (checkout / "bin").mkdir(parents=True)
         (checkout / "COMMIT").write_text(COMMIT + "\n")
         shutil.copy2(CLIENT, checkout / "bin" / "oy-client")  # inside the checkout: Oy refuses a link out of it
-        for i in (1, 2, 3):
-            (self.local.dir(self.node(i)) / "services.toml").write_text(PINS)
+        pins = PINS.replace('{ bot = "bin" }', "{ " + ", ".join(f'{n} = "bin"' for n in names) + " }")
+        for i in range(1, nodes + 1):
+            (self.local.dir(self.node(i)) / "services.toml").write_text(pins)
         # The first instance's account, made by hand on hub-1; the others link themselves.
-        first = self.local.dir(self.node(1)) / "services" / "bot" / "client"
-        self.client("--state", first, "--node", 1, "register", "bot")
+        for name in names:
+            first = self.local.dir(self.node(1)) / "services" / name / "client"
+            self.client("--state", first, "--node", 1, "register", name)
         self.local.down(purge=False)
         self.local.up()  # pins are read at start
-        assert "ok: bot added" in self.oy(1, "service", "add", "bot", "demo")
+        for name in names:
+            assert f"ok: {name} added" in self.oy(1, "service", "add", name, "demo")
 
     def rows(self, i: int, sql: str, *args) -> list[tuple]:
         """What node `i`'s copy of the synced tables holds (read only)."""
@@ -263,6 +266,60 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         assert r.returncode == 0, r.stderr
         listed = m.oy(1, "service", "list")
         assert "API_KEY" in listed and "s3cret" not in listed
+    finally:
+        m.finish()
+
+
+@pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
+                    reason="needs oy and oy-client built (cargo build)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_every_service_runs_again_after_the_runner_started_anew(tmp_path):
+    """The runner stopped and started again (a crash, an OOM, by hand, a new unit): its status files of before still
+    say the services run. Oy starts every service of the node again, not just the first; none waits for ever."""
+    m = Mesh(tmp_path)
+    names = ("bot", "bot2")
+
+    def here() -> dict:
+        listed = json.loads(m.oy(1, "service", "list"))["services"]
+        return {s["name"]: s["here"] or {} for s in listed}
+
+    def pid_alive(pid) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except (TypeError, ProcessLookupError):
+            return False
+        except PermissionError:
+            return True
+
+    def running(seen: dict, before: dict) -> dict:
+        """The main pid of each service the runner runs now, alive and not one of `before`."""
+        out = {}
+        for name in names:
+            status = seen.get(name, {}).get("status") or {}
+            pid = ((status.get("processes") or {}).get("main") or {}).get("pid")
+            if status.get("running") and pid_alive(pid) and pid != before.get(name):
+                out[name] = pid
+        return out
+
+    try:
+        m.start_bot(nodes=1, names=names)
+        deadline = time.monotonic() + 90
+        while len(first := running(here(), {})) < len(names):
+            assert time.monotonic() < deadline, here()
+            time.sleep(1)
+        unit = here()["bot"]["runner"][0]
+
+        # Stopped as a crash or an operator would, a while, then started again.
+        subprocess.run(["systemctl", "--user", "stop", unit], check=True, capture_output=True)
+        time.sleep(4)
+        subprocess.run(["systemctl", "--user", "start", unit], check=True, capture_output=True)
+
+        deadline = time.monotonic() + 60
+        while len(again := running(here(), first)) < len(names):
+            assert time.monotonic() < deadline, (first, here(), m.log(1)[-3000:])
+            time.sleep(1)
+        assert set(again) == set(names), again
     finally:
         m.finish()
 

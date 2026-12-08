@@ -52,6 +52,9 @@ struct Runner {
     services: HashMap<String, Svc>,
     /// Why a service of the plan does not run (no pin, arguments not pinned …).
     refused: HashMap<String, String>,
+    /// This run of the runner (systemd's `INVOCATION_ID`), in every status: a status of a runner before is no
+    /// longer true, and Oy knows it by this.
+    invocation: Option<String>,
 }
 
 pub fn run(args: &[&str]) -> Result<(), String> {
@@ -88,7 +91,9 @@ pub fn run(args: &[&str]) -> Result<(), String> {
     {
         return Err(USAGE.into());
     }
-    let mut runner = Runner { cgroup: take_cgroup(), place, services: HashMap::new(), refused: HashMap::new() };
+    let invocation = std::env::var("INVOCATION_ID").ok().filter(|id| !id.is_empty());
+    let mut runner =
+        Runner { cgroup: take_cgroup(), place, services: HashMap::new(), refused: HashMap::new(), invocation };
     eprintln!(
         "oy-runner: running services of {} (limits per process: {})",
         runner.place.node,
@@ -298,10 +303,15 @@ impl Runner {
         }
     }
 
-    /// A service's status for Oy (`{runtime}/NAME/status.json`, its group's: Oy's user reads it).
+    /// A service's status for Oy (`{runtime}/NAME/status.json`, its group's: Oy's user reads it), named by this run
+    /// of the runner.
     fn say(&self, name: &str, status: &Value) {
         let dir = self.place.runtime_dir(name);
         let new = dir.join(".status.json.new");
+        let mut status = status.clone();
+        if let (Some(id), Some(fields)) = (&self.invocation, status.as_object_mut()) {
+            fields.insert("runner".into(), json!(id));
+        }
         if std::fs::write(&new, status.to_string()).is_ok() {
             let _ = std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o640));
             let _ = std::fs::rename(&new, dir.join("status.json"));
