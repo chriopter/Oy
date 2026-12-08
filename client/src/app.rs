@@ -35,13 +35,16 @@ pub trait AppContent:
     fn media(&self) -> Option<&Media>;
     /// The same content with its media's key dropped.
     fn without_media_key(self) -> Self;
-    /// A connection message between a user and a service (an automated account): its kind and code, if it is one.
-    fn connection(&self) -> Option<(u8, [u8; 32])> {
-        None
+    /// Content the app takes itself as it comes (one-to-one only, once), not a message: never shown, kept or answered
+    /// by Oy (spec 4.3). Yo's service connections.
+    fn app_only(&self) -> bool {
+        false
     }
-    /// A connection message as this app's content; none: the app has no service connections.
-    fn connect(_kind: u8, _code: [u8; 32]) -> Option<Self> {
-        None
+    /// Takes app content (`app_only`) from `user`, with the app's storage fields and requests (`app_only::AppHost`).
+    fn take(&self, _user: &str, _host: &mut dyn crate::app_only::AppHost<Self>)
+    where
+        Self: Sized,
+    {
     }
     /// The plaintext: the frame (sent at, type, body), with the group and the sender's profile key as attachments
     /// where the app's type carries them.

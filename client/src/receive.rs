@@ -658,9 +658,9 @@ impl<C: AppContent> Client<C> {
             }
             return Ok(());
         }
-        if let Some((kind, code)) = message.content.connection() {
+        if message.content.app_only() {
             if message.group.is_none() && self.first_time(user, device, plaintext) {
-                self.connection_received(user, kind, code);
+                self.app_received(user, &message.content);
             }
             return Ok(());
         }

@@ -9,9 +9,7 @@ use crate::AppContent;
 use crate::Client;
 use oyip::net::api::{self, status};
 use oyip::seal::storage::{self, decode_key};
-pub use oyip::seal::storage::{
-    hkdf, key, open_padded, Connection, Field, Friend, GroupEntry, Storage, MAX_FRIEND_NAME,
-};
+pub use oyip::seal::storage::{hkdf, key, open_padded, Field, Friend, GroupEntry, Storage, MAX_FRIEND_NAME};
 use oyip::{decode, encode};
 
 /// Pads `plain` like an envelope (spec 4.1) and seals it (nonce || ChaCha20-Poly1305 || tag) to a size class of
@@ -182,15 +180,6 @@ impl<C: AppContent> Client<C> {
             friend.blocked.set(blocked, crate::wall_ms());
             self.state.storage_dirty = true;
         }
-    }
-
-    /// A service's connection, changed; saved by the caller.
-    pub(crate) fn set_connection(&mut self, user: &str, change: impl FnOnce(&mut Connection)) {
-        let field = self.state.storage.connections.entry(user.to_owned()).or_default();
-        let mut connection = field.value.clone();
-        change(&mut connection);
-        field.set(connection, crate::wall_ms().max(field.at + 1));
-        self.state.storage_dirty = true;
     }
 
     /// The profile key into the storage, timed after the one there whatever the clock says, so a later key wins.
@@ -436,19 +425,22 @@ impl<C: AppContent> Client<C> {
         if theirs.version != version {
             return Err(Error::Protocol("storage version"));
         }
-        let connections = self.state.storage.connections.clone();
+        let before = self.state.storage.extra.clone();
         self.state.storage.merge(&theirs);
-        // Changed by another device of the account (connected, ended): for the app to show, as its own.
-        let changed: Vec<String> = self
-            .state
-            .storage
-            .connections
-            .iter()
-            .filter(|(user, field)| connections.get(*user).is_none_or(|before| before.value != field.value))
-            .map(|(user, _)| user.clone())
-            .collect();
-        for user in changed {
-            self.push_event(crate::Event::ConnectionChanged { user });
+        // The app's fields another device changed: for the app to read again, an object's by its changed keys.
+        let mut changed = Vec::new();
+        for (key, value) in &self.state.storage.extra {
+            match (before.get(key), value) {
+                (Some(old), new) if old == new => {}
+                (Some(serde_json::Value::Object(old)), serde_json::Value::Object(new)) => {
+                    let keys = new.iter().filter(|(k, v)| old.get(*k) != Some(*v)).map(|(k, _)| k.clone());
+                    changed.extend(keys.map(|user| (key.clone(), user)));
+                }
+                _ => changed.push((key.clone(), String::new())),
+            }
+        }
+        for (key, user) in changed {
+            self.push_event(crate::Event::AppChanged { key, user });
         }
         // The hub's version is the one to write over, also an older one (its database restored from a backup).
         self.state.storage_version = version;

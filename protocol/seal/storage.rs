@@ -149,26 +149,6 @@ impl GroupEntry {
 /// The longest name kept for a friend, in bytes.
 pub const MAX_FRIEND_NAME: usize = 64;
 
-/// A service's connection (`Client::connections`): the codes (base64url) are of what it has not answered yet.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Connection {
-    // n name, c connected, w waiting link code, x refused, e ending code (Connect, content type 14), s since.
-    #[serde(rename = "n")]
-    pub name: String,
-    #[serde(default, rename = "c")]
-    pub connected: bool,
-    #[serde(default, rename = "w", skip_serializing_if = "Option::is_none")]
-    pub waiting: Option<String>,
-    #[serde(default, rename = "x")]
-    pub refused: bool,
-    #[serde(default, rename = "e", skip_serializing_if = "Option::is_none")]
-    pub ending: Option<String>,
-    /// Connected since (ms since 1970, the clock of the device that took the service's yes); none when not connected,
-    /// or connected before it was kept.
-    #[serde(default, rename = "s", skip_serializing_if = "Option::is_none")]
-    pub since: Option<u64>,
-}
-
 /// What is sealed: JSON, so a later version adds fields that an older one keeps (`extra`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Storage {
@@ -199,10 +179,8 @@ pub struct Storage {
     /// The groups this account is or was in, by group id (hex), as Signal's storage keeps them.
     #[serde(default, rename = "g", skip_serializing_if = "BTreeMap::is_empty")]
     pub groups: BTreeMap<String, GroupEntry>,
-    /// Services connected with another one, by user id (hex).
-    #[serde(default, rename = "s", skip_serializing_if = "BTreeMap::is_empty")]
-    pub connections: BTreeMap<String, Field<Connection>>,
-    /// What a later version keeps here, carried along unread.
+    /// The app's own fields (Yo's `s`, its service connections) and what a later version keeps: carried along unread,
+    /// merged as every field is (`merge_extra`).
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -223,9 +201,6 @@ impl Storage {
         }
         for (id, group) in &other.groups {
             self.groups.entry(id.clone()).or_default().merge(group);
-        }
-        for (user, connection) in &other.connections {
-            self.connections.entry(user.clone()).or_default().merge(connection);
         }
         merge_extra(&mut self.extra, &other.extra);
         self.version = self.version.max(other.version);
@@ -398,5 +373,26 @@ mod tests {
             .unwrap();
         let old = [nonce.to_vec(), old].concat();
         assert_eq!(open_padded(&key, b"ad", &old).unwrap(), b"{\"version\":3}   ");
+    }
+
+    /// An app's field Oy does not know (Yo's service connections, `s`) as a storage written before the field moved out
+    /// of Oy had it: read and written again unchanged, merged per user, the later `[value, at]` winning.
+    #[test]
+    fn an_app_field_written_before_reads_and_merges_the_same() {
+        let before = r#"{"version":4,"s":{"ab":[{"n":"IFTTT","c":true,"x":false,"s":1765000000000},1765000000123]}}"#;
+        let storage: Storage = serde_json::from_str(before).unwrap();
+        let again: serde_json::Value = serde_json::to_value(&storage).unwrap();
+        assert_eq!(again["s"], serde_json::from_str::<serde_json::Value>(before).unwrap()["s"], "carried as it was");
+        let mut mine = storage.clone();
+        let theirs: Storage = serde_json::from_str(
+            r#"{"s":{"ab":[{"n":"IFTTT","c":false,"x":false},1765000000999],"cd":[{"n":"PING","c":true,"x":false},5]}}"#,
+        )
+        .unwrap();
+        mine.merge(&theirs);
+        assert_eq!(mine.extra["s"]["ab"][0]["c"], false, "the later one");
+        assert_eq!(mine.extra["s"]["cd"][1], 5, "another user's kept beside it");
+        let mut older = theirs;
+        older.merge(&storage);
+        assert_eq!(older.extra["s"], mine.extra["s"], "the same on both sides");
     }
 }
