@@ -93,6 +93,27 @@ def push_state(devices, play_seen: bool) -> str:
     return "off"
 
 
+def not_a_person(u, bot_ids, bots) -> bool:
+    """A bot, a service or the CLI: marked a bot (PUT /v1/bot, as the services' accounts are), or every device one of
+    the environment's bot_apps or the CLI."""
+    platforms = {str(d.get("app") or "").split("/")[0] for d in u.get("device_list") or []}
+    return bytes.fromhex(u["id"]) in bot_ids or bool(platforms and platforms <= set(bots) | {"cli"})
+
+
+# Stale: an account older than STALE_AGE_MS that was never active after the UTC day it signed up on. Active is the
+# latest of: any device's last seen (every signed request, by the app in front or woken by a push; the hub writes it
+# to the hour, at most once in 24 hours, so a request within a day of the last write is not recorded), a device added
+# later, its backup and its storage written. Only shown: nothing is deleted. Bots, services and the CLI never are.
+STALE_AGE_MS = 8 * 7 * DAY_MS
+
+
+def is_stale(created, active, now) -> bool:
+    """Older than STALE_AGE_MS, and nothing after its sign-up's UTC day (`active`: the latest activity, or None)."""
+    if not created or created > now - STALE_AGE_MS:
+        return False
+    return active is None or active // DAY_MS <= created // DAY_MS
+
+
 def push_share(users, bot_ids, bots, now) -> dict:
     """The accounts seen within PUSH_SHARE_MS by push state, per platform (of the account's build): "on" is token of
     token and off. F-Droid's and GitHub's builds (connection) and bots and the CLI (every device one of bot_apps or
@@ -101,8 +122,7 @@ def push_share(users, bot_ids, bots, now) -> dict:
     for u in users:
         if not u.get("last_seen") or u["last_seen"] < now - PUSH_SHARE_MS:
             continue
-        platforms = {str(d.get("app") or "").split("/")[0] for d in u.get("device_list") or []}
-        if bytes.fromhex(u["id"]) in bot_ids or (platforms and platforms <= set(bots) | {"cli"}):
+        if not_a_person(u, bot_ids, bots):
             left_out += 1
             continue
         platform = str(u.get("app") or "").split("/")[0] or "unknown"
@@ -1097,7 +1117,7 @@ def vault_summary(db, name: str, now: int, doors: dict) -> dict | None:
 # the users a page of 100 at a time, sorted and searched there (admin.py people), a table's rows when it is opened.
 DETAIL_DIR = None  # beside users.json (OUT), unless set
 DETAIL_USER_COLUMNS = ("id", "name", "created", "last_seen", "devices", "push", "platform", "secured", "backup_at",
-                       "queued", "app", "requests_24h", "attest", "attest_reason", "attest_at", "doors")
+                       "queued", "app", "requests_24h", "attest", "attest_reason", "attest_at", "doors", "stale")
 DETAIL_USER_JSON = ("door_kinds", "device_list")
 
 
@@ -1443,6 +1463,15 @@ def hub(name: str, path: str) -> dict:
                 u["push"] = "token" if u["push"] else "off"
         bot_ids = set(part("bot_ids", lambda: [uid for (uid,) in db.execute("SELECT id FROM account WHERE bot = 1")]
                            if one("SELECT count(*) FROM pragma_table_info('account') WHERE name = 'bot'") else [], []))
+        # Stale (is_stale): its latest activity of the devices' last seen and added, the backup and the storage
+        # written. An account without devices is left out: nothing of it could sign in, nor be seen.
+        stored = dict(part("storage_at", lambda: db.execute("SELECT user_id, updated_at FROM account_storage").fetchall()
+                           if has_table(db, "account_storage") else [], []))
+        for u in users:
+            times = [t for d in u["device_list"] for t in (d.get("last_seen"), d.get("created"))]
+            times += [u.get("last_seen"), u.get("backup_at"), stored.get(bytes.fromhex(u["id"]))]
+            active = max((t for t in times if t), default=None)
+            u["stale"] = bool(u["device_list"]) and not not_a_person(u, bot_ids, bots) and is_stale(u["created"], active, now)
         bot_filter = ("WHERE NOT EXISTS (SELECT 1 FROM account WHERE id = r.reported_id AND bot = 1)"
                       if one("SELECT count(*) FROM pragma_table_info('account') WHERE name = 'bot'") else "")
         reports = part("reports", lambda: [
@@ -1512,6 +1541,7 @@ def hub(name: str, path: str) -> dict:
             # Statistics without anyone's friends: with Signal's protocol the hub keeps no chats or groups at all.
             "attestation": part("attestation", lambda: attestation(db, now)),
             "push_share": part("push_share", lambda: push_share(users, bot_ids, bots, now)),
+            "stale": {"count": sum(1 for u in users if u.get("stale")), "weeks": STALE_AGE_MS // (7 * DAY_MS)},
             "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
             "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000, now), {}),
             "answer_ranges": part("answer_ranges", lambda: answer_ranges(db, now // 3_600_000), {}),

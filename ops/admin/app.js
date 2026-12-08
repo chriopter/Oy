@@ -187,6 +187,10 @@ const pushShareOf = (ps) => {
   return { rows, token, off, connection: sum("connection"), bots: ps?.bots || 0, share: token + off ? (100 * token) / (token + off) : null };
 };
 // @end
+// @stale
+// Why an account is stale (users.py is_stale), for its tag and the filter chip.
+const staleTitle = (weeks) => `Stale: older than ${weeks ?? 8} weeks, never active after the UTC day it signed up on (last seen, a device added, backup, storage). Shown only, nothing is deleted.`;
+// @end
 // A crash or error group's title and text from its payload; "expected" ones (known to happen) count but stay hidden:
 // the report says so (its severity), or the collector's rules do (users.py EXPECTED_REPORTS, as `d.expected`).
 // @diag-info
@@ -1641,14 +1645,14 @@ if (document.body.classList.contains("login")) {
   // The users, a page at a time from the admin's backend (/people.json: sorted and searched there, 100 a page), asked
   // only while the Users view is open; again when the collector has published since (its time, last.at).
   let allSort = { key: "created", dir: -1 };  // newest sign-ups first
-  const people = { hub: null, offset: 0, q: "", data: null, key: "", busy: false };
-  const peopleKey = () => JSON.stringify([which, people.offset, allSort, people.q, last?.at]);
+  const people = { hub: null, offset: 0, q: "", only: "", data: null, key: "", busy: false };
+  const peopleKey = () => JSON.stringify([which, people.offset, allSort, people.q, people.only, last?.at]);
   const loadPeople = async () => {
     const key = peopleKey();
     if (people.busy || (people.key === key && people.data)) return;
     people.busy = true;
     try {
-      const q = new URLSearchParams({ hub: which, offset: people.offset, sort: allSort.key, dir: allSort.dir > 0 ? "asc" : "desc", q: people.q });
+      const q = new URLSearchParams({ hub: which, offset: people.offset, sort: allSort.key, dir: allSort.dir > 0 ? "asc" : "desc", q: people.q, only: people.only });
       const r = await fetch("/people.json?" + q, { cache: "no-cache" });
       if (r.ok) { people.data = await r.json(); people.key = key; people.hub = which; }
     } finally { people.busy = false; }
@@ -1674,7 +1678,24 @@ if (document.body.classList.contains("login")) {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { people.q = peopleSearch.value.trim(); people.offset = 0; loadPeople(); }, 250);
   });
-  $("all-users").prepend(peopleSearch);
+  // Stale (users.py is_stale): a chip with their count beside the search; on, the table shows them alone. Shown only:
+  // nothing is deleted from here.
+  const staleChip = el("button", "pill stale-filter");
+  staleChip.type = "button";
+  staleChip.setAttribute("aria-pressed", "false");
+  staleChip.addEventListener("click", () => {
+    people.only = people.only === "stale" ? "" : "stale"; people.offset = 0;
+    staleChip.classList.toggle("on", !!people.only); staleChip.setAttribute("aria-pressed", String(!!people.only));
+    loadPeople();
+  });
+  const drawStaleChip = (h) => {
+    const s = h?.stale;
+    staleChip.hidden = !s;
+    if (!s) return;
+    staleChip.textContent = `Stale ${num(s.count)}`;
+    staleChip.title = staleTitle(s.weeks);
+  };
+  $("all-users").prepend(peopleSearch, staleChip);
   const pager = el("div", "pager");
   $("all-users").append(pager);
   const drawPager = (d) => {
@@ -1687,7 +1708,7 @@ if (document.body.classList.contains("login")) {
       return b;
     };
     pager.append(button("‹ Previous", Math.max(0, d.offset - d.page), d.offset > 0),
-      el("span", "state", `${num(from)}–${num(to)} of ${num(d.total)}${people.q ? ` matching “${people.q}”` : ""}`),
+      el("span", "state", `${num(from)}–${num(to)} of ${num(d.total)}${people.only ? " stale" : ""}${people.q ? ` matching “${people.q}”` : ""}`),
       button("Next ›", d.offset + d.page, to < d.total));
   };
   const drawAllUsers = (h) => {
@@ -1696,6 +1717,7 @@ if (document.body.classList.contains("login")) {
       th.dataset.dir = th.dataset.sort === allSort.key ? (allSort.dir > 0 ? "▲" : "▼") : "";
     }
     if (people.key !== peopleKey()) loadPeople();
+    drawStaleChip(h);
     const d = people.hub === which ? people.data : null;
     const list = d?.users || [];
     const releases = releaseBands(h || {});
@@ -1717,6 +1739,7 @@ if (document.body.classList.contains("login")) {
       // Two or more devices: a pill after the name with the count; each device (build, push, added, last seen) in its hover.
       const who = el("span", "uicons");
       who.append(pii(u.name ?? "–"));
+      if (u.stale) { tr.classList.add("stale"); who.append(hint(tag("stale", "bad"), staleTitle(last?.[which]?.stale?.weeks))); }
       if (u.devices >= 2) {
         const many = tag("", "devs");
         many.append(icon("devices"), String(u.devices));
