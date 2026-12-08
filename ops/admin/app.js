@@ -3535,7 +3535,10 @@ if (document.body.classList.contains("login")) {
     const chart = liveChart({ bars, line, ...axisOf(taken.names) }, "cool");
     return { ico: "send", label: "Push", title: { head: "Push", nodes: bars.length >= 3 ? [chart] : [],
       rows: [{ label: "Sent", value: num(sent) }, { label: "Taken", value: sent ? pctText(100 * ok / sent) : "–" },
-        { label: "Failed", value: num(failed) }] }, value: num(sent), values: p.sent, scls: "cool", tip: at };
+        { label: "Failed", value: num(failed) },
+        // Dead tokens the services named (gone, another app's): forgotten, out of Taken and Failed (hub v0.6.8 on).
+        { label: "Tokens forgotten", value: num(healthData.psRejected || 0), cls: healthData.psRejected > Math.max(10, sent / 100) ? "warn" : "" }] },
+      value: num(sent), values: p.sent, scls: "cool", tip: at };
   };
   const perfRows = (h) => {
     const d = speedData, tot = (b) => b.reduce((a, v) => a + v, 0), { names, rows } = queueSlots(h);
