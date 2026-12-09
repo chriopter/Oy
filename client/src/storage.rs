@@ -353,13 +353,16 @@ impl<C: AppContent> Client<C> {
                 self.apply_block(&user, blocked.value);
             }
             if !removed && !blocked.value {
-                let new = crate::state::Contact { accepted: true, key_due: true, ..Default::default() };
+                // A friend another device made: it has the account's profile key from that device already (the
+                // storage carries the same key here, spec 4.3), so nothing goes to it now. A new key of this device's
+                // goes to every friend (`key_due_to_all`).
+                let new = crate::state::Contact { accepted: true, ..Default::default() };
                 let contact = self.state.contacts.entry(user.clone()).or_insert(new);
                 // Another device of the account said yes to one this device has as a request (its first message
-                // came before the storage): a friend here too, as there (a service connected there, say).
+                // came before the storage): a friend here too, as there (a service connected there, say). That
+                // device sent the key; this one owes the receipt of what it showed.
                 if said_yes && !contact.accepted && !contact.probe_service {
                     contact.accepted = true;
-                    contact.key_due = true;
                     contact.receipt_due = contact.chat;
                 }
                 self.named_from_sibling(&user);

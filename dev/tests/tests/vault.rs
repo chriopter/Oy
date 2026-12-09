@@ -2002,3 +2002,58 @@ fn a_binding_for_another_app_is_refused() {
     a.set_vault_scope(scope(&zk));
     assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
 }
+
+/// What a client sends to whom: the inboxes it posts to, in order.
+struct Counting(Arc<dyn Transport>, std::sync::Mutex<Vec<String>>);
+
+impl Transport for Counting {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        // Through OHTTP every request is one POST to the gateway: the inner path is in the body, so the plain
+        // transport is counted, not the wrapped one.
+        if let Some(user) = path.strip_prefix(&format!("{}/", oyip::net::api::INBOX)).filter(|_| method == "POST") {
+            self.1.lock().unwrap().push(user.to_owned());
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// A new device of an account with friends sends them nothing: they have its profile key (the storage carries it to
+/// the new device too) and learn the new device from the hub when they next write. Before, it sent its profile key
+/// to every friend at its first maintenance: a bot of thousands of friends spent minutes on it.
+#[test]
+fn a_new_device_sends_nothing_to_the_account_s_friends() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut a = register(transport.clone(), "FRIENDLY", None, &zk);
+    let mut friends: Vec<Client> =
+        (0..20).map(|i| register(transport.clone(), &format!("PAL{i:03}"), None, &zk)).collect();
+    for friend in &friends {
+        a.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+    }
+    // Its profile key made and sent to them, and in its storage.
+    a.maintenance().unwrap();
+    a.write_storage().unwrap();
+    assert!(a.saved().state.storage.profile_key.value.is_some());
+    for friend in &mut friends {
+        until(friend, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "hi"));
+    }
+    assert_eq!(a.friends().len(), 20);
+    // The second device, its posts counted (directly, not through OHTTP, so each is seen).
+    let counting = Arc::new(Counting(http(&url, "duo"), Default::default()));
+    let mut b = register(counting.clone(), "FRIENDLY", Some(a.account_secret()), &zk);
+    b.sync(0).unwrap();
+    b.maintenance().unwrap();
+    b.sync(0).unwrap();
+    assert_eq!(b.friends().len(), 20, "it has the friends");
+    // Its own other device may hear of it (a sync message); no friend does.
+    let posts = counting.1.lock().unwrap().clone();
+    let me = oyip::b64(&hex_user(a.user_id()));
+    let to_friends = posts.iter().filter(|user| **user != me).count();
+    assert_eq!(to_friends, 0, "a new device posted {to_friends} deliveries to friends");
+    // A friend writes: the new device gets it (the hub names it to the friend), and its answer goes.
+    friends[0].send(a.user_id(), Demo::Text("to all of you".into())).unwrap();
+    until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "to all of you"));
+    b.send(friends[0].user_id(), Demo::Text("from the new one".into())).unwrap();
+    until(&mut friends[0], |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from the new one"));
+}

@@ -407,7 +407,7 @@ sequenceDiagram
 - **Blocking.** Blocks are local. Clients MUST publish the new check at once, MUST discard blocked messages unseen and MUST pause sends until unblock. With `ro` off (default on, §4.3) they MUST drop strangers and unjoined groups silently; the hub is unchanged.
 - **Requests.** Clients MUST NOT send receipts, profile keys or decryption errors to a sender whose shown message waits as a request, until it is accepted (accepting, adding or replying). A sender with no such message (none opened, only control messages, or a declined request) still gets decryption errors (§3.2), so its session heals.
 - **Rejection.** On keyed `403` the sender MUST forget the key and keep the envelope, SHOULD read the inbox, and retries with a fresh key or as a request. A request on `403` MUST be dropped.
-- **Restore.** Friends and keys come from storage; requests MUST NOT survive. Without an own key, clients MUST generate and send one as on block.
+- **Restore.** Friends and keys come from storage; requests MUST NOT survive. Without an own key, clients MUST generate and send one as on block. A device that takes the account's key from storage (a restored phone, a linked device) sends it to nobody: the friends have it, and they learn the new device from the hub when they next write (§3.2). Nothing at a link or a start costs anything per contact.
 ### 3.4 Groups
 Groups are Signal's Groups v2: the hub stores only encrypted state, and members prove membership anonymously. Any member can add, remove or rename at the current revision. App messages go pairwise.
 ```mermaid
