@@ -210,16 +210,30 @@ impl StateDb {
                 Some(word) if Some(word.as_str()) == known => Loaded::Same,
                 // Nothing held: each write compares with the database or writes what is noted changed.
                 Some(word) if lazy => {
-                    // The contacts' index first, if this database has none yet (once, after an update).
-                    // And the index of the storage's pages (`tables::build_pages`).
-                    let built = tables::build_index(&tx, &cipher.key)?;
-                    let (state, records, kinds) = tables::read_lazy::<C>(&tx, &cipher.key)?;
-                    if tables::build_pages(&tx, &cipher.key, &state.account_secret)? || built {
-                        tx.commit().map_err(cipher::sqlite_error)?;
-                        self.forget();
-                        *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
-                        return Ok(Loaded::Newer { word, state: Box::new(state), records });
-                    }
+                    // The contacts' index and the storage pages' first, if this database has none yet (after an
+                    // update, or a save of the state whole): in a transaction that writes from its start, so another
+                    // process writing meanwhile is waited for, never a lock turned from a read's into a write's.
+                    let (tx, word) = match tables::needs_build(&tx)? {
+                        false => (tx, word),
+                        true => {
+                            drop(tx);
+                            let tx = conn
+                                .transaction_with_behavior(TransactionBehavior::Immediate)
+                                .map_err(cipher::sqlite_error)?;
+                            tables::build_index(&tx, &cipher.key)?;
+                            let (state, _, _) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                            tables::build_pages(&tx, &cipher.key, &state.account_secret)?;
+                            tx.commit().map_err(cipher::sqlite_error)?;
+                            let tx = conn.transaction().map_err(cipher::sqlite_error)?;
+                            // Another process may have saved meanwhile: the state as it is now.
+                            match cipher::Cipher::word(&tx)? {
+                                None => return Ok(Loaded::Gone),
+                                Some(now) if Some(now.as_str()) == known => return Ok(Loaded::Same),
+                                Some(now) => (tx, now),
+                            }
+                        }
+                    };
+                    let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
                     self.forget();
                     *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
                     Loaded::Newer { word, state: Box::new(state), records }
@@ -436,7 +450,7 @@ impl DbStore {
     }
 
     /// A store whose client reads its state on demand from it (`StateDb::load_backed`) once saved there, also one just
-    /// registered (`Client::backed`): for a database this process alone writes (the CLI's, locked by its directory).
+    /// registered (`Client::backed`): the CLI's, and a process's beside others on one database (`load_backed`).
     pub fn read_on_demand(mut self) -> Self {
         self.on_demand = true;
         self

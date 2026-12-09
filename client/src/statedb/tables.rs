@@ -462,8 +462,18 @@ fn rest_keys(rows: &Rows) -> impl Iterator<Item = &Key> {
         .chain(rows.range(after_contacts..signal))
         .chain(rows.range(after_signal..))
         .map(|(row, _)| row)
-        // The contacts' index is kept as it is (`write_index`): a process that reads them on demand shares it.
-        .filter(|row| ![IX, IX_USER, IX_BUILT.0].contains(&row.0.as_str()))
+        // Kept as they are: the contacts' index (`write_index`), the storage's pages not opened yet and their index,
+        // which a process reading on demand beside this one keeps (a state read whole has none of them).
+        .filter(|row| ![IX, IX_USER, IX_BUILT.0, UNOPENED, PAGES, PAGES_BUILT.0].contains(&row.0.as_str()))
+}
+
+/// Whether a read on demand has to build an index first (`build_index`, `build_pages`): asked before, in a read, so
+/// the build takes the write lock from the start (a read's lock is never turned into a write's beside a writer).
+pub(super) fn needs_build(db: &Connection) -> crate::Result<bool> {
+    let mut stmt =
+        db.prepare_cached("SELECT 1 FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?;
+    let pages = stmt.exists(params![PAGES_BUILT.0, PAGES_BUILT.1, PAGES_BUILT.2]).map_err(sql)?;
+    Ok(!pages || !index_built(db)?)
 }
 
 /// The kinds of contacts' own parts the rows have (`contacts.handles` …, also of a build before or after this one).
@@ -525,6 +535,9 @@ pub(super) fn write<C: AppContent>(
     }
     let old = rest_keys(rows).filter(|row| !rest.contains_key(*row)).cloned().collect();
     writer.replace(rows, rest, old)?;
+    // The pages' index, as a state written whole may change friends and keys it has: built again by the next read on
+    // demand.
+    writer.remove(rows, &(PAGES_BUILT.0.into(), PAGES_BUILT.1.into(), PAGES_BUILT.2.into()))?;
     // The contacts gone, and their rows.
     let kinds = contact_kinds(rows);
     let mut gone: BTreeSet<String> =
@@ -1503,6 +1516,32 @@ mod tests {
         assert_eq!(read_records, records.export().unwrap());
     }
 
+    /// A save of the state whole (an app's, beside a process that reads it on demand) leaves what only a read on
+    /// demand keeps: the storage's pages not opened yet, and the contacts' index. The pages' index is built again by
+    /// the next read on demand (its mark goes: friends may have changed).
+    #[test]
+    fn a_save_of_the_state_whole_keeps_what_a_read_on_demand_keeps() {
+        let db = db();
+        let (mut state, records) = bot(20);
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
+        {
+            let mut writer = writer(&db, &KEY).unwrap();
+            for row in [(UNOPENED, "", "007"), (PAGES, "007", "u1"), (PAGES_BUILT.0, "", "1"), (IX_BUILT.0, "", "1")] {
+                writer.put_lazy_row(&(row.0.into(), row.1.into(), row.2.into()), b"x".to_vec()).unwrap();
+            }
+        }
+        let user = state.contacts.keys().next().unwrap().clone();
+        state.contacts.get_mut(&user).unwrap().receipt_due = true;
+        // Rows read again (another process wrote), then the save.
+        let mut fresh = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut fresh.0, &mut fresh.1), false, 0).unwrap();
+        let kinds: Vec<String> = stored(&db).keys().map(|(kind, _, _)| kind.clone()).collect();
+        for kind in [UNOPENED, PAGES, IX_BUILT.0] {
+            assert!(kinds.iter().any(|k| k == kind), "{kind} kept");
+        }
+        assert!(!kinds.iter().any(|k| k == PAGES_BUILT.0), "the pages' index to build again");
+    }
     /// A save after one contact changed writes that contact's rows, and none of the others'.
     #[test]
     fn a_save_writes_the_rows_of_the_contact_that_changed_only() {
