@@ -490,6 +490,8 @@ impl<C: AppContent> Client<C> {
             Some(key) if self.state.profile_key != Some(key) => {
                 self.state.profile_key = Some(key);
                 self.state.profile_key_gen = self.state.storage.profile_key_gen.value;
+                // A walk of this device's key of before ends: the new key's maker walks it (`take_over_rotation`).
+                (self.state.key_walk, self.state.key_walk_gen) = (None, 0);
                 self.state.profile_key_taken = true;
                 // The hub's check is told again; it may be this key's already.
                 self.state.access_key_told = false;
@@ -776,6 +778,15 @@ impl<C: AppContent> Client<C> {
             self.storage_touch_all();
             return;
         }
+        // The version taken in already (an hourly read with nothing new): nothing to merge or apply. Not after a start:
+        // the record's users are not known then (`storage_cache.record`), and `write_record` reads to learn them.
+        if self.state.storage_fetched
+            && !self.state.storage_locked
+            && stored.version == self.state.storage_version
+            && self.storage_cache.record.is_some()
+        {
+            return;
+        }
         match self.take_storage(stored.version, stored.data.as_slice(), changed) {
             // Read: a storage this device could not open before (sealed under a vault key it holds now) no longer
             // holds its writes back.
@@ -931,7 +942,7 @@ impl<C: AppContent> Client<C> {
         self.storage_cache.vault_synced = false;
         // A hub without pages may have them now (a rolling update done): tried again with each sync.
         self.storage_cache.no_pages = false;
-        let stale = (self.clock)() >= self.state.storage_read_at.saturating_add(REREAD_MS);
+        let stale = crate::passed((self.clock)(), self.state.storage_read_at, REREAD_MS);
         if !self.state.storage_fetched || stale {
             self.read_storage()?;
             self.persist()?;

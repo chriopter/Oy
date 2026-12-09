@@ -2792,7 +2792,11 @@ impl<C: AppContent> Client<C> {
         if revoking && !self.state.block_access_due && deliver && self.state.key_walk.is_some() {
             return self.profile_keys_with(deliver);
         }
+        let open = self.state.storage.profile_key_delivered.value;
         self.finish_rotation();
+        if self.state.storage.profile_key_delivered.value != open {
+            self.persist()?;
+        }
         Ok(())
     }
 
@@ -2802,7 +2806,10 @@ impl<C: AppContent> Client<C> {
         let Some(after) = self.state.key_walk.clone() else { return };
         let page = self.state.contacts.users_after(Some(after.as_str()).filter(|a| !a.is_empty()), KEY_WALK_PAGE);
         let Some(last) = page.last().cloned() else {
-            self.state.key_walk = None;
+            // Not read (the database failed): tried again, never taken for the end.
+            if !self.state.contacts.unreadable() {
+                self.state.key_walk = None;
+            }
             return;
         };
         // Members of the groups joined get it too, in their page (once each).
@@ -2825,8 +2832,15 @@ impl<C: AppContent> Client<C> {
     /// A walk done and its keys delivered (none waits in the outbox for anyone else): the storage notes the generation
     /// delivered, so no other device takes it over.
     fn finish_rotation(&mut self) {
-        let (generation, me) = (self.state.key_walk_gen, &self.state.user_id);
-        let waiting = self.state.outbox.iter().any(|item| item.user != *me);
+        let generation = self.state.key_walk_gen;
+        // A profile key still in the outbox (any other message may wait for days: it holds nothing back).
+        let waiting = self.state.outbox.iter().any(|item| {
+            item.device.is_none()
+                && oyip::decode::<Plain>(&item.plain)
+                    .ok()
+                    .and_then(|p| Message::<C>::decode(p.content.as_slice()).ok())
+                    .is_some_and(|m| matches!(m.content.control(), Some(Control::ProfileKey(_))))
+        });
         let storage = &mut self.state.storage;
         let open = storage.profile_key_gen.value == generation && storage.profile_key_delivered.value < generation;
         if self.state.key_walk.is_none() && generation > 0 && open && !waiting {

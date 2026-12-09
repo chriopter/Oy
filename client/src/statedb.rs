@@ -378,6 +378,10 @@ impl crate::state::ContactSource for Backed {
         self.0.on_cipher(|_, conn, _| tables::count_contacts(conn)).map_err(|e| e.to_string())
     }
 
+    fn users(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<String>, String> {
+        self.0.on_cipher(|_, conn, _| tables::contact_users(conn, after, limit)).map_err(|e| e.to_string())
+    }
+
     fn page(
         &self,
         after: Option<&str>,

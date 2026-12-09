@@ -174,6 +174,8 @@ pub trait ContactSource: Send + Sync {
     fn indexed(&self, ix: &Ix) -> std::result::Result<Vec<String>, String>;
     /// How many contacts are saved.
     fn count(&self) -> std::result::Result<usize, String>;
+    /// The saved users after `after`, at most `limit`, in order (none of them read).
+    fn users(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<String>, String>;
     /// The saved contacts after `after` (by user), at most `limit`, in order.
     fn page(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<(String, Contact)>, String>;
 }
@@ -327,6 +329,14 @@ impl Contacts {
         self.map.get_mut(user).expect("just held")
     }
 
+    /// A source's answer, or none with the failure noted (`unreadable`).
+    fn ok<T: Default>(&self, read: std::result::Result<T, String>) -> T {
+        read.unwrap_or_else(|_| {
+            self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+            T::default()
+        })
+    }
+
     /// A read of the source failed since the last save: what this step did may rest on a contact taken for not there.
     pub fn unreadable(&self) -> bool {
         self.failed.load(std::sync::atomic::Ordering::Relaxed)
@@ -406,12 +416,12 @@ impl Contacts {
     /// How many there are (with a source: as saved, and those changed since).
     pub fn len(&self) -> usize {
         let Some(source) = &self.source else { return self.iter().count() };
-        let saved = source.count().unwrap_or(0);
+        let saved = self.ok(source.count());
         // Each changed one as it is now against whether the source has it.
         let mut n = saved as i64;
         for user in &self.changed {
             let now = self.map.get(user).is_some_and(Option::is_some);
-            let before = source.contact(user).ok().flatten().is_some();
+            let before = self.ok(source.contact(user)).is_some();
             n += now as i64 - before as i64;
         }
         n.max(0) as usize
@@ -430,7 +440,7 @@ impl Contacts {
         let Some(source) = &self.source else {
             return self.iter().filter_map(|(user, contact)| held(user, contact)).collect();
         };
-        let mut users: BTreeSet<String> = source.indexed(ix).unwrap_or_default().into_iter().collect();
+        let mut users: BTreeSet<String> = self.ok(source.indexed(ix)).into_iter().collect();
         for user in &self.changed {
             users.remove(user);
         }
@@ -461,7 +471,7 @@ impl Contacts {
         let mut after: Option<String> = None;
         let mut seen = BTreeSet::new();
         loop {
-            let page = source.page(after.as_deref(), PAGE).unwrap_or_default();
+            let page = self.ok(source.page(after.as_deref(), PAGE));
             let Some((last, _)) = page.last() else { break };
             after = Some(last.clone());
             for (user, saved) in &page {
@@ -469,7 +479,9 @@ impl Contacts {
                     Some(held) if self.changed.contains(user) => held.clone(),
                     _ => Some(Arc::new(saved.clone())),
                 };
-                seen.insert(user.clone());
+                if self.changed.contains(user) {
+                    seen.insert(user.clone());
+                }
                 if contact.is_some_and(|c| !each(user, &c)) {
                     return;
                 }
@@ -495,18 +507,18 @@ impl Contacts {
         // Pages of the source until `limit` are there now (one removed since is not) or it has no more.
         let (mut cursor, mut bound, mut exhausted) = (after.map(str::to_owned), None::<String>, false);
         while users.len() < limit && !exhausted {
-            let Ok(saved) = source.page(cursor.as_deref(), limit) else {
+            let Ok(saved) = source.users(cursor.as_deref(), limit) else {
                 self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 break;
             };
             exhausted = saved.len() < limit;
-            let Some((last, _)) = saved.last() else { break };
+            let Some(last) = saved.last() else { break };
             (cursor, bound) = (Some(last.clone()), Some(last.clone()));
             let here = |user: &String| match self.map.get(user) {
                 Some(held) => held.is_some(),
                 None => true,
             };
-            users.extend(saved.into_iter().map(|(user, _)| user).filter(here));
+            users.extend(saved.into_iter().filter(here));
         }
         // Those made since, up to the last saved one read (or any, once the source has no more).
         for user in &self.changed {
@@ -1292,6 +1304,9 @@ mod sourced {
         }
         fn count(&self) -> std::result::Result<usize, String> {
             Ok(self.0.len())
+        }
+        fn users(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<String>, String> {
+            Ok(self.page(after, limit)?.into_iter().map(|(user, _)| user).collect())
         }
         fn page(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<(String, Contact)>, String> {
             let after = after.unwrap_or("");

@@ -951,15 +951,16 @@ pub(super) fn build_index(db: &Connection, key: &[u8; 32]) -> crate::Result<bool
     }
     db.execute("DELETE FROM rows WHERE kind IN (?1, ?2)", params![IX, IX_USER]).map_err(sql)?;
     let mut writer = writer(db, key)?;
-    let users: Vec<String> = {
-        let mut stmt =
-            db.prepare_cached("SELECT entry FROM rows WHERE kind = 'contacts' AND owner = ''").map_err(sql)?;
-        let found = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(sql)?;
-        found.collect::<rusqlite::Result<_>>().map_err(sql)?
-    };
-    for user in &users {
-        let contact = read_contact(db, key, user)?;
-        write_index(db, key, &mut writer, user, contact.as_ref())?;
+    // A page of users at a time, never all of them at once.
+    let mut after: Option<String> = None;
+    loop {
+        let users = contact_users(db, after.as_deref(), 512)?;
+        let Some(last) = users.last().cloned() else { break };
+        for user in &users {
+            let contact = read_contact(db, key, user)?;
+            write_index(db, key, &mut writer, user, contact.as_ref())?;
+        }
+        after = Some(last);
     }
     writer.put_lazy_row(&(IX_BUILT.0.into(), IX_BUILT.1.into(), IX_BUILT.2.into()), Vec::new())?;
     Ok(true)
@@ -994,14 +995,7 @@ pub(super) fn read_contacts(
     after: Option<&str>,
     limit: usize,
 ) -> crate::Result<Vec<(String, crate::state::Contact)>> {
-    let mut stmt = db
-        .prepare_cached(
-            "SELECT entry FROM rows WHERE kind = 'contacts' AND owner = '' AND entry > ?1 ORDER BY entry LIMIT ?2",
-        )
-        .map_err(sql)?;
-    let found = stmt.query_map(params![after.unwrap_or(""), limit as i64], |row| row.get::<_, String>(0));
-    let users: Vec<String> = found.map_err(sql)?.collect::<rusqlite::Result<_>>().map_err(sql)?;
-    drop(stmt);
+    let users = contact_users(db, after, limit)?;
     let mut out = Vec::with_capacity(users.len());
     for user in users {
         if let Some(contact) = read_contact(db, key, &user)? {
@@ -1009,6 +1003,18 @@ pub(super) fn read_contacts(
         }
     }
     Ok(out)
+}
+
+/// The users of the contacts after `after`, at most `limit`, in order (none opened).
+pub(super) fn contact_users(db: &Connection, after: Option<&str>, limit: usize) -> crate::Result<Vec<String>> {
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT entry FROM rows WHERE kind = 'contacts' AND owner = '' AND entry > ?1 ORDER BY entry LIMIT ?2",
+        )
+        .map_err(sql)?;
+    let found = stmt.query_map(params![after.unwrap_or(""), limit as i64], |row| row.get::<_, String>(0));
+    let users: Vec<String> = found.map_err(sql)?.collect::<rusqlite::Result<_>>().map_err(sql)?;
+    Ok(users)
 }
 
 pub(super) fn count_contacts(db: &Connection) -> crate::Result<usize> {
