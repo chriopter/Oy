@@ -63,6 +63,8 @@ pub(crate) struct Cache {
     no_pages: bool,
     /// The vault was asked for once in this read, for a version that did not open (`open_storage`).
     vault_synced: bool,
+    /// A page did not open in this read: the storage stays locked whatever the record does.
+    page_locked: bool,
 }
 
 /// Where a version of the friends and profile keys came from.
@@ -146,6 +148,8 @@ impl<C: AppContent> Client<C> {
 
     /// The storage goes up anew under another key: the record and every page the hub has.
     pub(crate) fn storage_resealed(&mut self) {
+        // Read first: a page a sibling wrote since the last read is sealed anew too (`take_page`).
+        self.state.storage_fetched = false;
         self.state.storage_dirty = true;
         let pages: Vec<u16> = self.state.storage_pages.keys().copied().collect();
         self.state.storage_pages_due.extend(pages);
@@ -766,7 +770,7 @@ impl<C: AppContent> Client<C> {
         match self.take_storage(stored.version, stored.data.as_slice(), changed) {
             // Read: a storage this device could not open before (sealed under a vault key it holds now) no longer
             // holds its writes back.
-            Ok(()) => self.state.storage_locked = false,
+            Ok(()) => self.state.storage_locked = self.storage_cache.page_locked,
             Err(error) => {
                 self.drop_one(format!("storage: {error}"));
                 self.state.storage_version = stored.version;
@@ -790,6 +794,7 @@ impl<C: AppContent> Client<C> {
 
     /// The pages written since the last read, merged in. None at a hub of before the pages (a rolling update).
     fn read_pages(&mut self, changed: &mut BTreeSet<String>) -> Result<()> {
+        self.storage_cache.page_locked = false;
         loop {
             let response = self.signed("GET", &api::storage_pages_path(self.state.storage_change), &[])?;
             match response.status {
@@ -833,6 +838,10 @@ impl<C: AppContent> Client<C> {
             self.state.storage_pages_due.insert(page.page);
             return;
         }
+        // Older than this device saw it (the hub's database restored): what it lacks goes up again.
+        if self.state.storage_pages.get(&page.page).is_some_and(|known| *known > page.version) {
+            self.state.storage_pages_due.insert(page.page);
+        }
         self.state.storage_pages.insert(page.page, page.version);
         let user = self.user_id_bytes();
         let sealed = page.data.as_slice();
@@ -849,6 +858,7 @@ impl<C: AppContent> Client<C> {
             }
             Err(error) => {
                 self.drop_one(format!("storage page: {error}"));
+                self.storage_cache.page_locked = true;
                 self.state.storage_locked = true;
             }
         }
@@ -910,6 +920,8 @@ impl<C: AppContent> Client<C> {
     /// the pages that changed first, then the record (spec 4.3).
     pub(crate) fn sync_storage(&mut self) -> Result<()> {
         self.storage_cache.vault_synced = false;
+        // A hub without pages may have them now (a rolling update done): tried again with each sync.
+        self.storage_cache.no_pages = false;
         if !self.state.storage_fetched {
             self.read_storage()?;
             self.persist()?;
@@ -1040,6 +1052,7 @@ impl<C: AppContent> Client<C> {
                 self.storage_cache.no_pages = true;
                 return Ok(false);
             }
+            // Full: some may be written (their next write is refused with them as they are, and merged).
             status::INSUFFICIENT_STORAGE => {
                 self.drop_one("storage: pages full".into());
                 self.storage_cache.no_pages = true;

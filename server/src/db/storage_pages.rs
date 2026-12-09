@@ -42,23 +42,25 @@ pub struct PagePut<'a> {
 pub enum PagesPut {
     /// Those not written (another writer was first), as they are now; none: all written.
     Done(Vec<Page>),
-    /// Past `MAX_STORAGE_PAGES_LEN` with them: none written.
+    /// One would have taken the account past `MAX_STORAGE_PAGES_LEN`: not written (others of the write may be).
     Full,
 }
 
-/// Writes one page if it is at the version it replaces and the account's pages stay within their limit.
-/// `?1` device, `?2` page, `?3` replaces, `?4` data, `?5` now, `?6` the bytes of all the pages written with it.
-fn put_sql(others: &str) -> String {
-    format!(
-        "INSERT INTO account_storage_page (user_id,page,version,change,data,updated_at)
-         SELECT d.user_id,?2,?3+1,(SELECT coalesce(max(change),0)+1 FROM account_storage_page WHERE user_id=d.user_id),?4,?5
-         FROM account_device d WHERE d.id=?1
-         AND coalesce((SELECT version FROM account_storage_page WHERE user_id=d.user_id AND page=?2),0)=?3
-         AND (SELECT coalesce(sum(length(data)),0) FROM account_storage_page WHERE user_id=d.user_id AND page NOT IN ({others}))+?6<={MAX_STORAGE_PAGES_LEN}
-         ON CONFLICT(user_id,page) DO UPDATE SET
-             version=excluded.version,change=excluded.change,data=excluded.data,updated_at=excluded.updated_at"
-    )
-}
+/// Writes one page if it is at the version it replaces and the account's pages stay within their limit, counted as
+/// they are at this statement (each page of a write in turn): `?1` device, `?2` page, `?3` replaces, `?4` data,
+/// `?5` now.
+const PUT: &str = concat!(
+    "INSERT INTO account_storage_page (user_id,page,version,change,data,updated_at)
+     SELECT d.user_id,?2,?3+1,(SELECT coalesce(max(change),0)+1 FROM account_storage_page WHERE user_id=d.user_id),?4,?5
+     FROM account_device d WHERE d.id=?1
+     AND coalesce((SELECT version FROM account_storage_page WHERE user_id=d.user_id AND page=?2),0)=?3
+     AND (SELECT coalesce(sum(length(data)),0) FROM account_storage_page WHERE user_id=d.user_id AND page<>?2)+length(?4)<=",
+    "16777216",
+    "
+     ON CONFLICT(user_id,page) DO UPDATE SET
+         version=excluded.version,change=excluded.change,data=excluded.data,updated_at=excluded.updated_at"
+);
+const _: () = assert!(MAX_STORAGE_PAGES_LEN == 16_777_216, "PUT's limit");
 
 /// The pages named, as they are after the write: `?1` device.
 fn after_sql(pages: &str) -> String {
@@ -68,27 +70,21 @@ fn after_sql(pages: &str) -> String {
     )
 }
 
-/// The bytes of the account's other pages: `?1` device.
-fn others_sql(pages: &str) -> String {
-    format!(
-        "SELECT coalesce(sum(length(p.data)),0) FROM account_device d JOIN account_storage_page p ON p.user_id=d.user_id
-         WHERE d.id=?1 AND p.page NOT IN ({pages})"
-    )
-}
-
-/// The outcome of a write from the pages as they are after it: those not as written are refused; a refusal with the
-/// limit passed is `Full`.
-fn outcome(puts: &[PagePut<'_>], after: Vec<Page>, others: u64, total: u64) -> PagesPut {
+/// The outcome of a write from the pages as they are after it: those not as written are refused. One refused while
+/// at the version it replaced was refused by the limit: `Full`.
+fn outcome(puts: &[PagePut<'_>], after: Vec<Page>) -> PagesPut {
+    let mut full = false;
     let refused: Vec<Page> = puts
         .iter()
         .filter_map(|put| {
             let now = after.iter().find(|p| p.page == put.page);
             // This very write, also one sent before whose answer was lost.
             let written = now.is_some_and(|p| p.version == put.replaces + 1 && p.data == put.data);
+            full |= !written && now.map_or(0, |p| p.version) == put.replaces;
             (!written).then(|| now.cloned().unwrap_or(Page { page: put.page, version: 0, change: 0, data: Vec::new() }))
         })
         .collect();
-    if !refused.is_empty() && others + total > MAX_STORAGE_PAGES_LEN as u64 {
+    if full {
         return PagesPut::Full;
     }
     PagesPut::Done(refused)
@@ -130,46 +126,36 @@ impl Db {
         now: u64,
     ) -> rusqlite::Result<Write<PagesPut>> {
         let list = puts.iter().map(|p| p.page.to_string()).collect::<Vec<_>>().join(",");
-        let total: u64 = puts.iter().map(|p| p.data.len() as u64).sum();
-        let (put, after, others) = (put_sql(&list), after_sql(&list), others_sql(&list));
-        let page = |row: &[murmur::Value]| -> rusqlite::Result<Page> {
-            Ok(Page {
-                page: field::<i64>(row, 0)? as u16,
-                version: field::<i64>(row, 1)? as u64,
-                change: field::<i64>(row, 2)? as u64,
-                data: field(row, 3)?,
-            })
-        };
+        let after = after_sql(&list);
         if let Some(m) = &self.murm {
-            let mut batch = Vec::with_capacity(puts.len() + 3);
+            let mut batch = Vec::with_capacity(puts.len() + 2);
             for p in puts {
-                batch.push(statement(
-                    &put,
-                    params![device, p.page, p.replaces as i64, p.data, now as i64, total as i64],
-                )?);
+                batch.push(statement(PUT, params![device, p.page, p.replaces as i64, p.data, now as i64])?);
             }
             batch.push(statement("SELECT 1 FROM account_device WHERE id=?1", params![device])?);
             batch.push(statement(&after, params![device])?);
-            batch.push(statement(&others, params![device])?);
             let r = m.batch(batch).await?;
             let n = puts.len();
             if r[n].rows.is_empty() {
                 return Ok(Write::Refused(Conflict::DeviceGone));
             }
-            let after = r[n + 1].rows.iter().map(|row| page(row)).collect::<rusqlite::Result<Vec<_>>>()?;
-            let others = r[n + 2].rows.first().map(|row| field::<i64>(row, 0)).transpose()?.unwrap_or(0) as u64;
-            return Ok(Write::Done(outcome(puts, after, others, total)));
+            let after = r[n + 1]
+                .rows
+                .iter()
+                .map(|row| {
+                    Ok(Page {
+                        page: field::<i64>(row, 0)? as u16,
+                        version: field::<i64>(row, 1)? as u64,
+                        change: field::<i64>(row, 2)? as u64,
+                        data: field(row, 3)?,
+                    })
+                })
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            return Ok(Write::Done(outcome(puts, after)));
         }
         self.as_device(device, |tx, _| {
             for p in puts {
-                tx.prepare_cached(&put)?.execute(params![
-                    device,
-                    p.page,
-                    p.replaces as i64,
-                    p.data,
-                    now as i64,
-                    total as i64
-                ])?;
+                tx.prepare_cached(PUT)?.execute(params![device, p.page, p.replaces as i64, p.data, now as i64])?;
             }
             let after = tx
                 .prepare_cached(&after)?
@@ -182,8 +168,25 @@ impl Db {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let others: i64 = tx.prepare_cached(&others)?.query_row(params![device], |row| row.get(0))?;
-            Ok(Write::Done(outcome(puts, after, others as u64, total)))
+            Ok(Write::Done(outcome(puts, after)))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past the account's limit a page is refused and the write is `Full`; one at another version is refused as it is;
+    /// a page refused by its version never lets another past the limit.
+    #[test]
+    fn a_page_past_the_limit_is_full_and_a_stale_one_is_refused() {
+        let puts = |v: u64| vec![PagePut { page: 1, replaces: v, data: b"new" }];
+        let at = |version: u64| vec![Page { page: 1, version, change: 9, data: b"old".to_vec() }];
+        assert_eq!(outcome(&puts(3), at(4)), PagesPut::Done(at(4)), "another writer was first");
+        assert_eq!(outcome(&puts(3), at(3)), PagesPut::Full, "at its version, not written: the limit");
+        assert_eq!(outcome(&puts(0), Vec::new()), PagesPut::Full, "a first one past the limit");
+        let written = vec![Page { page: 1, version: 4, change: 9, data: b"new".to_vec() }];
+        assert_eq!(outcome(&puts(3), written), PagesPut::Done(Vec::new()));
     }
 }

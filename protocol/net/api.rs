@@ -654,7 +654,8 @@ pub struct StoragePage {
 /// Pages of the storage. Read: those written after the number asked, by their change number, as many as fit
 /// `MAX_STORAGE_PAGES_ANSWER`; `more` when others follow. Written (`PUT`, at most `MAX_BODY`): each replaces its page if
 /// that is at its `version` (0: none yet); the answer (`200`) holds those that were not, as they are at the hub (version
-/// 0 and no data for one not there), so none means all were written. `507` past `MAX_STORAGE_PAGES_LEN`: none written.
+/// 0 and no data for one not there), so none means all were written. `507` when one would take the account past
+/// `MAX_STORAGE_PAGES_LEN` (it is not written; others may be).
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct StoragePages {
     pub pages: Vec<StoragePage>,

@@ -1196,6 +1196,11 @@ impl<C: AppContent> Client<C> {
                 status::NO_CONTENT => {
                     let admitting = self.state.vault.as_ref().map(|held| held.admitting.clone()).unwrap_or_default();
                     let rekeyed = self.state.vault.as_ref().is_none_or(|held| held.key != key);
+                    // The key before opens what a sibling wrote under it since the last read (a page, say), read and
+                    // sealed anew with the next write (`storage_resealed`); forgotten once written.
+                    if let Some(held) = self.state.vault.as_ref().filter(|_| rekeyed) {
+                        self.state.storage_key_before = Some(seal::storage_key(&held.key));
+                    }
                     self.state.vault_profile_due = false;
                     self.state.vault = Some(Held { key, serial, contents, admitting });
                     self.state.roster_serial = serial;
