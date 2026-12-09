@@ -187,8 +187,8 @@ struct ServicesFile {
     shared: BTreeMap<String, Process>,
 }
 
-/// The pin file as read: its size and time, or None while there is none.
-type PinsSeen = Option<(u64, Option<std::time::SystemTime>)>;
+/// The pin file as last read with success: its content's digest, or None while there is none.
+type PinsSeen = Option<[u8; 32]>;
 
 /// The services asleep at this node and their devices, in its runtime directory (`Services::note_asleep`).
 const ASLEEP_FILE: &str = "asleep.json";
@@ -1981,7 +1981,7 @@ pub struct Services {
     hub: Weak<Hub>,
     /// The supervisor's next turn, now (a service asks to sleep, or one asleep is to wake).
     turn: Arc<Notify>,
-    /// The services' pin file as last read (its size and time): read again only when it changed.
+    /// The services' pin file as last read with success (its digest): parsed again only when it changed.
     pins_seen: Mutex<Option<PinsSeen>>,
     /// Services started or stopped since the last heartbeat: what that left free is given back (glibc).
     churned: Mutex<bool>,
@@ -2061,21 +2061,30 @@ impl Services {
     /// the pins as they were (said once).
     fn reload_pins(&self, said: &mut Option<String>) -> bool {
         let Some(dir) = &self.config.pin_dir else { return false };
-        // Unchanged since it was read (its size and time, or still none): as it was.
+        // Unchanged since it was read last with success (its content, or still none): as it was. Its bytes are
+        // compared, never its size or time (a write of the same length within one tick).
         let dir_ = if dir.as_os_str().is_empty() { Path::new(".") } else { dir.as_path() };
-        let seen = std::fs::metadata(dir_.join(SERVICES_FILE)).ok().map(|m| (m.len(), m.modified().ok()));
-        {
-            let mut last = self.pins_seen.lock().unwrap_or_else(PoisonError::into_inner);
-            if last.as_ref() == Some(&seen) {
-                return false;
+        let seen: PinsSeen = match std::fs::read(dir_.join(SERVICES_FILE)) {
+            Ok(bytes) => {
+                use sha2::{Digest, Sha256};
+                Some(Sha256::digest(&bytes).into())
             }
-            *last = Some(seen);
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // Not readable now: read again at the next turn.
+            Err(_) => Some([0; 32]),
+        };
+        if self.pins_seen.lock().unwrap_or_else(PoisonError::into_inner).as_ref() == Some(&seen) {
+            return false;
         }
         let mut fresh = ServicesConfig { pins: self.config.config_pins.clone(), ..Default::default() };
         match fresh.read_pin_files(dir) {
             Ok(()) => {
                 *said = None;
                 *self.pins.lock().unwrap_or_else(PoisonError::into_inner) = fresh.pins;
+                // Taken: as read before it was parsed (one written meanwhile differs, and is read at the next turn).
+                if seen != Some([0; 32]) {
+                    *self.pins_seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(seen);
+                }
             }
             Err(error) if said.as_ref() != Some(&error) => {
                 eprintln!("oy: services: the pins stay as they were: {error}");
@@ -2086,21 +2095,25 @@ impl Services {
         true
     }
 
-    /// Whether something woke `name` since the last turn (its waker, a web call).
-    fn woken(&self, name: &str) -> bool {
+    /// The services something woke since the last turn (its waker, a web call), once per turn.
+    fn woken(&self) -> HashSet<String> {
         let instances = self.instances.lock().unwrap_or_else(PoisonError::into_inner);
-        instances.get(name).is_some_and(|i| i.lock_run().wake)
+        instances.values().filter(|i| i.lock_run().wake).map(|i| i.name.clone()).collect()
     }
 
-    /// Asleep, still pinned, and nothing for it (`wakes`): it sleeps on without its row being looked at further.
-    fn sleeps_on(&self, instance: &Instance) -> bool {
+    /// Asleep, still pinned for this row (its app, its arguments), and nothing for it (`wakes`): it sleeps on without
+    /// its row being looked at further. Anything else of its pin (the checkout, a program) counts when it wakes.
+    fn sleeps_on(&self, instance: &Instance, app: &str, args: &[String]) -> bool {
         let asleep = {
             let run = instance.lock_run();
             run.asleep.is_some() && !run.wake && run.sleep_asked.is_none()
         };
-        asleep
-            && self.pins.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&instance.name)
-            && self.wakes(instance).is_none()
+        let pinned = || {
+            let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner);
+            pins.get(&instance.name)
+                .is_some_and(|pin| pin.app == app && (args.is_empty() || pin.args.iter().any(|a| a == args)))
+        };
+        asleep && pinned() && self.wakes(instance).is_none()
     }
 
     /// What `name`'s row asks of this node: the program, what it is started with (a change restarts it), its
@@ -2206,7 +2219,7 @@ impl Services {
     /// the running ones (`seen_at`).
     pub async fn supervise(self: Arc<Self>, mut closing: tokio::sync::watch::Receiver<bool>) {
         let mut beat = Instant::now() - HEARTBEAT;
-        let mut externals_read = Instant::now() - EXTERNALS_EVERY;
+        let mut externals_read: Option<Instant> = None;
         let mut swept = Instant::now();
         let mut said = None;
         // What an Oy of before left in the runner's plan (it was killed): out, the instances start anew.
@@ -2229,21 +2242,22 @@ impl Services {
             }
             // The pins and definitions read again only when their file changed (a thousand services' are not built
             // anew every turn), and every minute all the same.
-            if self.reload_pins(&mut said) || externals_read.elapsed() >= EXTERNALS_EVERY {
+            if self.reload_pins(&mut said) || externals_read.is_none_or(|at| at.elapsed() >= EXTERNALS_EVERY) {
                 self.read_externals();
-                externals_read = Instant::now();
+                externals_read = Some(Instant::now());
             }
             match self.tables.services() {
                 Ok(mut rows) => {
                     let mut listed = HashSet::new();
                     // Those woken first: their start waits for no other service's turn.
-                    rows.sort_by_key(|(name, ..)| !self.woken(name));
+                    let woken = self.woken();
+                    rows.sort_by_key(|(name, ..)| !woken.contains(name));
                     for (name, app, args, enabled) in rows {
                         listed.insert(name.clone());
                         let instance = self.instance(&name);
                         // Asleep with nothing for it: nothing more of it this turn (its pin, its secrets are read
                         // when it wakes).
-                        if enabled && self.sleeps_on(&instance) {
+                        if enabled && self.sleeps_on(&instance, &app, &args) {
                             continue;
                         }
                         let wanted = self.wanted(&name, &app, &args, enabled);
@@ -3012,8 +3026,13 @@ impl Instance {
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), tx);
         self.hooks.lock().unwrap_or_else(PoisonError::into_inner).push_back(HookCall { id: id.clone(), request });
         self.hook_came.notify_waiters();
-        // Asleep: woken for it (`Services::wakes`), which then takes the call.
-        if self.lock_run().asleep.is_some() {
+        // Asleep: woken for it at once (and started before the others), which then takes the call.
+        let asleep = {
+            let mut run = self.lock_run();
+            run.wake |= run.asleep.is_some();
+            run.asleep.is_some()
+        };
+        if asleep {
             self.turn.notify_one();
         }
         let answer = tokio::time::timeout(HOOK_WAIT, rx).await;
