@@ -377,7 +377,9 @@ fn remove_stale_links(executor: &Executor, socket: &Path) {
     let Ok(own) = executor.yo.device_number() else { return };
     for (device, at) in mesh::stale_links(&mesh::noted_links(socket), own, now()) {
         // Taken first, against the note as read: a device marked up since (its instance came up) is left.
-        if !mesh::take_for_removal(socket, device, at) {
+        let Some(taken) = mesh::take_for_removal(socket, device, at) else { continue };
+        // Read again right before: marked up since (its instance came up), it is left.
+        if !mesh::still_taken(socket, device, &taken) {
             continue;
         }
         let gone = match executor.yo.remove_device(device) {
@@ -388,7 +390,7 @@ fn remove_stale_links(executor: &Executor, socket: &Path) {
         if gone {
             eprintln!("removed a device approved for an instance that never came up");
         }
-        mesh::removal_ended(socket, device, at, gone);
+        mesh::removal_ended(socket, device, at, &taken, gone);
     }
 }
 
