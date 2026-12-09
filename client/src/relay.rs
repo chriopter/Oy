@@ -39,18 +39,22 @@ type Answered = Result<(Response, Vec<(String, String)>), String>;
 enum Outcome {
     /// Its answer (the hub's, or a refusal of the hub's like a `429`).
     Answered,
-    /// Provably never reached a hub: the proxy's "not here" (`403`, `404`, `421`: a host name not, or no longer,
-    /// routed), no connection to the node (`521`–`523`, `530`), or refused before unwrapping (`503`).
+    /// Provably never handed to a hub, by the proxy's own word: `421` (the proxy will not answer for that name) and
+    /// `530` (no connector of the name's tunnel to hand it to). Nothing else counts as that: the proxy's `404` or
+    /// `503` look like a hub's own (a ticket transfer's after a write of unknown outcome), and a `522` may come after
+    /// the node had the request.
     NotTaken,
-    /// No answer (a timeout, a lost connection) or another `5xx`: a hub may have taken and processed it.
+    /// No answer (a timeout, a lost connection, any transport failure) or any other `5xx`: a hub may have taken it.
     Unknown,
 }
 
 fn judged(answer: &Answered) -> Outcome {
     match answer {
         Err(_) => Outcome::Unknown,
-        Ok((r, _)) if matches!(r.status, 403 | 404 | 421 | 503 | 521 | 522 | 523 | 530) => Outcome::NotTaken,
+        Ok((r, _)) if matches!(r.status, 421 | 530) => Outcome::NotTaken,
         Ok((r, _)) if r.status >= 500 => Outcome::Unknown,
+        // The proxy's "not here" without a hub's word for it: a hub's own refusal is answered as it is.
+        Ok((r, _)) if matches!(r.status, 403 | 404) => Outcome::Unknown,
         Ok(_) => Outcome::Answered,
     }
 }
@@ -69,12 +73,25 @@ pub(crate) fn marked<T>(safe: bool, send: impl FnOnce() -> T) -> T {
     out
 }
 
-/// Whether a request inside OHTTP changes nothing when a hub takes it twice: a read (`GET`, `HEAD`: a fetch hands out
-/// again what was not acknowledged, a blob's ticket ask spends nothing) or an acknowledgement. Every other request (a
-/// delivery above all: each node keeps what it takes under its own id) is not sent again without knowing it was not
-/// taken.
+/// Whether a request inside OHTTP changes nothing when a hub takes it twice: a list, never a rule by method. Reads
+/// that hand out nothing once (a fetch hands out again what was not acknowledged; a blob's ticket ask spends nothing;
+/// a certificate or credential is issued anew) and the acknowledgement. Not on it, among others: a delivery (each node
+/// keeps what it takes under its own id), a link's bundle (`GET /v1/link/ID` hands it out once), a challenge, a door.
 pub fn idempotent(method: &str, path: &str) -> bool {
-    matches!(method, "GET" | "HEAD") || (method == "POST" && path == api::INBOX_ACK)
+    let path = path.split('?').next().unwrap_or(path);
+    let under = |prefix: &str| path.strip_prefix(prefix).and_then(|rest| rest.strip_prefix('/'));
+    let one = |rest: Option<&str>| rest.is_some_and(|r| !r.is_empty() && !r.contains('/'));
+    match method {
+        "POST" => path == api::INBOX_ACK,
+        "GET" => {
+            [api::INBOX, api::CERTIFICATE, api::DEVICES, api::STORAGE, api::GROUP_AUTH, oyip::net::vault::VAULT]
+                .contains(&path)
+                || one(under("/v1/username"))
+                || one(under(api::BLOBS))
+                || under(api::LINK).and_then(|r| r.strip_suffix("/key")).is_some_and(|id| one(Some(id)))
+        }
+        _ => false,
+    }
 }
 
 /// The host part of a URL or host (`https://hub.example.org:443/x` → `hub.example.org`), lower case.
@@ -231,9 +248,10 @@ impl Transport for Relayed {
             }
             self.relay.failed(&host, Instant::now());
             // Nothing lost or taken twice: once more to the shared host only when no hub took it, or when taking it
-            // twice changes nothing (a ticket transfer by its blob id, a read or acknowledgement inside OHTTP).
-            // Else the relay's failure is the request's, as without a relay; the next request goes to the shared host.
-            let safe = path != api::OHTTP || SAFE_AGAIN.with(std::cell::Cell::get);
+            // twice changes nothing (a ticket's download, which spends no fetch; a listed request inside OHTTP). An
+            // upload by ticket is not: its failure is the request's, as every other one's, as without a relay (the
+            // app's own retry asks a new ticket, and the hub answers 409 for a blob it holds).
+            let safe = if path == api::OHTTP { SAFE_AGAIN.with(std::cell::Cell::get) } else { method == "GET" };
             if outcome == Outcome::Unknown && !safe {
                 return answer;
             }
@@ -363,8 +381,8 @@ mod tests {
 
     #[test]
     fn a_relay_that_never_passed_it_on_sends_once_more_to_the_shared_host_and_rests() {
-        // The name not routed (404, 421), the node not reached (530), refused before unwrapping (503): no hub took it.
-        for failure in [404u16, 421, 503, 530] {
+        // By the proxy's own word never handed to a hub: 421 (not answered for that name), 530 (no connector).
+        for failure in [421u16, 530] {
             let line = Line::new(move |host| match host {
                 Some(_) => Ok((failure, None)),
                 None => Ok((200, Some("hub-2.example.org"))),
@@ -396,8 +414,12 @@ mod tests {
     #[test]
     fn a_relay_that_may_have_passed_it_on_sends_again_only_what_is_safe_twice() {
         let to = || Some("hub-2.example.org".to_owned());
-        // No answer (a timeout, a lost connection) or a 5xx after the hub may have taken it.
-        for failure in [Err("timed out".to_owned()), Ok((502, None)), Ok((504, None)), Ok((524, None))] {
+        // No answer, a 5xx after the hub may have taken it (522 included: the origin may have had it), and the
+        // proxy's 403, 404 or 503, which look like a hub's own.
+        let failures = [Err("timed out".to_owned()), Err("connection refused".to_owned())]
+            .into_iter()
+            .chain([403u16, 404, 502, 503, 504, 520, 522, 524].map(|s| Ok((s, None))));
+        for failure in failures {
             let failure: Arc<Answer> = Arc::new(failure);
             let line = {
                 let failure = failure.clone();
@@ -414,7 +436,10 @@ mod tests {
             // A delivery (or any other change inside OHTTP): the relay's failure is the request's, never sent twice.
             let (relayed, relay) = fresh();
             let got = relayed.request("POST", "/v1/ohttp", &[], b"x");
-            assert!(got.as_ref().map_or(true, |r| r.status >= 500), "{failure:?}: {:?}", got.map(|r| r.status));
+            assert!(
+                got.as_ref().map_or(true, |r| r.status != 200),
+                "{failure:?}: the relay's own failure, not the shared host's 200"
+            );
             assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to())], "{failure:?}: once only");
             assert_eq!(relay.current(Instant::now()), None, "{failure:?}: resting, the next goes to the shared host");
             // A read inside OHTTP (`Ohttp` marks it), a ticket transfer: once more to the shared host.
@@ -422,14 +447,26 @@ mod tests {
             let got = marked(true, || relayed.request("POST", "/v1/ohttp", &[], b"x")).unwrap();
             assert_eq!(got.status, 200, "{failure:?}");
             assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to()), ("/v1/ohttp".to_owned(), None)]);
-            for method in ["GET", "PUT"] {
-                let (relayed, _) = fresh();
-                assert_eq!(relayed.request(method, "/v1/blobs/t/abc", &[], b"x").unwrap().status, 200);
-                assert_eq!(line.sent().len(), 2, "{failure:?} {method}: a ticket transfer, by its blob id");
-            }
+            // A ticket's download spends no fetch: once more. An upload by ticket: never twice from here.
+            let (relayed, _) = fresh();
+            assert_eq!(relayed.request("GET", "/v1/blobs/t/abc", &[], b"").unwrap().status, 200);
+            assert_eq!(line.sent().len(), 2, "{failure:?}: a ticket's download");
+            let (relayed, _) = fresh();
+            let _ = relayed.request("PUT", "/v1/blobs/t/abc", &[], b"x");
+            assert_eq!(line.sent().len(), 1, "{failure:?}: an upload by ticket, once");
         }
-        // What the inside is safe to take twice: reads and acknowledgements; deliveries and every other change not.
+        // What the inside is safe to take twice: a list; deliveries, take-once reads and every change not.
         for (method, path, safe) in [
+            ("GET", "/v1/link/abc", false),
+            ("GET", "/v1/link/abc/key", true),
+            ("GET", "/v1/attest/challenge", false),
+            ("GET", "/v1/door/abc", false),
+            ("GET", "/v1/backup/abc", false),
+            ("GET", "/v1/blobs/abc", true),
+            ("GET", "/v1/blobs/abc/x", false),
+            ("GET", "/v1/username/someone", true),
+            ("GET", "/v1/vault", true),
+            ("HEAD", "/v1/inbox", false),
             ("GET", "/v1/inbox?wait=0", true),
             ("GET", "/v1/certificate", true),
             ("POST", "/v1/inbox/ack", true),
@@ -440,7 +477,7 @@ mod tests {
             ("PUT", "/v1/blobs/abc", false),
             ("DELETE", "/v1/blobs/abc", false),
         ] {
-            assert_eq!(idempotent(method, path.split('?').next().unwrap()), safe, "{method} {path}");
+            assert_eq!(idempotent(method, path), safe, "{method} {path}");
         }
         assert!(!SAFE_AGAIN.with(std::cell::Cell::get), "unmarked again after `marked`");
     }
