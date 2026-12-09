@@ -7,7 +7,8 @@
 //! SCRIPT_SOCKET (where a connection starts the script), SERVICES_DB (its own book); from Oy: OY_SVC_SOCKET and
 //! OY_SVC_HUB. Optional: SERVICES_NAME (the account's, for a service of several names; else the first),
 //! SERVICES_PER_HOUR, SERVICES_ONLY_USER (a user id: nobody else is served), SERVICES_DRAIN=1 (media is fetched into
-//! nothing), SERVICES_BOTS (names of other bots, comma separated, never answered). Of a service with a `[bridge]`, its
+//! nothing), SERVICES_BOTS (names of other bots, comma separated, never answered), YO_SERVE (the node's `yo serve`: the account
+//! through it, no `yo listen` of its own; then it asks Oy to sleep after SERVICES_IDLE_S without work, default 60). Of a service with a `[bridge]`, its
 //! secrets: SERVICES_KEY (the partner's own key), SERVICES_CLIENT_SECRET (OAuth 2, for the definition's client_id);
 //! optional SERVICES_TEST_USER and SERVICES_TEST_KEY (the account of the partner's tests, a user id, and a key for it).
 
@@ -25,12 +26,19 @@ use executor::{now, Executor, Job};
 use gatekeeper::{Header, Limits};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 const WORKERS: usize = 16;
+/// How long it waits with nothing to do before it asks to sleep (`SERVICES_IDLE_S`; 0: never): only through the node's
+/// `yo serve`, on an Oy mesh.
+const IDLE_S: u64 = 60;
+/// Until its first work: started for nothing (a node's first start), it sleeps soon.
+const FIRST_IDLE_S: u64 = 10;
+/// Jobs at once through the node's `yo serve` (each a thread here, and its commands there).
+const SERVED_WORKERS: usize = 8;
 const WAITING: usize = 256;
 const PER_HOUR: usize = 2000;
 /// The exit code of a wrong setting: systemd does not start it again.
@@ -143,16 +151,26 @@ pub fn host(args: &[&str]) -> ! {
         name,
     });
 
+    // Work under way and when the last ended: with nothing for `SERVICES_IDLE_S` it asks to sleep (spec 4.5).
+    let activity = Arc::new(Activity::default());
+    activity.touch();
     let answering = executor.clone();
     std::thread::spawn(move || answering.answer_all(to_answer));
     // Its web calls (`external`) come through any node (spec 4.5): of a bridge its partner's, else its own.
     if executor.header.external {
         let Some(socket) = mesh::socket() else { fail(USAGE, "external: only on an Oy mesh (OY_SVC_SOCKET)") };
-        let executor = executor.clone();
+        let (executor, activity) = (executor.clone(), activity.clone());
         std::thread::spawn(move || {
-            mesh::hooks(&socket, move |call, claim| match executor.partner {
-                Some(_) => partner::hooked(&executor, call, claim),
-                None => partner::plain(&executor, call, claim),
+            mesh::hooks(&socket, move |call, claim| {
+                activity.worked.store(true, Ordering::SeqCst);
+                activity.busy.fetch_add(1, Ordering::SeqCst);
+                let answer = match executor.partner {
+                    Some(_) => partner::hooked(&executor, call, claim),
+                    None => partner::plain(&executor, call, claim),
+                };
+                activity.touch();
+                activity.busy.fetch_sub(1, Ordering::SeqCst);
+                answer
             })
         });
     }
@@ -167,7 +185,19 @@ pub fn host(args: &[&str]) -> ! {
         // Which device this is, asked before the listener has the account (it may be busy for a long while then, a
         // new device's first round to every contact): Oy is told, and the note of a device that never came up goes
         // now, not after that round (`remove_stale_links` would remove a device that is only busy).
-        match mesh::came_up(&socket, &yo, &state) {
+        let up = match executor.yo.served() {
+            // Through `yo serve`, which has the account ready (no `yo` of its own started).
+            true => match executor.yo.device_number() {
+                Ok(device) => {
+                    mesh::up(&socket, device);
+                    Ok(device)
+                }
+                Err(failure) if failure.code == yo::GONE => Err(mesh::Asked::Gone),
+                Err(failure) => Err(mesh::Asked::Failed(format!("yo whoami: code {}", failure.code))),
+            },
+            false => mesh::came_up(&socket, &yo, &state),
+        };
+        match up {
             Ok(_) => {}
             Err(mesh::Asked::Gone) => gone(&state),
             // Asked again of its listener, until it answers (a busy one late): then Oy is told and it is up.
@@ -189,16 +219,32 @@ pub fn host(args: &[&str]) -> ! {
     if let Some(socket) = mesh::socket() {
         executor.done_left(&socket);
     }
-    let listener = yo::Listener::start(&yo, &state, drain).unwrap_or_else(|_| fail(1, "yo did not start"));
+    let listener = match yo::serve_socket() {
+        Some(serve) => yo::Listener::serve(&serve, &state, drain),
+        None => yo::Listener::start(&yo, &state, drain),
+    };
+    let listener = listener.unwrap_or_else(|_| fail(1, "yo did not start"));
+    activity.touch();
+    let asleep = Arc::new(AtomicBool::new(false));
+    if let (Some(socket), Some(stopper), true) = (mesh::socket(), listener.stopper(), executor.yo.served()) {
+        let idle = match std::env::var("SERVICES_IDLE_S") {
+            Ok(n) => n.parse().unwrap_or_else(|_| fail(USAGE, "SERVICES_IDLE_S: a number")),
+            Err(_) => IDLE_S,
+        };
+        if idle > 0 {
+            let (executor, activity, asleep) = (executor.clone(), activity.clone(), asleep.clone());
+            std::thread::spawn(move || sleep_when_idle(&executor, &socket, &activity, idle, &asleep, &stopper));
+        }
+    }
     let (jobs, queue) = sync_channel::<Job>(WAITING);
     let queue = Arc::new(Mutex::new(queue));
-    for _ in 0..WORKERS {
-        let (executor, queue) = (executor.clone(), queue.clone());
-        std::thread::spawn(move || work(&executor, &queue));
+    for _ in 0..if executor.yo.served() { SERVED_WORKERS } else { WORKERS } {
+        let (executor, queue, activity) = (executor.clone(), queue.clone(), activity.clone());
+        std::thread::spawn(move || work(&executor, &queue, &activity));
     }
     let groups_changed = Arc::new(AtomicBool::new(true));
     let mut started = false;
-    let code = listener.events(|event| match event["type"].as_str() {
+    let mut on_event = |event: serde_json::Value| match event["type"].as_str() {
         Some("ready") if !started => {
             started = true;
             let asked = executor.clone();
@@ -236,12 +282,95 @@ pub fn host(args: &[&str]) -> ! {
             }
             Ok(())
         }
+    };
+    let code = listener.events(|event| {
+        activity.touch();
+        if event["type"] != "ready" {
+            activity.worked.store(true, Ordering::SeqCst);
+        }
+        on_event(event)
     });
+    // Asleep (Oy took it): Oy stops it in a moment; ending on its own would count as a failure and restart it.
+    if asleep.load(Ordering::SeqCst) {
+        eprintln!("asleep: waiting to be stopped");
+        loop {
+            std::thread::park();
+        }
+    }
+    finish(code, &state)
+}
+
+/// How long it has had nothing to do.
+#[derive(Default)]
+struct Activity {
+    /// Jobs running now.
+    busy: AtomicUsize,
+    /// When it last did something (ms).
+    last: AtomicU64,
+    /// Whether anything came for it since it started.
+    worked: AtomicBool,
+}
+
+impl Activity {
+    fn touch(&self) {
+        self.last.store(now() as u64 * 1000, Ordering::SeqCst);
+    }
+
+    /// Seconds with nothing under way.
+    fn idle_s(&self) -> u64 {
+        match self.busy.load(Ordering::SeqCst) {
+            0 => (now() as u64 * 1000).saturating_sub(self.last.load(Ordering::SeqCst)) / 1000,
+            _ => 0,
+        }
+    }
+}
+
+/// With nothing to do for `idle` seconds (no job, no event, no reminder under way): asks Oy to sleep; taken, the
+/// listening ends (`stopper`) and `yo serve` closes the account a moment later.
+fn sleep_when_idle(
+    executor: &Executor,
+    socket: &Path,
+    activity: &Activity,
+    idle: u64,
+    asleep: &AtomicBool,
+    stopper: &std::os::unix::net::UnixStream,
+) {
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        // Nothing under way, and no answer whose done is still to be written (`answered-*` in its state).
+        let quiet = executor.under_way.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+            && !std::fs::read_dir(&executor.spool)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("answered-"));
+        let idle = if activity.worked.load(Ordering::SeqCst) { idle } else { idle.min(FIRST_IDLE_S) };
+        if !quiet || activity.idle_s() < idle {
+            continue;
+        }
+        let Ok(device) = executor.yo.device_id() else {
+            activity.touch();
+            continue;
+        };
+        // Refused (something came meanwhile, or it cannot sleep): another while awake.
+        if !mesh::sleep(socket, &device) {
+            activity.touch();
+            continue;
+        }
+        asleep.store(true, Ordering::SeqCst);
+        eprintln!("asleep after {idle} s without work");
+        let _ = stopper.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+}
+
+/// The listener ended with `code`: the service stops (a device gone for good sets its state aside first).
+fn finish(code: i32, state: &Path) -> ! {
     eprintln!("the listener ended: exit {code}");
     // This device is gone for good (removed, replaced): its state is no account any more. Set aside, the next start
     // links anew (on a mesh); nothing of the account is left behind with it.
     if code == yo::GONE {
-        gone(&state);
+        gone(state);
     }
     std::process::exit(if code == 0 { 1 } else { code })
 }
@@ -321,11 +450,16 @@ fn tidy_spool(state: &Path) {
     }
 }
 
-fn work(executor: &Executor, queue: &Mutex<Receiver<Job>>) {
+fn work(executor: &Executor, queue: &Mutex<Receiver<Job>>, activity: &Activity) {
     loop {
         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
         match job {
-            Ok(job) => executor.run(&job),
+            Ok(job) => {
+                activity.busy.fetch_add(1, Ordering::SeqCst);
+                executor.run(&job);
+                activity.touch();
+                activity.busy.fetch_sub(1, Ordering::SeqCst);
+            }
             Err(_) => return,
         }
     }

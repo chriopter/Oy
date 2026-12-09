@@ -260,6 +260,7 @@ fn service_config(
         runtime: file.and_then(|f| f.service_runtime.as_ref()).map(|p| base.join(p)),
         units: file.and_then(|f| f.service_units.as_ref()).map(|p| base.join(p)),
         api_host: file.and_then(|f| f.service_api_host.clone()).filter(|h| !h.is_empty()),
+        shared: None,
     };
     let pin_dir = services.pin_dir.clone().unwrap_or_default();
     services.read_pin_files(&pin_dir)?;

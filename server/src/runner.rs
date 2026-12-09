@@ -6,7 +6,7 @@
 //! them as the plan changes. Each process gets a cgroup of its own under the runner's (`Delegate=yes`), with the
 //! limits its pin names (`MemoryMax=`, `MemorySwapMax=`, `TasksMax=`, `CPUQuota=`; else 256M and 128 tasks), so one
 //! cannot starve the others. What each service does is written to `{runtime}/NAME/status.json` for Oy.
-use crate::services::{plan_processes, steers_a_program, Pin, Planned, Sandbox, ServicesConfig, UnitPlace};
+use crate::services::{plan_processes, steers_a_program, Pin, Planned, Sandbox, ServicesConfig, UnitPlace, SHARED};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
@@ -164,13 +164,17 @@ pub fn read_env(path: &Path) -> BTreeMap<String, String> {
 
 /// Every process's limits, the same for all (spec 4.5): its cgroup's memory, no swap, its tasks.
 pub const LIMITS: [(&str, &str); 3] = [("memory.max", "268435456"), ("memory.swap.max", "0"), ("pids.max", "128")];
+/// A shared process's (`yo serve`: every service's account that is awake, a thread or two each): more, within the
+/// runner's own (2 GB, 1024 tasks).
+pub const SHARED_LIMITS: [(&str, &str); 3] =
+    [("memory.max", "805306368"), ("memory.swap.max", "0"), ("pids.max", "2048")];
 
 impl Runner {
     fn turn(&mut self) {
         let plan = read_plan(&self.place.runtime);
         let mut config = ServicesConfig::default();
         let pins = match config.read_pin_files(&self.place.pins) {
-            Ok(()) => config.pins,
+            Ok(()) => std::mem::take(&mut config.pins),
             Err(error) => {
                 // Pins that cannot be read: what runs keeps running, nothing new starts.
                 eprintln!("oy-runner: {error}");
@@ -183,6 +187,17 @@ impl Runner {
             match self.wanted(name, pins.get(name), args, generation) {
                 Ok(found) => drop(wanted.insert(name.clone(), found)),
                 Err(why) => drop(self.refused.insert(name.clone(), why)),
+            }
+        }
+        // The node's shared processes (`yo serve`), while the pins name them: beside the services, never one of them.
+        if let Some(shared) = &config.shared {
+            match plan_processes(SHARED, shared, &[], &self.place) {
+                Ok((planned, commit)) => {
+                    use sha2::{Digest, Sha256};
+                    let key = crate::blobs::hex(&Sha256::digest(format!("{planned:?} {commit}").as_bytes()));
+                    wanted.insert(SHARED.to_owned(), (key, planned));
+                }
+                Err(why) => eprintln!("oy-runner: the shared processes: {why}"),
             }
         }
         // Gone or changed: stopped (a changed one starts anew below).
@@ -325,7 +340,8 @@ fn start(name: &str, proc: &mut Proc, place: &UnitPlace, cgroup: Option<&Path>) 
     let runtime = place.runtime_dir(name);
     let state = place.state_dir(name);
     let main = p.name == "main";
-    if main {
+    let shared = name == SHARED;
+    if main || shared {
         std::fs::create_dir_all(&state).map_err(|e| format!("{}: {e}", state.display()))?;
         std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     }
@@ -353,7 +369,7 @@ fn start(name: &str, proc: &mut Proc, place: &UnitPlace, cgroup: Option<&Path>) 
         Some(dir) => {
             let cg = dir.join(format!("{name}_{}", p.name));
             let _ = std::fs::create_dir(&cg);
-            for (file, value) in LIMITS {
+            for (file, value) in if shared { SHARED_LIMITS } else { LIMITS } {
                 if let Err(error) = std::fs::write(cg.join(file), value) {
                     eprintln!("oy-runner: {name}/{}: {file} {value}: {error}", p.name);
                 }
@@ -371,7 +387,7 @@ fn start(name: &str, proc: &mut Proc, place: &UnitPlace, cgroup: Option<&Path>) 
         .args(&p.argv)
         .env_clear()
         .envs(&env)
-        .current_dir(if main { state.as_path() } else { Path::new("/") })
+        .current_dir(if main || shared { state.as_path() } else { Path::new("/") })
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -418,7 +434,11 @@ fn start(name: &str, proc: &mut Proc, place: &UnitPlace, cgroup: Option<&Path>) 
     ] {
         let Some(pipe) = pipe else { continue };
         let tag = format!("{name}/{}", p.name);
-        std::thread::spawn(move || relay(pipe, tag, label));
+        // Its output read in a thread; none to be had (the tasks of the runner's unit taken): it goes unread, the
+        // runner goes on (never down for one service).
+        if let Err(error) = std::thread::Builder::new().spawn(move || relay(pipe, tag, label)) {
+            eprintln!("oy-runner: {name}/{}: its output unread: {error}", p.name);
+        }
     }
     eprintln!("oy-runner: {name}/{}: started (pid {})", p.name, child.id());
     proc.child = Some(child);

@@ -73,6 +73,13 @@ const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MOST: Duration = Duration::from_secs(300);
 const UP_RESETS: Duration = Duration::from_secs(600);
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// A service asleep (spec 4.5): how soon a timer must be due to keep it awake (it wakes for one due later).
+const SLEEP_TIMER_MS: u64 = 5_000;
+/// Instances started at once that nothing woke (a node's first start, or one whose sleep it does not know): more wait
+/// for the next turn, so a thousand services never start together.
+const STARTS_AT_ONCE: usize = 8;
+/// How long a start counts as one under way (`STARTS_AT_ONCE`): a service with nothing to do sleeps within it.
+const STARTING: Duration = Duration::from_secs(20);
 
 /// A service as this node's operator lets it run (spec 4.5): from `services.toml` in the pins directory (every service
 /// of the checkout, started the same way), or a `[services.NAME]` of the hub's config. The synced table names services
@@ -155,6 +162,8 @@ pub struct ServicesConfig {
     pub runtime: Option<PathBuf>,
     /// Where their unit files are (`service_units`): default the system's, or this user's runtime ones.
     pub units: Option<PathBuf>,
+    /// The node's shared processes (`[shared.NAME]` of `services.toml`), as a pin of their own: no service.
+    pub shared: Option<Pin>,
     /// The services' API host (`service_api_host`, e.g. `api.example.org`): its `/NAME/REST` is
     /// `/v1/svc/NAME/hook/REST`, and nothing else is served there.
     pub api_host: Option<String>,
@@ -170,7 +179,22 @@ struct ServicesFile {
     services: BTreeMap<String, String>,
     #[serde(rename = "process")]
     processes: BTreeMap<String, Process>,
+    /// Processes of the node, one each for all its services (`[shared.yo]`: `yo serve`, the accounts of every
+    /// service in one process), run by the runner beside them; their state is `{state}` of `SHARED`.
+    #[serde(default)]
+    shared: BTreeMap<String, Process>,
 }
+
+/// The services asleep at this node and their devices, in its runtime directory (`Services::note_asleep`).
+const ASLEEP_FILE: &str = "asleep.json";
+
+/// A device id in hex.
+fn device_of(hex: &str) -> Option<oyip::DeviceId> {
+    crate::blobs::unhex(hex).and_then(|d| <oyip::DeviceId>::try_from(d.as_slice()).ok())
+}
+
+/// The name the node's shared processes run under (`_` is in no service's name): their state directory, their cgroup.
+pub const SHARED: &str = "_shared";
 
 /// The name of the pins file.
 pub const SERVICES_FILE: &str = "services.toml";
@@ -188,6 +212,25 @@ impl ServicesConfig {
         let path = dir.join(SERVICES_FILE);
         let Ok(text) = std::fs::read_to_string(&path) else { return self.check() };
         let file: ServicesFile = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !file.shared.is_empty() {
+            for (proc, p) in &file.shared {
+                let named = (1..=16).contains(&proc.len())
+                    && proc.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                if !named || !(p.program.starts_with('/') || p.program == OY_PROGRAM || program_ok(&p.program)) {
+                    return Err(format!("{}: [shared.{proc}]: a name of a–z 0–9 -, a program", path.display()));
+                }
+            }
+            self.shared = Some(Pin {
+                app: file.app.clone(),
+                processes: file
+                    .shared
+                    .iter()
+                    .map(|(n, p)| (n.clone(), Process { listen: false, ..p.clone() }))
+                    .collect(),
+                commit: file.commit.clone(),
+                ..Pin::default()
+            });
+        }
         for (name, folder) in file.services {
             if !dir_ok(&folder) {
                 return Err(format!("{}: service {name}: a folder inside the checkout", path.display()));
@@ -643,13 +686,23 @@ impl Tables {
 
     /// This node's instance of `service` runs: noted, so others know its node answers (`ALIVE_MS`).
     pub async fn seen(&self, service: &str) -> rusqlite::Result<()> {
+        self.seen_all(&[service.to_owned()]).await
+    }
+
+    /// `seen` for every one of `services`, in one write (a node of a thousand services writes once, not a thousand
+    /// times).
+    pub async fn seen_all(&self, services: &[String]) -> rusqlite::Result<()> {
         let sql = "INSERT INTO service_instance(service, node, seen_at) VALUES(?1, ?2, ?3)
                    ON CONFLICT(service, node) DO UPDATE SET seen_at=excluded.seen_at";
-        {
-            let stmt = statement(sql, params![service, self.node, now_ms() as i64])?;
-            self.batch(vec![stmt]).await
+        let now = now_ms() as i64;
+        let batch: Vec<Statement> = services
+            .iter()
+            .map(|service| statement(sql, params![service, self.node, now]))
+            .collect::<Result<_, _>>()?;
+        if batch.is_empty() {
+            return Ok(());
         }
-        .map(drop)
+        self.batch(batch).await.map(drop)
     }
 
     /// Whether `node` runs an instance of `service` that was seen lately.
@@ -683,6 +736,19 @@ impl Tables {
     }
 
     pub async fn linked(&self, service: &str, device: u8) -> rusqlite::Result<()> {
+        // Said again at every start (a service woken up): written only when it is news.
+        let known: Option<(Option<i64>, bool, i64)> = self.read(|c| {
+            c.query_row(
+                "SELECT device, link IS NOT NULL, seen_at FROM service_instance WHERE service=?1 AND node=?2",
+                params![service, self.node],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+        })?;
+        let fresh = |seen: i64| seen >= now_ms().saturating_sub(HEARTBEAT.as_millis() as u64) as i64;
+        if known.is_some_and(|(d, linking, seen)| d == Some(device as i64) && !linking && fresh(seen)) {
+            return Ok(());
+        }
         let sql = "INSERT INTO service_instance(service, node, device, seen_at) VALUES(?1, ?2, ?3, ?4)
                    ON CONFLICT(service, node) DO UPDATE SET device=excluded.device, link=NULL, link_until=NULL, seen_at=excluded.seen_at";
         {
@@ -1365,7 +1431,8 @@ pub fn runner_unit(place: &UnitPlace) -> Result<(String, String), String> {
         match line {
             "ProtectControlGroups=yes" => continue,
             "MemoryMax=256M" => lines.push("MemoryMax=2G".into()),
-            "TasksMax=128" => lines.push("TasksMax=1024".into()),
+            // Tasks are cheap, memory is what counts: the node's `yo serve` alone may take 2048.
+            "TasksMax=128" => lines.push("TasksMax=4096".into()),
             "ProtectHome=tmpfs" if !system => lines.push("ProtectHome=read-only".into()),
             line => lines.push(line.into()),
         }
@@ -1605,6 +1672,22 @@ pub struct Instance {
     /// Link codes handed to this instance already (each once).
     handed_codes: Mutex<HashSet<String>>,
     run: Mutex<Run>,
+    /// The hub (its long polls' waiters wake one asleep), and the supervisor's next turn, now.
+    hub: Weak<Hub>,
+    turn: Arc<Notify>,
+}
+
+/// A service asleep (spec 4.5): none of its processes runs; Oy wakes it for mail to its device here, a web call, a
+/// timer, or a link to approve (`Services::wakes`).
+struct Asleep {
+    /// Waits for mail to the device at this node, as a long poll would.
+    waker: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        self.waker.abort();
+    }
 }
 
 #[derive(Default)]
@@ -1627,12 +1710,21 @@ struct Run {
     /// The run of the runner it was put in (its unit's `InvocationID`): a runner that started anew (it crashed, was
     /// stopped, restarted, replaced) knows nothing of it, so it is started again, and a status of before is not true.
     runner_id: Option<String>,
+    /// It asked to sleep (`/sleep`, its device): stopped at the next turn, then asleep.
+    sleep_asked: Option<oyip::DeviceId>,
+    asleep: Option<Asleep>,
+    /// Stopping to sleep: left alone until it is asleep.
+    falling_asleep: bool,
+    /// Something for it came while it slept: started at the next turn.
+    wake: bool,
+    /// Woken (or asked) for something: started now, never held back by `STARTS_AT_ONCE`.
+    urgent: bool,
 }
 
 impl Run {
-    /// Running: its child, or its place in the runner.
+    /// Running: its child, or its place in the runner, or asleep (it wakes when something comes).
     fn running(&self) -> bool {
-        self.child.is_some() || self.in_runner
+        self.child.is_some() || self.in_runner || self.asleep.is_some()
     }
 }
 
@@ -1878,6 +1970,12 @@ pub struct Services {
     /// The services with an address from outside, as their pins and definitions say: read with the pins, never per
     /// web call.
     externals: Mutex<HashSet<String>>,
+    hub: Weak<Hub>,
+    /// The supervisor's next turn, now (a service asks to sleep, or one asleep is to wake).
+    turn: Arc<Notify>,
+    /// The services asleep here and their devices (hex), in `{runtime}/asleep.json`: after Oy's restart each sleeps on
+    /// at once, none is started only to fall asleep again.
+    asleep: Mutex<BTreeMap<String, String>>,
 }
 
 impl Services {
@@ -1894,7 +1992,13 @@ impl Services {
             hooks_open: Default::default(),
             plan,
             externals: Mutex::default(),
+            hub: Arc::downgrade(hub),
+            turn: Arc::default(),
+            asleep: Mutex::default(),
         };
+        let known = std::fs::read_to_string(services.runtime_root().join(ASLEEP_FILE)).unwrap_or_default();
+        *services.asleep.lock().unwrap_or_else(PoisonError::into_inner) =
+            serde_json::from_str(&known).unwrap_or_default();
         services.read_externals();
         Some(Arc::new(services))
     }
@@ -1927,6 +2031,8 @@ impl Services {
                     hook_came: Notify::new(),
                     handed_codes: Mutex::default(),
                     run: Mutex::default(),
+                    hub: self.hub.clone(),
+                    turn: self.turn.clone(),
                 })
             })
             .clone()
@@ -1986,6 +2092,18 @@ impl Services {
         let secrets = Sha256::digest(serde_json::to_vec(&env).unwrap_or_default());
         let with = format!("{plan:?} {} {}", commit, crate::blobs::hex(&secrets));
         Ok(Wanted { with, env, plan, args: args.to_vec() })
+    }
+
+    /// Instances started lately (`STARTING`) that are still in the runner.
+    fn starting(&self) -> usize {
+        let instances = self.instances.lock().unwrap_or_else(PoisonError::into_inner);
+        instances
+            .values()
+            .filter(|i| {
+                let run = i.lock_run();
+                run.in_runner && run.started_at.is_some_and(|at| at.elapsed() < STARTING)
+            })
+            .count()
     }
 
     /// Where this node's services live, for their unit files.
@@ -2103,10 +2221,8 @@ impl Services {
                         .map(|i| i.name.clone())
                         .collect()
                 };
-                for name in names {
-                    if let Err(error) = self.tables.seen(&name).await {
-                        eprintln!("oy: service {name}: noting it runs: {error}");
-                    }
+                if let Err(error) = self.tables.seen_all(&names).await {
+                    eprintln!("oy: services: noting {} running: {error}", names.len());
                 }
             }
             if swept.elapsed() >= sweep_every() {
@@ -2117,6 +2233,7 @@ impl Services {
             }
             tokio::select! {
                 _ = tokio::time::sleep(SUPERVISE) => {}
+                _ = self.turn.notified() => {}
                 _ = closing.changed() => {}
             }
         }
@@ -2127,8 +2244,137 @@ impl Services {
         }
     }
 
+    /// Whether something for an instance asleep came (spec 4.5): mail to its device here (its waker; a Yo taken at
+    /// another node has a copy where the device fetches, `Store::inbox_node`, so every instance hears of it), a web
+    /// call, a timer due soon, or a link another instance offers.
+    fn wakes(&self, instance: &Instance) -> Option<&'static str> {
+        let name = &instance.name;
+        if instance.lock_run().wake {
+            return Some("mail");
+        }
+        if !instance.hooks.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            return Some("a web call");
+        }
+        let now = now_ms();
+        if self.tables.due(name, now + SLEEP_TIMER_MS, 1).map_or(true, |due| !due.is_empty()) {
+            return Some("a timer");
+        }
+        let codes = self.tables.link_codes(name, now).unwrap_or_default();
+        let handed = instance.handed_codes.lock().unwrap_or_else(PoisonError::into_inner);
+        if codes.iter().any(|code| !handed.contains(code)) {
+            return Some("a link");
+        }
+        None
+    }
+
+    /// Waits for mail to `device` at this node, as a long poll does; then the instance wakes at once.
+    fn waker(&self, instance: &Arc<Instance>, device: oyip::DeviceId) -> tokio::task::JoinHandle<()> {
+        let (hub, instance) = (self.hub.clone(), instance.clone());
+        tokio::spawn(async move {
+            if let Some(hub) = hub.upgrade() {
+                let waiter = hub.waiter(device);
+                let came = waiter.notify.notified();
+                tokio::pin!(came);
+                came.as_mut().enable();
+                // Mail that came while it went to sleep wakes it at once.
+                let here = hub.db.fetch_here(&device, 1).map_or(true, |mail| !mail.is_empty());
+                if !here {
+                    came.await;
+                }
+            }
+            instance.lock_run().wake = true;
+            instance.turn.notify_one();
+        })
+    }
+
+    /// Notes (`Some`: its device) or forgets that `name` sleeps here, in `asleep.json` (written whole, by rename).
+    fn note_asleep(&self, name: &str, device: Option<&oyip::DeviceId>) {
+        let mut asleep = self.asleep.lock().unwrap_or_else(PoisonError::into_inner);
+        let changed = match device {
+            Some(device) => asleep.insert(name.to_owned(), crate::blobs::hex(device)).is_none(),
+            None => asleep.remove(name).is_some(),
+        };
+        if !changed {
+            return;
+        }
+        let path = self.runtime_root().join(ASLEEP_FILE);
+        let new = path.with_extension("json.new");
+        let written = std::fs::write(&new, json!(*asleep).to_string()).and_then(|()| std::fs::rename(&new, &path));
+        if let Err(error) = written {
+            eprintln!("oy: services: {}: {error}", path.display());
+        }
+    }
+
+    /// An instance that asked to sleep: stopped (its processes go), then asleep with its waker; one asleep that
+    /// something came for: no longer asleep (started below, as any). One that slept when Oy stopped sleeps on. Whether
+    /// `steer` goes on with it.
+    fn sleep_or_wake(self: &Arc<Self>, instance: &Arc<Instance>, wanted: &Result<Wanted, String>) -> bool {
+        let (asked, asleep, falling, running) = {
+            let mut run = instance.lock_run();
+            (run.sleep_asked.take(), run.asleep.is_some(), run.falling_asleep, run.running())
+        };
+        if falling {
+            return false;
+        }
+        // It slept when Oy stopped: asleep again at once, unless something is there for it.
+        if !asleep && !running && wanted.is_ok() {
+            let known = self.asleep.lock().unwrap_or_else(PoisonError::into_inner).get(&instance.name).cloned();
+            if let Some(device) = known.as_deref().and_then(device_of) {
+                if self.wakes(instance).is_none() {
+                    let mut run = instance.lock_run();
+                    run.asleep = Some(Asleep { waker: self.waker(instance, device) });
+                    run.why = Some("asleep".into());
+                    return false;
+                }
+                instance.lock_run().urgent = true;
+            }
+        }
+        if asleep {
+            let why = match wanted {
+                Ok(_) => match self.wakes(instance) {
+                    Some(why) => why,
+                    None => return false,
+                },
+                Err(_) => "it is no longer wanted here",
+            };
+            eprintln!("oy: service {}: woken ({why})", instance.name);
+            let mut run = instance.lock_run();
+            run.asleep = None;
+            run.wake = false;
+            run.started_with = None;
+            run.urgent = true;
+            return true;
+        }
+        let Some(device) = asked else { return true };
+        if wanted.is_err() || !instance.lock_run().in_runner || self.wakes(instance).is_some() {
+            return true;
+        }
+        instance.lock_run().falling_asleep = true;
+        let (services, instance) = (self.clone(), instance.clone());
+        // Not in this turn: stopping waits for the runner, and every other service's turn goes on meanwhile.
+        tokio::spawn(async move {
+            let stopped = instance.stop().await;
+            let mut run = instance.lock_run();
+            run.falling_asleep = false;
+            if stopped {
+                run.asleep = Some(Asleep { waker: services.waker(&instance, device) });
+                run.why = Some("asleep".into());
+                eprintln!("oy: service {}: asleep", instance.name);
+            }
+            drop(run);
+            if stopped {
+                services.note_asleep(&instance.name, Some(&device));
+            }
+            instance.turn.notify_one();
+        });
+        false
+    }
+
     /// Brings one instance to what is wanted: started (with backoff after a failure), restarted on a change, stopped.
     async fn steer(self: Arc<Self>, instance: &Arc<Instance>, wanted: Result<Wanted, String>) {
+        if !self.sleep_or_wake(instance, &wanted) {
+            return;
+        }
         // A child, or a main unit, that ended: what it started goes with it; started again after its backoff.
         let child_ended = {
             let mut run = instance.lock_run();
@@ -2208,6 +2454,12 @@ impl Services {
                         return;
                     }
                 }
+                // Not a thousand at once: one that nothing woke waits while `STARTS_AT_ONCE` are starting.
+                if !std::mem::take(&mut instance.lock_run().urgent) && self.starting() >= STARTS_AT_ONCE {
+                    return;
+                }
+                // Awake now: after a restart of Oy it is started, not taken for asleep.
+                self.note_asleep(&instance.name, None);
                 if let Err(why) = self.start(instance, wanted).await {
                     eprintln!("oy: service {}: not started: {why}", instance.name);
                     instance.stop().await;
@@ -2436,6 +2688,8 @@ impl Services {
                 instances.get(&name).map(|i| {
                     let run = i.lock_run();
                     match run.running() {
+                        true if run.asleep.is_some() => json!({"running": true, "asleep": true,
+                                       "failures": run.failures}),
                         true if run.in_runner => json!({"running": true, "runner": run.watched,
                                        "status": i.runner_status(run.runner_id.as_deref()),
                                        "failures": run.failures}),
@@ -2595,6 +2849,8 @@ impl Instance {
     /// Stops the child: `SIGTERM`, then `SIGKILL` after `STOP_GRACE`; its socket closes.
     /// Whether it stopped (a unit that did not is kept, and stopped again by the next call).
     async fn stop(&self) -> bool {
+        // Asleep: nothing runs; its waker goes.
+        self.lock_run().asleep = None;
         let in_runner = std::mem::take(&mut self.lock_run().in_runner);
         if in_runner {
             // Out of the plan; the runner stops its processes (SIGTERM, SIGKILL after its grace) and says so.
@@ -2684,6 +2940,10 @@ impl Instance {
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), tx);
         self.hooks.lock().unwrap_or_else(PoisonError::into_inner).push_back(HookCall { id: id.clone(), request });
         self.hook_came.notify_waiters();
+        // Asleep: woken for it (`Services::wakes`), which then takes the call.
+        if self.lock_run().asleep.is_some() {
+            self.turn.notify_one();
+        }
         let answer = tokio::time::timeout(HOOK_WAIT, rx).await;
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         self.hooks.lock().unwrap_or_else(PoisonError::into_inner).retain(|h| h.id != id);
@@ -2735,6 +2995,7 @@ fn socket_router(instance: Arc<Instance>) -> Router {
         .route("/link", post(post_link))
         .route("/link-approve", post(post_link_approve))
         .route("/instance", post(post_instance))
+        .route("/sleep", post(post_sleep))
         .with_state(instance)
 }
 
@@ -3010,6 +3271,33 @@ async fn post_instance(State(i): Inst, Json(body): Json<InstanceBody>) -> Respon
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => refused(Refused::Later(error.to_string())),
     }
+}
+
+#[derive(Deserialize)]
+struct SleepBody {
+    /// Its device's id at the hub (hex): mail to it here wakes it.
+    device_id: String,
+}
+
+/// The instance has nothing to do and asks to sleep (spec 4.5): stopped at the next turn, its processes gone, and
+/// woken when something comes. `409` while something is there for it (it goes on), or when it cannot sleep (not in
+/// the runner).
+async fn post_sleep(State(i): Inst, Json(body): Json<SleepBody>) -> Response {
+    let Some(device) = device_of(&body.device_id) else { return bad("device_id: 32 hex digits") };
+    if !i.lock_run().in_runner {
+        return (StatusCode::CONFLICT, Json(json!({"error": "not in the runner"}))).into_response();
+    }
+    let hooks = !i.hooks.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
+    let mail = match i.hub.upgrade() {
+        Some(hub) => hub.db.fetch_here(&device, 1).map_or(true, |mail| !mail.is_empty()),
+        None => true,
+    };
+    if hooks || mail {
+        return (StatusCode::CONFLICT, Json(json!({"error": "something is there for it"}))).into_response();
+    }
+    i.lock_run().sleep_asked = Some(device);
+    i.turn.notify_one();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 /// Whether a pin's service has an address from outside: the pin says so, or its definition in the checkout.
@@ -3567,6 +3855,8 @@ mod units {
                 started_with: Some("x".into()),
                 ..Default::default()
             }),
+            hub: std::sync::Weak::new(),
+            turn: Arc::default(),
         }
     }
 

@@ -20,17 +20,61 @@ pub struct Failure {
 pub struct Yo {
     socket: PathBuf,
     timeout: Duration,
+    /// Through the node's `yo serve` (`YO_SERVE`, its socket): the account's directory there, and what it is told of
+    /// the hub (`serve_env`).
+    serve: Option<(PathBuf, Value)>,
+}
+
+/// The node's `yo serve` (Oy spec 4.5: one process for every service's account), when the pin names its socket.
+pub fn serve_socket() -> Option<PathBuf> {
+    std::env::var_os("YO_SERVE").filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+/// What `yo serve` is told of an account's hub: the hub and its pins from this environment (as `yo` would read them),
+/// the hub of this node on an Oy mesh (`hub_from_oy`).
+fn serve_env() -> Value {
+    let mut env = serde_json::Map::new();
+    for key in [
+        "YO_HUB",
+        "YO_HUB_KEYS",
+        "YO_TRUST_ROOTS",
+        "YO_ZK_PARAMS",
+        "YO_OHTTP_KEYS",
+        "YO_SMALL_ENVELOPES",
+        "YO_RECOVERY_LOOKUPS",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            env.insert(key.into(), json!(value));
+        }
+    }
+    if crate::mesh::socket().is_some() && !env.contains_key("YO_HUB") {
+        if let Some(hub) = std::env::var("OY_SVC_HUB").ok().filter(|h| !h.is_empty()) {
+            env.insert("YO_HUB".into(), json!(hub));
+        }
+    }
+    Value::Object(env)
 }
 
 impl Yo {
     pub fn new(state: &Path) -> Yo {
-        Yo { socket: state.join("control.sock"), timeout: TIMEOUT }
+        let serve = serve_socket().map(|socket| (socket, json!({ "state": state, "env": serve_env() })));
+        Yo { socket: state.join("control.sock"), timeout: TIMEOUT, serve }
     }
 
     /// Its commands given up after `timeout` (tests).
     #[cfg(test)]
     pub fn with_timeout(state: &Path, timeout: Duration) -> Yo {
-        Yo { socket: state.join("control.sock"), timeout }
+        Yo { socket: state.join("control.sock"), timeout, serve: None }
+    }
+
+    /// Whether it goes through the node's `yo serve`.
+    pub fn served(&self) -> bool {
+        self.serve.is_some()
+    }
+
+    /// Its device's id at the hub (hex): Oy wakes it for mail to that device (`/sleep`).
+    pub fn device_id(&self) -> Result<String, Failure> {
+        self.run(&["whoami"])?["device_id"].as_str().map(str::to_owned).ok_or(Failure { code: 1, retryable: false })
     }
 
     pub fn send(&self, to: &str) -> Result<(), Failure> {
@@ -134,10 +178,18 @@ impl Yo {
     }
 
     fn exchange(&self, command: &[&str]) -> io::Result<Value> {
-        let mut stream = UnixStream::connect(&self.socket)?;
+        let (socket, request) = match &self.serve {
+            Some((socket, account)) => {
+                let mut request = account.clone();
+                request["command"] = json!(command);
+                (socket, request)
+            }
+            None => (&self.socket, json!(command)),
+        };
+        let mut stream = UnixStream::connect(socket)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
-        stream.write_all(format!("{}\n", json!(command)).as_bytes())?;
+        stream.write_all(format!("{request}\n").as_bytes())?;
         let mut line = String::new();
         BufReader::new(stream.take(MAX_ANSWER)).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
@@ -190,10 +242,29 @@ pub fn hub_from_oy(command: &mut Command) {
 /// The exit code of `yo` for a device gone for good (removed, replaced, or the name released).
 pub const GONE: i32 = 3;
 
-/// `yo listen`, ended with the executor.
-pub struct Listener(Child);
+/// `yo listen`, ended with the executor: its own process, or a connection to the node's `yo serve`.
+pub enum Listener {
+    Child(Child),
+    Served(UnixStream),
+}
 
 impl Listener {
+    /// The account in `state` listened to through the node's `yo serve` (`socket`).
+    pub fn serve(socket: &Path, state: &Path, drain_media: bool) -> io::Result<Listener> {
+        let mut stream = UnixStream::connect(socket)?;
+        let request = json!({ "state": state, "env": serve_env(), "listen": true, "drain": drain_media });
+        stream.write_all(format!("{request}\n").as_bytes())?;
+        Ok(Listener::Served(stream))
+    }
+
+    /// A handle that ends the listening from elsewhere (`stop`): of a connection to `yo serve` only.
+    pub fn stopper(&self) -> Option<UnixStream> {
+        match self {
+            Listener::Served(stream) => stream.try_clone().ok(),
+            Listener::Child(_) => None,
+        }
+    }
+
     pub fn start(yo: &Path, state: &Path, drain_media: bool) -> io::Result<Listener> {
         let mut command = Command::new(yo);
         hub_from_oy(&mut command);
@@ -201,12 +272,17 @@ impl Listener {
         if drain_media {
             command.arg("--drain-media");
         }
-        command.spawn().map(Listener)
+        command.spawn().map(Listener::Child)
     }
 
-    /// Its events, one by one, until `each` fails or it ends: the exit code.
+    /// Its events, one by one, until `each` fails or it ends: the exit code (of `yo serve`: its `{"exit": N}`, or 1
+    /// when the connection ends without one).
     pub fn events(mut self, mut each: impl FnMut(Value) -> Result<(), i32>) -> i32 {
-        if let Some(out) = self.0.stdout.take() {
+        let out: Option<Box<dyn Read>> = match &mut self {
+            Listener::Child(child) => child.stdout.take().map(|o| Box::new(o) as Box<dyn Read>),
+            Listener::Served(stream) => stream.try_clone().ok().map(|s| Box::new(s) as Box<dyn Read>),
+        };
+        if let Some(out) = out {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 match serde_json::from_str::<Value>(&line) {
                     Ok(event) if event["type"].is_string() => {
@@ -214,13 +290,17 @@ impl Listener {
                             return code;
                         }
                     }
+                    Ok(end) if end["exit"].is_i64() => return end["exit"].as_i64().unwrap_or(1) as i32,
                     // What it says beside its events (why it stops): into the log, as its commands' failures are.
                     Ok(said) => eprintln!("{}", listener_line(&said)),
                     Err(_) => eprintln!("yo listen: a line that is no JSON ({} bytes)", line.len()),
                 }
             }
         }
-        self.0.wait().ok().and_then(|status| status.code()).unwrap_or(1)
+        match &mut self {
+            Listener::Child(child) => child.wait().ok().and_then(|status| status.code()).unwrap_or(1),
+            Listener::Served(_) => 1,
+        }
     }
 }
 
@@ -258,8 +338,13 @@ mod listening {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        match self {
+            Listener::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Listener::Served(stream) => drop(stream.shutdown(std::net::Shutdown::Both)),
+        }
     }
 }
 

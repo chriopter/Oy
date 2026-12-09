@@ -273,6 +273,12 @@ pub fn hooks(socket: &Path, answer: impl Fn(&Value, &std::sync::Arc<Claim>) -> V
     }
 }
 
+/// Asks Oy to let this instance sleep (spec 4.5): nothing to do, its device `device_id` (hex) to be woken by mail.
+/// Whether Oy took it (`204`): it stops this instance soon, and starts it again when something comes.
+pub fn sleep(socket: &Path, device_id: &str) -> bool {
+    matches!(call(socket, "POST", "/sleep", Some(&json!({ "device_id": device_id }))), Ok((204, _)))
+}
+
 /// No account in `state` yet: linked through this node (`yo signin --link --stateless`, its code offered to the
 /// mesh), as a new device of the account, stateless from the start (Oy spec 4.3). Waits until it is. A `yo` of
 /// before that knows no `--stateless` (a usage error, nothing made) links without it; the start sets it then.

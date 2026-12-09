@@ -451,6 +451,23 @@ With `commit` the nodes get exactly that commit (`git archive`), whatever the wo
 folder is checked in it. A folder named `_…` (the repository's `_template`) is never a service: oy-deploy refuses to
 pin it and Oy never starts it.
 
+A thousand services on one node: one account process for all of them and services asleep while idle (spec 4.5).
+Add the node's `yo serve` and point every service's main at it; an idle service then sleeps after 60 s
+(`SERVICES_IDLE_S`) and costs nothing until mail, a web call or a timer wakes it:
+
+```toml
+[services.shared.yo]                 # one process per node, beside the services
+program = "/opt/yo/yo-svc"
+argv = ["serve", "{state}/yo.sock", "--root", "{state}/.."]
+[services.process.main]
+program = "{oy}"
+argv = ["service-host", "{checkout}/{dir}"]
+env = { YO_BIN = "/opt/yo/yo-svc", YO_SERVE = "{state}/../_shared/yo.sock", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
+```
+
+`oy service list` shows a sleeping one as `"asleep": true`. The order: Oy first on every node (an Oy of before knows
+no `[shared]` and no `/sleep`), then a CLI with `yo serve` at `YO_BIN`, then the pins.
+
 The services repository holds only each service's definition and script (`DIR/NAME.toml`, `DIR/NAME.py`, assets): Oy
 runs them all (`oy service-host`, `oy service-script`, spec 4.5). A service that declares `external = true` gets an
 address from outside, at every node: `/v1/svc/NAME/hook/…`, and with `service_api_host = "api.example.org"` in

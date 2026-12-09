@@ -245,6 +245,23 @@ def test_pins_are_root_s_and_the_rule_names_the_node_s_user(tmp_path, monkeypatc
     assert " service_state=/var/lib/oy-dev/services " in plan[0].script
 
 
+def test_the_node_s_shared_processes_go_into_the_pins_and_nothing_else(tmp_path, monkeypatch):
+    """`[services.shared.yo]` (Oy spec 4.5: one `yo serve` for every service's account): written as `[shared.yo]` of
+    the pins, checked as a process; one that listens, or with a key no process has, is refused."""
+    shared = ('[services.shared.yo]\nprogram = "/opt/yo/yo-svc"\n'
+              'argv = ["serve", "{state}/yo.sock", "--root", "{state}/.."]\n')
+    cfg, _ = setup_services(tmp_path, monkeypatch, SERVICES + shared)
+    pins = tomllib.loads(config.load(cfg).services.text())
+    assert pins["shared"] == {"yo": {"program": "/opt/yo/yo-svc", "argv": ["serve", "{state}/yo.sock", "--root",
+                                                                           "{state}/.."]}}
+    assert set(pins["process"]) == {"script", "main"}
+    for i, bad in enumerate(("listen = true\n", "memory = \"1G\"\n")):
+        (tmp_path / str(i)).mkdir()
+        cfg, _ = setup_services(tmp_path / str(i), monkeypatch, SERVICES + shared + bad)
+        with pytest.raises(SystemExit, match=r"\[services\.shared\.yo\]"):
+            config.load(cfg)
+
+
 def test_the_checkout_goes_as_its_commit_and_nothing_of_the_working_tree(tmp_path):
     git = ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
            "-c", "commit.gpgsign=false"]

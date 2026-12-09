@@ -5,6 +5,7 @@ writing one state row: one wins; a removed state row goes from every node a whil
 version stays refused. Skipped without the binaries, as test_local.py's mesh test (CI builds them)."""
 
 import json
+import re
 import os
 import shutil
 import signal
@@ -428,9 +429,11 @@ class AppMesh(Mesh):
         except json.JSONDecodeError:
             return {"stdout": r.stdout, "stderr": r.stderr}
 
-    def start_service(self, name: str, script: str, setenv, pinned=(1, 2, 3), many: bool = False) -> None:
+    def start_service(self, name: str, script: str, setenv, pinned=(1, 2, 3), many: bool = False,
+                      shared: bool = False) -> None:
         """`pinned`: the nodes that pin it at first (`pin` adds one later); `many`: the app's limits for hundreds of
-        accounts from this machine."""
+        accounts from this machine; `shared`: its account through the node's one `yo serve` (`[shared.yo]`), asleep
+        after 3 s without work."""
         self.local.up()
         self.local.add()
         self.local.add()
@@ -465,7 +468,11 @@ class AppMesh(Mesh):
                 '[process.script]\nprogram = "{oy}"\nargv = ["service-script", "{checkout}/{dir}/{name}.py"]\n'
                 'listen = true\n[process.main]\nprogram = "{oy}"\nargv = ["service-host", "{checkout}/{dir}"]\n'
                 f'env = {{ YO_BIN = "{APP_CLI}", SCRIPT_SOCKET = "{{runtime}}/script.sock", '
-                'YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }\n')
+                'YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite"'
+                + (', YO_SERVE = "{state}/../_shared/yo.sock", SERVICES_IDLE_S = "3"' if shared else '') + ' }\n')
+        if shared:  # the node's one `yo serve`: every service's account, in the state's root
+            pins += (f'[shared.yo]\nprogram = "{APP_CLI}"\n'
+                     'argv = ["serve", "{state}/yo.sock", "--root", "{state}/.."]\n')
         self.pins_text = pins
         for i in pinned:
             self.pin(i)
@@ -685,6 +692,159 @@ def test_a_yo_is_answered_first_where_it_came_in_once_and_by_another_if_that_nod
         time.sleep(10)
         got, done_by = round_of(3, 3, wait=60)
         assert got == 3 and len(done_by) == 3, (got, done_by)
+    finally:
+        m.finish()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def here(m: "AppMesh", i: int) -> dict:
+    return json.loads(m.oy(i, "service", "list"))["services"][0]["here"] or {}
+
+
+@pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_a_service_sleeps_through_the_node_s_one_yo_and_a_yo_wakes_it(tmp_path, monkeypatch):
+    """A service's account through the node's one `yo serve`: with nothing to do it sleeps on every node (none of its
+    processes runs); a Yo wakes it, is answered once, and it sleeps again. Three rounds, through each node."""
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="oyz", dir="/tmp"))
+    m = AppMesh(root)
+    try:
+        m.start_service("ping", FAST, monkeypatch.setenv, shared=True)
+        alice = m.root / "alice"
+        alice.mkdir()
+        assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
+        bot = m.cli(alice, 1, "whois", "PING")["user"]
+
+        def all_asleep(timeout: float) -> None:
+            deadline = time.monotonic() + timeout
+            while not all(here(m, i).get("asleep") for i in (1, 2, 3)):
+                assert time.monotonic() < deadline, [here(m, i) for i in (1, 2, 3)]
+                time.sleep(1)
+
+        all_asleep(120)
+        took = []
+        for n in range(3):
+            before = m.replies(alice, bot)
+            start = time.monotonic()
+            m.cli(alice, 1 + n, "send", "PING")
+            deadline = start + 30
+            while m.replies(alice, bot) == before:
+                assert time.monotonic() < deadline, f"round {n}: no answer"
+                time.sleep(0.2)
+            took.append(round(time.monotonic() - start, 2))
+            time.sleep(6)
+            assert m.replies(alice, bot) - before == 1, f"round {n}: answered more than once"
+            all_asleep(60)
+        print(f"answered after sleeping, seconds (send and sync included): {took}")
+    finally:
+        m.finish()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def node_memory(m: "AppMesh") -> tuple[int, int]:
+    """Bytes: the runner's unit (every service's processes and the node's `yo serve`; its anonymous memory, not the
+    page cache of the accounts' files), and Oy itself (hub-1, its RSS)."""
+    group = subprocess.run(["systemctl", "--user", "show", "-p", "ControlGroup", "--value", "oy-svc-hub-1-runner.service"],
+                           capture_output=True, text=True).stdout.strip()
+    stat = Path(f"/sys/fs/cgroup{group}/memory.stat").read_text() if group else ""
+    runner = next((int(line.split()[1]) for line in stat.splitlines() if line.startswith("anon ")), 0)
+    if group:  # each process of it, for the log
+        for procs in Path(f"/sys/fs/cgroup{group}").rglob("cgroup.procs"):
+            for pid in procs.read_text().split():
+                try:
+                    status = Path(f"/proc/{pid}/status").read_text()
+                except OSError:
+                    continue
+                name = status.split("Name:")[1].split()[0]
+                rss = status.split("VmRSS:")[1].split()[0] if "VmRSS:" in status else "?"
+                print(f"  {procs.parent.name}: {name} {rss} kB")
+    rss = int(Path(f"/proc/{m.local.pid(m.node(1))}/status").read_text().split("VmRSS:")[1].split()[0]) * 1024
+    return runner, rss
+
+
+@pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path, monkeypatch):
+    """OY_TEST_SERVICES services (default 40; the release gate 1,000) on one node, each its account through the node's
+    one `yo serve`: once all sleep, the node's memory is about that of one service; a Yo to one of them, cold, is
+    answered at once (said in seconds), and only that one wakes."""
+    import concurrent.futures
+    import tempfile
+    n = int(os.environ.get("OY_TEST_SERVICES", "40"))
+    root = Path(tempfile.mkdtemp(prefix="oym", dir="/tmp"))
+    m = AppMesh(root)
+    names = [f"s{i:04d}" for i in range(n)]
+    try:
+        # One service first: the mesh, the app, the keys; then the others beside it in the pins.
+        m.start_service(names[0], FAST, monkeypatch.setenv, pinned=(1,), many=True, shared=True)
+        d1 = m.local.dir(m.node(1))
+        checkout = m.root / "services"
+        for name in names[1:]:
+            (checkout / name).mkdir()
+            (checkout / name / f"{name}.py").write_text(FAST)
+            (checkout / name / f"{name}.toml").write_text(f'names = ["{name.upper()}"]\nabout = "a"\ntriggers = ["yo"]\n')
+
+        def all_asleep(want: list[str], timeout: float) -> None:
+            deadline = time.monotonic() + timeout
+            while True:
+                listed = {s["name"]: s["here"] or {} for s in json.loads(m.oy(1, "service", "list"))["services"]}
+                if all(listed.get(x, {}).get("asleep") for x in want):
+                    return
+                assert time.monotonic() < deadline, [(x, listed.get(x)) for x in want
+                                                     if not listed.get(x, {}).get("asleep")][:3]
+                time.sleep(2)
+
+        all_asleep(names[:1], 120)
+        one = node_memory(m)
+
+        def account(name: str) -> str:
+            state = d1 / "services" / name / "account"
+            state.mkdir(parents=True)
+            out = m.cli(state, 1, "register", name.upper())
+            if "user" not in out:
+                return f"{name}: {out}"
+            for key, value in m.keys.items():
+                r = subprocess.run([OY, "service", "secret", "set", name, key, "--config", "oy.toml"],
+                                   input=value + "\n", capture_output=True, text=True, cwd=d1,
+                                   env={**os.environ, "MURMUR_CONFIG": "", "YO_CONFIG": ""})
+                if r.returncode:
+                    return f"{name}: {r.stderr}"
+            return ""
+
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            bad = [b for b in pool.map(account, names[1:]) if b]
+        assert not bad, bad[:3]
+        services = ", ".join(f'{x} = "{x}"' for x in names)
+        m.pins_text = re.sub(r"services = \{[^}]*\}", "services = { " + services + " }", m.pins_text)
+        m.pin(1)
+        time.sleep(3)  # the pins are read again while it runs
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            added = list(pool.map(lambda x: m.oy(1, "service", "add", x, "yo"), names[1:]))
+        assert all("ok" in a for a in added), [a for a in added if "ok" not in a][:3]
+        all_asleep(names, 60 + n * 2)
+        time.sleep(5)
+        many = node_memory(m)
+
+        alice = m.root / "alice"
+        alice.mkdir()
+        assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
+        cold = names[n // 2]
+        bot = m.cli(alice, 1, "whois", cold.upper())["user"]
+        start = time.monotonic()
+        m.cli(alice, 1, "send", cold.upper())
+        sent = time.monotonic()
+        while m.replies(alice, bot) == 0:
+            assert time.monotonic() - start < 30, "the cold one did not answer"
+            time.sleep(0.1)
+        took = time.monotonic() - sent
+        awake = [s["name"] for s in json.loads(m.oy(1, "service", "list"))["services"]
+                 if not (s["here"] or {}).get("asleep")]
+        mib = lambda b: round(b / 2**20, 1)
+        print(f"{n} services asleep: runner {mib(many[0])} MiB (one: {mib(one[0])}), oy {mib(many[1])} MiB "
+              f"(one: {mib(one[1])}); a cold one answered {took:.2f} s after the send, awake then: {awake}")
+        assert awake == [cold], awake
+        assert many[0] < one[0] + 32 * 2**20, (one, many)
     finally:
         m.finish()
         shutil.rmtree(root, ignore_errors=True)

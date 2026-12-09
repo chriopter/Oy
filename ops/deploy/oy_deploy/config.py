@@ -181,6 +181,8 @@ class Services:
     commit: str = ""
     # The services' API host (hub.toml's service_api_host, Oy spec 4.5): /NAME/… there is service NAME's web call.
     api_host: str = ""
+    # The node's shared processes (`[services.shared.PROC]`, Oy spec 4.5): one each for all services, e.g. `yo serve`.
+    shared: dict[str, dict] = field(default_factory=dict)
 
     def check(self) -> None:
         checkout = Path(self.checkout).expanduser()
@@ -212,8 +214,9 @@ class Services:
             raise SystemExit(f"oy-deploy: [services] api_host {self.api_host!r}: a host name, lower case")
         if "main" not in self.processes:
             raise SystemExit("oy-deploy: [services.process.*]: one of them main")
-        for proc, body in self.processes.items():
-            where = f"oy-deploy: [services.process.{proc}]"
+        for table, proc, body in [*(("process", p, b) for p, b in self.processes.items()),
+                                  *(("shared", p, b) for p, b in self.shared.items())]:
+            where = f"oy-deploy: [services.{table}.{proc}]"
             if not PROCESS_NAME.match(proc) or proc == "oy" or not isinstance(body, dict):
                 raise SystemExit(f"{where}: a name of a-z, 0-9 and -, not oy")
             extra = set(body) - PROCESS_KEYS
@@ -231,6 +234,8 @@ class Services:
                 raise SystemExit(f"{where} env: a table of strings")
             if not isinstance(body.get("listen", False), bool) or (proc == "main" and body.get("listen")):
                 raise SystemExit(f"{where} listen: true or false, never main")
+            if table == "shared" and "listen" in body:
+                raise SystemExit(f"{where} listen: a shared process makes its own socket")
         if self.executor and not any(p.get("program") == self.executor.path for p in self.processes.values()):
             raise SystemExit(f"oy-deploy: [services.executor] path {self.executor.path}: no [services.process.*] "
                              "program names it")
@@ -247,13 +252,15 @@ class Services:
                 # The release's own file: another release is another start, and Oy restarts the service.
                 body = {**body, "program": self.executor.installed}
             lines += ["", f"[process.{proc}]"] + [f"{k} = {toml_value(v)}" for k, v in body.items()]
+        for proc, body in self.shared.items():
+            lines += ["", f"[shared.{proc}]"] + [f"{k} = {toml_value(v)}" for k, v in body.items()]
         return "\n".join(lines) + "\n"
 
 
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "commit"}
+    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "commit", "shared"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
@@ -275,8 +282,11 @@ def parse_services(raw: object) -> Services:
     commit = raw.get("commit", "")
     if commit != "" and not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
         raise SystemExit("oy-deploy: [services] commit: the commit the nodes get, 40 hex digits (lower case)")
+    shared = raw.get("shared", {})
+    if not isinstance(shared, dict):
+        raise SystemExit("oy-deploy: [services.shared.*]: the node's shared processes, each a table")
     svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor,
-                   api_host=api_host, commit=commit)
+                   api_host=api_host, commit=commit, shared=dict(shared))
     svc.check()
     return svc
 
