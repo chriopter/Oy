@@ -462,6 +462,8 @@ fn rest_keys(rows: &Rows) -> impl Iterator<Item = &Key> {
         .chain(rows.range(after_contacts..signal))
         .chain(rows.range(after_signal..))
         .map(|(row, _)| row)
+        // The contacts' index is kept as it is (`write_index`): a process that reads them on demand shares it.
+        .filter(|row| ![IX, IX_USER, IX_BUILT.0].contains(&row.0.as_str()))
 }
 
 /// The kinds of contacts' own parts the rows have (`contacts.handles` …, also of a build before or after this one).
@@ -533,15 +535,23 @@ pub(super) fn write<C: AppContent>(
             gone.insert(user.to_owned());
         }
     }
+    // The contacts' index kept for a process that reads them on demand (an extension beside the app), once built.
+    let index = index_built(db)?;
     for user in gone {
         written.remove(&user);
         let old = contact_keys(rows, &kinds, &user);
         writer.replace(rows, Rows::new(), old)?;
+        if index {
+            write_index(db, key, &mut writer, &user, None)?;
+        }
     }
     // Those that changed since they were written.
     for (user, contact) in &state.contacts {
         if written.get(user) == Some(contact) {
             continue;
+        }
+        if index {
+            write_index(db, key, &mut writer, user, Some(contact))?;
         }
         let mut fresh = Rows::new();
         contact_rows(&mut fresh, user, contact);
@@ -855,7 +865,7 @@ fn read_storage_groups<C: AppContent>(db: &Connection, key: &[u8; 32], state: &m
 
 /// Everything but the contacts and libsignal's records.
 const REST: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
-                    AND NOT (kind >= 'contacts.' AND kind < 'contacts/')";
+                    AND NOT (kind >= 'contacts.' AND kind < 'contacts/') AND kind NOT IN ('ix', 'ix.u', 'ix.v')";
 
 /// `REST` without the storage's lists (`read_storage_lists`).
 const REST_LIGHT: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
