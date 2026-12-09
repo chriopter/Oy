@@ -403,7 +403,8 @@ fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBo
         if !stateless {
             match executor.yo.stateless() {
                 Ok(()) => stateless = true,
-                Err(failure) if !failure.retryable => {
+                // A usage error: a yo of before that knows no `stateless`. Anything else is tried again.
+                Err(failure) if failure.code == 2 => {
                     eprintln!("stateless: not set (yo {}), a yo of before keeps the friend list", failure.code);
                     stateless = true;
                 }

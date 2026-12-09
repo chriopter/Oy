@@ -62,6 +62,10 @@ impl<C: AppContent> Client<C> {
     pub fn set_stateless(&mut self) -> Result<()> {
         self.state.stateless = true;
         self.state.stateless_purge_due = true;
+        // Server trust (spec 3.3): an identity hold from before goes; what it held goes out with the next delivery.
+        for contact in self.state.contacts.values_mut() {
+            contact.unconfirmed = false;
+        }
         self.purge_stateless();
         self.persist()
     }

@@ -2887,6 +2887,17 @@ mod handle_tests {
         }
     }
 
+    /// Turning stateless lifts an identity hold from before, without another key change.
+    #[test]
+    fn turning_stateless_lifts_a_hold_from_before() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "HOLD", None, None, None, Push::none(), None).unwrap();
+        let user = "ab".repeat(16);
+        client.state.contacts.insert(user.clone(), Contact { unconfirmed: true, ..Contact::default() });
+        client.set_stateless().unwrap();
+        assert!(!client.state.contacts[&user].unconfirmed);
+    }
+
     #[test]
     fn decryption_error_resends_remain_silent_after_reload() {
         let mut client =
