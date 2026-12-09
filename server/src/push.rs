@@ -112,18 +112,23 @@ impl Transport for Https {
     }
 }
 
-/// Tests of hub processes (`YO_TEST_PUSH_LOG=PATH`, never set on a hub): every push a line of its URL in that file,
-/// answered `200`, nothing sent. A mesh's tests count each device's pushes over its nodes' files.
+/// Tests of hub processes (`YO_TEST_PUSH_LOG=PATH`, never set on a hub): every push a line in that file, the SHA-256
+/// of its URL in hex (never the URL: an APNs token or a UnifiedPush endpoint is in it), the file this user's only
+/// (0600); answered `200`, nothing sent. A mesh's tests count each device's pushes over its nodes' files.
 pub struct FileLog(pub std::path::PathBuf);
 
 impl FileLog {
     fn note(&self, request: &Request) -> Fut<Result<(u16, Vec<u8>), String>> {
+        use sha2::Digest;
         use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let line = crate::blobs::hex(&sha2::Sha256::digest(request.url.as_bytes()));
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.0)
-            .and_then(|mut f| writeln!(f, "{}", request.url));
+            .and_then(|mut f| writeln!(f, "{line}"));
         let answer = written.map(|()| (200, Vec::new())).map_err(|e| e.to_string());
         Box::pin(async move { answer })
     }
@@ -137,6 +142,22 @@ impl Transport for FileLog {
     fn send_untrusted(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>> {
         self.note(&request)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_test_push_log_holds_no_url_and_is_its_users_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("oy-push-log-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let request = Request { url: "https://push.example/secret-endpoint".into(), headers: Vec::new(), body: Vec::new() };
+    let answer = futures_executor::block_on(FileLog(path.clone()).send(request));
+    let (log, mode) = (std::fs::read_to_string(&path).unwrap(), std::fs::metadata(&path).unwrap().permissions().mode());
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(answer, Ok((200, Vec::new())));
+    assert!(!log.contains("secret-endpoint"), "{log}");
+    assert_eq!(log.trim().len(), 64, "a SHA-256 in hex: {log}");
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 /// Records every request and answers like the services would: tests, and a hub without push services.
