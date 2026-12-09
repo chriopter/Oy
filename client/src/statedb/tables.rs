@@ -1044,7 +1044,8 @@ fn read_into<C: AppContent>(
 /// demand builds them again.
 const IX: &str = "ix";
 const IX_USER: &str = "ix.u";
-const IX_BUILT: (&str, &str, &str) = ("ix.v", "", "1");
+/// Its version: an index of another (an entry kind added since) is built again.
+const IX_BUILT: (&str, &str, &str) = ("ix.v", "", "2");
 
 /// An index entry's name in the database: the hash of its label under the state key (a handle or a key is not
 /// written down in the clear).
@@ -1108,7 +1109,8 @@ pub(super) fn build_index(db: &Connection, key: &[u8; 32]) -> crate::Result<bool
     if index_built(db)? {
         return Ok(false);
     }
-    db.execute("DELETE FROM rows WHERE kind IN (?1, ?2)", params![IX, IX_USER]).map_err(sql)?;
+    // Also the mark of an index of another version.
+    db.execute("DELETE FROM rows WHERE kind IN (?1, ?2, ?3)", params![IX, IX_USER, IX_BUILT.0]).map_err(sql)?;
     let mut writer = writer(db, key)?;
     // A page of users at a time, never all of them at once.
     let mut after: Option<String> = None;

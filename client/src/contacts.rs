@@ -129,6 +129,12 @@ impl<C: AppContent> Client<C> {
         (page, next)
     }
 
+    /// The users whose contact is a request (listed, not said yes to), from the index: what an extension marks
+    /// without reading every contact.
+    pub fn request_users(&self) -> Vec<String> {
+        self.state.contacts.indexed(&crate::state::Ix::Request)
+    }
+
     /// One contact as the app shows it (none: not a contact, or a probe without a chat).
     pub fn contact_info(&self, user: &str) -> Option<ContactInfo> {
         let c = self.state.contacts.get(user).filter(|c| !c.probe_service || c.chat)?;
