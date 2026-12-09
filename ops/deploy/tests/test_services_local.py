@@ -801,8 +801,14 @@ def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path
         def account(name: str) -> str:
             state = d1 / "services" / name / "account"
             state.mkdir(parents=True)
-            out = m.cli(state, 1, "register", name.upper())
-            if "user" not in out:
+            # The hub's own limits on one address (OHTTP's 429) past some hundreds: again, a while later (a
+            # registration again finishes one under way).
+            for attempt in range(30):
+                out = m.cli(state, 1, "register", name.upper())
+                if "user" in out:
+                    break
+                time.sleep(2 + attempt)
+            else:
                 return f"{name}: {out}"
             for key, value in m.keys.items():
                 r = subprocess.run([OY, "service", "secret", "set", name, key, "--config", "oy.toml"],
