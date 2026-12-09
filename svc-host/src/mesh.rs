@@ -273,6 +273,45 @@ pub fn link(socket: &Path, yo: &Path, state: &Path) -> Result<(), String> {
     Err(format!("yo signin --link: {status}"))
 }
 
+/// Why a one-off `yo` command did not answer: the device is gone for good, or something else (now).
+#[derive(Debug, PartialEq)]
+pub enum Asked {
+    Gone,
+    Failed(String),
+}
+
+/// This device's number, asked of `yo` itself before its listener has the account.
+pub fn own_device(yo: &Path, state: &Path) -> Result<u64, Asked> {
+    let mut command = Command::new(yo);
+    crate::yo::hub_from_oy(&mut command);
+    let out = command
+        .args(["whoami"])
+        .env("YO_STATE", state)
+        .env("YO_JSON", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|e| Asked::Failed(format!("yo: {e}")))?;
+    if out.status.code() == Some(crate::yo::GONE) {
+        return Err(Asked::Gone);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let answer = text.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or(Value::Null);
+    match (out.status.success(), answer["device_number"].as_u64()) {
+        (true, Some(n)) if n > 0 => Ok(n),
+        _ => Err(Asked::Failed(format!("yo whoami: {}", out.status))),
+    }
+}
+
+/// This instance's device, before its listener starts: Oy told which it is (`/instance`), and its note as a device
+/// approved for an instance gone (it came up).
+pub fn came_up(socket: &Path, yo: &Path, state: &Path) -> Result<u64, Asked> {
+    let device = own_device(yo, state)?;
+    linked(socket, device);
+    forget_link(socket, device);
+    Ok(device)
+}
+
 /// The state key of a device an instance approved (`link:N`, its value when): gone once that device runs.
 pub fn link_key(device: u64) -> String {
     format!("link:{device}")
@@ -333,7 +372,10 @@ mod tests {
 
     /// A socket that answers each connection with the next canned answer, and keeps what was asked.
     fn oy(answers: Vec<&'static str>) -> (std::path::PathBuf, std::thread::JoinHandle<Vec<String>>) {
-        let path = std::env::temp_dir().join(format!("oy-svc-{}-{}.sock", std::process::id(), answers.len()));
+        // One of its own per call: tests run side by side.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("oy-svc-{}-{n}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let asked = std::thread::spawn(move || {
@@ -401,6 +443,40 @@ mod tests {
             ("link:0".to_owned(), 0),
         ];
         assert_eq!(super::stale_links(&noted, 2, now), vec![3]);
+    }
+
+    /// A `yo` that answers `whoami` as `answer` says, with exit code `code`.
+    fn whoami_yo(dir: &std::path::Path, answer: &str, code: i32) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("yo");
+        std::fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = whoami ] && echo '{answer}'\nexit {code}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// An instance is up as soon as its device is known, before its listener (busy for minutes with a new device's
+    /// first round): Oy told which device it is, and the note of it as approved for an instance gone at once, so no
+    /// other instance removes it as one that never came up.
+    #[test]
+    fn an_instance_is_up_before_its_listener() {
+        let dir = std::env::temp_dir().join(format!("svc-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let yo = whoami_yo(&dir, r#"{"device_number":5}"#, 0);
+        let (oy, asked) = oy(vec![
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 200 OK\r\ncontent-length: 29\r\n\r\n{\"value\":\"1700000000\",\"version\":1}",
+            "HTTP/1.1 200 OK\r\ncontent-length: 13\r\n\r\n{\"version\":2}",
+        ]);
+        assert_eq!(super::came_up(&oy, &yo, &dir), Ok(5));
+        let asked = asked.join().unwrap();
+        assert!(asked[0].starts_with("POST /instance") && asked[0].ends_with(r#"{"device":5}"#), "{}", asked[0]);
+        assert!(asked[1].starts_with("GET /state/link:5"), "{}", asked[1]);
+        assert!(asked[2].starts_with("PUT /state/link:5") && asked[2].ends_with(r#"{"value":null,"version":1}"#));
+        // A device gone for good says so (`yo` exits 3): its state is set aside, nothing is told.
+        let gone = whoami_yo(&dir, r#"{"error":"this device was replaced"}"#, 3);
+        assert_eq!(super::own_device(&gone, &dir), Err(super::Asked::Gone));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
