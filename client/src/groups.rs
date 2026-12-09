@@ -273,7 +273,7 @@ impl<C: AppContent> Client<C> {
             .members
             .iter()
             .filter(|m| **m != self.state.user_id)
-            .filter(|m| !self.state.contacts.get(*m).is_some_and(|c| c.gone))
+            .filter(|m| !self.state.contacts.get(m).is_some_and(|c| c.gone))
             .map(|m| self.devices_of(m).len().max(1))
             .sum();
         Some((others as u32).clamp(1, MAX_BLOB_FETCHES))

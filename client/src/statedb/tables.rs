@@ -510,10 +510,10 @@ pub(super) fn write<C: AppContent>(
     // The contacts gone, and their rows.
     let kinds = contact_kinds(rows);
     let mut gone: BTreeSet<String> =
-        written.keys().filter(|user| !state.contacts.contains_key(*user)).cloned().collect();
+        written.keys().filter(|user| !state.contacts.contains_key(user)).cloned().collect();
     let first = (CONTACTS.to_owned(), String::new(), String::new());
     for row in rows.range(first..).map(|(row, _)| row).take_while(|row| row.0.starts_with(CONTACTS)) {
-        if let Some(user) = contact_of(row).filter(|user| !state.contacts.contains_key(*user)) {
+        if let Some(user) = contact_of(row).filter(|user| !state.contacts.contains_key(user)) {
             gone.insert(user.to_owned());
         }
     }
@@ -990,16 +990,14 @@ pub(super) fn read_contacts(
     after: Option<&str>,
     limit: usize,
 ) -> crate::Result<Vec<(String, crate::state::Contact)>> {
-    let users: Vec<String> = {
-        let mut stmt = db
-            .prepare_cached(
-                "SELECT entry FROM rows WHERE kind = 'contacts' AND owner = '' AND entry > ?1 ORDER BY entry LIMIT ?2",
-            )
-            .map_err(sql)?;
-        let found = stmt.query_map(params![after.unwrap_or(""), limit as i64], |row| row.get::<_, String>(0));
-        let users = found.map_err(sql)?.collect::<rusqlite::Result<_>>().map_err(sql)?;
-        users
-    };
+    let mut stmt = db
+        .prepare_cached(
+            "SELECT entry FROM rows WHERE kind = 'contacts' AND owner = '' AND entry > ?1 ORDER BY entry LIMIT ?2",
+        )
+        .map_err(sql)?;
+    let found = stmt.query_map(params![after.unwrap_or(""), limit as i64], |row| row.get::<_, String>(0));
+    let users: Vec<String> = found.map_err(sql)?.collect::<rusqlite::Result<_>>().map_err(sql)?;
+    drop(stmt);
     let mut out = Vec::with_capacity(users.len());
     for user in users {
         if let Some(contact) = read_contact(db, key, &user)? {

@@ -353,7 +353,7 @@ impl Contacts {
 
     pub fn insert(&mut self, user: String, contact: Contact) -> Option<Contact> {
         self.note(&user);
-        let was = std::mem::replace(self.slot(&user), Some(Arc::new(contact)));
+        let was = self.slot(&user).replace(Arc::new(contact));
         was.map(Arc::unwrap_or_clone)
     }
 

@@ -2297,7 +2297,7 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     // The blocks (of strangers: no friends) reach the new device, and hold there; the unblock too.
     assert!(b.friends().is_empty());
     let contacts = &b.saved().state.contacts;
-    assert!(ids[..2].iter().all(|id| contacts.get(*id).is_some_and(|c| c.blocked)), "the blocks reach the new device");
+    assert!(ids[..2].iter().all(|id| contacts.get(id).is_some_and(|c| c.blocked)), "the blocks reach the new device");
     assert!(contacts.get(ids[2]).is_none_or(|c| !c.blocked), "the unblock too");
 
     // A device of the account not stateless adds friends. The stateless one, started (`set_stateless` above), drops

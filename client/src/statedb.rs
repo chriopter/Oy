@@ -1103,6 +1103,7 @@ mod tests {
             println!("PEAK start {}", peak());
         }
         if let Ok(path) = std::env::var("OY_DB") {
+            let started = std::time::Instant::now();
             let db = Arc::new(StateDb::open_fresh(&path, KEY, Arc::new(|_| {})).unwrap());
             let lazy = std::env::var_os("OY_LAZY").is_some();
             let (loaded, backing) = match lazy {
@@ -1110,19 +1111,20 @@ mod tests {
                 false => (db.load::<C>(None, &KEY).unwrap(), None),
             };
             let Loaded::Newer { word, state, records } = loaded else { panic!() };
-            println!("PEAK loaded {}", peak());
+            println!("PEAK loaded {} {}ms", peak(), started.elapsed().as_millis());
             let (mut client, _) = match backing {
                 Some(backing) => Client::from_backed_snapshot(Arc::new(Offline), *state, records, backing).unwrap(),
                 None => Client::from_snapshot(Arc::new(Offline), *state, records, false).unwrap(),
             };
             println!("PEAK client {}", peak());
             client.persist_to(Arc::new(DbStore::new(db, Some(word), None)), KEY).unwrap();
-            println!("PEAK saved {}", peak());
+            println!("PEAK saved {} {}ms", peak(), started.elapsed().as_millis());
             return;
         }
         let shape: Vec<usize> =
             std::env::var("OY_SHAPE").unwrap().split(',').map(|n| n.trim().parse().unwrap()).collect();
-        let [contacts, sent, sent_bytes, sent_devices, sessions, session_bytes] = shape[..] else { panic!() };
+        let [contacts, sent, sent_bytes, sent_devices, sessions, session_bytes] = shape[..6] else { panic!() };
+        let with_friends = shape.get(6).is_none_or(|f| *f > 0);
         let dir = Dir::new("peak");
         let path = dir.0.join("state.sqlite");
         {
@@ -1147,9 +1149,11 @@ mod tests {
                 records.insert(format!("i/{user}"), vec![5; 33]);
                 let name = (Some(format!("Person {i}")), 1_700_000_000_000).into();
                 let friend = oyip::seal::storage::Friend { name, ..Default::default() };
-                state.storage.friends.insert(user.clone(), friend);
-                let key = (Some(oyip::b64(&key)), 1_700_000_000_000).into();
-                state.storage.keys.insert(user.clone(), key);
+                if with_friends {
+                    state.storage.friends.insert(user.clone(), friend);
+                    let key = (Some(oyip::b64(&key)), 1_700_000_000_000).into();
+                    state.storage.keys.insert(user.clone(), key);
+                }
             }
             for i in 0..sessions {
                 records.insert(format!("s/{:032x}.1", i), vec![(i % 251) as u8; session_bytes]);
@@ -1159,13 +1163,17 @@ mod tests {
             DbStore::new(db, None, None).save_state(&state, records).unwrap();
         }
         let size = std::fs::metadata(&path).unwrap().len() >> 20;
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "statedb::tests::open_peak", "--nocapture"])
-            .env("OY_DB", &path)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        let peaks: Vec<&str> = text.lines().filter(|l| l.starts_with("PEAK")).collect();
-        println!("SHAPE {shape:?} db {size} MB: {peaks:?}");
+        // Twice: the first open after an update may build what it keeps beside the state (the contacts' index).
+        for open in ["first", "again"] {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "statedb::tests::open_peak", "--nocapture"])
+                .env("OY_DB", &path)
+                .envs(std::env::vars().filter(|(k, _)| k == "OY_LAZY"))
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let peaks: Vec<&str> = text.lines().filter(|l| l.starts_with("PEAK")).collect();
+            println!("SHAPE {shape:?} db {size} MB {open}: {peaks:?}");
+        }
     }
 }

@@ -114,6 +114,11 @@ impl<C: AppContent> Client<C> {
         self.state.contacts.get(user).is_some_and(|contact| contact.chat)
     }
 
+    /// How many contacts there are, without reading them (svc-host's stats, `yo status`).
+    pub fn contact_count(&self) -> usize {
+        self.state.contacts.len()
+    }
+
     /// Every contact, read for the asking a page at a time (the app's list): `contact_count` counts them without.
     pub fn contacts(&self) -> Vec<ContactInfo> {
         let mut all = Vec::new();
