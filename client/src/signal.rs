@@ -115,8 +115,9 @@ impl Drop for Journaled {
     }
 }
 
-/// Where the sessions and identities are when not held here: the database, read one row at a time (`statedb`). Only
-/// for a database this process alone writes (the CLI's, locked): a row read later is the state's own.
+/// Where the sessions and identities are when not held here: the database, read one row at a time (`statedb`). Another
+/// process may write it meanwhile (an app beside its extensions): a row read later may be newer than the rest, and no
+/// save goes over that process's state (each is checked against the state's word), so a conflict is a read again.
 pub trait Backing: Send + Sync {
     /// The entry `name` (as in `export`, `s/…`), if there is one.
     fn read(&self, name: &str) -> Result<Option<Vec<u8>>>;
