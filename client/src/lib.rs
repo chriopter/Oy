@@ -2336,7 +2336,7 @@ impl<C: AppContent> Client<C> {
         let user = self.send_target(&handle)?;
         // Their page of the storage, if kept unopened: a block of theirs holds before anything goes.
         if let Some(user) = &user {
-            self.open_page_of(user);
+            self.page_of_opened(user)?;
         }
         self.check_sendable(user.as_deref())?;
         let peer = match user.filter(|u| self.has_chat(u)) {
@@ -2344,7 +2344,7 @@ impl<C: AppContent> Client<C> {
             None => self.start_chat(&handle)?,
         };
         // A user known only now (a lookup): their page, and so their block, before anything goes.
-        self.open_page_of(&peer);
+        self.page_of_opened(&peer)?;
         self.check_sendable(Some(&peer))?;
         // Writing back accepts a request.
         self.promote_contact(&peer);

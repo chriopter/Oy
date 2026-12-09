@@ -303,7 +303,7 @@ impl<C: AppContent> Client<C> {
     pub fn set_blocked(&mut self, who: &str, blocked: bool) -> Result<()> {
         let (user, shown) = self.user_named(&Handle::parse(who)?)?;
         // Their page of the storage first, if kept unopened: what it holds is applied before this block, not after it.
-        self.open_page_of(&user);
+        self.page_of_opened(&user)?;
         // Saved, or not made at all: a block only in memory would be lost on restart with what came meanwhile.
         self.atomic(|c| {
             c.apply_block(&user, blocked);

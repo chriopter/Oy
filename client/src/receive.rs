@@ -639,8 +639,9 @@ impl<C: AppContent> Client<C> {
 
     /// A message from a contact.
     pub(super) fn received(&mut self, user: &str, device: &Key, plaintext: &[u8], message: Message<C>) -> Result<()> {
-        // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now.
-        self.open_page_of(user);
+        // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now;
+        // one that does not open now keeps the message for later.
+        self.page_of_opened(user)?;
         if message.content.unknown().is_some() {
             self.drop_one(oyip::Error::Unsupported.to_string());
             return Ok(());

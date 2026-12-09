@@ -946,12 +946,22 @@ impl<C: AppContent> Client<C> {
         self.state.storage_pages.insert(page.page, page.version);
         // Read on demand (the CLI's, the bots'): a page with none of its users here yet (a link) is kept as it came,
         // opened when one of them is used (`open_page`); a link opens none of them.
-        // One kept already and this one not newer (the hub went back): the kept one is merged first, never dropped.
-        if self.state.storage_unopened.contains(&page.page)
-            && self.unopened_version(page.page).is_none_or(|kept| kept >= page.version)
-            && !self.open_page(page.page)
-        {
-            return;
+        // One kept already: this one newer replaces it; not newer (the hub went back), the kept one is merged first,
+        // never dropped (kept if it does not open: locked). One kept that is not there any more or not readable is
+        // replaced by this one.
+        if self.state.storage_unopened.contains(&page.page) {
+            match self.unopened_version(page.page) {
+                Some(kept) if kept >= page.version => {
+                    if !self.open_page(page.page) {
+                        return;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    self.state.storage_unopened.remove(&page.page);
+                    self.state.lists.put_unopened(page.page, None);
+                }
+            }
         }
         let lazy = self.state.lists.sourced()
             && (self.state.storage_unopened.contains(&page.page) || self.page_users(page.page).is_empty());
@@ -1015,11 +1025,21 @@ impl<C: AppContent> Client<C> {
         true
     }
 
-    /// `open_page` for a user's page.
-    pub(crate) fn open_page_of(&mut self, user: &str) {
-        if !self.state.storage_unopened.is_empty() {
-            let page = self.page_of(user);
-            self.open_page(page);
+    /// `open_page` for a user's page: whether it is open (false: what it holds of them is not known here now).
+    pub(crate) fn open_page_of(&mut self, user: &str) -> bool {
+        if self.state.storage_unopened.is_empty() {
+            return true;
+        }
+        let page = self.page_of(user);
+        self.open_page(page)
+    }
+
+    /// `open_page_of` where what the page holds must hold first (a message from them, a send to them): not open,
+    /// "not now", so the step waits (a message parked) instead of going without their block.
+    pub(crate) fn page_of_opened(&mut self, user: &str) -> Result<()> {
+        match self.open_page_of(user) {
+            true => Ok(()),
+            false => Err(Error::Network("storage page not open yet".into())),
         }
     }
 
