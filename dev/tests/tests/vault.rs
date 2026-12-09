@@ -2057,3 +2057,46 @@ fn a_new_device_sends_nothing_to_the_account_s_friends() {
     b.send(friends[0].user_id(), Demo::Text("from the new one".into())).unwrap();
     until(&mut friends[0], |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from the new one"));
 }
+
+/// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
+/// many it answers. A person's account befriends whom it writes to, as before.
+#[test]
+fn a_stateless_account_answers_and_keeps_no_friend() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    for stateless in [true, false] {
+        let name = if stateless { "SERVICE" } else { "PERSON" };
+        let mut bot = register(transport.clone(), name, None, &zk);
+        if stateless {
+            bot.set_stateless().unwrap();
+        }
+        let mut people: Vec<Client> =
+            (0..5).map(|i| register(transport.clone(), &format!("{name}PAL{i}"), None, &zk)).collect();
+        for person in &mut people {
+            person.send(bot.user_id(), Demo::Text("yo".into())).unwrap();
+        }
+        let senders: Vec<String> = people.iter().map(|p| p.user_id().to_owned()).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..20 {
+            for event in bot.sync(1).unwrap() {
+                if let Event::Message { user, .. } = event {
+                    seen.insert(user);
+                }
+            }
+            bot.acknowledge_only(|_| true);
+            if senders.iter().all(|s| seen.contains(s)) {
+                break;
+            }
+        }
+        for from in &senders {
+            bot.send(from, Demo::Text("back".into())).unwrap();
+        }
+        for person in &mut people {
+            until(person, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "back"));
+        }
+        let kept = bot.friends().len();
+        assert_eq!(kept, if stateless { 0 } else { 5 }, "{name}: friends kept");
+        assert!(bot.saved().state.storage.friends.len() == kept);
+    }
+}

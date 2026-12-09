@@ -96,7 +96,8 @@ impl<C: AppContent> Client<C> {
     /// A contact said yes to (accepted, or written to) kept as a friend, so a restored phone has it as one and not as a
     /// request (spec 3.3, 4.3): the app's own name and colour stay as they are, a removal is taken back.
     pub(crate) fn keep_friend(&mut self, user: &str) {
-        if user == self.state.user_id || self.probe_service(user) {
+        // Stateless: no friend list at all (a service answers whoever writes, spec 4.3).
+        if user == self.state.user_id || self.probe_service(user) || self.state.stateless {
             return;
         }
         let friend = self.state.storage.friends.entry(user.to_owned()).or_default();

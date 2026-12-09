@@ -56,6 +56,18 @@ impl<C: AppContent> Client<C> {
         self.state.bot
     }
 
+    /// Runs this account stateless from now on (spec 4.3): a service's, set once where it links or signs in. It keeps
+    /// no friend list: answering someone befriends nobody. For good: there is no way back.
+    pub fn set_stateless(&mut self) -> Result<()> {
+        self.state.stateless = true;
+        self.persist()
+    }
+
+    /// Whether this account runs stateless here.
+    pub fn is_stateless(&self) -> bool {
+        self.state.stateless
+    }
+
     pub fn requests_open(&self) -> bool {
         self.state.requests_open
     }

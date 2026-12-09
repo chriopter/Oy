@@ -730,6 +730,10 @@ pub struct State<C> {
     /// This account declared itself one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bot: bool,
+    /// This device runs the account stateless (a service's, set once at its link or sign-in): it keeps nothing per
+    /// person it talks to, no friend list among it (spec 4.3). Never turned off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stateless: bool,
     /// The account's vault as this device holds it (spec 2.6): its key, serial and the identity's seed. None: the
     /// account has none yet, or this device cannot open it (yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
