@@ -2216,8 +2216,8 @@ fn an_empty_inbox_answer_saves_nothing() {
     assert!(saves.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(a.storage_saved_at().is_some());
 }
-/// An extension (a guest, iOS's notification service) with very many Yos waiting takes in one answer of them a push,
-/// 25 at a time, each 25 saved before they are acknowledged: its memory does not grow with what waits. A save that
+/// An extension (a guest, iOS's notification service) with very many Yos waiting takes in one answer of them a call
+/// (and calls again while more wait), 25 at a time, each 25 saved before they are acknowledged: its memory does not grow with what waits. A save that
 /// fails on the way (or the process ended there) loses nothing: the app has each once.
 #[test]
 fn a_guest_takes_in_what_waits_in_small_saved_batches() {
@@ -2299,6 +2299,15 @@ fn a_guest_takes_in_what_waits_in_small_saved_batches() {
             usize::MAX => {
                 let messages = got.unwrap().iter().filter(|e| matches!(e, Event::Message { .. })).count();
                 assert_eq!(messages, 100);
+                // Called again while more wait: the rest, the newest last.
+                let mut rest = Vec::new();
+                while g.inbox_more() {
+                    rest.extend(g.sync(0).unwrap());
+                }
+                let messages = rest.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+                assert_eq!(messages, WAITING - 100);
+                let last = (WAITING - 1).to_string();
+                assert!(matches!(rest.last(), Some(Event::Message { content: Demo::Text(t), .. }) if *t == last));
             }
             _ => assert!(got.is_err()),
         }

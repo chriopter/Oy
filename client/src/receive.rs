@@ -98,8 +98,7 @@ impl<C: AppContent> Client<C> {
             self.prekeys_known_ms = requested_at;
         }
         let full = inbox.items.len() >= MAX_INBOX_FETCH;
-        // A guest takes in one answer a push, never page after page: the rest waits at the hub for the next push and
-        // the app (of very many waiting, a push may show older ones first).
+        // A guest takes in one answer a call, never page after page: it calls again for the rest (`inbox_more`).
         let guest = self.guest_events.is_some();
         let mut done = Vec::new();
         let mut stopped = None;
@@ -190,7 +189,10 @@ impl<C: AppContent> Client<C> {
         }
         match stopped {
             Some(error) => Err(error),
-            None => Ok((full && !guest, Vec::new())),
+            None => {
+                self.guest_more |= full && guest;
+                Ok((full && !guest, Vec::new()))
+            }
         }
     }
 
