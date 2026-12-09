@@ -385,6 +385,10 @@ def health() -> dict:
 # while that one is a member; a row neither of whose nodes is a member any more ("orphan") goes out by a short hash of
 # its id, and the admin counts it once. Reports are few: their rows go out as they are, the admin keeps each once.
 # Counts, hashes and times only, besides the reports (which the admin page shows anyway).
+# The two scans of stray.db (holding's row counts, stray's rows) go every SCAN_EVERY minutes, the rest each minute:
+# on a node of one vCPU whose stray.db is larger than its page cache, a scan a minute costs more than the rest.
+SCAN_EVERY = int(os.environ.get("OY_STATS_SCAN_EVERY", "10"))
+_scans = {"minute": None, "holding": None}
 QUEUE_BANDS = (3_600_000, 6 * 3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_000)  # the hub's queue-age-* bands
 STRAY_HOURS_KEPT = 30 * 24
 
@@ -528,10 +532,16 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
     out["health"] = health()
     out["system"] = system()
-    try:
-        out["holding"] = holding()
-    except (sqlite3.Error, OSError) as e:
-        out["errors"]["holding"] = str(e)[:200]
+    scan = _scans["minute"] is None or minute - _scans["minute"] >= SCAN_EVERY or not out.get("id")
+    if scan:
+        _scans["minute"] = minute
+        try:
+            _scans["holding"] = holding()
+        except (sqlite3.Error, OSError) as e:
+            _scans["holding"] = None
+            out["errors"]["holding"] = str(e)[:200]
+    if _scans["holding"] is not None:
+        out["holding"] = _scans["holding"]
     edge = probe_edge() if PROBE_URL else {"error": "no OY_PROBE_URL"}
     mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
     history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})
@@ -539,7 +549,7 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     body = json.dumps(out, separators=(",", ":")).encode()
     write(out_dir, "node.json", body)  # counts and milliseconds only
     stray_body = None
-    if out.get("id"):
+    if out.get("id") and scan:
         try:
             rows = stray(now, out["id"], list(members))
             if hours is not None:
