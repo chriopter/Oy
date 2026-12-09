@@ -1245,8 +1245,19 @@ if (document.body.classList.contains("login")) {
   // Bots: the selected environment's bot services (its [environment.services] units); the chip hidden without any.
   // OTHER_HUBS: the other environments' hubs on this server, listed in Status.
   let OTHER_HUBS = [];
+  // With the services' runner (admin.py service_units): the runner, then each service's instance on this node
+  // (users.py service_health), up or linking running, down not; a per-bot fallback unit left stopped is not listed.
   function drawBots(units, hubs) {
-    const parts = (units || []).map((u, i) => { service(`bot${i}`, u); return [u.label, svcInfo[`bot${i}`]]; });
+    const list = [...(units || [])], here = srvNow?.node_id, health = last?.[which]?.service_health;
+    if (list.some((u) => u.runner) && health) {
+      for (const s of health.services) {
+        const n = s.nodes.find((x) => x.node === here);
+        if (n) list.push({ label: s.name, state: n.state === "down" ? "inactive" : "active", sub: n.state === "linking" ? "linking" : n.state === "up" ? "running" : "dead" });
+      }
+    }
+    // A shorter list than before (a service gone): its old rows' down marks go too.
+    for (const id of Object.keys(svcDown)) if (/^bot\d+$/.test(id) && +id.slice(3) >= list.length) delete svcDown[id];
+    const parts = list.map((u, i) => { service(`bot${i}`, u); return [u.label, svcInfo[`bot${i}`]]; });
     $("t-bots").hidden = !parts.length;
     state("t-bots", !parts.length ? null : parts.some(([, p]) => p?.ok === false) ? "bad" : parts.every(([, p]) => p?.ok) ? "ok" : null);
     svcInfo.bots = { parts };

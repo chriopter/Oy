@@ -577,12 +577,12 @@ def net_bytes() -> tuple[int, int]:
 
 
 def unit(name: str) -> dict:
-    props = "ActiveState,SubState,ActiveEnterTimestamp,NRestarts,MemoryCurrent,CPUUsageNSec,TasksCurrent"
+    props = "LoadState,ActiveState,SubState,ActiveEnterTimestamp,NRestarts,MemoryCurrent,CPUUsageNSec,TasksCurrent"
     out = subprocess.run(["systemctl", "show", name, "--timestamp=unix", "-p", props],
                          capture_output=True, text=True, timeout=5).stdout
     d = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
     num = lambda k: int(d[k]) if d.get(k, "").isdigit() else None  # noqa: E731
-    return {"state": d.get("ActiveState"), "sub": d.get("SubState"), "since": int(d["ActiveEnterTimestamp"][1:]) if d.get("ActiveEnterTimestamp", "").startswith("@") else None,
+    return {"load": d.get("LoadState"), "state": d.get("ActiveState"), "sub": d.get("SubState"), "since": int(d["ActiveEnterTimestamp"][1:]) if d.get("ActiveEnterTimestamp", "").startswith("@") else None,
             "restarts": num("NRestarts"), "memory": num("MemoryCurrent"), "cpu_ns": num("CPUUsageNSec"),
             "tasks": num("TasksCurrent")}
 
@@ -1098,6 +1098,24 @@ def failed_unit_count() -> int:
     return int(result.stdout.strip())
 
 
+# The services' runner on this node (Oy's svc-host, `oy service-units`: one unit runs every service). Where it is
+# there, the environment's own per-bot units (yo-service@NAME, before the runner) are a fallback left stopped: not
+# shown, never a service down; the runner is, and each service's instance here (service_health, the page's side).
+SERVICES_RUNNER = os.environ.get("OY_SERVICES_RUNNER", "oy-svc-runner.service")
+LEGACY_SERVICE = re.compile(r"^yo-service@.+\.service$")
+
+
+def service_units(configured: list, runner: dict | None) -> list:
+    """The Status card's services: the runner (where it is loaded) and the configured units but the per-bot ones it
+    replaced; without a runner the configured units, as before."""
+    if runner and runner.get("load") == "loaded":
+        kept = [u for u in configured if not LEGACY_SERVICE.match(u.get("unit") or "")]
+        return [{"label": "Services runner", "runner": True, **runner}] + [
+            {"label": u.get("label") or u.get("unit"), **(section("service", lambda u=u: unit(u["unit"])) or {})} for u in kept]
+    return [{"label": u.get("label") or u.get("unit"), **(section("service", lambda u=u: unit(u["unit"])) or {})}
+            for u in configured if u.get("unit")]
+
+
 def stats_now(hub: str) -> dict:
     """This server's figures, and the selected environment's hub, mesh and nodes; every environment's hub unit (the
     Status card lists them) and the selected one's services (its bots' units)."""
@@ -1118,8 +1136,9 @@ def stats_now(hub: str) -> dict:
         "hub": section("hub", lambda: hub_unit(hub)),
         "hubs": {name: section("hub " + name, lambda name=name: hub_unit(name)) for name in envs.names() if name != hub},
         "tunnel": section("tunnel", lambda: tunnel(envs.setting("tunnel_unit", "cloudflared.service"))),
-        "services": [{"label": u.get("label") or u.get("unit"), **(section("service", lambda u=u: unit(u["unit"])) or {})}
-                     for u in services if u.get("unit")],
+        "services": service_units(services, section("runner", lambda: unit(SERVICES_RUNNER))),
+        # This node's id in the environment (its stats "local"): the services' instances here (service_health).
+        "node_id": next((n.get("id") for n in envs.get(hub).get("nodes", []) if n.get("stats") == "local"), None),
         "failed_units": section("failed_units", failed_unit_count),
         "mesh": section("mesh", lambda: mesh_with_probes(mesh(hub), every, int(time.time() * 1000))),
         "nodes": every,
