@@ -563,28 +563,21 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Groups the storage holds that this device does not know (a restored phone), fetched with `refresh_groups`.
-    fn apply_groups(&mut self) {
-        let entries: Vec<(String, String, bool)> = self
-            .state
-            .storage
-            .groups
-            .iter()
-            .filter(|(id, g)| g.accepted.value && !g.removed.value && !self.state.groups.contains_key(*id))
-            .filter_map(|(id, g)| {
-                let key: oyip::seal::control::GroupKey = oyip::unb64(&g.key).ok()?.try_into().ok()?;
-                // Its id is the key's: a damaged entry is passed over.
-                (crate::groups::group_id_of(&key) == *id)
-                    .then(|| (id.clone(), crate::state::hex(&key), g.accepted.value))
-            })
-            .collect();
-        for (id, key, accepted) in entries {
-            if self.state.groups.len() >= crate::groups::MAX_GROUPS {
-                self.note("a group of the storage past the most kept".into());
-                break;
-            }
-            self.state.groups.insert(id, crate::state::Group { key, accepted, ..Default::default() });
-        }
+    /// The master key (hex) of a group the storage holds as joined (spec 4.3). Such a group is fetched when used
+    /// (`want_group`, `group_named`), never all of them after a link.
+    pub(crate) fn stored_group_key(&self, id: &str) -> Option<String> {
+        let g = self.state.storage.groups.get(id).filter(|g| g.accepted.value && !g.removed.value)?;
+        let key: oyip::seal::control::GroupKey = oyip::unb64(&g.key).ok()?.try_into().ok()?;
+        // Its id is the key's: a damaged entry is passed over.
+        (crate::groups::group_id_of(&key) == id).then(|| crate::state::hex(&key))
+    }
+
+    /// The groups the storage holds as joined that this device has not fetched (a new or restored device): each is
+    /// fetched when a message names it, a Yo goes to it, or the app asks for it (`fetch_stored_group`).
+    pub fn stored_groups(&self) -> Vec<String> {
+        let fetched = |id: &String| self.state.groups.get(id).is_some_and(|g| g.revision > 0);
+        let ids = self.state.storage.groups.keys().filter(|id| !fetched(id));
+        ids.filter(|id| self.stored_group_key(id).is_some()).cloned().collect()
     }
 
     fn storage_changed(&mut self) -> Result<()> {
@@ -642,7 +635,6 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.apply_keys(users);
-        self.apply_groups();
         // "Requests from Strangers" as another device of this account set it: the hub is told again (3.3).
         if let Some(open) = self.state.storage.requests_open.value {
             if open != self.state.requests_open {

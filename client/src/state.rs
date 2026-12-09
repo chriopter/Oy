@@ -576,6 +576,10 @@ pub struct Group {
     /// Entries at the hub no member can open (hex of their bytes), to be removed (spec 3.4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<String>,
+    /// Known from the account's storage, not fetched here yet (`Client::want_group`): its members have the profile
+    /// key from the device that joined it, when this one took its key from there too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
 }
 
 /// When to attest the device next (spec 4.2).

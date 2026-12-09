@@ -2058,6 +2058,64 @@ fn a_new_device_sends_nothing_to_the_account_s_friends() {
     until(&mut friends[0], |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from the new one"));
 }
 
+/// What a client fetches of groups: the ids (base64url) of the groups it posts to.
+struct GroupFetches(Arc<dyn Transport>, std::sync::Mutex<Vec<String>>);
+
+impl Transport for GroupFetches {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if let Some(id) = path.strip_prefix(&format!("{}/", oyip::net::api::GROUPS)).filter(|_| method == "POST") {
+            self.1.lock().unwrap().push(id.to_owned());
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// A new device of an account in many groups fetches none of them when it links: each is fetched when it is used (a
+/// Yo to it comes, or one goes to it), joined as the storage has it, not a request. Before, the first maintenance
+/// fetched every group of the storage (a service in 182 groups made 182 requests before its first answer).
+#[test]
+fn a_new_device_fetches_a_group_only_when_it_is_used() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut a = register(transport.clone(), "GROUPIE", None, &zk);
+    let mut pal = register(transport.clone(), "GROUPPAL", None, &zk);
+    a.maintenance().unwrap();
+    let groups: Vec<String> =
+        (0..6).map(|i| a.create_group(&format!("G{i}"), &[pal.user_id().to_owned()]).unwrap().0).collect();
+    a.write_storage().unwrap();
+    for _ in 0..3 {
+        pal.sync(0).unwrap();
+        pal.acknowledge_only(|_| true);
+    }
+    pal.accept_group(&groups[2]).unwrap();
+    let b64 = |id: &str| {
+        oyip::b64(
+            &(0..id.len()).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()).collect::<Vec<u8>>(),
+        )
+    };
+    // The second device, its group fetches counted.
+    let fetches = Arc::new(GroupFetches(http(&url, "duo"), Default::default()));
+    let mut b = register(fetches.clone(), "GROUPIE", Some(a.account_secret()), &zk);
+    b.sync(0).unwrap();
+    b.maintenance().unwrap();
+    b.sync(0).unwrap();
+    assert_eq!(fetches.1.lock().unwrap().len(), 0, "no group fetched at the link");
+    assert_eq!(b.stored_groups().len(), 6, "the storage has them");
+    assert!(b.groups().is_empty());
+    // A Yo to one: that one is fetched, and shown as a joined group's.
+    pal.send_group(&groups[2], Demo::Text("to the group".into())).unwrap();
+    let events =
+        until(&mut b, |e| matches!(e, Event::GroupMessage { content: Demo::Text(t), .. } if t == "to the group"));
+    assert!(events.iter().any(|e| matches!(e, Event::GroupMessage { group, .. } if *group == groups[2])));
+    assert!(b.groups().iter().any(|g| g.id == groups[2] && g.accepted && g.name == "G2"));
+    // A Yo from this device to another: fetched then.
+    b.send_group(&groups[4], Demo::Text("from the new one".into())).unwrap();
+    let fetched: std::collections::BTreeSet<String> = fetches.1.lock().unwrap().iter().cloned().collect();
+    assert_eq!(fetched, [b64(&groups[2]), b64(&groups[4])].into_iter().collect(), "only the groups used");
+    until(&mut pal, |e| matches!(e, Event::GroupMessage { content: Demo::Text(t), .. } if t == "from the new one"));
+    assert_eq!(b.stored_groups().len(), 4);
+}
 /// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
 /// many it answers. A person's account befriends whom it writes to, as before.
 #[test]

@@ -281,7 +281,7 @@ impl<C: AppContent> Client<C> {
 
     /// Opens the sessions a group's photo or video needs and says for how many fetches to upload it.
     pub fn open_group(&mut self, id: &str) -> Result<(u32, Vec<Event<C>>)> {
-        let result = self.group(id).and_then(|g| {
+        let result = self.want_group(id).and_then(|()| self.group(id)).and_then(|g| {
             self.not_empty(&g)?;
             self.reach_all(&g.members)?;
             Ok(self.group_media_fetches(id).unwrap_or(1))
@@ -312,6 +312,7 @@ impl<C: AppContent> Client<C> {
         if !shown(&content) {
             return Err(Error::Protocol("not content for a group"));
         }
+        self.want_group(id)?;
         let mut group = self.group(id)?;
         // Endorsements for the members, fresh: who has no profile key of theirs here still gets it sealed.
         if group.endorsed_until < self.now_s() + ENDORSED_MARGIN_S {
@@ -532,12 +533,14 @@ impl<C: AppContent> Client<C> {
             unreadable: if left { Vec::new() } else { unreadable },
             endorsed_until: if left { 0 } else { endorsed_until },
             endorsements: if left { Default::default() } else { endorsements },
+            restored: false,
         };
         self.state.groups.insert(id.to_owned(), group);
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
         self.store_group(id);
-        // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 3.3).
-        if joined {
+        // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 3.3). Not for
+        // one from the storage when the key came from there too: the device that joined it gave it them.
+        if joined && !(old.restored && self.state.profile_key_taken) {
             self.profile_key_due(&members);
         }
         // A group request with requests off is not shown (`groups`): nothing to tell the app of either.
@@ -588,6 +591,31 @@ impl<C: AppContent> Client<C> {
             }
             _ => Err(refused(&response)),
         }
+    }
+
+    /// A group used here (a Yo to it, a change, the app opening it) that only the account's storage knows: taken in as
+    /// joined and fetched now. A new device fetches no group before it is used: an account in many groups links in
+    /// one step (spec 4.3).
+    pub(crate) fn want_group(&mut self, id: &str) -> Result<()> {
+        if !self.state.groups.contains_key(id) {
+            let Some(key) = self.stored_group_key(id) else { return Ok(()) };
+            if self.state.groups.len() >= MAX_GROUPS {
+                self.note("a group of the storage past the most kept".into());
+                return Ok(());
+            }
+            let group = Group { key, accepted: true, restored: true, ..Default::default() };
+            self.state.groups.insert(id.to_owned(), group);
+        }
+        match self.state.groups.get(id) {
+            Some(group) if group.revision == 0 => self.fetch_group(id),
+            _ => Ok(()),
+        }
+    }
+
+    /// Fetches a group the storage holds (`stored_groups`) now, for the app to show it.
+    pub fn fetch_stored_group(&mut self, id: &str) -> Result<Vec<Event<C>>> {
+        let result = self.want_group(id);
+        self.finish(result)
     }
 
     /// This account is not in the group (any more).
@@ -718,8 +746,16 @@ impl<C: AppContent> Client<C> {
                 self.note("a group past the most kept".into());
                 return None;
             }
+            // One the account's storage has as joined (a new device): joined here too, not a request.
             None => {
-                let group = Group { key: hex(&tag.key), named: tag.revision, ..Default::default() };
+                let restored = self.stored_group_key(&id).is_some_and(|key| key == hex(&tag.key));
+                let group = Group {
+                    key: hex(&tag.key),
+                    named: tag.revision,
+                    accepted: restored,
+                    restored,
+                    ..Default::default()
+                };
                 self.state.groups.insert(id.clone(), group);
             }
         }
@@ -759,6 +795,7 @@ impl<C: AppContent> Client<C> {
     fn change(&mut self, id: &str, intent: Intent) -> Result<()> {
         let zk = self.zk()?;
         let me = self.state.user_id.clone();
+        self.want_group(id)?;
         if self.state.groups.get(id).is_some_and(|g| g.named > g.revision) {
             self.fetch_group(id)?;
         }
