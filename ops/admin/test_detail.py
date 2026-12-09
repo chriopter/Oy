@@ -73,6 +73,11 @@ class SplitTests(unittest.TestCase):
         self.assertIsInstance(anna["device_list"], list)
         self.assertEqual(anna["push"], "token")
 
+    def test_people_of_an_environment_not_collected_yet_pending_not_an_error(self):
+        os.remove(os.path.join(self.dir, "detail-live.db"))
+        self.assertEqual(self.admin.people("live"), {"pending": True, "total": 0, "offset": 0, "page": self.admin.PEOPLE_PAGE,
+                                                     "users": [], "at": 0})
+
     def test_a_tables_rows_when_it_is_opened(self):
         t = self.admin.table_rows("live", "account")
         self.assertEqual(t["count"], 252)

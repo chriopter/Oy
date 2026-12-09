@@ -114,6 +114,11 @@ class BrowserTests(unittest.TestCase):
         s = out["res"]["Support"]
         self.assertIn(s["status"], (200, 204), "the support message's tick went")
         self.assertEqual(s["after"], s["before"] + 1)
+        p503, pending = out["res"]["People503"], out["res"]["Peoplepending"]
+        self.assertGreaterEqual(p503["asked"], 1, "the users asked for")
+        self.assertLessEqual(p503["asked"], 3, "a 503 is not asked again at once")
+        self.assertEqual(pending["text"], "Loading…")
+        self.assertTrue(p503["recovered"] and pending["recovered"], "asked again with the next publish: the users come")
         ops = out["res"]["RingOps"]
         self.assertEqual(ops["n"], "2", "the demo's two ops failures, every cause done")
         self.assertIn("bad", ops["cls"], "a failed backup or restore test: red")

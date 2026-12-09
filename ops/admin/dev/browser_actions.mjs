@@ -98,7 +98,21 @@ for (const name of engines.split(",")) {
   await page.locator("#c-svc").click().catch(() => {});
   await page.waitForTimeout(600);
   res.Status = await page.evaluate(() => ({ cls: [...document.getElementById("c-svc").classList], tip: [...document.querySelectorAll(".ctip")].find((t) => !t.hidden)?.innerText || "" }));
-  out[name] = { errors, res };
+  // The users not collected yet: a 503 is asked again only with the next publish, not at once (9 Dec: 141 in 17 s);
+  // "pending" shows "Loading…" in the table.
+  for (const [kind, reply] of [["503", { status: 503, body: "Not collected yet" }],
+    ["pending", { status: 200, contentType: "application/json", body: JSON.stringify({ pending: true, total: 0, offset: 0, page: 100, users: [], at: 0 }) }]]) {
+    let asked = 0;
+    await page.route("**/people.json*", (r) => { asked++; return r.fulfill(reply); });
+    await load();
+    await page.waitForTimeout(4000);
+    res["People" + kind] = { asked, text: await page.evaluate(() => document.getElementById("all-users-body")?.innerText.trim()) };
+    await page.unroute("**/people.json*");
+    // Collected now: with the collector's next publish (the demo's every 30 s) the users come, without a reload.
+    res["People" + kind].recovered = await page.waitForFunction(() => document.querySelectorAll("#all-users-body tr td:not(.empty)").length > 0,
+      null, { timeout: 45000 }).then(() => true, () => false);
+  }
+  out[name] = { errors: errors.filter((e) => !/status of 503/.test(e)), res };
   await browser.close();
   // Yos/min at a minute's start: 120 Yos the minute before, none yet in this one (the stream held back): not 0.
   {

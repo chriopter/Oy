@@ -2472,7 +2472,7 @@ if (document.body.classList.contains("login")) {
   // The users, a page at a time from the admin's backend (/people.json: sorted and searched there, 100 a page), asked
   // only while the Users view is open; again when the collector has published since (its time, last.at).
   let allSort = { key: "created", dir: -1 };  // newest sign-ups first
-  const people = { hub: null, offset: 0, q: "", only: "", data: null, key: "", busy: false };
+  const people = { hub: null, offset: 0, q: "", only: "", data: null, key: "", busy: false, failed: "" };
   const peopleKey = () => JSON.stringify([which, people.offset, allSort, people.q, people.only, last?.at]);
   const loadPeople = async () => {
     const key = peopleKey();
@@ -2482,8 +2482,11 @@ if (document.body.classList.contains("login")) {
       const q = new URLSearchParams({ hub: which, offset: people.offset, sort: allSort.key, dir: allSort.dir > 0 ? "asc" : "desc", q: people.q, only: people.only });
       const r = await fetch("/people.json?" + q, { cache: "no-cache" });
       if (r.ok) { people.data = await r.json(); people.key = key; people.hub = which; }
-    } finally { people.busy = false; }
-    if (people.key !== peopleKey()) return loadPeople();
+      else people.failed = key;
+    } catch { people.failed = key; } finally { people.busy = false; }
+    // Asked again only for a key not tried yet: a failed one waits for the collector's next publish (its time is in the
+    // key). 9 Dec: a 503 asked again at once, 141 times in 17 s.
+    if (people.key !== peopleKey() && people.failed !== peopleKey()) return loadPeople();
     part(() => drawAllUsers(last?.[which]));
   };
   for (const th of document.querySelectorAll("#all-users-table th[data-sort]")) {
@@ -2543,7 +2546,7 @@ if (document.body.classList.contains("login")) {
       th.classList.toggle("sorted", th.dataset.sort === allSort.key);
       th.dataset.dir = th.dataset.sort === allSort.key ? (allSort.dir > 0 ? "▲" : "▼") : "";
     }
-    if (people.key !== peopleKey()) loadPeople();
+    if (people.key !== peopleKey() && people.failed !== peopleKey()) loadPeople();
     drawStaleChip(h);
     const d = people.hub === which ? people.data : null;
     const list = d?.users || [];
@@ -2617,7 +2620,7 @@ if (document.body.classList.contains("login")) {
       cell(tr, rel(u.created), "group", date(u.created));
       cell(tr, seenDay(u.last_seen), null, u.last_seen ? `${new Date(u.last_seen).toLocaleDateString(undefined, { timeZone: "UTC" })} (UTC day)` : "never seen");
     }
-    if (!list.length) cell(body.insertRow(), !d ? "Loading…" : people.q ? "Nobody by that name." : people.only ? "No stale accounts." : h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
+    if (!list.length) cell(body.insertRow(), !d || d.pending ? "Loading…" : people.q ? "Nobody by that name." : people.only ? "No stale accounts." : h && !h.error ? "No users yet." : (h?.error || "No data"), "empty").colSpan = 11;
   };
 
   // ---- reports: handled is kept by the admin page (done.json); ticked in a user's details

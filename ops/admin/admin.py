@@ -293,7 +293,11 @@ def detail_db(hub: str):
 
 def people(hub: str, offset: int = 0, sort: str = "created", desc: bool = True, q: str = "", only: str = "") -> dict:
     """A page of the environment's users (PEOPLE_PAGE), sorted and searched here: by name (or id) containing `q`;
-    `only` "stale": the stale ones alone (users.py is_stale; none in a detail database from before)."""
+    `only` "stale": the stale ones alone (users.py is_stale; none in a detail database from before).
+    Not collected yet (after a reboot /run is empty, and another environment is collected only once the page shows
+    it): "pending", no users; the page says "Loading…" and asks again with the collector's next publish."""
+    if not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(USERS_FILE)), f"detail-{hub}.db")):
+        return {"pending": True, "total": 0, "offset": 0, "page": PEOPLE_PAGE, "users": [], "at": 0}
     db, at = detail_db(hub)
     try:
         cols = [r[1] for r in db.execute("PRAGMA table_info(users)")]
