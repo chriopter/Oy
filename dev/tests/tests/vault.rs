@@ -2178,20 +2178,33 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     assert!(ids[..2].iter().all(|id| contacts.get(*id).is_some_and(|c| c.blocked)), "the blocks reach the new device");
     assert!(contacts.get(ids[2]).is_none_or(|c| !c.blocked), "the unblock too");
 
-    // A device of the account not stateless adds a friend: the stateless one takes the storage in without a write
-    // back (no loop), keeps no contact of it, and drops it from the storage at its next start (the other device keeps
-    // its own list: a service runs stateless on every device).
-    b.set_friend(&format!("{:032x}", 0xfeed_u64), None, None).unwrap();
+    // A device of the account not stateless adds friends. The stateless one, started (`set_stateless` above), drops
+    // the first list it takes in from the hub once; later ones it takes in without a write back (no loop) and makes no
+    // contact of them; it drops them at its next start. The other device keeps its own list (a service runs
+    // stateless on every device).
+    let take_in = |a: &mut Client, user: &str| {
+        let version = a.saved().state.storage_version;
+        for _ in 0..5 {
+            a.sync(1).unwrap();
+            a.acknowledge_only(|_| true);
+            if a.saved().state.storage_version > version {
+                break;
+            }
+        }
+        a.saved().state.storage.friends.contains_key(user)
+    };
+    let (first, second) = (format!("{:032x}", 0xfeed_u64), format!("{:032x}", 0xbeef_u64));
+    b.set_friend(&first, None, None).unwrap();
     b.write_storage().unwrap();
-    a.sync(0).unwrap();
-    assert!(!a.saved().state.storage_dirty, "taken in, nothing to write back");
-    assert!(!a.saved().state.contacts.contains_key(&format!("{:032x}", 0xfeed_u64)));
+    assert!(!take_in(&mut a, &first), "the first list after a start: dropped");
+    b.set_friend(&second, None, None).unwrap();
+    b.write_storage().unwrap();
+    assert!(take_in(&mut a, &second), "a later one: taken in as it is");
+    assert!(!a.saved().state.storage_dirty, "nothing to write back");
+    assert!(!a.saved().state.contacts.contains_key(&second), "no contact of it");
     a.set_stateless().unwrap();
     a.write_storage().unwrap();
-    assert!(
-        !a.saved().state.storage.friends.contains_key(&format!("{:032x}", 0xfeed_u64)),
-        "dropped at the next start"
-    );
+    assert!(!a.saved().state.storage.friends.contains_key(&second), "dropped at the next start");
 }
 
 /// A stateless account keeps its sessions (spec 4.3: it drops lists, never sessions): a person and a stateless bot
@@ -2210,7 +2223,10 @@ fn a_stateless_account_keeps_its_sessions_and_spends_no_prekeys() {
         c.sync(0).unwrap();
     }
     let left = |c: &Client| c.saved().state.prekeys.left;
+    // Prekeys made: a refill would hide a spend in `left`, so none may come.
+    let made = |c: &Client| c.saved().state.prekeys.next_id;
     let (person_before, bot_before) = (left(&person), left(&bot));
+    let (person_made, bot_made) = (made(&person), made(&bot));
     assert!(person_before > 10 && bot_before > 10);
     let bot_id = bot.user_id().to_owned();
     let person_id = person.user_id().to_owned();
@@ -2225,11 +2241,22 @@ fn a_stateless_account_keeps_its_sessions_and_spends_no_prekeys() {
         }
     };
     exchange(&mut bot, &mut person, 50, "first");
-    // The bot restarts from what it saved.
+    let spent = |before: u32, c: &Client| before.saturating_sub(left(c));
+    for c in [&mut bot, &mut person] {
+        c.sync(0).unwrap();
+    }
+    // One session each way: the person's first Yo took one of the bot's; the bot answered on it.
+    assert!(spent(person_before, &person) == 0 && spent(bot_before, &bot) <= 1, "after 50 each way");
+    // The bot restarts from what it saved and is set stateless again (svc-host does at every start: the drop).
     let saved = bot.saved();
     let mut bot = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
     assert!(bot.is_stateless());
+    bot.set_stateless().unwrap();
     exchange(&mut bot, &mut person, 10, "restarted");
+    for c in [&mut bot, &mut person] {
+        c.sync(0).unwrap();
+    }
+    assert!(spent(person_before, &person) == 0 && spent(bot_before, &bot) <= 1, "after the restart");
     // A second device of the bot links (stateless too) and answers.
     let mut second = register(transport.clone(), "SESSIONBOT", Some(bot.account_secret()), &zk);
     second.set_stateless().unwrap();
@@ -2244,11 +2271,10 @@ fn a_stateless_account_keeps_its_sessions_and_spends_no_prekeys() {
     }
     // At most one per device that starts a session with it: the person's from the two bot devices; each bot device's
     // from the person and from its sibling (the sync of what it sends).
-    let spent = |before: u32, c: &Client| before.saturating_sub(left(c));
+    assert!(made(&person) == person_made && made(&bot) == bot_made, "no refill");
     assert!(spent(person_before, &person) <= 2, "the person's prekeys: {} spent", spent(person_before, &person));
     assert!(spent(bot_before, &bot) <= 2, "the bot's prekeys: {} spent", spent(bot_before, &bot));
     assert!(spent(second_before, &second) <= 2, "the second bot device's: {} spent", spent(second_before, &second));
-    assert!(left(&person) <= person_before && left(&bot) <= bot_before, "no refill hid a spend");
     assert!(bot.sessions_with(&person_id).iter().all(|s| s.usable && !s.retrying));
     assert!(person.sessions_with(&bot_id).iter().all(|s| s.usable && !s.retrying));
     assert_eq!(person.sessions_with(&bot_id).len(), 2, "one session per bot device");

@@ -288,6 +288,10 @@ impl<C: AppContent> Client<C> {
             if user == self.state.user_id {
                 continue;
             }
+            // Stateless: a key in the storage (a sibling not stateless wrote it) makes no contact here.
+            if self.state.stateless && !self.state.contacts.contains_key(&user) {
+                continue;
+            }
             let contact = self.state.contacts.entry(user.clone()).or_default();
             if contact.profile_key.is_none() {
                 self.adopt_key(&user, key);
@@ -598,6 +602,8 @@ impl<C: AppContent> Client<C> {
                     self.state.storage_version = next.version;
                     self.state.storage.version = next.version;
                     self.state.storage_dirty = false;
+                    // The drop is on the hub now: a sibling's list taken in later stays (`purge_stateless`).
+                    self.state.stateless_purge_due = false;
                     self.state.storage_saved_at = crate::wall_ms();
                     // Under this key now: the ones of before open nothing more.
                     self.state.legacy_storage_key = None;
@@ -749,6 +755,49 @@ mod owed {
             c.apply_storage();
             let due = c.state.contacts.get(&"ab".repeat(16)).is_some_and(|c| c.key_due);
             assert_eq!(due, owed, "own {own:?} taken {taken} stored {stored}");
+        }
+    }
+}
+
+/// A stateless device makes no contact of what a sibling not stateless keeps in the storage: its friends, their keys.
+#[cfg(test)]
+mod stateless {
+    use super::*;
+    use crate::demo::Demo;
+
+    struct Offline;
+    impl crate::Transport for Offline {
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> std::result::Result<crate::Response, String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn a_stateless_device_makes_no_contact_of_the_storage() {
+        for stateless in [true, false] {
+            let mut c = Client::<Demo>::registering(
+                std::sync::Arc::new(Offline),
+                "BOT",
+                None,
+                None,
+                None,
+                crate::Push::none(),
+                None,
+            )
+            .unwrap();
+            c.state.stateless = stateless;
+            let (friend, keyed) = ("ab".repeat(16), "cd".repeat(16));
+            c.state.storage.friends.insert(friend.clone(), Friend::default());
+            c.state.storage.keys.entry(keyed.clone()).or_default().set(Some(oyip::b64(&[7; 32])), 1);
+            c.apply_storage();
+            assert_eq!(c.state.contacts.contains_key(&friend), !stateless, "a friend, stateless {stateless}");
+            assert_eq!(c.state.contacts.contains_key(&keyed), !stateless, "a key, stateless {stateless}");
         }
     }
 }
