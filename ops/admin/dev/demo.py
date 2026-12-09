@@ -485,7 +485,7 @@ class FakeHubs:
                 user = bytes.fromhex(parts[1])
                 return {"messages": [{"id": i, "from_team": bool(t), "text": x, "created_at": c, "read_at": r, "done_at": d}
                                      for i, t, x, c, r, d in db.execute("SELECT id,from_team,text,created_at,read_at,done_at FROM "
-                                     "support_messages WHERE install=? ORDER BY created_at,id", (user,))]}
+                                     "support WHERE install=? ORDER BY created_at,id", (user,))]}
             if parts[0] == "messages" and len(parts) == 2:  # a reply
                 user = bytes.fromhex(parts[1])
                 if not db.execute("SELECT 1 FROM support WHERE install=?", (user,)).fetchone():

@@ -77,8 +77,38 @@ class BrowserTests(unittest.TestCase):
                 self.assertEqual(s["order"][:4], ["t-yc", "t-uc", "t-mesh", "grp-vr"])
                 self.assertTrue(s["services"], "the Services row in the Problems card")
 
+    def actions(self, engine):
+        run = subprocess.run(["node", str(HERE / "dev" / "browser_actions.mjs"), f"http://127.0.0.1:{self.port}/", engine],
+                             capture_output=True, text=True, timeout=600)
+        if run.returncode and not REQUIRED:
+            self.skipTest(f"playwright not here: {run.stderr.strip().splitlines()[-1:]}")
+        self.assertEqual(run.returncode, 0, run.stderr[-2000:])
+        out = json.loads(run.stdout)[engine]
+        if "launch" in out:
+            if REQUIRED:
+                self.fail(f"{engine} did not start: {out['launch']}")
+            self.skipTest(f"{engine} cannot start here: {out['launch'][:200]}")
+        self.assertEqual(out["errors"], [])
+        for nav in ("Reports", "Problems"):
+            with self.subTest(engine=engine, view=nav):
+                r = out["res"][nav]
+                self.assertGreater(r["before"]["open"], 0, "something open to mark")
+                self.assertIn(r["status"], (200, 204), "the request went")
+                for k in ("after", "reloaded"):
+                    self.assertEqual(r[k]["open"], r["before"]["open"] - 1, k)
+                    self.assertEqual(r[k]["done"], r["before"]["done"] + 1, k)
+        s = out["res"]["Support"]
+        self.assertIn(s["status"], (200, 204), "the support message's tick went")
+        self.assertEqual(s["after"], s["before"] + 1)
+
     def test_webkit(self):
         self.check("webkit")
+
+    def test_webkit_actions(self):
+        self.actions("webkit")
+
+    def test_chromium_actions(self):
+        self.actions("chromium")
 
     def test_chromium(self):
         self.check("chromium")

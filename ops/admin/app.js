@@ -2954,7 +2954,8 @@ if (document.body.classList.contains("login")) {
       button.type = "button";
       button.addEventListener("click", async () => {
         button.disabled = true;
-        try { for (const r of g.rows.filter((r) => lastDone.has(reportKey(r)) === g.open)) await reportDone(r, g.open); }
+        // The rows still to change: open ones to mark handled, handled ones to reopen (8 Dec: it took the opposite, sent nothing).
+        try { for (const r of g.rows.filter((r) => lastDone.has(reportKey(r)) !== g.open)) await reportDone(r, g.open); }
         catch (error) { item.append(el("span", "error", error.message)); }
         finally { await refresh((last?.at || 0) + 1); button.disabled = false; }
       });
