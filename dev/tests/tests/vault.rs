@@ -2279,3 +2279,120 @@ fn a_stateless_account_keeps_its_sessions_and_spends_no_prekeys() {
     assert!(person.sessions_with(&bot_id).iter().all(|s| s.usable && !s.retrying));
     assert_eq!(person.sessions_with(&bot_id).len(), 2, "one session per bot device");
 }
+
+/// A user id for the `i`-th made-up friend.
+fn made_up(i: u64) -> String {
+    format!("{:032x}", (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c_c060_5ced_c835))
+}
+
+/// An account of `n` friends, every `blocks`-th of them blocked (`n / step` blocks), written by a device the way a
+/// device of before the pages saved them (all in its state, none at the hub yet): what a second device reads.
+fn many_friends(n: u64, step: u64) -> (Client, Client) {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let a = register(transport.clone(), "MANYFRIENDS", None, &zk);
+    let mut saved = a.saved();
+    for i in 0..n {
+        let at = i + 1;
+        let friend = oyip::seal::storage::Friend {
+            name: oyip::seal::storage::Field { value: Some(format!("Friend number {i}")), at },
+            removed: oyip::seal::storage::Field { value: false, at },
+            blocked: oyip::seal::storage::Field { value: i.is_multiple_of(step), at },
+            ..Default::default()
+        };
+        saved.state.storage.friends.insert(made_up(i), friend);
+    }
+    saved.state.storage_dirty = true;
+    saved.state.storage_paged = false;
+    let mut a = Client::restore(transport.clone(), &saved).unwrap();
+    a.write_storage().unwrap();
+    assert!(a.storage_saved_at().is_some(), "all of it written");
+    let mut b = register(transport.clone(), "MANYFRIENDS", Some(a.account_secret()), &zk);
+    b.sync(0).unwrap();
+    (a, b)
+}
+
+fn assert_whole(b: &Client, n: usize, blocks: usize) {
+    let friends = b.friends();
+    assert_eq!(friends.len(), n, "every friend on the new device");
+    assert_eq!(friends.iter().filter(|f| f.blocked).count(), blocks, "and every block");
+    assert!(friends.iter().all(|f| f.name.as_deref().is_some_and(|n| n.starts_with("Friend number"))), "and names");
+    let contacts = &b.saved().state.contacts;
+    let blocked = friends.iter().filter(|f| f.blocked).all(|f| contacts.get(&f.user).is_some_and(|c| c.blocked));
+    assert!(blocked, "the blocks hold there");
+}
+
+/// 2,000 friends, 10 blocked: past the 60 KiB record (about 850 friends), each reaches a second device.
+#[test]
+fn two_thousand_friends_and_their_blocks_reach_a_second_device() {
+    let (_, b) = many_friends(2000, 200);
+    assert_whole(&b, 2000, 10);
+}
+
+/// 6,000 friends, 60 blocked.
+#[test]
+fn six_thousand_friends_and_their_blocks_reach_a_second_device() {
+    let (_, b) = many_friends(6000, 100);
+    assert_whole(&b, 6000, 60);
+}
+
+/// 10,000 friends; then one change writes one page and the record, not all of them.
+#[test]
+fn ten_thousand_friends_reach_a_second_device_and_a_change_writes_one_page() {
+    let (mut a, mut b) = many_friends(10_000, 1000);
+    assert_whole(&b, 10_000, 10);
+    let pages = a.saved().state.storage_pages.clone();
+    a.set_friend(&made_up(17), Some("Renamed".into()), None).unwrap();
+    a.write_storage().unwrap();
+    let after = a.saved().state.storage_pages.clone();
+    let changed = pages.iter().filter(|(page, v)| after.get(page) != Some(v)).count();
+    assert_eq!(changed, 1, "one page written");
+    b.sync(0).unwrap();
+    let renamed = b.friends().into_iter().find(|f| f.user == made_up(17)).unwrap();
+    assert_eq!(renamed.name.as_deref(), Some("Renamed"));
+}
+
+/// A device of before the pages reads only the record: it still opens, it still holds what it held, and what such a
+/// device adds there reaches a device with pages, which loses nothing of its own.
+#[test]
+fn a_reader_of_the_record_alone_is_not_broken() {
+    let (mut a, mut b) = many_friends(3000, 100);
+    let secret = a.account_secret();
+    let id = a.user_id();
+    let user: Vec<u8> = (0..id.len()).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()).collect();
+    let response = a.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
+    assert_eq!(response.status, 200);
+    let stored: oyip::net::api::Storage = oyip::decode(&response.body).unwrap();
+    assert!(stored.data.as_slice().len() <= oyip::net::limits::MAX_STORAGE_LEN);
+    let mut old = oy_client::storage::open(&secret, &user, stored.data.as_slice()).unwrap();
+    // 48 KiB of named friends: some 450 (a device of before held what fit its 60 KiB).
+    assert!(old.friends.len() > 400, "the record holds friends as before: {}", old.friends.len());
+    let blocks = old.friends.values().filter(|f| f.blocked.value).count();
+    assert_eq!(blocks, 30, "every block in the record");
+    // The old device adds a friend and writes the record only (as its code does: merged, version + 1).
+    old.friends.insert(
+        made_up(99_999),
+        oyip::seal::storage::Friend {
+            removed: oyip::seal::storage::Field { value: false, at: 5 },
+            ..Default::default()
+        },
+    );
+    old.version = stored.version + 1;
+    let data = oy_client::storage::seal(&secret, &user, &old).unwrap();
+    let body = oyip::encode(&oyip::net::api::Storage { version: stored.version, data: data.into() });
+    assert_eq!(a.signed_for_tests("PUT", oyip::net::api::STORAGE, &body).unwrap().status, 204);
+    b.read_storage_for_tests().unwrap();
+    assert_whole_with(&b, 3001);
+    // The device with pages writes again: the old device's record keeps what it had, and its friend.
+    b.set_friend(&made_up(5), Some("Changed".into()), None).unwrap();
+    b.write_storage().unwrap();
+    let response = b.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
+    let stored: oyip::net::api::Storage = oyip::decode(&response.body).unwrap();
+    let again = oy_client::storage::open(&secret, &user, stored.data.as_slice()).unwrap();
+    assert!(old.friends.keys().all(|u| again.friends.contains_key(u)), "nothing the old reader had is gone");
+}
+
+fn assert_whole_with(b: &Client, n: usize) {
+    assert_eq!(b.friends().len(), n);
+}

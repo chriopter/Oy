@@ -88,6 +88,7 @@ pub fn idempotent(method: &str, path: &str) -> bool {
                 .contains(&path)
                 || one(under("/v1/username"))
                 || one(under(api::BLOBS))
+                || one(under(api::STORAGE_PAGES))
                 || under(api::LINK).and_then(|r| r.strip_suffix("/key")).is_some_and(|id| one(Some(id)))
         }
         _ => false,
@@ -473,6 +474,8 @@ mod tests {
             ("POST", "/v1/inbox/abc", false),
             ("POST", "/v1/register", false),
             ("PUT", "/v1/storage", false),
+            ("GET", "/v1/storage/pages/0", true),
+            ("PUT", "/v1/storage/pages", false),
             ("POST", "/v1/groups/abc", false),
             ("PUT", "/v1/blobs/abc", false),
             ("DELETE", "/v1/blobs/abc", false),

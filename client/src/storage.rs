@@ -11,6 +11,7 @@ use oyip::net::api::{self, status};
 use oyip::seal::storage::{self, decode_key};
 pub use oyip::seal::storage::{hkdf, key, open_padded, Field, Friend, GroupEntry, Storage, MAX_FRIEND_NAME};
 use oyip::{decode, encode};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Pads `plain` like an envelope (spec 4.1) and seals it (nonce || ChaCha20-Poly1305 || tag) to a size class of
 /// `SEALED_SIZES`: the storage and a backup's sealed part (spec 4.3, 2.4). `Protocol("too large")` past the largest.
@@ -44,9 +45,204 @@ pub struct FriendInfo {
 /// How often a write that lost to another writer is merged and tried again.
 const WRITE_TRIES: usize = 4;
 
+/// The record's JSON takes users it does not hold yet only up to this many bytes (spec 4.3): a device of before the
+/// pages, which writes only the record (60 KiB at most), still has room for what it adds.
+const RECORD_ROOM: usize = 48 * 1024;
+/// One write of pages carries this many bytes of them at most (its request `MAX_BODY`, with room for the rest).
+const PAGES_BODY: usize = oyip::net::limits::MAX_BODY - 4 * 1024;
+
+/// What the storage keeps in memory beside the state, never saved: made again when needed (after a start, a state
+/// read again).
+#[derive(Default)]
+pub(crate) struct Cache {
+    /// The users on each page (with a friend entry or a profile key), made at the first page written.
+    pages: Option<BTreeMap<u16, BTreeSet<String>>>,
+    /// The users whose friend entry, and whose profile key, the hub's record holds: as last read or written there.
+    record: Option<(BTreeSet<String>, BTreeSet<String>)>,
+    /// The hub takes no pages (one of before them, a rolling update): they wait.
+    no_pages: bool,
+    /// The vault was asked for once in this read, for a version that did not open (`open_storage`).
+    vault_synced: bool,
+}
+
+/// Where a version of the friends and profile keys came from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum From {
+    Record,
+    Page(u16),
+}
+
+/// The storage without its friends and profile keys (`Storage::merge` of it merges the rest).
+fn without_lists(storage: &Storage) -> Storage {
+    let Storage {
+        version,
+        friends: _,
+        icon,
+        left_handed,
+        requests_open,
+        profile_key,
+        profile_key_gen,
+        keys: _,
+        groups,
+        extra,
+    } = storage;
+    Storage {
+        version: *version,
+        friends: BTreeMap::new(),
+        icon: icon.clone(),
+        left_handed: left_handed.clone(),
+        requests_open: requests_open.clone(),
+        profile_key: profile_key.clone(),
+        profile_key_gen: profile_key_gen.clone(),
+        keys: BTreeMap::new(),
+        groups: groups.clone(),
+        extra: extra.clone(),
+    }
+}
+
+/// Whether two versions hold the same besides the friends, the profile keys and the version.
+fn same_besides_lists(a: &Storage, b: &Storage) -> bool {
+    let Storage {
+        version: _,
+        friends: _,
+        icon,
+        left_handed,
+        requests_open,
+        profile_key,
+        profile_key_gen,
+        keys: _,
+        groups,
+        extra,
+    } = a;
+    *icon == b.icon
+        && *left_handed == b.left_handed
+        && *requests_open == b.requests_open
+        && *profile_key == b.profile_key
+        && *profile_key_gen == b.profile_key_gen
+        && *groups == b.groups
+        && *extra == b.extra
+}
+
 impl<C: AppContent> Client<C> {
     fn user_id_bytes(&self) -> Vec<u8> {
         crate::state::unhex(&self.state.user_id).unwrap_or_default()
+    }
+
+    /// The page a user's friend entry and profile key are kept on (spec 4.3).
+    fn page_of(&self, user: &str) -> u16 {
+        storage::page_of(&storage::page_key(&self.state.account_secret), user)
+    }
+
+    /// A user's friend entry or profile key changed here: its page goes up with the next write, and the record too if
+    /// it holds the user (or has room for it, `record_to_write`).
+    pub(crate) fn storage_touch(&mut self, user: &str) {
+        let page = self.page_of(user);
+        self.state.storage_pages_due.insert(page);
+        self.state.storage_touched.insert(user.to_owned());
+        if let Some(index) = &mut self.storage_cache.pages {
+            index.entry(page).or_default().insert(user.to_owned());
+        }
+    }
+
+    /// The storage goes up anew under another key: the record and every page the hub has.
+    pub(crate) fn storage_resealed(&mut self) {
+        self.state.storage_dirty = true;
+        let pages: Vec<u16> = self.state.storage_pages.keys().copied().collect();
+        self.state.storage_pages_due.extend(pages);
+    }
+
+    /// Whether anything of the storage waits to go up.
+    fn storage_pending(&self) -> bool {
+        self.state.storage_dirty || !self.state.storage_touched.is_empty() || !self.state.storage_pages_due.is_empty()
+    }
+
+    /// The users on a page as this device has them.
+    fn page_users(&mut self, page: u16) -> Vec<String> {
+        if self.storage_cache.pages.is_none() {
+            let key = storage::page_key(&self.state.account_secret);
+            let mut index: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
+            let storage = &self.state.storage;
+            for user in storage.friends.keys().chain(storage.keys.keys()) {
+                index.entry(storage::page_of(&key, user)).or_default().insert(user.clone());
+            }
+            self.storage_cache.pages = Some(index);
+        }
+        let storage = &self.state.storage;
+        let users = self.storage_cache.pages.as_ref().and_then(|index| index.get(&page));
+        users
+            .into_iter()
+            .flatten()
+            .filter(|user| storage.friends.contains_key(*user) || storage.keys.contains_key(*user))
+            .cloned()
+            .collect()
+    }
+
+    /// The friends and profile keys of a version from the hub (the record, or a page) merged into this device's, entry
+    /// by entry: the users whose entry changed here go into `changed`. A page that lacks what this device has of its
+    /// users goes up again, and so does a user's own page when another place brought something new of it; the answer
+    /// is whether the record lacks something this device has of the users it holds.
+    fn merge_lists(
+        &mut self,
+        friends: &BTreeMap<String, Friend>,
+        keys: &BTreeMap<String, Field<Option<String>>>,
+        from: From,
+        changed: &mut BTreeSet<String>,
+    ) -> bool {
+        let page_key = storage::page_key(&self.state.account_secret);
+        let mut record_behind = false;
+        let mut due = Vec::new();
+        let mut new = Vec::new();
+        let mut note = |user: &str, moved: bool, behind: bool| {
+            let page = storage::page_of(&page_key, user);
+            match from {
+                From::Record => {
+                    record_behind |= behind;
+                    if moved {
+                        due.push(page);
+                    }
+                }
+                From::Page(at) if at == page => {
+                    if behind {
+                        due.push(page);
+                    }
+                }
+                // Kept on another page than its own (sealed so by no device of this version): its own gets it.
+                From::Page(_) => {
+                    if moved {
+                        due.push(page);
+                    }
+                }
+            }
+            if moved {
+                changed.insert(user.to_owned());
+            }
+        };
+        let storage = &mut *self.state.storage;
+        for (user, theirs) in friends {
+            let mine = storage.friends.entry(user.clone()).or_insert_with(|| {
+                new.push(user.clone());
+                Friend::default()
+            });
+            let before = mine.clone();
+            mine.merge(theirs);
+            note(user, *mine != before, mine != theirs);
+        }
+        for (user, theirs) in keys {
+            let mine = storage.keys.entry(user.clone()).or_insert_with(|| {
+                new.push(user.clone());
+                Field::default()
+            });
+            let before = mine.clone();
+            mine.merge(theirs);
+            note(user, *mine != before, mine != theirs);
+        }
+        self.state.storage_pages_due.extend(due);
+        if let Some(index) = &mut self.storage_cache.pages {
+            for user in new {
+                index.entry(storage::page_of(&page_key, &user)).or_default().insert(user);
+            }
+        }
+        record_behind
     }
 
     /// The friends kept in the storage (not those taken off the list), by user id.
@@ -86,6 +282,8 @@ impl<C: AppContent> Client<C> {
             contact.key_due = !contact.blocked && !contact.gone;
         }
         let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
+        let new = *friend == Friend::default();
+        let before = friend.clone();
         if friend.name.value != name {
             friend.name.set(name, now);
         }
@@ -95,7 +293,10 @@ impl<C: AppContent> Client<C> {
         if friend.removed.value {
             friend.removed.set(false, now);
         }
-        self.storage_changed()
+        if new || *friend != before {
+            self.storage_touch(user);
+        }
+        self.persist()
     }
 
     /// A contact said yes to (accepted, or written to) kept as a friend, so a restored phone has it as one and not as a
@@ -108,7 +309,7 @@ impl<C: AppContent> Client<C> {
         let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
         if friend.removed.value || friend.removed.unset() {
             friend.removed.set(false, crate::wall_ms().max(friend.removed.at + 1));
-            self.state.storage_dirty = true;
+            self.storage_touch(user);
         }
     }
 
@@ -125,7 +326,7 @@ impl<C: AppContent> Client<C> {
         }
         if let Some(friend) = self.state.storage.friends.get_mut(user) {
             friend.removed.set(true, now);
-            self.state.storage_dirty = true;
+            self.storage_touch(user);
         }
         self.persist()
     }
@@ -137,10 +338,9 @@ impl<C: AppContent> Client<C> {
 
     /// When the hub last held all of the storage (wall clock, ms); none while a change waits to go up.
     pub fn storage_saved_at(&self) -> Option<u64> {
-        let held = !self.state.storage_dirty && !self.state.storage_locked;
+        let held = !self.storage_pending() && !self.state.storage_locked;
         (self.state.storage_fetched && held && self.state.storage_saved_at > 0).then_some(self.state.storage_saved_at)
     }
-
     pub fn set_app_icon(&mut self, icon: Option<String>) -> Result<()> {
         if self.state.storage.icon.value != icon {
             self.state.storage.icon.set(icon, crate::wall_ms());
@@ -178,13 +378,17 @@ impl<C: AppContent> Client<C> {
         let stranger = !self.state.storage.friends.contains_key(user)
             && (self.state.stateless || blocked && self.state.contacts.get(user).is_none_or(|c| !c.accepted));
         let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
+        let mut touched = false;
         if stranger {
             friend.removed.set(true, crate::wall_ms());
-            self.state.storage_dirty = true;
+            touched = true;
         }
         if friend.blocked.value != blocked || friend.blocked.at == 0 {
             friend.blocked.set(blocked, crate::wall_ms());
-            self.state.storage_dirty = true;
+            touched = true;
+        }
+        if touched {
+            self.storage_touch(user);
         }
     }
 
@@ -217,16 +421,22 @@ impl<C: AppContent> Client<C> {
         }
         let now = crate::wall_ms();
         let storage = &mut self.state.storage;
-        let (friends, keys) = (storage.friends.len(), storage.keys.len());
+        // The users that go, or whose entry changes: their pages go up without them (and the record).
+        let mut gone: Vec<String> =
+            storage.friends.iter().filter(|(_, f)| f.blocked.at == 0).map(|(u, _)| u.clone()).collect();
+        gone.extend(storage.keys.keys().cloned());
         storage.friends.retain(|_, f| f.blocked.at > 0);
-        let mut changed = storage.friends.len() != friends || keys > 0;
-        for friend in storage.friends.values_mut().filter(|f| !f.removed.value) {
-            friend.removed.set(true, now.max(friend.removed.at + 1));
-            changed = true;
-        }
         storage.keys.clear();
-        if changed {
+        let mut touched = Vec::new();
+        for (user, friend) in storage.friends.iter_mut().filter(|(_, f)| !f.removed.value) {
+            friend.removed.set(true, now.max(friend.removed.at + 1));
+            touched.push(user.clone());
+        }
+        if !gone.is_empty() {
             self.state.storage_dirty = true;
+        }
+        for user in gone.iter().chain(&touched) {
+            self.storage_touch(user);
         }
     }
 
@@ -242,7 +452,7 @@ impl<C: AppContent> Client<C> {
         if field.value != value || field.unset() {
             let at = crate::wall_ms().max(field.at + 1);
             field.set(value, at);
-            self.state.storage_dirty = true;
+            self.storage_touch(user);
         }
     }
 
@@ -253,10 +463,14 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Applies the profile keys the storage holds: this account's and the contacts' not known here (a new phone).
-    fn apply_keys(&mut self) {
-        let friends: Vec<_> =
-            self.state.storage.friends.iter().filter(|(_, f)| !f.removed.value).map(|(user, _)| user.clone()).collect();
+    /// Applies the profile keys the storage holds: this account's, and those of the contacts among `users` not known
+    /// here (a new phone).
+    fn apply_keys(&mut self, users: &BTreeSet<String>) {
+        let friends: Vec<String> = users
+            .iter()
+            .filter(|user| self.state.storage.friends.get(*user).is_some_and(|f| !f.removed.value))
+            .cloned()
+            .collect();
         for user in friends {
             self.promote_contact(&user);
         }
@@ -282,12 +496,12 @@ impl<C: AppContent> Client<C> {
             None if self.state.profile_key.is_some() => self.store_own_key(),
             None => {}
         }
-        let keys: Vec<(String, [u8; 32])> = self
-            .state
-            .storage
-            .keys
+        let keys: Vec<(String, [u8; 32])> = users
             .iter()
-            .filter_map(|(user, f)| Some((user.clone(), f.value.as_deref().and_then(decode_key)?)))
+            .filter_map(|user| {
+                let field = self.state.storage.keys.get(user)?;
+                Some((user.clone(), field.value.as_deref().and_then(decode_key)?))
+            })
             .collect();
         for (user, key) in keys {
             if user == self.state.user_id {
@@ -303,7 +517,6 @@ impl<C: AppContent> Client<C> {
             }
         }
     }
-
     /// A fetched group into the storage: its key while in it, and when it left. A group never kept and left stays out
     /// (a stranger's made-up key never goes up).
     pub(crate) fn store_group(&mut self, id: &str) {
@@ -372,10 +585,18 @@ impl<C: AppContent> Client<C> {
         self.persist()
     }
 
-    /// The storage applied to the contacts: its blocks hold, and friends this device does not know (a restored
-    /// phone) become accepted contacts, owed the profile key only if this device made its own (3.3); a known one keeps
-    /// its own say.
+    /// The storage applied to the contacts, all its users (tests).
+    #[cfg(test)]
     fn apply_storage(&mut self) {
+        let storage = &self.state.storage;
+        let users = storage.friends.keys().chain(storage.keys.keys()).cloned().collect();
+        self.apply_storage_to(&users);
+    }
+
+    /// The storage applied to the contacts among `users` (those a version taken in changed): its blocks hold, and
+    /// friends this device does not know (a restored phone) become accepted contacts, owed the profile key only if
+    /// this device made its own (3.3); a known one keeps its own say. Nothing per user not among them.
+    fn apply_storage_to(&mut self, users: &BTreeSet<String>) {
         let me = self.state.user_id.clone();
         // This device has no key yet and is about to take the storage's (`apply_keys` below): the friends have it. A
         // key it holds is the storage's too once it wrote it there (`store_own_key`), so equal says nothing of where
@@ -384,13 +605,13 @@ impl<C: AppContent> Client<C> {
         let shared = stored.is_some() && self.state.profile_key.is_none();
         let owed = !(self.state.profile_key_taken || shared);
         // Each friend: its block, whether it is removed, and whether a device said yes to it (`keep_friend`).
-        let friends: Vec<(String, Field<bool>, bool, bool)> = self
-            .state
-            .storage
-            .friends
+        let friends: Vec<(String, Field<bool>, bool, bool)> = users
             .iter()
-            .filter(|(user, _)| **user != me)
-            .map(|(user, f)| (user.clone(), f.blocked.clone(), f.removed.value, !f.removed.unset()))
+            .filter(|user| **user != me)
+            .filter_map(|user| {
+                let f = self.state.storage.friends.get(user)?;
+                Some((user.clone(), f.blocked.clone(), f.removed.value, !f.removed.unset()))
+            })
             .collect();
         for (user, blocked, removed, said_yes) in friends {
             if blocked.at > 0 {
@@ -413,7 +634,7 @@ impl<C: AppContent> Client<C> {
                 self.named_from_sibling(&user);
             }
         }
-        self.apply_keys();
+        self.apply_keys(users);
         self.apply_groups();
         // "Requests from Strangers" as another device of this account set it: the hub is told again (3.3).
         if let Some(open) = self.state.storage.requests_open.value {
@@ -424,18 +645,23 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Takes in a version from the hub: merged with this device's, applied.
-    fn take_storage(&mut self, version: u64, sealed: &[u8]) -> Result<()> {
-        let user = self.user_id_bytes();
+    /// Opens a version of the storage (the record, or a page: `open` under a key) with the keys this device has, as
+    /// spec 2.6 says which: the vault's (a sibling's newer one after `vault_sync`), else the account key's, or one of
+    /// before. Also whether it goes up again sealed under the current key.
+    fn open_storage(&mut self, open: &dyn Fn(&[u8; 32]) -> Option<Storage>) -> Result<(Storage, bool)> {
         // With a vault (spec 2.6) under its key; one a sibling sealed under a newer vault key opens once this device
         // has that key (`vault_sync`); one still under the account key is taken in and sealed anew.
+        let mut again = false;
         if let Some(key) = self.vault_storage_key() {
-            let opened = open_under(&key, &user, sealed).or_else(|_| {
+            // Once per read: a page each would ask the hub for the vault as often.
+            let opened = open(&key).or_else(|| {
+                if std::mem::replace(&mut self.storage_cache.vault_synced, true) {
+                    return None;
+                }
                 self.vault_sync_quietly();
-                let key = self.vault_storage_key().unwrap_or(key);
-                open_under(&key, &user, sealed)
+                open(&self.vault_storage_key().unwrap_or(key))
             });
-            if let Ok(theirs) = opened {
+            if let Some(theirs) = opened {
                 // Sealed under the vault's key: a device with the old path off wrote it (none does in the dry run),
                 // so it is off here too, and this device never writes it under the account key again, nor takes
                 // one in under it (`storage_vault_only`).
@@ -443,50 +669,53 @@ impl<C: AppContent> Client<C> {
                     self.state.vault_enforced = true;
                 }
                 self.state.storage_vault_only = true;
-                return self.take_opened(version, theirs);
+                return Ok((theirs, false));
             }
             // Once the storage was under the vault's key with the old path off, no other key opens it (spec 2.6):
             // one under the account key now is the hub's or a removed device's. The vault's key of before (a vault
             // made again) still does, until written anew.
             if self.state.storage_vault_only {
-                let before = self.state.storage_key_before.and_then(|key| open_under(&key, &user, sealed).ok());
-                let theirs = before.ok_or(Error::Protocol("storage not under the vault's key"))?;
-                self.state.storage_dirty = true;
-                return self.take_opened(version, theirs);
+                let before = self.state.storage_key_before.and_then(|key| open(&key));
+                return before.map(|theirs| (theirs, true)).ok_or(Error::Protocol("storage not under the vault's key"));
             }
             // Under the account key (the dry run's, read once on day X): sealed anew under the vault's once this
             // device writes it so.
-            if self.sealing_storage_key().is_some() {
-                self.state.storage_dirty = true;
-            }
+            again = self.sealing_storage_key().is_some();
         }
-        let theirs = match open(&self.state.account_secret, &user, sealed) {
-            Ok(theirs) => theirs,
-            // Sealed under a key of before (the migrated Ed25519 seed's, the vault's before one made again): taken
-            // in, and written under the current key next time.
-            Err(error) => {
-                let before = [self.state.legacy_storage_key, self.state.storage_key_before];
-                let theirs =
-                    before.iter().flatten().find_map(|key| open_under(key, &user, sealed).ok()).ok_or(error)?;
-                self.state.storage_dirty = true;
-                theirs
-            }
-        };
-        self.take_opened(version, theirs)
+        if let Some(theirs) = open(&storage::key(&self.state.account_secret)) {
+            return Ok((theirs, again));
+        }
+        // Sealed under a key of before (the migrated Ed25519 seed's, the vault's before one made again): taken in,
+        // and written under the current key next time.
+        let before = [self.state.legacy_storage_key, self.state.storage_key_before];
+        let theirs = before.iter().flatten().find_map(open).ok_or(Error::Protocol("storage"))?;
+        Ok((theirs, true))
+    }
+
+    /// Takes in a version of the record from the hub: merged with this device's (applied by the caller).
+    fn take_storage(&mut self, version: u64, sealed: &[u8], changed: &mut BTreeSet<String>) -> Result<()> {
+        let user = self.user_id_bytes();
+        let (theirs, again) = self.open_storage(&|key| open_under(key, &user, sealed).ok())?;
+        if again {
+            self.state.storage_dirty = true;
+        }
+        self.take_opened(version, theirs, changed)
     }
 
     /// `take_storage` once opened.
-    fn take_opened(&mut self, version: u64, theirs: Storage) -> Result<()> {
+    fn take_opened(&mut self, version: u64, mut theirs: Storage, changed: &mut BTreeSet<String>) -> Result<()> {
         // Sealed with the version it was written as: an older blob under a newer number is a hub replaying it.
         if theirs.version != version {
             return Err(Error::Protocol("storage version"));
         }
         let before = self.state.storage.extra.clone();
+        // The lists entry by entry (only theirs are looked at), the rest as `Storage::merge` does.
+        let (friends, keys) = (std::mem::take(&mut theirs.friends), std::mem::take(&mut theirs.keys));
         self.state.storage.merge(&theirs);
-        if self.state.stateless_purge_due {
-            self.purge_stateless();
-            self.state.stateless_purge_due = false;
+        if self.merge_lists(&friends, &keys, From::Record, changed) {
+            self.state.storage_dirty = true;
         }
+        self.storage_cache.record = Some((friends.into_keys().collect(), keys.into_keys().collect()));
         // The app's fields another device changed: for the app to read again, an object's by its changed keys.
         // What a field holds, without its time: a later time alone changes nothing the app shows.
         fn held(value: &serde_json::Value) -> &serde_json::Value {
@@ -495,7 +724,7 @@ impl<C: AppContent> Client<C> {
                 other => other,
             }
         }
-        let mut changed = Vec::new();
+        let mut app_changed = Vec::new();
         for (key, value) in &self.state.storage.extra {
             let old = before.get(key);
             match (old, value) {
@@ -503,36 +732,38 @@ impl<C: AppContent> Client<C> {
                 (None | Some(serde_json::Value::Object(_)), serde_json::Value::Object(new)) => {
                     let old = old.and_then(serde_json::Value::as_object);
                     let differs = |k: &String, v| old.and_then(|o| o.get(k)).map(held) != Some(held(v));
-                    changed.extend(new.iter().filter(|(k, v)| differs(k, v)).map(|(k, _)| (key.clone(), k.clone())));
+                    app_changed
+                        .extend(new.iter().filter(|(k, v)| differs(k, v)).map(|(k, _)| (key.clone(), k.clone())));
                 }
                 (Some(old), new) if held(old) == held(new) => {}
-                _ => changed.push((key.clone(), String::new())),
+                _ => app_changed.push((key.clone(), String::new())),
             }
         }
-        for (key, user) in changed {
+        for (key, user) in app_changed {
             self.push_event(crate::Event::AppChanged { key, user });
         }
         // The hub's version is the one to write over, also an older one (its database restored from a backup).
         self.state.storage_version = version;
         // What this device had and the hub's did not (or had older) goes back up.
-        if *self.state.storage != (Storage { version: self.state.storage.version, ..theirs }) {
+        if !same_besides_lists(&self.state.storage, &theirs) {
             self.state.storage_dirty = true;
         }
-        self.apply_storage();
         Ok(())
     }
 
-    /// The hub's storage taken in. Replayed (an older one): written over. Not openable here (sealed under a key not
+    /// The hub's record taken in. Replayed (an older one): written over. Not openable here (sealed under a key not
     /// carried over): left standing, never written over by this device.
-    fn take_stored(&mut self, stored: api::Storage) {
+    fn take_stored(&mut self, stored: api::Storage, changed: &mut BTreeSet<String>) {
         // None at the hub (version 0, no data: its database restored to before this account's first write): all of
-        // this device's goes up.
+        // this device's goes up, the pages too.
         if stored.version == 0 && stored.data.as_slice().is_empty() {
             self.state.storage_version = 0;
             self.state.storage_dirty = true;
+            self.storage_cache.record = Some(Default::default());
+            self.storage_touch_all();
             return;
         }
-        match self.take_storage(stored.version, stored.data.as_slice()) {
+        match self.take_storage(stored.version, stored.data.as_slice(), changed) {
             // Read: a storage this device could not open before (sealed under a vault key it holds now) no longer
             // holds its writes back.
             Ok(()) => self.state.storage_locked = false,
@@ -547,20 +778,123 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// A first read or a sibling's StorageChanged hint. The caller saves the merged state.
-    pub(super) fn read_storage(&mut self) -> Result<()> {
+    /// Every user this device has, onto its page and (if the record has room) into the record: once, after the hub
+    /// lost the storage, or for a state of before the pages.
+    fn storage_touch_all(&mut self) {
+        let storage = &self.state.storage;
+        let users: BTreeSet<String> = storage.friends.keys().chain(storage.keys.keys()).cloned().collect();
+        for user in &users {
+            self.storage_touch(user);
+        }
+    }
+
+    /// The pages written since the last read, merged in. None at a hub of before the pages (a rolling update).
+    fn read_pages(&mut self, changed: &mut BTreeSet<String>) -> Result<()> {
+        loop {
+            let response = self.signed("GET", &api::storage_pages_path(self.state.storage_change), &[])?;
+            match response.status {
+                status::OK => self.storage_cache.no_pages = false,
+                // A hub of before the pages (a rolling update): the record alone, the pages wait.
+                status::NOT_FOUND | 405 => {
+                    self.storage_cache.no_pages = true;
+                    return Ok(());
+                }
+                status::GONE => return Err(Error::Replaced),
+                other => return Err(Error::Refused(other)),
+            }
+            let answer: api::StoragePages = decode(&response.body)?;
+            let mut last = self.state.storage_change;
+            for page in &answer.pages {
+                last = last.max(page.change);
+                self.take_page(page, changed);
+                // A page that does not open here holds every write back, and is read again with all others once it
+                // may (`storage_locked`).
+                if self.state.storage_locked {
+                    self.state.storage_change = 0;
+                    return Ok(());
+                }
+            }
+            self.state.storage_change = last;
+            if answer.more == 0 || answer.pages.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A page from the hub: its version noted (the next write replaces it), its users merged in. Replayed (an older
+    /// one under a newer number) or under a key of before: written anew. Not openable here: the storage is locked.
+    fn take_page(&mut self, page: &api::StoragePage, changed: &mut BTreeSet<String>) {
+        if page.page >= oyip::net::limits::STORAGE_PAGES {
+            return;
+        }
+        if page.data.as_slice().is_empty() {
+            // None at the hub: written with the next write as a first one.
+            self.state.storage_pages.remove(&page.page);
+            self.state.storage_pages_due.insert(page.page);
+            return;
+        }
+        self.state.storage_pages.insert(page.page, page.version);
+        let user = self.user_id_bytes();
+        let sealed = page.data.as_slice();
+        match self.open_storage(&|key| storage::open_page_under(key, &user, page.page, sealed).ok()) {
+            Ok((theirs, _)) if theirs.version != page.version => {
+                self.drop_one("storage page version".into());
+                self.state.storage_pages_due.insert(page.page);
+            }
+            Ok((theirs, again)) => {
+                if again {
+                    self.state.storage_pages_due.insert(page.page);
+                }
+                self.merge_lists(&theirs.friends, &theirs.keys, From::Page(page.page), changed);
+            }
+            Err(error) => {
+                self.drop_one(format!("storage page: {error}"));
+                self.state.storage_locked = true;
+            }
+        }
+    }
+
+    /// The hub's record read and taken in.
+    fn read_record(&mut self, changed: &mut BTreeSet<String>) -> Result<()> {
         let response = self.signed("GET", api::STORAGE, &[])?;
         self.storage_read = false;
         match response.status {
             status::OK => {
-                self.take_stored(decode(&response.body)?);
+                self.take_stored(decode(&response.body)?, changed);
                 self.storage_read = !self.state.storage_locked;
             }
-            status::NOT_FOUND => self.storage_read = true,
+            status::NOT_FOUND => {
+                self.storage_read = true;
+                self.storage_cache.record = Some(Default::default());
+            }
             status::GONE => return Err(Error::Replaced),
             other if crate::retryable(&Error::Refused(other)) => return Err(Error::Refused(other)),
             _ => {}
         }
+        Ok(())
+    }
+
+    /// What a version taken in brought, applied: a stateless account's lists dropped first if due (spec 4.3), then
+    /// the users it changed applied to the contacts.
+    fn storage_taken(&mut self, changed: &BTreeSet<String>) {
+        if self.state.stateless_purge_due {
+            self.purge_stateless();
+            self.state.stateless_purge_due = false;
+        }
+        self.apply_storage_to(changed);
+    }
+
+    /// A first read or a sibling's StorageChanged hint: the pages written since the last read, then the record.
+    /// The caller saves the merged state.
+    pub(super) fn read_storage(&mut self) -> Result<()> {
+        self.storage_cache.vault_synced = false;
+        let mut changed = BTreeSet::new();
+        // The pages first: what the record brings that they lack (a device of before wrote it) is all that goes onto
+        // them again.
+        let pages = self.read_pages(&mut changed);
+        let record = pages.and_then(|()| self.read_record(&mut changed));
+        self.storage_taken(&changed);
+        record?;
         // Blocks this device had and the storage has not go up with the first write.
         let blocked: Vec<String> =
             self.state.contacts.iter().filter(|(_, c)| c.blocked).map(|(u, _)| u.clone()).collect();
@@ -572,9 +906,10 @@ impl<C: AppContent> Client<C> {
         self.state.storage_fetched = true;
         Ok(())
     }
-
-    /// Brings the storage in line with the hub's: fetched once before anything is received, then written on change.
+    /// Brings the storage in line with the hub's: fetched once before anything is received, then written on change,
+    /// the pages that changed first, then the record (spec 4.3).
     pub(crate) fn sync_storage(&mut self) -> Result<()> {
+        self.storage_cache.vault_synced = false;
         if !self.state.storage_fetched {
             self.read_storage()?;
             self.persist()?;
@@ -587,59 +922,264 @@ impl<C: AppContent> Client<C> {
         if self.state.storage_locked {
             return Ok(());
         }
-        for _ in 0..WRITE_TRIES {
-            if !self.state.storage_dirty {
-                // Nothing to write: the hub holds it all (a new account's empty storage too).
-                if self.state.storage_saved_at == 0 {
-                    self.state.storage_saved_at = crate::wall_ms();
-                    self.persist()?;
-                }
+        // A state of before the pages: the pages there are read, then every user this device has goes onto its own
+        // (friends past what the record held never reached the hub before).
+        if !self.state.storage_paged {
+            let mut changed = BTreeSet::new();
+            self.read_pages(&mut changed)?;
+            self.storage_taken(&changed);
+            if self.state.storage_locked {
                 return Ok(());
             }
-            let mut next = self.state.storage.clone();
-            next.groups.retain(|_, group| group.accepted.value || group.removed.value);
-            next.version = self.state.storage_version + 1;
-            let data = self.sealed_within_limit(&mut next)?;
-            let body = encode(&api::Storage { version: self.state.storage_version, data: data.into() });
-            let response = self.signed("PUT", api::STORAGE, &body)?;
-            match response.status {
-                status::NO_CONTENT => {
-                    self.state.storage_version = next.version;
-                    self.state.storage.version = next.version;
-                    self.state.storage_dirty = false;
-                    // The drop is on the hub now: a sibling's list taken in later stays (`purge_stateless`).
-                    self.state.stateless_purge_due = false;
-                    self.state.storage_saved_at = crate::wall_ms();
-                    // Under this key now: the ones of before open nothing more.
-                    self.state.legacy_storage_key = None;
-                    self.state.storage_key_before = None;
-                    // Written under the vault's key with the old path off: from now on only that key opens it.
-                    if self.sealing_storage_key().is_some() {
-                        self.state.storage_vault_only = true;
-                    }
-                    self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
-                    self.persist()?;
+            self.storage_touch_all();
+            self.state.storage_paged = true;
+            self.persist()?;
+        }
+        let mut wrote = false;
+        for _ in 0..WRITE_TRIES {
+            if !self.storage_pending() {
+                break;
+            }
+            if !self.state.storage_pages_due.is_empty() && !self.storage_cache.no_pages {
+                wrote |= self.write_pages()?;
+                if self.state.storage_locked {
+                    return Ok(());
                 }
-                // Another writer was first: its version, merged, goes up again.
-                status::CONFLICT => {
-                    self.take_stored(decode(&response.body)?);
-                    // Left unsaved when locked: never shown as held by the hub.
-                    self.state.storage_dirty = true;
-                    self.persist()?;
-                    if self.state.storage_locked {
-                        return Ok(());
-                    }
+            }
+            if self.state.storage_dirty || !self.state.storage_touched.is_empty() {
+                match self.write_record()? {
+                    Record::Written => wrote = true,
+                    Record::Unchanged | Record::Again => {}
+                    Record::Locked => return Ok(()),
                 }
-                status::GONE => return Err(Error::Replaced),
-                other => return Err(Error::Refused(other)),
+            }
+            // Pages a hub of before them does not take (a rolling update) wait for a later sync.
+            let pages_left = !self.state.storage_pages_due.is_empty() && !self.storage_cache.no_pages;
+            if !pages_left && !self.state.storage_dirty && self.state.storage_touched.is_empty() {
+                break;
             }
         }
-        Ok(())
+        if wrote {
+            self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
+        }
+        // Nothing (more) to write: the hub holds it all (a new account's empty storage too).
+        if !self.storage_pending() && (wrote || self.state.storage_saved_at == 0) {
+            self.state.storage_saved_at = crate::wall_ms();
+        }
+        self.persist()
     }
 
-    /// The storage sealed within the hub's limit: the contacts' profile keys go first (oldest first; they come again),
-    /// then groups left, then removed friends, longest gone first. Blocked entries are never dropped.
-    fn sealed_within_limit(&mut self, next: &mut Storage) -> Result<Vec<u8>> {
+    /// A page as it goes up: its users' friend entries and profile keys, under the key the storage is sealed under.
+    fn seal_page(&mut self, page: u16) -> Result<api::StoragePage> {
+        let replaces = self.state.storage_pages.get(&page).copied().unwrap_or(0);
+        let mut content = Storage { version: replaces + 1, ..Storage::default() };
+        for user in self.page_users(page) {
+            if let Some(friend) = self.state.storage.friends.get(&user) {
+                content.friends.insert(user.clone(), friend.clone());
+            }
+            if let Some(key) = self.state.storage.keys.get(&user) {
+                content.keys.insert(user, key.clone());
+            }
+        }
+        let key = self.sealing_storage_key().unwrap_or_else(|| storage::key(&self.state.account_secret));
+        let data = storage::seal_page_under(&key, &self.user_id_bytes(), page, &content, crate::identity::random)
+            .map_err(|_| Error::Protocol("storage page full"))?;
+        Ok(api::StoragePage { page, version: replaces, change: 0, data: data.into() })
+    }
+
+    /// Writes the pages due, as many to a request as fit. Those another device wrote meanwhile are merged and stay
+    /// due. Whether one went up.
+    fn write_pages(&mut self) -> Result<bool> {
+        let due: Vec<u16> = self.state.storage_pages_due.iter().copied().collect();
+        let (mut batch, mut bytes, mut wrote) = (Vec::new(), 0, false);
+        let mut changed = BTreeSet::new();
+        for page in due {
+            let sealed = match self.seal_page(page) {
+                Ok(sealed) => sealed,
+                Err(error) => {
+                    self.note(format!("storage: {error}"));
+                    continue;
+                }
+            };
+            if !batch.is_empty() && bytes + sealed.data.as_slice().len() + 32 > PAGES_BODY {
+                let going = self.put_pages(std::mem::take(&mut batch), &mut changed, &mut wrote);
+                bytes = 0;
+                if !going? {
+                    break;
+                }
+            }
+            bytes += sealed.data.as_slice().len() + 32;
+            batch.push(sealed);
+        }
+        if !batch.is_empty() {
+            self.put_pages(batch, &mut changed, &mut wrote)?;
+        }
+        if !changed.is_empty() {
+            self.storage_taken(&changed);
+        }
+        Ok(wrote)
+    }
+
+    /// One write of pages. False: no more now (a hub of before the pages, or the account's pages full).
+    fn put_pages(
+        &mut self,
+        batch: Vec<api::StoragePage>,
+        changed: &mut BTreeSet<String>,
+        wrote: &mut bool,
+    ) -> Result<bool> {
+        if self.storage_cache.no_pages {
+            return Ok(false);
+        }
+        let sent: Vec<(u16, u64)> = batch.iter().map(|page| (page.page, page.version)).collect();
+        let body = encode(&api::StoragePages { pages: batch, more: 0 });
+        let response = self.signed("PUT", api::STORAGE_PAGES, &body)?;
+        match response.status {
+            status::OK => {}
+            // A hub of before the pages (a rolling update): they wait.
+            status::NOT_FOUND | 405 => {
+                self.storage_cache.no_pages = true;
+                return Ok(false);
+            }
+            status::INSUFFICIENT_STORAGE => {
+                self.drop_one("storage: pages full".into());
+                self.storage_cache.no_pages = true;
+                return Ok(false);
+            }
+            status::GONE => return Err(Error::Replaced),
+            other => return Err(Error::Refused(other)),
+        }
+        let refused: api::StoragePages = decode(&response.body)?;
+        for (page, replaced) in sent {
+            if !refused.pages.iter().any(|p| p.page == page) {
+                self.state.storage_pages.insert(page, replaced + 1);
+                self.state.storage_pages_due.remove(&page);
+                *wrote = true;
+            }
+        }
+        for page in &refused.pages {
+            // The hub went back (its database restored): every page is read again next time.
+            if page.version < self.state.storage_pages.get(&page.page).copied().unwrap_or(0) {
+                self.state.storage_change = 0;
+            }
+            self.take_page(page, changed);
+            if self.state.storage_locked {
+                return Ok(false);
+            }
+        }
+        self.persist()?;
+        Ok(true)
+    }
+
+    /// The record as it goes up (spec 4.3): every field but the friends and profile keys, those of the users the
+    /// hub's record holds, and those of users changed here while it has room (`RECORD_ROOM`). A device of before the
+    /// pages reads only the record: what it held stays in it. Also whether a user was added.
+    fn record_to_write(&self) -> (Storage, bool) {
+        let storage = &self.state.storage;
+        let (friends_in, keys_in) = self.storage_cache.record.as_ref().expect("the record's users known");
+        let mut next = without_lists(storage);
+        for user in friends_in {
+            if let Some(friend) = storage.friends.get(user) {
+                next.friends.insert(user.clone(), friend.clone());
+            }
+        }
+        for user in keys_in {
+            if let Some(key) = storage.keys.get(user) {
+                next.keys.insert(user.clone(), key.clone());
+            }
+        }
+        let mut size = serde_json::to_vec(&next).map_or(usize::MAX, |json| json.len());
+        let mut added = false;
+        // Blocks first: a device of before the pages keeps them all (spec 4.3), so they hold there too.
+        let blocked = |user: &&String| storage.friends.get(*user).is_some_and(|f| f.blocked.value);
+        let touched = &self.state.storage_touched;
+        for user in touched.iter().filter(blocked).chain(touched.iter().filter(|u| !blocked(u))) {
+            if let Some(friend) = storage.friends.get(user).filter(|_| !friends_in.contains(user)) {
+                let more = user.len() + 8 + serde_json::to_vec(friend).map_or(usize::MAX, |json| json.len());
+                if size.saturating_add(more) <= RECORD_ROOM {
+                    next.friends.insert(user.clone(), friend.clone());
+                    size += more;
+                    added = true;
+                }
+            }
+            if let Some(key) = storage.keys.get(user).filter(|_| !keys_in.contains(user)) {
+                let more = user.len() + 8 + serde_json::to_vec(key).map_or(usize::MAX, |json| json.len());
+                if size.saturating_add(more) <= RECORD_ROOM {
+                    next.keys.insert(user.clone(), key.clone());
+                    size += more;
+                    added = true;
+                }
+            }
+        }
+        (next, added)
+    }
+
+    /// Writes the record if something of it changed here.
+    fn write_record(&mut self) -> Result<Record> {
+        // After a start this device does not know which users the hub's record holds: read first.
+        if self.storage_cache.record.is_none() {
+            let mut changed = BTreeSet::new();
+            self.read_record(&mut changed)?;
+            self.storage_taken(&changed);
+            if self.state.storage_locked {
+                return Ok(Record::Locked);
+            }
+            // Not read (refused): the next sync again.
+            if self.storage_cache.record.is_none() {
+                return Ok(Record::Unchanged);
+            }
+        }
+        let (mut next, added) = self.record_to_write();
+        let (friends_in, keys_in) = self.storage_cache.record.as_ref().expect("read above");
+        let holds = self.state.storage_touched.iter().any(|user| friends_in.contains(user) || keys_in.contains(user));
+        if !(self.state.storage_dirty || added || holds) {
+            // Each user changed here is on its page, none of them in the record.
+            self.state.storage_touched.clear();
+            return Ok(Record::Unchanged);
+        }
+        next.groups.retain(|_, group| group.accepted.value || group.removed.value);
+        next.version = self.state.storage_version + 1;
+        let data = self.record_sealed(&mut next)?;
+        let body = encode(&api::Storage { version: self.state.storage_version, data: data.into() });
+        let response = self.signed("PUT", api::STORAGE, &body)?;
+        match response.status {
+            status::NO_CONTENT => {
+                self.state.storage_version = next.version;
+                self.state.storage.version = next.version;
+                self.state.storage_dirty = false;
+                self.state.storage_touched.clear();
+                // The drop is on the hub now: a sibling's list taken in later stays (`purge_stateless`).
+                self.state.stateless_purge_due = false;
+                self.storage_cache.record = Some((next.friends.into_keys().collect(), next.keys.into_keys().collect()));
+                // Under this key now: the ones of before open nothing more, once the pages are under it too.
+                if self.state.storage_pages_due.is_empty() {
+                    self.state.legacy_storage_key = None;
+                    self.state.storage_key_before = None;
+                }
+                // Written under the vault's key with the old path off: from now on only that key opens it.
+                if self.sealing_storage_key().is_some() {
+                    self.state.storage_vault_only = true;
+                }
+                self.persist()?;
+                Ok(Record::Written)
+            }
+            // Another writer was first: its version, merged, goes up again.
+            status::CONFLICT => {
+                let mut changed = BTreeSet::new();
+                self.take_stored(decode(&response.body)?, &mut changed);
+                self.storage_taken(&changed);
+                // Left unsaved when locked: never shown as held by the hub.
+                self.state.storage_dirty = true;
+                self.persist()?;
+                Ok(if self.state.storage_locked { Record::Locked } else { Record::Again })
+            }
+            status::GONE => Err(Error::Replaced),
+            other => Err(Error::Refused(other)),
+        }
+    }
+
+    /// The record sealed within the hub's limit (`within_limit`): what it sheds stays on the pages. Groups left that
+    /// it sheds go here too.
+    fn record_sealed(&mut self, next: &mut Storage) -> Result<Vec<u8>> {
         let (key, user) = (self.sealing_storage_key(), self.user_id_bytes());
         let secret = self.state.account_secret;
         let data = within_limit(next, |storage| match &key {
@@ -647,38 +1187,45 @@ impl<C: AppContent> Client<C> {
                 .map_err(|_| Error::Protocol("too large")),
             None => seal(&secret, &user, storage),
         })?;
-        self.state.storage.friends.clone_from(&next.friends);
-        self.state.storage.keys.clone_from(&next.keys);
         self.state.storage.groups.clone_from(&next.groups);
         Ok(data)
     }
 }
 
-/// `next` sealed by `seal` (an error: too large), with what may go dropped until it fits (`sealed_within_limit`).
-/// When even the storage without all of that would not fit (a bot's thousands of friends), "storage full" at once:
-/// every sync of such an account went through dozens of seals of the whole storage before it said so.
+/// What became of a write of the record.
+enum Record {
+    Written,
+    /// Nothing of it changed here.
+    Unchanged,
+    /// Another writer was first: merged, to be written again.
+    Again,
+    Locked,
+}
+
+/// `next` sealed by `seal` (an error: too large), with what may go dropped until it fits: the contacts' profile keys
+/// first (oldest first; they come again), then groups left, then removed friends (longest gone first), then other
+/// friends, the blocked last. What leaves the record stays on the pages (spec 4.3). Each step drops a quarter, so a
+/// record far too large takes some dozen seals, not one per entry.
 fn within_limit(next: &mut Storage, mut seal: impl FnMut(&Storage) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
-    let mut tried = false;
+    fn drop_some<V>(map: &mut BTreeMap<String, V>, order: impl Fn(&V) -> Option<u64>) -> bool {
+        let mut candidates: Vec<(u64, String)> =
+            map.iter().filter_map(|(user, v)| Some((order(v)?, user.clone()))).collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        candidates.sort_unstable();
+        // A quarter at a time, the last few at once.
+        let drop = if candidates.len() <= 16 { candidates.len() } else { candidates.len() / 4 };
+        for (_, user) in candidates.into_iter().take(drop) {
+            map.remove(&user);
+        }
+        true
+    }
     loop {
         if let Ok(data) = seal(next) {
             return Ok(data);
         }
-        if !std::mem::replace(&mut tried, true) {
-            let mut least = next.clone();
-            least.keys.clear();
-            least.groups.retain(|_, g| !g.removed.value);
-            least.friends.retain(|_, f| !f.removed.value || f.blocked.value);
-            if seal(&least).is_err() {
-                return Err(Error::Protocol("storage full"));
-            }
-        }
-        if !next.keys.is_empty() {
-            let drop = (next.keys.len() / 8).max(1);
-            let mut by_age: Vec<(u64, String)> = next.keys.iter().map(|(u, f)| (f.at, u.clone())).collect();
-            by_age.sort_unstable();
-            for (_, user) in by_age.into_iter().take(drop) {
-                next.keys.remove(&user);
-            }
+        if drop_some(&mut next.keys, |f| Some(f.at)) {
             continue;
         }
         let left = next.groups.iter().filter(|(_, g)| g.removed.value).min_by_key(|(_, g)| g.removed.at);
@@ -686,17 +1233,18 @@ fn within_limit(next: &mut Storage, mut seal: impl FnMut(&Storage) -> Result<Vec
             next.groups.remove(&id);
             continue;
         }
-        let oldest = next
-            .friends
-            .iter()
-            .filter(|(_, f)| f.removed.value && !f.blocked.value)
-            .min_by_key(|(_, f)| f.removed.at)
-            .map(|(user, _)| user.clone())
-            .ok_or(Error::Protocol("storage full"))?;
-        next.friends.remove(&oldest);
+        if drop_some(&mut next.friends, |f| (f.removed.value && !f.blocked.value).then_some(f.removed.at)) {
+            continue;
+        }
+        if drop_some(&mut next.friends, |f| (!f.blocked.value).then_some(0)) {
+            continue;
+        }
+        if drop_some(&mut next.friends, |_| Some(0)) {
+            continue;
+        }
+        return Err(Error::Protocol("storage full"));
     }
 }
-
 impl<C: AppContent> Client<C> {
     /// `sync_storage` where it is a side matter: "not now" waits for the next call, a refusal is noted.
     pub(crate) fn sync_storage_quietly(&mut self) -> Result<()> {
@@ -841,19 +1389,26 @@ mod limit {
         }
     }
 
-    /// A bot's storage: more friends than any seal holds. Said at once, not after a seal per drop.
+    /// A record far past what a seal holds (a device of before filled it, or names grew): it sheds what the pages hold
+    /// anyway, the keys first and the blocked last, a quarter at a time, so it takes some dozen seals, not one per
+    /// entry. Only what is no list at all can be too large.
     #[test]
-    fn a_storage_that_can_never_fit_is_full_after_two_tries() {
+    fn a_record_past_the_limit_sheds_to_the_pages_in_few_seals() {
         let mut storage = Storage::default();
         friends(&mut storage, 0, 1500, false, false);
         friends(&mut storage, 1500, 300, true, false);
+        friends(&mut storage, 1800, 60, false, true);
         keys(&mut storage, 700);
         let tries = std::cell::Cell::new(0);
-        let before = storage.clone();
-        let full = within_limit(&mut storage, sealer(60 * 1024, &tries));
+        within_limit(&mut storage, sealer(60 * 1024, &tries)).unwrap();
+        assert!(tries.get() < 80, "{} seals", tries.get());
+        assert!(storage.keys.is_empty(), "the keys went first");
+        assert_eq!(storage.friends.values().filter(|f| f.blocked.value).count(), 60, "every block stays");
+        assert!(storage.friends.values().all(|f| !f.removed.value || f.blocked.value), "then the removed");
+        let mut huge = Storage::default();
+        huge.extra.insert("app".into(), serde_json::json!("x".repeat(70 * 1024)));
+        let full = within_limit(&mut huge, sealer(60 * 1024, &std::cell::Cell::new(0)));
         assert!(matches!(full, Err(Error::Protocol("storage full"))));
-        assert_eq!(tries.get(), 2);
-        assert_eq!(storage, before);
     }
 
     /// One that fits once some of what may go is gone: the oldest profile keys first, then removed friends, longest

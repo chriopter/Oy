@@ -42,8 +42,14 @@ pub const MAX_BACKUP_SEALED_LEN: usize = 60 * 1024;
 pub const SEALED_SIZES: [usize; 4] = [1024, 4096, 16 * 1024, 60 * 1024];
 /// The longest feedback text, in bytes of UTF-8 (spec 4).
 pub const MAX_FEEDBACK_LEN: usize = 2000;
-/// The account's sealed storage (spec 4.3).
+/// The account's sealed storage (spec 4.3), and each of its pages.
 pub const MAX_STORAGE_LEN: usize = 60 * 1024;
+/// The pages an account's storage has at most (spec 4.3): a user's is `seal::storage::page_of`.
+pub const STORAGE_PAGES: u16 = 512;
+/// All of an account's pages together, sealed, at most: some 80,000 friends with their profile keys.
+pub const MAX_STORAGE_PAGES_LEN: usize = 16 * 1024 * 1024;
+/// An answer of pages holds about this many bytes of them at most (one page more than it, if alone).
+pub const MAX_STORAGE_PAGES_ANSWER: usize = 512 * 1024;
 /// The longest app version sent with feedback.
 pub const MAX_APP_VERSION_LEN: usize = 64;
 

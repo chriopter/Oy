@@ -51,7 +51,7 @@ impl<T: Clone + Serialize> Field<T> {
     }
 
     /// The later of two; equal times decided by the value, so both sides pick the same.
-    fn merge(&mut self, other: &Field<T>) {
+    pub fn merge(&mut self, other: &Field<T>) {
         let key = |f: &Field<T>| (f.at, serde_json::to_vec(&f.value).unwrap_or_default());
         if key(other) > key(self) {
             *self = other.clone();
@@ -79,7 +79,8 @@ pub struct Friend {
 }
 
 impl Friend {
-    fn merge(&mut self, other: &Friend) {
+    /// Field by field, the later winning (`Field::merge`).
+    pub fn merge(&mut self, other: &Friend) {
         self.name.merge(&other.name);
         self.color.merge(&other.color);
         self.blocked.merge(&other.blocked);
@@ -263,6 +264,47 @@ pub fn open_under(key: &[u8; 32], user_id: &[u8], sealed: &[u8]) -> Result<Stora
     serde_json::from_slice(&plain).map_err(|_| crate::Error::Format)
 }
 
+/// What a user's page is drawn from (spec 4.3): HKDF(the account key's secret, "oy storage pages v1"), the same on
+/// every device of the account (also when the storage key changes) and none the hub can compute.
+pub fn page_key(account_secret: &[u8; 32]) -> [u8; 32] {
+    let mut key = [0; 32];
+    hkdf(account_secret, b"oy storage pages v1", &mut key);
+    key
+}
+
+/// The page a user (hex id) is kept on: the first two bytes of HKDF(`page_key`, the id), modulo `STORAGE_PAGES`.
+pub fn page_of(page_key: &[u8; 32], user: &str) -> u16 {
+    let mut out = [0; 2];
+    hkdf(page_key, user.as_bytes(), &mut out);
+    u16::from_be_bytes(out) % crate::net::limits::STORAGE_PAGES
+}
+
+/// A page's associated data: "oy storage page v1" || user id || the page (big-endian), so no page opens as another
+/// or as the storage itself.
+fn page_aad(user_id: &[u8], page: u16) -> Vec<u8> {
+    [&b"oy storage page v1"[..], user_id, &page.to_be_bytes()].concat()
+}
+
+/// A page sealed under the storage's key (`key` or the vault's), padded as the storage: a `Storage` of its users'
+/// friends and profile keys only, with the page's version.
+pub fn seal_page_under(
+    key: &[u8; 32],
+    user_id: &[u8],
+    page: u16,
+    storage: &Storage,
+    nonce: impl FnOnce() -> [u8; 12],
+) -> Result<Vec<u8>, crate::Error> {
+    let plain = serde_json::to_vec(storage).expect("storage encodes");
+    seal_padded(key, &page_aad(user_id, page), &plain, nonce)
+}
+
+/// Opens a page `seal_page_under` sealed: only its friends and profile keys are taken (and its version).
+pub fn open_page_under(key: &[u8; 32], user_id: &[u8], page: u16, sealed: &[u8]) -> Result<Storage, crate::Error> {
+    let plain = open_padded(key, &page_aad(user_id, page), sealed).ok_or(crate::Error::Format)?;
+    let opened: Storage = serde_json::from_slice(&plain).map_err(|_| crate::Error::Format)?;
+    Ok(Storage { version: opened.version, friends: opened.friends, keys: opened.keys, ..Storage::default() })
+}
+
 pub fn decode_key(text: &str) -> Option<[u8; 32]> {
     crate::unb64(text).ok()?.try_into().ok()
 }
@@ -373,6 +415,34 @@ mod tests {
             .unwrap();
         let old = [nonce.to_vec(), old].concat();
         assert_eq!(open_padded(&key, b"ad", &old).unwrap(), b"{\"version\":3}   ");
+    }
+
+    /// A page opens only as its page of its user, under its key; it carries friends and keys only; users spread over
+    /// the pages by a key the hub has not.
+    #[test]
+    fn a_page_opens_only_as_itself_and_users_spread_over_the_pages() {
+        let mut s = Storage { version: 3, ..Storage::default() };
+        s.friends.insert("aa".into(), friend("Leo", 1));
+        s.keys.insert("aa".into(), Field { value: Some("k".into()), at: 2 });
+        s.icon = Field { value: Some("Negative".into()), at: 9 };
+        let sealed = seal_page_under(&[1; 32], b"user", 7, &s, rand::random).unwrap();
+        let page = open_page_under(&[1; 32], b"user", 7, &sealed).unwrap();
+        assert_eq!((page.version, page.friends.len(), page.keys.len()), (3, 1, 1));
+        assert_eq!(page.icon, Field::default(), "only the lists");
+        assert!(open_page_under(&[1; 32], b"user", 8, &sealed).is_err(), "another page");
+        assert!(open_page_under(&[1; 32], b"other", 7, &sealed).is_err(), "another user");
+        assert!(open_page_under(&[2; 32], b"user", 7, &sealed).is_err(), "another key");
+        assert!(open_under(&[1; 32], b"user", &sealed).is_err(), "not the storage");
+        let (a, b) = (page_key(&[1; 32]), page_key(&[2; 32]));
+        let pages = crate::net::limits::STORAGE_PAGES as usize;
+        let mut used = vec![0u32; pages];
+        for i in 0..20_000u32 {
+            let user = format!("{i:032x}");
+            used[page_of(&a, &user) as usize] += 1;
+        }
+        assert!(used.iter().all(|n| (10..=80).contains(n)), "spread: {:?}", (used.iter().min(), used.iter().max()));
+        let differs = (0..100u32).filter(|i| page_of(&a, &format!("{i:032x}")) != page_of(&b, &format!("{i:032x}")));
+        assert!(differs.count() > 90, "another account's pages are others");
     }
 
     /// An app's field Oy does not know (Yo's service connections, `s`) as a storage written before the field moved out

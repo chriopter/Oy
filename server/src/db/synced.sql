@@ -91,6 +91,18 @@ CREATE TABLE IF NOT EXISTS account_storage (
     data BLOB NOT NULL,
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- The storage's pages (db/storage_pages.rs, spec 4.3): friends and profile keys past what the record holds, sealed by
+-- the devices; `change` the account's number of the write, so a device reads only what changed since.
+CREATE TABLE IF NOT EXISTS account_storage_page (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    page INTEGER NOT NULL,
+    version INTEGER NOT NULL,
+    change INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, page)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_storage_page_by_change ON account_storage_page(user_id, change);
 CREATE TABLE IF NOT EXISTS grp (
     id BLOB PRIMARY KEY,
     params BLOB NOT NULL,

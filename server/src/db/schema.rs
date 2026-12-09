@@ -34,6 +34,8 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(super::short_names::TABLE)?;
     conn.execute_batch(super::short_names::BANNED)?;
     conn.execute_batch(super::short_names::REFUSED)?;
+    // The storage's pages (db/storage_pages.rs), likewise.
+    conn.execute_batch(super::storage_pages::TABLE)?;
     skeletons_of_today(conn)
 }
 

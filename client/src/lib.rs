@@ -665,6 +665,8 @@ pub struct Client<C: AppContent> {
     /// The last storage read took the hub's storage in (it opened), or the hub has none (`404`): what a vault made
     /// again needs before its new key (`remake_vault`). In memory.
     storage_read: bool,
+    /// What the storage keeps in memory beside the state (`storage::Cache`).
+    storage_cache: storage::Cache,
     /// Sender-certificate trust roots (spec 4.1): none, nothing sealed opens or is sent.
     trust_roots: Vec<Key>,
     /// Lookups a day that unopened payloads may cause (`RECOVERY_LOOKUPS_PER_DAY`).
@@ -1044,6 +1046,8 @@ impl<C: AppContent> Client<C> {
         (state.auth_secret, state.device_id, state.device_key) = (auth_secret, device_id, device_key);
         state.certificate = identity::certify(&account, &device_key).to_bytes();
         (state.registration_id, state.name, state.requests_open) = (registration_id, name, true);
+        // Made with the pages (spec 4.3): what it takes from the storage is on them already.
+        state.storage_paged = true;
         let records = Records::new(&Default::default(), &state.account_secret, registration_id)?;
         let mut client = Client::with(transport, records, state);
         let prekeys = client.make_prekeys(PREKEY_TARGET, true)?;
@@ -1157,6 +1161,7 @@ impl<C: AppContent> Client<C> {
             vault_scope: None,
             vault_remake: false,
             storage_read: false,
+            storage_cache: Default::default(),
             trust_roots: test_trust_roots(),
             recovery_lookups_per_day: RECOVERY_LOOKUPS_PER_DAY,
             certificate_asked_at: 0,
@@ -1269,6 +1274,7 @@ impl<C: AppContent> Client<C> {
         }
         self.records = Records::from_entries(entries, &state.account_secret, state.registration_id)?;
         self.state = state;
+        self.storage_cache = Default::default();
         self.state.discard_profiles();
         // Left to the hub's repeat: the state taken in says whether they are seen.
         self.unacked.clear();
@@ -1607,6 +1613,7 @@ impl<C: AppContent> Client<C> {
             let mut state = state;
             state.contacts = self.state.contacts.rolled_back(std::mem::take(&mut state.contacts));
             self.state = state;
+            self.storage_cache = Default::default();
             self.state.roster_asked = asked;
             self.state.recovery_lookups = lookups;
         }

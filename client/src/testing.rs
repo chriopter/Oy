@@ -104,6 +104,12 @@ impl<C: AppContent> Client<C> {
         self.certificate_asked_at = 0;
     }
 
+    /// The storage read from the hub now (its pages and its record), as a sibling's StorageChanged makes it.
+    pub fn read_storage_for_tests(&mut self) -> Result<()> {
+        self.read_storage()?;
+        self.persist()
+    }
+
     /// Any request, signed by this device, as only a broken client would send it.
     pub fn signed_for_tests(&mut self, method: &str, path: &str, body: &[u8]) -> Result<Response> {
         self.signed(method, path, body)

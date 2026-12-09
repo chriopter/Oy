@@ -598,6 +598,40 @@ pub(crate) async fn put_storage(State(hub): Hubs, Auth(device, body): Auth) -> R
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `GET /v1/storage/pages/{since}`: the pages written after the account's change number `since`.
+pub(crate) async fn get_storage_pages(State(hub): Hubs, Path(since): Path<u64>, Auth(device, _): Auth) -> Res<Vec<u8>> {
+    hub.db.fresh().await?;
+    let (pages, more) = hub.db.storage_pages(&device.user_id, since)?;
+    Ok(encode(&api::StoragePages { pages: pages.into_iter().map(page_out).collect(), more: u8::from(more) }))
+}
+
+fn page_out(page: crate::db::storage_pages::Page) -> api::StoragePage {
+    api::StoragePage { page: page.page, version: page.version, change: page.change, data: page.data.into() }
+}
+
+/// `PUT /v1/storage/pages`: each page replaces the one at the version it names; the answer holds those that did not.
+pub(crate) async fn put_storage_pages(State(hub): Hubs, Auth(device, body): Auth) -> Res<Vec<u8>> {
+    use crate::db::storage_pages::{PagePut, PagesPut};
+    let request: api::StoragePages = decode(&body)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let fine = |p: &api::StoragePage| {
+        p.page < limits::STORAGE_PAGES
+            && !p.data.as_slice().is_empty()
+            && p.data.as_slice().len() <= limits::MAX_STORAGE_LEN
+    };
+    if request.pages.is_empty() || !request.pages.iter().all(|p| fine(p) && seen.insert(p.page)) {
+        return Err(bad());
+    }
+    let puts: Vec<PagePut<'_>> =
+        request.pages.iter().map(|p| PagePut { page: p.page, replaces: p.version, data: p.data.as_slice() }).collect();
+    match hub.db.put_storage_pages(&device.device_id, &puts, now_ms()).await?.done()? {
+        PagesPut::Done(refused) => {
+            Ok(encode(&api::StoragePages { pages: refused.into_iter().map(page_out).collect(), more: 0 }))
+        }
+        PagesPut::Full => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
+    }
+}
+
 // ---- backup (spec 2.4) ----
 
 /// `PUT /v1/backup`: the account's backup record, replacing the one before.

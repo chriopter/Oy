@@ -1203,7 +1203,7 @@ impl<C: AppContent> Client<C> {
                     // The storage under the new vault key at once: the old key opens nothing new. One this device could
                     // not open before is read again first (it stays locked unless it opens now).
                     if rekeyed {
-                        self.state.storage_dirty = true;
+                        self.storage_resealed();
                         if self.state.storage_locked {
                             self.state.storage_fetched = false;
                         }

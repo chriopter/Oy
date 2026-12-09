@@ -682,6 +682,23 @@ pub struct State<C> {
     /// The hub's storage did not open here: kept as it is at the hub, never written over.
     #[serde(default)]
     pub storage_locked: bool,
+    /// The storage's pages (spec 4.3) as the hub has them: each one's version, by page.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_pages: BTreeMap<u16, u64>,
+    /// The account's change number of the last page read: the next read asks for the pages written after it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_change: u64,
+    /// Pages to write: a user on them changed here, or they are to be sealed anew.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub storage_pages_due: BTreeSet<u16>,
+    /// Users whose friend entry or profile key changed here since the record was last written: it takes them if it
+    /// holds them, or has room.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub storage_touched: BTreeSet<String>,
+    /// Every user this device has went onto its page once: a state of before the pages has not (its friends past
+    /// what the record held never reached the hub).
+    #[serde(default)]
+    pub storage_paged: bool,
     /// Each message sent is strictly later than this.
     pub last_sent_ms: u64,
     /// Hashes of the last messages received (sender and plaintext): a copy sent again (3.2) is skipped.

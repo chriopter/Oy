@@ -457,8 +457,8 @@ impl<C: AppContent> Client<C> {
         self.state.keychain_door_due = Some(migrating.keychain);
         // The backup of before goes once the keychain door is saved (`keychain_door_saved`), retried until done.
         self.state.backup_v3_due = true;
-        // The storage goes under the vault's key with the next write.
-        self.state.storage_dirty = true;
+        // The storage goes under the vault's key with the next write, its pages too.
+        self.storage_resealed();
         self.persist()?;
         let _ = self.sync_storage_quietly();
         self.report_quietly(wire::REPORT_MIGRATED, "");

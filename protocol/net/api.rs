@@ -35,6 +35,14 @@ pub fn install_valid(text: &str) -> bool {
 }
 /// The account's storage, sealed (spec 4.3).
 pub const STORAGE: &str = "/v1/storage";
+/// The storage's pages (spec 4.3): `GET {STORAGE_PAGES}/{since}` the pages written after the account's change number
+/// `since` (`StoragePages`), `PUT {STORAGE_PAGES}` some of them (`StoragePages`, each with the version it replaces).
+pub const STORAGE_PAGES: &str = "/v1/storage/pages";
+
+/// The path that reads the pages written after the change number `since`.
+pub fn storage_pages_path(since: u64) -> String {
+    format!("{STORAGE_PAGES}/{since}")
+}
 /// Photos and videos, encrypted (spec 4.3).
 pub const BLOBS: &str = "/v1/blobs";
 /// `PUT`, signed: the check of the account's access key and whether strangers may send requests (spec 3.3).
@@ -628,6 +636,30 @@ pub struct Storage {
     pub version: u64,
     /// At most `MAX_STORAGE_LEN` bytes.
     pub data: VLBytes,
+}
+
+/// One page of the storage (spec 4.3): the friends and profile keys of the users the client puts on it, sealed as the
+/// storage is. `version` as `Storage`'s, per page; `change` the account's change number the hub gave its last write
+/// (in an answer; 0 in a `PUT`).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct StoragePage {
+    /// Below `STORAGE_PAGES`.
+    pub page: u16,
+    pub version: u64,
+    pub change: u64,
+    /// At most `MAX_STORAGE_LEN` bytes; never empty.
+    pub data: VLBytes,
+}
+
+/// Pages of the storage. Read: those written after the number asked, by their change number, as many as fit
+/// `MAX_STORAGE_PAGES_ANSWER`; `more` when others follow. Written (`PUT`, at most `MAX_BODY`): each replaces its page if
+/// that is at its `version` (0: none yet); the answer (`200`) holds those that were not, as they are at the hub (version
+/// 0 and no data for one not there), so none means all were written. `507` past `MAX_STORAGE_PAGES_LEN`: none written.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct StoragePages {
+    pub pages: Vec<StoragePage>,
+    /// 1: more follow; 0 otherwise (and in a write).
+    pub more: u8,
 }
 
 /// A delivery's body (spec 3.2, `HEADER_COPIES`): an envelope for each device of the user, by its number, as Signal's

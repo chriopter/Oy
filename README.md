@@ -253,6 +253,7 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | `PUT /v1/backup` | store the backup | signed device | ✓ |
 | `GET /v1/backup/{id}` | fetch the backup | door key | ✓ |
 | `GET` `PUT /v1/storage` | the account's encrypted settings | signed device | ✓ |
+| `GET /v1/storage/pages/{since}`, `PUT /v1/storage/pages` | its friends and profile keys, in pages | signed device | ✓ |
 | **Attestation** | | | |
 | `GET /v1/attest/challenge` | a challenge | none or signed | ✓ |
 | `POST /v1/attest` | App Attest or Play Integrity | signed device | ✓ |

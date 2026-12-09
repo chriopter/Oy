@@ -502,6 +502,8 @@ impl Hub {
             .route(api::ACCESS_KEY, put(account::put_access_key))
             .route(api::ACCOUNT, delete(account::delete_account))
             .route(api::STORAGE, get(account::get_storage).put(account::put_storage))
+            .route(api::STORAGE_PAGES, put(account::put_storage_pages))
+            .route("/v1/storage/pages/{since}", get(account::get_storage_pages))
             .route(api::BACKUP, put(account::put_backup).delete(vault::delete_backup))
             .route("/v1/backup/{id}", get(account::get_backup))
             .route(api::GROUP_AUTH, get(groups::get_group_auth))

@@ -479,6 +479,10 @@ fn sibling_storage_changed_is_read_after_the_batch_and_merges_dirty_fields() {
             _: &[(String, String)],
             _: &[u8],
         ) -> std::result::Result<Response, String> {
+            // A hub of before the pages: none.
+            if path.starts_with(api::STORAGE_PAGES) {
+                return Ok(Response { status: 404, body: Vec::new() });
+            }
             assert_eq!((method, path), ("GET", api::STORAGE));
             Ok(Response { status: 200, body: self.0.clone() })
         }

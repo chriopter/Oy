@@ -15,6 +15,7 @@ pub use link::LinkPut;
 pub(crate) mod migrations;
 mod schema;
 pub(crate) mod short_names;
+pub(crate) mod storage_pages;
 pub(crate) use short_names::{Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
 pub(crate) mod vault;
 use crate::murmur::{field, statement};
@@ -509,6 +510,7 @@ fn remove_user(tx: &Transaction<'_>, user: &UserId, now: u64) -> rusqlite::Resul
         "account_name",
         "account_key",
         "account_storage",
+        "account_storage_page",
         "account_contact_key",
         "account_profile",
         "message_blob",
@@ -3378,6 +3380,7 @@ impl Db {
             ("backups without their user", "account_backup WHERE user_id NOT IN (SELECT id FROM account)"),
             ("reports about nobody", "support_report WHERE reported_id NOT IN (SELECT id FROM account)"),
             ("storage without its user", "account_storage WHERE user_id NOT IN (SELECT id FROM account)"),
+            ("storage pages without their user", "account_storage_page WHERE user_id NOT IN (SELECT id FROM account)"),
             ("blobs without their user", "message_blob WHERE user_id NOT IN (SELECT id FROM account)"),
             ("blob quotas without their user", "message_blob_quota WHERE user_id NOT IN (SELECT id FROM account)"),
             ("prekeys without their device", "account_prekey WHERE device_id NOT IN (SELECT id FROM account_device)"),
@@ -5306,6 +5309,7 @@ mod tests {
                     "account_key_by_user",
                     "account_mailbox_by_id",
                     "account_name_by_user",
+                    "account_storage_page_by_change",
                     "attest_challenge_by_device",
                     "attest_challenge_by_expiry",
                     "device_link_by_expiry",

@@ -25,7 +25,7 @@ Lookups expose the one social-graph edge (§5). The hub sees time, size and IP p
 | attestation: verdict, platform, date, reason, Android level | account | until deleted |
 | envelope, receive time | inbox | until acked, ≤ 30 days |
 | blob: uploader, size, time, fetches left | account | until fetched, ≤ 30 days |
-| storage: size (KiB), change time | account | until deleted |
+| storage and its pages: size (KiB), change time, page numbers | account | until deleted |
 | group: id, encrypted state, revision, change time | nothing | id forever |
 | lookups, requests, IPs, certificate and credential fetches | account or IP | seen, not stored; rate buckets in memory |
 | round-trip bucket (`Yo-Rtt`), proxy continent | nothing | hourly counts per continent and bucket |
@@ -618,7 +618,7 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | bodies in flight | 512, 64 per IP (`reading_per_ip`; blobs excluded) | `503` |
 | `🔐 prekeys` | 2 KiB each, 32 one-time per kind per upload, 64 kept | `400`; `413` over 32 |
 | inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
-| push token / storage | 512 B / 60 KiB | `400` / `413` |
+| push token / storage | 512 B / 60 KiB (each page too; 512 pages, 16 MiB) | `400` / `413` (`507` pages) |
 | blob | 1–64 fetches (320 with added devices), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
 | blobs per user | 2000 and 2 GiB/day (`blobs_per_user_day`, `blob_bytes_per_user_day`), 1 GiB waiting (`blob_bytes_stored_per_user`), 4 uploads at once (256 per node) | `429` |
 | group | 20 accounts (`group_size`), title ≤ 256 B sealed | `400` |
@@ -701,7 +701,7 @@ sequenceDiagram
 - The hub MUST delete an uploader's blobs with the account; others expire per §4.1.
 - Receivers MUST verify size and hash before storing, SHOULD persist the ack intent and write atomically, and SHOULD retry on later wakes.
 
-**Storage.** The hub versions one encrypted record per account. Settings, contacts and groups converge across devices.
+**Storage.** The hub versions one encrypted record per account and up to 512 encrypted pages. Settings, contacts and groups converge across devices; the pages hold every friend and profile key, so the storage has no limit in friends below some 80,000.
 ```mermaid
 sequenceDiagram
   participant D as Device
@@ -731,7 +731,20 @@ JSON = { "version": n,
 - Clients MUST merge objects field by field and friends by union; per `[value, ms]` the newest wins, ties go to the bytewise larger JSON. Clients MUST set the own `🔑 profile key`'s time past the stored one. The app's fields (Yo's `s`) merge by the same rule; the client tells the app which of them (and which key of an object) another device changed.
 - Readers MUST ignore a different version or a record that fails to open. They MUST accept unpadded JSON (first byte ≠ 1). Writers MUST pad storage and backups.
 - Groups are kept as in Signal's `GroupV2Record` with `🔑 master key` and restored on first sync. Clients MUST mark left groups `r`, also when the hub denies membership. `ro` is absent until first set, then shared by all devices (§3.3).
-- Names MUST be ≤ 64 bytes. Above 60 KiB writers SHOULD shed entries and MUST keep all blocked ones.
+- Names MUST be ≤ 64 bytes.
+
+**Pages.** Every user with a friend entry or a profile key is kept on its page, sealed as the record (same key, own aad), each page versioned on its own:
+```
+page    = first 2 bytes of HKDF(HKDF(private part of the 🔐 account key, "oy storage pages v1"), user id as hex) mod 512
+data    = nonce[12] || ChaCha20-Poly1305(key, nonce, pad(JSON), aad = "oy storage page v1" || user id || page[2, big-endian])
+JSON    = { "version": n, "friends": { … }, "k": { … } }      // the record's JSON, only the page's users
+GET  /storage/pages/{since} → { pages: [{ page, version, change, data }], more }   // written after change number since
+PUT  /storage/pages         ← { pages: [{ page, version (replaced), data }] } → the pages not written, as they are
+```
+- The hub MUST give every page write the account's next change number and answer `GET` by it, ≤ 512 KiB per answer (`more` when others follow). It MUST write each page only at the version named (0: none), MUST treat a repeat of a write it made as done, and MUST refuse with `507`, writing none, past 16 MiB of pages per account. Pages go with the account.
+- Readers MUST read the pages changed since their last read before the record, and merge both (union, newest per field). They MUST ignore a page whose JSON version differs from its version and write it anew.
+- Writers MUST write a user's page when its entry changes and SHOULD write only pages that changed. The record keeps every field but the lists, and the friends and keys of the users it held when read; writers SHOULD add changed users while its JSON stays below 48 KiB, so a client without pages (which reads and writes only the record) sees what it saw before. Above 60 KiB writers MUST shed from the record only (keys, groups left, removed friends, then others, blocked ones last); the pages keep all.
+- A client SHOULD treat `404` from the pages as a hub without them and keep its pages due.
 
 ### 4.4 Apps
 One network of hubs serves several apps. Each app has accounts of its own; apps differ in the hub only by its configuration (`oy.toml`, `[apps.NAME]`), never by code. What an app's messages mean is its clients' (§3.2); helpers an app runs on servers (bots) are clients with accounts of their own (§3.5).
