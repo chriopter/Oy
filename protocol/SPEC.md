@@ -737,6 +737,7 @@ JSON = { "version": n,
 ```
 page    = first 2 bytes of HKDF(HKDF(private part of the 🔐 account key, "oy storage pages v1"), user id as hex) mod 512
 data    = nonce[12] || ChaCha20-Poly1305(key, nonce, pad(JSON), aad = "oy storage page v1" || user id || page[2, big-endian])
+          // pad("z" || raw deflate(JSON)) to the next 1 KiB (≤ 60 KiB), minus 28 bytes
 JSON    = { "version": n, "friends": { … }, "k": { … } }      // the record's JSON, only the page's users
 GET  /storage/pages/{since} → { pages: [{ page, version, change, data }], more }   // written after change number since
 PUT  /storage/pages         ← { pages: [{ page, version (replaced), data }] } → the pages not written: page, version, change

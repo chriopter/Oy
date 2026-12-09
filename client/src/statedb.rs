@@ -376,6 +376,10 @@ impl crate::lists::ListSource for Backed {
     fn page_users(&self, page: u16) -> std::result::Result<Vec<String>, String> {
         self.0.on_cipher(|_, conn, _| tables::page_users(conn, page)).map_err(|e| e.to_string())
     }
+
+    fn unopened(&self, page: u16) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.0.on_cipher(|cipher, conn, _| tables::read_unopened(conn, &cipher.key, page)).map_err(|e| e.to_string())
+    }
 }
 
 impl crate::state::ContactSource for Backed {
@@ -413,12 +417,21 @@ pub struct DbStore {
     known: Mutex<Option<String>>,
     held: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     saved: AtomicBool,
+    /// The state may be read on demand from here (`read_on_demand`).
+    on_demand: bool,
 }
 
 impl DbStore {
     /// `known`: the word of the state the client opened (none: a new one, made by the first save).
     pub fn new(db: Arc<StateDb>, known: Option<String>, held: Option<Box<dyn Fn() -> bool + Send + Sync>>) -> Self {
-        DbStore { db, known: Mutex::new(known), held, saved: AtomicBool::new(false) }
+        DbStore { db, known: Mutex::new(known), held, saved: AtomicBool::new(false), on_demand: false }
+    }
+
+    /// A store whose client reads its state on demand from it (`StateDb::load_backed`) once saved there, also one just
+    /// registered (`Client::backed`): for a database this process alone writes (the CLI's, locked by its directory).
+    pub fn read_on_demand(mut self) -> Self {
+        self.on_demand = true;
+        self
     }
 
     pub fn db(&self) -> &Arc<StateDb> {
@@ -483,6 +496,11 @@ impl<C: AppContent> Store<C> for DbStore {
 
     fn backing_id(&self) -> Option<usize> {
         Some(Arc::as_ptr(&self.db) as usize)
+    }
+
+    fn backable(&self) -> Option<Arc<StateDb>> {
+        let guarded = self.db.access.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        (self.on_demand && !guarded && self.held.is_none()).then(|| self.db.clone())
     }
 
     fn trail(&self, user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {

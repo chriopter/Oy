@@ -696,7 +696,31 @@ fn write_storage_lists<C: AppContent>(
             writer.put_lazy_row(&(PAGES.to_owned(), page_name(page), user.clone()), Vec::new())?;
         }
     }
+    // The hub's pages kept as they came (not opened yet), or taken.
+    for (page, data) in lists.unopened_changed() {
+        let row = (UNOPENED.to_owned(), String::new(), page_name(page));
+        match data {
+            Some(data) => writer.put_lazy_row(&row, data.clone())?,
+            None => writer.remove(&mut Rows::new(), &row)?,
+        }
+    }
     Ok(())
+}
+
+/// The hub's pages kept as they came for a state read on demand, opened when one of their users is used.
+const UNOPENED: &str = "storage.sp";
+
+/// A page of the hub's kept as it came.
+pub(super) fn read_unopened(db: &Connection, key: &[u8; 32], page: u16) -> crate::Result<Option<Vec<u8>>> {
+    let row = (UNOPENED.to_owned(), String::new(), page_name(page));
+    let found = select(
+        db,
+        key,
+        "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3",
+        [row.0.as_str(), row.1.as_str(), row.2.as_str()],
+    )?;
+    let mut found = Plain(found);
+    Ok(found.0.remove(&row))
 }
 
 /// The index of pages (spec 4.3) for a state read on demand: a row per user (owner: its page, `page_name`), and
@@ -836,7 +860,7 @@ const REST: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'si
 /// `REST` without the storage's lists (`read_storage_lists`).
 const REST_LIGHT: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
                           AND NOT (kind >= 'contacts.' AND kind < 'contacts/') \
-                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g', 'storage.pi', 'storage.pi.v', \
+                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g', 'storage.pi', 'storage.pi.v', 'storage.sp', \
                           'ix', 'ix.u', 'ix.v')";
 
 /// A row opened and parsed, if there is one.

@@ -39,6 +39,8 @@ libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["m
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "mlkem", "aes", "hkdfsha2"] }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 getrandom = { workspace = true }
+# The storage's pages compressed before they are sealed (raw deflate, spec 4.3); flate2's, already in the lock.
+miniz_oxide = "=0.9.1"
 
 [dev-dependencies]
 # A fixed m for the hpke crate's sender in net/ohttp.rs's tests (rand_core as hpke takes it).

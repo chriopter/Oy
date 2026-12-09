@@ -277,6 +277,12 @@ pub trait Store<C>: Send + Sync {
     fn trail(&self, _user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {
         Ok(None)
     }
+
+    /// The database, if this store's state may be read on demand from it (`StateDb::load_backed`: this process alone
+    /// writes it, no guard around each access).
+    fn backable(&self) -> Option<Arc<statedb::StateDb>> {
+        None
+    }
 }
 
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -859,8 +865,29 @@ impl<C: AppContent> Client<C> {
         let mut client =
             Client::registering(transport, username, account_secret, legacy_storage_key, name, push, attest)?;
         client.persist_to(store, key)?;
+        let mut client = client.backed()?;
         client.finish_registration()?;
         Ok(client)
+    }
+
+    /// Saved to a database this process alone writes: from now on read on demand from it (`open_backed`), as the CLI
+    /// opens it at a start, so a registration (a link, a restore) holds no more in memory than a start does.
+    pub(crate) fn backed(self) -> Result<Client<C>> {
+        // Another store (memory, a guarded database): as it is.
+        let Some((db, key)) = self.store.as_ref().and_then(|(store, key)| Some((store.backable()?, *key))) else {
+            return Ok(self);
+        };
+        if self.records.backing().is_some() {
+            return Ok(self);
+        }
+        // Opened as the CLI opens it; this client's own settings (clock, keys it trusts, the vault's scope) stay.
+        let mut this = self;
+        let mut opened = Client::open_backed(this.transport.clone(), db, key)?;
+        std::mem::swap(&mut this.records, &mut opened.records);
+        std::mem::swap(&mut this.state, &mut opened.state);
+        std::mem::swap(&mut this.store, &mut opened.store);
+        this.storage_cache = Default::default();
+        Ok(this)
     }
 
     /// A device with its keys and its registration (spec 4.2) made, not yet sent.
@@ -1303,6 +1330,17 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Saves the sealed state to `store` after every operation from now on, and now.
+    /// The client of the state in `db` (this process alone writes it, a directory's lock), read on demand: its
+    /// sessions, contacts, friends and keys each read when used (`StateDb::load_backed`), saved there. What the CLI
+    /// opens at a start, and after a registration (a link), so a new device holds no more than one started.
+    pub fn open_backed(transport: Arc<dyn Transport>, db: Arc<statedb::StateDb>, key: [u8; 32]) -> Result<Client<C>> {
+        let (loaded, backing) = db.load_backed::<C>(&key)?;
+        let statedb::Loaded::Newer { word, state, records } = loaded else { return Err(Error::State) };
+        let (mut client, _) = Client::from_backed_snapshot(transport, *state, records, backing)?;
+        client.persist_to(Arc::new(statedb::DbStore::new(db, Some(word), None).read_on_demand()), key)?;
+        Ok(client)
+    }
+
     pub fn persist_to(&mut self, store: Arc<dyn Store<C>>, key: [u8; 32]) -> Result<()> {
         self.records.all_changed();
         self.store = Some((store, key));
@@ -2295,11 +2333,16 @@ impl<C: AppContent> Client<C> {
             return Err(Error::Protocol("not content to send"));
         }
         let user = self.send_target(&handle)?;
+        // Their page of the storage, if kept unopened: a block of theirs holds before anything goes.
+        if let Some(user) = &user {
+            self.open_page_of(user);
+        }
         self.check_sendable(user.as_deref())?;
         let peer = match user.filter(|u| self.has_chat(u)) {
             Some(user) => user,
             None => self.start_chat(&handle)?,
         };
+        self.open_page_of(&peer);
         // Writing back accepts a request.
         self.promote_contact(&peer);
         self.accept_writing(&peer);

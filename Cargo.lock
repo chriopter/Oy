@@ -2817,6 +2817,7 @@ dependencies = [
  "libsignal-account-keys",
  "libsignal-core",
  "libsignal-protocol",
+ "miniz_oxide 0.9.1",
  "ml-dsa",
  "ml-kem",
  "proptest",

@@ -297,8 +297,19 @@ fn page_aad(user_id: &[u8], page: u16) -> Vec<u8> {
     [&b"oy storage page v1"[..], user_id, &page.to_be_bytes()].concat()
 }
 
-/// A page sealed under the storage's key (`key` or the vault's), padded as the storage: a `Storage` of its users'
-/// friends and profile keys only, with the page's version.
+/// The first byte of a page's plaintext: what follows is its JSON, raw deflate (JSON never starts with it).
+const PAGE_DEFLATED: u8 = b'z';
+/// The most a page opens to.
+const MAX_PAGE_OPENED: usize = 4 * 1024 * 1024;
+
+/// The sizes a sealed page has (spec 4.3): each 1 KiB up to the storage's largest. Finer than the record's: an
+/// account's pages are many, and the hub sees their number anyway.
+pub fn page_sizes() -> impl Iterator<Item = usize> {
+    (1..=60).map(|n| n * 1024)
+}
+
+/// A page sealed under the storage's key (`key` or the vault's), padded to a size of `page_sizes`: a `Storage` of
+/// its users' friends and profile keys only, with the page's version.
 pub fn seal_page_under(
     key: &[u8; 32],
     user_id: &[u8],
@@ -306,14 +317,25 @@ pub fn seal_page_under(
     storage: &Storage,
     nonce: impl FnOnce() -> [u8; 12],
 ) -> Result<Vec<u8>, crate::Error> {
-    let plain = serde_json::to_vec(storage).expect("storage encodes");
-    seal_padded(key, &page_aad(user_id, page), &plain, nonce)
+    let json = serde_json::to_vec(storage).expect("storage encodes");
+    // Compressed: a page is mostly user ids, field names and times, a third of it or less after deflate.
+    let mut plain = Vec::with_capacity(json.len() / 3 + 1);
+    plain.push(PAGE_DEFLATED);
+    plain.extend(miniz_oxide::deflate::compress_to_vec(&json, 9));
+    let sizes: Vec<usize> = page_sizes().map(|size| size - SEAL_OVERHEAD).collect();
+    let padded = crate::seal::envelope::pad(&plain, &sizes)?;
+    Ok(crate::seal::aead::seal(key, &page_aad(user_id, page), &padded, nonce()))
 }
 
 /// Opens a page `seal_page_under` sealed: only its friends and profile keys are taken (and its version).
 pub fn open_page_under(key: &[u8; 32], user_id: &[u8], page: u16, sealed: &[u8]) -> Result<Storage, crate::Error> {
     let plain = open_padded(key, &page_aad(user_id, page), sealed).ok_or(crate::Error::Format)?;
-    let opened: Storage = serde_json::from_slice(&plain).map_err(|_| crate::Error::Format)?;
+    let json = match plain.split_first() {
+        Some((&PAGE_DEFLATED, packed)) => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, MAX_PAGE_OPENED)
+            .map_err(|_| crate::Error::Format)?,
+        _ => plain,
+    };
+    let opened: Storage = serde_json::from_slice(&json).map_err(|_| crate::Error::Format)?;
     Ok(Storage { version: opened.version, friends: opened.friends, keys: opened.keys, ..Storage::default() })
 }
 
@@ -438,6 +460,14 @@ mod tests {
         s.keys.insert("aa".into(), Field { value: Some("k".into()), at: 2 });
         s.icon = Field { value: Some("Negative".into()), at: 9 };
         let sealed = seal_page_under(&[1; 32], b"user", 7, &s, rand::random).unwrap();
+        assert_eq!(sealed.len(), 1024, "padded");
+        let mut big = Storage::default();
+        for i in 0..80 {
+            big.friends.insert(format!("{i:032x}"), friend("A friend's name", 1_765_000_000_000));
+        }
+        let large = seal_page_under(&[1; 32], b"user", 7, &big, rand::random).unwrap();
+        assert!(large.len() % 1024 == 0 && large.len() <= 4096, "compressed, in steps of 1 KiB: {}", large.len());
+        assert_eq!(open_page_under(&[1; 32], b"user", 7, &large).unwrap().friends.len(), 80);
         let page = open_page_under(&[1; 32], b"user", 7, &sealed).unwrap();
         assert_eq!((page.version, page.friends.len(), page.keys.len()), (3, 1, 1));
         assert_eq!(page.icon, Field::default(), "only the lists");

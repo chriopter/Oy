@@ -664,6 +664,33 @@ pub struct StoragePages {
     pub more: u8,
 }
 
+impl StoragePages {
+    /// Each page of an encoded `StoragePages` in turn, decoded one at a time (an answer of many is never held a second
+    /// time, decoded), and whether more follow.
+    pub fn each(bytes: &[u8], mut each: impl FnMut(StoragePage)) -> Result<bool, crate::Error> {
+        use tls_codec::DeserializeBytes;
+        // The vector's length: a QUIC variable-length integer (RFC 9000, 16), as tls_codec writes it.
+        let first = *bytes.first().ok_or(crate::Error::Format)?;
+        let n = 1usize << (first >> 6);
+        let head = bytes.get(..n).ok_or(crate::Error::Format)?;
+        let length = head[1..].iter().fold(u64::from(first & 0x3f), |v, b| (v << 8) | u64::from(*b));
+        let length = usize::try_from(length).map_err(|_| crate::Error::Format)?;
+        let mut rest = &bytes[n..];
+        let mut list = rest.get(..length).ok_or(crate::Error::Format)?;
+        rest = &rest[length..];
+        while !list.is_empty() {
+            let (page, next) = StoragePage::tls_deserialize_bytes(list).map_err(|_| crate::Error::Format)?;
+            list = next;
+            each(page);
+        }
+        let (more, rest) = u8::tls_deserialize_bytes(rest).map_err(|_| crate::Error::Format)?;
+        if !rest.is_empty() {
+            return Err(crate::Error::Format);
+        }
+        Ok(more != 0)
+    }
+}
+
 /// A delivery's body (spec 3.2, `HEADER_COPIES`): an envelope for each device of the user, by its number, as Signal's
 /// message list. To the sender's own user, every device but the sending one.
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
@@ -818,6 +845,27 @@ pub mod status {
 
 #[cfg(test)]
 mod tests {
+    /// An answer of pages read one page at a time is what decoding it whole gives, for every length of its count.
+    #[test]
+    fn pages_read_one_at_a_time_are_the_answer() {
+        for n in [0usize, 1, 3, 70, 300] {
+            let pages: Vec<super::StoragePage> = (0..n)
+                .map(|i| super::StoragePage {
+                    page: i as u16,
+                    version: i as u64,
+                    change: 7,
+                    data: vec![i as u8; i * 3].into(),
+                })
+                .collect();
+            let answer = super::StoragePages { pages: pages.clone(), more: u8::from(n % 2 == 0) };
+            let bytes = crate::encode(&answer);
+            let mut read = Vec::new();
+            let more = super::StoragePages::each(&bytes, |page| read.push(page)).unwrap();
+            assert_eq!((read, more), (pages, n % 2 == 0), "{n} pages");
+            assert!(super::StoragePages::each(&bytes[..bytes.len() - 1], |_| {}).is_err());
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -188,12 +188,14 @@ impl<C: AppContent> Client<C> {
         let page_key = storage::page_key(&self.state.account_secret);
         let mut record_behind = false;
         let mut due = Vec::new();
+        let unopened = self.state.storage_unopened.clone();
         let mut note = |user: &str, moved: bool, behind: bool| {
             let page = storage::page_of(&page_key, user);
             match from {
                 From::Record => {
                     record_behind |= behind;
-                    if moved {
+                    // A page kept unopened gets what the record brought when it is opened and merged (`open_page`).
+                    if moved && !unopened.contains(&page) {
                         due.push(page);
                     }
                 }
@@ -241,30 +243,85 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The friends kept in the storage (not those taken off the list), by user id.
-    /// Read on demand, a page at a time: every friend read once.
-    pub fn friends(&self) -> Vec<FriendInfo> {
+    /// Every user's entry as this device has it, a page at a time: a page kept unopened (`take_page`) is opened for
+    /// the view only, merged with what this device has of its users (nothing changed, nothing saved).
+    fn each_entry(&self, mut each: impl FnMut(&str, &crate::lists::Entry)) {
         let key = storage::page_key(&self.state.account_secret);
+        let page_of = |user: &str| storage::page_of(&key, user);
+        if self.state.storage_unopened.is_empty() {
+            self.state.lists.each(&page_of, |user, entry| {
+                each(user, entry);
+                true
+            });
+            return;
+        }
+        for page in 0..oyip::net::limits::STORAGE_PAGES {
+            let mut entries: BTreeMap<String, crate::lists::Entry> = BTreeMap::new();
+            for user in self.state.lists.page_users(page, &page_of) {
+                if let Some(entry) = self.state.lists.get(&user) {
+                    entries.insert(user, (*entry).clone());
+                }
+            }
+            if self.state.storage_unopened.contains(&page) {
+                if let Some(theirs) = self.unopened_view(page) {
+                    for (user, friend) in theirs.friends {
+                        entries.entry(user).or_default().friend.get_or_insert_with(Default::default).merge(&friend);
+                    }
+                    for (user, field) in theirs.keys {
+                        entries.entry(user).or_default().key.get_or_insert_with(Default::default).merge(&field);
+                    }
+                }
+            }
+            for (user, entry) in &entries {
+                each(user, entry);
+            }
+        }
+    }
+
+    /// A page kept unopened, opened for a view: under the keys this device has now (no vault asked for).
+    fn unopened_view(&self, page: u16) -> Option<Storage> {
+        let kept = self.state.lists.unopened(page)?;
+        let stored: api::StoragePage = decode(&kept).ok()?;
+        let user = self.user_id_bytes();
+        let keys = [self.vault_storage_key(), Some(storage::key(&self.state.account_secret))];
+        let before = [self.state.legacy_storage_key, self.state.storage_key_before];
+        let opened = keys
+            .iter()
+            .chain(&before)
+            .flatten()
+            .find_map(|key| storage::open_page_under(key, &user, page, stored.data.as_slice()).ok())?;
+        (opened.version == stored.version).then_some(opened)
+    }
+
+    /// The friends kept in the storage (not those taken off the list), by user id. Read on demand, a page at a time:
+    /// every friend read once.
+    pub fn friends(&self) -> Vec<FriendInfo> {
         let mut friends = Vec::new();
-        self.state.lists.each(&|user| storage::page_of(&key, user), |user, entry| {
+        self.each_entry(|user, entry| {
             if let Some(f) = entry.friend.as_ref().filter(|f| !f.removed.value) {
                 let (name, color, blocked) = (f.name.value.clone(), f.color.value, f.blocked.value);
                 friends.push(FriendInfo { user: user.to_owned(), name, color, blocked });
             }
-            true
         });
         friends.sort_by(|a, b| a.user.cmp(&b.user));
         friends
     }
 
-    /// How many friends the account has (not removed), without listing them (read on demand: a page at a time).
-    pub fn friend_count(&self) -> usize {
-        let key = storage::page_key(&self.state.account_secret);
-        let mut n = 0;
-        self.state.lists.each(&|user| storage::page_of(&key, user), |_, entry| {
-            n += usize::from(entry.friend.as_ref().is_some_and(|f| !f.removed.value));
-            true
+    /// How many friends the account has (not removed), and how many of them are blocked, without listing them.
+    pub fn friend_counts(&self) -> (usize, usize) {
+        let (mut friends, mut blocked) = (0, 0);
+        self.each_entry(|_, entry| {
+            if let Some(f) = entry.friend.as_ref().filter(|f| !f.removed.value) {
+                friends += 1;
+                blocked += usize::from(f.blocked.value);
+            }
         });
-        n
+        (friends, blocked)
+    }
+
+    /// How many friends the account has (not removed), without listing them.
+    pub fn friend_count(&self) -> usize {
+        self.friend_counts().0
     }
 
     /// Adds a friend, or changes its name or colour; written to the hub with the next `sync` or `maintenance`.
@@ -273,6 +330,7 @@ impl<C: AppContent> Client<C> {
         if name.as_ref().is_some_and(|n| n.len() > MAX_FRIEND_NAME) {
             return Err(Error::Protocol("friend's name too long"));
         }
+        self.open_page_of(user);
         self.promote_contact(user);
         let now = crate::wall_ms();
         // Added (again): a contact as a yes makes one (spec 3.3), told this account's key.
@@ -308,6 +366,7 @@ impl<C: AppContent> Client<C> {
         if user == self.state.user_id || self.probe_service(user) || self.state.stateless {
             return;
         }
+        self.open_page_of(user);
         let page = self.page_of(user);
         if self.state.lists.friend(user).is_some_and(|f| !f.removed.value && !f.removed.unset()) {
             return;
@@ -321,6 +380,7 @@ impl<C: AppContent> Client<C> {
     /// restored from the storage has it (spec 3.3, 4.3): what comes from them later is a request again, and nothing
     /// (key, name, receipt) goes back until a yes, a Yo to them or adding them again.
     pub fn remove_friend(&mut self, user: &str) -> Result<()> {
+        self.open_page_of(user);
         let now = crate::wall_ms();
         if let Some(contact) = self.state.contacts.get_mut(user) {
             contact.accepted = false;
@@ -376,6 +436,7 @@ impl<C: AppContent> Client<C> {
 
     /// A block or unblock, kept in the storage too (`set_blocked`).
     pub(crate) fn storage_block(&mut self, user: &str, blocked: bool) {
+        self.open_page_of(user);
         // Blocking someone never on the list (a stranger's request) keeps only the block: the entry is marked
         // removed, so no device takes them for a friend, now or after the unblock (spec 3.3, 4.3).
         // Stateless, everyone it answered is accepted and none on the list: each a stranger here, blocked or unblocked.
@@ -424,6 +485,7 @@ impl<C: AppContent> Client<C> {
         if !self.state.stateless {
             return;
         }
+        self.open_all_pages();
         let now = crate::wall_ms();
         // Each user (read on demand: a page at a time): a block or unblock stays, removed; the rest goes. Each one
         // dropped or changed goes up without it (its page, the record).
@@ -459,6 +521,11 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let value = key.map(|key| oyip::b64(&key));
+        // As this device has it already (also from the record, its page unopened): nothing to open or write.
+        if self.state.lists.key(user).is_some_and(|field| field.value == value && !field.unset()) {
+            return;
+        }
+        self.open_page_of(user);
         let field = self.state.lists.key(user).unwrap_or_default();
         if field.value != value || field.unset() {
             let at = crate::wall_ms().max(field.at + 1);
@@ -470,6 +537,7 @@ impl<C: AppContent> Client<C> {
 
     /// A contact's key forgotten (refused by the hub): not taken back from the storage.
     pub(crate) fn forget_key_stored(&mut self, user: &str) {
+        self.open_page_of(user);
         if self.state.lists.key(user).is_some_and(|f| f.value.is_some()) {
             self.store_key(user, None);
         }
@@ -806,6 +874,7 @@ impl<C: AppContent> Client<C> {
     /// Every user this device has, onto its page and (if the record has room) into the record: once, after the hub
     /// lost the storage, or for a state of before the pages.
     fn storage_touch_all(&mut self) {
+        self.open_all_pages();
         for user in self.list_users() {
             self.storage_touch(&user);
         }
@@ -826,20 +895,29 @@ impl<C: AppContent> Client<C> {
                 status::GONE => return Err(Error::Replaced),
                 other => return Err(Error::Refused(other)),
             }
-            let answer: api::StoragePages = decode(&response.body)?;
-            let mut last = self.state.storage_change;
-            for page in &answer.pages {
+            // Its pages taken one at a time, never all of them decoded at once beside the answer.
+            let (mut count, mut last) = (0, self.state.storage_change);
+            let more = api::StoragePages::each(&response.body, |page| {
+                count += 1;
                 last = last.max(page.change);
-                self.take_page(page, changed);
                 // A page that does not open here holds every write back, and is read again with all others once it
                 // may (`storage_locked`).
-                if self.state.storage_locked {
-                    self.state.storage_change = 0;
-                    return Ok(());
+                if !self.state.storage_locked {
+                    self.take_page(&page, changed);
                 }
+            })
+            .map_err(|_| Error::Protocol("storage pages"))?;
+            drop(response);
+            if self.state.storage_locked {
+                self.state.storage_change = 0;
+                return Ok(());
             }
             self.state.storage_change = last;
-            if answer.more == 0 || answer.pages.is_empty() {
+            // Read on demand: what this answer kept goes to the database now, not held until the last one.
+            if self.state.lists.sourced() {
+                self.persist()?;
+            }
+            if !more || count == 0 {
                 return Ok(());
             }
         }
@@ -862,6 +940,20 @@ impl<C: AppContent> Client<C> {
             self.state.storage_pages_due.insert(page.page);
         }
         self.state.storage_pages.insert(page.page, page.version);
+        // Read on demand (the CLI's, the bots'): a page with none of its users here yet (a link) is kept as it came,
+        // opened when one of them is used (`open_page`); a link opens none of them.
+        let lazy = self.state.lists.sourced()
+            && (self.state.storage_unopened.contains(&page.page) || self.page_users(page.page).is_empty());
+        if lazy {
+            self.state.lists.put_unopened(page.page, Some(encode(page)));
+            self.state.storage_unopened.insert(page.page);
+            return;
+        }
+        self.open_taken(page, changed);
+    }
+
+    /// A page from the hub opened and merged in.
+    fn open_taken(&mut self, page: &api::StoragePage, changed: &mut BTreeSet<String>) {
         let user = self.user_id_bytes();
         let sealed = page.data.as_slice();
         match self.open_storage(false, &|key| storage::open_page_under(key, &user, page.page, sealed).ok()) {
@@ -879,6 +971,44 @@ impl<C: AppContent> Client<C> {
                 self.drop_one(format!("storage page: {error}"));
                 self.storage_cache.page_locked = true;
                 self.state.storage_locked = true;
+            }
+        }
+    }
+
+    /// A page kept as it came (`take_page`) opened now and merged in, what it changed applied: before one of its users
+    /// is used or it is written. One no longer there (a build that writes the state whole drops it) is read again.
+    pub(crate) fn open_page(&mut self, page: u16) {
+        if !self.state.storage_unopened.remove(&page) {
+            return;
+        }
+        let kept = self.state.lists.unopened(page);
+        self.state.lists.put_unopened(page, None);
+        let Some(stored) = kept.and_then(|kept| decode::<api::StoragePage>(&kept).ok()) else {
+            self.state.storage_change = 0;
+            self.state.storage_fetched = false;
+            return;
+        };
+        let mut changed = BTreeSet::new();
+        self.open_taken(&stored, &mut changed);
+        self.apply_storage_to(&changed);
+    }
+
+    /// `open_page` for a user's page.
+    pub(crate) fn open_page_of(&mut self, user: &str) {
+        if !self.state.storage_unopened.is_empty() {
+            let page = self.page_of(user);
+            self.open_page(page);
+        }
+    }
+
+    /// Every page kept as it came opened (a stateless drop, the hub's storage lost), saved every few pages so that a
+    /// state read on demand lets go of what it read.
+    fn open_all_pages(&mut self) {
+        let pages: Vec<u16> = self.state.storage_unopened.iter().copied().collect();
+        for (n, page) in pages.into_iter().enumerate() {
+            self.open_page(page);
+            if n % 16 == 15 {
+                let _ = self.persist();
             }
         }
     }
@@ -927,6 +1057,11 @@ impl<C: AppContent> Client<C> {
         // Blocks this device had and the storage has not go up with the first write.
         let blocked = self.state.contacts.indexed(&crate::state::Ix::Blocked);
         for user in blocked {
+            // Its block in the storage here already (the record brought it): nothing to open.
+            if self.state.lists.friend(&user).is_some_and(|f| f.blocked.at > 0) {
+                continue;
+            }
+            self.open_page_of(&user);
             if self.state.lists.friend(&user).is_none_or(|f| f.blocked.at == 0) {
                 self.storage_block(&user, true);
             }
@@ -1003,6 +1138,8 @@ impl<C: AppContent> Client<C> {
 
     /// A page as it goes up: its users' friend entries and profile keys, under the key the storage is sealed under.
     fn seal_page(&mut self, page: u16) -> Result<api::StoragePage> {
+        // Never written over unread: kept as it came, it is opened first.
+        self.open_page(page);
         let replaces = self.state.storage_pages.get(&page).copied().unwrap_or(0);
         let mut content = Storage { version: replaces + 1, ..Storage::default() };
         for user in self.page_users(page) {
@@ -1434,6 +1571,50 @@ mod stateless {
             assert_eq!(c.state.contacts.contains_key(&friend), !stateless, "a friend, stateless {stateless}");
             assert_eq!(c.state.contacts.contains_key(&keyed), !stateless, "a key, stateless {stateless}");
         }
+    }
+}
+
+/// The record carries every field that is no list, the rotation delivered (`pd`) among them: a device of before the
+/// pages, and one after, reads it there (spec 4.3).
+#[cfg(test)]
+mod record {
+    use super::*;
+    use crate::demo::Demo;
+
+    struct Offline;
+    impl crate::Transport for Offline {
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> std::result::Result<crate::Response, String> {
+            Err("offline".into())
+        }
+    }
+
+    #[test]
+    fn the_record_carries_the_rotation_delivered() {
+        let mut c = Client::<Demo>::registering(
+            std::sync::Arc::new(Offline),
+            "PD",
+            None,
+            None,
+            None,
+            crate::Push::none(),
+            None,
+        )
+        .unwrap();
+        c.state.storage.profile_key_delivered.set((3, "tag".into()), 7);
+        c.state.insert_friend_for_tests(&"ab".repeat(16), Friend::default());
+        c.storage_cache.record = Some(Default::default());
+        c.state.storage_touched.insert("ab".repeat(16));
+        let (record, added) = c.record_to_write();
+        assert_eq!(record.profile_key_delivered.value, (3, "tag".into()));
+        assert!(added && record.friends.contains_key(&"ab".repeat(16)), "a friend while there is room");
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["pd"], serde_json::json!([[3, "tag"], 7]), "as [[gen, tag], at]");
     }
 }
 

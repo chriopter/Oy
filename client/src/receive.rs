@@ -676,6 +676,8 @@ impl<C: AppContent> Client<C> {
             self.first_time(user, device, plaintext);
             return Ok(());
         }
+        // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now.
+        self.open_page_of(user);
         // The carried key is kept even from a blocked user: after an unblock theirs is a contact's again (spec 3.3).
         if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
             self.take_key_carried(user, key, generation);

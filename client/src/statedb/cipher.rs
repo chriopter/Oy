@@ -138,7 +138,7 @@ impl Cipher {
         let conn = Connection::open_with_flags(path, super::protected(flags)).map_err(sqlite_error)?;
         conn.busy_timeout(BUSY).map_err(sqlite_error)?;
         conn.execute_batch(
-            "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON;
+            "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA secure_delete = ON; PRAGMA cache_size = -128;
              PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON",
         )
         .map_err(sqlite_error)?;

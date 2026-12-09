@@ -732,6 +732,7 @@ impl<C: AppContent> Client<C> {
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
         client.persist_to(store, key)?;
+        let mut client = client.backed()?;
         client.finish_registration()?;
         Ok(client)
     }
@@ -761,6 +762,7 @@ impl<C: AppContent> Client<C> {
         client.state.hub_password = Some(password);
         client.state.admit_hash = Some(sha256(&admit));
         client.persist_to(store, key)?;
+        let mut client = client.backed()?;
         client.finish_registration()?;
         client.offer_mailbox()?;
         Ok(client)
@@ -801,6 +803,7 @@ impl<C: AppContent> Client<C> {
             client.state.hub_password = Some(password);
         }
         client.persist_to(store, key)?;
+        let mut client = client.backed()?;
         client.finish_registration()?;
         if let Some(vault_key) = linked.vault_key {
             let user = user_bytes(&client.state.user_id)?;

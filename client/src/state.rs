@@ -1076,6 +1076,10 @@ pub struct State<C> {
     /// holds them, or has room.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub storage_touched: BTreeSet<String>,
+    /// Pages of the hub's kept as they came, opened when one of their users is used (a state read on demand: none is
+    /// opened at a link, `Lists::put_unopened`).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub storage_unopened: BTreeSet<u16>,
     /// Every user this device has went onto its page once: a state of before the pages has not (its friends past
     /// what the record held never reached the hub).
     #[serde(default)]

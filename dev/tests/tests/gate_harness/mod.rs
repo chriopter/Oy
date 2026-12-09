@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use oy_client::demo::Demo;
-use oy_client::statedb::{DbStore, Loaded, StateDb};
+use oy_client::statedb::{DbStore, StateDb};
 use oy_client::{Event, Push, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
@@ -273,9 +273,10 @@ fn database(dir: &Path) -> Arc<StateDb> {
 /// CLI saves one.
 pub fn link_device(dir: &Path, transport: Arc<dyn Transport>, zk: &[u8]) -> oy_client::Result<Client> {
     let secret: [u8; 32] = hex32(&env("OY_GATE_SECRET"));
-    let store = Arc::new(DbStore::new(database(dir), None, None));
+    let db = database(dir);
+    let store = Arc::new(DbStore::new(db.clone(), None, None).read_on_demand());
     let client = Client::register_username_saved(
-        transport,
+        transport.clone(),
         store,
         STATE_KEY,
         &env("OY_GATE_NAME"),
@@ -285,21 +286,15 @@ pub fn link_device(dir: &Path, transport: Arc<dyn Transport>, zk: &[u8]) -> oy_c
         Push::none(),
         None,
     )?;
+    // Read on demand from the registration on (`DbStore::read_on_demand`), as the CLI.
+    drop((db, transport));
     Ok(ready(client, zk))
 }
 
 /// The device saved in `dir`, opened as the CLI opens it at a start.
 pub fn open_device(dir: &Path, transport: Arc<dyn Transport>, zk: &[u8]) -> oy_client::Result<Client> {
-    let db = database(dir);
-    let store = DbStore::new(db.clone(), None, None);
-    match store.load::<Demo>(&STATE_KEY)? {
-        Loaded::Newer { word, state, records } => {
-            let (mut client, _) = Client::from_snapshot(transport, *state, records, false)?;
-            client.persist_to(Arc::new(DbStore::new(db, Some(word), None)), STATE_KEY)?;
-            Ok(ready(client, zk))
-        }
-        _ => panic!("no device in {}", dir.display()),
-    }
+    // As the CLI opens it: read on demand (sessions, contacts, friends each when used).
+    Ok(ready(Client::open_backed(transport, database(dir), STATE_KEY)?, zk))
 }
 
 pub fn hex32(text: &str) -> [u8; 32] {
@@ -334,17 +329,18 @@ fn role_link() -> Value {
         c.maintenance()?;
         c.sync(0)?;
         c.acknowledge_only(|_| true);
-        let friends = c.friends();
+        // Counted a page at a time, never listed (the list of 100,000 would be the measurement).
+        let (friends, blocked) = c.friend_counts();
         Ok(json!({
             "ready_ms": ready_ms,
             "requests_ready": ready_requests,
             "requests": requests.total(),
             "top": requests.top(),
-            "friends": friends.len(),
-            "blocked": friends.iter().filter(|f| f.blocked).count(),
+            "friends": friends,
+            "blocked": blocked,
             // Known to the new device: fetched, or in the storage to fetch when used (a link fetches none).
             "groups": c.groups().len() + c.stored_groups().len(),
-            "contacts": c.contacts().len(),
+            "contacts": c.contact_count(),
         }))
     };
     let mut out = run().unwrap_or_else(|e| json!({ "error": e.to_string(), "ms": ms(started) }));

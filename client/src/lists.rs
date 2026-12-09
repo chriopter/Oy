@@ -30,6 +30,8 @@ pub trait ListSource: Send + Sync {
     fn entry(&self, user: &str) -> Result<Option<Entry>, String>;
     /// The users saved on a page.
     fn page_users(&self, page: u16) -> Result<Vec<String>, String>;
+    /// A page of the hub's kept as it came (sealed, not opened yet: `Lists::put_unopened`).
+    fn unopened(&self, page: u16) -> Result<Option<Vec<u8>>, String>;
 }
 
 /// A user's page (`oyip::seal::storage::page_of` under the account's page key).
@@ -51,6 +53,8 @@ pub struct Lists {
     source: Option<Arc<dyn ListSource>>,
     /// A read of the source failed: what was taken for not there may be there, so no save may go.
     failed: AtomicBool,
+    /// Pages of the hub's as they came, not opened yet, put or taken since the last save (none: taken).
+    unopened: BTreeMap<u16, Option<Arc<Vec<u8>>>>,
 }
 
 impl Clone for Lists {
@@ -64,6 +68,7 @@ impl Clone for Lists {
             saves: self.saves,
             source: self.source.clone(),
             failed: AtomicBool::new(self.unreadable()),
+            unopened: self.unopened.clone(),
         }
     }
 }
@@ -184,9 +189,8 @@ impl Lists {
 
     /// A user's entry as it is to be, `None` or empty for gone.
     pub fn set(&mut self, user: &str, page: u16, entry: Option<Entry>) {
-        let entry = entry.filter(|e| !e.is_empty());
-        if entry.is_some() {
-            *self.entry(user, page) = entry.expect("some");
+        if let Some(entry) = entry.filter(|e| !e.is_empty()) {
+            *self.entry(user, page) = entry;
             return;
         }
         self.note(user);
@@ -194,6 +198,31 @@ impl Lists {
             Some(_) => *self.slot(user) = None,
             None => drop(self.held.remove(user)),
         }
+    }
+
+    /// A page of the hub's kept as it came, to open when one of its users is used (with a source only; none: taken).
+    pub fn put_unopened(&mut self, page: u16, encoded: Option<Vec<u8>>) {
+        self.unopened.insert(page, encoded.map(Arc::new));
+    }
+
+    /// A page kept as it came, if it is there.
+    pub fn unopened(&self, page: u16) -> Option<Arc<Vec<u8>>> {
+        if let Some(held) = self.unopened.get(&page) {
+            return held.clone();
+        }
+        let source = self.source.as_ref()?;
+        match source.unopened(page) {
+            Ok(found) => found.map(Arc::new),
+            Err(_) => {
+                self.failed.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// The pages kept as they came, or taken, since the last save (a save's).
+    pub fn unopened_changed(&self) -> impl Iterator<Item = (u16, Option<&Vec<u8>>)> {
+        self.unopened.iter().map(|(page, data)| (*page, data.as_deref()))
     }
 
     /// The users on a page now, in order.
@@ -284,6 +313,7 @@ impl Lists {
 
     /// A store has them all as they are now: with a source, they are let go.
     pub fn saved(&mut self) {
+        self.unopened.clear();
         self.changed.clear();
         self.all_changed = false;
         self.saves += 1;
@@ -375,6 +405,9 @@ mod tests {
         }
         fn page_users(&self, page: u16) -> Result<Vec<String>, String> {
             Ok(self.0.iter().filter(|(_, (p, _))| *p == page).map(|(u, _)| u.clone()).collect())
+        }
+        fn unopened(&self, _: u16) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
         }
     }
 
