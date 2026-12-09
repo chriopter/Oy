@@ -807,6 +807,10 @@ def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path
                 out = m.cli(state, 1, "register", name.upper())
                 if "user" in out:
                     break
+                if "already signed up" in str(out):  # a try before made it, its bot marker not yet
+                    bot = m.cli(state, 1, "bot", "on")
+                    if "error" not in str(bot):
+                        break
                 time.sleep(2 + attempt)
             else:
                 return f"{name}: {out}"

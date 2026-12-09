@@ -162,15 +162,10 @@ pub fn host(args: &[&str]) -> ! {
         let (executor, activity) = (executor.clone(), activity.clone());
         std::thread::spawn(move || {
             mesh::hooks(&socket, move |call, claim| {
-                activity.worked.store(true, Ordering::SeqCst);
-                activity.busy.fetch_add(1, Ordering::SeqCst);
-                let answer = match executor.partner {
+                activity.during(|| match executor.partner {
                     Some(_) => partner::hooked(&executor, call, claim),
                     None => partner::plain(&executor, call, claim),
-                };
-                activity.touch();
-                activity.busy.fetch_sub(1, Ordering::SeqCst);
-                answer
+                })
             })
         });
     }
@@ -219,22 +214,27 @@ pub fn host(args: &[&str]) -> ! {
     if let Some(socket) = mesh::socket() {
         executor.done_left(&socket);
     }
-    let listener = match yo::serve_socket() {
-        Some(serve) => yo::Listener::serve(&serve, &state, drain),
-        None => yo::Listener::start(&yo, &state, drain),
+    let listen = || {
+        let listener = match yo::serve_socket() {
+            Some(serve) => yo::Listener::serve(&serve, &state, drain),
+            None => yo::Listener::start(&yo, &state, drain),
+        };
+        listener.unwrap_or_else(|_| fail(1, "yo did not start"))
     };
-    let listener = listener.unwrap_or_else(|_| fail(1, "yo did not start"));
+    let mut listener = listen();
     activity.touch();
-    let asleep = Arc::new(AtomicBool::new(false));
-    if let (Some(socket), Some(stopper), true) = (mesh::socket(), listener.stopper(), executor.yo.served()) {
-        let idle = match std::env::var("SERVICES_IDLE_S") {
+    // Its listening, ended from the idle watch (`sleep_when_idle`) to go to sleep.
+    let stopper: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> = Arc::new(Mutex::new(listener.stopper()));
+    let sleepy = match (mesh::socket(), executor.yo.served()) {
+        (Some(_), true) => match std::env::var("SERVICES_IDLE_S") {
             Ok(n) => n.parse().unwrap_or_else(|_| fail(USAGE, "SERVICES_IDLE_S: a number")),
             Err(_) => IDLE_S,
-        };
-        if idle > 0 {
-            let (executor, activity, asleep) = (executor.clone(), activity.clone(), asleep.clone());
-            std::thread::spawn(move || sleep_when_idle(&executor, &socket, &activity, idle, &asleep, &stopper));
-        }
+        },
+        _ => 0,
+    };
+    if sleepy > 0 {
+        let (executor, activity, stopper) = (executor.clone(), activity.clone(), stopper.clone());
+        std::thread::spawn(move || sleep_when_idle(&executor, &activity, sleepy, &stopper));
     }
     let (jobs, queue) = sync_channel::<Job>(WAITING);
     let queue = Arc::new(Mutex::new(queue));
@@ -250,8 +250,10 @@ pub fn host(args: &[&str]) -> ! {
             let asked = executor.clone();
             started_as(&event, &executor.name, move || asked.yo.whoami().map(|(_, _, bot)| bot).ok())?;
             if let Some(socket) = mesh::socket() {
-                let executor = executor.clone();
-                std::thread::spawn(move || mesh::approve(&socket.clone(), |code| approve(&executor, &socket, code)));
+                let (executor, activity) = (executor.clone(), activity.clone());
+                std::thread::spawn(move || {
+                    mesh::approve(&socket.clone(), |code| approve(&executor, &socket, code, &activity))
+                });
             }
             let mut unknown = other_bots(&executor);
             find(&executor, &mut unknown);
@@ -283,60 +285,113 @@ pub fn host(args: &[&str]) -> ! {
             Ok(())
         }
     };
-    let code = listener.events(|event| {
+    loop {
+        let code = listener.events(|event| {
+            activity.touch();
+            if event["type"] != "ready" {
+                activity.worked.store(true, Ordering::SeqCst);
+            }
+            on_event(event)
+        });
+        if !activity.stopping.load(Ordering::SeqCst) {
+            finish(code, &state)
+        }
+        // It stopped listening to sleep: what came before is done first, then Oy is asked.
+        activity.wait_idle();
+        let socket = mesh::socket().unwrap_or_else(|| fail(1, "no Oy"));
+        if let Ok(device) = executor.yo.device_id() {
+            if mesh::sleep(&socket, &device) {
+                eprintln!("asleep after {sleepy} s without work");
+                // Oy stops it in a moment (ending on its own counts as a failure); not stopped in a minute: it ends,
+                // and the runner starts it again.
+                std::thread::sleep(Duration::from_secs(60));
+                fail(1, "asleep, and not stopped by Oy")
+            }
+        }
+        // Refused (something came meanwhile): it listens again.
         activity.touch();
-        if event["type"] != "ready" {
-            activity.worked.store(true, Ordering::SeqCst);
-        }
-        on_event(event)
-    });
-    // Asleep (Oy took it): Oy stops it in a moment; ending on its own would count as a failure and restart it.
-    if asleep.load(Ordering::SeqCst) {
-        eprintln!("asleep: waiting to be stopped");
-        loop {
-            std::thread::park();
-        }
+        listener = listen();
+        *stopper.lock().unwrap_or_else(PoisonError::into_inner) = listener.stopper();
+        activity.stopping.store(false, Ordering::SeqCst);
     }
-    finish(code, &state)
 }
 
 /// How long it has had nothing to do.
-#[derive(Default)]
 struct Activity {
-    /// Jobs running now.
+    /// Jobs (and web calls, links being approved) running now.
     busy: AtomicUsize,
-    /// When it last did something (ms).
+    /// When it last did something (ms since `since`: a clock that never jumps).
     last: AtomicU64,
+    since: Instant,
     /// Whether anything came for it since it started.
     worked: AtomicBool,
+    /// It stopped listening to go to sleep.
+    stopping: AtomicBool,
+}
+
+impl Default for Activity {
+    fn default() -> Self {
+        Activity {
+            busy: AtomicUsize::new(0),
+            last: AtomicU64::new(0),
+            since: Instant::now(),
+            worked: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Activity {
+    fn now_ms(&self) -> u64 {
+        self.since.elapsed().as_millis() as u64
+    }
+
     fn touch(&self) {
-        self.last.store(now() as u64 * 1000, Ordering::SeqCst);
+        self.last.store(self.now_ms(), Ordering::SeqCst);
     }
 
     /// Seconds with nothing under way.
     fn idle_s(&self) -> u64 {
         match self.busy.load(Ordering::SeqCst) {
-            0 => (now() as u64 * 1000).saturating_sub(self.last.load(Ordering::SeqCst)) / 1000,
+            0 => self.now_ms().saturating_sub(self.last.load(Ordering::SeqCst)) / 1000,
             _ => 0,
         }
     }
+
+    /// Until what it took before it stopped listening is done: nothing under way for a while (a job waiting in the
+    /// queue is taken by an idle worker within it).
+    fn wait_idle(&self) {
+        let mut quiet = 0;
+        while quiet < 3 {
+            std::thread::sleep(Duration::from_millis(200));
+            quiet = if self.busy.load(Ordering::SeqCst) == 0 { quiet + 1 } else { 0 };
+        }
+    }
+
+    /// Something under way while `work` runs.
+    fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.worked.store(true, Ordering::SeqCst);
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        let out = work();
+        self.touch();
+        self.busy.fetch_sub(1, Ordering::SeqCst);
+        out
+    }
 }
 
-/// With nothing to do for `idle` seconds (no job, no event, no reminder under way): asks Oy to sleep; taken, the
-/// listening ends (`stopper`) and `yo serve` closes the account a moment later.
+/// With nothing to do for `idle` seconds (no job, no event, no reminder under way): its listening ends (`stopper`),
+/// and the main thread, once what came before is done, asks Oy to sleep (or listens again).
 fn sleep_when_idle(
     executor: &Executor,
-    socket: &Path,
     activity: &Activity,
     idle: u64,
-    asleep: &AtomicBool,
-    stopper: &std::os::unix::net::UnixStream,
+    stopper: &Mutex<Option<std::os::unix::net::UnixStream>>,
 ) {
     loop {
         std::thread::sleep(Duration::from_secs(2));
+        if activity.stopping.load(Ordering::SeqCst) {
+            continue;
+        }
         // Nothing under way, and no answer whose done is still to be written (`answered-*` in its state).
         let quiet = executor.under_way.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
             && !std::fs::read_dir(&executor.spool)
@@ -348,19 +403,11 @@ fn sleep_when_idle(
         if !quiet || activity.idle_s() < idle {
             continue;
         }
-        let Ok(device) = executor.yo.device_id() else {
-            activity.touch();
-            continue;
-        };
-        // Refused (something came meanwhile, or it cannot sleep): another while awake.
-        if !mesh::sleep(socket, &device) {
-            activity.touch();
-            continue;
+        // Events end here; one `yo serve` fetched meanwhile is held for the next listener, never lost.
+        if let Some(stream) = stopper.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            activity.stopping.store(true, Ordering::SeqCst);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
         }
-        asleep.store(true, Ordering::SeqCst);
-        eprintln!("asleep after {idle} s without work");
-        let _ = stopper.shutdown(std::net::Shutdown::Both);
-        return;
     }
 }
 
@@ -454,12 +501,7 @@ fn work(executor: &Executor, queue: &Mutex<Receiver<Job>>, activity: &Activity) 
     loop {
         let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
         match job {
-            Ok(job) => {
-                activity.busy.fetch_add(1, Ordering::SeqCst);
-                executor.run(&job);
-                activity.touch();
-                activity.busy.fetch_sub(1, Ordering::SeqCst);
-            }
+            Ok(job) => activity.during(|| executor.run(&job)),
             Err(_) => return,
         }
     }
@@ -491,14 +533,19 @@ fn find(executor: &Executor, names: &mut Vec<String>) {
 
 /// Approves a link another instance offers, and notes the device it made (`link:N`): one that never comes up goes
 /// (`remove_stale_links`), whatever became of the instance that asked.
-fn approve(executor: &Arc<Executor>, socket: &Path, code: &str) -> bool {
+fn approve(executor: &Arc<Executor>, socket: &Path, code: &str, activity: &Arc<Activity>) -> bool {
+    // Under way until its device is noted: it does not sleep meanwhile.
+    activity.busy.fetch_add(1, Ordering::SeqCst);
+    activity.worked.store(true, Ordering::SeqCst);
     let before = executor.yo.devices().unwrap_or_default();
     if executor.yo.link_approve(code).is_err() {
+        activity.busy.fetch_sub(1, Ordering::SeqCst);
         return false;
     }
-    let (executor, socket) = (executor.clone(), socket.to_owned());
+    let (executor, socket, activity) = (executor.clone(), socket.to_owned(), activity.clone());
     // The new device shows once it registered (`yo link` waits as long).
     std::thread::spawn(move || {
+        let _under_way = Release(&activity);
         for _ in 0..45 {
             std::thread::sleep(Duration::from_secs(2));
             let now = executor.yo.devices().unwrap_or_default();
@@ -509,6 +556,16 @@ fn approve(executor: &Arc<Executor>, socket: &Path, code: &str) -> bool {
         }
     });
     true
+}
+
+/// Ends one thing under way (`Activity::busy`) when dropped.
+struct Release<'a>(&'a Activity);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+        self.0.busy.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Devices approved for an instance that never came up: removed (a device cannot remove itself), their notes gone.

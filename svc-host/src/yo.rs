@@ -57,7 +57,10 @@ fn serve_env() -> Value {
 
 impl Yo {
     pub fn new(state: &Path) -> Yo {
-        let serve = serve_socket().map(|socket| (socket, json!({ "state": state, "env": serve_env() })));
+        // Every request says how it listens (`SERVICES_DRAIN`): the first of an account opens it so.
+        let drain = std::env::var("SERVICES_DRAIN").is_ok_and(|v| v == "1");
+        let serve =
+            serve_socket().map(|socket| (socket, json!({ "state": state, "env": serve_env(), "drain": drain })));
         Yo { socket: state.join("control.sock"), timeout: TIMEOUT, serve }
     }
 

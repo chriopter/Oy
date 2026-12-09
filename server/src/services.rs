@@ -220,6 +220,9 @@ impl ServicesConfig {
                     return Err(format!("{}: [shared.{proc}]: a name of a–z 0–9 -, a program", path.display()));
                 }
             }
+            if file.commit.len() < 7 || !file.commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{}: commit: at least 7 hex digits", path.display()));
+            }
             self.shared = Some(Pin {
                 app: file.app.clone(),
                 processes: file
@@ -2335,7 +2338,10 @@ impl Services {
                     Some(why) => why,
                     None => return false,
                 },
-                Err(_) => "it is no longer wanted here",
+                Err(_) => {
+                    self.note_asleep(&instance.name, None);
+                    "it is no longer wanted here"
+                }
             };
             eprintln!("oy: service {}: woken ({why})", instance.name);
             let mut run = instance.lock_run();
@@ -2347,6 +2353,12 @@ impl Services {
         }
         let Some(device) = asked else { return true };
         if wanted.is_err() || !instance.lock_run().in_runner || self.wakes(instance).is_some() {
+            // Not asleep after all (something came, a timer is due): its host stopped listening when it asked, so it
+            // starts anew, now.
+            eprintln!("oy: service {}: not asleep after all, started anew", instance.name);
+            let mut run = instance.lock_run();
+            run.started_with = None;
+            run.urgent = true;
             return true;
         }
         instance.lock_run().falling_asleep = true;
