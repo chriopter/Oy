@@ -170,7 +170,18 @@ pub fn host(args: &[&str]) -> ! {
         match mesh::came_up(&socket, &yo, &state) {
             Ok(_) => {}
             Err(mesh::Asked::Gone) => gone(&state),
-            Err(mesh::Asked::Failed(why)) => eprintln!("its device number is not known now: {why}"),
+            // Asked again of its listener, until it answers (a busy one late): then Oy is told and it is up.
+            Err(mesh::Asked::Failed(why)) => {
+                eprintln!("its device number is not known now ({why}): asked again of its listener");
+                let (executor, socket) = (executor.clone(), socket.clone());
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(30));
+                    if let Ok(device) = executor.yo.device_number() {
+                        mesh::up(&socket, device);
+                        return;
+                    }
+                });
+            }
         }
     }
     let listener = yo::Listener::start(&yo, &state, drain).unwrap_or_else(|_| fail(1, "yo did not start"));
@@ -442,13 +453,13 @@ mod tests {
             let held: Vec<_> = listener.incoming().flatten().collect();
             drop(held);
         });
-        let yo = std::sync::Arc::new(crate::yo::Yo::with_timeout(&dir, std::time::Duration::from_millis(300)));
+        let yo = std::sync::Arc::new(crate::yo::Yo::with_timeout(&dir, std::time::Duration::from_secs(3)));
         let ready = json!({ "type": "ready", "user": "ab".repeat(16), "username": "YoGPT" });
         let started = std::time::Instant::now();
         let asked = yo.clone();
         let is_bot = move || asked.whoami().map(|(_, _, bot)| bot).ok();
         assert_eq!(super::started_as(&ready, "YoGPT", is_bot), Ok(()));
-        assert!(started.elapsed() < std::time::Duration::from_millis(250), "it waited for the listener");
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500), "it waited for the listener");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
