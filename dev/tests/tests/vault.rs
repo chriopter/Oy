@@ -2546,6 +2546,36 @@ fn a_record_change_after_a_restart_is_written_though_its_version_is_the_same() {
     assert!(after > before);
 }
 
+/// A sync with nothing to write saves nothing (an app's every sync, a bot's every poll): before the pages it did not,
+/// and a save of the whole state each time costs a phone its battery and a bot's disk its writes.
+#[test]
+fn a_sync_with_nothing_to_write_saves_no_state() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Saves(AtomicUsize);
+    impl oy_client::Store<oy_client::demo::Demo> for Saves {
+        fn save_state(
+            &self,
+            _: &oy_client::state::State<oy_client::demo::Demo>,
+            _: oy_client::signal::Entries,
+        ) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut a = register(ohttp(&url, "duo"), "QUIETSYNC", None, &zk);
+    a.maintenance().unwrap();
+    a.sync(0).unwrap();
+    let saves = Arc::new(Saves(AtomicUsize::new(0)));
+    a.persist_to(saves.clone(), [42; 32]).unwrap();
+    saves.0.store(0, Ordering::Relaxed);
+    for _ in 0..3 {
+        assert!(a.sync(0).unwrap().is_empty());
+    }
+    assert_eq!(saves.0.load(Ordering::Relaxed), 0, "no save for a sync with nothing to write");
+}
+
 fn assert_whole_with(b: &Client, n: usize) {
     assert_eq!(b.friends().len(), n);
 }

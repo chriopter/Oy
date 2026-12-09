@@ -1150,11 +1150,14 @@ impl<C: AppContent> Client<C> {
             self.state.storage_paged = true;
             self.persist()?;
         }
-        let mut wrote = false;
+        // Whether this sync had anything to write (pages, the record): only then is the state saved again below. A
+        // sync with nothing to write saves nothing, as before the pages (every sync of an app, a bot's every poll).
+        let (mut wrote, mut tried) = (false, false);
         for _ in 0..WRITE_TRIES {
             if !self.storage_pending() {
                 break;
             }
+            tried = true;
             if !self.state.storage_pages_due.is_empty() && !self.storage_cache.no_pages {
                 wrote |= self.write_pages()?;
                 if self.state.storage_locked {
@@ -1178,10 +1181,14 @@ impl<C: AppContent> Client<C> {
             self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
         }
         // Nothing (more) to write: the hub holds it all (a new account's empty storage too).
-        if !self.storage_pending() && (wrote || self.state.storage_saved_at == 0) {
+        let first = self.state.storage_saved_at == 0;
+        if !self.storage_pending() && (wrote || first) {
             self.state.storage_saved_at = crate::wall_ms();
         }
-        self.persist()
+        if wrote || tried || first {
+            self.persist()?;
+        }
+        Ok(())
     }
 
     /// A page as it goes up: its users' friend entries and profile keys, under the key the storage is sealed under.
