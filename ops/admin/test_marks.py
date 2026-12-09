@@ -126,9 +126,11 @@ class MarksTests(unittest.TestCase):
 class UsersTabCollectorTests(unittest.TestCase):
     def test_signups_30_days_and_active_since_midnight(self):
         users = load("users")
-        now = int(users.time.time() * 1000)
-        midnight = now - now % users.DAY_MS
-        with tempfile.TemporaryDirectory() as directory:
+        # A fixed clock at midday UTC: the rows below take midnight for more than an hour ago (a sign-up just after it
+        # is not one of the last 60 minutes'); on the real clock the test failed in the hour after midnight.
+        midnight = 20400 * users.DAY_MS
+        now = midnight + 12 * 3600_000 + 30_000
+        with tempfile.TemporaryDirectory() as directory, patch.object(users.time, "time", return_value=now / 1000):
             path = str(Path(directory) / "hub.sqlite")
             with sqlite3.connect(path) as db:
                 db.execute("CREATE TABLE account(id BLOB, created_at INTEGER)")
