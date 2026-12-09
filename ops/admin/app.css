@@ -1690,7 +1690,12 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .mglobe .mg-canvas.onnode { cursor: pointer; }
 .mglobe .mg-empty { position: absolute; inset: 40% 0 auto; text-align: center; color: var(--muted); font-size: 12px; }
 .mglobe .mg-empty[hidden] { display: none; }
-.mg-sum { position: absolute; left: 0; right: 0; top: 0; z-index: 2; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; white-space: nowrap; font-size: 11.5px; color: var(--muted); pointer-events: none; }
+.mg-sum { position: absolute; left: 0; right: 0; top: 0; z-index: 2; display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; line-height: 15px; color: var(--muted); pointer-events: none; }
+.mg-sum .mg-l1 { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 10px; }
+.mg-sum .mg-main, .mg-sum .mg-l2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.mg-sum .mg-main .mg-u + .mg-u::before { content: "·"; margin-right: 8px; opacity: .6; }
+.mg-sum .mg-u, .mg-sum .mg-chip, .mg-sum .span { white-space: nowrap; }
+.mg-sum .mg-chip { padding: 0 6px; border-radius: 8px; background: rgba(255, 255, 255, .06); font-size: 10.5px; }
 .mg-sum b { color: var(--text); font-weight: 600; }
 .mg-sum .span { font-size: 10.5px; opacity: .8; }
 .mg-hubs { position: absolute; left: 0; right: 0; z-index: 2; display: grid; row-gap: 10px; }
@@ -1797,3 +1802,19 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 /* The Problems card's Services row: green when all are fine, yellow degraded, red when one answers nowhere. */
 #grp-pr .srow .sv.ok { color: var(--ok); } #grp-pr .srow .sv.bad { color: var(--bad); }
 table[data-name=service_health] td.ok { color: var(--ok); } table[data-name=service_health] td.warn { color: var(--warn); } table[data-name=service_health] td.bad { color: var(--bad); }
+
+/* The three cards by topic: a small heading each; each as tall as its rows. */
+.overview-grid > :is(#grp-pr, #uc-rows, #delivery-rows) { align-self: start; }
+.card-cap { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+/* A row's one-line definition under its hover card's head. */
+.ctip .tdef { display: block; max-width: 260px; white-space: normal; margin: 2px 0 6px; color: var(--muted); font-size: 11.5px; line-height: 15px; }
+/* Ping p90: each bar by its thresholds. */
+.spark .b.lat-ok { fill: var(--ok); } .spark .b.lat-warn { fill: var(--warn); } .spark .b.lat-bad { fill: var(--bad); }
+/* Wide: App and Users beside Problems over Performance (each as tall as its rows); medium and phone: in their order. */
+@media (min-width: 1200px) {
+  .overview-grid > #grp-vr { grid-column: 1 / span 2 !important; grid-row: 2 / span 2; }
+  .overview-grid > #grp-pr { grid-column: 3 / span 2 !important; grid-row: 2; }
+  .overview-grid > #delivery-rows { grid-column: 3 / span 2 !important; grid-row: 3; }
+  .overview-grid > #uc-rows { grid-column: 5 / span 2 !important; grid-row: 2 / span 2; }
+  .overview-grid > #grp-vr { align-self: start; }
+}

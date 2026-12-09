@@ -277,6 +277,25 @@ class MurmurTest(unittest.TestCase):
         self.assertEqual(users.answer_ranges(db, hour), {"1": {}, "7": {}, "30": {}, "0": {}, "-1": {}})
         db.close()
 
+    def test_the_ping_p90_per_hour_and_per_day_over_the_mesh(self):
+        hour = 500_000
+        day = hour // 24
+        app = sqlite3.connect(os.path.join(self.dir.name, "app.db"))
+        app.executemany("INSERT INTO stat_hist VALUES (?, ?, ?, ?)", [
+            ("hub-14", hour - 1, "ping", "100:9,400:1"), ("hub-15", hour - 1, "ping", "200:10"),
+            ("hub-14", hour - 60, "ping", "600:10"), ("hub-14", hour - 1, "ping-eu", "50:10"), ("hub-14", hour - 1, "send", "9:9")])
+        app.execute("INSERT INTO stat_hist_day VALUES ('hub-14', ?, 'ping', '700:10')", (day - 30,))
+        app.commit()
+        app.close()
+        db = users.murmur_db(self.dir.name)
+        s = users.ping_series(db, hour)
+        self.assertEqual(s["hours"]["ping"], {str(hour - 1): 200}, "the nodes merged: the 18th of 20 is hub-15's 200 ms; hour - 60 too old")
+        self.assertEqual(s["hours"]["ping-eu"], {str(hour - 1): 50})
+        self.assertNotIn("send", s["hours"])
+        self.assertEqual(s["days"]["ping"][str(day - 30)], 700, "a day kept, a month back")
+        self.assertEqual(s["days"]["ping"][str((hour - 60) // 24)], 600, "an hour still unrolled, by its day")
+        db.close()
+
     def test_each_nodes_yos_of_the_last_hour_from_its_minutes(self):
         """1H: each node's Yos in the last 60 minutes, the running one in, from stat_mesh_minute; none without it."""
         now = 30_000_000 * 60_000 + 30_000

@@ -194,6 +194,26 @@ const dailyActive = (kept, activeDay, today) => {
   return { today: now, yesterday: before ?? null, change: before == null ? null : now - before };
 };
 // </sent-accounts-view>
+// <ping-row> The Performance card's Ping p90 row, pure (ops/admin/test_ping_row.py runs it in node): the mesh's ping
+// p90 (users.py ping_series, every node's histograms merged) per finished hour for 1H and 1D (the last 24), per UTC day
+// for 7D, 30D and Total (every day kept, from the first); each slot green under PING_OK ms, yellow under PING_SLOW,
+// red from there. `current`: the last finished hour's (or the one before it), else null. Milliseconds only.
+const PING_OK = 300, PING_SLOW = 500, PING_REGIONS = [["eu", "Europe"], ["am", "Americas"], ["as", "Asia"], ["other", "Other"]];
+const pingLevel = (ms) => (ms == null ? null : ms < PING_OK ? "ok" : ms < PING_SLOW ? "warn" : "bad");
+const pingRow = (series, range, nowMs) => {
+  const hourNow = Math.floor(nowMs / 3600000), dayNow = Math.floor(nowMs / 86400000), hourly = range === 1 || range === -1;
+  const src = (hourly ? series?.hours : series?.days) || {}, all = src.ping || {};
+  const known = Object.keys(all).map(Number);
+  const first = hourly ? hourNow - 24 : range > 0 ? dayNow - range + 1 : Math.min(dayNow, ...(known.length ? known : [dayNow]));
+  const last = hourly ? hourNow - 1 : dayNow;
+  const keys = Array.from({ length: last - first + 1 }, (_, i) => first + i);
+  const values = keys.map((k) => all[k] ?? null);
+  // The last finished hour's, or the one before while the nodes still write it (each minute); older is not current.
+  const hours = series?.hours?.ping || {}, current = hours[hourNow - 1] ?? hours[hourNow - 2] ?? null;
+  return { hourly, keys, values, levels: values.map(pingLevel), current, level: pingLevel(current),
+    regions: PING_REGIONS.map(([r, label]) => ({ region: r, label, values: keys.map((k) => src[`ping-${r}`]?.[k] ?? null) })) };
+};
+// </ping-row>
 // <problem-ring> The header's Problems ring, pure (ops/admin/test_problem_ring.py runs it in node), from what its
 // number counts: `open` the open groups (not done, not expected: openProblemGroups), `ops` the ops problems
 // (opsProblems). Red for an open cause or an ops failure (a failed backup or unit, a hub down), yellow for an ops
@@ -461,18 +481,19 @@ const meshGlobeCard = (root) => {
     G.pairs.filter((p) => p.a === id || p.b === id).map((p) => [p.a, p.b, p.rtt && Math.round(p.rtt), p.down]), G.total, G.view?.span]);
 
   // ---- layout: the summary line on top, the hub row at the bottom, the globe between them
-  const layoutFor = (avail, count, room = 0) => {
+  const layoutFor = (avail, count, room = 0, headH = 22) => {
     const W = Math.max(240, avail), big = W >= 600, cols = Math.max(1, Math.min(count || 1, 4)), rows = Math.max(1, Math.ceil((count || 1) / 4));
     const natural = big ? Math.round(clamp(W * 0.6, 380, 470)) + (rows - 1) * 78 : Math.round(Math.max(300, W * 0.72)) + (rows - 1) * 66;
     // The card's whole height where its row is higher (another card taller), up to half as much again.
     const H = Math.round(clamp(room, natural, natural * 1.5));
-    const headH = 22, hubH = (big ? 74 : 62) * rows, zoneTop = headH + 4, hubTop = H - hubH, zoneBottom = hubTop - 6;
+    const hubH = (big ? 74 : 62) * rows, zoneTop = headH + 4, hubTop = H - hubH, zoneBottom = hubTop - 6;
     const R = Math.min((zoneBottom - zoneTop) / 2 / 1.1, (W - 40) / 2 / 1.12);
     return { W, H, natural, big, cols, cx: W / 2, cy: (zoneTop + zoneBottom) / 2 + R * 0.04, R, zone: { top: zoneTop, bottom: zoneBottom }, hubTop };
   };
   let lastLayout = "";
   const layout = () => {
-    const L = layoutFor(Math.round(root.clientWidth || 460), G.nodes.length, Math.round(root.clientHeight)), key = `${L.W}/${L.H}/${L.cols}`;
+    const headH = Math.max(22, Math.ceil(sumEl.offsetHeight || 0));
+    const L = layoutFor(Math.round(root.clientWidth || 460), G.nodes.length, Math.round(root.clientHeight), headH), key = `${L.W}/${L.H}/${L.cols}/${headH}`;
     if (key === lastLayout) return;
     lastLayout = key;
     Object.assign(G, { W: L.W, H: L.H, cx: L.cx, cy: L.cy, R: L.R, zone: L.zone, big: L.big });
@@ -482,6 +503,7 @@ const meshGlobeCard = (root) => {
     root.classList.toggle("lg", L.big);
     root.classList.toggle("nr", L.W < 420 || L.W / L.cols < 125);  // narrow columns: the leader by its ring alone
     hubsEl.style.top = `${L.hubTop}px`;
+    root.dataset.zoneTop = L.zone.top;  // where the globe's drawing starts: under the header (the page test reads it)
     hubsEl.style.gridTemplateColumns = `repeat(${L.cols}, minmax(0, 1fr))`;
     canvas.style.width = `${L.W}px`; canvas.style.height = `${L.H}px`;
     resize();
@@ -721,18 +743,28 @@ const meshGlobeCard = (root) => {
     const W = G.W, z = G.zone, placed = [{ x: 0, y: 0, w: W, h: z.top - 2 }, { x: 0, y: z.bottom + 2, w: W, h: G.H }];
     const inside = (r) => r.x >= 4 && r.x + r.w <= W - 4, k = clamp(G.R / 110, 0.85, 1.4);
     for (const n of G.nodes) { const q = G.proj[n.id]; if (!q.occ) placed.push({ x: q.x - 7 * k, y: q.y - 7 * k, w: 14 * k, h: 14 * k }); }
+    // The front arcs, as small boxes: a city's name is never put on one (9 Dec: "Tokyo" under its arc).
+    const arcs = [], am = [0, 0, 0];
+    for (const pr of G.pairs) for (let i = 1; i < STEPS; i += 2) {
+      arcPoint(pr, i, am);
+      if (am[2] > 0.02 && !hidden(am[0], am[1], am[2])) arcs.push({ x: am[0] - 3, y: am[1] - 3, w: 6, h: 6 });
+    }
     const fs = G.big ? 11.5 : 10.5;
     ctx.font = `600 ${fs}px ${FONT}`; ctx.textBaseline = "middle"; ctx.textAlign = "left";
     const cities = G.nodes.filter((n) => G.proj[n.id].z > -0.12).sort((a, b) => (b.id === G.hot) - (a.id === G.hot) || G.proj[b.id].z - G.proj[a.id].z);
     for (const n of cities) {
       const q = G.proj[n.id], w = ctx.measureText(n.city).width, h = fs + 3, gap = 15 * k;
-      for (const [x, y] of [[q.x + gap, q.y - h / 2], [q.x - gap - w, q.y - h / 2], [q.x - w / 2, q.y + gap - 3], [q.x - w / 2, q.y - gap - h + 3]]) {
-        const r = { x: x - 2, y, w: w + 4, h };
-        if (!inside(r) || !free(r, placed)) continue;
+      const spots = [[q.x - w / 2, q.y - gap - h + 3], [q.x + gap, q.y - h / 2], [q.x - gap - w, q.y - h / 2], [q.x - w / 2, q.y + gap - 3]];
+      // Off the arcs where it can be; else the first free spot, still on its plate above them.
+      const spot = spots.find(([x, y]) => { const r = { x: x - 4, y, w: w + 8, h }; return inside(r) && free(r, placed) && free(r, arcs); })
+        || spots.find(([x, y]) => { const r = { x: x - 4, y, w: w + 8, h }; return inside(r) && free(r, placed); });
+      if (spot) {
+        const [x, y] = spot, r = { x: x - 4, y, w: w + 8, h };
         placed.push(r);
         const a = clamp((q.z + 0.12) / 0.35, 0, 1) * (G.hot && G.hot !== n.id ? 0.5 : 1);
-        softText(ctx, n.city, x, y + h / 2, n.state === "ok" ? COL.text : stateColor(n.state), a * 0.92);
-        break;
+        ctx.globalAlpha = a * 0.82; ctx.fillStyle = "rgba(16,13,22,0.88)";
+        ctx.beginPath(); ctx.roundRect ? ctx.roundRect(r.x, r.y, r.w, r.h, 4) : ctx.rect(r.x, r.y, r.w, r.h); ctx.fill(); ctx.globalAlpha = 1;
+        softText(ctx, n.city, x, y + h / 2, n.state === "ok" ? COL.text : stateColor(n.state), a);
       }
     }
     const rs = G.big ? 10.5 : 9.5;
@@ -912,7 +944,7 @@ const meshGlobeCard = (root) => {
       pc.append(mk("small", null, fmt(n.yos)));
       fill.style.width = `${share || 0}%`;
       const m = mk("div", "m");
-      m.append(mk("b", null, n.pingP90 == null ? "–" : fmt(n.pingP90)), " ms · ", mk("b", null, n.gb == null ? "–" : n.gb.toFixed(1)), " GB");
+      m.append("p90 ", mk("b", null, n.pingP90 == null ? "–" : fmt(n.pingP90)), " ms · ", mk("b", null, n.gb == null ? "–" : n.gb.toFixed(1)), " GB");
       c.append(pc, bar, m);
     }
     c.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") setHot(n.id); });
@@ -923,14 +955,19 @@ const meshGlobeCard = (root) => {
     return c;
   };
   let drawnRow = "";
+  // Two short lines, each wrapping between whole units (9 Dec: one line, cut off): Yos · p90 · storage and the range;
+  // how far requests travel from their Cloudflare data centre to the node (p50 / p90 / p99), and the p90 per region.
+  const unit = (...parts) => { const u = mk("span", "mg-u"); u.append(...parts); return u; };
   const renderRow = () => {
-    const t = G.total, s = mk("span");
-    s.append(mk("b", null, fmt(t.yos)), " Yos · p90 ", mk("b", null, t.ping == null ? "–" : fmt(t.ping)), " ms · ", mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB");
-    // How far requests travel from their Cloudflare data centre to the node (p50 / p90 / p99), and the ping by region.
-    if (t.km) s.append(" · CF → node ", mk("b", null, `${fmt(t.km[1])} / ${fmt(t.km[2])} / ${fmt(t.km[3])}`), " km");
+    const t = G.total, l1 = mk("div", "mg-l1"), l2 = mk("div", "mg-l2"), main = mk("span", "mg-main");
+    main.append(unit(mk("b", null, fmt(t.yos)), " Yos"), unit("p90 ", mk("b", null, t.ping == null ? "–" : fmt(t.ping)), " ms"),
+      unit(mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB"));
+    l1.append(main, mk("span", "span", G.view.span));
+    if (t.km) l2.append(unit("CF → node ", mk("b", null, `${fmt(t.km[1])} / ${fmt(t.km[2])} / ${fmt(t.km[3])}`), " km"));
     const regions = MESH_REGIONS.filter(([r]) => t.regions?.[r]);
-    if (regions.length) s.append(" · p90 ", ...regions.flatMap(([r, label], i) => [i ? " " : "", `${label} `, mk("b", null, fmt(t.regions[r][2]))]), " ms");
-    sumEl.replaceChildren(s, mk("span", "span", G.view.span));
+    if (regions.length) l2.append(unit("p90"), ...regions.map(([r, label]) => { const c = mk("span", "mg-chip"); c.append(`${label} `, mk("b", null, fmt(t.regions[r][2])), " ms"); return c; }));
+    sumEl.replaceChildren(l1, ...(l2.childElementCount ? [l2] : []));
+    layout();
     const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.pingP90, n.gb && n.gb.toFixed(1), n.city]), t.yos]);
     if (key === drawnRow) return;
     drawnRow = key;
@@ -1695,7 +1732,7 @@ if (document.body.classList.contains("login")) {
       const [head, ...rest] = t.split(" · ");
       t = { head, note: rest.join(" · ") };
     }
-    tipBox.replaceChildren(el("b", "th", t.head), ...(t.nodes || []).filter(Boolean), ...(t.rows || []).filter(Boolean).map(tipRow), ...(t.note ? [el("span", "tn", t.note)] : []));
+    tipBox.replaceChildren(el("b", "th", t.head), ...(t.def ? [el("span", "tdef", t.def)] : []), ...(t.nodes || []).filter(Boolean), ...(t.rows || []).filter(Boolean).map(tipRow), ...(t.note ? [el("span", "tn", t.note)] : []));
     if (t.action) tipBox.append(t.action);
     tipBox.append(closeTip);
     tipBox.hidden = false;
@@ -4160,7 +4197,8 @@ if (document.body.classList.contains("login")) {
     const rect = (i, y, h, c) => svg("rect", { x: (i * sl).toFixed(2), width: sl.toFixed(2), y: y.toFixed(1), height: h.toFixed(1), rx: 1, class: c });
     values.forEach((v, i) => {
       if (v == null && !top2) { s.append(svg("g", {})); return; }
-      if (!top2) { const h = fixedMax ? (v / top) * 26 : v ? Math.max(2, (v / top) * 26) : 1.5; s.append(rect(i, 28 - h, h, v ? `b ${cls || ""}`.trim() : "b zero")); return; }
+      const c = typeof cls === "function" ? cls(i, v) : cls;
+      if (!top2) { const h = fixedMax ? Math.min(26, Math.max(v ? 2 : 0, (v / top) * 26)) : v ? Math.max(2, (v / top) * 26) : 1.5; s.append(rect(i, 28 - h, h, v ? `b ${c || ""}`.trim() : "b zero")); return; }
       const g = svg("g", {}), h = tot[i] ? Math.max(2, (tot[i] / top) * 26) : 1.5, hb = tot[i] ? (h * (v || 0)) / tot[i] : 0;
       if (recorded && !recorded[i]) { s.append(g); return; }
       if (!tot[i]) g.append(rect(i, 28 - h, h, "b zero"));
@@ -4213,22 +4251,48 @@ if (document.body.classList.contains("login")) {
   };
   // A card of rows like the overview's: an icon, the label, its value and a sparkline (each slot's popup on hover);
   // a rule before a row marked sep. Rows: { ico, label, value, cls, values, scls, tip, sep }.
+  // What each row of the three cards measures, one line (shown under its hover card's head).
+  const ROW_DEFS = {
+    Problems: "Open causes of app errors and crashes, plus failed operations checks (backups, restore tests, hubs).",
+    Support: "Support messages from users not yet handled.",
+    Reports: "Users reported by others (spam, abuse, …), not yet marked handled.",
+    "Error-free": "Share of the phones seen in 24 h that sent no error or crash report in those 24 h.",
+    Services: "Bot services up on every node, of those configured; the bars: the share of their triggers handled per hour.",
+    "Ping p90": "90 % of the apps' pings to the hub are answered within this time (the last finished hour).",
+    "Delivered < 1 s": "Share of Yos the recipient's device acknowledged within 1 s of the hub accepting them.",
+    Queue: "Yos accepted and still waiting for their recipient's device.",
+    "Media queue": "Photos and videos stored and still waiting to be fetched.",
+    Push: "Push notifications sent to Apple and Google in the range.",
+    "Daily active": "Accounts seen this UTC day, and the change against yesterday.",
+    Active: "Daily over monthly active: accounts seen in 24 h, of those seen in 30 days.",
+    "Yos / user": "Accepted Yos per active account in the range.",
+    Devices: "Devices of all accounts, by platform.",
+    Groups: "Groups created in the range.",
+    Sources: "Devices seen in 48 h by where the app was installed from.",
+    Secured: "Share of all accounts with a backup.",
+    Vault: "Share of all accounts with a vault backup.",
+    Attested: "Share of all accounts with an attested device (App Attest, Play Integrity).",
+    Media: "Share of Yos with a photo or video.",
+    Bots: "Share of the Yos sent by the operator's bots; not in Sent, Media or Accounts.",
+  };
+  // A card's small heading over its rows (the three cards by topic).
+  const cardCap = (text) => el("h2", "card-cap", text);
   const sparkRows = (rows, heading = false) => {
     const box = el("div", "srows");
     for (const r of rows) {
       const first = heading && !box.childElementCount;
       const row = el(first ? "h2" : "div", `srow${first ? " gh" : ""}${r.keepValueColumn || r.values || r.bar != null || r.stack || r.node ? "" : " wide"}${r.go ? " go" : ""}`);
       let cachedCard;
-      if (r.title || r.values?.length) hint(row, () => {
+      if (r.title || r.values?.length || r.def || ROW_DEFS[r.label]) hint(row, () => {
         if (cachedCard) return cachedCard;
         const card = typeof r.title === "string" ? { head: r.label, note: r.title, rows: [{ label: r.label, value: r.value }] }
           : r.title || { head: r.label, rows: [{ label: r.label, value: r.value }] };
         const nodes = [...(card.nodes || [])];
         if (!nodes.length && r.values?.length && r.tip) {
           const levels = r.values.map((v, i) => v == null || (r.recorded && !r.recorded[i]) ? null : v + (r.top?.[i] || 0));
-          nodes.push(historyPlot(levels, levels.map((_, i) => r.tip(i)?.head || ""), r.scls));
+          nodes.push(historyPlot(levels, levels.map((_, i) => r.tip(i)?.head || ""), typeof r.scls === "function" ? "" : r.scls));
         }
-        cachedCard = { ...card, nodes };
+        cachedCard = { ...card, nodes, def: card.def ?? r.def ?? ROW_DEFS[r.label] };
         if (!r.go) return cachedCard;
         const action = el("button", "hc-hint", r.goTitle);
         action.type = "button";
@@ -4263,10 +4327,27 @@ if (document.body.classList.contains("login")) {
         { label: "Tokens forgotten", value: num(healthData.psRejected || 0), cls: healthData.psRejected > Math.max(10, sent / 100) ? "warn" : "" }] },
       value: num(sent), values: p.sent, scls: "cool", tip: at };
   };
+  // Ping p90 (pingRow): the bars as high as the ms (a fixed floor of 600 ms, so the thresholds read the same), coloured
+  // by its thresholds; the hover a slot's p90 and per region.
+  const pingSparkRow = (h) => {
+    const p = pingRow(h.ping_series, range, Date.now()), have = p.values.filter((v) => v != null);
+    const name = (k) => (p.hourly ? clock((k + 1) * 3600000) : dayName(k)), names = p.keys.map(name);
+    const ms = (v) => (v == null ? "–" : `${num(v)} ms`), color = (lv) => ({ ok: "var(--ok)", warn: "var(--warn)", bad: "var(--bad)" })[lv] || "var(--muted)";
+    const inRange = h.answer_ranges?.[String(range)]?.[""]?.ping?.[2] ?? null;
+    return { ico: "speed", label: "Ping p90", value: ms(p.current), cls: p.level === "ok" ? "ok" : p.level || "", values: p.values, recorded: p.values.map((v) => v != null),
+      fixedMax: Math.max(600, ...have), scls: (i) => `lat-${p.levels[i] || "none"}`,
+      tip: (i) => ({ head: names[i], rows: [{ color: color(p.levels[i]), label: "p90", value: ms(p.values[i]) },
+        ...p.regions.filter((r) => r.values[i] != null).map((r) => ({ label: r.label, value: ms(r.values[i]) }))] }),
+      title: { cap: 1, head: "Ping p90",
+        rows: [{ label: "Last finished hour", value: ms(p.current), cls: p.level || "" }, { label: `In ${spanWord()}`, value: ms(inRange) },
+          ...p.regions.map((r) => ({ label: r.label, value: ms([...r.values].reverse().find((v) => v != null)) })).filter((r) => r.value !== "–")],
+        note: `Green under ${PING_OK} ms, yellow under ${PING_SLOW} ms, red from ${PING_SLOW} ms. ${p.hourly ? "Per hour" : "Per day"}; empty: not recorded.` } };
+  };
   const perfRows = (h) => {
     const d = speedData, tot = (b) => b.reduce((a, v) => a + v, 0), { names, rows } = queueSlots(h);
     return ([
-      { ico: "speed", label: "Speed", value: d && tot(d.all) ? pctText(latPct(d.all, 0)) : "–", values: d ? d.lat.map((b) => (tot(b) ? latPct(b, 0) : 0)) : [],
+      ...(h.ping_series ? [pingSparkRow(h)] : []),
+      { ico: "check", label: "Delivered < 1 s", value: d && tot(d.all) ? pctText(latPct(d.all, 0)) : "–", values: d ? d.lat.map((b) => (tot(b) ? latPct(b, 0) : 0)) : [],
         title: d && tot(d.all) ? (() => {
           // The whole range: each slot's split into the four buckets as stacked bars, the share within 1 s as the line over them.
           const first = d.lat.findIndex(b => tot(b) > 0), samples = d.lat.slice(first);
@@ -4605,11 +4686,11 @@ if (document.body.classList.contains("login")) {
       };
       const media = row("image", "Media", "media-in", h.events?.["media-in"]?.total ?? 0, true);
       const groups = row("user", "Groups", "group-create", h.groups ?? 0, false);
-      // Yos / user heads the right card, above Speed.
       const [active, secured, attested, yos, daily] = statsRows(h);
       const vault = vaultRow(h), sources = sourceRow(h);
-      $("uc-rows").replaceChildren(sparkRows([active, daily, secured, ...(vault ? [vault] : []), attested, deviceRow(), ...(sources ? [sources] : []), groups, ...(pushData ? [pushRow(h)] : [])], true));
-      $("delivery-rows").replaceChildren(sparkRows([yos, ...perfRows(h), media, ...botCards(h)], true));
+      // By topic: Performance (ping, delivery, the queues, push), Users (activity, the accounts' devices and shares).
+      $("delivery-rows").replaceChildren(cardCap("Performance"), sparkRows([...perfRows(h), ...(pushData ? [pushRow(h)] : [])]));
+      $("uc-rows").replaceChildren(cardCap("Users"), sparkRows([daily, active, yos, deviceRow(), groups, ...(sources ? [sources] : []), secured, ...(vault ? [vault] : []), attested, media, ...botCards(h)]));
     };
     // Vault (spec 2.6), under Secured: the share of accounts with a vault; the hover splits all accounts into vault,
     // old backup only and neither, and counts the vaults with one way back (or none). None where the hub has no vault
@@ -4737,7 +4818,7 @@ if (document.body.classList.contains("login")) {
         })(),
         ...(h.service_health ? [serviceRow(h.service_health)] : []),
       ];
-      return [sparkRows(userRows, true)];
+      return [sparkRows(userRows)];
     };
 
   }
@@ -4750,7 +4831,7 @@ if (document.body.classList.contains("login")) {
     if (!hubNow) return;
     $("grp-vr").replaceChildren(...relCard(hubNow));
     drawUsageRows(hubNow);
-    $("grp-pr").replaceChildren(DETAIL.pr()[0]);
+    $("grp-pr").replaceChildren(cardCap("Problems & operations"), DETAIL.pr()[0]);
   };
   // Redrawn with fresh data, unless the pointer is on a card (its captions) or a select is open; then once it leaves.
   function redrawDetail() {

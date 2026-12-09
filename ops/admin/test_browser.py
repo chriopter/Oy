@@ -19,6 +19,9 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 REQUIRED = os.environ.get("OY_ADMIN_BROWSER") == "1"
+_JS = (HERE / "app.js").read_text()
+_DEFS = _JS[_JS.index("const ROW_DEFS = {"):_JS.index("};", _JS.index("const ROW_DEFS = {"))]
+ROW_DEFS = set(re.findall(r'^\s+"?([^":\n]+?)"?: "', _DEFS, re.M))
 
 
 def free_port():
@@ -71,7 +74,7 @@ class BrowserTests(unittest.TestCase):
             if REQUIRED:
                 self.fail(f"{engine} did not start: {out['launch']}")
             self.skipTest(f"{engine} cannot start here: {out['launch'][:200]}")
-        self.assertEqual(len(out["runs"]), 10)
+        self.assertEqual(len(out["runs"]), 13, "10 on a phone, 3 at 1,280 px")
         for key, r in out["runs"].items():
             with self.subTest(engine=engine, run=key):
                 self.assertEqual(r["errors"], [])
@@ -87,6 +90,28 @@ class BrowserTests(unittest.TestCase):
                 self.assertGreater(s["rows"], 0)
                 self.assertEqual(s["order"][:4], ["t-yc", "t-uc", "t-mesh", "grp-vr"])
                 self.assertTrue(s["services"], "the Services row in the Problems card")
+                mh = s["meshHead"]
+                if mh is not None and key.startswith("live"):
+                    self.assertEqual(mh["out"], [], "the Mesh header within its card")
+                    self.assertFalse(mh["cut"], "the Mesh header not cut off")
+                    self.assertTrue(mh["clear"] and mh["below"], f"the globe starts under the wrapped header: {mh['sumBottom']} > {mh['zoneTop']}")
+                    self.assertEqual(mh["lines"], 2, "two lines: Yos · p90 · storage; CF → node and the regions' p90")
+                    self.assertIn("CF → node", mh["text"])
+                    self.assertTrue(s["nodeLine"].startswith("p90 "), s["nodeLine"])
+                caps = {c["id"]: c for c in s["cards"]}
+                self.assertEqual([caps[i]["cap"] for i in ("grp-pr", "delivery-rows", "uc-rows")], ["Problems & operations", "Performance", "Users"])
+                self.assertEqual(caps["grp-pr"]["rows"][:3], ["Problems", "Support", "Reports"])
+                self.assertEqual(caps["delivery-rows"]["rows"][:4], ["Ping p90", "Delivered < 1 s", "Queue", "Media queue"])
+                self.assertEqual(caps["uc-rows"]["rows"][:3], ["Daily active", "Active", "Yos / user"])
+                self.assertNotIn("Speed", sum((c["rows"] for c in s["cards"]), []))
+                for label in sum((c["rows"] for c in s["cards"]), []):
+                    self.assertIn(label, ROW_DEFS, f"a one-line definition for the row {label!r} (app.js ROW_DEFS)")
+                self.assertGreater(s["pingBars"], 0, "the Ping p90 bars, by their thresholds")
+                if key.endswith("1280"):
+                    pl = s["place"]
+                    self.assertEqual(pl["grp-pr"][1], pl["uc-rows"][1], "Problems and Users side by side at the top")
+                    self.assertEqual(pl["grp-pr"][0], pl["delivery-rows"][0], "Performance under Problems")
+                    self.assertLess(pl["delivery-rows"][1] - pl["grp-pr"][2], 40, "no empty space between them")
 
     def actions(self, engine):
         # A fresh demo each: the actions change it (every problem marked done), the next engine starts from the same.

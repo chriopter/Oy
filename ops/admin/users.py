@@ -1338,6 +1338,31 @@ def answer_ranges(db, hour: int) -> dict:
     return out
 
 
+# The Problems card's Ping p90 row: the mesh's ping p90 over time, so a change (a release, a relay) shows. From the same
+# histograms (every node's merged): per finished hour (the last PING_HOURS kept in stat_hist) and per UTC day (every
+# day: stat_hist_day, and the hours still in stat_hist by their day). Counts and milliseconds only.
+PING_KINDS = ("ping", "ping-eu", "ping-am", "ping-as", "ping-other")
+PING_HOURS = 48
+
+
+def ping_series(db, hour: int) -> dict:
+    """{"hours": {kind: {hour: p90}}, "days": {kind: {day: p90}}} for PING_KINDS; {} without the tables."""
+    if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_hist'").fetchone()[0]:
+        return {}
+    marks = ",".join("?" * len(PING_KINDS))
+    hours, days = {}, {}
+    for h, kind, text in db.execute(f"SELECT hour, kind, hist FROM synchronized.stat_hist WHERE kind IN ({marks})", PING_KINDS):
+        if h > hour - PING_HOURS:
+            hist_add(hours.setdefault(kind, {}).setdefault(h, {}), text)
+        hist_add(days.setdefault(kind, {}).setdefault(h // 24, {}), text)
+    if db.execute("SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_hist_day'").fetchone()[0]:
+        for d, kind, text in db.execute(f"SELECT day, kind, hist FROM synchronized.stat_hist_day WHERE kind IN ({marks})", PING_KINDS):
+            hist_add(days.setdefault(kind, {}).setdefault(d, {}), text)
+    p90 = lambda slots: {str(k): hist_quantile(h, .9) for k, h in sorted(slots.items()) if h}  # noqa: E731
+    return {"hours": {k: p90(v) for k, v in hours.items()}, "days": {k: p90(v) for k, v in days.items()}}
+
+
 def node_ranges(db, hour: int, now_ms: int | None = None) -> dict:
     """node_24h for each of the page's ranges: "1", "7", "30" days (by the hour) and "0" (everything: the hours kept
     and the days before them, stat_mesh_day); "-1" the last 60 minutes (node_hour), with `now_ms`."""
@@ -1621,6 +1646,7 @@ def hub(name: str, path: str) -> dict:
             "node_24h": part("node_24h", lambda: node_24h(db, now // 3_600_000), {}),
             "node_ranges": part("node_ranges", lambda: node_ranges(db, now // 3_600_000, now), {}),
             "answer_ranges": part("answer_ranges", lambda: answer_ranges(db, now // 3_600_000), {}),
+            "ping_series": part("ping_series", lambda: ping_series(db, now // 3_600_000), {}),
             "vault": part("vault", lambda: vault_summary(db, name, now, doors)),
             "active_users": part("active_users", lambda: one(
                 "SELECT count(DISTINCT user_id) FROM account_device WHERE last_seen_at > ?", week_ago)),

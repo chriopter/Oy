@@ -852,8 +852,23 @@ def main():
     times = {"hub-1": {"send": [4200, 2, 3, 22], "fetch": [9100, 3, 110, 250], "lookup": [2100, 1, 216, 360], **ping(15400, 58, 96, 210, 30, 24)},
              "hub-14": {"send": [6100, 2, 6, 25], "fetch": [12000, 1, 255, 400], "lookup": [3300, 0, 250, 360], **ping(21400, 71, 132, 280, 45, 22)},
              "hub-15": {"send": [2300, 3, 6, 10], "fetch": [5000, 110, 140, 170], "lookup": [1200, 0, 110, 220], **ping(8500, 64, 118, 240, 38, 20)},
-             "": {"send": [12600, 2, 5, 24], "fetch": [26100, 4, 250, 400], "lookup": [6600, 1, 216, 360], **ping(45300, 66, 121, 260, 40, 22)}}
+             "": {"send": [12600, 2, 5, 24], "fetch": [26100, 4, 250, 400], "lookup": [6600, 1, 216, 360], **ping(45300, 66, 121, 260, 40, 22),
+                   # How far requests travel to the node (tens of km), and the ping by the data centre's continent.
+                   "colo-km10": [45300, 650, 991, 1590], "ping-eu": [21000, 60, 98, 200], "ping-am": [12000, 90, 160, 300],
+                   "ping-as": [9000, 150, 385, 600], "ping-other": [3300, 120, 240, 420]}}
     collector_module.answer_ranges = lambda db, hour: {r: times for r in ("1", "7", "30", "0", "-1")}
+
+    def ping_series(db, hour):
+        """The mesh's ping p90 per hour (48) and day (60), made up: slow (around 520 ms) until a relay ten days ago,
+        then around 260 ms; a little worse in the evening; per region apart (Asia the slowest)."""
+        r = random.Random(7)
+        level = lambda day: 520 if day < hour // 24 - 10 else 260  # noqa: E731
+        add = {"eu": -60, "am": 20, "as": 140, "other": 60}
+        hours = {str(h): round(level(h // 24) + 40 * math.sin(h / 24 * math.tau) + r.random() * 30) for h in range(hour - 48, hour)}
+        days = {str(d): round(level(d) + r.random() * 40) for d in range(hour // 24 - 59, hour // 24 + 1)}
+        return {"hours": {"ping": hours, **{f"ping-{k}": {h: v + a for h, v in hours.items()} for k, a in add.items()}},
+                "days": {"ping": days, **{f"ping-{k}": {d: v + a for d, v in days.items()} for k, a in add.items()}}}
+    collector_module.ping_series = ping_series
     collector_module.node_hour = lambda db, now_ms: {"hub-1": {"yo_in": 77, "yo_out": 75}, "hub-14": {"yo_in": 110, "yo_out": 104},
                                                      "hub-15": {"yo_in": 40, "yo_out": 41}}
     collector_module.node_24h = lambda db, hour, hours=24: {

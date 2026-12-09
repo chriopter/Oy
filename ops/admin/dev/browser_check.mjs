@@ -16,9 +16,11 @@ for (const name of engines.split(",")) {
     continue;
   }
   const runs = {};
-  for (const env of ENVS) for (const range of RANGES) {
-    // An iPhone's screen, and the range and environment kept as a visitor's from before.
-    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: name === "webkit" });
+  // Every environment and range on an iPhone's screen; a few on a laptop's (1,280 px).
+  const RUNS = [...ENVS.flatMap((env) => RANGES.map((range) => [env, range, 390])), ["live", "7", 1280], ["live", "0", 1280], ["live", "1", 1280]];
+  for (const [env, range, width] of RUNS) {
+    // The range and environment kept as a visitor's from before.
+    const ctx = await browser.newContext(width === 390 ? { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: name === "webkit" } : { viewport: { width, height: 900 } });
     await ctx.addInitScript(([r, e]) => { try { localStorage.setItem("range", r); localStorage.setItem("env", e); } catch {} }, [range, env]);
     const page = await ctx.newPage(), errors = [];
     page.on("pageerror", (e) => errors.push(`pageerror: ${e.message} ${(e.stack || "").split("\n").slice(0, 2).join(" ")}`));
@@ -42,8 +44,23 @@ for (const name of engines.split(",")) {
       services: document.querySelector("#grp-pr")?.textContent.includes("Services") || false,
       hubs: document.querySelectorAll("#mesh-globe .hc").length, rows: document.querySelectorAll("#uc-rows .srow").length,
       order: [...document.getElementById("detail").children].filter((x) => x.offsetParent).map((x) => x.id),
+      // The Mesh card's header: nothing beyond its card, nothing cut; each node's line says p90.
+      meshHead: (() => {
+        const sum = document.querySelector("#mesh-globe .mg-sum"), card = document.getElementById("t-mesh");
+        if (!sum) return null;
+        const box = card.getBoundingClientRect(), out = [...sum.querySelectorAll("*")].filter((e) => { const r = e.getBoundingClientRect(); return r.width && (r.right > box.right - 1 || r.left < box.left + 1 - 0.5); }).map((e) => e.textContent.slice(0, 40));
+        const globeTop = document.querySelector("#mesh-globe .mg-hubs")?.getBoundingClientRect().top ?? 1e9;
+        const g = document.getElementById("mesh-globe"), sumBottom = sum.getBoundingClientRect().bottom - g.getBoundingClientRect().top;
+        return { lines: sum.children.length, text: sum.innerText, out, cut: sum.scrollWidth > sum.clientWidth + 1, below: sum.getBoundingClientRect().bottom < globeTop,
+          clear: sumBottom <= Number(g.dataset.zoneTop) + 0.5, sumBottom: Math.round(sumBottom), zoneTop: Number(g.dataset.zoneTop) };
+      })(),
+      nodeLine: document.querySelector("#mesh-globe .mg-hubs .m")?.textContent || null,
+      cards: ["grp-pr", "delivery-rows", "uc-rows"].map((id) => ({ id, cap: document.querySelector(`#${id} .card-cap`)?.textContent || null,
+        rows: [...document.querySelectorAll(`#${id} .srow .sl`)].map((e) => e.textContent) })),
+      place: Object.fromEntries(["grp-vr", "grp-pr", "delivery-rows", "uc-rows"].map((id) => { const r = document.getElementById(id).getBoundingClientRect(); return [id, [Math.round(r.left), Math.round(r.top), Math.round(r.bottom)]]; })),
+      pingBars: document.querySelectorAll("#delivery-rows .srow .spark .b[class*=lat-]").length,
     }));
-    runs[`${env} ${range}`] = { errors: [...new Set(errors)], seen };
+    runs[`${env} ${range}${width === 390 ? "" : " " + width}`] = { errors: [...new Set(errors)], seen };
     await ctx.close();
   }
   out[name] = { runs };
