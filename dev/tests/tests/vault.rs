@@ -2396,3 +2396,31 @@ fn a_reader_of_the_record_alone_is_not_broken() {
 fn assert_whole_with(b: &Client, n: usize) {
     assert_eq!(b.friends().len(), n);
 }
+
+/// Two devices add friends at once, on the same pages: the one writing second is refused those pages, reads them,
+/// merges and writes again; both end with all friends. A friend added with no name and no colour (an empty entry)
+/// reaches the other device too.
+#[test]
+fn two_devices_writing_the_same_pages_at_once_both_end_with_every_friend() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut a = register(transport.clone(), "TWOWRITERS", None, &zk);
+    a.write_storage().unwrap();
+    let mut b = register(transport.clone(), "TWOWRITERS", Some(a.account_secret()), &zk);
+    b.sync(0).unwrap();
+    for i in 0..1500 {
+        a.set_friend(&made_up(i), Some(format!("A{i}")), None).unwrap();
+        b.set_friend(&made_up(10_000 + i), None, None).unwrap();
+    }
+    a.write_storage().unwrap();
+    b.write_storage().unwrap();
+    assert!(b.storage_saved_at().is_some(), "b wrote all after merging a's pages");
+    a.read_storage_for_tests().unwrap();
+    for c in [&a, &b] {
+        assert_eq!(c.friends().len(), 3000, "every friend on both");
+    }
+    let empty = b.friends().into_iter().find(|f| f.user == made_up(10_000)).unwrap();
+    assert_eq!((empty.name, empty.color), (None, None));
+    assert!(a.saved().state.contacts.get(&made_up(10_007)).is_some_and(|c| c.accepted), "a contact there too");
+}

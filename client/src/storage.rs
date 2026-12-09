@@ -222,23 +222,26 @@ impl<C: AppContent> Client<C> {
             }
         };
         let storage = &mut *self.state.storage;
+        // An entry new here is a change, also an empty one (a friend added with no name and no colour).
         for (user, theirs) in friends {
-            let mine = storage.friends.entry(user.clone()).or_insert_with(|| {
-                new.push(user.clone());
-                Friend::default()
-            });
+            let added = !storage.friends.contains_key(user);
+            let mine = storage.friends.entry(user.clone()).or_default();
             let before = mine.clone();
             mine.merge(theirs);
-            note(user, *mine != before, mine != theirs);
+            note(user, added || *mine != before, mine != theirs);
+            if added {
+                new.push(user.clone());
+            }
         }
         for (user, theirs) in keys {
-            let mine = storage.keys.entry(user.clone()).or_insert_with(|| {
-                new.push(user.clone());
-                Field::default()
-            });
+            let added = !storage.keys.contains_key(user);
+            let mine = storage.keys.entry(user.clone()).or_default();
             let before = mine.clone();
             mine.merge(theirs);
-            note(user, *mine != before, mine != theirs);
+            note(user, added || *mine != before, mine != theirs);
+            if added {
+                new.push(user.clone());
+            }
         }
         self.state.storage_pages_due.extend(due);
         if let Some(index) = &mut self.storage_cache.pages {
@@ -652,7 +655,9 @@ impl<C: AppContent> Client<C> {
     /// Opens a version of the storage (the record, or a page: `open` under a key) with the keys this device has, as
     /// spec 2.6 says which: the vault's (a sibling's newer one after `vault_sync`), else the account key's, or one of
     /// before. Also whether it goes up again sealed under the current key.
-    fn open_storage(&mut self, open: &dyn Fn(&[u8; 32]) -> Option<Storage>) -> Result<(Storage, bool)> {
+    /// Only the record says the storage is under the vault's key for good (`storage_vault_only`): its writer seals every
+    /// page anew before it, but one write of pages may be cut off halfway.
+    fn open_storage(&mut self, record: bool, open: &dyn Fn(&[u8; 32]) -> Option<Storage>) -> Result<(Storage, bool)> {
         // With a vault (spec 2.6) under its key; one a sibling sealed under a newer vault key opens once this device
         // has that key (`vault_sync`); one still under the account key is taken in and sealed anew.
         let mut again = false;
@@ -665,6 +670,9 @@ impl<C: AppContent> Client<C> {
                 self.vault_sync_quietly();
                 open(&self.vault_storage_key().unwrap_or(key))
             });
+            if let (Some(theirs), false) = (&opened, record) {
+                return Ok((theirs.clone(), false));
+            }
             if let Some(theirs) = opened {
                 // Sealed under the vault's key: a device with the old path off wrote it (none does in the dry run),
                 // so it is off here too, and this device never writes it under the account key again, nor takes
@@ -699,7 +707,7 @@ impl<C: AppContent> Client<C> {
     /// Takes in a version of the record from the hub: merged with this device's (applied by the caller).
     fn take_storage(&mut self, version: u64, sealed: &[u8], changed: &mut BTreeSet<String>) -> Result<()> {
         let user = self.user_id_bytes();
-        let (theirs, again) = self.open_storage(&|key| open_under(key, &user, sealed).ok())?;
+        let (theirs, again) = self.open_storage(true, &|key| open_under(key, &user, sealed).ok())?;
         if again {
             self.state.storage_dirty = true;
         }
@@ -845,7 +853,7 @@ impl<C: AppContent> Client<C> {
         self.state.storage_pages.insert(page.page, page.version);
         let user = self.user_id_bytes();
         let sealed = page.data.as_slice();
-        match self.open_storage(&|key| storage::open_page_under(key, &user, page.page, sealed).ok()) {
+        match self.open_storage(false, &|key| storage::open_page_under(key, &user, page.page, sealed).ok()) {
             Ok((theirs, _)) if theirs.version != page.version => {
                 self.drop_one("storage page version".into());
                 self.state.storage_pages_due.insert(page.page);
@@ -1069,12 +1077,20 @@ impl<C: AppContent> Client<C> {
                 *wrote = true;
             }
         }
+        // Those another device wrote first are named, not sent: read (as many to an answer as fit), merged, written
+        // again with the next round.
         for page in &refused.pages {
-            // The hub went back (its database restored): every page is read again next time.
+            // The hub went back (its database restored): every page is read again.
             if page.version < self.state.storage_pages.get(&page.page).copied().unwrap_or(0) {
                 self.state.storage_change = 0;
             }
-            self.take_page(page, changed);
+            // None there any more: the next write is a first one.
+            if page.version == 0 {
+                self.state.storage_pages.remove(&page.page);
+            }
+        }
+        if refused.pages.iter().any(|page| page.version > 0) {
+            self.read_pages(changed)?;
             if self.state.storage_locked {
                 return Ok(false);
             }

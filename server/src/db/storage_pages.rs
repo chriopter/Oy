@@ -158,7 +158,7 @@ impl Db {
                 tx.prepare_cached(PUT)?.execute(params![device, p.page, p.replaces as i64, p.data, now as i64])?;
             }
             let after = tx
-                .prepare_cached(&after)?
+                .prepare(&after)?
                 .query_map(params![device], |row| {
                     Ok(Page {
                         page: row.get::<_, i64>(0)? as u16,

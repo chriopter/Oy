@@ -626,7 +626,10 @@ pub(crate) async fn put_storage_pages(State(hub): Hubs, Auth(device, body): Auth
         request.pages.iter().map(|p| PagePut { page: p.page, replaces: p.version, data: p.data.as_slice() }).collect();
     match hub.db.put_storage_pages(&device.device_id, &puts, now_ms()).await?.done()? {
         PagesPut::Done(refused) => {
-            Ok(encode(&api::StoragePages { pages: refused.into_iter().map(page_out).collect(), more: 0 }))
+            // Named with their version, not sent: the writer reads them (`GET`, an answer of bounded size).
+            let refused =
+                refused.into_iter().map(|page| api::StoragePage { data: Vec::new().into(), ..page_out(page) });
+            Ok(encode(&api::StoragePages { pages: refused.collect(), more: 0 }))
         }
         PagesPut::Full => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
     }
