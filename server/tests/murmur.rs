@@ -51,6 +51,9 @@ struct MurmCluster {
     /// host` its own address (asked over plain HTTP, `YO_TEST_RELAY_SCHEME`), `colo` the data centre of `RELAY_COLOS`.
     /// Taken by the hubs started after it is set.
     relay: bool,
+    /// Pushes on (UnifiedPush) and noted, never sent: each hub's in `push-<i>.log` of the root (`YO_TEST_PUSH_LOG`).
+    /// Taken by the hubs started after it is set.
+    push_log: bool,
 }
 
 /// Where each hub of a relay cluster is: hub-0 in Europe, hub-1 in America, hub-2 in Asia.
@@ -176,6 +179,7 @@ impl MurmCluster {
             accounts_per_ip,
             pending,
             relay: false,
+            push_log: false,
         };
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
@@ -278,8 +282,9 @@ impl MurmCluster {
             true => format!("[relay]\nhost = \"{addr}\"\ncolo = \"{}\"\n", RELAY_COLOS[i]),
             false => String::new(),
         };
+        let push = if self.push_log { "[push]\nenabled = true\nunifiedpush = true\n" } else { "" };
         let config = format!(
-            "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}"
+            "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}{push}"
         );
         fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
@@ -312,6 +317,9 @@ impl MurmCluster {
         }
         if self.relay {
             cmd.env("YO_TRUST_CLOUDFLARE", "1").env("YO_TEST_RELAY_SCHEME", "http");
+        }
+        if self.push_log {
+            cmd.env("YO_TEST_PUSH_LOG", root.join(format!("push-{i}.log")));
         }
         if self.old_fetch && i == 2 {
             cmd.env("YO_TEST_OLD_FETCH", "1");
@@ -3400,4 +3408,165 @@ async fn named_soon(url: &str, colo: &str, want: Option<&str>) {
         assert!(tokio::time::Instant::now() < deadline, "{url} from {colo}: {named:?}, not {want:?}");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A mesh of three with the relay on (each hub's own host its address) and pushes noted (`push_log`).
+async fn relay_mesh() -> MurmCluster {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.relay = true;
+    cluster.push_log = true;
+    for i in 0..3 {
+        cluster.kill(i);
+        cluster.restart(i).await;
+    }
+    cluster.three_voters().await;
+    cluster
+}
+
+/// The relay a phone gets from the data centre `colo` (as hubs 0 and 1 name it, both with the relay): its URL, once
+/// named.
+async fn relay_url(cluster: &MurmCluster, colo: &str, node: usize) -> String {
+    let host = cluster.urls[node].trim_start_matches("http://").to_owned();
+    for url in &cluster.urls[..2] {
+        named_soon(url, colo, Some(&host)).await;
+    }
+    format!("http://{host}")
+}
+
+/// RFC 8291's device keys (webpush.rs' test keys): a UnifiedPush token whose pushes the hubs note (`push_log`).
+fn unifiedpush(name: &str) -> api::Push {
+    let token = format!(
+        "https://push.example/{name} BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4 \
+         BTBZMqHH6r4Tts7J_aSIgg"
+    );
+    api::Push { platform: api::PUSH_UNIFIEDPUSH, token: token.into_bytes().into() }
+}
+
+/// The pushes to `name`'s endpoint over every hub's log.
+fn pushes(cluster: &MurmCluster, name: &str) -> usize {
+    let endpoint = format!("https://push.example/{name}");
+    (0..3)
+        .map(|i| fs::read_to_string(cluster.root.join(format!("push-{i}.log"))).unwrap_or_default())
+        .map(|log| log.lines().filter(|l| *l == endpoint).count())
+        .sum()
+}
+
+/// A device's home and fetch node as every hub has them, once they agree.
+async fn homes(cluster: &MurmCluster, device: [u8; 16]) -> (String, Option<String>) {
+    let read = |i: usize| -> (String, Option<String>) {
+        cluster
+            .db(i, "app")
+            .query_row("SELECT home_node, inbox_node FROM account_device WHERE id=?1", [&device[..]], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap_or_default()
+    };
+    let mut seen = read(0);
+    wait_for("the same home and fetch node on every hub", Duration::from_secs(10), || {
+        seen = read(0);
+        !seen.0.is_empty() && (1..3).all(|i| read(i) == seen)
+    })
+    .await;
+    seen
+}
+
+/// Fetches at `url`, acknowledging each answer at once, until every marker of `want` came (and a few fetches more find
+/// nothing): each marker it got, in order. A marker twice, or one not sent, fails.
+async fn drain(phone: &Phone, url: &str, want: &[u8], got: &mut Vec<u8>) {
+    let before = got.len();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut quiet = 0;
+    while quiet < 3 {
+        let inbox = phone.inbox(url, 0).await;
+        for item in &inbox.items {
+            let marker = item.envelope.as_slice()[1];
+            assert!(!got.contains(&marker), "Yo {marker:#x} a second time at {url} (got {got:?})");
+            got.push(marker);
+        }
+        if !inbox.items.is_empty() {
+            phone.ack(url, inbox.items.iter().map(|i| i.id).collect()).await;
+        }
+        let all = want.iter().all(|m| got.contains(m));
+        quiet = if all && inbox.items.is_empty() { quiet + 1 } else { 0 };
+        assert!(tokio::time::Instant::now() < deadline, "at {url}: {got:?}, want {want:?}");
+        tokio::time::sleep(Duration::from_millis(if all { 300 } else { 100 })).await;
+    }
+    assert!(got[before..].iter().all(|m| want.contains(m)), "{got:?}: more than {want:?} at {url}");
+}
+
+/// The home hub with the relay (spec 4.1 Relay, "Messages follow the reader"): a device registered through its
+/// relay has that node as its home; a sender through another relay, a reader through a third, the reader's relay
+/// changing mid-session and falling back to the shared host (any node, each request another): every Yo comes exactly
+/// once, nothing stays behind, one push per Yo, and the fetch node follows where the reader fetches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readers_home_and_fetch_node_with_the_relay_every_yo_once_one_push_each() {
+    let cluster = relay_mesh().await;
+    let via =
+        [relay_url(&cluster, "AMS", 0).await, relay_url(&cluster, "LAX", 1).await, relay_url(&cluster, "KIX", 2).await];
+    // Signed up through the relay of KIX: the node behind it is its home, and where it fetches until it fetches elsewhere.
+    let reader = Phone::register_with_prekeys(&via[2], "relayreader", [81; 16], 1).await;
+    let push = oyip::encode(&unifiedpush("relayreader"));
+    assert_eq!(reader.signed(&via[2], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    assert_eq!(homes(&cluster, reader.device).await, ("hub-2".to_owned(), None));
+    let hex = hex(&reader.device);
+    let mut got = Vec::new();
+
+    // A sender through its relay (LAX, node 1) to a reader at home on node 2: on the node that took it and the reader's
+    // fetch node, one push each.
+    for m in [1, 2, 3] {
+        Phone::deliver_to(&via[1], &reader, m).await;
+    }
+    wait_for("a push per Yo", Duration::from_secs(10), || pushes(&cluster, "relayreader") == 3).await;
+    // Fetched through another relay (AMS, node 0): each once; acknowledged there, gone from every node.
+    drain(&reader, &via[0], &[1, 2, 3], &mut got).await;
+    wait_for("nothing left anywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &hex) == 0).await;
+    assert_eq!(homes(&cluster, reader.device).await, ("hub-2".to_owned(), Some("hub-0".to_owned())), "fetches at 0");
+
+    // Its relay changing mid-session, A → B → C, with Yos through every node meanwhile.
+    for (m, send, fetch) in [(4, 1, 0), (5, 2, 1), (6, 0, 2), (7, 1, 1)] {
+        Phone::deliver_to(&via[send], &reader, m).await;
+        drain(&reader, &via[fetch], &[m], &mut got).await;
+    }
+    // The fallback to the shared host: Cloudflare hands each request to any node.
+    for (m, send, fetch) in [(8, 0, 1), (9, 2, 0), (10, 1, 2)] {
+        Phone::deliver_to(&cluster.urls[send], &reader, m).await;
+        drain(&reader, &cluster.urls[fetch], &[m], &mut got).await;
+    }
+    assert_eq!(got, (1..=10).collect::<Vec<u8>>(), "every Yo exactly once, in order");
+    wait_for("nothing left anywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &hex) == 0).await;
+    wait_for("a push per Yo", Duration::from_secs(10), || pushes(&cluster, "relayreader") >= 10).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pushes(&cluster, "relayreader"), 10, "one push per Yo, never two");
+    // The home stays where it signed up (the fetch node follows the reader, noted at most every 5 minutes per node).
+    assert_eq!(homes(&cluster, reader.device).await.0, "hub-2");
+}
+
+/// A mixed mesh: one node with the relay off (as a node before `[relay]`, or one taken out): it is never named, the
+/// others still are, and Yos through every kind of node, read through every kind, come exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mesh_with_one_node_without_the_relay_loses_and_doubles_nothing() {
+    let mut cluster = relay_mesh().await;
+    cluster.relay = false;
+    cluster.kill(2);
+    cluster.restart(2).await;
+    cluster.three_voters().await;
+    // KIX's nearest named node now: node 0 (node 2 names none and is named by none).
+    let kix = relay_url(&cluster, "KIX", 0).await;
+    let lax = relay_url(&cluster, "LAX", 1).await;
+    let reader = Phone::register_with_prekeys(&kix, "mixedreader", [82; 16], 1).await;
+    let push = oyip::encode(&unifiedpush("mixedreader"));
+    assert_eq!(reader.signed(&kix, reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    assert_eq!(homes(&cluster, reader.device).await.0, "hub-0");
+    let hex = hex(&reader.device);
+    let mut got = Vec::new();
+    // Through the node without the relay (the shared host) and through relays, read through each of them.
+    for (m, send, fetch) in [(1, &cluster.urls[2], &lax), (2, &lax, &cluster.urls[2]), (3, &kix, &cluster.urls[2])] {
+        Phone::deliver_to(send, &reader, m).await;
+        drain(&reader, fetch, &[m], &mut got).await;
+    }
+    assert_eq!(got, [1, 2, 3]);
+    wait_for("nothing left anywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &hex) == 0).await;
+    wait_for("a push per Yo", Duration::from_secs(10), || pushes(&cluster, "mixedreader") >= 3).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pushes(&cluster, "mixedreader"), 3);
 }
