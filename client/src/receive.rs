@@ -98,6 +98,9 @@ impl<C: AppContent> Client<C> {
             self.prekeys_known_ms = requested_at;
         }
         let full = inbox.items.len() >= MAX_INBOX_FETCH;
+        // A guest takes in one answer a push, never page after page: the rest waits at the hub for the next push and
+        // the app (of very many waiting, a push may show older ones first).
+        let guest = self.guest_events.is_some();
         let mut done = Vec::new();
         let mut stopped = None;
         // Parked payloads go first; after one is parked again, its sender's next ones are too, keeping their order.
@@ -127,6 +130,16 @@ impl<C: AppContent> Client<C> {
             self.bound_guest_events();
         }
         for item in inbox.items {
+            if guest && done.len() >= GUEST_BATCH {
+                // With what is parked: the hub forgets it too.
+                self.state.deferred = parked.clone();
+                self.persist()?;
+                self.state.deferred.clear();
+                if !self.ack(std::mem::take(&mut done))? {
+                    self.state.deferred = parked;
+                    return Ok((false, Vec::new()));
+                }
+            }
             // Not sealed to this account, or its sender certificate was not good when the hub took it (spec 4.1).
             let payload = match self.open(item.envelope.as_slice(), item.received_ms) {
                 Ok(payload) => payload,
@@ -177,7 +190,7 @@ impl<C: AppContent> Client<C> {
         }
         match stopped {
             Some(error) => Err(error),
-            None => Ok((full, Vec::new())),
+            None => Ok((full && !guest, Vec::new())),
         }
     }
 
