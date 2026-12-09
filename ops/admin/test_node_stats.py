@@ -425,3 +425,34 @@ class ViewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScanEveryTests(unittest.TestCase):
+    def test_the_stray_scans_go_every_ten_minutes_the_rest_each_minute(self):
+        """holding's row counts and stray's rows read all of stray.db: every SCAN_EVERY minutes, node.json keeps the
+        last ones between; status, counts and the probes stay each minute."""
+        calls = {"holding": 0, "stray": 0, "status": 0}
+
+        def count(name, value):
+            def f(*_a, **_k):
+                calls[name] += 1
+                return value
+            return f
+
+        stray_rows = {"messages": {"n": 1, "oldest": None, "ages": [], "devices": {}}, "blobs": {"n": 0, "bytes": 0},
+                      "orphans": {"messages": [], "blobs": []}, "reports": []}
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(ns, "_scans", {"minute": None, "holding": None}, create=True), \
+                patch.object(ns, "status", count("status", {"id": "hub-4"})), \
+                patch.object(ns, "counts", lambda _now: {}), patch.object(ns, "units", lambda _n: {}), \
+                patch.object(ns, "health", lambda: {}), patch.object(ns, "system", lambda: {}), \
+                patch.object(ns, "holding", count("holding", {"rows": {"message": 7}})), \
+                patch.object(ns, "stray", count("stray", stray_rows)), patch.object(ns, "PROBE_URL", ""):
+            history = ns.History(os.path.join(d, "probes.json"))
+            seen = []
+            for minute in range(21):
+                with patch.object(ns.time, "time", return_value=(NOW + minute * 60_000) / 1000):
+                    out = ns.round_once(d, history, {})
+                seen.append(out["holding"])
+        self.assertEqual(calls, {"holding": 3, "stray": 3, "status": 21}, "minutes 0, 10 and 20")
+        self.assertTrue(all(h == {"rows": {"message": 7}} for h in seen), "every node.json has the last holding")
