@@ -404,3 +404,129 @@ def test_a_removed_state_row_goes_from_every_node_and_a_stale_writer_is_refused(
     finally:
         m.finish()
 
+
+
+# ---- a script service as Oy runs it (`oy service-host`, `oy service-script`), with an app's CLI as its account ----
+
+# An app's CLI that speaks Oy (`listen`, `send`, `sync`, `register`, `whois`, `signin --link`), as the service host's
+# YO_BIN; without it the tests below are skipped. Its app is `yo` (the CLI's own name for it).
+APP_CLI = os.environ.get("OY_TEST_YO_BIN")
+SLOW = ('import json, sys\nevent = json.load(sys.stdin)\n'
+        'print(json.dumps([{"wait_ms": 5000}, {"send": "yo"}]))\n')
+
+
+class AppMesh(Mesh):
+    """Three nodes with the CLI's app, one script service pinned on each, `{oy}` its programs."""
+
+    def cli(self, state: Path, i: int, *args):
+        env = {**os.environ, **self.keys, "YO_STATE": str(state), "YO_HUB": self.local.url(self.node(i)),
+               "YO_JSON": "1"}
+        r = subprocess.run([APP_CLI, *map(str, args)], capture_output=True, text=True, env=env, timeout=120)
+        lines = r.stdout.strip().splitlines()
+        try:
+            return json.loads(lines[-1]) if lines else {"stderr": r.stderr}
+        except json.JSONDecodeError:
+            return {"stdout": r.stdout, "stderr": r.stderr}
+
+    def start_service(self, name: str, script: str, setenv) -> None:
+        self.local.up()
+        self.local.add()
+        self.local.add()
+        d1 = self.local.dir(self.node(1))
+        (d1 / "yo").mkdir()
+        self.local.run(["trust-root", "server", "../root.key", "2", "yo/server.cert"], d1)
+        zk = self.local.run(["zk", "new", "yo/zk.params"], d1).strip()
+        self.local.run(["ohttp", "new", "ohttp-pq.key", "3"], d1)
+        for i in (1, 2, 3):
+            d = self.local.dir(self.node(i))
+            if i > 1:
+                shutil.copytree(d1 / "yo", d / "yo")
+                shutil.copy2(d1 / "ohttp-pq.key", d / "ohttp-pq.key")
+            with open(d / "oy.toml", "a") as f:
+                f.write('\n[apps.yo]\nserver_certificate = "yo/server.cert"\nzk_params = "yo/zk.params"\nlink = true\n')
+        # The CLI talks through OHTTP only, with these pinned.
+        self.keys = {"YO_HUB_KEYS": self.local.run(["hub-key", "public", "hub.key"], d1).strip(),
+                     "YO_TRUST_ROOTS": (self.root / "root.pub").read_text().strip(), "YO_ZK_PARAMS": zk,
+                     "YO_OHTTP_KEYS": self.local.run(["ohttp", "public", "ohttp-pq.key", "3", "--mlkem1024"],
+                                                     d1).strip()}
+        checkout = self.root / "services"
+        (checkout / name).mkdir(parents=True)
+        (checkout / "COMMIT").write_text(COMMIT + "\n")
+        (checkout / name / f"{name}.py").write_text(script)
+        (checkout / name / f"{name}.toml").write_text(f'names = ["{name.upper()}"]\nabout = "a"\ntriggers = ["yo"]\n')
+        pins = (f'app = "yo"\ncommit = "{COMMIT[:7]}"\nservices = {{ {name} = "{name}" }}\n'
+                '[process.script]\nprogram = "{oy}"\nargv = ["service-script", "{checkout}/{dir}/{name}.py"]\n'
+                'listen = true\n[process.main]\nprogram = "{oy}"\nargv = ["service-host", "{checkout}/{dir}"]\n'
+                f'env = {{ YO_BIN = "{APP_CLI}", SCRIPT_SOCKET = "{{runtime}}/script.sock", '
+                'YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }\n')
+        for i in (1, 2, 3):
+            (self.local.dir(self.node(i)) / "services.toml").write_text(pins)
+        self.local.down(purge=False)
+        setenv("YO_OHTTP_PQ_KEY_FILE", "ohttp-pq.key")
+        self.local.up()  # the app, the OHTTP key and the pins are read at start
+        state = d1 / "services" / name / "account"
+        state.mkdir(parents=True)
+        assert "user" in self.cli(state, 1, "register", name.upper()), "the service's account"
+        for key, value in self.keys.items():
+            r = subprocess.run([OY, "service", "secret", "set", name, key, "--config", "oy.toml"], input=value + "\n",
+                               capture_output=True, text=True, cwd=d1,
+                               env={**os.environ, "MURMUR_CONFIG": "", "YO_CONFIG": ""})
+            assert r.returncode == 0, r.stderr
+        assert "ok" in self.oy(1, "service", "add", name, "yo")
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            listed = json.loads(self.oy(1, "service", "list"))["services"][0]
+            if len([x for x in listed["instances"] if x["device"] is not None]) == 3:
+                return
+            time.sleep(2)
+        raise AssertionError(f"not linked on every node: {listed}")
+
+    def replies(self, state: Path, sender: str) -> int:
+        """How many messages from `sender` the account in `state` got so far (synced at a node that is up)."""
+        seen = self.seen.setdefault(str(state), [])
+        out = self.cli(state, self.alive(), "sync")
+        events = out if isinstance(out, list) else out.get("events", [])
+        seen += [e for e in events if e.get("type") == "message" and e.get("from") == sender]
+        return len(seen)
+
+
+@pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_a_slow_answer_survives_a_runner_restart_on_the_claim_holder(tmp_path, monkeypatch):
+    """An answer that waits (`wait_ms` 5 s: a bot thinking, a photo's upload) while the runner of the node that
+    claimed it restarts: the Yo is answered once, by another node once the claim ran out. Before, the claim was done
+    before the wait, and that Yo went unanswered. Three rounds."""
+    # Short paths: the CLI's control socket lies in each account's directory (107 bytes at most).
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="oys", dir="/tmp"))
+    m = AppMesh(root)
+    try:
+        m.start_service("slow", SLOW, monkeypatch.setenv)
+        alice = m.root / "alice"
+        alice.mkdir()
+        assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
+        slow = m.cli(alice, 1, "whois", "SLOW")["user"]
+        claims = "SELECT id, node, done FROM service_claim WHERE service='slow'"
+        answered = []
+        for n in range(3):
+            before, known = m.replies(alice, slow), {r[0] for r in m.rows(1, claims)}
+            m.cli(alice, 1, "send", "SLOW")
+            # The Yo's claim, whoever holds it; its runner restarts inside the 5 s wait.
+            deadline, holder = time.monotonic() + 30, None
+            while holder is None and time.monotonic() < deadline:
+                holder = next((node for i, node, _ in m.rows(m.alive(), claims) if i not in known), None)
+                time.sleep(0.2)
+            assert holder, f"round {n}: no claim"
+            time.sleep(1.5)
+            subprocess.run(["systemctl", "--user", "restart", f"oy-svc-{holder}-runner.service"], check=True)
+            # Answered within the claim's lease and a fallback, then long enough to see a second answer.
+            deadline = time.monotonic() + 90
+            while m.replies(alice, slow) == before and time.monotonic() < deadline:
+                time.sleep(2)
+            time.sleep(12)
+            answered.append(m.replies(alice, slow) - before)
+            time.sleep(10)  # every runner up again before the next round
+        assert answered == [1, 1, 1], f"answers per round: {answered}"
+    finally:
+        m.finish()
+        shutil.rmtree(root, ignore_errors=True)
