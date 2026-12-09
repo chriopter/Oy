@@ -2188,6 +2188,34 @@ fn a_rotated_key_reaches_the_friends_though_its_device_is_gone_first() {
     let tag = oyip::seal::storage::key_tag(&rotated.unwrap());
     assert_eq!(state.storage.profile_key_delivered.value, (state.profile_key_gen, tag), "delivered: that key");
 }
+/// An inbox answer with nothing in it saves nothing: the storage's round after each was a save of the state, for
+/// every client at every poll.
+#[test]
+fn an_empty_inbox_answer_saves_nothing() {
+    struct Saves(std::sync::atomic::AtomicUsize);
+    impl oy_client::Store<Demo> for Saves {
+        fn save_state(&self, _: &oy_client::state::State<Demo>, _: oy_client::signal::Entries) -> Result<(), String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut a = register(ohttp(&url, "duo"), "QUIETONE", None, &zk);
+    a.maintenance().unwrap();
+    let saves = Arc::new(Saves(Default::default()));
+    a.persist_to(saves.clone(), [42; 32]).unwrap();
+    saves.0.store(0, std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..3 {
+        assert!(a.sync(0).unwrap().is_empty());
+    }
+    assert_eq!(saves.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+    // A change is saved as before.
+    a.set_app_icon(Some("Negative".into())).unwrap();
+    a.write_storage().unwrap();
+    assert!(saves.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert!(a.storage_saved_at().is_some());
+}
 /// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
 /// many it answers. A person's account befriends whom it writes to, as before.
 #[test]
