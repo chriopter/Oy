@@ -345,9 +345,23 @@ impl<C: AppContent> Client<C> {
     /// asks page by page.
     pub fn friends_page(&self, after: Option<&str>, limit: usize) -> (Vec<FriendInfo>, Option<String>) {
         let limit = limit.max(1);
-        let mut page: Vec<FriendInfo> =
-            self.friends().into_iter().filter(|f| after.is_none_or(|a| f.user.as_str() > a)).take(limit + 1).collect();
-        let more = page.len() > limit;
+        // Every friend read once, a page of them kept at a time: the first `limit + 1` after `after`, in order.
+        let mut kept: BTreeMap<String, FriendInfo> = BTreeMap::new();
+        self.each_entry(|user, entry| {
+            let Some(f) = entry.friend.as_ref().filter(|f| !f.removed.value) else { return };
+            if after.is_some_and(|a| user <= a)
+                || kept.len() > limit && kept.keys().next_back().is_some_and(|l| user > l.as_str())
+            {
+                return;
+            }
+            let (name, color, blocked) = (f.name.value.clone(), f.color.value, f.blocked.value);
+            kept.insert(user.to_owned(), FriendInfo { user: user.to_owned(), name, color, blocked });
+            if kept.len() > limit + 1 {
+                kept.pop_last();
+            }
+        });
+        let more = kept.len() > limit;
+        let mut page: Vec<FriendInfo> = kept.into_values().take(limit).collect();
         page.truncate(limit);
         let next = more.then(|| page.last().map(|f| f.user.clone())).flatten();
         (page, next)

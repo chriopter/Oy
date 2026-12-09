@@ -123,8 +123,11 @@ impl<C: AppContent> Client<C> {
     /// A page of the contacts the app lists (by user, after `after`), read for the asking, and where the next one
     /// starts (none: no more). The contacts screen asks page by page, never for all at once.
     pub fn contacts_page(&self, after: Option<&str>, limit: usize) -> (Vec<ContactInfo>, Option<String>) {
-        let users = self.state.contacts.users_after(after, limit.max(1));
-        let next = (users.len() >= limit.max(1)).then(|| users.last().cloned()).flatten();
+        let limit = limit.max(1);
+        let mut users = self.state.contacts.users_after(after, limit + 1);
+        let more = users.len() > limit;
+        users.truncate(limit);
+        let next = more.then(|| users.last().cloned()).flatten();
         let page = users.iter().filter_map(|user| self.contact_info(user)).collect();
         (page, next)
     }

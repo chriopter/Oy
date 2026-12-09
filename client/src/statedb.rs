@@ -213,26 +213,28 @@ impl StateDb {
                     // The contacts' index and the storage pages' first, if this database has none yet (after an
                     // update, or a save of the state whole): in a transaction that writes from its start, so another
                     // process writing meanwhile is waited for, never a lock turned from a read's into a write's.
-                    let (tx, word) = match tables::needs_build(&tx)? {
-                        false => (tx, word),
-                        true => {
-                            drop(tx);
-                            let tx = conn
-                                .transaction_with_behavior(TransactionBehavior::Immediate)
-                                .map_err(cipher::sqlite_error)?;
-                            tables::build_index(&tx, &cipher.key)?;
-                            let (state, _, _) = tables::read_lazy::<C>(&tx, &cipher.key)?;
-                            tables::build_pages(&tx, &cipher.key, &state.account_secret)?;
-                            tx.commit().map_err(cipher::sqlite_error)?;
-                            let tx = conn.transaction().map_err(cipher::sqlite_error)?;
-                            // Another process may have saved meanwhile: the state as it is now.
-                            match cipher::Cipher::word(&tx)? {
-                                None => return Ok(Loaded::Gone),
-                                Some(now) if Some(now.as_str()) == known => return Ok(Loaded::Same),
-                                Some(now) => (tx, now),
-                            }
-                        }
-                    };
+                    if tables::needs_build(&tx)? {
+                        drop(tx);
+                        let tx = conn
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(cipher::sqlite_error)?;
+                        // The state as it is now, under the write lock: another process may have saved (or cleared)
+                        // since the read above; built, read and returned in this one transaction.
+                        let word = match cipher::Cipher::word(&tx)? {
+                            None => return Ok(Loaded::Gone),
+                            Some(now) if Some(now.as_str()) == known => return Ok(Loaded::Same),
+                            Some(now) => now,
+                        };
+                        tables::build_index(&tx, &cipher.key)?;
+                        let (state, _, _) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                        tables::build_pages(&tx, &cipher.key, &state.account_secret)?;
+                        drop(state);
+                        let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
+                        tx.commit().map_err(cipher::sqlite_error)?;
+                        self.forget();
+                        *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
+                        return Ok(Loaded::Newer { word, state: Box::new(state), records });
+                    }
                     let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
                     self.forget();
                     *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
@@ -1233,8 +1235,8 @@ mod tests {
             .unwrap();
         assert_eq!(made_up, 0, "what was there before is gone");
     }
-    /// A client read on demand beside another process catches up with what that one saved: only when it saved (its
-    /// word), and then reads what it needs on demand; a guest (an extension) leaves the app's events where they are.
+    /// A client read on demand beside another process (a guest's, an extension's) catches up with what that one saved:
+    /// only when it saved (its word: nothing read again before), then reads what it needs on demand, holding none.
     #[test]
     fn a_client_on_demand_catches_up_with_another_process() {
         let dir = Dir::new("catchup");
@@ -1249,7 +1251,8 @@ mod tests {
             Client::from_backed_snapshot_as(Arc::new(Offline), *state, records, backing, true).unwrap();
         let store = Arc::new(DbStore::new(db.clone(), Some(word.clone()), None).read_on_demand());
         client.keep_in(store.clone(), KEY);
-        assert!(client.catch_up(&store).unwrap(), "nothing new: as it is");
+        assert!(matches!(store.load_backed::<C>(&KEY).unwrap().0, Loaded::Same), "nothing new: not read again");
+        assert!(client.catch_up(&store).unwrap());
         assert!(client.contact_info(&"bb".repeat(16)).is_none());
         // The app, a process of its own on the same file, adds a contact.
         let app = Arc::new(open(&path));
@@ -1343,17 +1346,20 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // The app's side: the state whole, read again only when another process wrote (`Loaded::Same` otherwise).
-        let mut known: Option<String> = None;
+        // One store for the app, as the bindings keep it: the word it saved or read last is its own (never asked anew,
+        // which could take another's newer word for this state).
+        let store = DbStore::new(db.clone(), None, None);
         let mut held: Option<(State<C>, crate::signal::Entries)> = None;
         let (mut seen_service, mut retries) = (0, 0);
         for round in 0..ROUNDS {
             std::thread::sleep(std::time::Duration::from_millis(3));
             loop {
-                match db.load::<C>(known.as_deref(), &KEY).unwrap() {
+                match store.load::<C>(&KEY).unwrap() {
                     Loaded::Newer { word, state, records } => {
                         let service = (0..ROUNDS).filter(|r| state.contacts.contains_key(&user(&format!("nse{r}"))));
                         seen_service = seen_service.max(service.count());
-                        (known, held) = (Some(word), Some((*state, records)));
+                        store.took(Some(word));
+                        held = Some((*state, records));
                     }
                     Loaded::Same => {}
                     Loaded::Gone => panic!(),
@@ -1362,10 +1368,8 @@ mod tests {
                 let mut next = state.clone();
                 next.contacts.get_mut(&user(&format!("c{}", round % 5))).unwrap().key_gen += 1;
                 next.contacts.insert(user(&format!("app{round}")), contact(&format!("app{round}")));
-                let store = DbStore::new(db.clone(), known.clone(), None);
                 match store.save_state(&next, records.clone()) {
                     Ok(()) => {
-                        known = db.word().unwrap();
                         *state = next;
                         break;
                     }
@@ -1387,7 +1391,7 @@ mod tests {
             }
         }
         // The app sees the service's last change when it reads again (only what changed: its `known` word).
-        if let Loaded::Newer { state, .. } = db.load::<C>(known.as_deref(), &KEY).unwrap() {
+        if let Loaded::Newer { state, .. } = store.load::<C>(&KEY).unwrap() {
             let service = (0..ROUNDS).filter(|r| state.contacts.contains_key(&user(&format!("nse{r}"))));
             seen_service = seen_service.max(service.count());
         }
