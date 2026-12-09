@@ -2192,7 +2192,7 @@ dependencies = [
 [[package]]
 name = "libsignal-account-keys"
 version = "0.1.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "aes",
  "argon2",
@@ -2220,7 +2220,7 @@ dependencies = [
 [[package]]
 name = "libsignal-core"
 version = "0.1.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "curve25519-dalek",
  "derive_more",
@@ -2239,7 +2239,7 @@ dependencies = [
 [[package]]
 name = "libsignal-debug"
 version = "0.1.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "cfg-if",
 ]
@@ -2247,7 +2247,7 @@ dependencies = [
 [[package]]
 name = "libsignal-protocol"
 version = "0.1.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "aes",
  "aes-gcm-siv",
@@ -3020,7 +3020,7 @@ dependencies = [
 [[package]]
 name = "poksho"
 version = "0.7.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "curve25519-dalek",
  "hmac",
@@ -4023,7 +4023,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "signal-crypto"
 version = "0.1.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "aes",
  "cbc",
@@ -5506,7 +5506,7 @@ dependencies = [
 [[package]]
 name = "zkcredential"
 version = "0.1.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "cfg-if",
  "curve25519-dalek",
@@ -5524,7 +5524,7 @@ dependencies = [
 [[package]]
 name = "zkgroup"
 version = "0.9.0"
-source = "git+https://github.com/signalapp/libsignal?tag=v0.109.1#10415b1cce9e96880e6c0161d0380ec133790efc"
+source = "git+https://github.com/signalapp/libsignal?tag=v0.109.2#99d56dde75071cfdb886d3fefb41da3dda409f10"
 dependencies = [
  "aes",
  "aes-gcm-siv",

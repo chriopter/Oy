@@ -31,13 +31,13 @@ jsonwebtoken = { version = "=12.0.0", features = ["aws_lc_rs"] }
 proptest = "=1.12.0"
 # libsignal (AGPL-3.0) for the sessions: PQXDH, the Double Ratchet with SPQR. Its tag here, its commit in Cargo.lock (--locked).
 # The client core links it, and the hub for its sender certificates (spec 4.1).
-libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
+libsignal-protocol = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.2" }
 # Its profile key and the access key derived from it (spec 3.3), from the same tag (AGPL-3.0 too).
-zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
+zkgroup = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.2" }
 # Its curve (Curve25519 keys, XEdDSA signatures) for the account key: what the protocol checks (spec 2.1, 4.2).
-libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
+libsignal-core = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.2" }
 # Its account entropy pool, the recovery key, and the backup key derived from it (spec 2.4).
-libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.1" }
+libsignal-account-keys = { git = "https://github.com/signalapp/libsignal", tag = "v0.109.2" }
 async-trait = "=0.1.92"
 # The client core for Swift and Kotlin (oy-client, feature ffi).
 uniffi = "=0.33.0"
