@@ -906,20 +906,24 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
 
     // Let heartbeats establish the new links before measuring delivery.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    // B is the recipient home. Leave its HTTP poll waiting before the write at A.
+    // B is the recipient home. Its HTTP poll waits (POLL_S) before the write at A; the delivery must wake it, well
+    // before its own wait would end it: a deadline of half that tells a wake from a poll that ran out, however slow
+    // the machine (a fixed 200 ms failed under load).
+    const POLL_S: u64 = 30;
     let poll = tokio::spawn({
         let phone = bob.clone();
         let url = url_b.clone();
-        async move { phone.inbox(&url, 10).await }
+        async move { phone.inbox(&url, POLL_S).await }
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!poll.is_finished());
-    let inbox = tokio::time::timeout(Duration::from_millis(200), async {
+    assert!(!poll.is_finished(), "an empty inbox answered at once");
+    let inbox = tokio::time::timeout(Duration::from_secs(POLL_S / 2), async {
         Phone::deliver_to(url_a, &bob, 0xd0).await;
         poll.await.unwrap()
     })
     .await
-    .expect("replicated delivery should wake B within 200 ms");
+    .expect("replicated delivery should wake B's waiting poll, not leave it to run out");
+    assert!(!inbox.items.is_empty(), "B's poll ended without the delivery");
     assert_eq!(inbox.items[0].envelope.as_slice()[1], 0xd0);
     bob.ack(url_b, vec![inbox.items[0].id]).await;
 
