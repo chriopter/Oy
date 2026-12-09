@@ -612,6 +612,14 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// Fetches up to `limit` of the groups the storage holds and this device has not (`stored_groups`): an app's list
+    /// after a link, a few at a time (a person is in few groups; a bot never asks).
+    pub fn fetch_stored_groups(&mut self, limit: usize) -> Result<Vec<Event<C>>> {
+        let ids: Vec<String> = self.stored_groups().into_iter().take(limit).collect();
+        let result = ids.iter().try_for_each(|id| self.want_group(id));
+        self.finish(result)
+    }
+
     /// Fetches a group the storage holds (`stored_groups`) now, for the app to show it.
     pub fn fetch_stored_group(&mut self, id: &str) -> Result<Vec<Event<C>>> {
         let result = self.want_group(id);

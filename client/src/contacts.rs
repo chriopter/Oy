@@ -132,6 +132,12 @@ impl<C: AppContent> Client<C> {
         (page, next)
     }
 
+    /// Whether a read of the contacts or the storage's friends failed since the last save (the database not readable
+    /// now): what a page or a lookup gave may be short. A caller shows nothing of it, and asks again later.
+    pub fn reads_failed(&self) -> bool {
+        self.state.contacts.unreadable() || self.state.lists.unreadable()
+    }
+
     /// The users whose contact is a request (listed, not said yes to), from the index: what an extension marks
     /// without reading every contact.
     pub fn request_users(&self) -> Vec<String> {
