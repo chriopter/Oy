@@ -533,11 +533,16 @@ pub(super) fn write<C: AppContent>(
         Signal::Entries(entries) => replay_rows(&mut rest, entries.get("seen").map_or(&[], Vec::as_slice)),
         Signal::Held(held) => replay_rows(&mut rest, &held.replays()),
     }
-    let old = rest_keys(rows).filter(|row| !rest.contains_key(*row)).cloned().collect();
+    let old: Vec<Key> = rest_keys(rows).filter(|row| !rest.contains_key(*row)).cloned().collect();
+    // Whether this save changes a friend or a profile key (one added, changed or gone): the pages' index then is
+    // built again by the next read on demand (a state written whole does not keep it).
+    let list = |kind: &str| kind == FRIENDS || kind == KEYS;
+    let lists_changed = old.iter().any(|row| list(&row.0))
+        || rest.iter().any(|(row, value)| list(&row.0) && rows.get(row).is_none_or(|was| *was != digest(value)));
     writer.replace(rows, rest, old)?;
-    // The pages' index, as a state written whole may change friends and keys it has: built again by the next read on
-    // demand.
-    writer.remove(rows, &(PAGES_BUILT.0.into(), PAGES_BUILT.1.into(), PAGES_BUILT.2.into()))?;
+    if lists_changed {
+        writer.remove(rows, &(PAGES_BUILT.0.into(), PAGES_BUILT.1.into(), PAGES_BUILT.2.into()))?;
+    }
     // The contacts gone, and their rows.
     let kinds = contact_kinds(rows);
     let mut gone: BTreeSet<String> =
@@ -878,7 +883,8 @@ fn read_storage_groups<C: AppContent>(db: &Connection, key: &[u8; 32], state: &m
 
 /// Everything but the contacts and libsignal's records.
 const REST: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
-                    AND NOT (kind >= 'contacts.' AND kind < 'contacts/') AND kind NOT IN ('ix', 'ix.u', 'ix.v')";
+                    AND NOT (kind >= 'contacts.' AND kind < 'contacts/') \
+                    AND kind NOT IN ('ix', 'ix.u', 'ix.v', 'storage.pi', 'storage.pi.v', 'storage.sp')";
 
 /// `REST` without the storage's lists (`read_storage_lists`).
 const REST_LIGHT: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
@@ -1527,22 +1533,33 @@ mod tests {
         let (mut state, records) = bot(20);
         let mut held = (Rows::new(), Written::new());
         write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
+        // As a read on demand leaves it: the contacts' index, a page not opened yet, the pages' index.
+        assert!(build_index(&db, &KEY).unwrap());
         {
             let mut writer = writer(&db, &KEY).unwrap();
-            for row in [(UNOPENED, "", "007"), (PAGES, "007", "u1"), (PAGES_BUILT.0, "", "1"), (IX_BUILT.0, "", "1")] {
+            for row in [(UNOPENED, "", "007"), (PAGES, "007", "u1"), (PAGES_BUILT.0, "", "1")] {
                 writer.put_lazy_row(&(row.0.into(), row.1.into(), row.2.into()), b"x".to_vec()).unwrap();
             }
         }
+        // Another process reads the state whole (every row) and saves a contact's change.
+        let (_, _, rows) = read::<C>(&db, &KEY, false).unwrap();
+        let mut fresh = (rows, Written::new());
         let user = state.contacts.keys().next().unwrap().clone();
         state.contacts.get_mut(&user).unwrap().receipt_due = true;
-        // Rows read again (another process wrote), then the save.
-        let mut fresh = (Rows::new(), Written::new());
-        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut fresh.0, &mut fresh.1), false, 0).unwrap();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut fresh.0, &mut fresh.1), true, 0).unwrap();
         let kinds: Vec<String> = stored(&db).keys().map(|(kind, _, _)| kind.clone()).collect();
-        for kind in [UNOPENED, PAGES, IX_BUILT.0] {
+        for kind in [UNOPENED, PAGES, PAGES_BUILT.0, IX_BUILT.0] {
             assert!(kinds.iter().any(|k| k == kind), "{kind} kept");
         }
+        // The contact's index entries as it is now (its receipt due).
+        let answer = indexed(&db, &KEY, &crate::state::Ix::Answer).unwrap();
+        assert_eq!(answer, std::slice::from_ref(&user), "the index follows the save whole");
+        // A friend changed: the pages' index is to be built again (its mark goes), the rest stays.
+        state.lists.friend_mut(&user, 7).name.set(Some("Pal".into()), 1);
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut fresh.0, &mut fresh.1), true, 0).unwrap();
+        let kinds: Vec<String> = stored(&db).keys().map(|(kind, _, _)| kind.clone()).collect();
         assert!(!kinds.iter().any(|k| k == PAGES_BUILT.0), "the pages' index to build again");
+        assert!(kinds.iter().any(|k| k == UNOPENED), "the unopened page stays");
     }
     /// A save after one contact changed writes that contact's rows, and none of the others'.
     #[test]
