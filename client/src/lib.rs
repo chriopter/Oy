@@ -2696,6 +2696,7 @@ impl<C: AppContent> Client<C> {
         if self.state.profile_key.is_none() {
             self.state.profile_key = Some(new_profile_key());
             self.state.profile_key_gen += 1;
+            self.state.profile_key_taken = false;
             self.store_own_key();
             self.key_due_to_all();
             self.persist()?;

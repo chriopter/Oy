@@ -691,6 +691,10 @@ pub struct State<C> {
     pub profile_key: Option<[u8; 32]>,
     /// The key's generation (1 the first), so a contact knows which of two is later (spec 3.3).
     pub profile_key_gen: u32,
+    /// The key came from another device (the storage or the vault): the friends that device made have it, so a friend
+    /// from the storage is owed nothing. A key made here (and every state before this field) owes them it.
+    #[serde(default)]
+    pub profile_key_taken: bool,
     pub requests_open: bool,
     /// The hub has the current access key check and `requests_open`.
     pub access_key_told: bool,

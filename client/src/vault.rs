@@ -437,6 +437,7 @@ impl<C: AppContent> Client<C> {
         if let Some(key) = key.filter(|_| contents.profile_key_gen > self.state.profile_key_gen) {
             self.state.profile_key = Some(key);
             self.state.profile_key_gen = contents.profile_key_gen;
+            self.state.profile_key_taken = true;
             self.state.access_key_told = false;
             self.store_own_key();
         }

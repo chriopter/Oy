@@ -235,6 +235,7 @@ impl<C: AppContent> Client<C> {
                 let new = self.state.profile_key.is_some();
                 self.state.profile_key = Some(key);
                 self.state.profile_key_gen = self.state.storage.profile_key_gen.value;
+                self.state.profile_key_taken = true;
                 // The hub's check is told again; it may be this key's already.
                 self.state.access_key_told = false;
                 // A key made elsewhere while this device had its own: every contact gets it; a new phone's first key
@@ -336,9 +337,14 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The storage applied to the contacts: its blocks hold, and friends this device does not know (a restored
-    /// phone) become accepted contacts due the profile key (3.3); a known one keeps its own say.
+    /// phone) become accepted contacts, owed the profile key only if this device made its own (3.3); a known one keeps
+    /// its own say.
     fn apply_storage(&mut self) {
         let me = self.state.user_id.clone();
+        // This device's key is (or is about to be, `apply_keys` below) the storage's: the friends have it.
+        let stored = self.state.storage.profile_key.value.as_deref().and_then(decode_key);
+        let shared = stored.is_some() && self.state.profile_key.is_none_or(|own| Some(own) == stored);
+        let owed = !(self.state.profile_key_taken || shared);
         // Each friend: its block, whether it is removed, and whether a device said yes to it (`keep_friend`).
         let friends: Vec<(String, Field<bool>, bool, bool)> = self
             .state
@@ -353,16 +359,16 @@ impl<C: AppContent> Client<C> {
                 self.apply_block(&user, blocked.value);
             }
             if !removed && !blocked.value {
-                // A friend another device made: it has the account's profile key from that device already (the
-                // storage carries the same key here, spec 4.3), so nothing goes to it now. A new key of this device's
-                // goes to every friend (`key_due_to_all`).
-                let new = crate::state::Contact { accepted: true, ..Default::default() };
+                // A friend another device made has the account's profile key from that device, when this device took
+                // its key from there too (`profile_key_taken`): nothing goes to it now. A key made here goes.
+                let new = crate::state::Contact { accepted: true, key_due: owed, ..Default::default() };
                 let contact = self.state.contacts.entry(user.clone()).or_insert(new);
                 // Another device of the account said yes to one this device has as a request (its first message
                 // came before the storage): a friend here too, as there (a service connected there, say). That
                 // device sent the key; this one owes the receipt of what it showed.
                 if said_yes && !contact.accepted && !contact.probe_service {
                     contact.accepted = true;
+                    contact.key_due |= owed;
                     contact.receipt_due = contact.chat;
                 }
                 self.named_from_sibling(&user);
@@ -657,6 +663,49 @@ impl<C: AppContent> Client<C> {
                 Ok(())
             }
             Ok(()) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod owed {
+    use super::*;
+    use crate::demo::Demo;
+
+    struct Offline;
+    impl crate::Transport for Offline {
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> std::result::Result<crate::Response, String> {
+            Err("offline".into())
+        }
+    }
+
+    /// A friend from the storage is owed this account's profile key only when this device made its key itself (the
+    /// storage could not be read yet, say): one taken from another device the friends have already.
+    #[test]
+    fn a_friend_from_the_storage_is_owed_the_key_only_when_made_here() {
+        for taken in [true, false] {
+            let mut c = Client::<Demo>::registering(
+                std::sync::Arc::new(Offline),
+                "OWED",
+                None,
+                None,
+                None,
+                crate::Push::none(),
+                None,
+            )
+            .unwrap();
+            c.state.profile_key = Some([5; 32]);
+            c.state.profile_key_taken = taken;
+            c.state.storage.friends.insert("ab".repeat(16), Friend::default());
+            c.apply_storage();
+            let due = c.state.contacts.get(&"ab".repeat(16)).is_some_and(|c| c.key_due);
+            assert_eq!(due, !taken, "taken {taken}");
         }
     }
 }
