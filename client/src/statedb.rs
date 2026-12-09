@@ -460,6 +460,17 @@ impl DbStore {
         &self.db
     }
 
+    /// Whether its client reads the state on demand (`read_on_demand`).
+    pub fn on_demand(&self) -> bool {
+        self.on_demand
+    }
+
+    /// `load` on demand (`StateDb::load_backed_since` under the word known here).
+    pub fn load_backed<C: AppContent>(&self, key: &[u8; 32]) -> Result<(Loaded<C>, Arc<dyn crate::signal::Backing>)> {
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        self.db.load_backed_since(known.as_deref(), key)
+    }
+
     pub fn load<C: AppContent>(&self, key: &[u8; 32]) -> Result<Loaded<C>> {
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         self.db.load(known.as_deref(), key)
@@ -1212,6 +1223,33 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM rows WHERE kind = 'ix' AND owner IN ('ffff', 'eeee')", [], |r| r.get(0))
             .unwrap();
         assert_eq!(made_up, 0, "what was there before is gone");
+    }
+    /// A client read on demand beside another process catches up with what that one saved: only when it saved (its
+    /// word), and then reads what it needs on demand; a guest (an extension) leaves the app's events where they are.
+    #[test]
+    fn a_client_on_demand_catches_up_with_another_process() {
+        let dir = Dir::new("catchup");
+        let path = dir.0.join("state.sqlite");
+        let db = Arc::new(open(&path));
+        let mut first = initial();
+        first.contacts.insert("aa".repeat(16), crate::state::Contact { chat: true, ..Default::default() });
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&first, entries.clone()).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let (mut client, _) =
+            Client::from_backed_snapshot_as(Arc::new(Offline), *state, records, backing, true).unwrap();
+        let store = Arc::new(DbStore::new(db.clone(), Some(word.clone()), None).read_on_demand());
+        client.keep_in(store.clone(), KEY);
+        assert!(client.catch_up(&store).unwrap(), "nothing new: as it is");
+        assert!(client.contact_info(&"bb".repeat(16)).is_none());
+        // The app, a process of its own on the same file, adds a contact.
+        let app = Arc::new(open(&path));
+        let mut second = first.clone();
+        second.contacts.insert("bb".repeat(16), crate::state::Contact { chat: true, ..Default::default() });
+        DbStore::new(app, Some(word), None).save_state(&second, entries).unwrap();
+        assert!(client.catch_up(&store).unwrap());
+        assert!(client.contact_info(&"bb".repeat(16)).is_some(), "the app's contact, read on demand");
+        assert_eq!(client.state.contacts.keys().count(), 0, "none held for it");
     }
     /// Three processes on one database, as the app, its notification service and its widget: the app reads the state
     /// whole, the other two (each a process of its own) on demand; each changes a contact and adds one per round at the

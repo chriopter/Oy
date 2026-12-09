@@ -307,6 +307,18 @@ impl<C: AppContent> Client<C> {
         friends
     }
 
+    /// A page of the friends (by user, after `after`), and where the next one starts (none: no more): the app's list
+    /// asks page by page.
+    pub fn friends_page(&self, after: Option<&str>, limit: usize) -> (Vec<FriendInfo>, Option<String>) {
+        let limit = limit.max(1);
+        let mut page: Vec<FriendInfo> =
+            self.friends().into_iter().filter(|f| after.is_none_or(|a| f.user.as_str() > a)).take(limit + 1).collect();
+        let more = page.len() > limit;
+        page.truncate(limit);
+        let next = more.then(|| page.last().map(|f| f.user.clone())).flatten();
+        (page, next)
+    }
+
     /// How many friends the account has (not removed), and how many of them are blocked, without listing them.
     pub fn friend_counts(&self) -> (usize, usize) {
         let (mut friends, mut blocked) = (0, 0);
