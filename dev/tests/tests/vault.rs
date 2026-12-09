@@ -2074,6 +2074,8 @@ fn a_stateless_account_answers_and_keeps_no_friend() {
         let mut people: Vec<Client> =
             (0..5).map(|i| register(transport.clone(), &format!("{name}PAL{i}"), None, &zk)).collect();
         for person in &mut people {
+            // Each with its profile key, which its Yo carries.
+            person.maintenance().unwrap();
             person.send(bot.user_id(), Demo::Text("yo".into())).unwrap();
         }
         let senders: Vec<String> = people.iter().map(|p| p.user_id().to_owned()).collect();
@@ -2095,8 +2097,18 @@ fn a_stateless_account_answers_and_keeps_no_friend() {
         for person in &mut people {
             until(person, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "back"));
         }
+        assert!(senders.iter().all(|s| seen.contains(s)), "{name}: every Yo came");
         let kept = bot.friends().len();
         assert_eq!(kept, if stateless { 0 } else { 5 }, "{name}: friends kept");
-        assert!(bot.saved().state.storage.friends.len() == kept);
+        assert_eq!(bot.saved().state.storage.friends.len(), kept);
+        let keys = bot.saved().state.storage.keys.values().filter(|k| k.value.is_some()).count();
+        assert_eq!(keys, if stateless { 0 } else { 5 }, "{name}: profile keys in the storage");
+        // A block holds (it is in the storage), and makes no friend of a stateless account's.
+        bot.set_blocked(&senders[0], true).unwrap();
+        bot.write_storage().unwrap();
+        assert_eq!(bot.friends().iter().filter(|f| !f.blocked).count(), if stateless { 0 } else { 4 });
+        assert_eq!(bot.friends().len(), kept, "{name}: friends after a block");
+        assert_eq!(bot.saved().state.storage.friends.get(&senders[0]).map(|f| f.blocked.value), Some(true));
+        assert_eq!(bot.is_stateless(), stateless);
     }
 }

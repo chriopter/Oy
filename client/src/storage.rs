@@ -169,9 +169,10 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn storage_block(&mut self, user: &str, blocked: bool) {
         // Blocking someone never on the list (a stranger's request) keeps only the block: the entry is marked
         // removed, so no device takes them for a friend, now or after the unblock (spec 3.3, 4.3).
+        // Stateless, everyone it answered is accepted and none on the list: each a stranger here.
         let stranger = blocked
             && !self.state.storage.friends.contains_key(user)
-            && self.state.contacts.get(user).is_none_or(|c| !c.accepted);
+            && (self.state.stateless || self.state.contacts.get(user).is_none_or(|c| !c.accepted));
         let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
         if stranger {
             friend.removed.set(true, crate::wall_ms());
@@ -203,7 +204,9 @@ impl<C: AppContent> Client<C> {
 
     /// A contact's profile key as this device has it now (none: forgotten), into the storage.
     pub(crate) fn store_key(&mut self, user: &str, key: Option<[u8; 32]>) {
-        if self.probe_service(user) {
+        // Stateless: the key stays with the contact here, none goes into the storage (one from before the flag may
+        // still be forgotten there).
+        if self.probe_service(user) || (self.state.stateless && key.is_some()) {
             return;
         }
         let value = key.map(|key| oyip::b64(&key));
