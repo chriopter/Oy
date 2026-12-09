@@ -61,6 +61,7 @@ impl<C: AppContent> Client<C> {
     /// The friends and profile keys the account's storage holds go, once, in the next storage write (blocks stay).
     pub fn set_stateless(&mut self) -> Result<()> {
         self.state.stateless = true;
+        self.state.stateless_purge_due = true;
         self.purge_stateless();
         self.persist()
     }

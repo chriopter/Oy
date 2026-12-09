@@ -734,6 +734,9 @@ pub struct State<C> {
     /// person it talks to, no friend list among it (spec 4.3). Never turned off.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stateless: bool,
+    /// The storage's friends and keys are still to drop (`purge_stateless`), also from the hub's version taken in next.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stateless_purge_due: bool,
     /// The account's vault as this device holds it (spec 2.6): its key, serial and the identity's seed. None: the
     /// account has none yet, or this device cannot open it (yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]

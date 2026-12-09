@@ -201,17 +201,26 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// A stateless account's storage holds no friend and no contact's profile key (spec 4.3): those of before the flag,
-    /// or brought back by a device of before it, go; blocks stay. Nothing to drop, nothing written.
+    /// A stateless account's storage holds no friend and no contact's profile key (spec 4.3): at each `set_stateless`
+    /// (a service's every start), those of before the flag, or brought back by a device of the account not stateless,
+    /// go: from this device's storage now, and from the hub's version it takes in next (`stateless_purge_due`). A block
+    /// or an unblock stays with its time, as a stranger's (removed, never a friend). Nothing to drop, nothing written.
+    /// Not at every merge: a sibling not stateless would put them back each time, and each write here would answer it.
     pub(crate) fn purge_stateless(&mut self) {
         if !self.state.stateless {
             return;
         }
+        let now = crate::wall_ms();
         let storage = &mut self.state.storage;
         let (friends, keys) = (storage.friends.len(), storage.keys.len());
-        storage.friends.retain(|_, f| f.blocked.value);
+        storage.friends.retain(|_, f| f.blocked.at > 0);
+        let mut changed = storage.friends.len() != friends || keys > 0;
+        for friend in storage.friends.values_mut().filter(|f| !f.removed.value) {
+            friend.removed.set(true, now.max(friend.removed.at + 1));
+            changed = true;
+        }
         storage.keys.clear();
-        if storage.friends.len() != friends || keys > 0 {
+        if changed {
             self.state.storage_dirty = true;
         }
     }
@@ -378,7 +387,8 @@ impl<C: AppContent> Client<C> {
             if blocked.at > 0 {
                 self.apply_block(&user, blocked.value);
             }
-            if !removed && !blocked.value {
+            // Stateless: a friend another device keeps is no contact here (spec 4.3); its block above holds.
+            if !removed && !blocked.value && !self.state.stateless {
                 // A friend another device made has the account's profile key from that device, when this device took
                 // its key from there too (`profile_key_taken`): nothing goes to it now. A key made here goes.
                 let new = crate::state::Contact { accepted: true, key_due: owed, ..Default::default() };
@@ -464,7 +474,10 @@ impl<C: AppContent> Client<C> {
         }
         let before = self.state.storage.extra.clone();
         self.state.storage.merge(&theirs);
-        self.purge_stateless();
+        if self.state.stateless_purge_due {
+            self.purge_stateless();
+            self.state.stateless_purge_due = false;
+        }
         // The app's fields another device changed: for the app to read again, an object's by its changed keys.
         // What a field holds, without its time: a later time alone changes nothing the app shows.
         fn held(value: &serde_json::Value) -> &serde_json::Value {

@@ -2145,6 +2145,8 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     for person in &blocked {
         a.set_blocked(person.user_id(), true).unwrap();
     }
+    // One unblocked again: the unblock (its time) must hold too.
+    a.set_blocked(blocked[2].user_id(), false).unwrap();
     a.write_storage().unwrap();
     assert!(a.friends().len() >= 3_500);
     assert!(!a.saved().state.storage.keys.is_empty(), "the blocked ones' keys are stored");
@@ -2154,8 +2156,12 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     let storage = &a.saved().state.storage;
     assert!(storage.keys.is_empty(), "no profile key kept");
     let ids: Vec<&str> = blocked.iter().map(|p| p.user_id()).collect();
-    assert_eq!(storage.friends.len(), 3, "only the blocks are left");
-    assert!(storage.friends.iter().all(|(user, f)| f.blocked.value && ids.contains(&user.as_str())));
+    assert_eq!(storage.friends.len(), 3, "only the blocks (and the unblock) are left");
+    assert!(storage
+        .friends
+        .iter()
+        .all(|(user, f)| ids.contains(&user.as_str()) && f.removed.value && f.blocked.at > 0));
+    assert!(storage.friends[ids[0]].blocked.value && !storage.friends[ids[2]].blocked.value);
     assert!(!a.saved().state.storage_dirty, "written");
     a.set_stateless().unwrap();
     assert!(!a.saved().state.storage_dirty, "a second time: nothing to write");
@@ -2166,9 +2172,84 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     b.maintenance().unwrap();
     let took = started.elapsed();
     assert!(took < std::time::Duration::from_secs(10), "linked in {took:?}");
-    // The blocks (of strangers: no friends) reach the new device, and hold there.
+    // The blocks (of strangers: no friends) reach the new device, and hold there; the unblock too.
     assert!(b.friends().is_empty());
-    let stored = &b.saved().state.storage.friends;
-    assert!(ids.iter().all(|id| stored.get(*id).is_some_and(|f| f.blocked.value)), "the blocks reach the new device");
-    assert!(ids.iter().all(|id| b.saved().state.contacts.get(*id).is_some_and(|c| c.blocked)));
+    let contacts = &b.saved().state.contacts;
+    assert!(ids[..2].iter().all(|id| contacts.get(*id).is_some_and(|c| c.blocked)), "the blocks reach the new device");
+    assert!(contacts.get(ids[2]).is_none_or(|c| !c.blocked), "the unblock too");
+
+    // A device of the account not stateless adds a friend: the stateless one takes the storage in without a write
+    // back (no loop), keeps no contact of it, and drops it from the storage at its next start (the other device keeps
+    // its own list: a service runs stateless on every device).
+    b.set_friend(&format!("{:032x}", 0xfeed_u64), None, None).unwrap();
+    b.write_storage().unwrap();
+    a.sync(0).unwrap();
+    assert!(!a.saved().state.storage_dirty, "taken in, nothing to write back");
+    assert!(!a.saved().state.contacts.contains_key(&format!("{:032x}", 0xfeed_u64)));
+    a.set_stateless().unwrap();
+    a.write_storage().unwrap();
+    assert!(
+        !a.saved().state.storage.friends.contains_key(&format!("{:032x}", 0xfeed_u64)),
+        "dropped at the next start"
+    );
+}
+
+/// A stateless account keeps its sessions (spec 4.3: it drops lists, never sessions): a person and a stateless bot
+/// write 50 Yos each way, the bot restarts, a second device of it links, and each side's one-time prekeys on the hub
+/// go down by at most one per device of the other (one session each, never a new one per message).
+#[test]
+fn a_stateless_account_keeps_its_sessions_and_spends_no_prekeys() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut bot = register(transport.clone(), "SESSIONBOT", None, &zk);
+    bot.set_stateless().unwrap();
+    let mut person = register(transport.clone(), "SESSIONPAL", None, &zk);
+    for c in [&mut bot, &mut person] {
+        c.maintenance().unwrap();
+        c.sync(0).unwrap();
+    }
+    let left = |c: &Client| c.saved().state.prekeys.left;
+    let (person_before, bot_before) = (left(&person), left(&bot));
+    assert!(person_before > 10 && bot_before > 10);
+    let bot_id = bot.user_id().to_owned();
+    let person_id = person.user_id().to_owned();
+    let exchange = |bot: &mut Client, person: &mut Client, n: usize, tag: &str| {
+        for i in 0..n {
+            let ask = format!("{tag} ask {i}");
+            person.send(&bot_id, Demo::Text(ask.clone())).unwrap();
+            until(bot, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if *t == ask));
+            let answer = format!("{tag} answer {i}");
+            bot.send(&person_id, Demo::Text(answer.clone())).unwrap();
+            until(person, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if *t == answer));
+        }
+    };
+    exchange(&mut bot, &mut person, 50, "first");
+    // The bot restarts from what it saved.
+    let saved = bot.saved();
+    let mut bot = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    assert!(bot.is_stateless());
+    exchange(&mut bot, &mut person, 10, "restarted");
+    // A second device of the bot links (stateless too) and answers.
+    let mut second = register(transport.clone(), "SESSIONBOT", Some(bot.account_secret()), &zk);
+    second.set_stateless().unwrap();
+    second.maintenance().unwrap();
+    second.sync(0).unwrap();
+    let second_before = left(&second);
+    exchange(&mut second, &mut person, 10, "second");
+    exchange(&mut bot, &mut person, 5, "first again");
+    for c in [&mut bot, &mut person, &mut second] {
+        c.sync(0).unwrap();
+        c.acknowledge_only(|_| true);
+    }
+    // At most one per device that starts a session with it: the person's from the two bot devices; each bot device's
+    // from the person and from its sibling (the sync of what it sends).
+    let spent = |before: u32, c: &Client| before.saturating_sub(left(c));
+    assert!(spent(person_before, &person) <= 2, "the person's prekeys: {} spent", spent(person_before, &person));
+    assert!(spent(bot_before, &bot) <= 2, "the bot's prekeys: {} spent", spent(bot_before, &bot));
+    assert!(spent(second_before, &second) <= 2, "the second bot device's: {} spent", spent(second_before, &second));
+    assert!(left(&person) <= person_before && left(&bot) <= bot_before, "no refill hid a spend");
+    assert!(bot.sessions_with(&person_id).iter().all(|s| s.usable && !s.retrying));
+    assert!(person.sessions_with(&bot_id).iter().all(|s| s.usable && !s.retrying));
+    assert_eq!(person.sessions_with(&bot_id).len(), 2, "one session per bot device");
 }
