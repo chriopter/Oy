@@ -200,6 +200,8 @@ pub struct Contacts {
     /// Saves so far: a transaction rolled back over a save notes every one (`Client::atomic`).
     saves: u64,
     source: Option<Arc<dyn ContactSource>>,
+    /// The source failed a read: what was taken for not there may be there, so no save may go (`unreadable`).
+    failed: std::sync::atomic::AtomicBool,
 }
 
 use std::sync::Arc;
@@ -213,6 +215,7 @@ impl Clone for Contacts {
             all_changed: self.all_changed,
             saves: self.saves,
             source: self.source.clone(),
+            failed: std::sync::atomic::AtomicBool::new(self.unreadable()),
         }
     }
 }
@@ -295,10 +298,19 @@ impl Contacts {
         if let Some(read) = self.read_cache().get(user) {
             return read.clone();
         }
-        // A database that cannot be read now: as if not there (noted by the database's report).
-        let contact = source.contact(user).ok().flatten().map(Arc::new);
-        self.read_cache().insert(user.to_owned(), contact.clone());
-        contact
+        // A database that cannot be read now: as if not there for this step, never cached, and no save goes after it
+        // (`unreadable`): a contact taken for new must not be written over the one there.
+        match source.contact(user) {
+            Ok(found) => {
+                let contact = found.map(Arc::new);
+                self.read_cache().insert(user.to_owned(), contact.clone());
+                contact
+            }
+            Err(_) => {
+                self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// The contact's place in `map`, read from the source first if not held.
@@ -313,6 +325,11 @@ impl Contacts {
             self.map.insert(user.to_owned(), contact);
         }
         self.map.get_mut(user).expect("just held")
+    }
+
+    /// A read of the source failed since the last save: what this step did may rest on a contact taken for not there.
+    pub fn unreadable(&self) -> bool {
+        self.failed.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reads the contacts not held from `source` from now on (`statedb::StateDb::load_backed`).
@@ -475,14 +492,26 @@ impl Contacts {
             let held = self.map.range::<String, _>((from, std::ops::Bound::Unbounded));
             return held.filter(|(_, c)| c.is_some()).map(|(u, _)| u.clone()).take(limit).collect();
         };
-        let saved = source.page(after, limit).unwrap_or_default();
-        let to = saved.last().map(|(user, _)| user.clone());
-        users.extend(saved.into_iter().map(|(user, _)| user).filter(|user| self.get(user).is_some()));
-        // Those made since, between `after` and the page's end (or past it if the page is the last).
-        let full = to.is_some() && users.len() >= limit;
+        // Pages of the source until `limit` are there now (one removed since is not) or it has no more.
+        let (mut cursor, mut bound, mut exhausted) = (after.map(str::to_owned), None::<String>, false);
+        while users.len() < limit && !exhausted {
+            let Ok(saved) = source.page(cursor.as_deref(), limit) else {
+                self.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            };
+            exhausted = saved.len() < limit;
+            let Some((last, _)) = saved.last() else { break };
+            (cursor, bound) = (Some(last.clone()), Some(last.clone()));
+            let here = |user: &String| match self.map.get(user) {
+                Some(held) => held.is_some(),
+                None => true,
+            };
+            users.extend(saved.into_iter().map(|(user, _)| user).filter(here));
+        }
+        // Those made since, up to the last saved one read (or any, once the source has no more).
         for user in &self.changed {
             let after_ok = after.is_none_or(|a| user.as_str() > a);
-            let before_end = !full || to.as_ref().is_none_or(|to| user <= to);
+            let before_end = exhausted || bound.as_ref().is_some_and(|bound| user <= bound);
             if after_ok && before_end && self.map.get(user).is_some_and(Option::is_some) && !users.contains(user) {
                 users.push(user.clone());
             }
@@ -540,6 +569,7 @@ impl Contacts {
         self.changed.clear();
         self.all_changed = false;
         self.saves += 1;
+        self.failed.store(false, std::sync::atomic::Ordering::Relaxed);
         if self.source.is_some() {
             self.map.clear();
             self.read_cache().clear();
@@ -1243,6 +1273,77 @@ pub fn unhex(text: &str) -> Option<Vec<u8>> {
     (0..text.len()).step_by(2).map(|i| text.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect()
 }
 
+#[cfg(test)]
+mod sourced {
+    use super::*;
+
+    /// Saved contacts `u00`..; `broken` fails every read.
+    struct Saved(Vec<String>, bool);
+
+    impl ContactSource for Saved {
+        fn contact(&self, user: &str) -> std::result::Result<Option<Contact>, String> {
+            if self.1 {
+                return Err("unreadable".into());
+            }
+            Ok(self.0.iter().any(|u| u == user).then(Contact::default))
+        }
+        fn indexed(&self, _: &Ix) -> std::result::Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn count(&self) -> std::result::Result<usize, String> {
+            Ok(self.0.len())
+        }
+        fn page(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<(String, Contact)>, String> {
+            let after = after.unwrap_or("");
+            Ok(self
+                .0
+                .iter()
+                .filter(|u| u.as_str() > after)
+                .take(limit)
+                .map(|u| (u.clone(), Contact::default()))
+                .collect())
+        }
+    }
+
+    fn contacts(broken: bool) -> Contacts {
+        let mut contacts = Contacts::default();
+        contacts.set_source(Arc::new(Saved((0..10).map(|i| format!("u{i:02}")).collect(), broken)));
+        contacts
+    }
+
+    /// A walk in steps passes every contact once: those removed since the save not, those made since too, however
+    /// many of a page are gone.
+    #[test]
+    fn a_walk_in_steps_skips_the_removed_and_takes_the_new() {
+        let mut contacts = contacts(false);
+        for i in 0..5 {
+            contacts.remove(&format!("u{i:02}"));
+        }
+        contacts.insert("u055".into(), Contact::default());
+        contacts.insert("zz".into(), Contact::default());
+        let (mut walked, mut after) = (Vec::new(), None::<String>);
+        loop {
+            let page = contacts.users_after(after.as_deref(), 3);
+            let Some(last) = page.last().cloned() else { break };
+            walked.extend(page);
+            after = Some(last);
+        }
+        assert_eq!(walked, ["u05", "u055", "u06", "u07", "u08", "u09", "zz"]);
+        assert_eq!(contacts.len(), 7);
+    }
+
+    /// A contact that could not be read is no contact taken for new: no save goes after it.
+    #[test]
+    fn a_failed_read_holds_every_save_back() {
+        let contacts = contacts(true);
+        assert!(contacts.get("u01").is_none());
+        assert!(contacts.unreadable());
+        let mut fine = super::sourced::contacts(false);
+        assert!(fine.get("u01").is_some() && !fine.unreadable());
+        fine.saved();
+        assert!(!fine.unreadable());
+    }
+}
 #[cfg(test)]
 mod tests {
     #[test]

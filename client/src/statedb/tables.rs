@@ -548,6 +548,10 @@ pub(super) fn write_lazy<C: AppContent>(
     db_id: usize,
     kinds: &[String],
 ) -> crate::Result<()> {
+    // A contact read failed meanwhile: one taken for new may stand where one is (`Contacts::unreadable`).
+    if state.contacts.unreadable() {
+        return Err(Error::Save("a contact could not be read".into()));
+    }
     let mut writer = Writer {
         key,
         remove: db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?,

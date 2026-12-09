@@ -520,8 +520,9 @@ impl<C: AppContent> Client<C> {
             if self.state.stateless && !self.state.contacts.contains_key(&user) {
                 continue;
             }
-            let contact = self.state.contacts.entry(user.clone()).or_default();
-            if contact.profile_key.is_none() {
+            // Looked at first: one that has a key is not noted changed.
+            if self.state.contacts.get(&user).is_none_or(|c| c.profile_key.is_none()) {
+                self.state.contacts.entry(user.clone()).or_default();
                 self.adopt_key(&user, key);
             }
         }
@@ -623,6 +624,12 @@ impl<C: AppContent> Client<C> {
             if !removed && !blocked.value && !self.state.stateless {
                 // A friend another device made has the account's profile key from that device, when this device took
                 // its key from there too (`profile_key_taken`): nothing goes to it now. A key made here goes.
+                // Looked at first: a contact that stays as it is is not noted changed (each noted is written again).
+                let known = self.state.contacts.get(&user);
+                if known.as_ref().is_some_and(|c| c.accepted || c.probe_service || !said_yes) {
+                    self.named_from_sibling(&user);
+                    continue;
+                }
                 let new = crate::state::Contact { accepted: true, key_due: owed, ..Default::default() };
                 let contact = self.state.contacts.entry(user.clone()).or_insert(new);
                 // Another device of the account said yes to one this device has as a request (its first message

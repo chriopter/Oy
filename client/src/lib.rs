@@ -2226,7 +2226,11 @@ impl<C: AppContent> Client<C> {
 
     /// Explicitly adding or writing to the probe service makes it an ordinary contact.
     pub(crate) fn promote_contact(&mut self, user: &str) {
-        if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| c.probe_service && !c.chat) {
+        // Looked at first: one not changed is not noted (each noted is written again).
+        if !self.state.contacts.get(user).is_some_and(|c| c.probe_service && !c.chat) {
+            return;
+        }
+        if let Some(contact) = self.state.contacts.get_mut(user) {
             contact.chat = true;
             contact.accepted = true;
             contact.key_due = true;
@@ -2801,14 +2805,19 @@ impl<C: AppContent> Client<C> {
             self.state.key_walk = None;
             return;
         };
+        // Members of the groups joined get it too, in their page (once each).
+        let members: BTreeSet<&String> =
+            (self.state.groups.values()).filter(|g| g.accepted && !g.left).flat_map(|g| &g.members).collect();
+        let members: BTreeSet<String> = page.iter().filter(|user| members.contains(user)).cloned().collect();
         for user in &page {
             let friend = self.state.storage.friends.get(user).is_some_and(|f| !f.removed.value);
+            let member = members.contains(user);
             let Some(contact) = self.state.contacts.get_mut(user) else { continue };
             contact.key_given = false;
             // Once an hour per key: a new key goes back at once to a contact that writes identified.
             contact.key_resent_at = 0;
-            contact.key_due =
-                (contact.key_due || contact.accepted && (contact.chat || friend)) && !contact.blocked && !contact.gone;
+            let owed = contact.key_due || member || contact.accepted && (contact.chat || friend);
+            contact.key_due = owed && !contact.blocked && !contact.gone;
         }
         self.state.key_walk = Some(last);
     }
@@ -2836,7 +2845,9 @@ impl<C: AppContent> Client<C> {
         let begun = !delivered.unset() && delivered.value < generation;
         let mine = self.state.profile_key_gen == generation && self.state.profile_key.is_some();
         let due = (self.clock)() >= storage.profile_key_gen.at.saturating_add(ROTATION_TAKEOVER_MS);
-        if begun && mine && due && self.state.key_walk.is_none() {
+        // Walked here already (its deliveries may still wait in the outbox): not again.
+        let walked = self.state.key_walk_gen == generation;
+        if begun && mine && due && !walked && self.state.key_walk.is_none() {
             self.note("profile key: a rotation another device began, delivered from here".into());
             self.key_due_to_all();
         }
@@ -2879,18 +2890,6 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn key_due_to_all(&mut self) {
         self.state.key_walk = Some(String::new());
         self.state.key_walk_gen = self.state.profile_key_gen;
-        let members: Vec<String> = self
-            .state
-            .groups
-            .values()
-            .filter(|g| g.accepted && !g.left)
-            .flat_map(|g| g.members.iter().cloned())
-            .collect();
-        for member in members {
-            if let Some(contact) = self.state.contacts.get_mut(&member).filter(|c| !c.blocked && !c.gone) {
-                contact.key_due = true;
-            }
-        }
     }
 }
 
