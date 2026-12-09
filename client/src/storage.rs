@@ -87,6 +87,7 @@ fn without_lists(storage: &Storage) -> Storage {
         requests_open,
         profile_key,
         profile_key_gen,
+        profile_key_delivered,
         keys: _,
         groups,
         extra,
@@ -99,6 +100,7 @@ fn without_lists(storage: &Storage) -> Storage {
         requests_open: requests_open.clone(),
         profile_key: profile_key.clone(),
         profile_key_gen: profile_key_gen.clone(),
+        profile_key_delivered: profile_key_delivered.clone(),
         keys: BTreeMap::new(),
         groups: groups.clone(),
         extra: extra.clone(),
@@ -115,6 +117,7 @@ fn same_besides_lists(a: &Storage, b: &Storage) -> bool {
         requests_open,
         profile_key,
         profile_key_gen,
+        profile_key_delivered,
         keys: _,
         groups,
         extra,
@@ -124,6 +127,7 @@ fn same_besides_lists(a: &Storage, b: &Storage) -> bool {
         && *requests_open == b.requests_open
         && *profile_key == b.profile_key
         && *profile_key_gen == b.profile_key_gen
+        && *profile_key_delivered == b.profile_key_delivered
         && *groups == b.groups
         && *extra == b.extra
 }

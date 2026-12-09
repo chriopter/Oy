@@ -2517,6 +2517,37 @@ fn a_reader_of_the_record_alone_is_not_broken() {
     assert!(old.friends.keys().all(|u| again.friends.contains_key(u)), "nothing the old reader had is gone");
 }
 
+/// A restart forgets which users the hub's record holds; the next write reads the record to learn them. A read of the
+/// version this device holds already must still teach it them: else a change of the record after a restart (here
+/// left-handed) waits for a version that never comes and is never written.
+#[test]
+fn a_record_change_after_a_restart_is_written_though_its_version_is_the_same() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut a = register(transport.clone(), "RESTARTREC", None, &zk);
+    a.set_left_handed(true).unwrap();
+    a.write_storage().unwrap();
+    a.read_storage_for_tests().unwrap();
+    let secret = a.account_secret();
+    let id = a.user_id();
+    let user: Vec<u8> = (0..id.len()).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()).collect();
+    let record = |c: &mut Client| {
+        let response = c.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
+        let stored: oyip::net::api::Storage = oyip::decode(&response.body).unwrap();
+        (stored.version, oy_client::storage::open(&secret, &user, stored.data.as_slice()).unwrap())
+    };
+    let (before, held) = record(&mut a);
+    assert_eq!(held.left_handed.value, Some(true));
+    // The restart: the same device from its save, nothing else written since.
+    let mut a = Client::restore(transport, &a.saved()).unwrap();
+    a.set_left_handed(false).unwrap();
+    a.write_storage().unwrap();
+    let (after, held) = record(&mut a);
+    assert_eq!(held.left_handed.value, Some(false), "the change after the restart reached the hub");
+    assert!(after > before);
+}
+
 fn assert_whole_with(b: &Client, n: usize) {
     assert_eq!(b.friends().len(), n);
 }
