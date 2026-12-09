@@ -396,6 +396,10 @@ fn remove_stale_links(executor: &Executor, socket: &Path) {
 
 /// The reminders every few seconds, the rest every minute.
 fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBool, mut unknown: Vec<String>) {
+    // A service's account runs stateless (Oy spec 4.3), set at every start: it drops a friend list kept from before.
+    if let Err(failure) = executor.yo.stateless() {
+        eprintln!("stateless: not set (yo {}), a yo of before keeps the friend list", failure.code);
+    }
     loop {
         find(executor, &mut unknown);
         if let Ok(contacts) = executor.yo.contacts() {

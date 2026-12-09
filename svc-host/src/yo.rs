@@ -76,6 +76,12 @@ impl Yo {
         self.run(&["whoami"])?["device_number"].as_u64().ok_or(Failure { code: 1, retryable: false })
     }
 
+    /// Runs the account stateless from now on (Oy spec 4.3: no friend list, nothing kept per person), for good; at
+    /// every start, which drops a list kept from before. A `yo` of before answers it as unknown.
+    pub fn stateless(&self) -> Result<(), Failure> {
+        self.run(&["stateless", "on"]).map(drop)
+    }
+
     /// Links a new device of the account, without asking anyone (an instance on an Oy mesh, Oy spec 4.5).
     pub fn link_approve(&self, text: &str) -> Result<(), Failure> {
         self.run(&["link-approve", text]).map(drop)

@@ -2062,13 +2062,16 @@ impl<C: AppContent> Client<C> {
 
     /// Pins a contact's account key; another key is an identity change: its device and session go.
     fn pin(&mut self, user: &str, account_key: Key, handle: Option<String>) {
+        // Stateless (a service's, spec 4.3): the hub's key is taken as it comes (server trust), with no hold and no
+        // warning; the session goes as for anyone, since it was with the key of before.
+        let stateless = self.state.stateless;
         let contact =
             self.state.contacts.entry(user.to_owned()).or_insert_with(|| Contact { account_key, ..Contact::default() });
         if contact.account_key != account_key {
-            let known = contact.account_key != [0; 32];
+            let known = contact.account_key != [0; 32] && !stateless;
             contact.account_key = account_key;
             // A verified contact's new key is held until confirmed: the warning before the message (spec 2.3).
-            contact.unconfirmed |= contact.verified;
+            contact.unconfirmed |= contact.verified && !stateless;
             contact.verified = false;
             self.forget_device(user);
             if known {
@@ -2859,6 +2862,28 @@ mod handle_tests {
             }
         }
         assert!(!urgent::<C>(&[255], false));
+    }
+
+    /// A stateless account takes a contact's new account key from the hub as it comes: no hold, no warning. A
+    /// person's holds a verified contact's and warns.
+    #[test]
+    fn a_stateless_account_takes_a_new_identity_without_a_hold() {
+        for stateless in [true, false] {
+            let mut client =
+                Client::<C>::registering(Arc::new(Offline), "TRUST", None, None, None, Push::none(), None).unwrap();
+            client.state.stateless = stateless;
+            let user = "ab".repeat(16);
+            client
+                .state
+                .contacts
+                .insert(user.clone(), Contact { account_key: [1; 32], verified: true, ..Contact::default() });
+            client.pin(&user, [2; 32], None);
+            let contact = &client.state.contacts[&user];
+            assert_eq!(contact.account_key, [2; 32]);
+            assert_eq!(contact.unconfirmed, !stateless, "held, stateless {stateless}");
+            let warned = client.state.events.iter().any(|e| matches!(e, Event::IdentityChanged { .. }));
+            assert_eq!(warned, !stateless, "warned, stateless {stateless}");
+        }
     }
 
     #[test]

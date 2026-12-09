@@ -225,13 +225,28 @@ pub fn hooks(socket: &Path, answer: impl Fn(&Value, &std::sync::Arc<Claim>) -> V
     }
 }
 
-/// No account in `state` yet: linked through this node (`yo signin --link`, its code offered to the mesh), as a new
-/// device of the account. Waits until it is.
+/// No account in `state` yet: linked through this node (`yo signin --link --stateless`, its code offered to the
+/// mesh), as a new device of the account, stateless from the start (Oy spec 4.3). Waits until it is. A `yo` of
+/// before that knows no `--stateless` (a usage error, nothing made) links without it; the start sets it then.
 pub fn link(socket: &Path, yo: &Path, state: &Path) -> Result<(), String> {
+    match link_with(socket, yo, state, true) {
+        Err(why) if why == UNKNOWN => link_with(socket, yo, state, false),
+        other => other,
+    }
+}
+
+/// `yo`'s exit code for a usage error, and what `link_with` says of one to `--stateless` (nothing made).
+const USAGE: i32 = 2;
+const UNKNOWN: &str = "yo signin --link: --stateless unknown";
+
+fn link_with(socket: &Path, yo: &Path, state: &Path, stateless: bool) -> Result<(), String> {
     let mut command = Command::new(yo);
     crate::yo::hub_from_oy(&mut command);
+    command.args(["signin", "--link"]);
+    if stateless {
+        command.arg("--stateless");
+    }
     let mut child = command
-        .args(["signin", "--link"])
         .env("YO_STATE", state)
         .env("YO_JSON", "1")
         .stdin(Stdio::null())
@@ -245,7 +260,14 @@ pub fn link(socket: &Path, yo: &Path, state: &Path) -> Result<(), String> {
         line.push(byte[0]);
     }
     let code = serde_json::from_slice::<Value>(&line).ok().and_then(|v| v["link"].as_str().map(str::to_owned));
-    let code = code.ok_or("yo signin --link: no link")?;
+    let Some(code) = code else {
+        let status = child.wait().map_err(|e| e.to_string())?;
+        return Err(if stateless && status.code() == Some(USAGE) {
+            UNKNOWN.into()
+        } else {
+            "yo signin --link: no link".into()
+        });
+    };
     if ask(socket, "POST", "/link", Some(&json!({ "code": code }))).0 != 204 {
         let _ = child.kill();
         return Err("Oy did not take the link".into());
@@ -458,6 +480,31 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
+    }
+
+    /// A `yo` that knows no `--stateless` (a usage error) is asked again without it; one that knows it, with it.
+    #[test]
+    fn a_link_asks_for_stateless_and_does_without_from_a_yo_of_before() {
+        use std::os::unix::fs::PermissionsExt;
+        for knows in [true, false] {
+            let dir = std::env::temp_dir().join(format!("svc-stateless-{}-{knows}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let yo = dir.join("yo");
+            let refuse = if knows { "" } else { "[ \"$3\" = --stateless ] && exit 2\n" };
+            let script = format!(
+                "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/asked\"\n{refuse}echo '{{\"link\":\"yo-link:x\"}}'\n\
+                 mkdir -p \"$YO_STATE\"\ntouch \"$YO_STATE/account\"\necho '{{\"device_number\":0}}'\n"
+            );
+            std::fs::write(&yo, script).unwrap();
+            std::fs::set_permissions(&yo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let (oy, _) = oy(vec!["HTTP/1.1 204 No Content\r\n\r\n"]);
+            assert_eq!(super::link(&oy, &yo, &dir.join("account")), Ok(()), "knows {knows}");
+            let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
+            let want = if knows { "signin --link --stateless\n" } else { "signin --link --stateless\nsignin --link\n" };
+            assert_eq!(asked, want);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A link that fails once its device is made sets what it left aside: the next start links anew (that device
