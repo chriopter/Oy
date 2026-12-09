@@ -132,8 +132,11 @@ const DEFERRED: usize = 256;
 /// Names a contact is remembered by at most: the newest.
 const HANDLES_KEPT: usize = 4;
 /// Events a guest (the notification service) keeps for the app at most: bounds its state while the app is closed.
-/// Past it the oldest go (`bound_guest_events`); the guest never stops reading, so a push always shows its Yo.
+/// Past it the oldest go (`bound_guest_events`), so the guest never stops reading.
 pub const GUEST_EVENTS: usize = 2048;
+/// Envelopes a guest (an extension with little memory, iOS's notification service) takes in before it saves and
+/// acknowledges them, letting go of the sessions and contacts they used: its memory does not grow with what waits.
+pub const GUEST_BATCH: usize = 25;
 /// How often a registration whose answer did not come is tried again, with the same account key.
 const REGISTER_TRIES: usize = 2;
 /// How often a send updates its view of a user's device and tries again before it leaves the rest to the next call.

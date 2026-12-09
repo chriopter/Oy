@@ -2216,6 +2216,106 @@ fn an_empty_inbox_answer_saves_nothing() {
     assert!(saves.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(a.storage_saved_at().is_some());
 }
+/// An extension (a guest, iOS's notification service) with very many Yos waiting takes in one answer of them a push,
+/// 25 at a time, each 25 saved before they are acknowledged: its memory does not grow with what waits. A save that
+/// fails on the way (or the process ended there) loses nothing: the app has each once.
+#[test]
+fn a_guest_takes_in_what_waits_in_small_saved_batches() {
+    use std::sync::Mutex;
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        Saved(usize),
+        Acked(usize),
+    }
+    type Log = Arc<Mutex<Vec<Step>>>;
+    /// Notes each save (how many messages it holds), and fails those past `good`.
+    struct Saves(Log, oy_client::Memory<Demo>, usize);
+    impl oy_client::Store<Demo> for Saves {
+        fn save_state(
+            &self,
+            state: &oy_client::state::State<Demo>,
+            records: oy_client::signal::Entries,
+        ) -> Result<(), String> {
+            let mut log = self.0.lock().unwrap();
+            if log.iter().filter(|s| matches!(s, Step::Saved(_))).count() >= self.2 {
+                return Err("full".into());
+            }
+            let messages = state.events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+            log.push(Step::Saved(messages));
+            self.1.save_state(state, records)
+        }
+    }
+    struct Acks(Arc<dyn Transport>, Log);
+    impl Transport for Acks {
+        fn request(
+            &self,
+            method: &str,
+            path: &str,
+            headers: &[(String, String)],
+            body: &[u8],
+        ) -> Result<Response, String> {
+            if path == oyip::net::api::INBOX_ACK {
+                let ack: oyip::net::api::Ack = oyip::decode(body).unwrap();
+                self.1.lock().unwrap().push(Step::Acked(ack.ids.len()));
+            }
+            self.0.request(method, path, headers, body)
+        }
+    }
+    const WAITING: usize = 230;
+    for good in [usize::MAX, 2] {
+        let (url, zk) = hub();
+        let zk = zk.of("duo").to_vec();
+        let mut a = register(ohttp(&url, "duo"), "MANYWAIT", None, &zk);
+        let mut pal = register(ohttp(&url, "duo"), "WAITPAL", None, &zk);
+        a.maintenance().unwrap();
+        for i in 0..WAITING {
+            pal.send(a.user_id(), Demo::Text(i.to_string())).unwrap();
+        }
+        let log = Log::default();
+        let store = Arc::new(Saves(log.clone(), Default::default(), good));
+        let transport = Arc::new(Acks(http(&url, "duo"), log.clone()));
+        let mut g = Client::restore_guest(transport.clone(), &a.saved()).unwrap();
+        g.keep_in(store.clone(), [42; 32]);
+        let got = g.sync(0);
+        {
+            let log = log.lock().unwrap();
+            let (mut held, mut acked) = (0, 0);
+            for step in log.iter() {
+                match step {
+                    Step::Saved(events) => held = *events,
+                    Step::Acked(n) => {
+                        assert!(*n <= 25, "{n} at once");
+                        acked += n;
+                        assert!(acked <= held, "{acked} acknowledged, {held} saved: {log:?}");
+                    }
+                }
+            }
+            match good {
+                usize::MAX => assert_eq!((held, acked), (100, 100), "one answer, the rest left: {log:?}"),
+                _ => assert_eq!((held, acked), (50, 50), "stopped where it could not save: {log:?}"),
+            }
+        }
+        match good {
+            usize::MAX => {
+                let messages = got.unwrap().iter().filter(|e| matches!(e, Event::Message { .. })).count();
+                assert_eq!(messages, 100);
+            }
+            _ => assert!(got.is_err()),
+        }
+        // The extension's process is gone; the app opens what it saved last.
+        let mut app = Client::restore(http(&url, "duo"), &store.1.last().unwrap()).unwrap();
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            for event in app.sync(0).unwrap() {
+                if let Event::Message { content: Demo::Text(t), .. } = event {
+                    texts.push(t);
+                }
+            }
+            app.acknowledge_only(|_| true);
+        }
+        assert_eq!(texts, (0..WAITING).map(|i| i.to_string()).collect::<Vec<_>>(), "each once, in order");
+    }
+}
 /// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
 /// many it answers. A person's account befriends whom it writes to, as before.
 #[test]
