@@ -307,9 +307,18 @@ pub fn own_device(yo: &Path, state: &Path) -> Result<u64, Asked> {
 /// approved for an instance gone (it came up).
 pub fn came_up(socket: &Path, yo: &Path, state: &Path) -> Result<u64, Asked> {
     let device = own_device(yo, state)?;
-    linked(socket, device);
-    forget_link(socket, device);
+    up(socket, device);
     Ok(device)
+}
+
+/// Oy told which device this instance is, and the device marked up for good (`link:N` = "up"): whether the note of
+/// its approval came before or comes after, it is never taken for one that never came up.
+pub fn up(socket: &Path, device: u64) {
+    linked(socket, device);
+    let _ = update(socket, &link_key(device), |held| match held {
+        Some(v) if v == "up" => (None, ()),
+        _ => (Some(Some(json!("up"))), ()),
+    });
 }
 
 /// The state key of a device an instance approved (`link:N`, its value when): gone once that device runs.
@@ -334,7 +343,11 @@ pub fn stale_links(noted: &[(String, i64)], own: u64, now: i64) -> Vec<u64> {
 /// Notes a device approved for an instance (`link:N`, now).
 pub fn note_link(socket: &Path, device: u64) {
     let now = crate::executor::now();
-    let _ = update(socket, &link_key(device), |_| (Some(Some(json!(now))), ()));
+    // Only where there is none: a device up already (its instance came first) stays up.
+    let _ = update(socket, &link_key(device), |held| match held {
+        Some(_) => (None, ()),
+        None => (Some(Some(json!(now))), ()),
+    });
 }
 
 /// The note of `device` gone: it runs (its instance came up), or it was removed.
@@ -342,7 +355,7 @@ pub fn forget_link(socket: &Path, device: u64) {
     let _ = update(socket, &link_key(device), |held| (held.map(|_| None), ()));
 }
 
-/// Every device noted (`link:N`) and when.
+/// Every device noted (`link:N`) and when; one marked up is none.
 pub fn noted_links(socket: &Path) -> Vec<(String, i64)> {
     keys(socket, "link:").into_iter().filter_map(|key| Some((key.clone(), state(socket, &key).0?.as_i64()?))).collect()
 }
@@ -455,8 +468,8 @@ mod tests {
     }
 
     /// An instance is up as soon as its device is known, before its listener (busy for minutes with a new device's
-    /// first round): Oy told which device it is, and the note of it as approved for an instance gone at once, so no
-    /// other instance removes it as one that never came up.
+    /// first round): Oy told which device it is, and the device marked up for good, so no other instance removes it
+    /// as one that never came up.
     #[test]
     fn an_instance_is_up_before_its_listener() {
         let dir = std::env::temp_dir().join(format!("svc-up-{}", std::process::id()));
@@ -472,11 +485,37 @@ mod tests {
         let asked = asked.join().unwrap();
         assert!(asked[0].starts_with("POST /instance") && asked[0].ends_with(r#"{"device":5}"#), "{}", asked[0]);
         assert!(asked[1].starts_with("GET /state/link:5"), "{}", asked[1]);
-        assert!(asked[2].starts_with("PUT /state/link:5") && asked[2].ends_with(r#"{"value":null,"version":1}"#));
+        assert!(asked[2].starts_with("PUT /state/link:5") && asked[2].ends_with(r#"{"value":"\"up\"","version":1}"#));
         // A device gone for good says so (`yo` exits 3): its state is set aside, nothing is told.
         let gone = whoami_yo(&dir, r#"{"error":"this device was replaced"}"#, 3);
         assert_eq!(super::own_device(&gone, &dir), Err(super::Asked::Gone));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Marked up before its approval was noted (the approving instance notes it a moment later): the note leaves the
+    /// mark as it is, and a device marked up is never among those that never came up.
+    #[test]
+    fn a_device_marked_up_stays_up_whatever_comes_after() {
+        let (oy, asked) =
+            oy(vec!["HTTP/1.1 200 OK\r\ncontent-length: 30\r\n\r\n{\"value\":\"\\\"up\\\"\",\"version\":2}"]);
+        super::note_link(&oy, 5);
+        let asked = asked.join().unwrap();
+        assert_eq!(asked.len(), 1, "read, nothing written");
+        let (oy, _) = oy_answers(vec![
+            r#"{"keys":["link:5","link:6"]}"#.into(),
+            r#"{"value":"\"up\"","version":2}"#.into(),
+            r#"{"value":"1700000000","version":1}"#.into(),
+        ]);
+        assert_eq!(super::noted_links(&oy), vec![("link:6".to_owned(), 1_700_000_000)]);
+    }
+
+    /// `oy` answering `200` with each body in turn.
+    fn oy_answers(bodies: Vec<String>) -> (std::path::PathBuf, std::thread::JoinHandle<Vec<String>>) {
+        let answers: Vec<&'static str> = bodies
+            .into_iter()
+            .map(|b| &*Box::leak(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{b}", b.len()).into_boxed_str()))
+            .collect();
+        oy(answers)
     }
 
     #[test]
