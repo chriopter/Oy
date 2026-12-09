@@ -342,7 +342,8 @@ fn role_link() -> Value {
             "top": requests.top(),
             "friends": friends.len(),
             "blocked": friends.iter().filter(|f| f.blocked).count(),
-            "groups": c.groups().len(),
+            // Known to the new device: fetched, or in the storage to fetch when used (a link fetches none).
+            "groups": c.groups().len() + c.stored_groups().len(),
             "contacts": c.contacts().len(),
         }))
     };
