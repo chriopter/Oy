@@ -201,6 +201,21 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// A stateless account's storage holds no friend and no contact's profile key (spec 4.3): those of before the flag,
+    /// or brought back by a device of before it, go; blocks stay. Nothing to drop, nothing written.
+    pub(crate) fn purge_stateless(&mut self) {
+        if !self.state.stateless {
+            return;
+        }
+        let storage = &mut self.state.storage;
+        let (friends, keys) = (storage.friends.len(), storage.keys.len());
+        storage.friends.retain(|_, f| f.blocked.value);
+        storage.keys.clear();
+        if storage.friends.len() != friends || keys > 0 {
+            self.state.storage_dirty = true;
+        }
+    }
+
     /// A contact's profile key as this device has it now (none: forgotten), into the storage.
     pub(crate) fn store_key(&mut self, user: &str, key: Option<[u8; 32]>) {
         // Stateless: the key stays with the contact here, none goes into the storage (one from before the flag may
@@ -449,6 +464,7 @@ impl<C: AppContent> Client<C> {
         }
         let before = self.state.storage.extra.clone();
         self.state.storage.merge(&theirs);
+        self.purge_stateless();
         // The app's fields another device changed: for the app to read again, an object's by its changed keys.
         // What a field holds, without its time: a later time alone changes nothing the app shows.
         fn held(value: &serde_json::Value) -> &serde_json::Value {

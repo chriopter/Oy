@@ -2119,3 +2119,56 @@ fn a_stateless_account_answers_and_keeps_no_friend() {
         assert_eq!(bot.is_stateless(), stateless);
     }
 }
+
+/// An account of thousands of friends that turns stateless (a service's, as svc-host starts it) drops them and their
+/// profile keys from the storage in one write, its blocks kept; a second device then links in seconds with nothing to
+/// take in. Turning it stateless again writes nothing.
+#[test]
+fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let mut a = register(transport.clone(), "MANYFRIENDS", None, &zk);
+    let mut blocked: Vec<Client> =
+        (0..3).map(|i| register(transport.clone(), &format!("RUDE{i}"), None, &zk)).collect();
+    for person in &mut blocked {
+        person.maintenance().unwrap();
+        person.send(a.user_id(), Demo::Text("yo".into())).unwrap();
+    }
+    for _ in 0..5 {
+        a.sync(1).unwrap();
+        a.acknowledge_only(|_| true);
+    }
+    for i in 0..3_500u32 {
+        a.set_friend(&format!("{:032x}", 0x5eed_0000_u64 + i as u64), None, None).unwrap();
+    }
+    for person in &blocked {
+        a.set_blocked(person.user_id(), true).unwrap();
+    }
+    a.write_storage().unwrap();
+    assert!(a.friends().len() >= 3_500);
+    assert!(!a.saved().state.storage.keys.is_empty(), "the blocked ones' keys are stored");
+
+    a.set_stateless().unwrap();
+    a.write_storage().unwrap();
+    let storage = &a.saved().state.storage;
+    assert!(storage.keys.is_empty(), "no profile key kept");
+    let ids: Vec<&str> = blocked.iter().map(|p| p.user_id()).collect();
+    assert_eq!(storage.friends.len(), 3, "only the blocks are left");
+    assert!(storage.friends.iter().all(|(user, f)| f.blocked.value && ids.contains(&user.as_str())));
+    assert!(!a.saved().state.storage_dirty, "written");
+    a.set_stateless().unwrap();
+    assert!(!a.saved().state.storage_dirty, "a second time: nothing to write");
+
+    let started = std::time::Instant::now();
+    let mut b = register(transport.clone(), "MANYFRIENDS", Some(a.account_secret()), &zk);
+    b.sync(0).unwrap();
+    b.maintenance().unwrap();
+    let took = started.elapsed();
+    assert!(took < std::time::Duration::from_secs(10), "linked in {took:?}");
+    // The blocks (of strangers: no friends) reach the new device, and hold there.
+    assert!(b.friends().is_empty());
+    let stored = &b.saved().state.storage.friends;
+    assert!(ids.iter().all(|id| stored.get(*id).is_some_and(|f| f.blocked.value)), "the blocks reach the new device");
+    assert!(ids.iter().all(|id| b.saved().state.contacts.get(*id).is_some_and(|c| c.blocked)));
+}
