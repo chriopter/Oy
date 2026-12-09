@@ -434,6 +434,7 @@ or has another value; never by hand:
 ```toml
 [services]
 checkout = "../yo-services"          # relative to this file; its HEAD goes to every node
+commit = "…"                         # optional: this commit (40 hex) instead of HEAD; the checkout must have it
 app = "yo"
 services = { ping = "yo/ping", yogpt = "yo/yogpt", ifttt = "partner/ifttt" }   # each service: its folder
 [services.process.script]            # how every service starts ({dir}, {name}, {checkout}, {state}, {runtime})
@@ -445,6 +446,10 @@ program = "{oy}"
 argv = ["service-host", "{checkout}/{dir}"]
 env = { YO_BIN = "/opt/yo/yo", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
 ```
+
+With `commit` the nodes get exactly that commit (`git archive`), whatever the working tree is at; each service's
+folder is checked in it. A folder named `_…` (the repository's `_template`) is never a service: oy-deploy refuses to
+pin it and Oy never starts it.
 
 The services repository holds only each service's definition and script (`DIR/NAME.toml`, `DIR/NAME.py`, assets): Oy
 runs them all (`oy service-host`, `oy service-script`, spec 4.5). A service that declares `external = true` gets an

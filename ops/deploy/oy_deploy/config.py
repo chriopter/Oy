@@ -123,6 +123,22 @@ def parse_executor(raw: object) -> Executor:
     return Executor(url=url, version=version, sha256=sha256, path=path)
 
 
+def git_commit(checkout: str | Path, commit: str, folders: list[str]) -> str:
+    """A pinned commit of the checkout (full hex): it must be there, and each service's folder a directory in it (read
+    from the commit, not the working tree, which may be at another one)."""
+    def git(*args: str) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise SystemExit(f"oy-deploy: [services] checkout {checkout}: git {args[0]}: {e}") from None
+    if git("cat-file", "-e", f"{commit}^{{commit}}").returncode != 0:
+        raise SystemExit(f"oy-deploy: [services] commit {commit}: not in the checkout {checkout} (git fetch first)")
+    for folder in folders:
+        if git("cat-file", "-t", f"{commit}:{folder}").stdout.strip() != "tree":
+            raise SystemExit(f"oy-deploy: [services] {folder}: no folder at commit {commit[:12]}")
+    return commit
+
+
 def git_head(checkout: str | Path) -> str:
     """The checkout's HEAD commit (full hex), read with `git -C CHECKOUT rev-parse HEAD`."""
     try:
@@ -160,6 +176,8 @@ class Services:
     processes: dict[str, dict]
     head: str = ""
     executor: Executor | None = None
+    # The commit the nodes get (full hex); without it the checkout's HEAD.
+    commit: str = ""
     # The services' API host (hub.toml's service_api_host, Oy spec 4.5): /NAME/… there is service NAME's web call.
     api_host: str = ""
 
@@ -167,14 +185,26 @@ class Services:
         checkout = Path(self.checkout).expanduser()
         if not checkout.is_dir():
             raise SystemExit(f"oy-deploy: [services] checkout {self.checkout}: not a directory")
-        self.head = git_head(checkout)
+        if self.commit:
+            folders = [f for f in self.services.values() if isinstance(f, str) and SERVICE_DIR.match(f)]
+            self.head = git_commit(checkout, self.commit, folders)
+        else:
+            self.head = git_head(checkout)
         for name, folder in self.services.items():
             if not SERVICE_NAME.match(name) or name == "runner":
                 raise SystemExit(f"oy-deploy: [services] service {name!r}: 2 to 16 of a-z, 0-9 and -, a letter "
                                  "first, not runner")
             if not isinstance(folder, str) or not SERVICE_DIR.match(folder) or ".." in folder.split("/"):
                 raise SystemExit(f"oy-deploy: [services] {name} = {folder!r}: a folder inside the checkout")
+            # A folder (or a folder above it) named _… is no service (the services repository's _template): never pinned.
+            if any(part.startswith("_") for part in folder.split("/")):
+                raise SystemExit(f"oy-deploy: [services] {name} = {folder!r}: a folder named _… is no service")
+            if self.commit:
+                continue  # its folder was checked in the commit
             path = (checkout / folder).resolve()
+            if path.is_relative_to(checkout.resolve()) and any(
+                    p.startswith("_") for p in path.relative_to(checkout.resolve()).parts):
+                raise SystemExit(f"oy-deploy: [services] {name} = {folder!r}: a folder named _… is no service (links resolved)")
             if not path.is_dir() or not path.is_relative_to(checkout.resolve()):
                 raise SystemExit(f"oy-deploy: [services] {name}: no folder {folder} in the checkout (links resolved)")
         if self.api_host and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", self.api_host):
@@ -222,7 +252,7 @@ class Services:
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host"}
+    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "commit"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
@@ -241,8 +271,11 @@ def parse_services(raw: object) -> Services:
     api_host = raw.get("api_host", "")
     if not isinstance(api_host, str):
         raise SystemExit("oy-deploy: [services] api_host: a host name")
+    commit = raw.get("commit", "")
+    if commit != "" and not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+        raise SystemExit("oy-deploy: [services] commit: the commit the nodes get, 40 hex digits (lower case)")
     svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor,
-                   api_host=api_host)
+                   api_host=api_host, commit=commit)
     svc.check()
     return svc
 

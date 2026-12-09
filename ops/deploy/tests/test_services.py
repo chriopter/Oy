@@ -466,3 +466,94 @@ def test_a_download_goes_only_with_its_sha256_and_once_per_run(monkeypatch):
         r.stdin(bad)
     with pytest.raises(run.Failed, match="https only"):
         run.download("http://example.invalid/e", FAKE_SHA)
+
+
+# --- [services] commit: the nodes get that commit, not the checkout's HEAD -------------------------------------------
+
+def _repo(tmp_path):
+    """A real git checkout: commit one with yo/ping and _template, commit two (HEAD) without yo/ping."""
+    repo = tmp_path / "ys"
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+    (repo / "yo" / "ping").mkdir(parents=True)
+    (repo / "yo" / "ping" / "ping.toml").write_text("x\n")
+    (repo / "_template").mkdir()
+    (repo / "_template" / "_template.toml").write_text("x\n")
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "one"], check=True)
+    one = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    subprocess.run([*git, "rm", "-q", "-r", "yo"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "two"], check=True)
+    return repo, one
+
+
+def _cfg(tmp_path, repo, extra: str) -> str:
+    section = f"""
+[services]
+checkout = "{repo}"
+app = "yo"
+services = {{ ping = "yo/ping" }}
+{extra}
+[services.process.main]
+program = "{{oy}}"
+argv = ["service-host", "{{checkout}}/{{dir}}"]
+"""
+    cfg = tmp_path / "oy-deploy.toml"
+    cfg.write_text(BASE_CFG + section)
+    return str(cfg)
+
+
+def test_a_pinned_commit_is_what_the_nodes_get_whatever_the_checkout_is_at(tmp_path):
+    repo, one = _repo(tmp_path)
+    # HEAD (two) has no yo/ping: without a commit pin refused, as before.
+    with pytest.raises(SystemExit, match="no folder yo/ping"):
+        config.load(_cfg(tmp_path, repo, ""))
+    s = config.load(_cfg(tmp_path, repo, f'commit = "{one}"'))
+    assert s.services.head == one and tomllib.loads(s.services.text())["commit"] == one
+    release = next(st for st in steps.service_files(s, s.nodes[0]) if st.title == "services release")
+    assert release.stdin == ("tar", f"{repo}@{one}") and one in release.script
+    names = set(tarfile.open(fileobj=io.BytesIO(run.git_archive(f"{repo}@{one}"))).getnames())
+    assert "yo/ping/ping.toml" in names, "the archive is the pinned commit's, not HEAD's"
+
+
+@pytest.mark.parametrize("commit,match", [
+    ("abc1234", "40 hex digits"), ("A" * 40, "40 hex digits"), ("0" * 40, "not in the checkout"), ("HEAD", "40 hex"),
+])
+def test_a_commit_pin_is_a_full_sha_that_the_checkout_has(tmp_path, commit, match):
+    repo, _ = _repo(tmp_path)
+    with pytest.raises(SystemExit, match=match):
+        config.load(_cfg(tmp_path, repo, f'commit = "{commit}"'))
+
+
+@pytest.mark.parametrize("folder", ["_template", "partner/_draft", "_x/ping"])
+def test_a_folder_named_underscore_is_never_a_service(tmp_path, monkeypatch, folder):
+    cfg, checkout = setup_services(tmp_path, monkeypatch)
+    (checkout / folder).mkdir(parents=True, exist_ok=True)
+    cfg_path = Path(cfg)
+    cfg_path.write_text(cfg_path.read_text().replace('"yo/ping"', f'"{folder}"'))
+    with pytest.raises(SystemExit, match="a folder named _… is no service"):
+        config.load(cfg)
+
+
+def test_a_service_named_underscore_is_refused(tmp_path, monkeypatch):
+    cfg, _ = setup_services(tmp_path, monkeypatch, SERVICES.replace("ping = ", '"_template" = '))
+    with pytest.raises(SystemExit, match="2 to 16"):
+        config.load(cfg)
+
+
+def test_a_link_to_an_underscore_folder_is_no_service_either(tmp_path, monkeypatch):
+    cfg, checkout = setup_services(tmp_path, monkeypatch)
+    (checkout / "_template").mkdir()
+    (checkout / "yo" / "alias").symlink_to(checkout / "_template")
+    cfg_path = Path(cfg)
+    cfg_path.write_text(cfg_path.read_text().replace('"yo/ping"', '"yo/alias"'))
+    with pytest.raises(SystemExit, match="no service .links resolved"):
+        config.load(cfg)
+
+
+def test_a_pinned_commit_without_the_folder_is_refused(tmp_path):
+    repo, one = _repo(tmp_path)
+    cfg = _cfg(tmp_path, repo, f'commit = "{one}"')
+    Path(cfg).write_text(Path(cfg).read_text().replace('ping = "yo/ping"', 'ping = "yo/pong"'))
+    with pytest.raises(SystemExit, match="no folder at commit"):
+        config.load(cfg)

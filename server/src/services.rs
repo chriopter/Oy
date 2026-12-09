@@ -1320,9 +1320,20 @@ pub fn plan_processes(
     }
     // Its folder, links resolved, in the checkout: what its processes are given as `{dir}` is the checkout's.
     if let Some(folder) = &pin.folder {
+        // A folder named _… (or below one) is no service: the services repository's _template, never started.
+        if Path::new(folder).components().any(|c| c.as_os_str().to_string_lossy().starts_with('_')) {
+            return Err(format!("{folder}: a folder named _… is no service"));
+        }
         let path = checkout.join(folder).canonicalize().map_err(|e| format!("{folder}: {e}"))?;
         if !path.starts_with(&checkout) || !path.is_dir() {
             return Err(format!("{folder}: not a folder inside the checkout"));
+        }
+        // Links resolved too: a folder that leads into one named _… is no service either.
+        if path
+            .strip_prefix(&checkout)
+            .is_ok_and(|rel| rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('_')))
+        {
+            return Err(format!("{folder}: a folder named _… is no service"));
         }
     }
     let state = place.state_dir(name);
@@ -3295,6 +3306,17 @@ env = { YO_STATE = "{state}/account" }
         std::os::unix::fs::symlink(&elsewhere, checkout.join("yo/ping")).unwrap();
         let refused = plan_processes("ping", &config.pins["ping"], &[], &place).unwrap_err();
         assert!(refused.contains("not a folder inside the checkout"), "{refused}");
+        // A folder named _… is never started, even when it is a real folder of the checkout.
+        std::fs::create_dir_all(checkout.join("_template")).unwrap();
+        let mut pin = config.pins["ping"].clone();
+        pin.folder = Some("_template".into());
+        let refused = plan_processes("ping", &pin, &[], &place).unwrap_err();
+        assert!(refused.contains("a folder named _… is no service"), "{refused}");
+        // Nor a folder that is a link to one.
+        std::os::unix::fs::symlink(checkout.join("_template"), checkout.join("alias")).unwrap();
+        pin.folder = Some("alias".into());
+        let refused = plan_processes("ping", &pin, &[], &place).unwrap_err();
+        assert!(refused.contains("a folder named _… is no service"), "{refused}");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
