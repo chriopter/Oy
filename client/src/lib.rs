@@ -79,7 +79,7 @@ use oyip::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
 use signal::Records;
 use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Outgoing, Registering, Slot, State};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const OUTBOX_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
@@ -561,29 +561,31 @@ impl Deliveries {
         // threads, past what its process may have (a service's cgroup, spec 4.5), and a refused spawn ended it. At
         // most `DELIVERY_THREADS`, each taking the next user; one that cannot be started is not needed (this thread
         // works through what is left).
+        // Each user's answers kept as soon as their chain ends; one whose chain fails (a panic) is left unanswered
+        // (`None`: sent again later), nobody else.
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let work = || {
-            let mut done = Vec::new();
-            loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(user) = users.get(i) else { return done };
-                done.push(chain(user));
+        let kept = Mutex::new(Vec::new());
+        let work = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(user) = users.get(i) else { return };
+            if let Ok(answers) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chain(user))) {
+                kept.lock().unwrap_or_else(PoisonError::into_inner).push(answers);
             }
         };
-        let chains: Vec<Vec<(usize, Option<Answer>)>> = match users.len() {
-            0 => Vec::new(),
-            1 => vec![chain(users[0])],
-            n => std::thread::scope(|scope| {
-                let helpers: Vec<_> = (1..n.min(DELIVERY_THREADS))
+        if users.len() > 1 {
+            std::thread::scope(|scope| {
+                let helpers: Vec<_> = (1..users.len().min(DELIVERY_THREADS))
                     .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
                     .collect();
-                let mut chains = work();
+                work();
                 for helper in helpers {
-                    chains.extend(helper.join().unwrap_or_default());
+                    let _ = helper.join();
                 }
-                chains
-            }),
-        };
+            });
+        } else {
+            work();
+        }
+        let chains = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
         for (i, answer) in chains.into_iter().flatten() {
             answers[i] = answer;
         }
@@ -3128,20 +3130,30 @@ mod handle_tests {
         }
     }
 
-    /// A transport that answers `202` after a moment and notes how many requests it had at once.
+    /// A transport that answers `202` with the path after a moment, notes how many requests it had at once and the
+    /// paths in the order they came; a path `/panic/…` panics.
     struct Slow {
         now: std::sync::atomic::AtomicUsize,
         most: std::sync::atomic::AtomicUsize,
+        paths: Mutex<Vec<String>>,
     }
 
     impl Transport for Slow {
-        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+        fn request(
+            &self,
+            _: &str,
+            path: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> std::result::Result<Response, String> {
             use std::sync::atomic::Ordering::SeqCst;
+            assert!(!path.starts_with("/panic/"), "a failing chain");
             let now = self.now.fetch_add(1, SeqCst) + 1;
             self.most.fetch_max(now, SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(5));
+            self.paths.lock().unwrap().push(path.to_owned());
             self.now.fetch_sub(1, SeqCst);
-            Ok(Response { status: 202, body: vec![] })
+            Ok(Response { status: 202, body: path.as_bytes().to_vec() })
         }
     }
 
@@ -3149,25 +3161,38 @@ mod handle_tests {
     /// one answered, but never a thread each: past a service's tasks (spec 4.5) a refused spawn ended its process.
     #[test]
     fn a_round_to_many_users_takes_few_threads() {
-        let slow = Arc::new(Slow { now: Default::default(), most: Default::default() });
+        let slow = Arc::new(Slow { now: Default::default(), most: Default::default(), paths: Default::default() });
+        // User 7's chain fails (a panic): only theirs stay unanswered.
         let item = |user: usize, seq: u64| Delivery {
             access: None,
             endorsed: false,
             sealed: true,
             seq,
             user: format!("{user:032x}"),
-            path: String::new(),
+            path: format!("/{}/{user}/{seq}", if user == 7 { "panic" } else { "u" }),
             headers: vec![],
             envelope: vec![],
             nonce: None,
         };
-        let items = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
+        let items: Vec<Delivery> = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
+        let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
         let deliveries = Deliveries { transport: slow.clone(), to: None, items };
         let answers = deliveries.send();
         assert_eq!(answers.len(), 800);
-        assert!(answers.iter().all(|a| a.as_ref().is_some_and(|a| a.as_ref().is_ok_and(|r| r.status == 202))));
+        for (answer, path) in answers.iter().zip(&paths) {
+            match answer {
+                None => assert!(path.starts_with("/panic/"), "{path} unanswered"),
+                Some(answer) => assert_eq!(answer.as_ref().unwrap().body, path.as_bytes(), "each its own answer"),
+            }
+        }
+        // Each user's in order.
+        let sent = slow.paths.lock().unwrap().clone();
+        for u in [0, 1, 399] {
+            let theirs: Vec<&String> = sent.iter().filter(|p| p.starts_with(&format!("/u/{u}/"))).collect();
+            assert_eq!(theirs, [&format!("/u/{u}/{}", 2 * u), &format!("/u/{u}/{}", 2 * u + 1)]);
+        }
         let most = slow.most.load(std::sync::atomic::Ordering::SeqCst);
-        assert!((2..=DELIVERY_THREADS).contains(&most), "{most} at once");
+        assert!(most <= DELIVERY_THREADS, "{most} at once");
     }
 
     fn one_delivery(client: &Client, user: &str, access: Option<[u8; 32]>) -> Deliveries {

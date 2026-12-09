@@ -255,47 +255,57 @@ pub fn link(socket: &Path, yo: &Path, state: &Path) -> Result<(), String> {
     if status.success() {
         return Ok(());
     }
-    // Failed after its device was made (the account's secret is here): never a device left behind for good. It
-    // goes, then what this try left is set aside, so the next one links anew; a device that cannot go keeps its
-    // state here (the next start opens it), never a second one beside it.
-    if state.join("account").exists() {
-        match own_device(yo, state).and_then(|n| one_shot(yo, state, &["devices", "remove", &n.to_string()])) {
-            Ok(_) => {
-                let aside = state.with_file_name(format!("account.failed-{}", crate::executor::now()));
-                match std::fs::rename(state, &aside) {
-                    Ok(()) => eprintln!("a link failed: its device removed, what it left set aside"),
-                    Err(e) => eprintln!("a link failed: its device removed, its state not set aside: {e}"),
-                }
-            }
-            Err(why) => eprintln!("a link failed, its device could not go now ({why}): kept for the next start"),
+    // Failed (not stopped by a signal: then its link may be good, and the next start opens it) after its device was
+    // made: what it left is set aside, so the next try links anew. A device cannot remove itself (the hub refuses
+    // its own number): the instance that approved it noted it (`link:N`), and one that runs removes it once it never
+    // came up (`stale_links`), so none is left behind for good.
+    if status.code().is_some() && state.join("account").exists() {
+        let aside = state.with_file_name(format!("account.failed-{}", crate::executor::now()));
+        match std::fs::rename(state, &aside) {
+            Ok(()) => eprintln!("a link failed: what it left set aside, its device goes by another instance"),
+            // Not aside: without its account file the next start links anew all the same.
+            Err(e) => match std::fs::rename(state.join("account"), state.join("account.failed")) {
+                Ok(()) => eprintln!("a link failed: its state not set aside ({e}), its account file is"),
+                Err(e) => eprintln!("a link failed: its state kept, the next start opens it ({e})"),
+            },
         }
     }
     Err(format!("yo signin --link: {status}"))
 }
 
-/// This directory's device number, as the account says (`yo whoami`, no listener running).
-fn own_device(yo: &Path, state: &Path) -> Result<u64, String> {
-    one_shot(yo, state, &["whoami"])?["device_number"].as_u64().filter(|n| *n > 0).ok_or("no device number".into())
+/// The state key of a device an instance approved (`link:N`, its value when): gone once that device runs.
+pub fn link_key(device: u64) -> String {
+    format!("link:{device}")
 }
 
-/// One `yo` command on `state`'s account, while nothing else has it: its JSON answer, or why not.
-fn one_shot(yo: &Path, state: &Path, args: &[&str]) -> Result<Value, String> {
-    let mut command = Command::new(yo);
-    crate::yo::hub_from_oy(&mut command);
-    let out = command
-        .args(args)
-        .env("YO_STATE", state)
-        .env("YO_JSON", "1")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|e| format!("yo: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let answer = text.lines().last().and_then(|l| serde_json::from_str::<Value>(l).ok()).unwrap_or(Value::Null);
-    match out.status.success() {
-        true => Ok(answer),
-        false => Err(format!("yo {}: {}", args[0], out.status)),
-    }
+/// How long a device approved for an instance may take to come up before another instance removes it.
+pub const LINK_UP_S: i64 = 15 * 60;
+
+/// The devices of `noted` (`link:N` keys and when each was noted) that never came up: older than `LINK_UP_S`, and
+/// never `own` (this instance's device runs).
+pub fn stale_links(noted: &[(String, i64)], own: u64, now: i64) -> Vec<u64> {
+    noted
+        .iter()
+        .filter(|(_, at)| now - at > LINK_UP_S)
+        .filter_map(|(key, _)| key.strip_prefix("link:")?.parse::<u64>().ok())
+        .filter(|n| *n > 0 && *n != own)
+        .collect()
+}
+
+/// Notes a device approved for an instance (`link:N`, now).
+pub fn note_link(socket: &Path, device: u64) {
+    let now = crate::executor::now();
+    let _ = update(socket, &link_key(device), |_| (Some(Some(json!(now))), ()));
+}
+
+/// The note of `device` gone: it runs (its instance came up), or it was removed.
+pub fn forget_link(socket: &Path, device: u64) {
+    let _ = update(socket, &link_key(device), |held| (held.map(|_| None), ()));
+}
+
+/// Every device noted (`link:N`) and when.
+pub fn noted_links(socket: &Path) -> Vec<(String, i64)> {
+    keys(socket, "link:").into_iter().filter_map(|key| Some((key.clone(), state(socket, &key).0?.as_i64()?))).collect()
 }
 
 /// This instance is that device of the account (`oy service list` shows it).
@@ -340,18 +350,16 @@ mod tests {
         (path, asked)
     }
 
-    /// A `yo` that fails `signin --link` after it made its device (`account` written), knows its number, and notes
-    /// what it is asked to remove. `removable`: whether removing works.
-    fn fake_yo(dir: &std::path::Path, removable: bool) -> std::path::PathBuf {
+    /// A `yo` whose `signin --link` writes its account (its device made), then ends as `how` says: `exit 1`, or
+    /// killed by a signal.
+    fn fake_yo(dir: &std::path::Path, how: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("yo");
-        let remove = if removable { r#"echo "$3" >> "$YO_STATE/../removed"; echo '{"removed":5}'"# } else { "exit 1" };
         std::fs::write(
             &path,
             format!(
-                "#!/bin/sh\ncase \"$1 $2\" in\n\"signin --link\") echo '{{\"link\":\"yo-link:x\"}}'; \
-                 mkdir -p \"$YO_STATE\"; touch \"$YO_STATE/account\"; sleep 0.2; exit 1;;\n\
-                 \"whoami \") echo '{{\"device_number\":5}}';;\n\"devices remove\") {remove};;\nesac\n"
+                "#!/bin/sh\necho '{{\"link\":\"yo-link:x\"}}'\nmkdir -p \"$YO_STATE\"\ntouch \"$YO_STATE/account\"\n\
+                 sleep 0.2\n{how}\n"
             ),
         )
         .unwrap();
@@ -359,29 +367,40 @@ mod tests {
         path
     }
 
-    /// A link that fails once its device is made leaves no device: removed, and its state set aside, so the next try
-    /// links anew. One that cannot be removed keeps its state: the next start opens it, no second device.
+    /// A link that fails once its device is made sets what it left aside: the next start links anew (that device
+    /// goes by another instance, `stale_links`). One stopped by a signal may have linked: it is kept.
     #[test]
-    fn a_failed_link_leaves_no_device() {
-        for removable in [true, false] {
-            let dir = std::env::temp_dir().join(format!("svc-link-{}-{removable}", std::process::id()));
+    fn a_failed_link_is_set_aside_a_stopped_one_kept() {
+        for (how, aside) in [("exit 1", true), ("kill -9 $$", false)] {
+            let dir = std::env::temp_dir().join(format!("svc-link-{}-{}", std::process::id(), aside));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let yo = fake_yo(&dir, removable);
+            let yo = fake_yo(&dir, how);
             let (oy, _) = oy(vec!["HTTP/1.1 204 No Content\r\n\r\n"]);
             let state = dir.join("account");
             assert!(super::link(&oy, &yo, &state).is_err());
-            let removed = std::fs::read_to_string(dir.join("removed")).unwrap_or_default();
-            let aside = std::fs::read_dir(&dir)
+            let set_aside = std::fs::read_dir(&dir)
                 .unwrap()
                 .flatten()
                 .any(|e| e.file_name().to_string_lossy().starts_with("account.failed-"));
-            match removable {
-                true => assert!(removed == "5\n" && aside && !state.exists(), "removed, then set aside"),
-                false => assert!(removed.is_empty() && !aside && state.join("account").exists(), "kept"),
-            }
+            assert_eq!((set_aside, state.join("account").exists()), (aside, !aside), "{how}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A device approved for an instance and never come up goes after `LINK_UP_S`; never this instance's own, never
+    /// one noted just now, never a key that names no device.
+    #[test]
+    fn a_device_that_never_came_up_goes_after_a_while() {
+        let now = 10_000;
+        let noted = [
+            ("link:3".to_owned(), now - super::LINK_UP_S - 1),
+            ("link:4".to_owned(), now - 10),
+            ("link:2".to_owned(), now - super::LINK_UP_S - 100),
+            ("link:x".to_owned(), 0),
+            ("link:0".to_owned(), 0),
+        ];
+        assert_eq!(super::stale_links(&noted, 2, now), vec![3]);
     }
 
     #[test]
