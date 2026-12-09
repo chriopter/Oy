@@ -112,6 +112,33 @@ impl Transport for Https {
     }
 }
 
+/// Tests of hub processes (`YO_TEST_PUSH_LOG=PATH`, never set on a hub): every push a line of its URL in that file,
+/// answered `200`, nothing sent. A mesh's tests count each device's pushes over its nodes' files.
+pub struct FileLog(pub std::path::PathBuf);
+
+impl FileLog {
+    fn note(&self, request: &Request) -> Fut<Result<(u16, Vec<u8>), String>> {
+        use std::io::Write;
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.0)
+            .and_then(|mut f| writeln!(f, "{}", request.url));
+        let answer = written.map(|()| (200, Vec::new())).map_err(|e| e.to_string());
+        Box::pin(async move { answer })
+    }
+}
+
+impl Transport for FileLog {
+    fn send(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>> {
+        self.note(&request)
+    }
+
+    fn send_untrusted(&self, request: Request) -> Fut<Result<(u16, Vec<u8>), String>> {
+        self.note(&request)
+    }
+}
+
 /// Records every request and answers like the services would: tests, and a hub without push services.
 #[derive(Default)]
 pub struct Recorder {

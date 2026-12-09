@@ -1158,7 +1158,12 @@ async fn main() {
     }
     let admin_socket_path = config.admin_socket.clone();
     let live_socket_path = config.live_socket.clone();
-    let hub = Hub::open(config, Arc::new(push::Https::default())).unwrap_or_else(|failure| {
+    // YO_TEST_PUSH_LOG=PATH (tests of hub processes only, never set on a hub): pushes noted in that file, none sent.
+    let push_transport: Arc<dyn push::Transport> = match var("YO_TEST_PUSH_LOG") {
+        Some(path) => Arc::new(push::FileLog(path.into())),
+        None => Arc::new(push::Https::default()),
+    };
+    let hub = Hub::open(config, push_transport).unwrap_or_else(|failure| {
         eprintln!("oy: {}", failure.message);
         // Refused for good: 78, which the units do not restart (`RestartPreventExitStatus=78`); starting again
         // would only ask the mesh the same question every two seconds.
