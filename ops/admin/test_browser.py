@@ -71,10 +71,11 @@ class BrowserTests(unittest.TestCase):
                 self.assertNotIn(s["mesh"], (None, "–"))
                 self.assertGreater(s["bars"], 0)
                 self.assertEqual(s["lines"], 2)
-                self.assertEqual(s["area"], 1, "the new accounts' area behind the bars")
+                self.assertEqual(s["area"], 1, "the Accounts card's area")
                 self.assertGreater(s["hubs"], 0)
                 self.assertGreater(s["rows"], 0)
-                self.assertEqual(s["order"][:3], ["t-yc", "t-mesh", "grp-vr"])
+                self.assertEqual(s["order"][:4], ["t-yc", "t-uc", "t-mesh", "grp-vr"])
+                self.assertTrue(s["services"], "the Services row in the Problems card")
 
     def test_webkit(self):
         self.check("webkit")

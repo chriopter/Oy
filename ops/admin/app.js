@@ -171,30 +171,23 @@ const meshSystem = (nodes, now) => {
   return { rows, cpu: top("cpu"), mem: top("mem"), disk: top("disk"), rx: sum("rx"), tx: sum("tx") };
 };
 // </node-stats-view>
-// <sent-accounts-view> The Sent & Accounts card's chart, pure (ops/admin/test_sent_accounts.py runs it in node): the new
-// accounts per slot as a soft area at the back (its own scale, the right one), the Yos per slot as one bar a slot in
-// front (the left scale), both in the lower part; over them the two running totals with their dots, Yos on the left
-// scale, accounts on the right, each from its lowest to its highest value. `yos` and `acc`: runningTotal's { values
-// (slots + 1, the first the total before), incs }.
-const sentAccountsPlot = ({ yos, acc, W, H }) => {
-  const pad = 6, padTop = 14, B = H - 16, slots = Math.max(1, yos.incs.length, acc.incs.length), gap = (W - 2 * pad) / slots;
-  const room = (B - padTop) * 0.55;
-  const tops = { yos: Math.max(1, ...yos.incs.map((v) => v || 0)), acc: Math.max(1, ...acc.incs.map((v) => v || 0)) };
-  const bars = [];
-  for (let i = 0; i < slots; i++) {
-    const v = yos.incs[i] || 0, h = v ? Math.max(2, (v / tops.yos) * room) : 1.5;
-    bars.push({ i, kind: "yos", v, x: pad + i * gap + 0.5, w: Math.max(0.5, gap - 1), y: B - h, h });
-  }
-  // The area: a point at each slot's middle, closed along the foot from the first slot's start to the last one's end.
-  const mid = Array.from({ length: slots }, (_, i) => [pad + (i + 0.5) * gap, B - ((acc.incs[i] || 0) / tops.acc) * room]);
-  const area = { points: [[pad, B], [pad, mid[0][1]], ...mid, [W - pad, mid[slots - 1][1]], [W - pad, B]], top: tops.acc };
-const line = (values) => {
-    const have = values.filter((v) => v != null), lo = have.length ? Math.min(...have) : 0, hi = have.length ? Math.max(...have) : 0, n = values.length;
-    const x = (i) => pad + (n === slots + 1 ? i * gap : (i * (W - 2 * pad)) / Math.max(1, n - 1));
-    const y = (v) => padTop + (B - padTop - 3) * (hi === lo ? 0.5 : 1 - (v - lo) / (hi - lo));
-    return { lo, hi, points: values.map((v, i) => (v == null ? null : [x(i), y(v)])) };
-  };
-  return { pad, padTop, B, slots, gap, bars, area, yos: line(yos.values), acc: line(acc.values) };
+// <sent-accounts-view> The Yos and Accounts cards' charts, pure (ops/admin/test_sent_accounts.py runs it in node): one
+// series, its count per slot in the lower part, as a bar a slot (Yos) or a soft area (accounts: a point at each slot's
+// middle, closed along the foot), its running total over it as a line with dots, from its lowest to its highest value.
+// `s`: runningTotal's { values (slots + 1, the first the total before), incs }.
+const seriesPlot = ({ s, W, H }) => {
+  const pad = 6, padTop = 14, B = H - 16, slots = Math.max(1, s.incs.length), gap = (W - 2 * pad) / slots;
+  const room = (B - padTop) * 0.55, top = Math.max(1, ...s.incs.map((v) => v || 0));
+  const bars = Array.from({ length: slots }, (_, i) => {
+    const v = s.incs[i] || 0, h = v ? Math.max(2, (v / top) * room) : 1.5;
+    return { i, v, x: pad + i * gap + 0.5, w: Math.max(0.5, gap - 1), y: B - h, h };
+  });
+  const mid = Array.from({ length: slots }, (_, i) => [pad + (i + 0.5) * gap, B - ((s.incs[i] || 0) / top) * room]);
+  const area = [[pad, B], [pad, mid[0][1]], ...mid, [W - pad, mid[slots - 1][1]], [W - pad, B]];
+  const values = s.values, have = values.filter((v) => v != null), lo = have.length ? Math.min(...have) : 0, hi = have.length ? Math.max(...have) : 0, n = values.length;
+  const x = (k) => pad + (n === slots + 1 ? k * gap : (k * (W - 2 * pad)) / Math.max(1, n - 1));
+  const y = (v) => padTop + (B - padTop - 3) * (hi === lo ? 0.5 : 1 - (v - lo) / (hi - lo));
+  return { pad, padTop, B, slots, gap, bars, area, line: { lo, hi, points: values.map((v, k) => (v == null ? null : [x(k), y(v)])) } };
 };
 // Daily active (the Active card's row): today's count and the change against yesterday (users.py active_days, per UTC
 // day; today's the larger of the kept count and the live one).
@@ -1961,7 +1954,7 @@ if (document.body.classList.contains("login")) {
       extra.push(svg("path", { class: "line overlay", d: `M${op.join(" L")}` }));
     }
     node.setAttribute("viewBox", `0 0 ${W} ${H}`);
-    if (key === "yc" && areaData.uc) { paintSentAccounts(node, d, areaData.uc, areaHover.yc ?? -1); return; }
+    if (key === "yc" || key === "uc") { paintSeries(node, d, key === "yc" ? "yos" : "acc", areaHover[key] ?? -1); return; }
     if (combo) {
       const hv = areaHover[key] ?? -1;
       paintCombo(node, { line: d.values, line2: d.active && [null, ...d.active.map(slot => slot?.percent)], bars: d.incs, pick: hv, hover: hv, from: range === 1 ? "24 hours ago" : d.names[0], to: range === 1 ? "now" : d.names[d.names.length - 1] });
@@ -1970,38 +1963,34 @@ if (document.body.classList.contains("login")) {
     // No numbers in the plot: the total is the title's, the time is on the axis under the bars.
     node.replaceChildren(fill, line, ...extra, ...dots);
   };
-  // Sent & Accounts (sentAccountsPlot): Yos green and new accounts purple as bars, both running totals as lines with
-  // their dots, each on its own scale: Yos' highest at the left, accounts' at the right; the slot under the pointer marked.
-  const paintSentAccounts = (node, yos, acc, hover) => {
+  // The Yos card (bars) and the Accounts card (an area), each its count per slot and its running total (seriesPlot).
+  const paintSeries = (node, d, kind, hover) => {
     const W = node.clientWidth, H = node.clientHeight;
     if (!W || !H) return;
-    const p = sentAccountsPlot({ yos, acc, W, H }), out = [], pick = hover >= 0 ? hover : p.slots - 1;
-    // Back to front: the accounts' area, the Yos' bars, the two totals.
-    out.push(svg("polygon", { class: "acc-area", points: p.area.points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") }));
-    for (const b of p.bars) out.push(svg("rect", { x: b.x.toFixed(1), width: b.w.toFixed(1), y: b.y.toFixed(1), height: b.h.toFixed(1), rx: 1.5,
-      class: `cb ${b.kind}${b.v ? "" : " zero"}${b.i === pick ? " now" : ""}` }));
-    for (const kind of ["acc", "yos"]) {
-      const pts = p[kind].points.filter(Boolean), n = p[kind].points.length, every = Math.max(1, Math.ceil(n / 16));
-      if (pts.length > 1) out.push(svg("path", { class: `line ${kind}`, d: `M${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" L")}` }));
-      p[kind].points.forEach((q, i) => { if (q) out.push(svg("circle", { class: `dot ${kind}${i % every && i !== n - 1 && i !== pick + 1 ? " hide" : ""}`, cx: q[0].toFixed(1), cy: q[1].toFixed(1), r: 2.6 })); });
-    }
+    const p = seriesPlot({ s: d, W, H }), out = [], pick = hover >= 0 ? hover : p.slots - 1;
+    if (kind === "acc") out.push(svg("polygon", { class: "acc-area", points: p.area.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") }));
+    else for (const b of p.bars) out.push(svg("rect", { x: b.x.toFixed(1), width: b.w.toFixed(1), y: b.y.toFixed(1), height: b.h.toFixed(1), rx: 1.5,
+      class: `cb yos${b.v ? "" : " zero"}${b.i === pick ? " now" : ""}` }));
+    const pts = p.line.points.filter(Boolean), n = p.line.points.length, every = Math.max(1, Math.ceil(n / 16));
+    if (pts.length > 1) out.push(svg("path", { class: `line ${kind}`, d: `M${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" L")}` }));
+    p.line.points.forEach((q, k) => { if (q) out.push(svg("circle", { class: `dot ${kind}${k % every && k !== n - 1 && k !== pick + 1 ? " hide" : ""}`, cx: q[0].toFixed(1), cy: q[1].toFixed(1), r: 2.6 })); });
     if (hover >= 0) { const hx = (p.pad + hover * p.gap + p.gap / 2).toFixed(1); out.push(svg("line", { x1: hx, x2: hx, y1: p.padTop - 6, y2: p.B, class: "hmark" })); }
-    const text = (x, y, s, anchor, cls) => { const t = svg("text", { x, y, "text-anchor": anchor, class: cls }); t.textContent = s || ""; return t; };
+    const text = (x, y, t, anchor) => { const e = svg("text", { x, y, "text-anchor": anchor, class: "ax" }); e.textContent = t || ""; return e; };
     node.setAttribute("viewBox", `0 0 ${W} ${H}`);
     node.replaceChildren(svg("line", { x1: p.pad, x2: W - p.pad, y1: p.B, y2: p.B, stroke: "var(--line)" }), ...out,
-      text(p.pad, H - 2, range === 1 ? "24 hours ago" : yos.names[0], "start", "ax"), text(W - p.pad, H - 2, range === 1 ? "now" : yos.names[yos.names.length - 1], "end", "ax"));
+      text(p.pad, H - 2, range === 1 ? "24 hours ago" : d.names[0], "start"), text(W - p.pad, H - 2, range === 1 ? "now" : d.names[d.names.length - 1], "end"));
   };
   // A second series drawn over a chart: Active over Accounts, Media over Yos (on the Yos' scale).
   const OVERLAY = {}, SAME = {}, COMBO = { yc: true, uc: true }, WORD = { yc: "Yos", uc: "accounts" };
   // Each curve's legend, under it: what its two lines are.
-  const LEGEND = { yc: [["Yos", "l-yos"], ["Accounts", "l-accs"]], uc: [] };  // the colours only: the hover tells the rest
+  const LEGEND = { yc: [], uc: [] };  // one series a card: no legend, the hover tells the rest
   const areaTips = {}, areaHover = {};
   let sentMode = (() => { try { return localStorage.getItem("sentMode") === "delivered" ? "delivered" : "sent"; } catch { return "sent"; } })();
   // The Sent card's pill: ↑ sent, ↓ delivered.
   const drawSentPill = () => {
     const head = $("t-yc").querySelector(".gh");
     head.querySelector(".pill-toggle")?.remove();
-    head.children[1].textContent = sentMode === "sent" ? "Sent & Accounts" : "Delivered & Accounts";
+    head.children[1].textContent = sentMode === "sent" ? "Sent" : "Delivered";
     head.children[1].after(pillOf([["sent", "↑", "Sent"], ["delivered", "↓", "Delivered"]], sentMode, (v) => {
       sentMode = v; try { localStorage.setItem("sentMode", v); } catch {}
       if (last) render();
@@ -2012,12 +2001,7 @@ if (document.body.classList.contains("login")) {
     if (!areaTips[key] && $(`${key}-svg`)) {
       areaTips[key] = true;
       hoverTip($(`${key}-svg`), () => areaData[key]?.incs?.length || 0, (i) => {
-        const d = areaData[key], what = { yc: sentMode === "sent" ? "sent" : "delivered", uc: "signed up" }[key] || "", a = areaData.uc;
-        if (key === "yc" && d && a) return { head: d.names[i], rows: [{ section: range === 7 && d.incs.length === 28 ? "These six hours" : slotWord() },
-          { color: "var(--ok)", label: `Yos ${what}`, value: num(d.incs[i]) }, { color: "var(--amethyst-soft)", label: "New accounts", value: num(a.incs[i] ?? 0) },
-          { section: "In all" }, { color: "var(--ok)", line: true, label: "Yos total", value: num(d.values[i + 1]) },
-          { color: "var(--amethyst-soft)", line: true, label: "Accounts total", value: num(a.values[i + 1]) },
-          ...(sentMode !== "sent" ? [{ section: "One per device; before 2026-11-21 incl. bots" }] : [])] };
+        const d = areaData[key], what = { yc: sentMode === "sent" ? "sent" : "delivered", uc: "signed up" }[key] || "";
         const active = d?.active?.[i];
         const c = key === "uc" ? "var(--amethyst-soft)" : "var(--ok)";
         return d ? { head: d.names[i], rows: [{ section: range === 7 && d.incs.length === 28 ? "These six hours" : slotWord() }, { color: c, label: what[0].toUpperCase() + what.slice(1), value: num(d.incs[i]) },
@@ -2032,14 +2016,13 @@ if (document.body.classList.contains("login")) {
     const grown = range === 1 || !range ? (today ?? 0) : areaData[key].incs.reduce((a, v) => a + v, 0);
     if ($(`${key}-t`)) { set(`${key}-t`, num(grown)); set(`${key}-w`, range === H ? "in 1 h" : range === 7 ? "in 7 d" : range === 30 ? "in 30 d" : "in 24 h"); }
     // Accounts are drawn in the Sent & Accounts card: it again, with them.
-    if (key === "uc") drawArea("yc");
     // Under the chart, its activity as bars: per hour (1 day), per six hours (7), per day (30), per stretch of days (Total).
     const st = $(`${key}-strip`), inc = areaData[key].incs, top = Math.max(1, ...inc), sl = 140 / inc.length;
     if (!st) return;
     if (COMBO[key]) {
       st.style.display = "none";
       // The legend under the chart: the two series of each colour.
-      if (!$(`${key}-area`).nextElementSibling?.classList.contains("cfoot")) {
+      if ((LEGEND[key] || []).length && !$(`${key}-area`).nextElementSibling?.classList.contains("cfoot")) {
         const legend = el("div", "cfoot sa-legend");
         for (const [t, c] of LEGEND[key] || []) legend.append(el("span", `key ${c}`, t));
         $(`${key}-area`).after(legend);
@@ -2077,7 +2060,7 @@ if (document.body.classList.contains("login")) {
     for (const [k, d] of Object.entries(areaData)) if (d?.overlay === key) drawArea(k);
   };
   let platData = null;
-  const charts = ["yc"];  // Accounts are drawn in it (Sent & Accounts)
+  const charts = ["yc", "uc"];
   if (window.ResizeObserver) { const ro = new ResizeObserver(() => charts.forEach(drawArea)); charts.forEach((k) => ro.observe($(`${k}-area`))); }
   const drawRange = () => {
     for (const b of $("range").querySelectorAll("button[data-r]")) { b.classList.toggle("on", +b.dataset.r === range); b.setAttribute("aria-pressed", String(+b.dataset.r === range)); }
@@ -2983,8 +2966,27 @@ if (document.body.classList.contains("login")) {
   // The Services view: a row per bot, then its reminders; who they are for only after a click.
   let whoShown = false;
   const serviceList = (data) => {
-    const wrap = el("div", "services"), s = data?.services;
-    if (!s) { wrap.append(el("p", "muted", "No book of the services here.")); return wrap; }
+    const wrap = el("div", "services"), s = data?.services, sh = data?.service_health;
+    // The svc-host services, per service and node: its instance, its last answer, the last 24 hours' Yos to it.
+    if (sh) {
+      const ago = (t) => (t ? rel(t) : "–"), STATE = { up: "up", linking: "linking", down: "down" };
+      const table = el("table", "list data"), head = table.createTHead().insertRow(), body = table.createTBody(), scroll = el("div", "scroll grid");
+      table.dataset.name = "service_health";
+      for (const h of ["service", "node", "instance", "seen", "last handled", "handled 24 h", "not handled 24 h"]) head.append(el("th", null, h));
+      for (const svc of sh.services) for (const [i, n] of svc.nodes.entries()) {
+        const tr = body.insertRow();
+        cell(tr, i ? "" : svc.name, "mono");
+        cell(tr, n.node, "mono");
+        cell(tr, STATE[n.state] || n.state, n.state === "up" ? "ok" : n.state === "linking" ? "warn" : "bad");
+        cell(tr, ago(n.seen_at), "muted");
+        cell(tr, i ? "" : ago(svc.last_answer), "muted");
+        cell(tr, i ? "" : num(svc.answered), "num");
+        cell(tr, i ? "" : num(svc.unanswered), svc.unanswered && !i ? "num warn" : "num");
+      }
+      scroll.append(table);
+      wrap.append(el("p", "state", `${sh.fine} of ${sh.total} services fine: an instance up on every node, none of its triggers (Yos, timers, web calls) unhandled in the last hour`), scroll);
+    }
+    if (!s) { if (!sh) wrap.append(el("p", "muted", "No book of the services here.")); return wrap; }
     const grid = (name, heads, rows) => {
       const scroll = el("div", "scroll grid"), table = el("table", "list data"), head = table.createTHead().insertRow();
       table.dataset.name = name;
@@ -3025,7 +3027,7 @@ if (document.body.classList.contains("login")) {
     const openSupport = openSupportCount(last?.[which]), openReports = openReportCount(last?.[which]);
     const occurrences = openGroups.reduce((n, d) => n + (d.count || 0), 0);
     const opsCount = opsProblems(last?.[which]).length;
-    const drawn = JSON.stringify([which, tableOpen, opsProblems(last?.[which]), tableOpen === "v-services" && [whoShown, last?.[which]?.services], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
+    const drawn = JSON.stringify([which, tableOpen, opsProblems(last?.[which]), tableOpen === "v-services" && [whoShown, last?.[which]?.services, last?.[which]?.service_health], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
       (list.find((t) => t.name === (VIEW_TABLE[tableOpen] || tableOpen)) || {}).rows?.length, tableOpen === "name_reserved" ? list.find((t) => t.name === "name_reserved")?.rows : 0, Object.keys(srvNow?.table_types || {}).length]);
     if (drawn === tablesDrawn && box.childElementCount) return;
     tablesDrawn = drawn;
@@ -3033,14 +3035,16 @@ if (document.body.classList.contains("login")) {
     const real = (n) => VIEW_TABLE[n] || n;
     const sel = list.find((x) => x.name === real(tableOpen));
     set("tables-note", `${list.length} tables · ${num(list.reduce((n, t) => n + (t.count || 0), 0))} rows${sel ? ` · ${sel.name}: ${num(sel.count)} rows${sel.rows && sel.count > sel.rows.length ? `, first ${num(sel.rows.length)} shown` : ""}` : ""}`);
-    if (!tableOpen || (list.length && !list.some((t) => t.name === real(tableOpen)))) tableOpen = "people";
+    // The Services view also without the services' book: the svc-host services' health (users.py service_health).
+    const health = tableOpen === "v-services" && last?.[which]?.service_health;
+    if (!tableOpen || (list.length && !list.some((t) => t.name === real(tableOpen)) && !health)) tableOpen = "people";
     const side = el("nav", "tside"), pane = el("div", "tpane");
     const count = (name) => list.find((x) => x.name === name)?.count || 0;
     // The views count what is open, not their table's rows: unanswered conversations, open error groups.
     const viewCount = (key) => key === "v-support" ? openSupport
       : key === "v-reports" ? openReports
       : key === "v-errors" ? (stillCauses ? `${num(openCauses + opsCount)} · ${num(stillCauses)} still` : openCauses + opsCount)
-      : key === "v-services" ? (last?.[which]?.services?.bots.length || 0)
+      : key === "v-services" ? (last?.[which]?.services?.bots.length || last?.[which]?.service_health?.total || 0)
       : count(VIEW_TABLE[key]);
     for (const [key, label, ico, tip] of VIEWS) {
       const b = el("button", `main view${tableOpen === key ? " on" : ""}`), name = el("span", null, label);
@@ -3098,7 +3102,8 @@ if (document.body.classList.contains("login")) {
     const listed = list.find((x) => x.name === real(tableOpen));
     const cached = listed && !listed.rows ? tableCache.get(`${which}/${listed.name}`) : null;
     if (listed && !listed.rows && (!cached || Date.now() - cached.got > 30000)) fetchTable(which, listed.name);
-    const t = listed && (listed.rows ? listed : cached ? { ...listed, ...cached.data } : { ...listed, columns: [], rows: [], loading: true });
+    const t = (listed && (listed.rows ? listed : cached ? { ...listed, ...cached.data } : { ...listed, columns: [], rows: [], loading: true }))
+      || (health ? { name: "services_yos", columns: [], rows: [], count: 0 } : null);
     // Views: Support is the support chat (people on the left, the conversation and a reply box on the right; moved here,
     // never rebuilt), Users the enriched sortable users table; Errors its table with its tools.
     const chat = tableOpen === "v-support", usersView = tableOpen === "people";
@@ -4159,7 +4164,7 @@ if (document.body.classList.contains("login")) {
         return cachedCard;
       });
       row.append(icon(r.ico || "chart"), el("span", "sl", r.label), el("b", `sv ${r.cls || ""}`.trim(), r.value ?? "–"));
-      if (r.values) row.append(sparkBars(r.values, r.scls, r.tip, r.top, r.recorded));
+      if (r.values) row.append(sparkBars(r.values, r.scls, r.tip, r.top, r.recorded, r.fixedMax));
       else if (r.node) row.append(r.node);
       else if (r.stack) row.append(stackBars(r.stack, r.stackColors, r.tip));
       else if (r.bar != null) { const b = shareBar(r.bar, "current"); b.classList.add("srow-bar"); row.append(b); }
@@ -4567,6 +4572,24 @@ if (document.body.classList.contains("login")) {
     };
     // Problems: what users sent and what crashed (feedback, reports, crashes, crash-free installs (est.); the way to
     // the chat), delivery and speed. The app's errors are in the Errors view.
+  // The services (users.py service_health): how many of them are fine of those configured, green, yellow when one is
+  // degraded, red when one answers nowhere; per hour of the last 24 the share of their triggers (Yos to them, their
+  // timers, web calls: one claim each, the table tells them not apart) handled, on a fixed 0-100 % scale (an hour
+  // without any dimmed). A click opens the Services view. Counts only.
+  const serviceRow = (sh) => {
+    const hours = Array.from({ length: 24 }, (_, i) => sh.services.reduce((a, s) => [a[0] + s.hours[i][0], a[1] + s.hours[i][1]], [0, 0]));
+    const share = hours.map(([ok, miss]) => (ok + miss ? (100 * ok) / (ok + miss) : null));
+    const h0 = Math.floor(Date.now() / 3600000) - 23, nodeState = (s) => s.nodes.map((n) => `${n.node} ${n.state}`).join(" · ");
+    return { ico: "bot", label: "Services", value: `${sh.fine}/${sh.total}`, cls: sh.state === "ok" ? "ok" : sh.state,
+      values: share.map((v) => v ?? 0), recorded: share.map((v) => v != null), fixedMax: 100,
+      go: () => showTable("v-services"), goTitle: "Open the services",
+      tip: (i) => ({ head: clock((h0 + i + 1) * 3600000), rows: [{ color: "var(--ok)", label: "Handled", value: num(hours[i][0]) }, { color: "var(--bad)", label: "Not handled", value: num(hours[i][1]) }] }),
+      title: { cap: 1, head: "Services", rows: [...sh.services.flatMap((s) => [{ section: s.name },
+        { label: "State", value: s.state === "ok" ? "fine" : s.state === "warn" ? "degraded" : "not answering", cls: s.state === "ok" ? "ok" : s.state },
+        { label: "Instances", value: nodeState(s) || "–" }, { label: "Handled, 24 h", value: num(s.answered) },
+        { label: "Not handled, 24 h", value: num(s.unanswered), cls: s.unanswered ? "warn" : "" }])],
+        note: "Fine: an instance up on every node, and none of its triggers (Yos to it, its timers, web calls) left unhandled in the last hour. The bars: the share handled, per hour." } };
+  };
     DETAIL.pr = () => {
       const h = hubNow, kinds = Object.fromEntries(problemKinds(h));
       // Feedback: what users sent, as the overview's rows: feedback and reports per slot, crashes and crash-free (est.).
@@ -4638,6 +4661,7 @@ if (document.body.classList.contains("login")) {
           const [ios, android] = pt?.platforms?.length ? pt.platforms.map(([, hit, n, c]) => [null, hit, n, c]) : [null, null];
           return [row("apple", "Error-free", 2, ios), row("android", "Error-free", 4, android)];
         })(),
+        ...(h.service_health ? [serviceRow(h.service_health)] : []),
       ];
       return [sparkRows(userRows, true)];
     };

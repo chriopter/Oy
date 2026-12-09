@@ -1785,8 +1785,14 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 
 /* The chart cards use their whole height where their row is higher (another card taller): the chart grows, its
    legend and chips stay at the bottom; stacked (a phone) each keeps its own height. */
-.overview-grid > #t-yc .area { flex: 1 1 auto; height: auto !important; min-height: 170px !important; max-height: 460px; }
+.overview-grid > :is(#t-yc, #t-uc) .area { flex: 1 1 auto; height: auto !important; min-height: 170px !important; max-height: 460px; }
 .overview-grid > #t-mesh .mglobe { flex: 1 1 auto; }
 #grp-vr > .dcard { height: 100%; }
 #grp-vr .rchart { height: auto; flex: 1 1 132px; min-height: 132px; max-height: 360px; }
 #grp-vr .rchart * { vector-effect: non-scaling-stroke; }
+
+/* The Accounts card: its numbers purple, as its area and line. */
+#t-uc .gtoday { color: var(--amethyst-soft); }
+/* The Problems card's Services row: green when all are fine, yellow degraded, red when one answers nowhere. */
+#grp-pr .srow .sv.ok { color: var(--ok); } #grp-pr .srow .sv.bad { color: var(--bad); }
+table[data-name=service_health] td.ok { color: var(--ok); } table[data-name=service_health] td.warn { color: var(--warn); } table[data-name=service_health] td.bad { color: var(--bad); }

@@ -418,6 +418,24 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
              ("pull", "operator", 1, "", now - 30 * 60_000, now - 30 * 60_000),
              ("restore-test", "operator", 1, "", now - 2 * DAY, now - 2 * DAY)]
     db.executemany("INSERT INTO ops_report VALUES (?,?,?,?,?,?)", checks)
+    # The svc-host services (Oy's synced tables): live's ping fine, its bot with one node's instance down and a Yo
+    # unanswered; dev's ping fine. Seen "in the future": the instances stay up while the demo runs.
+    db.executescript("""CREATE TABLE service (name TEXT PRIMARY KEY, app TEXT NOT NULL, args TEXT NOT NULL,
+        enabled INTEGER NOT NULL, changed_at INTEGER NOT NULL) WITHOUT ROWID;
+        CREATE TABLE service_instance (service TEXT NOT NULL, node TEXT NOT NULL, device INTEGER, link TEXT,
+        link_until INTEGER, seen_at INTEGER NOT NULL, PRIMARY KEY (service, node)) WITHOUT ROWID;
+        CREATE TABLE service_claim (service TEXT NOT NULL, id TEXT NOT NULL, node TEXT NOT NULL, round INTEGER NOT NULL,
+        lease INTEGER NOT NULL, until INTEGER NOT NULL, done INTEGER NOT NULL, PRIMARY KEY (service, id)) WITHOUT ROWID;""")
+    svcs, svc_nodes = (["ping", "chatbot"], ["hub-1", "hub-14", "hub-15"]) if live else (["ping"], ["hub-1"])  # the node stats' ids
+    db.executemany("INSERT INTO service VALUES (?, 'yo', '[]', 1, ?)", [(s, now - DAY) for s in svcs])
+    for s in svcs:
+        for k, node in enumerate(svc_nodes):
+            down = live and s == "chatbot" and k == 1
+            db.execute("INSERT INTO service_instance VALUES (?, ?, ?, NULL, NULL, ?)", (s, node, k + 1, now - 10 * DAY if down else now + 365 * DAY))
+        for i in range(rng.randrange(40, 120)):
+            at = now - rng.randrange(24 * HOUR)
+            db.execute("INSERT INTO service_claim VALUES (?, ?, ?, 1, 0, ?, ?)", (s, f"c{i}", svc_nodes[i % len(svc_nodes)], at + 30_000,
+                                                                               0 if live and s == "chatbot" and i % 17 == 0 else 1))
     # Reserved names.
     for name, note in RESERVED if live else RESERVED[:4]:
         db.execute("INSERT INTO name_reserved VALUES (?,?,?,?)", (skeleton(name), name, note, now - 25 * DAY))

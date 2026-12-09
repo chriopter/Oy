@@ -51,10 +51,15 @@
     <div class="svcbar" role="group" aria-label="Services" hidden><button type="button" class="chip" id="t-hub" data-card="svc:hub"><span class="dot"></span>Hub</button><button type="button" class="chip" id="t-tunnel" data-card="svc:tunnel"><span class="dot"></span>Tunnel</button><button type="button" class="chip" id="t-bots" data-card="svc:bots" hidden><span class="dot"></span>Bots</button></div>
 <div id="detail" class="overview-grid full">
   <article class="tile group chartw" id="t-yc">
-    <h2 class="gh"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4 18-7z"/></svg><span>Sent &amp; Accounts</span><span class="sa-nums"><span class="gnums"><span class="gtoday big">+<b id="yc-t">–</b> <span id="yc-w">in 24 h</span></span><span class="gsum" title="Yos, total"><b id="yc-n">–</b> total</span></span><span class="gnums acc"><span class="gtoday big">+<b id="uc-t">–</b> <span id="uc-w">in 24 h</span></span><span class="gsum" title="accounts, total"><b id="uc-n">–</b> total</span></span></span></h2>
+    <h2 class="gh"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 10 14M21 3l-7 18-4-7-7-4 18-7z"/></svg><span>Sent</span><span class="gnums"><span class="gtoday big">+<b id="yc-t">–</b> <span id="yc-w">in 24 h</span></span><span class="gsum" title="total"><b id="yc-n">–</b> total</span></span></h2>
     <div class="area" id="yc-area"><svg id="yc-svg" aria-hidden="true"></svg></div>
     <svg class="spark cstrip" id="yc-strip" viewBox="0 0 140 28" preserveAspectRatio="none" aria-hidden="true"></svg>
     <div class="status"><span class="stale" id="stale" hidden>no answer from the server</span><span id="collection-status" role="status">Loading fresh data…</span></div>
+  </article>
+  <article class="tile group chartw" id="t-uc">
+    <h2 class="gh"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg><span>Accounts</span><span class="gnums"><span class="gtoday big">+<b id="uc-t">–</b> <span id="uc-w">in 24 h</span></span><span class="gsum" title="total"><b id="uc-n">–</b> total</span></span></h2>
+    <div class="area" id="uc-area"><svg id="uc-svg" aria-hidden="true"></svg></div>
+    <svg class="spark cstrip" id="uc-strip" viewBox="0 0 140 28" preserveAspectRatio="none" aria-hidden="true"></svg>
   </article>
   <article class="tile group" id="t-mesh" aria-label="Mesh">
     <h2 class="gh"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m11 7-5 9m2 2h8m2-2-5-9"/><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/></svg><span>Mesh</span><b id="mesh-n">–</b></h2>

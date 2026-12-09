@@ -211,6 +211,76 @@ def services(name: str, now: int):
                       "rows": rows, "count": count}}
 
 
+# The services' health (Oy's svc-host, the synced tables service, service_instance, service_claim): per service and
+# node its instance and, over the last 24 hours, its triggers handled and not: a claim each (a Yo to it, a timer, a web
+# call; the table tells them not apart). Counts only: no Yo, no user.
+# An instance is up while the node noted it this recently (it does every 10 s, the hub takes 30 s; the collector
+# runs every 30 s); a claim is handled when done, not when its lease ran out without.
+SERVICE_UP_MS = 90_000
+SERVICE_LEASE_MS = 30_000  # services.rs LEASE_MS: a claim's `until` is its last lease's end
+SERVICE_RECENT_MS = 3_600_000  # a trigger left unhandled within this long makes the service degraded
+
+
+def service_health(db, now: int, nodes=None):
+    """{"services": [{name, app, state, nodes: [{node, state, seen_at}], answered, unanswered, open, last_answer,
+    last_unanswered, hours: [[answered, unanswered] x 24, the running hour last]}], "fine", "total", "state"}; None
+    without services ("answered": handled triggers). A service is "ok" when every node of the mesh has its instance up
+    and none of its triggers went unhandled in the last hour, "warn" when one is not up or one went unhandled, "bad"
+    when no instance is up anywhere (nothing answers)."""
+    if not has_table(db, "service") or not has_table(db, "service_instance"):
+        return None
+    rows = db.execute("SELECT name, app FROM service WHERE enabled = 1 ORDER BY name").fetchall()
+    if not rows:
+        return None
+    seen = {}
+    for service, node, device, linking, at in db.execute(
+            "SELECT service, node, device IS NOT NULL, link IS NOT NULL, seen_at FROM service_instance"):
+        seen.setdefault(service, {})[node] = (device, linking, at)
+    claims = {}
+    if has_table(db, "service_claim"):
+        for service, done, until in db.execute("SELECT service, done, until FROM service_claim"):
+            claims.setdefault(service, []).append((done, until))
+    hour_now = now // 3_600_000
+    members = list(nodes or []) or sorted({n for s in seen.values() for n in s})
+    out = []
+    for name, app in rows:
+        inst = seen.get(name, {})
+        per_node = []
+        for node in members:
+            device, linking, at = inst.get(node, (False, False, None))
+            up = at is not None and now - at <= SERVICE_UP_MS
+            per_node.append({"node": node, "seen_at": at,
+                             "state": "linking" if up and linking and not device else "up" if up else "down"})
+        answered = unanswered = pending = 0
+        last_answer = last_miss = None
+        hours = [[0, 0] for _ in range(24)]
+        for done, until in claims.get(name, []):
+            at = (until or 0) - SERVICE_LEASE_MS
+            if now - at > 24 * 3_600_000:
+                continue
+            if done:
+                answered += 1
+                last_answer = max(last_answer or 0, at)
+            elif (until or 0) < now:
+                unanswered += 1
+                last_miss = max(last_miss or 0, at)
+            else:
+                pending += 1
+                continue
+            slot = 23 - (hour_now - at // 3_600_000)
+            if 0 <= slot < 24:
+                hours[slot][0 if done else 1] += 1
+        up = sum(n["state"] == "up" for n in per_node)
+        recent_miss = last_miss is not None and now - last_miss <= SERVICE_RECENT_MS
+        state = "bad" if not up else "warn" if up < len(per_node) or recent_miss else "ok"
+        out.append({"name": name, "app": app, "state": state, "nodes": per_node, "answered": answered,
+                    "unanswered": unanswered, "open": pending, "last_answer": last_answer,
+                    "last_unanswered": last_miss, "hours": hours})
+    fine = sum(s["state"] == "ok" for s in out)
+    worst = "bad" if any(s["state"] == "bad" for s in out) else "warn" if fine < len(out) else "ok"
+    return {"services": out, "fine": fine, "total": len(out), "state": worst}
+
+
 def bot_contacts(name: str):
     """How many people the environment's bot knows ([environment.services] contacts_file: {"contacts": n})."""
     path = envs.get(name).get("services", {}).get("contacts_file")
@@ -1533,6 +1603,9 @@ def hub(name: str, path: str) -> dict:
                 if has_table(db, "support") else {}, {}),
             "tables": part("tables", lambda: tables(db), []),
             "services": part("services", lambda: services(name, now)),
+            # The svc-host services' health on the mesh (service_health), its nodes those the environment names.
+            "service_health": part("service_health", lambda: service_health(
+                db, now, [n.get("id") for n in envs.get(name).get("nodes", []) if n.get("id")])),
             "total": part("total", lambda: one("SELECT count(*) FROM account")),
             "secured": part("secured", lambda: one("SELECT count(*) FROM account_backup")),
             "devices": part("devices", lambda: one("SELECT count(*) FROM account_device")),
