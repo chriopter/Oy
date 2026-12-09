@@ -3444,7 +3444,8 @@ fn unifiedpush(name: &str) -> api::Push {
 
 /// The pushes to `name`'s endpoint over every hub's log.
 fn pushes(cluster: &MurmCluster, name: &str) -> usize {
-    let endpoint = format!("https://push.example/{name}");
+    // The hubs note a push's URL by its SHA-256 only.
+    let endpoint = hex(&sha2::Sha256::digest(format!("https://push.example/{name}").as_bytes()));
     (0..3)
         .map(|i| fs::read_to_string(cluster.root.join(format!("push-{i}.log"))).unwrap_or_default())
         .map(|log| log.lines().filter(|l| *l == endpoint).count())
