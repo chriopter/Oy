@@ -6,6 +6,7 @@ Lookup: --config, $OY_DEPLOY_CONFIG, ./oy-deploy.toml, ~/.config/oy-deploy/confi
 from __future__ import annotations
 
 import copy
+import ipaddress
 import os
 import re
 import subprocess
@@ -944,12 +945,35 @@ def restart_dropin(n: Node) -> str:
 # admin's Problems show it; then `journalctl -u {n.service}`, fix, `systemctl reset-failed {n.service}`, start.
 StartLimitIntervalSec=900
 StartLimitBurst=10
-
+{TAILNET_UNIT if on_tailnet(n) else ""}
 [Service]
 # Each restart in a row waits longer, up to a minute (systemd 254 on).
 RestartSteps=5
 RestartMaxDelaySec=60
-"""
+{TAILNET_SERVICE if on_tailnet(n) else ""}"""
+
+
+# A node whose mesh address is on the tailnet waits for it at boot: tailscaled reports itself started (Type=notify)
+# seconds before its address is assigned, and a hub started then could not bind its mesh listen address (9 Dec, every
+# reboot: "database: Address not available (os error 99)", an automatic restart 2 s later). `tailscale wait` blocks
+# until the interface has its address; at most 60 s, and a failure (no tailscale) never keeps the hub from starting.
+TAILNET_WAIT = "ExecStartPre=-+/usr/bin/timeout 60 /usr/bin/tailscale wait"
+TAILNET_UNIT = "After=tailscaled.service\nWants=tailscaled.service\n"
+TAILNET_SERVICE = "# The mesh address is the tailnet's: wait for it at boot (tailscaled is up before its address).\n" \
+    + TAILNET_WAIT + "\n"
+TAILNETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+
+
+def on_tailnet(n: Node) -> bool:
+    """Whether the node's mesh listens on a Tailscale address (CGNAT 100.64/10 or Tailscale's IPv6 ULA)."""
+    for addr in (n.mesh_listen, n.mesh):
+        host = (addr or "").rsplit(":", 1)[0].strip("[]")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        return any(ip in net for net in TAILNETS)
+    return False
 
 
 def unit(n: Node, s: Settings | None = None) -> str:

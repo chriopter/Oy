@@ -75,7 +75,7 @@ def test_found_reads_every_key_from_the_legacy_hub_and_starts_nothing(tmp_path, 
     # no seeds (oy migrate takes a first node only), nothing started, no tailnet
     assert "#   seeds = []" in out
     assert "systemctl start" not in out and "systemctl restart" not in out and "YO_MURMUR_JOIN" not in out
-    assert "tailscale" not in out.replace("tailscaled.service", "")
+    assert "tailscale" not in out.replace(steps.OWNED, "").replace("tailscaled.service", "")  # the drop-in check's pattern
     assert "ufw allow proto tcp from 192.0.2.20 to any port 7400" in out
     assert "EnvironmentFile=-/etc/yo/oy.env" in out and "Environment=YO_TRUST_CLOUDFLARE=1" in out
     assert "LoadCredential=fcm.json:/etc/yo/fcm.json" in out and "YO_FCM_SERVICE_ACCOUNT_FILE=%d/fcm.json" in out

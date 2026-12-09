@@ -85,3 +85,27 @@ def test_a_new_node_gets_it_too():
     n = cli.new_node(s, "root@192.0.2.30", "hub-3", "asia")
     titles = [st.title for st in steps.add_plan(s, s.nodes[0], n, "oy")]
     assert titles.index("systemd unit") < titles.index(steps.UNIT_SETTINGS)
+
+
+def test_a_tailnet_node_waits_for_its_address_at_boot_and_its_next_update_keeps_the_drop_in(tmp_path):
+    """9 Dec, each node's reboot: tailscaled was \"started\" 3 s before its address was there, the hub (After= it) could
+    not bind its mesh address (os error 99) and needed an automatic restart. The drop-in waits for the address on a node
+    whose mesh is on the tailnet, never longer than 60 s and never failing the start; a node elsewhere gets no wait.
+    The next update finds the wait in its own drop-in and writes it again (not refused as a hand-written line)."""
+    n = config.Node("hub-4", "nrt", "root@192.0.2.40", mesh="100.70.185.21:7400", mesh_listen="100.70.185.21:7400")
+    drop = config.restart_dropin(n)
+    unit, service = drop.split("\n[Service]\n", 1)
+    assert "\nAfter=tailscaled.service\n" in unit and "\nWants=tailscaled.service\n" in unit
+    assert "\nExecStartPre=-+/usr/bin/timeout 60 /usr/bin/tailscale wait\n" in service
+    assert config.on_tailnet(config.Node("x", "z", "root@h", mesh="[fd7a:115c:a1e0::1a28:b916]:7400"))
+    for elsewhere in ("198.51.100.2:7400", "hub-1:7400", ""):
+        m = config.Node("hub-9", "eu", "root@192.0.2.9", mesh=elsewhere, mesh_listen=elsewhere)
+        assert "tailscale" not in config.restart_dropin(m), elsewhere
+    d = tmp_path / "systemd" / "oy.service.d"
+    d.mkdir(parents=True)
+    assert run_step(tmp_path, n).returncode == 0
+    assert (d / config.RESTART_DROPIN).read_text() == drop
+    again = run_step(tmp_path, n)
+    assert again.returncode == 0 and (d / config.RESTART_DROPIN).read_text() == drop, again.stderr
+    (d / config.RESTART_DROPIN).write_text(drop + "ExecStartPre=/bin/true\n")
+    assert run_step(tmp_path, n).returncode == 1, "another ExecStartPre= is still a hand-written line: refused"

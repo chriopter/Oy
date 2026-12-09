@@ -100,7 +100,9 @@ UNIT_SETTINGS = "unit settings oy-deploy owns (its drop-in)"
 # A line systemd reads as one of the owned settings, a comment (# or ;), a section header or blank: anything else in a
 # drop-in of that name is refused (unit_settings).
 OWNED = (r"^[[:space:]]*($|[#;]|\[(Unit|Service)\][[:space:]]*$"
-         r"|(StartLimitIntervalSec|StartLimitBurst|RestartSteps|RestartMaxDelaySec)[[:space:]]*=)")
+         r"|(StartLimitIntervalSec|StartLimitBurst|RestartSteps|RestartMaxDelaySec)[[:space:]]*="
+         r"|(After|Wants)=tailscaled\.service[[:space:]]*$"
+         r"|ExecStartPre=-\+/usr/bin/timeout 60 /usr/bin/tailscale wait[[:space:]]*$)")
 
 
 def unit_settings(n: Node, new: str = "") -> Step:
