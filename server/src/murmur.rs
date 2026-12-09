@@ -210,6 +210,8 @@ pub(crate) struct Store {
     read_point: std::sync::Mutex<Option<std::time::Instant>>,
     /// When this node last noted that a device fetches here (`note_inbox`).
     pub(crate) inbox_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
+    /// Devices whose fetch this node noted lately (`Db::note_fetched`), not again before the mesh has it.
+    pub(crate) fetch_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
     pub(crate) node_tag: u64,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -383,6 +385,7 @@ impl Store {
                 barrier_failure: std::sync::Mutex::new(None),
                 read_point: std::sync::Mutex::new(None),
                 inbox_noted: Default::default(),
+                fetch_noted: Default::default(),
                 runtime: Some(rt),
             }),
             Err(error) => {

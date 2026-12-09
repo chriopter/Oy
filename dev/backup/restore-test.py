@@ -39,6 +39,7 @@ CORE_TABLES = ("account", "account_name", "grp", "account_device")
 # Keep in step with server/src/backup.rs NOT_RESTORED.
 NOT_RESTORED = frozenset({
     "attest_challenge", "device_link", "account_admit", "account_cleanup", "node_app", "node_feature", "node_relay",
+    "node_dormant", "device_fetched", "device_push_gone", "device_dormant",
     "account_ip_day", "name_short_day", "stat_mesh", "stat_mesh_day", "stat_mesh_minute", "stat_hist",
     "stat_hist_day", "mesh_diag_backfill", "ops_report", "service_instance", "service_claim", "service_guard",
 })

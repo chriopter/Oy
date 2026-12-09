@@ -319,7 +319,11 @@ impl Hub {
         let Some(device) = self.db.device(&device_id)? else {
             // A replaced device learns that it was replaced.
             return Err(if self.db.is_gone(&device_id)? {
-                refuse(StatusCode::GONE)
+                // Removed as dormant (db/dormant.rs): it says so, for the app to say "link again".
+                match self.db.gone_reason(&device_id)? {
+                    Some(reason) => crate::error::Refusal(StatusCode::GONE, reason.into_bytes()),
+                    None => refuse(StatusCode::GONE),
+                }
             } else if self.db.murm.as_ref().is_some_and(|store| store.replication_lagging()) {
                 refuse(StatusCode::SERVICE_UNAVAILABLE)
             } else if let Some(store) = self.db.murm.as_ref().filter(|_| {

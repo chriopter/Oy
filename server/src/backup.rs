@@ -190,9 +190,10 @@ pub(crate) const SYNCED: [&str; 15] = [
 ];
 const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
 /// Oy's own synced tables, restored where present in the snapshot (foreign-key-safe order after `SYNCED`).
-pub(crate) const EXTRA_SYNCED: [&str; 18] = [
+pub(crate) const EXTRA_SYNCED: [&str; 19] = [
     "account_slot_gone",
     "account_storage_page",
+    "device_gone_reason",
     "grp_change",
     "account_vault",
     "account_mailbox",
@@ -212,7 +213,7 @@ pub(crate) const EXTRA_SYNCED: [&str; 18] = [
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 19] = [
+const NOT_RESTORED: [(&str, &str); 23] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
@@ -220,6 +221,10 @@ const NOT_RESTORED: [(&str, &str); 19] = [
     ("node_app", "each node writes its own at start"),
     ("node_feature", "each node writes its own at start and every hour, by its member id"),
     ("node_relay", "each node writes its own once its relay host answers, and every hour, by its member id"),
+    ("node_dormant", "each node writes its own at start and every hour, by its member id"),
+    ("device_fetched", "fetches of the old mesh: the new one counts from its own start (an idle week from then)"),
+    ("device_dormant", "the old mesh's sweep: the new one's counts from its own start"),
+    ("device_push_gone", "the old mesh's push answers: a deleted app's next push says so again"),
     ("account_ip_day", "a day's counts per address bucket"),
     ("name_short_day", "a day's short names per attested device"),
     ("stat_mesh", "per node of the old mesh"),

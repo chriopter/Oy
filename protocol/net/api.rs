@@ -94,6 +94,8 @@ pub struct LinkBundle {
 /// `GET`, signed: this account's devices (`OwnDevices`, multi-device). `DELETE {DEVICES}/{number}`, signed: removes
 /// one of them; its own requests answer `410` from then on (`404`: no such number, `400`: the signing device itself).
 pub const DEVICES: &str = "/v1/devices";
+/// `DELETE`, signed: the signing device leaves its account (a sign-out); `409`: it stays (the account's only device).
+pub const DEVICE_SELF: &str = "/v1/devices/self";
 /// `GET`, signed: a sender certificate for the signing device (spec 4.1), libsignal's `SenderCertificate`.
 pub const CERTIFICATE: &str = "/v1/certificate";
 /// The public key of the hub's sender-certificate trust root, 32 bytes (spec 4.1): for tools; apps pin their own copy.

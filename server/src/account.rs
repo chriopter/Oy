@@ -430,7 +430,15 @@ pub(crate) async fn post_lookup(
     }
     let found = hub
         .db
-        .lookup(device.app.name(), request.handle.kind, &hub.stored_handle(&request.handle), take, &request.except)
+        .lookup_for(
+            device.app.name(),
+            request.handle.kind,
+            &hub.stored_handle(&request.handle),
+            take,
+            &request.except,
+            // Its own account's devices see all of them; anyone else not the dormant ones (db/dormant.rs).
+            Some(&device.user_id),
+        )
         .await?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
     let result = api::LookupResult {
@@ -514,6 +522,7 @@ pub(crate) async fn get_devices(State(hub): Hubs, Auth(device, _): Auth) -> Res<
 pub(crate) async fn delete_device(
     State(hub): Hubs,
     axum::extract::Path(number): axum::extract::Path<u8>,
+    uri: Uri,
     Auth(device, _): Auth,
 ) -> Res<StatusCode> {
     // With a vault (spec 2.6) a device goes only with a new vault key: `PUT /v1/vault` with `remove`. In the dry
@@ -521,10 +530,26 @@ pub(crate) async fn delete_device(
     if device.app.config.vault && device.app.config.vault_enforce && hub.db.has_vault(&device.user_id)? {
         return Err(Refusal(StatusCode::CONFLICT, b"vault".to_vec()));
     }
-    match hub.db.remove_own_device(&device.device_id, number, now_ms()).await?.done()? {
+    let key: Option<Key> = match uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("key="))) {
+        Some(key) => Some(oyip::unb64(key).ok().and_then(|k| k.try_into().ok()).ok_or_else(bad)?),
+        None => None,
+    };
+    match hub.db.remove_own_device(&device.device_id, number, key.as_ref(), now_ms()).await?.done()? {
         Some(true) => Ok(StatusCode::NO_CONTENT),
         Some(false) => Err(bad()),
         None => Err(refuse(StatusCode::NOT_FOUND)),
+    }
+}
+
+/// `DELETE /v1/devices/self` (a sign-out): the signing device leaves its account; `409 last` its only device, which
+/// stays, `409 vault` as `delete_device`.
+pub(crate) async fn delete_own_device(State(hub): Hubs, Auth(device, _): Auth) -> Res<StatusCode> {
+    if device.app.config.vault && device.app.config.vault_enforce && hub.db.has_vault(&device.user_id)? {
+        return Err(Refusal(StatusCode::CONFLICT, b"vault".to_vec()));
+    }
+    match hub.db.leave(&device.device_id, now_ms()).await?.done()? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(Refusal(StatusCode::CONFLICT, b"last".to_vec())),
     }
 }
 

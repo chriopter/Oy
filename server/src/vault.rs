@@ -156,7 +156,7 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
     }
     // The vault key is new and the device no longer in the roster: now it goes at the hub too.
     if let Some(number) = write.remove {
-        hub.db.remove_own_device(&device.device_id, number, now_ms()).await?.done()?;
+        hub.db.remove_own_device(&device.device_id, number, None, now_ms()).await?.done()?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

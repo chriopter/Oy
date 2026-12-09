@@ -422,7 +422,12 @@ impl Hub {
         let outcome = app.pusher.wake(wake.push_platform, &wake.push_token, urgent).await;
         match outcome {
             push::Outcome::TokenInvalid | push::Outcome::TokenRejected(_) => {
-                if let Err(error) = self.db.clear_push(&wake.device_id, &wake.push_token).await {
+                // The service says the app was deleted (410 Unregistered, UNREGISTERED, UnifiedPush 404/410): beside a
+                // device in use this one is dormant at once (db/dormant.rs); a malformed token only goes.
+                let deleted = matches!(&outcome, push::Outcome::TokenRejected(f) if push::app_deleted(f));
+                if let Err(error) =
+                    self.db.clear_push(&wake.device_id, &wake.push_token, deleted, crate::now_ms()).await
+                {
                     eprintln!("oy: clear push: {error}");
                 }
                 // Counted, and each service and reason in the diagnostics as expected (a count, not an open
@@ -621,7 +626,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
     // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
     // one answer, as before release-4), this node's part, and the prekeys left.
-    let (fetching, id, first, mut prekeys_left, moved_here) = hub
+    let (fetching, id, first, mut prekeys_left, moved_here, waking) = hub
         .blocking(move |hub| -> Res<_> {
             let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
@@ -629,10 +634,16 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             // fetch node another, or this one only just noted and no ask of the others since).
             let (here, noted) = hub.db.inbox_since(&id)?;
             let moved_here = !here || noted.is_some_and(|at| !hub.caught_up(&id, at));
+            let waking = hub.db.waking(&id, crate::now_ms())?;
             let items = hub.db.fetch_here(&id, MAX_INBOX_FETCH)?;
-            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, moved_here))
+            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, moved_here, waking))
         })
         .await??;
+    // A device that may be dormant (db/dormant.rs) is awake in the mesh before it is answered: no Yo sent after this
+    // fetch misses it, and it is not removed.
+    if waking {
+        hub.db.wake(&id, crate::now_ms()).await?;
+    }
     // A removed or stopping node answers "later", never from a copy that no longer follows.
     if hub.halted() || hub.db.murm.as_ref().is_some_and(|store| store.handle.leaving()) {
         return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));

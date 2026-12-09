@@ -3,6 +3,7 @@
 mod challenge;
 pub(crate) use challenge::Challenge;
 mod cleanup;
+pub(crate) mod dormant;
 mod inbox;
 pub(crate) use inbox::MESSAGE_SCHEMA;
 mod leader;
@@ -40,6 +41,10 @@ const HOUR_MS: u64 = 3600 * 1000;
 /// (spec 4.5, rolling updates). 2: its services answer a message that came in at its node first and claim it after
 /// (local first, `services::Tables::claim`), and it keeps the storage's pages (`account_storage_page`, spec 4.3).
 pub const LEVEL: i64 = 2;
+/// A standalone hub's own row of `node_dormant` (its node and member).
+const STANDALONE: &str = "standalone";
+/// A device's fetch noted again from this node at most this often while the mesh has not taken the last one yet.
+const FETCH_NOTED_AT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A time as the hub keeps when a device or an install was last heard from (spec 1): the start of its hour (UTC),
 /// fine enough for the hourly levels' 24- and 48-hour windows (`phones-24h`, `build:`), no finer.
@@ -285,14 +290,24 @@ enum Targets {
     Skip(Delivered),
 }
 
-fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Targets> {
+fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Dormancy) -> rusqlite::Result<Targets> {
     let Incoming { user, devices_hash, from, copies } = item;
-    let Some(current) = roster(tx, user)? else {
+    let Some(account_key) = row(tx, "SELECT account_key FROM account WHERE id = ?1", [user], |row| array(row.get(0)?))?
+    else {
         return Ok(Targets::Skip(Delivered::Unknown));
     };
-    if current.devices.is_empty() {
+    let states = dormant::devices(tx, user)?;
+    if states.is_empty() {
         return Ok(Targets::Skip(Delivered::Unknown));
     }
+    // Its dormant devices (db/dormant.rs) get no copy; a sender may still name them (it read the devices before, or
+    // it is a device of the same account: those see them all).
+    let (active, _) = dormancy.split(&states);
+    let awake: Vec<u8> = active.iter().map(|d| d.number).collect();
+    let as_listed = |devices: &[&dormant::DeviceState]| -> Vec<api::Device> {
+        devices.iter().map(|d| api::Device { key: d.key, id: d.number }).collect()
+    };
+    let all: Vec<&dormant::DeviceState> = states.iter().collect();
     let mut devices: Vec<(u8, Wake)> = tx
         .prepare_cached(
             "SELECT d.id, d.number, d.push_platform, d.push_token, d.app, coalesce(a.app, 'yo'), coalesce(a.bot, 0)
@@ -314,26 +329,42 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>) -> rusqlite::Result<Ta
         .collect::<Result<_, _>>()?;
     let sender = from.and_then(|from| devices.iter().find(|(_, d)| d.device_id == from).map(|(n, _)| *n));
     devices.retain(|(number, _)| Some(*number) != sender);
-    let addressed: Vec<_> = current.devices.iter().filter(|d| Some(d.id) != sender).map(|d| d.key).collect();
-    // The sender knows the roster as it is (the hash); it may write to some of its devices only (a
-    // decryption error's answer, a message sent again to one device, a sync to devices it trusts).
+    let addressed = |list: &[&dormant::DeviceState]| -> Vec<Key> {
+        list.iter().filter(|d| Some(d.number) != sender).map(|d| d.key).collect()
+    };
+    let (seen, every) = (addressed(&active), addressed(&all));
+    let matches = |keys: &[Key]| !keys.is_empty() && oyip::net::devices::hash(&account_key, keys) == *devices_hash;
+    // The sender knows the roster as it is (the hash): as senders see it, or with its dormant devices (a device of the
+    // same account, an app that read it before); it may write to some of its devices only (a decryption error's
+    // answer, a message sent again to one device, a sync to devices it trusts).
     let listed: Vec<u8> = match copies {
         Copies::Each(each) => each.iter().map(|(n, _)| *n).collect(),
         Copies::Legacy(_) => devices.iter().map(|(n, _)| *n).collect(),
     };
-    if addressed.is_empty()
-        || oyip::net::devices::hash(&current.account_key, &addressed) != *devices_hash
+    if !(matches(&seen) || matches(&every))
         || listed.is_empty()
         || !listed.iter().all(|n| devices.iter().any(|(d, _)| d == n))
     {
+        // Its own account's device is told every device, a contact the devices as senders see them.
+        let current = Roster { account_key, devices: as_listed(if sender.is_some() { &all } else { &active }) };
         return Ok(Targets::Skip(Delivered::Mismatch(current)));
     }
-    devices.retain(|(number, _)| listed.contains(number));
+    devices.retain(|(number, _)| listed.contains(number) && awake.contains(number));
+    if devices.is_empty() {
+        // Copies for dormant devices only: dropped, the delivery done (nothing waits for them).
+        return Ok(Targets::Skip(Delivered::Stored(Vec::new())));
+    }
     Ok(Targets::Devices(devices))
 }
 
-fn deliver_local(tx: &Connection, item: &Incoming<'_>, now: u64, most: u32) -> rusqlite::Result<Delivered> {
-    let devices = match delivery_targets(tx, item)? {
+fn deliver_local(
+    tx: &Connection,
+    item: &Incoming<'_>,
+    now: u64,
+    most: u32,
+    dormancy: &dormant::Dormancy,
+) -> rusqlite::Result<Delivered> {
+    let devices = match delivery_targets(tx, item, dormancy)? {
         Targets::Skip(outcome) => return Ok(outcome),
         Targets::Devices(devices) => devices,
     };
@@ -372,18 +403,27 @@ fn deliver_local(tx: &Connection, item: &Incoming<'_>, now: u64, most: u32) -> r
     Ok(Delivered::Stored(devices))
 }
 
-fn roster(tx: &Connection, user: &UserId) -> rusqlite::Result<Option<Roster>> {
+fn roster(tx: &Connection, user: &UserId, view: Option<&dormant::Dormancy>) -> rusqlite::Result<Option<Roster>> {
     let Some(account_key) = row(tx, "SELECT account_key FROM account WHERE id = ?1", [user], |row| array(row.get(0)?))?
     else {
         return Ok(None);
     };
-    Ok(Some(Roster { account_key, devices: roster_devices(tx, user)? }))
+    Ok(Some(Roster { account_key, devices: roster_devices(tx, user, view)? }))
 }
 
-fn roster_devices(tx: &Connection, user: &UserId) -> rusqlite::Result<Vec<api::Device>> {
-    tx.prepare_cached("SELECT device_key, number FROM account_device WHERE user_id = ?1 ORDER BY device_key")?
-        .query_map([user], |row| Ok(api::Device { key: array(row.get(0)?)?, id: row.get(1)? }))?
-        .collect()
+/// An account's devices, by device key: as senders see them with `view` (its dormant ones left out, db/dormant.rs),
+/// all of them without (its own devices see them all).
+fn roster_devices(
+    tx: &Connection,
+    user: &UserId,
+    view: Option<&dormant::Dormancy>,
+) -> rusqlite::Result<Vec<api::Device>> {
+    let devices = dormant::devices(tx, user)?;
+    let listed: Vec<&dormant::DeviceState> = match view {
+        Some(dormancy) => dormancy.split(&devices).0,
+        None => devices.iter().collect(),
+    };
+    Ok(listed.into_iter().map(|d| api::Device { key: d.key, id: d.number }).collect())
 }
 
 /// Stores an upload of prekeys, up to `most` one-time ones of each kind, none with an id used before: never twice.
@@ -1256,15 +1296,18 @@ impl Db {
     }
 
     /// Removes another device of the signing device's account (`DELETE /v1/devices/{n}`): `None` none of that
-    /// number, `Some(false)` the signing device itself.
+    /// number, `Some(false)` the signing device itself. With
+    /// `key` only the device that has that key: a number is given again to another.
     pub async fn remove_own_device(
         &self,
         device: &DeviceId,
         number: u8,
+        key: Option<&Key>,
         now: u64,
     ) -> rusqlite::Result<Write<Option<bool>>> {
         if let Some(murm) = &self.murm {
-            let target="FROM account_device WHERE user_id=(SELECT user_id FROM account_device WHERE id=?1) AND number=?2 AND id!=?1";
+            let target="FROM account_device WHERE user_id=(SELECT user_id FROM account_device WHERE id=?1) AND number=?2 AND id!=?1 AND (?3 IS NULL OR device_key=?3)";
+            let key = key.map(|k| k.to_vec());
             // The retired device's envelopes are owed (`cleanup`): noted in the same batch, so also if this write's
             // outcome stays unknown and it is committed later.
             // The number stays unused for `SLOT_KEPT_MS` (`account_slot_gone`): this removal sent again after a
@@ -1277,15 +1320,15 @@ impl Db {
                     params![device, number, now.saturating_sub(SLOT_KEPT_MS)],
                 )?,
                 statement(
-                    &format!("INSERT INTO account_device_gone SELECT id,?3 {target}"),
-                    params![device, number, now],
+                    &format!("INSERT INTO account_device_gone SELECT id,?4 {target}"),
+                    params![device, number, key, now],
                 )?,
-                cleanup::note("device", target, params![device, number, now])?,
+                cleanup::note("device", target, params![device, number, key, now])?,
                 statement(
-                    &format!("INSERT OR REPLACE INTO account_slot_gone SELECT user_id,number,?3 {target}"),
-                    params![device, number, now],
+                    &format!("INSERT OR REPLACE INTO account_slot_gone SELECT user_id,number,?4 {target}"),
+                    params![device, number, key, now],
                 )?,
-                statement(&format!("DELETE {target} RETURNING id"), params![device, number])?,
+                statement(&format!("DELETE {target} RETURNING id"), params![device, number, key])?,
             ];
             let r = murm.batch(batch).await?;
             self.settle(&cleanup::noted(&r[3].rows)?).await;
@@ -1303,7 +1346,59 @@ impl Db {
             if own == number {
                 return Ok(Write::Done(Some(false)));
             }
+            if let Some(key) = key {
+                let held: Option<Vec<u8>> = row(
+                    tx,
+                    "SELECT device_key FROM account_device WHERE user_id = ?1 AND number = ?2",
+                    params![user, number],
+                    |r| r.get(0),
+                )?;
+                if held.as_deref() != Some(&key[..]) {
+                    return Ok(Write::Done(None));
+                }
+            }
             Ok(Write::Done(retire_device(tx, &user, number, now)?.then_some(true)))
+        })
+    }
+
+    /// The signing device leaves its account (`DELETE /v1/devices/self`, a sign-out): gone with its keys and
+    /// envelopes, its number unused for a while. `false`: it is the account's only device, which stays (an account
+    /// without a device is nobody to write to).
+    pub async fn leave(&self, device: &DeviceId, now: u64) -> rusqlite::Result<Write<bool>> {
+        if let Some(murm) = &self.murm {
+            let target = "FROM account_device WHERE id=?1 AND EXISTS
+                (SELECT 1 FROM account_device o WHERE o.user_id=account_device.user_id AND o.id!=?1)";
+            let batch = vec![
+                statement("SELECT 1 FROM account_device WHERE id=?", params![device])?,
+                statement(
+                    &format!("INSERT OR REPLACE INTO account_device_gone SELECT id,?2 {target}"),
+                    params![device, now],
+                )?,
+                cleanup::note("device", target, params![device, now])?,
+                statement(
+                    &format!("INSERT OR REPLACE INTO account_slot_gone SELECT user_id,number,?2 {target}"),
+                    params![device, now],
+                )?,
+                statement(&format!("DELETE {target} RETURNING id"), params![device])?,
+            ];
+            let r = murm.batch(batch).await?;
+            self.settle(&cleanup::noted(&r[2].rows)?).await;
+            return Ok(match r[0].rows.is_empty() {
+                true => Write::Refused(Conflict::DeviceGone),
+                false => Write::Done(!r[4].rows.is_empty()),
+            });
+        }
+        self.as_device(device, |tx, user| {
+            let others: i64 = tx.query_row(
+                "SELECT count(*) FROM account_device WHERE user_id = ?1 AND id != ?2",
+                params![user, device],
+                |r| r.get(0),
+            )?;
+            if others == 0 {
+                return Ok(Write::Done(false));
+            }
+            let own: u8 = tx.query_row("SELECT number FROM account_device WHERE id = ?1", [device], |r| r.get(0))?;
+            Ok(Write::Done(retire_device(tx, &user, own, now)?))
         })
     }
 
@@ -1709,7 +1804,8 @@ impl Db {
     }
 
     /// A user of `app` by a handle as stored: id, account key, devices and, if `take`, a bundle per device (spec
-    /// 3.1). Another app's account is not found: apps never see each other's.
+    /// 3.1). Another app's account is not found: apps never see each other's. Its devices as senders see them
+    /// (`lookup_for`).
     pub async fn lookup(
         &self,
         app: &str,
@@ -1718,6 +1814,30 @@ impl Db {
         take: bool,
         except: &[Key],
     ) -> rusqlite::Result<Option<Found>> {
+        self.lookup_for(app, kind, value, take, except, None).await
+    }
+
+    /// `lookup` asked by a device of `asker`: an account's own devices see all its devices, anyone else them as
+    /// senders see them, its dormant ones left out (db/dormant.rs), with no bundle of theirs taken.
+    pub async fn lookup_for(
+        &self,
+        app: &str,
+        kind: u8,
+        value: &[u8],
+        take: bool,
+        except: &[Key],
+        asker: Option<&UserId>,
+    ) -> rusqlite::Result<Option<Found>> {
+        let now = crate::now_ms();
+        // The dormant devices' keys, left out for someone else (none for the account itself).
+        let dormant_keys = |conn: &Connection, user: &UserId| -> rusqlite::Result<Vec<Key>> {
+            if asker == Some(user) {
+                return Ok(Vec::new());
+            }
+            let dormancy = self.dormancy(conn, now)?;
+            let devices = dormant::devices(conn, user)?;
+            Ok(dormancy.split(&devices).1.into_iter().map(|(d, _)| d.key).collect())
+        };
         if let Some(murm) = &self.murm {
             // Account metadata is read at the hub's read point, at most READ_POINT_AGE old, as a send reads its
             // recipient (no round trip to the leader; a bundle request's claims go to the leader anyway). A copy
@@ -1757,9 +1877,10 @@ impl Db {
                 };
                 Ok(match found {
                     Some((user, (account_key, bot))) => {
-                        let devices = if take { Vec::new() } else { roster_devices(&conn, &user)? };
+                        let devices = if take { Vec::new() } else { roster_devices(&conn, &user, None)? };
                         let username = username_of(&conn, &user)?;
-                        Some((user, account_key, devices, username, bot))
+                        let dormant = dormant_keys(&conn, &user)?;
+                        Some((user, account_key, devices, username, bot, dormant))
                     }
                     None => None,
                 })
@@ -1769,9 +1890,11 @@ impl Db {
                 murm.fresh().await?;
                 found = read()?;
             }
-            let Some((user, account_key, roster_devices, username, bot)) = found else { return Ok(None) };
-            let (roster_devices, bundles) = if take {
-                let Some(found) = murm.lookup_bundles(&user, except).await? else {
+            let Some((user, account_key, roster_devices, username, bot, dormant)) = found else { return Ok(None) };
+            let (mut roster_devices, bundles) = if take {
+                // No bundle of a dormant device taken: its one-time prekeys stay for when it wakes.
+                let except: Vec<Key> = except.iter().chain(&dormant).copied().collect();
+                let Some(found) = murm.lookup_bundles(&user, &except).await? else {
                     return Ok(None);
                 };
                 found
@@ -1780,6 +1903,7 @@ impl Db {
             } else {
                 (roster_devices, Vec::new())
             };
+            roster_devices.retain(|d| !dormant.contains(&d.key));
             return Ok(Some(Found { user_id: user, account_key, devices: roster_devices, bundles, username, bot }));
         }
         self.write(|tx| {
@@ -1797,7 +1921,11 @@ impl Db {
                 )?,
             };
             let Some(user) = user else { return Ok(None) };
-            let Some(Roster { account_key, devices: roster_devices }) = roster(tx, &user)? else { return Ok(None) };
+            let dormant = dormant_keys(tx, &user)?;
+            let Some(Roster { account_key, devices: mut roster_devices }) = roster(tx, &user, None)? else {
+                return Ok(None);
+            };
+            roster_devices.retain(|d| !dormant.contains(&d.key));
             if roster_devices.is_empty() {
                 return Ok(None);
             }
@@ -1809,7 +1937,8 @@ impl Db {
                     )?
                     .query_map([&user], |row| Ok((row.get(0)?, array(row.get(1)?)?, row.get(2)?)))?
                     .collect::<Result<_, _>>()?;
-                for (device, device_key, registration_id) in devices.iter().filter(|(_, key, _)| !except.contains(key))
+                for (device, device_key, registration_id) in
+                    devices.iter().filter(|(_, key, _)| !except.contains(key) && !dormant.contains(key))
                 {
                     let (Some(signed), Some(last_resort)) =
                         (prekey(tx, device, SIGNED, false)?, prekey(tx, device, LAST_RESORT, false)?)
@@ -2827,6 +2956,8 @@ impl Db {
         if let Some(m) = &self.murm {
             let batch = vec![
                 statement("UPDATE account_device SET push_platform=?2,push_token=?3 WHERE id=?1",params![device,platform,token])?,
+                // A new token: its app is there (db/dormant.rs).
+                statement("DELETE FROM device_push_gone WHERE device_id=?1 AND length(?2)>0",params![device,token])?,
                 statement("UPDATE account_device SET push_platform=0,push_token=x'' WHERE push_platform=?2 AND push_token=?3 AND length(?3)>0 AND id!=?1 AND EXISTS(SELECT 1 FROM account_device WHERE id=?1)
                     AND user_id IN (SELECT id FROM account WHERE app=(SELECT a.app FROM account a JOIN account_device d ON d.user_id=a.id WHERE d.id=?1))",params![device,platform,token])?,
             ];
@@ -2841,21 +2972,158 @@ impl Db {
             if !changed {
                 return Ok(Write::Refused(Conflict::DeviceGone));
             }
+            if !token.is_empty() {
+                tx.execute("DELETE FROM device_push_gone WHERE device_id = ?1", [device])?;
+            }
             release_push_token(tx, device, platform, token)?;
             Ok(Write::Done(()))
         })
     }
 
-    /// Clears a push token the push service refused, unless the device set another meanwhile.
-    pub async fn clear_push(&self, device: &DeviceId, token: &[u8]) -> rusqlite::Result<()> {
+    /// Clears a push token the push service refused, unless the device set another meanwhile. `deleted`: the service
+    /// says the app was deleted (`device_push_gone`, db/dormant.rs: dormant at once beside a device in use).
+    pub async fn clear_push(&self, device: &DeviceId, token: &[u8], deleted: bool, now: u64) -> rusqlite::Result<()> {
         const SQL: &str =
             "UPDATE account_device SET push_platform = 0, push_token = x'' WHERE id = ?1 AND push_token = ?2";
+        const GONE: &str = "INSERT OR IGNORE INTO device_push_gone(device_id, at)
+            SELECT id, ?2 FROM account_device WHERE id = ?1 AND push_platform = 0 AND length(push_token) = 0";
         if let Some(murm) = &self.murm {
-            let stmt = statement(SQL, params![device, token])?;
-            murm.execute(stmt).await?;
+            let mut batch = vec![statement(SQL, params![device, token])?];
+            if deleted {
+                batch.push(statement(GONE, params![device, now as i64])?);
+            }
+            murm.batch(batch).await?;
             return Ok(());
         }
-        self.run(SQL, params![device, token])
+        self.run(SQL, params![device, token])?;
+        if deleted {
+            self.run(GONE, params![device, now as i64])?;
+        }
+        Ok(())
+    }
+
+    /// Removes the devices dormant long enough beside one in use (db/dormant.rs), as their account would: gone
+    /// (`account_device_gone`, 410 `inactive`), their keys, prekeys, push token and envelopes. At the mesh's leader
+    /// (one decision for all), hourly. How many went.
+    pub async fn remove_dormant(&self, now: u64) -> rusqlite::Result<usize> {
+        if let Some(murm) = &self.murm {
+            if murm.handle.leader() != Some(murm.handle.id()) {
+                return Ok(0);
+            }
+        }
+        // What the sweep changes: dormant from now, no longer dormant, found due, and due long enough.
+        let (mut begun, mut woken, mut due, mut removing) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let dormancy = {
+            let conn = self.conn();
+            let dormancy = self.dormancy(&conn, now)?;
+            let mut noted: std::collections::HashMap<DeviceId, (u64, Option<u64>)> = conn
+                .prepare("SELECT device_id, since, due_at FROM device_dormant")?
+                .query_map([], |r| {
+                    Ok((array(r.get(0)?)?, (r.get::<_, i64>(1)? as u64, r.get::<_, Option<i64>>(2)?.map(|v| v as u64))))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            // Nobody is dormant while a member does not decide it: what was noted starts anew.
+            let all = if dormancy.since.is_some() { dormant::all_devices(&conn)? } else { Vec::new() };
+            for account in all.chunk_by(|a, b| a.0 == b.0) {
+                let devices: Vec<dormant::DeviceState> = account.iter().map(|(_, d)| d.clone()).collect();
+                for (d, _) in dormancy.split(&devices).1 {
+                    match noted.remove(&d.id) {
+                        None => begun.push(d.id),
+                        Some((since, _)) if now < since.saturating_add(dormancy.removed_after(d)) => {}
+                        Some((_, None)) => due.push(d.id),
+                        Some((_, Some(at))) if now < at.saturating_add(dormant::DUE_HOURS * dormancy.hour) => {}
+                        Some(_) => removing.push((account[0].0, d.id, d.number, d.last_fetch.unwrap_or(0))),
+                    }
+                }
+            }
+            woken.extend(noted.into_keys());
+            dormancy
+        };
+        const BEGUN: &str =
+            "INSERT OR IGNORE INTO device_dormant(device_id, since) SELECT id, ?2 FROM account_device WHERE id = ?1";
+        const WOKEN: &str = "DELETE FROM device_dormant WHERE device_id = ?1";
+        const DUE: &str = "UPDATE device_dormant SET due_at = ?2 WHERE device_id = ?1";
+        // Not one that fetched since this was decided (it woke), nor without another device in use beside it.
+        let target = |last: u64| {
+            format!(
+                "FROM account_device WHERE id=?1 AND NOT EXISTS
+                 (SELECT 1 FROM device_fetched WHERE device_id=?1 AND last_at>{last}) AND EXISTS
+                 (SELECT 1 FROM account_device o JOIN device_fetched f ON f.device_id=o.id
+                  WHERE o.user_id=account_device.user_id AND o.id!=?1 AND f.last_at>{})",
+                now.saturating_sub(dormant::IDLE_HOURS * dormancy.hour)
+            )
+        };
+        if let Some(murm) = &self.murm {
+            let mut notes = Vec::new();
+            for id in &begun {
+                notes.push(statement(BEGUN, params![id, now])?);
+            }
+            for id in &woken {
+                notes.push(statement(WOKEN, params![id])?);
+            }
+            for id in &due {
+                notes.push(statement(DUE, params![id, now])?);
+            }
+            for chunk in notes.chunks(100) {
+                murm.batch(chunk.to_vec()).await?;
+            }
+            let mut removed = 0;
+            for (_, id, _, last) in &removing {
+                let target = target(*last);
+                let batch = vec![
+                    statement(
+                        &format!(
+                            "INSERT OR REPLACE INTO device_gone_reason SELECT id,'{}',?2 {target}",
+                            dormant::GONE_INACTIVE
+                        ),
+                        params![id, now],
+                    )?,
+                    statement(
+                        &format!("INSERT OR REPLACE INTO account_device_gone SELECT id,?2 {target}"),
+                        params![id, now],
+                    )?,
+                    cleanup::note("device", &target, params![id, now])?,
+                    statement(
+                        &format!("INSERT OR REPLACE INTO account_slot_gone SELECT user_id,number,?2 {target}"),
+                        params![id, now],
+                    )?,
+                    statement(&format!("DELETE {target} RETURNING id"), params![id])?,
+                ];
+                let r = murm.batch(batch).await?;
+                self.settle(&cleanup::noted(&r[2].rows)?).await;
+                removed += r[4].rows.len();
+            }
+            return Ok(removed);
+        }
+        self.write(|tx| {
+            for id in &begun {
+                tx.execute(BEGUN, params![id, now])?;
+            }
+            for id in &woken {
+                tx.execute(WOKEN, params![id])?;
+            }
+            for id in &due {
+                tx.execute(DUE, params![id, now])?;
+            }
+            let mut removed = 0;
+            for (user, id, number, last) in &removing {
+                if !tx.prepare(&format!("SELECT 1 {}", target(*last)))?.exists([id])? {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO device_gone_reason(id, reason, at) VALUES (?1, ?2, ?3)",
+                    params![id, dormant::GONE_INACTIVE, now],
+                )?;
+                retire_device(tx, user, *number, now)?;
+                removed += 1;
+            }
+            Ok(removed)
+        })
+    }
+
+    /// Why a gone device went, when not by its account: `Some("inactive")` removed as dormant (db/dormant.rs).
+    pub fn gone_reason(&self, device: &DeviceId) -> rusqlite::Result<Option<String>> {
+        row(&self.conn(), "SELECT reason FROM device_gone_reason WHERE id = ?1", [device], |r| r.get(0))
     }
 
     // ---- delivery ----
@@ -2863,6 +3131,22 @@ impl Db {
     /// Returns one outcome per delivery, in input order. Standalone SQLite group-commits the batch.
     pub async fn deliver(&self, items: &[Incoming<'_>], now: u64, most: u32) -> rusqlite::Result<Vec<Delivered>> {
         if let Some(murm) = &self.murm {
+            // A copy named for a device dormant here would be dropped: only on the mesh's word (a barrier), since this
+            // hub may not have heard yet that it woke at another. No word to be had: nobody is dormant in this batch.
+            let drops = {
+                let conn = self.conn();
+                let dormancy = self.dormancy(&conn, now)?;
+                let mut drops = false;
+                for item in items.iter().filter(|_| dormancy.since.is_some()) {
+                    let devices = dormant::devices(&conn, &item.user)?;
+                    drops |= dormancy.split(&devices).1.iter().any(|(d, _)| match &item.copies {
+                        Copies::Each(each) => each.iter().any(|(n, _)| *n == d.number),
+                        Copies::Legacy(_) => true,
+                    });
+                }
+                drops
+            };
+            let sure = !drops || murm.fresh().await.is_ok();
             // Read each recipient's roster locally, then put each envelope through the mesh.
             let mut to_put = Vec::new();
             let mut outcomes = Vec::with_capacity(items.len());
@@ -2872,6 +3156,11 @@ impl Db {
                 // Two copies (where it is taken, where the device fetches) once every member fetches from all; a
                 // third at the device's home while one of a release before is in the mesh.
                 let two_copies = self.all_fetch_all(&conn)?;
+                // Which devices are dormant (db/dormant.rs): one decision for the batch.
+                let mut dormancy = self.dormancy(&conn, now)?;
+                if !sure {
+                    dormancy.since = None;
+                }
                 // What this batch adds to its devices' inboxes, before it is stored; the devices this hub already
                 // holds a full inbox for.
                 let mut counts = std::collections::HashMap::<DeviceId, u32>::new();
@@ -2884,7 +3173,7 @@ impl Db {
                         // gives the old device's number to the new one.
                         let targets = {
                             let snapshot = conn.unchecked_transaction()?;
-                            let targets = delivery_targets(&snapshot, item)?;
+                            let targets = delivery_targets(&snapshot, item, &dormancy)?;
                             snapshot.commit()?;
                             targets
                         };
@@ -3006,10 +3295,11 @@ impl Db {
         }
         let mut conn = self.conn();
         let mut tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let dormancy = self.dormancy(&tx, now)?;
         let mut outcomes = Vec::with_capacity(items.len());
         for item in items {
             let savepoint = tx.savepoint()?;
-            let outcome = match deliver_local(&savepoint, item, now, most) {
+            let outcome = match deliver_local(&savepoint, item, now, most, &dormancy) {
                 Ok(outcome) => {
                     savepoint.commit()?;
                     outcome
@@ -3072,6 +3362,7 @@ impl Db {
     /// The device's envelopes this hub holds itself, oldest first (`Store::fetch_here`); the standalone hub's all.
     /// Notes that the device fetches here: its next envelopes get a copy here too (`Store::note_inbox`).
     pub fn fetch_here(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+        self.note_fetched(device, crate::now_ms());
         match &self.murm {
             Some(murm) => {
                 let conn = self.conn();
@@ -3297,20 +3588,118 @@ impl Db {
     /// message that came in here first and claim it after (`LEVEL`, spec 4.5 "local first"). A node started
     /// again on a release before writes 1 over it at its start.
     pub fn note_features(&self) -> rusqlite::Result<()> {
-        let Some(m) = &self.murm else { return Ok(()) };
+        let now = crate::now_ms();
+        // YO_TEST_OLD_DORMANT=1 (tests only, never on a hub): as a node of a release before dormant devices.
+        let dormant = !std::env::var("YO_TEST_OLD_DORMANT").is_ok_and(|v| v == "1");
+        let fresh = now.saturating_sub(dormant::FRESH_MS) as i64;
+        let Some(m) = &self.murm else {
+            if dormant {
+                self.run(dormant::NOTE, params![STANDALONE, STANDALONE, now as i64, fresh])?;
+            }
+            return Ok(());
+        };
+        let member = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
+        let Some(member) = member else { return Ok(()) };
+        if dormant {
+            let note = statement(dormant::NOTE, params![m.node_id(), member, now as i64, fresh])?;
+            m.wait(m.execute(note))?;
+        }
         // YO_TEST_OLD_FETCH=1 (tests only, never on a hub): as a node of a release before, it does not say so.
         if std::env::var("YO_TEST_OLD_FETCH").is_ok_and(|v| v == "1") {
             return Ok(());
         }
         // YO_TEST_OLD_SERVICES=1 (tests only): as a node of the release before local first (0.6.x).
         let level = if std::env::var("YO_TEST_OLD_SERVICES").is_ok_and(|v| v == "1") { 1 } else { LEVEL };
-        let member = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
-        let Some(member) = member else { return Ok(()) };
         let feature = statement(
             "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES (?1, ?2, ?3, ?4)",
-            params![m.node_id(), member, level, crate::now_ms() as i64],
+            params![m.node_id(), member, level, now as i64],
         )?;
         m.wait(m.execute(feature))?;
+        Ok(())
+    }
+
+    /// Which devices are dormant now (db/dormant.rs): since when every member of the mesh decides it.
+    pub(crate) fn dormancy(&self, conn: &Connection, now: u64) -> rusqlite::Result<dormant::Dormancy> {
+        let members: Vec<(String, String)> = match &self.murm {
+            Some(m) => {
+                m.handle.members().into_iter().filter(|x| !x.retired).map(|x| (x.name, x.id.to_string())).collect()
+            }
+            None => vec![(STANDALONE.to_owned(), STANDALONE.to_owned())],
+        };
+        let mut since = dormant::since(conn, &members, now)?;
+        // A member whose other notes are newer than its word on dormancy runs a release that does not give it (a
+        // rollback): nobody is dormant from its start, not only once that word is old.
+        if self.murm.is_some() && since.is_some() {
+            let mut back = conn.prepare_cached(
+                "SELECT 1 FROM node_dormant d WHERE d.node = ?1 AND
+                 (EXISTS (SELECT 1 FROM node_app a WHERE a.node = d.node AND a.at > d.at + ?2)
+                  OR EXISTS (SELECT 1 FROM node_feature f WHERE f.node = d.node AND f.at > d.at + ?2))",
+            )?;
+            for (node, _) in &members {
+                if back.exists(params![node, (dormant::hour_ms() / 60) as i64])? {
+                    since = None;
+                }
+            }
+        }
+        Ok(dormant::Dormancy { since, now, hour: dormant::hour_ms() })
+    }
+
+    /// A fetch of the device (any: the app, its notification extension, a background fetch), in `device_fetched`:
+    /// its first, and its last at most every `dormant::NOTE_EVERY_HOURS` (db/dormant.rs). A dormant device wakes.
+    /// Never waited for in a mesh: the fetch goes on.
+    pub(crate) fn note_fetched(&self, device: &DeviceId, now: u64) {
+        match &self.murm {
+            Some(m) => {
+                if !dormant::due(&self.conn(), device, now).unwrap_or(false) {
+                    return;
+                }
+                {
+                    let mut noted = m.fetch_noted.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Not again before the mesh has the last one (the read above is this node's copy).
+                    let at = std::time::Instant::now();
+                    // (A test's shorter hour shortens this too.)
+                    let every = std::time::Duration::from_millis(dormant::NOTE_EVERY_HOURS * dormant::hour_ms());
+                    if noted.get(device).is_some_and(|t| at.duration_since(*t) < FETCH_NOTED_AT_MOST.min(every)) {
+                        return;
+                    }
+                    if noted.len() >= 4096 {
+                        noted.retain(|_, t| at.duration_since(*t) < FETCH_NOTED_AT_MOST);
+                    }
+                    noted.insert(*device, at);
+                }
+                let node = m.handle.clone();
+                let args = [murmur::Value::Blob(device.to_vec()), murmur::Value::Integer(now as i64)];
+                m.spawn(async move {
+                    if let Err(error) = node.execute_synced(dormant::FETCHED, &args).await {
+                        eprintln!("oy: noting a device's fetch: {error}");
+                    }
+                });
+            }
+            None => {
+                if dormant::due(&self.conn(), device, now).unwrap_or(false) {
+                    if let Err(error) = self.run(dormant::FETCHED, params![device, now as i64]) {
+                        eprintln!("oy: noting a device's fetch: {error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether a fetch of the device may be its waking: long idle, or its app said to be deleted since its last one.
+    pub(crate) fn waking(&self, device: &DeviceId, now: u64) -> rusqlite::Result<bool> {
+        if self.murm.is_some() {
+            dormant::waking(&self.conn(), device, now)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// The device's fetch, in the mesh once this returns (`waking`).
+    pub(crate) async fn wake(&self, device: &DeviceId, now: u64) -> rusqlite::Result<()> {
+        if let Some(murm) = &self.murm {
+            let fetched = statement(dormant::FETCHED, params![device, now as i64])?;
+            murm.execute(fetched).await?;
+        }
         Ok(())
     }
 
@@ -5593,5 +5982,406 @@ mod tests {
         assert_eq!(db.put_blob(&[1; 16], &[7; 16], 100, 2, 5, &quota).unwrap(), BlobPut::Stored);
         db.delete_blob(&[7; 16]).unwrap();
         assert!(!db.blob_ready(&[7; 16], 5).unwrap());
+    }
+
+    // ---- dormant devices (db/dormant.rs, spec 2.1) ----
+
+    const D_HOUR: u64 = 3_600_000;
+    const D_DAY: u64 = 24 * D_HOUR;
+
+    /// A hub whose every member decides dormant devices since `since` (its own row, recent whenever asked).
+    fn dormant_hub(since: u64, _now: u64) -> Db {
+        let mut db = Db::open(":memory:").unwrap();
+        db.add_devices = true;
+        db.run(
+            "INSERT OR REPLACE INTO node_dormant(node, member, since, at) VALUES ('standalone', 'standalone', ?1, ?2)",
+            params![since as i64, i64::MAX / 4],
+        )
+        .unwrap();
+        db
+    }
+
+    fn pushed(n: u8) -> NewDevice {
+        NewDevice { push_platform: 1, push_token: vec![n; 8], ..device(n) }
+    }
+
+    /// Devices of one account (user [1; 16], account key [2; 32]), each registered at its time.
+    fn account_of(db: &Db, devices: &[(NewDevice, u64)]) {
+        for (d, at) in devices {
+            let written =
+                db.register("yo", b"test", "Test", &[1; 16], &[2; 32], d, &prekeys(4), 100, None, *at).wait().unwrap();
+            assert!(matches!(written, Write::Done(_)), "device {} not registered", d.device_id[0]);
+        }
+    }
+
+    fn fetched_at(db: &Db, n: u8, at: u64) {
+        db.run(
+            "INSERT INTO device_fetched(device_id, first_at, last_at) VALUES (?1, ?2, ?2)
+             ON CONFLICT(device_id) DO UPDATE SET last_at = excluded.last_at",
+            params![[n; 16], at as i64],
+        )
+        .unwrap();
+    }
+
+    fn hash_of(ns: &[u8]) -> [u8; 32] {
+        oyip::net::devices::hash(&[2; 32], &ns.iter().map(|n| [*n; 32]).collect::<Vec<_>>())
+    }
+
+    /// Delivers one Yo to the account as a contact (`hash` over `ns`), at `now`: the devices it was stored for.
+    fn yo_to(db: &Db, ns: &[u8], now: u64) -> Result<Vec<DeviceId>, String> {
+        let item = Incoming { user: [1; 16], devices_hash: hash_of(ns), from: None, copies: Copies::Legacy(b"yo") };
+        match db.deliver(&[item], now, 100).wait().unwrap().remove(0) {
+            Delivered::Stored(wakes) => Ok(wakes.into_iter().map(|w| w.device_id).collect()),
+            Delivered::Mismatch(roster) => {
+                Err(format!("mismatch {:?}", roster.devices.iter().map(|d| d.id).collect::<Vec<_>>()))
+            }
+            Delivered::Full => Err("full".into()),
+            Delivered::Unknown => Err("unknown".into()),
+            Delivered::Failed(error) => Err(error.to_string()),
+        }
+    }
+
+    /// The account's devices as a contact sees them, at `now`.
+    fn seen_by_contact(db: &Db, now: u64) -> Vec<u8> {
+        let dormancy = db.dormancy(&db.conn(), now).unwrap();
+        roster_devices(&db.conn(), &[1; 16], Some(&dormancy)).unwrap().into_iter().map(|d| d.id).collect()
+    }
+
+    #[test]
+    fn the_only_device_unopened_for_30_days_keeps_its_place_and_its_yos() {
+        let now = 40 * D_DAY;
+        let db = dormant_hub(0, now);
+        account_of(&db, &[(pushed(1), 0)]);
+        fetched_at(&db, 1, 10 * D_DAY);
+        for day in [17, 25, 39] {
+            assert_eq!(seen_by_contact(&db, day * D_DAY), [1], "day {day}");
+            assert_eq!(yo_to(&db, &[1], day * D_DAY).unwrap(), [[1; 16]], "day {day}: stored for it");
+        }
+        assert_eq!(db.fetch_local(&[1; 16], 10).unwrap().len(), 3, "every Yo waits for it");
+        assert_eq!(db.remove_dormant(now + 200 * D_DAY).wait().unwrap(), 0, "never removed");
+    }
+
+    #[test]
+    fn beside_a_device_in_use_the_other_is_dormant_after_a_week_and_removed_after_90_days() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&db, 2, D_DAY);
+        let used = |at: u64| fetched_at(&db, 1, at);
+        used(6 * D_DAY);
+        let day8 = 8 * D_DAY + 13 * D_HOUR;
+        // Phone 2 last fetched on day 1: an idle week on day 8, phone 1 in use.
+        assert_eq!(seen_by_contact(&db, day8), [1]);
+        assert_eq!(yo_to(&db, &[1], day8).unwrap(), [[1; 16]], "senders write only to phone 1");
+        assert_eq!(
+            yo_to(&db, &[1, 2], day8).unwrap(),
+            [[1; 16]],
+            "an old sender's copy for phone 2 is dropped, not refused"
+        );
+        assert!(db.fetch_local(&[2; 16], 10).unwrap().is_empty(), "nothing stored for the dormant one");
+        // Its own account's devices see both (the own lookup), a contact only phone 1.
+        let own = db.lookup_for("yo", KIND_USER, &[1; 16], false, &[], Some(&[1; 16])).wait().unwrap().unwrap();
+        assert_eq!(own.devices.len(), 2);
+        // 90 days dormant from the first sweep that saw it, phone 1 in use all along: due, and hours later it goes.
+        let due = day8 + dormant::REMOVED_HOURS * D_HOUR;
+        used(day8);
+        assert_eq!(db.remove_dormant(day8).wait().unwrap(), 0, "its sweep begins");
+        used(due);
+        assert_eq!(db.remove_dormant(due - 1).wait().unwrap(), 0);
+        assert_eq!(db.remove_dormant(due).wait().unwrap(), 0, "due: it has some hours more");
+        let removal = due + dormant::DUE_HOURS * D_HOUR;
+        assert_eq!(db.remove_dormant(removal - 1).wait().unwrap(), 0);
+        assert_eq!(db.remove_dormant(removal).wait().unwrap(), 1);
+        assert!(db.is_gone(&[2; 16]).unwrap());
+        assert_eq!(db.gone_reason(&[2; 16]).unwrap().as_deref(), Some(dormant::GONE_INACTIVE));
+        assert!(db.device(&[1; 16]).unwrap().is_some());
+        assert_eq!(seen_by_contact(&db, removal), [1]);
+    }
+
+    #[test]
+    fn neither_of_two_unused_devices_is_dormant_and_one_wakes_when_the_other_stops() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&db, 1, D_DAY);
+        fetched_at(&db, 2, 2 * D_DAY);
+        // Both unused for weeks: none dormant, both get every Yo.
+        let day30 = 30 * D_DAY;
+        assert_eq!(seen_by_contact(&db, day30), [1, 2]);
+        assert_eq!(yo_to(&db, &[1, 2], day30).unwrap(), [[1; 16], [2; 16]]);
+        // Phone 1 used again: phone 2 is dormant beside it; phone 1 left unused a week more: phone 2 is back.
+        fetched_at(&db, 1, day30);
+        assert_eq!(seen_by_contact(&db, day30 + D_HOUR), [1]);
+        let later = day30 + dormant::IDLE_HOURS * D_HOUR + D_HOUR;
+        assert_eq!(seen_by_contact(&db, later), [1, 2], "the account keeps all its devices listed");
+        assert_eq!(yo_to(&db, &[1, 2], later).unwrap(), [[1; 16], [2; 16]]);
+        assert_eq!(db.remove_dormant(later + 1000 * D_DAY).wait().unwrap(), 0, "nothing removed without one in use");
+    }
+
+    #[test]
+    fn a_fetch_of_any_kind_counts_and_wakes_a_dormant_device() {
+        let db = dormant_hub(0, 0);
+        let now = crate::now_ms();
+        account_of(&db, &[(pushed(1), now - 30 * D_DAY), (pushed(2), now - 30 * D_DAY)]);
+        fetched_at(&db, 1, now - D_HOUR);
+        fetched_at(&db, 2, now - 20 * D_DAY);
+        assert_eq!(seen_by_contact(&db, now), [1]);
+        // Its notification extension's fetch on a push is a fetch like the app's (GET /v1/inbox): it wakes.
+        db.fetch(&[2; 16], 10).wait().unwrap();
+        let last: i64 = db
+            .conn()
+            .query_row("SELECT last_at FROM device_fetched WHERE device_id = ?1", [[2u8; 16]], |r| r.get(0))
+            .unwrap();
+        assert!(last as u64 >= now, "the fetch noted");
+        assert_eq!(seen_by_contact(&db, now + 1), [1, 2]);
+        assert_eq!(yo_to(&db, &[1, 2], now + 1).unwrap(), [[1; 16], [2; 16]], "new Yos for it again");
+    }
+
+    #[test]
+    fn a_registration_left_behind_without_push_is_dormant_after_48_hours_one_with_push_is_not() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (device(2), D_HOUR), (pushed(3), D_HOUR)]);
+        fetched_at(&db, 1, 49 * D_HOUR);
+        assert_eq!(seen_by_contact(&db, 48 * D_HOUR), [1, 2, 3]);
+        assert_eq!(seen_by_contact(&db, 49 * D_HOUR), [1, 3], "never fetched, no push: dormant beside phone 1");
+        // The same left behind before every member noted fetches: not "never fetched" (a release before may have
+        // served its fetches), only an idle week from then.
+        let early = dormant_hub(10 * D_HOUR, 0);
+        account_of(&early, &[(pushed(1), 0), (device(2), D_HOUR)]);
+        fetched_at(&early, 1, 60 * D_HOUR);
+        assert_eq!(seen_by_contact(&early, 60 * D_HOUR), [1, 2]);
+    }
+
+    #[test]
+    fn a_bots_devices_are_never_dormant() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (NewDevice { app: Some("yogpt/1".into()), ..device(2) }, 0)]);
+        fetched_at(&db, 1, 100 * D_DAY);
+        assert_eq!(seen_by_contact(&db, 100 * D_DAY), [1, 2]);
+    }
+
+    #[test]
+    fn nobody_is_dormant_while_a_member_does_not_decide_it() {
+        // No row (a release before in the mesh), or one not written for 3 hours (a node back on one): none.
+        let db = Db::open(":memory:").unwrap();
+        let mut db = db;
+        db.add_devices = true;
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&db, 1, 100 * D_DAY);
+        assert_eq!(seen_by_contact(&db, 100 * D_DAY), [1, 2]);
+        db.run(
+            "INSERT INTO node_dormant VALUES ('standalone', 'standalone', 0, ?1)",
+            [100 * D_DAY as i64 - 4 * D_HOUR as i64],
+        )
+        .unwrap();
+        assert_eq!(seen_by_contact(&db, 100 * D_DAY), [1, 2], "a stale row counts for nothing");
+        db.run("UPDATE node_dormant SET at = ?1", [100 * D_DAY as i64]).unwrap();
+        assert_eq!(seen_by_contact(&db, 100 * D_DAY), [1]);
+    }
+
+    #[test]
+    fn a_dormant_devices_full_inbox_is_no_507_and_copies_only_for_it_are_dropped() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&db, 2, 0);
+        // Phone 2 full before it went dormant.
+        let full = Incoming {
+            user: [1; 16],
+            devices_hash: hash_of(&[1, 2]),
+            from: None,
+            copies: Copies::Each(vec![(2, b"old")]),
+        };
+        for _ in 0..3 {
+            db.deliver(&[full_clone(&full)], 0, 3).wait().unwrap();
+        }
+        let now = 10 * D_DAY;
+        fetched_at(&db, 1, now);
+        let item =
+            Incoming { user: [1; 16], devices_hash: hash_of(&[1, 2]), from: None, copies: Copies::Legacy(b"yo") };
+        assert!(matches!(db.deliver(&[item], now, 3).wait().unwrap().remove(0), Delivered::Stored(w) if w.len() == 1));
+        // A copy for the dormant one alone: done, nothing stored, no 507.
+        let only = Incoming {
+            user: [1; 16],
+            devices_hash: hash_of(&[1, 2]),
+            from: None,
+            copies: Copies::Each(vec![(2, b"x")]),
+        };
+        assert!(matches!(db.deliver(&[only], now, 3).wait().unwrap().remove(0), Delivered::Stored(w) if w.is_empty()));
+    }
+
+    fn full_clone<'a>(item: &Incoming<'a>) -> Incoming<'a> {
+        let copies = match &item.copies {
+            Copies::Each(each) => Copies::Each(each.clone()),
+            Copies::Legacy(e) => Copies::Legacy(e),
+        };
+        Incoming { user: item.user, devices_hash: item.devices_hash, from: item.from, copies }
+    }
+
+    #[test]
+    fn a_contacts_lookup_takes_no_bundle_of_a_dormant_device() {
+        let db = dormant_hub(0, 0);
+        let now = crate::now_ms();
+        account_of(&db, &[(pushed(1), now - 30 * D_DAY), (pushed(2), now - 30 * D_DAY)]);
+        fetched_at(&db, 1, now - D_HOUR);
+        let found = db.lookup_for("yo", KIND_USER, &[1; 16], true, &[], Some(&[9; 16])).wait().unwrap().unwrap();
+        assert_eq!(found.devices.iter().map(|d| d.id).collect::<Vec<_>>(), [1]);
+        assert_eq!(found.bundles.iter().map(|b| b.device_key).collect::<Vec<_>>(), [[1; 32]]);
+        let own = db.lookup_for("yo", KIND_USER, &[1; 16], true, &[], Some(&[1; 16])).wait().unwrap().unwrap();
+        assert_eq!(own.devices.len(), 2);
+    }
+
+    #[test]
+    fn an_app_deleted_beside_a_device_in_use_is_dormant_at_once_and_removed_after_a_week() {
+        // APNs 410 Unregistered, FCM UNREGISTERED, UnifiedPush 404/410: `clear_push(.., deleted)` (push.rs, mail.rs).
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        let gone = 3 * D_DAY;
+        fetched_at(&db, 1, gone);
+        fetched_at(&db, 2, gone - D_HOUR);
+        db.clear_push(&[2; 16], &[2; 8], true, gone).wait().unwrap();
+        assert_eq!(seen_by_contact(&db, gone), [1], "dormant at once");
+        assert_eq!(db.remove_dormant(gone).wait().unwrap(), 0);
+        fetched_at(&db, 1, gone + 7 * D_DAY);
+        assert_eq!(db.remove_dormant(gone + 7 * D_DAY).wait().unwrap(), 0, "due a week after");
+        assert_eq!(db.remove_dormant(gone + 7 * D_DAY + dormant::DUE_HOURS * D_HOUR).wait().unwrap(), 1, "removed");
+        // The only device: its token goes, nothing else.
+        let alone = dormant_hub(0, 0);
+        account_of(&alone, &[(pushed(1), 0)]);
+        fetched_at(&alone, 1, gone - D_HOUR);
+        alone.clear_push(&[1; 16], &[1; 8], true, gone).wait().unwrap();
+        assert_eq!(seen_by_contact(&alone, gone + D_DAY), [1]);
+        assert_eq!(alone.remove_dormant(gone + 100 * D_DAY).wait().unwrap(), 0);
+        // It fetches again and sets a new token: in use again.
+        let back = dormant_hub(0, 0);
+        account_of(&back, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&back, 1, gone);
+        back.clear_push(&[2; 16], &[2; 8], true, gone).wait().unwrap();
+        fetched_at(&back, 2, gone + D_HOUR);
+        assert_eq!(seen_by_contact(&back, gone + D_HOUR), [1, 2]);
+        assert!(matches!(back.set_push(&[2; 16], 1, &[7; 8]).wait().unwrap(), Write::Done(())));
+        assert_eq!(
+            back.conn().query_row("SELECT count(*) FROM device_push_gone", [], |r| r.get::<_, i64>(0)).unwrap(),
+            0
+        );
+        // A malformed token only goes: not dormant.
+        let bad = dormant_hub(0, 0);
+        account_of(&bad, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&bad, 1, gone);
+        fetched_at(&bad, 2, gone - D_HOUR);
+        bad.clear_push(&[2; 16], &[2; 8], false, gone).wait().unwrap();
+        assert_eq!(seen_by_contact(&bad, gone), [1, 2]);
+    }
+
+    #[test]
+    fn a_device_whose_app_is_not_deleted_after_all_wakes_at_its_next_fetch() {
+        let db = dormant_hub(0, 0);
+        let now = crate::now_ms();
+        account_of(&db, &[(pushed(1), now - D_DAY), (pushed(2), now - D_DAY)]);
+        fetched_at(&db, 1, now - D_HOUR);
+        // It fetched an hour ago (noted; not again for half a day), then its push service said "unregistered".
+        fetched_at(&db, 2, now - D_HOUR);
+        db.clear_push(&[2; 16], &[2; 8], true, now - 1000).wait().unwrap();
+        assert_eq!(seen_by_contact(&db, now), [1]);
+        db.fetch(&[2; 16], 10).wait().unwrap();
+        assert_eq!(seen_by_contact(&db, now + 1000), [1, 2], "its fetch wakes it at once");
+    }
+
+    #[test]
+    fn devices_of_accounts_that_interleave_are_removed_by_their_own_account() {
+        let db = dormant_hub(0, 0);
+        // Two accounts' devices whose ids alternate: 1 and 3 one account's, 2 and 4 the other's.
+        for (n, user, key) in [(1, 1, 2), (2, 5, 6), (3, 1, 2), (4, 5, 6)] {
+            let name = format!("user{user}");
+            let w = db
+                .register("yo", name.as_bytes(), &name, &[user; 16], &[key; 32], &pushed(n), &prekeys(1), 100, None, 0)
+                .wait()
+                .unwrap();
+            assert!(matches!(w, Write::Done(_)));
+            fetched_at(&db, n, 0);
+        }
+        let begin = dormant::IDLE_HOURS * D_HOUR;
+        let due = begin + dormant::REMOVED_HOURS * D_HOUR;
+        let end = due + dormant::DUE_HOURS * D_HOUR;
+        for (at, removed) in [(begin, 0), (due, 0), (end, 2)] {
+            fetched_at(&db, 1, at);
+            fetched_at(&db, 2, at);
+            assert_eq!(db.remove_dormant(at).wait().unwrap(), removed);
+        }
+        for (n, gone) in [(1, false), (2, false), (3, true), (4, true)] {
+            assert_eq!(db.is_gone(&[n; 16]).unwrap(), gone, "device {n}");
+        }
+    }
+
+    #[test]
+    fn the_90_days_count_only_dormant_time_and_a_due_device_that_fetches_or_is_the_last_stays() {
+        let begin = 100 * D_DAY;
+        let due = begin + dormant::REMOVED_HOURS * D_HOUR;
+        let end = due + dormant::DUE_HOURS * D_HOUR;
+        let to_due = || {
+            let db = dormant_hub(0, 0);
+            account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+            // Both unused for 100 days (none dormant), then phone 1 is back: phone 2 is dormant from now.
+            assert_eq!(db.remove_dormant(begin - 1).wait().unwrap(), 0);
+            for at in [begin, due] {
+                fetched_at(&db, 1, at);
+                assert_eq!(db.remove_dormant(at).wait().unwrap(), 0, "its days idle beside an idle phone do not count");
+            }
+            db
+        };
+        // Due, it fetches: it stays, and its 90 days begin anew.
+        let db = to_due();
+        fetched_at(&db, 2, due + D_HOUR);
+        assert_eq!(db.remove_dormant(end).wait().unwrap(), 0);
+        assert_eq!(db.conn().query_row("SELECT count(*) FROM device_dormant", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        // Due, and phone 1 signs out: the last one stays.
+        let db = to_due();
+        assert!(matches!(db.leave(&[1; 16], due).wait().unwrap(), Write::Done(true)));
+        assert_eq!(db.remove_dormant(end).wait().unwrap(), 0);
+        // Due, and a member of a release before is back: nobody is dormant, the days begin anew.
+        let db = to_due();
+        db.run("DELETE FROM node_dormant", []).unwrap();
+        assert_eq!(db.remove_dormant(end).wait().unwrap(), 0);
+        assert_eq!(db.conn().query_row("SELECT count(*) FROM device_dormant", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        // Else it goes.
+        assert_eq!(to_due().remove_dormant(end).wait().unwrap(), 1);
+    }
+
+    #[test]
+    fn a_removal_by_key_leaves_another_device_with_its_number() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        assert!(matches!(db.remove_own_device(&[1; 16], 2, Some(&[9; 32]), 1).wait().unwrap(), Write::Done(None)));
+        assert!(db.device(&[2; 16]).unwrap().is_some());
+        assert!(matches!(
+            db.remove_own_device(&[1; 16], 2, Some(&[2; 32]), 1).wait().unwrap(),
+            Write::Done(Some(true))
+        ));
+        assert!(db.is_gone(&[2; 16]).unwrap());
+    }
+
+    #[test]
+    fn a_device_signing_out_leaves_its_account_but_not_as_the_last_one() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (device(2), 0)]);
+        assert!(matches!(db.leave(&[2; 16], D_HOUR).wait().unwrap(), Write::Done(true)));
+        assert!(db.is_gone(&[2; 16]).unwrap());
+        assert!(matches!(db.leave(&[2; 16], D_HOUR).wait().unwrap(), Write::Refused(Conflict::DeviceGone)));
+        assert!(matches!(db.leave(&[1; 16], D_HOUR).wait().unwrap(), Write::Done(false)), "the last one stays");
+        assert!(db.device(&[1; 16]).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_cli_device_beside_a_phone_is_dormant_and_removed_a_cli_only_account_never() {
+        let cli = |n| NewDevice { app: Some("cli/1".into()), ..device(n) };
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (cli(2), 0)]);
+        fetched_at(&db, 2, D_HOUR);
+        let week = D_HOUR + dormant::IDLE_HOURS * D_HOUR;
+        fetched_at(&db, 1, week);
+        assert_eq!(seen_by_contact(&db, week), [1]);
+        let only = dormant_hub(0, 0);
+        account_of(&only, &[(cli(1), 0), (cli(2), 0)]);
+        fetched_at(&only, 1, D_HOUR);
+        fetched_at(&only, 2, 2 * D_HOUR);
+        assert_eq!(seen_by_contact(&only, 200 * D_DAY), [1, 2]);
+        assert_eq!(only.remove_dormant(200 * D_DAY).wait().unwrap(), 0);
     }
 }
