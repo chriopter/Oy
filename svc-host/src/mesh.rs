@@ -350,20 +350,34 @@ pub fn stale_links(noted: &[(String, i64)], own: u64, now: i64) -> Vec<(u64, i64
 
 /// A device that never came up, taken for removal: only while its note is still the one read (`at`), so a device
 /// marked up meanwhile is never removed. True: this instance removes it now.
-pub fn take_for_removal(socket: &Path, device: u64, at: i64) -> bool {
-    update(socket, &link_key(device), |held| match held.and_then(Value::as_i64) {
-        Some(read) if read == at => (Some(Some(json!("removing"))), true),
+pub fn take_for_removal(socket: &Path, device: u64, at: i64) -> Option<Value> {
+    let taking = json!({ "removing": crate::executor::now() });
+    update(socket, &link_key(device), |held| match held.and_then(noted_at) {
+        Some(read) if read == at => (Some(Some(taking.clone())), true),
         _ => (None, false),
     })
-    .unwrap_or(false)
+    .ok()
+    .filter(|taken| *taken)
+    .map(|_| taking)
+}
+
+/// Whether the note of `device` is still `taken` (no instance marked it up since): read right before the removal.
+pub fn still_taken(socket: &Path, device: u64, taken: &Value) -> bool {
+    state(socket, &link_key(device)).0.as_ref() == Some(taken)
 }
 
 /// After a removal taken: its note goes (removed), or comes back as it was (not removed now: again later).
-pub fn removal_ended(socket: &Path, device: u64, at: i64, removed: bool) {
+pub fn removal_ended(socket: &Path, device: u64, at: i64, taken: &Value, removed: bool) {
     let _ = update(socket, &link_key(device), |held| match held {
-        Some(v) if v == "removing" => (Some(if removed { None } else { Some(json!(at)) }), ()),
+        Some(v) if v == taken => (Some(if removed { None } else { Some(json!(at)) }), ()),
         _ => (None, ()),
     });
+}
+
+/// When a note was made: its time, or the time its removal was taken (one left so by an instance that stopped
+/// counts again once as old).
+fn noted_at(held: &Value) -> Option<i64> {
+    held.as_i64().or_else(|| held["removing"].as_i64())
 }
 
 /// Notes a device approved for an instance (`link:N`, now).
@@ -378,7 +392,10 @@ pub fn note_link(socket: &Path, device: u64) {
 
 /// Every device noted (`link:N`) and when; one marked up is none.
 pub fn noted_links(socket: &Path) -> Vec<(String, i64)> {
-    keys(socket, "link:").into_iter().filter_map(|key| Some((key.clone(), state(socket, &key).0?.as_i64()?))).collect()
+    keys(socket, "link:")
+        .into_iter()
+        .filter_map(|key| Some((key.clone(), noted_at(&state(socket, &key).0?)?)))
+        .collect()
 }
 
 /// This instance is that device of the account (`oy service list` shows it).
@@ -535,11 +552,16 @@ mod tests {
     #[test]
     fn a_device_marked_up_meanwhile_is_not_removed() {
         let (oy, asked) = oy_answers(vec![r#"{"value":"\"up\"","version":3}"#.into()]);
-        assert!(!super::take_for_removal(&oy, 5, 1_700_000_000));
+        assert!(super::take_for_removal(&oy, 5, 1_700_000_000).is_none());
         assert_eq!(asked.join().unwrap().len(), 1, "read, nothing written");
         let (oy, asked) = oy_answers(vec![r#"{"value":"1700000000","version":1}"#.into(), r#"{"version":2}"#.into()]);
-        assert!(super::take_for_removal(&oy, 5, 1_700_000_000));
-        assert!(asked.join().unwrap()[1].ends_with(r#"{"value":"\"removing\"","version":1}"#));
+        let taken = super::take_for_removal(&oy, 5, 1_700_000_000).expect("taken");
+        assert!(asked.join().unwrap()[1].contains("removing"));
+        // Marked up between the take and the removal: no longer taken, the removal is left.
+        let (oy, _) = oy_answers(vec![r#"{"value":"\"up\"","version":3}"#.into()]);
+        assert!(!super::still_taken(&oy, 5, &taken));
+        // A take left by an instance that stopped counts as a note of that time: old again, taken again.
+        assert_eq!(super::noted_at(&serde_json::json!({ "removing": 7 })), Some(7));
     }
 
     /// A link done: the device its `signin` names is up at once (marked, Oy told), before its listener starts.
