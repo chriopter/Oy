@@ -46,8 +46,12 @@ def pss_kib(pid: int) -> int:
 def node_processes(root: Path, oy_pid: int) -> set[int]:
     """Oy and everything it runs for its services: its descendants, the services' units (`oy-svc-*`, a cgroup of
     their own under a systemd), and any process whose program or folder is in the mesh's directory."""
+    assert oy_pid, "the node is not running"
+    root = root.resolve()  # /proc shows resolved paths
+    own = str(root).encode()
     parents: dict[int, int] = {}
     found: set[int] = {oy_pid}
+    mine = os.getuid()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
@@ -55,19 +59,32 @@ def node_processes(root: Path, oy_pid: int) -> set[int]:
         try:
             stat = (entry / "stat").read_text()
             parents[pid] = int(stat.rsplit(")", 1)[1].split()[1])
-            # A service's unit of this mesh: its command line or environment names the mesh's directory (another
-            # mesh's units on the machine are not this node's).
-            if "oy-svc-" in (entry / "cgroup").read_text():
-                own = str(root).encode()
-                if own in (entry / "cmdline").read_bytes() or own in (entry / "environ").read_bytes():
-                    found.add(pid)
-                    continue
-            for link in ("exe", "cwd"):
-                if str(root) in os.readlink(entry / link):
-                    found.add(pid)
-                    break
-        except (OSError, ValueError, IndexError):
+            if entry.stat().st_uid != mine:
+                continue  # not ours: no node of this test runs as another user
+            cgroup = (entry / "cgroup").read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # gone meanwhile
+        try:
+            cmdline = (entry / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
             continue
+        # Its command line names the mesh's directory: this node's, whatever else cannot be read.
+        if own in cmdline:
+            found.add(pid)
+            continue
+        try:
+            # A service's unit of this mesh: its environment names the directory (another mesh's units are not
+            # this node's). A unit of ours that cannot be read fails the gate (what it uses would not count).
+            if "oy-svc-" in cgroup and own in (entry / "environ").read_bytes():
+                found.add(pid)
+                continue
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        try:
+            if any(str(root) in os.readlink(entry / link) for link in ("exe", "cwd")):
+                found.add(pid)
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue  # a process of ours that is no node's (not dumpable: an agent, a keyring)
     grew = True
     while grew:
         grew = False
@@ -147,6 +164,7 @@ def test_a_thousand_services_cost_one_and_a_cold_one_answers_at_once(tmp_path):
                 time.sleep(2)
             time.sleep(15)  # idle: every service started, linked, waiting
             kib, processes = m.memory_kib()
+            up = min(up, m.running())  # none died while idle (its memory would be missing)
             base = kib if base is None else base
             cold = m.cold_ms(name(k - 1), f"cold{k}")
             r = {"services": k, "running": up, "pss_kib": kib, "processes": processes,

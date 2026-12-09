@@ -64,10 +64,13 @@ fn role_bot() -> Value {
         if fresh {
             c.set_stateless()?;
         }
+        // Before this start's maintenance: a refill at a restart shows too.
+        let id_opened = next_id(&c);
         c.maintenance()?;
         c.sync(0)?;
         c.acknowledge_only(|_| true);
-        let (left_start, id_start) = (left(&c), next_id(&c));
+        // A new device's first upload is no refill; at a restart, anything made since it opened is.
+        let (left_start, id_start) = (left(&c), if fresh { next_id(&c) } else { id_opened });
         let me = json!({ "user": c.user_id(), "secret": hex(&c.account_secret()), "left": left_start });
         std::fs::write(dir.join("whoami.json.new"), me.to_string()).unwrap();
         std::fs::rename(dir.join("whoami.json.new"), dir.join("whoami.json")).unwrap();
@@ -181,7 +184,25 @@ fn prekeys_a_stateless_bot_spends_one_per_device() {
                 "bots": reports })
     );
     let mut bad = Vec::new();
+    // Per device across its runs (first, restarted, first again; second): from its first start to its last end, no
+    // refill in between, so every spend counts.
+    for (device, runs) in [("first", vec![&reports[0], &reports[1], &reports[3]]), ("second", vec![&reports[2]])] {
+        let num = |v: &Value| v.as_u64().unwrap_or(0);
+        let spent = num(&runs[0]["left_start"]).saturating_sub(num(&runs[runs.len() - 1]["left_end"]));
+        if spent > 2 {
+            bad.push(format!("the {device} bot device spent {spent} prekeys over its runs"));
+        }
+        for pair in runs.windows(2) {
+            if num(&pair[1]["left_start"]) > num(&pair[0]["left_end"]) {
+                bad.push(format!("the {device} bot device was refilled between runs: {} → {}", pair[0], pair[1]));
+            }
+        }
+    }
     for r in &reports {
+        let sessions = r["sessions"].as_array().cloned().unwrap_or_default();
+        if sessions.len() != 1 || !sessions.iter().all(|s| s["usable"] == true && s["retrying"] == false) {
+            bad.push(format!("a bot instance's sessions with the person (one usable): {r}"));
+        }
         if !r["error"].is_null() || r["stateless"] != true || r["refilled"] != false {
             bad.push(format!("a bot instance: {r}"));
         }

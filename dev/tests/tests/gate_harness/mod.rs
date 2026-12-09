@@ -160,7 +160,10 @@ pub fn memory_kib() -> (u64, u64) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0)
     };
-    (field("VmHWM:"), field("VmRSS:"))
+    let (peak, now) = (field("VmHWM:"), field("VmRSS:"));
+    // No measurement is no pass: a 0 would meet any limit.
+    assert!(peak > 0 && now > 0, "no VmHWM/VmRSS in /proc/self/status");
+    (peak, now)
 }
 
 pub fn env(name: &str) -> String {
