@@ -175,6 +175,8 @@ struct Change {
     passkey_note: Option<PasskeyEdit>,
     /// A device to take out, by its number.
     remove: Option<u8>,
+    /// The key that device is to have: its number may have gone to another.
+    remove_key: Option<Key>,
     /// Doors to mark confirmed, by kind.
     confirm: Vec<u8>,
     /// A device's name (by device key; empty: none).
@@ -608,8 +610,8 @@ impl<C: AppContent> Client<C> {
 
     /// Takes device `number` out of the account: a new vault key it never sees, the roster without it, and the hub
     /// removes it (spec 2.6).
-    pub(crate) fn remove_device_with_new_key(&mut self, number: u8) -> Result<()> {
-        self.write_vault(Change { new_key: true, remove: Some(number), ..Change::default() })
+    pub(crate) fn remove_device_with_new_key(&mut self, number: u8, key: Option<Key>) -> Result<()> {
+        self.write_vault(Change { new_key: true, remove: Some(number), remove_key: key, ..Change::default() })
     }
 
     /// A new vault key (on suspicion): every mailbox gets it, nothing else changes.
@@ -1002,6 +1004,11 @@ impl<C: AppContent> Client<C> {
         for _ in 0..WRITE_TRIES {
             let state = self.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
             let roster = self.check_state(&state)?;
+            if let (Some(number), Some(key)) = (change.remove, change.remove_key) {
+                if roster.devices.iter().any(|d| d.slot == number && d.device_key != key) {
+                    return Err(Error::Refused(status::NOT_FOUND));
+                }
+            }
             let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
             let me = self.state.device_key;
             // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox. Newer

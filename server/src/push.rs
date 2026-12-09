@@ -301,6 +301,13 @@ pub(crate) fn service_name(platform: u8) -> &'static str {
 
 /// An APNs answer that names a dead token: gone (410), malformed (`BadDeviceToken`), or one of another app's bundle
 /// (`DeviceTokenNotForTopic`: it never takes this app's pushes, sent again with every Yo it would only fail again).
+/// Whether a dead token's answer says the app was deleted (APNs `410` Unregistered, FCM `UNREGISTERED`,
+/// UnifiedPush `404`/`410`): beside a device in use the device is dormant at once (db/dormant.rs). A malformed
+/// token (APNs BadDeviceToken, FCM INVALID_ARGUMENT) or another app's (DeviceTokenNotForTopic) only goes.
+pub(crate) fn app_deleted(failure: &Failure) -> bool {
+    failure.category == "unregistered" && !failure.reason.contains("BadDeviceToken")
+}
+
 fn apns_dead(status: u16, body: &str) -> bool {
     status == 410 || (status == 400 && (body.contains("BadDeviceToken") || body.contains("DeviceTokenNotForTopic")))
 }
@@ -647,6 +654,24 @@ mod tests {
             let outcome = outcome("test", Ok((400, body.as_bytes().into())), "test-token", |_, _| false);
             assert!(matches!(outcome, Outcome::Failed(f) if f.category=="unregistered" && f.status==400));
         }
+    }
+
+    /// The answers that say the app was deleted (dormant at once beside a device in use), per push service.
+    #[test]
+    fn an_app_deleted_is_told_apart_from_a_bad_token_per_service() {
+        let fcm_dead = |status: u16, body: &str| status == 404 || (status == 400 && body.contains("INVALID_ARGUMENT"));
+        let deleted = |o: Outcome| matches!(o, Outcome::TokenRejected(f) if app_deleted(&f));
+        let apns = |status, body: &str| outcome("APNs", Ok((status, body.as_bytes().into())), "t", apns_dead);
+        assert!(deleted(apns(410, r#"{"reason":"Unregistered"}"#)));
+        assert!(!deleted(apns(400, r#"{"reason":"BadDeviceToken"}"#)), "malformed: only forgotten");
+        assert!(!deleted(apns(400, r#"{"reason":"DeviceTokenNotForTopic"}"#)), "another app's: only forgotten");
+        let fcm = |status, body: &str| outcome("FCM", Ok((status, body.as_bytes().into())), "t", fcm_dead);
+        assert!(deleted(fcm(404, r#"{"error":{"status":"NOT_FOUND","details":[{"errorCode":"UNREGISTERED"}]}}"#)));
+        assert!(!deleted(fcm(400, r#"{"error":{"status":"INVALID_ARGUMENT"}}"#)), "malformed: only forgotten");
+        for status in [404, 410] {
+            assert!(deleted(unifiedpush_outcome(Ok((status, Vec::new())))), "UnifiedPush {status}");
+        }
+        assert!(!deleted(unifiedpush_outcome(Ok((500, Vec::new())))));
     }
 
     /// APNs: gone, malformed and another bundle's token are dead (forgotten); the others a failure that stays.

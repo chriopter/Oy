@@ -36,6 +36,8 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(super::short_names::REFUSED)?;
     // The storage's pages (db/storage_pages.rs), likewise.
     conn.execute_batch(super::storage_pages::TABLE)?;
+    // Dormant devices (db/dormant.rs), likewise.
+    conn.execute_batch(super::dormant::TABLES)?;
     skeletons_of_today(conn)
 }
 

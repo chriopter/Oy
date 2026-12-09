@@ -85,6 +85,13 @@ DeviceCertificate { opaque account_key[32]; opaque signature[64]; }   // account
 ```
 The hub checks the certificate at registration and keeps the `🔐 account key` until deletion. Senders pin the `🔐 account key` on first contact and send only to devices listed by the hub (§3.2, §5). A key change drops old sessions (`IdentityChanged`, §2.3). In v1 the key never changes.
 
+**Dormant devices.** A device left behind beside one in use stops getting copies, and in the end goes; nobody who just does not open the app loses anything.
+- A device is *idle* once it has not fetched for 7 days (some 12 hours more; any fetch: the app, its notification extension on a push, a background fetch, a watch), once it is 48 h old without push and has never fetched (a registration left behind), or at once when its push service says the app was deleted (APNs `410` Unregistered, FCM `UNREGISTERED`, UnifiedPush `404`/`410`) and it has not fetched since.
+- An idle device is *dormant* only while its account has another device that is not idle. An account whose devices are all idle has none dormant: all keep getting copies (30 days, the cap), whichever is picked up later has everything. A bot's devices are never dormant.
+- Dormant, a device is left out of the devices a contact's lookup lists (no bundle of it is handed out), the hub stores no copy for it and sends it no push (a push announces a stored copy). The account's own devices still see it. A delivery that still names it (a roster read before) MUST NOT be refused for that: its copy is dropped, and a delivery for dormant devices alone is done (`202`). The hub decides it the same at every node of a mesh, from synced tables only, and only once every node does (an earlier release in the mesh: none is dormant).
+- Its first fetch wakes it: listed again, new copies again. What was sent while it slept is not there for it; the account's other devices have it, and the account's state is in its storage (§4.3).
+- Dormant 90 days without a break (7 days once its app was deleted) and some hours more, its account with a device in use then, the hub removes it as its account would (`410` from then on, with the body `inactive`: apps say it was removed and is to be linked again). The account's last device in use is never removed.
+
 **Bots.** An account MAY declare itself a bot with `PUT /bot` (1), right after registration. The mark belongs to the account like its `🔐 account key`: the hub MUST refuse to clear it (`409`) and serves it in signed lookups (`LookupBot`, §4.1). Apps SHOULD ask with lookup flag 4 and show a bot symbol. The mark is the account's own claim; the hub vouches only that it never changed.
 ### 2.2 Username
 The account's only public name is set for life at sign-up (§5.2). Names with the same skeleton collide.
@@ -555,7 +562,8 @@ Pinned clients MUST send `Yo-Nonce` and reject unverified answers (`Protocol`). 
 | `GET /blobs/{id}` | none | – | ciphertext, consumes no fetch | §4.3 |
 | `DELETE /blobs/{id}` | none | – | `204`, consumes one fetch | §4.3 |
 | `GET /devices` | signed | – | `OwnDevices { OwnDevice { number, created_at, last_seen_at, app } devices<V> }` | §4.2 |
-| `DELETE /devices/{n}` | signed | – | `204`; own device `400`; unknown `404`; the removed device gets `410` | §4.2 |
+| `DELETE /devices/{n}` | signed | – | `204`; own device `400`; unknown `404`; the removed device gets `410`. `?key=` (its device key, base64url): only the device with that key (a number is given again), else `404` | §4.2 |
+| `DELETE /devices/self` | signed | – | `204`: the signing device left its account (a sign-out); `409 last`: the account's only device, it stays; `409 vault` (§2.6) | §4.2 |
 | `POST /link` | – | – | link id (text), 10 min | §2.5 |
 | `PUT /link/{id}` | signed | sealed `LinkBundle` | `204`; `404`; `409` already there | §2.5 |
 | `GET /link/{id}?wait=s` | – | – | `200` bundle once; `204`; `404` | §2.5 |

@@ -658,6 +658,8 @@ pub struct Client<C: AppContent> {
     after_due: bool,
     /// Once a signed inbox response says this device is revoked, no further sends leave.
     replaced: std::cell::Cell<bool>,
+    /// The hub said why with its 410: removed as dormant beside a device in use (`inactive`, Oy spec 2.1).
+    removed_inactive: std::cell::Cell<bool>,
     probe_requests: Vec<(String, [u8; 32])>,
     /// Wakes a waiting `Probe::receive` when another inbox fetch processes its reply.
     probe_wake: Option<(String, [u8; 32], std::sync::mpsc::Sender<Option<Answer>>)>,
@@ -1186,6 +1188,7 @@ impl<C: AppContent> Client<C> {
             handed_pending: false,
             after_due: false,
             replaced: std::cell::Cell::new(false),
+            removed_inactive: std::cell::Cell::new(false),
             probe_requests: Vec::new(),
             probe_wake: None,
             app_requests: Vec::new(),
@@ -3099,6 +3102,25 @@ mod handle_tests {
         for expected in 1..=2 {
             assert_eq!(client.sender(key).unwrap().unwrap().0, user);
             assert_eq!(transport.0.load(Ordering::SeqCst), expected);
+        }
+    }
+
+    /// A hub that answers every signed request `410` with its body (a device gone; `inactive`: removed as dormant).
+    struct GoneHub(&'static [u8]);
+    impl Transport for GoneHub {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+            Ok(Response { status: status::GONE, body: self.0.to_vec() })
+        }
+    }
+
+    #[test]
+    fn a_device_removed_as_dormant_says_so_one_replaced_does_not() {
+        for (body, inactive) in [(&b"inactive"[..], true), (&b""[..], false)] {
+            let transport = Arc::new(GoneHub(body));
+            let mut client = Client::<C>::registering(transport, "GONE", None, None, None, Push::none(), None).unwrap();
+            assert!(!client.removed_as_inactive());
+            assert!(matches!(client.set_push(Push::none()), Err(Error::Replaced)));
+            assert_eq!(client.removed_as_inactive(), inactive, "{body:?}");
         }
     }
 

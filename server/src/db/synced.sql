@@ -185,6 +185,41 @@ CREATE TABLE IF NOT EXISTS node_relay (
     colo TEXT NOT NULL,
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- Dormant devices (db/dormant.rs, spec 2.1): each node's release decides them, since when (`member` the Murmur
+-- member id it was written by, `at` its last write: at its start and every hour; `since` kept while it stays so).
+CREATE TABLE IF NOT EXISTS node_dormant (
+    node TEXT PRIMARY KEY,
+    member TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- A device's first and last fetch (any fetch: the app, its notification extension, a background fetch), written by
+-- the node it fetches through, the last one again at most twice a day: whether it is dormant (db/dormant.rs).
+CREATE TABLE IF NOT EXISTS device_fetched (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+    first_at INTEGER NOT NULL,
+    last_at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- When a device's push service said its app was deleted (APNs 410 Unregistered, FCM UNREGISTERED, UnifiedPush 404
+-- or 410): idle at once, removed a week after unless it fetches again (db/dormant.rs); gone with a new token.
+CREATE TABLE IF NOT EXISTS device_push_gone (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Devices dormant now (the leader's hourly sweep, db/dormant.rs): since when without a break, and when it was found
+-- due for removal (it then has some hours more to fetch). The row goes once the device is not dormant.
+CREATE TABLE IF NOT EXISTS device_dormant (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+    since INTEGER NOT NULL,
+    due_at INTEGER
+) WITHOUT ROWID;
+-- Why a device went, when not by its account's own removal or replacement: 'inactive' (dormant for 90 days,
+-- db/dormant.rs). Its 410 says so (the body `inactive`).
+CREATE TABLE IF NOT EXISTS device_gone_reason (
+    id BLOB PRIMARY KEY,
+    reason TEXT NOT NULL,
+    at INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_attestation (
     user_id BLOB PRIMARY KEY REFERENCES account(id) ON DELETE CASCADE,
     state TEXT NOT NULL CHECK(state IN ('attested','failed')),

@@ -498,6 +498,7 @@ impl Hub {
             .route(api::LINK, post(link::post_link))
             .route("/v1/link/{id}", put(link::put_link))
             .route(api::DEVICES, get(account::get_devices))
+            .route(api::DEVICE_SELF, delete(account::delete_own_device))
             .route("/v1/devices/{n}", delete(account::delete_device))
             .route(api::ACCESS_KEY, put(account::put_access_key))
             .route(api::ACCOUNT, delete(account::delete_account))
@@ -868,6 +869,12 @@ impl Hub {
                     if let Ok(Err(error)) = self.blocking(|hub| hub.db.note_features()).await {
                         eprintln!("oy: node features: {error}");
                     }
+                }
+                // Devices dormant long enough beside one in use go (db/dormant.rs; the leader decides).
+                match self.db.remove_dormant(now_ms()).await {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("oy: {n} dormant devices removed"),
+                    Err(error) => eprintln!("oy: removing dormant devices: {error}"),
                 }
                 self.limiter.forget_idle(DAY);
                 for app in self.apps().iter() {

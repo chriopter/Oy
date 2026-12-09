@@ -1,4 +1,6 @@
 use super::*;
+/// The 410 body of a device the hub removed as dormant (Oy spec 2.1).
+const REMOVED_INACTIVE: &[u8] = b"inactive";
 
 impl<C: AppContent> Client<C> {
     /// The headers that sign a request, and its time.
@@ -39,6 +41,12 @@ impl<C: AppContent> Client<C> {
         self.signed_again(self.unsigned(method, path, &headers, body)?)
     }
 
+    /// Whether this device is gone (`Error::Replaced`) because the hub removed it as unused for long beside another
+    /// device of the account (its 410 `inactive`, Oy spec 2.1), not replaced or removed by the account.
+    pub fn removed_as_inactive(&self) -> bool {
+        self.removed_inactive.get()
+    }
+
     /// The answer to a request signed anew after a `401`: the time refused again though corrected by the hub's, the
     /// phone's clock is off beyond what this can mend (`Error::Clock`).
     pub(super) fn signed_again(&self, response: Response) -> Result<Response> {
@@ -61,6 +69,11 @@ impl<C: AppContent> Client<C> {
         }
         if response.status == status::GONE && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(HEADER_DEVICE)) {
             self.replaced.set(true);
+            // Removed by the hub after a long time unused beside another device (Oy spec 2.1): the app says "removed,
+            // link it again" instead of "in use on another device".
+            if response.body.as_slice() == REMOVED_INACTIVE {
+                self.removed_inactive.set(true);
+            }
         }
         Ok(response)
     }

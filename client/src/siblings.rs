@@ -131,7 +131,7 @@ impl<C: AppContent> Client<C> {
         // The device as the signed roster numbers it, before the write that takes it out.
         let named = self.signed_device(number);
         match self.state.vault.is_some() {
-            true => self.remove_device_with_new_key(number)?,
+            true => self.remove_device_with_new_key(number, None)?,
             false => drop(expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?),
         }
         // Asked again with the next roster refresh: its sessions go then.
@@ -140,6 +140,56 @@ impl<C: AppContent> Client<C> {
         }
         self.state.siblings.retain(|d| d.slot != number);
         self.persist()
+    }
+
+    /// This device leaves the account at the hub (a sign-out), before its local state goes: `true` gone there (or gone
+    /// already), `false` it stays (the account's only device, one with the vault in force, or a hub of before).
+    pub fn leave(&mut self) -> Result<bool> {
+        let response = self.signed("DELETE", api::DEVICE_SELF, &[])?;
+        match response.status {
+            status::NO_CONTENT | status::GONE => Ok(true),
+            status::CONFLICT | status::BAD_REQUEST | status::NOT_FOUND => Ok(false),
+            _ => Err(refused(&response)),
+        }
+    }
+
+    /// This device's key, what its account's devices know it by.
+    pub fn device_key(&self) -> Key {
+        self.state.device_key
+    }
+
+    /// Removes the account's device with this key, if it has one (`remove_device` goes by number, and a number is
+    /// given again to another device): `false` none, or this device itself.
+    pub fn remove_device_by_key(&mut self, key: &Key) -> Result<bool> {
+        if *key == self.state.device_key {
+            return Ok(false);
+        }
+        let handle = Handle::user(&user_bytes(&self.state.user_id)?);
+        let (found, _) = self.lookup(&handle, 0, Vec::new())?;
+        let Some(number) = found.devices.iter().find(|d| d.key == *key).map(|d| d.id) else { return Ok(false) };
+        // The hub takes it only from the device with this key, should the number go to another meanwhile.
+        if self.state.vault.is_none() {
+            let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
+            let response = self.signed("DELETE", &path, &[])?;
+            if response.status == status::NOT_FOUND {
+                return Ok(false);
+            }
+            expect(response, status::NO_CONTENT)?;
+            self.retire_sibling(*key);
+            self.state.siblings.retain(|d| d.key != *key);
+            self.persist()?;
+            return Ok(true);
+        }
+        match self.remove_device_with_new_key(number, Some(*key)) {
+            Ok(()) => {
+                self.retire_sibling(*key);
+                self.state.siblings.retain(|d| d.key != *key);
+                self.persist()?;
+                Ok(true)
+            }
+            Err(Error::Refused(404)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Notes the newest message of a thread (user or group id), for what `mark_seen` names.

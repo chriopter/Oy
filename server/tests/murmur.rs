@@ -54,6 +54,10 @@ struct MurmCluster {
     /// Pushes on (UnifiedPush) and noted, never sent: each hub's in `push-<i>.log` of the root (`YO_TEST_PUSH_LOG`).
     /// Taken by the hubs started after it is set.
     push_log: bool,
+    /// Dormant devices' hour in ms (`YO_TEST_DORMANT_HOUR_MS`: a week in seconds), and a hub of a release before them
+    /// (`YO_TEST_OLD_DORMANT`). Taken by the hubs started after it is set.
+    dormant_hour: Option<&'static str>,
+    old_dormant: Option<usize>,
 }
 
 /// Where each hub of a relay cluster is: hub-0 in Europe, hub-1 in America, hub-2 in Asia.
@@ -155,6 +159,35 @@ impl MurmCluster {
         accounts_per_ip: Option<u32>,
         pending: Option<u32>,
     ) -> Self {
+        Self::start_prepared(
+            add_devices,
+            attest,
+            counting,
+            quiet,
+            vault,
+            fetch_fast,
+            old_fetch,
+            accounts_per_ip,
+            pending,
+            |_| {},
+        )
+        .await
+    }
+
+    /// `start_inner`, the cluster changed by `prepare` before its first hub starts.
+    #[allow(clippy::too_many_arguments)]
+    async fn start_prepared(
+        add_devices: bool,
+        attest: bool,
+        counting: bool,
+        quiet: Option<usize>,
+        vault: bool,
+        fetch_fast: bool,
+        old_fetch: bool,
+        accounts_per_ip: Option<u32>,
+        pending: Option<u32>,
+        prepare: impl FnOnce(&mut Self),
+    ) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("yo-murm-test-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -180,7 +213,10 @@ impl MurmCluster {
             pending,
             relay: false,
             push_log: false,
+            dormant_hour: None,
+            old_dormant: None,
         };
+        prepare(&mut cluster);
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
@@ -324,6 +360,12 @@ impl MurmCluster {
         if self.old_fetch && i == 2 {
             cmd.env("YO_TEST_OLD_FETCH", "1");
         }
+        if let Some(hour) = self.dormant_hour {
+            cmd.env("YO_TEST_DORMANT_HOUR_MS", hour);
+        }
+        if self.old_dormant == Some(i) {
+            cmd.env("YO_TEST_OLD_DORMANT", "1");
+        }
         if self.fetch_fast {
             cmd.env("YO_TEST_MOVED_MS", "1000");
             if i == 2 {
@@ -394,6 +436,8 @@ impl MurmCluster {
 
     /// `restart` with more environment variables.
     async fn restart_with(&mut self, i: usize, env: &[(&str, &str)]) {
+        // One still running would be forgotten here, and outlive the test.
+        self.kill(i);
         let (hub, url) = self.spawn_with(i, Launch::Again, env).await;
         self.hubs[i] = hub;
         self.urls[i] = url;
@@ -1279,6 +1323,116 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
     }
     assert_eq!(statuses[..MOST as usize], [202; MOST as usize]);
     assert!(statuses[MOST as usize..].iter().all(|s| *s == 507), "{statuses:?}");
+}
+
+/// Dormant devices on a mesh (spec 2.1) through a rolling update: while a hub of a release before is in the mesh,
+/// nobody is dormant (an unused phone beside one in use gets every Yo); once every hub decides it, the unused phone is
+/// dormant after an idle week (here seconds), left out for a contact and given no copy, though an old sender names it;
+/// its first fetch wakes it; dormant again 90 days (seconds) beside the phone in use, the leader removes it, gone at
+/// every hub as `inactive`. One hour is 20 ms: a week 3.4 s, 90 days 43 s; the hubs' hour 30 s (`YO_MINUTE_MS`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_through_a_rolling_update() {
+    fn waiting(cluster: &MurmCluster, phone: &Phone) -> i64 {
+        (0..3)
+            .map(|i| cluster.db(i, "stray").query_row(WAITING, [&hex(&phone.device)], |r| r.get::<_, i64>(0)).unwrap())
+            .sum()
+    }
+    /// The phone in use fetches (and acks) for `ms`.
+    async fn keep_using(cluster: &MurmCluster, used: &Phone, ms: u64) {
+        let until = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            let ids: Vec<u64> = used.inbox(&cluster.urls[0], 0).await.items.iter().map(|i| i.id).collect();
+            if !ids.is_empty() {
+                used.ack(&cluster.urls[0], ids).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+    /// Whether a contact finds device 2 of `user` through hub `i`.
+    async fn listed(cluster: &MurmCluster, contact: &Phone, user: oyip::UserId, i: usize) -> bool {
+        contact.lookup_prekey(&cluster.urls[i], user).await.devices.iter().any(|d| d.id == 2)
+    }
+    fn gone_inactive(cluster: &MurmCluster, i: usize, device: &[u8; 16]) -> bool {
+        let app = cluster.db(i, "app");
+        app.query_row("SELECT reason FROM device_gone_reason WHERE id=?1", [device], |r| r.get::<_, String>(0))
+            .is_ok_and(|reason| reason == "inactive")
+            && app.query_row("SELECT 1 FROM account_device_gone WHERE id=?1", [device], |_| Ok(())).is_ok()
+    }
+
+    // hub-2 of a release before from its first start: it never says that it decides dormancy.
+    let mut cluster =
+        MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+            cluster.dormant_hour = Some("20");
+            cluster.old_dormant = Some(2);
+        })
+        .await;
+    cluster.three_voters().await;
+    let (phones, hash) = devices_of_one_account(&cluster, "dozer", &[0, 1]).await;
+    let (used, unused, user) = (&phones[0], &phones[1], phones[0].user);
+    let contact = Phone::register_with_prekeys(&cluster.urls[1], "contact", rand::random(), 4).await;
+    // A hub of a release before in the mesh: an idle week and more, and the unused phone still gets every Yo.
+    keep_using(&cluster, used, 4_000).await;
+    let before = waiting(&cluster, unused);
+    assert_eq!(definite(async || deliver_status(&cluster.urls[1], &user, &hash).await).await, 202);
+    assert!(waiting(&cluster, unused) > before, "stored for the unused phone while a hub does not decide dormancy");
+    assert!(listed(&cluster, &contact, user, 2).await);
+    // Every hub of this release: dormant an idle week (from then) later, the used phone in use.
+    cluster.old_dormant = None;
+    cluster.kill(2);
+    cluster.restart(2).await;
+    cluster.three_voters().await;
+    keep_using(&cluster, used, 4_500).await;
+    assert!(!listed(&cluster, &contact, user, 2).await, "left out for a contact");
+    let before = waiting(&cluster, unused);
+    for url in &cluster.urls {
+        assert_eq!(
+            definite(async || deliver_status(url, &user, &hash).await).await,
+            202,
+            "an old sender's Yo is taken"
+        );
+    }
+    assert_eq!(waiting(&cluster, unused), before, "no copy for the dormant phone");
+    // Its first fetch wakes it, at every hub: a Yo right after it is stored for it, whichever hub takes it.
+    unused.inbox(&cluster.urls[2], 0).await;
+    for url in &cluster.urls {
+        let before = waiting(&cluster, unused);
+        assert_eq!(definite(async || deliver_status(url, &user, &hash).await).await, 202);
+        assert!(waiting(&cluster, unused) > before, "a Yo right after the fetch");
+    }
+    let woken = std::time::Instant::now() + Duration::from_secs(10);
+    while !listed(&cluster, &contact, user, 0).await {
+        assert!(std::time::Instant::now() < woken, "the unused phone not listed again");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let before = waiting(&cluster, unused);
+    assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash).await).await, 202);
+    assert!(waiting(&cluster, unused) > before, "awake: its Yos again");
+    // A hub goes back to the release before: nobody is dormant any more, at once.
+    keep_using(&cluster, used, 4_500).await;
+    assert!(!listed(&cluster, &contact, user, 0).await, "dormant again");
+    cluster.old_dormant = Some(2);
+    cluster.restart(2).await;
+    cluster.three_voters().await;
+    let back = std::time::Instant::now() + Duration::from_secs(10);
+    while !listed(&cluster, &contact, user, 0).await {
+        assert!(std::time::Instant::now() < back, "still dormant beside a hub of the release before");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let before = waiting(&cluster, unused);
+    assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash).await).await, 202);
+    assert!(waiting(&cluster, unused) > before, "its copies again, beside a hub of the release before");
+    cluster.old_dormant = None;
+    cluster.restart(2).await;
+    cluster.three_voters().await;
+    // Unused again: dormant a week later, removed 90 days after that, at every hub, as `inactive`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    while !(0..3).all(|i| gone_inactive(&cluster, i, &unused.device)) {
+        assert!(std::time::Instant::now() < deadline, "the dormant phone was not removed");
+        keep_using(&cluster, used, 2_000).await;
+    }
+    let app = cluster.db(0, "app");
+    assert!(app.query_row("SELECT 1 FROM account_device WHERE id=?1", [&used.device], |_| Ok(())).is_ok());
+    assert_eq!(waiting(&cluster, unused), 0, "its envelopes went with it");
 }
 
 /// A registration whose answer was lost (a follower's 5xx after the leader committed it) is sent again with the same
