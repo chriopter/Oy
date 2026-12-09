@@ -1258,7 +1258,8 @@ ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-MemoryMax=64M
+# Room for `apt list --upgradable` every half hour (the pending updates' ages; about 80 MB for 2 s).
+MemoryMax=160M
 CPUQuota=20%
 
 [Install]

@@ -561,6 +561,7 @@ class FakeServer:
             "hubs": {other: unit(time.time() - 26 * 3600, 23 << 20) for other in ("live", "dev") if other != hub},
             "tunnel": unit(self.boot, 38 << 20, 1),
             "failed_units": 0,
+            "node_id": "hub-1" if hub == "live" else None,
             # The demo's dev environment is one node beside live's mesh of three, without node stats.
             **(self.mesh() if hub == "live" else {"mesh": {"node": "cdg", "version": "0.1.0", "at_ms": int(time.time() * 1000), "peers": {}}}),
             **({"nodes": self.nodes() if hub == "live" else [], "table_types": DEMO_TABLE_TYPES} if with_nodes else {}),
@@ -605,8 +606,9 @@ class FakeServer:
             return [[round(base + spread * math.sin(i / 9) + r.random() * spread / 3, 1), 0] if r.random() > fail else [None, 1]
                     for i in range(144)]
 
-        def one(id, zone, role, reports, edge, mesh, colo, share=0.66):
-            return {"id": id, "zone": zone, "role": role, "lag": 0, "leader_heard_ms": None if role == "leader" else r.randrange(900),
+        def one(id, zone, role, reports, edge, mesh, colo, share=0.66, updates=None):
+            return {"updates": updates or {"checked": now // 1000 - 600, "packages": 0, "security": 0, "oldest_s": None, "reboot_s": None},
+                    "id": id, "zone": zone, "role": role, "lag": 0, "leader_heard_ms": None if role == "leader" else r.randrange(900),
                     "at_ms": now - 20_000, "hour": hour, "errors": {}, "counts": counts(reports),
                     "serving": True,
                     "holding": {"rows": {"message": int(9000 * share), "message_blob": int(4200 * share), "support_report": int(14 * share) + 2,
@@ -617,8 +619,11 @@ class FakeServer:
                     "probe": {"step": 10, "start_min": start, "edge": series(edge, edge / 4), "cold": series(edge * 3, edge),
                               "mesh": {k: series(v, 4, 0.01) for k, v in mesh.items()},
                               "last": {"warm": edge, "cold": edge * 3, "colo": colo, "mesh": mesh}}}
-        return [one("hub-1", "cdg", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-14": 248, "hub-15": 104}, "LHR", 0.92),
-                one("hub-14", "icn", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-15": 150}, "ICN", 0.61),
+        return [one("hub-1", "cdg", "leader", {"eu": [5, 3, 1, 0, 0], "am": [0, 0, 1, 1, 1]}, 9, {"hub-14": 248, "hub-15": 104}, "LHR", 0.92,
+                    {"checked": now // 1000 - 600, "packages": 5, "security": 1, "oldest_s": 9 * 3600, "reboot_s": None}),
+                one("hub-14", "icn", "learner", {"as": [1, 2, 2, 1, 0]}, 17, {"hub-1": 249, "hub-15": 150}, "ICN", 0.61,
+                    # pending past the day unattended-upgrades takes: the Status' yellow
+                    {"checked": now // 1000 - 600, "packages": 3, "security": 3, "oldest_s": 30 * 3600, "reboot_s": None}),
                 one("hub-15", "ewr", "learner", {"am": [2, 3, 1, 0, 0]}, 12, {"hub-1": 105, "hub-14": 151}, "EWR", 0.47)]
 
     def history(self):

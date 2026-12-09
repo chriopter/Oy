@@ -29,6 +29,7 @@ import hmac
 import http.client
 import json
 import os
+import re
 import socket
 import sqlite3
 import subprocess
@@ -517,6 +518,93 @@ def write(out_dir: str, name: str, body: bytes) -> None:
     os.replace(tmp, os.path.join(out_dir, name))
 
 
+# --- Pending updates: how long each security update has waited here ----------------------------------------------
+# unattended-upgrades installs security updates within a day or so, which is fine: the admin's Status turns yellow
+# only for one pending 24 hours or more. Every UPDATES_EVERY seconds (in a thread of its own: about 80 MB and 2 s of
+# CPU, as the hub's user, read only) `apt list --upgradable`; each pending security update's first sighting is kept in
+# STATE_DIRECTORY/updates-seen.json (a name and a time each, gone once it is installed). Reported: the counts, the
+# age of the oldest pending security update, and how long a reboot has been needed (/run/reboot-required's time).
+UPDATES_EVERY = int(os.environ.get("OY_UPDATES_EVERY", "1800"))
+APT_LIST = os.environ.get("OY_APT_LIST", "apt list --upgradable").split()
+REBOOT_FILE = os.environ.get("OY_REBOOT_FILE", "/run/reboot-required")
+
+
+def upgradable(text: str) -> dict:
+    """{package: a security update?} from `apt list --upgradable` ("name/noble-updates,noble-security 1.2 amd64
+    [upgradable from: 1.1]"; its other lines left out)."""
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^([a-z0-9][a-z0-9+.:-]*)/(\S+)\s+\S+\s+\S+\s+\[upgradable", line)
+        if m:
+            out[m[1]] = any(o.endswith("-security") for o in m[2].split(","))
+    return out
+
+
+def first_seen(found: dict, seen: dict, now: float) -> dict:
+    """The pending security updates' first sightings: those kept from before, a new one now, an installed one gone."""
+    return {name: seen.get(name, now) for name, security in found.items() if security}
+
+
+class Updates:
+    def __init__(self, path: str):
+        self.path, self.lock, self.running, self.checked = path, threading.Lock(), False, None
+        self.packages, self.error = None, None
+        try:
+            with open(path) as f:
+                self.seen = {k: float(v) for k, v in json.load(f).items()}
+        except (OSError, ValueError, AttributeError):
+            self.seen = {}
+
+    def check(self, now: float) -> None:
+        try:
+            run = subprocess.run(APT_LIST, capture_output=True, text=True, timeout=300,
+                                 env={**os.environ, "LC_ALL": "C"})
+            if run.returncode:
+                raise ValueError((run.stderr.strip().splitlines() or ["apt list failed"])[-1])
+            found = upgradable(run.stdout)
+            with self.lock:
+                self.seen, self.packages, self.error = first_seen(found, self.seen, now), len(found), None
+                seen = dict(self.seen)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(seen, f)
+            os.replace(tmp, self.path)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            with self.lock:
+                self.error = str(e)[:200]
+        finally:
+            with self.lock:
+                self.running = False
+
+    def report(self, now: float, background: bool = True) -> dict:
+        """The counts and ages now; starts a check when one is due."""
+        with self.lock:
+            due = not self.running and (self.checked is None or now - self.checked >= UPDATES_EVERY)
+            if due:
+                self.running, self.checked = True, now
+        if due:
+            if background:
+                threading.Thread(target=self.check, args=(now,), daemon=True).start()
+            else:
+                self.check(now)
+        with self.lock:
+            oldest = min(self.seen.values(), default=None)
+            out = {"checked": None if self.checked is None else round(self.checked), "packages": self.packages, "security": len(self.seen),
+                   "oldest_s": None if oldest is None else max(0, round(now - oldest))}
+            if self.error:
+                out["error"] = self.error
+        try:
+            out["reboot_s"] = max(0, round(now - os.stat(REBOOT_FILE).st_mtime))
+        except FileNotFoundError:
+            out["reboot_s"] = None
+        except OSError as e:
+            out["reboot_error"] = str(e)[:120]
+        return out
+
+
+_updates: dict = {"u": None}
+
+
 def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours | None" = None) -> dict:
     now = int(time.time() * 1000)
     minute = now // 60000
@@ -532,6 +620,9 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
     out["health"] = health()
     out["system"] = system()
+    if _updates["u"] is None:
+        _updates["u"] = Updates(os.path.join(STATE, "updates-seen.json"))
+    out["updates"] = _updates["u"].report(now / 1000)
     scan = _scans["minute"] is None or minute - _scans["minute"] >= SCAN_EVERY or not out.get("id")
     if scan:
         _scans["minute"] = minute

@@ -1,4 +1,4 @@
-"""The Sent and Accounts cards (app.js seriesPlot, dailyActive, run in node): Yos as bars, new accounts as an area,
+"""The Sent and Accounts cards (app.js seriesPlot, dailyActive, run in node): Yos and new accounts as bars a slot,
 each with its running total as a line; Daily active in the Active card; the cards' order on the page."""
 import json
 import re
@@ -31,12 +31,12 @@ class PlotTests(unittest.TestCase):
             self.assertAlmostEqual(b["x"], 6 + b["i"] * p["gap"] + 0.5)
             self.assertGreaterEqual(b["y"], p["padTop"] + (p["B"] - p["padTop"]) * 0.45 - 0.01)
 
-    def test_the_area_closed_on_the_foot(self):
+    def test_accounts_a_bar_a_slot_too_no_area(self):
         p = run(f"seriesPlot({{s: {json.dumps(ACC)}, W: 312, H: 170}})")
-        pts = p["area"]
-        self.assertEqual(len(pts), 3 + 4)
-        self.assertEqual((pts[0][1], pts[-1][1]), (p["B"], p["B"]))
-        self.assertAlmostEqual(pts[2][1], p["B"], msg="no new accounts in the first slot: on the foot")
+        self.assertNotIn("area", p)
+        self.assertEqual([b["v"] for b in p["bars"]], [0, 2, 8])
+        self.assertAlmostEqual(p["bars"][0]["h"], 1.5, msg="no new accounts in the first slot: a stub on the foot")
+        self.assertAlmostEqual(p["bars"][2]["y"] + p["bars"][2]["h"], p["B"])
 
     def test_the_line_from_lowest_to_highest(self):
         p = run(f"seriesPlot({{s: {json.dumps(YOS)}, W: 312, H: 170}})")["line"]

@@ -23,6 +23,49 @@ HOUR = 500_000
 NOW = HOUR * 3_600_000 + 1_800_000
 
 
+APT_OUT = """Listing...
+libc6/noble-updates,noble-security 2.39-0ubuntu8.7 amd64 [upgradable from: 2.39-0ubuntu8.6]
+dbus/noble-security 1.14.10-4ubuntu4.2 amd64 [upgradable from: 1.14.10-4ubuntu4.1]
+snapd/noble-updates 2.68 amd64 [upgradable from: 2.67]
+"""
+
+
+class UpdatesTests(unittest.TestCase):
+    def test_security_ones_from_apt_list(self):
+        self.assertEqual(ns.upgradable(APT_OUT), {"libc6": True, "dbus": True, "snapd": False})
+
+    def test_first_seen_kept_new_now_installed_gone(self):
+        self.assertEqual(ns.first_seen({"libc6": True, "dbus": True, "snapd": False}, {"libc6": 100.0, "openssl": 50.0}, 900.0),
+                         {"libc6": 100.0, "dbus": 900.0})
+
+    def test_the_oldest_pending_age_kept_across_restarts_and_cleared_when_installed(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "apt.txt")
+            with open(out, "w") as f:
+                f.write(APT_OUT)
+            state = os.path.join(d, "updates-seen.json")
+            with patch.object(ns, "APT_LIST", ["cat", out]), patch.object(ns, "REBOOT_FILE", os.path.join(d, "none")):
+                r = ns.Updates(state).report(1000.0, background=False)
+                self.assertEqual((r["packages"], r["security"], r["oldest_s"], r["reboot_s"]), (3, 2, 0, None))
+                u = ns.Updates(state)  # a restart: the first sightings from its file
+                with patch.object(ns, "UPDATES_EVERY", 1800):
+                    self.assertEqual(u.report(1000.0 + 3 * 3600, background=False)["oldest_s"], 3 * 3600)
+                with open(out, "w") as f:
+                    f.write("Listing...\n")
+                self.assertEqual(u.report(1000.0 + 3 * 3600 + 600, background=False)["oldest_s"], 3 * 3600 + 600, "not due yet: the same, older")
+                with patch.object(ns, "UPDATES_EVERY", 0):
+                    r = u.report(1000.0 + 5 * 3600, background=False)
+                self.assertEqual((r["security"], r["oldest_s"]), (0, None))
+                with open(state) as f:
+                    self.assertEqual(json.load(f), {})
+
+    def test_a_failed_check_says_so(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(ns, "APT_LIST", ["false"]):
+            r = ns.Updates(os.path.join(d, "s.json")).report(1000.0, background=False)
+            self.assertIn("error", r)
+            self.assertEqual(r["security"], 0)
+
+
 class CountsTests(unittest.TestCase):
     def test_last_24_hours_per_kind_the_running_hour_last(self):
         with tempfile.TemporaryDirectory() as d:

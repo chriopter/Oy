@@ -29,26 +29,36 @@ def free_port():
     return port
 
 
+def start_demo():
+    """A demo of its own (dev/demo.py) on a free port, once it answers: (process, port)."""
+    port = free_port()
+    demo = subprocess.Popen([sys.executable, str(HERE / "dev" / "demo.py"), "--demo", "--port", str(port), "--seed", "3"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/users.json", timeout=2).read()
+            break
+        except OSError:
+            time.sleep(0.5)
+    time.sleep(2)  # the collector's first run
+    return demo, port
+
+
+def stop_demo(demo):
+    demo.send_signal(signal.SIGINT)  # its own exit: the demo's temporary world removed (atexit)
+    demo.wait(10)
+
+
 @unittest.skipUnless(shutil.which("node"), "node not installed")
 class BrowserTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.port = free_port()
-        cls.demo = subprocess.Popen([sys.executable, str(HERE / "dev" / "demo.py"), "--demo", "--port", str(cls.port), "--seed", "3"],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 60
-        while time.time() < deadline:
-            try:
-                urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/users.json", timeout=2).read()
-                break
-            except OSError:
-                time.sleep(0.5)
-        time.sleep(2)  # the collector's first run
+        cls.demo, cls.port = start_demo()
 
     @classmethod
     def tearDownClass(cls):
-        cls.demo.send_signal(signal.SIGINT)  # its own exit: the demo's temporary world removed (atexit)
-        cls.demo.wait(10)
+        stop_demo(cls.demo)
 
     def check(self, engine):
         run = subprocess.run(["node", str(HERE / "dev" / "browser_check.mjs"), f"http://127.0.0.1:{self.port}/", engine],
@@ -71,14 +81,18 @@ class BrowserTests(unittest.TestCase):
                 self.assertNotIn(s["mesh"], (None, "–"))
                 self.assertGreater(s["bars"], 0)
                 self.assertEqual(s["lines"], 2)
-                self.assertEqual(s["area"], 1, "the Accounts card's area")
+                self.assertEqual(s["area"], 0, "no area: bars")
+                self.assertEqual(s["accBars"], s["bars"], "the Accounts card: a purple bar a slot, as many as Yos'")
                 self.assertGreater(s["hubs"], 0)
                 self.assertGreater(s["rows"], 0)
                 self.assertEqual(s["order"][:4], ["t-yc", "t-uc", "t-mesh", "grp-vr"])
                 self.assertTrue(s["services"], "the Services row in the Problems card")
 
     def actions(self, engine):
-        run = subprocess.run(["node", str(HERE / "dev" / "browser_actions.mjs"), f"http://127.0.0.1:{self.port}/", engine],
+        # A fresh demo each: the actions change it (every problem marked done), the next engine starts from the same.
+        demo, port = start_demo()
+        self.addCleanup(stop_demo, demo)
+        run = subprocess.run(["node", str(HERE / "dev" / "browser_actions.mjs"), f"http://127.0.0.1:{port}/", engine],
                              capture_output=True, text=True, timeout=600)
         if run.returncode and not REQUIRED:
             self.skipTest(f"playwright not here: {run.stderr.strip().splitlines()[-1:]}")
@@ -93,13 +107,30 @@ class BrowserTests(unittest.TestCase):
             with self.subTest(engine=engine, view=nav):
                 r = out["res"][nav]
                 self.assertGreater(r["before"]["open"], 0, "something open to mark")
-                self.assertIn(r["status"], (200, 204), "the request went")
+                self.assertIn(r["status"], (200, 204), f"the request went: {r.get('tries')}")
                 for k in ("after", "reloaded"):
                     self.assertEqual(r[k]["open"], r["before"]["open"] - 1, k)
                     self.assertEqual(r[k]["done"], r["before"]["done"] + 1, k)
         s = out["res"]["Support"]
         self.assertIn(s["status"], (200, 204), "the support message's tick went")
         self.assertEqual(s["after"], s["before"] + 1)
+        ops = out["res"]["RingOps"]
+        self.assertEqual(ops["n"], "2", "the demo's two ops failures, every cause done")
+        self.assertIn("bad", ops["cls"], "a failed backup or restore test: red")
+        self.assertRegex(out["res"]["RingStill"], r"Done, still reported in 24 h\s+[1-9]", "done ones still reported, the case of 9 Dec")
+        ring = out["res"]["Ring"]
+        self.assertEqual(ring["n"], "0", "every problem marked done")
+        self.assertIn("ok", ring["cls"], "the ring green at 0, done ones still reported do not colour it")
+        self.assertNotIn("bad", ring["cls"])
+        self.assertNotIn("warn", out["res"]["StatusFresh"], "security updates younger than a day on every node: not yellow")
+        self.assertNotIn("bad", out["res"]["StatusFresh"])
+        st = out["res"]["Status"]
+        self.assertIn("warn", st["cls"], "an update pending past a day on a node: yellow")
+        self.assertNotIn("bad", st["cls"])
+        self.assertRegex(st["tip"], r"5 \(1 security\), oldest 9 h")
+        self.assertRegex(st["tip"], r"hub-14\s+3 security, oldest 30 h")
+        live = int(out["res"]["Live"]["n"].replace(",", ""))
+        self.assertGreaterEqual(live, 60, "Yos/min at a minute's start: the last 60 seconds, not the empty running minute")
 
     def test_webkit(self):
         self.check("webkit")

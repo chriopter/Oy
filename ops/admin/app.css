@@ -1350,6 +1350,7 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .dial.filled .dial-fill { display: inline; stroke: var(--accent, #5dade2); stroke-dasharray: var(--fill) 100; }
 .dial.warn { --accent: var(--warn); }
 .dial.bad { --accent: var(--bad); }
+#problem-dial.ok { --accent: var(--ok); }
 :is(#problem-dial, #c-svc) .dial-arc { stroke: var(--accent, #35313d); }
 #c-svc .dial-face { color: var(--accent, var(--text)); }
 .ctip .tr.ok .tv { color: var(--ok); } .ctip .tr.bad .tv { color: var(--bad); } .ctip .tr.warn .tv { color: var(--warn); }
@@ -1770,8 +1771,8 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 #t-yc .gnums.acc .gtoday.big { font-size: 17px; }
 /* The series' colours also in the chart's copy in a hover (outside the card). */
 .area svg .cb.yos:not(.zero) { fill: var(--ok); }
+.area svg .cb.acc:not(.zero) { fill: var(--amethyst-soft); }
 /* The new accounts: a soft area at the back, the Yos' bars in front of it. */
-.area svg .acc-area { fill: var(--amethyst-soft); opacity: .25; stroke: none; }
 .area svg .line.yos { stroke: var(--ok); } .area svg .dot.yos { fill: var(--ok); }
 .area svg .line.acc { stroke: var(--amethyst-soft); } .area svg .dot.acc { fill: var(--amethyst-soft); }
 .area svg .line:is(.yos, .acc) { fill: none; stroke-width: 2; }

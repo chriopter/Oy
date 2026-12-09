@@ -172,8 +172,8 @@ const meshSystem = (nodes, now) => {
 };
 // </node-stats-view>
 // <sent-accounts-view> The Yos and Accounts cards' charts, pure (ops/admin/test_sent_accounts.py runs it in node): one
-// series, its count per slot in the lower part, as a bar a slot (Yos) or a soft area (accounts: a point at each slot's
-// middle, closed along the foot), its running total over it as a line with dots, from its lowest to its highest value.
+// series, its count per slot in the lower part as a bar a slot (Yos green, accounts purple), its running total over it
+// as a thin line with dots, from its lowest to its highest value.
 // `s`: runningTotal's { values (slots + 1, the first the total before), incs }.
 const seriesPlot = ({ s, W, H }) => {
   const pad = 6, padTop = 14, B = H - 16, slots = Math.max(1, s.incs.length), gap = (W - 2 * pad) / slots;
@@ -182,12 +182,10 @@ const seriesPlot = ({ s, W, H }) => {
     const v = s.incs[i] || 0, h = v ? Math.max(2, (v / top) * room) : 1.5;
     return { i, v, x: pad + i * gap + 0.5, w: Math.max(0.5, gap - 1), y: B - h, h };
   });
-  const mid = Array.from({ length: slots }, (_, i) => [pad + (i + 0.5) * gap, B - ((s.incs[i] || 0) / top) * room]);
-  const area = [[pad, B], [pad, mid[0][1]], ...mid, [W - pad, mid[slots - 1][1]], [W - pad, B]];
   const values = s.values, have = values.filter((v) => v != null), lo = have.length ? Math.min(...have) : 0, hi = have.length ? Math.max(...have) : 0, n = values.length;
   const x = (k) => pad + (n === slots + 1 ? k * gap : (k * (W - 2 * pad)) / Math.max(1, n - 1));
   const y = (v) => padTop + (B - padTop - 3) * (hi === lo ? 0.5 : 1 - (v - lo) / (hi - lo));
-  return { pad, padTop, B, slots, gap, bars, area, line: { lo, hi, points: values.map((v, k) => (v == null ? null : [x(k), y(v)])) } };
+  return { pad, padTop, B, slots, gap, bars, line: { lo, hi, points: values.map((v, k) => (v == null ? null : [x(k), y(v)])) } };
 };
 // Daily active (the Active card's row): today's count and the change against yesterday (users.py active_days, per UTC
 // day; today's the larger of the kept count and the live one).
@@ -196,6 +194,61 @@ const dailyActive = (kept, activeDay, today) => {
   return { today: now, yesterday: before ?? null, change: before == null ? null : now - before };
 };
 // </sent-accounts-view>
+// <problem-ring> The header's Problems ring, pure (ops/admin/test_problem_ring.py runs it in node), from what its
+// number counts: `open` the open groups (not done, not expected: openProblemGroups), `ops` the ops problems
+// (opsProblems). Red for an open cause or an ops failure (a failed backup or unit, a hub down), yellow for an ops
+// warning alone (Mesh verify), green else; done groups still reported never colour it. Its trend: the open groups'
+// reports per hour of the last 24 (hours_24h, the last the running hour).
+const problemRing = (open, ops) => {
+  const hours = Array(24).fill(0);
+  for (const d of open || []) (d.hours_24h || []).forEach((n, i) => { if (i < 24) hours[i] += n || 0; });
+  const level = (open || []).length || (ops || []).some((o) => o.kind !== "warn") ? "bad" : (ops || []).length ? "warn" : "ok";
+  return { level, hours };
+};
+// </problem-ring>
+// <live-rate> The header's Yos/min, pure (ops/admin/test_problem_ring.py runs it in node): the Yos of the last 60
+// seconds, from the per-minute counts (`minutes`, the last one UTC minute `minute`): the running minute's and the
+// part of the minute before not yet a minute ago. 9 Dec: it showed the running minute alone, 0 at each minute's start
+// while a few Yos a minute came in; counts kept from an older minute move along (a minute not in them counts 0).
+const liveRate = (minutes, minute, nowMs) => {
+  const cur = Math.floor(nowMs / 60000), frac = (nowMs % 60000) / 60000, n = (minutes || []).length;
+  const at = (k) => { const i = n - 1 - (minute - k); return i >= 0 && i < n ? minutes[i] || 0 : 0; };
+  return Math.round(at(cur) + at(cur - 1) * (1 - frac));
+};
+// Right after this node's hub started (`sinceS`, its unit's start, within LIVE_FRESH_S) its minutes are still filling:
+// a 0 then is shown "–", not as a quiet minute (9 Dec: 0 twice, each just after a restart). null: "–".
+const LIVE_FRESH_S = 180;
+const liveShown = (rate, sinceS, nowMs) => (rate === 0 && sinceS && nowMs / 1000 - sinceS < LIVE_FRESH_S ? null : rate);
+// </live-rate>
+// <update-state> The Status' updates, pure (ops/admin/test_problem_ring.py runs it in node). unattended-upgrades
+// installs security updates with a delay, which is fine: yellow only for one pending 24 hours or more on a node, red
+// only for a reboot needed 24 hours or more (failed units are the caller's); a new LTS never colours it. `nodes` the
+// environment's node stats (oy_node_stats.py "updates": security, packages, oldest_s, reboot_s; ages when its
+// node.json was written, at_ms), `here` this node's id, `u` this server's collector (users.py updates): the ages from
+// it where no node reports them yet. Returns { level, here: this node's {security, packages, oldest_s, reboot_s},
+// late: [{ node, text, cls }] }.
+const UPDATE_LATE_S = 86400;
+const ageText = (sec) => (sec < 3600 ? `${Math.max(0, Math.floor(sec / 60))} min` : sec < 2 * 86400 ? `${Math.floor(sec / 3600)} h` : `${Math.floor(sec / 86400)} d`);
+const updateState = (u, nodes, here, nowMs) => {
+  const add = (n, v) => (v == null ? null : v + Math.max(0, (nowMs - (n.at_ms || nowMs)) / 1000));
+  let rows = (nodes || []).filter((n) => n?.updates && !n.unreachable).map((n) => ({ node: n.name || n.id, id: n.id || n.name,
+    security: n.updates.security || 0, packages: n.updates.packages, oldest_s: add(n, n.updates.oldest_s), reboot_s: add(n, n.updates.reboot_s) }));
+  // This server without figures of its node stats (none yet, or an older oy-node-stats): its collector's, beside the others'.
+  if (!rows.some((r) => r.id === here) && u && !u.stale && u.apt && !u.apt.error) {
+    const now = nowMs / 1000;
+    rows.push({ node: here || "this server", id: here, security: u.apt.security || 0, packages: u.apt.packages,
+      oldest_s: u.apt.security > 0 && u.apt.security_since ? now - u.apt.security_since : null,
+      reboot_s: u.reboot && u.reboot_since ? now - u.reboot_since : null });
+  }
+  const late = [];
+  for (const r of rows) {
+    if (r.reboot_s != null && r.reboot_s >= UPDATE_LATE_S) late.push({ node: r.node, text: `reboot needed for ${ageText(r.reboot_s)}`, cls: "bad" });
+    if (r.oldest_s != null && r.oldest_s >= UPDATE_LATE_S) late.push({ node: r.node, text: `${r.security} security, oldest ${ageText(r.oldest_s)}`, cls: "warn" });
+  }
+  const level = late.some((l) => l.cls === "bad") ? "bad" : late.length ? "warn" : null;
+  return { level, here: rows.find((r) => r.id === here) || null, late };
+};
+// </update-state>
 // <mesh-globe-view> The Mesh card's globe, its data (pure; ops/admin/test_mesh_globe.py runs it in node): the
 // environment's members from their node stats (stats.json "nodes") and from yo-mesh's status here (meshView's nodes,
 // named by zone), each placed by its zone (ZONE_LL; an unknown zone at a place of its own, the same each time), its
@@ -1030,7 +1083,9 @@ if (document.body.classList.contains("login")) {
     const known = SVCS.every(([id]) => $(id)?.classList.contains("ok") || svcInfo[id.slice(2)]?.off);
     const failed = srvNow?.failed_units;
     const reboot = srvNow?.reboot?.needed ?? (!updData?.stale && updData?.reboot);
-    const level = down.length || failed > 0 ? "bad" : reboot || updData?.level || MESH_WARN.length ? "warn" : null;
+    // Updates colour it only when late (updateState: pending 24 h, a reboot needed 24 h); a new LTS never.
+    const upd = updateState(updData, srvNow?.nodes, srvNow?.node_id, Date.now());
+    const level = down.length || failed > 0 || upd.level === "bad" ? "bad" : upd.level || MESH_WARN.length ? "warn" : null;
     const healthy = known && failed === 0 && updData && !updData.unavailable;
     n.textContent = level ? "!" : healthy ? "✓" : "–";
     state("c-svc", level);
@@ -1353,8 +1408,7 @@ if (document.body.classList.contains("login")) {
     const summary = stale ? "Update data unavailable" : u.apt.error || u.apt.packages == null ? "Package check unavailable"
       : u.apt.packages ? `${u.apt.packages} updates (${u.apt.security} security)` : "Up to date";
     const unavailable = stale || u.apt.error || u.apt.packages == null;
-    const level = !unavailable && u.apt.security > 0 ? "warn" : null;
-    updData = u ? { ...u, summary, stale, unavailable, level } : null;
+    updData = u ? { ...u, summary, stale, unavailable } : null;
     svcSum();
   };
 
@@ -1820,9 +1874,11 @@ if (document.body.classList.contains("login")) {
     const updateDetails = () => {
       const u = updData;
       if (!u) return { cap: 1, head: "Updates", rows: [{ label: "Collector", value: "unavailable" }] };
+      const st = updateState(u, srvNow?.nodes, srvNow?.node_id, Date.now());
       const kernel = !!(u.installed_kernel && u.running_kernel && u.installed_kernel !== u.running_kernel), lts = !!(u.release?.result && !/no new release/i.test(u.release.result));
       const yn = (b) => (b ? "yes" : "no");
-      return { cap: 1, head: "Updates", note: u.unavailable ? u.summary : null, rows: [{ label: "Updates", value: u.stale || u.apt.error || u.apt.packages == null ? "unknown" : u.apt.packages ? `${num(u.apt.packages)}${u.apt.security ? ` (${num(u.apt.security)} security)` : ""}` : "none" },
+      return { cap: 1, head: "Updates", note: u.unavailable ? u.summary : null, rows: [{ label: "Updates", value: u.stale || u.apt.error || u.apt.packages == null ? "unknown" : u.apt.packages ? `${num(u.apt.packages)}${u.apt.security ? ` (${num(u.apt.security)} security)` : ""}${st.here?.oldest_s != null && u.apt.security ? `, oldest ${ageText(st.here.oldest_s)}` : ""}` : "none", cls: st.level === "warn" && st.here?.oldest_s >= UPDATE_LATE_S ? "warn" : "" },
+        ...st.late.filter((l) => l.node !== st.here?.node || l.cls === "bad").map((l) => ({ label: l.node, value: l.text, cls: l.cls })),
         { label: "Reboot needed", value: yn(srvNow?.reboot?.needed ?? u.reboot) }, u.reboot_packages?.length ? { label: "Packages", value: u.reboot_packages.join(", ") } : null, { label: "Kernel update", value: yn(kernel) }, { label: "New Ubuntu LTS", value: yn(lts) }] };
     };
     hint($("c-svc"), () => {
@@ -1974,14 +2030,13 @@ if (document.body.classList.contains("login")) {
     // No numbers in the plot: the total is the title's, the time is on the axis under the bars.
     node.replaceChildren(fill, line, ...extra, ...dots);
   };
-  // The Yos card (bars) and the Accounts card (an area), each its count per slot and its running total (seriesPlot).
+  // The Yos card and the Accounts card, each its count per slot as bars and its running total (seriesPlot).
   const paintSeries = (node, d, kind, hover) => {
     const W = node.clientWidth, H = node.clientHeight;
     if (!W || !H) return;
     const p = seriesPlot({ s: d, W, H }), out = [], pick = hover >= 0 ? hover : p.slots - 1;
-    if (kind === "acc") out.push(svg("polygon", { class: "acc-area", points: p.area.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ") }));
-    else for (const b of p.bars) out.push(svg("rect", { x: b.x.toFixed(1), width: b.w.toFixed(1), y: b.y.toFixed(1), height: b.h.toFixed(1), rx: 1.5,
-      class: `cb yos${b.v ? "" : " zero"}${b.i === pick ? " now" : ""}` }));
+    for (const b of p.bars) out.push(svg("rect", { x: b.x.toFixed(1), width: b.w.toFixed(1), y: b.y.toFixed(1), height: b.h.toFixed(1), rx: 1.5,
+      class: `cb ${kind}${b.v ? "" : " zero"}${b.i === pick ? " now" : ""}` }));
     const pts = p.line.points.filter(Boolean), n = p.line.points.length, every = Math.max(1, Math.ceil(n / 16));
     if (pts.length > 1) out.push(svg("path", { class: `line ${kind}`, d: `M${pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" L")}` }));
     p.line.points.forEach((q, k) => { if (q) out.push(svg("circle", { class: `dot ${kind}${k % every && k !== n - 1 && k !== pick + 1 ? " hide" : ""}`, cx: q[0].toFixed(1), cy: q[1].toFixed(1), r: 2.6 })); });
@@ -3258,8 +3313,9 @@ if (document.body.classList.contains("login")) {
     const box = $("live"), d = liveData;
     box.hidden = !d;
     if (!d) return;
-    const m = d.minutes, rate = m.at(-1);
-    set("live-n", num(rate));
+    const m = d.minutes, rate = liveRate(m, d.minute, Date.now());
+    const shown = liveShown(rate, srvNow?.env === which ? srvNow?.hub?.since : null, Date.now());
+    set("live-n", shown == null ? "–" : num(shown));
     const hour = m.reduce((a, b) => a + b, 0);
     if (!box._h) {
       box._h = 1;
@@ -3267,12 +3323,12 @@ if (document.body.classList.contains("login")) {
         const minutes = liveData.minutes, full = minutes.slice(-6, -1);
         const avg = full.reduce((a, b) => a + b, 0) / Math.max(1, full.length);
         return { head: "Yos per minute", nodes: [plotWithAxis(sparkBars(minutes, ""), "Last hour", "now")],
-          rows: [{ label: "This minute", value: num(minutes.at(-1)) }, { label: "Per minute (5 min average)", value: avg.toFixed(1) },
+          rows: [{ label: "Last 60 seconds", value: num(liveRate(minutes, liveData.minute, Date.now())) }, { label: "This minute", value: num(minutes.at(-1)) }, { label: "Per minute (5 min average)", value: avg.toFixed(1) },
             { label: "Last hour", value: num(minutes.reduce((a, b) => a + b, 0)) },
             { label: "Of them bots' (blue)", value: num((liveData.bots || []).reduce((a, b) => a + b, 0)) }], note: box.dataset.state || "" };
       });
     }
-    box.setAttribute("aria-label", `${num(rate)} Yos this minute, ${num(hour)} in the last hour`);
+    box.setAttribute("aria-label", `${num(rate)} Yos in the last minute, ${num(hour)} in the last hour`);
     // The last ten minutes as bars like Problems', the running minute (bright) at the right.
     $("live-spark").replaceChildren(...bars(m.slice(-LIVE_BARS), LIVE_BARS * 10, 24));
   };
@@ -3462,7 +3518,9 @@ if (document.body.classList.contains("login")) {
       const left = (last[which]?.counted || []).filter((c) => c.error);
       const partial = left.length ? `Counts without ${left.map((c) => `${c.id} (${c.error})`).join(", ")}` : "";
       status.textContent = last.stale ? "Stale data · waiting for the collector" : partial;
-    } catch {
+    } catch (e) {
+      // A fault of the page's own drawing shows in the console, not only as "refresh failed".
+      if (!(e instanceof TypeError && /fetch|network/i.test(e.message)) && e?.message !== "collector unavailable") console.warn(e);
       status.textContent = last ? "Stale data · refresh failed" : "Waiting for fresh data…";
     }
   }
@@ -4621,12 +4679,13 @@ if (document.body.classList.contains("login")) {
       const userRows = [
         (() => { const p = problemSplit(h), open = openProblemGroups(h), ops = opsProblems(h);
           const openCount = causeCount(open) + ops.length, reports = open.reduce((n, d) => n + (d.count || 0), 0);
-          const levels = p.er.map((v, i) => p.recorded[i] ? v + p.cr[i] : null);
-          const names = p.names;
-          const recorded = levels.filter(v => v != null);
-          const rise = recorded.length ? recorded.at(-1) - recorded[0] : 0;
-          const fast = recorded.length > 1 && rise >= Math.max(3, Math.ceil(recorded[0] * 0.5));
-          state("problem-dial", ops.length || fast || open.some(d => d.kind === "crash") || p.cr.at(-1) > 0 ? "bad" : rise > 0 ? "warn" : null);
+          // The ring and its trend from what the number counts (problemRing): the open causes' reports per hour of the
+          // last 24 and the ops problems; done ones still reported never colour it (9 Dec: red at 0 from the hub's
+          // open-crashes level, which counts expected groups too).
+          const ring = problemRing(open, ops), levels = ring.hours;
+          const names = Array.from({ length: 24 }, (_, i) => clock((Math.floor(Date.now() / 3600000) - 23 + i) * 3600000));
+          const recorded = levels;
+          state("problem-dial", ring.level);
           set("problem-n", openCount >= 1000 ? short(openCount) : num(openCount));
           const trend = historyPlot(levels, names, "warm");
           const peak = Math.max(1, ...recorded);
@@ -4639,7 +4698,7 @@ if (document.body.classList.contains("login")) {
           $("problem-trend").replaceChildren(svg("path", { d: path }));
           const stillCount = causeCount(stillProblemGroups(h).filter(d => !open.some(o => diagCause(o) === diagCause(d))));
           problemCard = { head: "Problems", nodes: [trend], rows: [...ops.map((o) => ({ color: "var(--bad)", label: `${OPS_NAMES[o.check] || o.check} ${o.node}`, value: opsState(o) })), { label: "Open causes", value: num(openCount - ops.length) }, { label: "Done, still reported in 24 h", value: num(stillCount) }],
-            note: "Occurrences of open problems, including crashes." };
+            note: "Reports of the open problems per hour, the last 24 hours, crashes included." };
           return { ico: "warn", label: "Problems", title: { cap: 1, head: "Problems", rows: [{ label: "Open causes", value: num(openCount) }, { label: "Done, still reported in 24 h", value: num(stillCount) }, { label: "Occurrences", value: num(reports) }, { label: "Phones affected in range", value: problemTotals?.installs != null && problemTotals.seen ? pctText((100 * problemTotals.installs) / problemTotals.seen) : "–" }, { label: "1  Occurrence", value: "from a phone" }, { label: "2  Fingerprint", value: "kind · code · line" }, { label: "3  Group", value: "same fingerprint, count goes up" }, { label: "4  Problem", value: "the cause: its groups together" }], note: "Ticked stays closed for the builds it was ticked in; a newer build reporting it opens it again." }, value: num(openCount), cls: openCount ? "warn" : "", values: p.er, top: p.cr, recorded: p.recorded, scls: "warm",
             tip: (i) => problemTip(p, i) }; })(),
         { ico: "chat", label: "Support", value: num(supportCount), cls: supportCount ? "warn" : "", title: summary("Support", supportCount, weekly ? fb.reduce((a, b) => a + b, 0) : kinds.Support), values: fb, go: () => showTable("v-support"), goTitle: "Open the support chat", tip: (i) => ({ head: names[i], rows: [{ color: "var(--ok)", label: "Support", value: num(fb[i]) }] }) },
@@ -4692,7 +4751,9 @@ if (document.body.classList.contains("login")) {
   };
   // Redrawn with fresh data, unless the pointer is on a card (its captions) or a select is open; then once it leaves.
   function redrawDetail() {
-    if (matchMedia("(any-hover: hover)").matches && detailHosts.some((host) => host.matches(":hover"))) { detailPending = true; return; }
+    // A card drawn once already waits; an empty one is drawn at once (9 Dec: a pointer resting where a card comes after a
+    // load kept them empty and the header's Problems ring, drawn with them, at "–" until it moved).
+    if (matchMedia("(any-hover: hover)").matches && detailHosts.some((host) => host.matches(":hover") && host.childElementCount)) { detailPending = true; return; }
     drawDetail();
   }
   for (const host of detailHosts) host.addEventListener("pointerleave", () => {
@@ -4769,6 +4830,8 @@ if (document.body.classList.contains("login")) {
     if (beat % 3 === 0) tick();
     if (beat % 10 === 0) refresh();
     if (beat % 5 === 0) liveWatchdog();
+    // Yos/min is the last 60 seconds: it moves on between Yos too.
+    if (beat % 5 === 0 && liveData) paintLive();
     if (beat % 15 === 0 && location.pathname === "/support" && tableOpen === "v-support") {
       supportRefresh();
       if (supportInstall && supportHub === which) supportOpen(supportInstall);
