@@ -600,6 +600,10 @@ pub(crate) async fn put_storage(State(hub): Hubs, Auth(device, body): Auth) -> R
 
 /// `GET /v1/storage/pages/{since}`: the pages written after the account's change number `since`.
 pub(crate) async fn get_storage_pages(State(hub): Hubs, Path(since): Path<u64>, Auth(device, _): Auth) -> Res<Vec<u8>> {
+    // Not before every node keeps pages (a rolling update): as a hub of before, none here.
+    if !hub.db.pages_on()? {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     hub.db.fresh().await?;
     let (pages, more) = hub.db.storage_pages(&device.user_id, since)?;
     Ok(encode(&api::StoragePages { pages: pages.into_iter().map(page_out).collect(), more: u8::from(more) }))
@@ -612,6 +616,10 @@ fn page_out(page: crate::db::storage_pages::Page) -> api::StoragePage {
 /// `PUT /v1/storage/pages`: each page replaces the one at the version it names; the answer holds those that did not.
 pub(crate) async fn put_storage_pages(State(hub): Hubs, Auth(device, body): Auth) -> Res<Vec<u8>> {
     use crate::db::storage_pages::{PagePut, PagesPut};
+    // A page taken while a node of before is in the mesh would reach it without a table to keep it: none, as before.
+    if !hub.db.pages_on()? {
+        return Err(refuse(StatusCode::NOT_FOUND));
+    }
     let request: api::StoragePages = decode(&body)?;
     let mut seen = std::collections::BTreeSet::new();
     let fine = |p: &api::StoragePage| {

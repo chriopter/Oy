@@ -3571,3 +3571,54 @@ async fn a_mesh_with_one_node_without_the_relay_loses_and_doubles_nothing() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(pushes(&cluster, "mixedreader"), 3);
 }
+
+/// The storage's pages (spec 4.3) only once every node keeps them (`node_feature` level): with a node of the release
+/// before in the mesh none is taken or handed out (`404`, as a hub of before), so no page reaches a node without a
+/// table for it; once it is new again, they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storage_pages_wait_until_every_node_keeps_them() {
+    let mut cluster = MurmCluster::start(false).await;
+    let url = cluster.urls[0].clone();
+    let phone = Phone::register_with_prekeys(&url, "paige", [88; 16], 1).await;
+    let page = |version: u64, data: &[u8]| {
+        oyip::encode(&api::StoragePages {
+            pages: vec![api::StoragePage { page: 0, version, change: 0, data: data.to_vec().into() }],
+            more: 0,
+        })
+    };
+    let put = async |body: Vec<u8>| {
+        phone.signed(&url, reqwest::Method::PUT, api::STORAGE_PAGES, body).await.status().as_u16()
+    };
+    let get = async || {
+        let response = phone.signed(&url, reqwest::Method::GET, "/v1/storage/pages/0", vec![]).await;
+        let status = response.status().as_u16();
+        let pages = match status {
+            200 => oyip::decode::<api::StoragePages>(&response.bytes().await.unwrap()).unwrap().pages,
+            _ => Vec::new(),
+        };
+        (status, pages.into_iter().map(|p| (p.version, p.data.as_slice().to_vec())).collect::<Vec<_>>())
+    };
+    // Every node new: taken (once every node's level row is in).
+    wait_until_async(Duration::from_secs(30), async || put(page(0, b"one")).await == 200).await;
+    assert_eq!(get().await, (200, vec![(1, b"one".to_vec())]));
+    // hub-2 as a node of 0.6 (level 1), stopped first: no page taken or handed out at hub-0.
+    cluster.kill(2);
+    cluster.restart_with(2, &[("YO_TEST_OLD_SERVICES", "1")]).await;
+    wait_until_async(Duration::from_secs(30), async || put(page(1, b"two")).await == 404).await;
+    assert_eq!(get().await.0, 404, "none handed out either");
+    // New again: taken, and what was written before the old node came is still there.
+    cluster.kill(2);
+    cluster.restart_with(2, &[]).await;
+    wait_until_async(Duration::from_secs(30), async || put(page(1, b"three")).await == 200).await;
+    assert_eq!(get().await, (200, vec![(2, b"three".to_vec())]), "the page of before, then replaced at its version");
+}
+
+async fn wait_until_async(timeout: Duration, mut pred: impl AsyncFnMut() -> bool) {
+    tokio::time::timeout(timeout, async {
+        while !pred().await {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for the mesh");
+}

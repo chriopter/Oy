@@ -36,9 +36,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const HOUR_MS: u64 = 3600 * 1000;
-/// The `node_feature` level of a release whose services answer a message that came in at its node first, and claim it
-/// after (spec 4.5, local first): only while every member says it does a node answer so (`services::Tables::claim`).
-pub const LOCAL_LEVEL: i64 = 2;
+/// This release's `node_feature` level, one per node for all that a mesh may count on only once every node has it
+/// (spec 4.5, rolling updates). 2: its services answer a message that came in at its node first and claim it after
+/// (local first, `services::Tables::claim`), and it keeps the storage's pages (`account_storage_page`, spec 4.3).
+pub const LEVEL: i64 = 2;
 
 /// A time as the hub keeps when a device or an install was last heard from (spec 1): the start of its hour (UTC),
 /// fine enough for the hourly levels' 24- and 48-hour windows (`phones-24h`, `build:`), no finer.
@@ -3293,7 +3294,7 @@ impl Db {
     /// What this release does that the others may count on (`node_feature`): written at the start and every hour, by
     /// this member. Its level (the `fetch_all` column, a release before writes 1): 1, its fetches ask every other node,
     /// so once every member's row is its own and recent, envelopes go without a home copy; 2, also its services answer a
-    /// message that came in here first and claim it after (`LOCAL_LEVEL`, spec 4.5 "local first"). A node started
+    /// message that came in here first and claim it after (`LEVEL`, spec 4.5 "local first"). A node started
     /// again on a release before writes 1 over it at its start.
     pub fn note_features(&self) -> rusqlite::Result<()> {
         let Some(m) = &self.murm else { return Ok(()) };
@@ -3302,7 +3303,7 @@ impl Db {
             return Ok(());
         }
         // YO_TEST_OLD_SERVICES=1 (tests only): as a node of the release before local first (0.6.x).
-        let level = if std::env::var("YO_TEST_OLD_SERVICES").is_ok_and(|v| v == "1") { 1 } else { LOCAL_LEVEL };
+        let level = if std::env::var("YO_TEST_OLD_SERVICES").is_ok_and(|v| v == "1") { 1 } else { LEVEL };
         let member = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
         let Some(member) = member else { return Ok(()) };
         let feature = statement(
@@ -3311,6 +3312,13 @@ impl Db {
         )?;
         m.wait(m.execute(feature))?;
         Ok(())
+    }
+
+    /// Whether every member keeps the storage's pages (`node_feature` `LEVEL`): until then a page taken here might
+    /// reach a node that has no table for it, so none is taken (an old hub's `404`; the client keeps its pages dirty).
+    pub fn pages_on(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        self.all_at_level(&conn, LEVEL)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).

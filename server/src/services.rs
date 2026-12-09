@@ -527,13 +527,13 @@ impl Tables {
         held.store()?.fresh().await
     }
 
-    /// Whether every member answers messages local first (`node_feature`, `LOCAL_LEVEL`), or only `node`.
+    /// Whether every member answers messages local first (`node_feature`, `LEVEL`), or only `node`.
     fn local_first(&self, node: Option<&str>) -> rusqlite::Result<bool> {
         let held = self.store.hold()?;
         let conn = held.store()?.read()?;
         match node {
-            None => held.db().all_at_level(&conn, crate::db::LOCAL_LEVEL),
-            Some(node) => held.db().node_at_level(&conn, node, crate::db::LOCAL_LEVEL),
+            None => held.db().all_at_level(&conn, crate::db::LEVEL),
+            Some(node) => held.db().node_at_level(&conn, node, crate::db::LEVEL),
         }
     }
 
