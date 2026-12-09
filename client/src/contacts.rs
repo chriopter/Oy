@@ -120,6 +120,32 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Every contact, read for the asking a page at a time (the app's list): `contact_count` counts them without.
+    /// A page of the contacts the app lists (by user, after `after`), read for the asking, and where the next one
+    /// starts (none: no more). The contacts screen asks page by page, never for all at once.
+    pub fn contacts_page(&self, after: Option<&str>, limit: usize) -> (Vec<ContactInfo>, Option<String>) {
+        let users = self.state.contacts.users_after(after, limit.max(1));
+        let next = (users.len() >= limit.max(1)).then(|| users.last().cloned()).flatten();
+        let page = users.iter().filter_map(|user| self.contact_info(user)).collect();
+        (page, next)
+    }
+
+    /// One contact as the app shows it (none: not a contact, or a probe without a chat).
+    pub fn contact_info(&self, user: &str) -> Option<ContactInfo> {
+        let c = self.state.contacts.get(user).filter(|c| !c.probe_service || c.chat)?;
+        Some(ContactInfo {
+            user: user.to_owned(),
+            handles: c.handles.clone(),
+            name: c.name.clone(),
+            verified: c.verified,
+            unconfirmed: c.unconfirmed,
+            blocked: c.blocked,
+            gone: c.gone,
+            outdated: c.outdated_at > 0,
+            accepted: c.accepted,
+            bot: self.known_bot(user),
+        })
+    }
+
     pub fn contacts(&self) -> Vec<ContactInfo> {
         let mut all = Vec::new();
         self.state.contacts.each(|user, c| {
