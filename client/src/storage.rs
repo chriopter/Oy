@@ -169,10 +169,9 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn storage_block(&mut self, user: &str, blocked: bool) {
         // Blocking someone never on the list (a stranger's request) keeps only the block: the entry is marked
         // removed, so no device takes them for a friend, now or after the unblock (spec 3.3, 4.3).
-        // Stateless, everyone it answered is accepted and none on the list: each a stranger here.
-        let stranger = blocked
-            && !self.state.storage.friends.contains_key(user)
-            && (self.state.stateless || self.state.contacts.get(user).is_none_or(|c| !c.accepted));
+        // Stateless, everyone it answered is accepted and none on the list: each a stranger here, blocked or unblocked.
+        let stranger = !self.state.storage.friends.contains_key(user)
+            && (self.state.stateless || blocked && self.state.contacts.get(user).is_none_or(|c| !c.accepted));
         let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
         if stranger {
             friend.removed.set(true, crate::wall_ms());

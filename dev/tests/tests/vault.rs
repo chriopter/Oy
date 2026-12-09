@@ -2108,6 +2108,13 @@ fn a_stateless_account_answers_and_keeps_no_friend() {
         bot.write_storage().unwrap();
         assert_eq!(bot.friends().iter().filter(|f| !f.blocked).count(), if stateless { 0 } else { 4 });
         assert_eq!(bot.friends().len(), kept, "{name}: friends after a block");
+        // An unblock of one never blocked makes no friend either.
+        bot.set_blocked(&senders[1], false).unwrap();
+        assert_eq!(
+            bot.friends().iter().filter(|f| !f.blocked).count(),
+            if stateless { 0 } else { 4 },
+            "{name}: unblock"
+        );
         assert_eq!(bot.saved().state.storage.friends.get(&senders[0]).map(|f| f.blocked.value), Some(true));
         assert_eq!(bot.is_stateless(), stateless);
     }
