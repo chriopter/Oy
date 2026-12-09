@@ -742,7 +742,7 @@ def test_a_service_sleeps_through_the_node_s_one_yo_and_a_yo_wakes_it(tmp_path, 
         shutil.rmtree(root, ignore_errors=True)
 
 
-def node_memory(m: "AppMesh") -> tuple[int, int]:
+def node_memory(m: "AppMesh") -> tuple[int, int, int]:
     """Bytes: the runner's unit (every service's processes and the node's `yo serve`; its anonymous memory, not the
     page cache of the accounts' files), and Oy itself (hub-1, its RSS)."""
     group = subprocess.run(["systemctl", "--user", "show", "-p", "ControlGroup", "--value", "oy-svc-hub-1-runner.service"],
@@ -759,8 +759,10 @@ def node_memory(m: "AppMesh") -> tuple[int, int]:
                 name = status.split("Name:")[1].split()[0]
                 rss = status.split("VmRSS:")[1].split()[0] if "VmRSS:" in status else "?"
                 print(f"  {procs.parent.name}: {name} {rss} kB")
-    rss = int(Path(f"/proc/{m.local.pid(m.node(1))}/status").read_text().split("VmRSS:")[1].split()[0]) * 1024
-    return runner, rss
+    status = Path(f"/proc/{m.local.pid(m.node(1))}/status").read_text()
+    kb = lambda key: int(status.split(key)[1].split()[0]) if key in status else 0
+    print(f"  oy: rss {kb('VmRSS:')} kB, anon {kb('RssAnon:')} kB, file {kb('RssFile:')} kB")
+    return runner, kb("VmRSS:") * 1024, kb("RssAnon:") * 1024
 
 
 @pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
@@ -768,7 +770,8 @@ def node_memory(m: "AppMesh") -> tuple[int, int]:
 def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path, monkeypatch):
     """OY_TEST_SERVICES services (default 40; the release gate 1,000) on one node, each its account through the node's
     one `yo serve`: once all sleep, the node's memory is about that of one service; a Yo to one of them, cold, is
-    answered at once (said in seconds), and only that one wakes."""
+    answered at once (said in seconds), and only that one wakes. With the release's static oy (OY_BIN): Oy itself
+    takes under 10 KiB a service asleep and under 70 MiB in all (the release gate: 1,000)."""
     import concurrent.futures
     import tempfile
     n = int(os.environ.get("OY_TEST_SERVICES", "40"))
@@ -825,6 +828,8 @@ def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path
         with concurrent.futures.ThreadPoolExecutor(16) as pool:
             bad = [b for b in pool.map(account, names[1:]) if b]
         assert not bad, bad[:3]
+        print("stage: accounts and secrets, no service yet")
+        accounts = node_memory(m)
         services = ", ".join(f'{x} = "{x}"' for x in names)
         m.pins_text = re.sub(r"services = \{[^}]*\}", "services = { " + services + " }", m.pins_text)
         m.pin(1)
@@ -833,7 +838,10 @@ def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path
             added = list(pool.map(lambda x: m.oy(1, "service", "add", x, "yo"), names[1:]))
         assert all("ok" in a for a in added), [a for a in added if "ok" not in a][:3]
         all_asleep(names, 60 + n * 2)
-        time.sleep(5)
+        print("stage: all asleep")
+        node_memory(m)
+        time.sleep(30)
+        print("stage: all asleep, 30 s later")
         many = node_memory(m)
 
         alice = m.root / "alice"
@@ -852,9 +860,18 @@ def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path
                  if not (s["here"] or {}).get("asleep")]
         mib = lambda b: round(b / 2**20, 1)
         print(f"{n} services asleep: runner {mib(many[0])} MiB (one: {mib(one[0])}), oy {mib(many[1])} MiB "
-              f"(one: {mib(one[1])}); a cold one answered {took:.2f} s after the send, awake then: {awake}")
+              f"(one: {mib(one[1])}, with every account but no service: {mib(accounts[1])}); a cold one answered {took:.2f} s after the send, awake then: {awake}")
         assert awake == [cold], awake
         assert many[0] < one[0] + 32 * 2**20, (one, many)
+        # Oy itself: a service asleep costs it a small entry, not its start's leftovers (spec 4.5). Of the accounts
+        # and their secrets (the mesh's data, read as any) apart.
+        per_service = (many[2] - accounts[2]) / (n - 1)
+        print(f"oy per service asleep: {per_service / 1024:.1f} KiB")
+        # Measured as the nodes run it: the release's static (musl) oy. A glibc build keeps what starting a thousand
+        # services left free in its heap, and says nothing of a node.
+        if b"ld-linux" not in Path(OY).read_bytes()[:4096]:
+            assert per_service < 10 * 1024, (accounts, many)
+            assert many[1] < 70 * 2**20, (one, many)
     finally:
         m.finish()
         shutil.rmtree(root, ignore_errors=True)
