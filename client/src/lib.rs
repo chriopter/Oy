@@ -2071,7 +2071,8 @@ impl<C: AppContent> Client<C> {
             let known = contact.account_key != [0; 32] && !stateless;
             contact.account_key = account_key;
             // A verified contact's new key is held until confirmed: the warning before the message (spec 2.3).
-            contact.unconfirmed |= contact.verified && !stateless;
+            // Stateless: a hold from before the flag goes too.
+            contact.unconfirmed = !stateless && (contact.unconfirmed || contact.verified);
             contact.verified = false;
             self.forget_device(user);
             if known {
@@ -2873,10 +2874,10 @@ mod handle_tests {
                 Client::<C>::registering(Arc::new(Offline), "TRUST", None, None, None, Push::none(), None).unwrap();
             client.state.stateless = stateless;
             let user = "ab".repeat(16);
-            client
-                .state
-                .contacts
-                .insert(user.clone(), Contact { account_key: [1; 32], verified: true, ..Contact::default() });
+            client.state.contacts.insert(
+                user.clone(),
+                Contact { account_key: [1; 32], verified: true, unconfirmed: true, ..Contact::default() },
+            );
             client.pin(&user, [2; 32], None);
             let contact = &client.state.contacts[&user];
             assert_eq!(contact.account_key, [2; 32]);

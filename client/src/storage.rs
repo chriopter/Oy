@@ -65,6 +65,11 @@ impl<C: AppContent> Client<C> {
             .collect()
     }
 
+    /// How many friends the account has (not removed), without listing them.
+    pub fn friend_count(&self) -> usize {
+        self.state.storage.friends.values().filter(|f| !f.removed.value).count()
+    }
+
     /// Adds a friend, or changes its name or colour; written to the hub with the next `sync` or `maintenance`.
     pub fn set_friend(&mut self, user: &str, name: Option<String>, color: Option<u8>) -> Result<()> {
         crate::user_bytes(user)?;
