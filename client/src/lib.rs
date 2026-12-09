@@ -497,6 +497,9 @@ struct Held {
     lookups: u64,
 }
 
+/// The most threads one round of deliveries takes, this one included (`Deliveries::send`).
+const DELIVERY_THREADS: usize = 8;
+
 /// The limits a `429` of a round named so far, shared by its users' chains (`Deliveries::send`): a bit per limit.
 #[derive(Default)]
 struct Limits(std::sync::atomic::AtomicU8);
@@ -554,12 +557,31 @@ impl Deliveries {
             answers
         };
         let mut answers: Vec<Option<Answer>> = (0..self.items.len()).map(|_| None).collect();
-        let chains: Vec<Vec<(usize, Option<Answer>)>> = match users.as_slice() {
-            [] => Vec::new(),
-            [user] => vec![chain(user)],
-            _ => std::thread::scope(|scope| {
-                let running: Vec<_> = users.iter().map(|user| scope.spawn(|| chain(user))).collect();
-                running.into_iter().map(|t| t.join().unwrap_or_default()).collect()
+        // Users in parallel, but never a thread each: a bot's deliveries to thousands at once would take as many
+        // threads, past what its process may have (a service's cgroup, spec 4.5), and a refused spawn ended it. At
+        // most `DELIVERY_THREADS`, each taking the next user; one that cannot be started is not needed (this thread
+        // works through what is left).
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(user) = users.get(i) else { return done };
+                done.push(chain(user));
+            }
+        };
+        let chains: Vec<Vec<(usize, Option<Answer>)>> = match users.len() {
+            0 => Vec::new(),
+            1 => vec![chain(users[0])],
+            n => std::thread::scope(|scope| {
+                let helpers: Vec<_> = (1..n.min(DELIVERY_THREADS))
+                    .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
+                    .collect();
+                let mut chains = work();
+                for helper in helpers {
+                    chains.extend(helper.join().unwrap_or_default());
+                }
+                chains
             }),
         };
         for (i, answer) in chains.into_iter().flatten() {
@@ -3104,6 +3126,48 @@ mod handle_tests {
             client.delivered(&deliveries, vec![Some(Ok(Response { status, body: vec![] }))]).unwrap();
             assert_eq!(client.state.outbox.is_empty(), matches!(status, 202 | 400 | 403 | 404 | 413), "{status}");
         }
+    }
+
+    /// A transport that answers `202` after a moment and notes how many requests it had at once.
+    struct Slow {
+        now: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Transport for Slow {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.now.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            self.now.fetch_sub(1, SeqCst);
+            Ok(Response { status: 202, body: vec![] })
+        }
+    }
+
+    /// A bot's round to thousands (a new device of it, its first maintenance): each user's envelopes in order, every
+    /// one answered, but never a thread each: past a service's tasks (spec 4.5) a refused spawn ended its process.
+    #[test]
+    fn a_round_to_many_users_takes_few_threads() {
+        let slow = Arc::new(Slow { now: Default::default(), most: Default::default() });
+        let item = |user: usize, seq: u64| Delivery {
+            access: None,
+            endorsed: false,
+            sealed: true,
+            seq,
+            user: format!("{user:032x}"),
+            path: String::new(),
+            headers: vec![],
+            envelope: vec![],
+            nonce: None,
+        };
+        let items = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
+        let deliveries = Deliveries { transport: slow.clone(), to: None, items };
+        let answers = deliveries.send();
+        assert_eq!(answers.len(), 800);
+        assert!(answers.iter().all(|a| a.as_ref().is_some_and(|a| a.as_ref().is_ok_and(|r| r.status == 202))));
+        let most = slow.most.load(std::sync::atomic::Ordering::SeqCst);
+        assert!((2..=DELIVERY_THREADS).contains(&most), "{most} at once");
     }
 
     fn one_delivery(client: &Client, user: &str, access: Option<[u8; 32]>) -> Deliveries {

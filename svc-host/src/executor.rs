@@ -138,6 +138,12 @@ fn count(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
 
+/// All of an answer's waits (at most 5 s, `action::parse`), at once.
+fn wait_out(actions: &[Action]) {
+    let ms: u64 = actions.iter().map(|a| if let Action::Wait(ms) = a { *ms } else { 0 }).sum();
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
 /// As often as it takes, a few times, before anything else.
 fn kept<T>(mut keep: impl FnMut() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
     for _ in 1..TRIES {
@@ -316,6 +322,7 @@ impl Executor {
         let done = self.answer(&job).and_then(|actions| {
             match claim {
                 Some(claim) => {
+                    wait_out(&actions);
                     let forget = !job.user.is_empty() && actions.contains(&Action::Forget);
                     let changes = Changes { user: job.user.clone(), forget, now: now(), ..Changes::default() };
                     if !claim.done_with(|| self.commit(&claim.socket, &claim.id, claim.round, &changes)) {
@@ -456,6 +463,10 @@ impl Executor {
                 _ => {}
             }
         }
+        // Its waits before the done, while the claim is still this round's: a node that stops meanwhile leaves the
+        // Yo to another (the claim runs out, spec 4.5), not done with nothing sent. After the done only the send is
+        // left, what at most once means (a crash in it loses that one answer).
+        wait_out(&actions);
         match self.commit(socket, id, round, &changes) {
             crate::mesh::Done::Committed => {}
             // Over the service's limits: not done, nothing sent; the claim runs out and it is tried again.
@@ -581,6 +592,8 @@ impl Executor {
         }
         for action in actions {
             match action {
+                // On the mesh waited before the done (`wait_out`).
+                Action::Wait(_) if written => {}
                 Action::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
                 Action::Forget | Action::Remind(_) | Action::Reply(..) | Action::Call(..) => {}
                 send => self.send(job, send)?,
@@ -747,6 +760,105 @@ mod tests {
             failing(false)
         });
         assert!(done.is_err() && tries == 1);
+    }
+
+    /// A socket that answers each connection by `answer` (what was asked, as text), and notes when each came.
+    fn serve(
+        path: &std::path::Path,
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> std::sync::Arc<Mutex<Vec<(String, Instant)>>> {
+        use std::io::{BufRead, BufReader};
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let noted = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut text = String::new();
+                // An HTTP request (its head, then as long a body as it says), or one line (`yo`'s control socket).
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    text.push_str(&line);
+                    if !text.starts_with("GET ") && !text.starts_with("POST ") && !text.starts_with("PUT ") {
+                        break;
+                    }
+                    if line == "\r\n" {
+                        let length = text
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        let mut body = vec![0; length];
+                        reader.read_exact(&mut body).unwrap();
+                        text.push_str(&String::from_utf8_lossy(&body));
+                        break;
+                    }
+                    line.clear();
+                }
+                noted.lock().unwrap().push((text.clone(), Instant::now()));
+                let mut stream = stream;
+                let _ = stream.write_all(answer(&text).as_bytes());
+            }
+        });
+        asked
+    }
+
+    fn http(status: u16, body: &str) -> String {
+        format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+    }
+
+    /// A Yo whose answer waits (YoGPT thinks a moment): its claim is done only after the wait, and the answer goes right
+    /// after the done. A node that stops during the wait leaves the Yo to another, not done with nothing sent.
+    #[test]
+    fn a_wait_comes_before_the_claim_is_done() {
+        let dir = std::env::temp_dir().join(format!("svc-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("account")).unwrap();
+        let oy = serve(&dir.join("oy.sock"), |asked| match asked.split(' ').nth(1).unwrap_or("") {
+            "/claim" => http(200, r#"{"round":1,"until":1}"#),
+            "/claim/done" => http(204, ""),
+            path if path.starts_with("/state") && asked.starts_with("GET") => http(404, r#"{"version":0}"#),
+            _ => http(200, r#"{"version":1}"#),
+        });
+        serve(&dir.join("script.sock"), |_| r#"[{"wait_ms": 600}, {"send": "yo"}]"#.into());
+        let yo = serve(&dir.join("account/control.sock"), |_| "{\"code\":0,\"out\":{}}\n".into());
+        std::env::set_var("OY_SVC_SOCKET", dir.join("oy.sock"));
+        let header = Header::parse("names = [\"YoGPT\"]\nabout = \"a\"\ntriggers = [\"yo\"]\n", "yogpt").unwrap();
+        let mut book = Book::open(&dir.join("book.sqlite"), "YoGPT").unwrap();
+        book.on_mesh(dir.join("oy.sock"));
+        let (answers, _) = std::sync::mpsc::sync_channel(1);
+        let executor = Executor {
+            header,
+            name: "YoGPT".into(),
+            yo: Yo::new(&dir.join("account")),
+            script: Script::new(dir.join("script.sock")),
+            book,
+            limits: Mutex::new(Limits::new(100, 0, Instant::now())),
+            connects: Mutex::new(Limits::new(0, 0, Instant::now())),
+            answers,
+            pictures: dir.clone(),
+            spool: dir.clone(),
+            bots: Mutex::default(),
+            only: None,
+            under_way: Mutex::default(),
+            counts: Counts::default(),
+            partner: None,
+            help: None,
+            wait: None,
+        };
+        let event = json!({ "type": "message", "content": "yo", "from": "ab".repeat(16), "claim": "cd".repeat(16),
+                            "inbox": 7 });
+        let job = executor.take(&event).expect("a job");
+        executor.run(&job);
+        let when = |list: &Mutex<Vec<(String, Instant)>>, what: &str| {
+            list.lock().unwrap().iter().find(|(asked, _)| asked.contains(what)).map(|(_, at)| *at)
+        };
+        let claimed = when(&oy, "POST /claim HTTP").expect("claimed");
+        let done = when(&oy, "POST /claim/done").expect("done");
+        let sent = when(&yo, "\"send\"").expect("sent");
+        assert!(done.duration_since(claimed) >= Duration::from_millis(550), "done before the wait");
+        assert!(sent.duration_since(done) < Duration::from_millis(300), "sent a while after the done");
+        std::env::remove_var("OY_SVC_SOCKET");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
