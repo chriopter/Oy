@@ -428,7 +428,9 @@ class AppMesh(Mesh):
         except json.JSONDecodeError:
             return {"stdout": r.stdout, "stderr": r.stderr}
 
-    def start_service(self, name: str, script: str, setenv) -> None:
+    def start_service(self, name: str, script: str, setenv, pinned=(1, 2, 3), many: bool = False) -> None:
+        """`pinned`: the nodes that pin it at first (`pin` adds one later); `many`: the app's limits for hundreds of
+        accounts from this machine."""
         self.local.up()
         self.local.add()
         self.local.add()
@@ -444,6 +446,11 @@ class AppMesh(Mesh):
                 shutil.copy2(d1 / "ohttp-pq.key", d / "ohttp-pq.key")
             with open(d / "oy.toml", "a") as f:
                 f.write('\n[apps.yo]\nserver_certificate = "yo/server.cert"\nzk_params = "yo/zk.params"\nlink = true\n')
+                if many:
+                    f.write("[apps.yo.limits]\n" + "".join(f"{k} = 1000000\n" for k in (
+                        "accounts_per_ip_per_day", "expensive_per_ip_hour", "anonymous_per_ip_minute",
+                        "signed_per_device_minute", "lookup_per_device_day", "requests_per_recipient",
+                        "request_recipients_per_sender")))
         # The CLI talks through OHTTP only, with these pinned.
         self.keys = {"YO_HUB_KEYS": self.local.run(["hub-key", "public", "hub.key"], d1).strip(),
                      "YO_TRUST_ROOTS": (self.root / "root.pub").read_text().strip(), "YO_ZK_PARAMS": zk,
@@ -459,8 +466,9 @@ class AppMesh(Mesh):
                 'listen = true\n[process.main]\nprogram = "{oy}"\nargv = ["service-host", "{checkout}/{dir}"]\n'
                 f'env = {{ YO_BIN = "{APP_CLI}", SCRIPT_SOCKET = "{{runtime}}/script.sock", '
                 'YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }\n')
-        for i in (1, 2, 3):
-            (self.local.dir(self.node(i)) / "services.toml").write_text(pins)
+        self.pins_text = pins
+        for i in pinned:
+            self.pin(i)
         self.local.down(purge=False)
         setenv("YO_OHTTP_PQ_KEY_FILE", "ohttp-pq.key")
         self.local.up()  # the app, the OHTTP key and the pins are read at start
@@ -473,13 +481,21 @@ class AppMesh(Mesh):
                                env={**os.environ, "MURMUR_CONFIG": "", "YO_CONFIG": ""})
             assert r.returncode == 0, r.stderr
         assert "ok" in self.oy(1, "service", "add", name, "yo")
-        deadline = time.monotonic() + 240
-        while time.monotonic() < deadline:
-            listed = json.loads(self.oy(1, "service", "list"))["services"][0]
-            if len([x for x in listed["instances"] if x["device"] is not None]) == 3:
-                return
+        self.wait_linked(len(pinned))
+
+    def pin(self, i: int) -> None:
+        """Node `i` pins the service: its instance starts (and links) within seconds."""
+        (self.local.dir(self.node(i)) / "services.toml").write_text(self.pins_text)
+
+    def instances(self) -> list[tuple[str, int]]:
+        listed = json.loads(self.oy(1, "service", "list"))["services"][0]
+        return [(x.get("node"), x["device"]) for x in listed["instances"] if x["device"] is not None]
+
+    def wait_linked(self, n: int, timeout: float = 240) -> None:
+        deadline = time.monotonic() + timeout
+        while len(self.instances()) < n:
+            assert time.monotonic() < deadline, f"not {n} linked: {self.instances()}"
             time.sleep(2)
-        raise AssertionError(f"not linked on every node: {listed}")
 
     def replies(self, state: Path, sender: str) -> int:
         """How many messages from `sender` the account in `state` got so far (synced at a node that is up)."""
@@ -527,6 +543,74 @@ def test_a_slow_answer_survives_a_runner_restart_on_the_claim_holder(tmp_path, m
             answered.append(m.replies(alice, slow) - before)
             time.sleep(10)  # every runner up again before the next round
         assert answered == [1, 1, 1], f"answers per round: {answered}"
+    finally:
+        m.finish()
+        shutil.rmtree(root, ignore_errors=True)
+
+
+FAST = 'import json, sys\nevent = json.load(sys.stdin)\nprint(json.dumps([{"send": "yo"}]))\n'
+
+
+@pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_a_bot_with_many_contacts_links_a_new_instance_and_answers(tmp_path, monkeypatch):
+    """A bot with 400 contacts: a new node pins it, its instance links under the runner's limits (128 tasks a
+    process) and, at its first maintenance, delivers to every contact. A thread a contact was past those tasks: a
+    refused spawn ended its receiving, alive and idle. Then 5 Yos through the new node: each answered once, by it, and
+    nothing in its log of a thread it could not start."""
+    import concurrent.futures
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="oyc", dir="/tmp"))
+    m = AppMesh(root)
+    contacts = int(os.environ.get("OY_TEST_CONTACTS", "400"))
+    try:
+        m.start_service("ping", FAST, monkeypatch.setenv, pinned=(1, 2), many=True)
+        account = m.local.dir(m.node(1)) / "services" / "ping" / "account"
+        users = m.root / "u"
+        users.mkdir()
+
+        def person(i: int) -> str:
+            state = users / str(i)
+            state.mkdir()
+            out = m.cli(state, 1 + i % 2, "register", f"user_{i:05d}", "--human")
+            return "" if "user" in out else f"register {i}: {out}"
+
+        with concurrent.futures.ThreadPoolExecutor(16) as pool:
+            bad = [b for b in pool.map(person, range(contacts)) if b]
+        assert not bad, bad[:3]
+        # Its contacts: added through its running instance (its listener's control socket).
+        def add(i: int):
+            # The listener answers a few commands at once ("busy" past them): again a moment later.
+            for _ in range(10):
+                out = m.cli(account, 1, "add", f"user_{i:05d}")
+                if isinstance(out, dict) and out.get("user"):
+                    return None
+                time.sleep(0.5)
+            return f"add {i}: {out}"
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            bad = [b for b in pool.map(add, range(contacts)) if b]
+        assert not bad, bad[:3]
+        time.sleep(5)
+        # hub-3 pins it now: its instance links, then delivers to every contact.
+        since = time.strftime("%Y-%m-%d %H:%M:%S")
+        m.pin(3)
+        m.wait_linked(3)
+        time.sleep(20)  # its first maintenance
+        log = subprocess.run(["journalctl", "--user", "--no-pager", "-o", "cat", "--since", since,
+                              "-u", "oy-svc-hub-3-runner.service"], capture_output=True, text=True).stdout
+        bot = m.cli(users / "0", 3, "whois", "PING")["user"]
+        claims = "SELECT id, node, done FROM service_claim WHERE service='ping'"
+        known = {r[0] for r in m.rows(3, claims)}
+        before = {i: m.replies(users / str(i), bot) for i in range(5)}
+        for i in range(5):
+            m.cli(users / str(i), 3, "send", "PING")
+        time.sleep(25)
+        got = [m.replies(users / str(i), bot) - before[i] for i in range(5)]
+        done_by = sorted(node for i, node, done in m.rows(3, claims) if i not in known and done)
+        assert got == [1] * 5, f"answers per Yo: {got}"
+        assert done_by == ["hub-3"] * 5, f"the Yos through hub-3 were answered by {done_by}"
+        assert "failed to spawn thread" not in log, "a thread it could not start"
     finally:
         m.finish()
         shutil.rmtree(root, ignore_errors=True)
