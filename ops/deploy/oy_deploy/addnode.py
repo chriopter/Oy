@@ -249,15 +249,18 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
     who = node_connector(s, n, found, dry_run) if connector and reachable else None  # before its connector stops
     r = run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log)
     member = steps.member_out(src, n).title
+    voter = steps.voter_gone(src, n).title
+    stop_on = (member, voter)
     left: list[str] = []
     for st in steps.remove_plan(s, src, n, reachable=reachable):
         try:
             r.run([st])
-        except run.Failed:
-            left.append(f"{st.title} ({st.node.id})")
-            if st.title == member:
+        except run.Failed as e:
+            left.append(f"{st.title} ({st.node.id}): {e}" if st.title in stop_on else f"{st.title} ({st.node.id})")
+            if st.title in stop_on:
                 break
     member_left = bool(left) and left[-1].startswith(member)
+    voter_left = bool(left) and left[-1].startswith(voter)
     connector_left = None
     if connector:
         left += cloudflare_sync(s, log, dry_run)
@@ -272,6 +275,8 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
         gone = f"server {api.label(n.id)} deleted at {n.provider}"
         if member_left:
             left.append(gone + " (once it is no member)")
+        elif voter_left:
+            left.append(gone + " (once it is no voter any more)")
         elif connector_left:  # kept: a re-run reads its connector there again
             left.append(gone + " (once its connector is cleaned up)")
         else:

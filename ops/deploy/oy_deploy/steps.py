@@ -2079,26 +2079,66 @@ printf '%s' "$s" | {SUMMARY}
     return Step("check", "final check", n, "".join(lines))
 
 
-# `oy status --json` on stdin, a name as argv[1]: "gone" (no member by that name), "retired" (removed: Murmur still
-# lists it), or "ID GENERATION" of the member to remove (a live one first: a name re-added after a removal).
+# `oy status --json` on stdin, a name as argv[1]: "gone" (no member by that name, not a voter), "retired" (removed
+# and no voter any more), "retired-voter" (retired or still in seats.voters while still holding a vote), or
+# "ID GENERATION" of the live member to remove (a live one first: a name re-added after a removal).
 MEMBER = """import json, sys
-ms = [m for m in json.load(sys.stdin).get("members") or [] if m.get("id") == sys.argv[1]]
+s = json.load(sys.stdin)
+if "members" not in s and "seats" not in s:
+    sys.exit(1)
+name = sys.argv[1]
+ms = [m for m in s.get("members") or [] if m.get("id") == name]
 live = [m for m in ms if not m.get("retired")]
-print("%s %s" % (live[0]["member_id"], live[0]["generation"]) if live else "retired" if ms else "gone")
+voter = any(m.get("voter") for m in ms) or any(v.get("id") == name for v in (s.get("seats") or {}).get("voters") or [])
+if live:
+    print("%s %s" % (live[0]["member_id"], live[0]["generation"]))
+elif voter:
+    print("retired-voter")
+elif ms:
+    print("retired")
+else:
+    print("gone")
 """
+
+# `oy status --json` on stdin, a name as argv[1]: "no" when the node is not a voter (neither in `members` with
+# voter=true nor in `seats.voters`), else "yes" (with member id and generation when listed in `members`).
+VOTER = """import json, sys
+s = json.load(sys.stdin)
+if "members" not in s and "seats" not in s:
+    sys.exit(1)
+name = sys.argv[1]
+ms = [m for m in s.get("members") or [] if m.get("id") == name]
+voters = [m for m in ms if m.get("voter")]
+in_seats = any(v.get("id") == name for v in (s.get("seats") or {}).get("voters") or [])
+if voters:
+    print("yes %s %s" % (voters[0].get("member_id", ""), voters[0].get("generation", "")))
+elif in_seats:
+    print("yes")
+else:
+    print("no")
+"""
+
+VOTER_WAIT_POLL = 5
+VOTER_WAIT_POLLS = 36  # 180 s: bounded wait for a removed voter's handover and voter change to land
+VOTER_STATUS_S = 15  # each status call at most this: a hung one never stretches the wait (a deadline, not a count)
 
 
 def member_out(src: Node, n: Node) -> Step:
     """`oy remove` of `n` on `src`, safe to repeat: done when `n` is no member or retired already; otherwise by id and
     generation (never another node that took the name), tried 3 times, each unknown outcome re-checked in the status
-    (`peer did not reply` while the removal did commit)."""
+    (`peer did not reply` while the removal did commit). A retired node that still votes is not stopped until
+    `voter_gone` sees the voter change land."""
     oy_remove = mesh_cmd(src, "remove", "--id") + ' "$1" --generation "$2"'
-    return Step("remove", f"oy remove {n.id} (on {src.id})", src, f"""look() {{ {mesh_cmd(src, "status", "--json")} | python3 -I -c {q(MEMBER)} {q(n.id)}; }}
+    return Step("remove", f"oy remove {n.id} (on {src.id})", src, f"""look() {{
+  s=$({mesh_cmd(src, "status", "--json")}) || return 1
+  printf '%s' "$s" | python3 -I -c {q(MEMBER)} {q(n.id)}
+}}
 for try in 1 2 3 4; do
   m=$(look) || {{ echo "refused: no status from {src.id}'s hub" >&2; exit 1; }}
   case "$m" in
     gone) echo "{n.id}: no member (removed already)"; exit 0 ;;
     retired) echo "{n.id}: retired (removed)"; exit 0 ;;
+    retired-voter) echo "{n.id}: retired, still a voter (waiting for the voter change to land)"; exit 0 ;;
   esac
   [ "$try" = 4 ] && break
   set -- $m
@@ -2111,11 +2151,50 @@ exit 1
 """)
 
 
+def voter_gone(src: Node, n: Node) -> Step:
+    """Poll `src`'s status with a bounded wait until `n` is no voter any more (neither `voter: true` in `members` nor
+    in `seats.voters`). On timeout the hub is not stopped: stopping a hub that still holds a vote can cost the mesh
+    its majority."""
+    wait_s = VOTER_WAIT_POLL * VOTER_WAIT_POLLS
+    return Step("remove", f"{n.id} no longer a voter (on {src.id})", src, f"""check_voter() {{
+  s=$(timeout {VOTER_STATUS_S} {mesh_cmd(src, "status", "--json")}) || return 1
+  printf '%s' "$s" | python3 -I -c {q(VOTER)} {q(n.id)}
+}}
+last=""
+end=$(( $(date +%s) + {wait_s} ))
+while :; do
+  if v=$(check_voter); then
+    last=$v
+    if [ "$v" = no ]; then
+      echo "{n.id}: no voter any more"
+      exit 0
+    fi
+  else
+    last="status-error"
+  fi
+  [ "$(date +%s)" -ge "$end" ] && break
+  sleep {VOTER_WAIT_POLL}
+done
+if [ "$last" = "status-error" ]; then
+  echo "refused: no status from {src.id}'s hub after {wait_s} s to confirm {n.id} is no voter any more ({n.id}'s hub was not stopped); check oy status --json on {src.id} (seats.voters, members) and on {n.id} (handover_pending), then repeat oy-deploy remove {n.id}" >&2
+else
+  set -- $last
+  hint=""
+  if [ -n "${{2:-}}" ] && [ -n "${{3:-}}" ]; then
+    hint=" (or run oy remove --id $2 --generation $3 on {src.id} if the removal stopped)"
+  fi
+  echo "refused: {n.id} is still a voter after {wait_s} s ({n.id}'s hub was not stopped); check oy status --json on {src.id} (seats.voters, members) and on {n.id} (handover_pending), then repeat oy-deploy remove {n.id}$hint" >&2
+fi
+exit 1
+""")
+
+
 def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True) -> list[Step]:
     """A node out, every step safe to repeat (a re-run finishes what a failed one left): its connector off first (out
-    of rotation), `oy remove` on a member (`member_out`), its hub stopped and disabled, the others' exposure and
-    firewall rules for it gone. `reachable` False: its server is gone, nothing runs on it. The server itself is
-    deleted by the caller (provider API) only once it is no member."""
+    of rotation), `oy remove` on a member (`member_out`), wait until the voter change has landed (`voter_gone`), its
+    hub's socket and service units stopped and disabled, the others' exposure and firewall rules for it gone.
+    `reachable` False: its server is gone, nothing runs on it. The server itself is deleted by the caller (provider
+    API) only once it is no member and no voter."""
     out = []
     if reachable and n.ingress and s.ingress:
         out.append(Step("remove", "out of rotation", n,
@@ -2123,8 +2202,12 @@ def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True) -> list
         if s.relay:  # its own tunnel's connector too (its tunnel and host name go at Cloudflare: addnode.removal)
             out.append(relay_off(s, n))
     out.append(member_out(src, n))
+    out.append(voter_gone(src, n))
     if reachable:
-        out.append(Step("remove", f"{n.id}'s hub off", n, f"systemctl disable --now {n.service} 2>/dev/null || true\n"))
+        # Stop and disable the socket unit first so nothing connecting to the port starts the hub again.
+        out.append(Step("remove", f"{n.id}'s hub off", n,
+                        f"systemctl disable --now {q(n.service + '.socket')} 2>/dev/null || true\n"
+                        f"systemctl disable --now {q(n.service + '.service')} 2>/dev/null || true\n"))
     to = s.node(s.ingress.forward_to) if s.ingress and s.ingress.forward and s.ingress.forward_to else None
     if to is not None and to.id != n.id:
         out.append(Step("remove", f"{to.id}: no more forwarding for {n.id}", to, "".join(

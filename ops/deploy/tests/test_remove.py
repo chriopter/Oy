@@ -19,7 +19,17 @@ s["calls"].append(a)
 def save():
     json.dump(s, open(state, "w"))
 if a[:2] == ["status", "--json"]:
-    save(); print(json.dumps({"id": "hub-1", "members": s["members"]})); sys.exit(0)
+    if s.get("voter_drops_after") is not None:
+        retired_voters = [m for m in s["members"] if m.get("retired") and m.get("voter")]
+        if retired_voters:
+            s["voter_drops_after"] -= 1
+            if s["voter_drops_after"] <= 0:
+                for m in retired_voters:
+                    m["voter"] = False
+    voters = s.get("seats_voters")
+    if voters is None:
+        voters = [{"id": m["id"], "zone": m["zone"]} for m in s["members"] if m.get("voter")]
+    save(); print(json.dumps({"id": "hub-1", "members": s["members"], "seats": {"voters": voters}})); sys.exit(0)
 if a[0] == "remove":
     if a[1] == "--id":
         m = [m for m in s["members"] if m["member_id"] == a[2] and m["generation"] == a[4]]
@@ -39,19 +49,24 @@ save(); sys.exit(2)
 """
 
 
-def member(name, mid, gen="1", retired=False):
-    return {"id": name, "member_id": mid, "generation": gen, "zone": "z", "reachable": True, "retired": retired}
+def member(name, mid, gen="1", retired=False, voter=False):
+    return {"id": name, "member_id": mid, "generation": gen, "zone": "z", "reachable": True, "retired": retired,
+            "voter": voter}
 
 
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
-    """Every node local; systemctl, ufw and sleep stubs that log; oy the fake above."""
+    """Every node local; systemctl, ufw and sleep stubs that log; oy the fake above; a clock (`date +%s`) that goes 10 s
+    on with each reading, so a wait's deadline is reached without waiting."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "log"
     for tool in ("systemctl", "ufw", "sleep"):
         (bin_dir / tool).write_text(f"#!/bin/sh\necho {tool} \"$@\" >> {log}\n")
         (bin_dir / tool).chmod(0o755)
+    clock = tmp_path / "clock"
+    (bin_dir / "date").write_text(f"#!/bin/sh\nn=$(cat {clock} 2>/dev/null || echo 1000)\necho $((n + 10)) > {clock}\necho $n\n")
+    (bin_dir / "date").chmod(0o755)
     oy = bin_dir / "oy"
     oy.write_text(FAKE_OY.replace("#!PYTHON", "#!" + sys.executable))
     oy.chmod(0o755)
@@ -106,7 +121,9 @@ def test_an_unknown_outcome_that_committed_is_done_and_the_rest_runs(fake, no_pr
     assert st["calls"][1] == ["remove", "--id", "4", "--generation", "1"], st["calls"]
     assert any(m["retired"] for m in st["members"] if m["id"] == "hub-8")
     out = fake.log()
-    assert "systemctl disable --now oy" in out, out  # the hub off: the old remove stopped before it
+    assert "systemctl disable --now oy.socket" in out, out
+    assert "systemctl disable --now oy.service" in out, out  # the hub off: the old remove stopped before it
+    assert out.index("systemctl disable --now oy.socket") < out.index("systemctl disable --now oy.service")
     assert "ufw delete allow proto tcp from 192.0.2.4 to any port 7400" in out, out
     assert "ufw delete allow proto tcp from 192.0.2.4 to any port 8081" in out, out
     assert no_provider == ["hub-8"]
@@ -116,7 +133,8 @@ def test_a_rerun_after_the_member_is_gone_finishes_the_job(fake, no_provider):
     fake.members(member("hub-1", "1"))  # removed by hand (`oy remove --id`), as in the soak
     remove(fake)
     assert [c for c in fake.state()["calls"] if c[0] == "remove"] == []
-    assert "systemctl disable --now oy" in fake.log()
+    out = fake.log()
+    assert "systemctl disable --now oy.socket" in out and "systemctl disable --now oy.service" in out
     assert no_provider == ["hub-8"]
     remove(fake)  # and again: nothing left, still fine
     assert no_provider == ["hub-8", "hub-8"]
@@ -136,7 +154,8 @@ def test_a_member_still_listed_keeps_its_server_and_says_what_is_left(fake, no_p
     assert "oy remove hub-8 (on hub-1)" in msg and "deleted at vultr (once it is no member)" in msg, msg
     assert "Repeat `oy-deploy remove hub-8`" in msg
     assert no_provider == [], "a member's server is never deleted"
-    assert "disable --now oy\n" not in fake.log(), "its hub keeps running while it is a member"
+    assert "disable --now oy.service" not in fake.log(), "its hub keeps running while it is a member"
+    assert "disable --now oy.socket" not in fake.log(), "its socket stays up while it is a member"
     assert len([c for c in fake.state()["calls"] if c[0] == "remove"]) == 3
     fake.members(member("hub-1", "1"), member("hub-8", "4"))  # the majority is back: the re-run finishes
     remove(fake)
@@ -151,7 +170,9 @@ def test_a_server_gone_already_skips_its_steps(fake, monkeypatch):
     lines = []
     remove(fake, lines)
     assert not any(m["id"] == "hub-8" for m in fake.state()["members"])
-    assert "disable --now oy\n" not in fake.log() and "no server at vultr" in lines[0]
+    out = fake.log()
+    assert "disable --now oy.service" not in out and "disable --now oy.socket" not in out
+    assert "no server at vultr" in lines[0]
     assert lines[-1].endswith("no such server")
 
 
@@ -264,3 +285,53 @@ def test_a_failed_connector_cleanup_keeps_the_server_for_the_re_run(fake, no_pro
     with pytest.raises(run.Failed, match="connector cleaned up at Cloudflare; server .* \\(once its connector is cleaned up\\)"):
         remove(fake)
     assert no_provider == [], "the server stays until its connector is cleaned up"
+
+
+def test_retired_but_still_a_voter_after_the_wait_does_not_stop_the_hub_and_fails(fake, no_provider):
+    fake.members(member("hub-1", "1", voter=True), member("hub-8", "4", voter=True), timeouts=1)
+    with pytest.raises(run.Failed) as e:
+        remove(fake)
+    msg = str(e.value)
+    assert "hub-8 is still a voter" in msg, msg
+    assert "hub was not stopped" in msg, msg
+    assert "oy status --json" in msg and "seats.voters" in msg and "handover_pending" in msg, msg
+    assert "oy remove --id 4 --generation 1" in msg, msg
+    assert "deleted at vultr (once it is no voter any more)" in msg, msg
+    out = fake.log()
+    assert "disable --now oy.service" not in out, "the hub keeps running while it still holds a vote"
+    assert "disable --now oy.socket" not in out, "the socket stays up while it still holds a vote"
+    assert "ufw delete" not in out, "peers keep its mesh rule while it still votes"
+    # Waited to the deadline (the clock 10 s on per reading: some 18 polls for 180 s), then gave up, not sooner.
+    polls = out.count(f"sleep {steps.VOTER_WAIT_POLL}\n")
+    assert 9 <= polls <= steps.VOTER_WAIT_POLLS, polls
+    assert no_provider == [], "a voter's server is never deleted"
+
+
+def test_retired_voter_waits_for_the_voter_change_then_stops_hub_and_socket(fake, no_provider):
+    fake.members(member("hub-1", "1", voter=True), member("hub-8", "4", voter=True), timeouts=1, voter_drops_after=3)
+    remove(fake)
+    out = fake.log()
+    assert "systemctl disable --now oy.socket" in out and "systemctl disable --now oy.service" in out
+    assert out.index("systemctl disable --now oy.socket") < out.index("systemctl disable --now oy.service")
+    assert no_provider == ["hub-8"]
+
+
+def test_still_listed_in_seats_voters_after_the_wait_does_not_stop_the_hub(fake, no_provider):
+    fake.members(member("hub-1", "1", voter=True), seats_voters=[{"id": "hub-1", "zone": "z"}, {"id": "hub-8", "zone": "z"}])
+    with pytest.raises(run.Failed) as e:
+        remove(fake)
+    assert "hub-8 is still a voter" in str(e.value)
+    out = fake.log()
+    assert "disable --now oy.service" not in out and "disable --now oy.socket" not in out
+    assert no_provider == []
+
+
+def test_remove_stops_and_disables_the_hub_socket_unit_before_the_service(fake, no_provider):
+    fake.settings.node("hub-8").service = "oy-dev"
+    fake.members(member("hub-1", "1", voter=True), member("hub-8", "4", voter=True))
+    remove(fake)
+    out = fake.log()
+    assert "systemctl disable --now oy-dev.socket\n" in out, out
+    assert "systemctl disable --now oy-dev.service\n" in out, out
+    assert out.index("systemctl disable --now oy-dev.socket\n") < out.index("systemctl disable --now oy-dev.service\n")
+    assert no_provider == ["hub-8"]
