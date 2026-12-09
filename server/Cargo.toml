@@ -1,6 +1,6 @@
 [package]
 name = "oy-hub"
-version = "0.6.19"
+version = "0.6.20"
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
