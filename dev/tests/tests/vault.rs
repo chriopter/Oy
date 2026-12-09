@@ -2115,6 +2115,12 @@ fn a_new_device_fetches_a_group_only_when_it_is_used() {
     assert_eq!(fetched, [b64(&groups[2]), b64(&groups[4])].into_iter().collect(), "only the groups used");
     until(&mut pal, |e| matches!(e, Event::GroupMessage { content: Demo::Text(t), .. } if t == "from the new one"));
     assert_eq!(b.stored_groups().len(), 4);
+    // The app's list, a few at a time: every group fetched, joined.
+    b.fetch_stored_groups(3).unwrap();
+    assert_eq!(b.stored_groups().len(), 1);
+    b.fetch_stored_groups(3).unwrap();
+    assert!(b.stored_groups().is_empty());
+    assert_eq!(b.groups().iter().filter(|g| g.accepted && !g.left).count(), 6);
 }
 /// A transport whose deliveries to inboxes fail (the device went offline, then was removed): what else it asks goes.
 struct NoDeliveries(Arc<dyn Transport>);
