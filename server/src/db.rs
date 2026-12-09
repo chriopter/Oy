@@ -3627,16 +3627,17 @@ impl Db {
             None => vec![(STANDALONE.to_owned(), STANDALONE.to_owned())],
         };
         let mut since = dormant::since(conn, &members, now)?;
-        // A member whose other notes are newer than its word on dormancy runs a release that does not give it (a
+        // A member whose other notes are newer than its word on dormancy (this release writes them with one time, the word
+        // before the rest) runs a release that does not give it (a
         // rollback): nobody is dormant from its start, not only once that word is old.
         if self.murm.is_some() && since.is_some() {
             let mut back = conn.prepare_cached(
                 "SELECT 1 FROM node_dormant d WHERE d.node = ?1 AND
-                 (EXISTS (SELECT 1 FROM node_app a WHERE a.node = d.node AND a.at > d.at + ?2)
-                  OR EXISTS (SELECT 1 FROM node_feature f WHERE f.node = d.node AND f.at > d.at + ?2))",
+                 (EXISTS (SELECT 1 FROM node_app a WHERE a.node = d.node AND a.at > d.at)
+                  OR EXISTS (SELECT 1 FROM node_feature f WHERE f.node = d.node AND f.at > d.at))",
             )?;
             for (node, _) in &members {
-                if back.exists(params![node, (dormant::hour_ms() / 60) as i64])? {
+                if back.exists([node])? {
                     since = None;
                 }
             }
