@@ -63,6 +63,42 @@ pub fn claim_with(socket: &Path, id: &str, trigger: Value) -> Option<i64> {
     }
 }
 
+/// How a Yo's claim went at its first ask (Oy spec 4.5, local first).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum First {
+    /// It came in at this node: answered at once, its answer starting before this time (ms), its claim and done
+    /// written after (`done_local`).
+    Local(i64),
+    /// This instance holds this round of it.
+    Round(i64),
+    /// Another did it, or it is too old.
+    Not,
+}
+
+/// A Yo's claim, asked to answer it at once if this node may (`local`): Oy says so only to the node it came in at,
+/// while every node of the mesh waits for that (spec 4.5). Else as `claim_with`.
+pub fn claim_first(socket: &Path, id: &str, inbox: u64) -> First {
+    let body = json!({ "id": id, "inbox": inbox, "local": true });
+    loop {
+        let (status, answer) = ask(socket, "POST", "/claim", Some(&body));
+        match status {
+            200 if answer["local"] == true => return answer["by"].as_i64().map_or(First::Not, First::Local),
+            200 if answer["done"] == true => return First::Not,
+            200 => return answer["round"].as_i64().map_or(First::Not, First::Round),
+            202 => {
+                std::thread::sleep(Duration::from_millis(answer["retry_ms"].as_u64().unwrap_or(500).clamp(50, 1000)))
+            }
+            _ => return First::Not,
+        }
+    }
+}
+
+/// The time (ms) a Yo came in at its node, from its inbox id (Oy's `db::inbox`: the time in its upper bits).
+pub fn inbox_ms(inbox: u64) -> i64 {
+    const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
+    (((inbox >> 10) >> 4) + EPOCH_50US) as i64 / 20
+}
+
 /// Runs `work` while the claim's round is renewed every 10 s (Oy holds a claim 30 s without a renewal).
 pub fn renewing<T>(socket: &Path, id: &str, round: i64, work: impl FnOnce() -> T) -> T {
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
@@ -107,6 +143,18 @@ pub enum Done {
 /// timer changes, all in one write (Oy spec 4.5): all of it, or nothing.
 pub fn done_job(socket: &Path, id: &str, round: i64, state: Vec<Value>, timers: Vec<Value>) -> Done {
     let body = json!({ "id": id, "round": round, "state": state, "timers": timers });
+    match ask(socket, "POST", "/claim/done", Some(&body)).0 {
+        204 => Done::Committed,
+        412 => Done::Moved,
+        507 => Done::Full,
+        _ => Done::Lost,
+    }
+}
+
+/// Local first: the claim of a Yo answered at once and its done, with the job's changes, in one write after the
+/// answer (Oy spec 4.5). `Lost`: another node claimed it meanwhile.
+pub fn done_local(socket: &Path, id: &str, inbox: u64, state: Vec<Value>, timers: Vec<Value>) -> Done {
+    let body = json!({ "id": id, "local": true, "inbox": inbox, "state": state, "timers": timers });
     match ask(socket, "POST", "/claim/done", Some(&body)).0 {
         204 => Done::Committed,
         412 => Done::Moved,

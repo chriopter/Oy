@@ -614,3 +614,77 @@ def test_a_bot_with_many_contacts_links_a_new_instance_and_answers(tmp_path, mon
     finally:
         m.finish()
         shutil.rmtree(root, ignore_errors=True)
+
+
+# Thinks 2 s, then answers: time to kill the node that took a Yo before its answer goes.
+THINKS = 'import json, sys, time\nevent = json.load(sys.stdin)\ntime.sleep(2)\nprint(json.dumps([{"send": "yo"}]))\n'
+
+
+@pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_a_yo_is_answered_first_where_it_came_in_once_and_by_another_if_that_node_dies(tmp_path, monkeypatch):
+    """Local first (spec 4.5): a Yo through hub-3 is answered by hub-3 at once, no claim before it, its claim and done
+    written after in one: once each, done by hub-3, and its log says so. hub-3 dies (its runner with it) while its
+    script thinks: another node answers, once. A node of a release before in the mesh: nobody answers first, each Yo
+    once all the same."""
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="oyl", dir="/tmp"))
+    m = AppMesh(root)
+    try:
+        since = time.strftime("%Y-%m-%d %H:%M:%S")
+        m.start_service("ping", THINKS, monkeypatch.setenv)
+        alice = m.root / "alice"
+        alice.mkdir()
+        assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
+        bot = m.cli(alice, 1, "whois", "PING")["user"]
+        claims = "SELECT id, node, done FROM service_claim WHERE service='ping'"
+
+        def round_of(n: int, via: int, wait: float = 30) -> tuple[int, list[str]]:
+            known, before = {r[0] for r in m.rows(m.alive(), claims)}, m.replies(alice, bot)
+            for _ in range(n):
+                m.cli(alice, via, "send", "PING")
+            deadline = time.monotonic() + wait
+            while m.replies(alice, bot) - before < n and time.monotonic() < deadline:
+                time.sleep(1)
+            time.sleep(8)  # long enough to see a second answer
+            done = sorted(node for i, node, d in m.rows(m.alive(), claims) if i not in known and d)
+            return m.replies(alice, bot) - before, done
+
+        # Every node up: hub-3 answers each Yo through it at once.
+        got, done_by = round_of(3, 3)
+        assert got == 3 and done_by == ["hub-3"] * 3, (got, done_by)
+        # Its steps in the log (each minute), never who.
+        deadline, log = time.monotonic() + 90, ""
+        while "answered at once" not in log and time.monotonic() < deadline:
+            time.sleep(5)
+            log = subprocess.run(["journalctl", "--user", "--no-pager", "-o", "cat", "--since", since,
+                                  "-u", "oy-svc-hub-3-runner.service"], capture_output=True, text=True).stdout
+        line = next((l for l in log.splitlines() if "yo steps" in l), "")
+        assert "3 answered at once" in line and "sent" in line and "answered twice" not in line, line
+
+        # hub-3 dies while its script thinks: no claim was written, another node answers once.
+        known, before = {r[0] for r in m.rows(1, claims)}, m.replies(alice, bot)
+        m.cli(alice, 3, "send", "PING")
+        time.sleep(1)
+        subprocess.run(["systemctl", "--user", "kill", "-s", "KILL", "oy-svc-hub-3-runner.service"], check=True)
+        m.kill(3)
+        deadline = time.monotonic() + 90
+        while m.replies(alice, bot) == before and time.monotonic() < deadline:
+            time.sleep(2)
+        time.sleep(10)
+        assert m.replies(alice, bot) - before == 1, "answered once by another"
+        taken = [node for i, node, d in m.rows(1, claims) if i not in known and d]
+        assert taken and taken[0] != "hub-3", taken
+        m.local.up()
+        time.sleep(15)
+        assert m.replies(alice, bot) - before == 1, "answered again once hub-3 came back"
+
+        # hub-2 as a node of a release before: nobody answers first, each Yo once all the same.
+        m.local.stop(m.node(2))
+        m.local.start(m.node(2), {"YO_TEST_OLD_SERVICES": "1"})
+        time.sleep(10)
+        got, done_by = round_of(3, 3, wait=60)
+        assert got == 3 and len(done_by) == 3, (got, done_by)
+    finally:
+        m.finish()
+        shutil.rmtree(root, ignore_errors=True)

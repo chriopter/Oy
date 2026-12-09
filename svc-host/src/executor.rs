@@ -33,6 +33,11 @@ const ANSWER_WAITS: &[Duration] = &[
 pub const ANSWERS: usize = 256;
 /// What a call still needs to be answered in time.
 const MARGIN_MS: i64 = 5_000;
+/// Local first: what an answer at once needs before Oy's time for it (`by`) for its waits and to start.
+const LOCAL_MARGIN_MS: i64 = 300;
+/// The Yos answered here at once whose done may not be written yet: a file each in the state directory, so a start
+/// writes what one before left (it answered, so no other may).
+const ANSWERED: &str = "answered-";
 
 pub struct Executor {
     pub header: Header,
@@ -75,12 +80,28 @@ pub struct Answer {
 
 #[derive(Default)]
 pub struct Counts {
+    /// Each Yo's steps since the last time (the log's, every minute): never who.
+    pub times: Mutex<Vec<Times>>,
+    /// Yos answered here at once whose claim another node took meanwhile: answered twice.
+    pub twice: AtomicU64,
     pub taken: AtomicU64,
     pub sent: AtomicU64,
     pub limited: AtomicU64,
     pub refused: AtomicU64,
     pub failed: AtomicU64,
     pub uncalled: AtomicU64,
+}
+
+/// A Yo's steps, each in ms after it came in at its node (its inbox id's time, that node's clock): taken from the
+/// listener, claimed, its script's answer, its send, its done. Local: answered before any claim.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Times {
+    pub local: bool,
+    pub taken: Option<i64>,
+    pub claimed: Option<i64>,
+    pub script: Option<i64>,
+    pub sent: Option<i64>,
+    pub done: Option<i64>,
 }
 
 /// One start of the script.
@@ -101,9 +122,16 @@ pub struct Job {
     claim: Option<String>,
     inbox: Option<u64>,
     timer: Option<(String, i64)>,
+    /// When it was taken from the listener (ms).
+    taken_ms: i64,
 }
 
 impl Job {
+    /// ms after the Yo came in at its node, now (none without its inbox id).
+    fn since(&self) -> Option<i64> {
+        self.inbox.map(|inbox| now_ms() - crate::mesh::inbox_ms(inbox))
+    }
+
     fn group(&self) -> bool {
         self.to != self.user
     }
@@ -122,6 +150,7 @@ impl Job {
             at: now,
             reminder: Some(reminder.id),
             call: None,
+            taken_ms: now_ms(),
         }
     }
 }
@@ -140,8 +169,23 @@ fn count(counter: &AtomicU64) {
 
 /// All of an answer's waits (at most 5 s, `action::parse`), at once.
 fn wait_out(actions: &[Action]) {
-    let ms: u64 = actions.iter().map(|a| if let Action::Wait(ms) = a { *ms } else { 0 }).sum();
-    std::thread::sleep(Duration::from_millis(ms));
+    std::thread::sleep(Duration::from_millis(waits(actions)));
+}
+
+fn waits(actions: &[Action]) -> u64 {
+    actions.iter().map(|a| if let Action::Wait(ms) = a { *ms } else { 0 }).sum()
+}
+
+/// What an answer changes of the book, in its order, as the SQLite book does it: a forget after a reminder leaves
+/// none, one before it keeps it.
+fn changed(changes: &mut Changes, actions: &[Action], came: Option<i64>) {
+    for action in actions {
+        match action {
+            Action::Forget => (changes.forget, changes.remind) = (true, None),
+            Action::Remind(due) if came.is_some() => changes.remind = Some(*due),
+            _ => {}
+        }
+    }
 }
 
 /// As often as it takes, a few times, before anything else.
@@ -223,6 +267,7 @@ impl Executor {
             claim: text("claim").filter(|_| crate::mesh::socket().is_some()).map(str::to_owned),
             inbox: event["inbox"].as_u64(),
             timer: None,
+            taken_ms: now_ms(),
         })
     }
 
@@ -318,6 +363,7 @@ impl Executor {
             claim: None,
             inbox: None,
             timer: None,
+            taken_ms: now_ms(),
         };
         let done = self.answer(&job).and_then(|actions| {
             match claim {
@@ -389,14 +435,25 @@ impl Executor {
         if self.forgotten(job) {
             return self.put_off(job);
         }
-        // On an Oy mesh: claimed first; one another instance answers is left to it (no put_off, no answer).
+        // On an Oy mesh: claimed first; one another instance answers is left to it (no put_off, no answer). A Yo that
+        // came in at this node is answered at once, its claim written with its done after (Oy spec 4.5, local first).
+        let mut times = Times { taken: job.since().map(|since| since - (now_ms() - job.taken_ms)), ..Times::default() };
         let claimed = match (&job.claim, crate::mesh::socket()) {
-            (Some(id), Some(socket)) => match crate::mesh::claim_with(&socket, id, self.trigger(job)) {
-                Some(round) => Some((socket, id, round)),
-                None => return,
-            },
+            (Some(id), Some(socket)) => {
+                use crate::mesh::First;
+                let first = match (job.trigger, job.inbox) {
+                    (Trigger::Yo, Some(inbox)) => crate::mesh::claim_first(&socket, id, inbox),
+                    _ => crate::mesh::claim_with(&socket, id, self.trigger(job)).map_or(First::Not, First::Round),
+                };
+                match first {
+                    First::Round(round) => Some((socket, id, round)),
+                    First::Local(by) => return self.local(job, &socket, id, by, times),
+                    First::Not => return,
+                }
+            }
             _ => None,
         };
+        times.claimed = job.since().filter(|_| claimed.is_some());
         let came = match job.trigger {
             // A probe is no Yo: nothing is kept of it, not even that it was.
             Trigger::Yo if !matches!(job.kind.as_str(), "probe" | "wait") => self.book.received(job.at).ok(),
@@ -412,10 +469,14 @@ impl Executor {
         let done = match &claimed {
             Some((socket, id, round)) => crate::mesh::renewing(socket, id, *round, || {
                 let answered = self.answer(job);
-                self.finish(job, (socket.as_path(), id.as_str(), *round), came, keep, answered)
+                times.script = job.since();
+                self.finish(job, (socket.as_path(), id.as_str(), *round), came, keep, answered, &mut times)
             }),
             None => self.answer(job).and_then(|actions| self.act(job, came, &actions, false)),
         };
+        if job.trigger == Trigger::Yo && claimed.is_some() {
+            self.noted(times);
+        }
         match (&done, job.reminder) {
             // On the mesh a reminder's occurrence went with its claim's done, or moved on with it (`finish`).
             (_, Some(id)) if claimed.is_some() => {
@@ -441,6 +502,7 @@ impl Executor {
         came: Option<i64>,
         keep: Option<String>,
         answered: Result<Vec<Action>, Failure>,
+        times: &mut Times,
     ) -> Result<(), Failure> {
         let occurrence = job.reminder.and_then(|r| self.book.occurrence(r));
         let mut changes =
@@ -457,14 +519,7 @@ impl Executor {
                 return Err(failure);
             }
         };
-        // In their order, as the SQLite book does them: a forget after a reminder leaves none, one before it keeps it.
-        for action in &actions {
-            match action {
-                Action::Forget => (changes.forget, changes.remind) = (true, None),
-                Action::Remind(due) if came.is_some() => changes.remind = Some(*due),
-                _ => {}
-            }
-        }
+        changed(&mut changes, &actions, came);
         // Its waits before the done, while the claim is still this round's: a node that stops meanwhile leaves the
         // Yo to another (the claim runs out, spec 4.5), not done with nothing sent. After the done only the send is
         // left, what at most once means (a crash in it loses that one answer).
@@ -475,7 +530,9 @@ impl Executor {
             crate::mesh::Done::Full => return Err(Failure { code: 1, retryable: true }),
             _ => return Ok(()),
         }
+        times.done = job.since();
         let acted = self.act(job, came, &actions, true);
+        times.sent = job.since();
         // Sent after the done: its marker goes now; one that failed is set again (its occurrence ended with the done).
         if let Some(id) = job.reminder {
             match &acted {
@@ -501,6 +558,225 @@ impl Executor {
             }
         }
         Done::Lost
+    }
+
+    /// A Yo that came in at this node, answered at once (Oy spec 4.5, local first): no claim before it, the other nodes
+    /// wait for its done. Its script answers, its waits go and its send starts before Oy's time for that (`by`);
+    /// then its claim and done, with the job's changes, are one write, beside the send. One whose script or waits take
+    /// longer is claimed as any other once that time comes, and done before it is sent. A note of it is kept until
+    /// its done is written: a start after a crash writes it (it may have gone), never answers it again.
+    fn local(&self, job: &Job, socket: &std::path::Path, id: &str, by: i64, mut times: Times) {
+        times.local = true;
+        let inbox = job.inbox.unwrap_or_default();
+        let came = match job.kind.as_str() {
+            "probe" | "wait" => None,
+            _ => self.book.received(job.at).ok(),
+        };
+        let keep = came.filter(|_| !job.group() && self.out(job).is_some()).map(|_| job.kind.clone());
+        let (answer, answered) = std::sync::mpsc::channel();
+        // Whether it was answered here (not left to another node): only those are noted.
+        let mine = std::cell::Cell::new(true);
+        let done = std::thread::scope(|scope| {
+            // Its own thread, so its claim comes in time while a slow script thinks; without one (the process at its
+            // task limit) here, all the same.
+            let thread = std::thread::Builder::new();
+            let in_time = match thread.spawn_scoped(scope, move || drop(answer.send(self.answer(job)))) {
+                Ok(_) => {
+                    let left = (by - LOCAL_MARGIN_MS - now_ms()).max(0) as u64;
+                    answered.recv_timeout(Duration::from_millis(left))
+                }
+                Err(_) => Ok(self.answer(job)),
+            };
+            times.script = job.since().filter(|_| in_time.is_ok());
+            let actions = match in_time {
+                // A picture fetched from elsewhere may take long: never answered first.
+                Ok(Ok(actions))
+                    if now_ms() + waits(&actions) as i64 + LOCAL_MARGIN_MS < by
+                        && !actions.iter().any(|a| matches!(a, Action::Fetched(_))) =>
+                {
+                    actions
+                }
+                // Failed: nothing claimed, nothing sent; another node tries once its time came.
+                Ok(Err(failure)) => return Err(failure),
+                // Too slow to answer first: claimed as any other trigger (here, at once: the others wait).
+                late => {
+                    times.local = false;
+                    let Some(round) = crate::mesh::claim_with(socket, id, json!({ "inbox": inbox })) else {
+                        mine.set(false);
+                        return Ok(());
+                    };
+                    times.claimed = job.since();
+                    return crate::mesh::renewing(socket, id, round, || {
+                        let answered = match late {
+                            Ok(answered) => answered,
+                            Err(_) => answered.recv().unwrap_or(Err(Failure { code: 1, retryable: true })),
+                        };
+                        times.script = times.script.or_else(|| job.since());
+                        self.finish(job, (socket, id, round), came, keep, answered, &mut times)
+                    });
+                }
+            };
+            let mut changes = Changes { user: job.user.clone(), keep, now: now(), ..Changes::default() };
+            changed(&mut changes, &actions, came);
+            wait_out(&actions);
+            let note = self.note_answered(id, inbox, &changes);
+            let write = || {
+                self.commit_local(socket, id, inbox, &changes);
+                if let Some(note) = &note {
+                    let _ = std::fs::remove_file(note);
+                }
+                job.since()
+            };
+            // Calls out go once the done is written, as on any claim: what the other side then asks for is there.
+            let (calls, sends): (Vec<Action>, Vec<Action>) =
+                actions.into_iter().partition(|a| matches!(a, Action::Call(..)));
+            // The done beside the send: the answer waits for no write through the mesh's leader. Without a thread
+            // for it (the process at its task limit), the done first.
+            let acted = std::thread::scope(|scope| match std::thread::Builder::new().spawn_scoped(scope, write) {
+                Ok(writing) => {
+                    let acted = self.act(job, came, &sends, true);
+                    times.sent = job.since();
+                    times.done = writing.join().ok().flatten();
+                    acted
+                }
+                Err(_) => {
+                    times.done = job.since();
+                    self.commit_local(socket, id, inbox, &changes);
+                    if let Some(note) = &note {
+                        let _ = std::fs::remove_file(note);
+                    }
+                    let acted = self.act(job, came, &sends, true);
+                    times.sent = job.since();
+                    acted
+                }
+            });
+            self.call_out(&calls);
+            acted
+        });
+        if mine.get() {
+            self.noted(times);
+        }
+        if let Err(failure) = done {
+            count(&self.counts.failed);
+            eprintln!("failed: {}", failure.code);
+        }
+    }
+
+    /// The claim and done of a Yo answered at once, with its changes, read anew while a row moves meanwhile. One that
+    /// cannot go with them (over the service's limits) goes without: it was answered, so no other may answer it.
+    fn commit_local(&self, socket: &std::path::Path, id: &str, inbox: u64, changes: &Changes) -> crate::mesh::Done {
+        use crate::mesh::Done;
+        for _ in 0..8 {
+            let Some((state, timers)) = self.book.job_writes(changes) else { break };
+            match crate::mesh::done_local(socket, id, inbox, state, timers) {
+                Done::Moved => continue,
+                Done::Full => {
+                    eprintln!("the shared state is full: a Yo answered is done without its changes");
+                    break;
+                }
+                Done::Lost => {
+                    count(&self.counts.twice);
+                    eprintln!("a Yo answered here at once was claimed by another node meanwhile: answered twice");
+                    return Done::Lost;
+                }
+                done => return done,
+            }
+        }
+        let done = crate::mesh::done_local(socket, id, inbox, Vec::new(), Vec::new());
+        if done == Done::Lost {
+            count(&self.counts.twice);
+            eprintln!("a Yo answered here at once was claimed by another node meanwhile: answered twice");
+        }
+        done
+    }
+
+    /// The note of a Yo about to be answered at once, until its done is written (`ANSWERED`): its claim id, its inbox
+    /// id and its changes. None if it cannot be written: then it is answered all the same.
+    fn note_answered(&self, id: &str, inbox: u64, c: &Changes) -> Option<PathBuf> {
+        let path = self.spool.join(format!("{ANSWERED}{id}.json"));
+        let note = json!({ "id": id, "inbox": inbox, "user": c.user, "keep": c.keep, "remind": c.remind,
+                           "forget": c.forget, "now": c.now });
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
+        // On disk before the answer goes (its folder too): a machine that stops after the send still has it.
+        let written = file.and_then(|mut f| f.write_all(note.to_string().as_bytes()).and_then(|()| f.sync_all()));
+        let written = written.and_then(|()| std::fs::File::open(&self.spool).and_then(|d| d.sync_all()));
+        match written {
+            Ok(()) => Some(path),
+            Err(e) => {
+                eprintln!("a Yo answered at once is not noted: {e}");
+                None
+            }
+        }
+    }
+
+    /// At the start, on a mesh: the done of every Yo a run before answered at once and did not write (it may have
+    /// gone): written now, with its changes; nothing is answered again.
+    pub fn done_left(&self, socket: &std::path::Path) {
+        for entry in std::fs::read_dir(&self.spool).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with(ANSWERED) {
+                continue;
+            }
+            let note: Value = std::fs::read(entry.path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or(Value::Null);
+            if let (Some(id), Some(inbox), Some(user)) =
+                (note["id"].as_str(), note["inbox"].as_u64(), note["user"].as_str())
+            {
+                let changes = Changes {
+                    user: user.into(),
+                    keep: note["keep"].as_str().map(str::to_owned),
+                    remind: note["remind"].as_i64(),
+                    forget: note["forget"] == true,
+                    now: note["now"].as_i64().unwrap_or_else(now),
+                    ..Changes::default()
+                };
+                if self.commit_local(socket, id, inbox, &changes) == crate::mesh::Done::Committed {
+                    eprintln!("a Yo answered at once before this start is done now");
+                }
+            }
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+
+    /// A Yo's steps, for the log.
+    fn noted(&self, times: Times) {
+        let mut all = locked(&self.counts.times);
+        if all.len() < 10_000 {
+            all.push(times);
+        }
+    }
+
+    /// The Yos' steps since the last time, for the log: medians and the most, in ms after each came in at its node.
+    pub fn times(&self) -> Option<String> {
+        let all = std::mem::take(&mut *locked(&self.counts.times));
+        if all.is_empty() && self.counts.twice.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let twice = self.counts.twice.swap(0, Ordering::Relaxed);
+        let local = all.iter().filter(|t| t.local).count();
+        let step = |word: &str, of: fn(&Times) -> Option<i64>| {
+            let mut ms: Vec<i64> = all.iter().filter_map(of).collect();
+            ms.sort_unstable();
+            ms.last().map(|most| format!("{word} {}/{most}", ms[ms.len() / 2]))
+        };
+        let steps: Vec<String> = [
+            step("taken", |t| t.taken),
+            step("claimed", |t| t.claimed),
+            step("script", |t| t.script),
+            step("sent", |t| t.sent),
+            step("done", |t| t.done),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let twice = if twice > 0 { format!(", {twice} answered twice") } else { String::new() };
+        Some(format!(
+            "yo steps, ms after it came (median/most of {}, {local} answered at once{twice}): {}",
+            all.len(),
+            steps.join(", ")
+        ))
     }
 
     /// What Oy needs to know of a job's trigger to claim it: the Yo's inbox id, or the reminder's occurrence.
@@ -610,6 +886,12 @@ impl Executor {
             written.map_err(|_| Failure { code: 1, retryable: true })?;
         }
         // Last: what the other side then asks for is in the book. One that fails is only late: it asks by itself too.
+        self.call_out(actions);
+        Ok(())
+    }
+
+    /// The calls out of an answer (`Action::Call`) to the other side.
+    fn call_out(&self, actions: &[Action]) {
         for action in actions {
             if let (Action::Call(url, body), Some(partner)) = (action, &self.partner) {
                 if !partner.call(url, body) {
@@ -617,7 +899,6 @@ impl Executor {
                 }
             }
         }
-        Ok(())
     }
 
     /// A reminder that waits no more.
@@ -808,30 +1089,36 @@ mod tests {
         format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}", body.len())
     }
 
-    /// A Yo whose answer waits (YoGPT thinks a moment): its claim is done only after the wait, and the answer goes right
-    /// after the done. A node that stops during the wait leaves the Yo to another, not done with nothing sent.
-    #[test]
-    fn a_wait_comes_before_the_claim_is_done() {
-        let dir = std::env::temp_dir().join(format!("svc-wait-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("account")).unwrap();
-        let oy = serve(&dir.join("oy.sock"), |asked| match asked.split(' ').nth(1).unwrap_or("") {
-            "/claim" => http(200, r#"{"round":1,"until":1}"#),
-            "/claim/done" => http(204, ""),
-            path if path.starts_with("/state") && asked.starts_with("GET") => http(404, r#"{"version":0}"#),
-            _ => http(200, r#"{"version":1}"#),
-        });
-        serve(&dir.join("script.sock"), |_| r#"[{"wait_ms": 600}, {"send": "yo"}]"#.into());
-        let yo = serve(&dir.join("account/control.sock"), |_| "{\"code\":0,\"out\":{}}\n".into());
-        /// Oy's socket for this test alone, gone again however it ends.
-        struct Socket;
-        impl Drop for Socket {
-            fn drop(&mut self) {
-                std::env::remove_var("OY_SVC_SOCKET");
-            }
+    /// Oy's socket of one test at a time (`OY_SVC_SOCKET`, one for the process), gone again however it ends.
+    struct Socket(#[allow(dead_code)] MutexGuard<'static, ()>);
+    static SOCKET: Mutex<()> = Mutex::new(());
+    impl Socket {
+        fn set(path: &std::path::Path) -> Socket {
+            let held = SOCKET.lock().unwrap_or_else(PoisonError::into_inner);
+            std::env::set_var("OY_SVC_SOCKET", path);
+            Socket(held)
         }
-        std::env::set_var("OY_SVC_SOCKET", dir.join("oy.sock"));
-        let _socket = Socket;
+    }
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            std::env::remove_var("OY_SVC_SOCKET");
+        }
+    }
+
+    type Asked = std::sync::Arc<Mutex<Vec<(String, Instant)>>>;
+
+    /// An executor of YoGPT on a mesh whose Oy answers by `oy` and whose script by `script`, in `dir`; what Oy and
+    /// the account's listener were asked.
+    fn on_mesh(
+        dir: &std::path::Path,
+        oy: impl Fn(&str) -> String + Send + 'static,
+        script: impl Fn(&str) -> String + Send + 'static,
+    ) -> (Executor, Asked, Asked) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir.join("account")).unwrap();
+        let oy = serve(&dir.join("oy.sock"), oy);
+        serve(&dir.join("script.sock"), script);
+        let yo = serve(&dir.join("account/control.sock"), |_| "{\"code\":0,\"out\":{}}\n".into());
         let header = Header::parse("names = [\"YoGPT\"]\nabout = \"a\"\ntriggers = [\"yo\"]\n", "yogpt").unwrap();
         let mut book = Book::open(&dir.join("book.sqlite"), "YoGPT").unwrap();
         book.on_mesh(dir.join("oy.sock"));
@@ -845,8 +1132,8 @@ mod tests {
             limits: Mutex::new(Limits::new(100, 0, Instant::now())),
             connects: Mutex::new(Limits::new(0, 0, Instant::now())),
             answers,
-            pictures: dir.clone(),
-            spool: dir.clone(),
+            pictures: dir.to_owned(),
+            spool: dir.to_owned(),
             bots: Mutex::default(),
             only: None,
             under_way: Mutex::default(),
@@ -855,18 +1142,172 @@ mod tests {
             help: None,
             wait: None,
         };
-        let event = json!({ "type": "message", "content": "yo", "from": "ab".repeat(16), "claim": "cd".repeat(16),
-                            "inbox": 7 });
-        let job = executor.take(&event).expect("a job");
+        (executor, oy, yo)
+    }
+
+    /// Oy's answers to state and timers on a fake mesh.
+    fn state_answer(asked: &str) -> Option<String> {
+        match asked.split(' ').nth(1).unwrap_or("") {
+            path if path.starts_with("/state") && asked.starts_with("GET") => Some(http(404, r#"{"version":0}"#)),
+            path if path.starts_with("/state") => Some(http(200, r#"{"version":1}"#)),
+            _ => None,
+        }
+    }
+
+    fn when(list: &Asked, what: &str) -> Option<Instant> {
+        list.lock().unwrap().iter().find(|(asked, _)| asked.contains(what)).map(|(_, at)| *at)
+    }
+
+    fn asked(list: &Asked, what: &str) -> Vec<String> {
+        list.lock().unwrap().iter().filter(|(asked, _)| asked.contains(what)).map(|(asked, _)| asked.clone()).collect()
+    }
+
+    fn a_yo() -> Value {
+        json!({ "type": "message", "content": "yo", "from": "ab".repeat(16), "claim": "cd".repeat(16), "inbox": 7 })
+    }
+
+    /// A Yo whose answer waits (YoGPT thinks a moment): its claim is done only after the wait, and the answer goes right
+    /// after the done. A node that stops during the wait leaves the Yo to another, not done with nothing sent.
+    #[test]
+    fn a_wait_comes_before_the_claim_is_done() {
+        let dir = std::env::temp_dir().join(format!("svc-wait-{}", std::process::id()));
+        let (executor, oy, yo) = on_mesh(
+            &dir,
+            |asked| match asked.split(' ').nth(1).unwrap_or("") {
+                "/claim" => http(200, r#"{"round":1,"until":1}"#),
+                "/claim/done" => http(204, ""),
+                _ => state_answer(asked).unwrap_or_else(|| http(200, "{}")),
+            },
+            |_| r#"[{"wait_ms": 600}, {"send": "yo"}]"#.into(),
+        );
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let job = executor.take(&a_yo()).expect("a job");
         executor.run(&job);
-        let when = |list: &Mutex<Vec<(String, Instant)>>, what: &str| {
-            list.lock().unwrap().iter().find(|(asked, _)| asked.contains(what)).map(|(_, at)| *at)
-        };
         let claimed = when(&oy, "POST /claim HTTP").expect("claimed");
         let done = when(&oy, "POST /claim/done").expect("done");
         let sent = when(&yo, "\"send\"").expect("sent");
         assert!(done.duration_since(claimed) >= Duration::from_millis(550), "done before the wait");
         assert!(sent >= done, "sent before the done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Oy as a node far from the mesh's leader: each write through it (a claim, a done) takes 400 ms; asking whether
+    /// it may answer first is local. `by`: the time Oy gives it to start its answer, from now.
+    fn far_from_the_leader(by: i64) -> impl Fn(&str) -> String + Send + 'static {
+        let by = now_ms() + by;
+        move |asked| match asked.split(' ').nth(1).unwrap_or("") {
+            "/claim" if asked.contains("\"local\":true") => http(200, &format!(r#"{{"local":true,"by":{by}}}"#)),
+            "/claim" => {
+                std::thread::sleep(Duration::from_millis(400));
+                http(200, r#"{"round":1,"until":1}"#)
+            }
+            "/claim/done" => {
+                std::thread::sleep(Duration::from_millis(400));
+                http(204, "")
+            }
+            _ => state_answer(asked).unwrap_or_else(|| http(200, "{}")),
+        }
+    }
+
+    /// Local first (Oy spec 4.5): a Yo that came in at this node is answered at once, no write through the mesh's
+    /// leader before it; its claim and done follow in one write, marked local, with its inbox id. Before, the claim
+    /// (400 ms) and the done (400 ms) went first, and the answer 800 ms late.
+    #[test]
+    fn a_yo_that_came_in_here_is_answered_before_any_write() {
+        let dir = std::env::temp_dir().join(format!("svc-local-{}", std::process::id()));
+        let (executor, oy, yo) = on_mesh(&dir, far_from_the_leader(5_000), |_| r#"[{"send": "yo"}]"#.into());
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let job = executor.take(&a_yo()).expect("a job");
+        let started = Instant::now();
+        executor.run(&job);
+        let sent = when(&yo, "\"send\"").expect("sent");
+        assert!(sent.duration_since(started) < Duration::from_millis(350), "waited {:?}", sent - started);
+        let claims = asked(&oy, "POST /claim HTTP");
+        assert_eq!(claims.len(), 1, "one ask, to answer first: {claims:?}");
+        let done = asked(&oy, "POST /claim/done");
+        assert_eq!(done.len(), 1, "one write: {done:?}");
+        assert!(done[0].contains("\"local\":true") && done[0].contains("\"inbox\":7"), "{}", done[0]);
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().starts_with(ANSWERED)));
+        let times = executor.times().expect("its steps");
+        assert!(times.contains("1 answered at once"), "{times}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An answer whose waits would take it past Oy's time for answering first: claimed as any other (here, at once),
+    /// then done, then sent.
+    #[test]
+    fn a_yo_that_waits_long_is_claimed_before_it_is_answered() {
+        let dir = std::env::temp_dir().join(format!("svc-local-wait-{}", std::process::id()));
+        let (executor, oy, yo) =
+            on_mesh(&dir, far_from_the_leader(1_000), |_| r#"[{"wait_ms": 1000}, {"send": "yo"}]"#.into());
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let job = executor.take(&a_yo()).expect("a job");
+        executor.run(&job);
+        let claims = asked(&oy, "POST /claim HTTP");
+        assert_eq!(claims.len(), 2, "asked to answer first, then claimed: {claims:?}");
+        assert!(!claims[1].contains("local"), "{}", claims[1]);
+        let done = when(&oy, "POST /claim/done").expect("done");
+        assert!(asked(&oy, "POST /claim/done")[0].contains("\"round\":1"));
+        assert!(when(&yo, "\"send\"").expect("sent") >= done, "sent before the done");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A script slower than Oy's time for answering first: the Yo is claimed when that time comes, while the script
+    /// still thinks (the other nodes wait only so long), then done and sent.
+    #[test]
+    fn a_slow_script_s_yo_is_claimed_in_time() {
+        let dir = std::env::temp_dir().join(format!("svc-local-slow-{}", std::process::id()));
+        let (executor, oy, yo) = on_mesh(&dir, far_from_the_leader(800), |_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            r#"[{"send": "yo"}]"#.into()
+        });
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let job = executor.take(&a_yo()).expect("a job");
+        let started = Instant::now();
+        executor.run(&job);
+        let claims = oy
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(a, _)| a.contains("POST /claim HTTP"))
+            .map(|(_, at)| *at)
+            .collect::<Vec<_>>();
+        assert_eq!(claims.len(), 2);
+        assert!(
+            claims[1].duration_since(started) < Duration::from_millis(1000),
+            "claimed late: {:?}",
+            claims[1] - started
+        );
+        let done = when(&oy, "POST /claim/done").expect("done");
+        assert!(done.duration_since(started) >= Duration::from_millis(1500), "done before the script answered");
+        assert!(when(&yo, "\"send\"").expect("sent") >= done);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run that answered a Yo at once and stopped before its done was written: the next start writes it, with the
+    /// Yo's changes, and answers nothing again.
+    #[test]
+    fn a_yo_answered_before_a_crash_is_done_at_the_start() {
+        let dir = std::env::temp_dir().join(format!("svc-local-left-{}", std::process::id()));
+        let (executor, oy, yo) = on_mesh(&dir, far_from_the_leader(5_000), |_| r#"[{"send": "yo"}]"#.into());
+        let note = dir.join(format!("{ANSWERED}{}.json", "cd".repeat(16)));
+        let user = "ab".repeat(16);
+        std::fs::write(
+            &note,
+            json!({ "id": "cd".repeat(16), "inbox": 7, "user": user, "keep": null,
+                                      "remind": 1_900_000_000, "forget": false, "now": now() })
+            .to_string(),
+        )
+        .unwrap();
+        executor.done_left(&dir.join("oy.sock"));
+        let done = asked(&oy, "POST /claim/done");
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].contains("\"local\":true") && done[0].contains(&format!("remind:{user}")), "{}", done[0]);
+        assert!(!note.exists(), "its note stays");
+        assert!(when(&yo, "\"send\"").is_none(), "answered again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -23,6 +23,12 @@ use tokio::sync::{oneshot, Notify};
 pub const LEASE_MS: u64 = 30_000;
 /// How long another node waits for the origin's instance before it claims (spec 4.5).
 pub const FALLBACK_MS: u64 = 3_000;
+/// Local first (spec 4.5): how long after a message came in its origin may still answer it before any claim; after
+/// that it claims it as any other.
+pub const LOCAL_MS: u64 = 5_000;
+/// Local first: how long another node waits for a message of an origin that answers so (its done comes after its
+/// answer) before it claims.
+pub const LOCAL_FALLBACK_MS: u64 = 15_000;
 /// What clocks may be apart: a claim is taken over only this long after its `until`.
 pub const CLOCK_MARGIN_MS: u64 = 2_000;
 /// A message older than this is not claimed any more.
@@ -369,6 +375,9 @@ pub struct Trigger {
     /// A timer: its id and generation.
     #[serde(default)]
     pub timer: Option<TimerRef>,
+    /// A message: the instance answers it at once if it may (local first), and writes its claim with its done after.
+    #[serde(default)]
+    pub local: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -384,6 +393,8 @@ pub enum Claimed {
     Held { round: i64, until: u64 },
     /// This node did it, in that round.
     Done { round: i64 },
+    /// Local first: answer it now (it starts before `by`), then write its claim and done in one (`done_local`).
+    Local { by: u64 },
     /// Not yet: ask again after this long.
     Wait(u64),
     /// Another instance did it.
@@ -468,13 +479,16 @@ enum Held {
 }
 
 impl Held {
-    fn store(&self) -> rusqlite::Result<&Store> {
-        let db = match self {
+    fn db(&self) -> &crate::db::Db {
+        match self {
             Held::Hub(hub) => &hub.db,
             #[cfg(test)]
             Held::Db(db) => db,
-        };
-        db.murm.as_ref().ok_or(rusqlite::Error::InvalidQuery)
+        }
+    }
+
+    fn store(&self) -> rusqlite::Result<&Store> {
+        self.db().murm.as_ref().ok_or(rusqlite::Error::InvalidQuery)
     }
 }
 
@@ -511,6 +525,16 @@ impl Tables {
     async fn fresh(&self) -> rusqlite::Result<()> {
         let held = self.store.hold()?;
         held.store()?.fresh().await
+    }
+
+    /// Whether every member answers messages local first (`node_feature`, `LOCAL_LEVEL`), or only `node`.
+    fn local_first(&self, node: Option<&str>) -> rusqlite::Result<bool> {
+        let held = self.store.hold()?;
+        let conn = held.store()?.read()?;
+        match node {
+            None => held.db().all_at_level(&conn, crate::db::LOCAL_LEVEL),
+            Some(node) => held.db().node_at_level(&conn, node, crate::db::LOCAL_LEVEL),
+        }
     }
 
     // -- services --
@@ -771,7 +795,23 @@ impl Tables {
                         if mine && now < start {
                             return Ok(Claimed::Wait((start - now).max(200)));
                         }
-                        let others_from = at + FALLBACK_MS;
+                        let message = trigger.inbox.is_some();
+                        // Local first: the origin answers at once, its claim comes with its done. Only while its
+                        // instance is surely seen as there by every node until then (half of `ALIVE_MS`), and every
+                        // member waits for it as long (a node of a release before waits 3 s, then claims).
+                        if mine && message && trigger.local && now < at + LOCAL_MS {
+                            let here = self
+                                .alive(service, node, now + ALIVE_MS / 2)
+                                .map_err(|e| Refused::Later(e.to_string()))?;
+                            if here && self.local_first(None).map_err(|e| Refused::Later(e.to_string()))? {
+                                return Ok(Claimed::Local { by: at + LOCAL_MS });
+                            }
+                        }
+                        // A message of an origin that may answer so is another's only once its done could be here.
+                        let local = message && !mine;
+                        let local = local && self.local_first(Some(node)).map_err(|e| Refused::Later(e.to_string()))?;
+                        let wait = if local { LOCAL_FALLBACK_MS } else { FALLBACK_MS };
+                        let others_from = at + wait;
                         let origin_there = self.alive(service, node, now).map_err(|e| Refused::Later(e.to_string()))?;
                         if !mine && origin_there && now < others_from {
                             return Ok(Claimed::Wait((others_from - now).max(200)));
@@ -854,34 +894,97 @@ impl Tables {
             Err(error) => {
                 let _ = self.fresh().await;
                 // Read why, from a copy as current as the write: done meanwhile (a write of unknown outcome that
-                // ran), lost, a version moved, a limit. (a write of unknown outcome that ran), lost, a version moved, a limit.
+                // ran), lost, a version moved, a limit.
                 match self.claim_row(service, id).map_err(|e| Refused::Later(e.to_string()))? {
                     Some(c) if c.done && c.node == self.node && c.round == round => return Ok(()),
                     Some(c) if c.node != self.node || c.round != round || c.done => return Err(Refused::Lost),
                     None => return Err(Refused::Lost),
                     Some(_) => {}
                 }
-                if later(&error) {
-                    return Err(Refused::Later(error.to_string()));
-                }
-                for change in state {
-                    let (value, version) =
-                        self.state(service, &change.key).map_err(|e| Refused::Later(e.to_string()))?;
-                    if version != change.version {
-                        return Err(Refused::Moved { key: change.key.clone(), value, version });
-                    }
-                }
-                for change in timers {
-                    if let Some(generation) = change.generation {
-                        let row = self.timer_row(service, &change.id).map_err(|e| Refused::Later(e.to_string()))?;
-                        if row.is_none_or(|(_, _, g, _)| g != generation) {
-                            return Err(Refused::TimerGone(change.id.clone()));
-                        }
-                    }
-                }
-                Err(Refused::Full)
+                Err(self.why_refused(service, &error, state, timers)?)
             }
         }
+    }
+
+    /// Local first (spec 4.5): a message this node's instance answered at once, before any claim, claimed and done in
+    /// one write with the job's changes, only if nobody claimed it meanwhile. Only its origin's: the node it came in at.
+    pub async fn done_local(
+        &self,
+        service: &str,
+        id: &str,
+        inbox: u64,
+        state: &[StateChange],
+        timers: &[TimerChange],
+    ) -> Result<(), Refused> {
+        let (origin, at) = inbox_origin(inbox);
+        if origin != self.node {
+            return Err(Refused::Bad("only the node a message came in at answers it first".into()));
+        }
+        // Written late (a start long after a crash): its claim may be swept, its changes old. Never claimed then.
+        if now_ms() > at + MESSAGE_AGE_MS {
+            return Err(Refused::Lost);
+        }
+        if state.len() + timers.len() > DONE_ROWS_MAX {
+            return Err(Refused::Bad(format!("at most {DONE_ROWS_MAX} rows in one write")));
+        }
+        let mut batch = vec![guard(
+            "SELECT NOT EXISTS(SELECT 1 FROM service_claim WHERE service=?1 AND id=?2)",
+            params![service, id],
+        )?];
+        batch.extend(state_writes(service, state)?);
+        batch.extend(timer_writes(service, &self.node, timers)?);
+        batch.extend(limits_guard(service)?);
+        batch.push(
+            statement(
+                "INSERT INTO service_claim(service, id, node, round, lease, until, done) VALUES(?1, ?2, ?3, 1, 0, ?4, 1)",
+                params![service, id, self.node, (now_ms() + LEASE_MS) as i64],
+            )
+            .map_err(|e| Refused::Bad(e.to_string()))?,
+        );
+        batch.push(statement("DELETE FROM service_guard", params![]).map_err(|e| Refused::Bad(e.to_string()))?);
+        match self.batch(batch).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                // Its reasons read only from a copy as current as the write: else asked again.
+                self.fresh().await.map_err(|e| Refused::Later(e.to_string()))?;
+                match self.claim_row(service, id).map_err(|e| Refused::Later(e.to_string()))? {
+                    // Its own write of unknown outcome that ran (or a replay after a restart).
+                    Some(c) if c.done && c.node == self.node => return Ok(()),
+                    // Another claimed it meanwhile: it answers too (a partition longer than `LOCAL_FALLBACK_MS`).
+                    Some(_) => return Err(Refused::Lost),
+                    None => {}
+                }
+                Err(self.why_refused(service, &error, state, timers)?)
+            }
+        }
+    }
+
+    /// Why a done write that was this round's failed: no leader, a state row moved, a timer occurrence gone, a limit.
+    fn why_refused(
+        &self,
+        service: &str,
+        error: &rusqlite::Error,
+        state: &[StateChange],
+        timers: &[TimerChange],
+    ) -> Result<Refused, Refused> {
+        if later(error) {
+            return Ok(Refused::Later(error.to_string()));
+        }
+        for change in state {
+            let (value, version) = self.state(service, &change.key).map_err(|e| Refused::Later(e.to_string()))?;
+            if version != change.version {
+                return Ok(Refused::Moved { key: change.key.clone(), value, version });
+            }
+        }
+        for change in timers {
+            if let Some(generation) = change.generation {
+                let row = self.timer_row(service, &change.id).map_err(|e| Refused::Later(e.to_string()))?;
+                if row.is_none_or(|(_, _, g, _)| g != generation) {
+                    return Ok(Refused::TimerGone(change.id.clone()));
+                }
+            }
+        }
+        Ok(Refused::Full)
     }
 
     // -- state --
@@ -2671,6 +2774,7 @@ async fn post_claim(State(i): Inst, Json(body): Json<ClaimBody>) -> Response {
     match i.tables.claim(&i.name, &body.id, &body.trigger, now_ms()).await {
         Ok(Claimed::Held { round, until }) => Json(json!({"round": round, "until": until})).into_response(),
         Ok(Claimed::Done { round }) => Json(json!({"round": round, "done": true})).into_response(),
+        Ok(Claimed::Local { by }) => Json(json!({"local": true, "by": by})).into_response(),
         Ok(Claimed::Wait(ms)) => (StatusCode::ACCEPTED, Json(json!({"retry_ms": ms}))).into_response(),
         Ok(Claimed::Taken) => (StatusCode::CONFLICT, Json(json!({"done": true}))).into_response(),
         Ok(Claimed::Expired) => (StatusCode::GONE, Json(json!({"expired": true}))).into_response(),
@@ -2703,7 +2807,14 @@ async fn post_renew(State(i): Inst, Json(body): Json<RoundBody>) -> Response {
 #[derive(Deserialize)]
 struct DoneBody {
     id: String,
+    /// 0 with `local`.
+    #[serde(default)]
     round: i64,
+    /// Local first: the claim and its done in one write, after the answer; the message's inbox id.
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    inbox: Option<u64>,
     #[serde(default)]
     state: Vec<StateChange>,
     #[serde(default)]
@@ -2714,7 +2825,12 @@ async fn post_done(State(i): Inst, Json(body): Json<DoneBody>) -> Response {
     if !claim_id_ok(&body.id) {
         return bad("id: 32 hex digits");
     }
-    match i.tables.done(&i.name, &body.id, body.round, &body.state, &body.timers).await {
+    let done = match (body.local, body.inbox) {
+        (true, Some(inbox)) => i.tables.done_local(&i.name, &body.id, inbox, &body.state, &body.timers).await,
+        (true, None) => return bad("local: its inbox id"),
+        (false, _) => i.tables.done(&i.name, &body.id, body.round, &body.state, &body.timers).await,
+    };
+    match done {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(refusal) => refused(refusal),
     }
@@ -3106,6 +3222,76 @@ mod tests {
         assert!(program_ok("yo/ping/run") && !program_ok("/bin/sh") && !program_ok("../x") && !program_ok("a/../b"));
         assert!(secret_name_ok("OPENAI_API_KEY") && !secret_name_ok("OY_SVC_NAME") && !secret_name_ok("lower"));
         assert!(claim_id_ok(&"0a".repeat(16)) && !claim_id_ok(&"0A".repeat(16)) && !claim_id_ok("00"));
+    }
+
+    /// An inbox id as `node` (its tag) gives one at `ms` (`db::inbox`).
+    fn inbox_at(tag: u64, ms: u64) -> u64 {
+        const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
+        (((ms * 20 - EPOCH_50US) << 4) << 10) | tag
+    }
+
+    /// Local first (spec 4.5): a message that came in at this node may be answered at once, its claim written with its
+    /// done after, in one write; another node waits for that done 15 s, not 3; one write of the origin's alone, never
+    /// over another's claim. Too late for it, or a node of a release before in the mesh: claimed as before.
+    #[test]
+    fn a_message_is_answered_first_where_it_came_in_and_claimed_with_its_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::db::Db::test_mesh(dir.path()));
+        let here = Tables { store: Arc::new(StoreRef::Db(db.clone())), node: "hub-0".into() };
+        let there = Tables { store: Arc::new(StoreRef::Db(db.clone())), node: "hub-1".into() };
+        let store = db.murm.as_ref().unwrap();
+        db.note_features().unwrap();
+        store.wait(here.seen("bot")).unwrap();
+        let now = now_ms();
+        let (id, inbox) = ("ab".repeat(16), inbox_at(0, now));
+        let first = Trigger { inbox: Some(inbox), timer: None, local: true };
+        let plain = Trigger { inbox: Some(inbox), timer: None, local: false };
+
+        assert_eq!(store.wait(here.claim("bot", &id, &first, now)), Ok(Claimed::Local { by: now + LOCAL_MS }));
+        assert_eq!(here.claim_row("bot", &id).unwrap(), None, "nothing written before the answer");
+        // Another node: not after 3 s, only once the origin's done could be there.
+        assert!(matches!(store.wait(there.claim("bot", &id, &plain, now + 4_000)), Ok(Claimed::Wait(_))));
+        assert!(matches!(store.wait(there.claim("bot", &id, &first, now + 14_000)), Ok(Claimed::Wait(_))));
+        // Only the origin writes a local done.
+        assert!(matches!(store.wait(there.done_local("bot", &id, inbox, &[], &[])), Err(Refused::Bad(_))));
+        let kept = StateChange { key: "kept:x".into(), value: Some("[1]".into()), version: 0 };
+        assert_eq!(store.wait(here.done_local("bot", &id, inbox, std::slice::from_ref(&kept), &[])), Ok(()));
+        let row = here.claim_row("bot", &id).unwrap().expect("its claim");
+        assert_eq!((row.node.as_str(), row.round, row.done), ("hub-0", 1, true));
+        assert_eq!(here.state("bot", "kept:x").unwrap(), (Some("[1]".into()), 1), "its changes with it");
+        assert_eq!(store.wait(there.claim("bot", &id, &plain, now + 20_000)), Ok(Claimed::Taken));
+        assert_eq!(store.wait(here.claim("bot", &id, &first, now + 1_000)), Ok(Claimed::Done { round: 1 }));
+        // Written again (a start after a crash): done already, nothing changes.
+        assert_eq!(store.wait(here.done_local("bot", &id, inbox, &[], &[])), Ok(()));
+
+        // Another node claimed it meanwhile (a partition longer than 15 s): the origin's done is refused.
+        let (late, inbox2) = ("cd".repeat(16), inbox_at(0, now));
+        let plain2 = Trigger { inbox: Some(inbox2), timer: None, local: false };
+        assert!(matches!(
+            store.wait(there.claim("bot", &late, &plain2, now + 15_001)),
+            Ok(Claimed::Held { round: 1, .. })
+        ));
+        assert_eq!(store.wait(here.done_local("bot", &late, inbox2, &[], &[])), Err(Refused::Lost));
+
+        // Past its time to answer first: claimed at once, as before.
+        let (old, inbox3) = ("ef".repeat(16), inbox_at(0, now - LOCAL_MS - 1));
+        let first3 = Trigger { inbox: Some(inbox3), timer: None, local: true };
+        assert!(matches!(store.wait(here.claim("bot", &old, &first3, now)), Ok(Claimed::Held { round: 1, .. })));
+
+        // A member of a release before (level 1): nobody answers first, and the others wait 3 s as it does.
+        let member = store.handle.members().into_iter().find(|m| m.name == "hub-0").unwrap().id.to_string();
+        let before = statement(
+            "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES ('hub-0', ?1, 1, ?2)",
+            params![member, now as i64],
+        )
+        .unwrap();
+        store.wait(store.batch(vec![before])).unwrap();
+        let (mixed, inbox4) = ("0a".repeat(16), inbox_at(0, now));
+        let plain4 = Trigger { inbox: Some(inbox4), timer: None, local: false };
+        assert!(matches!(store.wait(there.claim("bot", &mixed, &plain4, now + 3_001)), Ok(Claimed::Held { .. })));
+        let (mixed, inbox5) = ("0b".repeat(16), inbox_at(0, now));
+        let first5 = Trigger { inbox: Some(inbox5), timer: None, local: true };
+        assert!(matches!(store.wait(here.claim("bot", &mixed, &first5, now)), Ok(Claimed::Held { round: 1, .. })));
     }
 
     /// A removed state row keeps its key and version for a day, then goes through the leader; the service's floor keeps

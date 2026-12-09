@@ -184,6 +184,11 @@ pub fn host(args: &[&str]) -> ! {
             }
         }
     }
+    // Yos a run before answered at once and did not mark done (Oy spec 4.5, local first): done now, before any Yo
+    // comes again, so none is answered twice.
+    if let Some(socket) = mesh::socket() {
+        executor.done_left(&socket);
+    }
     let listener = yo::Listener::start(&yo, &state, drain).unwrap_or_else(|_| fail(1, "yo did not start"));
     let (jobs, queue) = sync_channel::<Job>(WAITING);
     let queue = Arc::new(Mutex::new(queue));
@@ -421,6 +426,9 @@ fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBo
         }
         if let Some(tally) = executor.tally() {
             eprintln!("{tally}");
+        }
+        if let Some(times) = executor.times() {
+            eprintln!("{times}");
         }
         for _ in 0..12 {
             executor.script.warm();

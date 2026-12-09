@@ -36,6 +36,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const HOUR_MS: u64 = 3600 * 1000;
+/// The `node_feature` level of a release whose services answer a message that came in at its node first, and claim it
+/// after (spec 4.5, local first): only while every member says it does a node answer so (`services::Tables::claim`).
+pub const LOCAL_LEVEL: i64 = 2;
 
 /// A time as the hub keeps when a device or an install was last heard from (spec 1): the start of its hour (UTC),
 /// fine enough for the hourly levels' 24- and 48-hour windows (`phones-24h`, `build:`), no finer.
@@ -3287,40 +3290,58 @@ impl Db {
         self.note_features()
     }
 
-    /// This release's fetches ask every other node (`node_feature`): written at the start and every hour, by this
-    /// member. Once every member's row is its own and recent, envelopes go without a home copy.
+    /// What this release does that the others may count on (`node_feature`): written at the start and every hour, by
+    /// this member. Its level (the `fetch_all` column, a release before writes 1): 1, its fetches ask every other node,
+    /// so once every member's row is its own and recent, envelopes go without a home copy; 2, also its services answer a
+    /// message that came in here first and claim it after (`LOCAL_LEVEL`, spec 4.5 "local first"). A node started
+    /// again on a release before writes 1 over it at its start.
     pub fn note_features(&self) -> rusqlite::Result<()> {
         let Some(m) = &self.murm else { return Ok(()) };
         // YO_TEST_OLD_FETCH=1 (tests only, never on a hub): as a node of a release before, it does not say so.
         if std::env::var("YO_TEST_OLD_FETCH").is_ok_and(|v| v == "1") {
             return Ok(());
         }
+        // YO_TEST_OLD_SERVICES=1 (tests only): as a node of the release before local first (0.6.x).
+        let level = if std::env::var("YO_TEST_OLD_SERVICES").is_ok_and(|v| v == "1") { 1 } else { LOCAL_LEVEL };
         let member = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
         let Some(member) = member else { return Ok(()) };
         let feature = statement(
-            "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES (?1, ?2, 1, ?3)",
-            params![m.node_id(), member, crate::now_ms() as i64],
+            "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES (?1, ?2, ?3, ?4)",
+            params![m.node_id(), member, level, crate::now_ms() as i64],
         )?;
         m.wait(m.execute(feature))?;
         Ok(())
     }
 
-    /// Whether every member's fetches ask every other node (`node_feature`): a row of this member (not of one that
-    /// had its name before) at most 3 hours old (a node started again on a release before stops counting by then).
+    /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).
     /// Then no envelope needs a copy at the device's home; while one of a release before is in the mesh (a rolling
     /// update), it does.
     fn all_fetch_all(&self, conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        self.all_at_level(conn, 1)
+    }
+
+    /// Whether every member (retired ones not) says this level (`node_feature`): a row of this member (not of one
+    /// that had its name before) at most 3 hours old (a node started again on a release before stops counting by
+    /// then, or at once as it writes its own level). Without Murmur: yes.
+    pub(crate) fn all_at_level(&self, conn: &rusqlite::Connection, level: i64) -> rusqlite::Result<bool> {
         let Some(m) = &self.murm else { return Ok(true) };
         let since = crate::now_ms().saturating_sub(3 * 3_600_000) as i64;
         let mut stmt = conn.prepare_cached(
-            "SELECT 1 FROM node_feature WHERE node = ?1 AND member = ?2 AND fetch_all = 1 AND at >= ?3",
+            "SELECT 1 FROM node_feature WHERE node = ?1 AND member = ?2 AND fetch_all >= ?3 AND at >= ?4",
         )?;
         for member in m.handle.members().into_iter().filter(|x| !x.retired) {
-            if !stmt.exists(params![member.name, member.id.to_string(), since])? {
+            if !stmt.exists(params![member.name, member.id.to_string(), level, since])? {
                 return Ok(false);
             }
         }
         Ok(true)
+    }
+
+    /// Whether `node` says this level (`node_feature`, its row at most 3 hours old).
+    pub(crate) fn node_at_level(&self, conn: &rusqlite::Connection, node: &str, level: i64) -> rusqlite::Result<bool> {
+        let since = crate::now_ms().saturating_sub(3 * 3_600_000) as i64;
+        conn.prepare_cached("SELECT 1 FROM node_feature WHERE node = ?1 AND fetch_all >= ?2 AND at >= ?3")?
+            .exists(params![node, level, since])
     }
 
     /// Whether another node of the mesh serves an app this one does not know (its configuration newer).
