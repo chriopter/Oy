@@ -58,8 +58,6 @@ const PAGES_BODY: usize = oyip::net::limits::MAX_BODY - 4 * 1024;
 /// read again).
 #[derive(Default)]
 pub(crate) struct Cache {
-    /// The users on each page (with a friend entry or a profile key), made at the first page written.
-    pages: Option<BTreeMap<u16, BTreeSet<String>>>,
     /// The users whose friend entry, and whose profile key, the hub's record holds: as last read or written there.
     record: Option<(BTreeSet<String>, BTreeSet<String>)>,
     /// The hub takes no pages (one of before them, a rolling update): they wait.
@@ -148,9 +146,6 @@ impl<C: AppContent> Client<C> {
         let page = self.page_of(user);
         self.state.storage_pages_due.insert(page);
         self.state.storage_touched.insert(user.to_owned());
-        if let Some(index) = &mut self.storage_cache.pages {
-            index.entry(page).or_default().insert(user.to_owned());
-        }
     }
 
     /// The storage goes up anew under another key: the record and every page the hub has.
@@ -168,24 +163,15 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The users on a page as this device has them.
-    fn page_users(&mut self, page: u16) -> Vec<String> {
-        if self.storage_cache.pages.is_none() {
-            let key = storage::page_key(&self.state.account_secret);
-            let mut index: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
-            let storage = &self.state.storage;
-            for user in storage.friends.keys().chain(storage.keys.keys()) {
-                index.entry(storage::page_of(&key, user)).or_default().insert(user.clone());
-            }
-            self.storage_cache.pages = Some(index);
-        }
-        let storage = &self.state.storage;
-        let users = self.storage_cache.pages.as_ref().and_then(|index| index.get(&page));
-        users
-            .into_iter()
-            .flatten()
-            .filter(|user| storage.friends.contains_key(*user) || storage.keys.contains_key(*user))
-            .cloned()
-            .collect()
+    fn page_users(&self, page: u16) -> Vec<String> {
+        let key = storage::page_key(&self.state.account_secret);
+        self.state.lists.page_users(page, &|user| storage::page_of(&key, user))
+    }
+
+    /// Every user with a friend entry or a profile key, a page at a time (read on demand: each read once).
+    fn list_users(&self) -> Vec<String> {
+        let key = storage::page_key(&self.state.account_secret);
+        self.state.lists.users(&|user| storage::page_of(&key, user))
     }
 
     /// The friends and profile keys of a version from the hub (the record, or a page) merged into this device's, entry
@@ -202,7 +188,6 @@ impl<C: AppContent> Client<C> {
         let page_key = storage::page_key(&self.state.account_secret);
         let mut record_behind = false;
         let mut due = Vec::new();
-        let mut new = Vec::new();
         let mut note = |user: &str, moved: bool, behind: bool| {
             let page = storage::page_of(&page_key, user);
             match from {
@@ -228,56 +213,58 @@ impl<C: AppContent> Client<C> {
                 changed.insert(user.to_owned());
             }
         };
-        let storage = &mut *self.state.storage;
-        // An entry new here is a change, also an empty one (a friend added with no name and no colour).
+        let lists = &mut self.state.lists;
+        // An entry new here is a change, also an empty one (a friend added with no name and no colour). One that
+        // brings nothing new is not changed here, so its page is not written again.
         for (user, theirs) in friends {
-            let added = !storage.friends.contains_key(user);
-            let mine = storage.friends.entry(user.clone()).or_default();
-            let before = mine.clone();
-            mine.merge(theirs);
-            note(user, added || *mine != before, mine != theirs);
-            if added {
-                new.push(user.clone());
+            let mine = lists.friend(user);
+            let mut merged = mine.clone().unwrap_or_default();
+            merged.merge(theirs);
+            let moved = mine.as_ref() != Some(&merged);
+            if moved {
+                *lists.friend_mut(user, storage::page_of(&page_key, user)) = merged.clone();
             }
+            note(user, moved, merged != *theirs);
         }
         for (user, theirs) in keys {
-            let added = !storage.keys.contains_key(user);
-            let mine = storage.keys.entry(user.clone()).or_default();
-            let before = mine.clone();
-            mine.merge(theirs);
-            note(user, added || *mine != before, mine != theirs);
-            if added {
-                new.push(user.clone());
+            let mine = lists.key(user);
+            let mut merged = mine.clone().unwrap_or_default();
+            merged.merge(theirs);
+            let moved = mine.as_ref() != Some(&merged);
+            if moved {
+                *lists.key_mut(user, storage::page_of(&page_key, user)) = merged.clone();
             }
+            note(user, moved, merged != *theirs);
         }
         self.state.storage_pages_due.extend(due);
-        if let Some(index) = &mut self.storage_cache.pages {
-            for user in new {
-                index.entry(storage::page_of(&page_key, &user)).or_default().insert(user);
-            }
-        }
         record_behind
     }
 
     /// The friends kept in the storage (not those taken off the list), by user id.
+    /// Read on demand, a page at a time: every friend read once.
     pub fn friends(&self) -> Vec<FriendInfo> {
-        self.state
-            .storage
-            .friends
-            .iter()
-            .filter(|(_, f)| !f.removed.value)
-            .map(|(user, f)| FriendInfo {
-                user: user.clone(),
-                name: f.name.value.clone(),
-                color: f.color.value,
-                blocked: f.blocked.value,
-            })
-            .collect()
+        let key = storage::page_key(&self.state.account_secret);
+        let mut friends = Vec::new();
+        self.state.lists.each(&|user| storage::page_of(&key, user), |user, entry| {
+            if let Some(f) = entry.friend.as_ref().filter(|f| !f.removed.value) {
+                let (name, color, blocked) = (f.name.value.clone(), f.color.value, f.blocked.value);
+                friends.push(FriendInfo { user: user.to_owned(), name, color, blocked });
+            }
+            true
+        });
+        friends.sort_by(|a, b| a.user.cmp(&b.user));
+        friends
     }
 
-    /// How many friends the account has (not removed), without listing them.
+    /// How many friends the account has (not removed), without listing them (read on demand: a page at a time).
     pub fn friend_count(&self) -> usize {
-        self.state.storage.friends.values().filter(|f| !f.removed.value).count()
+        let key = storage::page_key(&self.state.account_secret);
+        let mut n = 0;
+        self.state.lists.each(&|user| storage::page_of(&key, user), |_, entry| {
+            n += usize::from(entry.friend.as_ref().is_some_and(|f| !f.removed.value));
+            true
+        });
+        n
     }
 
     /// Adds a friend, or changes its name or colour; written to the hub with the next `sync` or `maintenance`.
@@ -289,14 +276,15 @@ impl<C: AppContent> Client<C> {
         self.promote_contact(user);
         let now = crate::wall_ms();
         // Added (again): a contact as a yes makes one (spec 3.3), told this account's key.
-        let adding = self.state.storage.friends.get(user).is_none_or(|f| f.removed.value);
+        let adding = self.state.lists.friend(user).is_none_or(|f| f.removed.value);
         if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| adding && !c.accepted && !c.probe_service) {
             contact.accepted = true;
             contact.chat = true;
             contact.key_due = !contact.blocked && !contact.gone;
         }
-        let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
-        let new = *friend == Friend::default();
+        let page = self.page_of(user);
+        let new = !self.state.lists.has_friend(user);
+        let friend = self.state.lists.friend_mut(user, page);
         let before = friend.clone();
         if friend.name.value != name {
             friend.name.set(name, now);
@@ -320,11 +308,13 @@ impl<C: AppContent> Client<C> {
         if user == self.state.user_id || self.probe_service(user) || self.state.stateless {
             return;
         }
-        let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
-        if friend.removed.value || friend.removed.unset() {
-            friend.removed.set(false, crate::wall_ms().max(friend.removed.at + 1));
-            self.storage_touch(user);
+        let page = self.page_of(user);
+        if self.state.lists.friend(user).is_some_and(|f| !f.removed.value && !f.removed.unset()) {
+            return;
         }
+        let friend = self.state.lists.friend_mut(user, page);
+        friend.removed.set(false, crate::wall_ms().max(friend.removed.at + 1));
+        self.storage_touch(user);
     }
 
     /// Takes a friend off the list (a block stays as it is). No contact from then on, as after a no and as a phone
@@ -338,7 +328,7 @@ impl<C: AppContent> Client<C> {
             contact.key_due = false;
             contact.receipt_due = false;
         }
-        if let Some(friend) = self.state.storage.friends.get_mut(user) {
+        if let Some(friend) = self.state.lists.existing_friend_mut(user) {
             friend.removed.set(true, now);
             self.storage_touch(user);
         }
@@ -389,9 +379,10 @@ impl<C: AppContent> Client<C> {
         // Blocking someone never on the list (a stranger's request) keeps only the block: the entry is marked
         // removed, so no device takes them for a friend, now or after the unblock (spec 3.3, 4.3).
         // Stateless, everyone it answered is accepted and none on the list: each a stranger here, blocked or unblocked.
-        let stranger = !self.state.storage.friends.contains_key(user)
+        let stranger = !self.state.lists.has_friend(user)
             && (self.state.stateless || blocked && self.state.contacts.get(user).is_none_or(|c| !c.accepted));
-        let friend = self.state.storage.friends.entry(user.to_owned()).or_default();
+        let page = self.page_of(user);
+        let friend = self.state.lists.friend_mut(user, page);
         let mut touched = false;
         if stranger {
             friend.removed.set(true, crate::wall_ms());
@@ -434,23 +425,29 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let now = crate::wall_ms();
-        let storage = &mut self.state.storage;
-        // The users that go, or whose entry changes: their pages go up without them (and the record).
-        let mut gone: Vec<String> =
-            storage.friends.iter().filter(|(_, f)| f.blocked.at == 0).map(|(u, _)| u.clone()).collect();
-        gone.extend(storage.keys.keys().cloned());
-        storage.friends.retain(|_, f| f.blocked.at > 0);
-        storage.keys.clear();
-        let mut touched = Vec::new();
-        for (user, friend) in storage.friends.iter_mut().filter(|(_, f)| !f.removed.value) {
-            friend.removed.set(true, now.max(friend.removed.at + 1));
-            touched.push(user.clone());
-        }
-        if !gone.is_empty() {
+        // Each user (read on demand: a page at a time): a block or unblock stays, removed; the rest goes. Each one
+        // dropped or changed goes up without it (its page, the record).
+        let mut changed: Vec<(String, Option<crate::lists::Entry>)> = Vec::new();
+        let key = storage::page_key(&self.state.account_secret);
+        self.state.lists.each(&|user| storage::page_of(&key, user), |user, entry| {
+            let kept = entry.friend.clone().filter(|f| f.blocked.at > 0).map(|mut friend| {
+                if !friend.removed.value {
+                    friend.removed.set(true, now.max(friend.removed.at + 1));
+                }
+                crate::lists::Entry { friend: Some(friend), key: None }
+            });
+            if kept.as_ref() != Some(entry) {
+                changed.push((user.to_owned(), kept));
+            }
+            true
+        });
+        if changed.iter().any(|(_, kept)| kept.is_none()) {
             self.state.storage_dirty = true;
         }
-        for user in gone.iter().chain(&touched) {
-            self.storage_touch(user);
+        for (user, kept) in changed {
+            let page = self.page_of(&user);
+            self.state.lists.set(&user, page, kept);
+            self.storage_touch(&user);
         }
     }
 
@@ -462,17 +459,18 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let value = key.map(|key| oyip::b64(&key));
-        let field = self.state.storage.keys.entry(user.to_owned()).or_default();
+        let field = self.state.lists.key(user).unwrap_or_default();
         if field.value != value || field.unset() {
             let at = crate::wall_ms().max(field.at + 1);
-            field.set(value, at);
+            let page = self.page_of(user);
+            self.state.lists.key_mut(user, page).set(value, at);
             self.storage_touch(user);
         }
     }
 
     /// A contact's key forgotten (refused by the hub): not taken back from the storage.
     pub(crate) fn forget_key_stored(&mut self, user: &str) {
-        if self.state.storage.keys.get(user).is_some_and(|f| f.value.is_some()) {
+        if self.state.lists.key(user).is_some_and(|f| f.value.is_some()) {
             self.store_key(user, None);
         }
     }
@@ -482,7 +480,7 @@ impl<C: AppContent> Client<C> {
     fn apply_keys(&mut self, users: &BTreeSet<String>) {
         let friends: Vec<String> = users
             .iter()
-            .filter(|user| self.state.storage.friends.get(*user).is_some_and(|f| !f.removed.value))
+            .filter(|user| self.state.lists.friend(user).is_some_and(|f| !f.removed.value))
             .cloned()
             .collect();
         for user in friends {
@@ -514,7 +512,7 @@ impl<C: AppContent> Client<C> {
         let keys: Vec<(String, [u8; 32])> = users
             .iter()
             .filter_map(|user| {
-                let field = self.state.storage.keys.get(user)?;
+                let field = self.state.lists.key(user)?;
                 Some((user.clone(), field.value.as_deref().and_then(decode_key)?))
             })
             .collect();
@@ -597,8 +595,7 @@ impl<C: AppContent> Client<C> {
     /// The storage applied to the contacts, all its users (tests).
     #[cfg(test)]
     fn apply_storage(&mut self) {
-        let storage = &self.state.storage;
-        let users = storage.friends.keys().chain(storage.keys.keys()).cloned().collect();
+        let users = self.list_users().into_iter().collect();
         self.apply_storage_to(&users);
     }
 
@@ -618,7 +615,7 @@ impl<C: AppContent> Client<C> {
             .iter()
             .filter(|user| **user != me)
             .filter_map(|user| {
-                let f = self.state.storage.friends.get(user)?;
+                let f = self.state.lists.friend(user)?;
                 Some((user.clone(), f.blocked.clone(), f.removed.value, !f.removed.unset()))
             })
             .collect();
@@ -809,10 +806,8 @@ impl<C: AppContent> Client<C> {
     /// Every user this device has, onto its page and (if the record has room) into the record: once, after the hub
     /// lost the storage, or for a state of before the pages.
     fn storage_touch_all(&mut self) {
-        let storage = &self.state.storage;
-        let users: BTreeSet<String> = storage.friends.keys().chain(storage.keys.keys()).cloned().collect();
-        for user in &users {
-            self.storage_touch(user);
+        for user in self.list_users() {
+            self.storage_touch(&user);
         }
     }
 
@@ -932,7 +927,7 @@ impl<C: AppContent> Client<C> {
         // Blocks this device had and the storage has not go up with the first write.
         let blocked = self.state.contacts.indexed(&crate::state::Ix::Blocked);
         for user in blocked {
-            if self.state.storage.friends.get(&user).is_none_or(|f| f.blocked.at == 0) {
+            if self.state.lists.friend(&user).is_none_or(|f| f.blocked.at == 0) {
                 self.storage_block(&user, true);
             }
         }
@@ -1011,10 +1006,11 @@ impl<C: AppContent> Client<C> {
         let replaces = self.state.storage_pages.get(&page).copied().unwrap_or(0);
         let mut content = Storage { version: replaces + 1, ..Storage::default() };
         for user in self.page_users(page) {
-            if let Some(friend) = self.state.storage.friends.get(&user) {
+            let Some(entry) = self.state.lists.get(&user) else { continue };
+            if let Some(friend) = &entry.friend {
                 content.friends.insert(user.clone(), friend.clone());
             }
-            if let Some(key) = self.state.storage.keys.get(&user) {
+            if let Some(key) = &entry.key {
                 content.keys.insert(user, key.clone());
             }
         }
@@ -1120,37 +1116,37 @@ impl<C: AppContent> Client<C> {
     /// hub's record holds, and those of users changed here while it has room (`RECORD_ROOM`). A device of before the
     /// pages reads only the record: what it held stays in it. Also whether a user was added.
     fn record_to_write(&self) -> (Storage, bool) {
-        let storage = &self.state.storage;
+        let lists = &self.state.lists;
         let (friends_in, keys_in) = self.storage_cache.record.as_ref().expect("the record's users known");
-        let mut next = without_lists(storage);
+        let mut next = without_lists(&self.state.storage);
         for user in friends_in {
-            if let Some(friend) = storage.friends.get(user) {
-                next.friends.insert(user.clone(), friend.clone());
+            if let Some(friend) = lists.friend(user) {
+                next.friends.insert(user.clone(), friend);
             }
         }
         for user in keys_in {
-            if let Some(key) = storage.keys.get(user) {
-                next.keys.insert(user.clone(), key.clone());
+            if let Some(key) = lists.key(user) {
+                next.keys.insert(user.clone(), key);
             }
         }
         let mut size = serde_json::to_vec(&next).map_or(usize::MAX, |json| json.len());
         let mut added = false;
         // Blocks first: a device of before the pages keeps them all (spec 4.3), so they hold there too.
-        let blocked = |user: &&String| storage.friends.get(*user).is_some_and(|f| f.blocked.value);
+        let blocked = |user: &&String| lists.friend(user).is_some_and(|f| f.blocked.value);
         let touched = &self.state.storage_touched;
         for user in touched.iter().filter(blocked).chain(touched.iter().filter(|u| !blocked(u))) {
-            if let Some(friend) = storage.friends.get(user).filter(|_| !friends_in.contains(user)) {
-                let more = user.len() + 8 + serde_json::to_vec(friend).map_or(usize::MAX, |json| json.len());
+            if let Some(friend) = lists.friend(user).filter(|_| !friends_in.contains(user)) {
+                let more = user.len() + 8 + serde_json::to_vec(&friend).map_or(usize::MAX, |json| json.len());
                 if size.saturating_add(more) <= RECORD_ROOM {
-                    next.friends.insert(user.clone(), friend.clone());
+                    next.friends.insert(user.clone(), friend);
                     size += more;
                     added = true;
                 }
             }
-            if let Some(key) = storage.keys.get(user).filter(|_| !keys_in.contains(user)) {
-                let more = user.len() + 8 + serde_json::to_vec(key).map_or(usize::MAX, |json| json.len());
+            if let Some(key) = lists.key(user).filter(|_| !keys_in.contains(user)) {
+                let more = user.len() + 8 + serde_json::to_vec(&key).map_or(usize::MAX, |json| json.len());
                 if size.saturating_add(more) <= RECORD_ROOM {
-                    next.keys.insert(user.clone(), key.clone());
+                    next.keys.insert(user.clone(), key);
                     size += more;
                     added = true;
                 }
@@ -1390,7 +1386,7 @@ mod owed {
             if stored {
                 c.state.storage.profile_key.set(Some(oyip::b64(&[5; 32])), 1);
             }
-            c.state.storage.friends.insert("ab".repeat(16), Friend::default());
+            c.state.insert_friend_for_tests(&"ab".repeat(16), Friend::default());
             c.apply_storage();
             let due = c.state.contacts.get(&"ab".repeat(16)).is_some_and(|c| c.key_due);
             assert_eq!(due, owed, "own {own:?} taken {taken} stored {stored}");
@@ -1432,8 +1428,8 @@ mod stateless {
             .unwrap();
             c.state.stateless = stateless;
             let (friend, keyed) = ("ab".repeat(16), "cd".repeat(16));
-            c.state.storage.friends.insert(friend.clone(), Friend::default());
-            c.state.storage.keys.entry(keyed.clone()).or_default().set(Some(oyip::b64(&[7; 32])), 1);
+            c.state.insert_friend_for_tests(&friend, Friend::default());
+            c.state.insert_key_for_tests(&keyed, (Some(oyip::b64(&[7; 32])), 1).into());
             c.apply_storage();
             assert_eq!(c.state.contacts.contains_key(&friend), !stateless, "a friend, stateless {stateless}");
             assert_eq!(c.state.contacts.contains_key(&keyed), !stateless, "a key, stateless {stateless}");

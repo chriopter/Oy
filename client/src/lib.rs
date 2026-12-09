@@ -24,6 +24,7 @@ mod hub;
 pub mod identity;
 pub mod keychain;
 pub mod link;
+pub mod lists;
 pub mod media;
 pub mod migrations;
 pub mod name_field;
@@ -1525,6 +1526,7 @@ impl<C: AppContent> Client<C> {
             store.save_records(&self.state, &self.records).map_err(Error::Save)?;
             self.records.saved();
             self.state.contacts.saved();
+            self.state.lists.saved();
             // The trails taken in are saved: they go back to the store.
             for user in std::mem::take(&mut self.trails) {
                 if let Some(contact) = self.state.contacts.unnoted(&user) {
@@ -1616,6 +1618,7 @@ impl<C: AppContent> Client<C> {
             let (asked, lookups) = (std::mem::take(&mut self.state.roster_asked), self.state.recovery_lookups);
             let mut state = state;
             state.contacts = self.state.contacts.rolled_back(std::mem::take(&mut state.contacts));
+            state.lists = self.state.lists.rolled_back(std::mem::take(&mut state.lists));
             self.state = state;
             self.storage_cache = Default::default();
             self.state.roster_asked = asked;
@@ -2102,7 +2105,7 @@ impl<C: AppContent> Client<C> {
     /// A handle the hub says is this user's now: no other contact is known by it any more (it was theirs once).
     fn take_handle(&mut self, user: &str, shown: String) {
         if same_name(&shown, PROBE_HANDLE) {
-            let added = self.state.storage.friends.get(user).is_some_and(|f| !f.removed.value);
+            let added = self.state.lists.friend(user).is_some_and(|f| !f.removed.value);
             if let Some(contact) = self.state.contacts.get_mut(user) {
                 contact.probe_service = true;
                 contact.chat |= added;
@@ -2817,7 +2820,7 @@ impl<C: AppContent> Client<C> {
             (self.state.groups.values()).filter(|g| g.accepted && !g.left).flat_map(|g| &g.members).collect();
         let members: BTreeSet<String> = page.iter().filter(|user| members.contains(user)).cloned().collect();
         for user in &page {
-            let friend = self.state.storage.friends.get(user).is_some_and(|f| !f.removed.value);
+            let friend = self.state.lists.friend(user).is_some_and(|f| !f.removed.value);
             let member = members.contains(user);
             let Some(contact) = self.state.contacts.get_mut(user) else { continue };
             contact.key_given = false;

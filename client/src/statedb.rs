@@ -184,6 +184,8 @@ impl StateDb {
         // Its contacts too: each read when used, and the questions about all of them asked of their index.
         if let Loaded::Newer { state, .. } = &mut loaded {
             state.contacts.set_source(Arc::new(Backed(self.clone())));
+            // The storage's friends and keys likewise, a user or a page at a time.
+            state.lists.set_source(Arc::new(Backed(self.clone())));
         }
         Ok((loaded, Arc::new(Backed(self.clone()))))
     }
@@ -201,14 +203,15 @@ impl StateDb {
                 // Nothing held: each write compares with the database or writes what is noted changed.
                 Some(word) if lazy => {
                     // The contacts' index first, if this database has none yet (once, after an update).
-                    if tables::build_index(&tx, &cipher.key)? {
-                        let (state, records, kinds) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                    // And the index of the storage's pages (`tables::build_pages`).
+                    let built = tables::build_index(&tx, &cipher.key)?;
+                    let (state, records, kinds) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                    if tables::build_pages(&tx, &cipher.key, &state.account_secret)? || built {
                         tx.commit().map_err(cipher::sqlite_error)?;
                         self.forget();
                         *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
                         return Ok(Loaded::Newer { word, state: Box::new(state), records });
                     }
-                    let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
                     self.forget();
                     *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
                     Loaded::Newer { word, state: Box::new(state), records }
@@ -362,6 +365,16 @@ impl crate::signal::Backing for Backed {
 
     fn id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+}
+
+impl crate::lists::ListSource for Backed {
+    fn entry(&self, user: &str) -> std::result::Result<Option<crate::lists::Entry>, String> {
+        self.0.on_cipher(|cipher, conn, _| tables::read_list_entry(conn, &cipher.key, user)).map_err(|e| e.to_string())
+    }
+
+    fn page_users(&self, page: u16) -> std::result::Result<Vec<String>, String> {
+        self.0.on_cipher(|_, conn, _| tables::page_users(conn, page)).map_err(|e| e.to_string())
     }
 }
 
@@ -950,7 +963,7 @@ mod tests {
         for state in [&mut truth, &mut lazy] {
             for i in 0..20u32 {
                 let user = crate::state::hex(&u128::from(i).to_be_bytes());
-                state.storage.friends.insert(user.clone(), Default::default());
+                state.insert_friend_for_tests(&user, Default::default());
                 state.storage.groups.insert(
                     format!("g{i}"),
                     oyip::seal::storage::GroupEntry { key: format!("k{i}"), ..Default::default() },
@@ -1029,10 +1042,11 @@ mod tests {
                             name: (Some(format!("f{round}")), at).into(),
                             ..Default::default()
                         };
-                        state.storage.friends.insert(user.clone(), friend);
-                        state.storage.keys.insert(user.clone(), (Some(format!("k{round}")), at).into());
+                        state.insert_friend_for_tests(&user, friend);
+                        state.insert_key_for_tests(&user, (Some(format!("k{round}")), at).into());
                         if round % 3 == 0 {
-                            state.storage.friends.remove(&user);
+                            let page = state.page_of(&user);
+                            state.lists.entry(&user, page).friend = None;
                             state.storage.icon = (Some(format!("i{round}")), at).into();
                         }
                     }
@@ -1057,6 +1071,7 @@ mod tests {
             if roll(3) == 0 {
                 <DbStore as Store<C>>::save_records(&store, &lazy, &records).unwrap();
                 lazy.contacts.saved();
+                lazy.lists.saved();
                 for user in taken.drain(..) {
                     if let Some(c) = lazy.contacts.unnoted(&user) {
                         (c.sent, c.sent_devices, c.trail_out) = (Default::default(), Default::default(), true);
@@ -1072,6 +1087,12 @@ mod tests {
                 // And read on demand again: the same.
                 let (Loaded::Newer { state: again, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
                 assert_eq!(again.storage, truth.storage, "round {round}: storage read on demand");
+                // The friends and keys: none read at the start, each there when asked (a page at a time).
+                assert_eq!(again.lists.held().count(), 0, "no friend read at the start");
+                assert_eq!(saved.storage_friends(), truth.storage_friends(), "round {round}: friends");
+                assert_eq!(saved.storage_keys(), truth.storage_keys(), "round {round}: keys");
+                assert_eq!(again.storage_friends(), truth.storage_friends(), "round {round}: friends on demand");
+                assert_eq!(again.storage_keys(), truth.storage_keys(), "round {round}: keys on demand");
                 // Read on demand: none held, each there when asked, and counted without reading them.
                 assert_eq!(again.contacts.keys().count(), 0, "no contact read at the start");
                 let mut users = Vec::new();
@@ -1154,9 +1175,9 @@ mod tests {
                 let name = (Some(format!("Person {i}")), 1_700_000_000_000).into();
                 let friend = oyip::seal::storage::Friend { name, ..Default::default() };
                 if with_friends {
-                    state.storage.friends.insert(user.clone(), friend);
+                    state.insert_friend_for_tests(&user, friend);
                     let key = (Some(oyip::b64(&key)), 1_700_000_000_000).into();
-                    state.storage.keys.insert(user.clone(), key);
+                    state.insert_key_for_tests(&user, key);
                 }
             }
             for i in 0..sessions {

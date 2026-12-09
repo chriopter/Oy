@@ -41,8 +41,9 @@ fn block_every_100th(a: Client, transport: Arc<dyn Transport>, zk: &[u8], ghosts
     let now = oy_client::wall_ms();
     let mut blocked = 0;
     for i in (0..ghosts).step_by(100) {
-        if let Some(friend) = saved.state.storage.friends.get_mut(&ghost(i)) {
+        if let Some(mut friend) = saved.state.lists.friend(&ghost(i)) {
             friend.blocked = oyip::seal::storage::Field { value: true, at: now };
+            saved.state.insert_friend_for_tests(&ghost(i), friend);
             blocked += 1;
         }
     }

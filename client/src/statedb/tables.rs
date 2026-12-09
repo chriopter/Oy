@@ -164,6 +164,22 @@ fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
     let Value::Object(mut root) = serde_json::to_value(state).expect("state encodes") else {
         unreachable!("the state serializes as an object")
     };
+    // The storage's lists, held apart in memory (`State::lists`), in its rows as before (a state written whole).
+    if !crate::state::storage_lists_apart() {
+        if let Some(Value::Object(storage)) = root.get_mut("storage") {
+            let (friends, keys) = state.lists.maps();
+            for (name, entries) in [("friends", serde_json::to_value(friends)), ("k", serde_json::to_value(keys))] {
+                let Value::Object(entries) = entries.expect("lists encode") else { continue };
+                if entries.is_empty() {
+                    continue;
+                }
+                let into = storage.entry(name).or_insert_with(|| Value::Object(Default::default()));
+                if let Value::Object(into) = into {
+                    into.extend(entries);
+                }
+            }
+        }
+    }
     split(&mut rows, "", "", &mut root, STATE);
     put(&mut rows, ROOT, "", "", json(&Value::Object(root)));
     rows
@@ -635,19 +651,116 @@ pub(super) fn write_lazy<C: AppContent>(
     Ok(())
 }
 
-/// The storage's friends, profile keys and groups against the database's rows, side by side (both in key order),
-/// one entry at a time: those that differ from the rows `split` would write are written, the rows of those gone go.
+/// The storage's lists: the groups against the database's rows (a few), the friends and profile keys of the users
+/// noted changed only (`Lists::changed`; all held, and the rows of every user not held, when any may have), each
+/// user's rows as `split` writes them and its row in the index of pages (`PAGES`).
 fn write_storage_lists<C: AppContent>(
     db: &Connection,
     key: &[u8; 32],
     writer: &mut Writer<'_>,
     state: &State<C>,
 ) -> crate::Result<()> {
-    let storage = &state.storage;
     let encode = |value: &dyn erased::Encode| json(&value.value());
-    write_list(db, key, writer, FRIENDS, storage.friends.iter().map(|(k, v)| (k, encode(v))))?;
-    write_list(db, key, writer, KEYS, storage.keys.iter().map(|(k, v)| (k, encode(v))))?;
-    write_list(db, key, writer, GROUPS, storage.groups.iter().map(|(k, v)| (k, encode(v))))
+    write_list(db, key, writer, GROUPS, state.storage.groups.iter().map(|(k, v)| (k, encode(v))))?;
+    let lists = &state.lists;
+    if lists.unreadable() {
+        return Err(Error::Save("a storage entry could not be read".into()));
+    }
+    let users: Vec<String> = match lists.changed() {
+        Some(changed) => changed.iter().cloned().collect(),
+        None => {
+            let mut stmt =
+                db.prepare_cached("SELECT entry FROM rows WHERE kind IN (?1, ?2) AND owner = ''").map_err(sql)?;
+            let found = stmt.query_map(params![FRIENDS, KEYS], |row| row.get::<_, String>(0)).map_err(sql)?;
+            let mut users: BTreeSet<String> = found.collect::<rusqlite::Result<_>>().map_err(sql)?;
+            users.extend(lists.held().map(|(user, _)| user.clone()));
+            users.into_iter().collect()
+        }
+    };
+    let page_key = oyip::seal::storage::page_key(&state.account_secret);
+    let mut drop_page = db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND entry = ?2").map_err(sql)?;
+    for user in &users {
+        let entry = lists.held_entry(user);
+        let friend = entry.and_then(|e| e.friend.as_ref());
+        let field = entry.and_then(|e| e.key.as_ref());
+        for (kind, value) in [(FRIENDS, friend.map(|f| encode(f))), (KEYS, field.map(|f| encode(f)))] {
+            let row = (kind.to_owned(), String::new(), user.clone());
+            match value {
+                Some(value) => writer.put_lazy_row(&row, value)?,
+                None => writer.remove(&mut Rows::new(), &row)?,
+            }
+        }
+        drop_page.execute(params![PAGES, user]).map_err(sql)?;
+        if friend.is_some() || field.is_some() {
+            let page = oyip::seal::storage::page_of(&page_key, user);
+            writer.put_lazy_row(&(PAGES.to_owned(), page_name(page), user.clone()), Vec::new())?;
+        }
+    }
+    Ok(())
+}
+
+/// The index of pages (spec 4.3) for a state read on demand: a row per user (owner: its page, `page_name`), and
+/// `PAGES_BUILT` once made. A build that writes the state whole drops them (rows it does not know); the next read on
+/// demand makes them again (`build_pages`).
+const PAGES: &str = "storage.pi";
+const PAGES_BUILT: (&str, &str, &str) = ("storage.pi.v", "", "1");
+
+fn page_name(page: u16) -> String {
+    format!("{page:03}")
+}
+
+/// The index of pages made, if the database has none: each user's rows' keys read (not opened), once.
+pub(super) fn build_pages(db: &Connection, key: &[u8; 32], account_secret: &[u8; 32]) -> crate::Result<bool> {
+    let mut stmt =
+        db.prepare_cached("SELECT 1 FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?;
+    if stmt.exists(params![PAGES_BUILT.0, PAGES_BUILT.1, PAGES_BUILT.2]).map_err(sql)? {
+        return Ok(false);
+    }
+    db.execute("DELETE FROM rows WHERE kind = ?1", params![PAGES]).map_err(sql)?;
+    let page_key = oyip::seal::storage::page_key(account_secret);
+    let mut writer = writer(db, key)?;
+    // A batch of users at a time (a user with both a friend entry and a key is put twice, the same row).
+    for kind in [FRIENDS, KEYS] {
+        let mut after = String::new();
+        loop {
+            let users: Vec<String> = {
+                let mut stmt = db
+                    .prepare_cached(
+                        "SELECT entry FROM rows WHERE kind = ?1 AND owner = '' AND entry > ?2 ORDER BY entry LIMIT 512",
+                    )
+                    .map_err(sql)?;
+                let found = stmt.query_map(params![kind, after], |row| row.get::<_, String>(0)).map_err(sql)?;
+                found.collect::<rusqlite::Result<_>>().map_err(sql)?
+            };
+            let Some(last) = users.last().cloned() else { break };
+            for user in users {
+                let page = oyip::seal::storage::page_of(&page_key, &user);
+                writer.put_lazy_row(&(PAGES.to_owned(), page_name(page), user), Vec::new())?;
+            }
+            after = last;
+        }
+    }
+    writer.put_lazy_row(&(PAGES_BUILT.0.into(), PAGES_BUILT.1.into(), PAGES_BUILT.2.into()), Vec::new())?;
+    Ok(true)
+}
+
+/// A user's friend entry and profile key as the database has them.
+pub(super) fn read_list_entry(
+    db: &Connection,
+    key: &[u8; 32],
+    user: &str,
+) -> crate::Result<Option<crate::lists::Entry>> {
+    let friend = read_value(db, key, &(FRIENDS.to_owned(), String::new(), user.to_owned()))?;
+    let field = read_value(db, key, &(KEYS.to_owned(), String::new(), user.to_owned()))?;
+    let entry = crate::lists::Entry { friend, key: field };
+    Ok((!entry.is_empty()).then_some(entry))
+}
+
+/// The users the index of pages has on a page.
+pub(super) fn page_users(db: &Connection, page: u16) -> crate::Result<Vec<String>> {
+    let mut stmt = db.prepare_cached("SELECT entry FROM rows WHERE kind = ?1 AND owner = ?2").map_err(sql)?;
+    let found = stmt.query_map(params![PAGES, page_name(page)], |row| row.get::<_, String>(0)).map_err(sql)?;
+    found.collect::<rusqlite::Result<_>>().map_err(sql)
 }
 
 /// One list (`kind`, owner none) as `now` has it, in key order (SQLite's text order is the bytes', as `String`'s):
@@ -706,18 +819,10 @@ mod erased {
     }
 }
 
-/// The storage's lists taken in one entry at a time (`read_into`).
-fn read_storage_lists<C: AppContent>(db: &Connection, key: &[u8; 32], state: &mut State<C>) -> crate::Result<()> {
+/// The storage's groups taken in one entry at a time (`read_into`).
+fn read_storage_groups<C: AppContent>(db: &Connection, key: &[u8; 32], state: &mut State<C>) -> crate::Result<()> {
     let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ''";
     let storage = &mut *state.storage;
-    each_row(db, key, query, [FRIENDS], |row, value| {
-        storage.friends.insert(row.2, parse(&zeroize::Zeroizing::new(value))?);
-        Ok(())
-    })?;
-    each_row(db, key, query, [KEYS], |row, value| {
-        storage.keys.insert(row.2, parse(&zeroize::Zeroizing::new(value))?);
-        Ok(())
-    })?;
     each_row(db, key, query, [GROUPS], |row, value| {
         storage.groups.insert(row.2, parse(&zeroize::Zeroizing::new(value))?);
         Ok(())
@@ -731,7 +836,8 @@ const REST: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'si
 /// `REST` without the storage's lists (`read_storage_lists`).
 const REST_LIGHT: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
                           AND NOT (kind >= 'contacts.' AND kind < 'contacts/') \
-                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g', 'ix', 'ix.u', 'ix.v')";
+                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g', 'storage.pi', 'storage.pi.v', \
+                          'ix', 'ix.u', 'ix.v')";
 
 /// A row opened and parsed, if there is one.
 fn read_value<T: serde::de::DeserializeOwned>(db: &Connection, key: &[u8; 32], row: &Key) -> crate::Result<Option<T>> {
@@ -806,7 +912,13 @@ fn read_into<C: AppContent>(
     })()?;
     records.insert("seen".into(), under(&rest.0, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
     if lazy {
-        read_storage_lists(db, key, &mut state)?;
+        // The groups; the friends and keys stay in the database, each read when used (`StateDb::load_backed`).
+        read_storage_groups(db, key, &mut state)?;
+    } else {
+        // Read whole: every friend and key held, apart from the rest of the storage (`State::lists`).
+        let storage = &mut *state.storage;
+        let (friends, keys) = (std::mem::take(&mut storage.friends), std::mem::take(&mut storage.keys));
+        state.lists.take_maps(friends, keys);
     }
     let mut held_rows = if lazy { Rows::new() } else { held(std::mem::take(&mut rest.0)) };
     drop(rest);

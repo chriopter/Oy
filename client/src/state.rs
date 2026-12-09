@@ -686,6 +686,11 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
     }
 }
 
+/// Whether the storage's lists are written apart now (`without_contacts_and_storage_lists`).
+pub(crate) fn storage_lists_apart() -> bool {
+    STORAGE_LISTS_APART.get()
+}
+
 /// The contacts, or none while `without_contacts` runs on this thread.
 fn contacts_unless_apart<S: serde::Serializer>(contacts: &Contacts, s: S) -> std::result::Result<S::Ok, S::Error> {
     if CONTACTS_APART.get() {
@@ -1035,9 +1040,14 @@ pub struct State<C> {
     pub prekeys: Prekeys,
     /// The time of the last signed request: the next is later, whichever process signs it (spec 4.1).
     pub signed_until: u64,
-    /// The account's storage (spec 4.3), merged with the hub's.
+    /// The account's storage (spec 4.3), merged with the hub's: everything but its friends and contacts' profile keys,
+    /// which are in `lists` (in memory its two maps stay empty; the state's tables write them as before).
     #[serde(serialize_with = "storage_unless_apart")]
     pub storage: Shared<crate::storage::Storage>,
+    /// The storage's friends and contacts' profile keys, user by user, read on demand where the contacts are
+    /// (`lists::Lists`). The state's tables write them apart.
+    #[serde(skip)]
+    pub lists: crate::lists::Lists,
     pub storage_version: u64,
     pub storage_dirty: bool,
     /// When the hub last held all of it (wall clock, ms; 0: not yet).
@@ -1193,6 +1203,49 @@ fn is_zero<T: PartialEq + Default>(n: &T) -> bool {
 }
 
 impl<C: AppContent> State<C> {
+    /// The page a user's friend entry and profile key are on (spec 4.3).
+    pub fn page_of(&self, user: &str) -> u16 {
+        oyip::seal::storage::page_of(&oyip::seal::storage::page_key(&self.account_secret), user)
+    }
+
+    /// Every friend, by user (read on demand: a page at a time).
+    pub fn storage_friends(&self) -> BTreeMap<String, oyip::seal::storage::Friend> {
+        let key = oyip::seal::storage::page_key(&self.account_secret);
+        let mut friends = BTreeMap::new();
+        self.lists.each(&|user| oyip::seal::storage::page_of(&key, user), |user, entry| {
+            if let Some(friend) = &entry.friend {
+                friends.insert(user.to_owned(), friend.clone());
+            }
+            true
+        });
+        friends
+    }
+
+    /// Every contact's profile key in the storage, by user.
+    pub fn storage_keys(&self) -> BTreeMap<String, crate::lists::KeyField> {
+        let key = oyip::seal::storage::page_key(&self.account_secret);
+        let mut keys = BTreeMap::new();
+        self.lists.each(&|user| oyip::seal::storage::page_of(&key, user), |user, entry| {
+            if let Some(field) = &entry.key {
+                keys.insert(user.to_owned(), field.clone());
+            }
+            true
+        });
+        keys
+    }
+
+    /// A friend entry put in as it is (tests, measurements).
+    pub fn insert_friend_for_tests(&mut self, user: &str, friend: oyip::seal::storage::Friend) {
+        let page = self.page_of(user);
+        *self.lists.friend_mut(user, page) = friend;
+    }
+
+    /// A profile key put in as it is (tests, measurements).
+    pub fn insert_key_for_tests(&mut self, user: &str, field: crate::lists::KeyField) {
+        let page = self.page_of(user);
+        *self.lists.key_mut(user, page) = field;
+    }
+
     pub(super) fn discard_profiles(&mut self) -> bool {
         let before = self.outbox.len();
         self.outbox.retain(|item| {

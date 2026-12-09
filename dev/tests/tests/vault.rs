@@ -2224,8 +2224,8 @@ fn a_stateless_account_answers_and_keeps_no_friend() {
         assert!(senders.iter().all(|s| seen.contains(s)), "{name}: every Yo came");
         let kept = bot.friends().len();
         assert_eq!(kept, if stateless { 0 } else { 5 }, "{name}: friends kept");
-        assert_eq!(bot.saved().state.storage.friends.len(), kept);
-        let keys = bot.saved().state.storage.keys.values().filter(|k| k.value.is_some()).count();
+        assert_eq!(bot.saved().state.storage_friends().len(), kept);
+        let keys = bot.saved().state.storage_keys().values().filter(|k| k.value.is_some()).count();
         assert_eq!(keys, if stateless { 0 } else { 5 }, "{name}: profile keys in the storage");
         // A block holds (it is in the storage), and makes no friend of a stateless account's.
         bot.set_blocked(&senders[0], true).unwrap();
@@ -2239,7 +2239,7 @@ fn a_stateless_account_answers_and_keeps_no_friend() {
             if stateless { 0 } else { 4 },
             "{name}: unblock"
         );
-        assert_eq!(bot.saved().state.storage.friends.get(&senders[0]).map(|f| f.blocked.value), Some(true));
+        assert_eq!(bot.saved().state.storage_friends().get(&senders[0]).map(|f| f.blocked.value), Some(true));
         assert_eq!(bot.is_stateless(), stateless);
     }
 }
@@ -2273,19 +2273,17 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     a.set_blocked(blocked[2].user_id(), false).unwrap();
     a.write_storage().unwrap();
     assert!(a.friends().len() >= 3_500);
-    assert!(!a.saved().state.storage.keys.is_empty(), "the blocked ones' keys are stored");
+    assert!(!a.saved().state.storage_keys().is_empty(), "the blocked ones' keys are stored");
 
     a.set_stateless().unwrap();
     a.write_storage().unwrap();
-    let storage = &a.saved().state.storage;
-    assert!(storage.keys.is_empty(), "no profile key kept");
+    let saved = a.saved();
+    let (friends, keys) = (saved.state.storage_friends(), saved.state.storage_keys());
+    assert!(keys.is_empty(), "no profile key kept");
     let ids: Vec<&str> = blocked.iter().map(|p| p.user_id()).collect();
-    assert_eq!(storage.friends.len(), 3, "only the blocks (and the unblock) are left");
-    assert!(storage
-        .friends
-        .iter()
-        .all(|(user, f)| ids.contains(&user.as_str()) && f.removed.value && f.blocked.at > 0));
-    assert!(storage.friends[ids[0]].blocked.value && !storage.friends[ids[2]].blocked.value);
+    assert_eq!(friends.len(), 3, "only the blocks (and the unblock) are left");
+    assert!(friends.iter().all(|(user, f)| ids.contains(&user.as_str()) && f.removed.value && f.blocked.at > 0));
+    assert!(friends[ids[0]].blocked.value && !friends[ids[2]].blocked.value);
     assert!(!a.saved().state.storage_dirty, "written");
     a.set_stateless().unwrap();
     assert!(!a.saved().state.storage_dirty, "a second time: nothing to write");
@@ -2315,7 +2313,7 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
                 break;
             }
         }
-        a.saved().state.storage.friends.contains_key(user)
+        a.saved().state.storage_friends().contains_key(user)
     };
     let (first, second) = (format!("{:032x}", 0xfeed_u64), format!("{:032x}", 0xbeef_u64));
     b.set_friend(&first, None, None).unwrap();
@@ -2328,7 +2326,7 @@ fn an_account_turned_stateless_drops_its_friends_from_the_storage_once() {
     assert!(!a.saved().state.contacts.contains_key(&second), "no contact of it");
     a.set_stateless().unwrap();
     a.write_storage().unwrap();
-    assert!(!a.saved().state.storage.friends.contains_key(&second), "dropped at the next start");
+    assert!(!a.saved().state.storage_friends().contains_key(&second), "dropped at the next start");
 }
 
 /// A stateless account keeps its sessions (spec 4.3: it drops lists, never sessions): a person and a stateless bot
@@ -2425,7 +2423,7 @@ fn many_friends(n: u64, step: u64) -> (Client, Client) {
             blocked: oyip::seal::storage::Field { value: i.is_multiple_of(step), at },
             ..Default::default()
         };
-        saved.state.storage.friends.insert(made_up(i), friend);
+        saved.state.insert_friend_for_tests(&made_up(i), friend);
     }
     saved.state.storage_dirty = true;
     saved.state.storage_paged = false;
