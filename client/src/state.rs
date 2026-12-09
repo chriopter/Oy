@@ -122,6 +122,8 @@ pub enum Ix {
     Key(Key),
     /// Has a handle of this skeleton (`same_name`).
     Name(String),
+    /// A request: listed (`Client::contacts`) and not said yes to.
+    Request,
 }
 
 impl Ix {
@@ -145,6 +147,9 @@ impl Ix {
         if !gone {
             ix.push(Ix::Key(contact.account_key));
         }
+        if !contact.accepted && (!contact.probe_service || contact.chat) {
+            ix.push(Ix::Request);
+        }
         let mut names: Vec<String> = contact.handles.iter().map(|h| oyip::net::handle::skeleton(h)).collect();
         names.sort();
         names.dedup();
@@ -161,6 +166,7 @@ impl Ix {
             Ix::Answer => "a".into(),
             Ix::Key(key) => format!("k{}", hex(key)),
             Ix::Name(name) => format!("n{name}"),
+            Ix::Request => "r".into(),
         }
     }
 }

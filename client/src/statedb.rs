@@ -1169,8 +1169,13 @@ mod tests {
         let db = Arc::new(open(&dir.0.join("state.sqlite")));
         let mut state = initial();
         for i in 0..40u32 {
-            let contact =
-                crate::state::Contact { handles: vec![format!("p{i}")], chat: i % 3 > 0, ..Default::default() };
+            let contact = crate::state::Contact {
+                handles: vec![format!("p{i}")],
+                chat: i % 3 > 0,
+                accepted: i % 4 == 0,
+                probe_service: i % 5 == 0,
+                ..Default::default()
+            };
             state.contacts.insert(crate::state::hex(&u128::from(i).to_be_bytes()), contact);
         }
         let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
@@ -1185,7 +1190,11 @@ mod tests {
             after = Some(next);
         }
         assert_eq!(paged, client.contacts());
-        assert_eq!(paged.len(), 40);
+        // Every one but a probe without a chat.
+        assert_eq!(paged.len(), (0..40).filter(|i| i % 5 != 0 || i % 3 > 0).count());
+        // The requests, from the index: those of the list not said yes to.
+        let requests: Vec<String> = paged.iter().filter(|c| !c.accepted).map(|c| c.user.clone()).collect();
+        assert_eq!(client.request_users(), requests);
         assert!(matches!(db.load_backed_since::<C>(Some(&word), &KEY).unwrap().0, Loaded::Same));
     }
     /// The contacts' index of a database that has none (the first open after the update) is built in one
