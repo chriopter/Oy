@@ -2178,7 +2178,9 @@ fn a_rotated_key_reaches_the_friends_though_its_device_is_gone_first() {
         }
     }
     assert_eq!(held(&friend, a.user_id()), rotated, "the friend has the rotated key");
-    assert_eq!(b.saved().state.storage.profile_key_delivered.value, b.saved().state.profile_key_gen);
+    let state = b.saved().state;
+    let tag = oyip::seal::storage::key_tag(&rotated.unwrap());
+    assert_eq!(state.storage.profile_key_delivered.value, (state.profile_key_gen, tag), "delivered: that key");
 }
 /// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
 /// many it answers. A person's account befriends whom it writes to, as before.

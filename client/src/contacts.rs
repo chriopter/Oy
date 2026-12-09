@@ -86,10 +86,10 @@ impl<C: AppContent> Client<C> {
         self.state.profile_key_taken = false;
         self.store_own_key();
         // Begun, not delivered yet: the storage says so, for another device to finish if this one is gone first.
-        let (generation, now) = (self.state.profile_key_gen, crate::wall_ms());
+        let now = crate::wall_ms();
         let delivered = &mut self.state.storage.profile_key_delivered;
         let at = now.max(delivered.at + 1);
-        delivered.set(delivered.value.min(generation - 1), at);
+        delivered.set((self.state.profile_key_gen - 1, String::new()), at);
         self.state.access_key_told = false;
         self.key_due_to_all();
     }

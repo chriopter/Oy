@@ -1320,6 +1320,46 @@ mod owed {
         }
     }
 
+    /// Two devices rotate at once, each to generation 2: the storage keeps B's key (set later) and A's "delivered"
+    /// (written later, after A gave its own key to everyone). A delivered key that is not the kept one hides nothing:
+    /// an hour on, a device holding the kept key delivers it (B may be gone). Bound to the generation alone, A's
+    /// "delivered 2" stood for B's key too, and no device ever sent it.
+    #[test]
+    fn a_rotation_delivered_with_another_key_of_its_generation_is_taken_over() {
+        use oyip::seal::storage::key_tag;
+        let (a_key, b_key) = ([1u8; 32], [2u8; 32]);
+        let side = |key: &[u8; 32], at: u64, delivered: (u32, String), delivered_at: u64| {
+            let mut storage = Storage::default();
+            storage.profile_key.set(Some(oyip::b64(key)), at);
+            storage.profile_key_gen.set(2, at);
+            storage.profile_key_delivered.set(delivered, delivered_at);
+            storage
+        };
+        // A: its key at 100, delivered at 105. B: its key at 102, begun (1) at 102.
+        let mut kept = side(&a_key, 100, (2, key_tag(&a_key)), 105);
+        kept.merge(&side(&b_key, 102, (1, String::new()), 102));
+        assert_eq!(kept.profile_key.value, Some(oyip::b64(&b_key)), "B's key is kept");
+        assert_eq!(kept.profile_key_delivered.value, (2, key_tag(&a_key)), "A's delivered is kept");
+        for (delivered, taken_over) in [(kept.profile_key_delivered.value.clone(), true), ((2, key_tag(&b_key)), false)]
+        {
+            let mut c = Client::<Demo>::registering(
+                std::sync::Arc::new(Offline),
+                "RACE",
+                None,
+                None,
+                None,
+                crate::Push::none(),
+                None,
+            )
+            .unwrap();
+            c.state.storage = kept.clone().into();
+            c.state.storage.profile_key_delivered.value = delivered;
+            (c.state.profile_key, c.state.profile_key_gen) = (Some(b_key), 2);
+            c.set_clock(std::sync::Arc::new(|| 102 + 2 * 3600 * 1000));
+            c.take_over_rotation();
+            assert_eq!(c.state.key_walk.is_some(), taken_over, "delivered {:?}", c.state.storage.profile_key_delivered);
+        }
+    }
     /// A friend from the storage is owed this account's profile key only when this device made its key itself (the
     /// storage could not be read yet, say): one taken from another device the friends have already.
     #[test]

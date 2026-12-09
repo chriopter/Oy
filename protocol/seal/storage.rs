@@ -150,6 +150,11 @@ impl GroupEntry {
 /// The longest name kept for a friend, in bytes.
 pub const MAX_FRIEND_NAME: usize = 64;
 
+/// A profile key's short name in `Storage::profile_key_delivered`: the first 6 bytes of its SHA-256, base64url.
+pub fn key_tag(key: &[u8; 32]) -> String {
+    crate::b64(&crate::sha256(key)[..6])
+}
+
 /// What is sealed: JSON, so a later version adds fields that an older one keeps (`extra`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Storage {
@@ -174,10 +179,12 @@ pub struct Storage {
     /// Its generation (spec 3.3), set with it.
     #[serde(default, rename = "pg", skip_serializing_if = "Field::unset")]
     pub profile_key_gen: Field<u32>,
-    /// The generation of the profile key that reached every contact (spec 3.3): below `profile_key_gen`, a rotation
-    /// is under way, and a device of the account delivers it if the one that made it does not (it may be gone).
+    /// The profile key that reached every contact (spec 3.3): its generation and `key_tag`. Not the current key's, a
+    /// rotation is under way, and a device of the account delivers it if the one that made it does not (it may be
+    /// gone). Bound to the key, not only its generation: two devices rotating at once make two keys of one generation,
+    /// and the one delivered must not stand for the one kept.
     #[serde(default, rename = "pd", skip_serializing_if = "Field::unset")]
-    pub profile_key_delivered: Field<u32>,
+    pub profile_key_delivered: Field<(u32, String)>,
     /// Contacts' profile keys (base64url) by user id (hex), none once forgotten. The first to go when it would not fit.
     #[serde(default, rename = "k", skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<String, Field<Option<String>>>,

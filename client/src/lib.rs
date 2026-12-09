@@ -2792,7 +2792,7 @@ impl<C: AppContent> Client<C> {
         if revoking && !self.state.block_access_due && deliver && self.state.key_walk.is_some() {
             return self.profile_keys_with(deliver);
         }
-        let open = self.state.storage.profile_key_delivered.value;
+        let open = self.state.storage.profile_key_delivered.value.clone();
         self.finish_rotation();
         if self.state.storage.profile_key_delivered.value != open {
             self.persist()?;
@@ -2841,23 +2841,32 @@ impl<C: AppContent> Client<C> {
                     .and_then(|p| Message::<C>::decode(p.content.as_slice()).ok())
                     .is_some_and(|m| matches!(m.content.control(), Some(Control::ProfileKey(_))))
         });
+        // Delivered is the storage's key, if it is the one this device walked.
+        let Some(key) = self.state.profile_key.filter(|key| Some(*key) == self.stored_own_key()) else { return };
+        let done = (generation, oyip::seal::storage::key_tag(&key));
         let storage = &mut self.state.storage;
-        let open = storage.profile_key_gen.value == generation && storage.profile_key_delivered.value < generation;
+        let open = storage.profile_key_gen.value == generation && storage.profile_key_delivered.value != done;
         if self.state.key_walk.is_none() && generation > 0 && open && !waiting {
             let at = wall_ms().max(storage.profile_key_delivered.at + 1);
-            storage.profile_key_delivered.set(generation, at);
+            storage.profile_key_delivered.set(done, at);
             self.state.storage_dirty = true;
         }
     }
 
-    /// A rotation another device of the account began and has not finished (`Storage::profile_key_delivered` below
-    /// its generation) an hour on: that device may be gone, so this one walks it. Only a rotation a device of this
+    /// This account's profile key as the storage has it.
+    fn stored_own_key(&self) -> Option<[u8; 32]> {
+        self.state.storage.profile_key.value.as_deref().and_then(oyip::seal::storage::decode_key)
+    }
+
+    /// A rotation another device of the account began and has not finished (`Storage::profile_key_delivered` not the
+    /// storage's key) an hour on: that device may be gone, so this one walks it. Only a rotation a device of this
     /// build began says so (one of before sets no `pd`).
-    fn take_over_rotation(&mut self) {
+    pub(crate) fn take_over_rotation(&mut self) {
+        let Some(stored) = self.stored_own_key() else { return };
         let storage = &self.state.storage;
         let (generation, delivered) = (storage.profile_key_gen.value, &storage.profile_key_delivered);
-        let begun = !delivered.unset() && delivered.value < generation;
-        let mine = self.state.profile_key_gen == generation && self.state.profile_key.is_some();
+        let begun = !delivered.unset() && delivered.value != (generation, oyip::seal::storage::key_tag(&stored));
+        let mine = self.state.profile_key_gen == generation && self.state.profile_key == Some(stored);
         let due = (self.clock)() >= storage.profile_key_gen.at.saturating_add(ROTATION_TAKEOVER_MS);
         // Walked here already (its deliveries may still wait in the outbox): not again.
         let walked = self.state.key_walk_gen == generation;
