@@ -1145,10 +1145,29 @@ impl<C: AppContent> Client<C> {
     /// time when used, and a save to that database writes only what changed.
     pub fn from_backed_snapshot(
         transport: Arc<dyn Transport>,
-        mut state: State<C>,
+        state: State<C>,
         entries: signal::Entries,
         backing: Arc<dyn signal::Backing>,
     ) -> Result<(Client<C>, bool)> {
+        Self::from_backed_snapshot_as(transport, state, entries, backing, false)
+    }
+
+    /// `from_backed_snapshot`, a guest's (an extension beside the app) as `from_snapshot` opens one: it leaves events
+    /// handed to the app where they are.
+    pub fn from_backed_snapshot_as(
+        transport: Arc<dyn Transport>,
+        mut state: State<C>,
+        entries: signal::Entries,
+        backing: Arc<dyn signal::Backing>,
+        guest: bool,
+    ) -> Result<(Client<C>, bool)> {
+        if guest {
+            let discarded = state.discard_profiles();
+            let records = Records::backed(backing, entries, &state.account_secret, state.registration_id)?;
+            let mut client = Client::with(transport, records, state);
+            client.guest_events = Some(client.state.events.len());
+            return Ok((client, discarded));
+        }
         let discarded = state.discard_profiles();
         let handed = std::mem::take(&mut state.handed);
         let changed = discarded || !handed.is_empty();
@@ -1319,6 +1338,58 @@ impl<C: AppContent> Client<C> {
         }
         self.wake_probe_if_answered();
         Ok(())
+    }
+
+    /// `reload_snapshot` of a state read on demand (`StateDb::load_backed_since`): its records stay in the database.
+    pub fn reload_backed(
+        &mut self,
+        state: State<C>,
+        entries: signal::Entries,
+        backing: Arc<dyn signal::Backing>,
+    ) -> Result<()> {
+        if state.user_id != self.state.user_id || state.device_id != self.state.device_id {
+            return Err(Error::State);
+        }
+        let records = Records::backed(backing, entries, &state.account_secret, state.registration_id)?;
+        let guest = self.guest_events.is_some();
+        self.records = records;
+        self.state = state;
+        self.storage_cache = Default::default();
+        self.state.discard_profiles();
+        self.unacked.clear();
+        self.received_ids.clear();
+        if guest {
+            self.guest_events = Some(self.state.events.len());
+        }
+        self.wake_probe_if_answered();
+        Ok(())
+    }
+
+    /// On the database's current state, read again only if another process saved since (`DbStore`'s word): read on
+    /// demand when the store is (`read_on_demand`), else whole. False: the state is gone or not this client's.
+    pub fn catch_up(&mut self, store: &statedb::DbStore) -> Result<bool> {
+        let Some((_, key)) = self.store.clone() else { return Err(Error::State) };
+        if store.on_demand() {
+            let (loaded, backing) = store.load_backed(&key)?;
+            return Ok(match loaded {
+                statedb::Loaded::Same => true,
+                statedb::Loaded::Newer { word, state, records } => {
+                    let taken = self.reload_backed(*state, records, backing).is_ok();
+                    store.took(taken.then_some(word));
+                    taken
+                }
+                statedb::Loaded::Gone => false,
+            });
+        }
+        Ok(match store.load(&key)? {
+            statedb::Loaded::Same => true,
+            statedb::Loaded::Newer { word, state, records } => {
+                let taken = self.reload_snapshot(*state, records).is_ok();
+                store.took(taken.then_some(word));
+                taken
+            }
+            statedb::Loaded::Gone => false,
+        })
     }
 
     /// Takes in a newer database snapshot, if another process changed the state.
