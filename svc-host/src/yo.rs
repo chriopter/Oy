@@ -19,11 +19,18 @@ pub struct Failure {
 
 pub struct Yo {
     socket: PathBuf,
+    timeout: Duration,
 }
 
 impl Yo {
     pub fn new(state: &Path) -> Yo {
-        Yo { socket: state.join("control.sock") }
+        Yo { socket: state.join("control.sock"), timeout: TIMEOUT }
+    }
+
+    /// Its commands given up after `timeout` (tests).
+    #[cfg(test)]
+    pub fn with_timeout(state: &Path, timeout: Duration) -> Yo {
+        Yo { socket: state.join("control.sock"), timeout }
     }
 
     pub fn send(&self, to: &str) -> Result<(), Failure> {
@@ -122,13 +129,20 @@ impl Yo {
 
     fn exchange(&self, command: &[&str]) -> io::Result<Value> {
         let mut stream = UnixStream::connect(&self.socket)?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
         stream.write_all(format!("{}\n", json!(command)).as_bytes())?;
         let mut line = String::new();
         BufReader::new(stream.take(MAX_ANSWER)).read_line(&mut line)?;
         Ok(serde_json::from_str(&line)?)
     }
+}
+
+/// A line of `yo listen` that is no event (`{"error": …, "retryable": …}` before it ends), for the log: its kind,
+/// never its own words.
+fn listener_line(said: &Value) -> String {
+    let line = failure_line(&["listen"], &json!({ "code": 1, "out": said }));
+    line.replace("failed (code 1, ", "said (")
 }
 
 /// Why a command of `yo listen` failed, for the log: its verb (always one of this file's), code, whether it may be
@@ -167,6 +181,9 @@ pub fn hub_from_oy(command: &mut Command) {
     }
 }
 
+/// The exit code of `yo` for a device gone for good (removed, replaced, or the name released).
+pub const GONE: i32 = 3;
+
 /// `yo listen`, ended with the executor.
 pub struct Listener(Child);
 
@@ -185,14 +202,51 @@ impl Listener {
     pub fn events(mut self, mut each: impl FnMut(Value) -> Result<(), i32>) -> i32 {
         if let Some(out) = self.0.stdout.take() {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Ok(event) = serde_json::from_str(&line) {
-                    if let Err(code) = each(event) {
-                        return code;
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(event) if event["type"].is_string() => {
+                        if let Err(code) = each(event) {
+                            return code;
+                        }
                     }
+                    // What it says beside its events (why it stops): into the log, as its commands' failures are.
+                    Ok(said) => eprintln!("{}", listener_line(&said)),
+                    Err(_) => eprintln!("yo listen: a line that is no JSON ({} bytes)", line.len()),
                 }
             }
         }
         self.0.wait().ok().and_then(|status| status.code()).unwrap_or(1)
+    }
+}
+
+#[cfg(test)]
+mod listening {
+    use serde_json::json;
+
+    /// What `yo listen` says beside its events goes to the log by its kind, never its words; its exit code is the end.
+    #[test]
+    fn a_listener_s_last_words_are_said_and_its_end_is_its_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("svc-listen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let yo = dir.join("yo");
+        std::fs::write(
+            &yo,
+            "#!/bin/sh\necho '{\"type\":\"ready\",\"username\":\"YoGPT\"}'\n\
+             echo '{\"error\":\"network: a user 0123 at /x\",\"retryable\":true}'\necho 'not json'\nexit 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&yo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = super::Listener::start(&yo, &dir, false).unwrap();
+        let mut events = Vec::new();
+        let code = listener.events(|event| {
+            events.push(event);
+            Ok(())
+        });
+        assert_eq!((code, events), (super::GONE, vec![json!({"type": "ready", "username": "YoGPT"})]));
+        let said = super::listener_line(&json!({"error": "network: a user 0123 at /x", "retryable": true}));
+        assert_eq!(said, "yo listen: said (network, retryable)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

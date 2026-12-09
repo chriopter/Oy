@@ -164,6 +164,14 @@ pub fn host(args: &[&str]) -> ! {
         if !state.join("account").exists() {
             mesh::link(&socket, &yo, &state).unwrap_or_else(|why| fail(1, &format!("linking: {why}")));
         }
+        // Which device this is, asked before the listener has the account (it may be busy for a long while then, a
+        // new device's first round to every contact): Oy is told, and the note of a device that never came up goes
+        // now, not after that round (`remove_stale_links` would remove a device that is only busy).
+        match mesh::came_up(&socket, &yo, &state) {
+            Ok(_) => {}
+            Err(mesh::Asked::Gone) => gone(&state),
+            Err(mesh::Asked::Failed(why)) => eprintln!("its device number is not known now: {why}"),
+        }
     }
     let listener = yo::Listener::start(&yo, &state, drain).unwrap_or_else(|_| fail(1, "yo did not start"));
     let (jobs, queue) = sync_channel::<Job>(WAITING);
@@ -177,13 +185,9 @@ pub fn host(args: &[&str]) -> ! {
     let code = listener.events(|event| match event["type"].as_str() {
         Some("ready") if !started => {
             started = true;
-            check_account(&executor)?;
+            let asked = executor.clone();
+            started_as(&event, &executor.name, move || asked.yo.whoami().map(|(_, _, bot)| bot).ok())?;
             if let Some(socket) = mesh::socket() {
-                if let Ok(device) = executor.yo.device_number() {
-                    mesh::linked(&socket, device);
-                    // Up: it is no device that never came up.
-                    mesh::forget_link(&socket, device);
-                }
                 let executor = executor.clone();
                 std::thread::spawn(move || mesh::approve(&socket.clone(), |code| approve(&executor, &socket, code)));
             }
@@ -217,7 +221,55 @@ pub fn host(args: &[&str]) -> ! {
             Ok(())
         }
     });
+    eprintln!("the listener ended: exit {code}");
+    // This device is gone for good (removed, replaced): its state is no account any more. Set aside, the next start
+    // links anew (on a mesh); nothing of the account is left behind with it.
+    if code == yo::GONE {
+        gone(&state);
+    }
     std::process::exit(if code == 0 { 1 } else { code })
+}
+
+/// The device of `state` is gone for good: its state set aside, then stopped (on a mesh the next start links anew).
+fn gone(state: &Path) -> ! {
+    let aside = state.with_file_name(format!("account.gone-{}", now()));
+    match std::fs::rename(state, &aside) {
+        Ok(()) => eprintln!("this device is gone for good: its state set aside"),
+        Err(e) => eprintln!("this device is gone for good, its state not set aside: {e}"),
+    }
+    std::process::exit(yo::GONE)
+}
+
+/// The start's check, once the listener is ready: the account by its `ready` (never a command to it, which waits its
+/// turn: a new device's listener is busy for minutes with its first round to every contact); whether it is a bot is
+/// asked beside, and only said.
+fn started_as(
+    ready: &serde_json::Value,
+    name: &str,
+    is_bot: impl FnOnce() -> Option<bool> + Send + 'static,
+) -> Result<(), i32> {
+    check_ready(ready, name)?;
+    std::thread::spawn(move || {
+        if is_bot() == Some(false) {
+            eprintln!("the account is not declared a bot (yo bot on): no app connects it");
+        }
+    });
+    Ok(())
+}
+
+/// The listener's `ready`: the account it opened is the one named. Not asked of it (a command waits for its turn).
+fn check_ready(ready: &serde_json::Value, name: &str) -> Result<(), i32> {
+    match ready["username"].as_str() {
+        Some(username) if username.eq_ignore_ascii_case(name) => Ok(()),
+        Some(_) => {
+            eprintln!("stopped: the account is not the one named");
+            Err(USAGE)
+        }
+        None => {
+            eprintln!("stopped: the listener named no account");
+            Err(1)
+        }
+    }
 }
 
 /// The other side of its connections, from the environment.
@@ -267,24 +319,6 @@ fn leave_empty_groups(executor: &Executor) {
     if let Ok((me, ..)) = executor.yo.whoami() {
         let _ = executor.yo.leave_empty_groups(&me);
     }
-}
-
-/// Is it the account it should be? Asked before the first Yo is taken.
-fn check_account(executor: &Executor) -> Result<(), i32> {
-    match executor.yo.whoami() {
-        Ok((_, username, bot)) if username.eq_ignore_ascii_case(&executor.name) => {
-            if !bot {
-                eprintln!("the account is not declared a bot (yo bot on): no app connects it");
-            }
-            return Ok(());
-        }
-        Ok(_) => eprintln!("stopped: the account is not the one named"),
-        Err(_) => {
-            eprintln!("stopped: the account did not answer");
-            return Err(1);
-        }
-    }
-    Err(USAGE)
 }
 
 /// The names of the other bots.
@@ -377,5 +411,44 @@ fn stats(state: &Path, contacts: u64) {
     let new = state.join("stats.json.new");
     if std::fs::write(&new, format!("{{\"contacts\": {contacts}}}")).is_ok() {
         let _ = std::fs::rename(new, state.join("stats.json"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// The account is checked by the listener's `ready`, never by a command to it: a new device's listener is busy
+    /// for minutes with its first round to every contact, and was stopped for not answering (180 s) every time.
+    #[test]
+    fn the_account_is_known_by_the_listener_s_ready() {
+        let ready = |name: &str| json!({ "type": "ready", "user": "ab".repeat(16), "username": name });
+        assert_eq!(super::check_ready(&ready("YoGPT"), "YoGPT"), Ok(()));
+        assert_eq!(super::check_ready(&ready("yogpt"), "YoGPT"), Ok(()));
+        assert_eq!(super::check_ready(&ready("PING"), "YoGPT"), Err(super::USAGE));
+        assert_eq!(super::check_ready(&json!({ "type": "ready" }), "YoGPT"), Err(1));
+    }
+
+    /// A listener busy with its first round (its control socket takes a command and answers nothing in time): the
+    /// instance starts all the same. Before, its start asked `whoami` of it and stopped when no answer came.
+    #[test]
+    fn a_busy_listener_does_not_stop_the_start() {
+        let dir = std::env::temp_dir().join(format!("svc-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("control.sock")).unwrap();
+        // Takes each command, answers none (held until the test ends).
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let yo = std::sync::Arc::new(crate::yo::Yo::with_timeout(&dir, std::time::Duration::from_millis(300)));
+        let ready = json!({ "type": "ready", "user": "ab".repeat(16), "username": "YoGPT" });
+        let started = std::time::Instant::now();
+        let asked = yo.clone();
+        let is_bot = move || asked.whoami().map(|(_, _, bot)| bot).ok();
+        assert_eq!(super::started_as(&ready, "YoGPT", is_bot), Ok(()));
+        assert!(started.elapsed() < std::time::Duration::from_millis(250), "it waited for the listener");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
