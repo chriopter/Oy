@@ -643,6 +643,8 @@ pub struct Client<C: AppContent> {
     small_envelopes: bool,
     /// A guest: the events it receives stay for the app; how many it has returned already.
     guest_events: Option<usize>,
+    /// The last sync of a guest left envelopes at the hub (`inbox_more`).
+    guest_more: bool,
     /// Inbox ids saved and handed out, not yet acknowledged at the hub. Lost with the process, they come again.
     unacked: Vec<u64>,
     /// Users this process asked the hub the name of (a contact known without one: a group's member), once each.
@@ -1201,6 +1203,7 @@ impl<C: AppContent> Client<C> {
             media_keys_forgotten: false,
             small_envelopes: false,
             guest_events: None,
+            guest_more: false,
             unacked: Vec::new(),
             names_asked: BTreeSet::new(),
             received_ids: Vec::new(),
@@ -2666,6 +2669,7 @@ impl<C: AppContent> Client<C> {
         response: std::result::Result<Response, String>,
     ) -> Result<Vec<Event<C>>> {
         let mut saved_later = Vec::new();
+        self.guest_more = false;
         let received = response
             .map_err(Error::Network)
             .and_then(|response| match response.status {
@@ -2709,6 +2713,12 @@ impl<C: AppContent> Client<C> {
             }
         }
         events
+    }
+
+    /// Whether a guest's last `sync` left envelopes at the hub (it takes in one answer a call, `GUEST_BATCH` at a
+    /// time): it syncs again for the rest, as long as it has time. The turn is free between, and nothing piles up.
+    pub fn inbox_more(&self) -> bool {
+        self.guest_more
     }
 
     /// `sync_end`, its events handed out before they are saved, for a caller that shows or answers them first (a
