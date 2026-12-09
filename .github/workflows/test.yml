@@ -50,12 +50,11 @@ jobs:
           OY_BIN=$PWD/target/debug/oy python3 -B -m unittest svc-host/test_runner.py
           cd ops/deploy && OY_LOCAL_E2E=1 python3 -m pytest -q tests/test_local.py tests/test_services_local.py
 
-  # The release gates of 0.7.0 that take seconds (#37; the heavy ones run locally, dev/tests/tests/gates.rs). Red
-  # until the slices that fix them are in: not yet a check that blocks.
+  # The release gates of 0.7.0 that take seconds (#37; the heavy ones run locally, dev/tests/tests/gates.rs): a check
+  # that blocks, as every slice is in.
   gates:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
       - name: protoc
