@@ -106,7 +106,7 @@ pub struct Asked<'a> {
 }
 
 impl Action {
-    fn sends(&self) -> bool {
+    pub fn sends(&self) -> bool {
         matches!(
             self,
             Action::Yo | Action::Back | Action::Drawn(_) | Action::File(_) | Action::Fetched(_) | Action::Probe

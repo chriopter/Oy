@@ -74,6 +74,17 @@ impl Yo {
         self.run(&["link-approve", text]).map(drop)
     }
 
+    /// The account's devices, by number.
+    pub fn devices(&self) -> Result<Vec<u64>, Failure> {
+        let list = self.run(&["devices"])?;
+        Ok(list.as_array().into_iter().flatten().filter_map(|d| d["number"].as_u64()).collect())
+    }
+
+    /// Removes another device of the account (never its own: the hub refuses that).
+    pub fn remove_device(&self, number: u64) -> Result<(), Failure> {
+        self.run(&["devices", "remove", &number.to_string()]).map(drop)
+    }
+
     pub fn contacts(&self) -> Result<u64, Failure> {
         Ok(self.run(&["status"])?["contacts"].as_u64().unwrap_or(0))
     }

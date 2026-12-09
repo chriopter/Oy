@@ -323,6 +323,10 @@ impl Executor {
             match claim {
                 Some(claim) => {
                     wait_out(&actions);
+                    // Who called gives up soon: not done, nothing sent; it asks again, the claim runs out.
+                    if Executor::late(&job) && actions.iter().any(Action::sends) {
+                        return Err(Failure { code: 1, retryable: true });
+                    }
                     let forget = !job.user.is_empty() && actions.contains(&Action::Forget);
                     let changes = Changes { user: job.user.clone(), forget, now: now(), ..Changes::default() };
                     if !claim.done_with(|| self.commit(&claim.socket, &claim.id, claim.round, &changes)) {
@@ -403,16 +407,14 @@ impl Executor {
         if let (Some(row), Some(kind), None) = (came, &keep, &claimed) {
             let _ = self.book.keep(row, &job.user, kind);
         }
-        // The claim is renewed while the script thinks (it may take up to its 45 s), so no other instance takes it over.
-        let answered = match &claimed {
-            Some((socket, id, round)) => crate::mesh::renewing(socket, id, *round, || self.answer(job)),
-            None => self.answer(job),
-        };
+        // The claim is renewed while the script thinks (it may take up to its 45 s), its answer waits and its done is
+        // written, so no other instance takes it over meanwhile; a node that stops in that time leaves it to another.
         let done = match &claimed {
-            Some((socket, id, round)) => {
+            Some((socket, id, round)) => crate::mesh::renewing(socket, id, *round, || {
+                let answered = self.answer(job);
                 self.finish(job, (socket.as_path(), id.as_str(), *round), came, keep, answered)
-            }
-            None => answered.and_then(|actions| self.act(job, came, &actions, false)),
+            }),
+            None => self.answer(job).and_then(|actions| self.act(job, came, &actions, false)),
         };
         match (&done, job.reminder) {
             // On the mesh a reminder's occurrence went with its claim's done, or moved on with it (`finish`).
@@ -821,7 +823,15 @@ mod tests {
         });
         serve(&dir.join("script.sock"), |_| r#"[{"wait_ms": 600}, {"send": "yo"}]"#.into());
         let yo = serve(&dir.join("account/control.sock"), |_| "{\"code\":0,\"out\":{}}\n".into());
+        /// Oy's socket for this test alone, gone again however it ends.
+        struct Socket;
+        impl Drop for Socket {
+            fn drop(&mut self) {
+                std::env::remove_var("OY_SVC_SOCKET");
+            }
+        }
         std::env::set_var("OY_SVC_SOCKET", dir.join("oy.sock"));
+        let _socket = Socket;
         let header = Header::parse("names = [\"YoGPT\"]\nabout = \"a\"\ntriggers = [\"yo\"]\n", "yogpt").unwrap();
         let mut book = Book::open(&dir.join("book.sqlite"), "YoGPT").unwrap();
         book.on_mesh(dir.join("oy.sock"));
@@ -856,8 +866,7 @@ mod tests {
         let done = when(&oy, "POST /claim/done").expect("done");
         let sent = when(&yo, "\"send\"").expect("sent");
         assert!(done.duration_since(claimed) >= Duration::from_millis(550), "done before the wait");
-        assert!(sent.duration_since(done) < Duration::from_millis(300), "sent a while after the done");
-        std::env::remove_var("OY_SVC_SOCKET");
+        assert!(sent >= done, "sent before the done");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

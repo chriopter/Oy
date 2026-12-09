@@ -181,9 +181,11 @@ pub fn host(args: &[&str]) -> ! {
             if let Some(socket) = mesh::socket() {
                 if let Ok(device) = executor.yo.device_number() {
                     mesh::linked(&socket, device);
+                    // Up: it is no device that never came up.
+                    mesh::forget_link(&socket, device);
                 }
                 let executor = executor.clone();
-                std::thread::spawn(move || mesh::approve(&socket, |code| executor.yo.link_approve(code).is_ok()));
+                std::thread::spawn(move || mesh::approve(&socket.clone(), |code| approve(&executor, &socket, code)));
             }
             let mut unknown = other_bots(&executor);
             find(&executor, &mut unknown);
@@ -303,6 +305,44 @@ fn find(executor: &Executor, names: &mut Vec<String>) {
     });
 }
 
+/// Approves a link another instance offers, and notes the device it made (`link:N`): one that never comes up goes
+/// (`remove_stale_links`), whatever became of the instance that asked.
+fn approve(executor: &Arc<Executor>, socket: &Path, code: &str) -> bool {
+    let before = executor.yo.devices().unwrap_or_default();
+    if executor.yo.link_approve(code).is_err() {
+        return false;
+    }
+    let (executor, socket) = (executor.clone(), socket.to_owned());
+    // The new device shows once it registered (`yo link` waits as long).
+    std::thread::spawn(move || {
+        for _ in 0..45 {
+            std::thread::sleep(Duration::from_secs(2));
+            let now = executor.yo.devices().unwrap_or_default();
+            if let Some(new) = now.iter().find(|n| !before.contains(n)) {
+                mesh::note_link(&socket, *new);
+                return;
+            }
+        }
+    });
+    true
+}
+
+/// Devices approved for an instance that never came up: removed (a device cannot remove itself), their notes gone.
+fn remove_stale_links(executor: &Executor, socket: &Path) {
+    let Ok(own) = executor.yo.device_number() else { return };
+    for device in mesh::stale_links(&mesh::noted_links(socket), own, now()) {
+        let gone = match executor.yo.remove_device(device) {
+            Ok(()) => true,
+            // Not removed: gone already, or not now.
+            Err(_) => executor.yo.devices().is_ok_and(|all| !all.contains(&device)),
+        };
+        if gone {
+            eprintln!("removed a device approved for an instance that never came up");
+            mesh::forget_link(socket, device);
+        }
+    }
+}
+
 /// The reminders every few seconds, the rest every minute.
 fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBool, mut unknown: Vec<String>) {
     loop {
@@ -311,6 +351,9 @@ fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBo
             stats(&executor.spool, contacts);
         }
         let _ = executor.book.tidy(now());
+        if let Some(socket) = mesh::socket() {
+            remove_stale_links(executor, &socket);
+        }
         if let Some(tally) = executor.tally() {
             eprintln!("{tally}");
         }
