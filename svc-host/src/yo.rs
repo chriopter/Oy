@@ -314,18 +314,15 @@ mod listening {
     /// What `yo listen` says beside its events goes to the log by its kind, never its words; its exit code is the end.
     #[test]
     fn a_listener_s_last_words_are_said_and_its_end_is_its_code() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("svc-listen-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let yo = dir.join("yo");
-        std::fs::write(
+        crate::executable(
             &yo,
             "#!/bin/sh\necho '{\"type\":\"ready\",\"username\":\"YoGPT\"}'\n\
              echo '{\"error\":\"network: a user 0123 at /x\",\"retryable\":true}'\necho 'not json'\nexit 3\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&yo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let listener = super::Listener::start(&yo, &dir, false).unwrap();
         let mut events = Vec::new();
         let code = listener.events(|event| {

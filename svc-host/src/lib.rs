@@ -644,6 +644,23 @@ fn stats(state: &Path, contacts: u64) {
     }
 }
 
+/// A test's stand-in program (a `yo`, a script), written by a child process: no file this process runs is ever
+/// open for writing here, so no other test's fork inherits it and an `exec` of it never fails with ETXTBSY ("Text
+/// file busy", seen under load while tests run side by side).
+#[cfg(test)]
+pub(crate) fn executable(path: &Path, text: impl AsRef<[u8]>) {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer.stdin.take().unwrap().write_all(text.as_ref()).unwrap();
+    assert!(writer.wait().unwrap().success(), "{}: not written", path.display());
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

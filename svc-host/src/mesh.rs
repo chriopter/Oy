@@ -522,24 +522,20 @@ mod tests {
     /// A `yo` whose `signin --link` writes its account (its device made), then ends as `how` says: `exit 1`, or
     /// killed by a signal.
     fn fake_yo(dir: &std::path::Path, how: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("yo");
-        std::fs::write(
+        crate::executable(
             &path,
             format!(
                 "#!/bin/sh\necho '{{\"link\":\"yo-link:x\"}}'\nmkdir -p \"$YO_STATE\"\ntouch \"$YO_STATE/account\"\n\
                  sleep 0.2\n{how}\n"
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         path
     }
 
     /// A `yo` that knows no `--stateless` (a usage error) is asked again without it; one that knows it, with it.
     #[test]
     fn a_link_asks_for_stateless_and_does_without_from_a_yo_of_before() {
-        use std::os::unix::fs::PermissionsExt;
         for knows in [true, false] {
             let dir = std::env::temp_dir().join(format!("svc-stateless-{}-{knows}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -550,8 +546,7 @@ mod tests {
                 "#!/bin/sh\necho \"$*\" >> \"$(dirname \"$0\")/asked\"\n{refuse}echo '{{\"link\":\"yo-link:x\"}}'\n\
                  mkdir -p \"$YO_STATE\"\ntouch \"$YO_STATE/account\"\necho '{{\"device_number\":0}}'\n"
             );
-            std::fs::write(&yo, script).unwrap();
-            std::fs::set_permissions(&yo, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::executable(&yo, script);
             let (oy, _) = oy(vec!["HTTP/1.1 204 No Content\r\n\r\n"]);
             assert_eq!(super::link(&oy, &yo, &dir.join("account")), Ok(()), "knows {knows}");
             let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
@@ -599,10 +594,8 @@ mod tests {
 
     /// A `yo` that answers `whoami` as `answer` says, with exit code `code`.
     fn whoami_yo(dir: &std::path::Path, answer: &str, code: i32) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("yo");
-        std::fs::write(&path, format!("#!/bin/sh\n[ \"$1\" = whoami ] && echo '{answer}'\nexit {code}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable(&path, format!("#!/bin/sh\n[ \"$1\" = whoami ] && echo '{answer}'\nexit {code}\n"));
         path
     }
 
@@ -668,18 +661,15 @@ mod tests {
     /// A link done: the device its `signin` names is up at once (marked, Oy told), before its listener starts.
     #[test]
     fn a_linked_device_is_up_at_once() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("svc-linked-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let yo = dir.join("yo");
-        std::fs::write(
+        crate::executable(
             &yo,
             "#!/bin/sh\necho '{\"link\":\"yo-link:x\"}'\nmkdir -p \"$YO_STATE\"\ntouch \"$YO_STATE/account\"\n\
              echo '{\"user\":\"u\",\"username\":\"YoGPT\",\"device_number\":7}'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&yo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let (oy, asked) = oy(vec![
             "HTTP/1.1 204 No Content\r\n\r\n",
             "HTTP/1.1 204 No Content\r\n\r\n",
