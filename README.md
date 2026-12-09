@@ -52,6 +52,14 @@ Who sees what:
 | Cloudflare | IP, time and size of each request; not its content (OHTTP) | Cloudflare's own logs, outside Oy |
 | Nodes | recipient's inbox, size, time, sender's IP; not the sending account (sealed sender) | the sealed envelope and its time, on at least 2 nodes in 2 zones, until delivered (max 30 days); IPs only in memory, for rate limits |
 
+<p align="center"><img src="dev/img/relay.svg?v=1" width="640" alt="How the app finds its nearest node: its first request goes to the shared host and Cloudflare hands it to any node; the answer names the nearest live node in an Oy-Relay header; from then on the app sends its OHTTP requests straight to that node's own host, and back to the shared host if no hub got a request. Only transport changes."></p>
+
+**The nearest node (#45).** Cloudflare hands a request to the shared host to any node, so every answer names, in
+`Oy-Relay`, the nearest live node for the Cloudflare data centre the phone came in through, at a host of its own. The
+app sends its OHTTP requests there from then on, and goes back to the shared host only when Cloudflare says no hub got
+one. Only transport changes: the hub's identity, its OHTTP keys and the vault stay with the shared host, and the home
+hub and where messages are kept stay the same ([SPEC §4.1](protocol/SPEC.md#41-transport), Relay).
+
 ## Data
 
 [`murmur.toml`](murmur.toml), built into `oy`, lists the stray and the local tables; every other table is synced (a
