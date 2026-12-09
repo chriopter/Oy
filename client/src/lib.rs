@@ -2851,6 +2851,11 @@ impl<C: AppContent> Client<C> {
             if !deliver || (revoking && !self.state.access_key_told) {
                 break;
             }
+            // Nothing queued by this step (the walk's end): no delivery of its own; what waits goes as it waits
+            // (a refused one is not sent again at once).
+            if page.is_empty() {
+                continue;
+            }
             match self.deliver() {
                 Err(error) if retryable(&error) => return Ok(()),
                 other => other?,
