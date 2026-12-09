@@ -341,9 +341,11 @@ impl<C: AppContent> Client<C> {
     /// its own say.
     fn apply_storage(&mut self) {
         let me = self.state.user_id.clone();
-        // This device's key is (or is about to be, `apply_keys` below) the storage's: the friends have it.
+        // This device has no key yet and is about to take the storage's (`apply_keys` below): the friends have it. A
+        // key it holds is the storage's too once it wrote it there (`store_own_key`), so equal says nothing of where
+        // it came from: `profile_key_taken` does.
         let stored = self.state.storage.profile_key.value.as_deref().and_then(decode_key);
-        let shared = stored.is_some() && self.state.profile_key.is_none_or(|own| Some(own) == stored);
+        let shared = stored.is_some() && self.state.profile_key.is_none();
         let owed = !(self.state.profile_key_taken || shared);
         // Each friend: its block, whether it is removed, and whether a device said yes to it (`keep_friend`).
         let friends: Vec<(String, Field<bool>, bool, bool)> = self
@@ -689,7 +691,13 @@ mod owed {
     /// storage could not be read yet, say): one taken from another device the friends have already.
     #[test]
     fn a_friend_from_the_storage_is_owed_the_key_only_when_made_here() {
-        for taken in [true, false] {
+        // (its own key, taken from elsewhere, the storage carrying it as written here) → owed
+        for (own, taken, stored, owed) in [
+            (Some([5; 32]), true, true, false),
+            (Some([5; 32]), false, true, true), // made here, written into the storage by store_own_key
+            (Some([5; 32]), false, false, true),
+            (None, false, true, false), // none yet: about to take the storage's
+        ] {
             let mut c = Client::<Demo>::registering(
                 std::sync::Arc::new(Offline),
                 "OWED",
@@ -700,12 +708,15 @@ mod owed {
                 None,
             )
             .unwrap();
-            c.state.profile_key = Some([5; 32]);
+            c.state.profile_key = own;
             c.state.profile_key_taken = taken;
+            if stored {
+                c.state.storage.profile_key.set(Some(oyip::b64(&[5; 32])), 1);
+            }
             c.state.storage.friends.insert("ab".repeat(16), Friend::default());
             c.apply_storage();
             let due = c.state.contacts.get(&"ab".repeat(16)).is_some_and(|c| c.key_due);
-            assert_eq!(due, !taken, "taken {taken}");
+            assert_eq!(due, owed, "own {own:?} taken {taken} stored {stored}");
         }
     }
 }
