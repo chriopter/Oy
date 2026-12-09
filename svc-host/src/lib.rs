@@ -375,7 +375,11 @@ fn approve(executor: &Arc<Executor>, socket: &Path, code: &str) -> bool {
 /// Devices approved for an instance that never came up: removed (a device cannot remove itself), their notes gone.
 fn remove_stale_links(executor: &Executor, socket: &Path) {
     let Ok(own) = executor.yo.device_number() else { return };
-    for device in mesh::stale_links(&mesh::noted_links(socket), own, now()) {
+    for (device, at) in mesh::stale_links(&mesh::noted_links(socket), own, now()) {
+        // Taken first, against the note as read: a device marked up since (its instance came up) is left.
+        if !mesh::take_for_removal(socket, device, at) {
+            continue;
+        }
         let gone = match executor.yo.remove_device(device) {
             Ok(()) => true,
             // Not removed: gone already, or not now.
@@ -383,8 +387,8 @@ fn remove_stale_links(executor: &Executor, socket: &Path) {
         };
         if gone {
             eprintln!("removed a device approved for an instance that never came up");
-            mesh::forget_link(socket, device);
         }
+        mesh::removal_ended(socket, device, at, gone);
     }
 }
 

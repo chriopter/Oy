@@ -251,8 +251,16 @@ pub fn link(socket: &Path, yo: &Path, state: &Path) -> Result<(), String> {
         return Err("Oy did not take the link".into());
     }
     eprintln!("no account here: waiting to be linked by another instance");
+    // What it says when it is done: the account as it signed in, its device's number in it.
+    let mut rest = String::new();
+    let _ = out.read_to_string(&mut rest);
     let status = child.wait().map_err(|e| e.to_string())?;
     if status.success() {
+        let said = rest.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok());
+        // Up at once, before anything of it can take long: no instance takes it for one that never came up.
+        if let Some(device) = said.and_then(|s| s["device_number"].as_u64()).filter(|n| *n > 0) {
+            up(socket, device);
+        }
         return Ok(());
     }
     // Failed (not stopped by a signal: then its link may be good, and the next start opens it) after its device was
@@ -329,15 +337,33 @@ pub fn link_key(device: u64) -> String {
 /// How long a device approved for an instance may take to come up before another instance removes it.
 pub const LINK_UP_S: i64 = 15 * 60;
 
-/// The devices of `noted` (`link:N` keys and when each was noted) that never came up: older than `LINK_UP_S`, and
-/// never `own` (this instance's device runs).
-pub fn stale_links(noted: &[(String, i64)], own: u64, now: i64) -> Vec<u64> {
+/// The devices of `noted` (`link:N` keys and when each was noted) that never came up, with when: older than
+/// `LINK_UP_S`, and never `own` (this instance's device runs).
+pub fn stale_links(noted: &[(String, i64)], own: u64, now: i64) -> Vec<(u64, i64)> {
     noted
         .iter()
         .filter(|(_, at)| now - at > LINK_UP_S)
-        .filter_map(|(key, _)| key.strip_prefix("link:")?.parse::<u64>().ok())
-        .filter(|n| *n > 0 && *n != own)
+        .filter_map(|(key, at)| Some((key.strip_prefix("link:")?.parse::<u64>().ok()?, *at)))
+        .filter(|(n, _)| *n > 0 && *n != own)
         .collect()
+}
+
+/// A device that never came up, taken for removal: only while its note is still the one read (`at`), so a device
+/// marked up meanwhile is never removed. True: this instance removes it now.
+pub fn take_for_removal(socket: &Path, device: u64, at: i64) -> bool {
+    update(socket, &link_key(device), |held| match held.and_then(Value::as_i64) {
+        Some(read) if read == at => (Some(Some(json!("removing"))), true),
+        _ => (None, false),
+    })
+    .unwrap_or(false)
+}
+
+/// After a removal taken: its note goes (removed), or comes back as it was (not removed now: again later).
+pub fn removal_ended(socket: &Path, device: u64, at: i64, removed: bool) {
+    let _ = update(socket, &link_key(device), |held| match held {
+        Some(v) if v == "removing" => (Some(if removed { None } else { Some(json!(at)) }), ()),
+        _ => (None, ()),
+    });
 }
 
 /// Notes a device approved for an instance (`link:N`, now).
@@ -348,11 +374,6 @@ pub fn note_link(socket: &Path, device: u64) {
         Some(_) => (None, ()),
         None => (Some(Some(json!(now))), ()),
     });
-}
-
-/// The note of `device` gone: it runs (its instance came up), or it was removed.
-pub fn forget_link(socket: &Path, device: u64) {
-    let _ = update(socket, &link_key(device), |held| (held.map(|_| None), ()));
 }
 
 /// Every device noted (`link:N`) and when; one marked up is none.
@@ -455,7 +476,7 @@ mod tests {
             ("link:x".to_owned(), 0),
             ("link:0".to_owned(), 0),
         ];
-        assert_eq!(super::stale_links(&noted, 2, now), vec![3]);
+        assert_eq!(super::stale_links(&noted, 2, now), vec![(3, now - super::LINK_UP_S - 1)]);
     }
 
     /// A `yo` that answers `whoami` as `answer` says, with exit code `code`.
@@ -507,6 +528,47 @@ mod tests {
             r#"{"value":"1700000000","version":1}"#.into(),
         ]);
         assert_eq!(super::noted_links(&oy), vec![("link:6".to_owned(), 1_700_000_000)]);
+    }
+
+    /// The removal of a device that never came up is taken against the note as it was read: one marked up meanwhile
+    /// (its instance came up between the read and the removal) is not taken, nothing written.
+    #[test]
+    fn a_device_marked_up_meanwhile_is_not_removed() {
+        let (oy, asked) = oy_answers(vec![r#"{"value":"\"up\"","version":3}"#.into()]);
+        assert!(!super::take_for_removal(&oy, 5, 1_700_000_000));
+        assert_eq!(asked.join().unwrap().len(), 1, "read, nothing written");
+        let (oy, asked) = oy_answers(vec![r#"{"value":"1700000000","version":1}"#.into(), r#"{"version":2}"#.into()]);
+        assert!(super::take_for_removal(&oy, 5, 1_700_000_000));
+        assert!(asked.join().unwrap()[1].ends_with(r#"{"value":"\"removing\"","version":1}"#));
+    }
+
+    /// A link done: the device its `signin` names is up at once (marked, Oy told), before its listener starts.
+    #[test]
+    fn a_linked_device_is_up_at_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("svc-linked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let yo = dir.join("yo");
+        std::fs::write(
+            &yo,
+            "#!/bin/sh\necho '{\"link\":\"yo-link:x\"}'\nmkdir -p \"$YO_STATE\"\ntouch \"$YO_STATE/account\"\n\
+             echo '{\"user\":\"u\",\"username\":\"YoGPT\",\"device_number\":7}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&yo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (oy, asked) = oy(vec![
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 13\r\n\r\n{\"version\":0}",
+            "HTTP/1.1 200 OK\r\ncontent-length: 13\r\n\r\n{\"version\":1}",
+        ]);
+        assert_eq!(super::link(&oy, &yo, &dir.join("account")), Ok(()));
+        let asked = asked.join().unwrap();
+        assert!(asked[0].starts_with("POST /link"), "{}", asked[0]);
+        assert!(asked[1].starts_with("POST /instance") && asked[1].ends_with(r#"{"device":7}"#), "{}", asked[1]);
+        assert!(asked[3].starts_with("PUT /state/link:7") && asked[3].ends_with(r#"{"value":"\"up\"","version":0}"#));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `oy` answering `200` with each body in turn.
