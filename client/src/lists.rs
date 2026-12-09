@@ -140,6 +140,22 @@ impl Lists {
         self.failed.load(Ordering::Relaxed)
     }
 
+    /// A user's entry as it is now, read from the source without keeping it (a walk over all of them).
+    fn peek(&self, user: &str) -> Option<Arc<Entry>> {
+        let entry = match (self.held.get(user), self.read_cache().get(user)) {
+            (Some(held), _) => held.clone(),
+            (None, Some(read)) => read.clone(),
+            (None, None) => match self.source.as_ref()?.entry(user) {
+                Ok(found) => found.map(Arc::new),
+                Err(_) => {
+                    self.failed.store(true, Ordering::Relaxed);
+                    None
+                }
+            },
+        };
+        entry.filter(|e| !e.is_empty())
+    }
+
     /// A user's entry (none if it has neither part).
     pub fn get(&self, user: &str) -> Option<Arc<Entry>> {
         let entry = match self.held.get(user) {
@@ -266,23 +282,27 @@ impl Lists {
             }
             return;
         }
+        // Read as they are, none kept: a walk holds a page's at a time.
         for page in 0..oyip::net::limits::STORAGE_PAGES {
             for user in self.page_users(page, page_of) {
-                if self.get(&user).is_some_and(|e| !each(&user, &e)) {
+                if self.peek(&user).is_some_and(|e| !each(&user, &e)) {
                     return;
                 }
             }
         }
     }
 
-    /// Every user, in no particular order (`each`).
+    /// Every user, in no particular order: with a source, from its index of pages (none read).
     pub fn users(&self, page_of: PageOf<'_>) -> Vec<String> {
-        let mut users = Vec::new();
-        self.each(page_of, |user, _| {
-            users.push(user.to_owned());
-            true
-        });
-        users
+        if self.source.is_none() {
+            return self.held().map(|(user, _)| user.clone()).collect();
+        }
+        (0..oyip::net::limits::STORAGE_PAGES).flat_map(|page| self.page_users(page, page_of)).collect()
+    }
+
+    /// A user's entry without keeping it read (`each_entry` of the storage).
+    pub fn peek_entry(&self, user: &str) -> Option<Arc<Entry>> {
+        self.peek(user)
     }
 
     /// The entries held (without a source: every one), in order.

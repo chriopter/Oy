@@ -2577,3 +2577,83 @@ fn two_devices_writing_the_same_pages_at_once_both_end_with_every_friend() {
     assert_eq!((empty.name, empty.color), (None, None));
     assert!(a.saved().state.contacts.get(&made_up(10_007)).is_some_and(|c| c.accepted), "a contact there too");
 }
+
+/// A device of the account `secret` registered into a state database of its own, read on demand from the start (as
+/// the CLI: `DbStore::read_on_demand`): a link keeps the pages unopened.
+fn register_on_demand(transport: Arc<dyn Transport>, name: &str, secret: [u8; 32], zk: &[u8]) -> Client {
+    let dir =
+        std::env::temp_dir().join(format!("oy-pages2-{}-{}", std::process::id(), oyip::sha256(name.as_bytes())[0]));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db =
+        Arc::new(oy_client::statedb::StateDb::open_fresh(dir.join("state.db"), [7; 32], Arc::new(|_| {})).unwrap());
+    let store = Arc::new(oy_client::statedb::DbStore::new(db, None, None).read_on_demand());
+    let client =
+        Client::register_username_saved(transport, store, [7; 32], name, Some(secret), None, None, Push::none(), None)
+            .unwrap();
+    ready(client, zk)
+}
+
+/// A friend blocked on its page only (the record full of others): a new device that opens no page at its link still
+/// drops what they send, and refuses a send to them; a friend's Yo shows as a friend's; the counts are every friend's.
+#[test]
+fn a_block_on_a_page_not_opened_yet_holds_on_a_new_device() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let a = register(transport.clone(), "PAGEDBLOCK", None, &zk);
+    let mut saved = a.saved();
+    for i in 0..3000u64 {
+        let name = oyip::seal::storage::Field { value: Some(format!("A named friend {i}")), at: i + 1 };
+        let friend = oyip::seal::storage::Friend { name, ..Default::default() };
+        saved.state.insert_friend_for_tests(&made_up(i), friend);
+    }
+    saved.state.storage_paged = false;
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    a.write_storage().unwrap();
+    let mut rude = register(transport.clone(), "PAGEDRUDE", None, &zk);
+    let mut kind = register(transport.clone(), "PAGEDKIND", None, &zk);
+    for person in [&mut rude, &mut kind] {
+        person.maintenance().unwrap();
+    }
+    // The record's last room taken by friends of 64-byte names, so two more of them find none.
+    for i in 3000..3200u64 {
+        a.set_friend(&made_up(i), Some("F".repeat(64)), None).unwrap();
+    }
+    a.write_storage().unwrap();
+    a.set_friend(kind.user_id(), Some("K".repeat(64)), None).unwrap();
+    a.set_friend(rude.user_id(), Some("R".repeat(64)), None).unwrap();
+    a.set_blocked(rude.user_id(), true).unwrap();
+    a.write_storage().unwrap();
+    // Neither in the record (it was full): on their pages only.
+    let response = a.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
+    let stored: oyip::net::api::Storage = oyip::decode(&response.body).unwrap();
+    let id = a.user_id();
+    let user: Vec<u8> = (0..id.len()).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()).collect();
+    let record = oy_client::storage::open(&a.account_secret(), &user, stored.data.as_slice()).unwrap();
+    let size = serde_json::to_vec(&record).unwrap().len();
+    assert!(
+        !record.friends.contains_key(rude.user_id()) && !record.friends.contains_key(kind.user_id()),
+        "{} friends, {size} bytes",
+        record.friends.len()
+    );
+
+    let mut b = register_on_demand(transport.clone(), "PAGEDBLOCK", a.account_secret(), &zk);
+    b.sync(0).unwrap();
+    assert!(!b.saved().state.storage_unopened.is_empty(), "the link opened no page");
+    assert_eq!(b.friend_counts(), (3202, 1), "every friend counted, the block too");
+    rude.send(b.user_id(), Demo::Text("from the blocked".into())).unwrap();
+    kind.send(b.user_id(), Demo::Text("from the kind".into())).unwrap();
+    let events = until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from the kind"));
+    let shown = |e: &Event<Demo>| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from the blocked");
+    assert!(!events.iter().any(shown), "the block held: {events:?}");
+    for _ in 0..3 {
+        assert!(!b.sync(1).unwrap().iter().any(shown));
+        b.acknowledge_only(|_| true);
+    }
+    assert!(b.saved().state.contacts.get(rude.user_id()).is_none_or(|c| c.blocked), "no unblocked contact of them");
+    let request = |e: &Event<Demo>| format!("{e:?}").contains(rude.user_id());
+    assert!(!events.iter().any(request), "nothing of theirs shown, no request: {events:?}");
+    assert!(matches!(b.send(rude.user_id(), Demo::Text("to the blocked".into())), Err(Error::Blocked)));
+    assert!(b.saved().state.contacts.get(kind.user_id()).is_some_and(|c| c.accepted), "a friend, not a request");
+}

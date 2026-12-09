@@ -258,7 +258,7 @@ impl<C: AppContent> Client<C> {
         for page in 0..oyip::net::limits::STORAGE_PAGES {
             let mut entries: BTreeMap<String, crate::lists::Entry> = BTreeMap::new();
             for user in self.state.lists.page_users(page, &page_of) {
-                if let Some(entry) = self.state.lists.get(&user) {
+                if let Some(entry) = self.state.lists.peek_entry(&user) {
                     entries.insert(user, (*entry).clone());
                 }
             }
@@ -521,8 +521,9 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let value = key.map(|key| oyip::b64(&key));
-        // As this device has it already (also from the record, its page unopened): nothing to open or write.
-        if self.state.lists.key(user).is_some_and(|field| field.value == value && !field.unset()) {
+        // A key as this device has it already (also from the record, its page unopened): nothing to open or write. A
+        // forget always opens the page: a key there may be later than what this device has.
+        if value.is_some() && self.state.lists.key(user).is_some_and(|field| field.value == value && !field.unset()) {
             return;
         }
         self.open_page_of(user);
@@ -913,8 +914,11 @@ impl<C: AppContent> Client<C> {
                 return Ok(());
             }
             self.state.storage_change = last;
-            // Read on demand: what this answer kept goes to the database now, not held until the last one.
+            // Read on demand: what this answer kept goes to the database now, not held until the last one; what it
+            // changed applied first, so a restart after the save misses none of it (the cursor is past it then).
             if self.state.lists.sourced() {
+                self.apply_storage_to(changed);
+                changed.clear();
                 self.persist()?;
             }
             if !more || count == 0 {
@@ -942,6 +946,13 @@ impl<C: AppContent> Client<C> {
         self.state.storage_pages.insert(page.page, page.version);
         // Read on demand (the CLI's, the bots'): a page with none of its users here yet (a link) is kept as it came,
         // opened when one of them is used (`open_page`); a link opens none of them.
+        // One kept already and this one not newer (the hub went back): the kept one is merged first, never dropped.
+        if self.state.storage_unopened.contains(&page.page)
+            && self.unopened_version(page.page).is_none_or(|kept| kept >= page.version)
+            && !self.open_page(page.page)
+        {
+            return;
+        }
         let lazy = self.state.lists.sourced()
             && (self.state.storage_unopened.contains(&page.page) || self.page_users(page.page).is_empty());
         if lazy {
@@ -977,20 +988,31 @@ impl<C: AppContent> Client<C> {
 
     /// A page kept as it came (`take_page`) opened now and merged in, what it changed applied: before one of its users
     /// is used or it is written. One no longer there (a build that writes the state whole drops it) is read again.
-    pub(crate) fn open_page(&mut self, page: u16) {
-        if !self.state.storage_unopened.remove(&page) {
-            return;
+    /// Whether it is open now: one that could not be (not there any more, not readable, under a key not here) stays
+    /// kept, so nothing writes over it, and the storage is read again, or locked.
+    pub(crate) fn open_page(&mut self, page: u16) -> bool {
+        if !self.state.storage_unopened.contains(&page) {
+            return true;
         }
         let kept = self.state.lists.unopened(page);
-        self.state.lists.put_unopened(page, None);
         let Some(stored) = kept.and_then(|kept| decode::<api::StoragePage>(&kept).ok()) else {
+            // Not there (a build that writes the state whole drops it) or unreadable now: every page read again.
             self.state.storage_change = 0;
             self.state.storage_fetched = false;
-            return;
+            return false;
         };
         let mut changed = BTreeSet::new();
+        let locked_before = std::mem::replace(&mut self.storage_cache.page_locked, false);
         self.open_taken(&stored, &mut changed);
+        let failed = self.storage_cache.page_locked;
+        self.storage_cache.page_locked |= locked_before;
+        if failed {
+            return false;
+        }
+        self.state.storage_unopened.remove(&page);
+        self.state.lists.put_unopened(page, None);
         self.apply_storage_to(&changed);
+        true
     }
 
     /// `open_page` for a user's page.
@@ -999,6 +1021,12 @@ impl<C: AppContent> Client<C> {
             let page = self.page_of(user);
             self.open_page(page);
         }
+    }
+
+    /// The version of a page kept as it came, if one is.
+    fn unopened_version(&self, page: u16) -> Option<u64> {
+        let kept = self.state.lists.unopened(page)?;
+        decode::<api::StoragePage>(&kept).ok().map(|stored| stored.version)
     }
 
     /// Every page kept as it came opened (a stateless drop, the hub's storage lost), saved every few pages so that a
@@ -1138,8 +1166,11 @@ impl<C: AppContent> Client<C> {
 
     /// A page as it goes up: its users' friend entries and profile keys, under the key the storage is sealed under.
     fn seal_page(&mut self, page: u16) -> Result<api::StoragePage> {
-        // Never written over unread: kept as it came, it is opened first.
-        self.open_page(page);
+        // Never written over unread: kept as it came, it is opened first; one that does not open is not written, nor
+        // one whose users could not all be read.
+        if !self.open_page(page) || self.state.storage_locked {
+            return Err(Error::Protocol("storage page not open"));
+        }
         let replaces = self.state.storage_pages.get(&page).copied().unwrap_or(0);
         let mut content = Storage { version: replaces + 1, ..Storage::default() };
         for user in self.page_users(page) {
@@ -1150,6 +1181,9 @@ impl<C: AppContent> Client<C> {
             if let Some(key) = &entry.key {
                 content.keys.insert(user, key.clone());
             }
+        }
+        if self.state.lists.unreadable() {
+            return Err(Error::Protocol("storage page not read"));
         }
         let key = self.sealing_storage_key().unwrap_or_else(|| storage::key(&self.state.account_secret));
         let data = storage::seal_page_under(&key, &self.user_id_bytes(), page, &content, crate::identity::random)
@@ -1306,6 +1340,9 @@ impl<C: AppContent> Client<C> {
             if self.storage_cache.record.is_none() {
                 return Ok(Record::Unchanged);
             }
+        }
+        if self.state.lists.unreadable() {
+            return Err(Error::Protocol("storage entry not read"));
         }
         let (mut next, added) = self.record_to_write();
         let (friends_in, keys_in) = self.storage_cache.record.as_ref().expect("read above");

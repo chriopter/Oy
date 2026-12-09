@@ -302,6 +302,8 @@ impl<C: AppContent> Client<C> {
     /// Blocks or unblocks a user by user id or any handle: nothing from them is shown or sent to them (spec 3.3).
     pub fn set_blocked(&mut self, who: &str, blocked: bool) -> Result<()> {
         let (user, shown) = self.user_named(&Handle::parse(who)?)?;
+        // Their page of the storage first, if kept unopened: what it holds is applied before this block, not after it.
+        self.open_page_of(&user);
         // Saved, or not made at all: a block only in memory would be lost on restart with what came meanwhile.
         self.atomic(|c| {
             c.apply_block(&user, blocked);

@@ -334,6 +334,9 @@ impl<C: AppContent> Client<C> {
         match self.lookup(&Handle::account_key(&account_key), 0, Vec::new()) {
             Ok((found, username)) if found.account_key == account_key => {
                 let user = hex(&found.user_id);
+                // Their page of the storage, if kept unopened: a friend's contact is made from it before anything
+                // makes one of them as a stranger's (a link opens no page).
+                self.open_page_of(&user);
                 Ok(Some((user, Some(Unpinned { account_key, username, roster: found.devices }))))
             }
             Ok(_) | Err(Error::NoSuchAccount) => Ok(None),
@@ -636,6 +639,8 @@ impl<C: AppContent> Client<C> {
 
     /// A message from a contact.
     pub(super) fn received(&mut self, user: &str, device: &Key, plaintext: &[u8], message: Message<C>) -> Result<()> {
+        // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now.
+        self.open_page_of(user);
         if message.content.unknown().is_some() {
             self.drop_one(oyip::Error::Unsupported.to_string());
             return Ok(());
@@ -676,8 +681,6 @@ impl<C: AppContent> Client<C> {
             self.first_time(user, device, plaintext);
             return Ok(());
         }
-        // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now.
-        self.open_page_of(user);
         // The carried key is kept even from a blocked user: after an unblock theirs is a contact's again (spec 3.3).
         if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
             self.take_key_carried(user, key, generation);

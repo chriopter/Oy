@@ -2143,6 +2143,7 @@ impl<C: AppContent> Client<C> {
     /// A handle the hub says is this user's now: no other contact is known by it any more (it was theirs once).
     fn take_handle(&mut self, user: &str, shown: String) {
         if same_name(&shown, PROBE_HANDLE) {
+            self.open_page_of(user);
             let added = self.state.lists.friend(user).is_some_and(|f| !f.removed.value);
             if let Some(contact) = self.state.contacts.get_mut(user) {
                 contact.probe_service = true;
@@ -2342,7 +2343,9 @@ impl<C: AppContent> Client<C> {
             Some(user) => user,
             None => self.start_chat(&handle)?,
         };
+        // A user known only now (a lookup): their page, and so their block, before anything goes.
         self.open_page_of(&peer);
+        self.check_sendable(Some(&peer))?;
         // Writing back accepts a request.
         self.promote_contact(&peer);
         self.accept_writing(&peer);
