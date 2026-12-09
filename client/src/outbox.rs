@@ -129,8 +129,7 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         let now = (self.clock)();
-        let outdated: Vec<String> =
-            self.state.contacts.iter().filter(|(_, c)| c.outdated_at > 0).map(|(user, _)| user.clone()).collect();
+        let outdated = self.state.contacts.indexed(&crate::state::Ix::Outdated);
         for user in outdated {
             self.note_updated(&user);
         }

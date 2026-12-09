@@ -77,7 +77,7 @@ use oyip::seal::control::Control;
 use oyip::seal::envelope::{ForDevice, Payload, Plain, KIND_MESSAGE, KIND_PLAINTEXT, KIND_PREKEY};
 use oyip::{decode, encode, sha256, DeviceId as HubDeviceId, UserId};
 use signal::Records;
-use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Outgoing, Registering, Slot, State};
+use state::{hex, unhex, Contact, DecryptionError, DevicePayload, Ix, Outgoing, Registering, Slot, State};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -733,6 +733,10 @@ pub(crate) fn hub_signed<'a>(
 }
 
 const HOUR_MS: u64 = 3_600_000;
+/// Contacts a rotation's walk owes the key per page (`key_walk_step`): one save and one delivery each.
+const KEY_WALK_PAGE: usize = 256;
+/// How long a rotation another device began may stay unfinished before this one delivers it (`take_over_rotation`).
+const ROTATION_TAKEOVER_MS: u64 = HOUR_MS;
 
 /// Whether `every` has passed since `at` by a saved wall clock time; a time ahead of `now` (the clock was set back)
 /// counts as passed, so nothing waits until the clock catches up.
@@ -1388,7 +1392,7 @@ impl<C: AppContent> Client<C> {
             .or_else(|| self.contact_wait.get(user).copied().filter(|until| *until > mono))
             .or_else(|| Some(self.held_until.deliveries).filter(|until| *until > mono))
             .map(|until| now + until.saturating_sub(mono));
-        let contact = |flag: fn(&Contact) -> bool| self.state.contacts.get(user).is_some_and(|c| flag(c));
+        let contact = |flag: fn(&Contact) -> bool| self.state.contacts.get(user).is_some_and(|c| flag(&c));
         let reason = match self.last_answer.get(user).copied() {
             _ if self.delivering.contains(user) => OutboxReason::Sending,
             _ if wait.is_some() => return (OutboxReason::RateLimited, wait),
@@ -1718,11 +1722,11 @@ impl<C: AppContent> Client<C> {
         identity::account_pair(&self.state.account_secret).map(|pair| identity::account_key(&pair)).unwrap_or_default()
     }
 
-    fn devices_of(&self, user: &str) -> &[Slot] {
+    fn devices_of(&self, user: &str) -> Vec<Slot> {
         if user == self.state.user_id {
-            &self.state.siblings
+            self.state.siblings.clone()
         } else {
-            self.state.contacts.get(user).map_or(&[], |c| c.devices.as_slice())
+            self.state.contacts.get(user).map_or(Vec::new(), |c| c.devices.clone())
         }
     }
 
@@ -2108,13 +2112,10 @@ impl<C: AppContent> Client<C> {
             }
         }
         // Only those that had the name change (each noted as changed).
-        let had: Vec<String> = self
-            .state
-            .contacts
-            .iter()
-            .filter(|(other, c)| *other != user && c.handles.iter().any(|h| same_name(h, &shown)))
-            .map(|(other, _)| other.clone())
-            .collect();
+        let had: Vec<String> =
+            (self.state.contacts.indexed(&Ix::Name(oyip::net::handle::skeleton(&shown))).into_iter())
+                .filter(|other| other != user)
+                .collect();
         for other in had {
             if let Some(contact) = self.state.contacts.get_mut(&other) {
                 contact.handles.retain(|h| !same_name(h, &shown));
@@ -2131,11 +2132,7 @@ impl<C: AppContent> Client<C> {
             return Some(hex(handle.value.as_slice()));
         }
         let shown = handle.display();
-        self.state
-            .contacts
-            .iter()
-            .find(|(_, c)| c.handles.iter().any(|h| same_name(h, &shown)))
-            .map(|(user, _)| user.clone())
+        self.state.contacts.find(&Ix::Name(oyip::net::handle::skeleton(&shown))).map(|(user, _)| user)
     }
 
     /// The own handles: sending to them is sending to oneself.
@@ -2712,20 +2709,50 @@ impl<C: AppContent> Client<C> {
             self.key_due_to_all();
             self.persist()?;
         }
+        self.take_over_rotation();
+        let revoking = self.state.block_access_due;
+        // A rotation's walk, a page at a time, each saved and delivered before the next.
+        while self.state.key_walk.is_some() {
+            self.key_walk_step();
+            let me = self.state.user_id.clone();
+            let page: Vec<String> =
+                self.state.contacts.indexed(&Ix::KeyDue).into_iter().filter(|user| *user != me).collect();
+            for user in &page {
+                self.queue_key(user)?;
+            }
+            self.persist()?;
+            if !deliver || (revoking && !self.state.access_key_told) {
+                break;
+            }
+            match self.deliver() {
+                Err(error) if retryable(&error) => return Ok(()),
+                other => other?,
+            }
+        }
         let me = self.state.user_id.clone();
-        let due: Vec<String> = self
-            .state
-            .contacts
-            .iter()
-            .filter(|(user, c)| c.key_due && !c.blocked && !c.gone && **user != me)
-            .map(|(user, _)| user.clone())
-            .collect();
+        // Those the index names (never every contact).
+        let due: Vec<String> =
+            self.state.contacts.indexed(&Ix::KeyDue).into_iter().filter(|user| *user != me).collect();
         for user in &due {
             self.queue_key(user)?;
         }
-        let revoking = self.state.block_access_due;
         if revoking || !self.state.access_key_told {
-            // Except on a block, contacts receive the key before the hub takes its check.
+            // A block's new key in the account's storage before the hub takes its check: whichever device runs next
+            // has it and delivers it, should this one be gone first (`take_over_rotation`).
+            if revoking && self.state.storage_dirty && !self.state.storage_locked {
+                match self.sync_storage() {
+                    Err(error) if retryable(&error) => return Ok(()),
+                    Err(Error::Replaced) => return Err(Error::Replaced),
+                    // Never written (a storage full): the block holds all the same, only without that safety.
+                    Err(error) => self.drop_one(format!("storage: {error}")),
+                    Ok(()) if self.state.storage_dirty && !self.state.storage_locked => return Ok(()),
+                    Ok(()) => {}
+                }
+            }
+            // Except on a block, contacts receive the key before the hub takes its check (all of a walk's).
+            if !revoking && self.state.key_walk.is_some() {
+                return Ok(());
+            }
             if !revoking && !due.is_empty() {
                 if !deliver {
                     return Ok(());
@@ -2757,7 +2784,62 @@ impl<C: AppContent> Client<C> {
         if revoking && !self.state.block_access_due && deliver && !self.state.outbox.is_empty() {
             self.deliver()?;
         }
+        // A block's walk goes on once the hub has the check.
+        if revoking && !self.state.block_access_due && deliver && self.state.key_walk.is_some() {
+            return self.profile_keys_with(deliver);
+        }
+        self.finish_rotation();
         Ok(())
+    }
+
+    /// The next page of the walk (`key_due_to_all`): each contact there owed the key if accepted and written with or
+    /// a friend. Done: the storage notes the generation delivered, so no other device takes the walk over.
+    fn key_walk_step(&mut self) {
+        let Some(after) = self.state.key_walk.clone() else { return };
+        let page = self.state.contacts.users_after(Some(after.as_str()).filter(|a| !a.is_empty()), KEY_WALK_PAGE);
+        let Some(last) = page.last().cloned() else {
+            self.state.key_walk = None;
+            return;
+        };
+        for user in &page {
+            let friend = self.state.storage.friends.get(user).is_some_and(|f| !f.removed.value);
+            let Some(contact) = self.state.contacts.get_mut(user) else { continue };
+            contact.key_given = false;
+            // Once an hour per key: a new key goes back at once to a contact that writes identified.
+            contact.key_resent_at = 0;
+            contact.key_due =
+                (contact.key_due || contact.accepted && (contact.chat || friend)) && !contact.blocked && !contact.gone;
+        }
+        self.state.key_walk = Some(last);
+    }
+
+    /// A walk done and its keys delivered (none waits in the outbox for anyone else): the storage notes the generation
+    /// delivered, so no other device takes it over.
+    fn finish_rotation(&mut self) {
+        let (generation, me) = (self.state.key_walk_gen, &self.state.user_id);
+        let waiting = self.state.outbox.iter().any(|item| item.user != *me);
+        let storage = &mut self.state.storage;
+        let open = storage.profile_key_gen.value == generation && storage.profile_key_delivered.value < generation;
+        if self.state.key_walk.is_none() && generation > 0 && open && !waiting {
+            let at = wall_ms().max(storage.profile_key_delivered.at + 1);
+            storage.profile_key_delivered.set(generation, at);
+            self.state.storage_dirty = true;
+        }
+    }
+
+    /// A rotation another device of the account began and has not finished (`Storage::profile_key_delivered` below
+    /// its generation) an hour on: that device may be gone, so this one walks it. Only a rotation a device of this
+    /// build began says so (one of before sets no `pd`).
+    fn take_over_rotation(&mut self) {
+        let storage = &self.state.storage;
+        let (generation, delivered) = (storage.profile_key_gen.value, &storage.profile_key_delivered);
+        let begun = !delivered.unset() && delivered.value < generation;
+        let mine = self.state.profile_key_gen == generation && self.state.profile_key.is_some();
+        let due = (self.clock)() >= storage.profile_key_gen.at.saturating_add(ROTATION_TAKEOVER_MS);
+        if begun && mine && due && self.state.key_walk.is_none() {
+            self.note("profile key: a rotation another device began, delivered from here".into());
+            self.key_due_to_all();
+        }
     }
 
     /// Queues the profile key for `user` if due, ahead of what waits for them, so their answer comes as a contact's,
@@ -2793,15 +2875,10 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The current key is to go to every accepted contact written with and every member of a group joined.
-    fn key_due_to_all(&mut self) {
-        for (user, contact) in self.state.contacts.iter_mut() {
-            let friend = self.state.storage.friends.get(user).is_some_and(|f| !f.removed.value);
-            contact.key_given = false;
-            // Once an hour per key: a new key goes back at once to a contact that writes identified.
-            contact.key_resent_at = 0;
-            contact.key_due =
-                (contact.key_due || contact.accepted && (contact.chat || friend)) && !contact.blocked && !contact.gone;
-        }
+    /// Every contact is walked a page at a time (`key_walk_step`, from `profile_keys`), never all in memory at once.
+    pub(crate) fn key_due_to_all(&mut self) {
+        self.state.key_walk = Some(String::new());
+        self.state.key_walk_gen = self.state.profile_key_gen;
         let members: Vec<String> = self
             .state
             .groups

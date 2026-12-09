@@ -50,7 +50,11 @@ impl<C: AppContent> Client<C> {
             hub_signed: self.hub_key_pinned(),
             ..SecurityStatus::default()
         };
-        for (user, contact) in self.state.contacts.iter().filter(|(_, c)| !c.blocked && !c.gone && c.chat) {
+        // Settings › Encryption, asked for: every contact read, a page at a time.
+        self.state.contacts.each(|user, contact| {
+            if contact.blocked || contact.gone || !contact.chat {
+                return true;
+            }
             status.contacts += 1;
             status.verified += contact.verified as u32;
             for device in &contact.devices {
@@ -58,7 +62,8 @@ impl<C: AppContent> Client<C> {
                 let usable = self.address(user, device.slot).is_ok_and(|a| self.records.usable(&a));
                 status.pq_sessions += usable as u32;
             }
-        }
+            true
+        });
         status
     }
 }

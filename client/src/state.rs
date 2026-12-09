@@ -107,49 +107,151 @@ thread_local! {
     static STORAGE_LISTS_APART: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The contacts, and which changed since the last save took them (`saved`): read through the map (`Deref`), changed
-/// only through the methods here, each of which notes whom it may change. A save writes those alone (`statedb`). Each
-/// contact is shared until changed: a transaction's copy before it (`Client::atomic`) costs a pointer per contact.
-#[derive(Debug, Clone, Default)]
+/// A question about all contacts, answered from an index beside them (`Contacts::indexed`): a store that reads contacts
+/// on demand (`ContactSource`) keeps one, so the answer reads only the contacts it names, never every one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ix {
+    Blocked,
+    /// Its device was named without prekeys (`outdated_at`).
+    Outdated,
+    /// This account's profile key is to go to them (`key_due`, neither blocked nor gone).
+    KeyDue,
+    /// A receipt or a decryption error is due to them (`answer_due`).
+    Answer,
+    /// Pinned to this account key (not gone).
+    Key(Key),
+    /// Has a handle of this skeleton (`same_name`).
+    Name(String),
+}
+
+impl Ix {
+    /// Every index entry a contact has.
+    pub fn of(contact: &Contact) -> Vec<Ix> {
+        let mut ix = Vec::new();
+        let (blocked, gone) = (contact.blocked, contact.gone);
+        if blocked {
+            ix.push(Ix::Blocked);
+        }
+        if contact.outdated_at > 0 {
+            ix.push(Ix::Outdated);
+        }
+        if contact.key_due && !blocked && !gone {
+            ix.push(Ix::KeyDue);
+        }
+        let receipt = contact.receipt_due && !contact.devices.is_empty();
+        if !blocked && !gone && !contact.unconfirmed && (receipt || !contact.decryption_errors.is_empty()) {
+            ix.push(Ix::Answer);
+        }
+        if !gone {
+            ix.push(Ix::Key(contact.account_key));
+        }
+        let mut names: Vec<String> = contact.handles.iter().map(|h| oyip::net::handle::skeleton(h)).collect();
+        names.sort();
+        names.dedup();
+        ix.extend(names.into_iter().map(Ix::Name));
+        ix
+    }
+
+    /// Its name, as the store keys it (under a hash with the state key, `statedb`).
+    pub fn label(&self) -> String {
+        match self {
+            Ix::Blocked => "b".into(),
+            Ix::Outdated => "o".into(),
+            Ix::KeyDue => "d".into(),
+            Ix::Answer => "a".into(),
+            Ix::Key(key) => format!("k{}", hex(key)),
+            Ix::Name(name) => format!("n{name}"),
+        }
+    }
+}
+
+/// Where the contacts not held in memory are, read one at a time when used (`statedb`, as libsignal's records): a
+/// large account's contacts are most of its state, and none is read at the start.
+pub trait ContactSource: Send + Sync {
+    /// A contact as saved (its resend trail left there, `trail_out`).
+    fn contact(&self, user: &str) -> std::result::Result<Option<Contact>, String>;
+    /// The users an index names, as saved.
+    fn indexed(&self, ix: &Ix) -> std::result::Result<Vec<String>, String>;
+    /// How many contacts are saved.
+    fn count(&self) -> std::result::Result<usize, String>;
+    /// The saved contacts after `after` (by user), at most `limit`, in order.
+    fn page(&self, after: Option<&str>, limit: usize) -> std::result::Result<Vec<(String, Contact)>, String>;
+}
+
+/// How many contacts a walk over all of them reads at a time (`Contacts::each`).
+const PAGE: usize = 256;
+
+/// The contacts, and which changed since the last save took them (`saved`): changed only through the methods here,
+/// each of which notes whom it may change. A save writes those alone (`statedb`). Each contact is shared until
+/// changed: a transaction's copy before it (`Client::atomic`) costs a pointer per contact held.
+///
+/// Without a source all of them are held (a state read whole, or new). With one (`set_source`) only those used since
+/// the last save are: the others are read when asked for, and questions about all of them go to its index
+/// (`indexed`, `count`, `each`). Saved, they are let go.
+#[derive(Default)]
 pub struct Contacts {
-    map: BTreeMap<String, Arc<Contact>>,
+    /// Held: with a source, `None` for one known not to be there (removed, or not saved).
+    map: BTreeMap<String, Option<Arc<Contact>>>,
+    /// Read through a shared reference from the source since the last save, not changed.
+    read: std::sync::Mutex<BTreeMap<String, Option<Arc<Contact>>>>,
     changed: BTreeSet<String>,
     /// Any of them may have changed (`iter_mut`, `values_mut`): every one is written.
     all_changed: bool,
     /// Saves so far: a transaction rolled back over a save notes every one (`Client::atomic`).
     saves: u64,
+    source: Option<Arc<dyn ContactSource>>,
 }
 
 use std::sync::Arc;
 
-/// The same contacts, whatever is noted of them.
+impl Clone for Contacts {
+    fn clone(&self) -> Self {
+        Contacts {
+            map: self.map.clone(),
+            read: std::sync::Mutex::new(self.read_cache().clone()),
+            changed: self.changed.clone(),
+            all_changed: self.all_changed,
+            saves: self.saves,
+            source: self.source.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Contacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Contacts").field("held", &self.map).field("source", &self.source.is_some()).finish()
+    }
+}
+
+/// The same contacts held, whatever is noted of them.
 impl PartialEq for Contacts {
     fn eq(&self, other: &Self) -> bool {
-        self.map == other.map
+        self.iter().eq(other.iter())
     }
 }
 
 impl Eq for Contacts {}
 
-impl std::ops::Deref for Contacts {
-    type Target = BTreeMap<String, Arc<Contact>>;
-    fn deref(&self) -> &Self::Target {
-        &self.map
+impl std::ops::Index<&String> for Contacts {
+    type Output = Contact;
+    /// A contact held (tests: without a source, every one).
+    fn index(&self, user: &String) -> &Contact {
+        self.map.get(user).and_then(Option::as_deref).expect("a contact held")
     }
 }
 
 impl<'a> IntoIterator for &'a Contacts {
     type Item = (&'a String, &'a Arc<Contact>);
-    type IntoIter = std::collections::btree_map::Iter<'a, String, Arc<Contact>>;
+    type IntoIter = Box<dyn Iterator<Item = (&'a String, &'a Arc<Contact>)> + 'a>;
     fn into_iter(self) -> Self::IntoIter {
-        self.map.iter()
+        Box::new(self.iter())
     }
 }
 
 impl FromIterator<(String, Contact)> for Contacts {
     fn from_iter<T: IntoIterator<Item = (String, Contact)>>(iter: T) -> Self {
-        let map = iter.into_iter().map(|(user, contact)| (user, Arc::new(contact))).collect();
-        Contacts { map, changed: BTreeSet::new(), all_changed: true, saves: 0 }
+        let map = iter.into_iter().map(|(user, contact)| (user, Some(Arc::new(contact)))).collect();
+        Contacts { map, all_changed: true, ..Default::default() }
     }
 }
 
@@ -160,11 +262,11 @@ impl From<BTreeMap<String, Contact>> for Contacts {
 }
 
 /// A contact's place in `Contacts::entry`: what is there, or what is put there.
-pub struct ContactEntry<'a>(std::collections::btree_map::Entry<'a, String, Arc<Contact>>);
+pub struct ContactEntry<'a>(&'a mut Option<Arc<Contact>>);
 
 impl<'a> ContactEntry<'a> {
     pub fn or_insert_with(self, make: impl FnOnce() -> Contact) -> &'a mut Contact {
-        Arc::make_mut(self.0.or_insert_with(|| Arc::new(make())))
+        Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(make())))
     }
 
     pub fn or_insert(self, contact: Contact) -> &'a mut Contact {
@@ -177,32 +279,91 @@ impl<'a> ContactEntry<'a> {
 }
 
 impl Contacts {
+    fn read_cache(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Option<Arc<Contact>>>> {
+        self.read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn note(&mut self, user: &str) {
         if !self.all_changed && !self.changed.contains(user) {
             self.changed.insert(user.to_owned());
         }
     }
 
-    pub fn get_mut(&mut self, user: &str) -> Option<&mut Contact> {
-        if self.map.contains_key(user) {
-            self.note(user);
+    /// Reads from the source what is not held or read yet (none without one).
+    fn fetch(&self, user: &str) -> Option<Arc<Contact>> {
+        let source = self.source.as_ref()?;
+        if let Some(read) = self.read_cache().get(user) {
+            return read.clone();
         }
-        self.map.get_mut(user).map(Arc::make_mut)
+        // A database that cannot be read now: as if not there (noted by the database's report).
+        let contact = source.contact(user).ok().flatten().map(Arc::new);
+        self.read_cache().insert(user.to_owned(), contact.clone());
+        contact
+    }
+
+    /// The contact's place in `map`, read from the source first if not held.
+    fn slot(&mut self, user: &str) -> &mut Option<Arc<Contact>> {
+        if !self.map.contains_key(user) {
+            let read = self.read_cache().remove(user);
+            let contact = match read {
+                Some(read) => read,
+                None => self.fetch(user),
+            };
+            self.read_cache().remove(user);
+            self.map.insert(user.to_owned(), contact);
+        }
+        self.map.get_mut(user).expect("just held")
+    }
+
+    /// Reads the contacts not held from `source` from now on (`statedb::StateDb::load_backed`).
+    pub fn set_source(&mut self, source: Arc<dyn ContactSource>) {
+        self.source = Some(source);
+    }
+
+    /// Whether the contacts not held are read when used.
+    pub fn sourced(&self) -> bool {
+        self.source.is_some()
+    }
+
+    pub fn get(&self, user: &str) -> Option<Arc<Contact>> {
+        match self.map.get(user) {
+            Some(held) => held.clone(),
+            None => self.fetch(user),
+        }
+    }
+
+    pub fn contains_key(&self, user: &str) -> bool {
+        self.get(user).is_some()
+    }
+
+    pub fn get_mut(&mut self, user: &str) -> Option<&mut Contact> {
+        match self.slot(user).is_some() {
+            true => self.note(user),
+            // Not there: nothing held for it without a source (every one is held there).
+            false if self.source.is_none() => drop(self.map.remove(user)),
+            false => {}
+        }
+        self.map.get_mut(user).and_then(Option::as_mut).map(Arc::make_mut)
     }
 
     pub fn entry(&mut self, user: String) -> ContactEntry<'_> {
         self.note(&user);
-        ContactEntry(self.map.entry(user))
+        ContactEntry(self.slot(&user))
     }
 
     pub fn insert(&mut self, user: String, contact: Contact) -> Option<Contact> {
         self.note(&user);
-        self.map.insert(user, Arc::new(contact)).map(Arc::unwrap_or_clone)
+        let was = std::mem::replace(self.slot(&user), Some(Arc::new(contact)));
+        was.map(Arc::unwrap_or_clone)
     }
 
     pub fn remove(&mut self, user: &str) -> Option<Contact> {
         self.note(user);
-        self.map.remove(user).map(Arc::unwrap_or_clone)
+        let was = match self.source {
+            Some(_) => self.slot(user).take(),
+            None => self.map.remove(user).flatten(),
+        };
+        was.map(Arc::unwrap_or_clone)
     }
 
     pub fn extend(&mut self, contacts: impl IntoIterator<Item = (String, Contact)>) {
@@ -211,20 +372,157 @@ impl Contacts {
         }
     }
 
-    /// May change any of them: every one is noted.
+    /// The contacts held, in order: without a source every one (a state read whole, tests); with one only those used
+    /// since the last save. A question about all of them asks `indexed`, `count` or `each`.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<Contact>)> {
+        self.map.iter().filter_map(|(user, contact)| Some((user, contact.as_ref()?)))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.iter().map(|(user, _)| user)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Arc<Contact>> {
+        self.iter().map(|(_, contact)| contact)
+    }
+
+    /// How many there are (with a source: as saved, and those changed since).
+    pub fn len(&self) -> usize {
+        let Some(source) = &self.source else { return self.iter().count() };
+        let saved = source.count().unwrap_or(0);
+        // Each changed one as it is now against whether the source has it.
+        let mut n = saved as i64;
+        for user in &self.changed {
+            let now = self.map.get(user).is_some_and(Option::is_some);
+            let before = source.contact(user).ok().flatten().is_some();
+            n += now as i64 - before as i64;
+        }
+        n.max(0) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match &self.source {
+            None => self.iter().next().is_none(),
+            Some(_) => self.len() == 0,
+        }
+    }
+
+    /// The users an index names now (`Ix`), in order: from the source's index, the changed ones as they are now.
+    pub fn indexed(&self, ix: &Ix) -> Vec<String> {
+        let held = |user: &String, contact: &Contact| Ix::of(contact).contains(ix).then(|| user.clone());
+        let Some(source) = &self.source else {
+            return self.iter().filter_map(|(user, contact)| held(user, contact)).collect();
+        };
+        let mut users: BTreeSet<String> = source.indexed(ix).unwrap_or_default().into_iter().collect();
+        for user in &self.changed {
+            users.remove(user);
+        }
+        for user in &self.changed {
+            if let Some(Some(contact)) = self.map.get(user) {
+                users.extend(held(user, contact));
+            }
+        }
+        users.into_iter().collect()
+    }
+
+    /// The first user an index names, and their contact.
+    pub fn find(&self, ix: &Ix) -> Option<(String, Arc<Contact>)> {
+        self.indexed(ix).into_iter().find_map(|user| Some((user.clone(), self.get(&user)?)))
+    }
+
+    /// Every contact, one page at a time from the source (the app's list, a rotation's walk): what `each` returns
+    /// false for ends it.
+    pub fn each(&self, mut each: impl FnMut(&str, &Contact) -> bool) {
+        let Some(source) = &self.source else {
+            for (user, contact) in self.iter() {
+                if !each(user, contact) {
+                    return;
+                }
+            }
+            return;
+        };
+        let mut after: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        loop {
+            let page = source.page(after.as_deref(), PAGE).unwrap_or_default();
+            let Some((last, _)) = page.last() else { break };
+            after = Some(last.clone());
+            for (user, saved) in &page {
+                let contact = match self.map.get(user) {
+                    Some(held) if self.changed.contains(user) => held.clone(),
+                    _ => Some(Arc::new(saved.clone())),
+                };
+                seen.insert(user.clone());
+                if contact.is_some_and(|c| !each(user, &c)) {
+                    return;
+                }
+            }
+        }
+        for user in self.changed.iter().filter(|user| !seen.contains(*user)) {
+            if let Some(Some(contact)) = self.map.get(user) {
+                if !each(user, contact) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The users after `after`, at most `limit`, in order (a walk in steps: `Client::key_due_to_all`).
+    pub fn users_after(&self, after: Option<&str>, limit: usize) -> Vec<String> {
+        let mut users = Vec::new();
+        let Some(source) = &self.source else {
+            let from = after.map_or(std::ops::Bound::Unbounded, |a| std::ops::Bound::Excluded(a.to_owned()));
+            let held = self.map.range::<String, _>((from, std::ops::Bound::Unbounded));
+            return held.filter(|(_, c)| c.is_some()).map(|(u, _)| u.clone()).take(limit).collect();
+        };
+        let saved = source.page(after, limit).unwrap_or_default();
+        let to = saved.last().map(|(user, _)| user.clone());
+        users.extend(saved.into_iter().map(|(user, _)| user).filter(|user| self.get(user).is_some()));
+        // Those made since, between `after` and the page's end (or past it if the page is the last).
+        let full = to.is_some() && users.len() >= limit;
+        for user in &self.changed {
+            let after_ok = after.is_none_or(|a| user.as_str() > a);
+            let before_end = !full || to.as_ref().is_none_or(|to| user <= to);
+            if after_ok && before_end && self.map.get(user).is_some_and(Option::is_some) && !users.contains(user) {
+                users.push(user.clone());
+            }
+        }
+        users.sort();
+        users.truncate(limit);
+        users
+    }
+
+    /// May change any held: every one held is noted.
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut Contact) -> bool) {
-        self.all_changed = true;
-        self.map.retain(|user, contact| keep(user, Arc::make_mut(contact)));
+        self.all_changed_held();
+        for (user, contact) in self.map.iter_mut() {
+            if contact.as_mut().is_some_and(|c| !keep(user, Arc::make_mut(c))) {
+                *contact = None;
+            }
+        }
+        if self.source.is_none() {
+            self.map.retain(|_, contact| contact.is_some());
+        }
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (&String, &mut Contact)> {
-        self.all_changed = true;
-        self.map.iter_mut().map(|(user, contact)| (user, Arc::make_mut(contact)))
+        self.all_changed_held();
+        self.map.iter_mut().filter_map(|(user, contact)| Some((user, Arc::make_mut(contact.as_mut()?))))
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Contact> {
-        self.all_changed = true;
-        self.map.values_mut().map(Arc::make_mut)
+        self.iter_mut().map(|(_, contact)| contact)
+    }
+
+    /// Without a source every one is noted; with one, each held (the others are as the source has them).
+    fn all_changed_held(&mut self) {
+        match self.source {
+            None => self.all_changed = true,
+            Some(_) => {
+                let held: Vec<String> = self.map.keys().cloned().collect();
+                self.changed.extend(held);
+            }
+        }
     }
 
     /// Those changed since the last save (`None`: any may have).
@@ -232,20 +530,43 @@ impl Contacts {
         (!self.all_changed).then_some(&self.changed)
     }
 
-    /// A store has them all as they are now.
+    /// A contact as held (a save's, which never reads the source: its connection is the save's own).
+    pub fn held(&self, user: &str) -> Option<&Arc<Contact>> {
+        self.map.get(user).and_then(Option::as_ref)
+    }
+
+    /// A store has them all as they are now: with a source, they are let go (read again when used).
     pub fn saved(&mut self) {
         self.changed.clear();
         self.all_changed = false;
         self.saves += 1;
+        if self.source.is_some() {
+            self.map.clear();
+            self.read_cache().clear();
+        }
     }
 
     /// Rolled back to `before` (a copy taken before an operation): what the operation changed is noted still, as the
     /// contacts it changed are back as they were; every one if a save went between.
     pub(crate) fn rolled_back(&mut self, mut before: Contacts) -> Contacts {
         if before.saves != self.saves || self.all_changed {
-            before.all_changed = true;
+            before.all_changed_held();
+            if self.source.is_some() {
+                before.changed.append(&mut self.changed);
+            }
         } else {
             before.changed.append(&mut self.changed);
+        }
+        // Those the operation read or changed that `before` did not hold: as the source has them (not changed) or
+        // gone (made by it).
+        if before.source.is_some() {
+            for user in &before.changed {
+                if !before.map.contains_key(user) {
+                    let saved = before.fetch(user);
+                    before.read_cache().remove(user);
+                    before.map.insert(user.clone(), saved);
+                }
+            }
         }
         before.saves = self.saves;
         before
@@ -253,24 +574,27 @@ impl Contacts {
 
     /// The next save writes every one (a store it never saved to).
     pub fn all_changed(&mut self) {
-        self.all_changed = true;
+        self.all_changed_held();
     }
 
     /// One without noting it (taken in from the store: unchanged).
     pub(crate) fn taken_in(&mut self, user: String, contact: Contact) {
-        self.map.insert(user, Arc::new(contact));
+        self.map.insert(user, Some(Arc::new(contact)));
     }
 
     /// A contact's own mutable access without noting a change (the resend trail taken in from the store, or let go
     /// once saved: its rows are as they were).
     pub(crate) fn unnoted(&mut self, user: &str) -> Option<&mut Contact> {
-        self.map.get_mut(user).map(Arc::make_mut)
+        if self.source.is_none() {
+            return self.map.get_mut(user).and_then(Option::as_mut).map(Arc::make_mut);
+        }
+        self.slot(user).as_mut().map(Arc::make_mut)
     }
 }
 
 impl Serialize for Contacts {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        s.collect_map(self.map.iter().map(|(user, contact)| (user, &**contact)))
+        s.collect_map(self.iter().map(|(user, contact)| (user, &**contact)))
     }
 }
 
@@ -279,7 +603,6 @@ impl<'de> Deserialize<'de> for Contacts {
         BTreeMap::<String, Contact>::deserialize(d).map(Contacts::from)
     }
 }
-
 /// A part of the state shared until changed: a transaction's copy before it (`Client::atomic`) costs a pointer.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Shared<T>(Arc<T>);
@@ -373,6 +696,7 @@ fn storage_unless_apart<S: serde::Serializer>(
         requests_open,
         profile_key,
         profile_key_gen,
+        profile_key_delivered,
         keys: _,
         groups: _,
         extra,
@@ -384,6 +708,7 @@ fn storage_unless_apart<S: serde::Serializer>(
         requests_open: requests_open.clone(),
         profile_key: profile_key.clone(),
         profile_key_gen: profile_key_gen.clone(),
+        profile_key_delivered: profile_key_delivered.clone(),
         extra: extra.clone(),
         ..Default::default()
     };
@@ -758,6 +1083,17 @@ pub struct State<C> {
     /// The storage's friends and keys are still to drop (`purge_stateless`), also from the hub's version taken in next.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stateless_purge_due: bool,
+    /// A walk over every contact giving them the profile key (a rotation, `Client::key_due_to_all`): the last user
+    /// done ("" none yet), saved after each page, so a restart goes on where it was and no page holds them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_walk: Option<String>,
+    /// The generation that walk gives (`Storage::profile_key_delivered` once done).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub key_walk_gen: u32,
+    /// When the account's storage was last read (wall clock, ms): read again after `storage::REREAD_MS`, so a change
+    /// whose hint never came (its device gone first) is taken in all the same.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_read_at: u64,
     /// The account's vault as this device holds it (spec 2.6): its key, serial and the identity's seed. None: the
     /// account has none yet, or this device cannot open it (yet).
     #[serde(default, skip_serializing_if = "Option::is_none")]

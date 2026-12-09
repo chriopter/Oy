@@ -85,6 +85,11 @@ impl<C: AppContent> Client<C> {
         self.state.profile_key_gen = self.state.profile_key_gen.max(1) + 1;
         self.state.profile_key_taken = false;
         self.store_own_key();
+        // Begun, not delivered yet: the storage says so, for another device to finish if this one is gone first.
+        let (generation, now) = (self.state.profile_key_gen, crate::wall_ms());
+        let delivered = &mut self.state.storage.profile_key_delivered;
+        let at = now.max(delivered.at + 1);
+        delivered.set(delivered.value.min(generation - 1), at);
         self.state.access_key_told = false;
         self.key_due_to_all();
     }
@@ -109,13 +114,19 @@ impl<C: AppContent> Client<C> {
         self.state.contacts.get(user).is_some_and(|contact| contact.chat)
     }
 
+    /// Every contact, read for the asking a page at a time (the app's list): `contact_count` counts them without.
     pub fn contacts(&self) -> Vec<ContactInfo> {
-        self.state
-            .contacts
-            .iter()
+        let mut all = Vec::new();
+        self.state.contacts.each(|user, c| {
+            all.push((user.to_owned(), c.clone()));
+            true
+        });
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all.into_iter()
             .filter(|(_, c)| !c.probe_service || c.chat)
             .map(|(user, c)| ContactInfo {
-                user: user.clone(),
+                bot: self.known_bot(&user),
+                user,
                 handles: c.handles.clone(),
                 name: c.name.clone(),
                 verified: c.verified,
@@ -124,7 +135,6 @@ impl<C: AppContent> Client<C> {
                 gone: c.gone,
                 outdated: c.outdated_at > 0,
                 accepted: c.accepted,
-                bot: self.known_bot(user),
             })
             .collect()
     }

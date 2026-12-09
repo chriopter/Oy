@@ -198,8 +198,7 @@ impl<C: AppContent> Client<C> {
     /// the key it names (its first message waits for a lookup, and so do the ones after it).
     fn parks_by(&self, account_key: &Key, verified: bool) -> bool {
         verified
-            || (*account_key != self.my_account_key()
-                && !self.state.contacts.values().any(|c| c.account_key == *account_key && !c.gone))
+            || (*account_key != self.my_account_key() && self.state.contacts.find(&Ix::Key(*account_key)).is_none())
     }
 
     /// Parks a payload for a later sync (`State::deferred`); past `DEFERRED` the oldest parked one is dropped, so
@@ -324,8 +323,8 @@ impl<C: AppContent> Client<C> {
         if account_key == self.my_account_key() {
             return Ok(Some((self.state.user_id.clone(), None)));
         }
-        if let Some((user, c)) = self.state.contacts.iter().find(|(_, c)| c.account_key == account_key && !c.gone) {
-            let (user, unnamed) = (user.clone(), c.handles.is_empty());
+        if let Some((user, c)) = self.state.contacts.find(&Ix::Key(account_key)) {
+            let unnamed = c.handles.is_empty();
             if unnamed {
                 self.learn_name(&user, account_key);
             }
@@ -816,12 +815,12 @@ impl<C: AppContent> Client<C> {
 
     /// The receipts and decryption errors due (spec 3.2).
     pub(super) fn answer_due(&mut self) -> Result<()> {
-        let due: Vec<(String, bool, Vec<DecryptionError>)> = self
-            .state
-            .contacts
-            .iter()
-            .filter(|(_, c)| !c.blocked && !c.gone && !c.unconfirmed)
-            .map(|(user, c)| {
+        // Those the index names (never every contact).
+        let due: Vec<(String, bool, Vec<DecryptionError>)> = (self.state.contacts.indexed(&Ix::Answer).into_iter())
+            .filter_map(|user| Some((self.state.contacts.get(&user)?, user)))
+            .filter(|(c, _)| !c.blocked && !c.gone && !c.unconfirmed)
+            .map(|(c, user)| {
+                let user = &user;
                 // Not to a request not said yes to (3.3); one whose first message never opened gets one so its session
                 // heals.
                 let answers = c.accepted || !c.chat || self.in_joined_group(user);

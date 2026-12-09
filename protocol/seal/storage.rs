@@ -174,6 +174,10 @@ pub struct Storage {
     /// Its generation (spec 3.3), set with it.
     #[serde(default, rename = "pg", skip_serializing_if = "Field::unset")]
     pub profile_key_gen: Field<u32>,
+    /// The generation of the profile key that reached every contact (spec 3.3): below `profile_key_gen`, a rotation
+    /// is under way, and a device of the account delivers it if the one that made it does not (it may be gone).
+    #[serde(default, rename = "pd", skip_serializing_if = "Field::unset")]
+    pub profile_key_delivered: Field<u32>,
     /// Contacts' profile keys (base64url) by user id (hex), none once forgotten. The first to go when it would not fit.
     #[serde(default, rename = "k", skip_serializing_if = "BTreeMap::is_empty")]
     pub keys: BTreeMap<String, Field<Option<String>>>,
@@ -197,6 +201,7 @@ impl Storage {
         self.requests_open.merge(&other.requests_open);
         self.profile_key.merge(&other.profile_key);
         self.profile_key_gen.merge(&other.profile_key_gen);
+        self.profile_key_delivered.merge(&other.profile_key_delivered);
         for (user, key) in &other.keys {
             self.keys.entry(user.clone()).or_default().merge(key);
         }

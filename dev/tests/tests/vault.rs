@@ -2116,6 +2116,70 @@ fn a_new_device_fetches_a_group_only_when_it_is_used() {
     until(&mut pal, |e| matches!(e, Event::GroupMessage { content: Demo::Text(t), .. } if t == "from the new one"));
     assert_eq!(b.stored_groups().len(), 4);
 }
+/// A transport whose deliveries to inboxes fail (the device went offline, then was removed): what else it asks goes.
+struct NoDeliveries(Arc<dyn Transport>);
+
+impl Transport for NoDeliveries {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if method == "POST" && path.starts_with(&format!("{}/", oyip::net::api::INBOX)) {
+            return Err("offline".into());
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// A block's new profile key is not lost when the device that made it is removed before it delivered it: the key is
+/// in the account's storage before the hub takes its check, and another device of the account, an hour on, delivers
+/// it to every friend. Before, the hub had the new check, no friend had the key, and no device would ever send it.
+#[test]
+fn a_rotated_key_reaches_the_friends_though_its_device_is_gone_first() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let transport = ohttp(&url, "duo");
+    let offline = Arc::new(NoDeliveries(http(&url, "duo")));
+    let mut a = register(offline.clone(), "ROTATOR", None, &zk);
+    let mut b = register(transport.clone(), "ROTATOR", Some(a.account_secret()), &zk);
+    let mut friend = register(transport.clone(), "ROTFRIEND", None, &zk);
+    let rude = register(transport.clone(), "ROTRUDE", None, &zk);
+    // A friend that has the account's key (B wrote to it), and B has the friend from the storage.
+    b.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+    b.maintenance().unwrap();
+    b.write_storage().unwrap();
+    until(&mut friend, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "hi"));
+    let first = b.saved().state.profile_key;
+    let held = |friend: &Client, by: &str| friend.saved().state.contacts.get(by).and_then(|c| c.profile_key);
+    assert_eq!(held(&friend, a.user_id()), first);
+    a.sync(0).unwrap();
+    a.maintenance().unwrap();
+    assert_eq!(a.saved().state.profile_key, first, "A took the account's key");
+    // A blocks someone: a new key, whose deliveries never leave A; then A is removed.
+    a.set_blocked(rude.user_id(), true).unwrap();
+    let _ = a.maintenance();
+    let rotated = a.saved().state.profile_key;
+    assert_ne!(rotated, first);
+    let number = a.device_number();
+    b.remove_device(number).unwrap();
+    // B, an hour on: it has the key from the storage, and delivers it.
+    for _ in 0..3 {
+        b.sync(0).unwrap();
+        b.maintenance().unwrap();
+    }
+    b.set_clock(Arc::new(|| oy_hub::now_ms() + 2 * 3600 * 1000));
+    for _ in 0..3 {
+        let _ = b.sync(0);
+        let _ = b.maintenance();
+    }
+    assert_eq!(b.saved().state.profile_key, rotated, "B took the rotated key");
+    for _ in 0..5 {
+        friend.sync(1).unwrap();
+        friend.acknowledge_only(|_| true);
+        if held(&friend, a.user_id()) == rotated {
+            break;
+        }
+    }
+    assert_eq!(held(&friend, a.user_id()), rotated, "the friend has the rotated key");
+    assert_eq!(b.saved().state.storage.profile_key_delivered.value, b.saved().state.profile_key_gen);
+}
 /// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
 /// many it answers. A person's account befriends whom it writes to, as before.
 #[test]

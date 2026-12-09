@@ -180,7 +180,12 @@ impl StateDb {
         if self.access.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
             return Err(Error::Internal("records on demand need a database this process alone writes"));
         }
-        Ok((self.load_with(None, key, true)?, Arc::new(Backed(self.clone()))))
+        let mut loaded = self.load_with(None, key, true)?;
+        // Its contacts too: each read when used, and the questions about all of them asked of their index.
+        if let Loaded::Newer { state, .. } = &mut loaded {
+            state.contacts.set_source(Arc::new(Backed(self.clone())));
+        }
+        Ok((loaded, Arc::new(Backed(self.clone()))))
     }
 
     fn load_with<C: AppContent>(&self, known: Option<&str>, key: &[u8; 32], lazy: bool) -> Result<Loaded<C>> {
@@ -195,6 +200,14 @@ impl StateDb {
                 Some(word) if Some(word.as_str()) == known => Loaded::Same,
                 // Nothing held: each write compares with the database or writes what is noted changed.
                 Some(word) if lazy => {
+                    // The contacts' index first, if this database has none yet (once, after an update).
+                    if tables::build_index(&tx, &cipher.key)? {
+                        let (state, records, kinds) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                        tx.commit().map_err(cipher::sqlite_error)?;
+                        self.forget();
+                        *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
+                        return Ok(Loaded::Newer { word, state: Box::new(state), records });
+                    }
                     let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
                     self.forget();
                     *self.contact_kinds.lock().unwrap_or_else(PoisonError::into_inner) = kinds;
@@ -349,6 +362,30 @@ impl crate::signal::Backing for Backed {
 
     fn id(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+}
+
+impl crate::state::ContactSource for Backed {
+    fn contact(&self, user: &str) -> std::result::Result<Option<crate::state::Contact>, String> {
+        self.0.on_cipher(|cipher, conn, _| tables::read_contact(conn, &cipher.key, user)).map_err(|e| e.to_string())
+    }
+
+    fn indexed(&self, ix: &crate::state::Ix) -> std::result::Result<Vec<String>, String> {
+        self.0.on_cipher(|cipher, conn, _| tables::indexed(conn, &cipher.key, ix)).map_err(|e| e.to_string())
+    }
+
+    fn count(&self) -> std::result::Result<usize, String> {
+        self.0.on_cipher(|_, conn, _| tables::count_contacts(conn)).map_err(|e| e.to_string())
+    }
+
+    fn page(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<Vec<(String, crate::state::Contact)>, String> {
+        self.0
+            .on_cipher(|cipher, conn, _| tables::read_contacts(conn, &cipher.key, after, limit))
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -961,9 +998,15 @@ mod tests {
                     }
                 }
                 4 => {
+                    // Every contact, as a rotation walks them: listed a page at a time, each changed through `get_mut`.
                     for state in [&mut truth, &mut lazy] {
-                        for contact in state.contacts.values_mut() {
-                            contact.key_resent_at = u64::from(round);
+                        let mut users = Vec::new();
+                        state.contacts.each(|user, _| {
+                            users.push(user.to_owned());
+                            true
+                        });
+                        for user in users {
+                            state.contacts.get_mut(&user).unwrap().key_resent_at = u64::from(round);
                         }
                     }
                 }
@@ -1025,7 +1068,19 @@ mod tests {
                 // And read on demand again: the same.
                 let (Loaded::Newer { state: again, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
                 assert_eq!(again.storage, truth.storage, "round {round}: storage read on demand");
-                assert_eq!(again.contacts.keys().collect::<Vec<_>>(), truth.contacts.keys().collect::<Vec<_>>());
+                // Read on demand: none held, each there when asked, and counted without reading them.
+                assert_eq!(again.contacts.keys().count(), 0, "no contact read at the start");
+                let mut users = Vec::new();
+                again.contacts.each(|user, _| {
+                    users.push(user.to_owned());
+                    true
+                });
+                assert_eq!(users, truth.contacts.keys().cloned().collect::<Vec<_>>());
+                assert_eq!(again.contacts.len(), truth.contacts.len());
+                for (user, contact) in &truth.contacts {
+                    let key = crate::state::Ix::Key(contact.account_key);
+                    assert_eq!(again.contacts.indexed(&key).contains(user), !contact.gone, "round {round}: index");
+                }
             }
         }
     }

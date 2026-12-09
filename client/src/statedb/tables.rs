@@ -588,6 +588,7 @@ pub(super) fn write_lazy<C: AppContent>(
             users.into_iter().collect()
         }
     };
+    let index = index_built(db)?;
     let mut kinds: BTreeSet<&str> = kinds.iter().map(String::as_str).collect();
     kinds.extend(CONTACT_PARTS.iter().map(|(field, _)| match *field {
         "handles" => "contacts.handles",
@@ -596,7 +597,11 @@ pub(super) fn write_lazy<C: AppContent>(
     }));
     let mut drop_kind = db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2").map_err(sql)?;
     for user in &users {
-        let contact = state.contacts.get(user);
+        // As held: never read from the database here (its connection is this write's).
+        let contact = state.contacts.held(user);
+        if index {
+            write_index(db, key, &mut writer, user, contact.map(|c| &**c))?;
+        }
         let out = contact.is_some_and(|c| c.trail_out);
         // Its trail while out: the database's `sent_devices` (in its own row) and `sent` rows stay.
         let devices = match out {
@@ -722,7 +727,7 @@ const REST: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'si
 /// `REST` without the storage's lists (`read_storage_lists`).
 const REST_LIGHT: &str = "SELECT kind, owner, entry, value FROM rows WHERE kind <> 'signal' AND kind <> 'contacts' \
                           AND NOT (kind >= 'contacts.' AND kind < 'contacts/') \
-                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g')";
+                          AND kind NOT IN ('storage.friends', 'storage.k', 'storage.g', 'ix', 'ix.u', 'ix.v')";
 
 /// A row opened and parsed, if there is one.
 fn read_value<T: serde::de::DeserializeOwned>(db: &Connection, key: &[u8; 32], row: &Key) -> crate::Result<Option<T>> {
@@ -825,6 +830,11 @@ fn read_into<C: AppContent>(
         let found = stmt.query_map([], |row| row.get(0)).map_err(sql)?;
         found.collect::<rusqlite::Result<_>>().map_err(sql)?
     };
+    // Read on demand: no contact now (`Contacts::set_source`), each read when used.
+    if lazy {
+        state.contacts.saved();
+        return Ok((state, held_rows, kinds));
+    }
     let mut users = Vec::new();
     each_row(
         db,
@@ -865,6 +875,153 @@ fn read_into<C: AppContent>(
     Ok((state, held_rows, kinds))
 }
 
+/// The index of the contacts (`state::Ix`), for a state read on demand: rows `ix` (owner: the entry's name hashed
+/// with the state key, entry: the user), `ix.u` (each user's entries, to take them out again) and `ix.v` (built).
+/// A build that writes the state whole (the apps') drops them with every row it does not know; the next read on
+/// demand builds them again.
+const IX: &str = "ix";
+const IX_USER: &str = "ix.u";
+const IX_BUILT: (&str, &str, &str) = ("ix.v", "", "1");
+
+/// An index entry's name in the database: the hash of its label under the state key (a handle or a key is not
+/// written down in the clear).
+fn ix_owner(key: &[u8; 32], ix: &crate::state::Ix) -> String {
+    let mut input = key.to_vec();
+    input.extend_from_slice(b"oy contact index v1");
+    input.extend_from_slice(ix.label().as_bytes());
+    let hash = oyip::sha256(&input);
+    input.zeroize();
+    crate::state::hex(&hash[..16])
+}
+
+fn index_built(db: &Connection) -> crate::Result<bool> {
+    let mut stmt =
+        db.prepare_cached("SELECT 1 FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?;
+    stmt.exists(params![IX_BUILT.0, IX_BUILT.1, IX_BUILT.2]).map_err(sql)
+}
+
+/// A contact's index entries as it is now (none: gone), in place of those it had.
+fn write_index(
+    db: &Connection,
+    key: &[u8; 32],
+    writer: &mut Writer<'_>,
+    user: &str,
+    contact: Option<&crate::state::Contact>,
+) -> crate::Result<()> {
+    let own = (IX_USER.to_owned(), String::new(), user.to_owned());
+    let old: Vec<String> = read_value(db, key, &own)?.unwrap_or_default();
+    let mut new: Vec<String> =
+        contact.map(|c| crate::state::Ix::of(c).iter().map(|ix| ix_owner(key, ix)).collect()).unwrap_or_default();
+    new.sort();
+    new.dedup();
+    if new == old {
+        return Ok(());
+    }
+    for owner in old.iter().filter(|owner| !new.contains(owner)) {
+        writer.remove(&mut Rows::new(), &(IX.to_owned(), owner.clone(), user.to_owned()))?;
+    }
+    for owner in new.iter().filter(|owner| !old.contains(owner)) {
+        writer.put_lazy_row(&(IX.to_owned(), owner.clone(), user.to_owned()), Vec::new())?;
+    }
+    match new.is_empty() {
+        true => writer.remove(&mut Rows::new(), &own),
+        false => writer.put_lazy_row(&own, serde_json::to_vec(&new).expect("names encode")),
+    }
+}
+
+fn writer<'a>(db: &'a Connection, key: &'a [u8; 32]) -> crate::Result<Writer<'a>> {
+    Ok(Writer {
+        key,
+        remove: db.prepare_cached("DELETE FROM rows WHERE kind = ?1 AND owner = ?2 AND entry = ?3").map_err(sql)?,
+        upsert: db
+            .prepare_cached("INSERT OR REPLACE INTO rows (kind, owner, entry, value) VALUES (?1, ?2, ?3, ?4)")
+            .map_err(sql)?,
+    })
+}
+
+/// The contacts' index built, if a database has none yet (written by a build before it, or by one that writes the
+/// state whole): every contact read once, one at a time. Whether it was built now.
+pub(super) fn build_index(db: &Connection, key: &[u8; 32]) -> crate::Result<bool> {
+    if index_built(db)? {
+        return Ok(false);
+    }
+    db.execute("DELETE FROM rows WHERE kind IN (?1, ?2)", params![IX, IX_USER]).map_err(sql)?;
+    let mut writer = writer(db, key)?;
+    let users: Vec<String> = {
+        let mut stmt =
+            db.prepare_cached("SELECT entry FROM rows WHERE kind = 'contacts' AND owner = ''").map_err(sql)?;
+        let found = stmt.query_map([], |row| row.get::<_, String>(0)).map_err(sql)?;
+        found.collect::<rusqlite::Result<_>>().map_err(sql)?
+    };
+    for user in &users {
+        let contact = read_contact(db, key, user)?;
+        write_index(db, key, &mut writer, user, contact.as_ref())?;
+    }
+    writer.put_lazy_row(&(IX_BUILT.0.into(), IX_BUILT.1.into(), IX_BUILT.2.into()), Vec::new())?;
+    Ok(true)
+}
+
+/// A contact as the database has it, its resend trail left there (`Contact::trail_out`).
+pub(super) fn read_contact(
+    db: &Connection,
+    key: &[u8; 32],
+    user: &str,
+) -> crate::Result<Option<crate::state::Contact>> {
+    let own = (CONTACTS.to_owned(), String::new(), user.to_owned());
+    let Some(mut fields) = read_value::<Object>(db, key, &own)? else { return Ok(None) };
+    fields.remove("sent_devices");
+    let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
+    let mut parts = Plain(Rows::new());
+    for kind in ["contacts.handles", "contacts.decryption_errors"] {
+        parts.0.extend(select(db, key, query, [kind, user])?);
+    }
+    // Its trail (`sent`) as none: left in the database.
+    join(&parts.0, CONTACTS, user, &mut fields, CONTACT_PARTS)?;
+    drop(parts);
+    let mut contact: crate::state::Contact = serde_json::from_value(Value::Object(fields)).map_err(|_| Error::State)?;
+    contact.trail_out = true;
+    Ok(Some(contact))
+}
+
+/// The contacts after `after` (by user), at most `limit`, in order.
+pub(super) fn read_contacts(
+    db: &Connection,
+    key: &[u8; 32],
+    after: Option<&str>,
+    limit: usize,
+) -> crate::Result<Vec<(String, crate::state::Contact)>> {
+    let users: Vec<String> = {
+        let mut stmt = db
+            .prepare_cached(
+                "SELECT entry FROM rows WHERE kind = 'contacts' AND owner = '' AND entry > ?1 ORDER BY entry LIMIT ?2",
+            )
+            .map_err(sql)?;
+        let found = stmt.query_map(params![after.unwrap_or(""), limit as i64], |row| row.get::<_, String>(0));
+        let users = found.map_err(sql)?.collect::<rusqlite::Result<_>>().map_err(sql)?;
+        users
+    };
+    let mut out = Vec::with_capacity(users.len());
+    for user in users {
+        if let Some(contact) = read_contact(db, key, &user)? {
+            out.push((user, contact));
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn count_contacts(db: &Connection) -> crate::Result<usize> {
+    let mut stmt =
+        db.prepare_cached("SELECT COUNT(*) FROM rows WHERE kind = 'contacts' AND owner = ''").map_err(sql)?;
+    stmt.query_row([], |row| row.get::<_, i64>(0)).map(|n| n as usize).map_err(sql)
+}
+
+/// The users an index entry names.
+pub(super) fn indexed(db: &Connection, key: &[u8; 32], ix: &crate::state::Ix) -> crate::Result<Vec<String>> {
+    let mut stmt =
+        db.prepare_cached("SELECT entry FROM rows WHERE kind = ?1 AND owner = ?2 ORDER BY entry").map_err(sql)?;
+    let found = stmt.query_map(params![IX, ix_owner(key, ix)], |row| row.get::<_, String>(0)).map_err(sql)?;
+    found.collect::<rusqlite::Result<_>>().map_err(sql)
+}
 /// Rows opened, wiped when dropped (also on an error's way out).
 struct Plain(Rows);
 

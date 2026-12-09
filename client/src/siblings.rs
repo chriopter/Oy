@@ -52,9 +52,9 @@ impl<C: AppContent> Client<C> {
             .contacts
             .get(user)
             .filter(|c| c.accepted && !c.probe_service && !c.blocked && !c.gone)
-            .and_then(|c| c.handles.last())
+            .and_then(|c| c.handles.last().cloned())
             .filter(|name| !same_name(name, PROBE_HANDLE));
-        let message = name.and_then(|name| oyip::seal::control::with_name(&message, name)).unwrap_or(message);
+        let message = name.and_then(|name| oyip::seal::control::with_name(&message, &name)).unwrap_or(message);
         let own = self.state.user_id.clone();
         self.enqueue_with_urgency(&own, encode(&Plain { to: Some(to), content: message.into() }), true);
         self.state.outbox.back_mut().expect("enqueued").audience = audience;
@@ -94,8 +94,8 @@ impl<C: AppContent> Client<C> {
 
     /// Names a contact by a sibling's name unless another contact has that name here.
     fn take_sibling_name(&mut self, user: &str, name: String) {
-        let taken =
-            self.state.contacts.iter().any(|(other, c)| other != user && c.handles.iter().any(|h| same_name(h, &name)));
+        let skeleton = oyip::net::handle::skeleton(&name);
+        let taken = self.state.contacts.indexed(&crate::state::Ix::Name(skeleton)).iter().any(|other| other != user);
         if !taken {
             self.take_handle(user, name);
         }

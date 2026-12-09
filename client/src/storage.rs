@@ -42,6 +42,9 @@ pub struct FriendInfo {
     pub blocked: bool,
 }
 
+/// How long the storage is taken as read: then read again, even with no hint from another device (`sync_storage`).
+pub(crate) const REREAD_MS: u64 = 3_600_000;
+
 /// How often a write that lost to another writer is merged and tried again.
 const WRITE_TRIES: usize = 4;
 
@@ -485,7 +488,6 @@ impl<C: AppContent> Client<C> {
         let own = self.state.storage.profile_key.value.as_deref().and_then(decode_key);
         match own {
             Some(key) if self.state.profile_key != Some(key) => {
-                let new = self.state.profile_key.is_some();
                 self.state.profile_key = Some(key);
                 self.state.profile_key_gen = self.state.storage.profile_key_gen.value;
                 self.state.profile_key_taken = true;
@@ -493,10 +495,10 @@ impl<C: AppContent> Client<C> {
                 self.state.access_key_told = false;
                 // A key made elsewhere while this device had its own: every contact gets it; a new phone's first key
                 // not.
+                // Who made it delivers it; if that device is gone first, one of the others does an hour on
+                // (`take_over_rotation`).
                 if self.state.block_access_due {
                     self.rotate_profile_key();
-                } else if new {
-                    self.key_due_to_all();
                 }
             }
             Some(_) => {}
@@ -906,14 +908,14 @@ impl<C: AppContent> Client<C> {
         self.storage_taken(&changed);
         record?;
         // Blocks this device had and the storage has not go up with the first write.
-        let blocked: Vec<String> =
-            self.state.contacts.iter().filter(|(_, c)| c.blocked).map(|(u, _)| u.clone()).collect();
+        let blocked = self.state.contacts.indexed(&crate::state::Ix::Blocked);
         for user in blocked {
             if self.state.storage.friends.get(&user).is_none_or(|f| f.blocked.at == 0) {
                 self.storage_block(&user, true);
             }
         }
         self.state.storage_fetched = true;
+        self.state.storage_read_at = (self.clock)();
         Ok(())
     }
     /// Brings the storage in line with the hub's: fetched once before anything is received, then written on change,
@@ -922,7 +924,8 @@ impl<C: AppContent> Client<C> {
         self.storage_cache.vault_synced = false;
         // A hub without pages may have them now (a rolling update done): tried again with each sync.
         self.storage_cache.no_pages = false;
-        if !self.state.storage_fetched {
+        let stale = (self.clock)() >= self.state.storage_read_at.saturating_add(REREAD_MS);
+        if !self.state.storage_fetched || stale {
             self.read_storage()?;
             self.persist()?;
         }
