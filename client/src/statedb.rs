@@ -178,7 +178,17 @@ impl StateDb {
         self: &Arc<Self>,
         key: &[u8; 32],
     ) -> Result<(Loaded<C>, Arc<dyn crate::signal::Backing>)> {
-        let mut loaded = self.load_with(None, key, true)?;
+        self.load_backed_since(None, key)
+    }
+
+    /// `load_backed` unless the state is still the one of `known` (`Loaded::Same`: one row read): what a process
+    /// beside another asks before each step, so it reads again only what another one changed.
+    pub fn load_backed_since<C: AppContent>(
+        self: &Arc<Self>,
+        known: Option<&str>,
+        key: &[u8; 32],
+    ) -> Result<(Loaded<C>, Arc<dyn crate::signal::Backing>)> {
+        let mut loaded = self.load_with(known, key, true)?;
         // Its contacts too: each read when used, and the questions about all of them asked of their index.
         if let Loaded::Newer { state, .. } = &mut loaded {
             state.contacts.set_source(Arc::new(Backed(self.clone())));
@@ -1126,12 +1136,76 @@ mod tests {
         }
     }
 
-    /// Two processes on one database, as the app and its notification service: the app reads the state whole, the
-    /// service (a process of its own) on demand, each changes a contact and adds one per round at the same time, and
-    /// a save that lost to the other's reads again and tries anew. Nothing is lost, each sees the other's change once
-    /// it reads again, and the contacts' index the service asks stays right with the app's saves.
+    /// The app's list a page at a time, from a state read on demand: the same as all of it, in order; and a state
+    /// asked again under its word is not read again.
     #[test]
-    fn two_processes_one_on_demand_lose_nothing() {
+    fn the_contacts_page_by_page_are_the_list() {
+        let dir = Dir::new("pages");
+        let db = Arc::new(open(&dir.0.join("state.sqlite")));
+        let mut state = initial();
+        for i in 0..40u32 {
+            let contact =
+                crate::state::Contact { handles: vec![format!("p{i}")], chat: i % 3 > 0, ..Default::default() };
+            state.contacts.insert(crate::state::hex(&u128::from(i).to_be_bytes()), contact);
+        }
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&state, entries).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let (client, _) = Client::from_backed_snapshot(Arc::new(Offline), *state, records, backing).unwrap();
+        let (mut paged, mut after) = (Vec::new(), None::<String>);
+        loop {
+            let (page, next) = client.contacts_page(after.as_deref(), 7);
+            paged.extend(page);
+            let Some(next) = next else { break };
+            after = Some(next);
+        }
+        assert_eq!(paged, client.contacts());
+        assert_eq!(paged.len(), 40);
+        assert!(matches!(db.load_backed_since::<C>(Some(&word), &KEY).unwrap().0, Loaded::Same));
+    }
+    /// The contacts' index of a database that has none (the first open after the update) is built in one
+    /// transaction: an open that dies halfway leaves entries without the mark that it is built (here: made up), and
+    /// the next open builds it anew, right, whatever was there.
+    #[test]
+    fn a_half_built_index_is_built_again() {
+        use crate::state::{Contact, Ix};
+        let dir = Dir::new("ixcrash");
+        let path = dir.0.join("state.sqlite");
+        let db = Arc::new(open(&path));
+        let mut state = initial();
+        let key = |i: u32| oyip::sha256(&i.to_be_bytes());
+        for i in 0..30u32 {
+            state.contacts.insert(format!("{i:032x}"), Contact { account_key: key(i), ..Default::default() });
+        }
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&state, entries).unwrap();
+        // Halfway: entries of a few, one of them wrong, and no mark.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for (owner, user) in [("ffff", "00000000000000000000000000000001"), ("eeee", "nobody")] {
+                conn.execute("INSERT INTO rows (kind, owner, entry, value) VALUES ('ix', ?1, ?2, x'')", [owner, user])
+                    .unwrap();
+            }
+            conn.execute("DELETE FROM rows WHERE kind = 'ix.v'", []).unwrap();
+        }
+        let (Loaded::Newer { state: lazy, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        for i in 0..30u32 {
+            let found = lazy.contacts.find(&Ix::Key(key(i))).map(|(user, _)| user);
+            assert_eq!(found, Some(format!("{i:032x}")));
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let made_up: i64 = conn
+            .query_row("SELECT COUNT(*) FROM rows WHERE kind = 'ix' AND owner IN ('ffff', 'eeee')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(made_up, 0, "what was there before is gone");
+    }
+    /// Three processes on one database, as the app, its notification service and its widget: the app reads the state
+    /// whole, the other two (each a process of its own) on demand; each changes a contact and adds one per round at the
+    /// same time, and a save that lost to another's reads again and tries anew. Nothing is lost, the app sees the
+    /// others' changes once it reads again, one reading on demand never reads an older state after a newer one, and the
+    /// contacts' index stays right with the app's saves.
+    #[test]
+    fn three_processes_two_on_demand_lose_nothing() {
         use crate::state::{Contact, Ix};
         const ROUNDS: u64 = 25;
         struct Always;
@@ -1145,11 +1219,11 @@ mod tests {
         let contact = |name: &str| Contact { account_key: oyip::sha256(name.as_bytes()), ..Default::default() };
         let stale = |e: &str| e.contains(STALE) || e.contains("Busy") || e.contains("busy") || e.contains("locked");
         // The service's side, in the child.
-        if let Ok(path) = std::env::var("OY_TWO_DB") {
+        if let (Ok(path), Ok(role)) = (std::env::var("OY_TWO_DB"), std::env::var("OY_TWO_ROLE")) {
             let db = Arc::new(open(std::path::Path::new(&path)));
             db.set_access(Some(Arc::new(Always)));
-            std::fs::write(format!("{path}.ready"), b"").unwrap();
-            let mut retries = 0;
+            std::fs::write(format!("{path}.{role}"), b"").unwrap();
+            let (mut retries, mut most) = (0, 0);
             for round in 0..ROUNDS {
                 std::thread::sleep(std::time::Duration::from_millis(3));
                 loop {
@@ -1158,10 +1232,14 @@ mod tests {
                     };
                     let mut state = *state;
                     assert!(state.contacts.keys().next().is_none(), "nothing read at the start");
+                    // Never fewer than seen before: a state read after another's write is that one or newer.
+                    let now = state.contacts.len();
+                    assert!(now >= most, "{role}: {now} contacts after {most}");
+                    most = now;
                     let records = crate::signal::Records::backed(backing, records, &[5; 32], 1).unwrap();
                     let shared = state.contacts.get_mut(&user(&format!("c{}", round % 5))).unwrap();
                     shared.key_resent_at += 1;
-                    state.contacts.insert(user(&format!("nse{round}")), contact(&format!("nse{round}")));
+                    state.contacts.insert(user(&format!("{role}{round}")), contact(&format!("{role}{round}")));
                     match <DbStore as Store<C>>::save_records(
                         &DbStore::new(db.clone(), Some(word), None),
                         &state,
@@ -1173,7 +1251,7 @@ mod tests {
                     }
                 }
             }
-            eprintln!("two processes: the service's saves made again {retries} times");
+            eprintln!("three processes: {role}'s saves made again {retries} times");
             return;
         }
         let dir = Dir::new("two");
@@ -1188,13 +1266,19 @@ mod tests {
         // The index built once, as the service's first open does.
         drop(db.load_backed::<C>(&KEY).unwrap());
         db.set_access(Some(Arc::new(Always)));
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "statedb::tests::two_processes_one_on_demand_lose_nothing", "--nocapture"])
-            .env("OY_TWO_DB", &path)
-            .spawn()
-            .unwrap();
-        // Both at once: the app starts once the service's process is up.
-        while !std::path::Path::new(&format!("{}.ready", path.display())).exists() {
+        let children: Vec<_> = ["nse", "wid"]
+            .iter()
+            .map(|role| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "statedb::tests::three_processes_two_on_demand_lose_nothing", "--nocapture"])
+                    .env("OY_TWO_DB", &path)
+                    .env("OY_TWO_ROLE", role)
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        // All at once: the app starts once both processes are up.
+        while !["nse", "wid"].iter().all(|role| std::path::Path::new(&format!("{}.{role}", path.display())).exists()) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         // The app's side: the state whole, read again only when another process wrote (`Loaded::Same` otherwise).
@@ -1229,13 +1313,15 @@ mod tests {
                 }
             }
         }
-        assert!(child.wait_with_output().unwrap().status.success(), "the service's side");
+        for child in children {
+            assert!(child.wait_with_output().unwrap().status.success(), "a process on demand");
+        }
         let Loaded::Newer { state, .. } = db.load::<C>(None, &KEY).unwrap() else { panic!() };
         let (sent, given): (u64, u32) =
             state.contacts.values().fold((0, 0), |(s, g), c| (s + c.key_resent_at, g + c.key_gen));
-        assert_eq!((sent, given), (ROUNDS, ROUNDS as u32), "every change of both is there");
+        assert_eq!((sent, given), (2 * ROUNDS, ROUNDS as u32), "every change of all three is there");
         for round in 0..ROUNDS {
-            for side in ["app", "nse"] {
+            for side in ["app", "nse", "wid"] {
                 assert!(state.contacts.contains_key(&user(&format!("{side}{round}"))), "{side}{round} lost");
             }
         }
@@ -1245,14 +1331,14 @@ mod tests {
             seen_service = seen_service.max(service.count());
         }
         assert_eq!(seen_service, ROUNDS as usize, "the app sees every change of the service");
-        eprintln!("two processes: the app's saves taken back and made again {retries} times");
+        eprintln!("three processes: the app's saves taken back and made again {retries} times");
         // The index, as the service asks it: every contact by its key, the app's too.
         let (Loaded::Newer { state: lazy, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
-        for name in (0..ROUNDS).flat_map(|r| [format!("app{r}"), format!("nse{r}")]) {
+        for name in (0..ROUNDS).flat_map(|r| [format!("app{r}"), format!("nse{r}"), format!("wid{r}")]) {
             let found = lazy.contacts.find(&Ix::Key(oyip::sha256(name.as_bytes()))).map(|(u, _)| u);
             assert_eq!(found, Some(user(&name)), "index: {name}");
         }
-        assert_eq!(lazy.contacts.len(), 5 + 2 * ROUNDS as usize);
+        assert_eq!(lazy.contacts.len(), 5 + 3 * ROUNDS as usize);
     }
     /// `OY_SHAPE=contacts,sent,sent_bytes,sent_devices,sessions,session_bytes [OY_LAZY=1] cargo test -p oy-client --lib
     /// open_peak -- --ignored --nocapture`: the memory of opening and saving a state of that shape (a bot's: YoGPT's is
