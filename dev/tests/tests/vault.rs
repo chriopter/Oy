@@ -2732,6 +2732,10 @@ fn devices_that_disagree_on_a_group_stop_writing_the_storage() {
     for id in &groups[..2] {
         saved.state.groups.get_mut(id).unwrap().left = true;
     }
+    // One of them it stored so, too: later than the others' word.
+    let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
+    saved.state.storage.groups.get_mut(&groups[1]).unwrap().removed.set(true, later);
+    saved.state.storage_dirty = true;
     let mut b = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
     // One left for real by a device, the others told.
     a.leave_group(&groups[2]).unwrap();
@@ -2751,6 +2755,8 @@ fn devices_that_disagree_on_a_group_stop_writing_the_storage() {
     }
     let more = writes.load(std::sync::atomic::Ordering::Relaxed) - settled;
     assert_eq!(more, 0, "{more} records written while idle ({settled} before)");
+    // The hub decided: B is in them again.
+    assert!(groups[..2].iter().all(|id| !b.saved().state.groups[id].left), "what B held wrong is right again");
     // All three hold the same: the group left is left, the others stand.
     let views: Vec<_> = [&a, &b, &c].iter().map(|d| d.saved().state.storage.groups.clone()).collect();
     assert!(views.windows(2).all(|v| v[0] == v[1]), "the devices hold the same record");
