@@ -68,7 +68,7 @@ pub(crate) struct Cache {
     page_locked: bool,
     /// What the hub's record holds (`record_digest`), as last read or written: the same again is not written. None:
     /// not known, or to be sealed anew.
-    held: Option<[u8; 32]>,
+    held: Option<Held>,
     /// Another device's record was read since this device last wrote one.
     theirs_since: bool,
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
@@ -78,6 +78,9 @@ pub(crate) struct Cache {
     groups_due: BTreeSet<String>,
     groups_asked: BTreeMap<String, u64>,
 }
+
+/// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
+type Held = ([u8; 32], Option<[u8; 32]>);
 
 /// What a record says, whatever version it goes up as.
 fn record_digest(storage: &Storage) -> [u8; 32] {
@@ -696,8 +699,8 @@ impl<C: AppContent> Client<C> {
                 self.storage_cache.groups_due.insert(id);
                 continue;
             }
-            let Some(removed) = self.state.storage.groups.get(&id).map(|g| g.removed.value) else { continue };
-            if let Some(group) = self.state.groups.get_mut(&id).filter(|g| g.revision > 0 && g.left != removed) {
+            // Also where this device's own word is the later one and stays: it may be the one that is wrong.
+            if let Some(group) = self.state.groups.get_mut(&id).filter(|g| g.revision > 0) {
                 group.named = group.named.max(group.revision.saturating_add(1));
                 self.storage_cache.groups_asked.insert(id, now);
             }
@@ -845,7 +848,7 @@ impl<C: AppContent> Client<C> {
         if theirs.version != version {
             return Err(Error::Protocol("storage version"));
         }
-        self.storage_cache.held = Some(record_digest(&theirs));
+        self.storage_cache.held = Some((record_digest(&theirs), self.sealing_storage_key()));
         for (id, entry) in &theirs.groups {
             if self.state.groups.get(id).is_some_and(|g| g.revision > 0 && g.left != entry.removed.value) {
                 self.storage_cache.groups_due.insert(id.clone());
@@ -1454,12 +1457,15 @@ impl<C: AppContent> Client<C> {
         // Before anything is shed or sealed. Never held back: a record to seal under a new key (`held` not known), or
         // one a block waits for.
         let (turns, last) = self.storage_cache.turns;
-        let free = self.storage_cache.held.is_none() || self.state.block_access_due;
+        let sealing = self.sealing_storage_key();
+        let resealed = self.storage_cache.held.is_none_or(|(_, under)| under != sealing);
+        let free = resealed || self.state.block_access_due;
         if !free && self.storage_cache.theirs_since && !crate::passed((self.clock)(), last, turn_wait(turns)) {
             return Ok(Record::Later);
         }
         let data = self.record_sealed(&mut next)?;
-        let digest = record_digest(&next);
+        // Under another key than the hub's (the vault's from now on): written though it says the same.
+        let digest = (record_digest(&next), self.sealing_storage_key());
         let now = (self.clock)();
         if self.storage_cache.held == Some(digest) {
             // The hub holds just this.
