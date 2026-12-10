@@ -269,14 +269,16 @@ fn ticket_aad(head: [u8; 2]) -> Vec<u8> {
     [TICKET_INFO, &head].concat()
 }
 
-/// The inner routes OHTTP serves (spec 4.1): OyIP's, not admin, support, discovery, tickets or OHTTP itself. A route
-/// that stays outside OHTTP goes into the spec's closed list first (4.1, "Outside OHTTP").
+/// The inner routes OHTTP serves (spec 4.1): OyIP's and user-facing support (`/v1/help/messages`, `/v1/help/read`,
+/// `/v1/help/report`), not admin, crash/error reports, discovery, tickets or OHTTP itself. A route that stays outside
+/// OHTTP goes into the spec's closed list first (4.1, "Outside OHTTP").
 pub fn served_inside(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
+    let help_inside = matches!(path, api::HELP_MESSAGES | api::HELP_READ | api::HELP_REPORT);
     path.starts_with("/v1/")
         && !path.starts_with("/v1/admin")
         && !path.starts_with("/v1/peer/")
-        && !path.starts_with("/v1/help/")
+        && (!path.starts_with("/v1/help/") || help_inside)
         && path != api::OHTTP
         && !path.starts_with(&format!("{}/", api::TICKETS))
 }
@@ -869,10 +871,187 @@ mod tests {
             assert_eq!(status, 503, "{off}");
             assert!(told.abs_diff(crate::now_ms()) < 5_000, "{off}: the hub's time, {told}");
         }
-        for path in ["/v1/admin/users", "/v1/help/messages", "/.well-known/yo-hub-key", "/v1/ohttp", "/v1/blobs/t/x"] {
-            let (wrapped, opener) = wrap("GET", path, &[], now);
-            assert_eq!(open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await.0, 404, "{path}");
+        for (method, path) in [
+            ("GET", "/v1/admin/users"),
+            ("GET", "/v1/peer/sync"),
+            ("POST", api::HELP_CRASH),
+            ("POST", api::HELP_ERROR),
+            ("GET", "/v1/help/messages/extra"),
+            ("GET", "/.well-known/yo-hub-key"),
+            ("POST", api::OHTTP),
+            ("GET", "/v1/blobs/t/x"),
+        ] {
+            let (wrapped, opener) = wrap(method, path, &[], now);
+            assert_eq!(open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await.0, 404, "{method} {path}");
         }
+    }
+
+    /// User-facing support routes (`/v1/help/messages`, `/v1/help/read`, `/v1/help/report`) inside ML-KEM-1024 OHTTP:
+    /// `Yo-Install`, `Yo-App`, `Content-Type` and body pass through; outer `CF-Connecting-IP` and `CF-Ray` win over
+    /// inner ones (robot ranges and colo counts behave as direct); reports persist in the hub database.
+    #[tokio::test]
+    async fn support_routes_inside_ohttp_forward_headers_body_and_persist_reports() {
+        for path in [api::HELP_MESSAGES, api::HELP_READ, api::HELP_REPORT, "/v1/help/messages?x=1"] {
+            assert!(served_inside(path), "{path}");
+        }
+        for path in [
+            api::HELP_CRASH,
+            api::HELP_ERROR,
+            "/v1/help/messages/",
+            "/v1/help/other",
+            "/v1/admin/messages",
+            "/v1/peer/sync",
+            api::OHTTP,
+            "/v1/blobs/t/abc",
+            "/.well-known/yo-ohttp",
+        ] {
+            assert!(!served_inside(path), "{path}");
+        }
+
+        let wrap_pq_body = |method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]| {
+            let mut message = bhttp::Message::request(method.into(), b"https".to_vec(), Vec::new(), path.into());
+            for (name, value) in headers {
+                message.put_header(*name, *value);
+            }
+            message.put_header("date", httpdate::fmt_http_date(std::time::SystemTime::now()));
+            message.write_content(body);
+            let mut plain = Vec::new();
+            message.write_bhttp(bhttp::Mode::KnownLength, &mut plain).unwrap();
+            plain.resize(limits::ohttp_pq_request_padded(plain.len()).unwrap(), 0);
+            let config = pq_key_config(TEST_OHTTP_PQ_KEY_ID, &TEST_OHTTP_PQ_KEY);
+            oyip::net::ohttp::Config::decode(&config).unwrap().encapsulate(&plain).unwrap()
+        };
+
+        let send = |hub: &Arc<Hub>, body: Vec<u8>, outer_headers: &[(&str, &str)]| {
+            let mut request = Request::post(api::OHTTP).header(CONTENT_TYPE, api::OHTTP_REQUEST_TYPE);
+            for (name, value) in outer_headers {
+                request = request.header(*name, *value);
+            }
+            let mut request = request.body(Body::from(body)).unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+            hub.router().oneshot(request)
+        };
+
+        let mut config = Config::for_tests();
+        config.trust_cloudflare = true;
+        config.robot_ranges = crate::config::parse_ranges("198.51.100.0/24").unwrap();
+        let hub = hub(config);
+
+        // Register a target user so /v1/help/report persists a report row.
+        let reported_user = [7u8; 16];
+        let device = crate::db::NewDevice {
+            device_id: [2; 16],
+            device_key: [2; 32],
+            auth_key: [2; 32],
+            registration_id: 1,
+            push_platform: 0,
+            push_token: Vec::new(),
+            app: None,
+            version: None,
+        };
+        let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
+        hub.db
+            .register("yo", b"TARGETUSER", "TARGETUSER", &reported_user, &[2; 32], &device, &prekeys, 10, None, 0)
+            .wait()
+            .unwrap();
+
+        let install_hex = "0123456789abcdef0123456789abcdef";
+        let install_bytes = crate::blobs::unhex(install_hex).unwrap();
+        let feedback = oyip::encode(&api::Feedback {
+            text: b"need help".as_slice().into(),
+            app_version: b"1.0.3 (1)".as_slice().into(),
+        });
+
+        // Outer CF-Connecting-IP in robot_ranges drops the message (204, nothing stored).
+        let (wrapped, opener) = wrap_pq_body(
+            "POST",
+            api::HELP_MESSAGES,
+            &[
+                (api::HEADER_INSTALL, install_hex),
+                (api::HEADER_APP, "yo/ios/10 1.0.3"),
+                ("content-type", "application/octet-stream"),
+            ],
+            &feedback,
+        );
+        let resp = send(&hub, wrapped, &[("cf-connecting-ip", "198.51.100.9"), ("cf-ray", "aaa-FRA")]).await.unwrap();
+        assert_eq!(open_pq(resp, &opener).await.0, 204);
+        assert!(hub.db.support_thread("yo", &install_bytes).unwrap().messages.is_empty());
+
+        // Inner spoofed CF-Connecting-IP (in robot_ranges) and inner CF-Ray are ignored; outer headers win.
+        let (wrapped, opener) = wrap_pq_body(
+            "POST",
+            api::HELP_MESSAGES,
+            &[
+                (api::HEADER_INSTALL, install_hex),
+                (api::HEADER_APP, "yo/ios/10 1.0.3"),
+                ("content-type", "application/octet-stream"),
+                ("cf-connecting-ip", "198.51.100.9"),
+                ("cf-ray", "spoof-LAX"),
+            ],
+            &feedback,
+        );
+        let resp = send(&hub, wrapped, &[("cf-connecting-ip", "203.0.113.5"), ("cf-ray", "bbb-NRT")]).await.unwrap();
+        assert_eq!(open_pq(resp, &opener).await.0, 204);
+        let thread = hub.db.support_thread("yo", &install_bytes).unwrap();
+        assert_eq!(thread.messages.len(), 1);
+        assert_eq!(thread.messages[0].text.as_slice(), b"need help");
+        assert!(hub.colos.lock().unwrap().get("NRT").copied().unwrap_or(0) >= 1);
+        assert!(!hub.colos.lock().unwrap().contains_key("LAX"));
+
+        // GET /v1/help/messages returns the stored thread inside OHTTP.
+        let (wrapped, opener) = wrap_pq_body("GET", api::HELP_MESSAGES, &[(api::HEADER_INSTALL, install_hex)], &[]);
+        let resp = send(&hub, wrapped, &[("cf-connecting-ip", "203.0.113.5"), (api::HEADER_APP, "yo/ios/10 1.0.3")])
+            .await
+            .unwrap();
+        let (status, body) = open_pq(resp, &opener).await;
+        assert_eq!(status, 200);
+        let decoded: api::SupportThread = oyip::decode(&body).unwrap();
+        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].text.as_slice(), b"need help");
+
+        // Operator reply + POST /v1/help/read marks it read.
+        assert!(hub.db.support_reply("yo", &install_bytes, "fixed", crate::now_ms()).await.unwrap());
+        let reply_id = hub.db.support_thread("yo", &install_bytes).unwrap().messages[1].id;
+        let (wrapped, opener) = wrap_pq_body(
+            "POST",
+            api::HELP_READ,
+            &[(api::HEADER_INSTALL, install_hex), (api::HEADER_APP, "yo/ios/10 1.0.3")],
+            &oyip::encode(&api::SupportRead { through: reply_id }),
+        );
+        let resp = send(&hub, wrapped, &[("cf-connecting-ip", "203.0.113.5")]).await.unwrap();
+        assert_eq!(open_pq(resp, &opener).await.0, 204);
+        assert_eq!(hub.db.support_thread("yo", &install_bytes).unwrap().unread, 0);
+
+        // POST /v1/help/report persists the report row in SQLite; unknown user returns 404.
+        let report_body = oyip::encode(&api::Report { user_id: reported_user, reason: api::REPORT_SPAM });
+        let (wrapped, opener) = wrap_pq_body(
+            "POST",
+            api::HELP_REPORT,
+            &[(api::HEADER_INSTALL, install_hex), (api::HEADER_APP, "yo/ios/10 1.0.3")],
+            &report_body,
+        );
+        let resp = send(&hub, wrapped, &[("cf-connecting-ip", "203.0.113.5")]).await.unwrap();
+        assert_eq!(open_pq(resp, &opener).await.0, 204);
+        let count: i64 = hub
+            .db
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM support_report WHERE reporter = ?1 AND reported_id = ?2 AND reason = ?3",
+                rusqlite::params![&install_bytes, &reported_user, api::REPORT_SPAM],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let missing_body = oyip::encode(&api::Report { user_id: [9u8; 16], reason: api::REPORT_OTHER });
+        let (wrapped, opener) = wrap_pq_body(
+            "POST",
+            api::HELP_REPORT,
+            &[(api::HEADER_INSTALL, install_hex), (api::HEADER_APP, "yo/ios/10 1.0.3")],
+            &missing_body,
+        );
+        let resp = send(&hub, wrapped, &[("cf-connecting-ip", "203.0.113.5")]).await.unwrap();
+        assert_eq!(open_pq(resp, &opener).await.0, 404);
     }
 
     #[tokio::test]
