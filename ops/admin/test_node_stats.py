@@ -211,21 +211,42 @@ class HealthTests(unittest.TestCase):
             self.assertEqual(ns.clock(), {"synced": None, "offset_ms": None, "source": None})
 
     def test_warnings_over_80_percent_unsynced_or_more_than_a_second_off(self):
-        ok_disk = [{"path": "/var/lib/oy/murmur", "used_pct": 80.0, "free": 1}]
+        G = 1 << 30
+        ok_disk = [{"path": "/var/lib/oy/murmur", "used_pct": 80.0, "free": 10 * G, "size": 50 * G}]
         self.assertEqual(ns.warnings(ok_disk, {"synced": True, "offset_ms": -999.0}), [])
         self.assertEqual(ns.warnings(ok_disk, {"synced": None, "offset_ms": None}), [], "unknown is no warning")
-        full = [{"path": "/", "used_pct": 91.5, "free": 1}, {"path": "/x", "error": "gone"}]
+        full = [{"path": "/", "used_pct": 91.5, "free": int(2.1 * G), "size": int(24.6 * G)}, {"path": "/x", "error": "gone"}]
         self.assertEqual(ns.warnings(full, {"synced": False, "offset_ms": 300_000.0}),
-                         ["disk / 91.5 % full", "clock not NTP-synchronized", "clock +300.0 s off"])
+                         ["disk / 91.5 % used: 2.1 of 24.6 GiB free (the whole filesystem, backups included; uploads stop "
+                          "below 4 GiB free)", "clock not NTP-synchronized", "clock +300.0 s off"])
+
+    def test_disk_warning_says_what_it_counts_and_comes_before_uploads_stop(self):
+        # 9 Dec: "80.2 % full" read as a media budget; it is the filesystem (the hourly backup's peak). Uploads stop
+        # (507) below the hub's floor (YO_BLOB_MIN_FREE_MB, 4 GiB): warned once less than 2 GiB stay above it, also
+        # under 80 %.
+        G = 1 << 30
+        near = [{"path": "/var/lib/yo/murmur", "used_pct": 75.0, "free": int(5.5 * G), "size": 22 * G}]
+        self.assertEqual(ns.warnings(near, {"synced": True, "offset_ms": 0.0}),
+                         ["disk /var/lib/yo/murmur 75 % used: 5.5 of 22.0 GiB free (the whole filesystem, backups "
+                          "included; uploads stop below 4 GiB free)"])
+        with patch.object(ns, "UPLOAD_FLOOR", 2 * G):
+            self.assertEqual(ns.warnings(near, {"synced": True, "offset_ms": 0.0}), [], "a lower floor: room enough")
+        roomy = [{"path": "/", "used_pct": 50.0, "free": 40 * G, "size": 80 * G}]
+        self.assertEqual(ns.warnings(roomy, {"synced": True, "offset_ms": 0.0}), [])
+
+    def test_disk_reports_the_filesystems_size(self):
+        d = ns.disk(("/",))
+        self.assertGreater(d[0]["size"], d[0]["free"])
 
     def test_health_in_each_round_and_a_change_in_the_journal(self):
-        with patch.object(ns, "disk", lambda: [{"path": "/", "used_pct": 85.0, "free": 1}]), \
+        with patch.object(ns, "disk", lambda: [{"path": "/", "used_pct": 85.0, "free": 3 << 30, "size": 20 << 30}]), \
              patch.object(ns, "clock", lambda: {"synced": True, "offset_ms": 1.0, "source": "timesyncd"}), \
              patch.object(ns, "_warned", {"last": []}), patch("sys.stderr") as err:
             h = ns.health()
             ns.health()
-        self.assertEqual(h["warnings"], ["disk / 85 % full"])
-        self.assertEqual("".join(c.args[0] for c in err.write.call_args_list if c.args[0].strip()).count("85 % full"), 1)
+        self.assertEqual(h["warnings"], ["disk / 85 % used: 3.0 of 20.0 GiB free (the whole filesystem, backups included; "
+                                         "uploads stop below 4 GiB free)"])
+        self.assertEqual("".join(c.args[0] for c in err.write.call_args_list if c.args[0].strip()).count("85 % used"), 1)
 
 
 class HistoryTests(unittest.TestCase):
