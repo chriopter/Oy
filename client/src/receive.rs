@@ -138,7 +138,7 @@ impl<C: AppContent> Client<C> {
             let mut verified = false;
             match self.receive(&payload, &mut refreshed, &mut verified) {
                 Ok(()) => {}
-                Err(error) if retryable(&error) => {
+                Err(error) if crate::retry_later(&error) => {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
                     parked.push_back(payload)
                 }
@@ -186,8 +186,9 @@ impl<C: AppContent> Client<C> {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
                     self.park(payload);
                 }
-                // Not this envelope's fault: it stays at the hub and is read again next time.
-                Err(error) if retryable(&error) => {
+                // Not this envelope's fault (the network, or the state not readable now): it stays at the hub and is
+                // read again next time.
+                Err(error) if crate::retry_later(&error) => {
                     stopped = Some(error);
                     break;
                 }
@@ -409,18 +410,18 @@ impl<C: AppContent> Client<C> {
 
     /// Whether a copy opens in the session at `address` with the account key it names, tried and undone: a message
     /// only that account's device can have made (its sessions' keys, or its identity key for a first message).
-    fn opens(&mut self, address: &ProtocolAddress, account_key: &Key, kind: u8, bytes: &[u8]) -> bool {
-        let Ok(message) = session_message(kind, bytes) else { return false };
-        let mut opened = false;
+    fn opens(&mut self, address: &ProtocolAddress, account_key: &Key, kind: u8, bytes: &[u8]) -> Result<bool> {
+        let Ok(message) = session_message(kind, bytes) else { return Ok(false) };
+        let mut opened = Ok(false);
         let _ = self.atomic(|c| {
-            opened = c.decrypt(address, account_key, &message).is_ok_and(|r| r.is_ok());
+            opened = c.decrypt(address, account_key, &message).map(|r| r.is_ok());
             Err::<(), _>(Error::Internal("only tried"))
         });
         opened
     }
 
     /// A session message decrypted at `address`, its peer's identity the account key named (the inner result:
-    /// libsignal's).
+    /// libsignal's; the outer one's error also a session the database could not give now).
     fn decrypt(
         &mut self,
         address: &ProtocolAddress,
@@ -430,7 +431,7 @@ impl<C: AppContent> Client<C> {
         self.records.trust(address, signal::identity_of(account_key)?);
         let local = self.local_address()?;
         let records = &mut self.records;
-        Ok(signal::now(message_decrypt(
+        let opened = signal::now(message_decrypt(
             message,
             address,
             &local,
@@ -440,7 +441,11 @@ impl<C: AppContent> Client<C> {
             &records.signed,
             &mut records.kyber,
             &mut rand::rng(),
-        )))
+        ));
+        match opened.as_ref().err().and_then(signal::unread) {
+            Some(not_now) => Err(not_now),
+            None => Ok(opened),
+        }
     }
 
     pub(super) fn receive_opened(
@@ -477,7 +482,7 @@ impl<C: AppContent> Client<C> {
         let other = unpinned.is_none() && !self.knows_device(&user, &payload.device_key, payload.device_id);
         let address = self.address(&user, payload.device_id)?;
         let bytes = copy.message.as_slice();
-        if other && copy.kind != KIND_PLAINTEXT && self.opens(&address, &payload.account_key, copy.kind, bytes) {
+        if other && copy.kind != KIND_PLAINTEXT && self.opens(&address, &payload.account_key, copy.kind, bytes)? {
             *verified = true;
             // Every envelope in this batch arrived before the lookup: no second lookup for it.
             if refreshed.contains(&payload.account_key) {

@@ -337,7 +337,16 @@ pub fn now<F: Future>(future: F) -> F::Output {
 }
 
 pub fn signal(error: SignalProtocolError) -> Error {
-    Error::Session(error.to_string())
+    unread(&error).unwrap_or_else(|| Error::Session(error.to_string()))
+}
+
+/// The database's "not now" behind libsignal's error (`store`): a record that could not be read says nothing about
+/// the message, so it is never taken for one that does not open.
+pub fn unread(error: &SignalProtocolError) -> Option<Error> {
+    match error {
+        SignalProtocolError::InvalidState(UNREAD, why) => Some(Error::Save(why.clone())),
+        _ => None,
+    }
 }
 
 /// The identity key of the account with this key: what its sessions must show.
@@ -781,8 +790,13 @@ type R<T> = std::result::Result<T, SignalProtocolError>;
 
 /// A record that could not be read or kept (the database): the operation fails and is rolled back.
 fn store(error: Error) -> SignalProtocolError {
-    SignalProtocolError::InvalidState("store", error.to_string())
+    match error {
+        Error::Save(why) => SignalProtocolError::InvalidState(UNREAD, why),
+        error => SignalProtocolError::InvalidState("store", error.to_string()),
+    }
 }
+
+const UNREAD: &str = "unread";
 
 #[async_trait::async_trait(?Send)]
 impl IdentityKeyStore for Identities {

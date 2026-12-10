@@ -226,7 +226,8 @@ impl StateDb {
                             Some(now) => now,
                         };
                         tables::build_index(&tx, &cipher.key)?;
-                        let (state, _, _) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                        let (state, mut records, _) = tables::read_lazy::<C>(&tx, &cipher.key)?;
+                        records.values_mut().for_each(zeroize::Zeroize::zeroize);
                         tables::build_pages(&tx, &cipher.key, &state.account_secret)?;
                         drop(state);
                         let (state, records, kinds) = tables::read_lazy(&tx, &cipher.key)?;
