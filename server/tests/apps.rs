@@ -314,7 +314,7 @@ async fn t05_groups_hold_by_each_apps_zk_params_only() {
         async move { req.send().await.unwrap().status().as_u16() }
     };
     let (group, id) = new_group(&alpha_params, &issued, &a.user);
-    assert_eq!(put("beta", &group, &id).await, 401, "alpha's credential does not hold under beta's params");
+    assert_eq!(put("beta", &group, &id).await, 403, "alpha's credential does not hold under beta's params");
     assert_eq!(put("alpha", &group, &id).await, 200);
     // Alpha's group is no group to beta.
     let ask = api::GroupRequest { auth: group.auth.clone(), revision: 1, actions: Vec::new() };

@@ -40,12 +40,6 @@ fn not_now(error: &Error) -> bool {
     retryable(error) || matches!(error, Error::Refused(401) | Error::Save(_) | Error::Replaced)
 }
 
-/// The hub's word that this account is not in a group (any more): `403` no member, `404` ended (spec 3.4), as the hub
-/// says it, with nothing more. Such a status with a body is something else's on the way (a proxy's page).
-fn not_in(response: &crate::Response) -> bool {
-    matches!(response.status, status::FORBIDDEN | status::NOT_FOUND) && response.body.is_empty()
-}
-
 /// Groups this device keeps at most: a sender naming new group keys cannot fill it.
 pub(crate) const MAX_GROUPS: usize = 256;
 /// Group Yos held at once while their group is fetched (`State::group_held`).
@@ -360,7 +354,9 @@ impl<C: AppContent> Client<C> {
 
     /// An auth credential presentation for this group (today's credential, fetched once a day).
     fn auth_presentation(&mut self, zk: &ServerPublicParams, secret: &GroupSecretParams) -> Result<Vec<u8>> {
-        if !self.group_auth_fresh() {
+        let now = self.now_s();
+        let fresh = self.group_auth.as_ref().is_some_and(|(day, _)| now >= *day && now < day + SECONDS_PER_DAY);
+        if !fresh {
             let response = expect(self.signed("GET", api::GROUP_AUTH, &[])?, status::OK)?;
             let answer: api::GroupAuthCredential = decode(&response.body).map_err(|_| bad_answer())?;
             let issued: AuthCredentialWithPniZkcResponse =
@@ -578,61 +574,23 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Whether today's auth credential is here already.
-    fn group_auth_fresh(&self) -> bool {
-        let now = self.now_s();
-        self.group_auth.as_ref().is_some_and(|(day, _)| now >= *day && now < day + SECONDS_PER_DAY)
-    }
-
-    /// Fetches a group from the hub. No longer a member, or gone, by the hub's own word (`not_in`): left (one never
-    /// fetched is forgotten). Any other failure leaves it as it is.
+    /// Fetches a group from the hub. No longer a member, or gone: left (one never fetched is forgotten).
     fn fetch_group(&mut self, id: &str) -> Result<()> {
         let zk = self.zk()?;
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let secret = secret(&key_of(&group)?);
-        let had = self.group_auth_fresh();
-        let mut response = self.ask_group(&zk, &secret)?;
-        if had && matches!(response.status, status::FORBIDDEN | status::UNAUTHORIZED) {
-            // The credential of before, no member's, or one the hub takes no more: asked once more with a new one.
-            self.group_auth = None;
-            response = self.ask_group(&zk, &secret)?;
-        }
+        let auth = self.auth_presentation(&zk, &secret)?;
+        let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions: Vec::new() });
+        let response = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)?;
         match response.status {
-            status::OK => {
-                let answer = decode(&response.body).map_err(|_| bad_answer());
-                // To a member only: one that does not list this account is no answer, never "left".
-                let answer = answer.and_then(|a| self.lists_me(&secret, &a)?.then_some(a).ok_or(bad_answer()));
-                match answer.and_then(|answer| self.take_answer(id, answer)) {
-                    // One never fetched nor joined that cannot be read: forgotten, with its Yos held, so no stranger's
-                    // group keeps their place. Named again, asked again.
-                    Err(error) if group.revision == 0 && !group.accepted && !not_now(&error) => {
-                        self.note(format!("group: {error}"));
-                        self.out_of(id);
-                        self.persist()
-                    }
-                    taken => taken,
-                }
-            }
-            _ if not_in(&response) => {
+            status::OK => self.take_answer(id, decode(&response.body).map_err(|_| bad_answer())?),
+            status::FORBIDDEN | status::NOT_FOUND => {
                 self.out_of(id);
                 self.unstore_group(id);
                 self.persist()
             }
             _ => Err(refused(&response)),
         }
-    }
-
-    /// Whether a group as the hub answers it has this account in it.
-    fn lists_me(&self, secret: &GroupSecretParams, answer: &GroupAnswer) -> Result<bool> {
-        let me = zkgroup::serialize(&secret.encrypt_service_id(aci(&self.state.user_id)?.into()));
-        Ok(answer.state.members.iter().any(|m| m.user.as_slice() == me))
-    }
-
-    /// A member's fetch of a group (`GroupRequest` without actions).
-    fn ask_group(&mut self, zk: &ServerPublicParams, secret: &GroupSecretParams) -> Result<crate::Response> {
-        let auth = self.auth_presentation(zk, secret)?;
-        let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions: Vec::new() });
-        self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)
     }
 
     /// A group used here (a Yo to it, a change, the app opening it) that only the account's storage knows: taken in as
@@ -692,44 +650,22 @@ impl<C: AppContent> Client<C> {
         if self.zk.is_none() {
             return Ok(());
         }
-        let now = self.monotonic();
         let due: Vec<String> = (self.state.groups.iter())
             .filter(|(_, g)| g.revision == 0 || g.named > g.revision)
             .map(|(id, _)| id.clone())
-            .filter(|id| self.group_pause.get(id).is_none_or(|(until, _)| now >= *until))
             .collect();
         for id in due {
             match self.fetch_group(&id) {
-                Ok(()) => drop(self.group_pause.remove(&id)),
+                Ok(()) => {}
                 Err(error) if not_now(&error) => return Err(error),
                 Err(error) => {
                     self.note(format!("group: {error}"));
-                    let before = self.group_pause.get(&id).map_or(0, |(_, pause)| *pause);
-                    let pause = (before * 2).clamp(KEY_PAUSE_FIRST_MS, KEY_PAUSE_MAX_MS);
-                    self.group_pause.insert(id, (self.monotonic() + pause, pause));
+                    self.out_of(&id);
                 }
             }
         }
-        self.recheck_groups()?;
         self.purge_groups()?;
         self.key_groups()
-    }
-
-    /// The groups another device says otherwise of than this one, asked of the hub (`groups_to_check`). One that fails,
-    /// whatever of, and those after it are asked again a minute after each was last.
-    fn recheck_groups(&mut self) -> Result<()> {
-        let mut due = self.groups_to_check().into_iter();
-        while let Some(id) = due.next() {
-            let Err(error) = self.fetch_group(&id) else { continue };
-            self.check_group_again(id);
-            // The hub's failure on one group (`5xx`) says nothing of the next.
-            if not_now(&error) && !matches!(error, Error::Refused(500..)) {
-                due.for_each(|id| self.check_group_again(id));
-                return Err(error);
-            }
-            self.note(format!("group: {error}"));
-        }
-        Ok(())
     }
 
     /// The own entry's profile key into each group joined and not keyed yet, once the hub has the commitment: tried
@@ -871,7 +807,6 @@ impl<C: AppContent> Client<C> {
         if self.state.groups.get(id).is_some_and(|g| g.named > g.revision) {
             self.fetch_group(id)?;
         }
-        let mut was_refused = false;
         for _ in 0..CHANGE_TRIES {
             let group = self.group(id)?;
             let secret = secret(&key_of(&group)?);
@@ -933,24 +868,12 @@ impl<C: AppContent> Client<C> {
                     return self.tell(id, &told);
                 }
                 // Another change first: the group as it is now, and this one made again on it.
-                // Without this account in it, removed meanwhile perhaps: a fetch says so.
-                status::CONFLICT => {
-                    let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
-                    match self.lists_me(&secret, &answer)? {
-                        true => self.take_answer(id, answer)?,
-                        false => self.fetch_group(id)?,
-                    }
-                }
-                // No member, or the change not taken, or a credential grown old: a fetch says which (out of it, the
-                // next turn's `group` says so). Still in it: once more.
-                status::FORBIDDEN | status::NOT_FOUND | status::UNAUTHORIZED
-                    if !std::mem::replace(&mut was_refused, true) =>
-                {
-                    // Not answered now: with a later sync (`refresh_groups`).
-                    if let Some(group) = self.state.groups.get_mut(id) {
-                        group.named = group.named.max(group.revision.saturating_add(1));
-                    }
-                    self.fetch_group(id)?;
+                status::CONFLICT => self.take_answer(id, decode(&response.body).map_err(|_| bad_answer())?)?,
+                status::FORBIDDEN | status::NOT_FOUND => {
+                    self.out_of(id);
+                    self.unstore_group(id);
+                    self.persist()?;
+                    return Err(Error::Protocol("not in this group"));
                 }
                 _ => return Err(refused(&response)),
             }
