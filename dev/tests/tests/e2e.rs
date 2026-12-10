@@ -508,3 +508,75 @@ fn a_probe_ends_when_the_listener_took_its_answer() {
     listener.join().unwrap();
     responder.join().unwrap();
 }
+
+/// User-facing help routes (`/v1/help/messages`, `/v1/help/read`, `/v1/help/report`) work over ML-KEM-1024 OHTTP
+/// (as the apps send them) and directly (even after `direct_gone`); crash and error diagnostics stay outside OHTTP.
+#[test]
+fn help_messages_read_and_report_work_over_ohttp_and_direct() {
+    use oy_client::help::{self, Diagnostic};
+    use oy_client::Error;
+    use oyip::net::api;
+
+    let (url, zk, _) = hub_with(|c| {
+        c.admin_token = Some("test-admin-token".into());
+        c.direct_gone = true;
+    });
+    let reported = ohttp_client(&url, "REPORTEDUSER", &zk);
+    let reported_id: oyip::UserId = oy_client::state::unhex(reported.user_id()).unwrap().try_into().unwrap();
+    let other_app_user: oyip::UserId = {
+        let ohttp = oy_client::ohttp::Ohttp::new(http(&url, "alpha"), http(&url, "alpha"), vec![pq_config()])
+            .with_app("alpha/cli/1");
+        let c = Client::register_username(Arc::new(ohttp), "OTHERAPPUSER", None, None, Push::none()).unwrap();
+        oy_client::state::unhex(c.user_id()).unwrap().try_into().unwrap()
+    };
+
+    let ohttp =
+        oy_client::ohttp::Ohttp::new(http(&url, "demo"), http(&url, "demo"), vec![pq_config()]).with_app("demo/cli/1");
+    let direct = http(&url, "demo");
+    let install = help::new_install_id();
+
+    // POST /v1/help/messages over OHTTP -> 204, then GET /v1/help/messages -> 200 with the stored message.
+    help::send_message(&ohttp, &install, "hello over ohttp", "1.0.3 (42)").unwrap();
+    let thread = help::thread(&ohttp, &install).unwrap();
+    assert_eq!(thread.unread, 0);
+    assert_eq!(thread.messages.len(), 1);
+    assert_eq!(thread.messages[0].from_team, 0);
+    assert_eq!(thread.messages[0].text.as_slice(), b"hello over ohttp");
+
+    // Operator replies; unread becomes 1, then POST /v1/help/read over OHTTP -> 204 marks it read.
+    let reply = reqwest::blocking::Client::new()
+        .post(format!("{url}/v1/admin/messages/{install}?app=demo"))
+        .header("yo-admin-token", "test-admin-token")
+        .body("we got it")
+        .send()
+        .unwrap();
+    assert_eq!(reply.status().as_u16(), 204);
+    let thread = help::thread(&ohttp, &install).unwrap();
+    assert_eq!(thread.unread, 1);
+    assert_eq!(thread.messages.len(), 2);
+    let reply_id = thread.messages[1].id;
+    assert_eq!((thread.messages[1].from_team, thread.messages[1].text.as_slice()), (1, &b"we got it"[..]));
+
+    help::read(&ohttp, &install, reply_id).unwrap();
+    let thread = help::thread(&ohttp, &install).unwrap();
+    assert_eq!(thread.unread, 0);
+    assert!(thread.messages[1].read_at > 0);
+
+    // POST /v1/help/report over OHTTP -> 204 for a user of this app, 404 (NoSuchAccount) for unknown or other app.
+    help::report(&ohttp, &install, reported_id, api::REPORT_SPAM).unwrap();
+    assert!(matches!(help::report(&ohttp, &install, [9u8; 16], api::REPORT_OTHER), Err(Error::NoSuchAccount)));
+    assert!(matches!(help::report(&ohttp, &install, other_app_user, api::REPORT_ABUSE), Err(Error::NoSuchAccount)));
+
+    // Crash and error diagnostics remain outside OHTTP (404 inside).
+    assert_eq!(help::send_diagnostic(&ohttp, &install, Diagnostic::Crash, b"{}").unwrap(), 404);
+    assert_eq!(help::send_diagnostic(&ohttp, &install, Diagnostic::Error, b"{}").unwrap(), 404);
+
+    // Direct help routes continue to work (even with direct_gone = true).
+    help::send_message(direct.as_ref(), &install, "direct message", "1.0.3 (42)").unwrap();
+    let thread = help::thread(direct.as_ref(), &install).unwrap();
+    assert_eq!(thread.messages.len(), 3);
+    assert_eq!(thread.messages[2].text.as_slice(), b"direct message");
+    help::read(direct.as_ref(), &install, reply_id).unwrap();
+    help::report(direct.as_ref(), &install, reported_id, api::REPORT_ABUSE).unwrap();
+    assert!(matches!(help::report(direct.as_ref(), &install, [8u8; 16], api::REPORT_OTHER), Err(Error::NoSuchAccount)));
+}
