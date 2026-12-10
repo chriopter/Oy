@@ -369,7 +369,11 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
         let app = match parts.headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             true => hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body)?.app,
             // Anonymous: limited by its address, as every unsigned request (spec 4.1).
-            false => hub.limit_anonymous(peer, &parts.headers)?,
+            // An app this hub does not have: not "no such group".
+            false => hub.limit_anonymous(peer, &parts.headers).map_err(|refusal| match refusal {
+                Refusal(StatusCode::NOT_FOUND, _) => bad(),
+                other => other,
+            })?,
         };
         Ok(GroupAsk { body, app })
     }
