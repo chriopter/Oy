@@ -2216,6 +2216,61 @@ fn an_empty_inbox_answer_saves_nothing() {
     assert!(saves.0.load(std::sync::atomic::Ordering::Relaxed) > 0);
     assert!(a.storage_saved_at().is_some());
 }
+/// A session the database cannot give now (busy beside another process, no time left in the background) is no message
+/// that does not open: the Yo stays at the hub, unacknowledged and unanswered, and comes once it can be read.
+#[test]
+fn a_yo_whose_session_cannot_be_read_now_stays_at_the_hub() {
+    use oy_client::signal::{Backing, Entries};
+    use oy_client::statedb::{DbStore, Loaded, StateDb};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// The database, its sessions not readable while `away`.
+    struct Away(Arc<dyn Backing>, Arc<AtomicBool>);
+    impl Backing for Away {
+        fn read(&self, name: &str) -> oy_client::Result<Option<Vec<u8>>> {
+            match self.1.load(Ordering::Relaxed) && name.starts_with("s/") {
+                true => Err(Error::Save("Busy".into())),
+                false => self.0.read(name),
+            }
+        }
+        fn all(&self, prefix: &str) -> oy_client::Result<Entries> {
+            self.0.all(prefix)
+        }
+        fn id(&self) -> usize {
+            self.0.id()
+        }
+    }
+    const KEY: [u8; 32] = [42; 32];
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut a = register(ohttp(&url, "duo"), "BUSYDB", None, &zk);
+    let mut pal = register(ohttp(&url, "duo"), "BUSYPAL", None, &zk);
+    let text = |e: &Event<Demo>| match e {
+        Event::Message { content: Demo::Text(t), .. } => Some(t.clone()),
+        _ => None,
+    };
+    pal.send(a.user_id(), Demo::Text("first".into())).unwrap();
+    until(&mut a, |e| text(e).is_some());
+    a.maintenance().unwrap();
+    let dir = std::env::temp_dir().join(format!("oy-away-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Arc::new(StateDb::open_fresh(dir.join("state.sqlite"), KEY, Arc::new(|_| {})).unwrap());
+    a.persist_to(Arc::new(DbStore::new(db.clone(), None, None)), KEY).unwrap();
+    drop(a);
+    let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<Demo>(&KEY).unwrap() else { panic!() };
+    let away = Arc::new(AtomicBool::new(true));
+    let backing = Arc::new(Away(backing, away.clone()));
+    let (mut a, _) = Client::from_backed_snapshot(ohttp(&url, "duo"), *state, records, backing).unwrap();
+    a.persist_to(Arc::new(DbStore::new(db.clone(), Some(word), None)), KEY).unwrap();
+    a = ready(a, &zk);
+    pal.send(a.user_id(), Demo::Text("second".into())).unwrap();
+    let got = a.sync(0);
+    assert!(matches!(&got, Err(Error::Save(_))), "not now: {got:?}");
+    assert!(a.drop_reasons().is_empty(), "{:?}", a.drop_reasons());
+    away.store(false, Ordering::Relaxed);
+    let got: Vec<_> = a.sync(0).unwrap().iter().filter_map(text).collect();
+    assert_eq!(got, ["second"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
 /// An extension (a guest, iOS's notification service) with very many Yos waiting takes in one answer of them a call
 /// (and calls again while more wait), 25 at a time, each 25 saved before they are acknowledged: its memory does not grow with what waits. A save that
 /// fails on the way (or the process ended there) loses nothing: the app has each once.
