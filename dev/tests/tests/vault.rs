@@ -2942,3 +2942,124 @@ fn a_block_on_a_page_not_opened_yet_holds_on_a_new_device() {
     assert!(matches!(b.send(rude.user_id(), Demo::Text("to the blocked".into())), Err(Error::Blocked)));
     assert!(b.saved().state.contacts.get(kind.user_id()).is_some_and(|c| c.accepted), "a friend, not a request");
 }
+
+/// Counts the storage records written.
+struct RecordWrites(Arc<dyn Transport>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl Transport for RecordWrites {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if method == "PUT" && path == oyip::net::api::STORAGE {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// Three devices of a stateless account that disagree whether it is in a group (one has it as left, one as joined,
+/// one never fetched it) settle: after a few rounds no storage record is written any more. Before, each wrote its own
+/// view with a newer time at every sync and woke the others with it, without end.
+#[test]
+fn devices_that_disagree_on_a_group_stop_writing_the_storage() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(http(&url, "duo"), writes.clone()));
+    let mut a = register(transport.clone(), "LOOPBOT", None, &zk);
+    let pal = register(ohttp(&url, "duo"), "LOOPPAL", None, &zk);
+    a.set_stateless().unwrap();
+    a.maintenance().unwrap();
+    let groups: Vec<String> =
+        (0..3).map(|i| a.create_group(&format!("L{i}"), &[pal.user_id().to_owned()]).unwrap().0).collect();
+    a.write_storage().unwrap();
+    let secret = a.account_secret();
+    let mut b = register(transport.clone(), "LOOPBOT", Some(secret), &zk);
+    let mut c = register(transport.clone(), "LOOPBOT", Some(secret), &zk);
+    for device in [&mut b, &mut c] {
+        device.set_stateless().unwrap();
+        device.sync(0).unwrap();
+        device.maintenance().unwrap();
+    }
+    // B fetched two of the groups, C one; what they hold then says otherwise than the others.
+    b.fetch_stored_group(&groups[0]).unwrap();
+    b.fetch_stored_group(&groups[1]).unwrap();
+    c.fetch_stored_group(&groups[0]).unwrap();
+    let mut saved = b.saved();
+    for id in &groups[..2] {
+        saved.state.groups.get_mut(id).unwrap().left = true;
+    }
+    let mut b = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    // One left for real by a device, the others told.
+    a.leave_group(&groups[2]).unwrap();
+    let mut round = || {
+        for device in [&mut a, &mut b, &mut c] {
+            device.sync(1).unwrap();
+            device.acknowledge_only(|_| true);
+            device.maintenance().unwrap();
+        }
+    };
+    for _ in 0..4 {
+        round();
+    }
+    let settled = writes.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..4 {
+        round();
+    }
+    let more = writes.load(std::sync::atomic::Ordering::Relaxed) - settled;
+    assert_eq!(more, 0, "{more} records written while idle ({settled} before)");
+    // All three hold the same: the group left is left, the others stand.
+    let views: Vec<_> = [&a, &b, &c].iter().map(|d| d.saved().state.storage.groups.clone()).collect();
+    assert!(views.windows(2).all(|v| v[0] == v[1]), "the devices hold the same record");
+    assert!(views[0][&groups[2]].removed.value, "the one left is left");
+    assert!(groups[..2].iter().all(|id| !views[0][id].removed.value), "the others stand");
+}
+
+/// A storage marked changed whose record is what the hub has already is not written again.
+#[test]
+fn a_record_the_hub_has_already_is_not_written_again() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(http(&url, "duo"), writes.clone()));
+    let mut a = register(transport.clone(), "SAMEREC", None, &zk);
+    a.maintenance().unwrap();
+    a.set_app_icon(Some("Negative".into())).unwrap();
+    a.write_storage().unwrap();
+    let before = writes.load(std::sync::atomic::Ordering::Relaxed);
+    let mut saved = a.saved();
+    saved.state.storage_dirty = true;
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    a.write_storage().unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), before, "the same record again");
+    assert!(!a.saved().state.storage_dirty, "held by the hub");
+    a.set_app_icon(None).unwrap();
+    a.write_storage().unwrap();
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), before + 1, "a change is");
+}
+
+/// Two devices that overwrite each other's record over and over slow down; the last change still goes up.
+#[test]
+fn devices_that_overwrite_each_other_slow_down() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(http(&url, "duo"), writes.clone()));
+    let mut a = register(transport.clone(), "PINGPONG", None, &zk);
+    a.maintenance().unwrap();
+    a.write_storage().unwrap();
+    let mut b = register(transport.clone(), "PINGPONG", Some(a.account_secret()), &zk);
+    b.sync(0).unwrap();
+    b.maintenance().unwrap();
+    let before = writes.load(std::sync::atomic::Ordering::Relaxed);
+    for i in 0..60 {
+        let device = if i % 2 == 0 { &mut a } else { &mut b };
+        device.read_storage_for_tests().unwrap();
+        device.set_app_icon(Some(format!("I{i}"))).unwrap();
+        device.write_storage().unwrap();
+    }
+    let written = writes.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!((8..=40).contains(&written), "{written} of 60 written");
+    minutes_later(&mut b, 4);
+    b.write_storage().unwrap();
+    a.read_storage_for_tests().unwrap();
+    assert_eq!(a.app_icon().as_deref(), Some("I59"), "the last change went up");
+}
