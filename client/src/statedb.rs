@@ -1393,6 +1393,25 @@ mod tests {
         assert_eq!(whole.contacts.len(), CONTACTS as usize);
         println!("killed {killed} times, the last {wait} ms into the build");
     }
+    /// What is parked while an inbox answer is received is in every save on the way (the hub may be told it is
+    /// taken), and out of the state in memory, where each envelope's transaction would copy it.
+    #[test]
+    fn a_save_while_receiving_keeps_what_is_parked() {
+        let dir = Dir::new("parked");
+        let db = Arc::new(open(&dir.0.join("state.sqlite")));
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&initial(), entries).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let (mut client, _) = Client::from_backed_snapshot(Arc::new(Offline), *state, records, backing).unwrap();
+        client.persist_to(Arc::new(DbStore::new(db.clone(), Some(word), None)), KEY).unwrap();
+        client.parked = [vec![1, 2, 3]].into();
+        client.persist().unwrap();
+        assert!(client.state.deferred.is_empty());
+        assert_eq!(read(&db).1.deferred, [vec![1, 2, 3]]);
+        client.parked.clear();
+        client.persist().unwrap();
+        assert!(read(&db).1.deferred.is_empty());
+    }
     /// Three processes on one database, as the app, its notification service and its widget: the app reads the state
     /// whole, the other two (each a process of its own) on demand; each changes a contact and adds one per round at the
     /// same time, and a save that lost to another's reads again and tries anew. Nothing is lost, the app sees the

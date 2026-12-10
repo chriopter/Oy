@@ -84,6 +84,29 @@ fn json(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).expect("JSON value encodes")
 }
 
+/// `value` as JSON text, wiped when dropped, and so is each buffer it outgrew.
+fn wiped_json(value: &impl serde::Serialize) -> zeroize::Zeroizing<Vec<u8>> {
+    struct Grows(zeroize::Zeroizing<Vec<u8>>);
+    impl std::io::Write for Grows {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() + bytes.len() > self.0.capacity() {
+                let room = (self.0.len() + bytes.len()).max(2 * self.0.capacity());
+                let mut larger = zeroize::Zeroizing::new(Vec::with_capacity(room));
+                larger.extend_from_slice(&self.0);
+                self.0 = larger;
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut text = Grows(zeroize::Zeroizing::new(Vec::with_capacity(64 << 10)));
+    serde_json::to_writer(&mut text, value).expect("JSON value encodes");
+    text.0
+}
+
 fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> crate::Result<T> {
     serde_json::from_slice(bytes).map_err(|_| Error::State)
 }
@@ -162,7 +185,7 @@ fn encode<C: AppContent>(state: &State<C>, records: &Entries) -> Rows {
 fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
     let mut rows = Rows::new();
     // Its lists one item at a time, never all of them as JSON values at once (`read_into`).
-    let text = zeroize::Zeroizing::new(serde_json::to_vec(state).expect("state encodes"));
+    let text = wiped_json(state);
     let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(&text).expect("the state is an object");
     let mut root = Object::new();
     for (name, field) in fields {
@@ -979,7 +1002,7 @@ fn read_into<C: AppContent>(
         join(&rest.0, "", "", &mut root, &others)?;
         // The lists from their rows' own text, never as JSON values: the events waiting for an app not opened in a
         // while are ten times their size as those, more than an extension has room for.
-        let root = zeroize::Zeroizing::new(json(&Value::Object(root)));
+        let root = wiped_json(&Value::Object(root));
         let size: usize = rest.0.values().map(|value| value.len() + 1).sum();
         // Its room at once: a buffer that grew would leave what it held behind.
         let mut text = zeroize::Zeroizing::new(Vec::with_capacity(root.len() + size + 256));

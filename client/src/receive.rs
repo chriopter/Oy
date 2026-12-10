@@ -23,7 +23,9 @@ impl<C: AppContent> Client<C> {
             self.received_ids.extend(ids);
             if !more {
                 // Groups the inbox named a newer revision of: from the hub now, so their held Yos show.
-                self.refresh_groups_quietly();
+                if !self.guest_late() {
+                    self.refresh_groups_quietly();
+                }
                 return Ok(());
             }
             wait = 0;
@@ -66,6 +68,10 @@ impl<C: AppContent> Client<C> {
         if !partial {
             return Ok((local_full, ids));
         }
+        if self.guest_late() {
+            self.guest_left = true;
+            return Ok((false, ids));
+        }
         let followup = self
             .fetch_inbox(&format!("{}&split=2", api::inbox_path(0)))
             .and_then(|(answer, time)| self.inbox_batch(answer, time, later));
@@ -88,6 +94,15 @@ impl<C: AppContent> Client<C> {
     }
 
     fn inbox_batch(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
+        let received = self.receive_batch(response, requested_at, later);
+        // However it ended, what is parked is the state's again.
+        if !self.parked.is_empty() {
+            self.state.deferred = std::mem::take(&mut self.parked);
+        }
+        received
+    }
+
+    fn receive_batch(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
         if !matches!(response.status, status::OK | 206) {
             return Err(refused(&response));
         }
@@ -100,6 +115,7 @@ impl<C: AppContent> Client<C> {
         let full = inbox.items.len() >= MAX_INBOX_FETCH;
         // A guest takes in one answer a call, never page after page: it calls again for the rest (`inbox_more`).
         let guest = self.guest_events.is_some();
+        self.guest_left |= guest && full;
         let mut done = Vec::new();
         let mut stopped = None;
         // Parked payloads go first; after one is parked again, its sender's next ones are too, keeping their order.
@@ -111,6 +127,8 @@ impl<C: AppContent> Client<C> {
         let mut kept: BTreeSet<Key> = BTreeSet::new();
         let mut refreshed = BTreeSet::new();
         let mut parked = VecDeque::new();
+        // All of them until each is tried: a save on the way has those tried too, seen before if they come again.
+        self.parked = self.state.deferred.clone();
         for payload in std::mem::take(&mut self.state.deferred) {
             let sender = sender_of(&payload);
             if sender.is_some_and(|s| kept.contains(&s)) {
@@ -128,15 +146,17 @@ impl<C: AppContent> Client<C> {
             }
             self.bound_guest_events();
         }
+        self.parked = parked;
         for item in inbox.items {
             if guest && done.len() >= GUEST_BATCH {
-                // With what is parked: the hub forgets it too.
-                self.state.deferred = parked.clone();
+                if self.guest_late() {
+                    // Saved by the caller, acknowledged with the next sync, if there is one: else they come again.
+                    self.guest_left = true;
+                    return Ok((false, done));
+                }
                 self.persist()?;
-                self.state.deferred.clear();
                 if !self.ack(std::mem::take(&mut done))? {
-                    self.state.deferred = parked;
-                    return Ok((false, Vec::new()));
+                    return Err(Error::Network("not acknowledged".into()));
                 }
             }
             // Not sealed to this account, or its sender certificate was not good when the hub took it (spec 4.1).
@@ -150,7 +170,7 @@ impl<C: AppContent> Client<C> {
             };
             let sender = sender_of(&payload);
             if sender.is_some_and(|s| kept.contains(&s)) {
-                self.park(&mut parked, payload);
+                self.park(payload);
                 done.push(item.id);
                 continue;
             }
@@ -164,7 +184,7 @@ impl<C: AppContent> Client<C> {
                 // them is read and received (no envelope holds up the inbox).
                 Err(Error::Refused(status::RATE_LIMITED)) => {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
-                    self.park(&mut parked, payload);
+                    self.park(payload);
                 }
                 // Not this envelope's fault: it stays at the hub and is read again next time.
                 Err(error) if retryable(&error) => {
@@ -176,8 +196,11 @@ impl<C: AppContent> Client<C> {
             self.bound_guest_events();
             done.push(item.id);
         }
-        self.state.deferred = parked;
+        self.state.deferred = std::mem::take(&mut self.parked);
         if later && !full && stopped.is_none() {
+            return Ok((false, done));
+        }
+        if guest && stopped.is_none() && self.guest_late() {
             return Ok((false, done));
         }
         if !done.is_empty() {
@@ -189,10 +212,7 @@ impl<C: AppContent> Client<C> {
         }
         match stopped {
             Some(error) => Err(error),
-            None => {
-                self.guest_more |= full && guest;
-                Ok((full && !guest, Vec::new()))
-            }
+            None => Ok((full && !guest, Vec::new())),
         }
     }
 
@@ -218,12 +238,12 @@ impl<C: AppContent> Client<C> {
 
     /// Parks a payload for a later sync (`State::deferred`); past `DEFERRED` the oldest parked one is dropped, so
     /// the inbox never stops behind them.
-    fn park(&mut self, parked: &mut VecDeque<Vec<u8>>, payload: Vec<u8>) {
-        if parked.len() >= DEFERRED {
-            parked.pop_front();
+    fn park(&mut self, payload: Vec<u8>) {
+        if self.parked.len() >= DEFERRED {
+            self.parked.pop_front();
             self.drop_one("a parked message, too many waiting for a roster".into());
         }
-        parked.push_back(payload);
+        self.parked.push_back(payload);
     }
 
     /// Acknowledges inbox ids saved as processed; `false` when the ack did not arrive (the hub repeats, they are seen).
