@@ -69,6 +69,33 @@ jobs:
       - name: friends complete (2,000 / 6,000), a stateless bot's prekeys
         run: cargo test --locked --no-fail-fast -p oy-tests --test gates --test gates_prekeys -- --ignored --test-threads 1 friends_complete prekeys
 
+  # The release before's real nodes (containers with systemd, its oy-deploy and oy, a service), updated one by one by
+  # this oy-deploy to this oy: after each, that node's own instance of the service answers (update-nodes.py).
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: protoc
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: cargo build --locked -p oy-hub --bin oy
+      - name: the latest release's nodes, updated
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m pip install -q --break-system-packages textual
+          gh release download "$(gh release view --json tagName -q .tagName)" -D old -p oy -p oy-client -p '*.whl' -p SHA256SUMS
+          (cd old && sha256sum -c --ignore-missing SHA256SUMS)
+          . /etc/os-release
+          python3 dev/tests/update-nodes/update-nodes.py --old old --new-oy target/debug/oy --base "ubuntu:$VERSION_ID"
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 30
