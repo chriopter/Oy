@@ -66,6 +66,32 @@ pub(crate) struct Cache {
     vault_synced: bool,
     /// A page did not open in this read: the storage stays locked whatever the record does.
     page_locked: bool,
+    /// What the hub's record holds (`record_digest`), as last read or written: the same again is not written. None:
+    /// not known, or to be sealed anew.
+    held: Option<[u8; 32]>,
+    /// Another device's record was read since this device last wrote one.
+    theirs_since: bool,
+    /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
+    turns: (u32, u64),
+}
+
+/// What a record says, whatever version it goes up as.
+fn record_digest(storage: &Storage) -> [u8; 32] {
+    let content = Storage { version: 0, ..storage.clone() };
+    oyip::sha256(&serde_json::to_vec(&content).expect("storage encodes"))
+}
+
+/// Devices quiet for this long start over (`turn_wait`).
+const TURNS_FORGOTTEN_MS: u64 = 10 * 60 * 1000;
+
+/// How long a device that wrote over another's record `turns` times in a row waits before it does again: a few go at
+/// once, then twice as long each time, at most five minutes. Devices that should ever disagree for good (a bug) then
+/// cost the hub little.
+fn turn_wait(turns: u32) -> u64 {
+    match turns {
+        0..=4 => 0,
+        n => (1000 << (n - 5).min(9)).min(5 * 60 * 1000),
+    }
 }
 
 /// Where a version of the friends and profile keys came from.
@@ -153,6 +179,7 @@ impl<C: AppContent> Client<C> {
         // Read first: a page a sibling wrote since the last read is sealed anew too (`take_page`).
         self.state.storage_fetched = false;
         self.state.storage_dirty = true;
+        self.storage_cache.held = None;
         let pages: Vec<u16> = self.state.storage_pages.keys().copied().collect();
         self.state.storage_pages_due.extend(pages);
     }
@@ -784,7 +811,11 @@ impl<C: AppContent> Client<C> {
         if again {
             self.state.storage_dirty = true;
         }
-        self.take_opened(version, theirs, changed)
+        self.take_opened(version, theirs, changed)?;
+        if again {
+            self.storage_cache.held = None;
+        }
+        Ok(())
     }
 
     /// `take_storage` once opened.
@@ -793,6 +824,7 @@ impl<C: AppContent> Client<C> {
         if theirs.version != version {
             return Err(Error::Protocol("storage version"));
         }
+        self.storage_cache.held = Some(record_digest(&theirs));
         let before = self.state.storage.extra.clone();
         // The lists entry by entry (only theirs are looked at), the rest as `Storage::merge` does.
         let (friends, keys) = (std::mem::take(&mut theirs.friends), std::mem::take(&mut theirs.keys));
@@ -845,6 +877,7 @@ impl<C: AppContent> Client<C> {
             self.state.storage_version = 0;
             self.state.storage_dirty = true;
             self.storage_cache.record = Some(Default::default());
+            self.storage_cache.held = None;
             self.storage_touch_all();
             return;
         }
@@ -857,6 +890,8 @@ impl<C: AppContent> Client<C> {
         {
             return;
         }
+        self.storage_cache.held = None;
+        self.storage_cache.theirs_since |= stored.version != self.state.storage_version;
         match self.take_storage(stored.version, stored.data.as_slice(), changed) {
             // Read: a storage this device could not open before (sealed under a vault key it holds now) no longer
             // holds its writes back.
@@ -1073,6 +1108,7 @@ impl<C: AppContent> Client<C> {
             status::NOT_FOUND => {
                 self.storage_read = true;
                 self.storage_cache.record = Some(Default::default());
+                self.storage_cache.held = None;
             }
             status::GONE => return Err(Error::Replaced),
             other if crate::retryable(&Error::Refused(other)) => return Err(Error::Refused(other)),
@@ -1129,8 +1165,11 @@ impl<C: AppContent> Client<C> {
             self.read_storage()?;
             self.persist()?;
         }
-        // The groups this device knows, also those the storage does not have yet.
-        let groups: Vec<String> = self.state.groups.keys().cloned().collect();
+        // The groups this device knows and the storage has nothing of. One it has is left as it is: that this device
+        // sees it otherwise may only be old here, and two devices that each set their own view at every sync never
+        // stop. What the hub says of a group is stored as it says it (`take_answer`, `unstore_group`).
+        let groups: Vec<String> =
+            self.state.groups.keys().filter(|id| !self.state.storage.groups.contains_key(*id)).cloned().collect();
         for id in groups {
             self.store_group(&id);
         }
@@ -1152,7 +1191,7 @@ impl<C: AppContent> Client<C> {
         }
         // Whether this sync had anything to write (pages, the record): only then is the state saved again below. A
         // sync with nothing to write saves nothing, as before the pages (every sync of an app, a bot's every poll).
-        let (mut wrote, mut tried) = (false, false);
+        let (mut wrote, mut tried, mut later) = (false, false, false);
         for _ in 0..WRITE_TRIES {
             if !self.storage_pending() {
                 break;
@@ -1168,6 +1207,10 @@ impl<C: AppContent> Client<C> {
                 match self.write_record()? {
                     Record::Written => wrote = true,
                     Record::Unchanged | Record::Again => {}
+                    Record::Later => {
+                        later = true;
+                        break;
+                    }
                     Record::Locked => return Ok(()),
                 }
             }
@@ -1185,7 +1228,7 @@ impl<C: AppContent> Client<C> {
         if !self.storage_pending() && (wrote || first) {
             self.state.storage_saved_at = crate::wall_ms();
         }
-        if wrote || tried || first {
+        if wrote || (tried && !later) || first {
             self.persist()?;
         }
         Ok(())
@@ -1382,6 +1425,18 @@ impl<C: AppContent> Client<C> {
         next.groups.retain(|_, group| group.accepted.value || group.removed.value);
         next.version = self.state.storage_version + 1;
         let data = self.record_sealed(&mut next)?;
+        let digest = record_digest(&next);
+        if self.storage_cache.held == Some(digest) {
+            // The hub holds just this.
+            self.state.storage_dirty = false;
+            self.state.storage_touched.clear();
+            return Ok(Record::Unchanged);
+        }
+        let now = (self.clock)();
+        let (turns, last) = self.storage_cache.turns;
+        if self.storage_cache.theirs_since && !crate::passed(now, last, turn_wait(turns)) {
+            return Ok(Record::Later);
+        }
         let body = encode(&api::Storage { version: self.state.storage_version, data: data.into() });
         let response = self.signed("PUT", api::STORAGE, &body)?;
         match response.status {
@@ -1392,6 +1447,11 @@ impl<C: AppContent> Client<C> {
                 self.state.storage_touched.clear();
                 // The drop is on the hub now: a sibling's list taken in later stays (`purge_stateless`).
                 self.state.stateless_purge_due = false;
+                self.storage_cache.held = Some(digest);
+                if std::mem::take(&mut self.storage_cache.theirs_since) {
+                    let quiet = crate::passed(now, last, TURNS_FORGOTTEN_MS);
+                    self.storage_cache.turns = (if quiet { 1 } else { turns + 1 }, now);
+                }
                 self.storage_cache.record = Some((next.friends.into_keys().collect(), next.keys.into_keys().collect()));
                 // Under this key now: the ones of before open nothing more, once the pages are under it too.
                 if self.state.storage_pages_due.is_empty() {
@@ -1442,6 +1502,8 @@ enum Record {
     Unchanged,
     /// Another writer was first: merged, to be written again.
     Again,
+    /// Not now: this device and another keep writing over each other (`turn_wait`).
+    Later,
     Locked,
 }
 
@@ -1500,6 +1562,15 @@ impl<C: AppContent> Client<C> {
             }
             Ok(()) => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod turns {
+    #[test]
+    fn the_first_turns_go_at_once_the_wait_is_bounded() {
+        assert_eq!((super::turn_wait(0), super::turn_wait(4), super::turn_wait(5)), (0, 0, 1000));
+        assert_eq!((super::turn_wait(8), super::turn_wait(u32::MAX)), (8000, 300_000));
     }
 }
 

@@ -727,7 +727,7 @@ JSON = { "version": n,
          "g": { "<group id>": { "k": 🔑 master key (base64url, plain), "a": joined, "r": left } } }
        // every field is [value, ms when set]; other fields are the app's, kept as unknown fields (§4.1)
 ```
-- `PUT` MUST carry the current version. On `409` clients SHOULD merge the returned record and retry ≤ 4 times per call, then SHOULD send `Sync` StorageChanged (§3.2). Receivers SHOULD merge after the inbox read.
+- `PUT` MUST carry the current version. On `409` clients SHOULD merge the returned record and retry ≤ 4 times per call, then SHOULD send `Sync` StorageChanged (§3.2). Receivers SHOULD merge after the inbox read. Merging MUST settle: a device sets a field only when it changed (a group's standing when the hub said so, §3.4), never again because its own view differs from the record's; it MUST NOT `PUT` a record that says what the hub's does, and devices that keep writing over each other SHOULD wait longer each time.
 - Clients MUST merge objects field by field and friends by union; per `[value, ms]` the newest wins, ties go to the bytewise larger JSON. Clients MUST set the own `🔑 profile key`'s time past the stored one. The app's fields (Yo's `s`) merge by the same rule; the client tells the app which of them (and which key of an object) another device changed.
 - Readers MUST ignore a different version or a record that fails to open. They MUST accept unpadded JSON (first byte ≠ 1). Writers MUST pad storage and backups.
 - Groups are kept as in Signal's `GroupV2Record` with `🔑 master key` and restored on first sync. Clients MUST mark left groups `r`, also when the hub denies membership. `ro` is absent until first set, then shared by all devices (§3.3).
