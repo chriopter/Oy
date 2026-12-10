@@ -600,9 +600,12 @@ impl<C: AppContent> Client<C> {
         match response.status {
             status::OK => {
                 let answer = decode(&response.body).map_err(|_| bad_answer());
+                // To a member only: one that does not list this account is no answer, never "left".
+                let answer = answer.and_then(|a| self.lists_me(&secret, &a)?.then_some(a).ok_or(bad_answer()));
                 match answer.and_then(|answer| self.take_answer(id, answer)) {
-                    // One never fetched that cannot be read: forgotten, with its Yos held. Named again, asked again.
-                    Err(error) if group.revision == 0 && !not_now(&error) => {
+                    // One never fetched nor joined that cannot be read: forgotten, with its Yos held, so no stranger's
+                    // group keeps their place. Named again, asked again.
+                    Err(error) if group.revision == 0 && !group.accepted && !not_now(&error) => {
                         self.note(format!("group: {error}"));
                         self.out_of(id);
                         self.persist()
@@ -617,6 +620,12 @@ impl<C: AppContent> Client<C> {
             }
             _ => Err(refused(&response)),
         }
+    }
+
+    /// Whether a group as the hub answers it has this account in it.
+    fn lists_me(&self, secret: &GroupSecretParams, answer: &GroupAnswer) -> Result<bool> {
+        let me = zkgroup::serialize(&secret.encrypt_service_id(aci(&self.state.user_id)?.into()));
+        Ok(answer.state.members.iter().any(|m| m.user.as_slice() == me))
     }
 
     /// A member's fetch of a group (`GroupRequest` without actions).
@@ -713,7 +722,8 @@ impl<C: AppContent> Client<C> {
         while let Some(id) = due.next() {
             let Err(error) = self.fetch_group(&id) else { continue };
             self.check_group_again(id);
-            if not_now(&error) {
+            // The hub's failure on one group (`5xx`) says nothing of the next.
+            if not_now(&error) && !matches!(error, Error::Refused(500..)) {
                 due.for_each(|id| self.check_group_again(id));
                 return Err(error);
             }
@@ -923,12 +933,23 @@ impl<C: AppContent> Client<C> {
                     return self.tell(id, &told);
                 }
                 // Another change first: the group as it is now, and this one made again on it.
-                status::CONFLICT => self.take_answer(id, decode(&response.body).map_err(|_| bad_answer())?)?,
+                // Without this account in it, removed meanwhile perhaps: a fetch says so.
+                status::CONFLICT => {
+                    let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
+                    match self.lists_me(&secret, &answer)? {
+                        true => self.take_answer(id, answer)?,
+                        false => self.fetch_group(id)?,
+                    }
+                }
                 // No member, or the change not taken, or a credential grown old: a fetch says which (out of it, the
                 // next turn's `group` says so). Still in it: once more.
                 status::FORBIDDEN | status::NOT_FOUND | status::UNAUTHORIZED
                     if !std::mem::replace(&mut was_refused, true) =>
                 {
+                    // Not answered now: with a later sync (`refresh_groups`).
+                    if let Some(group) = self.state.groups.get_mut(id) {
+                        group.named = group.named.max(group.revision.saturating_add(1));
+                    }
                     self.fetch_group(id)?;
                 }
                 _ => return Err(refused(&response)),
