@@ -118,7 +118,8 @@ impl Hub {
         app.zk
             .secret
             .verify_auth_credential_presentation(*params, &presentation, self.zk_now())
-            .map_err(|_| forbidden())?;
+            // Not `403`: that says "not a member", and the app takes the account for out of the group.
+            .map_err(|_| refuse(StatusCode::UNAUTHORIZED))?;
         Ok(zkgroup::serialize(&presentation.get_aci_ciphertext()))
     }
 
@@ -264,7 +265,12 @@ impl Hub {
 
     /// A group of `app` as stored: its params and state (`404` none, or another app's).
     fn group(&self, app: &App, id: &[u8]) -> Res<(GroupPublicParams, GroupState)> {
-        let (params, state) = self.db.group(app.name(), id)?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        // A database that fails (some of its errors are a `404` elsewhere) is never "no such group".
+        let found = self.db.group(app.name(), id).map_err(|error| match Refusal::from(error) {
+            Refusal(StatusCode::NOT_FOUND, _) => refuse(StatusCode::SERVICE_UNAVAILABLE),
+            other => other,
+        })?;
+        let (params, state) = found.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
         let broken = || refuse(StatusCode::INTERNAL_SERVER_ERROR);
         Ok((zkgroup::deserialize(&params).map_err(|_| broken())?, decode(&state).map_err(|_| broken())?))
     }
@@ -549,6 +555,13 @@ mod tests {
         assert_eq!(
             hub.group_request(&hub.app("yo").unwrap(), &id, &fetch(&cleo)).wait().unwrap_err().0,
             StatusCode::FORBIDDEN
+        );
+        // A presentation that does not hold for this group: not that, so no app takes it for "not a member".
+        let other = GroupSecretParams::generate(random());
+        let wrong = api::GroupRequest { auth: auth(&hub, &ann, &other), revision: 0, actions: vec![] };
+        assert_eq!(
+            hub.group_request(&hub.app("yo").unwrap(), &id, &wrong).wait().unwrap_err().0,
+            StatusCode::UNAUTHORIZED
         );
         // Endorsements for Ann alone, who has her key in: Ben is only invited (spec 3.4), and none is for him.
         let response: GroupSendEndorsementsResponse = zkgroup::deserialize(made.endorsements.as_slice()).unwrap();
