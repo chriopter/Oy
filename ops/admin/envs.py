@@ -17,7 +17,7 @@ Each [[environment]] (see admin.example.toml for every key):
   node_stats   this server's oy-node-stats file for it
   bot_apps     app platforms that are bots ({platform = label}): counted apart, never "users"
   baseline     platforms whose store builds set the current build (default: all)
-  services     optional: the app's bot services (db, units, contacts_file, version_file, version_app)
+  services     optional: the app's bot services (db, units, version_file, version_app)
   release_names  optional: {"platform/build" = "version"} for builds from before the apps named their version
 """
 

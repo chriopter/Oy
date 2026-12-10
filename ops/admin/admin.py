@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlsplit
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves this file's folder out
 import envs  # noqa: E402
+import incidents  # noqa: E402
 
 LISTEN = (os.environ.get("ADMIN_LISTEN", "localhost"), int(os.environ.get("ADMIN_PORT", "8081")))
 USER = os.environ["ADMIN_USER"]
@@ -962,6 +963,21 @@ def stray_loop() -> None:
         time.sleep(max(5.0, 60 - (time.time() - started)))
 
 
+# The outages (incidents.py): looked for once a minute in every environment, kept in STATE_DIRECTORY/incidents.db.
+INCIDENTS = incidents.Store()
+
+
+def incident_view() -> list:
+    """What incident_loop looks at: [(environment, its nodes' stats, its part of users.json, collected just now?)]."""
+    try:
+        data = json.loads(read_bytes(USERS_FILE))
+    except (OSError, ValueError):
+        data = {}
+    collected, now = data.get("collected") or {}, time.time() * 1000
+    return [(name, nodes(name), data[name] if isinstance(data.get(name), dict) and not data[name].get("error") else None,
+             now - (collected.get(name) or 0) < 180_000) for name in envs.names()]
+
+
 def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dict | None:
     """The mesh status (oy_status.py: who is reachable from here, no round trips) with the round trips each node
     measured itself (oy-node-stats' TCP connect to each member's mesh port, once a minute): this node's own on its
@@ -1145,7 +1161,7 @@ def stats_now(hub: str) -> dict:
         "node_id": next((n.get("id") for n in envs.get(hub).get("nodes", []) if n.get("stats") == "local"), None),
         "failed_units": section("failed_units", failed_unit_count),
         "mesh": section("mesh", lambda: mesh_with_probes(mesh(hub), every, int(time.time() * 1000))),
-        "nodes": every,
+        "nodes": every and [{k: v for k, v in n.items() if k != "events"} for n in every],  # (its events: incidents.py)
     }
 
 
@@ -1296,6 +1312,13 @@ class Admin(BaseHTTPRequestHandler):
             if not logged_in:
                 return self.send(401, b"[]", "application/json")
             return self.send(200, json.dumps(done_read()).encode(), "application/json")
+        if path == "/incidents.json":  # an environment's outages, the newest first (incidents.py)
+            if not logged_in:
+                return self.send(401, b"[]", "application/json")
+            hub = parse_qs(self.path.partition("?")[2]).get("hub", [envs.default()])[0]
+            if hub not in envs.names():
+                return self.send(400, b"Bad request", "text/plain")
+            return self.send_json(INCIDENTS.list(hub))
         if path == "/users.json":
             if not logged_in:
                 return self.send(401, b"{}", "application/json")
@@ -1470,6 +1493,25 @@ class Admin(BaseHTTPRequestHandler):
             except OSError:
                 return self.send(502, b"", "text/plain")
             return self.send(204)
+        if path == "/incidents/seen":  # an outage marked seen or not: {"hub", "id", "seen"}
+            if not session_valid(self.headers.get("Cookie"), who):
+                return self.send(401, b"", "text/plain")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                return self.send(400, b"", "text/plain")
+            if not 0 < length <= 256:
+                return self.send(413 if length > 256 else 400, b"", "text/plain")
+            try:
+                data = json.loads(self.rfile.read(length))
+                if (data["hub"] not in envs.names() or type(data["id"]) is not int
+                        or not 0 < data["id"] < (1 << 63) or type(data["seen"]) is not bool):
+                    raise ValueError()
+                if not INCIDENTS.mark(data["hub"], data["id"], data["seen"]):
+                    return self.send(404, b"", "text/plain")
+            except (ValueError, KeyError, TypeError):
+                return self.send(400, b"", "text/plain")
+            return self.send(204)
         if path == "/feedback/done":  # a feedback (id=12) or report (id=r<reporter+reported, hex>) marked done or not: hub=live&id=12&done=1
             if not session_valid(self.headers.get("Cookie"), who):
                 return self.send(401, b"", "text/plain")
@@ -1504,4 +1546,5 @@ if __name__ == "__main__":
     section("cpu/network", cpu_net)  # a first sample, so the first page already gets CPU and network rates
     section("renamed environments", rename_environments)
     threading.Thread(target=stray_loop, daemon=True, name="stray").start()
+    threading.Thread(target=incidents.incident_loop, args=(INCIDENTS, incident_view), daemon=True, name="incidents").start()
     ThreadingHTTPServer(LISTEN, Admin).serve_forever()

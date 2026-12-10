@@ -207,6 +207,7 @@ def test_node_stats_per_environment_the_members_open_to_the_admins_server_only(t
     assert not any(st.title.startswith("socket") for st in plan if st.node is hub1)
     assert not any("oy-node-stats-yo-dev" in st.title for st in plan)
     unit = steps.node_stats_unit(hub4, e[0], e[0].members())
+    assert "SupplementaryGroups=systemd-journal\n" in unit  # the outages between its rounds
     assert "User=yo\n" in unit and "OY_DATA=/var/lib/yo/murmur" in unit and "/run/oy-node-stats/yo" in unit
     assert '"OY_NODE_PEERS=hub-1=100.64.0.1:7400 hub-8=100.64.0.14:7400"' in unit
     assert '"OY_NODE_UNITS=oy.service cloudflared-oy.service"' in unit

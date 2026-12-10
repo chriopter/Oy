@@ -66,6 +66,70 @@ class UpdatesTests(unittest.TestCase):
             self.assertEqual(r["security"], 0)
 
 
+class EventsTests(unittest.TestCase):
+    """What the journal says of outages (Events), with a stand-in for journalctl."""
+
+    def entry(self, s, message, unit="oy.service", pid="77", of=None, boot="b1"):
+        return json.dumps({"__REALTIME_TIMESTAMP": str(int(s * 1_000_000)), "MESSAGE": message, "_SYSTEMD_UNIT": unit, "_PID": pid,
+                           "_BOOT_ID": boot, **({"UNIT": of} if of else {})})
+
+    def read(self, *rounds, tunnel=""):
+        members = {0x1122334455667788: "hub-15", 0x2233445566778899: "hub-14"}
+        with tempfile.TemporaryDirectory() as d, patch.dict(ns._member_names, members):
+            log = os.path.join(d, "log")
+            for now, lines in rounds:
+                with open(log, "a") as f:
+                    f.write("".join(line + "\n" for line in lines))
+                with patch.object(ns, "JOURNALCTL", ["sh", "-c", f"cat {log}"]):
+                    e = ns.Events(os.path.join(d, "events.json"), "oy.service", tunnel)  # a restart each: what it kept
+                    e.read(now)
+            return [[at / 1000, kind, detail, last / 1000] for at, kind, detail, last in e.events]
+
+    def test_a_leader_lost_between_two_rounds(self):
+        first = [self.entry(1005, 'oy: read barrier: no read point within 5 s: the leader 1122334455667788 gave no read point in time'),
+                 self.entry(1006, 'oy: database: code: "x", message: "no majority answers the leader; the outcome is unknown"'),
+                 self.entry(1007, f"2026-06-01T10:16:11Z  INFO murmur::node: leader changed leader=Some({0x2233445566778899})"),
+                 self.entry(1008, "2026-06-01T10:16:11Z  INFO murmur::node: leader changed leader=Some(1)")]  # none of the mesh's
+        self.assertEqual(self.read((1060, first), (1120, [])),
+                         [[1005, "noread", "hub-15", 1005], [1006, "noread", "", 1006], [1007, "leader", "hub-14", 1007]], "once, however often read")
+
+    def test_units_boots_and_what_is_none_of_it(self):
+        systemd = lambda s, m, of="oy.service", boot="b1": self.entry(s, m, "init.scope", "1", of, boot)  # noqa: E731
+        lines = [systemd(1, "Stopping oy.service - Oy..."), systemd(2, "Started oy.service - Oy."), systemd(3, "Stopping other.service", "other.service"),
+                 systemd(50, "oy.service: Failed with result 'oom-kill'."), systemd(52, "Started oy.service - Oy."), systemd(90, "Started oy.service - Oy.", boot="b2"),
+                 self.entry(91, "2026  WARN openraft::core::heartbeat: heartbeat failed"), self.entry(92, "oy: 204 POST /v1/inbox"),
+                 self.entry(93, f"murmur::node::handoff: handing leadership over next={0x1122334455667788} behind=0")]
+        self.assertEqual([e[:3] for e in self.read((200, lines))], [[1, "stop", ""], [2, "start", ""], [50, "crash", "oom-kill"], [52, "start", ""],
+                                                                    [90, "boot", ""], [90, "start", ""], [93, "handoff", "hub-15"]])
+
+    def test_a_service_asleep_is_up_one_stopped_is_down(self):
+        run = lambda s, m: self.entry(s, "oy-runner: " + m, ns.SERVICES_RUNNER)  # noqa: E731
+        lines = [run(1, "ping/main: started (pid 1)"), run(60, "ping/main (err): asleep after 60 s without work"), run(60.2, "ping: stopping"),
+                 run(90, "ping/main: started (pid 2)"), run(100, "ping: stopping"), self.entry(101, "oy: service ping: not started: the unit is wrong"),
+                 self.entry(131, "oy: service ping: not started: the unit is wrong"), run(160, "ping/main: started (pid 3)"), run(170, "ping/main: started (pid 4)")]
+        self.assertEqual(self.read((200, lines)), [[100, "svc-down", "ping", 100], [101, "svc-why", "ping: the unit is wrong", 131], [160, "svc-up", "ping", 160]])
+
+    def test_a_service_that_never_started_is_logged_as_down(self):
+        run = lambda s, m: self.entry(s, "oy-runner: " + m, ns.SERVICES_RUNNER)  # noqa: E731
+        lines = [self.entry(10, "oy: service bot: not started: missing pin"), run(100, "bot/main: started (pid 9)")]
+        self.assertEqual(self.read((200, lines)), [[10, "svc-down", "bot", 10], [10, "svc-why", "bot: missing pin", 10], [100, "svc-up", "bot", 100]])
+
+    def test_tunnel_events_and_same_timestamp(self):
+        systemd = lambda s, m, of="cloudflared-oy.service": self.entry(s, m, "init.scope", "1", of)  # noqa: E731
+        lines = [systemd(10, "cloudflared-oy.service: Failed with result 'exit-code'."),
+                 systemd(10, "Started cloudflared-oy.service - Cloudflare."),  # same timestamp: not dropped
+                 systemd(50, "Stopping cloudflared-oy.service - Cloudflare..."),
+                 systemd(51, "cloudflared-oy.service: Failed with result 'exit-code'."),
+                 systemd(55, "Started cloudflared-oy.service - Cloudflare.")]
+        self.assertEqual([e[:3] for e in self.read((120, lines), tunnel="cloudflared-oy.service")],
+                         [[10, "tunnel-crash", "exit-code"], [10, "tunnel-start", ""],
+                          [50, "tunnel-stop", ""], [51, "tunnel-crash", "exit-code"], [55, "tunnel-start", ""]])
+
+    def test_eight_days_kept(self):
+        old = [self.entry(1000, "oy: read barrier: no majority answers")]
+        self.assertEqual(self.read((1060, old), (1000 + 9 * 86400, [])), [])
+
+
 class CountsTests(unittest.TestCase):
     def test_last_24_hours_per_kind_the_running_hour_last(self):
         with tempfile.TemporaryDirectory() as d:

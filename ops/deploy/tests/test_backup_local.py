@@ -3,6 +3,7 @@ import datetime
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -190,7 +191,7 @@ def node_script(tmp_path, keep=2, min_free_mb=0):
     env = {"PATH": os.environ["PATH"], "OY_BIN": str(stub), "OY_ETC": str(etc), "OY_USER": "",
            "OY_BACKUP_SPOOL": str(spool), "OY_BACKUP_LOCK": str(tmp_path / "lock"), "OY_BACKUP_ENV": "/nonexistent",
            "OY_BACKUP_REMOTE": f"local:{out}", "OY_BACKUP_KEEP_LOCAL": str(keep),
-           "OY_BACKUP_MIN_FREE_MB": str(min_free_mb), "RCLONE_CONFIG": "/nonexistent"}
+           "OY_BACKUP_INCIDENTS": "/nonexistent", "OY_BACKUP_MIN_FREE_MB": str(min_free_mb), "RCLONE_CONFIG": "/nonexistent"}
     return env, out, spool
 
 
@@ -209,6 +210,24 @@ def test_the_node_keeps_its_newest_two_and_checks_the_disk_first(tmp_path):
     assert not list(spool.glob("oy-*.tar.zst.age")) and not (spool / "work").exists()
     assert oct(out.stat().st_mode & 0o777) == "0o700"
     assert pull.verify(out / names[-1], str(tmp_path / "key"))["accounts"] == 1
+    # The admin page's record of incidents, where this node has it; none (or one it cannot read) fails nothing.
+    def members():
+        newest = max(out.iterdir())
+        tar = subprocess.run(f"age -d -i {tmp_path / 'key'} {newest} | zstd -dcq | tar -t", shell=True, capture_output=True, text=True, check=True)
+        return tar.stdout.split()
+    assert "admin/incidents.db" not in members()
+    db = sqlite3.connect(tmp_path / "incidents.db")
+    db.execute("CREATE TABLE incident (id INTEGER)")
+    db.commit()
+    for content, there in ((None, True), (b"no database", False)):
+        if content:
+            (tmp_path / "bad.db").write_bytes(content * 100)
+        env["OY_BACKUP_INCIDENTS"] = str(tmp_path / ("bad.db" if content else "incidents.db"))
+        subprocess.run(["sleep", "1.1"], check=True)
+        r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
+        assert r.returncode == 0, r.stderr
+        assert ("admin/incidents.db" in members()) is there
+    names = sorted(p.name for p in out.iterdir())
     env["OY_BACKUP_MIN_FREE_MB"] = str(1 << 40)
     r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
     assert r.returncode == 1 and "MiB needed; no backup" in r.stderr

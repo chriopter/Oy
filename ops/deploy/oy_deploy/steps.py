@@ -721,6 +721,12 @@ RESTORE_SKIP = {"hub.toml", "murmur.toml", "backup.env", "backup.age-recipients"
 OFFSITE_CONF = "offsite-rclone-conf"
 
 
+def backup_script(n: Node) -> Step:
+    path = n.bin.rsplit("/", 1)[0] + "/oy-backup"
+    return Step("backup", "oy-backup script", n, f"install -D -m 0755 -o root -g root /dev/stdin {q(path)}\n",
+                stdin=("file", str(BACKUP_SCRIPT)))
+
+
 def backup_plan(s: Settings, n: Node) -> list[Step]:
     """oy-backup on a node: age, zstd and rclone, the script, the operator's public key, the remote's settings and
     credentials (over SSH stdin), the service and its timer (enabled). The node's private data never leaves it
@@ -729,15 +735,13 @@ def backup_plan(s: Settings, n: Node) -> list[Step]:
     if b is None:
         raise SystemExit("oy-deploy backup: no [backup] in the config")
     service, timer = backup_units(n, b)
-    bin_dir = n.bin.rsplit("/", 1)[0]
     tools = "age zstd" + ("" if b.local and not b.offsite else " rclone") + (" python3" if b.offsite else "")
     plan = [
         Step("backup", f"packages: {tools.replace(' ', ', ')}", n,
              "export DEBIAN_FRONTEND=noninteractive\n"
              + " && ".join(f"command -v {t} >/dev/null" for t in tools.split())
              + f" || {{ apt-get -o DPkg::Lock::Timeout=900 update -q; apt-get -o DPkg::Lock::Timeout=900 install -yq {tools}; }}\n"),
-        Step("backup", "oy-backup script", n, f"install -D -m 0755 -o root -g root /dev/stdin {q(bin_dir + '/oy-backup')}\n",
-             stdin=("file", str(BACKUP_SCRIPT))),
+        backup_script(n),
         Step("backup", "the operator's public key", n, put(f"{n.etc}/backup.age-recipients", "0644", "root"),
              stdin=("file", str(Path(b.recipients).expanduser()))),
     ]
@@ -876,7 +880,7 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
 ADMIN_SRC = source(Path(__file__).resolve().parents[2] / "admin", DATA / "admin")  # installed: the wheel's copy
 ADMIN_DIR = "/opt/yo/admin"
 # What the node runs (tests, docs and dev tools stay in the repo).
-ADMIN_FILES = ("admin.py", "users.py", "envs.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js",
+ADMIN_FILES = ("admin.py", "users.py", "envs.py", "incidents.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js",
                "icon.svg")
 ADMIN_UNITS = ("yo-admin.service", "yo-admin-users.service", "yo-admin-users.timer", "yo-admin-users.path")
 # The admin's own secrets (login, session key, Cloudflare Access): the operator's file, never written here.
@@ -1147,6 +1151,9 @@ def admin_plan(envs: list[Env], levels_from: str | None = None, stats_key: bool 
             stats += [st for m in members if m is not e.n for st in node_stats_plan(m, e, members)]
     # The keys after the admin's own secrets are found, before the page (its credential) and oy-node-stats start.
     files = admin_files_plan(envs)
+    # Its record of incidents (incidents.py) goes into this node's backup: the script that takes it along.
+    if first.s.backup:
+        files.append(backup_script(first.n))
     return (levels_plan(envs, levels_from) if levels_from else []) + files[:1] + keys + files[1:] + stats
 
 
@@ -1280,6 +1287,8 @@ Wants=network-online.target
 
 [Service]
 User={n.run_as or "root"}
+# It reads the hub's and the services' runner's journal for outages between its rounds (oy_node_stats.py Events).
+SupplementaryGroups=systemd-journal
 ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}/{e.name}
 Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmur
 Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}" "OY_PROBE_URL={probe_url(e.s)}"

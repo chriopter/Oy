@@ -137,11 +137,15 @@ def counts(now_ms: int, data: str = DATA) -> dict:
     return out
 
 
+_member_names: dict = {}  # Murmur's member ids -> the nodes' names (the journal names a leader by its id)
+
+
 def status() -> dict:
     run = subprocess.run([OY, "status", "--json", "--config", CONFIG], capture_output=True, text=True, timeout=15)
     if run.returncode:
         raise OSError(run.stderr.strip()[:200] or f"oy status: exit {run.returncode}")
     s = json.loads(run.stdout)
+    _member_names.update({int(m["member_id"]): m["id"] for m in s.get("members") or [] if m.get("member_id") and m.get("id")})
     return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms", "serving", "verify_warnings", "verify")}
 
 
@@ -605,6 +609,189 @@ class Updates:
 _updates: dict = {"u": None}
 
 
+# --- What the journal says of outages -----------------------------------------------------------------------------
+# An outage of seconds falls between two rounds: the hub's and the services' runner's journal has it (a leader change,
+# no read point, a unit stopped, crashed or started). Each round reads what came since the round before (in a thread of
+# its own, the first time the last EVENTS_FIRST) into events [time, kind, detail, last time], a repeat within a minute
+# one event, kept EVENTS_KEPT in STATE_DIRECTORY/events.json. The admin (ops/admin/incidents.py) makes incidents of
+# every node's. Kinds: "stop" (a deliberate stop: ours), "start", "crash" (systemd's result) and "boot" of the hub;
+# "handoff" (leadership given on before a stop), "leader" (who leads now), "noread" (reads failed: no majority, no
+# read point; the leader it names), "behind" (this node applies behind); "svc-down", "svc-up" (a service's
+# process here, asleep is up), "svc-why" (why the hub does not start one). Units, nodes and reasons only.
+EVENTS_FIRST, EVENTS_KEPT = 7 * 86400, 8 * 86400
+JOURNALCTL = os.environ.get("OY_JOURNALCTL", "journalctl").split()
+SERVICES_RUNNER = os.environ.get("OY_SERVICES_RUNNER", "oy-svc-runner.service")
+JOURNAL_GREP = (r"^(Stopping |Started |.*: Failed with result )|leader changed|leadership over|^oy: (read barrier|database): |"
+                r"^oy: service [a-z0-9-]+: not started|^oy-runner: [a-z0-9-]+(: stopping|/main: started|/main \(err\): asleep)")
+
+
+def member_name(number: int) -> str:
+    return _member_names.get(number, "")  # one that left the mesh: no name
+
+
+def journal_event(entry: dict, hub: str, runner: str = SERVICES_RUNNER, tunnel: str = ""):
+    """(kind, detail) of a journal entry (journalctl -o json), or None."""
+    text = entry.get("MESSAGE")
+    if not isinstance(text, str):
+        return None
+    if entry.get("_PID") == "1":  # systemd of a unit
+        unit = entry.get("UNIT")
+        if unit == hub:
+            m = re.match(r"\S+: Failed with result '([a-z-]+)'", text)
+            return ("crash", m[1]) if m else ("stop", "") if text.startswith("Stopping ") else \
+                ("start", "") if text.startswith("Started ") else None
+        if tunnel and unit == tunnel:
+            m = re.match(r"\S+: Failed with result '([a-z-]+)'", text)
+            return ("tunnel-crash", m[1]) if m else ("tunnel-stop", "") if text.startswith("Stopping ") else \
+                ("tunnel-start", "") if text.startswith("Started ") else None
+        return ("svc-down", "*") if unit == runner and text.startswith("Stopping ") else None
+    unit = entry.get("_SYSTEMD_UNIT")
+    if unit == runner:
+        m = re.match(r"oy-runner: ([a-z0-9-]+)(: stopping|/main: started|/main \(err\): asleep)", text)
+        return ({": stopping": "svc-down", "/main: started": "svc-up"}.get(m[2], "svc-asleep"), m[1]) if m else None
+    if unit != hub:
+        return None
+    m = re.search(r"murmur::node::handoff: handing leadership over next=(\d+)", text)
+    if m:
+        return "handoff", member_name(int(m[1]))
+    m = re.search(r"murmur::node: leader changed leader=Some\((\d+)\)", text)
+    if m:
+        name = member_name(int(m[1]))
+        return ("leader", name) if name else None
+    m = re.match(r"oy: (?:read barrier|database): (.*)", text, re.S)
+    if m and "applying behind" in m[1]:
+        return "behind", ""
+    if m and ("no read point" in m[1] or "no majority" in m[1]):
+        who = re.search(r"the leader ([0-9a-f]{1,16}) gave", m[1])
+        return "noread", member_name(int(who[1], 16)) if who else "self" if "this node leads" in m[1] else ""
+    m = re.match(r"oy: service ([a-z0-9-]+): not started: (.*)", text, re.S)
+    return ("svc-why", f"{m[1]}: {m[2][:120]}") if m else None
+
+
+class Events:
+    def __init__(self, path: str, hub: str, tunnel: str = ""):
+        self.path, self.hub, self.tunnel, self.lock, self.running = path, hub, tunnel, threading.Lock(), False
+        self.events, self.until, self.boot, self.services = None, None, None, {}
+        try:
+            with open(path) as f:
+                kept = json.load(f)
+            self.events, self.until, self.boot = kept["events"], kept["until"], kept["boot"]
+            self.services = kept["services"]
+            for k, v in (kept.get("members") or {}).items():
+                _member_names.setdefault(int(k), v)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def add(self, ms: int, kind: str, detail: str) -> None:
+        # A service asleep (Oy's idle services: woken by the next Yo) is up: the stop right after it is no outage, and
+        # of a service's comings and goings only the changes between down and up count.
+        if kind == "svc-asleep":
+            self.services[detail] = ["up", ms]
+            return
+        if kind == "svc-down":
+            for name in ([n for n in self.services] if detail == "*" else [detail]):
+                state, at = self.services.get(name, ("up", 0))
+                if state == "up" and (detail == "*" or ms - at > 5000):
+                    self.services[name] = ["down", 0]
+                    self.events.append([ms, "svc-down", name, ms])
+            return
+        if kind == "svc-up":
+            state, _ = self.services.get(detail, ("up", 0))
+            self.services[detail] = ["up", 0]
+            if state == "up":
+                return
+        if kind == "svc-why":
+            svc = detail.partition(":")[0]
+            if svc not in self.services:
+                # Never seen running on this node: treat as down so a service that fails to start at all is logged.
+                self.services[svc] = ["down", 0]
+                self.events.append([ms, "svc-down", svc, ms])
+            elif self.services[svc][0] == "up":
+                return
+        # A repeat within a minute is the same event; a start is only of the loop it is in.
+        if not kind.startswith("svc-") and kind not in ("stop", "tunnel-stop") or kind == "svc-why":
+            for e in reversed(self.events):
+                if (kind == "start" and e[1] in ("stop", "crash", "boot")
+                        or kind == "crash" and e[1] in ("stop", "start", "boot")
+                        or kind == "tunnel-start" and e[1] in ("tunnel-stop", "tunnel-crash", "boot")
+                        or kind == "tunnel-crash" and e[1] in ("tunnel-stop", "tunnel-start", "boot")
+                        or ms - e[0] > 3_600_000):
+                    break
+                if e[1:3] == [kind, detail] and ms - e[3] <= (600_000 if kind == "svc-why" else 60_000):
+                    e[3] = ms
+                    return
+        self.events.append([ms, kind, detail, ms])
+
+    def read(self, now: float) -> None:
+        """The journal since the last look (its last second again: entries are known by their time)."""
+        try:
+            since = self.until / 1000 if self.until else now - EVENTS_FIRST
+            with self.lock:
+                before = [list(e) for e in self.events or []]
+            work = Events.__new__(Events)
+            work.events, work.services = before, {k: list(v) for k, v in self.services.items()}
+            boot, prev_until, last = self.boot, self.until or 0, self.until or 0
+            units_arg = ["-u", self.hub, "-u", SERVICES_RUNNER, *(["-u", self.tunnel] if self.tunnel else [])]
+            run = subprocess.Popen([*JOURNALCTL, "-q", "-o", "json", "--no-pager", f"--since=@{since:.6f}", *units_arg,
+                                    "--grep", JOURNAL_GREP, "--case-sensitive=yes",
+                                    "--output-fields=MESSAGE,UNIT,_SYSTEMD_UNIT,_PID,_BOOT_ID"],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+            with run:
+                for line in run.stdout:
+                    try:
+                        entry = json.loads(line)
+                        ms = int(entry["__REALTIME_TIMESTAMP"]) / 1000
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if ms <= prev_until:
+                        continue
+                    last = max(last, ms)
+                    if entry.get("_BOOT_ID") and entry["_BOOT_ID"] != boot:
+                        if boot:
+                            work.add(int(ms), "boot", "")
+                        boot = entry["_BOOT_ID"]
+                    event = journal_event(entry, self.hub, tunnel=self.tunnel)
+                    if event:
+                        work.add(int(ms), *event)
+                err = run.stderr.read()
+            if run.returncode not in (0, 1):  # 1: nothing matched
+                raise OSError(err.strip()[:200] or f"journalctl: exit {run.returncode}")
+            events = [e for e in work.events if e[3] > (now - EVENTS_KEPT) * 1000]
+            with self.lock:
+                self.events, self.services, self.boot = events, work.services, boot
+                # Without a match: up to a minute ago, so a line still on its way in is not missed.
+                self.until = max(last, (now - 60) * 1000, self.until or 0)
+                kept = {"events": events, "until": self.until, "boot": boot, "services": self.services,
+                        "members": {str(k): v for k, v in _member_names.items()}}
+            with open(self.path + ".tmp", "w") as f:
+                json.dump(kept, f, separators=(",", ":"))
+            os.replace(self.path + ".tmp", self.path)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            print(f"oy-node-stats: events: {e}", file=sys.stderr, flush=True)
+        finally:
+            with self.lock:
+                self.running = False
+
+    def report(self, now: float):
+        """The events kept (None until the first reading), and the next reading started."""
+        with self.lock:
+            start, self.running = not self.running, True
+            events = None if self.events is None else [list(e) for e in self.events]
+        if start:
+            threading.Thread(target=self.read, args=(now,), daemon=True).start()
+        return events
+
+
+_events: dict = {"e": None}
+
+
+def failed_units() -> list:
+    """The node's failed units (systemd-run's passing ones left out)."""
+    text = subprocess.run(["systemctl", "list-units", "--state=failed", "--no-legend", "--plain", "--no-pager"],
+                          capture_output=True, text=True, timeout=10).stdout
+    return [u for u in (line.split()[0] for line in text.splitlines() if line.split()) if not u.startswith("run-")][:20]
+
+
 def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours | None" = None) -> dict:
     now = int(time.time() * 1000)
     minute = now // 60000
@@ -623,6 +810,18 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     if _updates["u"] is None:
         _updates["u"] = Updates(os.path.join(STATE, "updates-seen.json"))
     out["updates"] = _updates["u"].report(now / 1000)
+    unit_names = os.environ.get("OY_NODE_UNITS", "").split()
+    hub, tunnel = (unit_names[0], unit_names[1] if len(unit_names) > 1 else "") if unit_names else ("", "")
+    if hub:
+        if _events["e"] is None:
+            _events["e"] = Events(os.path.join(STATE, "events.json"), hub, tunnel)
+        # Wait until member ids are known (from oy status or kept events.json) before the first 7-day backfill.
+        if _member_names or _events["e"].until is not None:
+            out["events"] = _events["e"].report(now / 1000)
+    try:
+        out["failed"] = failed_units()
+    except (OSError, subprocess.SubprocessError) as e:
+        out["errors"]["failed"] = str(e)[:120]
     scan = _scans["minute"] is None or minute - _scans["minute"] >= SCAN_EVERY or not out.get("id")
     if scan:
         _scans["minute"] = minute

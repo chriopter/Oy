@@ -4,7 +4,8 @@
 #
 #   1. `oy backup snapshot`: a consistent copy of the node's databases (SQLite's VACUUM INTO, read only, while the node
 #      runs) and the photo files they name; never node.key or the Raft state.
-#   2. that and /etc/yo (the keys, settings and credentials a new node needs) into one tar, zstd, then age to the
+#   2. that and /etc/yo (the keys, settings and credentials a new node needs), and the admin page's record of incidents
+#      where this node runs it, into one tar, zstd, then age to the
 #      operator's public key(s): the server can write a backup, never read one.
 #   3. either kept on the node for the operator to pull (OY_BACKUP_REMOTE=local:DIR: the newest OY_BACKUP_KEEP_LOCAL,
 #      default 2; `oy-deploy backup pull` copies, checks and keeps them on the operator's machine), or rclone to
@@ -123,7 +124,16 @@ as_node env YO_CONFIG="$OY_ETC/hub.toml" MURMUR_CONFIG="$OY_ETC/murmur.toml" "$O
 step="the archive"
 # /etc/yo: the keys and credentials a new node needs (root's files, 0600: encrypted with the rest).
 cp -a "$OY_ETC" "$work/etc"
-tar -C "$work" -cf - snapshot etc \
+# The admin page's record of the mesh's incidents, on the node that runs it (its own SQLite file, copied consistently);
+# no reason to fail a backup.
+parts=(snapshot etc) incidents=${OY_BACKUP_INCIDENTS:-/var/lib/yo-admin/incidents.db}
+if [ -s "$incidents" ] && install -d -m 0700 "$work/admin" && python3 -I -c '
+import sqlite3, sys
+src, dst = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=10), sqlite3.connect(sys.argv[2])
+src.backup(dst)' "$incidents" "$work/admin/incidents.db"; then
+  parts+=(admin)
+fi
+tar -C "$work" -cf - "${parts[@]}" \
   | zstd -q -T0 -6 \
   | age -R "$RECIPIENTS" -o "$work/$name"
 size=$(stat -c %s "$work/$name")

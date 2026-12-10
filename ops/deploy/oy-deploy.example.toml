@@ -123,7 +123,6 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 # [admin.services]                  # an app's bot services beside the hub: their book, units and files
 # db = "/var/lib/chatbot/book.sqlite"
 # units = [{ label = "Chatbot", unit = "chatbot.service" }]
-# contacts_file = "/var/lib/chatbot/stats.json"
 # version_file = "/opt/chatbot/version"
 # version_app = "chatbot"
 # [admin.release_names]             # builds from before the apps named their version
