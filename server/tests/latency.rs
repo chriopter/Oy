@@ -1373,7 +1373,7 @@ async fn an_attestation_challenge_is_the_meshs() {
         let (challenge, issued) = open_challenge(&mesh.urls[issuer]).await;
         let (status, min, checked) = name_check(&mesh.urls[user], "abcd", &challenge).await;
         assert_eq!((status, min.as_str()), (204, "4"), "issued at {}, checked at {}", NODES[issuer].0, NODES[user].0);
-        let (status, signed_up) = register_attesting(&mesh.urls[user], &format!("attested{n}"), &challenge).await;
+        let (status, signed_up) = register_attesting(&mesh.urls[user], &format!("attestedname{n}"), &challenge).await;
         assert_eq!(status, 200);
         // A copy that has not applied the sign-up yet still shows it open (a hint: the sign-up decides, after a read
         // barrier, at the leader): closed once it has.

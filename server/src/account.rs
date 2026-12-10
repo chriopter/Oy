@@ -361,7 +361,7 @@ async fn answer_registered(
 /// `400` no username or too short; by skeleton. Every answer carries `Yo-Name-Min`, the minimum for this caller:
 /// with `YO_NAME_ATTEST` on, `YO_NAME_MIN_ATTESTED` (4) while the unsigned challenge it names in
 /// `Yo-Attest-Challenge` is open anywhere in the mesh (the client attests over it and sends the result with
-/// `Register`, which decides), else `YO_NAME_MIN_UNATTESTED` (8); at least `LIMITED_MIN` (8) once a registration with
+/// `Register`, which decides), else `YO_NAME_MIN_UNATTESTED` (8); at least `LIMITED_MIN` (12) once a registration with
 /// that challenge was refused for its device's short names today.
 pub(crate) async fn get_username(
     State(hub): Hubs,
@@ -861,27 +861,28 @@ mod short_names {
         send(hub, req, body, from).await.0
     }
 
-    /// Spec 2.2: a device takes 3 short names (4 to 7) a UTC day, counted by its App Attest key and by its push token;
-    /// then 8 for it until the day ends, which the name check naming the challenge of its refused registration says
-    /// too. Long names never count; another device counts its own; one without a token and with a new key each time
-    /// is not held (the limit's known gap). A banned token registers nothing.
+    /// Spec 2.2: a device takes 3 short names (4 to 11) a UTC day, counted by its App Attest key and by its push token;
+    /// then 12 for it until the day ends, which the name check naming the challenge of its refused registration says
+    /// too. Long names (12 and more) never count; another device counts its own; one without a token and with a new
+    /// key each time is not held (the limit's known gap). A banned token registers nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_device_takes_three_short_names_a_day() {
         let hub = hub();
         let (phone, other) = (testing::device_key(), testing::device_key());
-        for name in ["Abcd", "Bcdefgh", "Cdefghijk", "Defg"] {
+        for name in ["Abcd", "Bcdefgh", "Cdefghijklmn", "Defg"] {
             let c = challenge(&hub).await;
             assert_eq!(check(&hub, name, &c).await, (204, "4".into()));
             assert_eq!(register(&hub, name, &phone, b"", &c).await, 200, "{name}: a long name does not count");
         }
-        // The fourth short name of the key: refused, and the challenge it named shows 8 from now on.
+        // The fourth short name of the key: refused, and the challenge it named shows 12 from now on.
         let c = challenge(&hub).await;
         assert_eq!(check(&hub, "Efgh", &c).await, (204, "4".into()), "the device is not known before Register");
         assert_eq!(register(&hub, "Efgh", &phone, b"", &c).await, 400);
-        assert_eq!(check(&hub, "Efgh", &c).await, (400, "8".into()));
-        assert_eq!(check(&hub, "Efghijkl", &c).await, (204, "8".into()));
-        assert_eq!(register(&hub, "Efghijkl", &phone, b"", &c).await, 200, "8 and more: still free");
-        // Even with another device's key, a challenge refused once stays at 8.
+        assert_eq!(check(&hub, "Efgh", &c).await, (400, "12".into()));
+        assert_eq!(check(&hub, "Efghijklmno", &c).await, (400, "12".into()));
+        assert_eq!(check(&hub, "Efghijklmnop", &c).await, (204, "12".into()));
+        assert_eq!(register(&hub, "Efghijklmnop", &phone, b"", &c).await, 200, "12 and more: still free");
+        // Even with another device's key, a challenge refused once stays at 12.
         let c = challenge(&hub).await;
         assert_eq!(register(&hub, "Fghi", &phone, b"", &c).await, 400);
         assert_eq!(register(&hub, "Fghij", &other, b"", &c).await, 400);
@@ -902,10 +903,10 @@ mod short_names {
         // A banned token registers nothing, whatever the name; lifted, as before.
         hub.db.set_push_bans(&[oyip::sha256(b"token-2")], true, 1).await.unwrap();
         let c = challenge(&hub).await;
-        assert_eq!(register(&hub, "Jklmnopqrs", &testing::device_key(), b"token-2", &c).await, 403);
+        assert_eq!(register(&hub, "Jklmnopqrstu", &testing::device_key(), b"token-2", &c).await, 403);
         hub.db.set_push_bans(&[oyip::sha256(b"token-2")], false, 1).await.unwrap();
-        assert_eq!(register(&hub, "Jklmnopqrs", &testing::device_key(), b"token-2", &c).await, 200);
-        // One address, a new key and no token each time: the address holds it, its name check says 8, and the
+        assert_eq!(register(&hub, "Jklmnopqrstu", &testing::device_key(), b"token-2", &c).await, 200);
+        // One address, a new key and no token each time: the address holds it, its name check says 12, and the
         // refusal is noted with the address; another address is free.
         for (i, name) in ["Laaa", "Lbbb", "Lccc", "Lddd"].into_iter().enumerate() {
             let c = challenge(&hub).await;
@@ -913,7 +914,7 @@ mod short_names {
             assert_eq!(register_from(&hub, name, &testing::device_key(), b"", &c, Some(7)).await, want, "{name}");
         }
         let c = challenge(&hub).await;
-        assert_eq!(check_from(&hub, "Lddd", &c, Some(7)).await, (400, "8".into()));
+        assert_eq!(check_from(&hub, "Lddd", &c, Some(7)).await, (400, "12".into()));
         assert_eq!(check_from(&hub, "Lddd", &c, Some(8)).await, (204, "4".into()));
         let noted: (String, String) = hub
             .db
@@ -939,5 +940,22 @@ mod short_names {
             .collect::<Result<_, _>>()
             .unwrap();
         assert!(!keys.is_empty() && keys.iter().all(|k| k.len() == 16));
+    }
+
+    /// Spec 2.2: names of 8 to 11 characters count toward the three short names; once a device has taken three,
+    /// an 11-character name is refused (400, `Yo-Name-Min` 12) and a 12-character name succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn past_its_short_names_a_device_is_refused_eleven_and_allowed_twelve() {
+        let hub = hub();
+        let phone = testing::device_key();
+        for name in ["Eightchr", "Tencharact", "Elevenchars"] {
+            let c = challenge(&hub).await;
+            assert_eq!(register(&hub, name, &phone, b"", &c).await, 200, "{name}");
+        }
+        let c = challenge(&hub).await;
+        assert_eq!(register(&hub, "AnotherElev", &phone, b"", &c).await, 400, "11 characters: refused");
+        assert_eq!(check(&hub, "AnotherElev", &c).await, (400, "12".into()));
+        assert_eq!(check(&hub, "Twelvecharss", &c).await, (204, "12".into()));
+        assert_eq!(register(&hub, "Twelvecharss", &phone, b"", &c).await, 200, "12 characters: succeeds");
     }
 }
