@@ -2991,7 +2991,12 @@ fn devices_that_disagree_on_a_group_stop_writing_the_storage() {
     let later = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64 + 60_000;
     saved.state.storage.groups.get_mut(&groups[1]).unwrap().removed.set(true, later);
     saved.state.storage_dirty = true;
+    saved.state.storage_fetched = false;
     let mut b = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    // That one only B holds: no other device can say B is wrong, B has to ask itself.
+    let mut saved = a.saved();
+    saved.state.groups.remove(&groups[1]);
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
     // One left for real by a device, the others told.
     a.leave_group(&groups[2]).unwrap();
     let mut round = || {
@@ -3068,4 +3073,34 @@ fn devices_that_overwrite_each_other_slow_down() {
     b.write_storage().unwrap();
     a.read_storage_for_tests().unwrap();
     assert_eq!(a.app_icon().as_deref(), Some("I59"), "the last change went up");
+}
+
+/// An account that moves to the vault's key (day X, spec 2.6) has its record sealed anew under it though the record
+/// says just what the hub's does: a record is the same only under the same key. And a new device through a door then
+/// reads all of it, the friends on their pages too.
+#[test]
+fn a_record_that_says_the_same_is_sealed_anew_under_the_vault_key() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp(&url, "dry");
+    let mut a = register(transport.clone(), "RESEALER", None, &zk);
+    let code = oy_client::backup::new_recovery_key();
+    assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    a.set_app_icon(Some("red".into())).unwrap();
+    a.write_storage().unwrap();
+    assert!(!a.saved().state.storage_vault_only, "a dry run: under the account's key");
+    // Read in the dry run with a write still to go, then day X.
+    let mut saved = a.saved();
+    saved.state.storage_dirty = true;
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    a.read_storage_for_tests().unwrap();
+    a.set_vault_enforced(true).unwrap();
+    a.write_storage().unwrap();
+    assert!(a.saved().state.storage_vault_only, "sealed anew under the vault's key");
+    a.vault_sync().unwrap();
+    let pool = oyip::seal::backup::parse_recovery_key(&code.to_string()).unwrap();
+    let mut b = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    b.sync(0).unwrap();
+    assert_eq!(b.app_icon(), Some("red".into()), "a new device opens it");
 }
