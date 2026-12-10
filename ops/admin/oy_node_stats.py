@@ -256,12 +256,16 @@ def probe_tcp(host: str, port: int, tries: int = 3) -> float | None:
 
 
 DISK_WARN_PCT = 80
+# The hub refuses uploads (507) while its disk has less free than this (Oy's YO_BLOB_MIN_FREE_MB, default 4096);
+# warned once less than UPLOAD_MARGIN stays above it.
+UPLOAD_FLOOR = int(os.environ.get("YO_BLOB_MIN_FREE_MB", "4096")) << 20
+UPLOAD_MARGIN = 2 << 30
 CLOCK_WARN_MS = 1000
 
 
 def disk(paths=(DATA, "/")) -> list:
-    """The filesystems of the hub's data and of /, once each: [{path, used_pct, free}] (df's use%: used over used and
-    what an unprivileged writer may still use)."""
+    """The filesystems of the hub's data and of /, once each: [{path, used_pct, free, size}] (df's use%: used over
+    used and what an unprivileged writer may still use; size: the filesystem's)."""
     out, seen = [], set()
     for path in paths:
         try:
@@ -273,7 +277,8 @@ def disk(paths=(DATA, "/")) -> list:
             continue
         seen.add(dev)
         used, free = (st.f_blocks - st.f_bfree) * st.f_frsize, st.f_bavail * st.f_frsize
-        out.append({"path": path, "used_pct": round(100 * used / (used + free), 1) if used + free else 0.0, "free": free})
+        out.append({"path": path, "used_pct": round(100 * used / (used + free), 1) if used + free else 0.0, "free": free,
+                    "size": st.f_blocks * st.f_frsize})
     return out
 
 
@@ -327,9 +332,15 @@ def clock() -> dict:
 
 
 def warnings(d: list, c: dict) -> list:
-    """What this node finds wrong with itself: a disk over 80 %, a clock not NTP-synchronized or more than 1 s off
-    (Murmur's leases and the hub's checks of signed times need it; soak F-I lost Yos to a 5-minute skew)."""
-    out = [f"disk {x['path']} {x['used_pct']:g} % full" for x in d if (x.get("used_pct") or 0) > DISK_WARN_PCT]
+    """What this node finds wrong with itself: a disk over 80 % or less than UPLOAD_MARGIN above the hub's upload floor
+    (said as what it counts: the whole filesystem, its backups too, not a media budget; 9 Dec, the hourly backup's
+    peak read as one), a clock not NTP-synchronized or more than 1 s off (Murmur's leases and the hub's checks of
+    signed times need it; soak F-I lost Yos to a 5-minute skew)."""
+    gib = lambda n: f"{n / (1 << 30):.1f}"  # noqa: E731
+    out = [f"disk {x['path']} {x['used_pct']:g} % used: {gib(x['free'])} of {gib(x['size'])} GiB free (the whole filesystem, "
+           f"backups included; uploads stop below {UPLOAD_FLOOR / (1 << 30):g} GiB free)"
+           for x in d if "size" in x and ((x.get("used_pct") or 0) > DISK_WARN_PCT
+                                         or x.get("free", 0) < UPLOAD_FLOOR + UPLOAD_MARGIN)]
     if c.get("synced") is False:
         out.append("clock not NTP-synchronized")
     if c.get("offset_ms") is not None and abs(c["offset_ms"]) > CLOCK_WARN_MS:
