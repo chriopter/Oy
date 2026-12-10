@@ -26,7 +26,6 @@ bot_apps = { chatbot = "Bot", cli = "CLI" }
 [environment.services]
 db = "./services.sqlite"
 units = [{ label = "Chatbot", unit = "chatbot.service" }]
-contacts_file = "./chatbot/stats.json"   # {"contacts": n}: how many people the bot knows
 version_file = "./version-chatbot"       # "<rev> <UTC time>": the bot's build as deployed
 version_app = "chatbot"                  # its app platform
 

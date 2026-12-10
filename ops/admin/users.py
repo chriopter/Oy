@@ -281,16 +281,6 @@ def service_health(db, now: int, nodes=None):
     return {"services": out, "fine": fine, "total": len(out), "state": worst}
 
 
-def bot_contacts(name: str):
-    """How many people the environment's bot knows ([environment.services] contacts_file: {"contacts": n})."""
-    path = envs.get(name).get("services", {}).get("contacts_file")
-    try:
-        with open(path) as f:
-            return json.load(f).get("contacts")
-    except (OSError, ValueError, TypeError):
-        return None
-
-
 def min_app(name: str):
     """The hub's pinned minimum app (platform/build), None when not set."""
     return env_value(name, "YO_MIN_APP")
@@ -1627,10 +1617,11 @@ def hub(name: str, path: str) -> dict:
                     "SELECT lower(hex(install)), text, from_team, max(id) FROM support GROUP BY install LIMIT ?", (LIMIT,))}
                 if has_table(db, "support") else {}, {}),
             "tables": part("tables", lambda: tables(db), []),
-            "services": part("services", lambda: services(name, now)),
-            # The svc-host services' health on the mesh (service_health), its nodes those the environment names.
-            "service_health": part("service_health", lambda: service_health(
-                db, now, [n.get("id") for n in envs.get(name).get("nodes", []) if n.get("id")])),
+            # The bots' old book, only where they still keep it: run by the mesh (service_health) they write none, and its
+            # figures stand still.
+            **(lambda sh: {"services": None if sh else part("services", lambda: services(name, now)),
+                           "service_health": sh})(part("service_health", lambda: service_health(
+                db, now, [n.get("id") for n in envs.get(name).get("nodes", []) if n.get("id")]))),
             "total": part("total", lambda: one("SELECT count(*) FROM account")),
             "secured": part("secured", lambda: one("SELECT count(*) FROM account_backup")),
             "devices": part("devices", lambda: one("SELECT count(*) FROM account_device")),
@@ -1704,7 +1695,6 @@ def hub(name: str, path: str) -> dict:
             # OHTTP's share (#8): devices seen in 30 days that came inside OHTTP in that time, per platform.
             "ohttp": part("ohttp", lambda: ohttp_share(db, now) if has_app else None),
             "bot_min": bot_min(name),
-            "bot_contacts": bot_contacts(name),
             "apps": part("apps", lambda: db.execute(
                 "SELECT coalesce(app, 'unknown'), count(*) FROM account_device GROUP BY 1 ORDER BY 2 DESC").fetchall()
                 if has_app else [], []),

@@ -833,7 +833,6 @@ def main():
             "hub_url": "http://demo.invalid", "data": paths["live"], "env_file": os.path.join(state, "hub.env"),
             "status_dir": state, "services": {
                 "db": os.path.join(state, "services.sqlite"), "units": [{"label": "Chatbot", "unit": "chatbot.service"}],
-                "contacts_file": os.path.join(state, "chatbot.json"),
                 "version_file": os.path.join(state, "version-chatbot"), "version_app": "chatbot"}},
             dev={"hub_url": "http://demo.invalid", "data": paths["dev"], "env_file": os.path.join(state, "hub-dev.env"),
                  "status_dir": state}),
@@ -912,6 +911,17 @@ def main():
 
     collect()
     threading.Thread(target=ticker, daemon=True).start()
+
+    # The outages of the last days (incidents.py), made up: one not seen yet, one seen, one of a backup, two rollouts.
+    t = int(time.time() * 1000)
+    inc = lambda ago_h, s, kind, nodes, cause, planned=False: {  # noqa: E731
+        "kind": kind, "start": t - int(ago_h * HOUR), "end": t - int(ago_h * HOUR) + s * 1000, "nodes": nodes, "cause": cause, "planned": planned}
+    admin.INCIDENTS.found("live", [
+        inc(3, 9, "mesh", ["hub-15"], "hub-15, the leader, lost the mesh; hub-14 took over. Reads failed on hub-1 and hub-14"),
+        inc(5.5, 840, "maintenance", ["hub-14", "hub-15", "hub-1"], "The hub restarted on hub-14, hub-15 and hub-1", True),
+        inc(52, 501, "service", ["hub-1", "hub-14", "hub-15"], "ping and chatbot ran on no node"),
+        inc(120, 2400, "unit", ["hub-14"], "logrotate.service failed on hub-14"),
+        inc(170, 1100, "maintenance", ["hub-1"], "hub-1 rebooted", True)], None, t)
 
     hubs = FakeHubs(paths, collect)
     admin.support_request = hubs.support

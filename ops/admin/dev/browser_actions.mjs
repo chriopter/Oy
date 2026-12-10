@@ -10,7 +10,7 @@ const view = async (page, name) => {
   await page.waitForTimeout(1500);
 };
 const counts = (page) => page.evaluate(() => ({
-  open: document.querySelectorAll(".tpane > .diag-list > article.diag-item").length,
+  open: document.querySelectorAll(".tpane > .diag-list:not(.ops-list) > article.diag-item").length,
   done: Number((document.querySelector(".tpane .diag-done:not(.diag-expected) > summary")?.textContent.match(/\((\d+)\)/) || [0, 0])[1]),
 }));
 for (const name of engines.split(",")) {
@@ -53,6 +53,24 @@ for (const name of engines.split(",")) {
   res.Support = { status: await sent };
   await page.waitForTimeout(2500);
   res.Support.before = was; res.Support.after = await ticks();
+  // Incidents: the list in the Problems view, its row's count; one going on colours the ring; "Mark seen" goes and stays.
+  const incidents = () => page.evaluate(() => ({ rows: [...document.querySelectorAll(".tpane > .incidents > article")].map((a) => a.innerText.replace(/\s+/g, " ")),
+    buttons: document.querySelectorAll(".tpane .incidents button.pill").length, planned: document.querySelector(".tpane .incidents .planned > summary")?.textContent || "",
+    wide: (() => { const l = document.querySelector(".tpane > .incidents"); return l ? l.scrollWidth - l.clientWidth : 0; })(),
+    row: [...document.querySelectorAll("#grp-pr .srow")].find((r) => /Incidents/.test(r.innerText))?.innerText.replace(/\s+/g, " ") || "",
+    ring: [...document.getElementById("problem-dial").classList], dial: document.getElementById("problem-n").textContent.trim() }));
+  await load(); await view(page, "Problems");
+  res.Incidents = { before: await incidents() };
+  const went = page.waitForResponse((r) => r.url().endsWith("/incidents/seen"), { timeout: 8000 }).then((r) => r.status()).catch(() => null);
+  await page.locator(".tpane .incidents button.pill", { hasText: "Mark seen" }).first().click().catch(() => {});
+  res.Incidents.status = await went;
+  await page.waitForTimeout(1500);
+  res.Incidents.after = await incidents();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await load(); await view(page, "Problems");
+  res.Incidents.reloaded = await incidents();
+  res.Incidents.narrow = await page.evaluate(() => Math.min(...[...document.querySelectorAll(".tpane .incidents > article .diag-title")].map((e) => e.getBoundingClientRect().width / e.parentElement.getBoundingClientRect().width)));
+  await page.setViewportSize({ width: 1240, height: 900 });
   // Problems all done: the ring's number 0 and its colour green, though done ones are still reported (9 Dec: red at 0).
   await load(); await view(page, "Problems");
   for (let i = 0; i < 30; i++) {
@@ -77,6 +95,13 @@ for (const name of engines.split(",")) {
     }
     await r.fulfill({ response: resp, body: JSON.stringify(j) });
   });
+  // One outage going on: red and counted. One of the last day not marked seen: yellow, not counted.
+  for (const [kind, end] of [["going", null], ["unseen", Date.now() - 60000]]) {
+    await page.route("**/incidents.json*", (r) => r.fulfill({ json: [{ id: 9, kind: "mesh", start: Date.now() - 120000, end, nodes: ["hub-1"], cause: "x", planned: false, seen: false }] }));
+    await load();
+    res.Incidents[kind] = await ring();
+    await page.unroute("**/incidents.json*");
+  }
   await load();
   res.Ring = await ring();
   res.RingStill = await page.evaluate(() => (document.getElementById("problem-dial").click(), [...document.querySelectorAll(".ctip")].find((t) => !t.hidden)?.innerText || ""));

@@ -101,6 +101,7 @@ class BrowserTests(unittest.TestCase):
                 caps = {c["id"]: c for c in s["cards"]}
                 self.assertEqual([caps[i]["cap"] for i in ("grp-pr", "delivery-rows", "uc-rows")], ["Problems & operations", "Performance", "Users"])
                 self.assertEqual(caps["grp-pr"]["rows"][:3], ["Problems", "Support", "Reports"])
+                self.assertIn("Incidents", caps["grp-pr"]["rows"])
                 self.assertEqual(caps["delivery-rows"]["rows"][:4], ["Ping p90", "Delivered < 1 s", "Queue", "Media queue"])
                 self.assertEqual(caps["uc-rows"]["rows"][:3], ["Daily active", "Active", "Yos / user"])
                 self.assertNotIn("Speed", sum((c["rows"] for c in s["cards"]), []))
@@ -144,6 +145,18 @@ class BrowserTests(unittest.TestCase):
         self.assertLessEqual(p503["asked"], 3, "a 503 is not asked again at once")
         self.assertEqual(pending["text"], "Loading…")
         self.assertTrue(p503["recovered"] and pending["recovered"], "asked again with the next publish: the users come")
+        inc = out["res"]["Incidents"]
+        self.assertEqual(len(inc["before"]["rows"]), 3, "the demo's three outages; its two rollouts apart")
+        self.assertRegex(inc["before"]["rows"][0], r"Mesh · hub-15 .*lost the mesh; hub-14 took over.* 9 s Mark seen")
+        self.assertEqual((inc["before"]["buttons"], inc["before"]["planned"]), (1, "Planned restarts (2)"))
+        self.assertLessEqual(inc["before"]["wide"], 1, "the list within its pane")
+        self.assertRegex(inc["before"]["row"], r"Incidents \d")
+        self.assertEqual(inc["status"], 204)
+        self.assertEqual((inc["after"]["buttons"], inc["reloaded"]["buttons"], len(inc["reloaded"]["rows"])), (0, 0, 3), "seen, and still listed")
+        self.assertGreater(inc["narrow"], 0.7, "on a phone the cause over the card's whole width")
+        self.assertLessEqual(inc["reloaded"]["wide"], 1)
+        self.assertEqual((inc["going"]["n"], "bad" in inc["going"]["cls"]), ("1", True), "one going on: red, counted")
+        self.assertEqual((inc["unseen"]["n"], "warn" in inc["unseen"]["cls"]), ("0", True), "one over, not seen: yellow, not counted")
         ops = out["res"]["RingOps"]
         self.assertEqual(ops["n"], "2", "the demo's two ops failures, every cause done")
         self.assertIn("bad", ops["cls"], "a failed backup or restore test: red")

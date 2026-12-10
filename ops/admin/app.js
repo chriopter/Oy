@@ -214,15 +214,29 @@ const pingRow = (series, range, nowMs) => {
     regions: PING_REGIONS.map(([r, label]) => ({ region: r, label, values: keys.map((k) => src[`ping-${r}`]?.[k] ?? null) })) };
 };
 // </ping-row>
+// <incident-view> The outages (incidents.py, /incidents.json) as the page counts them, pure (ops/admin/
+// test_incidents.py runs it in node): the unplanned ones (planned: our own restarts), `open` those going on (a failed
+// backup's is the ops problem already: left out), `unseen` those of the last 24 hours not marked seen, and how long
+// one lasted in words.
+const incidentView = (list, nowMs) => {
+  const outages = (list || []).filter((i) => !i.planned);
+  return { outages, planned: (list || []).filter((i) => i.planned), open: outages.filter((i) => i.end == null && i.kind !== "backup"),
+    unseen: outages.filter((i) => !i.seen && i.end != null && nowMs - i.end < 86400000) };
+};
+const lasted = (i, nowMs) => {
+  const s = Math.max(1, Math.round(((i.end ?? nowMs) - i.start) / 1000));
+  return s < 120 ? `${s} s` : s < 7200 ? `${Math.round(s / 60)} min` : s < 172800 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`;
+};
+// </incident-view>
 // <problem-ring> The header's Problems ring, pure (ops/admin/test_problem_ring.py runs it in node), from what its
 // number counts: `open` the open groups (not done, not expected: openProblemGroups), `ops` the ops problems
 // (opsProblems). Red for an open cause or an ops failure (a failed backup or unit, a hub down), yellow for an ops
-// warning alone (Mesh verify), green else; done groups still reported never colour it. Its trend: the open groups'
+// warning alone (Mesh verify) or an outage of the last 24 hours not marked seen (`unseen`), green else; done groups still reported never colour it. Its trend: the open groups'
 // reports per hour of the last 24 (hours_24h, the last the running hour).
-const problemRing = (open, ops) => {
+const problemRing = (open, ops, unseen = 0) => {
   const hours = Array(24).fill(0);
   for (const d of open || []) (d.hours_24h || []).forEach((n, i) => { if (i < 24) hours[i] += n || 0; });
-  const level = (open || []).length || (ops || []).some((o) => o.kind !== "warn") ? "bad" : (ops || []).length ? "warn" : "ok";
+  const level = (open || []).length || (ops || []).some((o) => o.kind !== "warn") ? "bad" : (ops || []).length || unseen ? "warn" : "ok";
   return { level, hours };
 };
 // </problem-ring>
@@ -1222,13 +1236,14 @@ if (document.body.classList.contains("login")) {
     return e.short || (e.name === first ? brand + "Live" : /dev/i.test(e.name) ? brand + "Dev" : e.label);
   };
   // @end
-  let which = ENVS[0].name, last = null, lastDone = new Set();
+  let which = ENVS[0].name, last = null, lastDone = new Set(), incidents = [];
   try { const saved = localStorage.getItem("env"); if (ENVS.some((e) => e.name === saved)) which = saved; } catch {}
   const switchHub = (to) => {
     const i = ENVS.findIndex((e) => e.name === which);
     const next = typeof to === "string" ? to : ENVS[(i + 1) % ENVS.length].name;
     if (next === which) return;
     which = next;
+    incidents = [];
     try { localStorage.setItem("env", which); } catch {}
     devAsked = false;
     tick();
@@ -1427,11 +1442,7 @@ if (document.body.classList.contains("login")) {
       set("foot-hub", version ? ` · hub ${version.split(" ")[0]}` : "");
     });
     part(() => { tunnelNow = s.tunnel; service("tunnel", s.tunnel); });
-    part(() => {
-      drawBots(s.services, s.hubs);
-      const people = last?.[which]?.bot_contacts;
-      if (people != null && svcInfo.bot0?.ok) svcInfo.bot0.rows.push(["Knows", `${num(people)} people`]);
-    });
+    part(() => drawBots(s.services, s.hubs));
     part(() => drawMesh(s.mesh));
     part(() => meshServices(s.nodes));
     if (hub !== which) tick();
@@ -2841,7 +2852,7 @@ if (document.body.classList.contains("login")) {
   // The operator's checks that are problems now (users.py ops_problems): a backup, its off-site copy, the local pull or
   // the restore test that failed, went stale or was never reported. Red, at the top of Problems, counted with them.
   const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", pull: "Local pull", "restore-test": "Restore test",
-    verify: "Mesh verify", restart: "Hub down" };
+    verify: "Mesh verify", restart: "Hub down", incident: "Incident" };
   // Murmur's checks of what members say (`[cluster] verify`), one row for the mesh: each node's count since its start
   // (oy_node_stats.py, `oy status`). Yellow while every node only warns, red once one enforces.
   const verifyProblem = (nodes) => {
@@ -2871,10 +2882,10 @@ if (document.body.classList.contains("login")) {
     return [];
   });
   // </restart-problem>
-  const opsProblems = (h) => [...(h?.ops_problems || []),
+  const opsProblems = (h) => [...(h?.ops_problems || []), ...incidentView(incidents, Date.now()).open.map((i) => ({ check: "incident", node: i.nodes.join(", "), kind: "down", reason: i.cause, at: i.start })),
     ...(srvNow?.env === which ? [...verifyProblem(srvNow?.nodes), ...restartProblem(srvNow?.nodes, Date.now())] : [])];
   const opsState = (p) => ({ failed: "failed", stale: "stale", missing: "never reported" })[p.kind] || p.kind;
-  const opsText = (p) => p.check === "restart" ? p.reason : p.check === "verify" ? (p.kind === "refused"
+  const opsText = (p) => p.check === "restart" || p.check === "incident" ? p.reason : p.check === "verify" ? (p.kind === "refused"
       ? "refused what did not check (verify = enforce): a member without its authorization? see the node's log"
       : "taken what did not check (verify = warn): nodes without their authorization yet; 0 before enforce")
     : p.kind === "failed" ? `failed: ${p.reason || "no reason given"}`
@@ -2896,6 +2907,43 @@ if (document.body.classList.contains("login")) {
       list.append(item);
     }
     return list;
+  };
+  // The incidents: the outages (the last 20; going on red, not seen yellow with its button), then our own restarts folded.
+  const INCIDENT_KINDS = { mesh: "Mesh", hub: "Hub", node: "Node", edge: "Public address", tunnel: "Tunnel", service: "Services", unit: "Unit", backup: "Backup", maintenance: "Maintenance" };
+  const incidentList = (previous) => {
+    const now = Date.now(), v = incidentView(incidents, now), hub = which, box = el("div", "diag-list ops-list incidents");
+    const row = (i) => {
+      const item = el("article", "diag-item ops-item incident"), title = el("div", "diag-title"), open = i.end == null, fresh = v.unseen.includes(i);
+      title.dataset.status = i.planned ? "Planned" : open ? "Bad" : fresh ? "Warn" : "Done";
+      item.classList.add(i.planned ? "calm" : open ? "open" : fresh ? "warn-item" : "calm");
+      title.append(el("b", null, `${INCIDENT_KINDS[i.kind] || i.kind}${i.nodes.length && !i.planned ? " · " + i.nodes.join(", ") : ""}`), el("span", null, i.cause));
+      const when = el("small", "ops-when", `${new Date(i.start).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })} · ${open ? "going on for " : ""}${lasted(i, now)}`);
+      when.title = `${new Date(i.start).toLocaleString()} – ${open ? "now" : new Date(i.end).toLocaleString()}`;
+      const side = el("div", "incident-side");
+      side.append(when);
+      if (fresh) {
+        const b = el("button", "pill", "Mark seen");
+        b.type = "button";
+        b.addEventListener("click", async () => {
+          b.disabled = true;
+          try { await postJSON("/incidents/seen", { hub, id: i.id, seen: true }); i.seen = true; tablesDrawn = ""; render(); }
+          catch (e) { b.disabled = false; item.append(el("span", "error", e.message)); }
+        });
+        side.append(b);
+      }
+      item.append(title, side);
+      return item;
+    };
+    box.append(...v.outages.filter((i, idx) => idx < 20 || i.end == null || v.unseen.includes(i)).map(row));
+    if (!v.outages.length) box.append(el("p", "empty", "No incidents."));
+    if (v.planned.length) {
+      const more = el("details", "planned"), list = el("div", "diag-list");
+      more.open = !!previous.querySelector("details.planned[open]");
+      list.append(...v.planned.slice(0, 20).map(row));
+      more.append(el("summary", null, `Planned restarts (${v.planned.length})`), list);
+      box.append(more);
+    }
+    return box;
   };
   const diagnosticList = (rows, previous) => {
     const list = el("div", "diag-list"), groups = new Map(), hub = which;
@@ -3134,7 +3182,7 @@ if (document.body.classList.contains("login")) {
     const openSupport = openSupportCount(last?.[which]), openReports = openReportCount(last?.[which]);
     const occurrences = openGroups.reduce((n, d) => n + (d.count || 0), 0);
     const opsCount = opsProblems(last?.[which]).length;
-    const drawn = JSON.stringify([which, tableOpen, opsProblems(last?.[which]), tableOpen === "v-services" && [whoShown, last?.[which]?.services, last?.[which]?.service_health], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
+    const drawn = JSON.stringify([which, tableOpen, opsProblems(last?.[which]), tableOpen === "v-errors" && incidents, tableOpen === "v-services" && [whoShown, last?.[which]?.services, last?.[which]?.service_health], openSupport, openReports, openCauses, openGroups.length, occurrences, tableOpen === "v-errors" && last?.[which]?.diagnostics?.map(d => [d.id, d.last_seen, d.count, d.done, d.cause_installs]), tableOpen === "v-reports" && [(last?.[which]?.reports || []).map(r => [r.id, r.at, lastDone.has(reportKey(r))]), last?.[which]?.users_total], list.map((t) => [t.name, t.count]),
       (list.find((t) => t.name === (VIEW_TABLE[tableOpen] || tableOpen)) || {}).rows?.length, tableOpen === "name_reserved" ? list.find((t) => t.name === "name_reserved")?.rows : 0, Object.keys(srvNow?.table_types || {}).length]);
     if (drawn === tablesDrawn && box.childElementCount) return;
     tablesDrawn = drawn;
@@ -3228,7 +3276,10 @@ if (document.body.classList.contains("login")) {
       if (t.name === "name_reserved") pane.append(reservedBar());
       if (tableOpen === "v-errors") {
         const ops = opsProblems(last?.[which]);
-        if (ops.length) pane.append(el("h3", "ops-head", "Backups, restore and mesh"), opsList(ops), el("h3", "ops-head", "App problems"));
+        const checks = ops.filter((p) => p.check !== "incident");  // (an open incident stands under Incidents)
+        if (checks.length) pane.append(el("h3", "ops-head", "Backups, restore and mesh"), opsList(checks));
+        if (incidents.length) pane.append(el("h3", "ops-head", "Incidents"), incidentList(box));
+        if (checks.length || incidents.length) pane.append(el("h3", "ops-head", "App problems"));
         pane.append(diagnosticList(last?.[which]?.diagnostics || [], box));
       }
       else if (tableOpen === "v-reports") pane.append(reportList(last?.[which], box));
@@ -3553,6 +3604,8 @@ if (document.body.classList.contains("login")) {
       const done = new Set(doneResponse.ok ? await doneResponse.json() : []);
       if (done.size !== lastDone.size || [...done].some((k) => !lastDone.has(k))) changed = true;
       lastDone = done;
+      const outages = await fetch("/incidents.json?" + new URLSearchParams({ hub }), { cache: "no-cache" }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+      if (outages && hub === which && JSON.stringify(outages) !== JSON.stringify(incidents)) { incidents = outages; changed = true; }
       if (changed) render();
       // Each node counts what it took itself; the totals are the members' sum: say so when one is left out.
       const left = (last[which]?.counted || []).filter((c) => c.error);
@@ -4258,6 +4311,7 @@ if (document.body.classList.contains("login")) {
     Reports: "Users reported by others (spam, abuse, …), not yet marked handled.",
     "Error-free": "Share of the phones seen in 24 h that sent no error or crash report in those 24 h.",
     Services: "Bot services up on every node, of those configured; the bars: the share of their triggers handled per hour.",
+    Incidents: "Outages found by themselves (mesh, hubs, services, backups), our own restarts left out; kept 90 days.",
     "Ping p90": "90 % of the apps' pings to the hub are answered within this time (the last finished hour).",
     "Delivered < 1 s": "Share of Yos the recipient's device acknowledged within 1 s of the hub accepting them.",
     Queue: "Yos accepted and still waiting for their recipient's device.",
@@ -4744,6 +4798,19 @@ if (document.body.classList.contains("login")) {
         { label: "Not handled, 24 h", value: num(s.unanswered), cls: s.unanswered ? "warn" : "" }])],
         note: "Fine: an instance up on every node, and none of its triggers (Yos to it, its timers, web calls) left unhandled in the last hour. The bars: the share handled, per hour." } };
   };
+  // The outages: the unplanned ones of the range (red one going on, yellow one of the last 24 hours not marked seen), a
+  // bar a slot; our own restarts apart. A click opens them, in the Problems view.
+  const incidentRow = (names, slotOf, n, from) => {
+    const v = incidentView(incidents, Date.now()), inRange = v.outages.filter((i) => i.start >= from), values = Array(n).fill(0);
+    for (const i of inRange) { const k = slotOf(i.start); if (k >= 0 && k < n) values[k]++; }
+    const newest = v.outages[0];
+    return { ico: "clock", label: "Incidents", value: num(inRange.length), cls: v.open.length ? "bad" : v.unseen.length ? "warn" : "", values,
+      scls: "warm", go: () => showTable("v-errors"), goTitle: "Open the incidents",
+      tip: (k) => ({ head: names[k], rows: [{ color: "#e67e22", label: "Incidents", value: num(values[k]) }] }),
+      title: { cap: 1, head: "Incidents", rows: [{ label: "Going on", value: num(v.open.length), cls: v.open.length ? "bad" : "" }, { label: "In 24 h, not seen", value: num(v.unseen.length), cls: v.unseen.length ? "warn" : "" },
+        { label: "In the range", value: num(inRange.length) }, { label: "Planned restarts in the range", value: num(v.planned.filter((i) => i.start >= from).length) },
+        ...(newest ? [{ section: "The last one" }, { label: date(newest.start), value: lasted(newest, Date.now()) }] : [])], note: newest?.cause || "None recorded." } };
+  };
     DETAIL.pr = () => {
       const h = hubNow, kinds = Object.fromEntries(problemKinds(h));
       // Feedback: what users sent, as the overview's rows: feedback and reports per slot, crashes and crash-free (est.).
@@ -4766,7 +4833,7 @@ if (document.body.classList.contains("login")) {
           // The ring and its trend from what the number counts (problemRing): the open causes' reports per hour of the
           // last 24 and the ops problems; done ones still reported never colour it (9 Dec: red at 0 from the hub's
           // open-crashes level, which counts expected groups too).
-          const ring = problemRing(open, ops), levels = ring.hours;
+          const ring = problemRing(open, ops, incidentView(incidents, Date.now()).unseen.length), levels = ring.hours;
           const names = Array.from({ length: 24 }, (_, i) => clock((Math.floor(Date.now() / 3600000) - 23 + i) * 3600000));
           const recorded = levels;
           state("problem-dial", ring.level);
@@ -4781,7 +4848,7 @@ if (document.body.classList.contains("login")) {
           });
           $("problem-trend").replaceChildren(svg("path", { d: path }));
           const stillCount = causeCount(stillProblemGroups(h).filter(d => !open.some(o => diagCause(o) === diagCause(d))));
-          problemCard = { head: "Problems", nodes: [trend], rows: [...ops.map((o) => ({ color: "var(--bad)", label: `${OPS_NAMES[o.check] || o.check} ${o.node}`, value: opsState(o) })), { label: "Open causes", value: num(openCount - ops.length) }, { label: "Done, still reported in 24 h", value: num(stillCount) }],
+          problemCard = { head: "Problems", nodes: [trend], rows: [...ops.map((o) => ({ color: "var(--bad)", label: `${OPS_NAMES[o.check] || o.check} ${o.node}`, value: opsState(o) })), { label: "Open causes", value: num(openCount - ops.length) }, { label: "Incidents in 24 h, not seen", value: num(incidentView(incidents, Date.now()).unseen.length) }, { label: "Done, still reported in 24 h", value: num(stillCount) }],
             note: "Reports of the open problems per hour, the last 24 hours, crashes included." };
           return { ico: "warn", label: "Problems", title: { cap: 1, head: "Problems", rows: [{ label: "Open causes", value: num(openCount) }, { label: "Done, still reported in 24 h", value: num(stillCount) }, { label: "Occurrences", value: num(reports) }, { label: "Phones affected in range", value: problemTotals?.installs != null && problemTotals.seen ? pctText((100 * problemTotals.installs) / problemTotals.seen) : "–" }, { label: "1  Occurrence", value: "from a phone" }, { label: "2  Fingerprint", value: "kind · code · line" }, { label: "3  Group", value: "same fingerprint, count goes up" }, { label: "4  Problem", value: "the cause: its groups together" }], note: "Ticked stays closed for the builds it was ticked in; a newer build reporting it opens it again." }, value: num(openCount), cls: openCount ? "warn" : "", values: p.er, top: p.cr, recorded: p.recorded, scls: "warm",
             tip: (i) => problemTip(p, i) }; })(),
@@ -4817,6 +4884,8 @@ if (document.body.classList.contains("login")) {
           return [row("apple", "Error-free", 2, ios), row("android", "Error-free", 4, android)];
         })(),
         ...(h.service_health ? [serviceRow(h.service_health)] : []),
+        weekly ? incidentRow(names, (at) => weekStarts().findIndex((s) => at >= s * 3600000 && at < (s + 6) * 3600000), names.length, weekStarts()[0] * 3600000)
+          : incidentRow(names, (at) => slots.indexOf(Math.floor(at / unitMs)), slots.length, range === 0 ? 0 : slots[0] * unitMs),
       ];
       return [sparkRows(userRows)];
     };

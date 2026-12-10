@@ -1818,3 +1818,12 @@ table[data-name=service_health] td.ok { color: var(--ok); } table[data-name=serv
   .overview-grid > #uc-rows { grid-column: 5 / span 2 !important; grid-row: 2 / span 2; }
   .overview-grid > #grp-vr { align-self: start; }
 }
+/* Incidents in the Problems view: the going on red, the unseen yellow, the rest and our restarts quiet. */
+.incident.calm { border-color: var(--line); } .incident.calm .diag-title span { color: var(--muted); }
+.incident.warn-item .diag-title span { color: var(--warn); }
+.incident-side { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 10px; }
+.incidents .planned > summary { cursor: pointer; padding: 4px 0; color: var(--muted); font-size: 13px; }
+@media (max-width: 760px) {
+  .incidents .incident { grid-template-columns: minmax(0, 1fr); }
+  .incidents .incident-side { justify-content: space-between; }
+}
