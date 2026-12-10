@@ -645,6 +645,12 @@ pub struct Client<C: AppContent> {
     guest_events: Option<usize>,
     /// The last sync of a guest left envelopes at the hub (`inbox_more`).
     guest_more: bool,
+    /// A guest's answer was not taken in to its end, or was a full one (`sync_end` makes `guest_more` of it).
+    guest_left: bool,
+    /// When a guest begins no more requests (`read_inbox_for`).
+    guest_until: Option<std::time::Instant>,
+    /// Payloads parked while an inbox answer is received, out of the state (`receive::inbox_batch`): in every save.
+    parked: std::collections::VecDeque<Vec<u8>>,
     /// Inbox ids saved and handed out, not yet acknowledged at the hub. Lost with the process, they come again.
     unacked: Vec<u64>,
     /// Users this process asked the hub the name of (a contact known without one: a group's member), once each.
@@ -1204,6 +1210,9 @@ impl<C: AppContent> Client<C> {
             small_envelopes: false,
             guest_events: None,
             guest_more: false,
+            guest_left: false,
+            guest_until: None,
+            parked: Default::default(),
             unacked: Vec::new(),
             names_asked: BTreeSet::new(),
             received_ids: Vec::new(),
@@ -1646,7 +1655,16 @@ impl<C: AppContent> Client<C> {
                 return Err(Error::Internal("records read on demand are saved only to their own database"));
             }
             self.records.before_save()?;
-            store.save_records(&self.state, &self.records).map_err(Error::Save)?;
+            // With what is parked: the hub may have been told it is taken.
+            let parked = !self.parked.is_empty();
+            if parked {
+                self.state.deferred = self.parked.clone();
+            }
+            let saved = store.save_records(&self.state, &self.records);
+            if parked {
+                self.state.deferred.clear();
+            }
+            saved.map_err(Error::Save)?;
             self.records.saved();
             self.state.contacts.saved();
             self.state.lists.saved();
@@ -1837,7 +1855,10 @@ impl<C: AppContent> Client<C> {
     /// Like `finish`, for receiving: what arrived before a passing trouble ("not now") is handed out now.
     fn finish_receiving<T>(&mut self, result: Result<T>) -> Result<Vec<Event<C>>> {
         match result {
-            Err(error) if retryable(&error) && !self.state.events.is_empty() => self.finish(Ok(())),
+            // Not a guest's: what was not read may be what it was woken for, so it must know.
+            Err(error) if retryable(&error) && !self.state.events.is_empty() && self.guest_events.is_none() => {
+                self.finish(Ok(()))
+            }
             other => self.finish(other),
         }
     }
@@ -2674,7 +2695,7 @@ impl<C: AppContent> Client<C> {
         response: std::result::Result<Response, String>,
     ) -> Result<Vec<Event<C>>> {
         let mut saved_later = Vec::new();
-        self.guest_more = false;
+        (self.guest_more, self.guest_left) = (false, false);
         let received = response
             .map_err(Error::Network)
             .and_then(|response| match response.status {
@@ -2690,10 +2711,11 @@ impl<C: AppContent> Client<C> {
                 }),
             })
             .and_then(|more| if more { self.receive_all(0) } else { Ok(()) });
+        self.guest_more = self.guest_events.is_some() && (self.guest_left || received.is_err());
         if matches!(received, Err(Error::Replaced)) {
             self.replaced.set(true);
         }
-        if received.is_ok() {
+        if received.is_ok() && !self.guest_late() {
             self.refresh_groups_quietly();
         }
         // A guest does none of the work after (the app does): it only acknowledges.
@@ -2724,6 +2746,17 @@ impl<C: AppContent> Client<C> {
     /// time): it syncs again for the rest, as long as it has time. The turn is free between, and nothing piles up.
     pub fn inbox_more(&self) -> bool {
         self.guest_more
+    }
+
+    /// A guest begins no more requests of an inbox answer after `time` from now (an extension's time is short): what
+    /// is left then waits (`inbox_more`).
+    pub fn read_inbox_for(&mut self, time: std::time::Duration) {
+        self.guest_until = Some(std::time::Instant::now() + time);
+    }
+
+    /// Whether a guest's time to read is over (`read_inbox_for`).
+    fn guest_late(&self) -> bool {
+        self.guest_events.is_some() && self.guest_until.is_some_and(|until| std::time::Instant::now() >= until)
     }
 
     /// `sync_end`, its events handed out before they are saved, for a caller that shows or answers them first (a

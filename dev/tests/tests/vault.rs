@@ -2325,6 +2325,63 @@ fn a_guest_takes_in_what_waits_in_small_saved_batches() {
         assert_eq!(texts, (0..WAITING).map(|i| i.to_string()).collect::<Vec<_>>(), "each once, in order");
     }
 }
+/// An extension that could not read all of its inbox says so (the Yo it was woken for may be among the rest, so it
+/// names no sender): an acknowledgement that fails partway, and its time that runs out, after which it asks the hub
+/// nothing more. The app has each once.
+#[test]
+fn a_guest_says_when_it_did_not_read_everything() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// Fails every acknowledgement if `fails`; counts them.
+    struct Acks(Arc<dyn Transport>, bool, AtomicUsize);
+    impl Transport for Acks {
+        fn request(&self, m: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            if path == oyip::net::api::INBOX_ACK {
+                self.2.fetch_add(1, Ordering::Relaxed);
+                if self.1 {
+                    return Err("gone".into());
+                }
+            }
+            self.0.request(m, path, headers, body)
+        }
+    }
+    const WAITING: usize = 60;
+    for fails in [true, false] {
+        let (url, zk) = hub();
+        let zk = zk.of("duo").to_vec();
+        let mut a = register(ohttp(&url, "duo"), "NOTALLIN", None, &zk);
+        let mut pal = register(ohttp(&url, "duo"), "NOTALLPAL", None, &zk);
+        a.maintenance().unwrap();
+        for i in 0..WAITING {
+            pal.send(a.user_id(), Demo::Text(i.to_string())).unwrap();
+        }
+        let store = Arc::new(oy_client::Memory::<Demo>::default());
+        let transport = Arc::new(Acks(http(&url, "duo"), fails, AtomicUsize::new(0)));
+        let mut g = Client::restore_guest(transport.clone(), &a.saved()).unwrap();
+        g.keep_in(store.clone(), [42; 32]);
+        match fails {
+            true => assert!(g.sync(0).is_err(), "never as if that were all"),
+            false => {
+                g.read_inbox_for(std::time::Duration::ZERO);
+                let got = g.sync(0).unwrap();
+                assert_eq!(got.iter().filter(|e| matches!(e, Event::Message { .. })).count(), 25);
+                assert_eq!(transport.2.load(Ordering::Relaxed), 0, "nothing asked of the hub after its time");
+            }
+        }
+        assert!(g.inbox_more());
+        let mut app = Client::restore(http(&url, "duo"), &store.last().unwrap()).unwrap();
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            for event in app.sync(0).unwrap() {
+                if let Event::Message { content: Demo::Text(t), .. } = event {
+                    texts.push(t);
+                }
+            }
+            app.acknowledge_only(|_| true);
+        }
+        assert_eq!(texts, (0..WAITING).map(|i| i.to_string()).collect::<Vec<_>>(), "each once, in order");
+    }
+}
+
 /// A stateless account (a service's) answers whoever writes and befriends nobody: its storage stays as small however
 /// many it answers. A person's account befriends whom it writes to, as before.
 #[test]
