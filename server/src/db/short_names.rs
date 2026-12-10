@@ -16,7 +16,7 @@ use rusqlite::{params, OptionalExtension};
 /// New names below `LIMITED_MIN` one device may take per UTC day (spec 2.2).
 pub const SHORT_NAMES_PER_DEVICE: u64 = 3;
 /// The fewest characters for a device past its short names, until the UTC day ends.
-pub const LIMITED_MIN: usize = 8;
+pub const LIMITED_MIN: usize = 12;
 
 /// The table in a standalone store (`schema::upgrade`); on a mesh it comes with db/synced.sql.
 pub(super) const TABLE: &str = "
