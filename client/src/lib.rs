@@ -1376,7 +1376,12 @@ impl<C: AppContent> Client<C> {
     pub fn catch_up(&mut self, store: &statedb::DbStore) -> Result<bool> {
         let Some((_, key)) = self.store.clone() else { return Err(Error::State) };
         if store.on_demand() {
-            let (loaded, backing) = store.load_backed(&key)?;
+            // After a read that failed the state is read again, whoever saved last: what was taken for not there may be
+            // there, and no save goes until it is known (`Contacts::unreadable`).
+            let (loaded, backing) = match self.reads_failed() {
+                true => store.db().load_backed_since(None, &key)?,
+                false => store.load_backed(&key)?,
+            };
             return Ok(match loaded {
                 statedb::Loaded::Same => true,
                 statedb::Loaded::Newer { word, state, records } => {
