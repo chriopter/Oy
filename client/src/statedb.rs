@@ -1290,6 +1290,109 @@ mod tests {
         assert!(client.contact_info(&"bb".repeat(16)).is_some(), "the app's contact, read on demand");
         assert_eq!(client.state.contacts.keys().count(), 0, "none held for it");
     }
+    /// A read that failed (iOS refused the access, the app in the background) holds saves back only until the next
+    /// step: it reads the state again, though no other process saved meanwhile.
+    #[test]
+    fn a_failed_read_is_over_with_the_next_catch_up() {
+        struct Gate(AtomicBool);
+        impl Access for Gate {
+            fn begin(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn end(&self) {}
+        }
+        let dir = Dir::new("gate");
+        let db = Arc::new(open(&dir.0.join("state.sqlite")));
+        let mut first = initial();
+        let user = "aa".repeat(16);
+        first.contacts.insert(user.clone(), crate::state::Contact { chat: true, ..Default::default() });
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&first, entries).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let gate = Arc::new(Gate(AtomicBool::new(true)));
+        db.set_access(Some(gate.clone()));
+        let (mut client, _) = Client::from_backed_snapshot(Arc::new(Offline), *state, records, backing).unwrap();
+        let store = Arc::new(DbStore::new(db, Some(word), None).read_on_demand());
+        client.persist_to(store.clone(), KEY).unwrap();
+        // Refused: not known, and no save goes on it.
+        gate.0.store(false, Ordering::Relaxed);
+        assert!(client.contact_info(&user).is_none());
+        assert!(client.reads_failed());
+        assert!(client.catch_up(&store).is_err(), "refused still");
+        gate.0.store(true, Ordering::Relaxed);
+        assert!(client.persist().is_err(), "held back");
+        // The next step.
+        assert!(client.catch_up(&store).unwrap());
+        assert!(!client.reads_failed());
+        assert!(client.contact_info(&user).is_some());
+        client.persist().unwrap();
+        assert!(client.catch_up(&store).unwrap());
+    }
+    /// The first open after the update killed (SIGKILL, as iOS ends an app) wherever it is while it builds the
+    /// contacts' index: the database keeps every contact, and a later open builds the index whole.
+    #[test]
+    #[cfg(unix)]
+    fn an_open_killed_while_it_builds_the_index_loses_nothing() {
+        use crate::state::{Contact, Ix};
+        const CONTACTS: u32 = 1500;
+        let key = |i: u32| oyip::sha256(&i.to_be_bytes());
+        if let Ok(path) = std::env::var("OY_KILL_DB") {
+            let db = Arc::new(open(std::path::Path::new(&path)));
+            std::fs::write(format!("{path}.up"), b"").unwrap();
+            drop(db.load_backed::<C>(&KEY).unwrap());
+            std::fs::write(format!("{path}.built"), b"").unwrap();
+            return;
+        }
+        let dir = Dir::new("kill");
+        let path = dir.0.join("state.sqlite");
+        let mut state = initial();
+        for i in 0..CONTACTS {
+            state.contacts.insert(format!("{i:032x}"), Contact { account_key: key(i), ..Default::default() });
+        }
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(Arc::new(open(&path)), None, None).save_state(&state, entries).unwrap();
+        let mark = |name: &str| std::path::PathBuf::from(format!("{}.{name}", path.display()));
+        let (mut killed, mut wait) = (0, 1);
+        // Killed later and later into the build, until one is through.
+        while !mark("built").exists() {
+            let _ = std::fs::remove_file(mark("up"));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "statedb::tests::an_open_killed_while_it_builds_the_index_loses_nothing"])
+                .env("OY_KILL_DB", &path)
+                .spawn()
+                .unwrap();
+            while !mark("up").exists() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            child.kill().unwrap();
+            let ended = child.wait().unwrap();
+            wait += wait.div_ceil(4);
+            if mark("built").exists() {
+                break;
+            }
+            assert!(!ended.success(), "killed, not failed or through");
+            killed += 1;
+            // What it left: every contact, and no index that says it is whole.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let count = |query: &str| conn.query_row(query, [], |r| r.get::<_, u32>(0)).unwrap();
+            assert_eq!(count("SELECT COUNT(*) FROM rows WHERE kind = 'contacts'"), CONTACTS);
+            if count("SELECT COUNT(*) FROM rows WHERE kind = 'ix.v'") > 0 {
+                break; // through, killed before it could say so
+            }
+            assert_eq!(count("SELECT COUNT(*) FROM rows WHERE kind = 'ix'"), 0, "none of it, or all");
+        }
+        assert!(killed >= 3, "killed {killed} times in the build");
+        let db = Arc::new(open(&path));
+        let (Loaded::Newer { state: lazy, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        for i in (0..CONTACTS).step_by(50) {
+            let found = lazy.contacts.find(&Ix::Key(key(i))).map(|(user, _)| user);
+            assert_eq!(found, Some(format!("{i:032x}")));
+        }
+        let (_, whole) = read(&db);
+        assert_eq!(whole.contacts.len(), CONTACTS as usize);
+        println!("killed {killed} times, the last {wait} ms into the build");
+    }
     /// Three processes on one database, as the app, its notification service and its widget: the app reads the state
     /// whole, the other two (each a process of its own) on demand; each changes a contact and adds one per round at the
     /// same time, and a save that lost to another's reads again and tries anew. Nothing is lost, the app sees the
