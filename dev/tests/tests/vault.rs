@@ -3113,6 +3113,8 @@ struct Answers {
     credential: Option<Result<Response, String>>,
     /// Only the next group request.
     once: bool,
+    /// The requests after so many fail on the way.
+    offline_after: Option<usize>,
     asked: usize,
 }
 struct GroupAnswers(Arc<dyn Transport>, Arc<std::sync::Mutex<Answers>>);
@@ -3122,6 +3124,9 @@ impl Transport for GroupAnswers {
         let mut set = self.1.lock().unwrap();
         if method == "POST" && path.starts_with(&format!("{}/", oyip::net::api::GROUPS)) {
             set.asked += 1;
+            if set.offline_after.is_some_and(|n| set.asked > n) {
+                return Err("offline".into());
+            }
             let answer = if set.once { set.groups.take() } else { set.groups.clone() };
             if let Some(answer) = answer {
                 return answer;
@@ -3154,6 +3159,10 @@ fn a_group_is_left_only_when_the_hub_says_so() {
     let saved = a.saved();
     let says = |status: u16, body: &str| Some(Ok(Response { status, body: body.as_bytes().to_vec() }));
     let none = || Some(Err("offline".to_owned()));
+    // The group as if this account were not in it, to one the hub let in as a member; as a `409` too.
+    let state = oyip::net::api::GroupState { revision: 50, title: Vec::new().into(), members: Vec::new() };
+    let without = oyip::encode(&oyip::net::api::GroupAnswer { state, endorsements: Vec::new().into() });
+    let bare = |status: u16| Some(Ok(Response { status, body: without.clone() }));
     // (group requests, the credential, only the next one)
     let cases = [
         (says(400, ""), None, false),
@@ -3166,6 +3175,8 @@ fn a_group_is_left_only_when_the_hub_says_so() {
         (says(500, ""), None, false),
         (says(503, ""), None, false),
         (says(200, "not a group"), None, false),
+        (bare(200), None, false),
+        (bare(409), None, true),
         (none(), None, false),
         (None, says(400, ""), false),
         (None, says(403, ""), false),
@@ -3186,7 +3197,7 @@ fn a_group_is_left_only_when_the_hub_says_so() {
                 a.rename_group(&id, "warm").unwrap();
             }
             *answers.lock().unwrap() =
-                Answers { groups: groups.clone(), credential: credential.clone(), once, asked: 0 };
+                Answers { groups: groups.clone(), credential: credential.clone(), once, ..Default::default() };
             if change {
                 let _ = a.rename_group(&id, &format!("N{n}"));
             }
@@ -3212,6 +3223,14 @@ fn a_group_is_left_only_when_the_hub_says_so() {
     let mut a = ready(Client::restore(transport.clone(), &named).unwrap(), &zk);
     a.sync(0).unwrap();
     assert!(a.saved().state.groups[&id].left, "no member any more");
+    // Learned by a change, the fetch that tells why lost on the way: asked again, and left then.
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    *answers.lock().unwrap() = Answers { offline_after: Some(1), ..Default::default() };
+    assert!(a.rename_group(&id, "late").is_err());
+    assert!(!a.saved().state.groups[&id].left, "not known yet");
+    *answers.lock().unwrap() = Answers::default();
+    a.sync(0).unwrap();
+    assert!(a.saved().state.groups[&id].left, "no member any more, known with the next sync");
 }
 
 /// A group two devices disagree on is asked of the hub once a minute, also while the hub answers with an error.
