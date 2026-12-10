@@ -73,6 +73,10 @@ pub(crate) struct Cache {
     theirs_since: bool,
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
+    /// Groups a record taken in says otherwise of than this device (left, or not): to be asked of the hub
+    /// (`recheck_groups`), and when each was last.
+    groups_due: BTreeSet<String>,
+    groups_asked: BTreeMap<String, u64>,
 }
 
 /// What a record says, whatever version it goes up as.
@@ -709,6 +713,23 @@ impl<C: AppContent> Client<C> {
         ids.filter(|id| self.stored_group_key(id).is_some()).cloned().collect()
     }
 
+    /// The groups another device says otherwise of than this one (left, or not): fetched with the next
+    /// `refresh_groups`, so the hub decides, the same for every device. One at most once a minute.
+    fn recheck_groups(&mut self) {
+        let now = (self.clock)();
+        for id in std::mem::take(&mut self.storage_cache.groups_due) {
+            if self.storage_cache.groups_asked.get(&id).is_some_and(|at| !crate::passed(now, *at, 60_000)) {
+                self.storage_cache.groups_due.insert(id);
+                continue;
+            }
+            let Some(removed) = self.state.storage.groups.get(&id).map(|g| g.removed.value) else { continue };
+            if let Some(group) = self.state.groups.get_mut(&id).filter(|g| g.revision > 0 && g.left != removed) {
+                group.named = group.named.max(group.revision.saturating_add(1));
+                self.storage_cache.groups_asked.insert(id, now);
+            }
+        }
+    }
+
     fn storage_changed(&mut self) -> Result<()> {
         self.state.storage_dirty = true;
         self.persist()
@@ -851,6 +872,11 @@ impl<C: AppContent> Client<C> {
             return Err(Error::Protocol("storage version"));
         }
         self.storage_cache.held = Some(record_digest(&theirs));
+        for (id, entry) in &theirs.groups {
+            if self.state.groups.get(id).is_some_and(|g| g.revision > 0 && g.left != entry.removed.value) {
+                self.storage_cache.groups_due.insert(id.clone());
+            }
+        }
         let before = self.state.storage.extra.clone();
         // The lists entry by entry (only theirs are looked at), the rest as `Storage::merge` does.
         let (friends, keys) = (std::mem::take(&mut theirs.friends), std::mem::take(&mut theirs.keys));
@@ -1191,6 +1217,7 @@ impl<C: AppContent> Client<C> {
             self.read_storage()?;
             self.persist()?;
         }
+        self.recheck_groups();
         // The groups this device knows and the storage has nothing of. One it has is left as it is: that this device
         // sees it otherwise may only be old here, and two devices that each set their own view at every sync never
         // stop. What the hub says of a group is stored as it says it (`take_answer`, `unstore_group`).
@@ -1450,18 +1477,22 @@ impl<C: AppContent> Client<C> {
         }
         next.groups.retain(|_, group| group.accepted.value || group.removed.value);
         next.version = self.state.storage_version + 1;
+        // Before anything is shed or sealed. Never held back: a record to seal under a new key (`held` not known), or
+        // one a block waits for.
+        let (turns, last) = self.storage_cache.turns;
+        let free = self.storage_cache.held.is_none() || self.state.block_access_due;
+        if !free && self.storage_cache.theirs_since && !crate::passed((self.clock)(), last, turn_wait(turns)) {
+            return Ok(Record::Later);
+        }
         let data = self.record_sealed(&mut next)?;
         let digest = record_digest(&next);
+        let now = (self.clock)();
         if self.storage_cache.held == Some(digest) {
             // The hub holds just this.
             self.state.storage_dirty = false;
             self.state.storage_touched.clear();
+            self.state.stateless_purge_due = false;
             return Ok(Record::Unchanged);
-        }
-        let now = (self.clock)();
-        let (turns, last) = self.storage_cache.turns;
-        if self.storage_cache.theirs_since && !crate::passed(now, last, turn_wait(turns)) {
-            return Ok(Record::Later);
         }
         let body = encode(&api::Storage { version: self.state.storage_version, data: data.into() });
         let response = self.signed("PUT", api::STORAGE, &body)?;
