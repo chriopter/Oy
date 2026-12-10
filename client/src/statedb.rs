@@ -609,6 +609,33 @@ mod tests {
         (word, *state)
     }
 
+    /// The lists (what waits for the app, say) go to their rows and come back item by item, whatever is in them: no
+    /// list, or text that must be escaped, changes nothing.
+    #[test]
+    fn the_lists_come_back_as_they_were() {
+        use crate::{demo::Demo, Event};
+        let text = |t: &str| Event::Message { user: "ab".into(), sent_at_ms: 7, content: Demo::Text(t.into()) };
+        let odd = ["", "\"],\"events\":[", "\\", "line\nbreak\u{0}", "ü 李 🎉"];
+        for events in
+            [vec![], odd.iter().map(|t| text(t)).collect::<Vec<_>>(), (0..12).map(|i| text(&i.to_string())).collect()]
+        {
+            let dir = Dir::new("lists");
+            let db = Arc::new(open(&dir.0.join("state.sqlite")));
+            let mut state = initial();
+            state.events = events;
+            state.handed = vec![text("handed")];
+            state.group_held = vec![("g".into(), text("held"))];
+            state.deferred = [vec![1, 2, 255], vec![]].into();
+            write(&db, None, &state).unwrap();
+            let as_json = |s: &crate::state::State<C>| serde_json::to_value(s).unwrap();
+            let (_, whole) = read(&db);
+            let (Loaded::Newer { state: lazy, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+            for name in ["events", "handed", "group_held", "deferred", "outbox", "user_id", "seen"] {
+                assert_eq!(as_json(&whole)[name], as_json(&state)[name], "{name}");
+                assert_eq!(as_json(&lazy)[name], as_json(&state)[name], "{name}, on demand");
+            }
+        }
+    }
     #[test]
     fn wal_and_compare_and_swap() {
         let dir = Dir::new("cas");
