@@ -443,7 +443,7 @@ sequenceDiagram
 | `GET /group-auth` (signed, daily) | – | `GroupAuthCredential { redemption_s, credential }`, `AuthCredentialWithPniZkc`, user id as ACI and PNI | – |
 | `POST /group-credential` | `ProfileCredentialRequest { user_id, request }` against the registered commitment (§3.3) | `ExpiringProfileKeyCredentialResponse`, 6–7 days | `404` no commitment, `403` wrong key |
 | `PUT /groups/{id}` | `NewGroup { public_params, auth, title, NewMember { user, presentation } members<V> }` | `GroupAnswer` | `400` id or parameters, `409` id taken or ended |
-| `POST /groups/{id}` | `GroupRequest { auth, revision, GroupAction { kind, data } actions<V> }`; no actions = fetch | `GroupAnswer` | `403` no member in the presentation, `409` stale, `404` ended |
+| `POST /groups/{id}` | `GroupRequest { auth, revision, GroupAction { kind, data } actions<V> }`; no actions = fetch | `GroupAnswer` | `401` a presentation that does not hold, `403` no member in it, `409` stale, `404` ended |
 
 - Actions: 1 add `NewMember` · 2 remove a ciphertext (self = leave) · 3 replace title · 4 present own `🔑 profile key`.
 - The hub MUST require a zkgroup proof on every call except `group-auth` (signed calls are also accepted). The creator is a member. The last member out ends the group; ended ids MUST stay taken.
@@ -451,7 +451,7 @@ sequenceDiagram
 - Inviters SHOULD send an `ExpiringProfileKeyCredentialPresentation`, else the ciphertext. Invitees MUST join at once only if their entry has a key or the inviter is self or a contact; otherwise they see a request, accepted with action 4 or declined by leaving.
 - Senders MUST seal with `Yo-Group-Send` (endorsed `GroupSendFullToken`, base64url); invitees and members without a `🔑 profile key` get a request (§3.3). Group sends create no direct chat. One blob serves all current members (§4.3).
 - `GroupAnswer` returns endorsements for keyed entries in order, valid 25–49 h (zkgroup `default_expiration`). Clients SHOULD refresh with < 1 h left and MUST refresh after `403`.
-- Receivers SHOULD hold ≤ 64 messages for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmembers' messages and MUST skip undecryptable entries. `403` or `404` marks the group left. Clients SHOULD track ≤ 256 groups per device.
+- Receivers SHOULD hold ≤ 64 messages for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmembers' messages and MUST skip undecryptable entries. Only the hub's word marks a group left: a fetch answered `403` (with a credential fetched anew) or `404`, with no body. Any other refusal, a `403` or `404` to a change, or no answer MUST leave it as it is. Clients SHOULD track ≤ 256 groups per device.
 ### 3.5 Services
 Helpers an app runs on servers (bots) are clients with accounts of their own in that app (§4.4): the hub treats them as any client. What they keep and how they answer is the app's (Yo's services: YoIP). Whoever writes to a bot is end to end with the bot's account, not with a person. A mesh runs one instance of each on every node (§4.5).
 ## 4. Net
