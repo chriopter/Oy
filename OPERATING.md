@@ -503,7 +503,9 @@ status`, `journalctl -u`, each line named `NAME/PROC`), each process in a cgroup
 every other (256M, no swap, 128 tasks). oy-deploy writes the runner's unit as root (`oy service-units`), makes the user
 `oy-svc` (Oy's unit gets `SupplementaryGroups=oy-svc`), and lets Oy's user start, stop and restart exactly that unit (a
 polkit rule naming it, `/etc/polkit-1/rules.d/50-oy-services.rules`; no unit of its own, no property). Oy refuses a unit
-that is not what it would write. A runner that stopped or started anew (crash, OOM, `systemctl restart`, a new unit from
+that is not what it would write, and then starts no service: `oy-deploy update` therefore writes the unit anew with the
+new binary, right before the hub's restart (a config without `[services]` cannot: it leaves the unit alone). A step back by hand
+(`oy.prev` over `oy`, restart) needs `oy-deploy services push NODE` after it: the binary's own unit again. A runner that stopped or started anew (crash, OOM, `systemctl restart`, a new unit from
 `services push`): Oy starts every service of that node again within its backoff (`oy: service NAME: ended (its unit …
 started anew)`), no Oy restart needed.
 

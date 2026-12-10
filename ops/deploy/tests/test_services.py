@@ -574,3 +574,62 @@ def test_a_pinned_commit_without_the_folder_is_refused(tmp_path):
     Path(cfg).write_text(Path(cfg).read_text().replace('ping = "yo/ping"', 'ping = "yo/pong"'))
     with pytest.raises(SystemExit, match="no folder at commit"):
         config.load(cfg)
+
+
+def test_an_update_writes_the_runner_s_unit_with_the_new_binary_before_the_restart(tmp_path, monkeypatch):
+    """10 Dec: 0.7.0's hub would write another runner unit than 0.6.21's oy-deploy had, and started no service beside
+    it; `update` had only swapped the binary. Red without it: no such step."""
+    cfg, _ = setup_services(tmp_path, monkeypatch)
+    s = config.load(cfg)
+    ran = []
+    monkeypatch.setattr(run.Runner, "run", lambda self, plan: ran.extend(plan))
+    monkeypatch.setattr(run, "connector_stays", lambda *a, **k: False)
+    assert cli.main(["--config", cfg, "update", "hub-1", "--binary", "oy", "--dry-run", "--plain"]) in (0, None)
+    titles = [st.title for st in ran]
+    swap, unit, restart = (titles.index(x) for x in ("swap binary (the one before kept as .prev)", "service units",
+                                                     "restart"))
+    assert titles.index(steps.SERVICE_UNITS_CHECK) < titles.index("hand leadership over (if it leads)") < swap, titles
+    assert (swap, unit) == (restart - 2, restart - 1), titles
+    assert "$(/opt/yo/oy service-units" in ran[unit].script, "by the binary swapped in"
+    # Without [services] the node's unit is none of this config's (another service's on the same server): left alone.
+    n = s.nodes[0]
+    assert "service units" not in [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
+
+
+@pytest.mark.parametrize("ok", [True, False])
+def test_an_update_to_a_binary_that_writes_no_unit_is_refused_before_the_swap(tmp_path, ok):
+    n = config.Node("hub-1", "eu", "local", bin=str(tmp_path / "oy"))
+    (tmp_path / "oy").write_text("the one that runs")
+    new = tmp_path / "oy.new"
+    new.write_text(f"#!/bin/sh\necho oy-svc-runner.service\nexit {0 if ok else 1}\n")
+    new.chmod(0o755)
+    runner = run.Runner(poll=0.1)
+    if ok:
+        runner.run([steps.service_units_check(n, str(new))])
+        return
+    with pytest.raises(run.Failed, match="refused: the new oy does not write"):
+        runner.run([steps.service_units_check(n, str(new))])
+    assert not new.exists() and (tmp_path / "oy").read_text() == "the one that runs"
+
+
+@pytest.mark.parametrize("unit, refused", [
+    ("ExecStart=/opt/yo/oy service-runner --state /var/lib/oy-svc --runtime /run/oy/services\n", True),
+    ("ExecStart=/opt/yo/oy service-runner --state /var/lib/oy-svc --runtime /run/oy-dev/services\n", False),
+    (None, False),
+])
+def test_an_update_without_services_refuses_a_node_that_runs_this_hub_s(tmp_path, monkeypatch, unit, refused):
+    path = tmp_path / "oy-svc-runner.service"
+    if unit:
+        path.write_text(unit)
+    monkeypatch.setattr(steps, "RUNNER_UNIT", str(path))
+    n = config.Node("hub-1", "eu", "local")
+    assert steps.NO_SERVICES_CHECK in [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
+    new = tmp_path / "oy.new"
+    new.write_text("")
+    runner = run.Runner(poll=0.1)
+    if refused:
+        with pytest.raises(run.Failed, match="has no .services."):
+            runner.run([steps.no_services_check(n, str(new))])
+    else:
+        runner.run([steps.no_services_check(n, str(new))])
+    assert new.exists() != refused
