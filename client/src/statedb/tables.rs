@@ -3,7 +3,7 @@
 use crate::AppContent;
 use crate::{error::Error, signal::Entries, state::State};
 use rusqlite::{params, Connection};
-use serde_json::{Map, Value};
+use serde_json::{value::RawValue, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
@@ -161,9 +161,23 @@ fn encode<C: AppContent>(state: &State<C>, records: &Entries) -> Rows {
 /// The state's rows, without libsignal's.
 fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
     let mut rows = Rows::new();
-    let Value::Object(mut root) = serde_json::to_value(state).expect("state encodes") else {
-        unreachable!("the state serializes as an object")
-    };
+    // Its lists one item at a time, never all of them as JSON values at once (`read_into`).
+    let text = zeroize::Zeroizing::new(serde_json::to_vec(state).expect("state encodes"));
+    let fields: BTreeMap<String, &RawValue> = serde_json::from_slice(&text).expect("the state is an object");
+    let mut root = Object::new();
+    for (name, field) in fields {
+        match STATE.iter().any(|(part, shape)| *part == name && matches!(shape, List)) {
+            true => {
+                let items: Vec<&RawValue> = serde_json::from_str(field.get()).expect("a list");
+                for (index, item) in items.into_iter().enumerate() {
+                    let item: Value = serde_json::from_str(item.get()).expect("an item");
+                    put(&mut rows, &name, "", &ordinal(index), json(&item));
+                }
+            }
+            false => drop(root.insert(name, serde_json::from_str(field.get()).expect("a field"))),
+        }
+    }
+    drop(text);
     // The storage's lists, held apart in memory (`State::lists`), in its rows as before (a state written whole).
     if !crate::state::storage_lists_apart() {
         if let Some(Value::Object(storage)) = root.get_mut("storage") {
