@@ -269,7 +269,6 @@ def service_files(s: Settings, n: Node) -> list[Step]:
     svc = s.services
     dest, releases = SERVICE_CHECKOUT, SERVICE_CHECKOUT + ".d"
     release = f"{releases}/{svc.head}"
-    group = n.run_as or "yo"
     out = [hub_service_keys(n, svc)]
     out += executor_files(svc.executor, n) if svc.executor else []
     out += [
@@ -305,16 +304,25 @@ def service_files(s: Settings, n: Node) -> list[Step]:
     out.append(Step("node", "service user", n,
                     "id -u oy-svc >/dev/null 2>&1 || useradd --system --user-group --no-create-home "
                     "--shell /usr/sbin/nologin oy-svc\n"))
-    # The unit, root's, written by oy itself ('oy service-units', the same text Oy checks for): the runner's, which
-    # runs every service. Oy's user may start, stop and restart exactly this unit,
-    # nothing else: no unit of its own (systemd refuses a transient unit of a name that has a unit file), no property.
-    # The rule first, naming only today's; a unit that went is stopped and masked (a link to /dev/null, kept): its
-    # name never lacks a unit file.
-    rule = units_rule(group)
-    out.append(Step("node", "service units", n,
-                    f"names=$({q(n.bin)} service-units --mode system --node {q(n.id)} --oy \"$(readlink -f {q(n.bin)})\" "
-                    f"--pins {q(SERVICE_PINS)} --checkout {q(SERVICE_CHECKOUT)} "
-                    f"--runtime {q(f'/run/{n.service}/services')} --out /etc/systemd/system)\n"
+    out.append(service_units(n))
+    return out
+
+
+def write_service_units(n: Node, oy: str, out: str) -> str:
+    """Shell: the oy at `oy` (quoted) writes the runner's unit for this node into `out`, its name on stdout."""
+    return (f"{oy} service-units --mode system --node {q(n.id)} --oy \"$(readlink -f {q(n.bin)})\" "
+            f"--pins {q(SERVICE_PINS)} --checkout {q(SERVICE_CHECKOUT)} "
+            f"--runtime {q(f'/run/{n.service}/services')} --out {out}")
+
+
+def service_units(n: Node) -> Step:
+    """The unit, root's, written by oy itself ('oy service-units', the same text Oy checks for): the runner's, which
+    runs every service. Oy's user may start, stop and restart exactly this unit, nothing else: no unit of its own
+    (systemd refuses a transient unit of a name that has a unit file), no property. The rule first, naming only
+    today's; a unit that went is stopped and masked (a link to /dev/null, kept): its name never lacks a unit file."""
+    rule = units_rule(n.run_as or "yo")
+    return Step("node", "service units", n,
+                    f"names=$({write_service_units(n, q(n.bin), '/etc/systemd/system')})\n"
                     f"list=$(printf '\"%s\",' $names)\n"
                     f"install -d -m 0755 /etc/polkit-1/rules.d\n"
                     f"cat > /etc/polkit-1/rules.d/50-oy-services.rules.new <<EOF\n{rule}EOF\n"
@@ -325,8 +333,38 @@ def service_files(s: Settings, n: Node) -> list[Step]:
                     f"  case \" $(echo $names) \" in *\" ${{f##*/}} \"*) ;; "
                     f"*) systemctl stop \"${{f##*/}}\" || true; ln -sfn /dev/null \"$f\" ;; esac\n"
                     f"done\n"
-                    f"systemctl daemon-reload\n"))
-    return out
+                    f"systemctl daemon-reload\n")
+
+
+RUNNER_UNIT = "/etc/systemd/system/oy-svc-runner.service"
+NO_SERVICES_CHECK = "this hub runs no services here (the config has no [services])"
+
+
+def no_services_check(n: Node, new: str) -> Step:
+    """An update without [services] in the config: refused where the node's runner unit is this hub's (its runtime
+    directory), as this update would not write it anew and the new hub may start no service beside it. Another hub's
+    on the same server (a dev hub beside the live one) is none of it."""
+    return Step("update", NO_SERVICES_CHECK, n,
+                f"if [ -f {q(RUNNER_UNIT)} ] && grep -qE -- {q(f' --runtime /run/{n.service}/services( |$)')} {q(RUNNER_UNIT)}; then\n"
+                f"  rm -f {new}\n"
+                f"  echo 'refused: {n.id} runs services (oy-svc-runner.service), this config has no [services]: the update '"
+                f"'would not write that unit anew and the new oy might start none of them; update with the config that has '"
+                f"'them' >&2; exit 1\n"
+                f"fi\n")
+
+
+SERVICE_UNITS_CHECK = "the new binary writes the services' runner unit (else nothing is swapped or restarted)"
+
+
+def service_units_check(n: Node, new: str) -> Step:
+    """Before an update swaps `new` (quoted) in: it can write the runner's unit, which the update installs with it."""
+    return Step("update", SERVICE_UNITS_CHECK, n,
+                f"d=$(mktemp -d)\n"
+                f"if ! {write_service_units(n, new, chr(34) + '$d' + chr(34))} >/dev/null; then\n"
+                f"  rm -rf \"$d\"; rm -f {new}\n"
+                f"  echo 'refused: the new oy does not write the services runner unit (oy service-units): with it no '"
+                f"'service of this node would start; nothing changed' >&2; exit 1\n"
+                f"fi\nrm -rf \"$d\"\n")
 
 
 def executor_files(e: Executor, n: Node) -> list[Step]:
@@ -1462,14 +1500,16 @@ def config_check(n: Node, new: str) -> str:
 
 
 def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False,
-                around: tuple[list[Step], list[Step]] = ([], [])) -> list[Step]:
+                around: tuple[list[Step], list[Step]] = ([], []), services: bool = False) -> list[Step]:
     """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
     restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
     version refused, since nodes of two wire versions refuse each other: that update stops every node at once
     (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. The binary before
     stays beside it (`.prev`) for a rollback by hand. Before the swap the new binary reads the node's configuration
-    (`config_check`): one it would not start with refuses the update."""
+    (`config_check`): one it would not start with refuses the update. With `services` ([services] in the config) the
+    runner's unit is written anew by the new binary right before the restart: the hub starts no service beside a unit
+    it would not write itself (10 Dec: 0.7.0's differed, every service of an updated node stayed down)."""
     new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
     steps = [upgrade_check(n, removed_stopped)]
     steps.append(Step("update", "upload binary (checksum checked on the node)", n,
@@ -1480,11 +1520,15 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     if not alone:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
     steps.append(Step("update", CONFIG_CHECK, n, config_check(n, new)))
+    steps.append(service_units_check(n, new) if services else no_services_check(n, new))
     steps += [
         unit_settings(n, new),  # before the swap: refused, nothing on the node changed
-        Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
         *around[0],
         handoff(n),
+        # The binary and its runner unit together, last before the restart: a hub that restarts by itself meanwhile, or
+        # a run that stops before here, is still the one before with its own unit.
+        Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
+        *([service_units(n)] if services else []),
         # A hub the start limit stopped (unit: StartLimitBurst) starts again only once its failure is cleared.
         Step("update", "restart", n, f"systemctl reset-failed {n.service} 2>/dev/null || true\n"
                                      f"systemctl restart {n.service}\n"),
