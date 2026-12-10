@@ -960,8 +960,31 @@ fn read_into<C: AppContent>(
     let mut state: State<C> = (|| {
         let (_, root) = under(&rest.0, ROOT, "").next().ok_or(Error::State)?;
         let mut root: Object = parse(root)?;
-        join(&rest.0, "", "", &mut root, STATE)?;
-        serde_json::from_value(Value::Object(root)).map_err(|_| Error::State)
+        let lists = |part: &&Part| matches!(part.1, List);
+        let others: Vec<Part> = STATE.iter().filter(|part| !lists(part)).copied().collect();
+        join(&rest.0, "", "", &mut root, &others)?;
+        // The lists from their rows' own text, never as JSON values: the events waiting for an app not opened in a
+        // while are ten times their size as those, more than an extension has room for.
+        let root = zeroize::Zeroizing::new(json(&Value::Object(root)));
+        let size: usize = rest.0.values().map(|value| value.len() + 1).sum();
+        // Its room at once: a buffer that grew would leave what it held behind.
+        let mut text = zeroize::Zeroizing::new(Vec::with_capacity(root.len() + size + 256));
+        text.extend_from_slice(&root[..root.len() - 1]);
+        for (field, _) in STATE.iter().filter(lists) {
+            let first = text.len() == 1;
+            text.extend_from_slice(if first { b"\"" } else { b",\"" });
+            text.extend_from_slice(field.as_bytes());
+            text.extend_from_slice(b"\":[");
+            for (n, (_, value)) in under(&rest.0, field, "").enumerate() {
+                if n > 0 {
+                    text.push(b',');
+                }
+                text.extend_from_slice(value);
+            }
+            text.push(b']');
+        }
+        text.push(b'}');
+        parse(&text)
     })()?;
     records.insert("seen".into(), under(&rest.0, REPLAYS, "").flat_map(|(_, v)| v.iter().copied()).collect());
     if lazy {
