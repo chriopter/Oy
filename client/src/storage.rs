@@ -74,7 +74,7 @@ pub(crate) struct Cache {
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
     /// Groups a record taken in says otherwise of than this device (left, or not): to be asked of the hub
-    /// (`recheck_groups`), and when each was last.
+    /// (`groups_to_check`), and when each was last.
     groups_due: BTreeSet<String>,
     groups_asked: BTreeMap<String, u64>,
 }
@@ -716,21 +716,28 @@ impl<C: AppContent> Client<C> {
         ids.filter(|id| self.stored_group_key(id).is_some()).cloned().collect()
     }
 
-    /// The groups another device says otherwise of than this one (left, or not): fetched with the next
-    /// `refresh_groups`, so the hub decides, the same for every device. One at most once a minute.
-    fn recheck_groups(&mut self) {
+    /// The groups another device says otherwise of than this one (left, or not), to be asked of the hub now
+    /// (`refresh_groups`), so it decides, the same for every device. Each at most once a minute, whatever comes of it.
+    pub(crate) fn groups_to_check(&mut self) -> Vec<String> {
         let now = (self.clock)();
+        let mut check = Vec::new();
         for id in std::mem::take(&mut self.storage_cache.groups_due) {
             if self.storage_cache.groups_asked.get(&id).is_some_and(|at| !crate::passed(now, *at, 60_000)) {
                 self.storage_cache.groups_due.insert(id);
                 continue;
             }
             // Also where this device's own word is the later one and stays: it may be the one that is wrong.
-            if let Some(group) = self.state.groups.get_mut(&id).filter(|g| g.revision > 0) {
-                group.named = group.named.max(group.revision.saturating_add(1));
-                self.storage_cache.groups_asked.insert(id, now);
+            if self.state.groups.get(&id).is_some_and(|g| g.revision > 0) {
+                self.storage_cache.groups_asked.insert(id.clone(), now);
+                check.push(id);
             }
         }
+        check
+    }
+
+    /// A group `groups_to_check` handed out and the hub did not answer for: again, a minute after.
+    pub(crate) fn check_group_again(&mut self, id: String) {
+        self.storage_cache.groups_due.insert(id);
     }
 
     fn storage_changed(&mut self) -> Result<()> {
@@ -1220,7 +1227,6 @@ impl<C: AppContent> Client<C> {
             self.read_storage()?;
             self.persist()?;
         }
-        self.recheck_groups();
         // The groups this device knows and the storage has nothing of. One it has is left as it is: that this device
         // sees it otherwise may only be old here, and two devices that each set their own view at every sync never
         // stop. What the hub says of a group is stored as it says it (`take_answer`, `unstore_group`).
