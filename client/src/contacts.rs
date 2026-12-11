@@ -11,7 +11,9 @@ impl<C: AppContent> Client<C> {
             let contact = self.state.contacts.entry(user.clone()).or_default();
             contact.accepted = true;
             contact.key_due = true;
-            contact.receipt_due = contact.chat;
+            if !self.state.stateless {
+                contact.receipt_due = contact.chat;
+            }
             self.keep_friend(&user);
             self.persist()?;
             self.profile_keys()?;
@@ -60,11 +62,15 @@ impl<C: AppContent> Client<C> {
     /// no friend list: answering someone befriends nobody. For good: there is no way back.
     /// The friends and profile keys the account's storage holds go, once, in the next storage write (blocks stay).
     pub fn set_stateless(&mut self) -> Result<()> {
+        let was_stateless = self.state.stateless;
         self.state.stateless = true;
         self.state.stateless_purge_due = true;
         // Server trust (spec 3.3): an identity hold from before goes; what it held goes out with the next delivery.
         for contact in self.state.contacts.values_mut() {
             contact.unconfirmed = false;
+            if !was_stateless {
+                contact.receipt_due = false;
+            }
         }
         self.purge_stateless();
         self.persist()
