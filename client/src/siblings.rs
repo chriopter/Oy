@@ -42,6 +42,9 @@ impl<C: AppContent> Client<C> {
     /// (`WITH_NAME`), so a device that does not know the contact yet needs no lookup. Only for a contact accepted here
     /// (added from here, or said yes to): never for a stranger's request.
     pub(super) fn queue_transcript(&mut self, user: &str, message: Vec<u8>) -> Result<()> {
+        if self.state.stateless {
+            return Ok(());
+        }
         let audience = self.own_audience();
         if audience.is_empty() {
             return Ok(());

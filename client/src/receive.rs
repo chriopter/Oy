@@ -753,8 +753,9 @@ impl<C: AppContent> Client<C> {
         if !self.first_time(user, device, plaintext) {
             return Ok(());
         }
-        // Everything but a receipt gets a receipt so the ratchet moves on (spec 3.2); not a request yet (3.3).
-        if !matches!(control, Some(Control::Receipt)) {
+        // Everything but a receipt gets a receipt so the ratchet moves on (spec 3.2); not a request yet (3.3),
+        // and not on a stateless account (4.3: a service's devices answer on their own without extra receipts).
+        if !self.state.stateless && !matches!(control, Some(Control::Receipt)) {
             if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| c.accepted && !c.blocked) {
                 contact.receipt_due = true;
             }
@@ -785,7 +786,9 @@ impl<C: AppContent> Client<C> {
             (_, content) => {
                 let contact = self.state.contacts.get_mut(user).ok_or(Error::Internal("contact"))?;
                 let accepted = contact.accepted;
-                contact.receipt_due = accepted;
+                if !self.state.stateless {
+                    contact.receipt_due = accepted;
+                }
                 if !std::mem::replace(&mut contact.chat, true) {
                     self.push_event(Event::NewChat { user: user.to_owned() });
                 }

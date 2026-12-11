@@ -895,3 +895,90 @@ fn a_waiting_clear_keeps_the_furthest_read() {
     assert_eq!(b.take_seen().unwrap(), vec![(h, 200)]);
     assert_eq!(b.unread(), 0);
 }
+
+/// A stateless account sends neither delivery receipts nor sent-transcripts to its other devices (spec 4.3); a
+/// normal account still sends both, and a silent stateless sibling still decrypts repeated messages from the same
+/// sender without ever replying.
+#[test]
+fn stateless_account_skips_receipts_and_transcripts_while_normal_keeps_both() {
+    for stateless in [true, false] {
+        let (mut a, mut b) = sibling_pair();
+        let mut sender = phone(7, 17);
+        let bot_id = a.user_id().to_owned();
+        let bot_key = a.my_account_key();
+        let sender_id = sender.user_id().to_owned();
+        let sender_key = sender.my_account_key();
+        sender.take_devices(&bot_id, bot_key, &[rostered(&a), rostered(&b)], Some("PING".into())).unwrap();
+        sender.take_bundles(&bot_id, bot_key, &[bundle(&mut a), bundle(&mut b)]).unwrap();
+        for inst in [&mut a, &mut b] {
+            inst.take_devices(&sender_id, sender_key, &[rostered(&sender)], Some("Alice".into())).unwrap();
+            inst.take_bundles(&sender_id, sender_key, &[bundle(&mut sender)]).unwrap();
+            inst.state.contacts.get_mut(&sender_id).unwrap().accepted = true;
+            inst.state.stateless = stateless;
+        }
+
+        // Five messages from sender to both bot devices; b never replies.
+        for step in 1..=5u64 {
+            let plain = encode(&Plain {
+                to: None,
+                content: Message { sent_at_ms: 100 + step, group: None, content: Demo::Ping }.encode().unwrap().into(),
+            });
+            let (copies, _) = sender.encrypt_for(&bot_id, &plain, false, &[]).unwrap();
+            let (a_dev, b_dev) = (a.state.device_number, b.state.device_number);
+            receive(&mut a, for_device(&copies, a_dev)).unwrap();
+            receive(&mut b, for_device(&copies, b_dev)).unwrap();
+        }
+        let a_msgs = a.state.events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+        let b_msgs = b.state.events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+        assert_eq!((a_msgs, b_msgs), (5, 5), "both bot devices opened all 5 messages (stateless={stateless})");
+        assert_eq!(a.state.contacts[&sender_id].receipt_due, !stateless, "a receipt_due (stateless={stateless})");
+        assert_eq!(b.state.contacts[&sender_id].receipt_due, !stateless, "b receipt_due (stateless={stateless})");
+        a.answer_due().unwrap();
+        b.answer_due().unwrap();
+        let a_receipts = a.state.outbox.iter().filter(|m| m.user == sender_id).count();
+        let b_receipts = b.state.outbox.iter().filter(|m| m.user == sender_id).count();
+        assert_eq!(a_receipts, usize::from(!stateless), "a receipts (stateless={stateless})");
+        assert_eq!(b_receipts, usize::from(!stateless), "b receipts (stateless={stateless})");
+
+        // Sending a 1:1 reply queues a sent-transcript to siblings only on a normal account.
+        a.state.outbox.clear();
+        a.queue(std::slice::from_ref(&sender_id), None, Demo::Ping).unwrap();
+        let to_peer = a.state.outbox.iter().filter(|m| m.user == sender_id).count();
+        let transcripts = a.state.outbox.iter().filter(|m| m.user == bot_id).count();
+        assert_eq!(to_peer, 1, "reply to sender (stateless={stateless})");
+        assert_eq!(transcripts, usize::from(!stateless), "sent-transcript (stateless={stateless})");
+
+        // Group messages also set receipt_due only on a normal account.
+        let group_key = [9u8; 32];
+        let gid = groups::group_id_of(&group_key);
+        a.state.groups.insert(
+            gid,
+            state::Group {
+                key: oyip::b64(&group_key),
+                revision: 1,
+                name: "G".into(),
+                members: vec![bot_id.clone(), sender_id.clone()],
+                accepted: true,
+                left: false,
+                ..Default::default()
+            },
+        );
+        a.state.contacts.get_mut(&sender_id).unwrap().receipt_due = false;
+        a.group_yo(&sender_id, oyip::seal::control::GroupTag { key: group_key, revision: 1 }, 500, Demo::Ping);
+        assert_eq!(a.state.contacts[&sender_id].receipt_due, !stateless, "group receipt_due (stateless={stateless})");
+    }
+
+    // Turning stateless clears any receipt already due from before, while reapplying it keeps a healing receipt
+    // due from a decryption error, and a subsequent message on a stateless device does not clear it either.
+    let mut c = phone(8, 1);
+    let peer = hex(&[9; 16]);
+    c.state.contacts.insert(peer.clone(), Contact { accepted: true, receipt_due: true, ..Default::default() });
+    c.set_stateless().unwrap();
+    assert!(!c.state.contacts[&peer].receipt_due);
+    c.state.contacts.get_mut(&peer).unwrap().receipt_due = true;
+    c.set_stateless().unwrap();
+    assert!(c.state.contacts[&peer].receipt_due, "reapplying set_stateless keeps healing receipt");
+    let yo = Message { sent_at_ms: 900, group: None, content: Demo::Ping };
+    c.received(&peer, &[19; 32], b"after-heal", yo).unwrap();
+    assert!(c.state.contacts[&peer].receipt_due, "subsequent message keeps healing receipt");
+}

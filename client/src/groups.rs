@@ -779,9 +779,12 @@ impl<C: AppContent> Client<C> {
             self.note("a Yo to a group from no member".into());
             return;
         }
-        // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 3.3).
-        if let Some(contact) = self.state.contacts.get_mut(from).filter(|c| group.accepted || c.accepted) {
-            contact.receipt_due = true;
+        // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 3.3), and not on a
+        // stateless account (4.3).
+        if !self.state.stateless {
+            if let Some(contact) = self.state.contacts.get_mut(from).filter(|c| group.accepted || c.accepted) {
+                contact.receipt_due = true;
+            }
         }
         let content = self.forget_keys(content);
         let event = Event::GroupMessage { group: id.clone(), user: from.to_owned(), sent_at_ms, content };
