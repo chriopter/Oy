@@ -75,6 +75,22 @@ pub enum First {
     Not,
 }
 
+/// Like `claim_first`, but returns `First::Not` immediately on `202` (another live node owns priority) instead of
+/// polling: used for rate-limited drop claims so followers never tie up workers waiting on the origin.
+pub fn try_claim_drop(socket: &Path, id: &str, inbox: Option<u64>) -> First {
+    let body = match inbox {
+        Some(inbox) => json!({ "id": id, "inbox": inbox, "local": true }),
+        None => json!({ "id": id }),
+    };
+    let (status, answer) = ask(socket, "POST", "/claim", Some(&body));
+    match status {
+        200 if answer["local"] == true => answer["by"].as_i64().map_or(First::Not, First::Local),
+        200 if answer["done"] == true => First::Not,
+        200 => answer["round"].as_i64().map_or(First::Not, First::Round),
+        _ => First::Not,
+    }
+}
+
 /// A Yo's claim, asked to answer it at once if this node may (`local`): Oy says so only to the node it came in at,
 /// while every node of the mesh waits for that (spec 4.5). Else as `claim_with`.
 pub fn claim_first(socket: &Path, id: &str, inbox: u64) -> First {

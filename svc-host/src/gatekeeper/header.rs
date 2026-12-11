@@ -13,6 +13,10 @@ pub struct Header {
     /// services' API host's `/NAME/…`. Without it both are `404`.
     #[serde(default)]
     pub external: bool,
+    /// Optional per-sender token bucket size (default 3, 1..=1000).
+    pub burst: Option<f64>,
+    /// Optional per-sender token refill rate per second (default 1, 0.01..=1000).
+    pub per_second: Option<f64>,
     /// Only of a service that users connect with another one; it needs `external`.
     pub bridge: Option<Bridge>,
 }
@@ -74,6 +78,12 @@ impl Header {
             () if self.has(Trigger::Webhook) => Err("triggers: a webhook comes with a bridge".into()),
             () if self.bridge.as_ref().is_some_and(|c| !c.good()) => Err("bridge: plain https addresses".into()),
             () if self.bridge.is_some() && !self.external => Err("bridge: needs external = true".into()),
+            () if self.burst.is_some_and(|b| !b.is_finite() || !(1.0..=1000.0).contains(&b)) => {
+                Err("burst: 1..=1000".into())
+            }
+            () if self.per_second.is_some_and(|r| !r.is_finite() || !(0.01..=1000.0).contains(&r)) => {
+                Err("per_second: 0.01..=1000".into())
+            }
             () => Ok(()),
         }
     }
@@ -95,6 +105,16 @@ impl Header {
     /// The one service that gets the apps' round-trip probes.
     pub fn probed(&self) -> bool {
         self.names.first().is_some_and(|n| n == "PING")
+    }
+
+    /// Per-sender burst size, falling back to the default when unset.
+    pub fn burst(&self) -> f64 {
+        self.burst.unwrap_or(crate::gatekeeper::limits::DEFAULT_BURST)
+    }
+
+    /// Per-sender refill rate per second, falling back to the default when unset.
+    pub fn per_second(&self) -> f64 {
+        self.per_second.unwrap_or(crate::gatekeeper::limits::DEFAULT_PER_SECOND)
     }
 }
 
@@ -189,5 +209,25 @@ mod tests {
         let two = Header::parse(&GOOD.replace("\"YoGPT\"", "\"PING\", \"PINGTEST\""), "ping").unwrap();
         assert!(two.probed() && two.names.len() == 2);
         assert!(Header::parse(&GOOD.replace("[\"yo\"]", "[\"yo\", \"cron\"]"), "yogpt").unwrap().remembers());
+    }
+
+    #[test]
+    fn optional_sender_rate_limits_parse_and_validate() {
+        let with_limits = format!("{GOOD}burst = 12\nper_second = 5\n");
+        let parsed = Header::parse(&with_limits, "yogpt").expect("burst and per_second accepted");
+        assert_eq!(parsed.names[0], "YoGPT");
+        let floats = format!("{GOOD}burst = 10.5\nper_second = 0.5\n");
+        assert!(Header::parse(&floats, "yogpt").is_ok());
+        for bad in [
+            "burst = 0\n",
+            "burst = -1\n",
+            "burst = 1001\n",
+            "per_second = 0\n",
+            "per_second = -0.5\n",
+            "per_second = 0.001\n",
+            "per_second = 1001\n",
+        ] {
+            assert!(Header::parse(&format!("{GOOD}{bad}"), "yogpt").is_err(), "{bad}");
+        }
     }
 }
