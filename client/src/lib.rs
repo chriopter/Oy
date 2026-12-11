@@ -306,6 +306,28 @@ impl InboxWait {
     }
 }
 
+/// A single-use signed inbox acknowledgement of saved messages, sent without the client: see `Client::ack_begin`
+/// and `Client::ack_end`. To retry after a failure or `401`, call `Client::ack_begin` anew so it gets a fresh
+/// signature and timestamp.
+pub struct InboxAck {
+    transport: Arc<dyn Transport>,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    ids: Vec<u64>,
+}
+
+impl InboxAck {
+    /// Posts `POST /v1/inbox/ack` outside the client lock.
+    pub fn send(&self) -> std::result::Result<Response, String> {
+        self.transport.request("POST", api::INBOX_ACK, &self.headers, &self.body)
+    }
+
+    /// The inbox ids carried by this acknowledgement.
+    pub fn ids(&self) -> &[u64] {
+        &self.ids
+    }
+}
+
 /// A probe's inbox wait runs beside its sealed delivery, outside the caller's state lock.
 pub struct Probe {
     pub began: std::time::Instant,
@@ -2640,7 +2662,7 @@ impl<C: AppContent> Client<C> {
     /// and signs, `InboxWait::send` (unlocked) waits, `sync_end` (locked) processes the answer against the state as it
     /// is then. The hub checks the signature's time before the wait, so signing early is fine.
     pub fn sync_begin(&mut self, wait_s: u64) -> Result<InboxWait> {
-        Ok(self.sync_begin_with(wait_s, true)?.0)
+        Ok(self.sync_begin_with(wait_s, true, true)?.0)
     }
 
     /// `sync_begin` for a client shared behind a lock (the bindings' turn): the outbox is only taken, as
@@ -2648,13 +2670,61 @@ impl<C: AppContent> Client<C> {
     /// turn is then not held while envelopes travel, so the other processes on the state (the notification service) do
     /// not wait for them. `None`: nothing to take (a guest leaves the outbox to the app).
     pub fn sync_begin_shared(&mut self, wait_s: u64) -> Result<(InboxWait, Option<Deliveries>)> {
-        self.sync_begin_with(wait_s, false)
+        self.sync_begin_with(wait_s, false, true)
     }
 
-    fn sync_begin_with(&mut self, wait_s: u64, deliver: bool) -> Result<(InboxWait, Option<Deliveries>)> {
+    /// Like `sync_begin_shared`, but also leaves inbox acknowledgements to the caller (`ack_begin` →
+    /// `InboxAck::send` → `ack_end`) so a slow cross-region `POST /v1/inbox/ack` never blocks under the client lock.
+    pub fn sync_begin_shared_no_ack(&mut self, wait_s: u64) -> Result<(InboxWait, Option<Deliveries>)> {
+        self.sync_begin_with(wait_s, false, false)
+    }
+
+    /// Signs a `POST /v1/inbox/ack` for up to `MAX_ACK` saved inbox ids so the caller can send it outside the client
+    /// lock via `InboxAck::send` and finish with `ack_end`. The ids stay queued in memory until `ack_end` sees `204`,
+    /// so a dropped or failed send loses nothing; call `ack_begin` again to retry with a fresh signature or drain the
+    /// next batch.
+    pub fn ack_begin(&mut self) -> Option<InboxAck> {
+        if self.unacked.is_empty() {
+            return None;
+        }
+        self.unacked.sort_unstable();
+        self.unacked.dedup();
+        let ids: Vec<u64> = self.unacked.iter().copied().take(oyip::net::limits::MAX_ACK).collect();
+        let body = encode(&api::Ack { ids: ids.clone() });
+        let (headers, _) = self.sign("POST", api::INBOX_ACK, &body);
+        Some(InboxAck { transport: self.transport.clone(), headers, body, ids })
+    }
+
+    /// Applies the hub's answer to `InboxAck::send`: removes only the acknowledged ids on `204` (keeping any added
+    /// while the ack was in flight), adjusts the clock on `401`, and reports `Error::Replaced` on `410` (preserving
+    /// the inactive-device reason). Returns `Ok(true)` when acknowledged, `Ok(false)` when the ids remain queued for
+    /// retry via a fresh `ack_begin`.
+    pub fn ack_end(&mut self, ack: &InboxAck, response: std::result::Result<Response, String>) -> Result<bool> {
+        match response {
+            Ok(response) if response.status == status::NO_CONTENT => {
+                self.unacked.retain(|id| !ack.ids.contains(id));
+                Ok(true)
+            }
+            Ok(response) if response.status == status::GONE => {
+                self.replaced.set(true);
+                if response.body.as_slice() == hub::REMOVED_INACTIVE {
+                    self.removed_inactive.set(true);
+                }
+                self.unacked.clear();
+                Err(Error::Replaced)
+            }
+            Ok(response) if response.status == status::UNAUTHORIZED => {
+                self.hub_told_time(&response);
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn sync_begin_with(&mut self, wait_s: u64, deliver: bool, ack: bool) -> Result<(InboxWait, Option<Deliveries>)> {
         self.refresh_own_roster()?;
         // What the last sync left (`after_sync`), then the outbox; a guest leaves the outbox to the app.
-        let before = self.after_sync_inner(deliver).and_then(|()| match self.guest_events {
+        let before = self.after_sync_inner(deliver, ack).and_then(|()| match self.guest_events {
             Some(_) => Ok(()),
             None if deliver => self.deliver(),
             None => Ok(()),
@@ -2791,14 +2861,17 @@ impl<C: AppContent> Client<C> {
     /// The rest of a `sync`: acknowledges at the hub what was saved and, for the app, sends receipts and decryption
     /// errors, refills prekeys, delivers, writes the storage.
     pub fn after_sync(&mut self) -> Result<()> {
-        let result = self.after_sync_inner(true);
+        let result = self.after_sync_inner(true, true);
         let saved = self.persist();
         result.and(saved)
     }
 
     /// `deliver` false: the outbox is left to the caller (`sync_begin_shared`).
-    fn after_sync_inner(&mut self, deliver: bool) -> Result<()> {
-        self.acknowledge_inbox()?;
+    /// `ack` false: inbox acks are also left to the caller (`sync_begin_shared_no_ack` + `ack_begin`/`ack_end`).
+    fn after_sync_inner(&mut self, deliver: bool, ack: bool) -> Result<()> {
+        if ack {
+            self.acknowledge_inbox()?;
+        }
         if !self.after_due {
             return Ok(());
         }
@@ -3414,6 +3487,95 @@ mod handle_tests {
         assert_eq!(client.unacked, [1, 2]);
         client.receive_all(0).unwrap();
         assert_eq!(client.received_ids, [1, 2]);
+    }
+
+    #[test]
+    fn inbox_ack_runs_outside_lock_preserves_new_ids_retries_and_reports_410() {
+        type Sent = Vec<(String, Vec<(String, String)>, Vec<u8>)>;
+        struct Scripted(std::sync::Mutex<Vec<std::result::Result<Response, String>>>, std::sync::Mutex<Sent>);
+        impl Transport for Scripted {
+            fn request(
+                &self,
+                method: &str,
+                path: &str,
+                headers: &[(String, String)],
+                body: &[u8],
+            ) -> std::result::Result<Response, String> {
+                self.1.lock().unwrap().push((format!("{method} {path}"), headers.to_vec(), body.to_vec()));
+                self.0.lock().unwrap().remove(0)
+            }
+        }
+        let responses = vec![
+            Err("timeout".into()),
+            Ok(Response { status: status::UNAUTHORIZED, body: b"clock 9000000".to_vec() }),
+            Ok(Response { status: status::NO_CONTENT, body: Vec::new() }),
+            Ok(Response { status: status::NO_CONTENT, body: Vec::new() }),
+            Ok(Response { status: status::GONE, body: hub::REMOVED_INACTIVE.to_vec() }),
+        ];
+        let transport = Arc::new(Scripted(std::sync::Mutex::new(responses), std::sync::Mutex::new(Vec::new())));
+        let mut client =
+            Client::<C>::registering(transport.clone(), "ACK", None, None, None, Push::none(), None).unwrap();
+        client.state.storage_fetched = true;
+        client.state.own_roster_at = wall_ms();
+        client.set_clock(Arc::new(|| 1_000));
+
+        assert!(client.ack_begin().is_none());
+        client.unacked = vec![2, 1, 2];
+
+        // sync_begin_shared_no_ack must not post POST /v1/inbox/ack synchronously under &mut Client.
+        let (_wait, _) = client.sync_begin_shared_no_ack(25).unwrap();
+        assert!(transport.1.lock().unwrap().is_empty(), "no synchronous HTTP during sync_begin_shared_no_ack");
+
+        // ack_begin signs deduplicated ids [1, 2] without removing them yet.
+        let ack = client.ack_begin().expect("ack");
+        assert_eq!(ack.ids(), &[1, 2]);
+        assert_eq!(client.unacked, [1, 2]);
+
+        // New id arrives while ack is in flight.
+        client.unacked.push(3);
+
+        // 1) Network error: keeps all ids [1, 2, 3] for retry.
+        let resp = ack.send();
+        assert!(!client.ack_end(&ack, resp).unwrap());
+        assert_eq!(client.unacked, [1, 2, 3]);
+
+        // 2) 401 clock on a fresh ack_begin: updates clock offset and keeps all ids.
+        let ack_retry = client.ack_begin().expect("ack_retry");
+        assert_eq!(ack_retry.ids(), &[1, 2, 3]);
+        let resp = ack_retry.send();
+        assert!(!client.ack_end(&ack_retry, resp).unwrap());
+        assert!(client.hub_offset_ms.get() != 0, "clock offset adjusted on 401");
+        assert_eq!(client.unacked, [1, 2, 3]);
+
+        // 3) 204 No Content on a freshly signed ack after clock update: drops only ack'd ids, keeping newly arrived [4].
+        let ack_ok = client.ack_begin().expect("ack_ok");
+        client.unacked.push(4);
+        let resp = ack_ok.send();
+        assert!(client.ack_end(&ack_ok, resp).unwrap());
+        assert_eq!(client.unacked, [4]);
+
+        // Verify the wire bodies and that retries carried distinct signatures/timestamps.
+        let sent = transport.1.lock().unwrap();
+        assert_eq!(sent[0].0, format!("POST {}", api::INBOX_ACK));
+        assert_eq!(decode::<api::Ack>(&sent[0].2).unwrap().ids, vec![1, 2]);
+        assert_ne!(sent[1].1, sent[2].1, "re-signed with fresh timestamp after 401 clock");
+        drop(sent);
+
+        // 4) Batch cap: > MAX_ACK pending ids are drained in MAX_ACK chunks without hitting 413.
+        let cap = oyip::net::limits::MAX_ACK;
+        client.unacked = (1..=(cap as u64 + 5)).collect();
+        let batch = client.ack_begin().expect("capped batch");
+        assert_eq!(batch.ids().len(), cap);
+        let resp = batch.send();
+        assert!(client.ack_end(&batch, resp).unwrap());
+        assert_eq!(client.unacked.len(), 5);
+
+        // 5) 410 GONE marks device replaced, preserves inactive reason, and clears unacked.
+        let ack_gone = client.ack_begin().expect("ack_gone");
+        let resp = ack_gone.send();
+        assert!(matches!(client.ack_end(&ack_gone, resp), Err(Error::Replaced)));
+        assert!(client.replaced.get() && client.removed_as_inactive());
+        assert!(client.unacked.is_empty());
     }
 
     struct Offline;
