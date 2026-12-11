@@ -40,6 +40,9 @@ const FIRST_IDLE_S: u64 = 10;
 /// Jobs at once through the node's `yo serve` (each a thread here, and its commands there).
 const SERVED_WORKERS: usize = 8;
 const WAITING: usize = 256;
+/// Separate bounded workers for rate-limited drop claims so a flood never starves real jobs.
+const DROP_WORKERS: usize = 4;
+const DROP_WAITING: usize = 256;
 const PER_HOUR: usize = 2000;
 /// The exit code of a wrong setting: systemd does not start it again.
 const USAGE: i32 = 2;
@@ -127,7 +130,7 @@ pub fn host(args: &[&str]) -> ! {
         yo: yo::Yo::new(&state),
         script: script::Script::new(PathBuf::from(env("SCRIPT_SOCKET"))),
         book,
-        limits: Mutex::new(Limits::new(per_hour, sent, Instant::now())),
+        limits: Mutex::new(Limits::with_rate(per_hour, sent, header.burst(), header.per_second(), Instant::now())),
         connects: Mutex::new(Limits::new(0, 0, Instant::now())),
         pictures: service.join("assets"),
         spool: state.clone(),
@@ -242,6 +245,12 @@ pub fn host(args: &[&str]) -> ! {
         let (executor, queue, activity) = (executor.clone(), queue.clone(), activity.clone());
         std::thread::spawn(move || work(&executor, &queue, &activity));
     }
+    let (drops, drop_queue) = sync_channel::<Job>(DROP_WAITING);
+    let drop_queue = Arc::new(Mutex::new(drop_queue));
+    for _ in 0..DROP_WORKERS {
+        let (executor, drop_queue, activity) = (executor.clone(), drop_queue.clone(), activity.clone());
+        std::thread::spawn(move || work(&executor, &drop_queue, &activity));
+    }
     let groups_changed = Arc::new(AtomicBool::new(true));
     let mut started = false;
     let mut on_event = |event: serde_json::Value| match event["type"].as_str() {
@@ -255,10 +264,7 @@ pub fn host(args: &[&str]) -> ! {
                     mesh::approve(&socket.clone(), |code| approve(&executor, &socket, code, &activity))
                 });
             }
-            let mut unknown = other_bots(&executor);
-            find(&executor, &mut unknown);
-            let (executor, jobs, changed) = (executor.clone(), jobs.clone(), groups_changed.clone());
-            std::thread::spawn(move || upkeep(&executor, &jobs, &changed, unknown));
+            start_upkeep(&executor, &jobs, &groups_changed, other_bots(&executor));
             Ok(())
         }
         Some("connect") => {
@@ -280,7 +286,8 @@ pub fn host(args: &[&str]) -> ! {
         _ => {
             if let Some(job) = executor.take(&event) {
                 // More than can wait is dropped: a flood holds up nobody's receiving.
-                let _ = jobs.try_send(job);
+                let channel = if job.is_drop() { &drops } else { &jobs };
+                let _ = channel.try_send(job);
             }
             Ok(())
         }
@@ -486,12 +493,25 @@ fn partner(bridge: &gatekeeper::header::Bridge) -> partner::Partner {
     }
 }
 
-/// A picture left by a run that was cut short.
+/// Starts the background upkeep loop (which also resolves `SERVICES_BOTS`) without blocking `ready`.
+fn start_upkeep(
+    executor: &Arc<Executor>,
+    jobs: &SyncSender<Job>,
+    groups_changed: &Arc<AtomicBool>,
+    unknown: Vec<String>,
+) {
+    let (executor, jobs, changed) = (executor.clone(), jobs.clone(), groups_changed.clone());
+    std::thread::spawn(move || upkeep(&executor, &jobs, &changed, unknown));
+}
+
+/// A picture or unfinished answered-note left by a run that was cut short.
 fn tidy_spool(state: &Path) {
     for entry in std::fs::read_dir(state).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with("picture-") && name.ends_with(".jpg") {
+        if (name.starts_with("picture-") && name.ends_with(".jpg"))
+            || (name.starts_with(".answered-") && name.ends_with(".tmp"))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -596,6 +616,7 @@ fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBo
     // Tried each minute until it holds; a yo of before refuses it for good.
     let mut stateless = false;
     loop {
+        find(executor, &mut unknown);
         if !stateless {
             match executor.yo.stateless() {
                 Ok(()) => stateless = true,
@@ -607,7 +628,6 @@ fn upkeep(executor: &Executor, jobs: &SyncSender<Job>, groups_changed: &AtomicBo
                 Err(_) => {}
             }
         }
-        find(executor, &mut unknown);
         if let Ok(contacts) = executor.yo.contacts() {
             stats(&executor.spool, contacts);
         }
@@ -696,6 +716,56 @@ mod tests {
         let is_bot = move || asked.whoami().map(|(_, _, bot)| bot).ok();
         assert_eq!(super::started_as(&ready, "YoGPT", is_bot), Ok(()));
         assert!(started.elapsed() < std::time::Duration::from_millis(1500), "it waited for the listener");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Starting upkeep from `ready` does not wait synchronously for `SERVICES_BOTS` whois lookups, and `tidy_spool`
+    /// clears unfinished `.answered-*.tmp` files.
+    #[test]
+    fn ready_does_not_block_on_bot_whois_and_tidy_clears_tmp_notes() {
+        let dir = std::env::temp_dir().join(format!("svc-ready-async-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("account")).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.join("account/control.sock")).unwrap();
+        std::thread::spawn(move || {
+            let held: Vec<_> = listener.incoming().flatten().collect();
+            drop(held);
+        });
+        let tmp_note = dir.join(".answered-abcd.tmp");
+        let real_note = dir.join("answered-abcd.json");
+        std::fs::write(&tmp_note, b"partial").unwrap();
+        std::fs::write(&real_note, b"{}").unwrap();
+        super::tidy_spool(&dir);
+        assert!(!tmp_note.exists(), "unfinished tmp note removed");
+        assert!(real_note.exists(), "real answered note kept");
+
+        let header = super::Header::parse("names = [\"PING\"]\nabout = \"a\"\ntriggers = [\"yo\"]\n", "ping").unwrap();
+        let book = crate::book::Book::open(&dir.join("book.sqlite"), "PING").unwrap();
+        let (answers, _) = std::sync::mpsc::sync_channel(1);
+        let executor = std::sync::Arc::new(super::Executor {
+            header,
+            name: "PING".into(),
+            yo: crate::yo::Yo::with_timeout(&dir.join("account"), std::time::Duration::from_secs(3)),
+            script: crate::script::Script::new(dir.join("script.sock")),
+            book,
+            limits: std::sync::Mutex::new(super::Limits::new(100, 0, std::time::Instant::now())),
+            connects: std::sync::Mutex::new(super::Limits::new(0, 0, std::time::Instant::now())),
+            answers,
+            pictures: dir.clone(),
+            spool: dir.clone(),
+            bots: std::sync::Mutex::default(),
+            only: None,
+            under_way: std::sync::Mutex::default(),
+            counts: crate::executor::Counts::default(),
+            partner: None,
+            help: None,
+            wait: None,
+        });
+        let (jobs, _rx) = std::sync::mpsc::sync_channel(1);
+        let changed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = std::time::Instant::now();
+        super::start_upkeep(&executor, &jobs, &changed, vec!["YoGPT".into(), "IFTTT".into()]);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500), "blocked on whois: {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

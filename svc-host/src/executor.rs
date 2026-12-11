@@ -136,6 +136,11 @@ impl Job {
         self.to != self.user
     }
 
+    /// A rate-limited Yo whose claim is only marked done on the mesh so other nodes do not take over later.
+    pub fn is_drop(&self) -> bool {
+        self.kind == "drop"
+    }
+
     fn reminder(reminder: Reminder, now: i64) -> Job {
         let occurrence = reminder.occurrence.clone();
         Job {
@@ -238,6 +243,7 @@ impl Executor {
         let to = if group.is_some() { text("reply_to")? } else { user };
         // Over a limit: dropped; the first time while it holds, the sender is told to wait (a picture, not the script's
         // answer), once.
+        let claim = text("claim").filter(|_| crate::mesh::socket().is_some()).map(str::to_owned);
         let may_tell = !probe && self.wait.is_some();
         let kind = match locked(&self.limits).verdict(user, group, may_tell, Instant::now()) {
             Verdict::Taken => kind,
@@ -247,10 +253,12 @@ impl Executor {
             }
             Verdict::Refused => {
                 count(&self.counts.limited);
-                return None;
+                // On a mesh, still mark the claim done so other nodes do not fall back 15 s later.
+                claim.as_ref()?;
+                "drop"
             }
         };
-        if kind != "wait" {
+        if !matches!(kind, "wait" | "drop") {
             count(&self.counts.taken);
         }
         let at = now();
@@ -264,7 +272,7 @@ impl Executor {
             at,
             reminder: None,
             call: None,
-            claim: text("claim").filter(|_| crate::mesh::socket().is_some()).map(str::to_owned),
+            claim,
             inbox: event["inbox"].as_u64(),
             timer: None,
             taken_ms: now_ms(),
@@ -431,9 +439,25 @@ impl Executor {
 
     /// The script started for a job, and what the gatekeeper lets through of its answer done.
     pub fn run(&self, job: &Job) {
-        // Forgotten while it waited.
-        if self.forgotten(job) {
+        // Forgotten while it waited, or resolved as another bot since it was queued.
+        if self.forgotten(job) || (!job.user.is_empty() && !self.serves(&job.user)) {
             return self.put_off(job);
+        }
+        // A rate-limited Yo on the mesh: claim once without polling followers on 202 and mark done right away.
+        if job.is_drop() {
+            if let (Some(id), Some(socket)) = (&job.claim, crate::mesh::socket()) {
+                match crate::mesh::try_claim_drop(&socket, id, job.inbox) {
+                    crate::mesh::First::Local(_) => {
+                        let _ =
+                            crate::mesh::done_local(&socket, id, job.inbox.unwrap_or_default(), Vec::new(), Vec::new());
+                    }
+                    crate::mesh::First::Round(round) => {
+                        let _ = crate::mesh::done(&socket, id, round);
+                    }
+                    crate::mesh::First::Not => {}
+                }
+            }
+            return;
         }
         // On an Oy mesh: claimed first; one another instance answers is left to it (no put_off, no answer). A Yo that
         // came in at this node is answered at once, its claim written with its done after (Oy spec 4.5, local first).
@@ -694,15 +718,20 @@ impl Executor {
     /// id and its changes. None if it cannot be written: then it is answered all the same.
     fn note_answered(&self, id: &str, inbox: u64, c: &Changes) -> Option<PathBuf> {
         let path = self.spool.join(format!("{ANSWERED}{id}.json"));
+        let tmp = self.spool.join(format!(".{ANSWERED}{id}.tmp"));
         let note = json!({ "id": id, "inbox": inbox, "user": c.user, "keep": c.keep, "remind": c.remind,
                            "forget": c.forget, "now": c.now });
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&path);
-        // On disk before the answer goes (its folder too): a machine that stops after the send still has it.
-        let written = file.and_then(|mut f| f.write_all(note.to_string().as_bytes()).and_then(|()| f.sync_all()));
-        let written = written.and_then(|()| std::fs::File::open(&self.spool).and_then(|d| d.sync_all()));
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp);
+        // Synced to a temp file and renamed in place before the answer goes (atomic on process crash without a
+        // directory fsync on the hot path; a hard power loss in the ms window before done_local falls into spec 4.5's
+        // existing local-first fallback).
+        let written = file
+            .and_then(|mut f| f.write_all(note.to_string().as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|()| std::fs::rename(&tmp, &path));
         match written {
             Ok(()) => Some(path),
             Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
                 eprintln!("a Yo answered at once is not noted: {e}");
                 None
             }
@@ -1328,5 +1357,148 @@ mod tests {
         };
         assert!(Executor::late(&job(now_ms())) && !Executor::late(&job(now_ms() + 2 * MARGIN_MS)));
         assert!(!Executor::late(&Job::reminder(Reminder { id: 1, user: "u".into(), occurrence: None }, 1)));
+    }
+
+    /// Yos refused by the per-sender rate limit still mark their claim done on the mesh (without running the script or
+    /// sending anything), so other nodes do not take over 15 s later and send ghost replies or wait pictures.
+    #[test]
+    fn rate_limited_yos_mark_claim_done_without_answering() {
+        let dir = std::env::temp_dir().join(format!("svc-limit-done-{}", std::process::id()));
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let by = now_ms() + 5_000;
+        let (mut executor, oy, yo) = on_mesh(
+            &dir,
+            move |asked| match asked.split(' ').nth(1).unwrap_or("") {
+                "/claim" if asked.contains("\"local\":true") => http(200, &format!(r#"{{"local":true,"by":{by}}}"#)),
+                "/claim/done" => http(204, ""),
+                _ => state_answer(asked).unwrap_or_else(|| http(200, "{}")),
+            },
+            |_| r#"[{"send": "yo"}]"#.into(),
+        );
+        executor.wait = Some(vec![0xff, 0xd8, 0xff, 0xd9]);
+        let sender = "ab".repeat(16);
+        let jobs: Vec<Job> = (1..=6u8)
+            .filter_map(|i| {
+                let ev = json!({
+                    "type": "message",
+                    "content": "yo",
+                    "from": sender,
+                    "claim": format!("{i:02x}").repeat(16),
+                    "inbox": 7 + u64::from(i),
+                });
+                executor.take(&ev)
+            })
+            .collect();
+        for job in &jobs {
+            executor.run(job);
+        }
+        // 3 normal Yos + 1 wait picture sent, 2 silently dropped — all 6 claims marked done_local.
+        let sends = asked(&yo, "\"send\"");
+        assert_eq!(sends.len(), 4, "3 yo + 1 wait picture: {sends:?}");
+        let dones = asked(&oy, "POST /claim/done");
+        assert_eq!(dones.len(), 6, "all 6 claims marked done (including 2 silent drops): {dones:?}");
+        assert!(dones.iter().all(|d| d.contains("\"local\":true")), "{dones:?}");
+        assert_eq!(executor.counts.taken.load(Ordering::Relaxed), 3);
+        assert_eq!(executor.counts.limited.load(Ordering::Relaxed), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Non-local claim fallback for a rate-limited Yo also marks the claim done without running the script or sending.
+    #[test]
+    fn rate_limited_yo_non_local_claim_marks_done_and_standalone_returns_none() {
+        let dir = std::env::temp_dir().join(format!("svc-limit-round-{}", std::process::id()));
+        let (executor, oy, yo) = on_mesh(
+            &dir,
+            |asked| match asked.split(' ').nth(1).unwrap_or("") {
+                "/claim" => http(200, r#"{"round":1,"until":1}"#),
+                "/claim/done" => http(204, ""),
+                _ => state_answer(asked).unwrap_or_else(|| http(200, "{}")),
+            },
+            |_| r#"[{"send": "yo"}]"#.into(),
+        );
+        let sender = "ab".repeat(16);
+        let make_ev = |i: u8| {
+            json!({
+                "type": "message",
+                "content": "yo",
+                "from": sender,
+                "claim": format!("{i:02x}").repeat(16),
+                "inbox": 7 + u64::from(i),
+            })
+        };
+        {
+            let _socket = Socket::set(&dir.join("oy.sock"));
+            let jobs: Vec<Job> = (1..=5u8).filter_map(|i| executor.take(&make_ev(i))).collect();
+            assert_eq!(jobs.len(), 5);
+            assert!(jobs[3].is_drop() && jobs[4].is_drop());
+            for job in &jobs {
+                executor.run(job);
+            }
+            assert_eq!(asked(&yo, "\"send\"").len(), 3);
+            let dones = asked(&oy, "POST /claim/done");
+            assert_eq!(dones.len(), 5, "{dones:?}");
+            assert!(dones.iter().all(|d| d.contains("\"round\":1")), "{dones:?}");
+        }
+        // Without a mesh socket, a rate-limited Yo returns None.
+        assert!(executor.take(&make_ev(6)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A follower getting 202 (origin alive) for a rate-limited drop returns immediately without sleeping, and `run`
+    /// skips any queued job whose sender was resolved as another bot before execution.
+    #[test]
+    fn follower_drop_returns_immediately_on_202_and_run_rechecks_bots() {
+        let dir = std::env::temp_dir().join(format!("svc-drop-202-{}", std::process::id()));
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let (executor, oy, yo) = on_mesh(
+            &dir,
+            |asked| match asked.split(' ').nth(1).unwrap_or("") {
+                "/claim" => http(202, r#"{"retry_ms":15000}"#),
+                _ => state_answer(asked).unwrap_or_else(|| http(200, "{}")),
+            },
+            |_| r#"[{"send": "yo"}]"#.into(),
+        );
+        let sender = "ab".repeat(16);
+        let jobs: Vec<Job> = (1..=4u8)
+            .filter_map(|i| {
+                executor.take(&json!({
+                    "type": "message", "content": "yo", "from": sender,
+                    "claim": format!("{i:02x}").repeat(16), "inbox": 7 + u64::from(i),
+                }))
+            })
+            .collect();
+        assert!(jobs[3].is_drop());
+        let started = Instant::now();
+        executor.run(&jobs[3]);
+        assert!(started.elapsed() < Duration::from_millis(200), "follower blocked on 202: {:?}", started.elapsed());
+        assert!(asked(&oy, "POST /claim/done").is_empty());
+
+        // If sender is resolved as another bot after take(), run() skips the queued job without claiming or sending.
+        executor.bots.lock().unwrap().insert(sender);
+        let before = oy.lock().unwrap().len();
+        executor.run(&jobs[0]);
+        assert_eq!(oy.lock().unwrap().len(), before, "claimed for resolved bot");
+        assert!(asked(&yo, "\"send\"").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `note_answered` writes atomically via a temp file (0600, no temp left behind) and `done_left` replays it.
+    #[test]
+    fn note_answered_writes_atomically_and_replays_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("svc-note-atomic-{}", std::process::id()));
+        let (executor, oy, _) = on_mesh(&dir, far_from_the_leader(5_000), |_| r#"[{"send": "yo"}]"#.into());
+        let id = "ef".repeat(16);
+        let changes = Changes { user: "ab".repeat(16), now: now(), ..Changes::default() };
+        let path = executor.note_answered(&id, 42, &changes).expect("note written");
+        assert!(path.exists());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        let entries: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!entries.iter().any(|n| n.ends_with(".tmp")), "leftover temp: {entries:?}");
+        executor.done_left(&dir.join("oy.sock"));
+        assert!(!path.exists());
+        assert_eq!(asked(&oy, "POST /claim/done").len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,8 +4,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-const BURST: f64 = 3.0;
-const PER_SECOND: f64 = 1.0;
+pub const DEFAULT_BURST: f64 = 3.0;
+pub const DEFAULT_PER_SECOND: f64 = 1.0;
 const GROUP_PAUSE: Duration = Duration::from_secs(30);
 /// Senders, or groups, at once. No active one is forgotten for a new one: a flood of fresh ones resets no limit.
 const MAX: usize = 1000;
@@ -18,6 +18,8 @@ pub struct Limits {
     groups: HashMap<String, Instant>,
     hour: VecDeque<Instant>,
     per_hour: usize,
+    burst: f64,
+    per_second: f64,
     /// Senders told to wait, and when: told once, quiet then until they are taken again.
     told: HashMap<String, Instant>,
     waits: VecDeque<Instant>,
@@ -36,12 +38,21 @@ pub enum Verdict {
 impl Limits {
     /// `sent`: how many went out in the last hour already (before a restart).
     pub fn new(per_hour: usize, sent: usize, now: Instant) -> Limits {
+        Limits::with_rate(per_hour, sent, DEFAULT_BURST, DEFAULT_PER_SECOND, now)
+    }
+
+    /// Like `new`, with a service's own per-sender bucket size and refill rate.
+    pub fn with_rate(per_hour: usize, sent: usize, burst: f64, per_second: f64, now: Instant) -> Limits {
+        let burst = if burst.is_finite() { burst.clamp(1.0, 1000.0) } else { DEFAULT_BURST };
+        let per_second = if per_second.is_finite() { per_second.clamp(0.01, 1000.0) } else { DEFAULT_PER_SECOND };
         let hour = std::iter::repeat_n(now, sent.min(per_hour)).collect();
         Limits {
             senders: HashMap::new(),
             groups: HashMap::new(),
             hour,
             per_hour,
+            burst,
+            per_second,
             told: HashMap::new(),
             waits: VecDeque::new(),
         }
@@ -77,7 +88,7 @@ impl Limits {
 
     /// Whether what came from `sender` (in `group`) is taken.
     pub fn take(&mut self, sender: &str, group: Option<&str>, now: Instant) -> bool {
-        self.senders.retain(|_, (last, _)| now - *last < Duration::from_secs(3));
+        self.senders.retain(|_, (last, tokens)| *tokens + (now - *last).as_secs_f64() * self.per_second < self.burst);
         self.groups.retain(|_, last| now - *last < GROUP_PAUSE);
         if let Some(group) = group {
             if self.groups.contains_key(group) || self.groups.len() >= MAX {
@@ -87,8 +98,8 @@ impl Limits {
         if !self.senders.contains_key(sender) && self.senders.len() >= MAX {
             return false;
         }
-        let (last, tokens) = self.senders.get(sender).copied().unwrap_or((now, BURST));
-        let tokens = (tokens + (now - last).as_secs_f64() * PER_SECOND).min(BURST);
+        let (last, tokens) = self.senders.get(sender).copied().unwrap_or((now, self.burst));
+        let tokens = (tokens + (now - last).as_secs_f64() * self.per_second).min(self.burst);
         let taken = tokens >= 1.0;
         self.senders.insert(sender.to_owned(), (now, if taken { tokens - 1.0 } else { tokens }));
         if let (true, Some(group)) = (taken, group) {
@@ -169,5 +180,31 @@ mod tests {
         }
         assert!(!limits.take("a", None, now));
         assert!(limits.senders.len() <= MAX);
+    }
+
+    #[test]
+    fn custom_sender_rate_and_refill_window() {
+        let now = Instant::now();
+        let mut fast = Limits::with_rate(100, 0, 12.0, 5.0, now);
+        assert_eq!((0..15).filter(|_| fast.verdict("a", None, true, now) == Verdict::Taken).count(), 12);
+        assert_eq!(fast.verdict("a", None, true, now), Verdict::Refused);
+        // At 5/s, 200 ms refills 1 token.
+        assert_eq!(fast.verdict("a", None, true, now + Duration::from_millis(200)), Verdict::Taken);
+
+        // Slow refill: retaining for burst/per_second (20 s) must not reset after 3 s.
+        let mut slow = Limits::with_rate(100, 0, 10.0, 0.5, now);
+        assert_eq!((0..12).filter(|_| slow.take("a", None, now)).count(), 10);
+        // After 3 s at 0.5/s only 1.5 tokens refilled (1 taken, 2nd refused — not reset to 10).
+        let later = now + Duration::from_secs(3);
+        assert!(slow.take("a", None, later));
+        assert!(!slow.take("a", None, later));
+
+        // 1,000 senders each taking 1 token from a 1000-burst/0.01-per-s bucket refill after 100 s (not 100,000 s).
+        let mut wide = Limits::with_rate(10_000, 0, 1000.0, 0.01, now);
+        for i in 0..MAX {
+            assert!(wide.take(&format!("u{i}"), None, now));
+        }
+        assert!(!wide.take("extra", None, now));
+        assert!(wide.take("extra", None, now + Duration::from_secs(100)));
     }
 }
