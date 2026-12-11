@@ -1,6 +1,6 @@
 use super::*;
 /// The 410 body of a device the hub removed as dormant (Oy spec 2.1).
-const REMOVED_INACTIVE: &[u8] = b"inactive";
+pub(crate) const REMOVED_INACTIVE: &[u8] = b"inactive";
 
 impl<C: AppContent> Client<C> {
     /// The headers that sign a request, and its time.
