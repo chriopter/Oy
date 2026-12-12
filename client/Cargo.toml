@@ -19,7 +19,7 @@ sha2 = { workspace = true }
 zeroize = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-unicode-segmentation = "=1.13.3"
+unicode-segmentation = "=1.14.0"
 base64 = { workspace = true }
 thiserror = { workspace = true }
 libsignal-protocol = { workspace = true }
