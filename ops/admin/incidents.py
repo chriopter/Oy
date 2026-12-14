@@ -11,10 +11,12 @@ Ours (planned) are the hub's deliberate stops and starts, a rollout or a reboot:
 one after the other, no alarm, and the faults around them (a lost read, a new leader) are part of it. A hub not back
 after STOPPED_MS, or a fault that goes on after it, is an incident all the same.
 
-Kept in STATE_DIRECTORY/incidents.db (one table, every environment). Node names, unit and service names, reasons:
-no user's data."""
+Kept in each environment's mesh (its synced rows, rows.py: `incident` and `seen`, MeshStore), so every node's page
+shows the same; one page writes them (rows.writer). A hub of a release before: STATE_DIRECTORY/incidents.db (Store, one
+table, every environment). Node names, unit and service names, reasons: no user's data."""
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -348,7 +350,7 @@ class Store:
                 if key not in now_wrong and not key.startswith(keep_open) and now - last > 90_000:
                     db.execute("UPDATE incident SET end=last WHERE id=?", (id_,))
 
-    def prune(self, now: int) -> None:
+    def prune(self, now: int, env: str | None = None) -> None:
         with self.lock, closing(self.db()) as db, db:
             db.execute("DELETE FROM incident WHERE start < ?", (now - KEEP_MS,))
 
@@ -362,6 +364,133 @@ class Store:
     def mark(self, env: str, id_: int, seen: bool) -> bool:
         with self.lock, closing(self.db()) as db, db:
             return db.execute("UPDATE incident SET seen=? WHERE id=? AND env=?", (int(seen), id_, env)).rowcount > 0
+
+
+COLUMNS = ("source", "key", "kind", "start", "end", "last", "nodes", "cause", "planned")
+
+
+class _Kept:
+    """The mirror's connection as Store's methods use it (each closes it): open until the round is written back."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, *args):
+        return self.conn.execute(*args)
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return self.conn.__exit__(*exc)
+
+
+class MeshStore(Store):
+    """The incidents in an environment's mesh (rows.py): each call reads them into a mirror in memory, runs Store's own
+    logic on it and writes back what changed (a new incident gets a random id, below 2^53: the page's numbers). "Seen"
+    is a row of its own (`seen`, key the incident's id), so the page's mark and the loop never write over each other.
+    `hub_of(env)` is the environment's rows.Hub."""
+
+    def __init__(self, hub_of):
+        super().__init__(":memory:")
+        self.hub_of = hub_of
+        self._mirror = None
+        self.mirror_lock = threading.Lock()  # one mirror at a time (Store's own methods take self.lock inside)
+
+    def db(self):
+        return _Kept(self._mirror)
+
+    def _load(self, env: str):
+        got = self.hub_of(env).rows(("incident", "seen"))
+        conn = sqlite3.connect(":memory:")
+        conn.execute("""CREATE TABLE incident (id INTEGER PRIMARY KEY, env TEXT NOT NULL, source TEXT NOT NULL,
+            key TEXT NOT NULL, kind TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER, last INTEGER NOT NULL,
+            nodes TEXT NOT NULL, cause TEXT NOT NULL, planned INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0)""")
+        seen = {key for kind, key, _, _, _ in got["rows"] if kind == "seen"}
+        before = {}
+        for kind, key, _, _, body in got["rows"]:
+            v = body.get("v") if isinstance(body, dict) else None
+            if kind != "incident" or not key.isdigit() or not isinstance(v, dict):
+                continue
+            row = (v.get("source", "round"), v.get("key", ""), v.get("kind", "?"), int(v.get("start") or 0), v.get("end"),
+                   int(v.get("last") or 0), json.dumps(v.get("nodes") or []), str(v.get("cause") or ""), int(bool(v.get("planned"))))
+            conn.execute("INSERT INTO incident(id, env, source, key, kind, start, end, last, nodes, cause, planned, seen) "
+                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (int(key), env, *row, int(key in seen)))
+            before[int(key)] = row
+        return conn, before, seen
+
+    def _rows(self, conn) -> dict:
+        return {r[0]: tuple(r[1:]) for r in conn.execute(
+            "SELECT id, source, key, kind, start, end, last, nodes, cause, planned FROM incident")}
+
+    def _write(self, env: str, conn, before: dict, seen: set) -> None:
+        after = self._rows(conn)
+        put, delete = [], []
+        for id_, row in after.items():
+            if before.get(id_) == row:
+                continue
+            key = id_
+            if id_ not in before:  # new here: an id of its own in the mesh
+                key = secrets.randbelow(2**53 - 2) + 1
+                while key in before or key in after:
+                    key = secrets.randbelow(2**53 - 2) + 1
+            v = dict(zip(COLUMNS, row))
+            v["nodes"] = json.loads(v["nodes"])
+            v["planned"] = bool(v["planned"])
+            put.append({"kind": "incident", "key": str(key), "body": {"v": v}})
+        for id_ in before:
+            if id_ not in after:
+                delete.append({"kind": "incident", "key": str(id_)})
+                if str(id_) in seen:
+                    delete.append({"kind": "seen", "key": str(id_)})
+        if put or delete:
+            self.hub_of(env).change(put=put, delete=delete)
+
+    def _mirrored(self, env: str, fn):
+        with self.mirror_lock:
+            conn, before, seen = self._load(env)
+            self._mirror = conn
+            try:
+                result = fn()
+                conn.commit()
+                self._write(env, conn, before, seen)
+                return result
+            finally:
+                self._mirror = None
+                conn.close()
+
+    def found(self, env, found, since, now):
+        return self._mirrored(env, lambda: Store.found(self, env, found, since, now))
+
+    def seen_now(self, env, now_wrong, now, keep_open=()):
+        return self._mirrored(env, lambda: Store.seen_now(self, env, now_wrong, now, keep_open))
+
+    def prune(self, now, env=None):
+        if env is not None:
+            self._mirrored(env, lambda: Store.prune(self, now))
+
+    def list(self, env):
+        with self.mirror_lock:
+            conn, _, _ = self._load(env)
+            self._mirror = conn
+            try:
+                return Store.list(self, env)
+            finally:
+                self._mirror = None
+                conn.close()
+
+    def mark(self, env, id_, seen):
+        got = self.hub_of(env).rows(("incident",))
+        if not any(key == str(id_) for _, key, _, _, _ in got["rows"]):
+            return False
+        if seen:
+            self.hub_of(env).change(put=[{"kind": "seen", "key": str(id_), "body": {"v": 1}}])
+        else:
+            self.hub_of(env).change(delete=[{"kind": "seen", "key": str(id_)}])
+        return True
 
 
 def one_round(store: Store, env: str, nodes: list, data: dict | None, fresh: bool, kept_events: dict, now: int) -> None:
@@ -384,17 +513,23 @@ def one_round(store: Store, env: str, nodes: list, data: dict | None, fresh: boo
         keep_open = () if fresh else ("service:", "service-node:", "unanswered:", "check:")
         store.seen_now(env, conditions(seen_nodes, health if fresh else None,
                                        (data or {}).get("ops_problems") or [] if fresh else [], ours, now), now, keep_open)
-    store.prune(now)
+    store.prune(now, env)
 
 
-def incident_loop(store: Store, envs_now, log=print) -> None:
-    """Once a minute, `envs_now()` -> [(environment, its node stats, its collected data or None, is that fresh)]."""
+def incident_loop(store, envs_now, log=print) -> None:
+    """Once a minute, `envs_now()` -> [(environment, its node stats, its collected data or None, is that fresh)];
+    `store` a Store, or a function of the environment giving its store (None: this page does not write it now)."""
     kept = {}
+    store_of = store if callable(store) else (lambda env: store)
     while True:
         started = time.time()
         try:
             for env, nodes, data, fresh in envs_now():
-                one_round(store, env, nodes, data, fresh, kept.setdefault(env, {}), int(time.time() * 1000))
+                where = store_of(env)
+                if where is None:
+                    kept.pop(env, None)  # another page writes it: what it heard is its own
+                    continue
+                one_round(where, env, nodes, data, fresh, kept.setdefault(env, {}), int(time.time() * 1000))
         except Exception as e:  # noqa: BLE001 -- one bad round must not end the loop
             log(f"incidents: {type(e).__name__}: {e}", flush=True)
         time.sleep(max(5.0, 60 - (time.time() - started)))

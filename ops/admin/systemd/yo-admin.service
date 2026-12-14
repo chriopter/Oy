@@ -39,8 +39,9 @@ RemoveIPC=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
-MemoryHigh=192M
-MemoryMax=256M
+MemoryHigh=96M
+MemoryMax=160M
+Nice=5
 
 [Install]
 WantedBy=multi-user.target

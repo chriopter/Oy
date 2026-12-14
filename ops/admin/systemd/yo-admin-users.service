@@ -5,6 +5,11 @@ Description=Oy admin page: the users of each environment's hub
 Type=oneshot
 EnvironmentFile=/etc/yo/admin.env
 ExecStart=/usr/bin/python3 -I /opt/yo/admin/users.py
+# Light on a node of one core: the fast figures each minute; the slow ones by one node for the mesh (users.py).
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=160M
 # users.json names the users: readable by the admin page (group yo-admin) only.
 Group=yo-admin
 RuntimeDirectory=yo-admin

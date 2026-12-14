@@ -1,9 +1,9 @@
 [Unit]
-Description=Oy admin page: collect every 30 seconds
+Description=Oy admin page: collect every minute
 
 [Timer]
 OnBootSec=30s
-OnUnitActiveSec=30s
+OnUnitActiveSec=60s
 AccuracySec=1s
 Unit=yo-admin-users.service
 

@@ -181,6 +181,8 @@ class Services:
     commit: str = ""
     # The services' API host (hub.toml's service_api_host, Oy spec 4.5): /NAME/… there is service NAME's web call.
     api_host: str = ""
+    # Where / on the API host leads (hub.toml's service_api_home): an https:// address, e.g. the services' page.
+    api_home: str = ""
     # The node's shared processes (`[services.shared.PROC]`, Oy spec 4.5): one each for all services, e.g. `yo serve`.
     shared: dict[str, dict] = field(default_factory=dict)
 
@@ -212,6 +214,8 @@ class Services:
                 raise SystemExit(f"oy-deploy: [services] {name}: no folder {folder} in the checkout (links resolved)")
         if self.api_host and not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", self.api_host):
             raise SystemExit(f"oy-deploy: [services] api_host {self.api_host!r}: a host name, lower case")
+        if self.api_home and not re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._~/-]*)?", self.api_home):
+            raise SystemExit(f"oy-deploy: [services] api_home {self.api_home!r}: an https:// address")
         if "main" not in self.processes:
             raise SystemExit("oy-deploy: [services.process.*]: one of them main")
         for table, proc, body in [*(("process", p, b) for p, b in self.processes.items()),
@@ -260,7 +264,7 @@ class Services:
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "commit", "shared"}
+    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "api_home", "commit", "shared"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
@@ -279,6 +283,9 @@ def parse_services(raw: object) -> Services:
     api_host = raw.get("api_host", "")
     if not isinstance(api_host, str):
         raise SystemExit("oy-deploy: [services] api_host: a host name")
+    api_home = raw.get("api_home", "")
+    if not isinstance(api_home, str):
+        raise SystemExit("oy-deploy: [services] api_home: an https:// address")
     commit = raw.get("commit", "")
     if commit != "" and not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
         raise SystemExit("oy-deploy: [services] commit: the commit the nodes get, 40 hex digits (lower case)")
@@ -286,7 +293,7 @@ def parse_services(raw: object) -> Services:
     if not isinstance(shared, dict):
         raise SystemExit("oy-deploy: [services.shared.*]: the node's shared processes, each a table")
     svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor,
-                   api_host=api_host, commit=commit, shared=dict(shared))
+                   api_host=api_host, api_home=api_home, commit=commit, shared=dict(shared))
     svc.check()
     return svc
 
@@ -814,7 +821,8 @@ def service_keys(n: Node, svc: "Services | None" = None) -> dict[str, str]:
             "service_sandbox": "system",
             "service_runtime": f"/run/{n.service}/services",
             "service_pins": SERVICE_PINS,
-            **({"service_api_host": svc.api_host} if svc and svc.api_host else {})}
+            **({"service_api_host": svc.api_host} if svc and svc.api_host else {}),
+            **({"service_api_home": svc.api_home} if svc and svc.api_home else {})}
 
 
 def hub_toml(s: Settings, n: Node) -> str:

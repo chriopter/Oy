@@ -880,8 +880,8 @@ def apps_plan(s: Settings, n: Node) -> list[Step]:
 ADMIN_SRC = source(Path(__file__).resolve().parents[2] / "admin", DATA / "admin")  # installed: the wheel's copy
 ADMIN_DIR = "/opt/yo/admin"
 # What the node runs (tests, docs and dev tools stay in the repo).
-ADMIN_FILES = ("admin.py", "users.py", "envs.py", "incidents.py", "oy_status.py", "dashboard.html", "login.html", "app.css", "app.js",
-               "icon.svg")
+ADMIN_FILES = ("admin.py", "users.py", "envs.py", "incidents.py", "rows.py", "oy_status.py", "dashboard.html", "login.html",
+               "app.css", "app.js", "icon.svg")
 ADMIN_UNITS = ("yo-admin.service", "yo-admin-users.service", "yo-admin-users.timer", "yo-admin-users.path")
 # The admin's own secrets (login, session key, Cloudflare Access): the operator's file, never written here.
 ADMIN_SECRETS = "/etc/yo/admin.env"
@@ -919,7 +919,19 @@ class Env:
 
     @property
     def stats_port(self) -> int:
+        """oy-node-stats' socket on the mesh's network (the figures pulled by one admin node): before every node's
+        page read them from the mesh. 0: none (the figures only into the mesh)."""
         return int(self.s.admin.get("node_stats_port") or 0)
+
+    @property
+    def node_stats(self) -> bool:
+        """oy-node-stats on every member ([admin] node_stats = true, or a node_stats_port)."""
+        return bool(self.stats_port or self.s.admin.get("node_stats"))
+
+    @property
+    def port(self) -> int:
+        """The page's port on each node (127.0.0.1, the tunnel's route to it): [admin] port, default 8081."""
+        return int(self.s.admin.get("port") or 8081)
 
     def members(self) -> list[Node]:
         return [m for m in self.s.nodes if m.mesh and not m.planned and "<" not in m.ssh]
@@ -950,15 +962,16 @@ def admin_config(envs: list[Env]) -> str:
     for e in envs:
         s, n, a = e.s, e.n, e.s.admin
         stats = e.stats_port
-        nodes = [{"id": m.id, "zone": m.zone, **({"stats": "local" if m is n else f"{mesh_host(m)}:{stats}"} if stats else {})}
+        nodes = [{"id": m.id, "zone": m.zone, **({"stats": "local" if m is n else f"{mesh_host(m)}:{stats}"} if stats
+                                                  else {"stats": "local"} if m is n and e.node_stats else {})}
                  for m in e.members()]
         # The hub's admin socket (every hub has it; the page's group reaches it once the hub ran with the drop-in of
         # admin_hub_dropin), the token only until then (the page falls back to it while the socket is out of reach).
-        env = {"name": e.name, "label": a.get("label", e.name), "hub_url": f"http://{n.listen}", "token_var": e.token_var,
-               "admin_socket": admin_socket(n),
+        env = {"name": e.name, "label": a.get("label", e.name), "node": n.id, "hub_url": f"http://{n.listen}",
+               "token_var": e.token_var, "admin_socket": admin_socket(n),
                "data": f"{n.data}/murmur", "env_file": f"{n.etc}/{ENV_FILE}", "unit": f"{n.service}.service",
                "status_dir": e.status_dir, "nodes": nodes,
-               **({"node_stats": f"{NODE_STATS_DIR}/{e.name}/node.json"} if stats else {}),
+               **({"node_stats": f"{NODE_STATS_DIR}/{e.name}/node.json"} if e.node_stats else {}),
                **{k: a[k] for k in ADMIN_PASS if k in a and k not in ("label", "services", "release_names")}}
         lines += ["", "[[environment]]", *(f"{k} = {toml_text(v)}" for k, v in env.items())]
         if a.get("services"):
@@ -1040,6 +1053,8 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 MemoryMax=128M
+# Every few seconds while the page is looked at, else every half minute (oy_status.py): a small node's spare time.
+Nice=10
 
 [Install]
 WantedBy=multi-user.target
@@ -1136,17 +1151,20 @@ def stats_key_plan(e: Env, members: list[Node], derive: bool) -> list[Step]:
     return out
 
 
-def admin_plan(envs: list[Env], levels_from: str | None = None, stats_key: bool = False) -> list[Step]:
-    """The admin page on the first environment's node, showing every environment; then oy-node-stats on every member
-    of each environment that has node stats ([admin] node_stats_port), with its read key (`stats_key`: written from
-    the service seed, else checked). Needs the operator's /etc/yo/admin.env on the node (refused without). With
+def admin_plan(envs: list[Env], levels_from: str | None = None, stats_key: bool = False, node_stats: bool = True,
+               secrets_from: Node | None = None) -> list[Step]:
+    """The admin page on the first environment's node, showing every environment; then (`node_stats`) oy-node-stats
+    on every member of each environment that has node stats ([admin] node_stats or node_stats_port), with its read key
+    where it has a socket (`stats_key`: written from the service seed, else checked). Needs the operator's
+    /etc/yo/admin.env on the node (refused without; `secrets_from`: copied there from that node first). With
     `levels_from`: that node's level history kept for the page first (levels_plan)."""
     first = envs[0]
     stats, keys = [], []
-    for e in envs:
-        if e.stats_port:
+    for e in envs if node_stats else []:
+        if e.node_stats:
             members = e.members()
-            keys += stats_key_plan(e, members, stats_key)
+            if e.stats_port:
+                keys += stats_key_plan(e, members, stats_key)
             stats += node_stats_plan(e.n, e, members)
             stats += [st for m in members if m is not e.n for st in node_stats_plan(m, e, members)]
     # The keys after the admin's own secrets are found, before the page (its credential) and oy-node-stats start.
@@ -1154,7 +1172,27 @@ def admin_plan(envs: list[Env], levels_from: str | None = None, stats_key: bool 
     # Its record of incidents (incidents.py) goes into this node's backup: the script that takes it along.
     if first.s.backup:
         files.append(backup_script(first.n))
-    return (levels_plan(envs, levels_from) if levels_from else []) + files[:1] + keys + files[1:] + stats
+    secrets = admin_secrets_plan(secrets_from, first.n) if secrets_from is not None else []
+    return (levels_plan(envs, levels_from) if levels_from else []) + secrets + files[:1] + keys + files[1:] + stats
+
+
+def admin_secrets_plan(source: Node, n: Node) -> list[Step]:
+    """The operator's /etc/yo/admin.env (login, session key, Cloudflare Access) from `source` onto `n` (root 0600),
+    the same on every node: a session signed on one node's page is valid on the next one's. Kept in memory between
+    the two steps, never shown; nothing done where it is the same already, or where `source` is `n`."""
+    if source.id == n.id:
+        return []
+    key = f"admin-env-{source.id}"
+    return [Step("admin", f"admin secrets read on {source.id}", source,
+                 f"[ -s {ADMIN_SECRETS} ] || {{ echo {q('refused: no ' + ADMIN_SECRETS + ' on ' + source.id)} >&2; exit 1; }}\n"
+                 f"cat {ADMIN_SECRETS}\n", capture=key),
+            Step("admin", f"admin secrets from {source.id}", n, f"""v=$(cat)
+[ -n "$v" ] || {{ echo 'refused: empty admin secrets' >&2; exit 1; }}
+if [ -f {ADMIN_SECRETS} ] && [ "$(cat {ADMIN_SECRETS})" = "$v" ]; then echo 'admin secrets unchanged'; exit 0; fi
+install -d -m 0755 {os.path.dirname(ADMIN_SECRETS)}
+printf '%s\\n' "$v" | install -m 0600 -o root -g root /dev/stdin {ADMIN_SECRETS}
+echo 'admin secrets written'
+""", stdin=("value", key))]
 
 
 def admin_files_plan(envs: list[Env]) -> list[Step]:
@@ -1171,10 +1209,13 @@ id -u yo-admin >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /
 # The group the hubs here hand their admin socket to (admin_hub_dropin): the page's user is in it.
 id -nG yo-admin | tr ' ' '\\n' | grep -qx yo-admin || usermod -aG yo-admin yo-admin
 install -d -m 0750 -o root -g yo-admin {ADMIN_ETC}
-if [ ! -d /run/yo-admin-request ] && ! grep -rqs yo-admin-request /etc/tmpfiles.d /usr/lib/tmpfiles.d; then
-  printf 'd /run/yo-admin-request 0750 yo-admin yo-admin -\\n' > /etc/tmpfiles.d/oy-admin.conf
+# 0751: the status writers (the hubs' users) see whether the page is looked at (its marker `viewed`), nothing else.
+if ! grep -qs '^d /run/yo-admin-request 0751 ' /etc/tmpfiles.d/oy-admin.conf \\
+    && ! grep -rqs yo-admin-request /usr/lib/tmpfiles.d; then
+  printf 'd /run/yo-admin-request 0751 yo-admin yo-admin -\\n' > /etc/tmpfiles.d/oy-admin.conf
   systemd-tmpfiles --create /etc/tmpfiles.d/oy-admin.conf
 fi
+chmod 0751 /run/yo-admin-request 2>/dev/null || true
 rm -rf {ADMIN_DIR}.new
 install -d -m 0755 {ADMIN_DIR}.new
 """)]
@@ -1197,9 +1238,19 @@ install -d -m 0755 {ADMIN_DIR}.new
     out.append(Step("admin", f"{ADMIN_CONFIG}: {', '.join(names)}", n, put(ADMIN_CONFIG, "0640", "yo-admin"),
                     stdin=("text", admin_config(envs))))
     out.append(Step("admin", "the hubs' admin tokens (copied on the node)", n, admin_tokens_script(envs)))
+    port = envs[0].port
     out.append(Step("admin", "swap in, start, check", n, f"""rm -rf {ADMIN_DIR}.old
 if [ -d {ADMIN_DIR} ]; then mv {ADMIN_DIR} {ADMIN_DIR}.old; fi
 mv {ADMIN_DIR}.new {ADMIN_DIR}
+# Every node serves its own page now: the port passed on to the page's one node before goes (here the forward, on
+# that node the address it exposed for the others), and the page takes it.
+for u in oy-forward-{port} oy-expose-{port}; do
+  if [ -f /etc/systemd/system/$u.socket ]; then
+    systemctl disable -q --now $u.socket $u.service 2>/dev/null || true
+    rm -rf /etc/systemd/system/$u.socket /etc/systemd/system/$u.service /etc/systemd/system/$u.socket.d /etc/systemd/system/$u.service.d
+    echo "$u removed: this node serves its own page"
+  fi
+done
 # Before environments: one status writer and the page's settings in admin-oy.env (no longer read).
 if [ -f /etc/systemd/system/oy-admin-status.service ]; then
   systemctl disable -q --now oy-admin-status.service || true
@@ -1255,6 +1306,7 @@ EOF
 
 NODE_STATS_SRC = ADMIN_SRC / "oy_node_stats.py"
 NODE_STATS_BIN = "/opt/yo/node-stats/oy_node_stats.py"
+NODE_STATS_ROWS = "/opt/yo/node-stats/rows.py"  # beside it: its figures into the mesh (rows.py)
 NODE_STATS_DIR = "/run/oy-node-stats"  # one directory per environment below it
 # oy-node-stats' read key (stats_key.py) on every member, root 0600 in the service's etc; systemd hands it to
 # oy-node-stats and to the admin page as a credential, so neither the hub nor any other user reads it.
@@ -1293,9 +1345,11 @@ ExecStart=/usr/bin/python3 -I {NODE_STATS_BIN} {NODE_STATS_DIR}/{e.name}
 Environment=OY_BIN={n.bin} OY_HUB_CONFIG={n.etc}/hub.toml OY_DATA={n.data}/murmur
 Environment="OY_NODE_PEERS={peers}" "OY_NODE_UNITS={node_units(n, ingress_unit)}" "OY_PROBE_URL={probe_url(e.s)}"
 Environment=OY_LIVE_SOCKET={live_socket(n)}
-LoadCredential=stats-read:{n.etc}/{STATS_KEY}
+# Its figures into the mesh's synced rows through the hub's admin socket (it runs as the hub's user): every node's page.
+Environment=OY_ADMIN_SOCKET={admin_socket(n)}
+{f'''LoadCredential=stats-read:{n.etc}/{STATS_KEY}
 LoadCredential=stats-read-next:{n.etc}/{STATS_KEY_NEXT}
-RuntimeDirectory=oy-node-stats/{e.name}
+''' if e.stats_port else ''}RuntimeDirectory=oy-node-stats/{e.name}
 RuntimeDirectoryMode=0755
 StateDirectory=oy-node-stats/{e.name}
 Restart=always
@@ -1308,6 +1362,8 @@ PrivateDevices=yes
 # Room for `apt list --upgradable` every half hour (the pending updates' ages; about 80 MB for 2 s).
 MemoryMax=160M
 CPUQuota=20%
+Nice=10
+IOSchedulingClass=idle
 
 [Install]
 WantedBy=multi-user.target
@@ -1336,9 +1392,13 @@ def node_stats_plan(n: Node, e: Env, nodes: list[Node]) -> list[Step]:
     socket the admin fetches from. Read only on the hub's data; restarts nothing but itself (and stops the one
     oy-node-stats of before environments, its probe history kept)."""
     unit = f"oy-node-stats-{e.name}"
-    sock = n is not e.n
+    # The socket only while the environment still has one (node_stats_port): without, every node's page reads the
+    # figures from the mesh, and one left from before goes.
+    sock = n is not e.n and bool(e.stats_port)
     out = [Step("node stats", "oy_node_stats.py", n, f"install -D -m 0644 /dev/stdin {NODE_STATS_BIN}\n",
                 stdin=("file", str(NODE_STATS_SRC))),
+           Step("node stats", "rows.py", n, f"install -D -m 0644 /dev/stdin {NODE_STATS_ROWS}\n",
+                stdin=("file", str(ADMIN_SRC / "rows.py"))),
            Step("node stats", f"unit {unit}.service", n, put(f"/etc/systemd/system/{unit}.service", "0644", "root"),
                 stdin=("text", node_stats_unit(n, e, nodes)))]
     if sock:
@@ -1354,6 +1414,11 @@ def node_stats_plan(n: Node, e: Env, nodes: list[Node]) -> list[Step]:
     mv /var/lib/oy-node-stats/probes.json /var/lib/oy-node-stats/{e.name}/probes.json
   fi
 fi
+{"" if sock else f'''if [ -f /etc/systemd/system/{unit}.socket ]; then
+  systemctl disable -q --now {unit}.socket 2>/dev/null || true
+  rm -f /etc/systemd/system/{unit}.socket
+  echo '{unit}.socket removed: the figures go into the mesh'
+fi'''}
 systemctl daemon-reload
 {f"systemctl enable -q {unit}.socket" if sock else "true"}
 {allow if sock else ""}
