@@ -68,23 +68,28 @@ def answer(monkeypatch, status):
 
 def test_add_refuses_a_number_the_mesh_gave_out(tmp_path, monkeypatch):
     s = load(tmp_path, [("hub-2", None), ("hub-nrt", 6)])
-    answer(monkeypatch, {"numbers": [{"number": 2, "node": "hub-2"}, {"number": 6, "node": "hub-6"}]})
+    answer(monkeypatch, {"numbers": [{"number": 2, "node": "hub-2", "member": "1"}, {"number": 6, "node": "hub-6", "member": "9"}],
+                         "members": [{"id": "hub-2", "member_id": "1"}]})
     with pytest.raises(SystemExit, match="number 6 is hub-6's in the mesh .*number = 7"):
         adder(s, "hub-nrt").number_free()
 
 
 def test_add_takes_a_free_number_and_its_own_again(tmp_path, monkeypatch):
     s = load(tmp_path, [("hub-2", None), ("hub-nrt", 6)])
-    answer(monkeypatch, {"numbers": [{"number": 2, "node": "hub-2", "member": "1"}]})
+    answer(monkeypatch, {"numbers": [{"number": 2, "node": "hub-2", "member": "1"}],
+                         "members": [{"id": "hub-2", "member_id": "1"}]})
     a = adder(s, "hub-nrt")
     a.number_free()
     assert a.logged == ["number 6: free in the mesh"]
     # An add repeated after its join: the member that holds the number is the one of that name now.
-    answer(monkeypatch, {"numbers": [{"number": 6, "node": "hub-nrt", "member": "77"}],
-                         "members": [{"id": "hub-nrt", "member_id": "77"}]})
+    answer(monkeypatch, {"numbers": [{"number": 2, "node": "hub-2", "member": "1"},
+                                     {"number": 6, "node": "hub-nrt", "member": "77"}],
+                         "members": [{"id": "hub-2", "member_id": "1"}, {"id": "hub-nrt", "member_id": "77"}]})
     adder(s, "hub-nrt").number_free()
     # The name again, but as a new member (the old one removed): the number stays the old member's.
-    answer(monkeypatch, {"numbers": [{"number": 6, "node": "hub-nrt", "member": "77"}], "members": []})
+    answer(monkeypatch, {"numbers": [{"number": 2, "node": "hub-2", "member": "1"},
+                                     {"number": 6, "node": "hub-nrt", "member": "77"}],
+                         "members": [{"id": "hub-2", "member_id": "1"}]})
     with pytest.raises(SystemExit, match="number 6 is hub-nrt's in the mesh"):
         adder(s, "hub-nrt").number_free()
 
@@ -127,3 +132,16 @@ def test_a_named_node_waits_for_every_member_on_0_7_6(tmp_path, monkeypatch):
                          "members": [{"id": "hub-2", "member_id": "1"}, {"id": "hub-4", "member_id": "2"}]})
     with pytest.raises(SystemExit, match="hub-4 claimed no number .* update every member first"):
         adder(s, "hub-nrt").number_free()
+
+
+def test_a_copied_hub_toml_gets_the_new_node_s_own_number(tmp_path):
+    from oy_deploy import steps
+    s = load(tmp_path, [("hub-2", None), ("hub-nrt", 6)])
+    plan = steps.node_files_from(s, s.node("hub-2"), s.node("hub-nrt"), s.nodes, "oy")
+    write = next(st for st in plan if st.title == "hub.toml")
+    script = write.script if hasattr(write, "script") else write.cmd
+    assert "sed -e '/^node_number[[:space:]]*=/d' -e '1i node_number = 6'" in script
+    plan = steps.node_files_from(s, s.node("hub-nrt"), s.node("hub-2"), s.nodes, "oy")
+    write = next(st for st in plan if st.title == "hub.toml")
+    script = write.script if hasattr(write, "script") else write.cmd
+    assert "1i node_number" not in script and "/^node_number[[:space:]]*=/d" in script

@@ -1678,13 +1678,21 @@ def murmur_header(s: Settings, n: Node, peers: list[Node]) -> str:
     return text[:found.start() if found else len(text)].rstrip("\n") + "\n"
 
 
+def own_number(n: Node) -> str:
+    """The sed expression that gives a hub.toml copied from another node this node's `node_number` (first line: a
+    top-level key before any table), or nothing for a hub-N node."""
+    return "" if n.number is None or HUB_N.fullmatch(n.id) else f" -e '1i node_number = {int(n.number)}'"
+
+
 def node_files_from(s: Settings, src: Node, n: Node, peers: list[Node], binary: str) -> list[Step]:
     """The hub's files: the pinned binary; hub.toml as the source node has it (every node serves the same); murmur.toml
     ([node] its own, [cluster] the mesh's, the source's tables); the systemd unit."""
     return [
         binary_checked(n, binary, s.binary_sha256),
         Step("node", f"read hub.toml ({src.id})", src, read_file(f"{src.etc}/hub.toml"), capture="hub.toml"),
-        Step("node", "hub.toml", n, f"base64 -d | {put(n.etc + '/hub.toml')}", stdin=("value", "hub.toml")),
+        # The source's, but the number this node's own (node_number: none for hub-N, the config's for another name).
+        Step("node", "hub.toml", n, f"base64 -d | sed -e '/^node_number[[:space:]]*=/d'{own_number(n)} | "
+             f"{put(n.etc + '/hub.toml')}", stdin=("value", "hub.toml")),
         tables_of(src),
         Step("node", "murmur.toml", n, put(f"{n.etc}/murmur.toml"),
              stdin=("lines", [("text", murmur_header(s, n, peers)), ("value", "tables")])),

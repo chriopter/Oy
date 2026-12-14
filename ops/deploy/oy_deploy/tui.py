@@ -189,5 +189,7 @@ class AddApp(Board):
         self.secrets["operator-key"] = operator
         if n not in self.nodes:
             self.nodes.append(n)
+        from . import addnode
+        addnode.free_number(self.s, src, n, lambda line: None)  # refuses as `add NAME` does
         self.plan = steps.add_plan(self.s, src, n, self.binary)
         self.start()
