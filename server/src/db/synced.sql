@@ -160,6 +160,17 @@ CREATE TABLE IF NOT EXISTS ops_report (
     last_ok INTEGER,
     PRIMARY KEY (name, node)
 ) WITHOUT ROWID;
+-- The admin page's own rows (db/admin_rows.rs), the same on every node: each node's figures (kind `node`, key
+-- NODE/PART, written by that node), the incidents, the marks on them and on feedback, the hourly levels, the app
+-- versions over time and the collector's slow figures. Counts, node names, units and reasons only.
+CREATE TABLE IF NOT EXISTS ops_row (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    weight INTEGER NOT NULL DEFAULT 0,
+    body TEXT NOT NULL,
+    PRIMARY KEY (kind, key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS node_app (
     node TEXT PRIMARY KEY,
     names TEXT NOT NULL,
@@ -452,6 +463,17 @@ CREATE TABLE IF NOT EXISTS service_claim (
     PRIMARY KEY (service, id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS service_claim_until ON service_claim(until);
+-- A web call the node it came to could not hand to an instance of its own (none runs there): handed to the mesh, taken
+-- by a node whose instance runs (its claim, as any web call's: one takes it), its answer written back; gone once the
+-- node it came to has answered (seconds). The request as the instance gets it (method, path, query, headers, body).
+CREATE TABLE IF NOT EXISTS service_hook (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    request TEXT NOT NULL,
+    until INTEGER NOT NULL,
+    answer TEXT
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS service_state (
     service TEXT NOT NULL,
     key TEXT NOT NULL,

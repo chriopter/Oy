@@ -66,6 +66,11 @@ pub const TIMERS_MAX: i64 = 100_000;
 pub const DONE_ROWS_MAX: usize = 64;
 pub const HOOK_BODY_MAX: usize = 64 << 10;
 const HOOK_WAIT: Duration = Duration::from_secs(20);
+/// A web call handed to the mesh (no instance here): its body at most this, how often its answer (and, at every node,
+/// a call to take) is looked for, and after how long one nobody claimed is given up (`503`, try again).
+const HANDED_BODY_MAX: usize = 64 * 1024;
+const HANDED_POLL: Duration = Duration::from_millis(200);
+const HANDED_UNTAKEN: Duration = Duration::from_secs(3);
 const HOOKS_OPEN_MAX: usize = 64;
 const WAIT_MAX_S: u64 = 60;
 /// Restart backoff: from 1 s, doubling, to 5 min; reset after 10 min up.
@@ -169,6 +174,8 @@ pub struct ServicesConfig {
     /// The services' API host (`service_api_host`, e.g. `api.example.org`): its `/NAME/REST` is
     /// `/v1/svc/NAME/hook/REST`, and nothing else is served there.
     pub api_host: Option<String>,
+    /// Where `/` on the API host leads (`service_api_home`, an `https://` address); without it `404`.
+    pub api_home: Option<String>,
 }
 
 /// `services.toml` in the pins directory, oy-deploy's (root's): the checkout's services, each its folder, all started
@@ -719,6 +726,56 @@ impl Tables {
             c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM service_instance WHERE service=?1 AND node=?2 AND seen_at>=?3)",
                 params![service, node, now.saturating_sub(ALIVE_MS) as i64],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// The web calls handed to the mesh that wait for a node to take them (not this node's own, not over).
+    fn handed(&self, now: u64) -> rusqlite::Result<Vec<(String, String, String)>> {
+        self.read(|c| {
+            if !c
+                .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'service_hook')", [], |r| r.get(0))?
+            {
+                return Ok(Vec::new());
+            }
+            let mut stmt = c.prepare_cached(
+                "SELECT h.id, h.service, h.request FROM service_hook h WHERE h.answer IS NULL AND h.until > ?1
+                 AND h.origin != ?2 AND NOT EXISTS (SELECT 1 FROM service_claim c WHERE c.service = h.service
+                 AND c.id = h.id)",
+            )?;
+            let rows = stmt.query_map(params![now as i64, self.node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect()
+        })
+    }
+
+    /// The answer to a handed web call, once a node wrote it.
+    fn handed_answer(&self, id: &str) -> rusqlite::Result<Option<String>> {
+        self.read(|c| {
+            c.query_row("SELECT answer FROM service_hook WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
+                .optional()
+                .map(Option::flatten)
+        })
+    }
+
+    /// Whether a node claimed a web call.
+    fn claimed(&self, service: &str, id: &str) -> rusqlite::Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM service_claim WHERE service = ?1 AND id = ?2)",
+                [service, id],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Whether handed web calls over for a minute are left.
+    fn handed_stale(&self, now: u64) -> rusqlite::Result<bool> {
+        self.read(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'service_hook') AND
+                 EXISTS(SELECT 1 FROM service_hook WHERE until < ?1)",
+                [now as i64 - 60_000],
                 |r| r.get(0),
             )
         })
@@ -1634,7 +1691,7 @@ struct HookCall {
 }
 
 /// What the instance answers a web call.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct HookAnswer {
     pub round: i64,
     #[serde(default = "ok_status")]
@@ -1978,6 +2035,8 @@ pub struct Services {
     /// The services with an address from outside, as their pins and definitions say: read with the pins, never per
     /// web call.
     externals: Mutex<HashSet<String>>,
+    /// The services as a list for the web (the API host's `/services`), from the checkout, read with the pins.
+    list: Mutex<Arc<oy_svc_host::list::List>>,
     hub: Weak<Hub>,
     /// The supervisor's next turn, now (a service asks to sleep, or one asleep is to wake).
     turn: Arc<Notify>,
@@ -2004,6 +2063,7 @@ impl Services {
             hooks_open: Default::default(),
             plan,
             externals: Mutex::default(),
+            list: Mutex::default(),
             hub: Arc::downgrade(hub),
             turn: Arc::default(),
             asleep: Mutex::default(),
@@ -2023,6 +2083,13 @@ impl Services {
         let checkout = self.config.checkout.as_deref();
         let names = pins.iter().filter(|(_, pin)| pin_external(pin, checkout)).map(|(name, _)| name.clone()).collect();
         *self.externals.lock().unwrap_or_else(PoisonError::into_inner) = names;
+        let list = checkout.map(oy_svc_host::list::List::read).unwrap_or_default();
+        *self.list.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(list);
+    }
+
+    /// The services as the API host lists them (`/services`) and their logos.
+    pub fn web_list(&self) -> Arc<oy_svc_host::list::List> {
+        self.list.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub fn tables(&self) -> &Tables {
@@ -2218,6 +2285,8 @@ impl Services {
     /// Runs until the hub stops: starts, restarts and stops the instances as the table and the pins say, and notes
     /// the running ones (`seen_at`).
     pub async fn supervise(self: Arc<Self>, mut closing: tokio::sync::watch::Receiver<bool>) {
+        // The web calls other nodes hand to the mesh: taken here where this node's instance runs.
+        tokio::spawn(self.clone().take_handed(closing.clone()));
         let mut beat = Instant::now() - HEARTBEAT;
         let mut externals_read: Option<Instant> = None;
         let mut swept = Instant::now();
@@ -2809,16 +2878,122 @@ impl Services {
         if !self.external(name) {
             return StatusCode::NOT_FOUND.into_response();
         }
-        let Some(instance) = self.running(name) else {
-            return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
-        };
         if self.hooks_open.fetch_add(1, Relaxed) >= HOOKS_OPEN_MAX {
             self.hooks_open.fetch_sub(1, Relaxed);
             return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
         }
-        let answer = instance.web_call(method, uri, headers, body).await;
+        // Local first: this node's instance; none running here, the mesh's (`hand_over`).
+        let answer = match self.running(name) {
+            Some(instance) => instance.web_call(method, uri, headers, body).await,
+            None => self.hand_over(name, method, uri, headers, body).await,
+        };
         self.hooks_open.fetch_sub(1, Relaxed);
         answer
+    }
+
+    /// A web call for a service that runs on no instance here: into the synced `service_hook`, where a node whose
+    /// instance runs takes it (`take_handed`), and its answer back from there. `503` (try again) when none took it in
+    /// time; it is gone from the table either way.
+    async fn hand_over(&self, name: &str, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
+        let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
+        if body.len() > HANDED_BODY_MAX {
+            return unavailable();
+        }
+        let Some(id) = hook_id() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        let request = hook_request(&id, method, uri, headers, &body);
+        let until = now_ms() + HOOK_WAIT.as_millis() as u64;
+        let put = statement(
+            "INSERT INTO service_hook(id, service, origin, request, until, answer) VALUES(?1, ?2, ?3, ?4, ?5, NULL)",
+            params![id, name, self.tables.node, request.to_string(), until as i64],
+        );
+        let written = match put {
+            Ok(put) => self.tables.batch(vec![put]).await.map(drop),
+            Err(error) => Err(error),
+        };
+        if written.is_err() {
+            return unavailable();
+        }
+        let started = Instant::now();
+        let mut answer = None;
+        while started.elapsed() < HOOK_WAIT {
+            tokio::time::sleep(HANDED_POLL).await;
+            match self.tables.handed_answer(&id) {
+                Ok(Some(text)) => {
+                    answer = serde_json::from_str::<HookAnswer>(&text).ok();
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+            // Nobody took it (no instance runs anywhere): no need to wait out the whole time.
+            if started.elapsed() >= HANDED_UNTAKEN && !self.tables.claimed(name, &id).unwrap_or(true) {
+                break;
+            }
+        }
+        let gone = statement("DELETE FROM service_hook WHERE id = ?1", params![id]);
+        if let Ok(gone) = gone {
+            if let Err(error) = self.tables.batch(vec![gone]).await {
+                eprintln!("oy: service {name}: a handed web call stays until it is swept: {error}");
+            }
+        }
+        match answer {
+            Some(answer) => hook_response(answer),
+            None if self.tables.claimed(name, &id).unwrap_or(false) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+            None => unavailable(),
+        }
+    }
+
+    /// Takes the web calls other nodes handed to the mesh for a service whose instance runs here (one node takes each:
+    /// its claim), and writes their answers back; the rows whose time is over are swept. Until the hub stops.
+    pub async fn take_handed(self: Arc<Self>, mut closing: tokio::sync::watch::Receiver<bool>) {
+        let taken: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let mut swept = Instant::now();
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(HANDED_POLL) => {}
+                _ = closing.changed() => {}
+            }
+            if *closing.borrow() {
+                return;
+            }
+            let now = now_ms();
+            let calls = match self.tables.handed(now) {
+                Ok(calls) => calls,
+                Err(_) => continue,
+            };
+            for (id, service, request) in calls {
+                let Some(instance) = self.running(&service).filter(|_| self.external(&service)) else { continue };
+                if !taken.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone()) {
+                    continue;
+                }
+                let (tables, taken) = (self.tables.clone(), taken.clone());
+                tokio::spawn(async move {
+                    let request = serde_json::from_str::<Value>(&request).unwrap_or(Value::Null);
+                    if let Ok(answer) = instance.answer_call(&id, request).await {
+                        let text = serde_json::to_string(&answer).unwrap_or_default();
+                        let put = statement("UPDATE service_hook SET answer = ?2 WHERE id = ?1", params![id, text]);
+                        if let Ok(put) = put {
+                            if let Err(error) = tables.batch(vec![put]).await {
+                                eprintln!("oy: service {service}: the answer to a handed web call: {error}");
+                            }
+                        }
+                    }
+                    // Kept a while longer than the call: a second look at the same row takes it no more.
+                    tokio::time::sleep(HOOK_WAIT).await;
+                    taken.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                });
+            }
+            // What a node that went away left: out, now and then (by one node: the others find nothing to do).
+            if swept.elapsed() >= Duration::from_secs(60) {
+                swept = Instant::now();
+                if self.tables.handed_stale(now).unwrap_or(false) {
+                    let sweep = statement("DELETE FROM service_hook WHERE until < ?1", params![(now - 60_000) as i64]);
+                    if let Ok(sweep) = sweep {
+                        let _ = self.tables.batch(vec![sweep]).await;
+                    }
+                }
+            }
+        }
     }
 
     /// The admin socket's `service` commands (`oy service …`).
@@ -2994,11 +3169,18 @@ impl Instance {
     }
 
     async fn web_call(&self, method: &Method, uri: &Uri, headers: &HeaderMap, body: Bytes) -> Response {
-        let mut id = [0u8; 16];
-        if getrandom::fill(&mut id).is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        let Some(id) = hook_id() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        let request = hook_request(&id, method, uri, headers, &body);
+        match self.answer_call(&id, request).await {
+            Ok(answer) => hook_response(answer),
+            Err(refused) => refused,
         }
-        let id = crate::blobs::hex(&id);
+    }
+
+    /// A web call (`request`, as the instance gets it) answered by this instance: its claim first (round 1, this
+    /// node's: another node's claim on it refuses it, `503`), then it waits for the instance's answer.
+    async fn answer_call(&self, id: &str, request: Value) -> Result<HookAnswer, Response> {
+        let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
         // Its claim, round 1, this node's: written before the instance sees it, so its done write is fenced too.
         let claim = statement(
             "INSERT OR ABORT INTO service_claim(service, id, node, round, lease, until, done) VALUES(?1, ?2, ?3, 1, 0, ?4, 0)",
@@ -3009,19 +3191,9 @@ impl Instance {
             Err(error) => Err(error),
         };
         if written.is_err() {
-            return (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
+            return Err(unavailable());
         }
-        let path = uri.path().splitn(6, '/').nth(5).unwrap_or("").to_owned();
-        let kept: BTreeMap<String, String> = headers
-            .iter()
-            .filter(|(name, _)| !matches!(name.as_str(), "cookie" | "authorization-proxy" | "cf-connecting-ip"))
-            .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
-            .collect();
-        let text = std::str::from_utf8(&body).ok().map(str::to_owned);
-        let request = json!({
-            "id": id, "round": 1, "method": method.as_str(), "path": path, "query": uri.query(),
-            "headers": kept, "body": text, "body_b64": oyip::b64(&body),
-        });
+        let id = id.to_owned();
         let (tx, rx) = oneshot::channel();
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), tx);
         self.hooks.lock().unwrap_or_else(PoisonError::into_inner).push_back(HookCall { id: id.clone(), request });
@@ -3039,33 +3211,59 @@ impl Instance {
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
         self.hooks.lock().unwrap_or_else(PoisonError::into_inner).retain(|h| h.id != id);
         match answer {
-            Ok(Ok(answer)) => {
-                let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK);
-                let mut response = (status, answer.body.unwrap_or_default()).into_response();
-                let headers = response.headers_mut();
-                if let Some(value) = answer.content_type.and_then(|v| v.parse().ok()) {
-                    headers.insert(axum::http::header::CONTENT_TYPE, value);
-                }
-                if let Some(value) = answer.location.and_then(|v| v.parse().ok()) {
-                    headers.insert(axum::http::header::LOCATION, value);
-                }
-                for (name, value) in &answer.headers {
-                    let name = name.to_ascii_lowercase();
-                    if let (true, Ok(name), Ok(value)) = (
-                        HOOK_HEADERS.contains(&name.as_str()),
-                        axum::http::HeaderName::try_from(name.as_str()),
-                        axum::http::HeaderValue::from_str(value),
-                    ) {
-                        headers.insert(name, value);
-                    }
-                }
-                headers.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
-                response
-            }
-            Ok(Err(_)) => (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response(),
-            Err(_) => StatusCode::GATEWAY_TIMEOUT.into_response(),
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => Err(unavailable()),
+            Err(_) => Err(StatusCode::GATEWAY_TIMEOUT.into_response()),
         }
     }
+}
+
+/// A web call's id: 16 random bytes in hex.
+fn hook_id() -> Option<String> {
+    let mut id = [0u8; 16];
+    getrandom::fill(&mut id).ok()?;
+    Some(crate::blobs::hex(&id))
+}
+
+/// A web call as its instance gets it: the path after `/v1/svc/NAME/hook/`, the query, the headers but the caller's
+/// cookies and address, the body as text (when it is) and in base64.
+fn hook_request(id: &str, method: &Method, uri: &Uri, headers: &HeaderMap, body: &Bytes) -> Value {
+    let path = uri.path().splitn(6, '/').nth(5).unwrap_or("").to_owned();
+    let kept: BTreeMap<String, String> = headers
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "cookie" | "authorization-proxy" | "cf-connecting-ip"))
+        .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
+        .collect();
+    let text = std::str::from_utf8(body).ok().map(str::to_owned);
+    json!({
+        "id": id, "round": 1, "method": method.as_str(), "path": path, "query": uri.query(),
+        "headers": kept, "body": text, "body_b64": oyip::b64(body),
+    })
+}
+
+/// The instance's answer as the caller gets it: its status, type, place to go, the headers it may set, never cached.
+fn hook_response(answer: HookAnswer) -> Response {
+    let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK);
+    let mut response = (status, answer.body.unwrap_or_default()).into_response();
+    let headers = response.headers_mut();
+    if let Some(value) = answer.content_type.and_then(|v| v.parse().ok()) {
+        headers.insert(axum::http::header::CONTENT_TYPE, value);
+    }
+    if let Some(value) = answer.location.and_then(|v| v.parse().ok()) {
+        headers.insert(axum::http::header::LOCATION, value);
+    }
+    for (name, value) in &answer.headers {
+        let name = name.to_ascii_lowercase();
+        if let (true, Ok(name), Ok(value)) = (
+            HOOK_HEADERS.contains(&name.as_str()),
+            axum::http::HeaderName::try_from(name.as_str()),
+            axum::http::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+    headers.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    response
 }
 
 // ---- the socket ----
@@ -3456,6 +3654,11 @@ pub(crate) async fn api_host(
     if !asked.is_some_and(|h| h.eq_ignore_ascii_case(host.trim_end_matches('.'))) {
         return next.run(request).await;
     }
+    // The host's own pages: `/` (where it leads), the list of the services and their logos (as the services' entrance
+    // before Oy ran them answered them).
+    if let Some(answer) = api_page(&hub, request.method(), request.uri().path()) {
+        return answer;
+    }
     match api_path(request.uri()) {
         Some(uri) => {
             *request.uri_mut() = uri;
@@ -3463,6 +3666,39 @@ pub(crate) async fn api_host(
         }
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+/// The API host's own pages, or None for a service's web call: `/` leads to `service_api_home` (`404` without),
+/// `/services` is the list of the services in the checkout (anyone's page may read it), `/services/FOLDER.png` a logo.
+fn api_page(hub: &Hub, method: &Method, path: &str) -> Option<Response> {
+    use axum::http::header;
+    if path != "/" && path != "/services" && !path.starts_with("/services/") {
+        return None;
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return Some(StatusCode::METHOD_NOT_ALLOWED.into_response());
+    }
+    let list = hub.services.get().map(|s| s.web_list()).unwrap_or_default();
+    let cached = (header::CACHE_CONTROL, "public, max-age=3600");
+    Some(match path {
+        "/" => match hub.config.services.api_home.as_deref().and_then(|to| header::HeaderValue::from_str(to).ok()) {
+            Some(to) => (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, to)]).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        "/services" => {
+            let json = if list.json.is_empty() { "[]".to_owned() } else { list.json.clone() };
+            let kind = (header::CONTENT_TYPE, "application/json; charset=utf-8");
+            ([kind, cached, (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], json).into_response()
+        }
+        _ => match path.strip_prefix("/services/").and_then(|f| f.strip_suffix(".png")).and_then(|f| list.logos.get(f))
+        {
+            Some(png) => {
+                let kind = (header::CONTENT_TYPE, "image/png");
+                ([kind, cached, (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], png.clone()).into_response()
+            }
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+    })
 }
 
 /// `/NAME/REST?QUERY` on the API host as the hub's `/v1/svc/NAME/hook/REST?QUERY`; None for anything else.
@@ -3549,6 +3785,23 @@ mod tests {
         assert_eq!(status(ask("api.example.org.", "/")).await, StatusCode::NOT_FOUND);
         assert_eq!(status(ask("hub.example.org", "http://api.example.org/v1/hub-key")).await, StatusCode::NOT_FOUND);
         assert_eq!(status(ask("api.example.org", "http://hub.example.org/")).await, StatusCode::OK);
+        // Its own pages: the list (none here), no logo, and `/` leads nowhere without `service_api_home`.
+        let answer = hub.router().oneshot(ask("api.example.org", "/services")).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(answer.headers()["access-control-allow-origin"], "*");
+        let body = axum::body::to_bytes(answer.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"[]");
+        assert_eq!(status(ask("api.example.org", "/services/ping.png")).await, StatusCode::NOT_FOUND);
+        let post = axum::http::Request::post("/services").header("host", "api.example.org");
+        let post = post.body(axum::body::Body::empty()).unwrap();
+        assert_eq!(status(post).await, StatusCode::METHOD_NOT_ALLOWED);
+        let mut config = crate::config::Config::for_tests();
+        config.services.api_host = Some("api.example.org".into());
+        config.services.api_home = Some("https://example.org/services".into());
+        let home = Hub::new(config, Arc::new(crate::push::Recorder::default())).unwrap();
+        let answer = home.router().oneshot(ask("api.example.org", "/")).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(answer.headers()["location"], "https://example.org/services");
     }
 
     #[test]
