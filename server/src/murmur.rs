@@ -291,13 +291,24 @@ impl Store {
             Ok(join) => join,
             Err(e) => return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(RefusedForGood(e)))),
         };
-        Self::start(cfg, join.as_ref(), options.new_mesh)
+        Self::start_numbered(cfg, join.as_ref(), options.new_mesh, options.number)
     }
 
     pub(crate) fn start(
+        cfg: murmur::Config,
+        join: Option<&murmur::Authorization>,
+        new_mesh: bool,
+    ) -> rusqlite::Result<Self> {
+        Self::start_numbered(cfg, join, new_mesh, None)
+    }
+
+    /// `start`, with the node's number from its hub.toml (`node_number`; none: from its name `hub-N`, or
+    /// `YO_NODE_NUMBER`).
+    pub(crate) fn start_numbered(
         mut cfg: murmur::Config,
         join: Option<&murmur::Authorization>,
         new_mesh: bool,
+        number: Option<u64>,
     ) -> rusqlite::Result<Self> {
         register_stray(&mut cfg).map_err(sql_err)?;
         // Replicated rows include every SQL column. Align existing holders with fresh nodes
@@ -328,7 +339,7 @@ impl Store {
         let name = cfg.node.id.clone();
         let (mesh, operator_keys) = (cfg.cluster.mesh.clone(), cfg.cluster.operator_keys.clone());
         let voters = cfg.cluster.voters;
-        let node_tag = Self::node_tag(&name)?;
+        let node_tag = Self::node_tag(&name, number)?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(sql_err)?;
         let result = std::thread::scope(|s| {
             s.spawn(|| {

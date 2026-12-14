@@ -206,6 +206,9 @@ pub struct MurmurConfig {
     pub join: Option<String>,
     #[serde(default)]
     pub new_mesh: bool,
+    /// This node's number (`HubConfigFile::node_number`): none for a node named `hub-N` (its number is N).
+    #[serde(default)]
+    pub number: Option<u64>,
 }
 
 /// Operator settings read from hub.toml.
@@ -213,6 +216,10 @@ pub struct MurmurConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct HubConfigFile {
     pub listen: Option<String>,
+    /// This node's number, 0 through 1023: the lowest ten bits of every inbox id it gives (db/inbox.rs), unique in the
+    /// mesh and never taken again (`node_number`). A node named `hub-N` has N without it (and only N); a node of
+    /// another name (`hub-fra`) needs it. oy-deploy assigns it when it adds the node.
+    pub node_number: Option<u64>,
     pub limits: OperatorLimits,
     pub attestation: AttestationSection,
     pub mail: Switch,

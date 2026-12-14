@@ -161,6 +161,7 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         config,
         join,
         new_mesh: var("YO_MURMUR_NEW_MESH").as_deref() == Some("1"),
+        number: file_config.as_ref().and_then(|c| c.node_number),
     });
     let credential = |env: &str, name: &str| var(env).map(std::path::PathBuf::from).unwrap_or_else(|| base.join(name));
     let push_enabled = file_config.as_ref().is_none_or(|c| c.push.enabled || !c.apps.is_empty());
@@ -1194,6 +1195,21 @@ async fn main() {
     }
     if let Err(error) = hub.note_apps() {
         eprintln!("oy: noting the apps in the mesh: {error}");
+    }
+    // This node's number (inbox ids): another member's already, it gives no id at all. Tried for a while while the
+    // mesh has no leader; a hub that cannot claim it yet goes on and claims it with its hourly note.
+    for attempt in 1..=12 {
+        match hub.claim_number() {
+            Ok(None) => break,
+            Ok(Some(refused)) => {
+                eprintln!("oy: refused: {refused}");
+                std::process::exit(78);
+            }
+            Err(error) if attempt == 12 => {
+                eprintln!("oy: claiming the node number in the mesh: {error}; again within the hour")
+            }
+            Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
+        }
     }
     let listener = match or_exit(from_systemd()) {
         Some(listener) => {

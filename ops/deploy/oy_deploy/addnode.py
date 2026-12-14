@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import getpass
 import hashlib
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -115,6 +116,7 @@ class Add:
             self.log(f"binary: sha256 ok ({got[:12]}…)")
         if self.dry_run:
             return
+        self.number_free()
         local = s.local_binary or s.binary
         if not Path(local).is_file():
             raise SystemExit(f"oy-deploy: {local}: no oy here to sign the join authorization (local_binary)")
@@ -137,6 +139,27 @@ class Add:
         if n.ingress and s.ingress and s.ingress.mode == "token":
             self.secrets["tunnel-token"] = tunnel_token(s.ingress)
             self.log("tunnel token: read (in memory)")
+
+    def number_free(self) -> None:
+        """The new node's number is none the mesh gave out before (`oy status` `numbers` at the node it joins through,
+        Oy 0.7.6 on): a number is a node's for good."""
+        s, n, src = self.s, self.n, self.src
+        if src.planned:
+            return
+        r = subprocess.run(run.argv(src, steps.mesh_cmd(src, "status", "--json") + "\n"), capture_output=True,
+                           text=True, timeout=60, check=False)
+        try:
+            numbers = json.loads(r.stdout).get("numbers")
+        except (json.JSONDecodeError, AttributeError):
+            numbers = None
+        if numbers is None:
+            self.log(f"number {n.tag}: not checked ({src.id} names no numbers: an Oy before 0.7.6, or no answer)")
+            return
+        held = next((x["node"] for x in numbers if x.get("number") == n.tag), None)
+        if held is not None and held != n.id:
+            raise SystemExit(f"oy-deploy add: number {n.tag} is {held}'s in the mesh (for good): give {n.id} another, "
+                             f"e.g. number = {max([x['number'] for x in numbers] + [m.tag for m in s.nodes]) + 1}")
+        self.log(f"number {n.tag}: free in the mesh")
 
     # --- 2. the server ---
     def provision(self) -> None:

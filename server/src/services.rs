@@ -390,13 +390,13 @@ fn text_ok(text: &str, most: usize) -> bool {
     !text.is_empty() && text.len() <= most && !text.chars().any(char::is_control)
 }
 
-/// The node and the time (ms) an inbox id was given at (`db::inbox`: the time in its upper bits, the node's tag in
-/// its lowest ten): a message's origin (spec 4.5).
-pub fn inbox_origin(id: u64) -> (String, u64) {
+/// The node's number and the time (ms) an inbox id was given at (`db::inbox`: the time in its upper bits, the node's
+/// number in its lowest ten): a message's origin (spec 4.5). `Tables::inbox_origin` names the node.
+pub fn inbox_origin(id: u64) -> (u64, u64) {
     const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
     let tag = id & 1023;
     let tick = (id >> 10) >> 4;
-    (format!("hub-{tag}"), (tick + EPOCH_50US) / 20)
+    (tag, (tick + EPOCH_50US) / 20)
 }
 
 /// The claim id of a timer's occurrence: its id and generation, so a timer set again is a new one.
@@ -568,6 +568,16 @@ impl Tables {
 
     pub fn node(&self) -> &str {
         &self.node
+    }
+
+    /// The node an inbox id was given at, by name, and when: the name its number has in the mesh (`node_number`), or
+    /// `hub-N` for a number no node claimed (a node of a release before, named so).
+    fn inbox_origin(&self, id: u64) -> rusqlite::Result<(String, u64)> {
+        let (number, at) = inbox_origin(id);
+        let named: Option<String> = self.read(|c| {
+            c.query_row("SELECT node FROM node_number WHERE number = ?1", [number as i64], |r| r.get(0)).optional()
+        })?;
+        Ok((named.unwrap_or_else(|| format!("hub-{number}")), at))
     }
 
     fn read<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
@@ -875,7 +885,7 @@ impl Tables {
     /// Where a trigger came in, and when: none for one whose origin is not known (any instance may claim at once).
     fn origin(&self, service: &str, trigger: &Trigger) -> rusqlite::Result<Option<(String, u64)>> {
         if let Some(inbox) = trigger.inbox {
-            return Ok(Some(inbox_origin(inbox)));
+            return self.inbox_origin(inbox).map(Some);
         }
         if let Some(timer) = &trigger.timer {
             return Ok(self.timer_row(service, &timer.id)?.map(|(due, node, _, _)| (node, due)));
@@ -1051,7 +1061,7 @@ impl Tables {
         state: &[StateChange],
         timers: &[TimerChange],
     ) -> Result<(), Refused> {
-        let (origin, at) = inbox_origin(inbox);
+        let (origin, at) = self.inbox_origin(inbox).map_err(|e| Refused::Later(e.to_string()))?;
         if origin != self.node {
             return Err(Refused::Bad("only the node a message came in at answers it first".into()));
         }
@@ -3902,7 +3912,7 @@ mod tests {
         const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
         let ms = 1_800_000_000_123u64;
         let id = ((ms * 20 - EPOCH_50US) << 4 | 3) << 10 | 7;
-        assert_eq!(inbox_origin(id), ("hub-7".to_owned(), ms));
+        assert_eq!(inbox_origin(id), (7, ms));
     }
 
     #[test]
@@ -3917,6 +3927,26 @@ mod tests {
     fn inbox_at(tag: u64, ms: u64) -> u64 {
         const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
         (((ms * 20 - EPOCH_50US) << 4) << 10) | tag
+    }
+
+    /// A message's origin is named as the mesh names its number (`node_number`): a node of a free name (`hub-fra`)
+    /// answers first what came in at it, as a `hub-N` node does; a number no node claimed reads as `hub-N`.
+    #[test]
+    fn a_named_node_is_the_origin_of_its_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::db::Db::test_mesh_named(dir.path(), "hub-fra", Some(8)));
+        db.note_features().unwrap();
+        let here = Tables { store: Arc::new(StoreRef::Db(db.clone())), node: "hub-fra".into() };
+        let store = db.murm.as_ref().unwrap();
+        store.wait(here.seen("bot")).unwrap();
+        let now = now_ms();
+        assert_eq!(here.inbox_origin(inbox_at(8, now)).unwrap(), ("hub-fra".to_owned(), now));
+        assert_eq!(here.inbox_origin(inbox_at(3, now)).unwrap(), ("hub-3".to_owned(), now));
+        let first = Trigger { inbox: Some(inbox_at(8, now)), timer: None, local: true };
+        assert_eq!(
+            store.wait(here.claim("bot", &"cd".repeat(16), &first, now)),
+            Ok(Claimed::Local { by: now + LOCAL_MS })
+        );
     }
 
     /// Local first (spec 4.5): a message that came in at this node may be answered at once, its claim written with its

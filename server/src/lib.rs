@@ -1002,6 +1002,11 @@ impl Hub {
         self.db.note_apps(&apps.names(), apps.digest())
     }
 
+    /// Claims this node's number in the mesh (`Db::claim_number`): `Some(why)` when another member holds it.
+    pub fn claim_number(&self) -> rusqlite::Result<Option<String>> {
+        self.db.claim_number()
+    }
+
     /// How `reload_apps` reads the configuration again.
     pub fn set_reloader(&self, reload: impl Fn() -> Result<Vec<config::AppConfig>, String> + Send + Sync + 'static) {
         let _ = self.reloader.set(Box::new(reload));
