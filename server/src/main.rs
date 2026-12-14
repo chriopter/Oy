@@ -1196,17 +1196,19 @@ async fn main() {
     if let Err(error) = hub.note_apps() {
         eprintln!("oy: noting the apps in the mesh: {error}");
     }
-    // This node's number (inbox ids): another member's already, it gives no id at all. Tried for a while while the
-    // mesh has no leader; a hub that cannot claim it yet goes on and claims it with its hourly note.
-    for attempt in 1..=12 {
+    // This node's number (inbox ids), confirmed as this member's before it serves: another member's already, it gives
+    // no id at all (78: for good). Tried for two minutes while the mesh has no leader, then a failure systemd starts
+    // again: a hub never serves on a number the mesh has not confirmed.
+    for attempt in 1..=24 {
         match hub.claim_number() {
             Ok(None) => break,
             Ok(Some(refused)) => {
                 eprintln!("oy: refused: {refused}");
                 std::process::exit(78);
             }
-            Err(error) if attempt == 12 => {
-                eprintln!("oy: claiming the node number in the mesh: {error}; again within the hour")
+            Err(error) if attempt == 24 => {
+                eprintln!("oy: the node number not confirmed by the mesh in two minutes ({error}): stopping");
+                std::process::exit(1);
             }
             Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,
         }

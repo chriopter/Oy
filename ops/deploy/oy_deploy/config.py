@@ -390,7 +390,7 @@ class Node:
         """Its number: `number`, or N of a name hub-N."""
         if self.number is not None:
             return self.number
-        m = re.fullmatch(r"hub-(0|[1-9][0-9]*)", self.id)
+        m = HUB_N.fullmatch(self.id)
         return int(m.group(1)) if m else None
 
     @property
@@ -588,7 +588,8 @@ class Settings:
 
 # A node's name: lowercase letters, digits and -, a letter first, at most 32 (a host name's label: its relay host is
 # <id>.<domain>). hub-N has its number N; any other name carries its number (Node.number).
-ID = re.compile(r"^[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?$")
+ID = re.compile(r"[a-z](?:[a-z0-9-]{0,30}[a-z0-9])?")
+HUB_N = re.compile(r"hub-(0|[1-9][0-9]*)")
 PIN = re.compile(r"^[0-9a-f]{64}$")
 MESH = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
 VALID = re.compile(r"^[1-9][0-9]*[smhd]$")
@@ -726,7 +727,7 @@ def parse(raw: dict) -> Settings:
 
 def fill(s: Settings, n: Node, index: int) -> Node:
     """Check a node and set its derived defaults; `index` is its place in the mesh."""
-    if not ID.match(n.id):
+    if not ID.fullmatch(n.id):
         raise SystemExit(f"oy-deploy: node id {n.id!r}: lowercase letters, digits and -, a letter first, at most 32")
     if n.tag is None or n.tag >= 1024:
         raise SystemExit(f"oy-deploy: node {n.id}: hub-0 to hub-1023, or another name with its number in the config")
@@ -842,12 +843,27 @@ def service_keys(n: Node, svc: "Services | None" = None) -> dict[str, str]:
             **({"service_api_home": svc.api_home} if svc and svc.api_home else {})}
 
 
+def next_number(taken: list) -> int:
+    """A number for a new node: above every one known (none given again), else the lowest one free."""
+    top = max(taken, default=0) + 1
+    if top < 1024:
+        return top
+    free = sorted(set(range(1024)) - set(taken))
+    if not free:
+        raise SystemExit("oy-deploy: every node number 0 to 1023 is taken")
+    return free[0]
+
+
 def check_numbers(nodes: list) -> None:
     """Each node's number (`Node.number`): 0 through 1023, N for a node named hub-N, one for every other name, and no
     two nodes with the same."""
     seen: dict[int, str] = {}
+    ids = [n.id for n in nodes]
+    twice = sorted({i for i in ids if ids.count(i) > 1})
+    if twice:
+        raise SystemExit(f"oy-deploy: node {twice[0]}: in the config twice")
     for n in nodes:
-        named = re.fullmatch(r"hub-(0|[1-9][0-9]*)", n.id)
+        named = HUB_N.fullmatch(n.id)
         if n.number is not None and (not isinstance(n.number, int) or isinstance(n.number, bool)
                                      or not 0 <= n.number < 1024):
             raise SystemExit(f"oy-deploy: node {n.id}: number {n.number!r}: 0 through 1023")
@@ -856,7 +872,7 @@ def check_numbers(nodes: list) -> None:
         if n.tag is None:
             taken = [m.tag for m in nodes if m.tag is not None]
             raise SystemExit(f"oy-deploy: node {n.id}: a name other than hub-N needs its number (0 through 1023, never "
-                             f"one a node of the mesh had): e.g. number = {max(taken, default=0) + 1}")
+                             f"one a node of the mesh had): e.g. number = {next_number(taken)}")
         if n.tag in seen:
             raise SystemExit(f"oy-deploy: nodes {seen[n.tag]} and {n.id}: both number {n.tag}")
         seen[n.tag] = n.id
@@ -866,7 +882,7 @@ def hub_toml(s: Settings, n: Node) -> str:
     """hub.toml: Oy only (listen, limits, modules), each app's [apps.NAME] as its section says, and the services
     paths when [services] is set."""
     out = ["# Written by oy-deploy; beside murmur.toml.", f"listen = {toml_value(n.listen)}"]
-    if n.number is not None and not re.fullmatch(r"hub-(0|[1-9][0-9]*)", n.id):
+    if n.number is not None and not HUB_N.fullmatch(n.id):
         out.append(f"node_number = {int(n.number)}")  # its inbox ids' number (a hub-N node has N from its name)
     if s.services:
         out += [f"{k} = {toml_value(v)}" for k, v in service_keys(n, s.services).items()]

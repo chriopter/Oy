@@ -735,8 +735,10 @@ impl Admin {
             "apps": apps_status(hub),
             // This node's number (the lowest ten bits of its inbox ids) and every number the mesh gave out, for good.
             "number": store.node_tag,
-            "numbers": hub.db.node_numbers().unwrap_or_default().into_iter()
-                .map(|(number, node)| json!({"number": number, "node": node})).collect::<Vec<_>>()
+            // None when it cannot be read: `oy-deploy add` then refuses a node of a free name.
+            "numbers": hub.db.node_numbers().ok().map(|rows| rows.into_iter()
+                .map(|(number, node, member)| json!({"number": number, "node": node, "member": member}))
+                .collect::<Vec<_>>())
         }))
     }
 }

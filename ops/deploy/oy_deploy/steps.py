@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .config import (
     BACKUP_SCRIPT,
+    HUB_N,
     DATA,
     ENV_FILE,
     KEYS,
@@ -779,6 +780,11 @@ def backup_status_script(n: Node) -> str:
     return f"cat {q(n.data + '/backup/last.json')} 2>/dev/null || echo '{{}}'\n"
 
 
+def number_env(n: Node) -> str:
+    """` YO_NODE_NUMBER=N` for a node of a free name (its number, as its hub.toml says), else nothing."""
+    return "" if n.number is None or HUB_N.fullmatch(n.id) else f" YO_NODE_NUMBER={int(n.number)}"
+
+
 def restore_plan(s: Settings, n: Node, backup: Path, snapshot_tar: str, binary: str) -> list[Step]:
     """A NEW first node from a backup (decrypted by the operator: `backup/etc`, `backup/snapshot`): base, its own files
     (a new id, no seeds), the keys and credentials of the backup, then `oy backup export` and `oy migrate` into an empty
@@ -807,7 +813,7 @@ install -d -m 0700 -o yo -g yo {q(work)}
 tar -x -C {q(work)}
 chown -R yo:yo {q(work)}
 {as_yo} {q(n.bin)} backup export {q(work + '/snapshot')} {q(work + '/export')}
-{as_yo} env MURMUR_CONFIG={q(n.etc + '/murmur.toml')} {q(n.bin)} migrate --from {q(work + '/export/yo-hub.sqlite')}
+{as_yo} env MURMUR_CONFIG={q(n.etc + '/murmur.toml')}{number_env(n)} {q(n.bin)} migrate --from {q(work + '/export/yo-hub.sqlite')}
 rm -rf {q(work)}
 """, stdin=("file", snapshot_tar)))
     plan += [Step("restore", "start", n, f"systemctl start {n.service}\n"), Step("online", "bring online", n, wait="online")]

@@ -869,6 +869,15 @@ impl Hub {
                     if let Ok(Err(error)) = self.blocking(|hub| hub.db.note_features()).await {
                         eprintln!("oy: node features: {error}");
                     }
+                    // Its number, again: held by another member meanwhile (an operator's mistake), it gives no more ids.
+                    match self.blocking(|hub| hub.db.claim_number()).await {
+                        Ok(Ok(Some(refused))) => {
+                            eprintln!("oy: refused: {refused}");
+                            std::process::exit(78);
+                        }
+                        Ok(Err(error)) => eprintln!("oy: claiming the node number in the mesh: {error}"),
+                        _ => {}
+                    }
                 }
                 // Devices dormant long enough beside one in use go (db/dormant.rs; the leader decides).
                 match self.db.remove_dormant(now_ms()).await {

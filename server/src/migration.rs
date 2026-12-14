@@ -33,7 +33,12 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new().prefix(".yo-import-").tempdir_in(parent)?;
     cfg.node.data_dir = stage.path().into();
-    let store = Store::start(cfg, None, true)?;
+    // A node of a free name: its number from the hub.toml beside its murmur.toml (else YO_NODE_NUMBER, Store::node_tag).
+    let number = match fs::read_to_string(node_config.with_file_name("hub.toml")) {
+        Ok(text) => text.parse::<toml::Table>()?.get("node_number").and_then(|v| v.as_integer()).map(|n| n as u64),
+        Err(_) => None,
+    };
+    let store = Store::start_numbered(cfg, None, true, number)?;
     crate::db::initialize(&store)?;
     for table in crate::backup::SYNCED {
         copy(&source, &store, table, true)?;
