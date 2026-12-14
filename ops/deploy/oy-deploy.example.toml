@@ -62,7 +62,7 @@ ssh = "admin@192.0.2.20"         # not root: steps run with sudo -n
 
 # Hourly encrypted backups of every node (OPERATING.md, Backups). The private age key never leaves this machine.
 # [backup]
-# remote = "local"                                  # kept on each node, pulled here (`backup pull`); or an rclone remote
+# remote = "local"                                  # kept on each node, pulled here (`backup pull`); an rclone remote; or "none" (off site only)
 # recipients = "~/.config/oy-deploy/backup.age.pub" # age public key(s), sent to the nodes
 # identity = "~/.config/oy-deploy/backup-key.txt"   # the age private key: pull checks, fetch decrypts, here only
 # local_dir = "~/oy-backups"                        # the pulled copies, one directory per node id

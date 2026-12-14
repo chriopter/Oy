@@ -90,7 +90,7 @@ class Add:
         out = [f"{n.id} ({n.zone}) as a {n.role}, through {self.src.id}, on {where}",
                f"oy: {self.binary}" + (f" (sha256 {s.binary_sha256[:12]}…)" if s.binary_sha256 else " (no pinned checksum)"),
                "tailnet: " + ("yes" + (f", tags {s.tailscale_tags}" if s.tailscale_tags else "") if s.tailscale else "no (public mesh addresses)"),
-               f"backups: {'to ' + s.backup.remote if s.backup else 'none'}"]
+               f"backups: {('off site only, ' + s.backup.offsite) if s.backup and s.backup.none else ('to ' + s.backup.remote) if s.backup else 'none'}"]
         if s.services:
             names = ", ".join(s.services.services) or "none"
             out.append(f"services: {names} ({s.services.head[:7]})")
