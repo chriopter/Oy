@@ -297,6 +297,53 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
 
 @pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
                     reason="needs oy and oy-client built (cargo build)")
+def test_a_web_call_where_no_instance_runs_is_answered_by_another_node(tmp_path):
+    """A web call at a node whose instance does not run (its program gone, a runner down): handed to the mesh, taken
+    by a node whose instance runs, answered once, through the node it came to; nothing of it left in the mesh."""
+    m = Mesh(tmp_path)
+    try:
+        m.start_bot()
+        deadline = time.monotonic() + 120
+        while len([x for x in json.loads(m.oy(1, "service", "list"))["services"][0]["instances"] if x["device"]]) < 3:
+            assert time.monotonic() < deadline
+            time.sleep(1)
+        m.client("--node", 2, "alice", "register")
+        m.client("--node", 2, "alice", "send", "bot", "hookme")
+        m.wait_for("alice", "hook ready", 30)
+        # hub-3's pin now names a program that is not there: its instance stops and does not start again.
+        pins = m.local.dir(m.node(3)) / "services.toml"
+        pins.write_text(pins.read_text().replace('program = "{dir}/oy-client"', 'program = "{dir}/gone"'))
+
+        def here_runs() -> bool:
+            listed = json.loads(m.oy(3, "service", "list"))["services"][0]
+            return bool(((listed.get("here") or {}).get("status") or {}).get("running"))
+        deadline = time.monotonic() + 90
+        while here_runs():
+            assert time.monotonic() < deadline, "hub-3's instance still runs"
+            time.sleep(1)
+        time.sleep(3)
+        deadline = time.monotonic() + 60
+        while True:
+            request = urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok", data=b"handed", method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=30) as answer:
+                    assert answer.status == 200 and json.loads(answer.read())["ok"] is True
+                    assert answer.headers["cache-control"] == "no-store"
+                    break
+            except urllib.error.HTTPError as refused:
+                assert refused.code == 503 and time.monotonic() < deadline, refused
+                time.sleep(1)
+        got = m.wait_for("alice", "hook: handed", 30)
+        assert "(hub-3)" not in got[0], got
+        time.sleep(4)
+        assert len([t for t in m.texts("alice") if t.startswith("hook: handed")]) == 1, m.seen
+        assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)], "gone once answered"
+    finally:
+        m.finish()
+
+
+@pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
+                    reason="needs oy and oy-client built (cargo build)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
 def test_every_service_runs_again_after_the_runner_started_anew(tmp_path):
     """The runner stopped and started again (a crash, an OOM, by hand, a new unit): its status files of before still

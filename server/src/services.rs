@@ -734,9 +734,9 @@ impl Tables {
     /// The web calls handed to the mesh that wait for a node to take them (not this node's own, not over).
     fn handed(&self, now: u64) -> rusqlite::Result<Vec<(String, String, String)>> {
         self.read(|c| {
-            if !c
-                .query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'service_hook')", [], |r| r.get(0))?
-            {
+            if !c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE name = 'service_hook')", [], |r| {
+                r.get(0)
+            })? {
                 return Ok(Vec::new());
             }
             let mut stmt = c.prepare_cached(
@@ -772,12 +772,16 @@ impl Tables {
     /// Whether handed web calls over for a minute are left.
     fn handed_stale(&self, now: u64) -> rusqlite::Result<bool> {
         self.read(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'service_hook') AND
-                 EXISTS(SELECT 1 FROM service_hook WHERE until < ?1)",
-                [now as i64 - 60_000],
-                |r| r.get(0),
-            )
+            let here: bool =
+                c.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_list WHERE name = 'service_hook')", [], |r| {
+                    r.get(0)
+                })?;
+            if !here {
+                return Ok(false);
+            }
+            c.query_row("SELECT EXISTS(SELECT 1 FROM service_hook WHERE until < ?1)", [now as i64 - 60_000], |r| {
+                r.get(0)
+            })
         })
     }
 
