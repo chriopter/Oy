@@ -2918,7 +2918,7 @@ impl Services {
             return unavailable();
         }
         let started = Instant::now();
-        let mut answer = None;
+        let (mut answer, mut withdrawn) = (None, false);
         while started.elapsed() < HOOK_WAIT {
             tokio::time::sleep(HANDED_POLL).await;
             match self.tables.handed_answer(&id) {
@@ -2929,9 +2929,31 @@ impl Services {
                 Ok(None) => {}
                 Err(_) => break,
             }
-            // Nobody took it (no instance runs anywhere): no need to wait out the whole time.
+            // Nobody took it yet (no instance runs anywhere): this node claims it itself, as done, so that no node
+            // takes it any more (a claim is one per call); whoever holds the claim then decides. Another node's: its
+            // answer is waited for. This node's: none runs it, the caller may try again (`503`).
             if started.elapsed() >= HANDED_UNTAKEN && !self.tables.claimed(name, &id).unwrap_or(true) {
-                break;
+                let mine = statement(
+                    "INSERT OR IGNORE INTO service_claim(service, id, node, round, lease, until, done)
+                     VALUES(?1, ?2, ?3, 1, 0, ?4, 1)",
+                    params![name, id, self.tables.node, (now_ms() + LEASE_MS) as i64],
+                );
+                let written = match mine {
+                    Ok(mine) => self.tables.batch(vec![mine]).await.map(drop),
+                    Err(error) => Err(error),
+                };
+                let holder = match written {
+                    Ok(()) => self.tables.fresh().await.and_then(|()| self.tables.claim_row(name, &id)),
+                    Err(error) => Err(error),
+                };
+                match holder {
+                    Ok(Some(claim)) if claim.node == self.tables.node => {
+                        withdrawn = true;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
             }
         }
         let gone = statement("DELETE FROM service_hook WHERE id = ?1", params![id]);
@@ -2942,8 +2964,10 @@ impl Services {
         }
         match answer {
             Some(answer) => hook_response(answer),
-            None if self.tables.claimed(name, &id).unwrap_or(false) => StatusCode::GATEWAY_TIMEOUT.into_response(),
-            None => unavailable(),
+            // Nobody ran it, nor will: try again.
+            None if withdrawn => unavailable(),
+            // Another node took it and did not answer in time, or it cannot be told: perhaps done.
+            None => StatusCode::GATEWAY_TIMEOUT.into_response(),
         }
     }
 
@@ -2973,7 +2997,7 @@ impl Services {
                 let (tables, taken) = (self.tables.clone(), taken.clone());
                 tokio::spawn(async move {
                     let request = serde_json::from_str::<Value>(&request).unwrap_or(Value::Null);
-                    if let Ok(answer) = instance.answer_call(&id, request).await {
+                    if let Ok(answer) = instance.answer_handed(&id, request).await {
                         let text = serde_json::to_string(&answer).unwrap_or_default();
                         let put = statement("UPDATE service_hook SET answer = ?2 WHERE id = ?1", params![id, text]);
                         if let Ok(put) = put {
@@ -3197,6 +3221,35 @@ impl Instance {
         if written.is_err() {
             return Err(unavailable());
         }
+        self.wait_answer(id, request).await
+    }
+
+    /// A web call another node handed to the mesh: claimed only while its row is there, unanswered (the node it came
+    /// to may have withdrawn it, its own claim, or answered the caller already), and only if the claim is this node's.
+    async fn answer_handed(&self, id: &str, request: Value) -> Result<HookAnswer, Response> {
+        let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
+        let claim = statement(
+            "INSERT OR ABORT INTO service_claim(service, id, node, round, lease, until, done)
+             SELECT ?1, ?2, ?3, 1, 0, ?4, 0 WHERE EXISTS (SELECT 1 FROM service_hook WHERE id = ?2 AND answer IS NULL)",
+            params![self.name, id, self.tables.node, (now_ms() + LEASE_MS) as i64],
+        );
+        let written = match claim {
+            Ok(claim) => self.tables.batch(vec![claim]).await.map(drop),
+            Err(error) => Err(error),
+        };
+        let mine = match written {
+            Ok(()) => self.tables.fresh().await.and_then(|()| self.tables.claim_row(&self.name, id)),
+            Err(error) => Err(error),
+        };
+        match mine {
+            Ok(Some(claim)) if claim.node == self.tables.node && !claim.done => self.wait_answer(id, request).await,
+            _ => Err(unavailable()),
+        }
+    }
+
+    /// The call to this instance, its answer awaited (HOOK_WAIT).
+    async fn wait_answer(&self, id: &str, request: Value) -> Result<HookAnswer, Response> {
+        let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
         let id = id.to_owned();
         let (tx, rx) = oneshot::channel();
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).insert(id.clone(), tx);

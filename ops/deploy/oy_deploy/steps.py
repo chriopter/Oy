@@ -1374,16 +1374,18 @@ WantedBy=multi-user.target
 
 
 def node_stats_socket(n: Node, e: Env) -> str:
-    """GET /node.json, /stray.json and /live on this node's mesh address, for the admin's server only (refused before a
-    byte is read), each with the read key."""
+    """GET /node.json, /stray.json and /live on this node's mesh address, for the members' pages only (refused before
+    a byte is read; while the pages change over to the mesh's rows, any member's page may still pull), each with the
+    read key."""
+    allow = " ".join(dict.fromkeys(mesh_host(m) for m in e.members() if m is not n)) or mesh_host(e.n)
     return f"""[Unit]
-Description=Oy node stats of {e.name} on {mesh_host(n)}:{e.stats_port} for the admin on {e.n.id} (oy-deploy admin)
+Description=Oy node stats of {e.name} on {mesh_host(n)}:{e.stats_port} for the members' admin pages (oy-deploy admin)
 
 [Socket]
 ListenStream={mesh_host(n)}:{e.stats_port}
 FreeBind=yes
 IPAddressDeny=any
-IPAddressAllow={mesh_host(e.n)}
+IPAddressAllow={allow}
 
 [Install]
 WantedBy=sockets.target
@@ -1407,8 +1409,9 @@ def node_stats_plan(n: Node, e: Env, nodes: list[Node]) -> list[Step]:
     if sock:
         out.append(Step("node stats", f"socket {mesh_host(n)}:{e.stats_port} for {e.n.id}", n,
                         put(f"/etc/systemd/system/{unit}.socket", "0644", "root"), stdin=("text", node_stats_socket(n, e))))
-    allow = (f"if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then ufw allow proto tcp from "
-             f"{q(mesh_host(e.n))} to any port {e.stats_port} >/dev/null; fi")
+    allow = "\n".join(f"if command -v ufw >/dev/null && ufw status | grep -q 'Status: active'; then ufw allow proto tcp "
+                      f"from {q(mesh_host(m))} to any port {e.stats_port} >/dev/null; fi"
+                      for m in nodes if m is not n and m.mesh)
     out.append(Step("node stats", "start, check", n, f"""if [ -f /etc/systemd/system/oy-node-stats.service ]; then
   systemctl disable -q --now oy-node-stats.service oy-node-stats.socket 2>/dev/null || true
   rm -f /etc/systemd/system/oy-node-stats.service /etc/systemd/system/oy-node-stats.socket

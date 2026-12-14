@@ -338,6 +338,25 @@ def test_a_web_call_where_no_instance_runs_is_answered_by_another_node(tmp_path)
         time.sleep(4)
         assert len([t for t in m.texts("alice") if t.startswith("hook: handed")]) == 1, m.seen
         assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)], "gone once answered"
+
+        # It runs nowhere now: the node it came to withdraws it (its own claim, so none takes it later) and says
+        # try again; nothing left of it.
+        for i in (1, 2):
+            pins = m.local.dir(m.node(i)) / "services.toml"
+            pins.write_text(pins.read_text().replace('program = "{dir}/oy-client"', 'program = "{dir}/gone"'))
+        deadline = time.monotonic() + 90
+        while any(((json.loads(m.oy(i, "service", "list"))["services"][0].get("here") or {}).get("status") or {})
+                  .get("running") for i in (1, 2)):
+            assert time.monotonic() < deadline, "an instance still runs"
+            time.sleep(1)
+        started = time.monotonic()
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok", data=b"none",
+                                                          method="POST"), timeout=30)
+        assert refused.value.code == 503 and time.monotonic() - started < 15, refused.value
+        time.sleep(2)
+        assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)]
+        assert m.rows(1, "SELECT node, done FROM service_claim WHERE node = 'hub-3' AND done = 1") != [], "withdrawn by its claim"
     finally:
         m.finish()
 
