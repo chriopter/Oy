@@ -186,6 +186,15 @@ CREATE TABLE IF NOT EXISTS node_feature (
     fetch_all INTEGER NOT NULL,
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- Each node's number (db/inbox.rs `node_tag`): the lowest ten bits of every inbox id it gives, claimed by the node at
+-- its start and every hour (`member` the Murmur member id that claimed it, `node` its name, `at` its first claim). A
+-- row is never removed: no later node takes a number again, and an inbox id always names the node that gave it.
+CREATE TABLE IF NOT EXISTS node_number (
+    number INTEGER PRIMARY KEY,
+    node TEXT NOT NULL,
+    member TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
 -- Each node's relay host (spec 4.1 Relay), its own row: written once the host answered as this node and every hour,
 -- removed once it stops answering so (`member` the Murmur member id it was written by, `colo` the data centre where
 -- the node is, `at` when).

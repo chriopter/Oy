@@ -997,13 +997,19 @@ impl Db {
     /// A single-node mesh in `dir` (its own leader), its synced tables made (unit tests).
     #[cfg(test)]
     pub(crate) fn test_mesh(dir: &std::path::Path) -> Self {
+        Self::test_mesh_named(dir, "hub-0", None)
+    }
+
+    /// `test_mesh` of a node with this name and number (`node_number`).
+    #[cfg(test)]
+    pub(crate) fn test_mesh_named(dir: &std::path::Path, name: &str, number: Option<u64>) -> Self {
         let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
-        node.insert("id".into(), "hub-0".into());
+        node.insert("id".into(), name.into());
         node.insert("listen".into(), "127.0.0.1:0".into());
         node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
         let config = murmur::Config::from_parts(crate::murmur::TABLES, &toml::to_string(&cfg).unwrap()).unwrap();
-        let store = crate::murmur::Store::start(config, None, true).unwrap();
+        let store = crate::murmur::Store::start_numbered(config, None, true, number).unwrap();
         initialize(&store).unwrap();
         let conn = store.read().unwrap();
         Db { murm: Some(store), conn: Mutex::new(conn), add_devices: false, linking: Default::default() }
@@ -3616,7 +3622,53 @@ impl Db {
             params![m.node_id(), member, level, now as i64],
         )?;
         m.wait(m.execute(feature))?;
+        if let Some(refused) = self.claim_number()? {
+            eprintln!("oy: {refused}");
+        }
         Ok(())
+    }
+
+    /// Every number the mesh gave out (`node_number`), with the node that holds it: never given again.
+    pub fn node_numbers(&self) -> rusqlite::Result<Vec<(i64, String)>> {
+        if self.murm.is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT number, node FROM node_number ORDER BY number")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+        rows
+    }
+
+    /// This node's number in the mesh (`node_number`, db/inbox.rs `node_tag`): claimed by its member at the start
+    /// (`main`, which stops the hub on a refusal) and every hour (`note_features`). `Some(why)` when another member
+    /// holds it: two nodes would give the same inbox ids. A number once claimed stays its member's for good.
+    pub fn claim_number(&self) -> rusqlite::Result<Option<String>> {
+        let Some(m) = &self.murm else { return Ok(None) };
+        let Some(member) = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string())
+        else {
+            return Ok(None);
+        };
+        let claim = statement(
+            "INSERT INTO node_number(number, node, member, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(number) DO NOTHING",
+            params![m.node_tag as i64, m.node_id(), member, crate::now_ms() as i64],
+        )?;
+        m.wait(m.execute(claim))?;
+        m.wait(m.fresh())?;
+        let holder: Option<(String, String)> = m
+            .read()?
+            .query_row("SELECT node, member FROM node_number WHERE number = ?1", [m.node_tag as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        Ok(match holder {
+            Some((_, holder)) if holder == member => None,
+            Some((node, holder)) => Some(format!(
+                "node number {} is {node}'s (member {holder}) in this mesh, not {}'s: give this node another node_number",
+                m.node_tag,
+                m.node_id()
+            )),
+            None => Some(format!("node number {}: not claimed (the mesh did not keep the claim)", m.node_tag)),
+        })
     }
 
     /// Which devices are dormant now (db/dormant.rs): since when every member of the mesh decides it.
@@ -6385,5 +6437,63 @@ mod tests {
         fetched_at(&only, 2, 2 * D_HOUR);
         assert_eq!(seen_by_contact(&only, 200 * D_DAY), [1, 2]);
         assert_eq!(only.remove_dormant(200 * D_DAY).wait().unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod node_number_tests {
+    use super::Db;
+
+    fn tag_of(db: &Db) -> u64 {
+        let m = db.murm.as_ref().unwrap();
+        let conn = m.read().unwrap();
+        m.next_id(&conn).unwrap() & 1023
+    }
+
+    /// A node named other than hub-N gives its inbox ids its configured number, claims it in the mesh at its start
+    /// and keeps it (again is no change); a hub-N node claims N.
+    #[test]
+    fn a_named_node_claims_its_number_and_its_ids_carry_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::test_mesh_named(dir.path(), "hub-fra", Some(8));
+        assert_eq!(tag_of(&db), 8);
+        assert_eq!(db.claim_number().unwrap(), None);
+        assert_eq!(db.claim_number().unwrap(), None, "again: its own already");
+        let row: (i64, String) =
+            db.conn().query_row("SELECT number, node FROM node_number", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(row, (8, "hub-fra".to_owned()));
+        let dir = tempfile::tempdir().unwrap();
+        let old = Db::test_mesh_named(dir.path(), "hub-5", None);
+        assert_eq!(tag_of(&old), 5);
+        assert_eq!(old.claim_number().unwrap(), None);
+    }
+
+    /// A number another member holds (given twice, or once held by a node since gone) is refused: never two nodes
+    /// with the same inbox ids, and never a number again.
+    #[test]
+    fn a_number_another_member_holds_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::test_mesh_named(dir.path(), "hub-nrt", Some(6));
+        let m = db.murm.as_ref().unwrap();
+        let held = crate::murmur::statement(
+            "INSERT INTO node_number(number, node, member, at) VALUES (6, 'hub-6', '12345', 1)",
+            rusqlite::params![],
+        )
+        .unwrap();
+        m.wait(m.execute(held)).unwrap();
+        let refused = db.claim_number().unwrap().expect("refused");
+        assert!(refused.contains("node number 6 is hub-6's"), "{refused}");
+    }
+
+    #[test]
+    fn names_and_numbers_are_checked() {
+        use crate::murmur::Store;
+        assert_eq!(Store::node_tag("hub-7", None).unwrap(), 7);
+        assert_eq!(Store::node_tag("hub-7", Some(7)).unwrap(), 7);
+        assert_eq!(Store::node_tag("hub-fra", Some(8)).unwrap(), 8);
+        assert!(Store::node_tag("hub-7", Some(8)).unwrap_err().to_string().contains("its name says 7"));
+        assert!(Store::node_tag("hub-fra", None).unwrap_err().to_string().contains("needs its node_number"));
+        assert!(Store::node_tag("hub-fra", Some(1024)).unwrap_err().to_string().contains("0 through 1023"));
+        assert!(Store::node_tag("hub-07", None).is_err());
     }
 }

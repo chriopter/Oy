@@ -91,6 +91,16 @@ its device deleted from the tailnet (only with the server: an adopted or kept se
 of these is named at the end ("left: …"); the same `remove` again finishes it. `rotate NAME on|off` runs the
 Cloudflare sync too, and `off` cleans up the connector's connections there.
 
+**Node names and numbers.** A node is named `hub-N` (N 0 to 1023) or freely (`hub-fra`: lowercase letters, digits
+and `-`, a letter first, at most 32; its relay host is `<name>.<domain>`). Every node has a number, 0 to 1023, the
+lowest ten bits of every inbox id it gives: N for `hub-N`, and for any other name `number = M` in its `[[node]]`
+(written to its hub.toml as `node_number = M`). The config check refuses a free name without a number, `hub-N` with
+another number, and two nodes with one number, and names the next free number. The hub claims its number in the mesh
+at its start (the synced `node_number`; `oy status` shows `number` and `numbers`): a number another member holds stops
+it (exit 78), and a number once given is never given again, also after its node is gone, so `add` checks the mesh's
+`numbers` before it creates anything. Mesh nodes of a release before 0.7.6 take only `hub-N` names: update every node
+first, then add the first one of a free name.
+
 ### Cloudflare and Tailscale through their APIs
 
 `[cloudflare]` in the network config makes Cloudflare's side of the tunnel the config's (`cloudflare.py`): the

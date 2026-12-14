@@ -223,6 +223,7 @@ const NOT_RESTORED: [(&str, &str); 24] = [
     ("node_feature", "each node writes its own at start and every hour, by its member id"),
     ("node_relay", "each node writes its own once its relay host answers, and every hour, by its member id"),
     ("node_dormant", "each node writes its own at start and every hour, by its member id"),
+    ("node_number", "each node of the new mesh claims its own at start"),
     ("device_fetched", "fetches of the old mesh: the new one counts from its own start (an idle week from then)"),
     ("device_dormant", "the old mesh's sweep: the new one's counts from its own start"),
     ("device_push_gone", "the old mesh's push answers: a deleted app's next push says so again"),

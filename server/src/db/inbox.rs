@@ -16,11 +16,33 @@ CREATE INDEX IF NOT EXISTS message_idx2 ON message(received_at);
 ";
 
 impl Store {
-    pub(crate) fn node_tag(name: &str) -> rusqlite::Result<u64> {
-        name.strip_prefix("hub-")
-            .and_then(|n| n.parse::<u64>().ok())
-            .filter(|n| *n < 1 << NODE_BITS && name == format!("hub-{n}"))
-            .ok_or_else(|| sql_err("expected unique node id hub-0 through hub-1023"))
+    /// The node's number, the lowest ten bits of every inbox id it gives: `number` (its hub.toml's `node_number`,
+    /// else `YO_NODE_NUMBER`), or N of a name `hub-N`. A name `hub-N` with another number is refused: the name says it.
+    pub(crate) fn node_tag(name: &str, number: Option<u64>) -> rusqlite::Result<u64> {
+        let number = match number {
+            Some(n) => Some(n),
+            None => match std::env::var("YO_NODE_NUMBER") {
+                Ok(v) => Some(v.trim().parse::<u64>().map_err(|_| sql_err(format!("YO_NODE_NUMBER {v:?}: a number")))?),
+                Err(_) => None,
+            },
+        };
+        let named =
+            name.strip_prefix("hub-").and_then(|n| n.parse::<u64>().ok()).filter(|n| name == format!("hub-{n}"));
+        let n = match (named, number) {
+            (Some(named), Some(n)) if named != n => {
+                return Err(sql_err(format!("node {name}: node_number {n}, but its name says {named}")))
+            }
+            (_, Some(n)) | (Some(n), None) => n,
+            (None, None) => {
+                return Err(sql_err(format!(
+                    "node {name}: a name other than hub-N needs its node_number (0 through 1023) in hub.toml"
+                )))
+            }
+        };
+        if n >= 1 << NODE_BITS {
+            return Err(sql_err(format!("node_number {n}: 0 through 1023")));
+        }
+        Ok(n)
     }
 }
 /// How often a node notes at most that a device fetches there (`Store::note_inbox`).

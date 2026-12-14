@@ -6,6 +6,7 @@
 # authorizations count, `oy operator-key public`); the node key is made on this server (`oy node-key new`) and a
 # new server joins once with YO_MURMUR_JOIN (or YO_MURMUR_JOIN_FILE) = an authorization from `oy authorize`.
 listen = "127.0.0.1:8080"
+# node_number = 8   # a node named other than hub-N: its number, 0 to 1023, never one the mesh had (OPERATING.md)
 
 # The server's own limits and every app's defaults.
 [limits]

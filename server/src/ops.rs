@@ -732,7 +732,11 @@ impl Admin {
             "verify": if node.verify_enforced() { "enforce" } else { "warn" },
             "pending_parity_copies": pending,
             "media": {"starts_in": 0, "done": media - distributing, "total": media},
-            "apps": apps_status(hub)
+            "apps": apps_status(hub),
+            // This node's number (the lowest ten bits of its inbox ids) and every number the mesh gave out, for good.
+            "number": store.node_tag,
+            "numbers": hub.db.node_numbers().unwrap_or_default().into_iter()
+                .map(|(number, node)| json!({"number": number, "node": node})).collect::<Vec<_>>()
         }))
     }
 }
