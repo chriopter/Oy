@@ -152,8 +152,9 @@ impl Db {
     }
 }
 
+/// Whether any of the connection's schemas has the table (on a mesh the synced ones are an attached database's).
 fn has_table(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<bool> {
-    conn.query_row("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1", [name], |_| Ok(()))
+    conn.query_row("SELECT 1 FROM pragma_table_list WHERE name = ?1 AND type = 'table'", [name], |_| Ok(()))
         .optional()
         .map(|found| found.is_some())
 }

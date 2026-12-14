@@ -1915,7 +1915,7 @@ class Admin(BaseHTTPRequestHandler):
         self.send(303, extra={"Location": "/?wrong"})
 
 
-if __name__ == "__main__":
+def main() -> None:
     ThreadingHTTPServer.daemon_threads = True
     print(f"yo-admin: listening on {LISTEN[0]}:{LISTEN[1]}", flush=True)
     section("cpu/network", cpu_net)  # a first sample, so the first page already gets CPU and network rates
@@ -1925,3 +1925,7 @@ if __name__ == "__main__":
     threading.Thread(target=stray_loop, daemon=True, name="stray").start()
     threading.Thread(target=incidents.incident_loop, args=(incident_writer, incident_view), daemon=True, name="incidents").start()
     ThreadingHTTPServer(LISTEN, Admin).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
