@@ -145,7 +145,7 @@ class Form(Screen):
             yield Input(self.a.source or "", id="source")
             yield Label("New server: SSH login (key-based), e.g. root@192.0.2.10")
             yield Input(self.a.ssh or "", id="ssh")
-            yield Label("New node id (hub-0 to hub-1023) and zone")
+            yield Label("New node id (hub-0 to hub-1023; another name: its [[node]] with number) and zone")
             yield Input(self.a.id or "", id="id")
             yield Input(self.a.zone or "", id="zone")
             if not self.key and self.s.tailscale:

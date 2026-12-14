@@ -45,11 +45,14 @@ def new_node(s: config.Settings, ssh: str, ident: str, zone: str) -> config.Node
             if n.ssh != ssh:
                 raise SystemExit(f"oy-deploy: {ident} already exists in the config with another SSH login")
             return n
-    return config.fill(s, config.Node(id=ident, zone=zone, ssh=ssh), len(s.nodes))
+    n = config.Node(id=ident, zone=zone, ssh=ssh)
+    config.check_numbers(s.nodes + [n])  # a hub-N of the flags takes no number another node of the config has
+    return config.fill(s, n, len(s.nodes))
 
 
 def snippet(n: config.Node) -> str:
-    return f'[[node]]\nid = "{n.id}"\nzone = "{n.zone}"\nssh = "{n.ssh}"\nmesh = "{n.mesh}"\n'
+    number = f"number = {n.number}\n" if n.number is not None else ""
+    return f'[[node]]\nid = "{n.id}"\n{number}zone = "{n.zone}"\nssh = "{n.ssh}"\nmesh = "{n.mesh}"\n'
 
 
 def use_tui(a) -> bool:

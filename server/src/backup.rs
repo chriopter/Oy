@@ -624,5 +624,17 @@ mod tests {
         assert_eq!(one("SELECT count(*) FROM account_device WHERE home_node = 'hub-1'"), 1);
         assert_eq!(one("SELECT count(*) FROM account_prekey WHERE device_id = x'03' AND kind IN (0, 1)"), 2);
         assert_eq!(one("SELECT count(*) FROM account_prekey WHERE kind IN (2, 3)"), 0);
+        // A new first node of a free name: its number from the hub.toml beside its murmur.toml, refused without one.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let named = config("hub-fra", port, "named");
+        let refused = crate::migration::migrate(&out.join("yo-hub.sqlite"), &named, &out.join("blobs")).unwrap_err();
+        assert!(refused.to_string().contains("needs its node_number"), "{refused}");
+        let _ = fs::remove_dir_all(dir.path().join("named"));
+        fs::write(dir.path().join("hub.toml"), "node_number = 8\n").unwrap();
+        crate::migration::migrate(&out.join("yo-hub.sqlite"), &named, &out.join("blobs")).unwrap();
+        let new = read_only(&dir.path().join("named/app.db")).unwrap();
+        let homes: i64 =
+            new.query_row("SELECT count(*) FROM account_device WHERE home_node = 'hub-fra'", [], |r| r.get(0)).unwrap();
+        assert_eq!(homes, 1);
     }
 }

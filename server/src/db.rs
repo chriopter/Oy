@@ -3622,32 +3622,27 @@ impl Db {
             params![m.node_id(), member, level, now as i64],
         )?;
         m.wait(m.execute(feature))?;
-        if let Some(refused) = self.claim_number()? {
-            eprintln!("oy: {refused}");
-        }
         Ok(())
     }
 
-    /// Every number the mesh gave out (`node_number`), with the node that holds it: never given again.
-    pub fn node_numbers(&self) -> rusqlite::Result<Vec<(i64, String)>> {
+    /// Every number the mesh gave out (`node_number`), with the node and member that hold it: never given again.
+    pub fn node_numbers(&self) -> rusqlite::Result<Vec<(i64, String, String)>> {
         if self.murm.is_none() {
             return Ok(Vec::new());
         }
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT number, node FROM node_number ORDER BY number")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+        let mut stmt = conn.prepare("SELECT number, node, member FROM node_number ORDER BY number")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect();
         rows
     }
 
-    /// This node's number in the mesh (`node_number`, db/inbox.rs `node_tag`): claimed by its member at the start
-    /// (`main`, which stops the hub on a refusal) and every hour (`note_features`). `Some(why)` when another member
-    /// holds it: two nodes would give the same inbox ids. A number once claimed stays its member's for good.
+    /// This node's number in the mesh (`node_number`, db/inbox.rs `node_tag`), claimed by this member: at the start,
+    /// before the hub serves (`main`), and every hour (`Hub::tick`); either stops the hub on a refusal. `Some(why)`
+    /// when another member holds it: two nodes would give the same inbox ids. `Ok(None)` only once the mesh confirmed
+    /// it is this member's (a read barrier after the claim). A number once claimed stays its member's for good.
     pub fn claim_number(&self) -> rusqlite::Result<Option<String>> {
         let Some(m) = &self.murm else { return Ok(None) };
-        let Some(member) = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string())
-        else {
-            return Ok(None);
-        };
+        let member = m.handle.id().to_string();
         let claim = statement(
             "INSERT INTO node_number(number, node, member, at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(number) DO NOTHING",
             params![m.node_tag as i64, m.node_id(), member, crate::now_ms() as i64],

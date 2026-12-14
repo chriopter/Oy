@@ -294,6 +294,7 @@ impl Store {
         Self::start_numbered(cfg, join.as_ref(), options.new_mesh, options.number)
     }
 
+    #[cfg(test)]
     pub(crate) fn start(
         cfg: murmur::Config,
         join: Option<&murmur::Authorization>,

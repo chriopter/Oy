@@ -3936,6 +3936,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(crate::db::Db::test_mesh_named(dir.path(), "hub-fra", Some(8)));
         db.note_features().unwrap();
+        assert_eq!(db.claim_number().unwrap(), None);
         let here = Tables { store: Arc::new(StoreRef::Db(db.clone())), node: "hub-fra".into() };
         let store = db.murm.as_ref().unwrap();
         store.wait(here.seen("bot")).unwrap();
