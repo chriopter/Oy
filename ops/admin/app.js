@@ -2849,10 +2849,10 @@ if (document.body.classList.contains("login")) {
       time: dated ? Date.UTC(+stamp.slice(0, 4), +stamp.slice(4, 6) - 1, +stamp.slice(6, 8),
         +stamp.slice(8, 10), +stamp.slice(10)) : d.first_seen };
   };
-  // The operator's checks that are problems now (users.py ops_problems): a backup, its off-site copy, the local pull or
-  // the restore test that failed, went stale or was never reported. Red, at the top of Problems, counted with them.
-  const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", pull: "Local pull", "restore-test": "Restore test",
-    verify: "Mesh verify", restart: "Hub down", incident: "Incident" };
+  // The operator's checks that are problems now (users.py ops_problems): a backup or its off-site copy that failed, went
+  // stale or was never reported. Red, at the top of Problems, counted with them.
+  const OPS_NAMES = { backup: "Backup", offsite: "Off-site copy", verify: "Mesh verify", restart: "Hub down",
+    incident: "Incident" };
   // Murmur's checks of what members say (`[cluster] verify`), one row for the mesh: each node's count since its start
   // (oy_node_stats.py, `oy status`). Yellow while every node only warns, red once one enforces.
   const verifyProblem = (nodes) => {
@@ -4306,7 +4306,7 @@ if (document.body.classList.contains("login")) {
   // a rule before a row marked sep. Rows: { ico, label, value, cls, values, scls, tip, sep }.
   // What each row of the three cards measures, one line (shown under its hover card's head).
   const ROW_DEFS = {
-    Problems: "Open causes of app errors and crashes, plus failed operations checks (backups, restore tests, hubs).",
+    Problems: "Open causes of app errors and crashes, plus failed operations checks (backups, hubs).",
     Support: "Support messages from users not yet handled.",
     Reports: "Users reported by others (spam, abuse, …), not yet marked handled.",
     "Error-free": "Share of the phones seen in 24 h that sent no error or crash report in those 24 h.",

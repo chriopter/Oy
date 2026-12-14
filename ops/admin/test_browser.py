@@ -159,7 +159,7 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual((inc["unseen"]["n"], "warn" in inc["unseen"]["cls"]), ("0", True), "one over, not seen: yellow, not counted")
         ops = out["res"]["RingOps"]
         self.assertEqual(ops["n"], "2", "the demo's two ops failures, every cause done")
-        self.assertIn("bad", ops["cls"], "a failed backup or restore test: red")
+        self.assertIn("bad", ops["cls"], "a failed backup: red")
         self.assertRegex(out["res"]["RingStill"], r"Done, still reported in 24 h\s+[1-9]", "done ones still reported, the case of 9 Dec")
         ring = out["res"]["Ring"]
         self.assertEqual(ring["n"], "0", "every problem marked done")

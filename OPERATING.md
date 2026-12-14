@@ -1079,17 +1079,16 @@ Every backup and restore reports its result to the mesh (the synced `ops_report`
 success per node, `oy report CHECK ok|fail|skip [REASON] [--node NAME]` through the running hub; `skip` for the
 off-site copy of a node that does not lead, which keeps its last success), and the admin page's
 Problems show what is wrong in red, counted in the Problems dial: a check that failed (its reason and time), one whose
-last success is too old, a node of the mesh (the environment's nodes) with no backup reported at all, and an operator's check (pull,
-restore test) never reported. A node removed from the mesh leaves its rows behind; they count no more. A report is
+last success is too old, and a node of the mesh (the environment's nodes) with no backup reported at all. A node removed
+from the mesh leaves its rows behind; they count no more. The operator's own checks (`pull`, `restore-test`, as node
+`operator`) are retired since backups go off site only: the page expects them no more, and their rows count no more. A report is
 bounded (`oy report` gives up after 20 s, the backup's call after 30 s, the operator's SSH after a minute) and never
 fails or holds up the run it reports.
 
 | Check | Reported by | Red when |
 |---|---|---|
-| `backup` | each node's `oy-backup`, every run (ok; or the step it failed in) | failed, or no success for 2 h; a node of the mesh that never reported one |
+| `backup` | each node's `oy-backup`, every run (ok, or a skip on a node that does not lead when backups go off site only; or the step it failed in) | failed, or no success (or skip) for 2 h; a node of the mesh that never reported one |
 | `offsite` | each node's `oy-backup` with `offsite` set (the leader's upload, the others' skip) | one row for the mesh: no upload by any node for 2 h; or a node's failure newer than the mesh's last upload |
-| `pull` | the operator's `oy-backup-pull` (`--node operator`, `REPORT_TO`) | failed, or no success for 3 h, or never |
-| `restore-test` | the operator's `oy-restore-test` (`--node operator`, `REPORT_TO`) | failed, or no success for 8 days, or never |
 
 The operator's units report over SSH through `oy-report-remote` (their `ExecStopPost`): `REPORT_TO` names a node of the
 mesh (e.g. `root@hub-6`, the operator's own SSH config and keys), which runs `oy report` as the hub's user; empty, the

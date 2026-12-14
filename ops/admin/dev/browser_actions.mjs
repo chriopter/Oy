@@ -81,7 +81,7 @@ for (const name of engines.split(",")) {
   }
   await load();
   const ring = async () => { await page.waitForFunction(() => /\d/.test(document.getElementById("problem-n")?.textContent || ""), null, { timeout: 15000 }).catch(() => {}); return page.evaluate(() => ({ n: document.getElementById("problem-n")?.textContent.trim(), cls: [...document.getElementById("problem-dial").classList] })); };
-  // The demo's two ops failures (a restore test, a backup never reported) left: red, the number theirs.
+  // The demo's two ops failures (the off-site copy, a backup never reported) left: red, the number theirs.
   res.RingOps = await ring();
   // Without them, the done ones still reported this hour: 0 and green.
   await page.route("**/users.json*", async (r) => {
