@@ -165,6 +165,9 @@ def cmd_add(s: config.Settings, a) -> int:
     if missing:
         raise SystemExit("oy-deploy add: missing " + ", ".join("--" + ("from" if f == "source" else f) for f in missing))
     src, n = s.node(a.source), new_node(s, a.ssh, a.id, a.zone)
+    if not a.dry_run:
+        from . import addnode
+        addnode.free_number(s, src, n, print)
     plan = steps.add_plan(s, src, n, binary(s, a))
     secrets = {}
     if not a.dry_run and s.tailscale:

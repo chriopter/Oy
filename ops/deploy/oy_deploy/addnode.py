@@ -141,39 +141,7 @@ class Add:
             self.log("tunnel token: read (in memory)")
 
     def number_free(self) -> None:
-        """The new node's number is none the mesh gave out before (`oy status` `numbers` at the node it joins through,
-        Oy 0.7.6 on): a number is a node's for good."""
-        s, n, src = self.s, self.n, self.src
-        if src.planned:
-            return
-        named = not config.HUB_N.fullmatch(n.id)
-        try:
-            r = subprocess.run(run.argv(src, steps.mesh_cmd(src, "status", "--json") + "\n"), capture_output=True,
-                               text=True, timeout=60, check=False)
-            status = json.loads(r.stdout) if r.returncode == 0 else {}
-        except (subprocess.TimeoutExpired, json.JSONDecodeError):
-            status = {}
-        numbers = status.get("numbers") if isinstance(status, dict) else None
-        if not isinstance(numbers, list):
-            if named:  # a free name needs a mesh that takes it (Oy 0.7.6 on every member) and a checked number
-                raise SystemExit(f"oy-deploy add: {n.id}: no numbers from {src.id} (`oy status`: an Oy before 0.7.6, "
-                                 "or no answer): a node of a free name joins only a mesh of 0.7.6 or later")
-            self.log(f"number {n.tag}: not checked ({src.id} names no numbers: an Oy before 0.7.6, or no answer)")
-            return
-        members = {m.get("id"): m.get("member_id") for m in status.get("members", []) if not m.get("retired")}
-        claimed = {x.get("member") for x in numbers}
-        older = sorted(name for name, member in members.items() if member not in claimed and name != n.id)
-        if named and older:  # its services would name a message of it hub-<number> there (Oy before 0.7.6)
-            raise SystemExit(f"oy-deploy add: {n.id}: {', '.join(older)} claimed no number (an Oy before 0.7.6): "
-                             "update every member first, then add a node of a free name")
-        held = next((x for x in numbers if x.get("number") == n.tag), None)
-        if held is not None:
-            # Its own again (an add repeated after the join): the same name, as the member that holds it now.
-            if not (held.get("node") == n.id and held.get("member") and members.get(n.id) == held.get("member")):
-                raise SystemExit(f"oy-deploy add: number {n.tag} is {held.get('node')}'s in the mesh (for good): give "
-                                 f"{n.id} another, e.g. number = "
-                                 f"{config.next_number([x['number'] for x in numbers] + [m.tag for m in s.nodes])}")
-        self.log(f"number {n.tag}: free in the mesh")
+        free_number(self.s, self.src, self.n, self.log)
 
     # --- 2. the server ---
     def provision(self) -> None:
@@ -254,6 +222,47 @@ class Add:
             except run.Failed as e:
                 raise run.Failed(f"{self.n.id} is in the mesh; its relay left ({e}): `oy-deploy relay {self.n.id}`")
         return self.n
+
+
+def free_number(s: config.Settings, src: config.Node, n: config.Node, log=print) -> None:
+    """The new node's number is none the mesh gave out before (`oy status` `numbers` at the node it joins through,
+    Oy 0.7.6 on): a number is a node's for good."""
+    named = not config.HUB_N.fullmatch(n.id)
+    if src.planned:
+        if named:
+            raise SystemExit(f"oy-deploy add: {n.id}: through {src.id}, a node not there yet: a node of a free name "
+                             "joins through a running member, whose numbers are checked first")
+        return
+    try:
+        r = subprocess.run(run.argv(src, steps.mesh_cmd(src, "status", "--json") + "\n"), capture_output=True,
+                           text=True, timeout=60, check=False)
+        status = json.loads(r.stdout) if r.returncode == 0 else {}
+    except (subprocess.TimeoutExpired, json.JSONDecodeError):
+        status = {}
+    numbers = status.get("numbers") if isinstance(status, dict) else None
+    if not isinstance(numbers, list):
+        if named:  # a free name needs a mesh that takes it (Oy 0.7.6 on every member) and a checked number
+            raise SystemExit(f"oy-deploy add: {n.id}: no numbers from {src.id} (`oy status`: an Oy before 0.7.6, "
+                             "or no answer): a node of a free name joins only a mesh of 0.7.6 or later")
+        log(f"number {n.tag}: not checked ({src.id} names no numbers: an Oy before 0.7.6, or no answer)")
+        return
+    if named and not status.get("members"):
+        raise SystemExit(f"oy-deploy add: {n.id}: no members from {src.id} (`oy status`): not checked, not added")
+    members = {m.get("id"): m.get("member_id") for m in status.get("members", []) if not m.get("retired")}
+    claimed = {x.get("member") for x in numbers}
+    older = sorted(name for name, member in members.items() if member not in claimed and name != n.id)
+    if named and older:  # its services would name a message of it hub-<number> there (Oy before 0.7.6)
+        raise SystemExit(f"oy-deploy add: {n.id}: {', '.join(older)} claimed no number (an Oy before 0.7.6): "
+                         "update every member first, then add a node of a free name")
+    held = next((x for x in numbers if x.get("number") == n.tag), None)
+    if held is not None:
+        # Its own again (an add repeated after the join): the same name, as the member that holds it now.
+        if not (held.get("node") == n.id and held.get("member") and members.get(n.id) == held.get("member")):
+            raise SystemExit(f"oy-deploy add: number {n.tag} is {held.get('node')}'s in the mesh (for good): give "
+                             f"{n.id} another, e.g. number = "
+                             f"{config.next_number([x['number'] for x in numbers] + [m.tag for m in s.nodes])}")
+    log(f"number {n.tag}: free in the mesh")
+
 
 
 def snippet(n: config.Node) -> str:

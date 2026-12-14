@@ -1199,14 +1199,15 @@ async fn main() {
     // This node's number (inbox ids), confirmed as this member's before it serves: another member's already, it gives
     // no id at all (78: for good). Tried for two minutes while the mesh has no leader, then a failure systemd starts
     // again: a hub never serves on a number the mesh has not confirmed.
-    for attempt in 1..=24 {
+    let claim_until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
         match hub.claim_number() {
             Ok(None) => break,
             Ok(Some(refused)) => {
                 eprintln!("oy: refused: {refused}");
                 std::process::exit(78);
             }
-            Err(error) if attempt == 24 => {
+            Err(error) if std::time::Instant::now() >= claim_until => {
                 eprintln!("oy: the node number not confirmed by the mesh in two minutes ({error}): stopping");
                 std::process::exit(1);
             }
