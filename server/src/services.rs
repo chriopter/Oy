@@ -46,6 +46,22 @@ fn sweep_every() -> Duration {
     static EVERY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
     *EVERY.get_or_init(|| Duration::from_millis(test_ms("YO_TEST_SVC_SWEEP_MS").unwrap_or(3_600_000)))
 }
+/// Whether this write of a node's withdrawal of a handed web call (its own claim), or this check of whose claim it is,
+/// is to fail as a failed write or read barrier would (a leader election): the first `YO_TEST_SVC_WITHDRAW_FAILS`
+/// writes and `YO_TEST_SVC_VERIFY_FAILS` checks, for the tests; never set on a hub.
+fn withdraw_fails() -> bool {
+    static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    test_fails(&LEFT, "YO_TEST_SVC_WITHDRAW_FAILS")
+}
+fn verify_fails() -> bool {
+    static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    test_fails(&LEFT, "YO_TEST_SVC_VERIFY_FAILS")
+}
+fn test_fails(left: &std::sync::OnceLock<std::sync::atomic::AtomicU64>, var: &str) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let left = left.get_or_init(|| AtomicU64::new(test_ms(var).unwrap_or(0)));
+    left.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
 fn test_ms(var: &str) -> Option<u64> {
     std::env::var(var).ok().and_then(|ms| ms.parse().ok())
 }
@@ -765,17 +781,6 @@ impl Tables {
             c.query_row("SELECT answer FROM service_hook WHERE id = ?1", [id], |r| r.get::<_, Option<String>>(0))
                 .optional()
                 .map(Option::flatten)
-        })
-    }
-
-    /// Whether a node claimed a web call.
-    fn claimed(&self, service: &str, id: &str) -> rusqlite::Result<bool> {
-        self.read(|c| {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM service_claim WHERE service = ?1 AND id = ?2)",
-                [service, id],
-                |r| r.get(0),
-            )
         })
     }
 
@@ -2931,46 +2936,87 @@ impl Services {
         let (mut answer, mut withdrawn) = (None, false);
         while started.elapsed() < HOOK_WAIT {
             tokio::time::sleep(HANDED_POLL).await;
-            match self.tables.handed_answer(&id) {
-                Ok(Some(text)) => {
-                    answer = serde_json::from_str::<HookAnswer>(&text).ok();
-                    break;
-                }
-                Ok(None) => {}
-                Err(_) => break,
+            // A read that fails a moment (the node busy, a leader election): looked again at the next turn.
+            if let Ok(Some(text)) = self.tables.handed_answer(&id) {
+                answer = serde_json::from_str::<HookAnswer>(&text).ok();
+                break;
             }
             // Nobody took it yet (no instance runs anywhere): this node claims it itself, as done, so that no node
             // takes it any more (a claim is one per call); whoever holds the claim then decides. Another node's: its
             // answer is waited for. This node's: none runs it, the caller may try again (`503`).
-            if started.elapsed() >= HANDED_UNTAKEN && !self.tables.claimed(name, &id).unwrap_or(true) {
+            if started.elapsed() < HANDED_UNTAKEN {
+                continue;
+            }
+            // Whose claim it is, as this node's copy has it: this node's (a withdrawal written before, its check
+            // failed): withdrawn; another node's: its answer is waited for; none, or a read that failed: (again) now.
+            match self.tables.claim_row(name, &id) {
+                Ok(Some(claim)) if claim.node == self.tables.node => {
+                    withdrawn = true;
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                _ => {}
+            }
+            {
                 let mine = statement(
                     "INSERT OR IGNORE INTO service_claim(service, id, node, round, lease, until, done)
                      VALUES(?1, ?2, ?3, 1, 0, ?4, 1)",
                     params![name, id, self.tables.node, (now_ms() + LEASE_MS) as i64],
                 );
                 let written = match mine {
+                    Ok(_) if withdraw_fails() => Err(rusqlite::Error::InvalidQuery),
                     Ok(mine) => self.tables.batch(vec![mine]).await.map(drop),
                     Err(error) => Err(error),
                 };
                 let holder = match written {
+                    Ok(()) if verify_fails() => Err(rusqlite::Error::InvalidQuery),
                     Ok(()) => self.tables.fresh().await.and_then(|()| self.tables.claim_row(name, &id)),
                     Err(error) => Err(error),
                 };
-                match holder {
-                    Ok(Some(claim)) if claim.node == self.tables.node => {
+                // This node's: withdrawn. Another node's: its answer is waited for. A write or a read that failed (a
+                // leader election), or none to be seen yet: tried again at the next turn (INSERT OR IGNORE, safe to
+                // repeat), so a moment's failure never reads as "taken".
+                if let Ok(Some(claim)) = holder {
+                    if claim.node == self.tables.node {
                         withdrawn = true;
                         break;
                     }
-                    Ok(Some(_)) => {}
-                    _ => break,
                 }
             }
         }
-        let gone = statement("DELETE FROM service_hook WHERE id = ?1", params![id]);
-        if let Ok(gone) = gone {
-            if let Err(error) = self.tables.batch(vec![gone]).await {
-                eprintln!("oy: service {name}: a handed web call stays until it is swept: {error}");
+        // Its row goes; once that delete is in the mesh no node can take it (a node's claim needs the row, open).
+        let mut gone = false;
+        for _ in 0..5 {
+            let delete = statement("DELETE FROM service_hook WHERE id = ?1", params![id]);
+            match delete {
+                Ok(delete) => match self.tables.batch(vec![delete]).await {
+                    Ok(_) => {
+                        gone = true;
+                        break;
+                    }
+                    Err(error) => eprintln!("oy: service {name}: the handed web call's row, again: {error}"),
+                },
+                Err(_) => break,
             }
+            tokio::time::sleep(HANDED_POLL).await;
+        }
+        if answer.is_none() && !withdrawn && gone {
+            // Not withdrawn in time: whoever holds the claim now holds it for good (its row is gone). None, or this
+            // node's: nobody ran it, nor will.
+            for _ in 0..5 {
+                match self.tables.fresh().await.and_then(|()| self.tables.claim_row(name, &id)) {
+                    Ok(None) => withdrawn = true,
+                    Ok(Some(claim)) => withdrawn = claim.node == self.tables.node,
+                    Err(_) => {
+                        tokio::time::sleep(HANDED_POLL).await;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+        if !gone {
+            eprintln!("oy: service {name}: a handed web call stays until it is swept");
         }
         match answer {
             Some(answer) => hook_response(answer),

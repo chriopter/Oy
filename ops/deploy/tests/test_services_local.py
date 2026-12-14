@@ -363,6 +363,38 @@ def test_a_web_call_where_no_instance_runs_is_answered_by_another_node(tmp_path)
 
 @pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
                     reason="needs oy and oy-client built (cargo build)")
+def test_a_handed_web_call_whose_withdrawal_fails_a_moment_is_still_a_503(tmp_path, monkeypatch):
+    """The node a web call came to withdraws it (its own claim) when nobody took it; that write failing a moment (a
+    leader election: here its first two writes, made to fail, then the check of a third that went in) is tried again:
+    still `503`, never `504`, and the call never runs afterwards."""
+    monkeypatch.setenv("YO_TEST_SVC_WITHDRAW_FAILS", "2")
+    monkeypatch.setenv("YO_TEST_SVC_VERIFY_FAILS", "1")
+    m = Mesh(tmp_path)
+    try:
+        m.start_bot()
+        for i in (1, 2, 3):  # it runs nowhere
+            pins = m.local.dir(m.node(i)) / "services.toml"
+            pins.write_text(pins.read_text().replace('program = "{dir}/oy-client"', 'program = "{dir}/gone"'))
+        deadline = time.monotonic() + 90
+        while any(((json.loads(m.oy(i, "service", "list"))["services"][0].get("here") or {}).get("status") or {})
+                  .get("running") for i in (1, 2, 3)):
+            assert time.monotonic() < deadline, "an instance still runs"
+            time.sleep(1)
+        started = time.monotonic()
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok", data=b"none",
+                                                          method="POST"), timeout=30)
+        assert refused.value.code == 503, refused.value
+        assert time.monotonic() - started < 15, "withdrawn within seconds, not after the whole wait"
+        time.sleep(2)
+        assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)]
+        assert m.rows(1, "SELECT node, done FROM service_claim WHERE node = 'hub-3' AND done = 1") != [], "withdrawn"
+    finally:
+        m.finish()
+
+
+@pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
+                    reason="needs oy and oy-client built (cargo build)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
 def test_every_service_runs_again_after_the_runner_started_anew(tmp_path):
     """The runner stopped and started again (a crash, an OOM, by hand, a new unit): its status files of before still
