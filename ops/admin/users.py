@@ -27,8 +27,11 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # python3 -I leaves this file's folder out
 import envs  # noqa: E402
+import rows  # noqa: E402
 
 OUT = os.environ.get("ADMIN_USERS_FILE", "./users.json")
+# ADMIN_PROFILE=1: each part's CPU time, the slowest on stderr (dev/bench_collector.py).
+PROFILE = {"": 0} if os.environ.get("ADMIN_PROFILE") == "1" else None
 DAY_MS = 86400 * 1000
 WEEK_MS = 7 * DAY_MS
 LIMIT = 1000  # rows per hub; the totals count everyone
@@ -588,7 +591,71 @@ def levels_archive(db, name: str) -> bool:
     return True
 
 
-def mesh_views(db, name: str, now: int) -> list[dict]:
+LEVELS_SYNC_EVERY_MS = 10 * 60_000
+LEVELS_PER_RUN = 48  # hours into the mesh at most per look (a node's history goes in over a few hours)
+LEVELS_KEPT_DAYS = 400
+LEVEL_WEIGHT = "sum(CASE WHEN metric GLOB 'build:*' THEN value ELSE 0 END)"
+
+
+def mesh_levels(db) -> bool:
+    """The mesh's hourly levels (`level` rows: an hour each, [[metric, key, value], ...]) as temp.level_mesh."""
+    if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
+            "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'ops_row'").fetchone()[0]:
+        return False
+    found = db.execute("SELECT key, body FROM synchronized.ops_row WHERE kind = 'level'").fetchall()
+    if not found:
+        return False
+    db.execute("CREATE TEMP TABLE level_mesh (metric TEXT, key TEXT, hour INTEGER, value INTEGER)")
+    for hour, body in found:
+        values = rows.unpack(json.loads(body)) if hour.isdigit() else None
+        if isinstance(values, list):
+            db.executemany("INSERT INTO temp.level_mesh VALUES (?, ?, ?, ?)",
+                           [(m, k, int(hour), v) for m, k, v in values if isinstance(v, int)])
+    db.execute("CREATE INDEX temp.level_mesh_hour ON level_mesh(hour)")
+    return True
+
+
+def sync_levels(name: str, now: int) -> None:
+    """This node's finished hours of levels (and those kept from before, levels_archive) into the mesh where the mesh
+    has none or a lighter one (fewer devices in its builds: rows mode "max"), LEVELS_PER_RUN at most, the newest
+    first, every LEVELS_SYNC_EVERY_MS: every node's page then shows the same history, whichever node took it."""
+    env = envs.get(name)
+    stamp = os.path.join(run_dir(), f"levels-sync-{name}")
+    if not is_murmur(env["data"]) or now - mtime_ms(stamp) < LEVELS_SYNC_EVERY_MS:
+        return
+    hub_ = rows.Hub(env.get("admin_socket") or "")
+    if not hub_.usable():
+        return
+    db = murmur_db(env["data"])
+    try:
+        if not db.execute("SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'ops_row'").fetchone()[0]:
+            return
+        hour = now // 3_600_000
+        oldest = hour - LEVELS_KEPT_DAYS * 24
+        mesh = dict(db.execute("SELECT key, weight FROM synchronized.ops_row WHERE kind = 'level'").fetchall())
+        source = f"SELECT metric, key, hour, value FROM local.stat WHERE NOT {COUNTER_SQL}"
+        if levels_archive(db, name):
+            source = f"""{source} AND hour NOT IN (SELECT hour FROM temp.level_from_archive) UNION ALL SELECT metric,
+                key, hour, value FROM archive.stat WHERE hour IN (SELECT hour FROM temp.level_from_archive)"""
+        weights = db.execute(f"SELECT hour, {LEVEL_WEIGHT} FROM ({source}) WHERE hour < ? AND hour >= ? GROUP BY hour",
+                             (hour, oldest)).fetchall()
+        due = sorted((h for h, w in weights if w > mesh.get(str(h), -1)), reverse=True)[:LEVELS_PER_RUN]
+        weight = dict(weights)
+        put = []
+        for h in due:
+            values = [list(r) for r in db.execute(f"SELECT metric, key, value FROM ({source}) WHERE hour = ?", (h,))]
+            put.append({"kind": "level", "key": str(h), "body": rows.pack(values), "mode": "max", "weight": weight[h]})
+        if put:
+            hub_.change(put=put)
+        with open(stamp, "w"):
+            pass
+    except rows.Unavailable:
+        pass
+    finally:
+        db.close()
+
+
+def mesh_views(db, name: str, now: int, fast: bool = False) -> list[dict]:
     """The mesh's counts and problems in place of this node's (see above), the levels with their kept history
     (levels_archive); what was counted: per member of the environment its id, the hour of its newest counts in the
     mesh and an error ("no counts in the mesh", "stale")."""
@@ -598,16 +665,21 @@ def mesh_views(db, name: str, now: int) -> list[dict]:
     if "local" not in {r[1] for r in db.execute("PRAGMA database_list")}:
         return own
     archive = levels_archive(db, name)
+    # The mesh's levels (sync_levels), for the hours it has; the levels are the slow figures' only.
+    shared = not fast and mesh_levels(db)
     mesh = has("stat_mesh") and has("stat_mesh_day") and has("stat_mesh_minute") and has("mesh_diag")
     if mesh:
         newest_minute = db.execute("SELECT max(minute) FROM synchronized.stat_mesh_minute").fetchone()[0]
         mesh = newest_minute is not None and newest_minute >= now // 60_000 - MESH_FRESH_MINUTES
-    if not (mesh or archive):
+    if not (mesh or archive or shared):
         return own
     levels = f"SELECT metric, key, hour, value FROM local.stat WHERE NOT {COUNTER_SQL}"
     if archive:
         levels += """ AND hour NOT IN (SELECT hour FROM temp.level_from_archive)
         UNION ALL SELECT metric, key, hour, value FROM archive.stat WHERE hour IN (SELECT hour FROM temp.level_from_archive)"""
+    if shared:
+        levels = f"""SELECT metric, key, hour, value FROM ({levels}) WHERE hour NOT IN (SELECT hour FROM temp.level_mesh)
+        UNION ALL SELECT metric, key, hour, value FROM temp.level_mesh"""
     counters = ("""SELECT metric, key, hour, sum(value) FROM synchronized.stat_mesh GROUP BY metric, key, hour
         UNION ALL SELECT metric, key, day * 24, sum(value) FROM synchronized.stat_mesh_day GROUP BY metric, key, day"""
                 if mesh else f"SELECT metric, key, hour, value FROM local.stat WHERE {COUNTER_SQL}")
@@ -647,13 +719,14 @@ def prepare_stats(db):
                (" UNION ALL ".join(selects) or "SELECT '', '', 0, 0 WHERE 0"))
 
 
-def events(db, now: int) -> dict:
+def events(db, now: int, fast: bool = False) -> dict:
     """Per event kind: "hours" (the last 24, the current one last), "days" (the last 14 UTC days, today last),
-    "today" (since UTC midnight), "total" (since the hub began counting) and "year" (the last 365 UTC days, today last), summed from hourly stats."""
+    "today" (since UTC midnight), "total" (since the hub began counting) and "year" (the last 365 UTC days, today last), summed from hourly stats.
+    `fast`: "hours", "minutes" and "today" only (the collector's minute; merge_events puts them over the rest)."""
     hour, day = now // 3600000, now // DAY_MS
     by_hour = {}
     for kind, h, n in db.execute(f"SELECT metric, hour, value FROM stat WHERE {EVENT_FILTER} AND hour BETWEEN ? AND ?",
-                                 (*EVENT_KINDS, (day - 13) * 24, hour)):
+                                 (*EVENT_KINDS, min(day * 24, hour - 23) if fast else (day - 13) * 24, hour)):
         by_hour.setdefault(kind, {})[h] = n
     # The last 60 minutes per kind (the current minute last): the page's 1H view.
     minute = now // 60000
@@ -661,6 +734,14 @@ def events(db, now: int) -> dict:
     for kind, m, n in db.execute("SELECT kind, minute, sum(n) FROM stat_minute WHERE minute > ? AND minute <= ? GROUP BY 1, 2",
                                  (minute - 60, minute)):
         by_minute.setdefault(kind, {})[m] = n
+    if fast:
+        out = {}
+        for kind in set(EVENT_KINDS) | {k for k in by_hour if k.startswith("bot-")}:
+            hours = by_hour.get(kind, {})
+            out[kind] = {"hours": [hours.get(h, 0) for h in range(hour - 23, hour + 1)],
+                         "today": sum(n for h, n in hours.items() if h // 24 == day),
+                         "minutes": [by_minute.get(kind, {}).get(m, 0) for m in range(minute - 59, minute + 1)]}
+        return out
     totals = dict(db.execute(f"SELECT metric, sum(value) FROM stat WHERE {EVENT_FILTER} GROUP BY 1", EVENT_KINDS))
     by_day = {}
     for kind, d, n in db.execute(f"SELECT metric, hour / 24, sum(value) FROM stat WHERE {EVENT_FILTER} AND hour >= ? GROUP BY 1, 2",
@@ -1472,22 +1553,38 @@ def apply_mesh_stray(out: dict, stray: dict, now: int, backlog: int) -> None:
     out["stray_counted"] = {"at": stray["at_ms"], "answered": stray["answered"], "missing": stray.get("missing") or {}}
 
 
-def hub(name: str, path: str) -> dict:
+# The figures every minute (cheap, and what changes by the minute); the rest, the slow ones, every SLOW_EVERY or when
+# the page asks after a change: by one node for the whole mesh (its rows, publish_slow), or here (collect_env).
+FAST_PARTS = frozenset({
+    "counted", "app", "version", "live", "events", "total", "devices", "messages", "secured", "active_today",
+    "active_day", "active_users", "active_month", "signup_minutes", "signups_hours", "blobs", "oldest_waiting",
+    "push_backlog_devices", "ops_problems", "service_health", "services", "support_hours", "support_last",
+    "support_unread_days", "reserved", "groups", "open_report_counts", "diagnostics_open", "queue_ages", "size"})
+FAST_KEYS = (FAST_PARTS - {"app", "version"}) | {"min_app", "bot_min", "errors"}
+
+
+def hub(name: str, path: str, fast: bool = False) -> dict:
     """Each part on its own: one that fails (a table or column the hub's schema no longer has) comes out as None (or
-    empty) with its error in "errors", the others still show."""
+    empty) with its error in "errors", the others still show. `fast`: FAST_KEYS only (events without its days)."""
     db = murmur_db(path) if is_murmur(path) else sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     errors = {}
 
     def part(key, fn, empty=None):
+        if fast and key not in FAST_PARTS:
+            return empty
+        started = time.process_time()
         try:
             return fn()
         except (sqlite3.Error, OSError, ValueError, TypeError, AttributeError) as e:
             errors[key] = str(e)
             return empty
+        finally:
+            if PROFILE:
+                PROFILE[key] = PROFILE.get(key, 0) + time.process_time() - started
 
     try:
         prepare_stats(db)
-        counted = part("counted", lambda: mesh_views(db, name, int(time.time() * 1000)), [])
+        counted = part("counted", lambda: mesh_views(db, name, int(time.time() * 1000), fast), [])
         stray = mesh_stray(name, int(time.time() * 1000)) if is_murmur(path) else None
         if stray:
             part("reports", lambda: mesh_reports(db, stray))
@@ -1676,7 +1773,7 @@ def hub(name: str, path: str) -> dict:
             "groups": part("groups", lambda: one("SELECT count(*) FROM grp") if has_table(db, "grp") else None),
             # The hub's event counts (no identifiers): per kind, the last 24 hours, the last 14 UTC days
             # and today; None on a hub without the table.
-            "events": part("events", lambda: events(db, now) if has_table(db, "stat_minute") else None),
+            "events": part("events", lambda: events(db, now, fast) if has_table(db, "stat_minute") else None),
             # Yos per minute, the last hour, for the header's live strip (see live).
             "live": part("live", lambda: live(db, now) if has_table(db, "stat_minute") else None),
             # Devices in push pacing now: more envelopes waiting than the hub's YO_PUSH_BACKLOG (default 50), a count only.
@@ -1729,10 +1826,12 @@ def hub(name: str, path: str) -> dict:
         if isinstance(out.get("services"), dict):
             out["services"]["names"] = {m["user"]: by_id[m["user"]]["name"] for m in out["services"].get("reminders") or []
                                         if m.get("user") in by_id}
-        if stray:
+        if stray and not fast:  # (the fast figures get it over the slow ones, collect)
             part("stray", lambda: apply_mesh_stray(out, stray, now, push_backlog(name)))
         out["counted"] = counted
         out["errors"] = errors
+        if fast:
+            out = {k: v for k, v in out.items() if k in FAST_KEYS}
         return out
     finally:
         db.close()
@@ -1779,6 +1878,9 @@ def update_status(data, now):
     return "ok"
 
 
+COMMANDS_EVERY = 900
+
+
 def updates(previous=None, now=None):
     now = time.time() if now is None else now
     previous = previous or {}
@@ -1817,7 +1919,15 @@ def updates(previous=None, now=None):
         data["errors"].append(str(exc))
     pkgs = update_path("REBOOT_PACKAGES", "/var/run/reboot-required.pkgs")
     data["reboot_packages"] = attempt("reboot packages", lambda: read_path("REBOOT_PACKAGES", pkgs).split()) if data.get("reboot") else []
-    data["running_kernel"] = attempt("running kernel", lambda: update_command("UNAME_COMMAND", "/usr/bin/uname -r")[1].strip())
+    # The commands (uname, systemctl) every COMMANDS_EVERY only: the collector runs every minute on every node.
+    ran = now - previous.get("commands_at", 0) < COMMANDS_EVERY and "running_kernel" in previous
+    if ran:
+        data["commands_at"] = previous["commands_at"]
+        for key in ("running_kernel", "last_upgrade_trigger", "next_reboot"):
+            data[key] = previous.get(key)
+    else:
+        data["commands_at"] = now
+        data["running_kernel"] = attempt("running kernel", lambda: update_command("UNAME_COMMAND", "/usr/bin/uname -r")[1].strip())
     kernels = glob.glob(update_path("KERNEL_GLOB", "/boot/vmlinuz-*"))
     data["installed_kernel"] = max((os.path.basename(p).removeprefix("vmlinuz-") for p in kernels), key=kernel_key, default=None)
     if not kernels:
@@ -1833,8 +1943,9 @@ def updates(previous=None, now=None):
         if rc:
             raise ValueError(output.strip())
         return output.strip()
-    data["last_upgrade_trigger"] = attempt("upgrade timer", lambda: timer("UPGRADE_TIMER_COMMAND", "/usr/bin/systemctl show apt-daily-upgrade.timer --property=LastTriggerUSec --value"))
-    data["next_reboot"] = attempt("reboot timer", lambda: timer("REBOOT_TIMER_COMMAND", f"/usr/bin/systemctl show {shlex.quote(envs.setting('reboot_timer'))} --property=NextElapseUSecRealtime --value")) if envs.setting("reboot_timer") else None
+    if not ran:
+        data["last_upgrade_trigger"] = attempt("upgrade timer", lambda: timer("UPGRADE_TIMER_COMMAND", "/usr/bin/systemctl show apt-daily-upgrade.timer --property=LastTriggerUSec --value"))
+        data["next_reboot"] = attempt("reboot timer", lambda: timer("REBOOT_TIMER_COMMAND", f"/usr/bin/systemctl show {shlex.quote(envs.setting('reboot_timer'))} --property=NextElapseUSecRealtime --value")) if envs.setting("reboot_timer") else None
     os_release = attempt("OS release", lambda: read_path("OS_RELEASE", "/etc/os-release")) or ""
     fields = dict(re.findall(r'^([A-Z_]+)=(.*)$', os_release, re.M))
     data["current_release"] = fields.get("PRETTY_NAME", "Unknown").strip('"')
@@ -1991,6 +2102,160 @@ def snapshot_tag(snapshot):
     return hashlib.sha256(json.dumps(same, separators=(",", ":"), sort_keys=True).encode()).hexdigest()[:32]
 
 
+# --- Computed once for the mesh: the slow figures ----------------------------------------------------------------
+# Every node's page shows the same figures, and a small node has no core to spare: the slow ones (all but FAST_KEYS)
+# are computed by one node (the page that writes the mesh's rows, rows.writer) every SLOW_EVERY, and put into the
+# mesh (`snapshot` rows, one per key, only those that changed, publish_slow); every other node takes them from its copy
+# of the mesh and computes only the fast ones, each minute. Without them (a mesh of a release before, the writer away
+# for SLOW_STALE) a node computes all itself, at most every SLOW_EVERY (its own copy beside users.json, slow-NAME.json),
+# or at once when the page asks for figures after a change (its request) or for its users' table (want-detail-NAME).
+SLOW_EVERY_MS = int(os.environ.get("ADMIN_SLOW_EVERY", "600")) * 1000
+SLOW_STALE_MS = 3 * SLOW_EVERY_MS
+DETAIL_EVERY_MS = 10 * 60_000
+WANT_MS = 120_000
+
+
+def run_dir() -> str:
+    return DETAIL_DIR or os.path.dirname(os.path.abspath(OUT))
+
+
+def mesh_db(path: str):
+    """The environment's synced database (its app.db) read only, where it has the admin's rows; else None."""
+    if not is_murmur(path) or not os.path.isfile(os.path.join(path, "app.db")):
+        return None
+    from urllib.parse import quote
+    db = sqlite3.connect("file:" + quote(os.path.join(path, "app.db")) + "?mode=ro", uri=True, timeout=5)
+    try:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ops_row'").fetchone():
+            return db
+    except sqlite3.Error:
+        pass
+    db.close()
+    return None
+
+
+def mesh_slow(db) -> tuple[dict | None, int]:
+    """The slow figures in the mesh and when they were computed; None unless all of them are there."""
+    found = {key: (at, body) for key, at, body in db.execute("SELECT key, at, body FROM ops_row WHERE kind = 'snapshot'")}
+    meta = rows.unpack(json.loads(found["meta"][1])) if "meta" in found else None
+    if not isinstance(meta, dict) or not isinstance(meta.get("keys"), list):
+        return None, 0
+    slow = {}
+    for key in meta["keys"]:
+        if key not in found:
+            return None, 0
+        slow[key] = rows.unpack(json.loads(found[key][1]))
+    return slow, int(meta.get("at") or 0)
+
+
+def am_writer(db, me: str | None, now: int) -> bool:
+    if not me:
+        return False
+    beats = {key[:-len("/admin")]: at for key, at in db.execute(
+        "SELECT key, at FROM ops_row WHERE kind = 'node' AND key LIKE '%/admin'")}
+    return rows.writer(beats, me, now)
+
+
+def publish_slow(name: str, db, slow: dict, now: int) -> None:
+    """The slow figures into the mesh: the keys that changed, then the list of them all with their time."""
+    before = {key: body for key, body in db.execute("SELECT key, body FROM ops_row WHERE kind = 'snapshot'")}
+    put = []
+    for key, value in slow.items():
+        # By value (the hub writes a body's keys in its own order); a compressed one by what it holds.
+        try:
+            same = key in before and rows.unpack(json.loads(before[key])) == json.loads(json.dumps(value))
+        except ValueError:
+            same = False
+        if not same:
+            put.append({"kind": "snapshot", "key": key, "body": rows.pack(value)})
+    gone = [{"kind": "snapshot", "key": k} for k in before if k != "meta" and k not in slow]
+    hub_ = rows.Hub(envs.get(name).get("admin_socket") or "")
+    hub_.change(put=put, delete=gone)
+    hub_.change(put=[{"kind": "snapshot", "key": "meta", "body": {"v": {"at": now, "keys": sorted(slow)}}}])
+
+
+def local_slow(name: str) -> tuple[dict | None, int]:
+    try:
+        with open(os.path.join(run_dir(), f"slow-{name}.json")) as f:
+            kept = json.load(f)
+        return kept["slow"], int(kept["at"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None, 0
+
+
+def keep_slow(name: str, slow: dict, at: int) -> None:
+    path = os.path.join(run_dir(), f"slow-{name}.json")
+    with open(path + ".new", "w") as f:
+        json.dump({"at": at, "slow": slow}, f, separators=(",", ":"))
+    os.chmod(path + ".new", 0o640)
+    os.replace(path + ".new", path)
+
+
+def mtime_ms(path: str) -> int:
+    try:
+        return int(os.path.getmtime(path) * 1000)
+    except OSError:
+        return 0
+
+
+def merge_events(slow: dict | None, fast: dict | None) -> dict | None:
+    """The fast events (hours, minutes, today) over the slow ones; today's day and year too."""
+    if not isinstance(fast, dict):
+        return slow
+    out = {k: dict(v) for k, v in (slow or {}).items() if isinstance(v, dict)}
+    for kind, f in fast.items():
+        e = out.setdefault(kind, {"days": [0] * 14, "total": 0, "year": [0] * 365})
+        e.update(f)
+        for key in ("days", "year"):
+            if isinstance(e.get(key), list) and e[key]:
+                e[key] = [*e[key][:-1], f.get("today", e[key][-1])]
+    return out
+
+
+def merge(slow: dict, fast: dict) -> dict:
+    out = {**slow, **{k: v for k, v in fast.items() if k not in ("errors", "events")}}
+    out["events"] = merge_events(slow.get("events"), fast.get("events"))
+    out["errors"] = {**(slow.get("errors") or {}), **(fast.get("errors") or {})}
+    return out
+
+
+def collect_env(name: str, now: int) -> dict:
+    """One environment's figures: the slow ones from the mesh (or computed here, see above) and the fast ones now."""
+    env = envs.get(name)
+    path = env["data"]
+    request = os.environ.get("ADMIN_REQUEST_FILE", "/run/yo-admin-request/want")
+    db = mesh_db(path)
+    try:
+        writer = am_writer(db, env.get("node"), now) if db else False
+        shared, shared_at = mesh_slow(db) if db else (None, 0)
+        own, own_at = local_slow(name)
+        slow, at = (own, own_at) if own is not None and own_at >= shared_at else (shared, shared_at)
+        detail = os.path.join(run_dir(), f"detail-{name}.db")
+        asked = mtime_ms(request) > own_at and now - mtime_ms(request) < WANT_MS
+        wants_detail = now - mtime_ms(os.path.join(os.path.dirname(request), "want-detail-" + name)) < WANT_MS \
+            and now - mtime_ms(detail) >= DETAIL_EVERY_MS
+        due = slow is None or now - at >= (SLOW_EVERY_MS if writer or not db else SLOW_STALE_MS)
+        if not (due or asked or wants_detail):
+            return merge(slow, hub(name, path, fast=True))
+        h = hub(name, path)
+        try:
+            write_detail(name, h)
+        except (sqlite3.Error, OSError) as e:
+            h.setdefault("errors", {})["detail"] = str(e)[:200]
+        h = slim(h)
+        slow = {k: v for k, v in h.items() if k not in FAST_KEYS}
+        keep_slow(name, slow, now)
+        if writer:
+            try:
+                publish_slow(name, db, slow, now)
+            except (rows.Unavailable, OSError, ValueError) as e:
+                h.setdefault("errors", {})["mesh"] = f"slow figures not into the mesh: {e}"[:200]
+        return h
+    finally:
+        if db:
+            db.close()
+
+
 def collect(update_checks):
     try:
         with open(OUT) as f:
@@ -2020,16 +2285,17 @@ def collect(update_checks):
         collected.append(name)
         out["collected"][name] = out["at"]
         try:
-            out[name] = hub(name, envs.get(name)["data"])
-        except (sqlite3.Error, OSError, KeyError) as e:
+            out[name] = collect_env(name, out["at"])
+            stray = mesh_stray(name, out["at"]) if is_murmur(envs.get(name)["data"]) else None
+            if stray:
+                apply_mesh_stray(out[name], stray, out["at"], push_backlog(name))
+        except (sqlite3.Error, OSError, KeyError, TypeError, ValueError) as e:
             out[name] = {"error": str(e)}
-    finish(out, collected)
-    for name in collected:
         try:
-            write_detail(name, out[name])
-        except (sqlite3.Error, OSError) as e:
-            out[name].setdefault("errors", {})["detail"] = str(e)[:200]
-        out[name] = slim(out[name])
+            sync_levels(name, out["at"])
+        except (sqlite3.Error, OSError, ValueError) as e:
+            print(f"levels: {name}: {e}", file=sys.stderr, flush=True)
+    finish(out, collected)
     out["tag"] = snapshot_tag(out)
     tmp = OUT + ".new"
     with open(tmp, "w") as f:
@@ -2041,6 +2307,9 @@ def collect(update_checks):
 
 def main():
     collect(updates)
+    if PROFILE:
+        for key, t in sorted(PROFILE.items(), key=lambda kv: -kv[1])[:25]:
+            print(f"{t * 1000:8.1f} ms  {key}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,27 @@ import time
 OY = os.environ.get("OY_BIN", "/opt/yo/oy")
 CONFIG = os.environ.get("OY_HUB_CONFIG", "/etc/oy/hub.toml")
 EVERY = float(os.environ.get("OY_STATUS_EVERY", "3"))
+# While nobody looks at the page (its marker, touched by the page on every look, older than VIEWED_FOR): every
+# EVERY_IDLE only. A small node runs this for each environment; `oy status` asks the leader each time.
+EVERY_IDLE = float(os.environ.get("OY_STATUS_EVERY_IDLE", "30"))
+VIEWED = os.environ.get("OY_STATUS_VIEWED", "/run/yo-admin-request/viewed")
+VIEWED_FOR = 120
+
+
+def viewed(now: float | None = None) -> bool:
+    try:
+        return (time.time() if now is None else now) - os.stat(VIEWED).st_mtime < VIEWED_FOR
+    except OSError:
+        return False
+
+
+def pause(started: float) -> None:
+    """Until the next round: EVERY while the page is looked at, else EVERY_IDLE (a look ends the wait within 1 s)."""
+    while True:
+        waited = time.monotonic() - started
+        if waited >= EVERY_IDLE or (waited >= EVERY and viewed()):
+            return
+        time.sleep(min(1.0, max(0.1, EVERY - waited)))
 VERSION = re.compile(r"oy (\S+) \(oy (\S+)\) murmur (\S+)")
 
 
@@ -148,7 +169,7 @@ def main(argv: list) -> int:
     while True:
         started = time.monotonic()
         once(out_dir, last_ok, ver.current())
-        time.sleep(max(0.5, EVERY - (time.monotonic() - started)))
+        pause(started)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ packages = ["oy_deploy"]
 "../admin/users.py" = "oy_deploy/data/admin/users.py"
 "../admin/envs.py" = "oy_deploy/data/admin/envs.py"
 "../admin/incidents.py" = "oy_deploy/data/admin/incidents.py"
+"../admin/rows.py" = "oy_deploy/data/admin/rows.py"
 "../admin/oy_status.py" = "oy_deploy/data/admin/oy_status.py"
 "../admin/oy_node_stats.py" = "oy_deploy/data/admin/oy_node_stats.py"
 "../admin/dashboard.html" = "oy_deploy/data/admin/dashboard.html"

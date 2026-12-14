@@ -25,6 +25,7 @@ refused. (The counts the admin adds up over the mesh are the hub's own: Oy write
   oy_node_stats.py --once OUT_DIR   one round, printed too, for a check by hand
 """
 
+import hashlib
 import hmac
 import http.client
 import json
@@ -45,6 +46,9 @@ DATA = os.environ.get("OY_DATA", "/var/lib/oy/murmur")
 PROBE_URL = os.environ.get("OY_PROBE_URL", "")  # the service's public health URL (oy-deploy: [ingress] hostname); "" none
 STATE = os.environ.get("STATE_DIRECTORY", ".")
 LIVE_SOCKET = os.environ.get("OY_LIVE_SOCKET", "")  # the hub's live stream (its YO_LIVE_SOCKET); "" none
+# The hub's admin socket (its YO_ADMIN_SOCKET): this node's figures go into the mesh's synced rows through it
+# (rows.py), every node's page reads them there; "" none (a hub of a release before: node.json and the socket only).
+ADMIN_SOCKET = os.environ.get("OY_ADMIN_SOCKET", "")
 LIVE_IDLE = 40  # the hub's keep-alive comes every 15 s: a stream silent longer is gone
 # oy-deploy's "out of rotation" (rotate NODE off, add --no-rotation): the node's tunnel connector is stopped on purpose.
 ROTATION_OFF = os.environ.get("OY_ROTATION_OFF", "/etc/oy-deploy/rotation-off")
@@ -803,6 +807,82 @@ def failed_units() -> list:
     return [u for u in (line.split()[0] for line in text.splitlines() if line.split()) if not u.startswith("run-")][:20]
 
 
+# --- Into the mesh: this node's figures as synced rows, part by part, each only when it changed and at most so often --
+# (seconds): one row per part, written over; the page of every node reads them (admin.py nodes). A part whose JSON is
+# long goes compressed (rows.pack). "now" every minute (it is also the sign that the node reports), the probes' slots
+# every ten minutes, the journal's events when they changed, the stray rows when a scan found others, their hours with
+# each new hour.
+PUBLISH_EVERY = {"now": 55, "probe": 590, "events": 55, "stray": 290, "stray-hours": 3000}
+EVENTS_MOST = 90_000  # the newest events up to this much JSON (a node that flaps a week long keeps the latest)
+
+
+class Publish:
+    def __init__(self, path: str):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # rows.py beside it (python3 -I leaves it out)
+        import rows
+        self.rows, self.hub, self.last, self.said = rows, rows.Hub(path), {}, None
+
+    def due(self, part: str, value, now: float) -> bool:
+        digest = hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).digest()
+        last = self.last.get(part)
+        return last is None or (last[0] != digest and now - last[1] >= PUBLISH_EVERY[part])
+
+    def round(self, node: str, parts: dict, now: float) -> None:
+        put, wrote = [], {}
+        for part, value in parts.items():
+            if value is not None and self.due(part, value, now):
+                put.append({"kind": "node", "key": f"{node}/{part}", "body": self.rows.pack(value)})
+                wrote[part] = (hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).digest(), now)
+        if not put:
+            return
+        try:
+            self.hub.change(put=put)
+            self.last.update(wrote)
+            if self.said:
+                print("oy-node-stats: into the mesh again", file=sys.stderr, flush=True)
+            self.said = None
+        except (self.rows.Unavailable, OSError, ValueError) as e:
+            if str(e) != self.said:  # said once, not every minute
+                print(f"oy-node-stats: not into the mesh: {e}", file=sys.stderr, flush=True)
+            self.said = str(e)
+
+
+_publish: dict = {"p": None}
+
+
+def newest_events(events: list | None) -> list | None:
+    """The events, the oldest left out beyond EVENTS_MOST of JSON."""
+    if events is None:
+        return None
+    out, size = [], 0
+    for e in reversed(events):
+        size += len(json.dumps(e, separators=(",", ":"))) + 1
+        if size > EVENTS_MOST:
+            break
+        out.append(e)
+    return out[::-1]
+
+
+def publish(out: dict, history_slots: dict | None, stray_rows: dict | None) -> None:
+    """This round's figures into the mesh (Publish), when the hub has an admin socket for it."""
+    if not ADMIN_SOCKET or not out.get("id"):
+        return
+    if _publish["p"] is None:
+        _publish["p"] = Publish(ADMIN_SOCKET)
+    now_part = {k: v for k, v in out.items() if k != "events"}
+    probe = out.get("probe") or {}
+    now_part["probe"] = {"url": probe.get("url"), "last": probe.get("last")}
+    hours = (stray_rows or {}).get("hours")
+    _publish["p"].round(out["id"], {
+        "now": now_part,
+        "probe": history_slots,
+        "events": newest_events(out.get("events")),
+        "stray": {k: v for k, v in stray_rows.items() if k != "hours"} if stray_rows else None,
+        # Only its keys' change counts as new (its newest hour); the values of an hour stay.
+        "stray-hours": hours,
+    }, time.time())
+
+
 def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours | None" = None) -> dict:
     now = int(time.time() * 1000)
     minute = now // 60000
@@ -849,16 +929,17 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     out["probe"] = {"url": PROBE_URL, "last": {**edge, "mesh": mesh}, **history.slots(minute)}
     body = json.dumps(out, separators=(",", ":")).encode()
     write(out_dir, "node.json", body)  # counts and milliseconds only
-    stray_body = None
+    stray_body = stray_rows = None
     if out.get("id") and scan:
         try:
-            rows = stray(now, out["id"], list(members))
+            stray_rows = stray(now, out["id"], list(members))
             if hours is not None:
-                rows["hours"] = hours.add(now // 3_600_000, rows)
-            stray_body = json.dumps(rows, separators=(",", ":")).encode()
+                stray_rows["hours"] = hours.add(now // 3_600_000, stray_rows)
+            stray_body = json.dumps(stray_rows, separators=(",", ":")).encode()
             write(out_dir, "stray.json", stray_body)
         except (sqlite3.Error, OSError) as e:
             out["errors"]["stray"] = str(e)[:200]
+    publish(out, {k: v for k, v in out["probe"].items() if k not in ("url", "last")}, stray_rows)
     global _body, _stray_body
     with _body_lock:
         _body = body

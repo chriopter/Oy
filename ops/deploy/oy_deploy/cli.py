@@ -297,17 +297,31 @@ def admin_envs(s: config.Settings, a, ident: str) -> list:
     return envs
 
 
+def admin_nodes(s: config.Settings, a) -> list[str]:
+    """The nodes to put the page on: those named, or with --all every member of this config's service; the node the
+    others pass the page's port to before ([ingress] forward_to) last, so its address for them goes only once each
+    serves its own."""
+    if getattr(a, "all", False):
+        names = [m.id for m in s.nodes if m.mesh and not m.planned and "<" not in m.ssh]
+    else:
+        names = list(a.nodes or [])
+    if not names:
+        raise SystemExit("oy-deploy admin: name the node(s), or --all")
+    to = s.ingress.forward_to if s.ingress and s.ingress.forward_to else ""
+    return sorted(dict.fromkeys(names), key=lambda n: n == to)
+
+
 def cmd_admin(s: config.Settings, a) -> int:
-    """The admin page on the named nodes (usually the one behind the operator's admin hostname), showing this
-    config's service and each --with service as environments; the Mesh card's node stats on every member of each
-    service with [admin] node_stats_port (oy-node-stats, read only, nothing else restarted)."""
-    if not a.nodes:
-        raise SystemExit("oy-deploy admin: name the node(s)")
+    """The admin page on the named nodes (--all: on every node, each serving its own; the figures, incidents and
+    histories come from the mesh), showing this config's service and each --with service as environments; the Mesh
+    card's node stats on every member of each service with [admin] node_stats or node_stats_port (oy-node-stats,
+    read only, nothing else restarted), once."""
     derive = bool(getattr(a, "stats_key", False))
-    for ident in a.nodes:
+    source = s.node(a.secrets_from) if getattr(a, "secrets_from", None) else None
+    for i, ident in enumerate(admin_nodes(s, a)):
         envs = admin_envs(s, a, ident)
         secrets = {}
-        if derive and not a.dry_run:
+        if derive and not a.dry_run and i == 0:
             from . import stats_key
             try:  # one read of each environment's service seed; only the derived key goes to the nodes
                 for e in envs:
@@ -318,7 +332,8 @@ def cmd_admin(s: config.Settings, a) -> int:
             except stats_key.Failed as e:
                 raise SystemExit(f"oy-deploy admin --stats-key: {e}") from None
         runner = run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout)
-        runner.run(steps.admin_plan(envs, getattr(a, "levels_from", None), derive))
+        runner.run(steps.admin_plan(envs, getattr(a, "levels_from", None) if i == 0 else None, derive,
+                                    node_stats=i == 0, secrets_from=source))
     return 0
 
 
@@ -731,7 +746,11 @@ def parser() -> argparse.ArgumentParser:
 
     ad = sub.add_parser("admin", help="the admin page on a node, its environments this config's service and each --with "
                         "service (needs /etc/yo/admin.env there)")
-    ad.add_argument("nodes", nargs="+", help="node ids")
+    ad.add_argument("nodes", nargs="*", help="node ids")
+    ad.add_argument("--all", action="store_true", help="every node of the service, each serving its own page")
+    ad.add_argument("--secrets-from", metavar="NODE",
+                    help="copy NODE's /etc/yo/admin.env (login, session key, Access) to the others first: one "
+                         "session for every node's page (read and written on the nodes, kept in memory only)")
     ad.add_argument("--with", dest="with_", action="append", metavar="CONFIG",
                     help="another service's TOML shown as an environment too (its node on the same server)")
     ad.add_argument("--levels-from", metavar="NODE",
