@@ -1001,18 +1001,21 @@ def admin_tokens_script(envs: list[Env]) -> str:
 ADMIN_HUB_DROPIN = "admin-socket.conf"
 
 
-def admin_hub_dropin(service: str) -> str:
+def admin_hub_dropin(service: str, socket: str = "") -> str:
     """On the admin page's node, over the hub unit `service`: the hub in the page's group, which it hands its admin
     socket to (YO_ADMIN_SOCKET_GID: the group's number as the system resolves it here, NSS included), so the page
     reaches the admin routes without a token. Taken in at the hub's next start (`oy-deploy update`); until then the
-    page uses the token. Refused without the group (a unit naming a missing group would not start)."""
+    running hub's socket (`socket`) is handed to the group here and now, so a node's new page needs no restart of its
+    hub. Refused without the group (a unit naming a missing group would not start)."""
     path = f"/etc/systemd/system/{service}.service.d/{ADMIN_HUB_DROPIN}"
+    now = (f"if [ -S {q(socket)} ]; then chgrp yo-admin {q(socket)} && chmod 0660 {q(socket)} && "
+           f"echo 'admin socket handed to the page now'; fi\n") if socket else ""
     return f"""gid=$(getent group yo-admin | cut -d: -f3)
 case "$gid" in ''|*[!0-9]*) echo 'refused: no group yo-admin' >&2; exit 1;; esac
 install -d -m 0755 {q(os.path.dirname(path))}
 printf '[Service]\\nSupplementaryGroups=yo-admin\\nEnvironment=YO_ADMIN_SOCKET_GID=%s\\n' "$gid" > {q(path)}.new
 chmod 0644 {q(path)}.new && mv -f {q(path)}.new {q(path)}
-"""
+{now}"""
 
 
 def admin_dropins(envs: list[Env]) -> dict[str, str]:
@@ -1231,7 +1234,7 @@ install -d -m 0755 {ADMIN_DIR}.new
     # Each environment's hub here hands its admin socket to the page's group (at its next start; nothing restarted).
     for e in envs:
         out.append(Step("admin", f"drop-in {e.n.service}.service (admin socket for the page)", n,
-                        admin_hub_dropin(e.n.service)))
+                        admin_hub_dropin(e.n.service, admin_socket(e.n))))
     for e, u in zip(envs, status_units):
         out.append(Step("admin", f"unit {u}", n, put(f"/etc/systemd/system/{u}", "0644", "root"),
                         stdin=("text", admin_status_unit(e))))

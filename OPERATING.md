@@ -473,6 +473,14 @@ runs them all (`oy service-host`, `oy service-script`, spec 4.5). A service that
 address from outside, at every node: `/v1/svc/NAME/hook/…`, and with `service_api_host = "api.example.org"` in
 `hub.toml` also `https://api.example.org/NAME/…`. The proxy needs one rule for that host, to every node, path kept
 (oy-deploy `[cloudflare] routes`: `{ hostname = "api.example.org", port = 8080 }`, the hub's port); a new service needs nothing there. Every other service, and every other path on that host: `404`.
+The host's own pages, at every node alike: `/services`, the services of the checkout as a list for the web (each one's
+name, group, about, bridge and logo path; any page may read it, cached an hour), `/services/FOLDER.png` their logos,
+and `/` a redirect to `service_api_home` (`[services] api_home`, an `https://` address; without it `404`). A web call
+goes to this node's instance first; where none runs here (its program gone, the runner down, a node starting) the hub
+hands it to the mesh (the synced `service_hook`, the request with its body of at most 64 KB): a node whose instance runs
+takes it through its claim (one node only), answers it, and the node the call came to sends that answer, then the row
+goes (seconds). None takes it within 3 s: `503`, try again. The services' old entrance (a daemon of its own on one
+node, its port passed on by the others) is no longer needed.
 
 `[services.executor]` (a program of the services repository's releases, pinned by version and SHA-256) is what ran
 the services before Oy did; it stays for a rolling update: a node with it and a node with `{oy}` share accounts,
@@ -556,7 +564,8 @@ direct routes: with `YO_DIRECT_GONE=1` a hub runs without `hub.key`.
 
 ### admin
 
-`oy-deploy --config SERVICE.toml admin NODE [--with OTHER.toml ...] [--levels-from NODE] [--dry-run]`: the admin page
+`oy-deploy --config SERVICE.toml admin NODE|--all [--with OTHER.toml ...] [--secrets-from NODE] [--levels-from NODE]
+[--dry-run]`: the admin page
 ([`ops/admin`](ops/admin)) on that node, one instance for several **environments**: this config's service (the page's
 default) and each `--with` service that has a node on the same server (the same id or ssh). The page has a switcher
 in its top bar (remembered per browser; key 0 the next one): every card shows the selected environment. Each
@@ -633,6 +642,56 @@ tables; last seen per device as this node saw it; waiting envelopes, photos and 
 (all of them on a mesh of one; two nodes hold each on a larger mesh); counts, support threads and diagnostics as this
 node's own (local tables, as Oy keeps them). Support, reserved names, diagnostics and the live strip go to Oy's
 `/v1/admin/*` routes as before.
+
+#### Every node serves the page (`--all`)
+
+With `--all` the page goes on every member of the service, each node serving its own on `127.0.0.1:8081` (`[admin]
+port`): the tunnel's route for the admin hostname reaches whichever node the proxy picks, and a node that is down takes
+none of the others' pages with it. The node the others passed the port to before (`[ingress] forward_to`) comes last;
+each run takes away that port's forward (`oy-forward-8081`, and on that node `oy-expose-8081`) as its own page starts
+(take `8081` out of `[ingress] forward` too). The login, session key and Access settings must be the same on every
+node (a session signed on one is checked on the next): `--secrets-from NODE` reads `/etc/yo/admin.env` there (root)
+and writes it onto the others (root 0600) where it differs, kept in memory between the two, never shown.
+
+What every page shows comes from the mesh, not from one node's files, in the synced `ops_row` (written through each
+hub's admin socket, `/v1/admin/ops/rows`; read from the node's own copy, so a node cut off from the others still shows
+what it has):
+
+| Rows | Written by | How often |
+|---|---|---|
+| `node` `NODE/now`, `/probe`, `/events`, `/stray`, `/stray-hours` | each node's oy-node-stats, its own figures (`OY_ADMIN_SOCKET`) | each part only when it changed: now each minute, the probes' slots every 10 min, the journal's events when new, the stray rows' scan every 5 min, their hours each hour; a part over 24 KB compressed |
+| `node` `NODE/admin` | each node's page | its heartbeat, each minute |
+| `incident`, `seen` | the incidents (incidents.py MeshStore), the marks on them | the writing page, each minute, only what changed; a mark by any page |
+| `done` | Feedback marked done | any page |
+| `version` | the app versions over time | the writing page, at most every 10 min and each new hour |
+| `level` | the hourly levels (active users, builds, the queue) | each node's collector its finished hours where the mesh has none or a lighter one, 48 at most every 10 min |
+| `snapshot` | the collector's slow figures (all but those of the minute) | the writing node's collector every 10 min, only the keys that changed |
+
+One page at a time writes what is the mesh's: the first by name of those whose heartbeat is under 3 minutes old;
+if it goes, the next takes over. The other nodes' collectors compute only the figures of the minute (the live strip,
+the counts of today, the queue) and take the slow ones from the mesh (`slow-ENV.json` beside `users.json` keeps them
+between runs); without them for 30 minutes, or when the page asks after a change, a node computes all itself. The
+users' table is built on the node whose page shows it, when it is opened (at most every 10 minutes). The live strip
+shows this node's Yos as they come and the others' from the mesh's minutes (a minute late at most): no connection
+between the nodes but the mesh's own. A node's rows not written for 7 days (it left) go.
+
+The page's files of before are taken in once, on the node that has them, each row only where the mesh has none:
+`incidents.db`, `feedback-done.json`, `version-days.json` (each then `*.migrated`), the levels kept by `--levels-from`.
+A hub of a release before these rows answers `404`: its node's page keeps its own files and pulls the members'
+oy-node-stats as before, so old and new work side by side while the nodes are updated.
+
+oy-node-stats on every member with `[admin] node_stats = true`; with `node_stats_port` also its socket on the mesh's
+network as before (the read key then too). Without the port the socket goes (and the read key is not needed).
+
+Light enough for a node of one core: the collector runs each minute (`Nice=19`, idle I/O, `CPUQuota=50%`,
+`MemoryMax=160M`), the status writers every 3 s only while the page is looked at (else every 30 s), the page caches
+units' states for 5 s. Measured on a made-up service the size of the live one (5,700 accounts, 6,800 devices, 30 days of
+three nodes' counters; `ops/admin/dev/bench_data.py`, `bench_collector.py`): a collector run of the minute 0.15 s of
+CPU and 43 MB, the writing node's slow run 0.8 s and 75 MB every 10 minutes; before, 0.8 s and 76 MB every 30 s on the
+one admin node.
+
+Rollback: the page's files of before (`/opt/yo/admin.old`), the `*.migrated` files renamed back, the forwards again by
+the release of before; the rows stay in the mesh, unread.
 
 #### The node is the admin (no admin token, issue #20)
 
