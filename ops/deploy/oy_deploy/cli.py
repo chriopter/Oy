@@ -485,6 +485,8 @@ def backup_fetch_here(s: config.Settings, a) -> int:
     b = s.backup
     if not a.nodes or len(a.nodes) != 1 or not a.to:
         raise SystemExit("oy-deploy backup fetch: one node id and --to DIR")
+    if b.none:
+        raise SystemExit('oy-deploy backup fetch: [backup] remote = "none" keeps no archive per node: --offsite --to DIR')
     if not b.identity:
         raise SystemExit("oy-deploy backup fetch: [backup] identity (the age private key file) not set")
     for tool in ("age", "zstd", "tar") + (() if b.local else ("rclone",)):

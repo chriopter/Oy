@@ -389,12 +389,16 @@ class Backup:
     (hourly, a systemd --user timer here) copies them to `local_dir`/<node id>/, checks that each decrypts, and keeps
     `keep_hours` hourly then `keep_days` daily there. No credentials on the nodes.
 
+    remote = "none": no full archive at all, off site only (needs `offsite`): the node that leads copies app.db and
+    uploads the off-site copy below, the others skip. No photos, no envelopes in any backup: a restore is a new mesh
+    with every account (OPERATING.md, Backups).
+
     offsite: a second copy off site (an rclone remote path, e.g. "r2:yo-backups/oy"), beside `remote`: the mesh's synced
     state only (app.db and etc; no photos, no envelopes), from the node that leads the mesh at the time, under synced/
     (retention `keep_hours`/`keep_days`, or none with `offsite_delete = false`). Its rclone.conf comes from
     `offsite_conf_command` (e.g. ["op", "read", "op://Vault/Item/rclone.conf"]): over SSH stdin to the node (root 0600),
     never on this disk."""
-    remote: str  # "local", or an rclone remote path (each node writes REMOTE/<node id>/)
+    remote: str  # "local", "none" (off site only), or an rclone remote path (each node writes REMOTE/<node id>/)
     recipients: str  # local file: the age public key(s) the backups are encrypted to
     identity: str = ""  # local file: the operator's age private key (fetch, pull: never sent anywhere)
     rclone_conf: str = ""  # local file: rclone's config with the remote's credentials (/etc/yo/rclone.conf, 0600)
@@ -409,9 +413,19 @@ class Backup:
     blob_gone_days: int = 7  # no longer used (the off-site copy holds no photos): accepted, so older configs load
     offsite_delete: bool = True  # false under an object lock: never delete off site; the bucket's lifecycle rule expires
 
+    def __post_init__(self):
+        if self.remote == "none" and not re.fullmatch(r"[^/][^/]*:.*", self.offsite):
+            raise SystemExit('oy-deploy: [backup] remote = "none" (off site only) needs offsite, an rclone remote path '
+                             '(remote:path)')
+
     @property
     def local(self) -> bool:
         return self.remote == "local"
+
+    @property
+    def none(self) -> bool:
+        """remote = "none": off site only, from the node that leads; no archive on or from the nodes."""
+        return self.remote == "none"
 
     def out(self, n: Node) -> str:
         """remote = "local": where the node keeps its backups for the pull."""
