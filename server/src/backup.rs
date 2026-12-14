@@ -214,7 +214,7 @@ pub(crate) const EXTRA_SYNCED: [&str; 20] = [
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 24] = [
+const NOT_RESTORED: [(&str, &str); 25] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
