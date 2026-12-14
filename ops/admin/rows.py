@@ -52,6 +52,8 @@ class Hub:
         return bool(self.path) and os.path.exists(self.path) and os.access(self.path, os.R_OK | os.W_OK)
 
     def _call(self, method: str, path: str, body: bytes | None = None):
+        if not self.path:
+            raise Unsupported("no admin socket configured")  # nothing of the mesh here: this node's files
         if not self.usable():
             raise Unavailable(f"no admin socket {self.path!r}")
         conn = _Unix(self.path, self.timeout)
