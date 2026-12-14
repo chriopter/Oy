@@ -2234,6 +2234,7 @@ def collect_env(name: str, now: int) -> dict:
     db = mesh_db(path)
     try:
         writer = am_writer(db, env.get("node"), now) if db else False
+        alone = not db or not env.get("node")  # no mesh to share with (or no name in it): every SLOW_EVERY here
         own, own_at = local_slow(name)
         slow, at = own, own_at
         # The mesh's, where they are newer than this node's copy: read (and unpacked) once, then kept here.
@@ -2246,7 +2247,7 @@ def collect_env(name: str, now: int) -> dict:
         asked = mtime_ms(request) > own_at and now - mtime_ms(request) < WANT_MS
         wants_detail = now - mtime_ms(os.path.join(os.path.dirname(request), "want-detail-" + name)) < WANT_MS \
             and now - mtime_ms(detail) >= DETAIL_EVERY_MS
-        due = slow is None or now - at >= (SLOW_EVERY_MS if writer or not db else SLOW_STALE_MS)
+        due = slow is None or now - at >= (SLOW_EVERY_MS if writer or alone else SLOW_STALE_MS)
         if not (due or asked or wants_detail):
             return merge(slow, hub(name, path, fast=True))
         h = hub(name, path)

@@ -429,8 +429,13 @@ class MeshStore(Store):
     def _write(self, env: str, conn, before: dict, seen: set) -> None:
         after = self._rows(conn)
         put, delete = [], []
+        last = COLUMNS.index("last")
         for id_, row in after.items():
             if before.get(id_) == row:
+                continue
+            # A closed one seen again by the journal (only its `last` moved): nothing to write each minute.
+            old = before.get(id_)
+            if old and row[COLUMNS.index("end")] is not None and old[:last] + old[last + 1:] == row[:last] + row[last + 1:]:
                 continue
             key = id_
             if id_ not in before:  # new here: an id of its own in the mesh

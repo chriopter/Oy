@@ -131,6 +131,8 @@ class MeshStoreTests(unittest.TestCase):
         calls = self.hub.calls
         self.store.found("live", found, None, T + 3_600_000)
         self.assertEqual(self.hub.calls, calls, "nothing changed: nothing written")
+        self.store.found("live", incidents.detect(events, T + 3_660_000), None, T + 3_660_000)
+        self.assertEqual(self.hub.calls, calls, "a closed one seen again a minute later: not written each minute")
         self.assertEqual([i["kind"] for i in self.store.list("live")], ["mesh"])
 
 
