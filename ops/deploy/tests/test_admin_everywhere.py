@@ -128,3 +128,13 @@ def test_the_api_host_s_home_goes_into_hub_toml(tmp_path):
     with pytest.raises(SystemExit):
         with __import__("unittest.mock").mock.patch.object(config, "git_head", return_value="a" * 40):
             config.parse_services({**raw, "api_home": "http://example.org"})
+
+
+def test_while_the_pages_change_over_any_members_page_may_still_pull_a_nodes_figures(tmp_path):
+    (tmp_path / "yo.toml").write_text(MESH.replace("node_stats = true", "node_stats_port = 8081"))
+    s = config.load(str(tmp_path / "yo.toml"))
+    e = steps.Env(s, s.nodes[0])
+    sock = steps.node_stats_socket(s.nodes[1], e)
+    assert "IPAddressAllow=100.64.0.1 100.64.0.15\n" in sock and "IPAddressDeny=any" in sock
+    start = next(st for st in steps.node_stats_plan(s.nodes[1], e, e.members()) if st.title == "start, check").script
+    assert "from 100.64.0.1 to any port 8081" in start and "from 100.64.0.15 to any port 8081" in start

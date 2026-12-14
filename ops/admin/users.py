@@ -165,7 +165,13 @@ def table_names(db) -> list:
                       " AND name NOT IN ('todos', 'settings', 'feedback') ORDER BY name, schema").fetchall()
     if any(schema != "main" for schema, _ in rows):
         rows = [(s, n) for s, n in rows if n not in MURMUR_INTERNAL]
-    return rows
+    # Web calls handed between nodes carry their requests (paths, headers, bodies): never in the viewer.
+    return [(s, n) for s, n in rows if n not in NOT_SHOWN]
+
+
+NOT_SHOWN = ("service_hook",)
+# A service's secrets: their names in the viewer, never their values.
+HIDDEN_COLUMNS = {"service_secret": ("value",)}
 
 
 def tables(db) -> list:
@@ -179,8 +185,10 @@ def tables(db) -> list:
                  if name == "diag" and "diag_install" in bare else "")
         cur = db.execute(f"SELECT *{extra} FROM {q} LIMIT ?", (TABLE_ROWS,))
         columns = [c[0] for c in cur.description]
+        hidden = HIDDEN_COLUMNS.get(name, ())
         out.append({"name": name, "columns": columns,
-                    "rows": [[cell_value(v, c) for v, c in zip(row, columns)] for row in cur],
+                    "rows": [["<hidden>" if c in hidden and v is not None else cell_value(v, c) for v, c in zip(row, columns)]
+                             for row in cur],
                     "count": db.execute(f"SELECT count(*) FROM {q}").fetchone()[0]})
     return out
 
@@ -2177,8 +2185,9 @@ def publish_slow(name: str, db, slow: dict, now: int) -> None:
             put.append({"kind": "snapshot", "key": key, "body": rows.pack(value)})
     gone = [{"kind": "snapshot", "key": k} for k in before if k != "meta" and k not in slow]
     hub_ = rows.Hub(envs.get(name).get("admin_socket") or "")
-    hub_.change(put=put, delete=gone)
-    hub_.change(put=[{"kind": "snapshot", "key": "meta", "body": {"v": {"at": now, "keys": sorted(slow)}}}])
+    # In one write with the list that names them (one entry of the mesh's log): a reader never takes a mix.
+    meta = {"kind": "snapshot", "key": "meta", "body": {"v": {"at": now, "keys": sorted(slow)}}}
+    hub_.change(put=put + [meta], delete=gone, most=rows.MOST_WRITE)
 
 
 def local_slow(name: str) -> tuple[dict | None, int]:
@@ -2256,7 +2265,8 @@ def collect_env(name: str, now: int) -> dict:
         except (sqlite3.Error, OSError) as e:
             h.setdefault("errors", {})["detail"] = str(e)[:200]
         h = slim(h)
-        slow = {k: v for k, v in h.items() if k not in FAST_KEYS}
+        # The events whole (their days, year and totals; the minute's overlay them, merge_events).
+        slow = {k: v for k, v in h.items() if k not in FAST_KEYS or k == "events"}
         keep_slow(name, slow, now)
         if writer:
             try:

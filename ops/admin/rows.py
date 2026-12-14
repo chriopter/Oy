@@ -21,7 +21,14 @@ NODE_FRESH_MS = 180_000
 
 
 class Unavailable(Exception):
-    """The hub has no such routes (a release before them), or its socket cannot be opened."""
+    """The hub's socket cannot be opened or did not answer (try again), or it has no such routes (Unsupported)."""
+
+
+class Unsupported(Unavailable):
+    """The hub has no such routes: a release before them (its node's page keeps its own files)."""
+
+
+MOST_WRITE = 900_000  # one call's JSON at most (the hub takes 1 MB): a larger change goes in several
 
 
 class _Unix(http.client.HTTPConnection):
@@ -57,7 +64,7 @@ class Hub:
         finally:
             conn.close()
         if r.status == 404:
-            raise Unavailable("the hub has no admin rows (a release before them)")
+            raise Unsupported("the hub has no admin rows (a release before them)")
         if r.status >= 400:
             raise OSError(f"{method} {path}: HTTP {r.status} {data[:200]!r}")
         return json.loads(data) if data else None
@@ -67,14 +74,14 @@ class Hub:
         query = urlencode([("kind", k) for k in kinds] + ([("since", str(since))] if since else []))
         return self._call("GET", "/v1/admin/ops/rows?" + query)
 
-    def change(self, put=(), delete=(), trim=()) -> None:
+    def change(self, put=(), delete=(), trim=(), most: int = 400_000) -> None:
         """put: [{"kind", "key", "body", "mode", "weight"}]; delete: [{"kind", "key"}]; trim: [{"kind", "prefix",
-        "before"}]. Sent in pieces of at most 400 KB (each a write of its own)."""
+        "before"}]. Sent in pieces of at most `most` bytes (each a write of its own, in the order given)."""
         changes = [("put", p) for p in put] + [("delete", d) for d in delete] + [("trim", t) for t in trim]
         batch, size = {"put": [], "delete": [], "trim": []}, 0
         for what, item in changes:
             n = len(json.dumps(item, separators=(",", ":")))
-            if size and (size + n > 400_000 or sum(map(len, batch.values())) >= 400):
+            if size and (size + n > most or sum(map(len, batch.values())) >= 400):
                 self._call("POST", "/v1/admin/ops/rows", json.dumps(batch, separators=(",", ":")).encode())
                 batch, size = {"put": [], "delete": [], "trim": []}, 0
             batch[what].append(item)

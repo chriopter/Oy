@@ -47,7 +47,7 @@ class FakeHub:
                 "rows": [[k, key, at, w, json.loads(body)] for (k, key), (at, w, body) in sorted(self.table.items())
                          if k in kinds and at >= since]}
 
-    def change(self, put=(), delete=(), trim=()):
+    def change(self, put=(), delete=(), trim=(), most=None):
         self.calls += 1
         for p in put:
             if p["kind"] == "node" and not p["key"].startswith(self.node + "/"):
@@ -141,6 +141,11 @@ class LiveFromMinutesTests(unittest.TestCase):
         admin = load_admin()
         seen = {}
         first = [["hub-2", 100, "yo-in", 3], ["hub-1", 100, "yo-in", 5], ["hub-2", 100, "http", 9]]
+        idle = {}
+        admin.live_from_minutes(idle, [], "hub-1")
+        self.assertEqual(len(admin.live_from_minutes(idle, [["hub-2", 100, "yo-in", 2]], "hub-1")), 2,
+                         "after an empty look the first Yos come")
+        seen = {}
         self.assertEqual(admin.live_from_minutes(seen, first, "hub-1"), [], "the first look only notes them")
         more = [["hub-2", 100, "yo-in", 5], ["hub-2", 101, "bot-yo", 1], ["hub-1", 100, "yo-in", 9]]
         got = [json.loads(e[len(b"data: "):]) for e in admin.live_from_minutes(seen, more, "hub-1")]
@@ -176,6 +181,35 @@ class NodeFiguresTests(unittest.TestCase):
         kept = ns.newest_events(events)
         self.assertLessEqual(len(json.dumps(kept, separators=(",", ":"))), ns.EVENTS_MOST)
         self.assertEqual(kept[-1], events[-1])
+
+
+class MigrationTests(unittest.TestCase):
+    def test_the_version_history_of_before_fills_what_the_mesh_lacks_and_its_file_goes(self):
+        admin = load_admin()
+        hub = FakeHub()
+        hub.table[("node", "hub-1/admin")] = (T, 0, json.dumps({"v": {}}))
+        # A page of this release began the history already: today's bucket is its.
+        hub.table[("version", "history")] = (T, 0, json.dumps(rows.pack({"days": {"20": [9, 0, 0, 0]}, "hours": {},
+                                                                         "build_days": {}, "build_hours": {}})))
+        Path(admin.VERSIONS_FILE).write_text(json.dumps({"live": {"19": [1, 2, 3, 4], "20": [0, 0, 0, 0]}, "dev": {}}))
+        with patch.object(admin, "mesh_hub", return_value=hub):
+            admin.migrate_files()
+        h = rows.unpack(json.loads(hub.table[("version", "history")][2]))
+        self.assertEqual(h["days"], {"19": [1, 2, 3, 4], "20": [9, 0, 0, 0]})
+        self.assertTrue(Path(admin.VERSIONS_FILE + ".migrated").exists())
+
+
+class ViewerTests(unittest.TestCase):
+    def test_handed_web_calls_never_and_a_services_secrets_by_name_only(self):
+        import users
+        db = sqlite3.connect(":memory:")
+        db.executescript("""CREATE TABLE service_hook (id TEXT, request TEXT);
+            INSERT INTO service_hook VALUES ('a', '{"headers": {"authorization": "x"}}');
+            CREATE TABLE service_secret (service TEXT, name TEXT, value TEXT);
+            INSERT INTO service_secret VALUES ('bot', 'API_KEY', 's3cret');""")
+        got = {t["name"]: t for t in users.tables(db)}
+        self.assertNotIn("service_hook", got)
+        self.assertEqual(got["service_secret"]["rows"], [["bot", "API_KEY", "<hidden>"]])
 
 
 class SlowFiguresTests(unittest.TestCase):
@@ -232,7 +266,8 @@ class SlowFiguresTests(unittest.TestCase):
         hub = FakeHub(node="hub-2", clock=lambda: now)
         for (kind, key), value in [(("snapshot", "retention"), {"d1": [1, 2]})]:
             hub.table[(kind, key)] = (now, 0, json.dumps(rows.pack(value)))
-        full = {"retention": {"d1": [1, 2]}, "signup_days": [[1, 2]], "total": 3, "users": [], "errors": {}}
+        full = {"retention": {"d1": [1, 2]}, "signup_days": [[1, 2]], "total": 3, "users": [], "errors": {},
+                "events": {"yo-in": {"days": [1] * 14, "year": [1] * 365, "total": 99, "hours": [0] * 24, "today": 1}}}
         with patch.object(self.users, "hub", return_value=dict(full)), patch.object(self.users, "write_detail"), \
                 patch.object(self.users.rows, "Hub", return_value=hub):
             got = self.users.collect_env("live", now)
@@ -244,6 +279,8 @@ class SlowFiguresTests(unittest.TestCase):
         keys = rows.unpack(json.loads(hub.table[("snapshot", "meta")][2]))["keys"]
         self.assertIn("retention", keys)
         self.assertNotIn("total", keys)
+        self.assertIn("events", keys, "the events whole: their days, year and total")
+        self.assertEqual(hub.calls, 1, "the changed keys and their list in one write")
         self.assertTrue((self.dir / "slow-live.json").exists(), "kept here too")
 
 

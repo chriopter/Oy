@@ -103,6 +103,7 @@ def mesh_hub(name: str) -> rows.Hub:
 
 
 _mesh_cache: dict = {}
+_mesh_good: dict = {}  # each environment's rows as last read with success
 _mesh_lock = threading.Lock()
 
 
@@ -116,12 +117,18 @@ def mesh_rows(name: str, kinds: tuple, ttl: float = 10.0):
             return got[1]
     try:
         value = mesh_hub(name).rows(kinds)
-    except (rows.Unavailable, OSError, ValueError):
+    except rows.Unsupported:
         value = None
+    except (rows.Unavailable, OSError, ValueError):
+        # The socket did not answer this once (the hub restarting): what it said last, not this node's own files.
+        with _mesh_lock:
+            value = _mesh_good.get(key)
     with _mesh_lock:
         if len(_mesh_cache) > 64:
             _mesh_cache.clear()
         _mesh_cache[key] = (time.monotonic(), value)
+        if value is not None:
+            _mesh_good[key] = value
     return value
 
 
@@ -179,6 +186,9 @@ def heartbeat_loop() -> None:
         started = time.time()
         for name in envs.names():
             heartbeat_once(name, int(time.time() * 1000))
+        # Files of before still here (the hub was of a release before, or did not answer at the start): again.
+        if any(os.path.exists(f) for f in (incidents.state_path(), DONE_FILE, VERSIONS_FILE)):
+            section("migrated files", migrate_files)
         time.sleep(max(5.0, HEARTBEAT_EVERY - (time.time() - started)))
 
 
@@ -311,6 +321,26 @@ class CollectorRequest:
         marker = os.path.join(os.path.dirname(self.request_file), "want-" + hub)
         with open(marker, "ab"):
             os.utime(marker, None)
+
+    DETAIL_EVERY = 600
+    _asked: dict = {}
+
+    def want_detail(self, hub):
+        """The users' table (the detail database) is looked at: the collector builds it on this node (users.py
+        collect_env) while it is missing or older than DETAIL_EVERY, asked at once (its request file) at most every 30 s."""
+        here = os.path.dirname(self.request_file)
+        marker = os.path.join(here, "want-detail-" + hub)
+        with open(marker, "ab"):
+            os.utime(marker, None)
+        detail = os.path.join(os.path.dirname(os.path.abspath(self.users_file)), f"detail-{hub}.db")
+        try:
+            old = time.time() - os.path.getmtime(detail) >= self.DETAIL_EVERY
+        except OSError:
+            old = True
+        if old and time.monotonic() - self._asked.get(hub, -60) >= 30:
+            self._asked[hub] = time.monotonic()
+            with open(self.request_file, "ab") as f:
+                os.utime(f.fileno(), None)
 
     def snapshot(self, timeout=3, after=None, hub=None):
         requested = None
@@ -485,8 +515,8 @@ def done_set(key: str, done: bool) -> None:
             mesh_hub(name).change(delete=[{"kind": "done", "key": fid}])
         mesh_forget(name)
         return
-    except rows.Unavailable:
-        pass  # a hub of a release before: this node's file
+    except rows.Unsupported:
+        pass  # a hub of a release before: this node's file (any other failure: the caller's 503)
     with _done_lock:
         keys = set(done_file())
         (keys.add if done else keys.discard)(key)
@@ -909,19 +939,21 @@ LIVE_MESH_EVERY = 5
 def live_from_minutes(seen: dict, minutes: list, me: str) -> list[bytes]:
     """The other nodes' Yos since the last look, as live events: each node's count per minute and kind (the mesh's
     stat_mesh_minute, written by each node once a minute) against what `seen` had, one event per Yo more. A first look
-    only notes them (nothing of the past hour comes again)."""
-    out, first = [], not seen
+    only notes them (nothing of the past hour comes again); an empty one counts as a look."""
+    out, first = [], not seen.get("looked")
+    counts = seen.setdefault("counts", {})
+    seen["looked"] = True
     for node, minute, kind, n in minutes:
         k = LIVE_KINDS.get(kind)
         if not k or node == me:
             continue
-        before = seen.get((node, minute, kind))
-        seen[(node, minute, kind)] = n
+        before = counts.get((node, minute, kind))
+        counts[(node, minute, kind)] = n
         if not first:
             more = n - (before or 0)
             out += [b"data: " + json.dumps({"k": k, "n": node}, separators=(",", ":")).encode() + b"\n\n"] * max(0, min(more, 50))
-    for x in [x for x in seen if x[1] < max((m[1] for m in minutes), default=0) - 15]:
-        del seen[x]
+    for x in [x for x in counts if x[1] < max((m[1] for m in minutes), default=0) - 15]:
+        del counts[x]
     return out
 
 
@@ -1321,9 +1353,16 @@ def migrate_files() -> None:
     for name in names:
         if not isinstance(history, dict):
             break
-        h = {k: history.get(name + suffix) or {} for k, suffix in SERIES.items()}
+        kept = {k: history.get(name + suffix) or {} for k, suffix in SERIES.items()}
         try:
-            mesh_hub(name).change(put=[{"kind": "version", "key": "history", "body": rows.pack(h), "mode": "new"}])
+            # Merged with what the mesh has (a page of this release may have begun it): its buckets win, the file
+            # fills those it lacks.
+            got = mesh_hub(name).rows(("version",))
+            now_h = next((rows.unpack(b) for _, key, _, _, b in got["rows"] if key == "history"), None)
+            now_h = now_h if isinstance(now_h, dict) else {}
+            merged = {k: {**(kept.get(k) or {}), **(now_h.get(k) if isinstance(now_h.get(k), dict) else {})} for k in SERIES}
+            if merged != {k: now_h.get(k) for k in SERIES}:
+                mesh_hub(name).change(put=[{"kind": "version", "key": "history", "body": rows.pack(merged)}])
             moved["versions"].add(name)
         except (rows.Unavailable, OSError, ValueError) as e:
             print(f"migrate version history: {name}: {e}", flush=True)
@@ -1724,6 +1763,10 @@ class Admin(BaseHTTPRequestHandler):
             if hub not in envs.names():
                 return self.send(400, b"Bad request", "text/plain")
             try:
+                collector.want_detail(hub)
+            except OSError:
+                pass
+            try:
                 if path == "/people.json":
                     data = people(hub, int(query.get("offset", ["0"])[0]), query.get("sort", ["created"])[0],
                                   query.get("dir", ["desc"])[0] != "asc", query.get("q", [""])[0][:64],
@@ -1897,7 +1940,10 @@ class Admin(BaseHTTPRequestHandler):
             hub, fid = form.get("hub", [""])[0], form.get("id", [""])[0]
             if hub not in envs.names() or not (fid.isdigit() or (fid[:1] == "r" and 0 < len(fid) <= 33 and all(c in "0123456789abcdef" for c in fid[1:]))):
                 return self.send(400, b"Bad request", "text/plain")
-            done_set(f"{hub}:{fid}", form.get("done", ["0"])[0] == "1")
+            try:
+                done_set(f"{hub}:{fid}", form.get("done", ["0"])[0] == "1")
+            except (rows.Unavailable, OSError):
+                return self.send(503, b"", "text/plain")
             return self.send(204)
         if path != "/login":
             return self.send(404, b"Not found", "text/plain")
