@@ -42,6 +42,7 @@ NOT_RESTORED = frozenset({
     "node_dormant", "device_fetched", "device_push_gone", "device_dormant",
     "account_ip_day", "name_short_day", "stat_mesh", "stat_mesh_day", "stat_mesh_minute", "stat_hist",
     "stat_hist_day", "mesh_diag_backfill", "ops_report", "service_instance", "service_claim", "service_guard",
+    "service_hook",
 })
 # Export merges device activity from local.db, and migrate rewrites home_node; inbox_node is per-mesh routing.
 DEVICE_SKIP_COLS = frozenset({"home_node", "inbox_node", "last_seen_at", "ohttp_at", "app", "version"})

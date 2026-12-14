@@ -6,6 +6,7 @@ mod cleanup;
 pub(crate) mod dormant;
 mod inbox;
 pub(crate) use inbox::MESSAGE_SCHEMA;
+pub mod admin_rows;
 mod leader;
 mod link;
 mod mesh_stat;

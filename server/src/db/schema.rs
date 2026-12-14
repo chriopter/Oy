@@ -30,6 +30,8 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(super::link::TABLE)?;
     // The operator's checks (db/ops.rs), likewise.
     conn.execute_batch(super::ops::TABLE)?;
+    // The admin page's rows (db/admin_rows.rs), likewise.
+    conn.execute_batch(super::admin_rows::TABLE)?;
     // Short names per attested device and day (db/short_names.rs), likewise.
     conn.execute_batch(super::short_names::TABLE)?;
     conn.execute_batch(super::short_names::BANNED)?;

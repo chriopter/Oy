@@ -42,6 +42,8 @@ pub(crate) fn routes(hub: &Arc<Hub>) -> Router<Arc<Hub>> {
         .route("/v1/admin/names/report", get(get_names_report))
         .route("/v1/admin/push-banned", get(get_push_banned).post(post_push_banned))
         .route("/v1/admin/push-banned/{hash}", delete(delete_push_banned))
+        .route("/v1/admin/ops/rows", get(get_ops_rows).post(post_ops_rows))
+        .route("/v1/admin/ops/minutes", get(get_ops_minutes))
         .route_layer(axum::middleware::from_fn_with_state(hub.clone(), admin_only))
 }
 
@@ -152,6 +154,130 @@ async fn post_push_banned(State(hub): Hubs, body: Bytes) -> Res<Json<Value>> {
 async fn delete_push_banned(State(hub): Hubs, Path(hash): Path<String>) -> Res<StatusCode> {
     hub.db.set_push_bans(&[token_hash(&hash)?], false, now_ms()).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- the admin page's own rows (db/admin_rows.rs) ----
+
+/// `?kind=K&kind=K2[&since=MS]`: the rows of those kinds from this node's copy, without a read barrier (a node cut off
+/// from the others still shows what it has): `{"node", "now", "rows": [[kind, key, at, weight, body], ...]}`, each
+/// body as the JSON it was written as.
+async fn get_ops_rows(
+    State(hub): Hubs,
+    axum::extract::Query(query): axum::extract::Query<Vec<(String, String)>>,
+) -> Res<Response> {
+    use db::admin_rows::KINDS;
+    let mut kinds = Vec::new();
+    let mut since = 0i64;
+    for (name, value) in &query {
+        match name.as_str() {
+            "kind" => kinds.push(KINDS.iter().copied().find(|k| *k == value.as_str()).ok_or_else(bad)?),
+            "since" => since = value.parse().map_err(|_| bad())?,
+            _ => return Err(bad()),
+        }
+    }
+    if kinds.is_empty() {
+        return Err(bad());
+    }
+    let rows = hub.db.admin_rows(&kinds, since)?;
+    // Each body is JSON already (checked when written): copied in as it is, not parsed and written again.
+    let mut out = format!(r#"{{"node":{},"now":{},"rows":["#, json!(hub.db.node_name()), now_ms());
+    for (i, (kind, key, at, weight, body)) in rows.iter().enumerate() {
+        let body = serde_json::value::RawValue::from_string(body.clone()).map_err(|_| bad())?;
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(&(kind, key, at, weight, body)).map_err(|_| bad())?);
+    }
+    out.push_str("]}");
+    Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], out).into_response())
+}
+
+/// `{"put": [{"kind", "key", "body", "mode": "set"|"new"|"max", "weight"}], "delete": [{"kind", "key"}], "trim":
+/// [{"kind", "prefix", "before"}]}`, in one write. A node's own figures only under its own name (`NODE/…`).
+async fn post_ops_rows(State(hub): Hubs, body: Bytes) -> Res<StatusCode> {
+    let changes = ops_changes(&body, &hub.db.node_name())?;
+    hub.db.admin_rows_change(&changes, now_ms()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn ops_changes(body: &[u8], node: &str) -> Res<Vec<db::admin_rows::Change>> {
+    use db::admin_rows::{Change, Mode, KINDS, MOST_BODY, MOST_BYTES, MOST_KEY, MOST_ROWS};
+    if body.len() > MOST_BYTES + 64 * 1024 {
+        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+    let asked = json_body(body)?;
+    let list = |name: &str| asked.get(name).map_or(Ok(&[][..]), |v| v.as_array().map(Vec::as_slice).ok_or_else(bad));
+    let text = |v: &Value, name: &str| v.get(name).and_then(Value::as_str).map(str::to_owned).ok_or_else(bad);
+    let kind = |v: &Value| {
+        let kind = text(v, "kind")?;
+        if !KINDS.contains(&kind.as_str()) {
+            return Err(bad());
+        }
+        Ok(kind)
+    };
+    // A key: printable, no spaces, short. A node's figures: under this node's name.
+    let key = |v: &Value, kind: &str| {
+        let key = text(v, "key")?;
+        if key.is_empty() || key.len() > MOST_KEY || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(bad());
+        }
+        if kind == "node" && !key.strip_prefix(node).is_some_and(|rest| rest.starts_with('/')) {
+            return Err(refuse(StatusCode::FORBIDDEN));
+        }
+        Ok(key)
+    };
+    let (puts, deletes, trims) = (list("put")?, list("delete")?, list("trim")?);
+    if puts.len() + deletes.len() + trims.len() > MOST_ROWS {
+        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
+    }
+    let mut out = Vec::new();
+    let mut bytes = 0;
+    for p in puts {
+        let kind = kind(p)?;
+        let key = key(p, &kind)?;
+        let body = serde_json::to_string(p.get("body").ok_or_else(bad)?).map_err(|_| bad())?;
+        bytes += body.len();
+        if body.len() > MOST_BODY || bytes > MOST_BYTES {
+            return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
+        }
+        let mode = match p.get("mode").and_then(Value::as_str).unwrap_or("set") {
+            "set" => Mode::Set,
+            "new" => Mode::New,
+            "max" => Mode::Max,
+            _ => return Err(bad()),
+        };
+        let weight = match p.get("weight") {
+            None => 0,
+            Some(w) => w.as_i64().ok_or_else(bad)?,
+        };
+        out.push(Change::Put { kind, key, body, mode, weight });
+    }
+    for d in deletes {
+        let kind = kind(d)?;
+        out.push(Change::Delete { key: key(d, &kind)?, kind });
+    }
+    for t in trims {
+        let kind = kind(t)?;
+        let prefix = t.get("prefix").map_or(Ok(String::new()), |p| p.as_str().map(str::to_owned).ok_or_else(bad))?;
+        if prefix.len() > MOST_KEY {
+            return Err(bad());
+        }
+        let before = t.get("before").and_then(Value::as_i64).ok_or_else(bad)?;
+        out.push(Change::Trim { kind, prefix, before });
+    }
+    Ok(out)
+}
+
+/// `?since=MINUTE`: every node's live-strip minutes after it (the synced `stat_mesh_minute`, at most the last ten
+/// minutes), `[[node, minute, kind, n], ...]`: the admin page's live strip shows the other nodes' Yos from it.
+async fn get_ops_minutes(
+    State(hub): Hubs,
+    axum::extract::Query(query): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Res<Json<Value>> {
+    let now_minute = (now_ms() / 60_000) as i64;
+    let since = query.get("since").map_or(Ok(now_minute - 10), |s| s.parse::<i64>().map_err(|_| bad()))?;
+    let rows = hub.db.mesh_minutes(since.max(now_minute - 10))?;
+    Ok(Json(json!(rows)))
 }
 
 // ---- support threads ----
@@ -443,5 +569,62 @@ mod live_tests {
         assert_eq!(live_data(Event::MediaIn, Some("hub-14")), r#"{"k":"media","n":"hub-14"}"#);
         assert_eq!(live_data(Event::BotYo, None), r#"{"k":"bot"}"#);
         assert_eq!(live_data(Event::YoIn, Some(r#"a"b"#)), r#"{"k":"yo","n":"a\"b"}"#);
+    }
+}
+
+#[cfg(test)]
+mod ops_tests {
+    use super::*;
+    use db::admin_rows::{Change, Mode};
+
+    fn status(r: Res<Vec<Change>>) -> StatusCode {
+        r.map_or_else(|e| e.into_response().status(), |_| StatusCode::OK)
+    }
+
+    /// A node writes its own figures only; kinds, keys, modes and sizes are checked before anything is written.
+    #[test]
+    fn the_admin_rows_are_checked_before_they_are_written() {
+        let ok = ops_changes(
+            br#"{"put":[{"kind":"node","key":"hub-1/now","body":{"a":1}},
+                        {"kind":"level","key":"490000","body":[1,2],"mode":"max","weight":7}],
+                 "delete":[{"kind":"seen","key":"12"}],
+                 "trim":[{"kind":"node","prefix":"hub-9/","before":5}]}"#,
+            "hub-1",
+        )
+        .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                Change::Put {
+                    kind: "node".into(),
+                    key: "hub-1/now".into(),
+                    body: r#"{"a":1}"#.into(),
+                    mode: Mode::Set,
+                    weight: 0
+                },
+                Change::Put {
+                    kind: "level".into(),
+                    key: "490000".into(),
+                    body: "[1,2]".into(),
+                    mode: Mode::Max,
+                    weight: 7
+                },
+                Change::Delete { kind: "seen".into(), key: "12".into() },
+                Change::Trim { kind: "node".into(), prefix: "hub-9/".into(), before: 5 },
+            ]
+        );
+        let ask = |body: &str| status(ops_changes(body.as_bytes(), "hub-1"));
+        assert_eq!(ask(r#"{"put":[{"kind":"node","key":"hub-2/now","body":1}]}"#), StatusCode::FORBIDDEN);
+        assert_eq!(ask(r#"{"put":[{"kind":"node","key":"hub-10/now","body":1}]}"#), StatusCode::FORBIDDEN);
+        assert_eq!(ask(r#"{"put":[{"kind":"node","key":"hub-1","body":1}]}"#), StatusCode::FORBIDDEN);
+        assert_eq!(ask(r#"{"put":[{"kind":"secret","key":"a","body":1}]}"#), StatusCode::BAD_REQUEST);
+        assert_eq!(ask(r#"{"put":[{"kind":"done","key":"a b","body":1}]}"#), StatusCode::BAD_REQUEST);
+        assert_eq!(ask(r#"{"put":[{"kind":"done","key":"a","body":1,"mode":"merge"}]}"#), StatusCode::BAD_REQUEST);
+        assert_eq!(ask(r#"{"put":[{"kind":"done","key":"a"}]}"#), StatusCode::BAD_REQUEST);
+        let big =
+            format!(r#"{{"put":[{{"kind":"done","key":"a","body":"{}"}}]}}"#, "x".repeat(db::admin_rows::MOST_BODY));
+        assert_eq!(ask(&big), StatusCode::PAYLOAD_TOO_LARGE);
+        let many = format!(r#"{{"delete":[{}]}}"#, vec![r#"{"kind":"done","key":"a"}"#; 501].join(","));
+        assert_eq!(ask(&many), StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

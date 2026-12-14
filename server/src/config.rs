@@ -240,6 +240,8 @@ pub struct HubConfigFile {
     pub service_pins: Option<PathBuf>,
     /// The services' API host (spec 4.5), e.g. `api.example.org`: `/NAME/…` there is service NAME's web call.
     pub service_api_host: Option<String>,
+    /// Where `/` on the services' API host leads (an `https://` address, e.g. the services' page); without it `404`.
+    pub service_api_home: Option<String>,
     /// This node's own host name in front of it alone (spec 4.1 Relay): named to the apps as `Oy-Relay`.
     pub relay: RelaySection,
 }

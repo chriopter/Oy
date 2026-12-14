@@ -16,6 +16,7 @@ mod book;
 mod executor;
 pub mod gatekeeper;
 mod help;
+pub mod list;
 mod mesh;
 mod partner;
 mod picture;
