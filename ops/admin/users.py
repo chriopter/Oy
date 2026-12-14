@@ -2134,6 +2134,13 @@ def mesh_db(path: str):
     return None
 
 
+def mesh_slow_at(db) -> int:
+    """When the slow figures in the mesh were computed (0: none there)."""
+    got = db.execute("SELECT body FROM ops_row WHERE kind = 'snapshot' AND key = 'meta'").fetchone()
+    meta = rows.unpack(json.loads(got[0])) if got else None
+    return int(meta.get("at") or 0) if isinstance(meta, dict) and isinstance(meta.get("keys"), list) else 0
+
+
 def mesh_slow(db) -> tuple[dict | None, int]:
     """The slow figures in the mesh and when they were computed; None unless all of them are there."""
     found = {key: (at, body) for key, at, body in db.execute("SELECT key, at, body FROM ops_row WHERE kind = 'snapshot'")}
@@ -2227,9 +2234,14 @@ def collect_env(name: str, now: int) -> dict:
     db = mesh_db(path)
     try:
         writer = am_writer(db, env.get("node"), now) if db else False
-        shared, shared_at = mesh_slow(db) if db else (None, 0)
         own, own_at = local_slow(name)
-        slow, at = (own, own_at) if own is not None and own_at >= shared_at else (shared, shared_at)
+        slow, at = own, own_at
+        # The mesh's, where they are newer than this node's copy: read (and unpacked) once, then kept here.
+        if db and mesh_slow_at(db) > own_at:
+            shared, shared_at = mesh_slow(db)
+            if shared is not None and shared_at > own_at:
+                slow, at = shared, shared_at
+                keep_slow(name, shared, shared_at)
         detail = os.path.join(run_dir(), f"detail-{name}.db")
         asked = mtime_ms(request) > own_at and now - mtime_ms(request) < WANT_MS
         wants_detail = now - mtime_ms(os.path.join(os.path.dirname(request), "want-detail-" + name)) < WANT_MS \
