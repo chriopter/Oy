@@ -2257,7 +2257,8 @@ def collect_env(name: str, now: int) -> dict:
         wants_detail = now - mtime_ms(os.path.join(os.path.dirname(request), "want-detail-" + name)) < WANT_MS \
             and now - mtime_ms(detail) >= DETAIL_EVERY_MS
         due = slow is None or now - at >= (SLOW_EVERY_MS if writer or alone else SLOW_STALE_MS)
-        if not (due or asked or wants_detail):
+        # A hub's single database (not an Oy node's: the tests and the demo): all of it every time, as before.
+        if is_murmur(path) and not (due or asked or wants_detail):
             return merge(slow, hub(name, path, fast=True))
         h = hub(name, path)
         try:
