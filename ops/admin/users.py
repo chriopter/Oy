@@ -380,27 +380,27 @@ def attested_days(db, midnight):
 
 
 # The operator's checks (`oy report`, the synced ops_report): how old a check's last success may be before it is a
-# problem, in hours. A node's backup and the mesh's off-site copy run hourly, the local pull hourly, the restore test
-# weekly.
-OPS_STALE_H = {"backup": 2, "offsite": 2, "pull": 3, "restore-test": 8 * 24}
-# The operator's machine reports as this node; its checks are expected once there is a mesh (never reported: red).
+# problem, in hours. A node's backup and the mesh's off-site copy run hourly. The operator's own (a local pull, a
+# restore test, as node "operator") are retired: backups go off site only, the rows they left count no more.
+OPS_STALE_H = {"backup": 2, "offsite": 2}
 # The off-site copy is optional (its rows come with the first report) and the mesh's, not a node's: only the node that
 # leads uploads, the others report a skip (ok = 2, the time of their last upload kept). Problems are one row for the
-# mesh (MESH): no upload of any node for OPS_STALE_H, or a node's failure newer than the mesh's last upload.
-OPERATOR, OPERATOR_CHECKS, MESH = "operator", ("pull", "restore-test"), "mesh"
+# mesh (MESH): no upload of any node for OPS_STALE_H, or a node's failure newer than the mesh's last upload. A node's
+# backup that skips (ok = 2: a node that does not lead, when backups go off site only) is fine while it reports.
+MESH = "mesh"
 
 
 def ops_problems(db, now: int, members=None) -> list:
     """The checks that are problems now, red on the page: one that failed (its reason, its time), one whose last success
-    is older than OPS_STALE_H allows, a node of the mesh with no backup reported at all, and an operator's check (local
-    pull, restore test) never reported. A node's checks count only for `members` (the environment's nodes; else the
-    nodes the mesh knows, node_app): a node removed from the mesh leaves its rows behind, which are no problem.
+    (a skip's report, for a node's backup) is older than OPS_STALE_H allows, and a node of the mesh with no backup
+    reported at all. A node's checks count only for `members` (the environment's nodes; else the nodes the mesh knows,
+    node_app): a node removed from the mesh, and the operator's retired checks, leave their rows behind, no problem.
     Each {"check", "node", "kind": "failed"|"stale"|"missing", "reason", "at", "last_ok"}."""
     rows = db.execute("SELECT name, node, ok, reason, at, last_ok FROM ops_report ORDER BY name, node").fetchall() \
         if has_table(db, "ops_report") else []
     if members is None:
         members = [n for (n,) in db.execute("SELECT node FROM node_app ORDER BY node")] if has_table(db, "node_app") else []
-    counts = lambda node: node == OPERATOR or node in members
+    counts = lambda node: node in members
     out = []
     offsite = [r for r in rows if r[0] == "offsite" and counts(r[1])]
     if offsite:
@@ -417,12 +417,13 @@ def ops_problems(db, now: int, members=None) -> list:
         hours = OPS_STALE_H.get(name)
         if not counts(node) or name == "offsite":
             continue
+        fresh = at if ok == 2 else last_ok  # a skip is fine as long as it reports
         if not ok:
             out.append({"check": name, "node": node, "kind": "failed", "reason": reason, "at": at, "last_ok": last_ok})
-        elif hours and now - (last_ok or 0) > hours * 3600 * 1000:
+        elif hours and now - (fresh or 0) > hours * 3600 * 1000:
             out.append({"check": name, "node": node, "kind": "stale", "reason": "", "at": at, "last_ok": last_ok})
     reported = {(name, node) for name, node, *_ in rows}
-    missing = [("backup", node) for node in members] + [(name, OPERATOR) for name in OPERATOR_CHECKS]
+    missing = [("backup", node) for node in members]
     for name, node in missing:
         if (name, node) not in reported:
             out.append({"check": name, "node": node, "kind": "missing", "reason": "", "at": None, "last_ok": None})

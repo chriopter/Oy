@@ -405,18 +405,17 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
     db.execute("INSERT INTO diag_seen VALUES (?,1)", ("550e8400-e29b-41d4-a716-446655440000",))
     db.execute("INSERT INTO stat SELECT kind, '', minute / 60, sum(n) FROM stat_minute GROUP BY kind, minute / 60")
     db.execute("DELETE FROM stat_minute WHERE minute <= ?", (now // 60_000 - 120,))
-    # The operator's checks (`oy report`): live has a failed restore test, a stale backup and a node never reported;
-    # dev is healthy.
+    # The nodes' checks (`oy report`): live's off-site copy failed and its node never reported a backup; dev is
+    # healthy. (The operator's rows of before, a pull and a restore test, count no more.)
     nodes = ["hub-12", "hub-14", "hub-15"] if live else ["hub-1"]
     db.executemany("INSERT INTO node_app VALUES (?, 'yo', '', ?)", [(n, now) for n in nodes])
     checks = [("backup", "hub-12", 1, "", now - 20 * 60_000, now - 20 * 60_000),
               ("offsite", "hub-12", 1, "", now - 20 * 60_000, now - 20 * 60_000),
               ("backup", "hub-14", 1, "", now - 5 * HOUR, now - 5 * HOUR),
-              ("pull", "operator", 1, "", now - 40 * 60_000, now - 40 * 60_000),
+              ("offsite", "hub-1", 0, "the upload failed", now - 30 * 60_000, now - 26 * HOUR),
               ("restore-test", "operator", 0, "the export failed", now - 26 * HOUR, now - 8 * DAY)] if live else [
              ("backup", "hub-1", 1, "", now - 10 * 60_000, now - 10 * 60_000),
-             ("pull", "operator", 1, "", now - 30 * 60_000, now - 30 * 60_000),
-             ("restore-test", "operator", 1, "", now - 2 * DAY, now - 2 * DAY)]
+             ("pull", "operator", 1, "", now - 30 * 60_000, now - 30 * 60_000)]
     db.executemany("INSERT INTO ops_report VALUES (?,?,?,?,?,?)", checks)
     # The svc-host services (Oy's synced tables): live's ping fine, its bot with one node's instance down and a Yo
     # unanswered; dev's ping fine. Seen "in the future": the instances stay up while the demo runs.
