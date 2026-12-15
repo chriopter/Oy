@@ -57,6 +57,12 @@ fn verify_fails() -> bool {
     static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
     test_fails(&LEFT, "YO_TEST_SVC_VERIFY_FAILS")
 }
+/// Whether this write of a web call into the mesh, done, is told as one whose outcome is not known (`TimedOut`: the leader
+/// gone before its answer came back): the first `YO_TEST_SVC_HAND_UNKNOWN`, for the tests; never set on a hub.
+fn hand_unknown() -> bool {
+    static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    test_fails(&LEFT, "YO_TEST_SVC_HAND_UNKNOWN")
+}
 fn test_fails(left: &std::sync::OnceLock<std::sync::atomic::AtomicU64>, var: &str) -> bool {
     use std::sync::atomic::{AtomicU64, Ordering};
     let left = left.get_or_init(|| AtomicU64::new(test_ms(var).unwrap_or(0)));
@@ -525,6 +531,12 @@ fn later(error: &rusqlite::Error) -> bool {
         }),
         _ => false,
     }
+}
+
+/// Whether a write that failed may have run all the same, or may still (Murmur: `TimedOut`, and only that).
+fn outcome_unknown(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::ToSqlConversionFailure(cause)
+        if cause.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut))
 }
 
 /// A row of `service`: name, app, args, enabled.
@@ -2926,12 +2938,22 @@ impl Services {
             params![id, name, self.tables.node, request.to_string(), until as i64],
         );
         let written = match put {
-            Ok(put) => self.tables.batch(vec![put]).await.map(drop),
+            Ok(put) => match self.tables.batch(vec![put]).await {
+                Ok(_) if hand_unknown() => Err(rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "a test's: the outcome is unknown",
+                )))),
+                written => written.map(drop),
+            },
             Err(error) => Err(error),
         };
-        if written.is_err() {
-            return unavailable();
-        }
+        // Not written: try again. Not known whether (the leader gone before its answer): it may be there, now or a
+        // moment later, and another node may run it, so never a `503` at once: waited for and withdrawn as any other.
+        let unsure = match written {
+            Ok(()) => false,
+            Err(error) if outcome_unknown(&error) => true,
+            Err(_) => return unavailable(),
+        };
         let started = Instant::now();
         let (mut answer, mut withdrawn) = (None, false);
         while started.elapsed() < HOOK_WAIT {
@@ -3002,10 +3024,10 @@ impl Services {
         }
         if answer.is_none() && !withdrawn && gone {
             // Not withdrawn in time: whoever holds the claim now holds it for good (its row is gone). None, or this
-            // node's: nobody ran it, nor will.
+            // node's: nobody ran it, nor will. (None, and not known whether the row was written: it may still come.)
             for _ in 0..5 {
                 match self.tables.fresh().await.and_then(|()| self.tables.claim_row(name, &id)) {
-                    Ok(None) => withdrawn = true,
+                    Ok(None) => withdrawn = !unsure,
                     Ok(Some(claim)) => withdrawn = claim.node == self.tables.node,
                     Err(_) => {
                         tokio::time::sleep(HANDED_POLL).await;
