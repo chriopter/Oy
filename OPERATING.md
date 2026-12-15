@@ -711,9 +711,18 @@ states for 5 s. Measured on a live node of 5,700 accounts with 137,000 envelopes
 of CPU (0.3 to 0.6 before), the slow run of the writing node 7.7 s every 10 minutes (17 before). To measure again:
 `ops/admin/dev/bench_data.py` makes a data dir of that size, `bench_collector.py` runs the collector on it.
 
+A node writes the row of its minute (its time, load and memory, read without the disk) whatever else hangs: the counts,
+the probes, the units' states and the scans of `stray.db` are each a thread of its own, waited for 5 s; what is not done
+keeps its last value (`late` in `node.json` names it and its age). The scans every 10 minutes read only the envelopes that
+came since (`stray-index.db` in the state directory, hashes and times, about 10 MB; made again when it is gone or broken),
+and go behind every other read of the disk.
+
+An environment whose TOML has no `[backup]` (a dev service) has no backup checks: `oy-deploy admin` writes `backups = false`
+into the page's configuration; an open backup incident of it closes. With `[backup]` a failed, old or missing one is red.
+
 The Mesh card: each answer may come from another node's page, so the page keeps each node's newest figures, whichever
 page said them, and goes by the servers' clock. Red is only a node whose own figures stopped coming more than 3 minutes
-ago; one the mesh does not see for a moment is yellow; what is not known yet is "loading". A read of the mesh's rows that
+ago and that the mesh does not reach either (`oy status`, another node's probe); reached it is "busy", yellow, no incident; one the mesh does not see for a moment is yellow; what is not known yet is "loading". A read of the mesh's rows that
 fails keeps the last ones and is never "no node reports".
 
 Which nodes there are the page asks the mesh (`oy status`), not its configuration of the installation: a node removed is

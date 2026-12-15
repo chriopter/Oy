@@ -172,10 +172,15 @@ def holding(data: str = DATA) -> dict:
                 out["rows"][table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             except sqlite3.Error:
                 pass
-        try:
-            out["blob_bytes"] = db.execute("SELECT coalesce(sum(size), 0) FROM message_blob").fetchone()[0]
-        except sqlite3.Error:
-            pass
+        # Murmur's own sum, kept with every photo; the rows read only where it has none.
+        for sql in ("SELECT bytes FROM blob_disk WHERE id = 1", "SELECT coalesce(sum(size), 0) FROM message_blob"):
+            try:
+                row = db.execute(sql).fetchone()
+            except sqlite3.Error:
+                continue
+            if row:
+                out["blob_bytes"] = row[0]
+                break
     finally:
         db.close()
     return out
@@ -410,10 +415,9 @@ def health() -> dict:
 # while that one is a member; a row neither of whose nodes is a member any more ("orphan") goes out by a short hash of
 # its id, and the admin counts it once. Reports are few: their rows go out as they are, the admin keeps each once.
 # Counts, hashes and times only, besides the reports (which the admin page shows anyway).
-# The two scans of stray.db (holding's row counts, stray's rows) go every SCAN_EVERY minutes, the rest each minute:
-# on a node of one vCPU whose stray.db is larger than its page cache, a scan a minute costs more than the rest.
+# The two scans of stray.db (holding's row counts, stray's rows) go every SCAN_EVERY minutes, the rest each minute.
 SCAN_EVERY = int(os.environ.get("OY_STATS_SCAN_EVERY", "10"))
-_scans = {"minute": None, "holding": None}
+_scans = {"minute": None}
 QUEUE_BANDS = (3_600_000, 6 * 3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_000)  # the hub's queue-age-* bands
 STRAY_HOURS_KEPT = 30 * 24
 
@@ -428,9 +432,53 @@ def band(age_ms: int) -> int:
     return next((i for i, edge in enumerate(QUEUE_BANDS) if age_ms < edge), len(QUEUE_BANDS))
 
 
-def stray(now_ms: int, me: str, members: list, data: str = DATA) -> dict:
-    """This node's share of the mesh's stray rows (see above)."""
-    db = sqlite3.connect(f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro", uri=True, timeout=5)
+# What the scan needs of each envelope (its row's number, when it came, its writer, the node it is for, its device's and its
+# own hash), kept in a small database of our own (STATE_DIRECTORY/stray-index.db): an envelope never changes, so only
+# those that came since the last scan are read from stray.db; which there are, its index on received_at says. Reading
+# every row each time (all pages of a file of 850 MB, on a node of 1 GB) took memory and disk from the hub (15 Dec).
+INDEX_BATCH = 2000
+INDEX_AGAIN = 200
+
+
+def stray_index(data: str, path: str | None):
+    """That database, with stray.db (attached as `s`), brought up to what it has now; without `path` made anew in memory."""
+    db = sqlite3.connect("file:" + (quote(path) if path else ":memory:"), uri=True, timeout=5, isolation_level=None)
+    try:
+        db.execute("PRAGMA synchronous = OFF")  # (broken by a power cut: made again)
+        db.execute("PRAGMA temp_store = MEMORY")
+        db.execute("CREATE TABLE IF NOT EXISTS seen (n INTEGER PRIMARY KEY, received_at INTEGER, from_node TEXT, to_node TEXT,"
+                   " device TEXT, id TEXT)")
+        db.execute("ATTACH ? AS s", (f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro",))
+        db.create_function("short", 1, short, deterministic=True)
+        db.execute("CREATE TEMP TABLE now (n INTEGER PRIMARY KEY, received_at INTEGER)")
+        db.execute("INSERT INTO now SELECT rowid, received_at FROM s.message")
+        # The newest are read again each time: only there SQLite gives a number again (the last row's, once that is gone).
+        db.execute("DELETE FROM seen WHERE n > (SELECT max(n) FROM seen) - ?", (INDEX_AGAIN,))
+        # Gone, or its number given to another.
+        db.execute("DELETE FROM seen WHERE NOT EXISTS (SELECT 1 FROM now WHERE now.n = seen.n"
+                   " AND now.received_at IS seen.received_at)")
+        db.execute("DELETE FROM now WHERE n IN (SELECT n FROM seen)")
+        first = -1 << 62
+        while (last := db.execute("SELECT max(n) FROM (SELECT n FROM now WHERE n > ? ORDER BY n LIMIT ?)",
+                                  (first, INDEX_BATCH)).fetchone()[0]) is not None:
+            db.execute("INSERT INTO seen SELECT m.rowid, m.received_at, m.from_node, m.to_node, short(m.device), short(m.id)"
+                       " FROM now CROSS JOIN s.message m ON m.rowid = now.n WHERE now.n > ? AND now.n <= ?", (first, last))
+            first = last
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def stray(now_ms: int, me: str, members: list, data: str = DATA, index: str | None = None) -> dict:
+    """This node's share of the mesh's stray rows (see above); `index`: stray_index's file."""
+    try:
+        db = stray_index(data, index)
+    except sqlite3.DatabaseError as e:
+        if not index or type(e) is not sqlite3.DatabaseError:  # (locked, no table: its subclasses)
+            raise
+        os.remove(index)  # broken: once more from the start
+        db = stray_index(data, index)
     try:
         ms = json.dumps(sorted(set(members) | {me}))
         own = lambda second: (f"(from_node = :me OR (from_node NOT IN (SELECT value FROM json_each(:ms)) "  # noqa: E731
@@ -438,25 +486,25 @@ def stray(now_ms: int, me: str, members: list, data: str = DATA) -> dict:
         orphan = lambda second: (f"(from_node NOT IN (SELECT value FROM json_each(:ms)) AND "  # noqa: E731
                                  f"coalesce({second}, '') NOT IN (SELECT value FROM json_each(:ms)))")
         args = {"me": me, "ms": ms}
-        ages, devices, n, oldest = [0] * (len(QUEUE_BANDS) + 1), {}, 0, None
-        for device, received in db.execute(f"SELECT device, received_at FROM message WHERE {own('to_node')}", args):
-            n += 1
-            ages[band(now_ms - (received or now_ms))] += 1
-            oldest = received if oldest is None or (received is not None and received < oldest) else oldest
-            devices[short(device)] = devices.get(short(device), 0) + 1
-        blobs = db.execute(f"SELECT count(*), coalesce(sum(size), 0) FROM message_blob WHERE {own('hash_node')}",
+        edges = [-1 << 62, *QUEUE_BANDS, 1 << 62]
+        bands = ", ".join(f"coalesce(sum(age >= {a} AND age < {b}), 0)" for a, b in zip(edges, edges[1:]))
+        n, oldest, *ages = db.execute(
+            f"SELECT count(*), min(received_at), {bands} FROM (SELECT received_at, :now - coalesce(nullif(received_at, 0), :now)"
+            f" AS age FROM seen WHERE {own('to_node')})", {**args, "now": now_ms}).fetchone()
+        blobs = db.execute(f"SELECT count(*), coalesce(sum(size), 0) FROM s.message_blob WHERE {own('hash_node')}",
                            args).fetchone()
         return {
             "at_ms": now_ms, "id": me, "members": sorted(set(members) | {me}),
-            "messages": {"n": n, "oldest": oldest, "ages": ages, "devices": devices},
+            "messages": {"n": n, "oldest": oldest, "ages": ages, "devices": dict(db.execute(
+                f"SELECT device, count(*) FROM seen WHERE {own('to_node')} GROUP BY device", args))},
             "blobs": {"n": blobs[0], "bytes": blobs[1]},
             "orphans": {
-                "messages": [[short(i), short(d), r] for i, d, r in db.execute(
-                    f"SELECT id, device, received_at FROM message WHERE {orphan('to_node')}", args)],
+                "messages": [list(r) for r in db.execute(
+                    f"SELECT id, device, received_at FROM seen WHERE {orphan('to_node')} ORDER BY n", args)],
                 "blobs": [[short(i), size] for i, size in db.execute(
-                    f"SELECT id, size FROM message_blob WHERE {orphan('hash_node')}", args)]},
+                    f"SELECT id, size FROM s.message_blob WHERE {orphan('hash_node')}", args)]},
             "reports": [list(r) for r in db.execute(
-                "SELECT id, reporter, reported_id, reason, created_at FROM support_report")],
+                "SELECT id, reporter, reported_id, reason, created_at FROM s.support_report")],
         }
     finally:
         db.close()
@@ -874,41 +922,136 @@ def newest_events(events: list | None) -> list | None:
     return out[::-1]
 
 
-def publish(out: dict, history_slots: dict | None, stray_rows: dict | None) -> None:
+def publish(out: dict, history_slots: dict | None, scanned: dict | None) -> None:
     """This round's figures into the mesh (Publish), when the hub has an admin socket for it."""
     if not ADMIN_SOCKET or not out.get("id"):
         return
     if _publish["p"] is None:
         _publish["p"] = Publish(ADMIN_SOCKET)
     now_part = {k: v for k, v in out.items() if k != "events"}
-    probe = out.get("probe") or {}
-    now_part["probe"] = {"url": probe.get("url"), "last": probe.get("last")}
-    hours = (stray_rows or {}).get("hours")
+    if out.get("probe"):
+        now_part["probe"] = {"url": out["probe"].get("url"), "last": out["probe"].get("last")}
+    # The minute's row alone and first: a larger one that fails or waits never holds it up.
+    _publish["p"].round(out["id"], {"now": now_part}, time.time())
     _publish["p"].round(out["id"], {
-        "now": now_part,
         "probe": history_slots,
         "events": newest_events(out.get("events")),
-        # With the rows of nodes that left as sums, not a hash each (rows.stray_sums): a few KB, whatever it holds.
-        "stray": _publish["p"].rows.stray_sums({k: v for k, v in stray_rows.items() if k != "hours"}) if stray_rows else None,
+        # With the rows of nodes that left as sums, not a hash each (rows.stray_sums): a few KB, whatever it holds. (As
+        # the last scan found them: written once, or again where that failed.)
+        "stray": (scanned or {}).get("row"),
         # Only its keys' change counts as new (its newest hour); the values of an hour stay.
-        "stray-hours": _publish["p"].rows.hour_sums(hours) if hours else None,
+        "stray-hours": (scanned or {}).get("hours"),
     }, time.time())
 
 
-def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours | None" = None) -> dict:
+# --- The minute's round -------------------------------------------------------------------------------------------
+# What can wait for the disk, another process or the network is a part of its own, in a thread of its own (a read that
+# the disk does not answer cannot be ended); the round takes what is there within GRACE seconds, of a part not done its
+# last value ("late": how old), and writes the minute's row: its time, the load and the memory (read from /proc) are the
+# sign that the node reports, whatever its disk does. A part still at work is not started again.
+GRACE = 5.0
+
+
+class Part:
+    def __init__(self):
+        self.lock, self.value, self.at, self.error, self.thread = threading.Lock(), None, None, None, None
+
+    def start(self, fn, now: float, behind: bool = False) -> None:
+        if self.thread and self.thread.is_alive():
+            return
+
+        def run():
+            if behind:
+                behind_every_read()
+            value, error = None, None
+            try:
+                value = fn()
+            except Exception as e:  # noqa: BLE001 -- one part's failure is its own: said, its last value kept
+                error = str(e)[:200] or type(e).__name__
+            with self.lock:
+                self.error = error
+                if error is None:
+                    self.value, self.at = value, now
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def wait(self, until: float | None) -> bool:
+        """Whether it is done (`until`, time.monotonic(); None: however long it takes)."""
+        if self.thread:
+            self.thread.join(None if until is None else max(0.0, until - time.monotonic()))
+        return not (self.thread and self.thread.is_alive())
+
+
+def behind_every_read() -> None:
+    """This thread's disk reads after everyone else's (ioprio_set, the idle class): a scan may wait, the rest not."""
+    import ctypes
+    import platform
+    number = {"x86_64": 251, "aarch64": 30}.get(platform.machine())
+    if number:
+        ctypes.CDLL(None, use_errno=True).syscall(number, 1, 0, 3 << 13)  # (IOPRIO_WHO_PROCESS, this thread)
+
+
+_parts: dict = {}
+
+
+def probes(history: History, minute: int, members: dict, me: str | None) -> dict:
+    edge = probe_edge() if PROBE_URL else {"error": "no OY_PROBE_URL"}
+    mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != me}
+    history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})
+    return {"last": {**edge, "mesh": mesh}, "slots": history.slots(minute)}
+
+
+def scan_stray(now: int, me: str, members: list, hours: "StrayHours | None") -> dict:
+    """{"body": stray.json, "row", "hours": the same for the mesh, its orphans as sums (rows.stray_sums)}."""
+    found = stray(now, me, members, index=os.path.join(STATE, "stray-index.db") if hours is not None else None)
+    kept = hours.add(now // 3_600_000, found) if hours is not None else None
+    out = {"body": json.dumps({**found, **({"hours": kept} if kept is not None else {})}, separators=(",", ":")).encode()}
+    if ADMIN_SOCKET:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import rows
+        out.update(row=rows.stray_sums(found), hours=rows.hour_sums(kept) if kept else None)
+    return out
+
+
+def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours | None" = None, grace: float | None = None) -> dict:
+    """One round; `grace`: how long it waits for its parts (None: until each is done)."""
     now = int(time.time() * 1000)
-    minute = now // 60000
+    minute, began = now // 60000, time.monotonic()
     out = {"at_ms": now, "hour": now // 3_600_000, "errors": {}}
-    try:
-        out.update(status())
-    except (OSError, subprocess.SubprocessError, ValueError) as e:
-        out["errors"]["status"] = str(e)[:200]
-    try:
-        out["counts"] = counts(now)
-    except sqlite3.Error as e:
-        out["errors"]["counts"] = str(e)[:200]
-    out["units"] = units(os.environ.get("OY_NODE_UNITS", ""))
-    out["health"] = health()
+    late = {}
+
+    def start(name, fn, behind=False):
+        _parts.setdefault(name, Part()).start(fn, now / 1000, behind)
+
+    def take(name, until):
+        """The part's value, its last one while it is at work or failed."""
+        part = _parts.get(name)
+        if part is None:
+            return None
+        done = part.wait(until)
+        with part.lock:
+            if not done:
+                late[name] = None if part.at is None else round(now / 1000 - part.at)
+            elif part.error:
+                out["errors"][name] = part.error
+            return part.value
+    until = None if grace is None else began + grace
+    start("status", lambda: status())
+    said = take("status", until)
+    if said:
+        # Its hub does not answer: only who it is, its role and lag are not known.
+        out.update({k: v for k, v in said.items() if k in ("id", "zone")} if "status" in out["errors"] else said)
+    me = out.get("id")
+    start("counts", lambda: counts(now))
+    start("units", lambda: units(os.environ.get("OY_NODE_UNITS", "")))
+    start("failed", lambda: failed_units())
+    start("health", lambda: health())
+    start("probe", lambda: probes(history, minute, members, me))
+    if _scans["minute"] is None or not 0 <= minute - _scans["minute"] < SCAN_EVERY or not me:
+        _scans["minute"] = minute
+        start("holding", lambda: holding(), behind=True)
+        if me:
+            start("stray", lambda: scan_stray(now, me, sorted(_members or members), hours), behind=True)
     out["system"] = system()
     if _updates["u"] is None:
         _updates["u"] = Updates(os.path.join(STATE, "updates-seen.json"))
@@ -921,42 +1064,27 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
         # Wait until member ids are known (from oy status or kept events.json) before the first 7-day backfill.
         if _member_names or _events["e"].until is not None:
             out["events"] = _events["e"].report(now / 1000)
-    try:
-        out["failed"] = failed_units()
-    except (OSError, subprocess.SubprocessError) as e:
-        out["errors"]["failed"] = str(e)[:120]
-    scan = _scans["minute"] is None or minute - _scans["minute"] >= SCAN_EVERY or not out.get("id")
-    if scan:
-        _scans["minute"] = minute
-        try:
-            _scans["holding"] = holding()
-        except (sqlite3.Error, OSError) as e:
-            _scans["holding"] = None
-            out["errors"]["holding"] = str(e)[:200]
-    if _scans["holding"] is not None:
-        out["holding"] = _scans["holding"]
-    edge = probe_edge() if PROBE_URL else {"error": "no OY_PROBE_URL"}
-    mesh = {name: probe_tcp(host, port) for name, (host, port) in members.items() if name != out.get("id")}
-    history.add(minute, {"edge": edge.get("warm"), "cold": edge.get("cold"), "mesh": mesh})
-    out["probe"] = {"url": PROBE_URL, "last": {**edge, "mesh": mesh}, **history.slots(minute)}
+    until = None if grace is None else time.monotonic() + grace
+    for name in ("counts", "units", "failed", "health", "holding"):
+        value = take(name, until)
+        if value is not None:
+            out[name] = value
+    probe = take("probe", until)
+    if probe:
+        out["probe"] = {"url": PROBE_URL, "last": probe["last"], **probe["slots"]}
+    found = take("stray", until)
+    if late:
+        out["late"] = late
     body = json.dumps(out, separators=(",", ":")).encode()
+    publish(out, probe["slots"] if probe else None, found)
     write(out_dir, "node.json", body)  # counts and milliseconds only
-    stray_body = stray_rows = None
-    if out.get("id") and scan:
-        try:
-            stray_rows = stray(now, out["id"], sorted(_members or members))
-            if hours is not None:
-                stray_rows["hours"] = hours.add(now // 3_600_000, stray_rows)
-            stray_body = json.dumps(stray_rows, separators=(",", ":")).encode()
-            write(out_dir, "stray.json", stray_body)
-        except (sqlite3.Error, OSError) as e:
-            out["errors"]["stray"] = str(e)[:200]
-    publish(out, {k: v for k, v in out["probe"].items() if k not in ("url", "last")}, stray_rows)
+    if found:
+        write(out_dir, "stray.json", found["body"])
     global _body, _stray_body
     with _body_lock:
         _body = body
-        if stray_body is not None:
-            _stray_body = stray_body
+        if found:
+            _stray_body = found["body"]
     return out
 
 
@@ -1042,7 +1170,7 @@ def main(argv: list) -> int:
     while True:
         started = time.time()
         try:
-            round_once(out_dir, history, members, hours)
+            round_once(out_dir, history, members, hours, GRACE)
         except Exception as e:  # noqa: BLE001 -- one bad round must not end the service
             print(f"oy-node-stats: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
         time.sleep(max(1.0, 60 - (time.time() - started) % 60))

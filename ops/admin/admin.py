@@ -1436,6 +1436,20 @@ def migrate_files() -> None:
         mesh_forget(name)
 
 
+def reached(name: str, figures: list[dict], now_ms: int) -> list[dict]:
+    """The nodes' figures, each with `reachable`: whether the mesh reaches it, so one without young figures is busy, not
+    down. By any of: this node's hub answered (this node itself), its `oy status` (status.json, at most 3 minutes old: a
+    busy node's own may be late too), another node's probe of the last 3 minutes that got through to its mesh port."""
+    there = {this_node(name)} if mesh_rows(name, ("node",)) is not None else set()
+    status = mesh(name) or {}
+    if now_ms - (status.get("at_ms") or 0) <= 180_000:
+        there |= {status.get("id"), *(p.get("id") for p in (status.get("peers") or {}).values() if p.get("online"))}
+    for n in figures:
+        if not n.get("unreachable") and now_ms - (n.get("at_ms") or 0) <= 180_000:
+            there |= {i for i, ms in (((n.get("probe") or {}).get("last") or {}).get("mesh") or {}).items() if ms is not None}
+    return [{**n, "reachable": n.get("id") in there} for n in figures]
+
+
 def incident_view() -> list:
     """What incident_loop looks at: [(environment, its nodes' stats, its part of users.json, collected just now?)]."""
     try:
@@ -1448,7 +1462,8 @@ def incident_view() -> list:
         try:
             figures = nodes(name)
             # (The list of members may have changed between the two: one in both is a member until the next look.)
-            figures = figures + [n for n in left_nodes(name) if n["id"] not in {f.get("id") for f in figures}]
+            left = [n for n in left_nodes(name) if n["id"] not in {f.get("id") for f in figures}]
+            figures = reached(name, figures, int(now)) + left
         except (rows.Unavailable, OSError, ValueError):
             continue  # not read now: no look this time, rather than nodes that "do not report"
         out.append((name, figures, data[name] if isinstance(data.get(name), dict) and not data[name].get("error") else None,
@@ -1619,7 +1634,7 @@ def stats_now(hub: str) -> dict:
     Status card lists them) and the selected one's services (its bots' units)."""
     cpu, net = section("cpu/network", cpu_net) or (None, None)
     uname = os.uname()
-    every = section("nodes", lambda: nodes(hub))
+    every = section("nodes", lambda: reached(hub, nodes(hub), int(time.time() * 1000)))
     services = envs.get(hub).get("services", {}).get("units", [])
     return {
         "now_ms": int(time.time() * 1000),  # the ages the page shows are by this clock (app.js keepMesh)
@@ -2043,7 +2058,8 @@ def main() -> None:
     section("migrated files", migrate_files)
     threading.Thread(target=heartbeat_loop, daemon=True, name="heartbeat").start()
     threading.Thread(target=stray_loop, daemon=True, name="stray").start()
-    threading.Thread(target=incidents.incident_loop, args=(incident_writer, incident_view), daemon=True, name="incidents").start()
+    threading.Thread(target=incidents.incident_loop, args=(incident_writer, incident_view), kwargs={"backups": envs.backups},
+                     daemon=True, name="incidents").start()
     ThreadingHTTPServer(LISTEN, Admin).serve_forever()
 
 

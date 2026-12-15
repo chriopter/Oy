@@ -127,6 +127,15 @@ def test_the_admins_configuration_is_what_the_page_reads(tmp_path):
     assert dev["nodes"] == [{"id": "hub-1", "zone": "region-4"}] and dev["node_stats"] == ""  # no node_stats_port
 
 
+def test_an_environment_without_a_backup_section_has_no_backup_checks(tmp_path):
+    """[backup] is what says that a service has backups: no switch of its own for the page."""
+    e = envs(tmp_path)
+    e[0].s.backup = config.Backup(remote="r2:x", recipients="k") if e[0].s.backup is None else e[0].s.backup
+    e[1].s.backup = None
+    yo, dev = tomllib.loads(steps.admin_config(e))["environment"]
+    assert "backups" not in yo and dev["backups"] is False
+
+
 def test_tokens_copied_on_the_node_and_the_page_reads_them(tmp_path):
     e = envs(tmp_path)
     script = steps.admin_tokens_script(e)
