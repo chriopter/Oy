@@ -103,19 +103,21 @@ nodes = [{nodes}]
                 "ADMIN_LISTEN": "127.0.0.1", "ADMIN_PORT": str(port), "ADMIN_UPDATES_APT_COMMAND": "true",
                 "ADMIN_UPDATES_UNAME_COMMAND": "true", "ADMIN_UPDATES_UPGRADE_TIMER_COMMAND": "true"}
 
-    def node_stats(self, n: dict) -> None:
-        """One round of the node's oy-node-stats: its figures into the mesh through its hub's admin socket."""
+    def node_stats(self, n: dict, data: Path | None = None) -> None:
+        """One round of the node's oy-node-stats: its figures into the mesh through its hub's admin socket. With
+        `data` (live_sized), of that data dir and its kept events and hours instead of the node's own."""
         d = self.config(n) / "stats"
         d.mkdir(exist_ok=True)
         peers = " ".join(f"{m['id']}=127.0.0.1:{m['mesh']}" for m in self.mesh.nodes())
         r = subprocess.run([sys.executable, "-I", str(ADMIN / "oy_node_stats.py"), "--once", str(d)], capture_output=True,
                            text=True, timeout=120, cwd=self.mesh.dir(n),
                            env={**os.environ, "OY_BIN": OY, "OY_HUB_CONFIG": str(self.mesh.dir(n) / "oy.toml"),
-                                "OY_DATA": str(self.mesh.dir(n) / "murmur-data"), "OY_ADMIN_SOCKET": self.sock(n),
-                                "OY_NODE_PEERS": peers, "OY_NODE_UNITS": "", "OY_APT_LIST": "true",
+                                "OY_DATA": str(data or self.mesh.dir(n) / "murmur-data"), "OY_ADMIN_SOCKET": self.sock(n),
+                                "OY_NODE_PEERS": peers, "OY_NODE_UNITS": "oy.service" if data else "",
+                                "OY_JOURNALCTL": "true", "OY_APT_LIST": "true",
                                 "STATE_DIRECTORY": str(d), "MURMUR_CONFIG": "", "YO_CONFIG": ""})
         assert r.returncode == 0, r.stderr[-2000:]
-        assert "not into the mesh" not in r.stderr, r.stderr[-2000:]
+        assert "not into the mesh" not in r.stderr and "too large" not in r.stderr, r.stderr[-2000:]
 
     def collect(self, n: dict) -> None:
         r = subprocess.run([sys.executable, "-I", str(ADMIN / "users.py")], capture_output=True, text=True, timeout=120,
@@ -266,5 +268,106 @@ def test_every_nodes_page_shows_the_same_and_two_go_on_without_the_third(tmp_pat
             assert m.get(n, "/users.json")["live"].get("total") is not None
         m.get(nodes[0], "/incidents/seen", "POST", {"hub": "live", "id": 7, "seen": False})
         assert [i["seen"] for i in m.get(nodes[1], "/incidents.json?hub=live") if i["id"] == 7] == [False]
+    finally:
+        m.finish()
+
+
+def live_sized(m: Mesh, n: dict, renamed: bool) -> Path:
+    """A data dir with the stray rows of a live node (15 Dec: 47,000 envelopes of 1,000 devices, 4,200 of them and
+    6,700 photos of a node that left), its week of events and its 30 days of hours, for oy-node-stats. `renamed`:
+    every row of nodes that are gone (the nodes got other names)."""
+    import random
+    import shutil
+    rnd = random.Random(n["id"])
+    d = m.tmp / f"live-{n['id']}"
+    d.mkdir()
+    shutil.copy2(m.mesh.dir(n) / "murmur-data" / "local.db", d / "local.db")
+    names = [x["id"] for x in m.mesh.nodes()]
+    now = int(time.time() * 1000)
+    devices = [rnd.randbytes(16).hex() for _ in range(1000)]
+    db = sqlite3.connect(d / "stray.db")
+    db.executescript("""CREATE TABLE message (id TEXT, from_node TEXT, to_node TEXT, device TEXT, received_at INTEGER,
+            envelope TEXT);
+        CREATE TABLE message_blob (id TEXT, from_node TEXT, hash_node TEXT, user_id TEXT, recipients INTEGER, size INTEGER,
+            created_at INTEGER);
+        CREATE TABLE support_report (id TEXT, reporter TEXT, reported_id TEXT, reason INTEGER, created_at INTEGER);""")
+    gone = lambda i, k: renamed or i < k  # noqa: E731
+    db.executemany("INSERT INTO message VALUES (?, ?, ?, ?, ?, '')", [
+        (rnd.randbytes(16).hex(), *(("old-1", "old-1") if gone(i, 4200) else (n["id"], rnd.choice(names))),
+         rnd.choice(devices), now - rnd.randint(0, 30 * 86_400_000)) for i in range(47_000)])
+    db.executemany("INSERT INTO message_blob VALUES (?, ?, ?, '00', 1, 1000, ?)", [
+        (rnd.randbytes(16).hex(), *(("old-1", "old-1") if gone(i, 6700) else (n["id"], n["id"])), now) for i in range(9000)])
+    db.executemany("INSERT INTO support_report VALUES (?, ?, ?, 1, ?)", [
+        (rnd.randbytes(16).hex(), rnd.randbytes(16).hex(), rnd.randbytes(16).hex(), now - i) for i in range(30)])
+    db.commit()
+    db.close()
+    stats = m.config(n) / "stats"
+    stats.mkdir(exist_ok=True)
+    events = [[now - rnd.randint(0, 7 * 86_400_000), rnd.choice(("leader", "noread")), rnd.choice(names)] for _ in range(500)]
+    (stats / "events.json").write_text(json.dumps({"events": [[*e, e[0]] for e in sorted(events)], "until": now, "boot": "b",
+                                                   "services": {}, "members": {"1": names[0]}}))
+    (stats / "stray-hours.json").write_text(json.dumps(
+        {str(now // 3_600_000 - h): [rnd.randint(0, 50_000) for _ in range(16)] for h in range(1, 720)}))
+    return d
+
+
+def live_levels(path: Path) -> None:
+    """90 days of hourly levels as the admin node kept them (levels-ENV.db): 60 builds and 80 other levels an hour."""
+    import random
+    rnd = random.Random(3)
+    hour = int(time.time()) // 3600
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE stat (metric TEXT, key TEXT, hour INTEGER, value INTEGER, PRIMARY KEY (metric, key, hour))")
+    db.executemany("INSERT INTO stat VALUES (?, '', ?, ?)", [
+        (metric, h, rnd.randint(1, 5000)) for h in range(hour - 90 * 24, hour)
+        for metric in [f"build:ios/2026{i // 28 + 1:02d}{i % 28 + 1:02d}1200" for i in range(60)]
+        + [f"source:s{i}" for i in range(75)] + ["active-24h", "active-48h", "queue-envelopes", "open-errors", "attested"]])
+    db.commit()
+    db.close()
+
+
+@pytest.mark.skipif(not Path(OY).is_file(), reason="needs oy built (cargo build)")
+def test_a_live_nodes_figures_go_into_the_mesh_through_the_hubs_own_limit(tmp_path):
+    """15 Dec, live: a node's stray rows alone were 112 KB, the hub takes 65 KB a request (413): nothing went in. The
+    same sizes through the same route: every part of every node, the levels, the slow figures, the incidents."""
+    sys.path.insert(0, str(ADMIN))
+    import rows
+    m = Mesh(tmp_path)
+    try:
+        m.up()
+        nodes = m.mesh.nodes()
+        first = nodes[0]
+        for i, n in enumerate(nodes):
+            m.node_stats(n, live_sized(m, n, renamed=i == 1))  # (asserts nothing was refused)
+        hub = rows.Hub(m.sock(first))
+        parts = rows.node_parts(hub.rows(("node",))["rows"])
+        for n in nodes:
+            assert {"now", "probe", "events", "stray", "stray-hours"} <= set(parts[n["id"]]), (n["id"], list(parts[n["id"]]))
+        size = {k: len(json.dumps(b)) for _, k, _, _, b in hub.rows(("node",))["rows"]}
+        print("node rows:", size)
+        assert sum(v for k, v in size.items() if k.startswith(first["id"] + "/")) < 60_000, "a node's rows stay small"
+        # The incidents the admin node kept, one of them found by another page already (it started first): not twice.
+        state = m.config(first) / "state"
+        incidents_db(state / "incidents.db")
+        now = int(time.time() * 1000)
+        hub.change(put=[{"kind": "incident", "key": "4242", "body": {"v": {
+            "source": "journal", "key": "", "kind": "hub", "start": now - 3_600_000, "end": now - 3_500_000,
+            "last": now - 3_500_000, "nodes": ["hub-2"], "cause": "found by another page", "planned": False}}}])
+        live_levels(state / "levels-live.db")
+        for n in nodes:
+            m.page(n)
+        wait_until(lambda: (state / "incidents.db.migrated").exists(), 60, "the incidents of before taken in")
+        listed = [i["id"] for i in m.get(nodes[1], "/incidents.json?hub=live")]  # (others: of the made-up events)
+        assert 4242 not in listed and listed.count(7) == 1, "the kept one in its place"
+        assert ["incident", "8"] in [r[:2] for r in hub.rows(("incident",))["rows"]]
+        for n in nodes:
+            r = subprocess.run([sys.executable, "-I", str(ADMIN / "users.py")], capture_output=True, text=True, timeout=300,
+                               env=m.env(n))
+            assert r.returncode == 0 and "levels:" not in r.stderr, r.stderr[-1000:]
+        seen = [m.get(n, "/users.json")["live"] for n in nodes]
+        assert not any("mesh" in (s.get("errors") or {}) for s in seen), [s.get("errors") for s in seen]
+        assert len(json.dumps(seen[0]["build_levels"])) > 300_000, "as large as live"
+        assert seen[0]["build_levels"] == seen[1]["build_levels"] == seen[2]["build_levels"], "one node's, on every page"
+        assert len(hub.rows(("level",))["rows"]) == 48
     finally:
         m.finish()

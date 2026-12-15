@@ -653,10 +653,10 @@ def sync_levels(name: str, now: int) -> None:
         for h in due:
             values = [list(r) for r in db.execute(f"SELECT metric, key, value FROM ({source}) WHERE hour = ?", (h,))]
             put.append({"kind": "level", "key": str(h), "body": rows.pack(values), "mode": "max", "weight": weight[h]})
+        with open(stamp, "w"):  # also when the write fails: again in a while, not every minute
+            pass
         if put:
             hub_.change(put=put)
-        with open(stamp, "w"):
-            pass
     except rows.Unavailable:
         pass
     finally:
@@ -2146,21 +2146,19 @@ def mesh_slow_at(db) -> int:
     """When the slow figures in the mesh were computed (0: none there)."""
     got = db.execute("SELECT body FROM ops_row WHERE kind = 'snapshot' AND key = 'meta'").fetchone()
     meta = rows.unpack(json.loads(got[0])) if got else None
-    return int(meta.get("at") or 0) if isinstance(meta, dict) and isinstance(meta.get("keys"), list) else 0
+    return int(meta.get("at") or 0) if isinstance(meta, dict) and isinstance(meta.get("refs"), dict) else 0
 
 
 def mesh_slow(db) -> tuple[dict | None, int]:
     """The slow figures in the mesh and when they were computed; None unless all of them are there."""
-    found = {key: (at, body) for key, at, body in db.execute("SELECT key, at, body FROM ops_row WHERE kind = 'snapshot'")}
-    meta = rows.unpack(json.loads(found["meta"][1])) if "meta" in found else None
-    if not isinstance(meta, dict) or not isinstance(meta.get("keys"), list):
+    found = {key: json.loads(body) for key, body in db.execute("SELECT key, body FROM ops_row WHERE kind = 'snapshot'")}
+    meta = rows.unpack(found.get("meta"))
+    if not isinstance(meta, dict) or not isinstance(meta.get("refs"), dict):
         return None, 0
-    slow = {}
-    for key in meta["keys"]:
-        if key not in found:
-            return None, 0
-        slow[key] = rows.unpack(json.loads(found[key][1]))
-    return slow, int(meta.get("at") or 0)
+    try:
+        return {key: rows.join(found, key, ref) for key, ref in meta["refs"].items()}, int(meta.get("at") or 0)
+    except (KeyError, TypeError, ValueError, OSError):
+        return None, 0
 
 
 def am_writer(db, me: str | None, now: int) -> bool:
@@ -2172,22 +2170,21 @@ def am_writer(db, me: str | None, now: int) -> bool:
 
 
 def publish_slow(name: str, db, slow: dict, now: int) -> None:
-    """The slow figures into the mesh: the keys that changed, then the list of them all with their time."""
-    before = {key: body for key, body in db.execute("SELECT key, body FROM ops_row WHERE kind = 'snapshot'")}
-    put = []
+    """The slow figures into the mesh: each in pieces named by what they hold (rows.split), those not there yet, then
+    the list that names them all with their time ("meta"), then the pieces of earlier ones out (rows.piece_changes). In
+    several small writes, yet a reader finds the figures of before or these, whole: never a mix, also when a write in
+    between fails."""
+    there = dict(db.execute("SELECT key, at FROM ops_row WHERE kind = 'snapshot' AND key != 'meta'"))
+    got = db.execute("SELECT body FROM ops_row WHERE kind = 'snapshot' AND key = 'meta'").fetchone()
+    meta = rows.unpack(json.loads(got[0])) if got else None
+    named = (meta.get("refs") if isinstance(meta, dict) else None) or {}
+    refs, pieces = {}, []
     for key, value in slow.items():
-        # By value (the hub writes a body's keys in its own order); a compressed one by what it holds.
-        try:
-            same = key in before and rows.unpack(json.loads(before[key])) == json.loads(json.dumps(value))
-        except ValueError:
-            same = False
-        if not same:
-            put.append({"kind": "snapshot", "key": key, "body": rows.pack(value)})
-    gone = [{"kind": "snapshot", "key": k} for k in before if k != "meta" and k not in slow]
-    hub_ = rows.Hub(envs.get(name).get("admin_socket") or "")
-    # In one write with the list that names them (one entry of the mesh's log): a reader never takes a mix.
-    meta = {"kind": "snapshot", "key": "meta", "body": {"v": {"at": now, "keys": sorted(slow)}}}
-    hub_.change(put=put + [meta], delete=gone, most=rows.MOST_WRITE)
+        refs[key], of_it = rows.split("snapshot", key, value)
+        pieces += of_it
+    put, trim = rows.piece_changes("snapshot", pieces, there, {k for key, ref in named.items() for k in rows.piece_keys(key, ref)})
+    rows.Hub(envs.get(name).get("admin_socket") or "").change(
+        put=put + [{"kind": "snapshot", "key": "meta", "body": {"v": {"at": now, "refs": refs}}}], trim=trim)
 
 
 def local_slow(name: str) -> tuple[dict | None, int]:

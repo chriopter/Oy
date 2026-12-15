@@ -1347,6 +1347,34 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    /// The admin page's rows as the page sends them, through the socket's router: a call of 60 KB goes in (rows.py's
+    /// MOST_WRITE), one beyond a request's limit is `413` there as everywhere (the page never sends one).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_admin_rows_go_in_within_a_requests_limit() {
+        use tower::ServiceExt;
+        let hub = Hub::new(Config::for_tests(), Arc::new(push::Recorder::default())).unwrap();
+        let router = hub.admin_socket_router();
+        let call = |row: usize, rows: usize| {
+            let put: Vec<_> = (0..rows)
+                .map(|i| serde_json::json!({"kind": "level", "key": i.to_string(), "body": {"p": "x".repeat(row)}}))
+                .collect();
+            let body = serde_json::json!({ "put": put }).to_string();
+            let size = body.len();
+            let request = axum::http::Request::post("/v1/admin/ops/rows").body(axum::body::Body::from(body)).unwrap();
+            let router = router.clone();
+            async move { (size, router.oneshot(request).await.unwrap().status().as_u16()) }
+        };
+        let (size, status) = call(45_000, 1).await;
+        assert_eq!((size > 45_000, status), (true, 204), "the largest row");
+        let (size, status) = call(5_900, 10).await;
+        assert!((59_000..limits::MAX_BODY).contains(&size), "{size}");
+        assert_eq!(status, 204, "a full call");
+        assert_eq!(hub.db.admin_rows(&["level"], 0).unwrap().len(), 10);
+        let (size, status) = call(6_000, 12).await;
+        assert!(size > limits::MAX_BODY);
+        assert_eq!(status, 413);
+    }
+
     /// The local admin socket's routes (`YO_ADMIN_SOCKET`): the admin routes without a token, even with none
     /// configured and behind Cloudflare; nothing else. The token's routes stay as they were.
     #[tokio::test]

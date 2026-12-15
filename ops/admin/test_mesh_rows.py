@@ -4,6 +4,8 @@ incidents and their marks there (MeshStore), a node's figures into it (oy_node_s
 node and read by the others (users.py)."""
 import json
 import os
+import random
+import re
 import sqlite3
 import sys
 import tempfile
@@ -33,8 +35,19 @@ def load_admin():
 T = 1_780_308_960_000
 
 
+def rust(path: str, name: str) -> int:
+    """A constant of the hub's source ("64 * 1024 + 1024")."""
+    text = (Path(__file__).resolve().parents[2] / path).read_text()
+    value = re.search(rf"pub const {name}: usize = ([0-9_ *+]+);", text)[1]
+    return eval(value)  # noqa: S307 -- digits, * and + of our own source
+
+
+HUB_BODY = rust("protocol/net/limits.rs", "MAX_BODY")  # every route's limit: 413 beyond
+HUB_ROW, HUB_ROWS = rust("server/src/db/admin_rows.rs", "MOST_BODY"), rust("server/src/db/admin_rows.rs", "MOST_ROWS")
+
+
 class FakeHub:
-    """An environment's hub's rows as Oy keeps them (db/admin_rows.rs): set, new, max; delete; trim."""
+    """An environment's hub's rows as Oy keeps them (db/admin_rows.rs): set, new, max; delete; trim; its limits too."""
 
     def __init__(self, node="hub-1", clock=lambda: T):
         self.node, self.clock, self.table, self.calls, self.put_keys = node, clock, {}, 0, []
@@ -47,8 +60,17 @@ class FakeHub:
                 "rows": [[k, key, at, w, json.loads(body)] for (k, key), (at, w, body) in sorted(self.table.items())
                          if k in kinds and at >= since]}
 
-    def change(self, put=(), delete=(), trim=(), most=None):
+    def change(self, put=(), delete=(), trim=()):
+        for body in rows.batches(put, delete, trim):
+            if len(body) > HUB_BODY:
+                raise OSError("HTTP 413")
+            self.one_call(**json.loads(body))
+
+    def one_call(self, put, delete, trim):
         self.calls += 1
+        if len(put) + len(delete) + len(trim) > HUB_ROWS or any(
+                len(json.dumps(p["body"], separators=(",", ":"))) > HUB_ROW for p in put):
+            raise OSError("HTTP 413")
         for p in put:
             if p["kind"] == "node" and not p["key"].startswith(self.node + "/"):
                 raise OSError("HTTP 403")
@@ -83,6 +105,81 @@ class RowsTests(unittest.TestCase):
         self.assertLess(len(json.dumps(rows.pack(big))), 10_000)
         self.assertEqual(rows.unpack(rows.pack(big)), big)
         self.assertIsNone(rows.unpack({"gz": "not base64!"}))
+
+    def test_every_call_is_within_the_hubs_limits_and_in_order(self):
+        put = [{"kind": "level", "key": str(i), "body": {"p": "x" * (i * 97 % 9000)}} for i in range(900)]
+        calls = rows.batches(put, [{"kind": "seen", "key": str(i)} for i in range(900)])
+        self.assertLessEqual(max(map(len, calls)), rows.MOST_WRITE)
+        self.assertLess(rows.MOST_WRITE, HUB_BODY)
+        self.assertLess(rows.MOST_BODY, HUB_ROW)
+        self.assertLess(rows.MOST_CHANGES, HUB_ROWS)
+        parsed = [json.loads(c) for c in calls]
+        self.assertEqual([p for c in parsed for p in c["put"]], put)
+        self.assertLessEqual(max(len(c["put"]) + len(c["delete"]) for c in parsed), rows.MOST_CHANGES)
+        self.assertRaises(ValueError, rows.batches, [put[0], {"kind": "x", "key": "y", "body": "z" * rows.MOST_WRITE}])
+
+    def test_a_value_of_any_size_goes_in_pieces_and_is_never_a_mix(self):
+        hub, rnd = FakeHub(), random.Random(1)
+        big = {"days": {str(i): rnd.randbytes(40).hex() for i in range(4000)}}
+        other = {"days": {str(i): rnd.randbytes(40).hex() for i in range(3000)}}
+        here = lambda: rows.bodies(hub.rows(("version",))["rows"], "version")  # noqa: E731
+
+        def put(value):
+            put, trim = rows.store("version", "history", value, hub.rows(("version",))["rows"])
+            hub.change(put=put, trim=trim)
+            return put, trim
+        put(big)
+        self.assertGreater(len(here()), 3, "several rows")
+        self.assertEqual(rows.load(here(), "history"), big)
+        self.assertEqual(len(put(big)[0]), 1, "the pieces there already: not written again")
+        # A write that fails half way: the value of before, whole.
+        fails = patch.object(hub, "one_call", side_effect=[None, OSError("HTTP 503")])
+        with fails, self.assertRaises(OSError):
+            put(other)
+        self.assertEqual(rows.load(here(), "history"), big)
+        put(other)
+        self.assertEqual(rows.load(here(), "history"), other)
+        put({"days": {}})
+        put({"days": {}})
+        self.assertEqual((rows.load(here(), "history"), len(here())), ({"days": {}}, 1), "small again: its pieces gone")
+
+    def test_two_pages_writing_at_a_handover_leave_a_whole_value(self):
+        rnd, now = random.Random(3), [T]
+        hub = FakeHub(clock=lambda: now[0])
+        values = [{str(i): rnd.randbytes(40).hex() for i in range(3000)} for _ in range(3)]
+        changes = lambda v: rows.store("version", "history", v, hub.rows(("version",))["rows"])  # noqa: E731
+
+        def write(change):
+            now[0] += 1000
+            hub.change(put=change[0], trim=change[1])
+        load = lambda: rows.load(rows.bodies(hub.rows(("version",))["rows"], "version"), "history")  # noqa: E731
+        write(changes(values[0]))
+        # Both looked at the same rows: each one's value is whole after its write, whoever comes last.
+        for a, b in ((values[1], values[2]), (values[0], values[1]), (values[1], values[0])):
+            first, second = changes(a), changes(b)
+            write(first)
+            self.assertEqual(load(), a)
+            write(second)
+            self.assertEqual(load(), b)
+
+    def test_a_nodes_stray_rows_are_a_few_kb_whatever_it_holds(self):
+        # 15 Dec: 112 KB packed, of rows of one node that left; after the nodes got other names it is all of them.
+        rnd = random.Random(2)
+        h = lambda: rnd.randbytes(6).hex()  # noqa: E731
+        devices = [h() for _ in range(5000)]
+        part = {"at_ms": T, "id": "hub-1", "members": ["hub-1"], "messages": {"n": 10, "oldest": T - 5, "ages": [10, 0, 0, 0, 0],
+                "devices": {d: 1 for d in devices}}, "blobs": {"n": 1, "bytes": 2},
+                "orphans": {"messages": [[h(), rnd.choice(devices), T - rnd.randint(0, 10**9)] for _ in range(80_000)],
+                            "blobs": [[h(), 1000] for _ in range(9000)]},
+                "reports": [[rnd.randbytes(16).hex(), rnd.randbytes(16).hex(), rnd.randbytes(16).hex(), 1, T - i] for i in range(500)]}
+        sums = rows.stray_sums(part)
+        self.assertLess(len(json.dumps(rows.pack(sums))), 30_000)
+        o = sums["orphans"]
+        self.assertEqual((o["messages"]["n"], sum(o["messages"]["ages"]), o["blobs"]), (80_000, 80_000, {"n": 9000, "bytes": 9_000_000}))
+        self.assertEqual(rows.stray_sums(sums), sums, "as it is, if it was")
+        # Two nodes hold them: the mesh's count is each once.
+        merged = load_admin().merge_stray([sums, {**sums, "id": "hub-2"}], T)
+        self.assertEqual((merged["messages"], merged["blobs"][0]), (10 + 10 + 80_000, 1 + 1 + 9000))
 
     def test_a_nodes_parts_and_its_pages_heartbeat(self):
         got = [["node", "hub-1/now", 5, 0, {"v": 1}], ["node", "hub-1/admin", 6, 0, {"v": {}}],
@@ -199,6 +296,33 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(Path(admin.VERSIONS_FILE + ".migrated").exists())
 
 
+    def test_an_incident_another_page_found_gives_way_to_the_kept_one_also_on_a_second_try(self):
+        admin, hub = load_admin(), FakeHub()
+        hub.table[("node", "hub-1/admin")] = (T, 0, json.dumps({"v": {}}))
+        v = {"source": "journal", "key": "", "kind": "hub", "start": T, "end": T + 9000, "last": T + 9000,
+             "nodes": ["hub-2"], "cause": "found", "planned": False}
+        hub.table[("incident", "4242")] = (T, 0, json.dumps({"v": v}))
+        hub.table[("incident", "5")] = (T, 0, json.dumps({"v": {**v, "nodes": ["hub-3"]}}))
+        path = os.path.join(os.path.dirname(admin.DONE_FILE), "incidents.db")
+        with patch.object(admin.incidents, "state_path", return_value=path), patch.object(admin, "mesh_hub", return_value=hub):
+            store = incidents.Store(path)
+            with store.db() as db:
+                for id_ in (7, 8):  # 8: a moment after 7, on the same node (both kept: never compared with each other)
+                    db.execute("INSERT INTO incident VALUES (?, 'live', 'journal', '', 'hub', ?, ?, ?, '[\"hub-2\"]', 'kept', 0, 1)",
+                               (id_, T + id_, T + 9000, T + 9000))
+            ids = lambda: sorted(k for kind, k in hub.table if kind == "incident")  # noqa: E731
+            # The first try ends after its puts.
+            trimmed = patch.object(hub, "change", side_effect=lambda put=(), delete=(), trim=(), real=hub.change: (
+                real(put=put), (_ for _ in ()).throw(OSError("HTTP 503"))) if delete else real(put=put, trim=trim))
+            with trimmed:
+                admin.migrate_files()
+            self.assertEqual(ids(), ["4242", "5", "7", "8"])
+            self.assertTrue(os.path.exists(path), "not taken in yet")
+            admin.migrate_files()
+            self.assertEqual(ids(), ["5", "7", "8"])
+            self.assertFalse(os.path.exists(path))
+
+
 class ViewerTests(unittest.TestCase):
     def test_handed_web_calls_never_and_a_services_secrets_by_name_only(self):
         import users
@@ -247,10 +371,13 @@ class SlowFiguresTests(unittest.TestCase):
         now = int(time.time() * 1000)
         self.put("node", "hub-1/admin", now, {"v": {}})  # hub-1's page writes the mesh's
         self.put("node", "hub-2/admin", now, {"v": {}})
-        self.put("snapshot", "retention", now, rows.pack({"d1": [1, 2]}))
-        self.put("snapshot", "events", now, rows.pack({"yo-in": {"days": [5] * 14, "year": [5] * 365, "total": 70,
-                                                                 "hours": [0] * 24, "today": 5, "minutes": [0] * 60}}))
-        self.put("snapshot", "meta", now, {"v": {"at": now, "keys": ["events", "retention"]}})
+        refs = {}
+        for key, value in (("retention", {"d1": [1, 2]}), ("events", {"yo-in": {
+                "days": [5] * 14, "year": [5] * 365, "total": 70, "hours": [0] * 24, "today": 5, "minutes": [0] * 60}})):
+            refs[key], pieces = rows.split("snapshot", key, value)
+            for p in pieces:
+                self.put("snapshot", p["key"], now, p["body"])
+        self.put("snapshot", "meta", now, {"v": {"at": now, "refs": refs}})
         fast = {"total": 3, "events": {"yo-in": {"hours": [1] * 24, "today": 9, "minutes": [2] * 60}}, "errors": {}}
         with patch.object(self.users, "hub", side_effect=lambda name, path, fast_=False, **kw: fast if kw.get("fast") else self.fail("slow")) as h:
             got = self.users.collect_env("live", now)
@@ -262,25 +389,25 @@ class SlowFiguresTests(unittest.TestCase):
     def test_the_writer_computes_them_and_puts_only_what_changed_into_the_mesh(self):
         now = int(time.time() * 1000)
         self.put("node", "hub-2/admin", now, {"v": {}})
-        self.put("snapshot", "retention", now - 10 * 60_000, rows.pack({"d1": [1, 2]}))
+        ref, pieces = rows.split("snapshot", "retention", {"d1": [1, 2]})
+        self.put("snapshot", pieces[0]["key"], now - 40 * 60_000, pieces[0]["body"])
+        self.put("snapshot", "meta", now - 40 * 60_000, {"v": {"at": now - 40 * 60_000, "refs": {"retention": ref}}})
         hub = FakeHub(node="hub-2", clock=lambda: now)
-        for (kind, key), value in [(("snapshot", "retention"), {"d1": [1, 2]})]:
-            hub.table[(kind, key)] = (now, 0, json.dumps(rows.pack(value)))
         full = {"retention": {"d1": [1, 2]}, "signup_days": [[1, 2]], "total": 3, "users": [], "errors": {},
                 "events": {"yo-in": {"days": [1] * 14, "year": [1] * 365, "total": 99, "hours": [0] * 24, "today": 1}}}
         with patch.object(self.users, "hub", return_value=dict(full)), patch.object(self.users, "write_detail"), \
                 patch.object(self.users.rows, "Hub", return_value=hub):
             got = self.users.collect_env("live", now)
         self.assertEqual(got["total"], 3)
-        written = {key for (kind, key) in hub.put_keys if kind == "snapshot"}
+        written = [key.partition("@")[0] for (kind, key) in hub.put_keys if kind == "snapshot"]
         self.assertIn("signup_days", written)
         self.assertNotIn("retention", written, "unchanged: not written again")
         self.assertNotIn("total", written, "a fast one: never in the mesh")
-        keys = rows.unpack(json.loads(hub.table[("snapshot", "meta")][2]))["keys"]
-        self.assertIn("retention", keys)
-        self.assertNotIn("total", keys)
-        self.assertIn("events", keys, "the events whole: their days, year and total")
-        self.assertEqual(hub.calls, 1, "the changed keys and their list in one write")
+        self.assertEqual(written[-1], "meta", "the list that names them last")
+        refs = rows.unpack(json.loads(hub.table[("snapshot", "meta")][2]))["refs"]
+        self.assertIn("retention", refs)
+        self.assertNotIn("total", refs)
+        self.assertIn("events", refs, "the events whole: their days, year and total")
         self.assertTrue((self.dir / "slow-live.json").exists(), "kept here too")
 
 

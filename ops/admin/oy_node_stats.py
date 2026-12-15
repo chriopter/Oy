@@ -831,7 +831,12 @@ class Publish:
         put, wrote = [], {}
         for part, value in parts.items():
             if value is not None and self.due(part, value, now):
-                put.append({"kind": "node", "key": f"{node}/{part}", "body": self.rows.pack(value)})
+                body = self.rows.pack(value)
+                if len(json.dumps(body, separators=(",", ":"))) > self.rows.MOST_BODY:  # never holds up the others
+                    print(f"oy-node-stats: {part} too large for the mesh, left out", file=sys.stderr, flush=True)
+                    self.last[part] = (b"", now)
+                    continue
+                put.append({"kind": "node", "key": f"{node}/{part}", "body": body})
                 wrote[part] = (hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).digest(), now)
         if not put:
             return
@@ -877,9 +882,10 @@ def publish(out: dict, history_slots: dict | None, stray_rows: dict | None) -> N
         "now": now_part,
         "probe": history_slots,
         "events": newest_events(out.get("events")),
-        "stray": {k: v for k, v in stray_rows.items() if k != "hours"} if stray_rows else None,
+        # With the rows of nodes that left as sums, not a hash each (rows.stray_sums): a few KB, whatever it holds.
+        "stray": _publish["p"].rows.stray_sums({k: v for k, v in stray_rows.items() if k != "hours"}) if stray_rows else None,
         # Only its keys' change counts as new (its newest hour); the values of an hour stay.
-        "stray-hours": hours,
+        "stray-hours": _publish["p"].rows.hour_sums(hours) if hours else None,
     }, time.time())
 
 

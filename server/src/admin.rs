@@ -201,10 +201,7 @@ async fn post_ops_rows(State(hub): Hubs, body: Bytes) -> Res<StatusCode> {
 }
 
 fn ops_changes(body: &[u8], node: &str) -> Res<Vec<db::admin_rows::Change>> {
-    use db::admin_rows::{Change, Mode, KINDS, MOST_BODY, MOST_BYTES, MOST_KEY, MOST_ROWS};
-    if body.len() > MOST_BYTES + 64 * 1024 {
-        return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
-    }
+    use db::admin_rows::{Change, Mode, KINDS, MOST_BODY, MOST_KEY, MOST_ROWS};
     let asked = json_body(body)?;
     let list = |name: &str| asked.get(name).map_or(Ok(&[][..]), |v| v.as_array().map(Vec::as_slice).ok_or_else(bad));
     let text = |v: &Value, name: &str| v.get(name).and_then(Value::as_str).map(str::to_owned).ok_or_else(bad);
@@ -231,13 +228,11 @@ fn ops_changes(body: &[u8], node: &str) -> Res<Vec<db::admin_rows::Change>> {
         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
     }
     let mut out = Vec::new();
-    let mut bytes = 0;
     for p in puts {
         let kind = kind(p)?;
         let key = key(p, &kind)?;
         let body = serde_json::to_string(p.get("body").ok_or_else(bad)?).map_err(|_| bad())?;
-        bytes += body.len();
-        if body.len() > MOST_BODY || bytes > MOST_BYTES {
+        if body.len() > MOST_BODY {
             return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
         }
         let mode = match p.get("mode").and_then(Value::as_str).unwrap_or("set") {
