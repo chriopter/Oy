@@ -691,6 +691,9 @@ def mesh_views(db, name: str, now: int, fast: bool = False) -> list[dict]:
     counters = ("""SELECT metric, key, hour, sum(value) FROM synchronized.stat_mesh GROUP BY metric, key, hour
         UNION ALL SELECT metric, key, day * 24, sum(value) FROM synchronized.stat_mesh_day GROUP BY metric, key, day"""
                 if mesh else f"SELECT metric, key, hour, value FROM local.stat WHERE {COUNTER_SQL}")
+    if mesh and fast:  # the minute's figures look two days back at most: not the whole history added up each minute
+        counters = f"""SELECT metric, key, hour, sum(value) FROM synchronized.stat_mesh
+            WHERE hour >= {now // 3_600_000 - 48} AND metric != 'request' GROUP BY metric, key, hour"""
     db.execute(f"CREATE TEMP VIEW stat (metric, key, hour, value) AS {levels} UNION ALL {counters}")
     if not mesh:
         return own
@@ -1371,6 +1374,16 @@ def hist_floor_ms(i: int) -> int:
 
 
 def hist_add(into: dict, text: str) -> None:
+    """A histogram as the hub writes it ("BUCKET:N,...") added to `into`."""
+    try:  # (a month of them is millions of buckets: read in one go, not part by part)
+        numbers = list(map(int, (text or "").replace(":", ",").split(",")))
+        if len(numbers) % 2 == 0 and min(numbers) >= 0 and max(numbers[::2]) < 1401:
+            get = into.get
+            for i, n in zip(numbers[::2], numbers[1::2]):
+                into[i] = get(i, 0) + n
+            return
+    except ValueError:
+        pass
     for part in (text or "").split(","):
         i, _, n = part.partition(":")
         if i.isdigit() and n.isdigit() and int(i) < 1401:
@@ -1391,30 +1404,31 @@ def hist_quantile(hist: dict, q: float):
     return hist_floor_ms(max(hist))
 
 
-def answer_times(db, hour: int, hours: int | None) -> dict:
-    """{node: {kind: [answers, p50, p90, p99]}} over the last `hours` (None: all), and "" the mesh's (every node's
-    histograms merged); {} without the tables (a mesh of a release from before)."""
+def answer_ranges(db, hour: int) -> dict:
+    """{range: {node: {kind: [answers, p50, p90, p99]}}}, and "" the mesh's (every node's histograms merged), for each
+    of the page's ranges ("1", "7", "30" days; "0" all; "-1" the last hour: the histograms are kept per finished hour, so
+    the last finished one); each {} without the tables (a mesh of a release from before). Each range holds the shorter
+    ones, so every row is read once, into the shortest range it is in, and the ranges are added up from there."""
+    spans = (("-1", 2), ("1", 24), ("7", 7 * 24), ("30", 30 * 24), ("0", None))  # ("-1": the hours after hour - 2)
     if "synchronized" not in {r[1] for r in db.execute("PRAGMA database_list")} or not db.execute(
             "SELECT count(*) FROM synchronized.sqlite_schema WHERE type = 'table' AND name = 'stat_hist'").fetchone()[0]:
-        return {}
-    rows = db.execute("SELECT node, kind, hist FROM synchronized.stat_hist WHERE hour > ?",
-                      (hour - hours if hours else -1,)).fetchall()
-    if hours is None:
-        rows += db.execute("SELECT node, kind, hist FROM synchronized.stat_hist_day").fetchall()
-    hists = {}
-    for node, kind, text in rows:
-        for who in (node, ""):
-            hist_add(hists.setdefault(who, {}).setdefault(kind, {}), text)
-    return {who: {kind: [sum(h.values()), hist_quantile(h, .5), hist_quantile(h, .9), hist_quantile(h, .99)]
-                  for kind, h in kinds.items() if h} for who, kinds in hists.items()}
-
-
-def answer_ranges(db, hour: int) -> dict:
-    """answer_times for each of the page's ranges ("1", "7", "30" days; "0" all; "-1" the last hour: the histograms are
-    kept per finished hour, so the last finished one)."""
-    out = {str(d): answer_times(db, hour, d * 24) for d in (1, 7, 30)}
-    out["0"] = answer_times(db, hour, None)
-    out["-1"] = answer_times(db, hour, 2)  # the hours after hour - 2: the last finished one (the running one is not in)
+        return {name: {} for name, _ in spans}
+    per = {name: {} for name, _ in spans}  # {range: {(node, kind): histogram}} of the rows in no shorter range
+    for h, node, kind, text in db.execute("SELECT hour, node, kind, hist FROM synchronized.stat_hist"):
+        name = next(name for name, hours in spans if hours is None or h > hour - hours)
+        hist_add(per[name].setdefault((node, kind), {}), text)
+    for node, kind, text in db.execute("SELECT node, kind, hist FROM synchronized.stat_hist_day"):
+        hist_add(per["0"].setdefault((node, kind), {}), text)
+    out, sums = {}, {}
+    for name, _ in spans:
+        for (node, kind), hist in per[name].items():
+            for key in ((node, kind), ("", kind)):
+                into = sums.setdefault(key, {})
+                for i, n in hist.items():
+                    into[i] = into.get(i, 0) + n
+        out[name] = {}
+        for (who, kind), h in sums.items():
+            out[name].setdefault(who, {})[kind] = [sum(h.values()), hist_quantile(h, .5), hist_quantile(h, .9), hist_quantile(h, .99)]
     return out
 
 
@@ -1568,6 +1582,7 @@ FAST_PARTS = frozenset({
     "active_day", "active_users", "active_month", "signup_minutes", "signups_hours", "blobs", "oldest_waiting",
     "push_backlog_devices", "ops_problems", "service_health", "services", "support_hours", "support_last",
     "support_unread_days", "reserved", "groups", "open_report_counts", "diagnostics_open", "queue_ages", "size"})
+STRAY_PARTS = frozenset({"messages", "oldest_waiting", "push_backlog_devices", "blobs", "queue_ages"})
 FAST_KEYS = (FAST_PARTS - {"app", "version"}) | {"min_app", "bot_min", "errors"}
 
 
@@ -1577,8 +1592,12 @@ def hub(name: str, path: str, fast: bool = False) -> dict:
     db = murmur_db(path) if is_murmur(path) else sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
     errors = {}
 
+    # The minute's figures of the waiting envelopes and photos: the mesh's come over them anyway (apply_mesh_stray), so
+    # this node's 100,000 rows are not counted for nothing.
+    mesh_counts = fast and is_murmur(path) and mesh_stray(name, int(time.time() * 1000)) is not None
+
     def part(key, fn, empty=None):
-        if fast and key not in FAST_PARTS:
+        if fast and (key not in FAST_PARTS or mesh_counts and key in STRAY_PARTS):
             return empty
         started = time.process_time()
         try:
@@ -2199,7 +2218,7 @@ def local_slow(name: str) -> tuple[dict | None, int]:
 def keep_slow(name: str, slow: dict, at: int) -> None:
     path = os.path.join(run_dir(), f"slow-{name}.json")
     with open(path + ".new", "w") as f:
-        json.dump({"at": at, "slow": slow}, f, separators=(",", ":"))
+        f.write(json.dumps({"at": at, "slow": slow}, separators=(",", ":")))  # (json.dump is Python's slow encoder)
     os.chmod(path + ".new", 0o640)
     os.replace(path + ".new", path)
 
@@ -2320,13 +2339,39 @@ def collect(update_checks):
     out["tag"] = snapshot_tag(out)
     tmp = OUT + ".new"
     with open(tmp, "w") as f:
-        json.dump(out, f, separators=(",", ":"))
+        f.write(json.dumps(out, separators=(",", ":")))
     os.chmod(tmp, 0o640)  # names of users: the admin page's group only
     os.replace(tmp, OUT)
     return out
 
 
+# A node whose page nobody looks at, and that does not write the mesh's figures, collects every IDLE_EVERY only: a page
+# that comes (admin.py looked_at) has it collect at once. (The writer's each minute: the incidents are found with them.)
+IDLE_EVERY_MS = 5 * 60_000
+
+
+def idle(now: int) -> bool:
+    here = os.path.dirname(os.environ.get("ADMIN_REQUEST_FILE", "/run/yo-admin-request/want"))
+    made = mtime_ms(OUT)
+    if not 0 <= now - made < IDLE_EVERY_MS - 10_000 or now - mtime_ms(os.path.join(here, "viewed")) < WANT_MS:
+        return False
+    if any(mtime_ms(os.path.join(here, f)) > made for f in ("want", "came")):
+        return False
+    for env in envs.all():
+        db = mesh_db(env["data"])
+        if db is None:
+            return False
+        try:
+            if am_writer(db, env.get("node"), now):
+                return False
+        finally:
+            db.close()
+    return True
+
+
 def main():
+    if idle(int(time.time() * 1000)):
+        return
     collect(updates)
     if PROFILE:
         for key, t in sorted(PROFILE.items(), key=lambda kv: -kv[1])[:25]:

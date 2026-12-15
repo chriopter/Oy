@@ -336,6 +336,69 @@ class ViewerTests(unittest.TestCase):
         self.assertEqual(got["service_secret"]["rows"], [["bot", "API_KEY", "<hidden>"]])
 
 
+class LightCollectorTests(unittest.TestCase):
+    """What the collector leaves out or reads once gives the same figures."""
+
+    def test_the_answer_times_read_once_are_each_range_s_own(self):
+        import users
+        rnd, hour = random.Random(4), 500_000
+        db = sqlite3.connect("file::memory:", uri=True)
+        db.execute("ATTACH DATABASE ':memory:' AS synchronized")
+        db.execute("CREATE TABLE synchronized.stat_hist (node TEXT, hour INTEGER, kind TEXT, hist TEXT)")
+        db.execute("CREATE TABLE synchronized.stat_hist_day (node TEXT, day INTEGER, kind TEXT, hist TEXT)")
+        text = lambda: ",".join(f"{b}:{rnd.randint(1, 9)}" for b in sorted(rnd.sample(range(1401), 20)))  # noqa: E731
+        db.executemany("INSERT INTO synchronized.stat_hist VALUES (?, ?, ?, ?)", [
+            (n, h, k, text()) for n in ("a", "b") for h in (*range(hour - 30, hour), hour - 167, hour - 168, hour - 400, hour - 800)
+            for k in ("ping", "send")])
+        db.execute("INSERT INTO synchronized.stat_hist_day VALUES ('a', 1, 'ping', '3:5,2000:7')")
+
+        def plain(hours):  # each range read on its own, as before
+            hists = {}
+            q = "SELECT node, kind, hist FROM synchronized.stat_hist WHERE hour > ?"
+            found = db.execute(q, (hour - hours if hours else -1,)).fetchall()
+            found += db.execute("SELECT node, kind, hist FROM synchronized.stat_hist_day").fetchall() if not hours else []
+            for node, kind, t in found:
+                for who in (node, ""):
+                    h = hists.setdefault(who, {}).setdefault(kind, {})
+                    for part in t.split(","):
+                        i, n = map(int, part.split(":"))
+                        if i < 1401:
+                            h[i] = h.get(i, 0) + n
+            return {w: {k: [sum(h.values()), *(users.hist_quantile(h, q) for q in (.5, .9, .99))] for k, h in ks.items()}
+                    for w, ks in hists.items()}
+        self.assertEqual(users.answer_ranges(db, hour), {"-1": plain(2), "1": plain(24), "7": plain(168), "30": plain(720), "0": plain(None)})
+        db.close()
+
+    def test_a_node_nobody_looks_at_collects_every_five_minutes_unless_it_writes(self):
+        import users
+        with tempfile.TemporaryDirectory() as d:
+            now = int(time.time() * 1000)
+            os.makedirs(os.path.join(d, "murmur"))
+            db = sqlite3.connect(os.path.join(d, "murmur", "app.db"))
+            db.execute("CREATE TABLE ops_row (kind TEXT, key TEXT, at INTEGER, weight INTEGER, body TEXT, PRIMARY KEY (kind, key))")
+            db.executemany("INSERT INTO ops_row VALUES ('node', ?, ?, 0, '{}')", [("hub-1/admin", now), ("hub-2/admin", now)])
+            db.commit()
+            made = Path(d, "users.json")
+            made.write_text("{}")
+
+            def idle(node, ago_s=60):
+                os.utime(made, (now / 1000 - ago_s,) * 2)
+                env = {"name": "live", "data": os.path.join(d, "murmur"), "node": node}
+                with patch.object(users, "OUT", str(made)), patch.object(users.envs, "all", return_value=[env]), \
+                        patch.dict(os.environ, {"ADMIN_REQUEST_FILE": os.path.join(d, "want")}):
+                    return users.idle(now)
+            self.assertTrue(idle("hub-2"))
+            self.assertFalse(idle("hub-1"), "the writer: each minute")
+            self.assertFalse(idle("hub-2", 295), "its five minutes over")
+            Path(d, "came").touch()
+            self.assertFalse(idle("hub-2"), "a page came: at once")
+            os.utime(Path(d, "came"), (1, 1))
+            self.assertTrue(idle("hub-2"))
+            Path(d, "viewed").touch()
+            self.assertFalse(idle("hub-2"), "looked at: each minute")
+            db.close()
+
+
 class SlowFiguresTests(unittest.TestCase):
     """users.py: the slow figures computed by the writer and put into the mesh; another node merges them with its own
     fast ones and computes nothing slow."""

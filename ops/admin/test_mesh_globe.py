@@ -82,11 +82,11 @@ class ViewTests(unittest.TestCase):
         self.assertEqual((len(left["pairs"]), left["status"]["text"]), (1, "2/2 online"))
 
     def test_not_reachable_is_down_and_its_lines_too(self):
-        stats = [THREE[0], {"id": "hub-5", "zone": "ord", "unreachable": "timed out"}, THREE[2]]
+        stats = [THREE[0], {**THREE[1], "at_ms": NOW - 200_000}, THREE[2]]
         mesh = {**MESH, "nodes": [{"name": "fra", "state": "ok"}, {"name": "nrt", "state": "ok"}, {"name": "ord", "state": "bad"}]}
         v = view(stats=stats, mesh=mesh)
         n = by_id(v)
-        self.assertEqual((n["hub-5"]["state"], n["hub-5"]["error"], n["hub-5"]["city"]), ("down", "timed out", "Chicago"))
+        self.assertEqual((n["hub-5"]["state"], n["hub-5"]["error"], n["hub-5"]["city"]), ("down", "no news for 3 minutes", "Chicago"))
         self.assertEqual(v["status"], {"up": 2, "total": 3, "text": "2/3 online", "cls": "bad"})
         self.assertEqual({(p["a"], p["b"]) for p in v["pairs"] if p["down"]}, {("hub-4", "hub-5"), ("hub-5", "hub-2")})
 

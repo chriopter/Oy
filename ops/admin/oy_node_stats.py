@@ -481,7 +481,7 @@ class StrayHours:
         try:
             tmp = self.path + ".new"
             with open(tmp, "w") as f:
-                json.dump(self.hours, f, separators=(",", ":"))
+                f.write(json.dumps(self.hours, separators=(",", ":")))  # (json.dump is Python's slow encoder)
             os.replace(tmp, self.path)
         except OSError:
             pass
@@ -507,7 +507,7 @@ class History:
         try:
             tmp = self.path + ".new"
             with open(tmp, "w") as f:
-                json.dump(self.minutes, f)
+                f.write(json.dumps(self.minutes))
             os.replace(tmp, self.path)
         except OSError:
             pass
@@ -779,7 +779,7 @@ class Events:
                 kept = {"events": events, "until": self.until, "boot": boot, "services": self.services,
                         "members": {str(k): v for k, v in _member_names.items()}}
             with open(self.path + ".tmp", "w") as f:
-                json.dump(kept, f, separators=(",", ":"))
+                f.write(json.dumps(kept, separators=(",", ":")))
             os.replace(self.path + ".tmp", self.path)
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             print(f"oy-node-stats: events: {e}", file=sys.stderr, flush=True)
@@ -811,8 +811,9 @@ def failed_units() -> list:
 # (seconds): one row per part, written over; the page of every node reads them (admin.py nodes). A part whose JSON is
 # long goes compressed (rows.pack). "now" every minute (it is also the sign that the node reports), the probes' slots
 # every ten minutes, the journal's events when they changed, the stray rows when a scan found others, their hours with
-# each new hour.
-PUBLISH_EVERY = {"now": 55, "probe": 590, "events": 55, "stray": 290, "stray-hours": 3000}
+# each new hour. (30 s, not a minute: a round that comes a little early must not be left out, the page's figures would be
+# two minutes old.)
+PUBLISH_EVERY = {"now": 30, "probe": 590, "events": 30, "stray": 290, "stray-hours": 3000}
 EVENTS_MOST = 90_000  # the newest events up to this much JSON (a node that flaps a week long keeps the latest)
 
 

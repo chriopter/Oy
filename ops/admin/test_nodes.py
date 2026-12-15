@@ -77,10 +77,12 @@ class MeshViewTests(unittest.TestCase):
                          [("Paris", "cdg"), ("Nuremberg hub-12", "nbg1/hub-12"), ("Singapore", "sin"), ("Sydney", "syd"), ("XYZ9", "xyz9")])
         self.assertEqual(v["dirs"][0]["label"], "Paris → Nuremberg hub-12")
 
-    def test_stale_status_is_all_red_and_none_is_none(self):
-        v = view(STATUS, NOW + 60000)
-        self.assertEqual({n["state"] for n in v["nodes"]} | {e["state"] for e in v["edges"]}, {"bad"})
-        self.assertEqual([d["state"] for d in v["dirs"]], ["bad"] * 6)
+    def test_an_old_status_says_nothing_rather_than_all_red_and_none_is_none(self):
+        v = view(STATUS, NOW + 240_000)
+        self.assertEqual({n["state"] for n in v["nodes"]} | {e["state"] for e in v["edges"]}, {"unknown"})
+        self.assertEqual([d["state"] for d in v["dirs"]], ["unknown"] * 6)
+        # Half a minute (an idle node's, oy_status.py): as it was written.
+        self.assertEqual([n["state"] for n in view(STATUS, NOW + 30_000)["nodes"]], [n["state"] for n in view(STATUS, NOW)["nodes"]])
         self.assertIsNone(view(None))
 
 
