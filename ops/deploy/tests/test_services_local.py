@@ -138,6 +138,41 @@ class Mesh:
         for name in names:
             assert f"ok: {name} added" in self.oy(1, "service", "add", name, "demo")
 
+    def here(self, i: int) -> dict:
+        return json.loads(self.oy(i, "service", "list"))["services"][0].get("here") or {}
+
+    def pin(self, i: int, there: bool) -> None:
+        """Node `i`'s pin names the program, or one that is not there: its instance stops and does not start again."""
+        pins = self.local.dir(self.node(i)) / "services.toml"
+        program, gone = 'program = "{dir}/oy-client"', 'program = "{dir}/gone"'
+        pins.write_text(pins.read_text().replace(*((gone, program) if there else (program, gone))))
+
+    def wait_stopped(self, *nodes: int) -> None:
+        """Until the instances there run no more as their hubs see it (`here.running`): what a hub goes by when it takes a
+        web call. The runner says so earlier (`here.status.running`); in between the hub still takes one, its claim,
+        which none then answers: a `504`, rightly (15 Dec, CI)."""
+        deadline = time.monotonic() + 90
+        for i in nodes:
+            while self.here(i).get("running"):
+                assert time.monotonic() < deadline, f"hub-{i}'s instance still runs"
+                time.sleep(0.5)
+
+    def wait_running(self, *nodes: int) -> None:
+        deadline = time.monotonic() + 120
+        for i in nodes:
+            while not ((here := self.here(i)).get("running") and ("pid" in here or (here.get("status") or {}).get("running"))):
+                assert time.monotonic() < deadline, f"hub-{i}'s instance does not run"
+                time.sleep(0.5)
+
+    def hook(self, i: int, body: str) -> int:
+        """A web call for the bot to node `i`: its answer's status."""
+        request = urllib.request.Request(self.local.url(self.node(i)) + "/v1/svc/bot/hook/tok", data=body.encode(), method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                return answer.status
+        except urllib.error.HTTPError as refused:
+            return refused.code
+
     def rows(self, i: int, sql: str, *args) -> list[tuple]:
         """What node `i`'s copy of the synced tables holds (read only)."""
         path = self.local.dir(self.node(i)) / "murmur-data" / "app.db"
@@ -310,18 +345,8 @@ def test_a_web_call_where_no_instance_runs_is_answered_by_another_node(tmp_path)
         m.client("--node", 2, "alice", "register")
         m.client("--node", 2, "alice", "send", "bot", "hookme")
         m.wait_for("alice", "hook ready", 30)
-        # hub-3's pin now names a program that is not there: its instance stops and does not start again.
-        pins = m.local.dir(m.node(3)) / "services.toml"
-        pins.write_text(pins.read_text().replace('program = "{dir}/oy-client"', 'program = "{dir}/gone"'))
-
-        def here_runs() -> bool:
-            listed = json.loads(m.oy(3, "service", "list"))["services"][0]
-            return bool(((listed.get("here") or {}).get("status") or {}).get("running"))
-        deadline = time.monotonic() + 90
-        while here_runs():
-            assert time.monotonic() < deadline, "hub-3's instance still runs"
-            time.sleep(1)
-        time.sleep(3)
+        m.pin(3, False)
+        m.wait_stopped(3)
         deadline = time.monotonic() + 60
         while True:
             request = urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok", data=b"handed", method="POST")
@@ -339,16 +364,22 @@ def test_a_web_call_where_no_instance_runs_is_answered_by_another_node(tmp_path)
         assert len([t for t in m.texts("alice") if t.startswith("hook: handed")]) == 1, m.seen
         assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)], "gone once answered"
 
+        # While the others stop: one of them may take it and not answer any more. Whose claim it is decides what the
+        # caller hears: this node's, try again (503: nobody ran it, nor will); another's, 504 (perhaps done).
+        claims = "SELECT id, node, done FROM service_claim WHERE service = 'bot'"
+        before = {c[0] for c in m.rows(3, claims)}
+        m.pin(1, False)
+        m.pin(2, False)
+        code = m.hook(3, "stopping")
+        new = [(node, done) for id_, node, done in m.rows(3, claims) if id_ not in before]
+        if code == 503:
+            assert ("hub-3", 1) in new and len(m.texts("alice")) == len(set(m.texts("alice"))), new
+        else:
+            assert code in (200, 504) and any(node in ("hub-1", "hub-2") for node, _ in new), (code, new)
+
         # It runs nowhere now: the node it came to withdraws it (its own claim, so none takes it later) and says
         # try again; nothing left of it.
-        for i in (1, 2):
-            pins = m.local.dir(m.node(i)) / "services.toml"
-            pins.write_text(pins.read_text().replace('program = "{dir}/oy-client"', 'program = "{dir}/gone"'))
-        deadline = time.monotonic() + 90
-        while any(((json.loads(m.oy(i, "service", "list"))["services"][0].get("here") or {}).get("status") or {})
-                  .get("running") for i in (1, 2)):
-            assert time.monotonic() < deadline, "an instance still runs"
-            time.sleep(1)
+        m.wait_stopped(1, 2)
         started = time.monotonic()
         with pytest.raises(urllib.error.HTTPError) as refused:
             urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok", data=b"none",
@@ -373,13 +404,8 @@ def test_a_handed_web_call_whose_withdrawal_fails_a_moment_is_still_a_503(tmp_pa
     try:
         m.start_bot()
         for i in (1, 2, 3):  # it runs nowhere
-            pins = m.local.dir(m.node(i)) / "services.toml"
-            pins.write_text(pins.read_text().replace('program = "{dir}/oy-client"', 'program = "{dir}/gone"'))
-        deadline = time.monotonic() + 90
-        while any(((json.loads(m.oy(i, "service", "list"))["services"][0].get("here") or {}).get("status") or {})
-                  .get("running") for i in (1, 2, 3)):
-            assert time.monotonic() < deadline, "an instance still runs"
-            time.sleep(1)
+            m.pin(i, False)
+        m.wait_stopped(1, 2, 3)
         started = time.monotonic()
         with pytest.raises(urllib.error.HTTPError) as refused:
             urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(3)) + "/v1/svc/bot/hook/tok", data=b"none",
@@ -389,6 +415,49 @@ def test_a_handed_web_call_whose_withdrawal_fails_a_moment_is_still_a_503(tmp_pa
         time.sleep(2)
         assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)]
         assert m.rows(1, "SELECT node, done FROM service_claim WHERE node = 'hub-3' AND done = 1") != [], "withdrawn"
+    finally:
+        m.finish()
+
+
+@pytest.mark.skipif(not (OY and CLIENT) and not os.environ.get("OY_LOCAL_E2E"),
+                    reason="needs oy and oy-client built (cargo build)")
+def test_a_web_call_answered_503_never_runs_also_when_the_outcome_of_its_hand_over_was_unknown(tmp_path, monkeypatch):
+    """A hand-over whose write into the mesh is told as "outcome unknown" (the leader gone before its answer) may be
+    there all the same: not a `503` at once, which has the caller send again what another node then runs. Its answer is
+    waited for as ever; where it runs nowhere, `503` only once withdrawn, and an instance that starts later runs it not."""
+    monkeypatch.setenv("YO_TEST_SVC_HAND_UNKNOWN", "2")
+    m = Mesh(tmp_path)
+    try:
+        m.start_bot()
+        deadline = time.monotonic() + 120
+        while len([x for x in json.loads(m.oy(1, "service", "list"))["services"][0]["instances"] if x["device"]]) < 3:
+            assert time.monotonic() < deadline
+            time.sleep(1)
+        m.client("--node", 2, "alice", "register")
+        m.client("--node", 2, "alice", "send", "bot", "hookme")
+        m.wait_for("alice", "hook ready", 60)
+        m.pin(3, False)
+        m.wait_stopped(3)
+        code = m.hook(3, "unknown")
+        time.sleep(6)
+        ran = [t for t in m.texts("alice") if t.startswith("hook: unknown")]
+        assert (code, len(ran)) == (200, 1), (code, ran)
+        # Nowhere now; then everywhere again.
+        m.pin(1, False)
+        m.pin(2, False)
+        m.wait_stopped(1, 2)
+        assert m.hook(3, "nowhere") == 503
+        for i in (1, 2, 3):
+            m.pin(i, True)
+        m.wait_running(1, 2, 3)
+        deadline = time.monotonic() + 60
+        while m.hook(1, "again") != 200:
+            assert time.monotonic() < deadline
+            time.sleep(1)
+        m.wait_for("alice", "hook: again", 30)
+        time.sleep(4)
+        assert [t for t in m.texts("alice") if t.startswith("hook: nowhere")] == [], "never after a 503"
+        assert m.rows(1, "SELECT count(*) FROM service_hook") == [(0,)]
     finally:
         m.finish()
 
