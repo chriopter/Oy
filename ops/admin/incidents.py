@@ -217,9 +217,13 @@ def service_outages(events: dict, ours: list, now: int, left: dict | None = None
 
 # --- from what a round sees -----------------------------------------------------------------------------------------
 
+BACKUP_KEYS = ("check:backup:", "check:offsite:")
+
+
 def conditions(nodes: list, health: dict | None, ops: list, ours: list, now: int) -> dict:
     """What is wrong now, {key: {"kind", "nodes", "cause", "delay"}}: `nodes` the environment's node stats,
-    `health` users.py's service_health (None: not known now), `ops` its ops_problems, `ours` the windows."""
+    `health` users.py's service_health (None: not known now), `ops` its ops_problems, `ours` the windows. A node without
+    young figures that the mesh reaches all the same (`reachable`) serves, it is only busy: yellow on the card, no outage."""
     out = {}
     nodes = [n for n in nodes if not n.get("left")]  # (removed from the mesh: nothing to be wrong with)
     members = {n.get("id") or n.get("name") for n in nodes}
@@ -239,6 +243,8 @@ def conditions(nodes: list, health: dict | None, ops: list, ours: list, now: int
     for n in nodes:
         name = n.get("id") or n.get("name") or "?"
         if n.get("unreachable") or now - (n.get("at_ms") or 0) > 180_000:
+            if n.get("reachable"):
+                continue
             add(f"node:{name}", "node", [name], f"{name} does not report" + (f" ({n['unreachable']})" if n.get("unreachable") else ""))
             continue
         probe = n.get("probe") or {}
@@ -331,11 +337,13 @@ class Store:
                             # Older than the journal window and no longer open on any node: close so it cannot stay red forever.
                             db.execute("UPDATE incident SET end=last WHERE id=?", (k[0],))
 
-    def seen_now(self, env: str, now_wrong: dict, now: int, keep_open: tuple = ()) -> None:
+    def seen_now(self, env: str, now_wrong: dict, now: int, keep_open: tuple = (), over: tuple = ()) -> None:
         """What `conditions` says: a condition that lasted is an incident, open until it is gone for two rounds.
-        Keys starting with `keep_open` are not closed when their source (e.g. a stale collector snapshot) was absent."""
+        Keys starting with `keep_open` are not closed when their source (e.g. a stale collector snapshot) was absent, but
+        those starting with `over` are, at once: what they check is no more."""
+        kept = lambda key: key.startswith(keep_open) and not key.startswith(over)  # noqa: E731
         with self.lock, closing(self.db()) as db, db:
-            for pair in [p for p in self.pending if p[0] == env and p[1] not in now_wrong and not p[1].startswith(keep_open)]:
+            for pair in [p for p in self.pending if p[0] == env and p[1] not in now_wrong and not kept(p[1])]:
                 del self.pending[pair]
             open_ = {k: (i, last) for i, k, last in db.execute(
                 "SELECT id, key, last FROM incident WHERE env=? AND source='round' AND end IS NULL", (env,))}
@@ -356,7 +364,7 @@ class Store:
                 db.execute("INSERT INTO incident(env,source,key,kind,start,end,last,nodes,cause,planned) VALUES(?,'round',?,?,?,NULL,?,?,?,0)",
                            (env, key, c["kind"], first, now, json.dumps(c["nodes"]), c["cause"]))
             for key, (id_, last) in open_.items():
-                if key not in now_wrong and not key.startswith(keep_open) and now - last > 90_000:
+                if key not in now_wrong and not kept(key) and (now - last > 90_000 or key.startswith(over)):
                     db.execute("UPDATE incident SET end=last WHERE id=?", (id_,))
 
     def prune(self, now: int, env: str | None = None) -> None:
@@ -488,8 +496,8 @@ class MeshStore(Store):
     def found(self, env, found, since, now):
         return self._mirrored(env, lambda: Store.found(self, env, found, since, now))
 
-    def seen_now(self, env, now_wrong, now, keep_open=()):
-        return self._mirrored(env, lambda: Store.seen_now(self, env, now_wrong, now, keep_open))
+    def seen_now(self, env, now_wrong, now, keep_open=(), over=()):
+        return self._mirrored(env, lambda: Store.seen_now(self, env, now_wrong, now, keep_open, over))
 
     def prune(self, now, env=None):
         if env is not None:
@@ -516,10 +524,11 @@ class MeshStore(Store):
         return True
 
 
-def one_round(store: Store, env: str, nodes: list, data: dict | None, fresh: bool, kept_events: dict, now: int) -> None:
+def one_round(store: Store, env: str, nodes: list, data: dict | None, fresh: bool, kept_events: dict, now: int,
+              backups: bool = True) -> None:
     """One environment's look: `nodes` its node stats, `data` its part of the collector's snapshot (`fresh`: of the
     last minutes), `kept_events` each node's events as last heard (a node that is down keeps its old ones). With `left` in
-    `nodes`: one removed from the mesh (admin.py left_nodes)."""
+    `nodes`: one removed from the mesh (admin.py left_nodes). `backups` False: the environment has none (envs.backups)."""
     left = {n.get("id") or n.get("name"): n["left"] for n in nodes if n.get("left")}
     for n in nodes:
         if not n.get("unreachable") and isinstance(n.get("events"), list):
@@ -537,12 +546,13 @@ def one_round(store: Store, env: str, nodes: list, data: dict | None, fresh: boo
     seen_nodes = nodes or [{"id": n, "unreachable": "no node stats"} for n in sorted(kept_events) if n not in left]
     if seen_nodes or (fresh and data is not None):
         keep_open = () if fresh else ("service:", "service-node:", "unanswered:", "check:")
-        store.seen_now(env, conditions(seen_nodes, health if fresh else None,
-                                       (data or {}).get("ops_problems") or [] if fresh else [], ours, now), now, keep_open)
+        wrong = conditions(seen_nodes, health if fresh else None, (data or {}).get("ops_problems") or [] if fresh else [], ours, now)
+        over = () if backups else BACKUP_KEYS
+        store.seen_now(env, {k: c for k, c in wrong.items() if not k.startswith(over)}, now, keep_open, over)
     store.prune(now, env)
 
 
-def incident_loop(store, envs_now, log=print) -> None:
+def incident_loop(store, envs_now, log=print, backups=lambda env: True) -> None:
     """Once a minute, `envs_now()` -> [(environment, its node stats, its collected data or None, is that fresh)];
     `store` a Store, or a function of the environment giving its store (None: this page does not write it now)."""
     kept = {}
@@ -555,7 +565,7 @@ def incident_loop(store, envs_now, log=print) -> None:
                 if where is None:
                     kept.pop(env, None)  # another page writes it: what it heard is its own
                     continue
-                one_round(where, env, nodes, data, fresh, kept.setdefault(env, {}), int(time.time() * 1000))
+                one_round(where, env, nodes, data, fresh, kept.setdefault(env, {}), int(time.time() * 1000), backups(env))
         except Exception as e:  # noqa: BLE001 -- one bad round must not end the loop
             log(f"incidents: {type(e).__name__}: {e}", flush=True)
         time.sleep(max(5.0, 60 - (time.time() - started)))

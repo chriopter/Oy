@@ -401,14 +401,19 @@ OPS_STALE_H = {"backup": 2, "offsite": 2}
 MESH = "mesh"
 
 
-def ops_problems(db, now: int, members=None) -> list:
+BACKUP_CHECKS = ("backup", "offsite")
+
+
+def ops_problems(db, now: int, members=None, backups: bool = True) -> list:
     """The checks that are problems now, red on the page: one that failed (its reason, its time), one whose last success
     (a skip's report, for a node's backup) is older than OPS_STALE_H allows, and a node of the mesh with no backup
     reported at all. A node's checks count only for `members` (the environment's nodes; else the nodes the mesh knows,
     node_app): a node removed from the mesh, and the operator's retired checks, leave their rows behind, no problem.
+    `backups` False (envs.backups): the environment has none, so its backup checks (BACKUP_CHECKS) are none either.
     Each {"check", "node", "kind": "failed"|"stale"|"missing", "reason", "at", "last_ok"}."""
     rows = db.execute("SELECT name, node, ok, reason, at, last_ok FROM ops_report ORDER BY name, node").fetchall() \
         if has_table(db, "ops_report") else []
+    rows = [r for r in rows if backups or r[0] not in BACKUP_CHECKS]
     if members is None:
         members = [n for (n,) in db.execute("SELECT node FROM node_app ORDER BY node")] if has_table(db, "node_app") else []
     counts = lambda node: node in members
@@ -434,7 +439,7 @@ def ops_problems(db, now: int, members=None) -> list:
         elif hours and now - (fresh or 0) > hours * 3600 * 1000:
             out.append({"check": name, "node": node, "kind": "stale", "reason": "", "at": at, "last_ok": last_ok})
     reported = {(name, node) for name, node, *_ in rows}
-    missing = [("backup", node) for node in members]
+    missing = [("backup", node) for node in members] if backups else []
     for name, node in missing:
         if (name, node) not in reported:
             out.append({"check": name, "node": node, "kind": "missing", "reason": "", "at": None, "last_ok": None})
@@ -1721,7 +1726,7 @@ def hub(name: str, path: str, fast: bool = False) -> dict:
             "problems_open": part("problems_open", lambda: open_problems(db, now)),
             # The operator's checks that are problems now (ops_problems): failed, stale or missing, red in Problems.
             "ops_problems": part("ops_problems", lambda: ops_problems(
-                db, now, [n["id"] for n in envs.members(name)] or None), []),
+                db, now, [n["id"] for n in envs.members(name)] or None, envs.backups(name)), []),
             # Sign-ups per UTC day since the first account, bots left out (every device one of bot_apps, as the
             # hub's db::is_bot_app), [[day, n], ...]: Sign-ups' bars and total.
             "week": part("week", lambda: week_series(db, hour, has_app, bots)),

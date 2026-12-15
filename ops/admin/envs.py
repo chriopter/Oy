@@ -17,6 +17,7 @@ Each [[environment]] (see admin.example.toml for every key):
   node_stats   this server's oy-node-stats file for it
   bot_apps     app platforms that are bots ({platform = label}): counted apart, never "users"
   baseline     platforms whose store builds set the current build (default: all)
+  backups      false: it has none (oy-deploy: no [backup]), so none to fail, go stale or be missing (default: true)
   services     optional: the app's bot services (db, units, version_file, version_app)
   release_names  optional: {"platform/build" = "version"} for builds from before the apps named their version
 """
@@ -79,6 +80,11 @@ def get(name: str) -> dict:
     return next((e for e in all() if e["name"] == name), {})
 
 
+def backups(name: str) -> bool:
+    """Whether the environment has backups to check; only a plain `backups = false` says no."""
+    return get(name).get("backups") is not False
+
+
 STATUS_MEMBERS_MS = 3_600_000  # the mesh's list of members older than this decides nothing (its writer stopped)
 
 
@@ -114,5 +120,5 @@ def token(name: str) -> str:
 
 def public() -> list[dict]:
     """What the page needs of each environment: name, label, bot apps (no paths, no token names)."""
-    return [{"name": e["name"], "label": e["label"], "bots": e["bot_apps"],
+    return [{"name": e["name"], "label": e["label"], "bots": e["bot_apps"], "backups": backups(e["name"]),
              "services": [u.get("label") or u.get("unit") for u in e["services"].get("units", [])]} for e in all()]

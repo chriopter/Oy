@@ -97,9 +97,9 @@ class ViewTests(unittest.TestCase):
         self.assertEqual((n["state"], n["yos"] is not None), ("nostats", True), "its Yos come from the collector")
         self.assertEqual(v["status"], {"up": 3, "total": 3, "text": "3/3 online", "cls": "warn"})
         self.assertFalse(any(p["down"] for p in v["pairs"]))
-        # A node whose stats stopped coming (3 minutes) is no different.
+        # A node whose stats stopped coming (3 minutes) while the mesh reaches it: busy.
         old = view(stats=[{**THREE[0], "at_ms": NOW - 200_000}, *THREE[1:]])
-        self.assertEqual(by_id(old)["hub-4"]["state"], "nostats")
+        self.assertEqual(by_id(old)["hub-4"]["state"], "busy")
 
     def test_from_the_mesh_alone_and_from_nothing(self):
         v = view(stats=[])

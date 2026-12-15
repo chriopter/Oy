@@ -91,6 +91,34 @@ class OpsProblemTests(unittest.TestCase):
         over = [("offsite", "hub-12", 0, "the upload failed", NOW - 2 * H, NOW - 3 * H), ("offsite", "hub-14", 1, "", NOW - H, NOW - H)]
         self.assertEqual(kinds(backups + over), set())
 
+    def test_an_environment_without_backups_has_no_backup_check_the_others_stay(self):
+        rows = [("backup", "hub-12", 1, "", NOW - 30 * H, NOW - 30 * H), ("offsite", "hub-12", 0, "x", NOW, 1),
+                ("verify", "hub-12", 0, "refused", NOW, None)]
+        off = users.ops_problems(db(rows), NOW, None, False)
+        self.assertEqual([(p["check"], p["node"]) for p in off], [("verify", "hub-12")], "neither failed, stale nor missing")
+        self.assertEqual(kinds(rows), {("backup", "hub-12", "stale"), ("backup", "hub-14", "missing"), ("offsite", "mesh", "failed"),
+                                       ("verify", "hub-12", "failed")}, "with backups: all red")
+
+    def test_an_open_backup_incident_of_an_environment_without_them_closes_unseen(self):
+        # A dev environment is collected only while somebody looks at it: no fresh data closes its incident.
+        import os
+        import tempfile
+        import incidents
+        with tempfile.TemporaryDirectory() as d:
+            store, at = incidents.Store(os.path.join(d, "i.db")), NOW
+            wrong = {"ops_problems": [{"check": c, "node": "hub-12", "kind": "stale"} for c in ("backup", "offsite", "verify")]}
+            nodes = lambda t: [{"id": "hub-12", "at_ms": t}]  # noqa: E731
+            incidents.one_round(store, "dev", nodes(at), wrong, True, {}, at)
+            open_ = lambda: sorted(i["cause"].split()[0] for i in store.list("dev") if i["end"] is None)  # noqa: E731
+            self.assertEqual(open_(), ["backup", "offsite", "verify"])
+            for k in (1, 2, 3):
+                incidents.one_round(store, "dev", nodes(at + k * 60_000), wrong, False, {}, at + k * 60_000)
+            self.assertEqual(open_(), ["backup", "offsite", "verify"], "with backups: kept open without fresh data")
+            incidents.one_round(store, "dev", nodes(at + 240_000), wrong, False, {}, at + 240_000, backups=False)
+            self.assertEqual(open_(), ["verify"])
+            incidents.one_round(store, "dev", nodes(at + 300_000), wrong, True, {}, at + 300_000, backups=False)
+            self.assertEqual(open_(), ["verify"], "nor does a snapshot of before open it again")
+
     def test_an_older_hub_without_the_table_has_none(self):
         d = sqlite3.connect(":memory:")
         self.assertEqual(users.ops_problems(d, NOW), [])

@@ -45,4 +45,5 @@ env_file = "./hub-dev.env"
 unit = "oy-dev.service"
 status_dir = "./status-dev"
 bot_apps = { chatbot = "Bot", cli = "CLI" }
+# backups = false                        # it has none: no backup check (oy-deploy writes it without a [backup])
 baseline = ["ios"]                       # its Android builds are debug builds: only iOS sets the current build

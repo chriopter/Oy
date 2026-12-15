@@ -978,6 +978,8 @@ def admin_config(envs: list[Env]) -> str:
                "data": f"{n.data}/murmur", "env_file": f"{n.etc}/{ENV_FILE}", "unit": f"{n.service}.service",
                "status_dir": e.status_dir, "nodes": nodes,
                **({"node_stats": f"{NODE_STATS_DIR}/{e.name}/node.json"} if e.node_stats else {}),
+               # No [backup]: none to check (a dev service); the page says nothing of backups then.
+               **({} if s.backup else {"backups": False}),
                **{k: a[k] for k in ADMIN_PASS if k in a and k not in ("label", "services", "release_names")}}
         lines += ["", "[[environment]]", *(f"{k} = {toml_text(v)}" for k, v in env.items())]
         if a.get("services"):
@@ -1372,8 +1374,9 @@ PrivateDevices=yes
 # Room for `apt list --upgradable` every half hour (the pending updates' ages; about 80 MB for 2 s).
 MemoryMax=160M
 CPUQuota=20%
+# (Not IOSchedulingClass=idle: with the hub's disk busy the whole of it would wait, its own code's pages too. Its scans of
+# stray.db put themselves behind every other read.)
 Nice=10
-IOSchedulingClass=idle
 
 [Install]
 WantedBy=multi-user.target
