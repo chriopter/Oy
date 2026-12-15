@@ -1149,9 +1149,8 @@ def mesh_nodes(hub: str) -> list[dict] | None:
         return None
     parts = rows.node_parts(got["rows"])
     env = envs.get(hub)
-    members = [(n.get("id", "?"), n.get("stats"), n.get("zone")) for n in env.get("nodes", [])]
-    members += [(n, None, None) for n in sorted(parts) if n not in {m[0] for m in members} and "now" in parts[n]
-                and got["now"] - parts[n]["now"][0] < NODE_ROWS_KEPT_MS]
+    members = [(n["id"], n.get("stats"), n.get("zone")) for n in envs.members(hub)] \
+        or [(n, None, None) for n in sorted(parts) if "now" in parts[n] and got["now"] - parts[n]["now"][0] < NODE_ROWS_KEPT_MS]
     key = stats_key(hub)
     out = []
     for node_id, addr, zone in members:
@@ -1165,13 +1164,25 @@ def mesh_nodes(hub: str) -> list[dict] | None:
     return out
 
 
+def left_nodes(hub: str) -> list[dict]:
+    """The nodes that left the mesh, as their rows still have them (NODE_ROWS_KEPT_MS): their last figures, with `left`,
+    when they last wrote them. For the incidents alone: their journals tell of the days they were here."""
+    got = mesh_rows(hub, ("node",))
+    if got is None:
+        return []
+    here = {n["id"] for n in envs.members(hub)}
+    found = [(p["now"][0], mesh_node(n, p, None)) for n, p in sorted(rows.node_parts(got["rows"]).items())
+             if here and n not in here and "now" in p]
+    return [{**n, "left": at} for at, n in found if n]
+
+
 @lru_cache(maxsize=8)
 def _nodes(hub: str, slot: int) -> list[dict]:
     synced = mesh_nodes(hub)
     if synced is not None:
         return synced
     env = envs.get(hub)
-    peers = [(n.get("id", "?"), n["stats"], n.get("zone")) for n in env.get("nodes", []) if n.get("stats")]
+    peers = [(n["id"], n["stats"], n.get("zone")) for n in envs.members(hub) if n.get("stats")]
     out = [None] * len(peers)
     key = stats_key(hub)
 
@@ -1261,7 +1272,7 @@ def mesh_stray_parts(name: str, now_ms: int) -> list[dict] | None:
         return None
     parts = rows.node_parts(got["rows"])
     env = envs.get(name)
-    members = [(n.get("id", "?"), n.get("stats")) for n in env.get("nodes", [])] or [(n, None) for n in sorted(parts)]
+    members = [(n["id"], n.get("stats")) for n in envs.members(name)] or [(n, None) for n in sorted(parts)]
     key = stats_key(name)
     out = []
     for node_id, addr in members:
@@ -1436,6 +1447,8 @@ def incident_view() -> list:
     for name in envs.names():
         try:
             figures = nodes(name)
+            # (The list of members may have changed between the two: one in both is a member until the next look.)
+            figures = figures + [n for n in left_nodes(name) if n["id"] not in {f.get("id") for f in figures}]
         except (rows.Unavailable, OSError, ValueError):
             continue  # not read now: no look this time, rather than nodes that "do not report"
         out.append((name, figures, data[name] if isinstance(data.get(name), dict) and not data[name].get("error") else None,
@@ -1455,11 +1468,11 @@ def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dic
         label[p.get("id")] = name
     fresh = {n.get("id"): n for n in nodes if not n.get("unreachable") and now_ms - (n.get("at_ms") or 0) < 180_000}
 
-    def view(n):
+    def view(n):  # (of the members: a node may still try one that left)
         at = n.get("at_ms")
-        return {label.get(i, i): {"online": ms is not None, "rtt_ms": ms, "last_ok_ms": at if ms is not None else None,
+        return {label[i]: {"online": ms is not None, "rtt_ms": ms, "last_ok_ms": at if ms is not None else None,
                                   "error": None if ms is not None else "no TCP connect to its mesh port"}
-                for i, ms in ((n.get("probe") or {}).get("last") or {}).get("mesh", {}).items()}
+                for i, ms in ((n.get("probe") or {}).get("last") or {}).get("mesh", {}).items() if i in label}
     own = view(fresh[status.get("id")]) if status.get("id") in fresh else {}
     peers = {}
     for name, p in (status.get("peers") or {}).items():
