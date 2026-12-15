@@ -35,7 +35,7 @@ ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "z
 # Oblivious HTTP with ML-KEM-1024 (net/ohttp.rs, spec 4.1): HPKE's key schedule, AES-256-GCM for answers. Both sides
 # use libcrux's ML-KEM-1024 (FIPS 203; formally verified), which libsignal links already; hpke derives the hub's key
 # pair and is the tests' reference.
-libcrux-ml-kem = { version = "=0.0.10", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024"] }
 hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "getrandom", "mlkem", "aes", "hkdfsha2"] }
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
 getrandom = { workspace = true }
