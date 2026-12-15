@@ -149,8 +149,8 @@ const nodeStatsView = (nodes, now) => {
 // down. None at all and not seen (a page just opened, a read that failed, a node just added): `online` null, "loading", or
 // "quiet" where the mesh says it does not see it; never "not reachable". { online, statsDown, unsure }.
 const nodeState = (n, meshNodes) => {
-  // The mesh names its members by zone (fra, nrt, ord), the node stats by id: either.
-  const seen = (meshNodes || []).find((m) => (n.zone && m.name === n.zone) || m.name === n.id);
+  // The mesh names its members by zone (fra, nrt, ord; zone/id where one has two), the node stats by id: either.
+  const seen = (meshNodes || []).find((m) => (n.zone && m.name === n.zone) || m.name === n.id || m.name === `${n.zone}/${n.id}`);
   const statsDown = !!(n.unreachable || n.stale);
   if (!statsDown) return { online: true, statsDown, unsure: seen?.state === "bad" };
   return { online: seen?.state === "ok" ? true : n.stale ? false : null, statsDown, unsure: !n.stale && seen?.state === "bad" };
@@ -4827,13 +4827,14 @@ if (document.body.classList.contains("login")) {
         { label: "Not handled, 24 h", value: num(s.unanswered), cls: s.unanswered ? "warn" : "" }])],
         note: "Fine: an instance up on every node, and none of its triggers (Yos to it, its timers, web calls) left unhandled in the last hour. The bars: the share handled, per hour." } };
   };
-  // The outages: the unplanned ones of the range (red one going on, yellow one of the last 24 hours not marked seen), a
-  // bar a slot; our own restarts apart. A click opens them, in the Problems view.
+  // The outages: how many go on now (red; as Problems, Support and Reports count what is open), the bars the unplanned ones
+  // of the range, our own restarts apart; those of the last 24 hours not marked seen in the hover. A click opens them, in
+  // the Problems view.
   const incidentRow = (names, slotOf, n, from) => {
     const v = incidentView(incidents, Date.now()), inRange = v.outages.filter((i) => i.start >= from), values = Array(n).fill(0);
     for (const i of inRange) { const k = slotOf(i.start); if (k >= 0 && k < n) values[k]++; }
     const newest = v.outages[0];
-    return { ico: "clock", label: "Incidents", value: num(inRange.length), cls: v.open.length ? "bad" : v.unseen.length ? "warn" : "", values,
+    return { ico: "clock", label: "Incidents", value: num(v.open.length), cls: v.open.length ? "bad" : "", values,
       scls: "warm", go: () => showTable("v-errors"), goTitle: "Open the incidents",
       tip: (k) => ({ head: names[k], rows: [{ color: "#e67e22", label: "Incidents", value: num(values[k]) }] }),
       title: { cap: 1, head: "Incidents", rows: [{ label: "Going on", value: num(v.open.length), cls: v.open.length ? "bad" : "" }, { label: "In 24 h, not seen", value: num(v.unseen.length), cls: v.unseen.length ? "warn" : "" },

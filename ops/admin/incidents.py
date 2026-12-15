@@ -75,9 +75,11 @@ def clusters(points: list, gap: int) -> list:
     return out
 
 
-def detect(events: dict, now: int, services: bool = True) -> list:
+def detect(events: dict, now: int, services: bool = True, left: dict | None = None) -> list:
     """The incidents in the nodes' events ({node: [[ms, kind, detail, last ms]]}), as {kind, start, end (None: goes
-    on), nodes, cause, planned}."""
+    on), nodes, cause, planned}. `left`: {node: when it last wrote} of those removed from the mesh since: what they tell
+    of their days stays, nothing of theirs goes on."""
+    left = left or {}
     out = []
     stops = restarts(events, now)
     ours = windows(stops, now)
@@ -90,7 +92,7 @@ def detect(events: dict, now: int, services: bool = True) -> list:
                               else f"The hub restarted on {join(nodes)}"), "planned": True})
     for r in stops:
         late = (r["end"] or now) - r["start"]
-        if late > STOPPED_MS:
+        if late > STOPPED_MS and not (r["end"] is None and r["node"] in left):
             out.append({"kind": "hub", "start": r["start"], "end": r["end"], "nodes": [r["node"]], "planned": False,
                         "cause": f"The hub on {r['node']} was stopped and not started again"})
     # A hub or tunnel that crashed, or a node that came back without having been stopped.
@@ -108,7 +110,7 @@ def detect(events: dict, now: int, services: bool = True) -> list:
                 back = next((s[3] for s in ordered if s[1] == "start" and s[3] >= last), None)
                 win = [b for a, b in node_ours if a <= at <= b]
                 if not win or back is None or back > max(win):
-                    down.append({"start": at, "end": max(last, back) if back else now, "open": back is None,
+                    down.append({"start": at, "end": max(last, back) if back else max(last, left.get(node, now)), "open": back is None and node not in left,
                                  "cause": f"The hub on {node} failed ({detail}); systemd started it again"})
             elif kind == "boot" and not any(a <= at <= b for a, b in node_ours):
                 down.append({"start": at, "end": at, "open": False, "cause": f"{node} restarted without a shutdown"})
@@ -116,7 +118,7 @@ def detect(events: dict, now: int, services: bool = True) -> list:
                 back = next((s[3] for s in ordered if s[1] == "tunnel-start" and s[3] >= last), None)
                 win = [b for a, b in (*node_ours, *tstops) if a <= at <= b]
                 if not win or back is None or back > max(win):
-                    tdown.append({"start": at, "end": max(last, back) if back else now, "open": back is None,
+                    tdown.append({"start": at, "end": max(last, back) if back else max(last, left.get(node, now)), "open": back is None and node not in left,
                                   "cause": f"The tunnel on {node} failed ({detail}); systemd started it again"})
         for group in clusters(down, 5 * 60_000):
             out.append({"kind": "hub", "start": group[0]["start"], "end": None if group[-1]["open"] else max(d["end"] for d in group),
@@ -164,11 +166,11 @@ def detect(events: dict, now: int, services: bool = True) -> list:
         out.append({"kind": "mesh", "start": start, "end": None if now - end < GAP_MS else end, "nodes": nodes, "cause": cause,
                     "planned": False})
     if services:
-        out += service_outages(events, ours, now)
+        out += service_outages(events, ours, now, left)
     return sorted(out, key=lambda i: i["start"])
 
 
-def service_outages(events: dict, ours: list, now: int) -> list:
+def service_outages(events: dict, ours: list, now: int, left: dict | None = None) -> list:
     """When a service ran on no node for longer than SERVICES_MS: one incident for services down together. A restart
     of ours takes seconds, so a longer one is an outage though a rollout brought it. Only one a restart left down, or
     the hub said it does not start: one switched off by hand is none (and `conditions` sees one that is gone)."""
@@ -186,9 +188,14 @@ def service_outages(events: dict, ours: list, now: int) -> list:
         mine = sorted(c for c in changes if c[2] == name)
         up = {node: not next(c[3] for c in mine if c[1] == node) for node in {c[1] for c in mine}}
         since = None
+        # A node that left the mesh ran it until then, and counts no more after (None).
+        mine = sorted([*mine, *((at, node, name, None) for node, at in (left or {}).items() if node in up)], key=lambda c: c[:2])
         for at, node, _, state in mine:
-            up[node] = state
-            if any(up.values()):
+            if state is None:
+                del up[node]
+            elif node in up:
+                up[node] = state
+            if any(up.values()) or not up:
                 if since is not None and at - since > SERVICES_MS:
                     down.append({"start": since, "end": at, "name": name, "open": False})
                 since = None
@@ -214,6 +221,8 @@ def conditions(nodes: list, health: dict | None, ops: list, ours: list, now: int
     """What is wrong now, {key: {"kind", "nodes", "cause", "delay"}}: `nodes` the environment's node stats,
     `health` users.py's service_health (None: not known now), `ops` its ops_problems, `ours` the windows."""
     out = {}
+    nodes = [n for n in nodes if not n.get("left")]  # (removed from the mesh: nothing to be wrong with)
+    members = {n.get("id") or n.get("name") for n in nodes}
     busy = {node for a, b, node in ours if a <= now <= b}
 
     def add(key, kind, who, cause, delay=DELAY_MS):
@@ -237,7 +246,7 @@ def conditions(nodes: list, health: dict | None, ops: list, ours: list, now: int
         if probe.get("url") and last.get("error"):
             edge.append((name, last["error"]))
         for peer, ms in (last.get("mesh") or {}).items():
-            if ms is None:
+            if ms is None and peer in members:
                 missing.setdefault(peer, []).append(name)
         for i, (unit, u) in enumerate((n.get("units") or {}).items()):
             if not u.get("off") and (u.get("state") not in ("active", "activating", "reloading", None) or u.get("sub") == "auto-restart"):
@@ -509,20 +518,23 @@ class MeshStore(Store):
 
 def one_round(store: Store, env: str, nodes: list, data: dict | None, fresh: bool, kept_events: dict, now: int) -> None:
     """One environment's look: `nodes` its node stats, `data` its part of the collector's snapshot (`fresh`: of the
-    last minutes), `kept_events` each node's events as last heard (a node that is down keeps its old ones)."""
+    last minutes), `kept_events` each node's events as last heard (a node that is down keeps its old ones). With `left` in
+    `nodes`: one removed from the mesh (admin.py left_nodes)."""
+    left = {n.get("id") or n.get("name"): n["left"] for n in nodes if n.get("left")}
     for n in nodes:
         if not n.get("unreachable") and isinstance(n.get("events"), list):
             kept_events[n.get("id") or n.get("name")] = n["events"]
+    nodes = [n for n in nodes if not n.get("left")]
     heard = [n for n in nodes if not n.get("unreachable") and isinstance(n.get("events"), list)]
     health = (data or {}).get("service_health")
     if kept_events:
         # What was found before stands unless every node's events are here to say otherwise.
         # (The services' runner is the server's: its events count where the environment has services.)
         complete = len(heard) == len(nodes) and data is not None
-        store.found(env, detect(kept_events, now, services=bool(health)), now - 6 * 86_400_000 if complete else None, now)
+        store.found(env, detect(kept_events, now, services=bool(health), left=left), now - 6 * 86_400_000 if complete else None, now)
     ours = windows(restarts(kept_events, now), now)
     # If all previously seen nodes went unreachable at once, admin._nodes() returns []: synthesize unreachable entries.
-    seen_nodes = nodes or [{"id": n, "unreachable": "no node stats"} for n in sorted(kept_events)]
+    seen_nodes = nodes or [{"id": n, "unreachable": "no node stats"} for n in sorted(kept_events) if n not in left]
     if seen_nodes or (fresh and data is not None):
         keep_open = () if fresh else ("service:", "service-node:", "unanswered:", "check:")
         store.seen_now(env, conditions(seen_nodes, health if fresh else None,

@@ -141,6 +141,7 @@ def counts(now_ms: int, data: str = DATA) -> dict:
     return out
 
 
+_members: set = set()  # the mesh's members as `oy status` last said (OY_NODE_PEERS are those of the installation)
 _member_names: dict = {}  # Murmur's member ids -> the nodes' names (the journal names a leader by its id)
 
 
@@ -149,6 +150,10 @@ def status() -> dict:
     if run.returncode:
         raise OSError(run.stderr.strip()[:200] or f"oy status: exit {run.returncode}")
     s = json.loads(run.stdout)
+    ids = {m["id"] for m in s.get("members") or [] if m.get("id")}
+    if ids:
+        _members.clear()
+        _members.update(ids)
     _member_names.update({int(m["member_id"]): m["id"] for m in s.get("members") or [] if m.get("member_id") and m.get("id")})
     return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms", "serving", "verify_warnings", "verify")}
 
@@ -939,7 +944,7 @@ def round_once(out_dir: str, history: History, members: dict, hours: "StrayHours
     stray_body = stray_rows = None
     if out.get("id") and scan:
         try:
-            stray_rows = stray(now, out["id"], list(members))
+            stray_rows = stray(now, out["id"], sorted(_members or members))
             if hours is not None:
                 stray_rows["hours"] = hours.add(now // 3_600_000, stray_rows)
             stray_body = json.dumps(stray_rows, separators=(",", ":")).encode()

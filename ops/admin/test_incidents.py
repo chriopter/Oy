@@ -294,6 +294,26 @@ class ViewTests(unittest.TestCase):
         self.assertEqual({k: [x["id"] for x in v] for k, v in got.items()},
                          {"outages": [1, 2, 3, 5, 6], "planned": [4], "open": [2], "unseen": [1]})
 
+    def test_the_row_shows_the_ones_going_on_not_the_range_s(self):
+        # 15 Dec: a yellow 32 (all of the range) while nothing was wrong. As Problems, Support and Reports: what is open.
+        i = lambda id_, **kw: {"id": id_, "kind": "mesh", "start": T - HOUR, "end": T - HOUR + 9_000, "planned": False,  # noqa: E731
+                               "seen": False, "cause": "x", **kw}
+        row = SOURCE[SOURCE.index("  const incidentRow = "):]
+        row = row[:row.index("\n  };\n") + 6]
+
+        def show(*incidents_):
+            return self.run_js(f"""(() => {{ Date.now = () => {T}; const num = String, date = String, showTable = () => 0;
+                const incidents = {json.dumps(incidents_)}; {row}
+                return incidentRow(["a", "b"], () => 1, 2, {T - 24 * HOUR}); }})()""")
+        past = [i(1), i(2), i(3, seen=True), i(4, planned=True, end=None), i(5, kind="backup", end=None)]
+        got = show(*past)
+        self.assertEqual((got["value"], got["cls"]), ("0", ""), "unseen ones of today are no alarm; a backup's is the ops problem's")
+        self.assertEqual(got["values"], [0, 4], "the bars: the range's, as before")
+        rows = {r.get("label"): r.get("value") for r in got["title"]["rows"]}
+        self.assertEqual((rows["Going on"], rows["In 24 h, not seen"], rows["In the range"]), ("0", "2", "4"))
+        got = show(i(6, end=None), i(7, end=None), *past)
+        self.assertEqual((got["value"], got["cls"]), ("2", "bad"))
+
     def test_how_long(self):
         self.assertEqual(self.run_js(f"[9000, 100, 500000, 36e5 * 5, null].map((d) => lasted({{ start: {T}, end: d && {T} + d }}, {T} + 30000))"),
                          ["9 s", "1 s", "8 min", "5 h", "30 s"])

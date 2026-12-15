@@ -13,7 +13,7 @@ Each [[environment]] (see admin.example.toml for every key):
   env_file     the hub's environment file (the hub's own settings the page shows: YO_MIN_APP, ...)
   unit         the hub's systemd unit on this server
   status_dir   oy_status.py's files for it (status.json, version)
-  nodes        its members: id, zone, stats ("local": this server's oy-node-stats file; "HOST:PORT": a node's socket)
+  nodes        its members as of the installation (members() asks the mesh): id, zone, stats ("local": this server's oy-node-stats file; "HOST:PORT": a node's socket)
   node_stats   this server's oy-node-stats file for it
   bot_apps     app platforms that are bots ({platform = label}): counted apart, never "users"
   baseline     platforms whose store builds set the current build (default: all)
@@ -21,8 +21,10 @@ Each [[environment]] (see admin.example.toml for every key):
   release_names  optional: {"platform/build" = "version"} for builds from before the apps named their version
 """
 
+import json
 import os
 import re
+import time
 import tomllib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -75,6 +77,29 @@ def default() -> str:
 def get(name: str) -> dict:
     """An environment by name; {} for a name the configuration does not have (a caller's own snapshot name)."""
     return next((e for e in all() if e["name"] == name), {})
+
+
+STATUS_MEMBERS_MS = 3_600_000  # the mesh's list of members older than this decides nothing (its writer stopped)
+
+
+def members(name: str, now_ms: int | None = None) -> list[dict]:
+    """The environment's members now, as its configuration's `nodes`: by the mesh's own list (this node's `oy status`,
+    in status_dir's status.json), so a node removed is gone and an added one there without the page installed again. One
+    that is down is a member all the same; one that is leaving (retired) no more. Without that list, as configured."""
+    env = get(name)
+    configured = {n["id"]: n for n in env.get("nodes", []) if n.get("id")}
+    try:
+        with open(os.path.join(env.get("status_dir") or "", "status.json")) as f:
+            s = json.load(f)
+        now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+        if now_ms - s["at_ms"] > STATUS_MEMBERS_MS:
+            raise ValueError("old")
+        there = {p["id"]: p.get("zone") for p in s["peers"].values() if p.get("error") != "retired"}
+        there.setdefault(s["id"], None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return list(configured.values())
+    order = [i for i in configured if i in there] + sorted(i for i in there if i not in configured)
+    return [configured.get(i) or {"id": i, **({"zone": there[i]} if there[i] else {})} for i in order]
 
 
 def setting(key: str, default=""):

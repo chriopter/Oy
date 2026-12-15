@@ -708,7 +708,7 @@ def mesh_views(db, name: str, now: int, fast: bool = False) -> list[dict]:
         FROM synchronized.mesh_diag_install""")
     newest = dict(db.execute("SELECT node, max(hour) FROM synchronized.stat_mesh GROUP BY node").fetchall())
     hour = now // 3_600_000
-    members = [n["id"] for n in envs.get(name).get("nodes", [])] or sorted(newest)
+    members = [n["id"] for n in envs.members(name)] or sorted(newest)
     return [{"id": n, "at": newest[n] * 3_600_000 if n in newest else None,
              "error": None if newest.get(n, -9) >= hour - 1 else "stale" if n in newest else "no counts in the mesh"}
             for n in members]
@@ -1721,7 +1721,7 @@ def hub(name: str, path: str, fast: bool = False) -> dict:
             "problems_open": part("problems_open", lambda: open_problems(db, now)),
             # The operator's checks that are problems now (ops_problems): failed, stale or missing, red in Problems.
             "ops_problems": part("ops_problems", lambda: ops_problems(
-                db, now, [n["id"] for n in envs.get(name).get("nodes", [])] or None), []),
+                db, now, [n["id"] for n in envs.members(name)] or None), []),
             # Sign-ups per UTC day since the first account, bots left out (every device one of bot_apps, as the
             # hub's db::is_bot_app), [[day, n], ...]: Sign-ups' bars and total.
             "week": part("week", lambda: week_series(db, hour, has_app, bots)),
@@ -1746,7 +1746,7 @@ def hub(name: str, path: str, fast: bool = False) -> dict:
             # figures stand still.
             **(lambda sh: {"services": None if sh else part("services", lambda: services(name, now)),
                            "service_health": sh})(part("service_health", lambda: service_health(
-                db, now, [n.get("id") for n in envs.get(name).get("nodes", []) if n.get("id")]))),
+                db, now, [n["id"] for n in envs.members(name)]))),
             "total": part("total", lambda: one("SELECT count(*) FROM account")),
             "secured": part("secured", lambda: one("SELECT count(*) FROM account_backup")),
             "devices": part("devices", lambda: one("SELECT count(*) FROM account_device")),

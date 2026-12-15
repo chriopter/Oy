@@ -716,6 +716,11 @@ page said them, and goes by the servers' clock. Red is only a node whose own fig
 ago; one the mesh does not see for a moment is yellow; what is not known yet is "loading". A read of the mesh's rows that
 fails keeps the last ones and is never "no node reports".
 
+Which nodes there are the page asks the mesh (`oy status`), not its configuration of the installation: a node removed is
+gone from the cards, the services' and the backups' checks within a minute and its open incidents close by themselves (its
+past ones stay), one added is there without `oy-deploy admin` run again. A member that is down stays red. The Incidents
+row's number is the incidents going on now; its hover has those of the last 24 hours not marked seen and the range's.
+
 Rollback: the page's files of before (`/opt/yo/admin.old`), the `*.migrated` files renamed back, the forwards again by
 the release of before; the rows stay in the mesh, unread.
 
