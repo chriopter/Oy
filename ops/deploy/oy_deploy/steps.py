@@ -1286,7 +1286,8 @@ runuser -u yo-admin -- python3 -I -c 'import sys, tomllib; tomllib.load(open(sys
 systemctl daemon-reload
 systemctl enable -q yo-admin.service yo-admin-users.timer yo-admin-users.path {" ".join(status_units)}
 systemctl restart {" ".join(status_units)} yo-admin.service
-systemctl start yo-admin-users.timer yo-admin-users.path
+# Restarted: a timer or path unit that runs takes a changed file of its own only then.
+systemctl restart yo-admin-users.timer yo-admin-users.path
 systemctl start yo-admin-users.service
 for d in {" ".join(e.status_dir for e in envs)}; do
   for i in $(seq 30); do [ -s "$d/status.json" ] && break; sleep 1; done

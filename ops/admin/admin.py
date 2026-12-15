@@ -109,7 +109,8 @@ _mesh_lock = threading.Lock()
 
 def mesh_rows(name: str, kinds: tuple, ttl: float = 10.0):
     """The environment's rows of `kinds` ({"node", "now", "rows"}), at most `ttl` seconds old; None where its hub has
-    none (a release before them, or its socket out of reach)."""
+    none (a release before them). A read that fails (the hub restarting, busy): what it said last; before it said
+    anything rows.Unavailable, so nobody takes "not read" for "nothing there" (nodes not reporting, no history)."""
     key = (name, kinds)
     with _mesh_lock:
         got = _mesh_cache.get(key)
@@ -123,6 +124,8 @@ def mesh_rows(name: str, kinds: tuple, ttl: float = 10.0):
         # The socket did not answer this once (the hub restarting): what it said last, not this node's own files.
         with _mesh_lock:
             value = _mesh_good.get(key)
+        if value is None:
+            raise
     with _mesh_lock:
         if len(_mesh_cache) > 64:
             _mesh_cache.clear()
@@ -144,7 +147,10 @@ def this_node(name: str) -> str | None:
     env = envs.get(name) or {}
     if env.get("node"):
         return env["node"]
-    got = mesh_rows(name, ("node",), 300)
+    try:
+        got = mesh_rows(name, ("node",), 300)
+    except (rows.Unavailable, OSError, ValueError):
+        got = None
     if got:
         return got.get("node")
     return next((n.get("id") for n in env.get("nodes", []) if n.get("stats") == "local"), None)
@@ -152,8 +158,11 @@ def this_node(name: str) -> str | None:
 
 def i_write(name: str) -> bool:
     """Whether this node's page writes the environment's own rows now (rows.writer); True without the mesh's rows
-    (its own files, as before)."""
-    got = mesh_rows(name, ("node",))
+    (its own files, as before), not while they cannot be read."""
+    try:
+        got = mesh_rows(name, ("node",))
+    except (rows.Unavailable, OSError, ValueError):
+        return False
     if got is None:
         return True
     return rows.writer(rows.heartbeats(got["rows"]), got["node"], got["now"])
@@ -380,8 +389,9 @@ def users_body(path, hub=None):
             snapshot = json.load(f)
             if not isinstance(snapshot, dict):
                 raise ValueError("Invalid collector snapshot")
-            _users_result = {"snapshot": version_days(snapshot), "bodies": {}}
-            _users_key = key
+            snapshot = version_days(snapshot)
+            _users_key = None if snapshot.pop("unread", False) else key
+            _users_result = {"snapshot": snapshot, "bodies": {}}
         bodies, snapshot = _users_result["bodies"], _users_result["snapshot"]
         if hub not in bodies:
             names = set(envs.names())
@@ -619,10 +629,16 @@ def version_days(snapshot: dict, now_ms=None) -> dict:
                 kept = {}
         except (OSError, ValueError):
             kept = {}
-        file_changed = False
+        file_changed = unread = False
         out = dict(snapshot)
         for hub in envs.names():
-            h, in_mesh = history_load(hub, kept)
+            try:
+                h, in_mesh = history_load(hub, kept)
+            except (rows.Unavailable, OSError, ValueError):  # not read now: shown without, nothing taken for empty
+                if isinstance(out.get(hub), dict):
+                    out[hub] = {**out[hub], "version_days": {}, "version_hours": {}, "build_days": {}, "build_hours": {}}
+                unread = True
+                continue
             days, hours, bdays, bhours = h["days"], h["hours"], h["build_days"], h["build_hours"]
             changed = False
             # An environment the collector left out this time (not shown on the page): its history stays as it was.
@@ -678,6 +694,8 @@ def version_days(snapshot: dict, now_ms=None) -> dict:
                 os.replace(tmp, VERSIONS_FILE)
             except OSError:
                 pass
+    if unread:
+        out["unread"] = True  # (users_body: asked again with the next request)
     return out
 
 
@@ -982,7 +1000,11 @@ def live_members(hub: str, write, lock, gone: threading.Event) -> int:
     """The other members' Yos: from the mesh's minutes where its hub has them (one thread), else a thread per other
     member with node stats; how many (none without the read key)."""
     me = this_node(hub)
-    if me and mesh_rows(hub, ("node",), 60) is not None:
+    try:
+        mesh = mesh_rows(hub, ("node",), 60) is not None
+    except (rows.Unavailable, OSError, ValueError):
+        mesh = True  # (live_mesh asks again)
+    if me and mesh:
         threading.Thread(target=live_mesh, args=(hub, me, write, lock, gone), daemon=True).start()
         return 1
     key = stats_key(hub)
@@ -993,7 +1015,8 @@ def live_members(hub: str, write, lock, gone: threading.Event) -> int:
 
 
 VIEWED_FILE = os.path.join(os.path.dirname(REQUEST_FILE), "viewed")
-_viewed = {"at": 0.0}
+_viewed = {"at": -60.0}
+CAME_FILE = os.path.join(os.path.dirname(REQUEST_FILE), "came")
 
 
 def looked_at() -> None:
@@ -1002,8 +1025,13 @@ def looked_at() -> None:
         return
     _viewed["at"] = time.monotonic()
     try:
+        # Nobody looked for a while: the collector, idle meanwhile (users.py idle), collects at once (its path unit).
+        came = not os.path.exists(VIEWED_FILE) or time.time() - os.path.getmtime(VIEWED_FILE) > 120
         with open(VIEWED_FILE, "ab"):
             os.utime(VIEWED_FILE, None)
+        if came:
+            with open(CAME_FILE, "ab") as f:
+                os.utime(f.fileno(), None)
     except OSError:
         pass
 
@@ -1116,7 +1144,7 @@ def mesh_nodes(hub: str) -> list[dict] | None:
     """Every member's figures from the mesh's rows; a member with none there from its oy-node-stats over the network
     while it has a socket configured (a node not yet of this release), else as not reporting. None where the mesh has
     no rows (a hub of a release before)."""
-    got = mesh_rows(hub, ("node",), 20)
+    got = mesh_rows(hub, ("node",))
     if got is None:
         return None
     parts = rows.node_parts(got["rows"])
@@ -1161,7 +1189,7 @@ def _nodes(hub: str, slot: int) -> list[dict]:
 
 
 def nodes(hub: str) -> list[dict]:
-    return _nodes(hub, int(time.time() // 30))
+    return _nodes(hub, int(time.time() // 10))  # (from this node's own copy of the mesh, over its hub's socket)
 
 
 # The mesh's stray rows (waiting envelopes, photos, reports), each counted once: every member's oy-node-stats says
@@ -1254,7 +1282,10 @@ def stray_round(now_ms: int) -> None:
     """Each environment with node stats: its members' stray rows, added up (merge_stray), into its file."""
     for name in envs.names():
         env = envs.get(name)
-        synced = mesh_stray_parts(name, now_ms)
+        try:
+            synced = mesh_stray_parts(name, now_ms)
+        except (rows.Unavailable, OSError, ValueError):
+            continue  # not read now: the file as it was
         peers = [(n.get("id", "?"), n["stats"]) for n in env.get("nodes", []) if n.get("stats")]
         if synced is None and not peers:
             continue
@@ -1278,7 +1309,7 @@ def stray_round(now_ms: int) -> None:
         path = os.path.join(MESH_STRAY_DIR, f"mesh-stray-{name}.json")
         try:
             with open(path + ".new", "w") as f:
-                json.dump(merged, f, separators=(",", ":"))
+                f.write(json.dumps(merged, separators=(",", ":")))
             os.chmod(path + ".new", 0o644)
             os.replace(path + ".new", path)
         except OSError as e:
@@ -1307,7 +1338,10 @@ def incidents_of(name: str):
 
 def incident_writer(name: str):
     """The store this page writes the environment's incidents into now; None while another page writes them."""
-    store = incidents_of(name)
+    try:
+        store = incidents_of(name)
+    except (rows.Unavailable, OSError, ValueError):
+        return None  # the mesh not read now: nothing written, not into this node's file either
     return store if store is INCIDENTS or i_write(name) else None
 
 
@@ -1315,7 +1349,12 @@ def incident_writer(name: str):
 # only where the mesh has none (rows.py mode "new": run again, nothing doubles); a file whose every environment went
 # is renamed *.migrated (the rollback renames it back).
 def migrate_files() -> None:
-    names = [n for n in envs.names() if mesh_rows(n, ("node",), 0) is not None]
+    names = []
+    for n in envs.names():
+        try:
+            names += [n] if mesh_rows(n, ("node",), 0) is not None else []
+        except (rows.Unavailable, OSError, ValueError):
+            pass  # later (heartbeat_loop)
     if not names:
         return
     moved = {"incidents": set(), "done": set(), "versions": set()}
@@ -1393,8 +1432,15 @@ def incident_view() -> list:
     except (OSError, ValueError):
         data = {}
     collected, now = data.get("collected") or {}, time.time() * 1000
-    return [(name, nodes(name), data[name] if isinstance(data.get(name), dict) and not data[name].get("error") else None,
-             now - (collected.get(name) or 0) < 180_000) for name in envs.names()]
+    out = []
+    for name in envs.names():
+        try:
+            figures = nodes(name)
+        except (rows.Unavailable, OSError, ValueError):
+            continue  # not read now: no look this time, rather than nodes that "do not report"
+        out.append((name, figures, data[name] if isinstance(data.get(name), dict) and not data[name].get("error") else None,
+                    now - (collected.get(name) or 0) < 180_000))
+    return out
 
 
 def mesh_with_probes(status: dict | None, nodes: list[dict], now_ms: int) -> dict | None:
@@ -1459,7 +1505,7 @@ def save_history() -> None:
     try:
         tmp = HISTORY_FILE + ".new"
         with open(tmp, "w") as f:
-            json.dump({"minutes": HISTORY, "quarters": HISTORY_DAY, "days": HISTORY_DAYS}, f)
+            f.write(json.dumps({"minutes": HISTORY, "quarters": HISTORY_DAY, "days": HISTORY_DAYS}))
         os.replace(tmp, HISTORY_FILE)
     except OSError:
         pass
@@ -1563,6 +1609,7 @@ def stats_now(hub: str) -> dict:
     every = section("nodes", lambda: nodes(hub))
     services = envs.get(hub).get("services", {}).get("units", [])
     return {
+        "now_ms": int(time.time() * 1000),  # the ages the page shows are by this clock (app.js keepMesh)
         "host": uname.nodename,
         "kernel": uname.release,
         "uptime": section("uptime", lambda: float(read("/proc/uptime").split()[0])),
@@ -1731,7 +1778,10 @@ class Admin(BaseHTTPRequestHandler):
         if path == "/done.json":
             if not logged_in:
                 return self.send(401, b"[]", "application/json")
-            return self.send(200, json.dumps(done_read()).encode(), "application/json")
+            try:
+                return self.send(200, json.dumps(done_read()).encode(), "application/json")
+            except (rows.Unavailable, OSError, ValueError):
+                return self.send(503, b"[]", "application/json")
         if path == "/incidents.json":  # an environment's outages, the newest first (incidents.py)
             if not logged_in:
                 return self.send(401, b"[]", "application/json")

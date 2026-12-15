@@ -705,11 +705,16 @@ oy-node-stats on every member with `[admin] node_stats = true`; with `node_stats
 network as before (the read key then too). Without the port the socket goes (and the read key is not needed).
 
 Light enough for a node of one core: the collector runs each minute (`Nice=19`, idle I/O, `CPUQuota=50%`,
-`MemoryMax=160M`), the status writers every 3 s only while the page is looked at (else every 30 s), the page caches
-units' states for 5 s. Measured on a made-up service the size of the live one (5,700 accounts, 6,800 devices, 30 days of
-three nodes' counters; `ops/admin/dev/bench_data.py`, `bench_collector.py`): a collector run of the minute 0.15 s of
-CPU and 43 MB, the writing node's slow run 0.8 s and 75 MB every 10 minutes; before, 0.8 s and 76 MB every 30 s on the
-one admin node.
+`MemoryMax=160M`) on the writing node and where the page is looked at, every 5 minutes else (a page that comes has it
+run at once); the status writers every 3 s only while the page is looked at (else every 30 s), the page caches units'
+states for 5 s. Measured on a live node of 5,700 accounts with 137,000 envelopes: the figures of the minute 0.1 to 0.25 s
+of CPU (0.3 to 0.6 before), the slow run of the writing node 7.7 s every 10 minutes (17 before). To measure again:
+`ops/admin/dev/bench_data.py` makes a data dir of that size, `bench_collector.py` runs the collector on it.
+
+The Mesh card: each answer may come from another node's page, so the page keeps each node's newest figures, whichever
+page said them, and goes by the servers' clock. Red is only a node whose own figures stopped coming more than 3 minutes
+ago; one the mesh does not see for a moment is yellow; what is not known yet is "loading". A read of the mesh's rows that
+fails keeps the last ones and is never "no node reports".
 
 Rollback: the page's files of before (`/opt/yo/admin.old`), the `*.migrated` files renamed back, the forwards again by
 the release of before; the rows stay in the mesh, unread.

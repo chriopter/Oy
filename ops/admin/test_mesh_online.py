@@ -1,5 +1,5 @@
 """The Mesh card's one truth for "online" (app.js nodeState, run in node): the mesh's own view (`oy status`, the
-header's count) decides; node stats that do not answer only leave a node's numbers out. A node that does not answer
+header's count) decides for a node without young figures; figures that do not answer only leave its numbers out. A node that does not answer
 keeps its city (admin.py fetch_node: the configured zone)."""
 import json
 import shutil
@@ -29,13 +29,15 @@ class OnlineTests(unittest.TestCase):
         states = run("[" + ",".join(f"nodeState({json.dumps(n)}, {json.dumps(mesh)})" for n in (
             {"id": "hub-4", "zone": "nrt", "unreachable": "timed out"},  # the mesh sees it: online, no numbers
             {"id": "hub-2", "zone": "fra"},
-            {"id": "hub-5", "zone": "ord"},  # its stats answer, the mesh does not see it: offline
-            {"id": "hub-9", "unreachable": "timed out"},  # the mesh does not know it: the node stats' own
+            {"id": "hub-5", "zone": "ord"},  # young figures, the mesh does not see it from here: unsure, not down
+            {"id": "hub-5", "zone": "ord", "stale": True},  # its figures old too: down
+            {"id": "hub-9", "unreachable": "timed out"},  # nothing known of it: neither
+            {"id": "hub-9", "stale": True},  # its figures stopped coming: down
             {"id": "hub-8"},
         )) + "]")
-        self.assertEqual(states, [{"online": True, "statsDown": True}, {"online": True, "statsDown": False},
-                                  {"online": False, "statsDown": False}, {"online": False, "statsDown": True},
-                                  {"online": True, "statsDown": False}])
+        self.assertEqual([(s["online"], s["statsDown"], s["unsure"]) for s in states], [
+            (True, True, False), (True, False, False), (True, False, True), (False, True, False), (None, True, False),
+            (False, True, False), (True, False, False)])
 
     def test_a_node_that_does_not_answer_keeps_its_city(self):
         labels = run("nodeStatsView([{id: 'hub-4', zone: 'nrt', unreachable: 'timed out'}, {id: 'hub-9', unreachable: 'x'}],"

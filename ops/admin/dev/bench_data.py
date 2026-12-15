@@ -46,7 +46,7 @@ def node_dir(out: Path, oy: str) -> Path:
     return target
 
 
-def fill(data: Path, accounts: int, now: int) -> None:
+def fill(data: Path, accounts: int, now: int, waiting: int = 135_000, days: int = 9) -> None:
     rnd = random.Random(7)
     app = sqlite3.connect(data / "app.db")
     loc = sqlite3.connect(data / "local.db")
@@ -95,10 +95,15 @@ def fill(data: Path, accounts: int, now: int) -> None:
     app.executemany("INSERT INTO stat_mesh_minute(node, minute, kind, n) VALUES (?, ?, ?, ?)",
                     [(n, m, k, rnd.randint(0, 9)) for n in NODES for m in range(minute - 119, minute + 1)
                      for k in ("yo-in", "media-in", "yo-in-bot", "http")])
-    hist = json.dumps({str(b): rnd.randint(1, 50) for b in range(10, 40)})
+    # The answers' histograms as the hub writes them ("BUCKET:N,..."), the live kinds with their live lengths (buckets).
+    kinds = {"send": 30, "other": 130, "lookup": 25, "fetch": 85, "blob-down": 50, "blob-up": 35, "ping-edge": 190,
+             "ping-client": 175, "ping": 360, "register": 8, "ping-eu": 140, "ping-edge-eu": 70, "ping-edge-am": 85,
+             "ping-am": 142, "colo-km10": 50, "ping-edge-as": 50, "ping-as": 107, "ping-other": 10, "ping-edge-other": 7}
+    hist = lambda n: ",".join(f"{b}:{rnd.randint(1, 80)}" for b in sorted(rnd.sample(range(5, 900), n)))  # noqa: E731
     app.executemany("INSERT INTO stat_hist(node, hour, kind, hist) VALUES (?, ?, ?, ?)",
-                    [(n, h, k, hist) for n in NODES for h in range(hour - 30 * 24, hour + 1)
-                     for k in ("answer", "ping-eu", "ping-am")])
+                    [(n, h, k, hist(size)) for n in NODES for h in range(hour - days * 24, hour) for k, size in kinds.items()])
+    app.executemany("INSERT INTO account_prekey(device_id, kind, id, key, signature) VALUES (?, 1, ?, ?, ?)",
+                    ((devices[i % len(devices)][0], i, b"k" * 33, b"s" * 64) for i in range(380_000)))
     payload = json.dumps({"domain": "Yo.Net", "code": 7, "place": "inbox", "message": "x" * 300,
                           "frames": "\n".join(f"#{i} Yo frame {i}" for i in range(40))})
     sigs = [f"sig{i:04d}" for i in range(180)]
@@ -134,7 +139,7 @@ def fill(data: Path, accounts: int, now: int) -> None:
                     [(d[0], d[8], d[9], d[13], d[14]) for d in devices if rnd.random() < 0.35])
     stray.executemany("INSERT INTO message(id, from_node, to_node, device, received_at, envelope) VALUES (?, ?, ?, ?, ?, ?)",
                       [(rnd.randbytes(16).hex(), rnd.choice(NODES), rnd.choice(NODES), rnd.choice(devices)[0].hex(),
-                        now - rnd.randint(0, 9 * DAY), rnd.randbytes(400).hex()) for _ in range(450)])
+                        now - rnd.randint(0, 9 * DAY), "e" * 3500) for _ in range(waiting)])
     stray.executemany("INSERT INTO message_blob(id, from_node, hash_node, user_id, recipients, size, created_at) "
                       "VALUES (?, ?, ?, ?, 1, ?, ?)",
                       [(rnd.randbytes(16).hex(), rnd.choice(NODES), rnd.choice(NODES), rnd.choice(ids).hex(),
@@ -153,11 +158,13 @@ def main() -> int:
     ap.add_argument("out")
     ap.add_argument("--oy", default=str(Path(os.environ.get("CARGO_TARGET_DIR", REPO / "target")) / "debug" / "oy"))
     ap.add_argument("--accounts", type=int, default=5700)
+    ap.add_argument("--waiting", type=int, default=135_000, help="envelopes this node holds")
+    ap.add_argument("--days", type=int, default=9, help="of hourly answer times (the mesh keeps 30)")
     a = ap.parse_args()
     out = Path(a.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
     data = node_dir(out, a.oy)
-    fill(data, a.accounts, int(time.time() * 1000))
+    fill(data, a.accounts, int(time.time() * 1000), a.waiting, a.days)
     (out / "admin.toml").write_text(f"""tunnel_unit = "cloudflared.service"
 [[environment]]
 name = "live"

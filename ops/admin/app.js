@@ -55,14 +55,17 @@ const zoneCity = (zone) => {
 // The mesh's members are named by zone (oy_status.py): by city, the zone small under it.
 const meshShort = (n) => zoneCity(n);
 const meshZone = (n) => String(n).toLowerCase();
+const MESH_OLD_MS = 180000;
 const meshView = (m, now) => {
   if (!m) return null;
-  const fresh = now - (m.at_ms || 0) < 10000;
+  // A status of long ago says nothing ("unknown"), never that the nodes are down: it is written every 3 s while the page
+  // is looked at and every 30 s else (oy_status.py), so a page just opened has one half a minute old (15 Dec: "0/3").
+  const fresh = now - (m.at_ms || 0) < MESH_OLD_MS;
   // seen[a][b]: what a knows of b (this server's own view, the others' from their last answer).
   const seen = { [m.node]: m.peers || {} };
   for (const [n, p] of Object.entries(m.peers || {})) seen[n] = (p.online && p.view) || null;
   const names = [m.node, ...Object.keys(m.peers || {}).sort()];
-  const dir = (a, b) => { const v = seen[a]?.[b]; return !fresh ? { state: "bad" } : v ? { state: v.online ? "ok" : "bad", rtt: v.rtt_ms, last: v.last_ok_ms, error: v.error } : { state: "unknown" }; };
+  const dir = (a, b) => { const v = seen[a]?.[b]; return !fresh ? { state: "unknown" } : v ? { state: v.online ? "ok" : "bad", rtt: v.rtt_ms, last: v.last_ok_ms, error: v.error } : { state: "unknown" }; };
   const edges = [];
   names.forEach((a, i) => names.slice(i + 1).forEach((b) => {
     const ab = dir(a, b), ba = dir(b, a), states = [ab.state, ba.state];
@@ -70,7 +73,7 @@ const meshView = (m, now) => {
     edges.push({ a, b, ab, ba, rtt: rtts.length ? Math.round(rtts.reduce((x, y) => x + y) / rtts.length) : null,
       state: states.includes("bad") ? "bad" : states.every((x) => x === "ok") ? "ok" : states.includes("ok") ? "ok" : "unknown" });
   }));
-  const nodes = names.map((n) => ({ name: n, label: meshShort(n), zone: meshZone(n), state: !fresh ? "bad" : n === m.node || names.some((o) => seen[o]?.[n]?.online) ? "ok" : "bad" }));
+  const nodes = names.map((n) => ({ name: n, label: meshShort(n), zone: meshZone(n), state: !fresh ? "unknown" : n === m.node || names.some((o) => seen[o]?.[n]?.online) ? "ok" : "bad" }));
   const ago = (ms) => (ms ? `${Math.max(0, Math.round((now - ms) / 1000))} s ago` : "never");
   const rows = [], dirs = [], written = ago(m.at_ms), version = m.version || "–";
   for (const e of edges) for (const [from, to, d] of [[e.a, e.b, e.ab], [e.b, e.a, e.ba]]) {
@@ -140,14 +143,17 @@ const nodeStatsView = (nodes, now) => {
   });
   return { end, regions, nodes: rows };
 };
-// One truth for "online", the Mesh card's header's (`oy status`, meshView's nodes): a node the mesh sees is online
-// even when its node stats do not answer (its numbers then missing, and said so); without the mesh's view, the node
-// stats' own. { online, statsDown }.
+// One truth for "online", the Mesh card's header's: a node whose own figures are young (3 minutes) is online; if the mesh
+// (`oy status`, meshView's nodes) does not see it from here all the same it is `unsure` until they are old. Without
+// young figures: seen by the mesh is online (its numbers then missing, and said so), else figures that stopped coming are
+// down. None at all and not seen (a page just opened, a read that failed, a node just added): `online` null, "loading", or
+// "quiet" where the mesh says it does not see it; never "not reachable". { online, statsDown, unsure }.
 const nodeState = (n, meshNodes) => {
   // The mesh names its members by zone (fra, nrt, ord), the node stats by id: either.
   const seen = (meshNodes || []).find((m) => (n.zone && m.name === n.zone) || m.name === n.id);
   const statsDown = !!(n.unreachable || n.stale);
-  return { online: seen ? seen.state === "ok" : !statsDown, statsDown };
+  if (!statsDown) return { online: true, statsDown, unsure: seen?.state === "bad" };
+  return { online: seen?.state === "ok" ? true : n.stale ? false : null, statsDown, unsure: !n.stale && seen?.state === "bad" };
 };
 // What each node finds wrong with itself (oy_node_stats.py's health: a disk over 80 %, a clock not NTP-synchronized
 // or more than 1 s off), for the Status: [{ label, text }]; a node not heard from in 3 minutes says nothing here (its
@@ -286,7 +292,8 @@ const updateState = (u, nodes, here, nowMs) => {
 // <mesh-globe-view> The Mesh card's globe, its data (pure; ops/admin/test_mesh_globe.py runs it in node): the
 // environment's members from their node stats (stats.json "nodes") and from yo-mesh's status here (meshView's nodes,
 // named by zone), each placed by its zone (ZONE_LL; an unknown zone at a place of its own, the same each time), its
-// state as the header counts it (nodeState: "ok", "nostats" online without node stats, "down" not reachable), its
+// state as the header counts it (nodeState: "ok", "nostats" online without node stats, "unsure" not seen for a moment,
+// "loading" nothing known yet, "quiet" that and not seen by the mesh, "down" not reachable), its
 // Yos in the page's range (users.py node_ranges), its ping (answer_ranges), its holding, health and units; and a line
 // for every pair with the round trip between them (each node's mesh probe, both directions averaged, else yo-mesh's).
 // A node that joins or leaves the mesh is there or gone with the next stats.
@@ -309,6 +316,21 @@ const meshKm = (a) => (a ? [a[0], a[1] * 10, a[2] * 10, a[3] * 10] : null);
 // The ping by the continent of that data centre (`ping-eu` …), and its labels.
 const MESH_REGIONS = [["eu", "Europe"], ["am", "Americas"], ["as", "Asia"], ["other", "Other"]];
 const meshRegions = (own) => Object.fromEntries(MESH_REGIONS.map(([r]) => [r, own[`ping-${r}`] || null]));
+// What the card shows of the mesh after another answer `s` of /stats.json for environment `hub`: { hub, nodes, mesh, now }.
+// Each answer may come from another node's page (the proxy picks one), which may know less for a moment: just started, its
+// status idle, its copy of the mesh a little behind, a read that failed (nodes null). So each node keeps its newest
+// figures and the mesh its newest status, whichever page said them; what does not come again gets old by itself
+// (nodeState) by `now`, the answering server's clock at the last answer, not the browser's (a phone's may be off, and a
+// tab back after an hour draws before it asks).
+const keepMesh = (kept, s, hub) => {
+  const was = kept?.hub === hub ? kept : { nodes: null, mesh: null }, at = (x) => x?.at_ms || 0;
+  const known = new Map((was.nodes || []).map((n) => [n.id || n.name, n]));
+  const nodes = s.nodes?.length ? s.nodes.map((n) => {
+    const old = known.get(n.id || n.name);
+    return old && !old.unreachable && (n.unreachable || at(old) > at(n)) ? old : n;
+  }) : was.nodes;
+  return { hub, nodes, mesh: s.mesh && at(s.mesh) >= at(was.mesh) ? s.mesh : was.mesh, now: s.now_ms || Date.now() };
+};
 const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
   const sum = (a) => (a || []).reduce((x, y) => x + (y || 0), 0);
   const list = (stats || []).filter(Boolean), meshNodes = mesh?.nodes || [];
@@ -324,14 +346,14 @@ const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
     const n = m.raw || { id: m.id, zone: m.zone, unreachable: "no node stats" };
     const stale = !!m.raw && !n.unreachable && now - (n.at_ms || 0) > 180000;
     const st = nodeState({ ...n, stale }, meshNodes);
-    const stats = st.online && !st.statsDown;
+    const stats = st.online && !st.statsDown, loading = st.online === null;
     const [lat, lon] = zoneLL(m.zone || m.id);
     const units = Object.entries(n.units || {}), hub = units.find(([u]) => !/cloudflared/.test(u))?.[1];
     const cf = units.find(([u]) => /cloudflared/.test(u))?.[1];
     const sys = n.system || {}, mem = sys.memory, disk = sys.disk, own = answers[m.id] || {}, d = day?.[m.id];
     const taken = hourly(n, "yo-in"), fetched = hourly(n, "yo-out");
     return { id: m.id, zone: m.zone, city: zoneCity(m.zone || m.id), lat, lon, seed: 7 + 13 * i,
-      state: !st.online ? "down" : st.statsDown ? "nostats" : "ok",
+      state: loading ? (st.unsure ? "quiet" : "loading") : !st.online ? "down" : st.statsDown ? "nostats" : st.unsure ? "unsure" : "ok",
       role: n.role === "leader" ? "leader" : n.role === "learner" ? "learner" : n.role ? "voter" : null,
       yos: d ? d.yo_in || 0 : range === 1 && stats ? sum(taken) : null, yosOut: d ? d.yo_out || 0 : range === 1 && stats ? sum(fetched) : null,
       taken, fetched, req: sum(hourly(n, "http")), e4: sum(hourly(n, "http-4xx")), errs: sum(hourly(n, "error")),
@@ -345,7 +367,7 @@ const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
       since: hub?.since ?? null, restarts: hub?.restarts ?? null, cf: cf ? cf.state || null : null,
       backup: ops ? (ops.some((o) => o.check === "backup" && o.node === m.id) ? "problem" : "ok") : null,
       ver: version && here && (m.zone === here || m.id === here) ? version : null,
-      error: m.raw ? n.unreachable || (stale ? "no news for 3 minutes" : null) : null, at: n.at_ms || null,
+      error: st.unsure && !loading ? "not seen from the page's node for a moment" : m.raw && !loading ? n.unreachable || (stale ? "no news for 3 minutes" : null) : null, at: n.at_ms || null,
       probes: n.probe?.last?.mesh || {} };
   });
   const key = (a, b) => [a, b].sort().join("|");
@@ -357,10 +379,11 @@ const meshGlobeView = ({ stats, mesh, h, range, now, version, here }) => {
       down: a.state === "down" || b.state === "down" || e?.state === "bad" });
   }));
   for (const n of nodes) delete n.probes;
-  const up = nodes.filter((n) => n.state !== "down").length;
+  const up = nodes.filter((n) => !["down", "loading", "quiet"].includes(n.state)).length, loads = nodes.filter((n) => n.state === "loading").length;
+  const all = loads === nodes.length, down = nodes.some((n) => n.state === "down");
   return { span: meshSpan(range), pingSpan: range === -1 ? "last full hour" : meshSpan(range),
-    status: { up, total: nodes.length, text: `${up}/${nodes.length} online`,
-      cls: up < nodes.length ? "bad" : nodes.some((n) => n.state === "nostats") ? "warn" : "ok" },
+    status: { up, total: nodes.length, text: all ? "loading…" : `${up}/${nodes.length} online`,
+      cls: all ? "" : down ? "bad" : up < nodes.length || nodes.some((n) => n.state === "nostats" || n.state === "unsure") ? "warn" : "ok" },
     total: { yos: nodes.some((n) => n.yos != null) ? sum(nodes.map((n) => n.yos)) : null, ping: answers[""]?.ping?.[2] ?? null,
       km: meshKm(answers[""]?.["colo-km10"]), regions: meshRegions(answers[""] || {}),
       gb: h?.blobs?.[1] != null ? h.blobs[1] / 1e9 : nodes.some((n) => n.gb != null) ? sum(nodes.map((n) => n.gb)) : null },
@@ -392,10 +415,10 @@ const meshGlobeCard = (root) => {
   // Fast: bright lavender; slow: a muted grey-purple. Green stays for "ok" alone.
   const latColor = (ms) => { const t = clamp(((ms ?? 250) - 90) / 160, 0, 1); return t < 0.5 ? mix("#d6b8f2", "#b48ad8", t * 2) : mix("#b48ad8", "#6f6480", (t - 0.5) * 2); };
   const pingColor = (t) => latColor(90 + t * 160);  // t: the ping p90 from 0 (fast) to 1 (slow)
-  const stateColor = (s) => (s === "down" ? COL.red : s === "nostats" ? COL.yellow : COL.green);
-  const stateCls = (s) => (s === "down" ? "bad" : s === "nostats" ? "warn" : "ok");
-  const stateText = (s) => (s === "down" ? "not reachable" : s === "nostats" ? "online · no node stats" : "online");
-  const hasStats = (n) => n && n.state === "ok";
+  const stateColor = (s) => (s === "down" ? COL.red : s === "nostats" || s === "unsure" || s === "quiet" ? COL.yellow : s === "loading" ? COL.muted : COL.green);
+  const stateCls = (s) => (s === "down" ? "bad" : s === "nostats" || s === "unsure" || s === "quiet" ? "warn" : s === "loading" ? "muted" : "ok");
+  const stateText = (s) => (s === "down" ? "not reachable" : s === "nostats" ? "online · no node stats" : s === "unsure" ? "online · not seen for a moment" : s === "loading" ? "loading…" : s === "quiet" ? "no figures yet" : "online");
+  const hasStats = (n) => n && (n.state === "ok" || n.state === "unsure");
   const mk = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
   // ---- the land: coarse continent outlines [lon, lat, ...], rasterised once to a 2° grid
@@ -869,7 +892,7 @@ const meshGlobeCard = (root) => {
       left.append(ttl, chips);
       const big = mk("div", "bign"), share = view?.total.yos ? (100 * (n.yos || 0)) / view.total.yos : null;
       big.append(mk("div", "n", n.yos != null ? fmt(n.yos) : D),
-        mk("div", `s${n.yos != null ? "" : " mut"}`, n.yos != null ? `${share == null ? "–" : share.toFixed(1)} % of ${fmt(view.total.yos)} Yos, ${view.span}` : n.state === "down" ? "not reachable" : "sends no node stats"));
+        mk("div", `s${n.yos != null ? "" : " mut"}`, n.yos != null ? `${share == null ? "–" : share.toFixed(1)} % of ${fmt(view.total.yos)} Yos, ${view.span}` : n.state === "down" ? "not reachable" : n.state === "loading" ? "loading…" : "sends no node stats"));
       head.append(left, big);
       const chart = mk("div", "chart"), cv = mk("canvas"), axis = mk("div", "axis"), legend = mk("span", "lg");
       const key = (cls, text) => { const s = mk("span"); s.append(mk("i", cls), text); return s; };
@@ -952,7 +975,7 @@ const meshGlobeCard = (root) => {
     const bar = mk("div", "bar"), fill = mk("i");
     bar.append(fill);
     if (!hasStats(n)) {
-      c.append(mk("div", "pc", "–"), bar, mk("div", `m ${stateCls(n.state)}`, n.state === "down" ? "not reachable" : "no node stats"));
+      c.append(mk("div", "pc", "–"), bar, mk("div", `m ${stateCls(n.state)}`, n.state === "down" ? "not reachable" : n.state === "loading" ? "loading…" : "no node stats"));
     } else {
       const share = G.total.yos ? (100 * (n.yos || 0)) / G.total.yos : null, pc = mk("div", "pc", share == null ? "–" : `${share.toFixed(0)}%`);
       pc.append(mk("small", null, fmt(n.yos)));
@@ -1135,7 +1158,7 @@ if (document.body.classList.contains("login")) {
     const failed = srvNow?.failed_units;
     const reboot = srvNow?.reboot?.needed ?? (!updData?.stale && updData?.reboot);
     // Updates colour it only when late (updateState: pending 24 h, a reboot needed 24 h); a new LTS never.
-    const upd = updateState(updData, srvNow?.nodes, srvNow?.node_id, Date.now());
+    const upd = updateState(updData, srvNow?.nodes, srvNow?.node_id, srvTime());
     const level = down.length || failed > 0 || upd.level === "bad" ? "bad" : upd.level || MESH_WARN.length ? "warn" : null;
     const healthy = known && failed === 0 && updData && !updData.unavailable;
     n.textContent = level ? "!" : healthy ? "✓" : "–";
@@ -1300,7 +1323,8 @@ if (document.body.classList.contains("login")) {
   };
   // A service chip: its dot; state, uptime, memory, restarts and version in its card.
   const svcInfo = {};
-  let srvNow = null, updData = null;
+  let srvNow = null, updData = null, meshKept = null;
+  const srvTime = () => meshKept?.now || Date.now();  // the servers' clock at their last answer (keepMesh)
   // The tab's title counts only what does not run (a service down), never reports or crash groups.
   const svcDown = {};
   const drawTitle = () => { const n = Object.values(svcDown).filter(Boolean).length, t = `${envOf(which).label} · Oy admin`; document.title = n ? `(${n} down) ${t}` : t; };
@@ -1326,7 +1350,7 @@ if (document.body.classList.contains("login")) {
   let tunnelNow = null;
   const meshServices = (list) => {
     MESH_SVCS = [];
-    const now = Date.now();
+    const now = srvTime();
     // This node's tunnel connector stopped while the members' connectors (the same tunnel) run: "on" them, not down.
     const fresh = (list || []).filter((n) => !n.unreachable && now - (n.at_ms || 0) <= 180000);
     const runs = fresh.filter((n) => Object.entries(n.units || {}).some(([unit, u]) => /cloudflared/.test(unit) && u.state === "active"));
@@ -1335,6 +1359,7 @@ if (document.body.classList.contains("login")) {
     MESH_WARN = nodeWarnings(list, now);
     for (const n of list || []) {
       const label = nodeLabel(n);
+      if (n.unreachable && nodeState(n, meshNow?.nodes).online === null) continue;  // nothing known of it yet
       if (n.unreachable || now - (n.at_ms || 0) > 180000) {
         const id = `m-${n.id || n.name}`;
         service(id, { state: n.unreachable ? "unreachable" : "stale" });
@@ -1375,14 +1400,15 @@ if (document.body.classList.contains("login")) {
   // environment's collected numbers (users.json) in the page's range; the header counts online as its rows do.
   const drawGlobe = () => {
     globe ||= meshGlobeCard($("mesh-globe"));
-    const v = meshGlobeView({ stats: srvNow?.nodes, mesh: meshNow, h: last?.[which], range, now: Date.now(),
+    const kept = meshKept?.hub === which ? meshKept : null;
+    const v = meshGlobeView({ stats: kept?.nodes, mesh: kept && meshNow, h: last?.[which], range, now: srvTime(),
       version: srvNow?.hub?.version || null, here: srvNow?.mesh?.node || null });
     const count = $("mesh-n");
     count.textContent = v ? v.status.text : "–";
     count.className = v ? v.status.cls : "";
     globe.set(v);
   };
-  const drawMesh = (m) => { meshNow = meshView(m, Date.now()); drawGlobe(); };
+  const drawMesh = (m) => { meshNow = meshView(m, srvTime()); drawGlobe(); };
   let statsBusy = false, slowAt = 0, slow = null, typesSeen = "null";
   async function tick() {
     if (document.hidden || statsBusy) return;
@@ -1399,15 +1425,18 @@ if (document.body.classList.contains("login")) {
       $("stale").hidden = true;
     } catch { $("stale").hidden = false; return; }
     finally { statsBusy = false; }
-    if (full) { slow = { hub, nodes: s.nodes, history_day: s.history_day, history_days: s.history_days, table_types: s.table_types }; slowAt = Date.now(); }
-    else Object.assign(s, { nodes: slow.nodes, history_day: slow.history_day, history_days: slow.history_days, table_types: slow.table_types });
+    meshKept = keepMesh(meshKept, s, hub);
+    const read = s.nodes !== null;  // null: that page could not read the nodes' figures just now: asked again next time
+    s.nodes = meshKept.nodes;
+    if (full) { slow = { hub, history_day: s.history_day, history_days: s.history_days, table_types: s.table_types }; slowAt = read ? Date.now() : 0; }
+    else Object.assign(s, { history_day: slow.history_day, history_days: slow.history_days, table_types: slow.table_types });
     set("host", s.host || "");
     const firstSample = !srvNow;
     srvNow = s;
     // The tables' types came (or changed): the Database widget's icons.
     if (full && JSON.stringify(s.table_types || null) !== typesSeen) { typesSeen = JSON.stringify(s.table_types || null); tablesDrawn = ""; part(drawTables); }
     // The whole mesh's servers where their node stats come in (meshSystem), else this one's.
-    const ms = meshSystem(s.nodes, Date.now());
+    const ms = meshSystem(s.nodes, srvTime());
     s.meshSystem = ms;
     const m = s.memory, d = s.disk;
     serverPercent("cpu", ms?.cpu ? ms.cpu.cpu : s.cpu?.percent);
@@ -1443,7 +1472,7 @@ if (document.body.classList.contains("login")) {
     });
     part(() => { tunnelNow = s.tunnel; service("tunnel", s.tunnel); });
     part(() => drawBots(s.services, s.hubs));
-    part(() => drawMesh(s.mesh));
+    part(() => drawMesh(meshKept.mesh));
     part(() => meshServices(s.nodes));
     if (hub !== which) tick();
     redrawDetail(["server", "svc"]);
@@ -1922,7 +1951,7 @@ if (document.body.classList.contains("login")) {
     const updateDetails = () => {
       const u = updData;
       if (!u) return { cap: 1, head: "Updates", rows: [{ label: "Collector", value: "unavailable" }] };
-      const st = updateState(u, srvNow?.nodes, srvNow?.node_id, Date.now());
+      const st = updateState(u, srvNow?.nodes, srvNow?.node_id, srvTime());
       const kernel = !!(u.installed_kernel && u.running_kernel && u.installed_kernel !== u.running_kernel), lts = !!(u.release?.result && !/no new release/i.test(u.release.result));
       const yn = (b) => (b ? "yes" : "no");
       return { cap: 1, head: "Updates", note: u.unavailable ? u.summary : null, rows: [{ label: "Updates", value: u.stale || u.apt.error || u.apt.packages == null ? "unknown" : u.apt.packages ? `${num(u.apt.packages)}${u.apt.security ? ` (${num(u.apt.security)} security)` : ""}${st.here?.oldest_s != null && u.apt.security ? `, oldest ${ageText(st.here.oldest_s)}` : ""}` : "none", cls: st.level === "warn" && st.here?.oldest_s >= UPDATE_LATE_S ? "warn" : "" },
@@ -2883,7 +2912,7 @@ if (document.body.classList.contains("login")) {
   });
   // </restart-problem>
   const opsProblems = (h) => [...(h?.ops_problems || []), ...incidentView(incidents, Date.now()).open.map((i) => ({ check: "incident", node: i.nodes.join(", "), kind: "down", reason: i.cause, at: i.start })),
-    ...(srvNow?.env === which ? [...verifyProblem(srvNow?.nodes), ...restartProblem(srvNow?.nodes, Date.now())] : [])];
+    ...(srvNow?.env === which ? [...verifyProblem(srvNow?.nodes), ...restartProblem(srvNow?.nodes, srvTime())] : [])];
   const opsState = (p) => ({ failed: "failed", stale: "stale", missing: "never reported" })[p.kind] || p.kind;
   const opsText = (p) => p.check === "restart" || p.check === "incident" ? p.reason : p.check === "verify" ? (p.kind === "refused"
       ? "refused what did not check (verify = enforce): a member without its authorization? see the node's log"
@@ -3601,7 +3630,7 @@ if (document.body.classList.contains("login")) {
       last.stale = r.headers.get("Yo-Stale") === "1";
       updates(last.updates);
       const doneResponse = await fetch("/done.json", { cache: "no-store" });
-      const done = new Set(doneResponse.ok ? await doneResponse.json() : []);
+      const done = doneResponse.ok ? new Set(await doneResponse.json()) : lastDone;  // not read now: as before
       if (done.size !== lastDone.size || [...done].some((k) => !lastDone.has(k))) changed = true;
       lastDone = done;
       const outages = await fetch("/incidents.json?" + new URLSearchParams({ hub }), { cache: "no-cache" }).then((x) => (x.ok ? x.json() : null)).catch(() => null);

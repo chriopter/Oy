@@ -4,6 +4,7 @@ After=systemd-tmpfiles-setup.service
 
 [Path]
 PathModified=/run/yo-admin-request/want
+PathModified=/run/yo-admin-request/came
 Unit=yo-admin-users.service
 
 [Install]
