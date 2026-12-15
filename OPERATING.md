@@ -671,13 +671,21 @@ what it has):
 
 | Rows | Written by | How often |
 |---|---|---|
-| `node` `NODE/now`, `/probe`, `/events`, `/stray`, `/stray-hours` | each node's oy-node-stats, its own figures (`OY_ADMIN_SOCKET`) | each part only when it changed: now each minute, the probes' slots every 10 min, the journal's events when new, the stray rows' scan every 5 min, their hours each hour; a part over 24 KB compressed |
+| `node` `NODE/now`, `/probe`, `/events`, `/stray`, `/stray-hours` | each node's oy-node-stats, its own figures (`OY_ADMIN_SOCKET`) | each part only when it changed: now each minute, the probes' slots every 10 min, the journal's events when new, the stray rows' scan every 10 min, their hours each hour; a part over 4 KB compressed |
 | `node` `NODE/admin` | each node's page | its heartbeat, each minute |
 | `incident`, `seen` | the incidents (incidents.py MeshStore), the marks on them | the writing page, each minute, only what changed; a mark by any page |
 | `done` | Feedback marked done | any page |
 | `version` | the app versions over time | the writing page, at most every 10 min and each new hour |
 | `level` | the hourly levels (active users, builds, the queue) | each node's collector its finished hours where the mesh has none or a lighter one, 48 at most every 10 min |
 | `snapshot` | the collector's slow figures (all but those of the minute) | the writing node's collector every 10 min, only the keys that changed |
+
+Every write is a request within the hub's limit for any other (65 KB, `413` beyond): a change goes in calls of at most
+60 KB, each one small entry of the mesh's log, and a value too large for a row (45 KB) in pieces named by what they hold,
+which the row written after them names, so a reader finds the value of before or the new one, never a mix (rows.py). A
+node's stray rows go in as sums: those of nodes that left (after nodes got other names, nearly all) count for half at
+each of the two nodes that hold them, not one by one. Sizes with a live service's data (47,000 waiting envelopes a
+node): now 2 KB, events 6 KB, stray 8 KB, 30 days of its hours 28 KB at most; the slow figures 240 KB in six calls, of
+which only what changed is written again. Together some 30 MB a day for three nodes.
 
 One page at a time writes what is the mesh's: the first by name of those whose heartbeat is under 3 minutes old;
 if it goes, the next takes over. The other nodes' collectors compute only the figures of the minute (the live strip,
@@ -687,7 +695,8 @@ users' table is built on the node whose page shows it, when it is opened (at mos
 shows this node's Yos as they come and the others' from the mesh's minutes (a minute late at most): no connection
 between the nodes but the mesh's own. A node's rows not written for 7 days (it left) go.
 
-The page's files of before are taken in once, on the node that has them, each row only where the mesh has none:
+The page's files of before are taken in once, on the node that has them, each row only where the mesh has none (an
+incident another node's page found meanwhile gives way to the kept one, with its mark):
 `incidents.db`, `feedback-done.json`, `version-days.json` (each then `*.migrated`), the levels kept by `--levels-from`.
 A hub of a release before these rows answers `404`: its node's page keeps its own files and pulls the members'
 oy-node-stats as before, so old and new work side by side while the nodes are updated.

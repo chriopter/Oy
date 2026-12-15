@@ -366,6 +366,15 @@ class Store:
             return db.execute("UPDATE incident SET seen=? WHERE id=? AND env=?", (int(seen), id_, env)).rowcount > 0
 
 
+def same(a: dict, b: dict) -> bool:
+    """Whether two incidents ({"kind", "start", "end", "nodes", "planned"}) are one, found twice: of one kind, on a node
+    they share (or one names none), their times within GAP_MS of each other."""
+    far = 1 << 62
+    return (a["kind"] == b.get("kind") and bool(a.get("planned")) == bool(b.get("planned"))
+            and (not a["nodes"] or not b.get("nodes") or bool(set(a["nodes"]) & set(b["nodes"])))
+            and a["start"] <= (b.get("end") or far) + GAP_MS and (b.get("start") or 0) <= (a["end"] or far) + GAP_MS)
+
+
 COLUMNS = ("source", "key", "kind", "start", "end", "last", "nodes", "cause", "planned")
 
 

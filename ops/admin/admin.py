@@ -577,11 +577,17 @@ def history_load(name: str, kept: dict) -> tuple[dict, bool]:
     mesh's (its `version` row "history"; else this node's file, `kept`)."""
     got = mesh_rows(name, ("version",), 30)
     if got is not None:
-        body = next((rows.unpack(b) for _, key, _, _, b in got["rows"] if key == "history"), None)
+        body = rows.load(rows.bodies(got["rows"], "version"), "history")
         body = body if isinstance(body, dict) else {}
         return {k: body.get(k) if isinstance(body.get(k), dict) else {} for k in SERIES}, True
     return {k: kept.get(name + suffix) if isinstance(kept.get(name + suffix), dict) else {}
             for k, suffix in SERIES.items()}, False
+
+
+def history_put(name: str, history: dict) -> None:
+    hub = mesh_hub(name)
+    put, trim = rows.store("version", "history", history, hub.rows(("version",))["rows"])
+    hub.change(put=put, trim=trim)
 
 
 def history_save(name: str, history: dict, now_ms: int) -> None:
@@ -593,7 +599,7 @@ def history_save(name: str, history: dict, now_ms: int) -> None:
     if not i_write(name):
         return
     try:
-        mesh_hub(name).change(put=[{"kind": "version", "key": "history", "body": rows.pack(history)}])
+        history_put(name, history)
         _history_written[name] = (now_ms, hour)
         mesh_forget(name)
     except (rows.Unavailable, OSError, ValueError) as e:
@@ -1169,21 +1175,19 @@ MESH_STRAY_DIR = os.environ.get("STATE_DIRECTORY", "./state")
 def merge_stray(parts: list[dict], now_ms: int) -> dict:
     """One environment's members' stray.json (each {"id", "messages", "blobs", "orphans", "reports", "hours"}, or
     {"id", "error"}) as the mesh's figures."""
-    ok = [p for p in parts if not p.get("error")]
-    orphan_msgs = {h: (d, r) for p in ok for h, d, r in p["orphans"]["messages"]}
-    orphan_blobs = {h: size for p in ok for h, size in p["orphans"]["blobs"]}
+    # Each with its orphans as sums (rows.stray_sums; a member's own list from its file or socket is added up here).
+    ok = [rows.stray_sums(p) for p in parts if not p.get("error")]
+    orphans = [p["orphans"]["messages"] for p in ok]
+    half = lambda values: round(sum(values) / 2)  # noqa: E731 -- an orphan is held by two nodes: each counts it
     ages = [sum(x) for x in zip(*[p["messages"]["ages"] for p in ok])] if ok else []
+    ages = [n + half(o["ages"][i] for o in orphans) for i, n in enumerate(ages)]
     devices = {}
     for p in ok:
         for d, n in p["messages"]["devices"].items():
             devices[d] = devices.get(d, 0) + n
-    bands = (3_600_000, 6 * 3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_000)
-    for d, received in orphan_msgs.values():
-        devices[d] = devices.get(d, 0) + 1
-        age = now_ms - (received or now_ms)
-        ages[next((i for i, edge in enumerate(bands) if age < edge), len(bands))] += 1
+    devices = {d: round(n) for d, n in devices.items()}
     oldest = [p["messages"]["oldest"] for p in ok if p["messages"]["oldest"] is not None]
-    oldest += [r for _, r in orphan_msgs.values() if r is not None]
+    oldest += [o["oldest"] for o in orphans if o["oldest"] is not None]
     reports = {}
     for p in ok:
         for r in p["reports"]:
@@ -1192,19 +1196,16 @@ def merge_stray(parts: list[dict], now_ms: int) -> dict:
     # it holds (an orphan is held by two nodes: each counts it).
     hours = {}
     for p in ok:
-        for h, v in (p.get("hours") or {}).items():
-            if len(v) != 16:
-                continue
+        for h, v in rows.hour_sums(p.get("hours") or {}).items():
             got = hours.setdefault(h, [0.0] * 8)
             for i in range(8):
-                got[i] += v[i] + v[8 + i] / 2
+                got[i] += v[i]
     return {
         "at_ms": now_ms, "answered": sorted(p["id"] for p in ok),
         "missing": {p["id"]: p["error"] for p in parts if p.get("error")},
-        "messages": sum(p["messages"]["n"] for p in ok) + len(orphan_msgs),
+        "messages": sum(p["messages"]["n"] for p in ok) + half(o["n"] for o in orphans),
         "oldest": min(oldest) if oldest else None, "ages": ages, "devices": devices,
-        "blobs": [sum(p["blobs"]["n"] for p in ok) + len(orphan_blobs),
-                  sum(p["blobs"]["bytes"] for p in ok) + sum(s or 0 for s in orphan_blobs.values())],
+        "blobs": [sum(p["blobs"][k] for p in ok) + half(p["orphans"]["blobs"][k] for p in ok) for k in ("n", "bytes")],
         "reports": sorted(reports.values()),
         "hours": {h: [round(x) for x in v] for h, v in sorted(hours.items())},
     }
@@ -1323,15 +1324,25 @@ def migrate_files() -> None:
         db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
             for name in names:
-                put = []
-                for row in db.execute("SELECT id, source, key, kind, start, end, last, nodes, cause, planned, seen "
-                                      "FROM incident WHERE env = ?", (name,)):
+                put, delete = [], []
+                # Another node's page that began before this one found the last days' already (each node's journal): those
+                # go, the kept one with its mark comes in their place, so none is there twice.
+                there = {key: body.get("v") or {} for key, body in
+                         rows.bodies(mesh_hub(name).rows(("incident",))["rows"], "incident").items()}
+                kept = db.execute("SELECT id, source, key, kind, start, end, last, nodes, cause, planned, seen "
+                                  "FROM incident WHERE env = ?", (name,)).fetchall()
+                for row in kept:  # (those taken in before, by a run that ended half way: no longer to be compared)
+                    there.pop(str(row[0]), None)
+                for row in kept:
                     v = dict(zip(incidents.COLUMNS, row[1:10]))
                     v["nodes"], v["planned"] = json.loads(v["nodes"]), bool(v["planned"])
+                    for key in [k for k, x in there.items() if incidents.same(v, x)]:
+                        del there[key]
+                        delete += [{"kind": "incident", "key": key}, {"kind": "seen", "key": key}]
                     put.append({"kind": "incident", "key": str(row[0]), "body": {"v": v}, "mode": "new"})
                     if row[10]:
                         put.append({"kind": "seen", "key": str(row[0]), "body": {"v": 1}, "mode": "new"})
-                mesh_hub(name).change(put=put)
+                mesh_hub(name).change(put=put, delete=delete)
                 moved["incidents"].add(name)
                 print(f"migrated: {len([x for x in put if x['kind'] == 'incident'])} incidents of {name} into the mesh", flush=True)
         except (sqlite3.Error, rows.Unavailable, OSError, ValueError) as e:
@@ -1358,11 +1369,11 @@ def migrate_files() -> None:
             # Merged with what the mesh has (a page of this release may have begun it): its buckets win, the file
             # fills those it lacks.
             got = mesh_hub(name).rows(("version",))
-            now_h = next((rows.unpack(b) for _, key, _, _, b in got["rows"] if key == "history"), None)
+            now_h = rows.load(rows.bodies(got["rows"], "version"), "history")
             now_h = now_h if isinstance(now_h, dict) else {}
             merged = {k: {**(kept.get(k) or {}), **(now_h.get(k) if isinstance(now_h.get(k), dict) else {})} for k in SERIES}
             if merged != {k: now_h.get(k) for k in SERIES}:
-                mesh_hub(name).change(put=[{"kind": "version", "key": "history", "body": rows.pack(merged)}])
+                history_put(name, merged)
             moved["versions"].add(name)
         except (rows.Unavailable, OSError, ValueError) as e:
             print(f"migrate version history: {name}: {e}", flush=True)

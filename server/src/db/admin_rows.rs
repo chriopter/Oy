@@ -21,10 +21,11 @@ CREATE TABLE IF NOT EXISTS ops_row (
 
 /// The kinds there are (`snapshot`: the collector's slow figures, computed by one node for every node's page).
 pub const KINDS: [&str; 7] = ["node", "incident", "seen", "done", "level", "version", "snapshot"];
-/// The most a row's body may be (JSON text), and a call's rows and bytes together.
-pub const MOST_BODY: usize = 256 * 1024;
+/// The most a row's body may be (JSON text), and a call's rows. A call is a request as any other: at most
+/// `limits::MAX_BODY` (65 KB, `413` beyond), so each write is one small entry of the mesh's log; the page sends a larger
+/// change in several and a larger value in several rows (ops/admin/rows.py, MOST_WRITE and MOST_BODY below these).
+pub const MOST_BODY: usize = 48 * 1024;
 pub const MOST_ROWS: usize = 500;
-pub const MOST_BYTES: usize = 1024 * 1024;
 /// The most a key may be.
 pub const MOST_KEY: usize = 96;
 

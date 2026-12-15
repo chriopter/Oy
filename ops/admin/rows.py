@@ -28,7 +28,12 @@ class Unsupported(Unavailable):
     """The hub has no such routes: a release before them (its node's page keeps its own files)."""
 
 
-MOST_WRITE = 900_000  # one call's JSON at most (the hub takes 1 MB): a larger change goes in several
+# The hub takes 65 KB a request (oyip limits::MAX_BODY, the same on every route; 413 beyond), so a change goes in calls
+# of at most MOST_WRITE bytes, each one small entry of the mesh's log, and a row's body is at most MOST_BODY: a larger
+# value goes in several rows (`store`).
+MOST_WRITE = 60_000
+MOST_BODY = 45_000
+MOST_CHANGES = 400  # (the hub: 500)
 
 
 class _Unix(http.client.HTTPConnection):
@@ -76,24 +81,35 @@ class Hub:
         query = urlencode([("kind", k) for k in kinds] + ([("since", str(since))] if since else []))
         return self._call("GET", "/v1/admin/ops/rows?" + query)
 
-    def change(self, put=(), delete=(), trim=(), most: int = 400_000) -> None:
+    def change(self, put=(), delete=(), trim=()) -> None:
         """put: [{"kind", "key", "body", "mode", "weight"}]; delete: [{"kind", "key"}]; trim: [{"kind", "prefix",
-        "before"}]. Sent in pieces of at most `most` bytes (each a write of its own, in the order given)."""
-        changes = [("put", p) for p in put] + [("delete", d) for d in delete] + [("trim", t) for t in trim]
-        batch, size = {"put": [], "delete": [], "trim": []}, 0
-        for what, item in changes:
-            n = len(json.dumps(item, separators=(",", ":")))
-            if size and (size + n > most or sum(map(len, batch.values())) >= 400):
-                self._call("POST", "/v1/admin/ops/rows", json.dumps(batch, separators=(",", ":")).encode())
-                batch, size = {"put": [], "delete": [], "trim": []}, 0
-            batch[what].append(item)
-            size += n
-        if size:
-            self._call("POST", "/v1/admin/ops/rows", json.dumps(batch, separators=(",", ":")).encode())
+        "before"}]. Sent in calls of at most MOST_WRITE bytes (each a write of its own, in the order given: the puts,
+        the deletes, the trims). A row too large for one call is refused here, before anything is sent."""
+        for body in batches(put, delete, trim):
+            self._call("POST", "/v1/admin/ops/rows", body)
 
     def minutes(self, since: int) -> list:
         """Every node's live-strip minutes after `since`: [[node, minute, kind, n], ...]."""
         return self._call("GET", f"/v1/admin/ops/minutes?since={int(since)}")
+
+
+def batches(put=(), delete=(), trim=()) -> list[bytes]:
+    """The calls' bodies of a change (Hub.change)."""
+    empty = '{"put":[],"delete":[],"trim":[]}'
+    out, batch, size = [], {"put": [], "delete": [], "trim": []}, len(empty)
+    changes = [("put", p) for p in put] + [("delete", d) for d in delete] + [("trim", t) for t in trim]
+    for what, item in changes:
+        n = len(json.dumps(item, separators=(",", ":"))) + 1
+        if len(empty) + n > MOST_WRITE:
+            raise ValueError(f"a row of {n} bytes: {item.get('kind')} {item.get('key')}")
+        if size + n > MOST_WRITE or sum(map(len, batch.values())) >= MOST_CHANGES:
+            out.append(json.dumps(batch, separators=(",", ":")).encode())
+            batch, size = {"put": [], "delete": [], "trim": []}, len(empty)
+        batch[what].append(item)
+        size += n
+    if size > len(empty):
+        out.append(json.dumps(batch, separators=(",", ":")).encode())
+    return out
 
 
 def writer(heartbeats: dict, me: str, now_ms: int) -> bool:
@@ -122,7 +138,7 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-PACK_OVER = 24_000  # a value whose JSON is longer goes compressed (gzip, base64): {"gz": "..."}
+PACK_OVER = 4_000  # a value whose JSON is longer goes compressed (gzip, base64): {"gz": "..."}
 
 
 def pack(value):
@@ -147,3 +163,108 @@ def unpack(body):
         except (ValueError, OSError):
             return None
     return None
+
+
+# --- A value of any size ----------------------------------------------------------------------------------------------
+# In one row (`pack`) while its body is at most MOST_BODY, else in pieces, rows of their own named by what they hold
+# (NAME@HASH/I), which a reference {"h": HASH, "n": PIECES} names. The pieces go in before the row that names them, so a
+# reader (one look at its copy of the mesh) finds the old value or the new one whole, never a mix, though they come in
+# several writes; pieces the mesh's reference names already are not written again. Those of before stay one write longer
+# (`piece_changes`): two pages may write at a handover.
+
+def split(kind: str, name: str, value) -> tuple[dict, list]:
+    """The value's reference and the rows of its pieces."""
+    import base64
+    import gzip
+    import hashlib
+    text = json.dumps(value, separators=(",", ":")).encode()
+    data = base64.b64encode(gzip.compress(text, 6, mtime=0)).decode()
+    pieces = [data[i:i + MOST_BODY - 100] for i in range(0, len(data), MOST_BODY - 100)]
+    ref = {"h": hashlib.sha256(text).hexdigest()[:16], "n": len(pieces)}
+    return ref, [{"kind": kind, "key": f"{name}@{ref['h']}/{i}", "body": {"p": p}} for i, p in enumerate(pieces)]
+
+
+def join(bodies: dict, name: str, ref):
+    """The value `ref` names, of `bodies` ({key: body} of its kind); KeyError while a piece is not there."""
+    import base64
+    import gzip
+    if not isinstance(ref, dict) or not isinstance(ref.get("n"), int):
+        raise KeyError(name)
+    data = "".join(bodies[f"{name}@{ref.get('h')}/{i}"]["p"] for i in range(ref["n"]))
+    return json.loads(gzip.decompress(base64.b64decode(data)))
+
+
+def piece_keys(name: str, ref) -> set:
+    return {f"{name}@{ref.get('h')}/{i}" for i in range(ref.get("n") or 0)} if isinstance(ref, dict) else set()
+
+
+def piece_changes(kind: str, pieces: list, there: dict, named: set) -> tuple[list, list]:
+    """(put, trim) for the new `pieces`, `there` the pieces in the mesh ({key: when written}) and `named` those its
+    reference names now. Left out of the puts: a piece there and named. Trimmed: one neither named now nor new, and
+    only as it was seen (`before`): one another page wrote again meanwhile stays."""
+    new = {p["key"] for p in pieces}
+    return ([p for p in pieces if p["key"] not in there or p["key"] not in named],
+            [{"kind": kind, "prefix": k, "before": at + 1} for k, at in sorted(there.items()) if k not in named and k not in new])
+
+
+def store(kind: str, name: str, value, rows_) -> tuple[list, list]:
+    """The changes (put, trim) that make `value` the row NAME's; `rows_` the kind's rows in the mesh now."""
+    body, pieces = pack(value), []
+    if len(json.dumps(body, separators=(",", ":"))) > MOST_BODY:
+        ref, pieces = split(kind, name, value)
+        body = {"ref": ref}
+    there = {key: at for k, key, at, _, _ in rows_ if k == kind and key.startswith(name + "@")}
+    put, trim = piece_changes(kind, pieces, there, piece_keys(name, (bodies(rows_, kind).get(name) or {}).get("ref")))
+    return put + [{"kind": kind, "key": name, "body": body}], trim
+
+
+def load(bodies: dict, name: str):
+    """`store`'s value again; None without it (or while a piece is missing)."""
+    body = bodies.get(name)
+    if isinstance(body, dict) and "ref" in body:
+        try:
+            return join(bodies, name, body["ref"])
+        except (KeyError, TypeError, ValueError, OSError):
+            return None
+    return unpack(body)
+
+
+def bodies(rows_, kind: str) -> dict:
+    """{key: body} of a kind, of a list of rows."""
+    return {key: body for k, key, _, _, body in rows_ if k == kind}
+
+
+# --- A node's stray rows as sums --------------------------------------------------------------------------------------
+# oy_node_stats.py `stray` names each row of nodes that left ("orphan") by a hash, so two holders' are counted once: a
+# list that grows with the rows (15 Dec: 11,000 of a node that left, 100 KB packed; after the nodes got other names all
+# of them), and a hash does not compress. Into the mesh go their sums: each orphan lives on two nodes (Murmur's parity),
+# so each holder's count for half. The devices: the DEVICES with the most envelopes (the push backlog counts those over
+# 50); the newest REPORTS. A node's "stray" row is a few KB then, whatever the node holds.
+DEVICES, REPORTS = 400, 100
+QUEUE_BANDS = (3_600_000, 6 * 3_600_000, 24 * 3_600_000, 7 * 24 * 3_600_000)
+
+
+def stray_sums(part: dict) -> dict:
+    """A node's stray rows with its orphans as sums, its devices' counts with half of them (as it is if it was)."""
+    orphans = part.get("orphans") or {}
+    if isinstance(orphans.get("messages"), dict):
+        return part
+    ages, devices, oldest = [0] * (len(QUEUE_BANDS) + 1), dict(part["messages"]["devices"]), None
+    for _, device, received in orphans["messages"]:
+        age = part["at_ms"] - (received or part["at_ms"])
+        ages[next((i for i, edge in enumerate(QUEUE_BANDS) if age < edge), len(QUEUE_BANDS))] += 1
+        devices[device] = devices.get(device, 0) + 0.5
+        if received is not None and (oldest is None or received < oldest):
+            oldest = received
+    most = sorted(devices.items(), key=lambda kv: (-kv[1], kv[0]))[:DEVICES]
+    return {**part, "messages": {**part["messages"], "devices": dict(most)},
+            "orphans": {"messages": {"n": len(orphans["messages"]), "oldest": oldest, "ages": ages},
+                        "blobs": {"n": len(orphans["blobs"]), "bytes": sum(size or 0 for _, size in orphans["blobs"])}},
+            "reports": sorted(part["reports"], key=lambda r: -(r[4] or 0))[:REPORTS]}
+
+
+def hour_sums(hours: dict) -> dict:
+    """A node's rows at each hour's end ([its own (8), the orphans it holds (8)], oy_node_stats.py StrayHours) as 8
+    numbers an hour, the orphans for half: 30 days of them stay within a row."""
+    return {h: v if len(v) == 8 else [round(a + b / 2, 1) if b % 2 else a + b // 2 for a, b in zip(v[:8], v[8:])]
+            for h, v in hours.items() if len(v) in (8, 16)}
