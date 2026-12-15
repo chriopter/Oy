@@ -358,8 +358,10 @@ The next node only then. No Oy release: one line in `yo.toml`, then each node on
 Murmur reads its config at start, so each node takes the change at its restart. Throughout the rollout writes go on
 and no row has fewer copies than it had (Murmur's test, 4 nodes, parity 2 → 3 → 2 node by node: no row from before
 under 2). Lowered: the extra copies go as soon as the last node runs the new parity. Raised: a node still on the old
-parity lets go of a new copy it is sent, so the rows reach the new parity at each node's next full repair sweep, at
-most an hour after the last restart (`oy status`'s `pending_parity_copies` shows the work under way). Redundancy also
+parity lets go of a new copy it is sent, so the rows reach the new parity in each node's next full repair sweep. It
+begins at most an hour after the one before ended and takes minutes with many rows; the journal says when it is done
+("full repair sweep: every stray row checked with its holders", with the rows checked and those that needed work).
+`oy status`'s `pending_parity_copies` shows only rows that need work. Redundancy also
 sets the voters: a raise gives the next free seats as members can take them (`promote` for roles).
 
 Rollback of a node: `mv murmur.toml.prev murmur.toml` and restart it.
