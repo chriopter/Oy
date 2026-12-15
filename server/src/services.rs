@@ -1763,7 +1763,8 @@ pub struct Instance {
     status: PathBuf,
     tables: Arc<Tables>,
     hooks: Mutex<VecDeque<HookCall>>,
-    hook_waiters: Mutex<HashMap<String, oneshot::Sender<HookAnswer>>>,
+    /// The web calls waiting for its answer (`None`: it stopped before it got the call).
+    hook_waiters: Mutex<HashMap<String, oneshot::Sender<Option<HookAnswer>>>>,
     hook_came: Notify,
     /// Link codes handed to this instance already (each once).
     handed_codes: Mutex<HashSet<String>>,
@@ -3268,9 +3269,15 @@ impl Instance {
         if let Some(socket) = socket {
             socket.abort();
         }
-        // Web calls waiting for it: the caller tries again.
-        self.hooks.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        // Web calls waiting for it: one it never got, the caller tries again; one it took may have run (`wait_answer`).
+        let untaken = std::mem::take(&mut *self.hooks.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut waiters = std::mem::take(&mut *self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner));
+        for call in untaken {
+            if let Some(waiter) = waiters.remove(&call.id) {
+                let _ = waiter.send(None);
+            }
+        }
+        drop(waiters);
         true
     }
 
@@ -3325,7 +3332,8 @@ impl Instance {
         }
     }
 
-    /// The call to this instance, its answer awaited (HOOK_WAIT).
+    /// The call to this instance, its answer awaited (HOOK_WAIT). Without one: `503`, try again, only if the instance
+    /// never got the call, nor will; one it took may have run: `504`.
     async fn wait_answer(&self, id: &str, request: Value) -> Result<HookAnswer, Response> {
         let unavailable = || (StatusCode::SERVICE_UNAVAILABLE, [("retry-after", "5")], "").into_response();
         let id = id.to_owned();
@@ -3344,11 +3352,17 @@ impl Instance {
         }
         let answer = tokio::time::timeout(HOOK_WAIT, rx).await;
         self.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-        self.hooks.lock().unwrap_or_else(PoisonError::into_inner).retain(|h| h.id != id);
+        let untaken = {
+            let mut hooks = self.hooks.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = hooks.len();
+            hooks.retain(|h| h.id != id);
+            hooks.len() < before
+        };
         match answer {
-            Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) => Err(unavailable()),
-            Err(_) => Err(StatusCode::GATEWAY_TIMEOUT.into_response()),
+            Ok(Ok(Some(answer))) => Ok(answer),
+            Ok(Ok(None)) => Err(unavailable()),
+            _ if untaken => Err(unavailable()),
+            _ => Err(StatusCode::GATEWAY_TIMEOUT.into_response()),
         }
     }
 }
@@ -3644,7 +3658,7 @@ async fn post_hook(State(i): Inst, UrlPath(id): UrlPath<String>, Json(answer): J
         Err(error) => return refused(Refused::Later(error.to_string())),
     }
     let waiter = i.hook_waiters.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-    match waiter.map(|tx| tx.send(answer)) {
+    match waiter.map(|tx| tx.send(Some(answer))) {
         Some(Ok(())) => StatusCode::NO_CONTENT.into_response(),
         _ => StatusCode::GONE.into_response(),
     }
@@ -4384,6 +4398,41 @@ mod units {
         let run = instance.lock_run();
         assert!(!run.in_runner && run.started_with.is_none() && run.runner_id.is_none());
         assert!(!std::fs::read_to_string(dir.join("runner.plan")).unwrap().contains("bot"));
+    }
+
+    /// This node's instance stops in the middle of a web call: the caller may send again (`503`) only what the instance
+    /// never got; what it took may have run (`504`).
+    #[tokio::test]
+    async fn a_web_call_the_stopping_instance_took_is_a_504_one_it_never_got_a_503() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let instance = Arc::new(in_a_gone_runner(dir, &dir.join("runner.plan")));
+        let call = |id: &'static str| {
+            let instance = instance.clone();
+            tokio::spawn(async move { instance.wait_answer(id, json!({"id": id})).await })
+        };
+        let waits = |n: usize| {
+            let instance = instance.clone();
+            async move {
+                while instance.hook_waiters.lock().unwrap().len() < n || instance.hooks.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let taken = call("taken");
+        waits(1).await;
+        let got = get_hook(State(instance.clone()), "/hook".parse().unwrap()).await;
+        assert_eq!(got.status(), StatusCode::OK, "the instance has it");
+        let waiting = call("waiting");
+        waits(2).await;
+        assert!(instance.stop().await);
+        let status = |answer: Result<HookAnswer, Response>| answer.err().map(|r| r.status());
+        assert_eq!(status(waiting.await.unwrap()), Some(StatusCode::SERVICE_UNAVAILABLE), "never got it: try again");
+        assert_eq!(status(taken.await.unwrap()), Some(StatusCode::GATEWAY_TIMEOUT), "perhaps done");
+        // What was answered 503 the next start of it does not get.
+        assert!(instance.hooks.lock().unwrap().is_empty());
+        let next = get_hook(State(instance.clone()), "/hook?wait=0".parse().unwrap()).await;
+        assert_eq!(next.status(), StatusCode::NO_CONTENT);
     }
 
     #[test]

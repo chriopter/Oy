@@ -491,7 +491,8 @@ and `/` a redirect to `service_api_home` (`[services] api_home`, an `https://` a
 goes to this node's instance first; where none runs here (its program gone, the runner down, a node starting) the hub
 hands it to the mesh (the synced `service_hook`, the request with its body of at most 64 KB): a node whose instance runs
 takes it through its claim (one node only), answers it, and the node the call came to sends that answer, then the row
-goes (seconds). None takes it within 3 s: `503`, try again. The services' old entrance (a daemon of its own on one
+goes (seconds). None takes it within 3 s: `503`, try again. A `503` is only for a call that did not run and will not; one
+an instance took without an answer (it stopped, 20 s went by) is a `504`: it may have run. The services' old entrance (a daemon of its own on one
 node, its port passed on by the others) is no longer needed.
 
 `[services.executor]` (a program of the services repository's releases, pinned by version and SHA-256) is what ran
