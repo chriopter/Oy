@@ -107,13 +107,44 @@ mod tests {
     use super::worth_keeping;
     use serde_json::json;
 
+    fn error(app: &str) -> serde_json::Value {
+        json!({"app": app, "domain": "HTTP", "code": "500", "place": "x"})
+    }
+
     #[test]
     fn only_reports_worth_acting_on_are_kept() {
-        let error = |app: &str| json!({"app": app, "domain": "HTTP", "code": "500", "place": "x"});
         assert!(worth_keeping("error", &error("ios/5"), Some("ios/5")));
         assert!(worth_keeping("error", &error("ios/5"), None), "no sender build: kept");
         assert!(!worth_keeping("error", &error("ios/4"), Some("ios/5")), "an older build's queue");
         assert!(worth_keeping("error", &error("ios/4"), Some("android/5")));
         assert!(worth_keeping("crash", &error("ios/4"), Some("ios/5")), "crashes of older builds stay");
+    }
+
+    /// On a node of a mesh another connection writes `local.db` too (Murmur's checkpoints): a report that meets it
+    /// waits for its turn, as any write, and is not refused at once with "database is locked".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_report_waits_for_another_writer_of_local_db() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        tokio::task::block_in_place(|| {
+            let db = crate::db::Db::test_mesh(dir.path());
+            let mut report = error("ios/5");
+            report["uuid"] = "00000000-0000-4000-8000-000000000001".into();
+            // Sent twice, as one whose answer was lost: counted once.
+            for _ in 0..2 {
+                let other = rusqlite::Connection::open(dir.path().join("data/local.db")).unwrap();
+                other.busy_timeout(Duration::from_secs(5)).unwrap();
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                std::thread::scope(|s| {
+                    let sent = s.spawn(|| db.diagnostic("error", &report, Some(&[1; 16]), 1));
+                    std::thread::sleep(Duration::from_millis(300));
+                    assert!(!sent.is_finished(), "neither taken nor refused while the other one writes");
+                    other.execute_batch("COMMIT").unwrap();
+                    sent.join().unwrap().unwrap();
+                });
+            }
+            let counted: i64 = db.conn().query_row("SELECT sum(count) FROM diag", [], |r| r.get(0)).unwrap();
+            assert_eq!(counted, 1);
+        });
     }
 }

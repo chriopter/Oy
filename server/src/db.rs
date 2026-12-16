@@ -2452,7 +2452,9 @@ impl Db {
         self.local_write(|tx| {
             let uuid = payload["uuid"].as_str().map(str::to_ascii_lowercase);
             if let Some(uuid) = &uuid {
-                if tx.prepare("SELECT 1 FROM diag_seen WHERE uuid=?1")?.exists([uuid])? {
+                // Whether it is known, asked by a write that changes nothing: so the transaction waits here for another
+                // writer of local.db (`busy_timeout`). Begun with a read, its first write would be refused at once.
+                if tx.execute("UPDATE diag_seen SET uuid = uuid WHERE uuid = ?1", [uuid])? > 0 {
                     return Ok(());
                 }
             }
