@@ -848,11 +848,13 @@ NETWORK_ERRORS = [("NSURLErrorDomain", code) for code in ("-1001", "-1004", "-10
     + [("NotificationFallback", "network"), ("SharedAccess", "a slow request")]
 
 
-def not_network(alias: str = "d") -> str:
-    """SQL on a diagnostics row (`alias`) that is none of NETWORK_ERRORS."""
-    each = " OR ".join(f"(coalesce(json_extract({alias}.payload, '$.domain'), '') = '{domain}'"
-                       f" AND coalesce(json_extract({alias}.payload, '$.code'), '') = '{code}')" for domain, code in NETWORK_ERRORS)
-    return f"NOT ({each})"
+def problem_groups() -> str:
+    """SQL that begins a query on the installs: `problem`, each diagnostics row's narrow columns and whether it is none of
+    NETWORK_ERRORS (`own`), made once a query. Joined itself, a row's report (tens of KB, a crash's) would be read again
+    for every install of it."""
+    each = " OR ".join(f"(coalesce(json_extract(payload, '$.domain'), '') = '{domain}'"
+                       f" AND coalesce(json_extract(payload, '$.code'), '') = '{code}')" for domain, code in NETWORK_ERRORS)
+    return f"WITH problem AS MATERIALIZED (SELECT id, kind, app, os, NOT (kind = 'error' AND ({each})) AS own FROM diag) "
 
 
 def crash_free(db, now: int):
@@ -864,7 +866,7 @@ def crash_free(db, now: int):
     out = {}
     for key, days in CRASH_FREE_DAYS.items():
         first = now // DAY_MS - days + 1
-        crashed = db.execute("SELECT count(DISTINCT i.install) FROM diag_install i JOIN diag d ON d.id = i.diagnostic_id"
+        crashed = db.execute(problem_groups() + "SELECT count(DISTINCT i.install) FROM diag_install i JOIN problem d ON d.id = i.diagnostic_id"
                              f" WHERE d.kind = 'crash' AND i.day >= ? AND {PHONE_APP.format('d.app')} AND d.os NOT LIKE 'mac%'",
                              (first,)).fetchone()[0]
         seen = db.execute(f"SELECT count(*) FROM account_device WHERE last_seen_at >= ? AND {PHONE_APP.format('app')}",
@@ -881,16 +883,16 @@ def problem_installs(db, now: int):
     out = {}
     for key, days in CRASH_FREE_DAYS.items():
         first = now // DAY_MS - days + 1
-        row = db.execute("SELECT count(DISTINCT CASE WHEN d.kind = 'error' THEN i.install END), count(DISTINCT i.install)"
-                         " FROM diag_install i JOIN diag d ON d.id = i.diagnostic_id"
-                         f" WHERE i.day >= ? AND {PHONE_APP.format('d.app')} AND d.os NOT LIKE 'mac%' AND {not_network()}", (first,)).fetchone()
+        row = db.execute(problem_groups() + "SELECT count(DISTINCT CASE WHEN d.kind = 'error' THEN i.install END), count(DISTINCT i.install)"
+                         " FROM diag_install i JOIN problem d ON d.id = i.diagnostic_id"
+                         f" WHERE i.day >= ? AND {PHONE_APP.format('d.app')} AND d.os NOT LIKE 'mac%' AND d.own", (first,)).fetchone()
         out[key] = [row[0], row[1]]
         # Per platform: installs with an error or crash, phones seen (the same days, apps as in crash_free).
         for prefix in ("ios", "android"):
-            hit = db.execute("SELECT count(DISTINCT i.install) FROM diag_install i JOIN diag d ON d.id = i.diagnostic_id"
-                             f" WHERE i.day >= ? AND d.app LIKE ? AND d.os NOT LIKE 'mac%' AND {not_network()}", (first, prefix + "/%")).fetchone()[0]
+            hit = db.execute(problem_groups() + "SELECT count(DISTINCT i.install) FROM diag_install i JOIN problem d ON d.id = i.diagnostic_id"
+                             " WHERE i.day >= ? AND d.app LIKE ? AND d.os NOT LIKE 'mac%' AND d.own", (first, prefix + "/%")).fetchone()[0]
             seen = db.execute("SELECT count(*) FROM account_device WHERE last_seen_at >= ? AND app LIKE ?", (first * DAY_MS, prefix + "/%")).fetchone()[0]
-            crash = db.execute("SELECT count(DISTINCT i.install) FROM diag_install i JOIN diag d ON d.id = i.diagnostic_id"
+            crash = db.execute(problem_groups() + "SELECT count(DISTINCT i.install) FROM diag_install i JOIN problem d ON d.id = i.diagnostic_id"
                                " WHERE d.kind = 'crash' AND i.day >= ? AND d.app LIKE ? AND d.os NOT LIKE 'mac%'", (first, prefix + "/%")).fetchone()[0]
             out[key] += [hit, seen, crash]
     return out
@@ -919,8 +921,8 @@ def current_build_installs(db, now: int):
         hit = 0
         if apps:
             marks = ",".join("?" * len(apps))
-            hit = db.execute("SELECT count(DISTINCT i.install) FROM diag_install i JOIN diag d ON d.id = i.diagnostic_id"
-                             f" WHERE {stamp} > ? AND d.app IN ({marks}) AND d.os NOT LIKE 'mac%' AND {not_network()}",
+            hit = db.execute(problem_groups() + "SELECT count(DISTINCT i.install) FROM diag_install i JOIN problem d ON d.id = i.diagnostic_id"
+                             f" WHERE {stamp} > ? AND d.app IN ({marks}) AND d.os NOT LIKE 'mac%' AND d.own",
                              (now - DAY_MS, *apps)).fetchone()[0]
         out += [sum(current[a] for a in apps), hit]
     return out
@@ -931,10 +933,10 @@ def daily_problem_installs(db, now: int):
         return None
     today = now // DAY_MS
     return dict(db.execute(
-        "SELECT i.day, count(DISTINCT i.install) FROM diag_install i"
-        " JOIN diag d ON d.id = i.diagnostic_id"
+        problem_groups() + "SELECT i.day, count(DISTINCT i.install) FROM diag_install i"
+        " JOIN problem d ON d.id = i.diagnostic_id"
         f" WHERE i.day BETWEEN ? AND ? AND {PHONE_APP.format('d.app')}"
-        f" AND d.os NOT LIKE 'mac%' AND d.kind IN ('error', 'crash') AND {not_network()} GROUP BY i.day",
+        f" AND d.os NOT LIKE 'mac%' AND d.kind IN ('error', 'crash') AND d.own GROUP BY i.day",
         (today - CRASH_FREE_DAYS["0"] + 1, today)))
 
 
