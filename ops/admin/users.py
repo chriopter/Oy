@@ -854,7 +854,7 @@ def problem_groups() -> str:
     for every install of it."""
     each = " OR ".join(f"(coalesce(json_extract(payload, '$.domain'), '') = '{domain}'"
                        f" AND coalesce(json_extract(payload, '$.code'), '') = '{code}')" for domain, code in NETWORK_ERRORS)
-    return f"WITH problem AS MATERIALIZED (SELECT id, kind, app, os, NOT (kind = 'error' AND ({each})) AS own FROM diag) "
+    return f"WITH problem AS MATERIALIZED (SELECT id, kind, app, os, NOT ({each}) AS own FROM diag) "
 
 
 def crash_free(db, now: int):
