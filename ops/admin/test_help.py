@@ -2,6 +2,7 @@
 import importlib.util
 import io
 import os
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -49,6 +50,25 @@ class HelpTests(unittest.TestCase):
             self.assertTrue(request.full_url.endswith("/v1/admin/diagnostics"))
             self.assertEqual(request.method, "PUT")
             self.assertEqual(request.get_header("Yo-admin-token"), "test-token")
+
+    def test_problem_installs_leave_out_the_networks_own_errors(self):
+        users = load("users")
+        now = int(users.time.time() * 1000)
+        today = now // users.DAY_MS
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE diag(id TEXT, kind TEXT, app TEXT, os TEXT, payload TEXT)")
+            db.executemany("INSERT INTO diag VALUES(?,?,?,?,?)", [
+                ("crash", "crash", "ios/1", "26", "{}"), ("error", "error", "android/1", "16", '{"domain":"HTTP","code":"500"}'),
+                ("offline", "error", "ios/1", "26", '{"domain":"NSURLErrorDomain","code":"-1001"}'),
+                ("mac", "error", "ios/1", "macOS 26", '{"domain":"HTTP","code":"500"}')])
+            db.execute("CREATE TABLE account_device(last_seen_at INTEGER, app TEXT)")
+            db.executemany("INSERT INTO account_device VALUES(?,?)", [(now, "ios/1"), (now, "ios/1"), (now, "android/1")])
+            db.execute("CREATE TABLE diag_install(diagnostic_id TEXT, install BLOB, day INTEGER)")
+            db.executemany("INSERT INTO diag_install VALUES(?,?,?)", [
+                ("crash", b"a", today), ("error", b"b", today), ("error", b"c", today), ("offline", b"d", today), ("mac", b"e", today)])
+            # [with an error, with any; iOS: with any, phones seen, with a crash; Android the same]
+            self.assertEqual(users.problem_installs(db, now)["1"], [2, 3, 1, 2, 1, 2, 1, 0])
+            self.assertEqual(users.daily_problem_installs(db, now), {today: 3})
 
     def test_crash_installs_and_installs_per_group(self):
         users = load("users")
