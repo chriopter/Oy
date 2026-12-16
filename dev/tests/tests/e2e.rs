@@ -509,10 +509,10 @@ fn a_probe_ends_when_the_listener_took_its_answer() {
     responder.join().unwrap();
 }
 
-/// User-facing help routes (`/v1/help/messages`, `/v1/help/read`, `/v1/help/report`) work over ML-KEM-1024 OHTTP
-/// (as the apps send them) and directly (even after `direct_gone`); crash and error diagnostics stay outside OHTTP.
+/// Every help route (`/v1/help/messages`, `/v1/help/read`, `/v1/help/report`, `/v1/help/crash`, `/v1/help/error`)
+/// works over ML-KEM-1024 OHTTP (as the apps send them) and directly (even after `direct_gone`).
 #[test]
-fn help_messages_read_and_report_work_over_ohttp_and_direct() {
+fn help_works_over_ohttp_and_direct() {
     use oy_client::help::{self, Diagnostic};
     use oy_client::Error;
     use oyip::net::api;
@@ -567,9 +567,15 @@ fn help_messages_read_and_report_work_over_ohttp_and_direct() {
     assert!(matches!(help::report(&ohttp, &install, [9u8; 16], api::REPORT_OTHER), Err(Error::NoSuchAccount)));
     assert!(matches!(help::report(&ohttp, &install, other_app_user, api::REPORT_ABUSE), Err(Error::NoSuchAccount)));
 
-    // Crash and error diagnostics remain outside OHTTP (404 inside).
-    assert_eq!(help::send_diagnostic(&ohttp, &install, Diagnostic::Crash, b"{}").unwrap(), 404);
-    assert_eq!(help::send_diagnostic(&ohttp, &install, Diagnostic::Error, b"{}").unwrap(), 404);
+    // Crash and error reports: taken over OHTTP as directly; what is none is refused, not "no such route".
+    let error = br#"{"app":"cli/1","os":"o","model":"m","domain":"d","code":"c","place":"p"}"#;
+    for line in [&ohttp as &dyn oy_client::Transport, direct.as_ref()] {
+        // A crash from the first builds, as text: the client sends it as the same report in JSON.
+        let crash = help::send_diagnostic(line, &install, Diagnostic::Crash, "cli/1 · o · m\nE\nf".as_bytes());
+        assert_eq!(crash.unwrap(), 204);
+        assert_eq!(help::send_diagnostic(line, &install, Diagnostic::Error, error).unwrap(), 204);
+        assert_eq!(help::send_diagnostic(line, &install, Diagnostic::Error, b"{}").unwrap(), 400);
+    }
 
     // Direct help routes continue to work (even with direct_gone = true).
     help::send_message(direct.as_ref(), &install, "direct message", "1.0.3 (42)").unwrap();

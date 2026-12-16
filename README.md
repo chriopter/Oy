@@ -205,7 +205,7 @@ admin token (the node is the admin through its admin socket, `oy admin`; the tok
 <summary><b>Endpoints</b></summary>
 
 Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP ✓**: also served inside
-`/v1/ohttp`; after the cutoff (`YO_DIRECT_GONE=1`) only there. Without ✓: direct only. Bodies and answers:
+`/v1/ohttp`; after the cutoff (`YO_DIRECT_GONE=1`) only there, support's direct too. Without ✓: direct only. Bodies and answers:
 [SPEC §4.1](protocol/SPEC.md#41-transport).
 
 | Route | For | Auth | OHTTP |
@@ -258,9 +258,9 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | `GET /v1/attest/challenge` | a challenge | none or signed | ✓ |
 | `POST /v1/attest` | App Attest or Play Integrity | signed device | ✓ |
 | **Support**, if enabled (not OyIP) | | | |
-| `GET` `POST /v1/help/messages` | talk to the operator | install id | |
-| `POST /v1/help/read`, `/v1/help/report` | read mark, report a user | install id | |
-| `POST /v1/help/crash`, `/v1/help/error` | crash and error reports | install id | |
+| `GET` `POST /v1/help/messages` | talk to the operator | install id | ✓ |
+| `POST /v1/help/read`, `/v1/help/report` | read mark, report a user | install id | ✓ |
+| `POST /v1/help/crash`, `/v1/help/error` | crash and error reports | install id | ✓ |
 | **Admin** | | | |
 | `DELETE /v1/admin/users/{user}` | delete an account | the node (admin socket; the token during the change) | |
 | `/v1/admin/messages/…` | support threads | the node (admin socket; the token during the change) | |
