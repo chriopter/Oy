@@ -2085,7 +2085,15 @@ def app_builds(out) -> dict:
     bot = next((out[n].get("bot_min") for n in envs.names() if isinstance(out.get(n), dict) and out[n].get("bot_min")), None)
     bots = {k: v for e in envs.all() for k, v in (e.get("bot_apps") or {}).items()}
     builds = {a: classify(a, newest.get(a.partition("/")[0]), bot, bots) for a in seen}
-    for a, version in app_versions(out).items():
+    versions = app_versions(out)
+    # An older build of the baseline's version (a store's second upload of the same release, or F-Droid's own build
+    # of it) is that release too: current, nothing to update to.
+    for a, x in builds.items():
+        p, _, b = a.partition("/")
+        top = newest.get(p)
+        if x["state"] == "update" and top and versions.get(a) and versions.get(a) == versions.get(f"{p}/{top}"):
+            builds[a] = {**x, "state": "current", "title": f"{x['title'].split('; current ')[0]}; same version as {top}"}
+    for a, version in versions.items():
         if a in builds:
             builds[a] = {**builds[a], "version": version, "title": f"{version} · {builds[a]['title']}"}
     return builds

@@ -64,6 +64,22 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(b["android/1"]["title"], "Android dev build 1")
         self.assertEqual(b["ios/202611181859"]["state"], "current")  # alone on iOS, not judged against Android
 
+    def test_an_older_build_of_the_current_version_is_current(self):
+        # Play's 1.0.3 came as two uploads a day apart: both are the release, neither must update.
+        us = lambda *p: [{"id": i, "app": a, "device_list": []} for i, a in p]
+        out = {"live": {"users": us(("a", "android/202612100024"), ("b", "android/202612100024"), ("c", "android/202612101921"),
+                                    ("d", "android/202612101921"), ("e", "android/202612061816"), ("f", "android/202612012153"),
+                                    ("g", "android/202612012153"), ("h", "android/202612201200")),
+                        "app_versions": {"android/202612100024": "1.0.3", "android/202612101921": "1.0.3",
+                                         "android/202612061816": "1.0.3", "android/202612012153": "1.0.3-RC2"}}}
+        b = users.app_builds(out)
+        self.assertEqual([b[f"android/{n}"]["state"] for n in (202612101921, 202612100024, 202612061816, 202612012153, 202612201200)],
+                         ["current", "current", "current", "update", "fresh"])
+        self.assertIn("same version as 202612101921", b["android/202612100024"]["title"])
+        # Without a version (a build of main) an older build stays "update".
+        del out["live"]["app_versions"]["android/202612100024"]
+        self.assertEqual(users.app_builds(out)["android/202612100024"]["state"], "update")
+
     def test_without_any_build_of_two_users_the_highest_is_current(self):
         out = {"live": {"users": [{"id": "aa", "app": "ios/202611171622"}, {"id": "bb", "app": "ios/202611181859"}]}}
         b = users.app_builds(out)
