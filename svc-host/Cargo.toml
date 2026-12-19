@@ -7,7 +7,7 @@ license.workspace = true
 description = "A service on an Oy mesh (spec 4.5): the account, the script, its answers checked and done once (oy service-host, oy service-script)."
 
 [dependencies]
-ab_glyph = "=0.2.32"
+ab_glyph = "=0.2.33"
 base64 = { workspace = true }
 getrandom = { workspace = true }
 libc = "=0.2.191"

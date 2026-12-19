@@ -16,4 +16,4 @@ zkgroup = { workspace = true }
 # A device's whole state as text: the recovery key in it nowhere (issue #20, K1).
 serde_json = { workspace = true }
 # The vault's ML-DSA-87 against a second implementation (the hub's TLS library), both ways.
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"

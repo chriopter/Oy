@@ -48,14 +48,14 @@ rand = { workspace = true }
 libsignal-protocol = { workspace = true }
 zkgroup = { workspace = true }
 # RUST_LOG for Murmur's and openraft's own lines (main.rs); Murmur depends on it already.
-tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 
 ohttp = { version = "=0.8.0", default-features = false, features = ["server", "rust-hpke"] }
 bhttp = "=0.8.0"
-httpdate = "=1.0.3"
+httpdate = "=1.0.4"
 # The inner routes served in-process (Oblivious HTTP, spec 4.1).
 tower = { version = "=0.5.3", features = ["util"] }
-aws-lc-rs = "=1.19.0"
+aws-lc-rs = "=1.20.0"
 rustls-webpki = { version = "=0.103.17", features = ["aws-lc-rs"] }
 rustls-pki-types = "=1.16.0"
 x509-parser = "=0.18.1"
@@ -66,8 +66,8 @@ subtle = "=2.6.1"
 regex = "=1.13.2"
 unicode-normalization = "=0.1.26"
 
-hyper-util = { version = "=0.1.21", features = ["tokio", "client-legacy", "http1"] }
+hyper-util = { version = "=0.1.22", features = ["tokio", "client-legacy", "http1"] }
 
 [dev-dependencies]
 ohttp = { version = "=0.8.0", default-features = false, features = ["client", "server", "rust-hpke"] }
-rcgen = { version = "=0.14.11", default-features = false, features = ["aws_lc_rs", "pem"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
