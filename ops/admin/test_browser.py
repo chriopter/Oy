@@ -95,8 +95,9 @@ class BrowserTests(unittest.TestCase):
                     self.assertEqual(mh["out"], [], "the Mesh header within its card")
                     self.assertFalse(mh["cut"], "the Mesh header not cut off")
                     self.assertTrue(mh["clear"] and mh["below"], f"the globe starts under the wrapped header: {mh['sumBottom']} > {mh['zoneTop']}")
-                    self.assertEqual(mh["lines"], 2, "two lines: Yos · p90 · storage; CF → node and the regions' p90")
-                    self.assertIn("CF → node", mh["text"])
+                    self.assertEqual(mh["lines"], 3, "three lines: Yos · p90 · storage; the regions' ping p90; CF → node")
+                    self.assertIn("CF → node p90", mh["text"])
+                    self.assertIn("Ping p90", mh["text"])
                     self.assertTrue(s["nodeLine"].startswith("p90 "), s["nodeLine"])
                 caps = {c["id"]: c for c in s["cards"]}
                 self.assertEqual([caps[i]["cap"] for i in ("grp-pr", "delivery-rows", "uc-rows")], ["Problems & operations", "Performance", "Users"])

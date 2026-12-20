@@ -1000,18 +1000,23 @@ const meshGlobeCard = (root) => {
     return c;
   };
   let drawnRow = "";
-  // Two short lines, each wrapping between whole units (9 Dec: one line, cut off): Yos · p90 · storage and the range;
-  // how far requests travel from their Cloudflare data centre to the node (p50 / p90 / p99), and the p90 per region.
+  // Up to three short lines, each wrapping between whole units (9 Dec: one line, cut off; 20 Dec: the distance and the
+  // regions apart, no lone "p90" between them): Yos · p90 · storage and the range; how far requests travel from their
+  // Cloudflare data centre to the node (p90, the hover p50 / p90 / p99); the ping p90 per region.
   const unit = (...parts) => { const u = mk("span", "mg-u"); u.append(...parts); return u; };
   const renderRow = () => {
-    const t = G.total, l1 = mk("div", "mg-l1"), l2 = mk("div", "mg-l2"), main = mk("span", "mg-main");
+    const t = G.total, l1 = mk("div", "mg-l1"), l2 = mk("div", "mg-l2 mg-dots"), l3 = mk("div", "mg-l2"), main = mk("span", "mg-main");
     main.append(unit(mk("b", null, fmt(t.yos)), " Yos"), unit("p90 ", mk("b", null, t.ping == null ? "–" : fmt(t.ping)), " ms"),
       unit(mk("b", null, t.gb == null ? "–" : t.gb.toFixed(1)), " GB"));
     l1.append(main, mk("span", "span", G.view.span));
-    if (t.km) l2.append(unit("CF → node ", mk("b", null, `${fmt(t.km[1])} / ${fmt(t.km[2])} / ${fmt(t.km[3])}`), " km"));
     const regions = MESH_REGIONS.filter(([r]) => t.regions?.[r]);
-    if (regions.length) l2.append(unit("p90"), ...regions.map(([r, label]) => { const c = mk("span", "mg-chip"); c.append(`${label} `, mk("b", null, fmt(t.regions[r][2])), " ms"); return c; }));
-    sumEl.replaceChildren(l1, ...(l2.childElementCount ? [l2] : []));
+    if (regions.length) l2.append(mk("span", "mg-lab", "Ping p90"), ...regions.map(([r, label]) => unit(`${label} `, mk("b", null, fmt(t.regions[r][2])))), mk("span", "mg-lab", "ms"));
+    if (t.km) {
+      const d = unit("CF → node p90 ", mk("b", null, fmt(t.km[2])), " km");
+      d.title = `Cloudflare entry to node, p50 / p90 / p99: ${fmt(t.km[1])} / ${fmt(t.km[2])} / ${fmt(t.km[3])} km`;
+      l3.append(d);
+    }
+    sumEl.replaceChildren(l1, ...[l2, l3].filter((l) => l.childElementCount));
     layout();
     const key = JSON.stringify([G.nodes.map((n) => [n.id, n.state, n.role, n.yos, n.pingP90, n.gb && n.gb.toFixed(1), n.city]), t.yos]);
     if (key === drawnRow) return;
