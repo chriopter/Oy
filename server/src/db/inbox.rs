@@ -81,8 +81,8 @@ struct Arrival {
     number: u64,
     /// When this node last wrote that the device fetches here.
     noted: Instant,
-    /// Its fetch node at its last fetch here: this one once the mesh has the note; another one than then says that it
-    /// was away.
+    /// Its fetch node as last known here: at its last fetch, or this one once the note went through (`written`).
+    /// Another one than that says that it was away.
     node: String,
     /// The others were asked since it came, and all answered.
     caught_up: bool,
@@ -120,6 +120,13 @@ impl Arrivals {
         (Fetching { here, moved, arrival: arrival.map_or(0, |a| a.number) }, write)
     }
 
+    /// The note of `noted` is in this node's copy: the device's fetch node is `me`, though it did not fetch since.
+    pub(crate) fn written(&mut self, device: &DeviceId, me: &str, noted: Instant) {
+        if let Some(arrival) = self.devices.get_mut(device).filter(|a| a.noted == noted) {
+            me.clone_into(&mut arrival.node);
+        }
+    }
+
     fn make_room(&mut self, now: Instant) {
         if self.devices.len() < ARRIVALS {
             return;
@@ -139,10 +146,10 @@ impl Arrivals {
         self.devices.get(device).map_or(0, |a| a.number)
     }
 
-    /// Every other node answered an ask that began after this coming: what came before it is in hand, and what comes
-    /// now comes here.
-    pub(crate) fn caught_up(&mut self, device: &DeviceId, number: u64) {
-        if let Some(arrival) = self.devices.get_mut(device).filter(|a| a.number == number) {
+    /// Every other node answered an ask of the fetch `came`: what came before it is in hand, and what comes now comes
+    /// here. Not if its Yos still went elsewhere then: one may have come there since.
+    pub(crate) fn caught_up(&mut self, device: &DeviceId, came: Fetching) {
+        if let Some(arrival) = self.devices.get_mut(device).filter(|a| came.here && a.number == came.arrival) {
             arrival.caught_up = true;
         }
     }
@@ -204,13 +211,18 @@ impl Store {
             now,
         );
         if write {
-            let (node, here) = (self.handle.clone(), self.node_id().to_owned());
+            let (node, here, arrivals) = (self.handle.clone(), self.node_id().to_owned(), self.arrivals.clone());
             self.spawn(async move {
                 let sql =
                     "UPDATE account_device SET inbox_node=?2 WHERE id=?1 AND coalesce(inbox_node, home_node) IS NOT ?2";
-                let args = [murmur::Value::Blob(device.to_vec()), murmur::Value::Text(here)];
+                let args = [murmur::Value::Blob(device.to_vec()), murmur::Value::Text(here.clone())];
                 if let Err(error) = node.execute_synced(sql, &args).await {
                     eprintln!("oy: noting where a device fetches: {error}");
+                    return;
+                }
+                // Committed, and with a read point after it in this node's copy too: another node there now is newer.
+                if node.read_barrier().await.is_ok() {
+                    arrivals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).written(&device, &here, now);
                 }
             });
         }

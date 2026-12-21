@@ -688,7 +688,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                     (items, whole) = with_elsewhere(items, known).await?;
                     // Caught up only with all of it: every member answered, and not a full page (more to come).
                     if whole {
-                        hub.db.caught_up(&id, came.arrival);
+                        hub.db.caught_up(&id, came);
                     }
                 } else {
                     let mut known = handed;
@@ -1038,6 +1038,33 @@ mod others_tests {
             if !cut_off {
                 assert_eq!(node.answer(first, &[]).0, [2], "the same coming");
             }
+        }
+    }
+
+    /// One fetch here, the note written after it, then away and back before the next: it was away. Not while the note is
+    /// on its way.
+    #[test]
+    fn away_and_back_after_one_fetch_is_a_new_coming() {
+        let mut arrivals = db::Arrivals::default();
+        let noted = Instant::now();
+        let fetch = |arrivals: &mut db::Arrivals, node| arrivals.fetched(PHONE, node, HERE, noted).0.arrival;
+        let first = fetch(&mut arrivals, "hub-0");
+        assert_eq!(fetch(&mut arrivals, "hub-0"), first, "on its way");
+        arrivals.written(&PHONE, HERE, noted);
+        let back = fetch(&mut arrivals, "hub-0");
+        assert_ne!(back, first);
+        assert_eq!(fetch(&mut arrivals, "hub-0"), back, "once");
+    }
+
+    /// Caught up only by an ask made when its Yos came here already: until then one may still go elsewhere.
+    #[test]
+    fn a_phone_is_not_caught_up_before_its_yos_come_here() {
+        let mut arrivals = db::Arrivals::default();
+        for (node, moved_after) in [("hub-0", true), (HERE, false)] {
+            let came = arrivals.fetched(PHONE, node, HERE, Instant::now()).0;
+            assert!(came.moved);
+            arrivals.caught_up(&PHONE, came);
+            assert_eq!(arrivals.fetched(PHONE, HERE, HERE, Instant::now()).0.moved, moved_after);
         }
     }
 

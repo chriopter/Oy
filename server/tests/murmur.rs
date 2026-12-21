@@ -3363,40 +3363,52 @@ async fn a_yo_held_elsewhere_comes_though_the_leader_does_not_take_the_note() {
     assert_eq!(got, [0x9a, 0x9b], "after {took:?}");
 }
 
-/// Away from hub-1 and back at once, while an ask of hub-1's from before is still under way (hub-2 slow): what the
-/// phone acknowledged at hub-0 comes back at hub-1 with none of its fetches, the first of them cut off, two at once.
+/// One long poll at hub-1, then away: fetched and acknowledged at hub-0, and back at hub-1 within seconds, its fetch
+/// node moved there and back. What hub-1 still has of the others' answer, kept or (hub-2 slow) still on its way, comes
+/// with none of its fetches: the first one cut off or not, then two at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn away_and_back_with_a_slow_ask_brings_back_nothing_acknowledged() {
+async fn away_and_back_brings_back_nothing_acknowledged() {
     let cluster = MurmCluster::start(false).await;
     let (before, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
-    let phone = Phone::register_with_prekeys(before, "roundtrip", [95; 16], 1).await;
-    for i in 1..3 {
-        known_at(&cluster, i, &phone).await;
-    }
-    Phone::deliver_to(far, &phone, 0x9c).await;
-    Phone::deliver_to(here, &phone, 0x9d).await;
-    let device = hex(&phone.device);
-    let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();
-    wait_for("both at hub-0", Duration::from_secs(10), || copies(0) == 2).await;
-    cluster.signal(2, "-STOP");
-    assert_eq!(markers(&phone.inbox(here, 10).await), [0x9d], "and the ask is under way");
-    let ids: Vec<u64> = cluster
-        .db(0, "stray")
-        .prepare("SELECT id FROM message WHERE device=?")
-        .unwrap()
-        .query_map([&device], |r| Ok(r.get::<_, String>(0)?.parse().unwrap()))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let (acked, ()) = tokio::join!(ack_status(&phone, before, ids), async {
-        tokio::time::sleep(Duration::from_millis(700)).await;
-        cluster.signal(2, "-CONT");
-    });
-    assert_eq!(acked, 204);
-    let _ = tokio::time::timeout(Duration::from_millis(3), phone.inbox(here, 5)).await;
-    for wait in [1, 0] {
-        let (a, b) = tokio::join!(phone.inbox(here, wait), phone.inbox(here, wait));
-        assert!(a.items.is_empty() && b.items.is_empty(), "acknowledged at hub-0: not again");
+    for (n, (slow, cut_off)) in [(false, false), (true, false), (false, true), (true, true)].into_iter().enumerate() {
+        let what = format!("slow {slow}, cut off {cut_off}");
+        let id = u8::try_from(n).unwrap();
+        let phone = Phone::register_with_prekeys(before, &format!("roundtrip{n}"), [0xa0 + id; 16], 1).await;
+        for i in 1..3 {
+            known_at(&cluster, i, &phone).await;
+        }
+        let device = hex(&phone.device);
+        let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();
+        Phone::deliver_to(far, &phone, 0x9c).await;
+        Phone::deliver_to(here, &phone, 0x9d).await;
+        wait_for("both at hub-0", Duration::from_secs(10), || copies(0) == 2).await;
+        if slow {
+            cluster.signal(2, "-STOP");
+        }
+        assert_eq!(markers(&phone.inbox(here, 10).await), [0x9d], "{what}: the only fetch at hub-1");
+        wait_for("it fetches at hub-1", Duration::from_secs(3), || fetches_at(&cluster, 1, &phone) == "hub-1").await;
+        let got = phone.inbox(before, 10).await;
+        assert_eq!(markers(&got).len(), 2, "{what}: both at hub-0");
+        let ids = got.items.iter().map(|i| i.id).collect();
+        let resumed = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            cluster.signal(2, "-CONT");
+        };
+        let back = async {
+            wait_for("it fetches at hub-0", Duration::from_secs(3), || fetches_at(&cluster, 1, &phone) == "hub-0")
+                .await;
+            assert_eq!(ack_status(&phone, before, ids).await, 204, "{what}");
+            let first =
+                tokio::time::timeout(Duration::from_millis(if cut_off { 3 } else { 9000 }), phone.inbox(here, 1));
+            if let Ok(first) = first.await {
+                assert!(first.items.is_empty(), "{what}: acknowledged at hub-0, back with the first fetch");
+            }
+            for wait in [1, 0] {
+                let (a, b) = tokio::join!(phone.inbox(here, wait), phone.inbox(here, wait));
+                assert!(a.items.is_empty() && b.items.is_empty(), "{what}: acknowledged at hub-0, back later");
+            }
+        };
+        tokio::join!(resumed, back);
     }
 }
 

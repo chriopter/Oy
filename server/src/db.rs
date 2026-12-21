@@ -3330,9 +3330,9 @@ impl Db {
     }
 
     /// The others answered in full since the device came here (`Arrivals::caught_up`).
-    pub(crate) fn caught_up(&self, device: &DeviceId, arrival: u64) {
+    pub(crate) fn caught_up(&self, device: &DeviceId, came: Fetching) {
         if let Some(murm) = &self.murm {
-            murm.arrivals.lock().unwrap_or_else(PoisonError::into_inner).caught_up(device, arrival);
+            murm.arrivals.lock().unwrap_or_else(PoisonError::into_inner).caught_up(device, came);
         }
     }
 
