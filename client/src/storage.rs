@@ -73,13 +73,8 @@ pub(crate) struct Cache {
     theirs_since: bool,
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
-    /// Groups a record taken in says otherwise of than this device (left, or not): to be asked of the hub
-    /// (`groups_to_check`), and when each was last.
-    groups_due: BTreeSet<String>,
-    groups_asked: BTreeMap<String, u64>,
-    /// Groups the record has as left and the hub said once it is in (`doubt_left`); and the one being asked for the
-    /// first time now, whose answer does not go into the storage.
-    groups_doubted: BTreeSet<String>,
+    /// The group being asked for the first time since another device left it (`doubt_left`): "in it" does not go into
+    /// the storage.
     group_unsure: Option<String>,
 }
 
@@ -728,28 +723,22 @@ impl<C: AppContent> Client<C> {
         ids.filter(|id| self.stored_group_key(id).is_some()).cloned().collect()
     }
 
-    /// The groups another device says otherwise of than this one (left, or not), to be asked of the hub now
-    /// (`refresh_groups`), so it decides, the same for every device. Each at most once a minute, whatever comes of it.
-    pub(crate) fn groups_to_check(&mut self) -> Vec<String> {
+    /// The groups another device says otherwise of than this one (`GroupCheck`), to be asked of the hub now
+    /// (`recheck_groups`), so it decides, the same for every device. Each at most once a minute, whatever comes of it
+    /// and however short a process lives: noted before the hub is asked, and due until it answered.
+    pub(crate) fn groups_to_check(&mut self) -> Result<Vec<String>> {
         let now = (self.clock)();
         let mut check = Vec::new();
-        for id in std::mem::take(&mut self.storage_cache.groups_due) {
-            if self.storage_cache.groups_asked.get(&id).is_some_and(|at| !crate::passed(now, *at, 60_000)) {
-                self.storage_cache.groups_due.insert(id);
-                continue;
-            }
-            // Also where this device's own word is the later one and stays: it may be the one that is wrong.
-            if self.state.groups.get(&id).is_some_and(|g| g.revision > 0) {
-                self.storage_cache.groups_asked.insert(id.clone(), now);
-                check.push(id);
+        for (id, group) in self.state.groups.iter_mut().filter(|(_, g)| g.check.due) {
+            if crate::passed(now, group.check.asked_at, 60_000) {
+                group.check.asked_at = now;
+                check.push(id.clone());
             }
         }
-        check
-    }
-
-    /// A group `groups_to_check` handed out and the hub did not answer for: again, a minute after.
-    pub(crate) fn check_group_again(&mut self, id: String) {
-        self.storage_cache.groups_due.insert(id);
+        if !check.is_empty() {
+            self.persist()?;
+        }
+        Ok(check)
     }
 
     /// Before the hub is asked of a group (`recheck_groups`): whether another device's word is that it was left just
@@ -759,15 +748,22 @@ impl<C: AppContent> Client<C> {
         let now = crate::wall_ms();
         let left = (self.state.storage.groups.get(id))
             .is_some_and(|g| g.removed.value && g.removed.at.abs_diff(now) < LEFT_JUST_NOW_MS);
-        let first = left && !self.storage_cache.groups_doubted.remove(id);
+        let before = self.state.groups.get_mut(id).is_some_and(|g| std::mem::take(&mut g.check.doubted));
+        let first = left && !before;
         self.storage_cache.group_unsure = first.then(|| id.to_owned());
         first
     }
 
-    /// After it: whether to ask once more (`doubted` as `doubt_left` said, `in_it` the hub's answer).
-    pub(crate) fn doubt_over(&mut self, id: &str, doubted: bool, in_it: bool) -> bool {
+    /// After it, if the hub `answered`: asked once more if it is in it against that word (`doubted`), else settled.
+    pub(crate) fn doubt_over(&mut self, id: &str, doubted: bool, answered: bool) {
         self.storage_cache.group_unsure = None;
-        doubted && in_it && self.storage_cache.groups_doubted.insert(id.to_owned())
+        if !answered {
+            return;
+        }
+        if let Some(group) = self.state.groups.get_mut(id) {
+            group.check.doubted = doubted && !group.left;
+            group.check.due = group.check.doubted;
+        }
     }
 
     fn storage_changed(&mut self) -> Result<()> {
@@ -917,8 +913,9 @@ impl<C: AppContent> Client<C> {
         }
         self.storage_cache.held = Some((record_digest(&theirs), self.sealing_storage_key()));
         for (id, entry) in &theirs.groups {
-            if self.state.groups.get(id).is_some_and(|g| g.revision > 0 && g.left != entry.removed.value) {
-                self.storage_cache.groups_due.insert(id.clone());
+            // Also where this device's own word is the later one and stays: it may be the one that is wrong.
+            if let Some(group) = self.state.groups.get_mut(id) {
+                group.check.due |= group.revision > 0 && group.left != entry.removed.value;
             }
         }
         let before = self.state.storage.extra.clone();
@@ -1654,8 +1651,23 @@ fn within_limit(next: &mut Storage, mut seal: impl FnMut(&Storage) -> Result<Vec
     }
 }
 impl<C: AppContent> Client<C> {
-    /// `sync_storage` where it is a side matter: "not now" waits for the next call, a refusal is noted.
+    /// `sync_storage` where it is a side matter: "not now" waits for the next call, a refusal is noted. A group the
+    /// storage says otherwise of than this device is asked of the hub at once, and its answer goes up with it.
     pub(crate) fn sync_storage_quietly(&mut self) -> Result<()> {
+        self.sync_storage_once()?;
+        let dirty = self.state.storage_dirty;
+        match self.recheck_groups() {
+            Err(Error::Replaced) => return Err(Error::Replaced),
+            Err(error) => self.note(format!("groups later: {error}")),
+            Ok(()) => {}
+        }
+        match self.state.storage_dirty && !dirty {
+            true => self.sync_storage_once(),
+            false => Ok(()),
+        }
+    }
+
+    fn sync_storage_once(&mut self) -> Result<()> {
         match self.sync_storage() {
             Err(Error::Replaced) => Err(Error::Replaced),
             Err(error) if crate::retryable(&error) => Ok(()),

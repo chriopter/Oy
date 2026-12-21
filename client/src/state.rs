@@ -958,6 +958,28 @@ pub struct Group {
     /// key from the device that joined it, when this one took its key from there too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restored: bool,
+    /// Whether the hub is to be asked if this account is in it (`Client::recheck_groups`).
+    #[serde(default, skip_serializing_if = "GroupCheck::is_none")]
+    pub check: GroupCheck,
+}
+
+/// A group another device of the account says otherwise of than this one (left, or not): the hub decides. Saved, so a
+/// process that ends in between (a notification's, a worker's) leaves the question to the next.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroupCheck {
+    /// Still to be asked, or not answered yet.
+    pub due: bool,
+    /// When it was last asked (ms): once a minute at most, whatever came of it.
+    pub asked_at: u64,
+    /// The hub said "in it" once against a leave another device just made (`Client::doubt_left`).
+    pub doubted: bool,
+}
+
+impl GroupCheck {
+    fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// When to attest the device next (spec 4.2).

@@ -3193,7 +3193,9 @@ fn a_group_is_left_only_when_the_hub_says_so() {
         let mut named = saved.clone();
         named.state.groups.get_mut(&id).unwrap().named += 1;
         for change in if once { vec![true] } else { vec![false, true] } {
-            let mut a = ready(Client::restore(transport.clone(), &named).unwrap(), &zk);
+            // The change itself is asked, not a fetch before it.
+            let state = if change { &saved } else { &named };
+            let mut a = ready(Client::restore(transport.clone(), state).unwrap(), &zk);
             if once {
                 // Today's credential in hand already.
                 a.rename_group(&id, "warm").unwrap();
@@ -3307,8 +3309,7 @@ fn in_it(c: &Client, id: &str) -> bool {
     !left
 }
 
-/// Two rounds as the app makes them (the storage is read at the end of one, the hub asked in the next); whether the
-/// app is told the group changed.
+/// Two rounds as the app makes them; whether the app is told the group changed.
 fn told(c: &mut Client, id: &str) -> bool {
     let mut events = Vec::new();
     for _ in 0..2 {
@@ -3446,6 +3447,115 @@ fn a_node_a_moment_behind_does_not_undo_a_leave() {
         assert!(told(&mut b, &id));
         assert!(!in_it(&b, &id), "left, a minute on");
     }
+}
+
+/// A device whose every process ends after one call (a notification service, a worker, a one-shot tool), its state read
+/// again from the store by the next: a group left on another device is left with the first that reads the storage; the
+/// hub not answering then, or a node a moment behind, with one a minute later, and not asked at each in between.
+#[test]
+fn a_group_left_clears_though_every_process_ends_after_one_call() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let pal = register(ohttp(&url, "duo"), "ENDSPAL", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let kept = Arc::new(std::sync::Mutex::new(None));
+    let second: Arc<dyn Transport> =
+        Arc::new(GroupAnswers(Arc::new(Keeps(ohttp(&url, "duo"), kept.clone())), answers.clone()));
+    for (n, sync) in [true, false].into_iter().enumerate() {
+        for (first, name) in ["ENDSNOW", "ENDSOFF", "ENDSBEHIND"].into_iter().enumerate() {
+            let what = format!("{name}, sync {sync}");
+            *answers.lock().unwrap() = Answers::default();
+            let mut a = register(ohttp(&url, "duo"), &format!("{name}{n}"), None, &zk);
+            a.maintenance().unwrap();
+            let (id, _) = a.create_group("Both", &[pal.user_id().to_owned()]).unwrap();
+            a.write_storage().unwrap();
+            let store = Arc::new(Memory::<Demo>::default());
+            let secret = Some(a.account_secret());
+            let b = Client::register_username_saved(
+                second.clone(),
+                store.clone(),
+                [9; 32],
+                &format!("{name}{n}"),
+                secret,
+                None,
+                None,
+                Push::none(),
+                None,
+            );
+            let mut b = ready(b.unwrap(), &zk);
+            b.sync(0).unwrap();
+            b.fetch_stored_group(&id).unwrap();
+            a.leave_group(&id).unwrap();
+            a.write_storage().unwrap();
+            let groups = match first {
+                0 => None,
+                1 => Some(Err("offline".to_owned())),
+                _ => Some(Ok(kept.lock().unwrap().clone().expect("b fetched it"))),
+            };
+            *answers.lock().unwrap() = Answers { groups, ..Default::default() };
+            let wall =
+                || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+            let call = |c: &mut Client, seconds: u64| {
+                c.set_clock(Arc::new(move || wall() + seconds * 1000));
+                let _ = if sync { c.sync(0) } else { c.maintenance() };
+            };
+            // The first with the store: what is saved when it ends, not what it held.
+            call(&mut b, 4000);
+            drop(b);
+            let mut saved = store.last().unwrap();
+            let left = |saved: &oy_client::Saved<Demo>| saved.state.groups[&id].left;
+            // "No member" is asked twice: the second time with a credential made for it.
+            let once = if first == 0 { 2 } else { 1 };
+            assert_eq!(answers.lock().unwrap().asked, once, "{what}: asked in the call that read the storage");
+            assert_eq!(left(&saved), first == 0, "{what}: after the first");
+            assert!(saved.state.storage.groups[&id].removed.value, "{what}: the leave stands");
+            for (seconds, asked, out) in [(4010, 1, false), (4020, 1, false), (4070, 2, true), (4080, 2, true)] {
+                if seconds == 4070 {
+                    answers.lock().unwrap().groups = None;
+                }
+                let mut c = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
+                call(&mut c, seconds);
+                saved = c.saved();
+                let asked = if first == 0 { once } else { asked };
+                assert_eq!(answers.lock().unwrap().asked, asked, "{what}: asked by {seconds}");
+                assert_eq!(left(&saved), out || first == 0, "{what}: by {seconds}");
+            }
+            assert!(saved.state.storage.groups[&id].removed.value, "{what}: left in the storage");
+        }
+    }
+}
+
+/// A group whose fetch the hub refused waits a pause; one that was fetched since otherwise (a change here) does not: a
+/// newer revision named then is fetched with the same sync.
+#[test]
+fn a_group_fetched_again_waits_no_pause_of_before() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let transport: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    let mut a = register(transport.clone(), "PAUSED", None, &zk);
+    let mut pal = register(ohttp(&url, "duo"), "PAUSEDPAL", None, &zk);
+    a.maintenance().unwrap();
+    let (id, _) = a.create_group("One", &[pal.user_id().to_owned()]).unwrap();
+    pal.sync(0).unwrap();
+    pal.acknowledge_only(|_| true);
+    pal.accept_group(&id).unwrap();
+    a.sync(0).unwrap();
+    let mut saved = a.saved();
+    saved.state.groups.get_mut(&id).unwrap().named += 1;
+    let mut a = ready(Client::restore(transport, &saved).unwrap(), &zk);
+    answers.lock().unwrap().groups = Some(Ok(Response { status: 400, body: Vec::new() }));
+    a.sync(0).unwrap();
+    let asked = answers.lock().unwrap().asked;
+    a.sync(0).unwrap();
+    assert_eq!(answers.lock().unwrap().asked, asked, "it waits");
+    answers.lock().unwrap().groups = None;
+    a.rename_group(&id, "Two").unwrap();
+    pal.sync(0).unwrap();
+    pal.acknowledge_only(|_| true);
+    pal.rename_group(&id, "Three").unwrap();
+    a.sync(1).unwrap();
+    assert_eq!(a.saved().state.groups[&id].name, "Three", "fetched at once");
 }
 
 /// Keeps the hub's last `200` to a group request.

@@ -3,7 +3,7 @@
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
 
-use crate::state::{hex, unhex, Group};
+use crate::state::{hex, unhex, Group, GroupCheck};
 use crate::AppContent;
 use crate::{expect, refused, retryable, shown, user_bytes, Client, Error, Event, Message, Result};
 use libsignal_protocol::{Aci, Pni};
@@ -548,11 +548,14 @@ impl<C: AppContent> Client<C> {
             endorsed_until: if left { 0 } else { endorsed_until },
             endorsements: if left { Default::default() } else { endorsements },
             restored: false,
+            // Out of it, or in it again: no doubt of before is of this.
+            check: GroupCheck { doubted: old.check.doubted && !left && !old.left, ..old.check },
         };
         if group.endorsed_until > self.now_s() + 60 {
             self.endorse_none.remove(id);
         }
         self.state.groups.insert(id.to_owned(), group);
+        self.group_pause.remove(id);
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
         self.store_group(id);
         // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 3.3). Not for
@@ -685,6 +688,7 @@ impl<C: AppContent> Client<C> {
     /// This account is not in the group (any more).
     fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
+        self.group_pause.remove(id);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
@@ -694,6 +698,7 @@ impl<C: AppContent> Client<C> {
             group.endorsed_until = 0;
             group.endorsements.clear();
             group.unreadable.clear();
+            group.check = GroupCheck { asked_at: group.check.asked_at, ..Default::default() };
             if !std::mem::replace(&mut group.left, true) {
                 self.push_event(Event::GroupChanged { group: id.to_owned() });
             }
@@ -754,7 +759,7 @@ impl<C: AppContent> Client<C> {
             .collect();
         for id in due {
             match self.fetch_group(&id) {
-                Ok(()) => drop(self.group_pause.remove(&id)),
+                Ok(()) => {}
                 Err(error) if not_now(&error) => return Err(error),
                 Err(error) => {
                     self.note(format!("group: {error}"));
@@ -769,28 +774,26 @@ impl<C: AppContent> Client<C> {
         self.key_groups()
     }
 
-    /// The groups another device says otherwise of than this one, asked of the hub (`groups_to_check`). One that fails,
-    /// whatever of, and those after it are asked again a minute after each was last. Another device's "left" against
-    /// a hub that still has this account in it may be that hub's copy a moment behind (another node of the mesh took
-    /// the leave): that word stays in the storage until the hub says so again a minute later (`doubt_left`).
-    fn recheck_groups(&mut self) -> Result<()> {
-        let mut due = self.groups_to_check().into_iter();
-        while let Some(id) = due.next() {
-            let doubted = self.doubt_left(&id);
-            let result = self.fetch_group(&id);
-            let still_in = self.state.groups.get(&id).is_some_and(|g| !g.left);
-            if self.doubt_over(&id, doubted, result.is_ok() && still_in) {
-                self.check_group_again(id);
-                continue;
+    /// The groups another device says otherwise of than this one, asked of the hub (`groups_to_check`): with each read
+    /// of the storage, and again a minute later while the hub does not answer. Another device's "left" against a hub
+    /// that still has this account in it may be that hub's copy a moment behind (another node of the mesh took the
+    /// leave): that word stays in the storage until the hub says so again a minute later (`doubt_left`).
+    pub(crate) fn recheck_groups(&mut self) -> Result<()> {
+        // As `refresh_groups`: nothing can be fetched yet.
+        if self.zk.is_none() {
+            return Ok(());
+        }
+        let due = self.groups_to_check()?;
+        for id in &due {
+            let doubted = self.doubt_left(id);
+            let result = self.fetch_group(id);
+            self.doubt_over(id, doubted, result.is_ok());
+            match result {
+                Ok(()) => self.persist()?,
+                // The hub's failure on one group (`5xx`) says nothing of the next.
+                Err(error) if not_now(&error) && !matches!(error, Error::Refused(500..)) => return Err(error),
+                Err(error) => self.note(format!("group: {error}")),
             }
-            let Err(error) = result else { continue };
-            self.check_group_again(id);
-            // The hub's failure on one group (`5xx`) says nothing of the next.
-            if not_now(&error) && !matches!(error, Error::Refused(500..)) {
-                due.for_each(|id| self.check_group_again(id));
-                return Err(error);
-            }
-            self.note(format!("group: {error}"));
         }
         Ok(())
     }
@@ -1001,7 +1004,12 @@ impl<C: AppContent> Client<C> {
             let response = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)?;
             match response.status {
                 status::OK => {
-                    self.take_answer(id, decode(&response.body).map_err(|_| bad_answer())?)?;
+                    let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
+                    // As a fetch's: to a member only, but for the one that just left.
+                    if !leaving && !self.lists_me(&secret, &answer)? {
+                        return Err(bad_answer());
+                    }
+                    self.take_answer(id, answer)?;
                     let mut told: Vec<String> = group.members.iter().chain(&after).cloned().collect();
                     told.sort();
                     told.dedup();

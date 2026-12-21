@@ -971,3 +971,25 @@ fn stateless_account_skips_receipts_and_transcripts_while_normal_keeps_both() {
     c.received(&peer, &[19; 32], b"after-heal", yo).unwrap();
     assert!(c.state.contacts[&peer].receipt_due, "subsequent message keeps healing receipt");
 }
+
+/// A leave the hub contradicted once (a node a moment behind) is a doubt of that leave only: asked again it is over,
+/// whatever the answer, and so once the group is left or joined anew. The next leave has its own.
+#[test]
+fn a_doubt_of_one_leave_is_not_the_next_ones() {
+    let mut c = phone(8, 1);
+    let id = groups::group_id_of(&[9; 32]);
+    let group = state::Group { key: hex(&[9; 32]), revision: 1, accepted: true, ..Default::default() };
+    c.state.groups.insert(id.clone(), group);
+    c.state.storage.groups.entry(id.clone()).or_default().removed.set(true, wall_ms());
+    assert!(c.doubt_left(&id), "just left there: the first answer is not the last word");
+    c.doubt_over(&id, true, true);
+    assert!(c.state.groups[&id].check.due, "asked again");
+    // A minute on.
+    c.state.storage.groups.get_mut(&id).unwrap().removed.at -= 60_000;
+    assert!(!c.doubt_left(&id));
+    c.doubt_over(&id, false, true);
+    assert_eq!(c.state.groups[&id].check, state::GroupCheck::default(), "settled");
+    // In it again, and left there again.
+    c.state.storage.groups.get_mut(&id).unwrap().removed.at = wall_ms();
+    assert!(c.doubt_left(&id), "this leave's first answer");
+}
