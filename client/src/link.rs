@@ -118,6 +118,15 @@ pub fn wait(transport: &dyn Transport, request: &Request, wait_s: u64) -> Result
         status::OK if request.pq => open_pq(request, &response.body).map(Some),
         status::OK => open(request, &response.body).map(Some),
         status::NO_CONTENT => Ok(None),
+        // Too many requests from this address says nothing about the link: none yet, once that time is over.
+        status::RATE_LIMITED => {
+            let wait_ms = match crate::refused(&response) {
+                Error::Limited(ms) => ms,
+                _ => crate::LIMIT_WAIT_MS,
+            };
+            std::thread::sleep(std::time::Duration::from_millis(wait_ms.min(wait_s * 1000)));
+            Ok(None)
+        }
         other => Err(Error::Refused(other)),
     }
 }
@@ -266,6 +275,28 @@ mod tests {
     use crate::demo::Demo;
     #[allow(unused_imports)]
     use oyip::seal::control::Control;
+
+    /// Many phones on one Wi-Fi: a limit by address while the new device waits is no end of its link.
+    #[test]
+    fn a_limit_while_waiting_does_not_end_the_link() {
+        struct Limited(&'static [u8]);
+        impl Transport for Limited {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<crate::Response, String> {
+                Ok(crate::Response { status: status::RATE_LIMITED, body: self.0.to_vec() })
+            }
+        }
+        let request = Request { id: "ab".repeat(16), secret: [1; 32], text: String::new(), pq: false };
+        let began = std::time::Instant::now();
+        assert_eq!(wait(&Limited(b"ip 300"), &request, 1).map(|l| l.is_none()), Ok(true));
+        assert!(began.elapsed() >= std::time::Duration::from_secs(1), "not asked again at once");
+        assert_eq!(wait(&Limited(b""), &request, 0).map(|l| l.is_none()), Ok(true));
+    }
 
     #[test]
     fn a_bundle_opens_only_with_its_key_and_link_id() {
