@@ -26,7 +26,7 @@ oy-svc-host = { path = "../svc-host" }
 libcrux-ml-kem = { version = "=0.0.13", default-features = false, features = ["mlkem1024", "simd256"] }
 curve25519-dalek = { workspace = true }
 sha2 = { workspace = true }
-libc = "=0.2.191"
+libc = "=0.2.192"
 # The service seed's keys (service_keys.rs): HKDF-SHA256, the seed wiped after use.
 hkdf = "=0.13.0"
 zeroize = { workspace = true }
