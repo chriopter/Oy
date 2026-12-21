@@ -1,14 +1,19 @@
 use super::*;
 
+/// What sending means once the message is queued and saved: no answer, a `429` or any other "not now" is no failure,
+/// it waits. Nor is a failed save after it: the saved outbox still has it, and a second copy is known by its plaintext.
+pub(crate) fn queued(result: Result<()>) -> Result<()> {
+    match result {
+        Err(error) if retry_later(&error) => Ok(()),
+        other => other,
+    }
+}
+
 impl<C: AppContent> Client<C> {
     /// Sends the outbox now, the message just queued and saved. What cannot go now waits: the send succeeded (3.2), so
     /// the app never sends it a second time.
     pub(crate) fn deliver_now(&mut self) -> Result<()> {
-        match self.deliver() {
-            // A failed save after it: the saved outbox still has it, and a second copy is known by its plaintext.
-            Err(error) if !retryable(&error) && !matches!(error, Error::Save(_)) => Err(error),
-            _ => Ok(()),
-        }
+        queued(self.deliver())
     }
 
     /// Makes the envelopes of what waits for `user` where its session is there (local work; the rest at send).

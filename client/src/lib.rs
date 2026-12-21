@@ -2609,14 +2609,11 @@ impl<C: AppContent> Client<C> {
             Ok(false) => Ok(()),
             Err(error) => Err(error),
         };
-        // As `send`: offline, it waits; a failed save after queuing is no reason to call it unsent.
-        let result = match result {
-            Ok(()) | Err(Error::Network(_) | Error::Save(_)) => match deliveries.to.as_deref() {
-                Some(to) => self.refused_send(to).and_then(|()| self.check_sendable(Some(to))),
-                None => Ok(()),
-            },
-            Err(error) => Err(error),
-        };
+        // As `send`: what was queued waits, it is not told as unsent (the app would send it a second time).
+        let result = outbox::queued(result).and_then(|()| match deliveries.to.as_deref() {
+            Some(to) => self.refused_send(to).and_then(|()| self.check_sendable(Some(to))),
+            None => Ok(()),
+        });
         Sent::Done(self.finish_sent(result))
     }
 
@@ -3926,6 +3923,35 @@ mod handle_tests {
         assert!(client.request_held(&hex(&[4; 16])) && !client.request_held(&hex(&[2; 16])));
         client.pass_time_for_tests(3_600_001);
         assert!(!client.request_held(&id), "it goes at the hub's time");
+    }
+
+    /// A Yo queued, then a `429` to what its delivery's answer asks for (the inbox read after a `403`): it waits, and
+    /// its send is never told as failed, or the app sends it a second time.
+    #[test]
+    fn a_limit_after_the_yo_was_queued_is_no_failed_send() {
+        struct Limited;
+        impl Transport for Limited {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                Ok(Response { status: status::RATE_LIMITED, body: b"ip 30".to_vec() })
+            }
+        }
+        let mut client =
+            Client::<C>::registering(Arc::new(Limited), "TWICE", None, None, None, Push::none(), None).unwrap();
+        let user = hex(&[2; 16]);
+        client.state.contacts.insert(user.clone(), Contact { profile_key: Some([1; 32]), ..Contact::default() });
+        client.enqueue(&user, yo());
+        let mut deliveries = one_delivery(&client, &user, Some([1; 32]));
+        deliveries.to = Some(user.clone());
+        let refused = Some(Ok(Response { status: status::FORBIDDEN, body: vec![] }));
+        let sent = client.send_end(&deliveries, vec![refused]);
+        assert!(matches!(sent, Sent::Done(Ok(_))), "it waits, it did not fail");
+        assert_eq!(client.waiting(), 1);
     }
 
     /// A contact renamed again and again is remembered by its newest few names, the latest last, not by every one.

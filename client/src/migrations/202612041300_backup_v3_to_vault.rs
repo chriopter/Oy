@@ -522,6 +522,7 @@ fn reason(error: &Error) -> String {
     let text = match error {
         Error::Network(_) => "network".to_owned(),
         Error::Refused(status) => format!("refused-{status}"),
+        Error::Limited(_) => "refused-429".to_owned(),
         Error::Protocol(what) => format!("protocol-{what}"),
         Error::Clock => "clock".to_owned(),
         Error::Save(_) => "save".to_owned(),

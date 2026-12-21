@@ -935,11 +935,7 @@ impl<C: AppContent> Client<C> {
             c.queue(&reached, None, C::from_control(Control::Group(tag)))?;
             c.persist()
         })?;
-        match self.deliver() {
-            Ok(()) | Err(Error::Network(_)) => Ok(()),
-            Err(error) if retryable(&error) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.deliver_now()
     }
 
     /// A group send token for `user` from a shared group (spec 3.4), base64url: sealed without their profile key.
