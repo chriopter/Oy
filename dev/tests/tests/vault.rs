@@ -3125,6 +3125,8 @@ struct Answers {
     asked: usize,
     /// How many credentials.
     credentials: usize,
+    /// The asking device's clock (ms), and what it is set to while a group request is under way.
+    clock: Option<(Arc<std::sync::atomic::AtomicU64>, u64)>,
 }
 struct GroupAnswers(Arc<dyn Transport>, Arc<std::sync::Mutex<Answers>>);
 
@@ -3133,6 +3135,9 @@ impl Transport for GroupAnswers {
         let mut set = self.1.lock().unwrap();
         if method == "POST" && path.starts_with(&format!("{}/", oyip::net::api::GROUPS)) {
             set.asked += 1;
+            if let Some((clock, to)) = &set.clock {
+                clock.store(*to, std::sync::atomic::Ordering::Relaxed);
+            }
             if set.offline_after.is_some_and(|n| set.asked > n) {
                 return Err("offline".into());
             }
@@ -3637,6 +3642,86 @@ fn a_leave_stands_against_an_answer_of_before_however_it_was_asked() {
             told(&mut b, &id);
         }
         assert!(in_it(&a, &id) && in_it(&b, &id), "leave {leave}: back");
+    }
+}
+
+/// So also when the clock is set back while the hub is asked, by less than the leave takes to settle or by more; and
+/// the hub is asked again a minute later, not at once.
+#[test]
+fn a_leave_stands_though_the_clock_is_set_back_while_the_hub_is_asked() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "SETBACKPAL", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let kept = Arc::new(std::sync::Mutex::new(None));
+    let second: Arc<dyn Transport> =
+        Arc::new(GroupAnswers(Arc::new(Keeps(ohttp(&url, "duo"), kept.clone())), answers.clone()));
+    let (mut a, b, id) = two_in_a_group(ohttp(&url, "duo"), second.clone(), &mut pal, "SETBACK", &zk);
+    a.leave_group(&id).unwrap();
+    a.write_storage().unwrap();
+    let old = kept.lock().unwrap().clone().expect("b fetched it");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    let start = now + 3 * 3_600_000;
+    for back in [5_000, 15_000, 3_600_000] {
+        let clock = Arc::new(AtomicU64::new(start));
+        let mut b = ready(Client::restore(second.clone(), &b.saved()).unwrap(), &zk);
+        let read = clock.clone();
+        b.set_clock(Arc::new(move || read.load(Relaxed)));
+        let step = Some((clock.clone(), start - back));
+        *answers.lock().unwrap() = Answers { groups: Some(Ok(old.clone())), clock: step, ..Default::default() };
+        b.read_storage_for_tests().unwrap();
+        for _ in 0..3 {
+            b.write_storage().unwrap();
+            assert!(leave_in_storage(&b, &id), "{back} ms back: it stands");
+        }
+        assert_eq!(answers.lock().unwrap().asked, 1, "{back} ms back: once");
+        *answers.lock().unwrap() = Answers::default();
+        clock.store(start - back + 61_000, Relaxed);
+        b.write_storage().unwrap();
+        assert!(b.saved().state.groups[&id].left, "{back} ms back: settled a minute on");
+    }
+}
+
+/// A group both named newer and left on the other device, refused by the hub: asked once a pass, not again for the
+/// check, and next after the saved pause. The leave stands meanwhile and is settled after it, also after the longest.
+#[test]
+fn a_leave_to_settle_waits_for_the_pause_after_a_refusal() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "PAUSEDPAL", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let second: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    let (mut a, mut b, id) = two_in_a_group(ohttp(&url, "duo"), second.clone(), &mut pal, "PAUSED", &zk);
+    a.leave_group(&id).unwrap();
+    a.write_storage().unwrap();
+    minutes_later(&mut b, 60);
+    b.read_storage_for_tests().unwrap();
+    let mut saved = b.saved();
+    let group = saved.state.groups.get_mut(&id).unwrap();
+    group.named = group.revision + 1;
+    let mut b = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
+    let refused = Some(Ok(Response { status: 403, body: "proof".into() }));
+    *answers.lock().unwrap() = Answers { groups: refused, ..Default::default() };
+    // Pauses of one minute, two and four.
+    for (minute, asked) in [(60, 1), (61, 2), (62, 2), (63, 3), (64, 3), (65, 3), (66, 3)] {
+        b = again(b, &second, &zk, minute);
+        let _ = b.maintenance();
+        assert_eq!(answers.lock().unwrap().asked, asked, "minute {minute}");
+        assert!(leave_in_storage(&b, &id) && !b.saved().state.groups[&id].left, "minute {minute}: it stands");
+    }
+    // The hub takes it again: only the check is open, after a pause of an hour.
+    let mut saved = b.saved();
+    let group = saved.state.groups.get_mut(&id).unwrap();
+    (group.named, group.check.pause) = (group.revision, 3_600_000);
+    let mut b = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
+    *answers.lock().unwrap() = Answers::default();
+    for (minute, asked) in [(63 + 58, 0), (63 + 60, 1)] {
+        b = again(b, &second, &zk, minute);
+        let _ = b.maintenance();
+        assert_eq!(answers.lock().unwrap().asked, asked, "minute {minute}");
+        assert_eq!(b.saved().state.groups[&id].left, asked == 1, "minute {minute}: settled after the pause");
+        assert!(leave_in_storage(&b, &id), "minute {minute}");
     }
 }
 

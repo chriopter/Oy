@@ -721,11 +721,12 @@ impl<C: AppContent> Client<C> {
         if check.left_at == 0 || check.left_at > now {
             check.left_at = now;
         }
-        if asked.is_some_and(|asked| asked >= check.left_at.saturating_add(LEAVE_SETTLED_MS)) {
+        // Asked at a time still to come: the clock was set back since, and says nothing of what came first.
+        if asked.is_some_and(|asked| asked <= now && asked >= check.left_at.saturating_add(LEAVE_SETTLED_MS)) {
             return false;
         }
         check.due = true;
-        check.asked_at = asked.unwrap_or(check.asked_at);
+        check.asked_at = asked.unwrap_or(check.asked_at).min(now);
         true
     }
 
@@ -756,20 +757,22 @@ impl<C: AppContent> Client<C> {
 
     /// The groups another device says otherwise of than this one (`GroupCheck`), to be asked of the hub now
     /// (`recheck_groups`), so it decides, the same for every device. Each at most once a minute, whatever comes of it
-    /// and however short a process lives: noted before the hub is asked, and due until it answered.
+    /// and however short a process lives: noted before the hub is asked, and due until it answered. Not in the pause
+    /// after a refusal (`refresh_groups`), an hour at most: a leave waits that long to be settled, and stands.
     pub(crate) fn groups_to_check(&mut self) -> Result<Vec<String>> {
         let now = (self.clock)();
-        let mut check = Vec::new();
+        let mut ask = Vec::new();
         for (id, group) in self.state.groups.iter_mut().filter(|(_, g)| g.check.due) {
-            if crate::passed(now, group.check.asked_at, 60_000) {
-                group.check.asked_at = now;
-                check.push(id.clone());
+            let check = &mut group.check;
+            if crate::passed(now, check.asked_at, 60_000) && crate::passed(now, check.refused_at, check.pause) {
+                check.asked_at = now;
+                ask.push(id.clone());
             }
         }
-        if !check.is_empty() {
+        if !ask.is_empty() {
             self.persist()?;
         }
-        Ok(check)
+        Ok(ask)
     }
 
     fn storage_changed(&mut self) -> Result<()> {
