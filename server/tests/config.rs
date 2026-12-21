@@ -147,6 +147,16 @@ fn check_config_refuses_what_the_start_refuses() {
     let (ok, said) = check_config(dir);
     assert!(ok, "{said}");
 
+    // A group size no group can have, or more than the software takes: refused, not quietly another.
+    for (size, right) in [(0, false), (1, false), (51, false), (2, true), (50, true)] {
+        let sized = base.replace("group_size = 8", &format!("group_size = {size}"));
+        fs::write(dir.join("oy.toml"), sized).unwrap();
+        let (ok, said) = check_config(dir);
+        assert_eq!(ok, right, "{size}: {said}");
+        assert!(ok || said.contains(&format!("group_size = {size}: 2 to 50")), "{said}");
+    }
+    fs::write(dir.join("oy.toml"), &base).unwrap();
+
     // An app's key file missing, and a murmur.toml that does not read: refused too, naming what.
     fs::rename(dir.join("alpha/zk.params"), dir.join("zk.params.away")).unwrap();
     let (ok, said) = check_config(dir);

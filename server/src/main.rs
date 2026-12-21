@@ -416,7 +416,7 @@ fn load_apps(
             name: name.clone(),
             disabled: section.disabled,
             limits,
-            group_size: section.limits.group_size.unwrap_or(GROUP_SIZE).min(MAX_GROUP),
+            group_size: group_size(section.limits.group_size).map_err(what)?,
             total_accounts: section.totals.accounts,
             total_blob_bytes: section.totals.blob_bytes,
             min_app: parse_min_app(&min_app).map_err(what)?,
@@ -457,6 +457,14 @@ fn load_apps(
         app.check_vault()?;
     }
     Ok(apps)
+}
+
+/// `group_size` of `[apps.NAME.limits]`: what a group can have and the software takes, `GROUP_SIZE` when not set.
+fn group_size(value: Option<usize>) -> Result<usize, String> {
+    match value.unwrap_or(GROUP_SIZE) {
+        n @ 2..=MAX_GROUP => Ok(n),
+        n => Err(format!("limits.group_size = {n}: 2 to {MAX_GROUP}")),
+    }
 }
 
 /// A name minimum of `[apps.NAME.names]`: 1 to 16 grapheme clusters, `default` when not set.

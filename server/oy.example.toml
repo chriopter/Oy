@@ -41,7 +41,7 @@ attest = false                # true: min_attested with a valid attestation, min
 # min_attested = 4
 # min_unattested = 8
 
-[apps.yo.limits]          # any of the rates and quotas; group_size at most 50
+[apps.yo.limits]          # any of the rates and quotas; group_size 2 to 50
 group_size = 20
 
 [apps.yo.totals]          # the app at most, whatever the others leave free (507 beyond)

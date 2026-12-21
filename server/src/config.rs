@@ -373,7 +373,7 @@ macro_rules! app_limits {
         #[serde(default, deny_unknown_fields)]
         pub struct AppLimits {
             $(pub $field: Option<$ty>,)*
-            /// The most members of one of its groups (default `GROUP_SIZE`, at most the protocol's `MAX_GROUP`):
+            /// The most members of one of its groups (2 to the protocol's `MAX_GROUP`, default `GROUP_SIZE`):
             /// clients follow it (`/.well-known/yo-hub`); ones from before that know 20 (spec 4.4, Kept).
             pub group_size: Option<usize>,
         }
