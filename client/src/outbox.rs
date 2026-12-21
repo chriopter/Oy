@@ -151,6 +151,16 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         self.lookup_wait.retain(|_, until| *until > mono);
+        for id in self.endorse_due.clone() {
+            let fetched = self.fetch_group(&id);
+            if fetched.as_ref().is_err_and(|error| self.limited(error)) {
+                return Ok(());
+            }
+            self.endorse_due.remove(&id);
+            if let Err(error) = fetched {
+                self.note(format!("group: {error}"));
+            }
+        }
         for user in users {
             if self.lookup_wait.contains_key(&user) {
                 continue;
@@ -161,10 +171,7 @@ impl<C: AppContent> Client<C> {
                     self.lookup_wait.insert(user, mono + OUTDATED_RETRY_MS);
                 }
                 Ok(()) => {}
-                Err(Error::Refused(status::RATE_LIMITED)) => {
-                    self.held_until.lookups = self.monotonic() + LOOKUP_LIMIT_WAIT_MS;
-                    break;
-                }
+                Err(error) if self.limited(&error) => break,
                 Err(error) if retryable(&error) || error == Error::Unconfirmed => {}
                 Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
                 Err(Error::NoSuchAccount) => self.user_gone(&user),
@@ -176,6 +183,21 @@ impl<C: AppContent> Client<C> {
             }
         }
         Ok(())
+    }
+
+    /// Whether `error` is a `429` to a request the outbox needs first (a lookup, a group's endorsements): those then
+    /// wait for its time, and after an address's limit every delivery too.
+    pub(super) fn limited(&mut self, error: &Error) -> bool {
+        let now = self.monotonic();
+        match error {
+            Error::Limited(ms) => {
+                self.held_until.lookups = self.held_until.lookups.max(now + ms);
+                self.held_until.deliveries = self.held_until.deliveries.max(now + ms);
+            }
+            Error::Refused(status::RATE_LIMITED) => self.held_until.lookups = now + LOOKUP_LIMIT_WAIT_MS,
+            _ => return false,
+        }
+        true
     }
 
     /// What of the outbox can go now, in order per user, encrypted for the user's device with its device check (3.2);
@@ -480,6 +502,11 @@ impl<C: AppContent> Client<C> {
                             save_wait = true;
                         }
                         Some(Limit::Address(wait) | Limit::All(wait)) => {
+                            // Not all phones behind one address at once (one told outside has it in it).
+                            let wait = match ohttp::limit_told(&response) {
+                                Some(ms) => ms,
+                                None => wait + ohttp::jitter(wait),
+                            };
                             self.held_until.deliveries = self.held_until.deliveries.max(now + wait);
                         }
                         Some(Limit::Device(wait)) => self.held_until.signed = self.held_until.signed.max(now + wait),

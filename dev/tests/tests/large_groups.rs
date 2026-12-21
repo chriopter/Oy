@@ -248,3 +248,89 @@ fn a_burst_to_changed_groups_loses_nothing() {
         assert_eq!(got, sent, "hub later: {hub_later}");
     }
 }
+
+/// The line under OHTTP while the hub takes no more from this address: `429` before anything is unwrapped.
+struct TooMany(Arc<Http>, Arc<AtomicBool>, Arc<AtomicUsize>);
+
+impl Transport for TooMany {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        self.request_headers(method, path, headers, body).map(|(response, _)| response)
+    }
+
+    fn request_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(Response, Vec<(String, String)>), String> {
+        if self.1.load(Ordering::Relaxed) {
+            self.2.fetch_add(1, Ordering::Relaxed);
+            let named = vec![("retry-after".to_owned(), "2".to_owned())];
+            return Ok((Response { status: 429, body: b"ip".to_vec() }, named));
+        }
+        self.0.request(method, path, headers, body).map(|response| (response, Vec::new()))
+    }
+}
+
+/// A group on one Wi-Fi past the hub's limit by address: a Yo to it is taken (never "not sent"), waits as long as the
+/// hub says, nothing asked meanwhile, and arrives once at each.
+#[test]
+fn a_group_yo_past_the_address_limit_goes_once_after_it() {
+    let (url, zk) = hub(MAX_GROUP);
+    let (full, refused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let limited = Arc::new(TooMany(http(&url), full.clone(), refused.clone()));
+    let pq = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
+    let ohttp = Arc::new(oy_client::ohttp::Ohttp::new(limited.clone(), limited, vec![pq]));
+    let mut from = client_on(ohttp, &zk, "WIFIFROM", None);
+    let mut names: Vec<String> = (0..6).map(|i| format!("WIFIMEMBER{i}")).collect();
+    let mut others = each(&mut names, |_, name| client(&url, &zk, name, None));
+    let ids: Vec<String> = others.iter().map(|c| c.user_id().to_owned()).collect();
+    // Made by another, so nobody in it was written to from here.
+    let mut members = ids[1..].to_vec();
+    members.push(from.user_id().to_owned());
+    let id = others[0].create_group("WIFI", &members).unwrap().0;
+    let everyone = |others: &mut [Client], from: &mut Client| {
+        for _ in 0..3 {
+            from.sync(0).unwrap();
+            each(others, |_, c| (c.sync(0).unwrap(), c.acknowledge_only(|_| true)));
+        }
+    };
+    everyone(&mut others, &mut from);
+    from.accept_group(&id).unwrap();
+    each(&mut others[1..], |_, c| _ = c.accept_group(&id).unwrap());
+
+    full.store(true, Ordering::Relaxed);
+    let began = std::time::Instant::now();
+    from.send_group(&id, Demo::Text("one".into())).expect("taken");
+    // Those on their way together when the first `429` came (a round's threads), and none after it.
+    let asked = refused.load(Ordering::Relaxed);
+    assert!((1..=8).contains(&asked), "{asked}");
+    from.send_group(&id, Demo::Text("two".into())).expect("taken");
+    assert!(from.waiting() >= 2 * others.len());
+    for _ in 0..5 {
+        assert!(matches!(from.sync(0), Err(Error::Limited(_))));
+    }
+    assert_eq!(refused.load(Ordering::Relaxed), asked, "nothing goes before the time named");
+    full.store(false, Ordering::Relaxed);
+    while from.waiting() > 0 {
+        assert!(began.elapsed() < Duration::from_secs(20), "{:?}", from.outbox_view());
+        std::thread::sleep(Duration::from_millis(100));
+        let _ = from.sync(0);
+    }
+    assert!(began.elapsed() >= Duration::from_secs(2), "not before the time named: {:?}", began.elapsed());
+    let mut got: Vec<Vec<String>> = each(&mut others, |_, c| {
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            for event in c.sync(0).unwrap() {
+                if let Event::GroupMessage { content: Demo::Text(text), .. } = event {
+                    texts.push(text);
+                }
+            }
+            c.acknowledge_only(|_| true);
+        }
+        texts
+    });
+    got.sort();
+    assert_eq!(got, vec![vec!["one".to_owned(), "two".to_owned()]; 6], "once each, in order");
+}

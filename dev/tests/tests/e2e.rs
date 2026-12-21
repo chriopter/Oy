@@ -304,7 +304,7 @@ fn a_forged_outer_app_changes_nothing() {
 }
 
 /// Only the hub's answer inside OHTTP decides (spec 4.1): an outer status someone in between forges is a transport
-/// failure. A forged `410` signs nobody out, a `409` with a roster of its own changes no contact's key, a `202` settles
+/// failure, a `429` a short wait. A forged `410` signs nobody out, a `409` with a roster of its own changes no contact's key, a `202` settles
 /// no delivery, a `404` or `403` makes no contact gone or forgets no key; each message waits and arrives once the
 /// forging stops.
 #[test]
@@ -353,10 +353,17 @@ fn a_forged_outer_status_changes_nothing() {
         assert_eq!(a.waiting(), 1, "{status}: still queued, nothing settled");
         assert!(keyed(&a), "{status}: B's profile key kept");
         let synced = a.sync(1);
-        assert!(matches!(synced, Err(Error::Network(_))), "{status}: {synced:?}");
+        match status {
+            // Told as "too many requests": it holds this device for its own few seconds, never the day the body says.
+            429 => assert!(matches!(synced, Err(Error::Limited(..=6_250))), "{status}: {synced:?}"),
+            _ => assert!(matches!(synced, Err(Error::Network(_))), "{status}: {synced:?}"),
+        }
         assert_eq!(contact(&a), before, "{status}: the contact as before");
 
         *line.forge.lock().unwrap() = None;
+        if let Err(Error::Limited(ms)) = synced {
+            std::thread::sleep(std::time::Duration::from_millis(ms + 50));
+        }
         let mut events = a.sync(1).unwrap();
         for _ in 0..5 {
             if a.waiting() == 0 {

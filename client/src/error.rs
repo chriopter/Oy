@@ -10,6 +10,10 @@ pub enum Error {
     /// The hub refused with this status.
     #[error("refused: {0}")]
     Refused(u16),
+    /// Too many requests from this address (`429 ip`, or one outside OHTTP): nothing goes for that many ms, nothing was
+    /// lost. To an app what `Refused(429)` is.
+    #[error("refused: 429")]
+    Limited(u64),
     /// No account of this app has this handle.
     #[error("no such account")]
     NoSuchAccount,

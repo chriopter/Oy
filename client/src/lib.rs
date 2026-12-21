@@ -147,7 +147,7 @@ const OUTDATED_RETRY_MS: u64 = 3600 * 1000;
 /// Errors that say "not now", not "never" (spec 3.2): no network, `429`, `426`, `507`, `5xx`.
 pub fn retryable(error: &Error) -> bool {
     match error {
-        Error::Network(_) | Error::Clock => true,
+        Error::Network(_) | Error::Limited(_) | Error::Clock => true,
         Error::Refused(status) => {
             matches!(*status, status::RATE_LIMITED | status::UPGRADE_REQUIRED | status::INSUFFICIENT_STORAGE | 500..)
         }
@@ -502,6 +502,9 @@ fn limit_of(response: &Response) -> Option<Limit> {
     if response.status != status::RATE_LIMITED {
         return None;
     }
+    if let Some(ms) = ohttp::limit_told(response) {
+        return Some(Limit::Address(ms));
+    }
     let body = std::str::from_utf8(&response.body).unwrap_or("");
     let mut words = body.split_whitespace();
     let named = |w: Option<&str>| w.and_then(|s| s.parse::<u64>().ok()).map(|s| s.clamp(1, 24 * 3600) * 1000);
@@ -652,6 +655,9 @@ pub struct Client<C: AppContent> {
     /// Until when (`monotonic`) a `429` holds every delivery (the address's limit), and what goes signed (the
     /// device's), and the session lookups the outbox makes (spec 4.1). Not saved: a restart tries once more.
     held_until: Held,
+    /// Groups a Yo was queued for while a `429` kept their endorsements from being fetched: fetched before it goes
+    /// (`prepare`). In memory: after a restart it goes without, to a member of no key here as a request.
+    endorse_due: BTreeSet<String>,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
     /// Keys of photos and videos received are forgotten before anything is kept (a bot that never opens them).
@@ -808,7 +814,10 @@ fn refused(response: &Response) -> Error {
         status::GONE => Error::Replaced,
         // Dated outside the hub's window though dated by its time (`ohttp::Ohttp`): a clock is off (Oy#2).
         _ if ohttp::clock_told(response).is_some() => Error::Clock,
-        other => Error::Refused(other),
+        other => match limit_of(response) {
+            Some(Limit::Address(ms)) => Error::Limited(ms),
+            _ => Error::Refused(other),
+        },
     }
 }
 
@@ -1200,6 +1209,7 @@ impl<C: AppContent> Client<C> {
             contact_wait: BTreeMap::new(),
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
+            endorse_due: BTreeSet::new(),
             envelopes_unsaved: std::cell::Cell::new(false),
             media_keys_forgotten: false,
             small_envelopes: false,
@@ -1539,9 +1549,19 @@ impl<C: AppContent> Client<C> {
 
     /// Whether what waits for `user` waits for this recipient alone: a request past its bucket (`429`, spec 3.3: it
     /// goes by itself at the hub's time, or at once when their key comes, a yes), their inbox full (`507`) or limited,
-    /// no session to be had. The app says it on their row ("Waiting to Send"), never in the banner.
-    pub fn request_held(&self, user: &str) -> bool {
-        self.recipient_holds(user, self.monotonic()) && self.state.outbox.iter().any(|item| item.user == user)
+    /// no session to be had. The app says it on their row ("Waiting to Send"), never in the banner. A group's id: whether
+    /// a message to it waits so for any member (strangers past the limit for requests), its row says so.
+    pub fn request_held(&self, target: &str) -> bool {
+        let now = self.monotonic();
+        if !self.state.groups.contains_key(target) {
+            return self.recipient_holds(target, now) && self.state.outbox.iter().any(|item| item.user == target);
+        }
+        let to_group = |plain: &[u8]| {
+            let plain = decode::<oyip::seal::envelope::Plain>(plain).ok();
+            let message = plain.and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok());
+            message.is_some_and(|m| m.group.is_some_and(|tag| groups::group_id_of(&tag.key) == target))
+        };
+        (self.state.outbox.iter()).any(|item| self.recipient_holds(&item.user, now) && to_group(&item.plain))
     }
 
     /// What of `waiting` the "Waiting to Send" banner is about: what the user sent and the hub should have taken by
@@ -3835,8 +3855,8 @@ mod handle_tests {
         let now = client.monotonic();
         assert!(client.held_until.deliveries >= now + LIMIT_WAIT_MS - 1_000, "no time named");
         assert_eq!(client.waits_for("a", 0).0, OutboxReason::RateLimited);
-        client.pass_time_for_tests(LIMIT_WAIT_MS);
-        assert!(client.held_until.deliveries <= client.monotonic(), "then it goes");
+        client.pass_time_for_tests(LIMIT_WAIT_MS * 5 / 4);
+        assert!(client.held_until.deliveries <= client.monotonic(), "then it goes, by chance up to a quarter later");
         client.delivered(&deliveries, vec![limited("device 90")]).unwrap();
         assert!(client.held_until.signed >= client.monotonic() + 89_000, "the time named");
         // A contact's delivery past the recipient's bytes: that contact's wait, though their key is here.
@@ -3846,6 +3866,66 @@ mod handle_tests {
         client.delivered(&deliveries, vec![limited("recipient 600")]).unwrap();
         assert!(client.contact_wait["b"] >= client.monotonic() + 599_000);
         assert!(client.request_held("b"), "that row alone says it waits");
+    }
+
+    /// A group Yo under a `429` of the address (one phone of many on a Wi-Fi): taken all the same, though the group's
+    /// endorsements are of yesterday and nobody in it was written to; asked once, then nothing until its time. A photo
+    /// is not uploaded meanwhile: for how many devices is not known.
+    #[test]
+    fn a_group_yo_under_an_address_limit_waits_and_asks_no_more() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Limited(AtomicUsize);
+        impl Transport for Limited {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Response { status: status::RATE_LIMITED, body: b"ip 30".to_vec() })
+            }
+        }
+        let transport = Arc::new(Limited(AtomicUsize::new(0)));
+        let mut client =
+            Client::<C>::registering(transport.clone(), "WIFI", None, None, None, Push::none(), None).unwrap();
+        let secret = zkgroup::ServerSecretParams::generate([7; 32]);
+        client.set_zk_params(&zkgroup::serialize(&secret.get_public_params())).unwrap();
+        client.state.user_id = hex(&[1; 16]);
+        let key = [9; 32];
+        let id = groups::group_id_of(&key);
+        let members = (1..=5).map(|i| hex(&[i; 16])).collect();
+        client.state.groups.insert(
+            id.clone(),
+            state::Group { key: hex(&key), revision: 3, accepted: true, keyed: true, members, ..Default::default() },
+        );
+        assert!(matches!(client.open_group(&id), Err(Error::Limited(30_000))), "no photo now");
+        let asked = transport.0.load(Ordering::SeqCst);
+        client.pass_time_for_tests(31_000);
+        client.send_group(&id, C::default()).expect("taken: it waits, it is not lost");
+        assert_eq!(client.waiting(), 4, "for everyone, asked about or not");
+        assert_eq!(transport.0.load(Ordering::SeqCst), asked + 1, "one 429, then nothing");
+        assert!(client.endorse_due.contains(&id), "the endorsements first, once the hub takes requests");
+        let (reason, at) = client.waits_for(&hex(&[2; 16]), 1000);
+        assert_eq!(reason, OutboxReason::RateLimited);
+        assert!((25_000..=31_000).contains(&(at.unwrap())), "{at:?}");
+        assert!(client.deliver_begin().unwrap().is_empty());
+        assert_eq!(transport.0.load(Ordering::SeqCst), asked + 1);
+        client.pass_time_for_tests(31_000);
+        assert!(client.deliver_begin().unwrap().is_empty());
+        assert_eq!(transport.0.load(Ordering::SeqCst), asked + 2, "asked again after its time, once");
+        assert_eq!(client.waiting(), 4);
+        // The limit on every request is the banner's; one on requests to a stranger is the group's row's.
+        assert!(!client.request_held(&id) && client.waiting_unheld() == 4);
+        for i in 4..=5 {
+            let until = client.monotonic() + 3_600_000;
+            client.state.request_wait.insert(hex(&[i; 16]), (until, false));
+        }
+        assert!(client.request_held(&id), "it still waits for two members");
+        assert!(client.request_held(&hex(&[4; 16])) && !client.request_held(&hex(&[2; 16])));
+        client.pass_time_for_tests(3_600_001);
+        assert!(!client.request_held(&id), "it goes at the hub's time");
     }
 
     /// A contact renamed again and again is remembered by its newest few names, the latest last, not by every one.

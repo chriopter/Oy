@@ -285,6 +285,12 @@ impl<C: AppContent> Client<C> {
         let result = self.want_group(id).and_then(|()| self.group(id)).and_then(|g| {
             self.not_empty(&g)?;
             self.reach_all(&g.members)?;
+            // Somebody's devices not known for a `429`: an upload for too few fetches would miss some.
+            let wait = self.held_until.lookups.saturating_sub(self.monotonic());
+            let known = |m: &String| self.has_chat(m) || self.state.contacts.get(m).is_some_and(|c| c.gone);
+            if wait > 0 && g.members.iter().any(|m| *m != self.state.user_id && !known(m)) {
+                return Err(Error::Limited(wait));
+            }
             Ok(self.group_media_fetches(id).unwrap_or(1))
         });
         self.finish_with(result)
@@ -318,6 +324,8 @@ impl<C: AppContent> Client<C> {
         // Endorsements for the members, fresh: who has no profile key of theirs here still gets it sealed.
         if group.endorsed_until < self.now_s() + ENDORSED_MARGIN_S {
             match self.fetch_group(id) {
+                // Too many requests: the Yo is taken and waits, the endorsements are fetched before it goes.
+                Err(error) if self.limited(&error) => _ = self.endorse_due.insert(id.to_owned()),
                 Err(error) if not_now(&error) => return Err(error),
                 Err(error) => self.note(format!("group: {error}")),
                 Ok(()) => {}
@@ -576,7 +584,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Fetches a group from the hub. No longer a member, or gone: left (one never fetched is forgotten).
-    fn fetch_group(&mut self, id: &str) -> Result<()> {
+    pub(crate) fn fetch_group(&mut self, id: &str) -> Result<()> {
         let zk = self.zk()?;
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let secret = secret(&key_of(&group)?);
@@ -957,7 +965,8 @@ impl<C: AppContent> Client<C> {
     }
 
     /// A session with each other member this device can reach (spec 3.1), without a chat of their own. One gone or
-    /// without a device is left out (noted); one unreachable now fails the call.
+    /// without a device is left out (noted); one unreachable now fails the call, but after a `429` those not asked about
+    /// are reached all the same: what is sent to them waits in the outbox, which asks once the hub takes requests.
     fn reach_all(&mut self, members: &[String]) -> Result<Vec<String>> {
         let mut reached = Vec::new();
         let me = self.state.user_id.clone();
@@ -965,10 +974,11 @@ impl<C: AppContent> Client<C> {
             if self.state.contacts.get(member).is_some_and(|c| c.gone) {
                 continue;
             }
-            if !self.has_chat(member) {
+            if !self.has_chat(member) && self.held_until.lookups <= self.monotonic() {
                 let chat = self.state.contacts.get(member).is_some_and(|c| c.chat);
                 match self.start_chat(&oyip::net::handle::Handle::user(&user_bytes(member)?)) {
                     Ok(_) => {}
+                    Err(error) if self.limited(&error) => {}
                     Err(error) if not_now(&error) => return Err(error),
                     // A verified member's new key, not confirmed yet: theirs waits in the outbox until it is.
                     Err(Error::Unconfirmed) => {}

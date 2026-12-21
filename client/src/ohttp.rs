@@ -4,7 +4,10 @@
 //! over its own inner transport (`signed`, `anonymous`), which must never share a connection pool.
 //! A failing OHTTP path never falls back to direct requests, and a wrapped request is never sent twice by itself.
 //! Only an answer unwrapped from an outer `200` is the hub's: any other outer status (a `422` aside), and any status of
-//! a direct blob transfer but its success, is a transport failure (`Err`), whoever sent it.
+//! a direct blob transfer but its success, is a transport failure (`Err`), whoever sent it. An outer `429` (too many
+//! requests from this address, refused before unwrapping) is no failure of the network: it is told as one with this
+//! device's own words (`limit_answer`), and nothing goes for the time it names, `LIMIT_MOST` at most, for anyone on the
+//! way may have sent it. It never settles anything.
 //!
 //! ML-KEM-1024 only (issue #20, `oyip::net::ohttp`, pure post-quantum): this client never wraps to an X25519 key, and
 //! a config of any other KEM given to it is dropped. Hubs keep serving their X25519 key (id 1) for apps from before;
@@ -51,6 +54,38 @@ fn mlkem(config: &[u8]) -> Option<oyip::net::ohttp::Config> {
 /// How long a pin a hub answered `422` to (a key it does not hold) is skipped while another remains.
 const REFUSED_FOR: Duration = Duration::from_secs(3600);
 
+/// How long an outer `429` holds what follows if it names no time (or no number of seconds), and at most: it is not
+/// authenticated.
+const LIMIT_DEFAULT: Duration = Duration::from_secs(5);
+const LIMIT_MOST: Duration = Duration::from_secs(300);
+/// What the body of an outer `429` begins with as this device words it, then the ms to wait (`limit_told`).
+const LIMIT_OUTER: &str = "outer";
+
+/// The wait an outer `429` asks for in its `Retry-After`, longer by chance (`jitter`).
+fn limit_wait(headers: &[(String, String)]) -> Duration {
+    let named = headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("retry-after"));
+    let named = named.and_then(|(_, s)| s.trim().parse().ok()).map(Duration::from_secs);
+    let wait = named.unwrap_or(LIMIT_DEFAULT).clamp(Duration::from_secs(1), LIMIT_MOST);
+    wait + Duration::from_millis(jitter(wait.as_millis() as u64))
+}
+
+/// Up to a quarter of a wait, a second at least: a group's phones on one address, refused together, do not all come
+/// back at once.
+pub(crate) fn jitter(ms: u64) -> u64 {
+    u64::from_le_bytes(crate::identity::random()) % ((ms / 4).max(1000) + 1)
+}
+
+/// An outer `429` as an answer: the ms to wait, in this device's words (never what came in its body).
+fn limit_answer(wait: Duration) -> Response {
+    Response { status: 429, body: format!("{LIMIT_OUTER} {}", wait.as_millis().max(1)).into_bytes() }
+}
+
+/// The ms `limit_answer` told, if `response` is one.
+pub(crate) fn limit_told(response: &Response) -> Option<u64> {
+    let body = std::str::from_utf8(&response.body).ok().filter(|_| response.status == 429)?;
+    body.strip_prefix(LIMIT_OUTER)?.trim().parse().ok()
+}
+
 /// A round trip's bucket (spec 4.1, round trip): 0 < 50 ms, 1 < 100, 2 < 200, 3 < 400, 4 beyond.
 pub(crate) fn rtt_bucket(ms: u128) -> u8 {
     match ms {
@@ -91,6 +126,8 @@ pub struct Ohttp {
     refused: Mutex<Vec<Option<Instant>>>,
     /// How far the hub's clock is from this device's (ms), as its last `503 clock` told: the `Date` is the hub's time.
     offset_ms: AtomicI64,
+    /// Until when an outer `429` holds every request: none is sent before, each is answered with the rest of the wait.
+    limited: Mutex<Option<Instant>>,
     /// The app's `Yo-App` (spec 4.1), named inside every wrapped request that names none (`with_app`).
     app: Option<String>,
 }
@@ -105,6 +142,7 @@ impl Ohttp {
             configs,
             rtt: Mutex::default(),
             offset_ms: AtomicI64::new(0),
+            limited: Mutex::default(),
             app: None,
         }
     }
@@ -177,6 +215,10 @@ impl Ohttp {
             return Err("no ML-KEM-1024 OHTTP key pinned for this hub".into());
         }
         let started = Instant::now();
+        let limited = *self.limited.lock().unwrap();
+        if let Some(rest) = limited.and_then(|until| until.checked_duration_since(started)).filter(|d| !d.is_zero()) {
+            return Ok((limit_answer(rest), Vec::new()));
+        }
         let message = encode_message(method, path, headers, body, self.date())?;
         let outer = [("content-type".to_owned(), api::OHTTP_REQUEST_TYPE.to_owned())];
         for i in self.order(started) {
@@ -186,7 +228,8 @@ impl Ohttp {
             let wrapped = started.elapsed();
             // A relay's failure sends it again only if the request inside is safe to take twice (relay.rs).
             let safe = crate::relay::idempotent(method, path.split('?').next().unwrap_or(path));
-            let response = crate::relay::marked(safe, || line.request("POST", api::OHTTP, &outer, &request))?;
+            let (response, answer_headers) =
+                crate::relay::marked(safe, || line.request_headers("POST", api::OHTTP, &outer, &request))?;
             let answered = started.elapsed();
             match response.status {
                 200 => {
@@ -214,6 +257,12 @@ impl Ohttp {
                     self.refused.lock().unwrap()[i] = Some(Instant::now());
                     continue;
                 }
+                // Too many from this address, by the hub, the relay or whoever says so: nothing goes for a while.
+                429 => {
+                    let wait = limit_wait(&answer_headers);
+                    *self.limited.lock().unwrap() = Some(Instant::now() + wait);
+                    return Ok((limit_answer(wait), Vec::new()));
+                }
                 // Any other outer status is no answer of the hub's: the relay or anyone on the way may send it, and
                 // only what opens from a `200` is authenticated (spec 4.1). Refused before it was unwrapped (a limit,
                 // a broken request, the relay down) or forged, it is a transport failure: "not now", never a `410`
@@ -225,7 +274,7 @@ impl Ohttp {
     }
 }
 
-/// A transport failure for an outer status other than `200` (or `422`, the spare tried): not the hub's answer.
+/// A transport failure for an outer status other than `200` (or `422`, the spare tried, or `429`): not the hub's answer.
 fn outer_failure(status: u16) -> String {
     format!("ohttp: outer status {status}, no answer of the hub's")
 }
@@ -319,7 +368,8 @@ impl Transport for Ohttp {
         }
         let ticket = std::str::from_utf8(&answer.body).map_err(|_| "ohttp: no ticket")?;
         match line.get_into(&api::ticket_path(ticket), sink)? {
-            200 => Ok(200),
+            // `200`, or this blob not now: that transfer alone waits.
+            status @ (200 | 429) => Ok(status),
             status => Err(format!("ohttp: blob transfer answered {status}, no answer of the hub's")),
         }
     }
@@ -363,7 +413,11 @@ impl Transport for Ohttp {
             return Ok((answer, answer_headers));
         }
         let ticket = std::str::from_utf8(&answer.body).map_err(|_| "ohttp: no ticket")?;
-        let response = transfer_answer(method, line.request(method, &api::ticket_path(ticket), &[], body)?)?;
+        let (response, told) = line.request_headers(method, &api::ticket_path(ticket), &[], body)?;
+        if response.status == 429 {
+            return Ok((limit_answer(limit_wait(&told)), Vec::new())); // this blob, not now: that transfer alone waits
+        }
+        let response = transfer_answer(method, response)?;
         if method == "PUT" {
             self.held(path)?;
         }
@@ -373,6 +427,75 @@ impl Transport for Ohttp {
 
 #[cfg(test)]
 mod tests {
+    use super::{Duration, Response, Transport};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A line that refuses everything with an outer `429`, naming this `Retry-After`.
+    struct Limited(Option<&'static str>, AtomicUsize);
+
+    impl Transport for Limited {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> Result<Response, String> {
+            unreachable!("asked for the headers")
+        }
+
+        fn request_headers(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> Result<(Response, Vec<(String, String)>), String> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            let named = self.0.map(|s| ("retry-after".to_owned(), s.to_owned()));
+            Ok((Response { status: 429, body: b"ip 86400".to_vec() }, named.into_iter().collect()))
+        }
+    }
+
+    fn limited(named: Option<&'static str>) -> (Arc<Limited>, super::Ohttp) {
+        let line = Arc::new(Limited(named, AtomicUsize::new(0)));
+        (line.clone(), super::Ohttp::new(line.clone(), line, super::pinned("dev.justyo.app")))
+    }
+
+    /// An outer `429` is told as one, with the time its `Retry-After` names, kept sane, and a little by chance on top;
+    /// what its body says counts for nothing.
+    #[test]
+    fn an_outer_429_names_a_sane_wait() {
+        let seconds = [
+            (Some("30"), 30),
+            (Some("0"), 1),
+            (Some("99999999"), 300),
+            (Some("99999999999999999999999"), 5),
+            (Some("-3"), 5),
+            (Some("Wed, 21 Oct 2026 07:28:00 GMT"), 5),
+            (Some(""), 5),
+            (None, 5),
+        ];
+        for (named, s) in seconds {
+            let (_, ohttp) = limited(named);
+            let answer = ohttp.request("GET", "/v1/inbox", &[], &[]).unwrap();
+            assert_eq!(answer.status, 429, "{named:?}: too many requests, not no network");
+            let ms = super::limit_told(&answer).expect("the wait");
+            assert!((s * 1000..=(s * 1000 + (s * 250).max(1000))).contains(&ms), "{named:?}: {ms}");
+        }
+        let waits: std::collections::BTreeSet<u64> = (0..50).map(|_| super::jitter(60_000)).collect();
+        assert!(waits.len() > 40 && waits.iter().all(|ms| *ms <= 15_000), "not all at once: {waits:?}");
+    }
+
+    /// Nothing goes before that time, whatever asks: each request is answered with what is left of it.
+    #[test]
+    fn nothing_goes_before_the_time_an_outer_429_names() {
+        let (line, ohttp) = limited(Some("1"));
+        let ask = || super::limit_told(&ohttp.request("GET", "/v1/inbox", &[], &[]).unwrap()).unwrap();
+        let first = ask();
+        let started = std::time::Instant::now();
+        assert!(ask() <= first && ask() <= first);
+        assert_eq!(line.1.load(Ordering::SeqCst), 1, "one asked, the others not sent");
+        std::thread::sleep(Duration::from_millis(first + 20).saturating_sub(started.elapsed()));
+        ask();
+        assert_eq!(line.1.load(Ordering::SeqCst), 2, "sent again after it");
+    }
+
     #[test]
     fn round_trip_buckets() {
         for (ms, bucket) in [(0, 0), (49, 0), (50, 1), (99, 1), (100, 2), (199, 2), (200, 3), (399, 3), (400, 4)] {
