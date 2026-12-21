@@ -94,7 +94,7 @@ fn response_cipher(secret: &[u8; KEY_LEN], enc: &[u8], response_nonce: &[u8]) ->
 
 /// A hub's ML-KEM-1024 OHTTP key, derived from 32 bytes of key material (HPKE `DeriveKeyPair`), as the X25519 key
 /// is: the same key file format, so the key is the material and its key id.
-/// libcrux's key type is not wiped when dropped; a hub keeps its key for as long as it runs.
+/// libcrux wipes its private key when dropped; a hub keeps its key for as long as it runs.
 pub struct PrivateKey {
     id: u8,
     pair: mlkem1024::MlKem1024KeyPair,
