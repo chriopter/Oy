@@ -1,7 +1,7 @@
 //! The apps one Oy network serves (SPEC.md, Apps): each with accounts of its own, told apart by configuration only
 //! (`[apps.NAME]` in oy.toml, `config::AppConfig`), never by code. What sets them apart at run time: their limits and
 //! request buckets, their server certificate (its key id their devices accept), their zkgroup params, their push
-//! credentials and texts. Shared: the OHTTP keys, the trust root, the hub key, the database and Murmur.
+//! credentials and texts. Shared: the OHTTP keys, the trust root, the database and Murmur.
 //!
 //! `Apps` is built at start and again by `oy reload` (`Hub::reload_apps`); a request holds the `App` it was admitted
 //! as, so a reload never changes one under way.
