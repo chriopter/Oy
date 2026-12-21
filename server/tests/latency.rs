@@ -622,8 +622,9 @@ async fn send(url: &str, to: &Phone, marker: u64) -> (u16, Duration) {
     let request = reqwest::Client::new()
         .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&to.user)))
         .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .header(api::HEADER_COPIES, "1")
         .timeout(Duration::from_secs(20))
-        .body(envelope(marker));
+        .body(inside::copies(1, envelope(marker)));
     let started = Instant::now();
     let status = request.inside().await.map_or(599, |r| r.status().as_u16());
     (status, started.elapsed())
@@ -633,8 +634,9 @@ async fn send(url: &str, to: &Phone, marker: u64) -> (u16, Duration) {
 async fn send_signed(url: &str, from: &Phone, to: &Phone, marker: u64) -> (u16, Duration) {
     let path = format!("{}/{}", api::INBOX, oyip::b64(&to.user));
     let request = from
-        .signed(url, reqwest::Method::POST, &path, envelope(marker))
+        .signed(url, reqwest::Method::POST, &path, inside::copies(1, envelope(marker)))
         .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .header(api::HEADER_COPIES, "1")
         .timeout(Duration::from_secs(20));
     let started = Instant::now();
     let status = request.inside().await.map_or(599, |r| r.status().as_u16());
@@ -1996,7 +1998,8 @@ async fn bytes_per_yo() {
                 let status = client
                     .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
                     .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
-                    .body(envelope(marker))
+                    .header(api::HEADER_COPIES, "1")
+                    .body(inside::copies(1, envelope(marker)))
                     .inside()
                     .await
                     .unwrap()

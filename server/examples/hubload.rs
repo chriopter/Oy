@@ -225,7 +225,8 @@ async fn main() {
                         let mut body = template.to_vec();
                         body[1..9].copy_from_slice(&marker.fetch_add(1, Relaxed).to_be_bytes());
                         let t = Instant::now();
-                        let r = http.post(path).header(api::HEADER_DEVICES, hash.as_str()).body(body).inside().await;
+                        let request = http.post(path).header(api::HEADER_DEVICES, hash.as_str());
+                        let r = request.header(api::HEADER_COPIES, "1").body(inside::copies(1, body)).inside().await;
                         let status = match r {
                             Ok(r) => {
                                 let s = r.status().as_u16();

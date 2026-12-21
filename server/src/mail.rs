@@ -1,6 +1,6 @@
 //! Mail (spec 3.2, 4.1, 4.2): sealed deliveries stored in batches, long polls, pushes.
 
-use crate::db::{self, Copies, Db, Delivered, Incoming};
+use crate::db::{self, Db, Delivered, Incoming};
 use crate::error::{self, refuse, Refusal, Res};
 use crate::limiter::{self, Place};
 use crate::request::{b64_array, bad, header, held, path_id, query, Auth, Hubs, Peer};
@@ -126,16 +126,14 @@ pub(crate) const QUEUED: usize = 2048;
 /// The most bytes waiting for the writer (a delivery of copies per device up to 257 KiB): beyond, `503` too.
 pub(crate) const QUEUED_BYTES: usize = 128 << 20;
 
-/// An envelope on its way to the writer.
+/// A delivery on its way to the writer.
 pub(crate) struct Delivery {
     pub user: UserId,
     pub devices_hash: [u8; 32],
     /// The sending device, writing to its own user (`Incoming::from`).
     pub from: Option<DeviceId>,
-    /// One envelope per device by number (`api::Copies`); none: `envelope` is one envelope for every device (else
-    /// empty, the body not kept twice).
-    pub copies: Option<Vec<(u8, Vec<u8>)>>,
-    pub envelope: Bytes,
+    /// One envelope per device by number (`api::Copies`).
+    pub copies: Vec<(u8, Vec<u8>)>,
     /// Its bytes in `Hub::queued_bytes`, given back once stored.
     pub size: usize,
     /// Envelopes its devices may hold (`max_pending_per_device` of its recipient's app).
@@ -191,10 +189,7 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
                 user: d.user,
                 devices_hash: d.devices_hash,
                 from: d.from,
-                copies: match &d.copies {
-                    Some(each) => Copies::Each(each.iter().map(|(n, e)| (*n, e.as_slice())).collect()),
-                    None => Copies::Legacy(&d.envelope),
-                },
+                copies: d.copies.iter().map(|(n, e)| (*n, e.as_slice())).collect(),
             })
             .collect();
         let hub = hub.upgrade();
@@ -794,27 +789,19 @@ pub(crate) async fn post_envelope(
     };
     let devices_hash: [u8; 32] = header(&headers, HEADER_DEVICES).and_then(b64_array).ok_or_else(bad)?;
     let signed = headers.contains_key(HEADER_DEVICE);
-    // One envelope per device (spec 3.2), each a bucket's size; an app before multi-device sends one for all.
-    let copies: Option<Vec<(u8, Vec<u8>)>> = if headers.contains_key(api::HEADER_COPIES) {
-        let copies: api::Copies = decode(&body).map_err(|_| bad())?;
-        let mut numbers = std::collections::BTreeSet::new();
-        if copies.copies.is_empty()
-            || copies.copies.len() > limits::MAX_DEVICES
-            || !copies.copies.iter().all(|c| numbers.insert(c.device))
-        {
-            return Err(bad());
-        }
-        for copy in &copies.copies {
-            oyip::seal::envelope::check(copy.envelope.as_slice(), signed)?;
-        }
-        Some(copies.copies.into_iter().map(|c| (c.device, c.envelope.as_slice().to_vec())).collect())
-    } else {
-        if body.len() > limits::MAX_BODY {
-            return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
-        }
-        oyip::seal::envelope::check(&body, signed)?;
-        None
-    };
+    // One envelope per device (spec 3.2), each a bucket's size.
+    if !headers.contains_key(api::HEADER_COPIES) {
+        return Err(bad());
+    }
+    let api::Copies { copies } = decode(&body).map_err(|_| bad())?;
+    let mut numbers = std::collections::BTreeSet::new();
+    if copies.is_empty() || copies.len() > limits::MAX_DEVICES || !copies.iter().all(|c| numbers.insert(c.device)) {
+        return Err(bad());
+    }
+    for copy in &copies {
+        oyip::seal::envelope::check(copy.envelope.as_slice(), signed)?;
+    }
+    let copies: Vec<(u8, Vec<u8>)> = copies.into_iter().map(|c| (c.device, c.envelope.as_slice().to_vec())).collect();
     // Limited by its address only (4.1), and by its recipient's inbox below. An `Authorization` header is ignored.
     // The app it names is its recipient's, or there is no such recipient (`404` below).
     let app = hub.limit_anonymous(peer, &headers)?;
@@ -837,7 +824,7 @@ pub(crate) async fn post_envelope(
     let from = signer.filter(|s| s.user_id == user).map(|s| s.device_id);
     if from.is_some() {
         let sealed = |bytes: &[u8]| bytes.first() == Some(&oyip::seal::envelope::SEALED);
-        if copies.as_ref().map_or_else(|| sealed(&body), |copies| copies.iter().any(|(_, bytes)| sealed(bytes))) {
+        if copies.iter().any(|(_, bytes)| sealed(bytes)) {
             return Err(bad());
         }
     }
@@ -904,7 +891,6 @@ pub(crate) async fn post_envelope(
     }
     let (stored, outcome) = tokio::sync::oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
-    let envelope = if copies.is_some() { Bytes::new() } else { body.clone() };
     hub.delivery_queue(&user)
         .try_send(Delivery {
             user,
@@ -913,7 +899,6 @@ pub(crate) async fn post_envelope(
             copies,
             size,
             most: app.config.limits.max_pending_per_device,
-            envelope,
             urgent,
             from_bot,
             request: reserved,

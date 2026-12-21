@@ -2151,7 +2151,6 @@ mod tests {
         drop(outcome);
         let mut sealed = vec![0; 1024];
         sealed[0] = oyip::seal::envelope::SEALED;
-        let envelope = Bytes::from(sealed);
         let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let runtime = tokio::runtime::Handle::current();
         hub.delivery_queue(&[1; 16])
@@ -2160,9 +2159,8 @@ mod tests {
                 user: [1; 16],
                 devices_hash,
                 from: None,
-                copies: None,
+                copies: vec![(1, sealed)],
                 size: 0,
-                envelope,
                 urgent: true,
                 from_bot: false,
                 request: None,
@@ -2183,16 +2181,15 @@ mod tests {
         let (stored, outcome) = tokio::sync::oneshot::channel();
         let mut sealed = vec![1; 1024];
         sealed[0] = oyip::seal::envelope::SEALED;
-        let (envelope, runtime) = (Bytes::from(sealed), tokio::runtime::Handle::current());
+        let runtime = tokio::runtime::Handle::current();
         hub.delivery_queue(&[1; 16])
             .send(Delivery {
                 most: 5000,
                 user: [1; 16],
                 devices_hash,
                 from: None,
-                copies: None,
+                copies: vec![(1, sealed)],
                 size: 0,
-                envelope,
                 urgent: true,
                 from_bot: true,
                 request: None,
@@ -2375,7 +2372,7 @@ mod tests {
             user: [1; 16],
             devices_hash: *hash,
             from: None,
-            copies: db::Copies::Legacy(&[7; 40]),
+            copies: vec![(1, &[7; 40])],
         };
         for waiting in 1..=3u32 {
             let out = hub.db.deliver(&[item(&hash)], 10, 5000).wait().unwrap();
@@ -2394,7 +2391,7 @@ mod tests {
         use tower::ServiceExt;
         for bot in [false, true] {
             let limits = config::Limits {
-                recipient_bytes_burst: 3 * 1024,
+                recipient_bytes_burst: 3 * 1032, // an envelope and its framing (`Copies`)
                 recipient_bytes_per_hour: 60 * 1024,
                 ..config::Limits::unlimited()
             };
@@ -2412,9 +2409,11 @@ mod tests {
             let deliver = |i: u8, size: usize| {
                 let mut sealed = vec![i; size];
                 sealed[0] = oyip::seal::envelope::SEALED;
+                let copies = api::Copies { copies: vec![api::CopyFor { device: 1, envelope: sealed.into() }] };
                 let mut request = Request::post(api::deliver_path(&[1; 16]))
                     .header(api::HEADER_DEVICES, oyip::b64(&hash))
-                    .body(Body::from(sealed))
+                    .header(api::HEADER_COPIES, "1")
+                    .body(Body::from(oyip::encode(&copies)))
                     .unwrap();
                 request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, i], 1))));
                 hub.inside().oneshot(request)

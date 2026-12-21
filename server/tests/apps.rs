@@ -183,15 +183,16 @@ impl Phone {
     }
 }
 
-/// A sealed envelope to every device of `to`, sent as a client of `app`: the status.
+/// A sealed envelope to `to`, sent as a client of `app`: the status.
 async fn deliver(url: &str, app: &str, to: &Phone) -> u16 {
     let mut body = vec![oyip::seal::envelope::SEALED; 1024];
     body[1] = 7;
     reqwest::Client::new()
         .post(format!("{url}{}", api::deliver_path(&to.user)))
         .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .header(api::HEADER_COPIES, "1")
         .header(api::HEADER_APP, named(app))
-        .body(body)
+        .body(inside::copies(1, body))
         .inside()
         .await
         .unwrap()
@@ -1038,4 +1039,22 @@ async fn t32_a_register_needs_the_attest_field_but_no_attestation() {
             .body(body);
         assert_eq!(request.inside().await.unwrap().status().as_u16(), status);
     }
+}
+
+/// A delivery names an envelope per device (`Yo-Copies`): one envelope for all, as apps before multi-device sent it,
+/// is refused, whether its body says so or only its header is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t33_a_delivery_without_copies_is_refused() {
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let envelope = vec![oyip::seal::envelope::SEALED; 1024];
+    for body in [envelope.clone(), inside::copies(1, envelope)] {
+        let request = reqwest::Client::new()
+            .post(format!("{}{}", hub.url, api::deliver_path(&a.user)))
+            .header(api::HEADER_DEVICES, oyip::b64(&a.hash))
+            .header(api::HEADER_APP, named("alpha"))
+            .body(body);
+        assert_eq!(request.inside().await.unwrap().status(), 400);
+    }
+    assert_eq!(deliver(&hub.url, "alpha", &a).await, 202);
 }

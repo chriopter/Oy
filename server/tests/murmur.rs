@@ -783,7 +783,8 @@ impl Phone {
         let resp = reqwest::Client::new()
             .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&recipient.user)))
             .header(api::HEADER_DEVICES, oyip::b64(&recipient.hash))
-            .body(body)
+            .header(api::HEADER_COPIES, "1")
+            .body(inside::copies(1, body))
             .inside()
             .await
             .unwrap();
@@ -1280,7 +1281,7 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
     let mut sent = 0;
     for round in 0..MOST + 2 {
         for (hub, url) in cluster.urls.iter().enumerate() {
-            let status = definite(async || deliver_status(url, &user, &hash).await).await;
+            let status = definite(async || deliver_status(url, &user, &hash, 3).await).await;
             assert_eq!(status, 202, "round {round} through hub-{hub}: a dead device held up the delivery");
             sent += 1;
         }
@@ -1311,7 +1312,7 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
     }
     // Sent at once (the hub's writer takes them together): the device in use has room for MOST, each counted once
     // whether stored in one batch or apart; the rest is `507`, never `202` for nothing.
-    let burst = (0..2 * MOST).map(|_| definite(async || deliver_status(&cluster.urls[0], &user, &hash).await));
+    let burst = (0..2 * MOST).map(|_| definite(async || deliver_status(&cluster.urls[0], &user, &hash, 3).await));
     let mut statuses = futures_util::future::join_all(burst).await;
     statuses.sort_unstable();
     assert_eq!(statuses.iter().filter(|s| **s == 202).count(), MOST as usize, "{statuses:?}");
@@ -1323,7 +1324,7 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
     let user = only_dead[0].user;
     let mut statuses = Vec::new();
     for _ in 0..MOST + 2 {
-        statuses.push(definite(async || deliver_status(&cluster.urls[1], &user, &hash).await).await);
+        statuses.push(definite(async || deliver_status(&cluster.urls[1], &user, &hash, 2).await).await);
     }
     assert_eq!(statuses[..MOST as usize], [202; MOST as usize]);
     assert!(statuses[MOST as usize..].iter().all(|s| *s == 507), "{statuses:?}");
@@ -1377,7 +1378,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     // A hub of a release before in the mesh: an idle week and more, and the unused phone still gets every Yo.
     keep_using(&cluster, used, 4_000).await;
     let before = waiting(&cluster, unused);
-    assert_eq!(definite(async || deliver_status(&cluster.urls[1], &user, &hash).await).await, 202);
+    assert_eq!(definite(async || deliver_status(&cluster.urls[1], &user, &hash, 2).await).await, 202);
     assert!(waiting(&cluster, unused) > before, "stored for the unused phone while a hub does not decide dormancy");
     assert!(listed(&cluster, &contact, user, 2).await);
     // Every hub of this release: dormant an idle week (from then) later, the used phone in use.
@@ -1390,7 +1391,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     let before = waiting(&cluster, unused);
     for url in &cluster.urls {
         assert_eq!(
-            definite(async || deliver_status(url, &user, &hash).await).await,
+            definite(async || deliver_status(url, &user, &hash, 2).await).await,
             202,
             "an old sender's Yo is taken"
         );
@@ -1400,7 +1401,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     unused.inbox(&cluster.urls[2], 0).await;
     for url in &cluster.urls {
         let before = waiting(&cluster, unused);
-        assert_eq!(definite(async || deliver_status(url, &user, &hash).await).await, 202);
+        assert_eq!(definite(async || deliver_status(url, &user, &hash, 2).await).await, 202);
         assert!(waiting(&cluster, unused) > before, "a Yo right after the fetch");
     }
     let woken = std::time::Instant::now() + Duration::from_secs(10);
@@ -1409,7 +1410,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let before = waiting(&cluster, unused);
-    assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash).await).await, 202);
+    assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash, 2).await).await, 202);
     assert!(waiting(&cluster, unused) > before, "awake: its Yos again");
     // A hub goes back to the release before: nobody is dormant any more, at once.
     keep_using(&cluster, used, 4_500).await;
@@ -1423,7 +1424,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let before = waiting(&cluster, unused);
-    assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash).await).await, 202);
+    assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash, 2).await).await, 202);
     assert!(waiting(&cluster, unused) > before, "its copies again, beside a hub of the release before");
     cluster.old_dormant = None;
     cluster.restart(2).await;
@@ -2056,12 +2057,13 @@ fn prekeys() -> api::Prekeys {
     }
 }
 
-/// A sealed envelope for every device of `user` as `hash` names them: the status only.
-async fn deliver_status(url: &str, user: &oyip::UserId, hash: &[u8; 32]) -> u16 {
+/// A sealed envelope for each of `user`'s `devices` devices, as `hash` names them: the status only.
+async fn deliver_status(url: &str, user: &oyip::UserId, hash: &[u8; 32], devices: u8) -> u16 {
     reqwest::Client::new()
         .post(format!("{url}{}/{}", api::INBOX, oyip::b64(user)))
         .header(api::HEADER_DEVICES, oyip::b64(hash))
-        .body(vec![oyip::seal::envelope::SEALED; 1024])
+        .header(api::HEADER_COPIES, "1")
+        .body(inside::copies(devices, vec![oyip::seal::envelope::SEALED; 1024]))
         .inside()
         .await
         .unwrap()
@@ -2177,7 +2179,7 @@ async fn a_cut_off_leader_answers_later_not_unknown() {
     for &i in &followers {
         cluster.signal(i, "-STOP");
     }
-    let delivery = deliver_status(&url, &made_up, &phone.hash).await;
+    let delivery = deliver_status(&url, &made_up, &phone.hash, 1).await;
     let lookup = oyip::encode(&api::Lookup { handle: Handle::username("nobody"), flags: 0, except: Vec::new() });
     let lookup = phone.signed(&url, reqwest::Method::POST, api::LOOKUP, lookup).await.status().as_u16();
     let stranger = Phone {
@@ -2193,7 +2195,7 @@ async fn a_cut_off_leader_answers_later_not_unknown() {
         cluster.signal(i, "-CONT");
     }
     assert_eq!((delivery, lookup, unknown_device), (503, 503, 503), "a cut-off leader cannot tell");
-    assert_eq!(definite(async || deliver_status(&url, &made_up, &phone.hash).await).await, 404);
+    assert_eq!(definite(async || deliver_status(&url, &made_up, &phone.hash, 1).await).await, 404);
 }
 
 /// A hub that was cut off while a device was replaced, and comes back, has the old roster until it catches up. A
@@ -2237,8 +2239,8 @@ async fn a_hub_back_from_a_split_never_stores_for_a_replaced_device() {
     cluster.signal(new_leader, "-STOP");
     cluster.signal(old, "-CONT");
     let url = cluster.urls[old].clone();
-    let at_once = deliver_status(&url, &first.user, &first.hash).await;
-    let settled = definite(async || deliver_status(&url, &first.user, &first.hash).await).await;
+    let at_once = deliver_status(&url, &first.user, &first.hash, 1).await;
+    let settled = definite(async || deliver_status(&url, &first.user, &first.hash, 1).await).await;
     cluster.signal(new_leader, "-CONT");
     assert_ne!(at_once, 202, "stored for the retired device");
     assert!(matches!(at_once, 409 | 503), "{at_once}");
@@ -2273,9 +2275,9 @@ async fn a_yo_through_a_follower_does_not_wait_for_the_leader() {
     let started = std::time::Instant::now();
     Phone::deliver_to(&url, &phone, 0x31).await;
     let taken = started.elapsed();
-    let made_up = deliver_status(&url, &[0xED; 16], &phone.hash).await;
+    let made_up = deliver_status(&url, &[0xED; 16], &phone.hash, 1).await;
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    let stale = deliver_status(&url, &phone.user, &phone.hash).await;
+    let stale = deliver_status(&url, &phone.user, &phone.hash, 1).await;
     for i in others {
         cluster.signal(i, "-CONT");
     }
@@ -3005,7 +3007,7 @@ async fn a_failed_read_barrier_is_503_and_status_names_its_reason() {
         cluster.signal(i, "-STOP");
     }
     let made_up = [0xEE; 16];
-    let delivery = deliver_status(&cluster.urls[follower], &made_up, &[0; 32]).await;
+    let delivery = deliver_status(&cluster.urls[follower], &made_up, &[0; 32], 1).await;
     let st = cluster.status(follower);
     for &i in &others {
         cluster.signal(i, "-CONT");
@@ -3394,7 +3396,8 @@ async fn a_leader_whose_voters_stop_too_ends_its_stop_within_seconds() {
                 let sent = client
                     .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
                     .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
-                    .body(body)
+                    .header(api::HEADER_COPIES, "1")
+                    .body(inside::copies(1, body))
                     .inside()
                     .await;
                 if sent.is_err() {

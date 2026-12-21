@@ -45,6 +45,13 @@ impl Inside for RequestBuilder {
     }
 }
 
+/// A delivery's body (`Yo-Copies`): `envelope` for each of a user's first `devices` devices.
+#[allow(dead_code)]
+pub fn copies(devices: u8, envelope: Vec<u8>) -> Vec<u8> {
+    let copy = |device| api::CopyFor { device, envelope: envelope.clone().into() };
+    oyip::encode(&api::Copies { copies: (1..=devices).map(copy).collect() })
+}
+
 /// `reqwest::get`, inside OHTTP.
 #[allow(dead_code)] // not every test's binary asks so
 pub async fn get(url: String) -> reqwest::Result<Response> {
