@@ -325,9 +325,9 @@ impl<C: AppContent> Client<C> {
         let mut group = self.group(id)?;
         // Endorsements for the members, fresh: who has no profile key of theirs here still gets it sealed.
         if group.endorsed_until < self.now_s() + ENDORSED_MARGIN_S {
-            match self.fetch_endorsements(id) {
+            match self.asking(|c| c.fetch_endorsements(id)) {
                 // Too many requests: the Yo is taken and waits, the endorsements are fetched before it goes (`prepare`).
-                Err(error) if self.limited(&error) => {}
+                Err(error) if crate::outbox::is_limit(&error) => {}
                 fetched => fetched?,
             }
             group = self.group(id)?;
@@ -1033,7 +1033,7 @@ impl<C: AppContent> Client<C> {
                 let chat = self.state.contacts.get(member).is_some_and(|c| c.chat);
                 match self.start_chat(&oyip::net::handle::Handle::user(&user_bytes(member)?)) {
                     Ok(_) => {}
-                    Err(error) if self.limited(&error) => {}
+                    Err(error) if crate::outbox::is_limit(&error) => {}
                     Err(error) if not_now(&error) => return Err(error),
                     // A verified member's new key, not confirmed yet: theirs waits in the outbox until it is.
                     Err(Error::Unconfirmed) => {}

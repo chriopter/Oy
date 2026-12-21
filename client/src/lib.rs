@@ -2299,9 +2299,8 @@ impl<C: AppContent> Client<C> {
     /// in the saved outbox, which asks for their keys once the hub takes requests. A name has to be asked first: refused
     /// until then, without asking the hub.
     fn chat_or_wait(&mut self, handle: &Handle) -> Result<String> {
-        let chat = self.lookups_held().and_then(|()| self.start_chat(handle));
-        let limited = chat.as_ref().is_err_and(|error| self.limited(error));
-        if !limited || handle.kind != KIND_USER {
+        let chat = self.start_chat(handle);
+        if handle.kind != KIND_USER || !chat.as_ref().is_err_and(outbox::is_limit) {
             return chat;
         }
         let user = hex(handle.value.as_slice());
@@ -2311,6 +2310,10 @@ impl<C: AppContent> Client<C> {
 
     /// Starts writing to whoever `handle` names (spec 3.1), with a bundle; returns the user id.
     fn start_chat(&mut self, handle: &Handle) -> Result<String> {
+        self.asking(|c| c.start_chat_now(handle))
+    }
+
+    fn start_chat_now(&mut self, handle: &Handle) -> Result<String> {
         let (found, username) = self.lookup(handle, api::LOOKUP_PREKEYS, Vec::new())?;
         let peer = hex(&found.user_id);
         if handle.kind == KIND_USER && found.user_id.as_slice() != handle.value.as_slice() {
@@ -2513,7 +2516,7 @@ impl<C: AppContent> Client<C> {
         if self.state.contacts.is_empty() {
             return Ok(None);
         }
-        let (found, username) = self.lookup(handle, 0, Vec::new())?;
+        let (found, username) = self.asking(|c| c.lookup(handle, 0, Vec::new()))?;
         let id = hex(&found.user_id);
         if id == self.state.user_id {
             return Err(Error::Protocol("sending to oneself"));
@@ -3843,6 +3846,43 @@ mod handle_tests {
         assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Refused(status::RATE_LIMITED))));
         assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Limited(_))));
         assert_eq!(transport.0.load(Ordering::SeqCst), 3, "asked again after it, once");
+    }
+
+    /// Lookups alone are held (a device's `429` to one): a Yo to someone new waits, or is refused by name, and what goes
+    /// to everyone else goes on. The hub is asked no more meanwhile, contacts here or not.
+    #[test]
+    fn held_lookups_hold_no_delivery_and_ask_no_name() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Limited(AtomicUsize);
+        impl Transport for Limited {
+            fn request(
+                &self,
+                _: &str,
+                path: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                match path == api::LOOKUP {
+                    true => _ = self.0.fetch_add(1, Ordering::SeqCst),
+                    false => return Err("offline".into()),
+                }
+                Ok(Response { status: status::RATE_LIMITED, body: vec![] })
+            }
+        }
+        let transport = Arc::new(Limited(AtomicUsize::new(0)));
+        let mut client =
+            Client::<C>::registering(transport.clone(), "HELDONLY", None, None, None, Push::none(), None).unwrap();
+        client.state.contacts.insert(hex(&[2; 16]), Contact::default());
+        assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Refused(status::RATE_LIMITED))));
+        for _ in 0..2 {
+            assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Limited(_))), "not asked, so refused");
+        }
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1, "one 429, then none asked for its time");
+        client.send(&hex(&[7; 16]), Demo::Ping).expect("it waits");
+        assert!(client.held_until.deliveries <= client.monotonic(), "nobody else waits for it");
+        assert_eq!((client.waiting(), transport.0.load(Ordering::SeqCst)), (1, 1));
+        client.pass_time_for_tests(LOOKUP_LIMIT_WAIT_MS);
+        assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Refused(status::RATE_LIMITED))));
     }
 
     /// What a contact's own state holds (a key to confirm, an app too old) waits quietly: its row says so, the global

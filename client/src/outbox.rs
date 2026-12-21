@@ -9,6 +9,11 @@ pub(crate) fn queued(result: Result<()>) -> Result<()> {
     }
 }
 
+/// Too many requests, as the hub said it or for the rest of the time it named (`Client::asking`).
+pub(crate) fn is_limit(error: &Error) -> bool {
+    matches!(error, Error::Limited(_) | Error::Refused(status::RATE_LIMITED))
+}
+
 impl<C: AppContent> Client<C> {
     /// Sends the outbox now, the message just queued and saved. What cannot go now waits: the send succeeded (3.2), so
     /// the app never sends it a second time.
@@ -233,6 +238,17 @@ impl<C: AppContent> Client<C> {
             0 => Ok(()),
             wait => Err(Error::Limited(wait)),
         }
+    }
+
+    /// One request a send needs first: who a name is, somebody's keys, a group's endorsements. Not made while a `429`
+    /// holds them (`Limited`, the time left); one it meets holds the next (`limited`: only what the hub said itself).
+    pub(crate) fn asking<T>(&mut self, ask: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.lookups_held()?;
+        let asked = ask(self);
+        if let Err(error) = &asked {
+            self.limited(error);
+        }
+        asked
     }
 
     /// What of the outbox can go now, in order per user, encrypted for the user's device with its device check (3.2);
