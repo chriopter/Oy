@@ -18,6 +18,7 @@ pub mod demo;
 #[cfg(test)]
 mod device_tests;
 pub mod error;
+pub mod group_size;
 pub mod groups;
 pub mod help;
 mod hub;
@@ -694,6 +695,8 @@ pub struct Client<C: AppContent> {
     app_requests: Vec<(String, C)>,
     /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
     vault_scope: Option<vault::VaultScope>,
+    /// The most members a group may grow to (`set_group_size`). In memory.
+    group_size: usize,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
     vault_remake: bool,
     /// The last storage read took the hub's storage in (it opened), or the hub has none (`404`): what a vault made
@@ -1219,6 +1222,7 @@ impl<C: AppContent> Client<C> {
             probe_wake: None,
             app_requests: Vec::new(),
             vault_scope: None,
+            group_size: oyip::seal::control::GROUP_SIZE,
             vault_remake: false,
             storage_read: false,
             storage_cache: Default::default(),

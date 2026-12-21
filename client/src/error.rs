@@ -18,6 +18,9 @@ pub enum Error {
     /// A Yo to a group with no other member left: nobody to send it to (leave it instead).
     #[error("the group is empty")]
     GroupEmpty,
+    /// More members than the hub's groups may have (`Client::set_group_size`): that many at most.
+    #[error("a group has {0} members at most")]
+    GroupFull(usize),
     /// The contact's app is too old for sessions: the message waits until it is updated (spec 3.1).
     #[error("the contact must update Yo")]
     Outdated,

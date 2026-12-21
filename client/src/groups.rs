@@ -10,7 +10,7 @@ use libsignal_protocol::{Aci, Pni};
 use oyip::net::api::{self, status, GroupAction, GroupAnswer, NewMember};
 use oyip::net::limits::MAX_BLOB_FETCHES;
 use oyip::seal::control::Control;
-use oyip::seal::control::{GroupKey, GroupTag, MAX_GROUP, MAX_NAME_LEN};
+use oyip::seal::control::{GroupKey, GroupTag, MAX_NAME_LEN};
 use oyip::{decode, encode};
 use zkgroup::auth::{AuthCredentialWithPni, AuthCredentialWithPniZkc, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{
@@ -145,8 +145,8 @@ impl<C: AppContent> Client<C> {
         for user in &others {
             user_bytes(user)?;
         }
-        if others.len() + 1 > MAX_GROUP {
-            return Err(Error::Protocol("a group has 20 members at most"));
+        if others.len() + 1 > self.group_size {
+            return Err(Error::GroupFull(self.group_size));
         }
         if self.state.groups.len() >= MAX_GROUPS {
             return Err(Error::Protocol("too many groups"));
@@ -855,8 +855,8 @@ impl<C: AppContent> Client<C> {
             if actions.is_empty() {
                 return Ok(());
             }
-            if after.len() > MAX_GROUP {
-                return Err(Error::Protocol("a group has 20 members at most"));
+            if after.len() > self.group_size.max(group.members.len()) {
+                return Err(Error::GroupFull(self.group_size));
             }
             let auth = self.auth_presentation(&zk, &secret)?;
             let revision = group.revision.checked_add(1).ok_or(Error::Protocol("a group's last revision"))?;
