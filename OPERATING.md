@@ -434,6 +434,27 @@ Last, `YO_DIRECT_GONE` out of `oy.env`, and the hub keys, current and spare, out
 before still hold `hub.key`; a restore leaves it out. An app that pins the hub key loses nothing: inside OHTTP it
 never asked for a signature.
 
+### Groups past 20 (`group_size`)
+
+`group_size` in `[apps.NAME.limits]` (2 to 50, default 20; another number refuses the start, and `oy check-config` says so
+before it) is the most members of a group. It holds once **every** member of the mesh runs a release that takes larger
+groups (after v0.8.0): until then, and while such a member has not been seen for 3 hours, every node names and takes 20,
+whatever its configuration says. So the order does not matter; the simple one:
+
+1. `oy-deploy update` node by node, as any update.
+2. `group_size` into each node's `oy.toml`, then a reload (SIGHUP) or restart, node by node. A node without it yet keeps
+   to its own number; it takes every change of a larger group but growth.
+3. `/.well-known/yo-hub` names the new number at each node; the apps follow it by themselves.
+
+Lowering it again, or the 3 hours, break nothing: groups larger already keep working and only grow no more.
+
+**Back to v0.8.0** with a group past 20 there: its members go on receiving and sending at every node, but the v0.8.0 node
+answers `400` to any change of such a group (rename, remove, leave, a join's own key; those that land on a new node work)
+and to a photo or video for more than 320 devices. The apps say so and do not try again by themselves (a join's key
+they do, with each sync). With every node back, such a group can be read and written to and nothing else until a newer
+release runs again.
+`group_size` can stay in `oy.toml`: v0.8.0 reads it as 20. Nothing in the database has to change either way.
+
 ### Release-9 from release-8
 
 Node by node: `oy-deploy update NODE --binary OY` (Murmur 0.6.0, wire 2 as release-8's de294fe: `update` takes it node

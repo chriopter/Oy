@@ -41,7 +41,13 @@ const HOUR_MS: u64 = 3600 * 1000;
 /// This release's `node_feature` level, one per node for all that a mesh may count on only once every node has it
 /// (spec 4.5, rolling updates). 2: its services answer a message that came in at its node first and claim it after
 /// (local first, `services::Tables::claim`), and it keeps the storage's pages (`account_storage_page`, spec 4.3).
-pub const LEVEL: i64 = 2;
+/// 3: it takes changes of groups past `GROUP_SIZE` (spec 3.4). Each is asked for by its own number: a new level turns
+/// off nothing the release before has too.
+pub const LEVEL: i64 = 3;
+/// Local first and the storage's pages.
+pub const LEVEL_PAGES: i64 = 2;
+/// Groups past `GROUP_SIZE`.
+const LEVEL_LARGER_GROUPS: i64 = 3;
 /// A standalone hub's own row of `node_dormant` (its node and member).
 const STANDALONE: &str = "standalone";
 /// A device's fetch noted again from this node at most this often while the mesh has not taken the last one yet.
@@ -3737,11 +3743,17 @@ impl Db {
         Ok(())
     }
 
-    /// Whether every member keeps the storage's pages (`node_feature` `LEVEL`): until then a page taken here might
+    /// Whether every member keeps the storage's pages (`node_feature` `LEVEL_PAGES`): until then a page taken here might
     /// reach a node that has no table for it, so none is taken (an old hub's `404`; the client keeps its pages dirty).
     pub fn pages_on(&self) -> rusqlite::Result<bool> {
         let conn = self.conn();
-        self.all_at_level(&conn, LEVEL)
+        self.all_at_level(&conn, LEVEL_PAGES)
+    }
+
+    /// Whether every member takes changes of groups past `GROUP_SIZE` (`Hub::group_size`).
+    pub fn larger_groups_on(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        self.all_at_level(&conn, LEVEL_LARGER_GROUPS)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).

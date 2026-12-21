@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const STATE_KEY: [u8; 32] = [7; 32];
 
@@ -405,16 +405,18 @@ fn got(members: &mut [Member], wanted: &str) -> usize {
     texts.into_inner()
 }
 
-/// The way there on a live mesh: three nodes of the release before (`OY_OLD_BIN`) with a group of 20 on them, each
-/// updated in turn (the limit still 20), then the limit raised by the configuration of each in turn, the group grown to
-/// 50; and back: the limit lowered again, the group of 50 used, left and made smaller. The group's messages arrive at
-/// each step, from a member at every node.
+/// The way there on a live mesh: three nodes of the release before (`OY_OLD_BIN`), configured for 50 already, with a
+/// group of 20 on them, each updated in turn. The limit stays 20 until the last one is, then the group grows to 50. And
+/// back: one node on the release before again (the limit 20 at the others; there the group is read and written to, not
+/// changed), then new again; the limit lowered by the configuration, the group of 50 used, left and made smaller. The
+/// group's messages arrive at each step, from a member at every node.
 #[test]
 #[ignore = "needs OY_BIN and OY_OLD_BIN (the release before)"]
 fn a_mesh_updated_node_by_node_then_takes_larger_groups() {
     let old = std::path::PathBuf::from(std::env::var_os("OY_OLD_BIN").expect("OY_OLD_BIN: the `oy` of before"));
     let limits = "request_recipients_per_sender = 1000000\naccounts_per_ip_per_day = 1000";
-    let mut mesh = Mesh::start(&old, 3, "", limits, false);
+    let larger = format!("{limits}\ngroup_size = 50");
+    let mut mesh = Mesh::start(&old, 3, "", &larger, false);
     let mut names: Vec<String> = (0..50).map(|i| format!("ROLLING{i:03}")).collect();
     let made = std::sync::Mutex::new(Vec::new());
     let (urls, zk) = (mesh.urls(), mesh.zk.clone());
@@ -449,36 +451,49 @@ fn a_mesh_updated_node_by_node_then_takes_larger_groups() {
     everywhere(&mut members[..20], "all old");
     let limit = |mesh: &Mesh, i: usize| mesh.nodes[i].features().unwrap()["group_size"].as_u64();
     assert_eq!(limit(&mesh, 0), None, "the release before names none");
+    // Once a node says so at its start, the others know it at once (its row in the mesh).
+    let comes = |mesh: &Mesh, i: usize, size: u64| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while limit(mesh, i) != Some(size) {
+            assert!(Instant::now() < end, "node {i} never said {size}: {:?}", limit(mesh, i));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    for client in [0, 1] {
+        members[client].client.set_group_size(50);
+    }
     for i in 0..3 {
         mesh.nodes[i].bin = binary();
         mesh.restart(i);
-        assert_eq!(limit(&mesh, i), Some(20));
+        if i < 2 {
+            assert_eq!(limit(&mesh, i), Some(20), "a node of before is still there");
+            assert!(members[0].client.add_to_group(&id, &ids[20..30]).is_err(), "not past it either");
+        }
         everywhere(&mut members[..20], &format!("{} of 3 updated", i + 1));
     }
-    // One node takes 50 and says so; a member there grows the group; at the others it only gets no larger.
-    members[0].client.set_group_size(50);
-    members[1].client.set_group_size(50);
-    assert!(members[0].client.add_to_group(&id, &ids[20..30]).is_err(), "no node takes it yet");
-    mesh.nodes[0].configure("", &format!("{limits}\ngroup_size = 50"));
-    mesh.restart(0);
-    assert_eq!((limit(&mesh, 0), limit(&mesh, 1)), (Some(50), Some(20)));
+    (0..3).for_each(|i| comes(&mesh, i, 50));
     members[0].client.add_to_group(&id, &ids[20..30]).unwrap();
     got(&mut members[..30], "");
     each(&mut members[20..30], |_, m| drop(m.client.accept_group(&id).unwrap()));
     got(&mut members[..30], "");
-    everywhere(&mut members[..30], "30 with one node at 50");
-    assert!(members[1].client.add_to_group(&id, &ids[30..31]).is_err(), "node 1 still keeps to 20");
-    members[1].client.rename_group(&id, "AT NODE ONE").unwrap();
-    for i in 1..3 {
-        mesh.nodes[i].configure("", &format!("{limits}\ngroup_size = 50"));
-        mesh.restart(i);
-        everywhere(&mut members[..30], &format!("{} of 3 at 50", i + 1));
-    }
+    everywhere(&mut members[..30], "30");
     members[1].client.add_to_group(&id, &ids[30..]).unwrap();
     got(&mut members, "");
     each(&mut members[30..], |_, m| drop(m.client.accept_group(&id).unwrap()));
     got(&mut members, "");
     everywhere(&mut members, "50");
+    // Node 2 back on the release before: it refuses any change of the group, and nothing else.
+    mesh.nodes[2].bin = old;
+    mesh.restart(2);
+    (0..2).for_each(|i| comes(&mesh, i, 20));
+    everywhere(&mut members, "50, one node on the release before");
+    let there = members[2].client.rename_group(&id, "AT THE OLD NODE").unwrap_err();
+    assert_eq!(there, oy_client::Error::Refused(400));
+    members[1].client.rename_group(&id, "AT A NEW NODE").unwrap();
+    everywhere(&mut members, "after it");
+    mesh.nodes[2].bin = binary();
+    mesh.restart(2);
+    (0..3).for_each(|i| comes(&mesh, i, 50));
     for i in 0..3 {
         mesh.nodes[i].configure("", limits);
         mesh.restart(i);

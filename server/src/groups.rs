@@ -9,7 +9,7 @@ use axum::http::StatusCode;
 use bytes::Bytes;
 use libsignal_protocol::{Aci, Pni, ServiceId};
 use oyip::net::api::{self, GroupAction, GroupAnswer, GroupMember, GroupState, NewGroup, NewMember};
-use oyip::seal::control::MAX_GROUP;
+use oyip::seal::control::{GROUP_SIZE, MAX_GROUP};
 use oyip::{decode, encode, UserId, VLBytes};
 use zkgroup::auth::{AnyAuthCredentialPresentation, AuthCredentialWithPniZkcResponse};
 use zkgroup::groups::{GroupPublicParams, GroupSendDerivedKeyPair, GroupSendEndorsementsResponse, UuidCiphertext};
@@ -166,6 +166,13 @@ impl Hub {
         Ok(GroupAnswer { state, endorsements: endorsements.into() })
     }
 
+    /// The most members this hub takes in a group of `app` now: its `group_size`, but no more than `GROUP_SIZE` while a
+    /// node of the mesh is from before larger groups (it refuses every change of one, and is asked as any other).
+    pub(crate) fn group_size(&self, app: &App) -> Res<usize> {
+        let size = app.config.group_size.min(MAX_GROUP);
+        Ok(if size <= GROUP_SIZE || self.db.larger_groups_on()? { size } else { GROUP_SIZE })
+    }
+
     /// Makes a group (`409` if its id is taken).
     pub(crate) async fn create_group(
         &self,
@@ -177,8 +184,12 @@ impl Hub {
         if params.get_group_identifier() != *id || request.title.as_slice().len() > MAX_TITLE {
             return Err(bad());
         }
+        if request.members.is_empty() || request.members.len() > self.group_size(app)? {
+            return Err(bad());
+        }
         let maker = self.presenter(app, &params, request.auth.as_slice())?;
-        if request.members.is_empty() || request.members.len() > app.config.group_size.min(MAX_GROUP) {
+        let users = request.members.iter().map(user_of).collect::<Res<Vec<_>>>()?;
+        if !users.contains(&maker) || duplicates(&users) {
             return Err(bad());
         }
         let members = request
@@ -186,9 +197,6 @@ impl Hub {
             .iter()
             .map(|m| self.new_member(app, &params, m, &maker))
             .collect::<Res<Vec<GroupMember>>>()?;
-        if !members.iter().any(|m| m.user.as_slice() == maker) || duplicates(&members) {
-            return Err(bad());
-        }
         let state = GroupState { revision: 1, title: request.title.clone(), members };
         let made = encode(&state);
         if !self.db.create_group(app.name(), id, request.public_params.as_slice(), &made, now_ms()).await? {
@@ -214,8 +222,12 @@ impl Hub {
         id: &[u8; api::GROUP_ID_LEN],
         request: &api::GroupRequest,
     ) -> Res<GroupAnswer> {
-        // No change needs more (every member out and others in, a title, a key): refused before any proof is checked.
-        if request.actions.len() > 2 * MAX_GROUP + 2 {
+        // No change needs more (every member out and others in, one title, one key): refused before any proof is checked.
+        let count = |kind| request.actions.iter().filter(|a| a.kind == kind).count();
+        if request.actions.len() > 2 * MAX_GROUP + 2
+            || count(api::ACTION_TITLE) > 1
+            || count(api::ACTION_PROFILE_KEY) > 1
+        {
             return Err(bad());
         }
         let (params, mut state) = self.group(app, id)?;
@@ -239,14 +251,12 @@ impl Hub {
             return Err(Refusal(StatusCode::CONFLICT, encode(&self.answer(app, state, &me)?)));
         }
         self.db_room()?;
-        let (before, had) = (state.revision, state.members.len());
-        for action in &request.actions {
-            self.apply(app, &params, &mut state, action, &me)?;
-        }
         // Only growing is refused: a group larger already (made before the limit was lowered, or at a node that has the
         // higher one) can still be left, renamed and made smaller.
-        if state.members.len() > app.config.group_size.min(MAX_GROUP).max(had) || duplicates(&state.members) {
-            return Err(bad());
+        check_change(&state.members, &request.actions, self.group_size(app)?.max(state.members.len()))?;
+        let before = state.revision;
+        for action in &request.actions {
+            self.apply(app, &params, &mut state, action, &me)?;
         }
         state.revision = request.revision;
         let stored = match state.members.is_empty() {
@@ -401,8 +411,44 @@ pub(crate) async fn post_group(State(hub): Hubs, Path(id): Path<String>, ask: Gr
     }
 }
 
-fn duplicates(members: &[GroupMember]) -> bool {
-    members.iter().enumerate().any(|(i, m)| members[..i].iter().any(|o| o.user == m.user))
+/// What a change makes of the group's list, checked before any proof in it: each costs the hub about a millisecond, and
+/// a refused request can be sent again and again. Its actions are at most every member out, others up to `limit` in, a
+/// title and a key; whoever goes is in it; whoever comes is not, and there is room.
+fn check_change(members: &[GroupMember], actions: &[GroupAction], limit: usize) -> Res<()> {
+    if actions.len() > members.len() + limit + 2 {
+        return Err(bad());
+    }
+    let mut users: Vec<Vec<u8>> = members.iter().map(|m| m.user.as_slice().to_vec()).collect();
+    for action in actions {
+        let data = action.data.as_slice();
+        match action.kind {
+            api::ACTION_ADD => users.push(user_of(&decode::<NewMember>(data)?)?),
+            api::ACTION_REMOVE => {
+                let at = users.iter().position(|user| user == data).ok_or_else(bad)?;
+                users.remove(at);
+            }
+            api::ACTION_TITLE if data.len() <= MAX_TITLE => {}
+            api::ACTION_PROFILE_KEY => {}
+            _ => return Err(bad()),
+        }
+    }
+    match users.len() > limit || duplicates(&users) {
+        true => Err(bad()),
+        false => Ok(()),
+    }
+}
+
+/// The user a member to add says it is; its proof, if it has one, not checked yet.
+fn user_of(member: &NewMember) -> Res<Vec<u8>> {
+    let user = match member.presentation.as_slice() {
+        [] => zkgroup::deserialize(member.user.as_slice()).map_err(|_| bad())?,
+        proof => AnyProfileKeyCredentialPresentation::new(proof).map_err(|_| bad())?.get_uuid_ciphertext(),
+    };
+    Ok(zkgroup::serialize::<UuidCiphertext>(&user))
+}
+
+fn duplicates(users: &[Vec<u8>]) -> bool {
+    users.iter().enumerate().any(|(i, user)| users[..i].contains(user))
 }
 
 #[cfg(test)]
@@ -728,6 +774,140 @@ mod tests {
         assert_eq!(run(&low, change(4, api::ACTION_REMOVE, member(5))).unwrap(), 4, "still past it");
         assert_eq!(run(&low, change(5, api::ACTION_ADD, add(5))).unwrap_err().0, bad, "never larger again");
         assert_eq!(run(&low, change(5, api::ACTION_REMOVE, member(1))).unwrap(), 3, "left");
+    }
+
+    /// Past 20 only once every node of the mesh takes changes of such a group (`node_feature` level 3): until this one
+    /// said so its mesh has a member that may not, and the hub names and takes 20.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn groups_past_20_wait_until_every_node_takes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = murmur_hub(dir.path());
+        let app = |group_size: usize| {
+            crate::apps::app_of(crate::config::AppConfig { group_size, ..crate::config::AppConfig::for_tests("yo") })
+        };
+        assert_eq!((hub.group_size(&app(50)).unwrap(), hub.group_size(&app(8)).unwrap()), (GROUP_SIZE, 8));
+        tokio::task::block_in_place(|| hub.db.note_features()).unwrap();
+        assert_eq!((hub.group_size(&app(50)).unwrap(), hub.group_size(&app(8)).unwrap()), (50, 8));
+        assert_eq!(hub.group_size(&app(51)).unwrap(), MAX_GROUP);
+    }
+
+    /// The most a change can cost: a group of 50 all replaced, every proof good, the last one wrong (refused, so it can
+    /// be sent again), and the same good. A measurement: run alone, in release.
+    #[test]
+    #[ignore = "a measurement"]
+    fn the_largest_change_costs() {
+        let hub = hub();
+        let app = |group_size: usize| {
+            crate::apps::app_of(crate::config::AppConfig { group_size, ..crate::config::AppConfig::for_tests("yo") })
+        };
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x59; 32]));
+        let other = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x5a; 32]));
+        let ann = [1u8; 16];
+        for size in [20usize, 50] {
+            let app = app(size);
+            let user = |i: usize| [(size + i) as u8; 16];
+            let new = NewGroup {
+                public_params: zkgroup::serialize(&secret.get_public_params()).into(),
+                auth: auth(&hub, &ann, &secret),
+                title: secret.encrypt_blob_with_padding(random(), b"T", 31).into(),
+                members: vec![keyed(&hub, &ann, [9; 32], &secret)],
+            };
+            let state = GroupState {
+                revision: 1,
+                title: new.title.clone(),
+                members: (0..size)
+                    .map(|i| match i {
+                        0 => hub.new_member(&app, &secret.get_public_params(), &new.members[0], &[]).unwrap(),
+                        _ => {
+                            let member = keyed(&hub, &[0x80 + i as u8; 16], [9; 32], &secret);
+                            hub.new_member(&app, &secret.get_public_params(), &member, &[]).unwrap()
+                        }
+                    })
+                    .collect(),
+            };
+            let id = secret.get_group_identifier();
+            let mut id = id;
+            id[0] ^= size as u8;
+            let made = encode(&state);
+            hub.db.create_group("yo", &id, new.public_params.as_slice(), &made, 1).wait().unwrap();
+            let mut actions: Vec<GroupAction> = (state.members[1..].iter())
+                .map(|m| GroupAction { kind: api::ACTION_REMOVE, data: m.user.clone() })
+                .collect();
+            for i in 1..size {
+                let member = keyed(&hub, &user(i), [9; 32], if i == size - 1 { &other } else { &secret });
+                actions.push(GroupAction { kind: api::ACTION_ADD, data: encode(&member).into() });
+            }
+            let request = api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 2, actions };
+            let bytes = encode(&request).len();
+            let fetch = api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 0, actions: vec![] };
+            let time = |request: &api::GroupRequest| {
+                let start = std::time::Instant::now();
+                let answer = hub.group_request(&app, &id, request).wait();
+                (start.elapsed(), answer.map(|a| a.state.members.len()).map_err(|e| e.0))
+            };
+            let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+            println!("{size}: {bytes} B, load {}", load.trim());
+            for _ in 0..5 {
+                println!("  refused at the last proof {:?}; a fetch {:?}", time(&request), time(&fetch));
+            }
+            let mut good = request.clone();
+            good.actions.last_mut().unwrap().data = encode(&keyed(&hub, &user(size - 1), [9; 32], &secret)).into();
+            println!("  taken {:?}", time(&good));
+        }
+    }
+
+    /// What a change may be is checked before any proof in it (each costs the hub a millisecond or more, and a refused
+    /// request can be sent again and again): these carry proofs that do not hold (another group's), which alone would
+    /// be `403`, and are `400` by their number, kind or the size they make.
+    #[test]
+    fn a_change_past_the_limits_is_refused_before_its_proofs() {
+        let hub = hub();
+        let app = |group_size: usize| {
+            crate::apps::app_of(crate::config::AppConfig { group_size, ..crate::config::AppConfig::for_tests("yo") })
+        };
+        let small = app(3);
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x57; 32]));
+        let other = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x58; 32]));
+        let id = secret.get_group_identifier();
+        let (ann, ben) = ([1u8; 16], [2u8; 16]);
+        let new = |members| NewGroup {
+            public_params: zkgroup::serialize(&secret.get_public_params()).into(),
+            auth: auth(&hub, &ann, &secret),
+            title: secret.encrypt_blob_with_padding(random(), b"T", 31).into(),
+            members,
+        };
+        let foreign = keyed(&hub, &ann, [9; 32], &other);
+        let mine = keyed(&hub, &ann, [9; 32], &secret);
+        let refused = |new| hub.create_group(&small, &id, &new).wait().unwrap_err().0;
+        assert_eq!(refused(new(vec![mine.clone(), foreign.clone()])), StatusCode::FORBIDDEN, "its proof is wrong");
+        hub.create_group(&small, &id, &new(vec![mine, invited(&ben, &secret)])).wait().unwrap();
+        let add = || GroupAction { kind: api::ACTION_ADD, data: oyip::encode(&foreign).into() };
+        let key = || GroupAction { kind: api::ACTION_PROFILE_KEY, data: foreign.presentation.clone() };
+        let title = || GroupAction {
+            kind: api::ACTION_TITLE,
+            data: secret.encrypt_blob_with_padding(random(), b"U", 31).into(),
+        };
+        let remove = |who: &UserId| GroupAction { kind: api::ACTION_REMOVE, data: invited(who, &secret).user };
+        let status = |app: &App, actions: Vec<GroupAction>| {
+            let request = api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 2, actions };
+            hub.group_request(app, &id, &request).wait().unwrap_err().0
+        };
+        let (bad, wrong) = (StatusCode::BAD_REQUEST, StatusCode::FORBIDDEN);
+        assert_eq!(status(&small, vec![add()]), wrong, "one that fits: its proof is read");
+        let invite =
+            |i: u8| GroupAction { kind: api::ACTION_ADD, data: oyip::encode(&invited(&[i; 16], &secret)).into() };
+        assert_eq!(status(&small, vec![remove(&ben), title(), add(), invite(3)]), wrong, "one out, two in: fits");
+        assert_eq!(status(&small, vec![add(), invite(3)]), bad, "too many members");
+        assert_eq!(status(&small, vec![add(), invite(2)]), bad, "one twice");
+        assert_eq!(status(&small, vec![add(), remove(&[7; 16])]), bad, "one not in it");
+        assert_eq!(status(&small, vec![key()]), wrong);
+        assert_eq!(status(&small, vec![key(), key()]), bad, "two keys");
+        assert_eq!(status(&small, vec![title(), title()]), bad, "two titles");
+        assert_eq!(status(&small, vec![add(), GroupAction { kind: 99, data: vec![].into() }]), bad, "no such action");
+        // By the app's own limit, not the most the software takes.
+        let nine = || (3..=10).fold(vec![add()], |actions, i| [actions, vec![invite(i)]].concat());
+        assert_eq!(status(&small, nine()), bad);
+        assert_eq!(status(&app(MAX_GROUP), nine()), wrong);
     }
 
     /// Audit G3: a member adds a `UuidCiphertext` that is no member of this group (one of another group's). The hub
