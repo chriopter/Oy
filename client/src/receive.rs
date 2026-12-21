@@ -10,6 +10,10 @@ pub(super) fn inbox_path(wait: u64) -> String {
     }
 }
 
+/// What the hub said of an account's devices (and its username), asked once an inbox answer, by account key.
+type Answered = (api::LookupResult, Option<String>);
+pub(super) type Asked = BTreeMap<Key, Answered>;
+
 impl<C: AppContent> Client<C> {
     /// Fetches and processes the inbox until it is empty. Transport failures stop it with nothing lost.
     pub(super) fn receive_all(&mut self, wait_s: u64) -> Result<()> {
@@ -125,7 +129,7 @@ impl<C: AppContent> Client<C> {
         // contact must never hold back the contact's own messages (spec 3.2).
         let sender_of = |opened: &[u8]| opened.get(16..).and_then(|p| decode::<Payload>(p).ok()).map(|p| p.account_key);
         let mut kept: BTreeSet<Key> = BTreeSet::new();
-        let mut refreshed = BTreeSet::new();
+        let mut refreshed = Asked::new();
         let mut parked = VecDeque::new();
         // All of them until each is tried: a save on the way has those tried too, seen before if they come again.
         self.parked = self.state.deferred.clone();
@@ -411,11 +415,16 @@ impl<C: AppContent> Client<C> {
 
     /// Processes one opened envelope: the copy for this device, decrypted in the session with its sender's device.
     /// `verified`: its message opened in a session with the account it names (the sender is who it says).
-    pub(super) fn receive(&mut self, opened: &[u8], refreshed: &mut BTreeSet<Key>, verified: &mut bool) -> Result<()> {
+    pub(super) fn receive(&mut self, opened: &[u8], refreshed: &mut Asked, verified: &mut bool) -> Result<()> {
         let mut checked = None;
         let result = self.atomic(|c| c.receive_opened(opened, refreshed, &mut checked, verified));
-        // A roster asked is shared, whether or not the envelope committed: the lookup was made.
+        // A roster asked is shared, whether or not the envelope committed: the lookup was made. Its answer with it: the
+        // devices taken in went with an envelope that did not commit, and the next one needs them.
         refreshed.extend(checked);
+        // So did a name learned with it: asked again with the next.
+        if result.is_err() && *verified {
+            self.names_asked.clear();
+        }
         result
     }
 
@@ -462,8 +471,8 @@ impl<C: AppContent> Client<C> {
     pub(super) fn receive_opened(
         &mut self,
         opened: &[u8],
-        refreshed: &BTreeSet<Key>,
-        checked: &mut Option<Key>,
+        refreshed: &Asked,
+        checked: &mut Option<(Key, Answered)>,
         verified: &mut bool,
     ) -> Result<()> {
         let (certified, payload) = opened.split_at_checked(16).ok_or(Error::Protocol("opened"))?;
@@ -495,24 +504,28 @@ impl<C: AppContent> Client<C> {
         let bytes = copy.message.as_slice();
         if other && copy.kind != KIND_PLAINTEXT && self.opens(&address, &payload.account_key, copy.kind, bytes)? {
             *verified = true;
-            // Every envelope in this batch arrived before the lookup: no second lookup for it.
-            if refreshed.contains(&payload.account_key) {
-                self.note("a message from a replaced device".into());
-                return Ok(());
+            // Every envelope in this batch arrived before the lookup: no second lookup for it, the same answer.
+            let (found, username) = match refreshed.get(&payload.account_key) {
+                Some(answered) => answered.clone(),
+                // Asked at most once a minute a user: a forger claiming numbers costs a lookup a minute, no more.
+                None if !self.may_ask_roster(&user) => {
+                    // As under a lookup limit: this envelope and the sender's next ones are deferred.
+                    self.note("a device under another's number: later".into());
+                    return Err(Error::Refused(status::RATE_LIMITED));
+                }
+                None => self.lookup(&Handle::user(&user_bytes(&user)?), 0, Vec::new())?,
+            };
+            let current = found.account_key == payload.account_key
+                && found.devices.iter().any(|d| d.key == payload.device_key && d.id == payload.device_id);
+            // An answer had before is taken in again only for a device it names.
+            let first = !refreshed.contains_key(&payload.account_key);
+            if found.account_key == payload.account_key && (first || current) {
+                self.take_devices(&user, found.account_key, &found.devices, username.clone())?;
             }
-            // Asked at most once a minute a user: a forger claiming numbers costs a lookup a minute, no more.
-            if !self.may_ask_roster(&user) {
-                // As under a lookup limit: this envelope and the sender's next ones are deferred.
-                self.note("a device under another's number: later".into());
-                return Err(Error::Refused(status::RATE_LIMITED));
+            if first {
+                *checked = Some((payload.account_key, (found, username)));
             }
-            let (found, username) = self.lookup(&Handle::user(&user_bytes(&user)?), 0, Vec::new())?;
-            if found.account_key == payload.account_key {
-                self.take_devices(&user, found.account_key, &found.devices, username)?;
-            }
-            *checked = Some(payload.account_key);
-            let current = found.devices.iter().any(|d| d.key == payload.device_key && d.id == payload.device_id);
-            if found.account_key != payload.account_key || !current {
+            if !current {
                 self.note("a message from a replaced device".into());
                 return Ok(());
             }

@@ -54,7 +54,7 @@ fn plaintext(to: Option<UserId>, content: C) -> Vec<u8> {
 }
 
 fn receive(c: &mut Client, payload: &[u8]) -> Result<()> {
-    c.receive(&[&[0; 16][..], payload].concat(), &mut BTreeSet::new(), &mut false)
+    c.receive(&[&[0; 16][..], payload].concat(), &mut Default::default(), &mut false)
 }
 
 /// The payload made for `c` among one per device.

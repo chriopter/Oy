@@ -372,6 +372,46 @@ fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
     assert_eq!(ben.waiting(), 0, "{:?}", ben.outbox_view());
 }
 
+/// The hold full, and the next Yo comes from a device of a member added since: it is read a second time once there is
+/// room, and not taken for a replaced device's.
+#[test]
+fn a_new_devices_yo_with_no_room_is_not_lost() {
+    const HELD: usize = 64;
+    let (url, zk) = hub(GROUP_SIZE);
+    let mut from = client(&url, &zk, "ROOMFROM", None);
+    let mut to = client(&url, &zk, "ROOMTO", None);
+    let id = from.create_group("ROOM", &[to.user_id().to_owned()]).unwrap().0;
+    to.sync(0).unwrap();
+    to.accept_group(&id).unwrap();
+    from.sync(0).unwrap();
+    to.sync(0).unwrap();
+    from.rename_group(&id, "CHANGED").unwrap();
+    let mut sent: Vec<String> = (0..HELD).map(|i| format!("{i:02}")).collect();
+    for text in &sent {
+        from.send_group(&id, Demo::Text(text.clone())).unwrap();
+    }
+    from.after_sync().unwrap();
+    from.maintenance().unwrap();
+    let mut added = client(&url, &zk, "ROOMFROM", Some(from.account_secret()));
+    added.sync(0).unwrap();
+    added.after_sync().unwrap();
+    for text in ["new 1", "new 2"] {
+        added.send_group(&id, Demo::Text(text.into())).unwrap();
+        sent.push(text.into());
+    }
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        for event in to.sync(0).unwrap() {
+            if let Event::GroupMessage { content: Demo::Text(text), .. } = event {
+                got.push(text);
+            }
+        }
+        to.acknowledge_only(|_| true);
+    }
+    got.sort();
+    assert_eq!(got, sent, "{:?}", to.drop_reasons());
+}
+
 /// The line under OHTTP while the hub takes no more from this address: `429` before anything is unwrapped.
 struct TooMany(Arc<Http>, Arc<AtomicBool>, Arc<AtomicUsize>);
 
