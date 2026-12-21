@@ -2295,6 +2295,21 @@ impl<C: AppContent> Client<C> {
         !self.devices_of(user).is_empty()
     }
 
+    /// `start_chat`, but past the hub's limit (`429`) a user known by id is written to all the same: the message waits
+    /// in the saved outbox, which asks for their keys once the hub takes requests. A name has to be asked first.
+    fn chat_or_wait(&mut self, handle: &Handle) -> Result<String> {
+        let by_id = handle.kind == KIND_USER;
+        if !by_id || self.held_until.lookups <= self.monotonic() {
+            match self.start_chat(handle) {
+                Err(error) if by_id && self.limited(&error) => {}
+                other => return other,
+            }
+        }
+        let user = hex(handle.value.as_slice());
+        self.state.contacts.entry(user.clone()).or_default();
+        Ok(user)
+    }
+
     /// Starts writing to whoever `handle` names (spec 3.1), with a bundle; returns the user id.
     fn start_chat(&mut self, handle: &Handle) -> Result<String> {
         let (found, username) = self.lookup(handle, api::LOOKUP_PREKEYS, Vec::new())?;
@@ -2446,7 +2461,7 @@ impl<C: AppContent> Client<C> {
         self.check_sendable(user.as_deref())?;
         let peer = match user.filter(|u| self.has_chat(u)) {
             Some(user) => user,
-            None => self.start_chat(&handle)?,
+            None => self.chat_or_wait(&handle)?,
         };
         // A user known only now (a lookup): their page, and so their block, before anything goes.
         self.page_of_opened(&peer)?;

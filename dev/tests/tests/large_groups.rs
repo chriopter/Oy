@@ -457,3 +457,63 @@ fn a_group_yo_past_the_address_limit_goes_once_after_it() {
     got.sort();
     assert_eq!(got, vec![vec!["one".to_owned(), "two".to_owned()]; 6], "once each, in order");
 }
+
+/// A first Yo past the hub's limit by address, to someone never written to (known by id, as an app has them): taken
+/// into the saved outbox before their keys are here, so a restart keeps it, and it goes once. Nothing goes to someone
+/// blocked meanwhile (until an unblock) or taken off the list.
+#[test]
+fn a_first_yo_past_the_address_limit_is_kept_over_a_restart() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let (full, refused) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)));
+    let line = || {
+        let limited = Arc::new(TooMany(http(&url), full.clone(), refused.clone()));
+        let pq = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
+        Arc::new(oy_client::ohttp::Ohttp::new(limited.clone(), limited, vec![pq]))
+    };
+    let mut from = client_on(line(), &zk, "FIRSTFROM", None);
+    let mut others: Vec<Client> =
+        ["FIRSTKEPT", "FIRSTBLOCKED", "FIRSTREMOVED"].map(|name| client(&url, &zk, name, None)).into();
+    let ids: Vec<String> = others.iter().map(|c| c.user_id().to_owned()).collect();
+
+    full.store(true, Ordering::Relaxed);
+    for id in &ids {
+        from.send(id, Demo::Text("one".into())).expect("taken: it waits, it is not lost");
+    }
+    from.send(&ids[0], Demo::Text("two".into())).expect("taken");
+    assert_eq!(refused.load(Ordering::Relaxed), 1, "asked once, nothing before the time named");
+    let _ = from.set_blocked(&ids[1], true);
+    from.remove_friend(&ids[2]).unwrap();
+    // The app ends and starts twice, once with the limit still on.
+    let mut saved = from.saved();
+    drop(from);
+    let mut from = Client::restore(line(), &saved).unwrap();
+    assert!(matches!(from.sync(0), Err(Error::Limited(_))));
+    saved = from.saved();
+    drop(from);
+    full.store(false, Ordering::Relaxed);
+    let mut from = Client::restore(line(), &saved).unwrap();
+    from.set_zk_params(&zk).unwrap();
+    for _ in 0..3 {
+        from.sync(0).unwrap();
+        from.after_sync().unwrap();
+    }
+    assert_eq!(from.waiting(), 0, "{:?}", from.outbox_view());
+    let mut got = |i: usize| {
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            for event in others[i].sync(0).unwrap() {
+                if let Event::Message { content: Demo::Text(text), .. } = event {
+                    texts.push(text);
+                }
+            }
+            others[i].acknowledge_only(|_| true);
+        }
+        texts
+    };
+    assert_eq!(got(0), ["one", "two"], "once each, in order");
+    assert_eq!(got(1), [""; 0], "blocked meanwhile");
+    assert_eq!(got(2), [""; 0], "taken off the list meanwhile");
+    from.set_blocked(&ids[1], false).unwrap();
+    from.sync(0).unwrap();
+    assert_eq!(got(1), ["one"], "paused until the unblock (spec 3.3)");
+}
