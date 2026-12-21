@@ -50,8 +50,8 @@ zkgroup = { workspace = true }
 # RUST_LOG for Murmur's and openraft's own lines (main.rs); Murmur depends on it already.
 tracing-subscriber = { version = "=0.3.24", features = ["env-filter"] }
 
-ohttp = { version = "=0.8.0", default-features = false, features = ["server", "rust-hpke"] }
-bhttp = "=0.8.0"
+ohttp = { version = "=0.9.0", default-features = false, features = ["server", "rust-hpke"] }
+bhttp = "=0.9.0"
 httpdate = "=1.0.4"
 # The inner routes served in-process (Oblivious HTTP, spec 4.1).
 tower = { version = "=0.5.3", features = ["util"] }
@@ -69,5 +69,5 @@ unicode-normalization = "=0.1.26"
 hyper-util = { version = "=0.1.22", features = ["tokio", "client-legacy", "http1"] }
 
 [dev-dependencies]
-ohttp = { version = "=0.8.0", default-features = false, features = ["client", "server", "rust-hpke"] }
+ohttp = { version = "=0.9.0", default-features = false, features = ["client", "server", "rust-hpke"] }
 rcgen = { version = "=0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
