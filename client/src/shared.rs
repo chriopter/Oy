@@ -44,8 +44,14 @@ pub fn user_for<L: Locked>(locked: &L, to: &str) -> Result<String, L::Error> {
     if let Some(user) = locked.step(|c| c.pinned_contact(to))? {
         return Ok(user);
     }
-    let whois = locked.step(|c| c.whois_begin(to))??;
-    let (user, username, bot) = whois.send()?;
+    let whois = locked.step(|c| c.lookups_held().and_then(|()| c.whois_begin(to)))??;
+    let (user, username, bot) = match whois.send() {
+        Ok(found) => found,
+        Err(error) => {
+            locked.step(|c| c.limited(&error))?;
+            return Err(error.into());
+        }
+    };
     locked.step(|c| c.note_bot(&user, bot).and_then(|()| c.whois_end(to, &user, username)))??;
     Ok(user)
 }

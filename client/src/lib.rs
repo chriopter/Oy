@@ -2296,14 +2296,13 @@ impl<C: AppContent> Client<C> {
     }
 
     /// `start_chat`, but past the hub's limit (`429`) a user known by id is written to all the same: the message waits
-    /// in the saved outbox, which asks for their keys once the hub takes requests. A name has to be asked first.
+    /// in the saved outbox, which asks for their keys once the hub takes requests. A name has to be asked first: refused
+    /// until then, without asking the hub.
     fn chat_or_wait(&mut self, handle: &Handle) -> Result<String> {
-        let by_id = handle.kind == KIND_USER;
-        if !by_id || self.held_until.lookups <= self.monotonic() {
-            match self.start_chat(handle) {
-                Err(error) if by_id && self.limited(&error) => {}
-                other => return other,
-            }
+        let chat = self.lookups_held().and_then(|()| self.start_chat(handle));
+        let limited = chat.as_ref().is_err_and(|error| self.limited(error));
+        if !limited || handle.kind != KIND_USER {
+            return chat;
         }
         let user = hex(handle.value.as_slice());
         self.state.contacts.entry(user.clone()).or_default();
@@ -3836,6 +3835,14 @@ mod handle_tests {
         client.prepare().unwrap();
         assert_eq!(transport.0.load(Ordering::SeqCst), 2, "asked again after it");
         assert_eq!(client.waiting(), 2, "kept: not now is not never");
+        // Who a name is has to be asked before anything can wait: refused for as long, without asking.
+        assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Limited(_))));
+        assert_eq!(transport.0.load(Ordering::SeqCst), 2, "a name is not asked meanwhile either");
+        client.pass_time_for_tests(LOOKUP_LIMIT_WAIT_MS);
+        client.state.outbox.clear();
+        assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Refused(status::RATE_LIMITED))));
+        assert!(matches!(client.send("somebody", Demo::Ping), Err(Error::Limited(_))));
+        assert_eq!(transport.0.load(Ordering::SeqCst), 3, "asked again after it, once");
     }
 
     /// What a contact's own state holds (a key to confirm, an app too old) waits quietly: its row says so, the global

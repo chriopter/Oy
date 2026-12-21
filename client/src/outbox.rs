@@ -214,7 +214,7 @@ impl<C: AppContent> Client<C> {
 
     /// Whether `error` is a `429` to a request the outbox needs first (a lookup, a group's endorsements): those then
     /// wait for its time, and after an address's limit every delivery too.
-    pub(super) fn limited(&mut self, error: &Error) -> bool {
+    pub(crate) fn limited(&mut self, error: &Error) -> bool {
         let now = self.monotonic();
         match error {
             Error::Limited(ms) => {
@@ -225,6 +225,14 @@ impl<C: AppContent> Client<C> {
             _ => return false,
         }
         true
+    }
+
+    /// `Limited` for the rest of the time a `429` holds lookups: nobody asks the hub meanwhile.
+    pub(crate) fn lookups_held(&self) -> Result<()> {
+        match self.held_until.lookups.saturating_sub(self.monotonic()) {
+            0 => Ok(()),
+            wait => Err(Error::Limited(wait)),
+        }
     }
 
     /// What of the outbox can go now, in order per user, encrypted for the user's device with its device check (3.2);
