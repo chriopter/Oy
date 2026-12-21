@@ -138,7 +138,7 @@ impl<C: AppContent> Client<C> {
             let mut verified = false;
             match self.receive(&payload, &mut refreshed, &mut verified) {
                 Ok(()) => {}
-                Err(error) if crate::retry_later(&error) => {
+                Err(error) if crate::groups::not_now(&error) => {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
                     parked.push_back(payload)
                 }
@@ -177,13 +177,15 @@ impl<C: AppContent> Client<C> {
             let mut verified = false;
             self.receiving = Some(item.id);
             let mut received = self.receive(&payload, &mut refreshed, &mut verified);
-            if self.hold_full() && received.as_ref().is_err_and(crate::retry_later) && !self.guest_late() {
-                // No room for one more group Yo: the groups of those held are fetched first, then it is read again. No
-                // room still (the hub has no answer for them now): it stays at the hub, as anything not taken in now.
+            if received.as_ref().is_err_and(Self::no_room) && !self.guest_late() {
+                // No room for one more group Yo: the groups of those held are fetched first, then it is read again. Not
+                // fetched, whatever the reason, and no room still: it stays at the hub.
                 let fetched = self.fetch_held();
                 received = self.receive(&payload, &mut refreshed, &mut verified);
                 if let (Err(_), Err(why)) = (&received, fetched) {
-                    received = Err(why);
+                    self.receiving = None;
+                    stopped = Some(why);
+                    break;
                 }
             }
             self.receiving = None;
@@ -195,9 +197,9 @@ impl<C: AppContent> Client<C> {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
                     self.park(payload);
                 }
-                // Not this envelope's fault (the network, or the state not readable now): it stays at the hub and is
-                // read again next time.
-                Err(error) if crate::retry_later(&error) => {
+                // Not this envelope's fault (the network, this device refused or replaced, the state not readable now):
+                // it stays at the hub and is read again next time.
+                Err(error) if crate::groups::not_now(&error) => {
                     stopped = Some(error);
                     break;
                 }
@@ -216,7 +218,7 @@ impl<C: AppContent> Client<C> {
         if !done.is_empty() {
             // Saved before the hub may forget: what was processed must survive a crash right after the ack.
             self.persist()?;
-            if !self.ack(done)? {
+            if !self.ack(done)? && stopped.is_none() {
                 return Ok((false, Vec::new()));
             }
         }

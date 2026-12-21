@@ -36,7 +36,7 @@ pub struct GroupView {
 }
 
 /// A refusal for now only: `retryable`, a refused signature (`401`: clock off, a replay), a failed save, replaced.
-fn not_now(error: &Error) -> bool {
+pub(crate) fn not_now(error: &Error) -> bool {
     retryable(error) || matches!(error, Error::Refused(401) | Error::Save(_) | Error::Replaced)
 }
 
@@ -45,6 +45,8 @@ pub(crate) const MAX_GROUPS: usize = 256;
 /// Group Yos held at once while their group is fetched (`State::group_held`), of all groups together. The next one is
 /// taken in only once a group of theirs was fetched (`fetch_held`): until then it stays at the hub, not acknowledged.
 const MAX_HELD: usize = 64;
+/// Why a group Yo stays at the hub: `MAX_HELD` of them wait here.
+const NO_ROOM: &str = "too many group Yos wait for their group";
 /// How often a change is made again on what the hub has meanwhile (`409`) before it gives up.
 const CHANGE_TRIES: usize = 4;
 /// Endorsements are used until this long before they expire, then fetched anew.
@@ -654,22 +656,33 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether no more group Yos can be held (`MAX_HELD`).
-    pub(crate) fn hold_full(&self) -> bool {
+    fn hold_full(&self) -> bool {
         self.state.group_held.len() >= MAX_HELD
     }
 
+    /// Whether a message was not taken in for want of room (`group_yo`).
+    pub(crate) fn no_room(error: &Error) -> bool {
+        matches!(error, Error::Network(why) if why == NO_ROOM)
+    }
+
     /// Fetches the groups the held Yos wait for, so they show and make room. A group the hub has no answer for now does
-    /// not keep the others from it.
+    /// not keep the others from it; without an answer, or with one to this device (too many requests, its signature), no
+    /// other is asked.
     pub(crate) fn fetch_held(&mut self) -> Result<()> {
+        // As `refresh_groups`: nothing can be fetched, so nothing is given up.
+        if self.zk.is_none() {
+            return Ok(());
+        }
         let ids: std::collections::BTreeSet<String> = self.state.group_held.iter().map(|(id, _)| id.clone()).collect();
         let mut later = Ok(());
         for id in ids {
             match self.fetch_group(&id) {
                 Ok(()) => {}
                 Err(error) if not_now(&error) => {
-                    let answered = matches!(error, Error::Refused(_));
+                    let others =
+                        matches!(error, Error::Refused(s) if s != status::RATE_LIMITED && s != status::UNAUTHORIZED);
                     later = Err(error);
-                    if !answered {
+                    if !others {
                         break;
                     }
                 }
@@ -824,7 +837,7 @@ impl<C: AppContent> Client<C> {
                 self.note("a group's Yo without group params, too many held".into());
                 return Ok(());
             }
-            return Err(Error::Network("too many group Yos wait for their group".into()));
+            return Err(Error::Network(NO_ROOM.into()));
         }
         // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 3.3), and not on a
         // stateless account (4.3).

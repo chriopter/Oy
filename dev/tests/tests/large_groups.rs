@@ -65,16 +65,23 @@ fn line(url: &str) -> Arc<dyn Transport> {
     Arc::new(oy_client::ohttp::Ohttp::new(http(url), http(url), vec![pq]))
 }
 
-/// A hub that answers "later" for groups while `1`.
-struct GroupsLater(Arc<dyn Transport>, Arc<AtomicBool>);
+/// What a hub answers instead of itself: to a path, with the names of its headers.
+type Instead = Arc<Mutex<Option<Box<dyn FnMut(&str, &[(String, String)]) -> Option<Response> + Send>>>>;
 
-impl Transport for GroupsLater {
+struct Answering(Arc<dyn Transport>, Instead);
+
+impl Transport for Answering {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-        if path.starts_with("/v1/groups/") && self.1.load(Ordering::Relaxed) {
-            return Ok(Response { status: 503, body: Vec::new() });
-        }
-        self.0.request(method, path, headers, body)
+        let instead = self.1.lock().unwrap().as_mut().and_then(|f| f(path, headers));
+        instead.map_or_else(|| self.0.request(method, path, headers, body), Ok)
     }
+}
+
+/// `status` with `body` to every path starting with `prefix`.
+fn answer(instead: &Instead, prefix: &'static str, status: u16, body: &'static str) {
+    *instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        path.starts_with(prefix).then(|| Response { status, body: body.as_bytes().to_vec() })
+    }));
 }
 
 fn client_on(line: Arc<dyn Transport>, zk: &[u8], name: &str, account: Option<[u8; 32]>) -> Client {
@@ -197,14 +204,15 @@ fn a_group_at_the_limit_works_for_everyone_with_two_devices_each() {
 }
 
 /// More Yos than are held while their groups are fetched (`MAX_HELD`), in one inbox answer, to two groups changed since
-/// the receiver last read: all of them show, once each, whether the hub answers for the groups at once or "later" first.
+/// the receiver last read: all of them show, once each, whether the hub answers for the groups at once or first not, for
+/// whatever reason. Those with no room stay at the hub meanwhile, none is parked here.
 #[test]
 fn a_burst_to_changed_groups_loses_nothing() {
     const EACH: usize = 45;
     let (url, zk) = hub(MAX_GROUP);
-    let later = Arc::new(AtomicBool::new(false));
+    let instead = Instead::default();
     let mut from = client(&url, &zk, "BURSTFROM", None);
-    let mut to = client_on(Arc::new(GroupsLater(line(&url), later.clone())), &zk, "BURSTTO", None);
+    let mut to = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, "BURSTTO", None);
     let member = [to.user_id().to_owned()];
     let groups = ["FIRST", "SECOND"].map(|name| from.create_group(name, &member).unwrap().0);
     to.sync(0).unwrap();
@@ -221,7 +229,9 @@ fn a_burst_to_changed_groups_loses_nothing() {
             })
             .collect()
     };
-    for (round, hub_later) in [false, true].into_iter().enumerate() {
+    // The last one says this device was replaced: the app is told, nothing is lost by it.
+    let answers = [None, Some((503, "")), Some((401, "")), Some((429, "device")), Some((410, ""))];
+    for (round, hub_later) in answers.into_iter().enumerate() {
         let mut sent = Vec::new();
         for (g, id) in groups.iter().enumerate() {
             from.rename_group(id, &format!("ROUND{round}")).unwrap();
@@ -230,22 +240,29 @@ fn a_burst_to_changed_groups_loses_nothing() {
                 from.send_group(id, Demo::Text(sent.last().unwrap().clone())).unwrap();
             }
         }
-        later.store(hub_later, Ordering::Relaxed);
         let mut got = Vec::new();
-        if hub_later {
+        if let Some((status, body)) = hub_later {
+            answer(&instead, "/v1/groups/", status, body);
             for _ in 0..3 {
-                got.extend(to.sync(0).map(texts).unwrap_or_default());
+                let synced = to.sync(0);
+                assert!(status != 410 || matches!(synced, Err(Error::Replaced)), "told: {synced:?}");
+                got.extend(synced.map(texts).unwrap_or_default());
                 to.acknowledge_only(|_| true);
             }
             assert_eq!(got.len(), 0, "their groups are not known at that revision yet");
-            later.store(false, Ordering::Relaxed);
+            assert_eq!(to.deferred(), 0, "{status}: the hub keeps them");
+            *instead.lock().unwrap() = None;
+            if status == 410 {
+                to = Client::restore(line(&url), &to.saved()).unwrap();
+                to.set_zk_params(&zk).unwrap();
+            }
         }
         for _ in 0..3 {
             got.extend(texts(to.sync(0).unwrap()));
             to.acknowledge_only(|_| true);
         }
         got.sort();
-        assert_eq!(got, sent, "hub later: {hub_later}");
+        assert_eq!(got, sent, "hub first: {hub_later:?}");
     }
 }
 

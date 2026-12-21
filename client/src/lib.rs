@@ -3954,6 +3954,22 @@ mod handle_tests {
         assert_eq!(client.waiting(), 1);
     }
 
+    /// Before the app gave its group params no group can be fetched: what is held for one stays held.
+    #[test]
+    fn without_group_params_nothing_held_is_given_up() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "NOPARAMS", None, None, None, Push::none(), None).unwrap();
+        client.zk = None;
+        let key = [9; 32];
+        let id = groups::group_id_of(&key);
+        client.state.groups.insert(id.clone(), state::Group { key: hex(&key), ..Default::default() });
+        let held = Event::GroupMessage { group: id.clone(), user: hex(&[2; 16]), sent_at_ms: 1, content: Demo::Ping };
+        client.state.group_held.push((id.clone(), held));
+        client.fetch_held().unwrap();
+        assert_eq!(client.state.group_held.len(), 1);
+        assert!(client.state.groups.contains_key(&id));
+    }
+
     /// A contact renamed again and again is remembered by its newest few names, the latest last, not by every one.
     #[test]
     fn a_contact_keeps_only_its_newest_names() {
