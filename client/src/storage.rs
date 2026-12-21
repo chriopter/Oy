@@ -74,9 +74,13 @@ pub(crate) struct Cache {
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
     /// Groups a record taken in says otherwise of than this device (left, or not): to be asked of the hub
-    /// (`recheck_groups`), and when each was last.
+    /// (`groups_to_check`), and when each was last.
     groups_due: BTreeSet<String>,
     groups_asked: BTreeMap<String, u64>,
+    /// Groups the record has as left and the hub said once it is in (`doubt_left`); and the one being asked for the
+    /// first time now, whose answer does not go into the storage.
+    groups_doubted: BTreeSet<String>,
+    group_unsure: Option<String>,
 }
 
 /// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
@@ -87,6 +91,10 @@ fn record_digest(storage: &Storage) -> [u8; 32] {
     let content = Storage { version: 0, ..storage.clone() };
     oyip::sha256(&serde_json::to_vec(&content).expect("storage encodes"))
 }
+
+/// A group another device left this short ago may still have the account in it at a node of the mesh (a fetch reads a
+/// copy at most 2 s old), the devices' clocks a little apart.
+const LEFT_JUST_NOW_MS: u64 = 20_000;
 
 /// Devices quiet for this long start over (`turn_wait`).
 const TURNS_FORGOTTEN_MS: u64 = 10 * 60 * 1000;
@@ -669,6 +677,9 @@ impl<C: AppContent> Client<C> {
         };
         let Some(key) = crate::state::unhex(&group.key) else { return };
         let (left, accepted) = (group.left, group.accepted);
+        if !left && self.storage_cache.group_unsure.as_deref() == Some(id) {
+            return;
+        }
         let storage = &mut self.state.storage;
         if left && storage.groups.get(id).is_none_or(|g| g.removed.value) {
             return;
@@ -717,21 +728,46 @@ impl<C: AppContent> Client<C> {
         ids.filter(|id| self.stored_group_key(id).is_some()).cloned().collect()
     }
 
-    /// The groups another device says otherwise of than this one (left, or not): fetched with the next
-    /// `refresh_groups`, so the hub decides, the same for every device. One at most once a minute.
-    fn recheck_groups(&mut self) {
+    /// The groups another device says otherwise of than this one (left, or not), to be asked of the hub now
+    /// (`refresh_groups`), so it decides, the same for every device. Each at most once a minute, whatever comes of it.
+    pub(crate) fn groups_to_check(&mut self) -> Vec<String> {
         let now = (self.clock)();
+        let mut check = Vec::new();
         for id in std::mem::take(&mut self.storage_cache.groups_due) {
             if self.storage_cache.groups_asked.get(&id).is_some_and(|at| !crate::passed(now, *at, 60_000)) {
                 self.storage_cache.groups_due.insert(id);
                 continue;
             }
             // Also where this device's own word is the later one and stays: it may be the one that is wrong.
-            if let Some(group) = self.state.groups.get_mut(&id).filter(|g| g.revision > 0) {
-                group.named = group.named.max(group.revision.saturating_add(1));
-                self.storage_cache.groups_asked.insert(id, now);
+            if self.state.groups.get(&id).is_some_and(|g| g.revision > 0) {
+                self.storage_cache.groups_asked.insert(id.clone(), now);
+                check.push(id);
             }
         }
+        check
+    }
+
+    /// A group `groups_to_check` handed out and the hub did not answer for: again, a minute after.
+    pub(crate) fn check_group_again(&mut self, id: String) {
+        self.storage_cache.groups_due.insert(id);
+    }
+
+    /// Before the hub is asked of a group (`recheck_groups`): whether another device's word is that it was left just
+    /// now (`LEFT_JUST_NOW_MS`) and this is the first time the hub is asked since. An answer that this account is in
+    /// it then leaves that word.
+    pub(crate) fn doubt_left(&mut self, id: &str) -> bool {
+        let now = crate::wall_ms();
+        let left = (self.state.storage.groups.get(id))
+            .is_some_and(|g| g.removed.value && g.removed.at.abs_diff(now) < LEFT_JUST_NOW_MS);
+        let first = left && !self.storage_cache.groups_doubted.remove(id);
+        self.storage_cache.group_unsure = first.then(|| id.to_owned());
+        first
+    }
+
+    /// After it: whether to ask once more (`doubted` as `doubt_left` said, `in_it` the hub's answer).
+    pub(crate) fn doubt_over(&mut self, id: &str, doubted: bool, in_it: bool) -> bool {
+        self.storage_cache.group_unsure = None;
+        doubted && in_it && self.storage_cache.groups_doubted.insert(id.to_owned())
     }
 
     fn storage_changed(&mut self) -> Result<()> {
@@ -1225,7 +1261,6 @@ impl<C: AppContent> Client<C> {
             self.read_storage()?;
             self.persist()?;
         }
-        self.recheck_groups();
         // The groups this device knows and the storage has nothing of. One it has is left as it is: that this device
         // sees it otherwise may only be old here, and two devices that each set their own view at every sync never
         // stop. What the hub says of a group is stored as it says it (`take_answer`, `unstore_group`).
