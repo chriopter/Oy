@@ -937,7 +937,7 @@ impl<C: AppContent> Client<C> {
     /// choice); `finish_registration` sends it.
     pub fn replace_on_register(&mut self, number: u8) -> Result<()> {
         let pending = self.state.registering.as_mut().ok_or(Error::Protocol("not registering"))?;
-        let register = api::Register::decode_any(&pending.request)?;
+        let (register, _) = api::Register::decode_replacing(&api::Register::saved(&pending.request))?;
         let replacing = api::RegisterReplacing {
             username: register.username,
             attest: register.attest,
@@ -984,7 +984,7 @@ impl<C: AppContent> Client<C> {
             let challenge =
                 registering.attest_challenge.iter().map(|c| (api::HEADER_ATTEST_CHALLENGE.to_owned(), c.clone()));
             let headers: Vec<_> = challenge.chain(registering.vault_headers.iter().cloned()).collect();
-            match self.registered(api::REGISTER, &headers, &registering.request) {
+            match self.registered(api::REGISTER, &headers, &api::Register::saved(&registering.request)) {
                 Ok(()) => self.state.registering = None,
                 // The answer may be lost after the hub took it: asked first, next round.
                 Err(Error::Network(_)) if tries < REGISTER_TRIES => tries += 1,

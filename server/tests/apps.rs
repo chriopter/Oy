@@ -84,8 +84,8 @@ struct Phone {
     last_time: AtomicU64,
 }
 
-/// What a registration answered: the phone, or the status.
-async fn register(url: &str, app: Option<&str>, name: &str, push: api::Push) -> Result<Phone, u16> {
+/// A new account's registration, as an app without attestation sends it, and its account and auth keys.
+fn registration(name: &str, push: api::Push) -> (api::Register, KeyPair, KeyPair) {
     let account = KeyPair::generate(&mut rand::rng());
     let auth = KeyPair::generate(&mut rand::rng());
     let device_key = public(&KeyPair::generate(&mut rand::rng()));
@@ -96,7 +96,7 @@ async fn register(url: &str, app: Option<&str>, name: &str, push: api::Push) -> 
         |msg: &[u8]| (*account.private_key.calculate_signature(msg, &mut rand::rng()).unwrap()).try_into().unwrap();
     let certificate =
         cert::DeviceCertificate { account_key: public(&account), signature: sign(&cert::to_be_signed(&device_key)) };
-    let body = oyip::encode(&api::Register {
+    let register = api::Register {
         username: handle.value.clone(),
         attest: None,
         device: api::NewDevice {
@@ -114,8 +114,15 @@ async fn register(url: &str, app: Option<&str>, name: &str, push: api::Push) -> 
                 kyber: Vec::new(),
             },
         },
-    });
-    let mut post = reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body);
+    };
+    (register, account, auth)
+}
+
+/// What a registration answered: the phone, or the status.
+async fn register(url: &str, app: Option<&str>, name: &str, push: api::Push) -> Result<Phone, u16> {
+    let (register, account, auth) = registration(name, push);
+    let api::NewDevice { device_id, device_key, .. } = register.device;
+    let mut post = reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(oyip::encode(&register));
     // A client of before apps names its platform and build only.
     post = post.header(api::HEADER_APP, app.map_or("ios/100".to_owned(), named));
     let answer = post.inside().await.unwrap();
@@ -1015,4 +1022,20 @@ async fn t31_a_direct_upload_is_answered_426_after_its_body() {
     let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[9u8; 16]));
     let head = format!("PUT {path} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n", api::HEADER_APP, named("alpha"));
     refused_after_body(&hub.url, &head, 4 << 20, "426").await;
+}
+
+/// An app without attestation (F-Droid) registers with an empty `attest`; a body without the field, as apps before
+/// attestation sent it, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t32_a_register_needs_the_attest_field_but_no_attestation() {
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let (register, ..) = registration("Fdroid", api::Push::none());
+    let old = api::RegisterLegacy { username: register.username.clone(), device: register.device.clone() };
+    for (body, status) in [(oyip::encode(&old), 400), (oyip::encode(&register), 200)] {
+        let request = reqwest::Client::new()
+            .post(format!("{}{}", hub.url, api::REGISTER))
+            .header(api::HEADER_APP, named("alpha"))
+            .body(body);
+        assert_eq!(request.inside().await.unwrap().status().as_u16(), status);
+    }
 }

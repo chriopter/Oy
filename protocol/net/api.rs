@@ -234,7 +234,7 @@ pub struct Register {
     pub device: NewDevice,
 }
 
-/// `Register` as clients before attestation send it: no `attest`.
+/// `Register` as clients before attestation saved it: no `attest`. A hub takes it no more.
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct RegisterLegacy {
     pub username: VLBytes,
@@ -255,22 +255,23 @@ pub struct RegisterReplacing {
 pub const DEVICE_LIMIT: &[u8] = b"device_limit";
 
 impl Register {
-    /// A `Register` of either form: the current one, else the legacy one without `attest`. Decoding is exact,
-    /// so a body only ever fits one of them.
-    pub fn decode_any(bytes: &[u8]) -> Result<Self, crate::Error> {
-        Self::decode_replacing(bytes).map(|(register, _)| register)
-    }
-
-    /// `decode_any`, or a `RegisterReplacing` with the number of the device it replaces.
+    /// What a hub takes: a `Register`, or a `RegisterReplacing` with the number of the device it replaces.
     pub fn decode_replacing(bytes: &[u8]) -> Result<(Self, Option<u8>), crate::Error> {
         if let Ok(register) = crate::decode::<Register>(bytes) {
             return Ok((register, None));
         }
-        if let Ok(r) = crate::decode::<RegisterReplacing>(bytes) {
-            return Ok((Register { username: r.username, attest: r.attest, device: r.device }, Some(r.replace)));
+        let r: RegisterReplacing = crate::decode(bytes)?;
+        Ok((Register { username: r.username, attest: r.attest, device: r.device }, Some(r.replace)))
+    }
+
+    /// A registration a client saved to send again, as a hub takes it: one saved before attestation gets its empty
+    /// `attest` (which the device's proof does not cover), any other stays as it is.
+    pub fn saved(bytes: &[u8]) -> Vec<u8> {
+        // Today's forms first: a body of theirs can read as the old one too.
+        match (Self::decode_replacing(bytes), crate::decode::<RegisterLegacy>(bytes)) {
+            (Err(_), Ok(old)) => crate::encode(&Register { username: old.username, attest: None, device: old.device }),
+            _ => bytes.to_vec(),
         }
-        let old: RegisterLegacy = crate::decode(bytes)?;
-        Ok((Register { username: old.username, attest: None, device: old.device }, None))
     }
 }
 
@@ -1021,9 +1022,10 @@ pub struct AttestResult {
 mod register_tests {
     use super::*;
 
-    /// An old client's `Register` (no `attest`) still decodes; the current one round-trips with or without it.
+    /// A hub takes a `Register` with an `attest` or an empty one, never one without the field; a client's saved one
+    /// without it is sent with an empty one.
     #[test]
-    fn register_of_both_forms_decodes() {
+    fn a_register_without_the_attest_field_is_only_read_from_a_clients_state() {
         let device = NewDevice {
             device_id: [7; 16],
             device_key: [1; KEY_LEN],
@@ -1035,11 +1037,18 @@ mod register_tests {
             proof: [4; 64],
         };
         let old = RegisterLegacy { username: b"Abcde".to_vec().into(), device: device.clone() };
-        let decoded = Register::decode_any(&crate::encode(&old)).unwrap();
-        assert_eq!((decoded.attest, decoded.device), (None, device.clone()));
+        assert!(Register::decode_replacing(&crate::encode(&old)).is_err());
+        let (saved, replace) = Register::decode_replacing(&Register::saved(&crate::encode(&old))).unwrap();
+        assert_eq!((saved.attest, saved.device, replace), (None, device.clone(), None));
         for attest in [None, Some(Attest { platform: ATTEST_IOS, payload: vec![5].into() })] {
             let new = Register { username: b"Abcde".to_vec().into(), attest, device: device.clone() };
-            assert_eq!(Register::decode_any(&crate::encode(&new)).unwrap(), new);
+            let bytes = crate::encode(&new);
+            assert_eq!(Register::saved(&bytes), bytes);
+            assert_eq!(Register::decode_replacing(&bytes).unwrap(), (new.clone(), None));
+            let Register { username, attest, device } = new.clone();
+            let bytes = crate::encode(&RegisterReplacing { username, attest, device, replace: 3 });
+            assert_eq!(Register::saved(&bytes), bytes);
+            assert_eq!(Register::decode_replacing(&bytes).unwrap(), (new, Some(3)));
         }
     }
 }
