@@ -448,6 +448,7 @@ impl<C: AppContent> Client<C> {
             contact.key_due = false;
             contact.receipt_due = false;
         }
+        self.drop_waiting(user);
         if let Some(friend) = self.state.lists.existing_friend_mut(user) {
             friend.removed.set(true, now);
             self.storage_touch(user);
@@ -768,6 +769,10 @@ impl<C: AppContent> Client<C> {
         for (user, blocked, removed, said_yes) in friends {
             if blocked.at > 0 {
                 self.apply_block(&user, blocked.value);
+            }
+            // Taken off the list on another device: whoever is written to from here is on it (`keep_friend`).
+            if removed && !self.state.stateless {
+                self.drop_waiting(&user);
             }
             // Stateless: a friend another device keeps is no contact here (spec 4.3); its block above holds.
             if !removed && !blocked.value && !self.state.stateless {
@@ -1745,6 +1750,49 @@ mod stateless {
             _: &[u8],
         ) -> std::result::Result<crate::Response, String> {
             Err("offline".into())
+        }
+    }
+
+    /// Someone taken off the list, here or by another device of the account: what still waits for them alone goes no
+    /// more, nor its copy to the own devices. What goes to them as a group's member stays, and everyone else's.
+    #[test]
+    fn nothing_waits_for_someone_taken_off_the_list() {
+        use crate::Message;
+        use oyip::seal::control::{Control, GroupTag};
+        use oyip::seal::envelope::Plain;
+        let (gone, kept, me) = ("ab".repeat(16), "cd".repeat(16), "ef".repeat(16));
+        for elsewhere in [false, true] {
+            let mut c = Client::<Demo>::registering(
+                std::sync::Arc::new(Offline),
+                "LIST",
+                None,
+                None,
+                None,
+                crate::Push::none(),
+                None,
+            )
+            .unwrap();
+            c.state.user_id = me.clone();
+            let plain = |to: Option<&str>, group: Option<GroupTag>, content: Demo| {
+                let content = Message { sent_at_ms: 1, group, content }.encode().unwrap().into();
+                oyip::encode(&Plain { to: to.map(|user| crate::user_bytes(user).unwrap()), content })
+            };
+            for user in [&gone, &kept] {
+                c.state.insert_friend_for_tests(user, Friend::default());
+                c.enqueue(user, plain(None, None, Demo::from_control(Control::ProfileKey([3; 32]))));
+                c.enqueue(user, plain(None, None, Demo::Ping));
+                c.enqueue(&me, plain(Some(user), None, Demo::Ping));
+                c.enqueue(user, plain(None, Some(GroupTag { key: [4; 32], revision: 1 }), Demo::Ping));
+            }
+            if elsewhere {
+                let page = c.page_of(&gone);
+                c.state.lists.friend_mut(&gone, page).removed.set(true, crate::wall_ms());
+                c.apply_storage();
+            } else {
+                c.remove_friend(&gone).unwrap();
+            }
+            let left: Vec<u64> = c.state.outbox.iter().map(|item| item.seq).collect();
+            assert_eq!(left, [4, 5, 6, 7, 8], "elsewhere: {elsewhere}");
         }
     }
 

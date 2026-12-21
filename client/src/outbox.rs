@@ -82,6 +82,28 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// Someone taken off the list: what waits for them alone goes no more (messages, this account's key), nor a
+    /// message's copy to the own devices. What goes to them as a group's member stays.
+    pub(crate) fn drop_waiting(&mut self, user: &str) {
+        let member = self.in_joined_group(user);
+        let to = user_bytes(user).ok();
+        let dropped: Vec<u64> = (self.state.outbox.iter())
+            .filter(|item| {
+                let Ok(plain) = decode::<Plain>(&item.plain) else { return false };
+                let Ok(message) = Message::<C>::decode(plain.content.as_slice()) else { return false };
+                let key = matches!(message.content.control(), Some(Control::ProfileKey(_)));
+                let theirs = item.user == user && (shown(&message.content) || key && !member);
+                let copy = item.user == self.state.user_id && plain.to.is_some() && plain.to == to;
+                message.group.is_none() && (theirs || copy && shown(&message.content))
+            })
+            .map(|item| item.seq)
+            .collect();
+        for seq in &dropped {
+            self.key_lost(*seq, user);
+        }
+        self.state.outbox.retain(|item| !dropped.contains(&item.seq));
+    }
+
     /// Whether this blob went to the user already in the same conversation (1:1 or that group), among the last kept.
     pub(crate) fn sent_media(&self, user: &str, id: &[u8; 16], group: Option<&oyip::seal::control::GroupKey>) -> bool {
         self.state.contacts.get(user).is_some_and(|c| {
