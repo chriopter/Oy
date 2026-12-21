@@ -359,7 +359,6 @@ impl Mesh {
             .env("YO_LIMITS", "unlimited")
             .env("YO_BLOB_DIR", self.root.join(format!("blobs-{name}")))
             .env("YO_BLOB_MIN_FREE_MB", "0")
-            .env("YO_HUB_KEY_FILE", keys.join("hub.key"))
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
             .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"))
             .env("YO_OHTTP_KEY_FILE", keys.join("ohttp.key"))

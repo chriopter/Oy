@@ -72,7 +72,7 @@ def test_add_dry_run_prints_every_step_in_order(tmp_path, capsys, monkeypatch):
     assert out.index("sign the join authorization") < out.index("YO_MURMUR_JOIN") < out.index("# [online] bring online")
     assert out.index("# [sync] main sync") < out.index("# [media] media distribution")
     # keys go node to node, configs are shown in full
-    assert "base64 -w0 /etc/yo/hub.key" in out and "# stdin: key:hub.key (from an earlier step" in out
+    assert "base64 -w0 /etc/yo/server.cert" in out and "# stdin: key:server.cert (from an earlier step" in out
     assert '#   seeds = ["hub-1:7400", "hub-6:7400"]' in out
     assert '#   id = "hub-3"' in out
 

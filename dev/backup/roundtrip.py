@@ -87,14 +87,13 @@ class Keys:
         tool = lambda *a: run([OY, *a], cwd=d).stdout.strip()
         self.root = tool("trust-root", "new", "root.key")
         tool("trust-root", "server", "root.key", "1", "server.cert")
-        self.hub = tool("hub-key", "new", "hub.key")
         self.zk = tool("zk", "new", "zk.params")
         self.ohttp = tool("ohttp", "new", "ohttp.key", "1")
         (d / "root.key").rename(W / "root.key")  # the trust root stays offline, never on a node
 
 
 def node_env(etc):
-    return {"YO_HUB_KEY_FILE": str(etc / "hub.key"), "YO_SERVER_CERT_FILE": str(etc / "server.cert"),
+    return {"YO_SERVER_CERT_FILE": str(etc / "server.cert"),
             "YO_ZK_PARAMS_FILE": str(etc / "zk.params"), "YO_OHTTP_KEY_FILE": str(etc / "ohttp.key"),
             "YO_ADMIN_TOKEN": "roundtrip-admin", "PATH": PATH}
 
@@ -105,7 +104,7 @@ class Cli:
         self.state = W / "clients" / name
 
     def __call__(self, *args, ok=True):
-        env = {"YO_STATE": str(self.state), "YO_HUB": self.url, "YO_HUB_KEYS": self.keys.hub,
+        env = {"YO_STATE": str(self.state), "YO_HUB": self.url,
                "YO_TRUST_ROOTS": self.keys.root, "YO_ZK_PARAMS": self.keys.zk, "YO_OHTTP_KEYS": self.keys.ohttp,
                "YO_JSON": "1", "HOME": str(W), "PATH": PATH}
         r = run([YO, *args], env=env, ok=False)
@@ -309,7 +308,7 @@ def main():
           f"snapshot holds the databases, photos, manifest and marker only: {names_in}")
     check(not list(got.rglob("node.key")) and not list(got.rglob("synchronized.db")),
           "no node.key and no Raft state anywhere in the backup")
-    for k in ("hub.key", "server.cert", "zk.params", "ohttp.key", "murmur.toml", "backup.age-recipients"):
+    for k in ("server.cert", "zk.params", "ohttp.key", "murmur.toml", "backup.age-recipients"):
         check((got / "etc" / k).read_bytes() == (etc / k).read_bytes(), f"etc/{k} in the backup, identical")
     for db in ("app.db", "local.db", "stray.db"):
         r = sqlite3.connect(snap / db).execute("PRAGMA integrity_check").fetchone()[0]

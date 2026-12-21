@@ -156,13 +156,12 @@ impl<C: AppContent> Client<C> {
             flags: flags | api::LOOKUP_USERNAME | api::LOOKUP_BOT | api::LOOKUP_IDENTITY,
             except,
         });
-        let nonce = self.hub_nonce();
         let (headers, _) = self.sign("POST", api::LOOKUP, &body);
-        let response = self.unsigned("POST", api::LOOKUP, &with_nonce(headers, nonce), &body)?;
+        let response = self.unsigned("POST", api::LOOKUP, &headers, &body)?;
         let response = match response.status {
             status::UNAUTHORIZED => {
                 let (headers, _) = self.sign("POST", api::LOOKUP, &body);
-                self.signed_again(self.unsigned("POST", api::LOOKUP, &with_nonce(headers, nonce), &body)?)?
+                self.signed_again(self.unsigned("POST", api::LOOKUP, &headers, &body)?)?
             }
             _ => response,
         };
@@ -171,8 +170,8 @@ impl<C: AppContent> Client<C> {
             status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => return Err(refused(&response)),
         }
-        let answer = hub_signed(&self.hub_keys, nonce.as_ref(), api::LOOKUP, &body, &response.body)?;
-        let api::LookupIdentity { bot: api::LookupBot { named, bot }, identity } = api::LookupIdentity::read(answer)?;
+        let api::LookupIdentity { bot: api::LookupBot { named, bot }, identity } =
+            api::LookupIdentity::read(&response.body)?;
         crate::validate_roster(&named.found.devices)?;
         self.check_identity(&named.found, identity.as_ref())?;
         if handle.kind == oyip::net::handle::KIND_USER && handle.value.as_slice() != named.found.user_id {

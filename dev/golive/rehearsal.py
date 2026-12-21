@@ -95,7 +95,7 @@ class Keys:
         self.zk = tool("zk", "new", "zk.params")
         self.ohttp = tool("ohttp", "new", "ohttp.key", "1")
 
-    def env(self):
+    def env(self):  # the hub key is the old hub's; Oy reads none
         return {"YO_HUB_KEY_FILE": str(self.d / "hub.key"), "YO_SERVER_CERT_FILE": str(self.d / "server.cert"),
                 "YO_ZK_PARAMS_FILE": str(self.d / "zk.params"), "YO_OHTTP_KEY_FILE": str(self.d / "ohttp.key"),
                 "YO_ADMIN_TOKEN": "rehearsal-admin", "PATH": os.environ.get("PATH", "/usr/bin")}

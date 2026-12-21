@@ -124,7 +124,8 @@ async fn an_app_added_node_by_node_and_a_rolling_restart() {
     fs::create_dir_all(keys.join("yo")).unwrap();
     fs::create_dir_all(keys.join("gamma")).unwrap();
     oy(&keys, &["trust-root", "new", "root.key"]);
-    oy(&keys, &["hub-key", "new", "hub.key"]);
+    // As a node of a release before has it, its unit naming it: read by nobody, whatever it holds.
+    fs::write(keys.join("hub.key"), "no key").unwrap();
     oy(&keys, &["trust-root", "server", "root.key", "1", "yo/server.cert"]);
     oy(&keys, &["zk", "new", "yo/zk.params"]);
     oy(&keys, &["trust-root", "server", "root.key", "2", "gamma/server.cert"]);
@@ -142,8 +143,11 @@ async fn an_app_added_node_by_node_and_a_rolling_restart() {
     for i in 0..3 {
         let dir = root.path().join(format!("node-{i}"));
         fs::create_dir_all(&dir).unwrap();
-        for file in ["hub.key", "yo/server.cert", "yo/zk.params"] {
+        for file in ["yo/server.cert", "yo/zk.params"] {
             copy(&dir, file);
+        }
+        if i == 0 {
+            copy(&dir, "hub.key");
         }
         let mut murmur: toml::Table = toml::from_str(include_str!("fixtures/node.toml")).unwrap();
         let node = murmur["node"].as_table_mut().unwrap();
@@ -159,9 +163,11 @@ async fn an_app_added_node_by_node_and_a_rolling_restart() {
         node.write_config(YO);
         nodes.push(node);
     }
-    let hub_key = |n: &Node| ("YO_HUB_KEY_FILE", n.dir.join("hub.key").to_string_lossy().into_owned());
-    let first = vec![hub_key(&nodes[0]), ("YO_MURMUR_NEW_MESH", "1".to_owned())];
-    nodes[0].start(&first);
+    let old_unit = |i: usize| match i {
+        0 => vec![("YO_HUB_KEY_FILE", "hub.key".to_owned()), ("YO_DIRECT_GONE", "1".to_owned())],
+        _ => Vec::new(),
+    };
+    nodes[0].start(&[old_unit(0), vec![("YO_MURMUR_NEW_MESH", "1".to_owned())]].concat());
     let url = nodes[0].url.clone();
     until("node 0 serves yo", 30, async || features(&url, "yo").await == 200).await;
     for i in 1..3 {
@@ -172,8 +178,7 @@ async fn an_app_added_node_by_node_and_a_rolling_restart() {
         let name = format!("hub-{i}");
         let args = ["authorize", "--operator-key", operator.to_str().unwrap(), "--node-pub", &key, "--name", &name];
         let token = oy(root.path(), &[&args[..], &["--mesh", mesh, "--via", &via]].concat()).trim().to_owned();
-        let env = vec![hub_key(&nodes[i]), ("YO_MURMUR_JOIN", token)];
-        nodes[i].start(&env);
+        nodes[i].start(&[("YO_MURMUR_JOIN", token)]);
         let url = nodes[i].url.clone();
         until(&format!("node {i} joined and serves yo"), 60, async || features(&url, "yo").await == 200).await;
     }
@@ -222,8 +227,7 @@ async fn an_app_added_node_by_node_and_a_rolling_restart() {
             })
             .await;
         }
-        let env = vec![hub_key(&nodes[i])];
-        nodes[i].start(&env);
+        nodes[i].start(&old_unit(i));
         let url = urls[i].clone();
         until(&format!("node {i} serves again after its restart"), 60, async || {
             features(&url, "yo").await == 200 && features(&url, "gamma").await == 200

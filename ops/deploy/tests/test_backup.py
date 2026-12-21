@@ -104,11 +104,11 @@ def test_restore_makes_a_new_first_node_and_never_a_data_dir(tmp_path, capsys):
     n = config.fill(s, config.Node(id="hub-10", zone="eu", ssh="root@192.0.2.30"), 1)
     plan = steps.restore_plan(s, n, b, "snap.tar", "oy")
     titles = [st.title for st in plan]
-    for f in ("hub.key", "server.cert", "zk.params", "ohttp.key", "oy.env", "yo/server.cert"):
+    for f in ("server.cert", "zk.params", "ohttp.key", "oy.env", "yo/server.cert"):
         assert f"from the backup: {f}" in titles, f
-    for f in ("hub.toml", "murmur.toml", "backup.env", "rclone.conf", "backup.age-recipients"):
+    for f in ("hub.key", "hub.toml", "murmur.toml", "backup.env", "rclone.conf", "backup.age-recipients"):
         assert f"from the backup: {f}" not in titles, f  # the new node's own, or from the config
-    assert "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/hub.key" in out
+    assert "install -D -m 0600 -o root -g root /dev/stdin /etc/yo/server.cert" in out
     assert "install -D -m 0640 -o root -g yo /dev/stdin /etc/yo/yo/server.cert" in out
     # a new node: its own id, no seeds, an empty data dir, the snapshot only through export + migrate
     assert 'id = "hub-10"' in out and "#   seeds = []" in out
@@ -118,6 +118,9 @@ def test_restore_makes_a_new_first_node_and_never_a_data_dir(tmp_path, capsys):
     assert not any("node.key" in st.script or "synchronized.db" in st.script for st in plan)
     assert not any("node.key" in st.stdin[1] for st in plan if st.stdin and st.stdin[0] == "file")
     assert titles[-1] == "oy-backup.timer, enabled" and "start" in titles
+    # a backup without the hub key, which no hub has any more: the same plan
+    (b / "etc" / "hub.key").unlink()
+    assert [st.title for st in steps.restore_plan(s, n, b, "snap.tar", "oy")] == titles
 
 
 def test_restore_refuses_a_directory_that_is_no_backup(tmp_path):
@@ -142,13 +145,13 @@ def test_fetch_takes_the_latest_and_decrypts_it_here(tmp_path, capsys):
         (src / "snapshot").mkdir(parents=True)
         (src / "etc").mkdir()
         (src / "snapshot" / "manifest.json").write_text(f'{{"which":"{body}"}}')
-        (src / "etc" / "hub.key").write_text(body)
+        (src / "etc" / "server.cert").write_text(body)
         name = remote / "hub-1" / f"oy-hub-1-{stamp}.tar.zst.age"
         subprocess.run(f"tar -C {src} -cf - snapshot etc | zstd -q | age -R {tmp_path / 'pub'} -o {name}",
                        shell=True, check=True)
     out = tmp_path / "fetched"
     assert cli.main(["--config", path, "backup", "fetch", "hub-1", "--to", str(out)]) == 0
-    assert (out / "etc" / "hub.key").read_text() == "new"
+    assert (out / "etc" / "server.cert").read_text() == "new"
     assert '"new"' in capsys.readouterr().out
     with pytest.raises(SystemExit):  # never into a directory with something in it
         cli.main(["--config", path, "backup", "fetch", "hub-1", "--to", str(out)])

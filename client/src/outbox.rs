@@ -295,7 +295,6 @@ impl<C: AppContent> Client<C> {
             };
             let Ok(user) = user_bytes(&item.user) else { continue };
             let hash = oyip::net::devices::hash(&account_key, &item.made_for);
-            let nonce = self.hub_nonce();
             let mut headers = vec![
                 (api::HEADER_DEVICES.to_owned(), oyip::b64(&hash)),
                 (api::HEADER_COPIES.to_owned(), "1".to_owned()),
@@ -357,9 +356,8 @@ impl<C: AppContent> Client<C> {
                 seq: item.seq,
                 user: item.user.clone(),
                 path: api::deliver_path(&user),
-                headers: with_nonce(headers, nonce),
+                headers,
                 envelope: body,
-                nonce,
             });
         }
         if !too_large.is_empty() {
@@ -408,9 +406,7 @@ impl<C: AppContent> Client<C> {
                     }
                 }
                 Some(Ok(response)) if response.status == status::CONFLICT => {
-                    let answer =
-                        hub_signed(&self.hub_keys, item.nonce.as_ref(), &item.path, &item.envelope, &response.body);
-                    let roster = answer.and_then(|answer| Ok(decode::<api::Devices>(answer)?));
+                    let roster = decode::<api::Devices>(&response.body).map_err(Error::from);
                     match roster.and_then(|devices| crate::validate_roster(&devices.devices).map(|()| devices)) {
                         Ok(devices) => match self
                             .read_before_roster(&item.user, &devices.devices)

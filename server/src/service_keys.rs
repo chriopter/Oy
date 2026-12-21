@@ -15,7 +15,7 @@
 //! file of its own (`--before`).
 //!
 //! A new version of one label rotates that key alone. Today's keys (random, made by `oy trust-root`, `oy zk`,
-//! `oy ohttp`, `oy hub-key`) stay valid: `--keep DIR` copies them into a hub's set instead of deriving their kind,
+//! `oy ohttp`) stay valid: `--keep DIR` copies them into a hub's set instead of deriving their kind,
 //! so nothing is rotated until the operator chooses to.
 
 use std::path::Path;
@@ -160,13 +160,13 @@ impl Pins {
     }
 }
 
-/// The files of a hub's set and what each holds; `ohttp.key` and `hub.key` are today's (X25519 OHTTP, hub key),
-/// only ever kept, never derived: they go at the cutoff.
-pub const HUB_FILES: [&str; 5] = ["ohttp-pq.key", "server.cert", "zk.params", "ohttp.key", "hub.key"];
+/// The files of a hub's set and what each holds; `ohttp.key` is today's X25519 OHTTP key, only ever kept, never
+/// derived.
+pub const HUB_FILES: [&str; 4] = ["ohttp-pq.key", "server.cert", "zk.params", "ohttp.key"];
 
 /// Writes the keys a hub needs into the new directory `out`: the ML-KEM OHTTP key derived; the server certificate and
 /// zkgroup params derived unless `keep` (a directory with today's files of those names) has them, which are then
-/// copied as they are, as are its `ohttp.key` and `hub.key`. Returns a line per file: derived or kept.
+/// copied as they are, as is its `ohttp.key`. Returns a line per file: derived or kept.
 pub fn write_hub(seed: &Seed, choice: &Choice, out: &Path, keep: Option<&Path>) -> Result<Vec<String>, String> {
     std::fs::create_dir(out).map_err(|e| format!("{}: {e} (a new directory)", out.display()))?;
     #[cfg(unix)]
@@ -335,16 +335,13 @@ mod tests {
         std::fs::create_dir(&today).unwrap();
         let (zk, _) = crate::groups::new_params();
         let cert = crate::certificate::test_file();
-        for (name, bytes) in
-            [("server.cert", &cert[..]), ("zk.params", &zk[..]), ("ohttp.key", &[9; 32][..]), ("hub.key", &[8; 32])]
-        {
+        for (name, bytes) in [("server.cert", &cert[..]), ("zk.params", &zk[..]), ("ohttp.key", &[9; 32])] {
             std::fs::write(today.join(name), bytes).unwrap();
         }
         let report = write_hub(&seed(1), &choice, &dir.path().join("kept"), Some(&today)).unwrap();
-        let expected =
-            ["ohttp-pq.key: derived", "server.cert: kept", "zk.params: kept", "ohttp.key: kept", "hub.key: kept"];
+        let expected = ["ohttp-pq.key: derived", "server.cert: kept", "zk.params: kept", "ohttp.key: kept"];
         assert_eq!(report, expected);
-        for name in ["server.cert", "zk.params", "ohttp.key", "hub.key"] {
+        for name in ["server.cert", "zk.params", "ohttp.key"] {
             assert_eq!(
                 std::fs::read(dir.path().join("kept").join(name)).unwrap(),
                 std::fs::read(today.join(name)).unwrap()

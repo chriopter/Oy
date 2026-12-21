@@ -71,7 +71,6 @@ use libsignal_protocol::{
 };
 use oyip::net::api::{self, status};
 use oyip::net::handle::{same_name, Handle, KIND_USER, KIND_USERNAME};
-use oyip::net::hubsig;
 use oyip::net::limits::{MAX_INBOX_FETCH, PREKEY_REFILL_BELOW, PREKEY_TARGET};
 use oyip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
 use oyip::seal::control::Control;
@@ -359,8 +358,6 @@ pub struct Whois {
     headers: Vec<(String, String)>,
     body: Vec<u8>,
     me: String,
-    hub_keys: Vec<Key>,
-    nonce: Option<[u8; hubsig::NONCE_LEN]>,
 }
 
 impl Whois {
@@ -373,8 +370,7 @@ impl Whois {
             status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => return Err(refused(&response)),
         }
-        let answer = hub_signed(&self.hub_keys, self.nonce.as_ref(), api::LOOKUP, &self.body, &response.body)?;
-        let api::LookupBot { named, bot } = api::LookupBot::read(answer)?;
+        let api::LookupBot { named, bot } = api::LookupBot::read(&response.body)?;
         let user = hex(&named.found.user_id);
         if user == self.me {
             return Err(Error::Protocol("oneself"));
@@ -459,8 +455,6 @@ struct Delivery {
     path: String,
     headers: Vec<(String, String)>,
     envelope: Vec<u8>,
-    /// The nonce a `409` must be signed for (spec 4.1), in `headers` too.
-    nonce: Option<[u8; hubsig::NONCE_LEN]>,
 }
 
 /// Whether a carried key of `generation` replaces the one held: only a later generation does (spec 3.3).
@@ -699,7 +693,6 @@ pub struct Client<C: AppContent> {
     /// App content for the app to take (`take_app_requests`).
     app_requests: Vec<(String, C)>,
     /// The hub's public keys the app ships (spec 4.1): answers that hand out keys must be signed by one of them.
-    hub_keys: Vec<Key>,
     /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
     vault_scope: Option<vault::VaultScope>,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
@@ -740,14 +733,6 @@ pub struct Client<C: AppContent> {
     save_due: bool,
 }
 
-/// Request headers with the nonce a signed answer is asked for (spec 4.1), if any.
-fn with_nonce(mut headers: Vec<(String, String)>, nonce: Option<[u8; hubsig::NONCE_LEN]>) -> Vec<(String, String)> {
-    if let Some(nonce) = nonce {
-        headers.push((hubsig::NONCE_HEADER.to_owned(), oyip::b64(&nonce)));
-    }
-    headers
-}
-
 /// Check the complete roster before changing any pin, session or queued encryption.
 fn validate_roster(devices: &[api::Device]) -> Result<()> {
     let mut keys = BTreeSet::new();
@@ -758,20 +743,6 @@ fn validate_roster(devices: &[api::Device]) -> Result<()> {
         return Err(Error::Protocol("invalid device roster"));
     }
     Ok(())
-}
-
-/// An answer that hands out keys, checked against the pinned hub keys and its signature cut off (spec 4.1).
-pub(crate) fn hub_signed<'a>(
-    keys: &[Key],
-    nonce: Option<&[u8; hubsig::NONCE_LEN]>,
-    path: &str,
-    request: &[u8],
-    body: &'a [u8],
-) -> Result<&'a [u8]> {
-    let Some(nonce) = nonce else { return Ok(body) };
-    keys.iter()
-        .find_map(|key| hubsig::open(key, nonce, path, request, body).ok())
-        .ok_or(Error::Protocol("answer not signed by the hub"))
 }
 
 const HOUR_MS: u64 = 3_600_000;
@@ -1248,7 +1219,6 @@ impl<C: AppContent> Client<C> {
             probe_requests: Vec::new(),
             probe_wake: None,
             app_requests: Vec::new(),
-            hub_keys: Vec::new(),
             vault_scope: None,
             vault_remake: false,
             storage_read: false,
@@ -1340,21 +1310,6 @@ impl<C: AppContent> Client<C> {
                 Ok(())
             }
         }
-    }
-
-    /// Pins the hub's public keys (spec 4.1); none: answers are not checked.
-    pub fn set_hub_keys(&mut self, keys: Vec<Key>) {
-        self.hub_keys = keys;
-    }
-
-    pub fn hub_key_pinned(&self) -> bool {
-        !self.hub_keys.is_empty()
-    }
-
-    /// A fresh nonce for an answer that hands out keys, when keys are pinned (spec 4.1).
-    /// Over OHTTP to a pinned key the answer is the hub's and fresh already: none asked for.
-    fn hub_nonce(&self) -> Option<[u8; hubsig::NONCE_LEN]> {
-        (self.hub_key_pinned() && !self.transport.authenticated()).then(identity::random::<{ hubsig::NONCE_LEN }>)
     }
 
     /// Reloads rows read in a single database snapshot.
@@ -3626,7 +3581,6 @@ mod handle_tests {
                     path: String::new(),
                     headers: vec![],
                     envelope: vec![],
-                    nonce: None,
                 }],
             };
             client.delivered(&deliveries, vec![Some(Ok(Response { status, body: vec![] }))]).unwrap();
@@ -3676,7 +3630,6 @@ mod handle_tests {
             path: format!("/{}/{user}/{seq}", if user == 7 { "panic" } else { "u" }),
             headers: vec![],
             envelope: vec![],
-            nonce: None,
         };
         let items: Vec<Delivery> = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
         let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
@@ -3713,7 +3666,6 @@ mod handle_tests {
                 path: String::new(),
                 headers: vec![],
                 envelope: vec![],
-                nonce: None,
             }],
         }
     }

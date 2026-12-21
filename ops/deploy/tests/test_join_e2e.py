@@ -33,7 +33,7 @@ def node(tmp: Path, i: int) -> config.Node:
 
 def env(n: config.Node, keys: Path) -> dict:
     return {"YO_CONFIG": f"{n.etc}/hub.toml", "YO_DB": ":memory:", "YO_BLOB_DIR": f"{n.data}/blobs",
-            "YO_BLOB_MIN_FREE_MB": "0", "YO_LIMITS": "unlimited", "YO_HUB_KEY_FILE": str(keys / "hub.key"),
+            "YO_BLOB_MIN_FREE_MB": "0", "YO_LIMITS": "unlimited",
             "YO_SERVER_CERT_FILE": str(keys / "server.cert"), "YO_ZK_PARAMS_FILE": str(keys / "zk.params"),
             "TOKIO_WORKER_THREADS": "2"}
 

@@ -162,7 +162,6 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();
     oy(dir, &["trust-root", "new", "root.key"]);
-    oy(dir, &["hub-key", "new", "hub.key"]);
     fs::write(dir.join("ohttp.key"), oy_hub::config::TEST_OHTTP_KEY).unwrap();
     app_keys(dir, "yo", "1");
     app_keys(dir, "alpha", "2");

@@ -225,17 +225,9 @@ impl<C: AppContent> Client<C> {
         }
         let body = encode(&api::Lookup { handle, flags: api::LOOKUP_USERNAME | api::LOOKUP_BOT, except: Vec::new() });
         let (headers, _) = self.sign("POST", api::LOOKUP, &body);
-        let nonce = self.hub_nonce();
         // The time signed saved before the request leaves: another process of this device signs later.
         self.persist()?;
-        Ok(Whois {
-            transport: self.transport.clone(),
-            headers: with_nonce(headers, nonce),
-            body,
-            me: self.state.user_id.clone(),
-            hub_keys: self.hub_keys.clone(),
-            nonce,
-        })
+        Ok(Whois { transport: self.transport.clone(), headers, body, me: self.state.user_id.clone() })
     }
 
     /// Takes in what `Whois::send` said before a send by user id (spec 3.1): the contact is known by the name now, and

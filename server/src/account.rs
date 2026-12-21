@@ -411,13 +411,8 @@ pub(crate) async fn put_prekeys(State(hub): Hubs, Auth(device, body): Auth) -> R
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/lookup` (spec 3.1): who a handle is, signed when asked (4.1).
-pub(crate) async fn post_lookup(
-    State(hub): Hubs,
-    uri: Uri,
-    headers: HeaderMap,
-    Auth(device, body): Auth,
-) -> Res<Vec<u8>> {
+/// `POST /v1/lookup` (spec 3.1): who a handle is.
+pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<Vec<u8>> {
     let request: api::Lookup = decode(&body)?;
     request.handle.check()?;
     if request.except.len() > MAX_DEVICES {
@@ -468,7 +463,7 @@ pub(crate) async fn post_lookup(
         }
         (true, true) => encode(&api::LookupBot { named: named(result), bot: found.bot.into() }),
     };
-    Ok(hub.signed_answer(&headers, uri.path(), &body, answer))
+    Ok(answer)
 }
 
 /// `GET /v1/certificate` (spec 4.1): a sender certificate for the signing device, good for a day.
@@ -713,7 +708,7 @@ pub(crate) async fn get_backup(
     };
     let id: [u8; api::LOCATOR_LEN] = path_id(&id).map_err(|_| not_found())?;
     let now = now_ms();
-    // Signed below as this hub's answer: never an older record, nor "none" for a new one, from a copy behind.
+    // This hub's word: never an older record, nor "none" for a new one, from a copy behind.
     hub.db.fresh().await?;
     // Only the app the request names, admitted (a disabled one `410`), finds its accounts' records: another app's
     // is none, as for no record.
@@ -735,10 +730,7 @@ pub(crate) async fn get_backup(
     let by_passkey = signed_by(auth.passkey);
     let by_code = signed_by(auth.code);
     match found {
-        // Signed with the hub's key when asked with a nonce (spec 4.1): nobody between hands back an older record.
-        Some((record, _)) if (by_passkey || by_code) && hub.first_time(&id, &signature, time, now) => {
-            Ok(hub.signed_answer(&headers, uri.path(), &[], record))
-        }
+        Some((record, _)) if (by_passkey || by_code) && hub.first_time(&id, &signature, time, now) => Ok(record),
         _ => Err(not_found()),
     }
 }

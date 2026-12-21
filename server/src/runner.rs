@@ -542,7 +542,7 @@ mod tests {
             assert!(steers_a_program(steering), "{steering}");
             assert!(!crate::services::secret_name_ok(steering), "{steering} is no secret either");
         }
-        for secret in ["YO_HUB_KEYS", "SERVICES_KEY", "OPENAI_API_KEY", "OY_SVC_SOCKET"] {
+        for secret in ["YO_OHTTP_KEYS", "SERVICES_KEY", "OPENAI_API_KEY", "OY_SVC_SOCKET"] {
             assert!(!steers_a_program(secret), "{secret}");
         }
     }

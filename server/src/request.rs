@@ -9,7 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use oyip::net::request::{HEADER_DEVICE, HEADER_SIGNATURE, HEADER_TIME};
-use oyip::{b64, net::api, net::hubsig, net::limits, sha256, unb64, DeviceId, UserId};
+use oyip::{b64, net::api, net::limits, sha256, unb64, DeviceId, UserId};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -401,26 +401,6 @@ impl Hub {
     pub(crate) fn first_time(&self, signer: &[u8; 16], signature: &[u8; 64], time: u64, now: u64) -> bool {
         let expires = time + limits::MAX_SKEW_MS + 1;
         self.replay.first_time(*signer, *signature, now, expires)
-    }
-
-    /// An answer that hands out keys, signed with the hub's key when the request asks with a nonce (spec 4.1).
-    pub(crate) fn signed_answer(
-        &self,
-        headers: &HeaderMap,
-        path: &str,
-        request: &[u8],
-        mut answer: Vec<u8>,
-    ) -> Vec<u8> {
-        // Without a hub key (after the cutoff, `Config::hub_key`) nothing is signed: only OHTTP clients are left,
-        // whose answers the OHTTP key authenticates.
-        let Some(hub_key) = self.config.hub_key else { return answer };
-        if let Some(nonce) = header(headers, hubsig::NONCE_HEADER).and_then(hubsig::nonce) {
-            let key = libsignal_protocol::PrivateKey::deserialize(&hub_key).expect("32 bytes");
-            let message = hubsig::message(&nonce, path, request, &answer);
-            let signature = key.calculate_signature(&message, &mut rand::rng()).expect("a Curve25519 key signs");
-            answer.extend_from_slice(&signature);
-        }
-        answer
     }
 
     // ---- limits (spec 4.1) ----

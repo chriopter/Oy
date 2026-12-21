@@ -50,7 +50,7 @@ for n in s.nodes:
         Step("node", "users and directories", n, "id -u yo >/dev/null 2>&1 || useradd --system --user-group "
              "--home-dir /var/lib/yo --shell /usr/sbin/nologin yo\ninstall -d -m 0750 -o root -g yo /etc/yo /etc/yo/demo\n"
              "install -d -m 0750 -o yo -g yo /var/lib/yo\n"
-             "for f in hub.key server.cert zk.params ohttp.key; do install -m 0600 /root/keys/$f /etc/yo/$f; done\n"
+             f"for f in {' '.join([*config.KEYS, *s.credentials])}; do install -m 0600 /root/keys/$f /etc/yo/$f; done\n"
              "for f in server.cert zk.params; do install -m 0640 -g yo /root/keys/$f /etc/yo/demo/$f; done\n"),
         Step("node", "hub.toml", n, put(f"{n.etc}/hub.toml"), stdin=("text", steps.hub_toml(s, n))),
         Step("node", "murmur.toml", n, put(f"{n.etc}/murmur.toml"), stdin=("text", steps.murmur_toml(s, n, s.nodes))),
@@ -133,10 +133,12 @@ class Gate:
         oy.chmod(0o755)
         self.run(oy, "trust-root", "new", "root.key", cwd=k)
         pin = self.run(oy, "operator-key", "new", "operator.key", cwd=k).strip()
-        self.run(oy, "hub-key", "new", "hub.key", cwd=k)
+        (k / "hub.key").write_bytes(secrets.token_bytes(32))  # for a release that still reads one (v0.7.9 and before)
         self.run(oy, "trust-root", "server", "root.key", "1", "server.cert", cwd=k)
         self.run(oy, "zk", "new", "zk.params", cwd=k)
         self.run(oy, "ohttp", "new", "ohttp.key", "1", cwd=k)
+        self.run(oy, "ohttp", "new", "ohttp-pq.key", "3", cwd=k)
+        self.ohttp = self.run(oy, "ohttp", "public", "ohttp-pq.key", "3", "--mlkem1024", cwd=k).strip()
         # The services checkout: oy-client as a service (its bot).
         co = self.tmp / "services"
         (co / "bin").mkdir(parents=True)
@@ -149,13 +151,14 @@ class Gate:
         (self.tmp / "demo.toml").write_text("link = true\n")
         (self.tmp / "oy-deploy.toml").write_text(
             f'mesh_name = "gate"\noperator_keys = ["{pin}"]\nmesh_port = 7400\nbinary = "{oy}"\n'
-            f'local_binary = "{oy}"\ntrust_cloudflare = false\n'
+            f'local_binary = "{oy}"\ntrust_cloudflare = false\ncredentials = ["ohttp-pq.key"]\n'
             '[limits]\naccounts_per_ip_per_day = 1000\n[modules]\nmail = true\n'
             + "".join(f'[[node]]\nid = "{n}"\nzone = "z{i}"\nssh = "root@{n}"\nmesh = "{n}:7400"\n'
                       'listen = "0.0.0.0:8080"\n' for i, n in enumerate(NODES))
             + f'[[app]]\nname = "demo"\nsection = "demo.toml"\nkeys = "{k}"\n'
             '[services]\ncheckout = "services"\napp = "demo"\nservices = { bot = "bin" }\n'
-            '[services.process.main]\nprogram = "{dir}/oy-client"\nargv = ["serve"]\n')
+            '[services.process.main]\nprogram = "{dir}/oy-client"\nargv = ["serve"]\n'
+            f'env = {{ OY_OHTTP_KEYS = "{self.ohttp}" }}\n')
         for n in NODES:
             self.run("docker", "run", "-d", "--name", self.prefix + n, "--hostname", n, "--network",
                      self.prefix + "net", "--network-alias", n, "--privileged", "--cgroupns=private", "--tmpfs", "/run",
@@ -163,7 +166,7 @@ class Gate:
             self.on(n, "mkdir -p /opt/yo /root/keys")
             self.run("docker", "cp", oy, f"{self.prefix}{n}:/opt/yo/oy")
             self.run("docker", "cp", self.old / "oy-client", f"{self.prefix}{n}:/opt/yo/oy-client")
-            for f in ("hub.key", "server.cert", "zk.params", "ohttp.key"):
+            for f in ("hub.key", "server.cert", "zk.params", "ohttp.key", "ohttp-pq.key"):
                 self.run("docker", "cp", k / f, f"{self.prefix}{n}:/root/keys/{f}")
             self.on(n, "chown root:root /opt/yo/* /root/keys/*; chmod 0755 /opt/yo/*")
         old_package = self.tmp / "old-deploy"
@@ -175,7 +178,7 @@ class Gate:
         (self.tmp / "setup.log").write_text(out)
         # The service's first account, by hand as OPERATING.md says; the other nodes' instances link themselves.
         self.on("hub-1", "install -d -m 0700 -o oy-svc -g oy-svc /var/lib/oy-svc /var/lib/oy-svc/bot\n"
-                "runuser -u oy-svc -- /opt/yo/oy-client --hub http://127.0.0.1:8080 --state /var/lib/oy-svc/bot/client "
+                f"runuser -u oy-svc -- env OY_OHTTP_KEYS={self.ohttp} /opt/yo/oy-client --hub http://127.0.0.1:8080 --state /var/lib/oy-svc/bot/client "
                 "register bot")
         self.oy("hub-1", "service", "add", "bot", "demo")
         end = time.monotonic() + 180
@@ -192,7 +195,7 @@ class Gate:
 
     def client(self, node: str, *args: str) -> dict:
         """The user alice (her state on hub-1), through `node`'s hub."""
-        out = self.on("hub-1", f"OY_STATE=/root/alice /opt/yo/oy-client --hub http://{node}:8080 alice " + " ".join(args),
+        out = self.on("hub-1", f"OY_STATE=/root/alice OY_OHTTP_KEYS={self.ohttp} /opt/yo/oy-client --hub http://{node}:8080 alice " + " ".join(args),
                       check=False)
         return json.loads(out or "{}")
 

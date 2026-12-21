@@ -46,8 +46,6 @@ SystemCallFilter=@chown
 LoadCredential=assetlinks.json:/etc/yo/assetlinks.json
 LoadCredential=fcm.json:/etc/yo/fcm-service-account.json
 Environment=YO_FCM_SERVICE_ACCOUNT_FILE=%d/fcm.json
-LoadCredential=hub-key:/etc/yo/hub-key
-Environment=YO_HUB_KEY_FILE=/run/credentials/oy.service/hub-key
 MemoryHigh=1G
 MemoryMax=1536M
 LoadCredential=server-cert:/etc/yo/server-cert

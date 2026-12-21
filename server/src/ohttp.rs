@@ -806,17 +806,6 @@ mod tests {
         assert!(Gateway::new(&both.ohttp_keys, &both.ohttp_pq_keys).is_err());
     }
 
-    /// `Config::hub_key` none: nothing signed, the hub key not served.
-    #[tokio::test]
-    async fn a_hub_without_a_hub_key_signs_nothing() {
-        let hub = hub(Config { hub_key: None, ..Config::for_tests() });
-        let key = hub.router().oneshot(Request::get(oyip::net::hubsig::KEY_PATH).body(Body::empty()).unwrap()).await;
-        assert_eq!(key.unwrap().status(), StatusCode::NOT_FOUND);
-        let mut headers = HeaderMap::new();
-        headers.insert(oyip::net::hubsig::NONCE_HEADER, HeaderValue::from_str(&oyip::b64(&[1; 16])).unwrap());
-        assert_eq!(hub.signed_answer(&headers, "/v1/lookup", b"", b"answer".to_vec()), b"answer");
-    }
-
     /// A device's requests inside OHTTP are recorded (`ohttp_at`, the admin's share, #8); a direct request that sends
     /// the marker itself is not taken for one.
     #[tokio::test]

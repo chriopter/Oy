@@ -27,8 +27,7 @@ if not TABLES.is_file():
 LIMITS = {"accounts_per_ip_per_day": 10, "new_contacts_per_day": 20, "storage_per_user": 1 << 30}
 MODULES = {"mail": True, "push": False, "attestation": False, "support": False, "diag": False, "killswitch": False}
 # The hub's key files: copied from an existing node, passed to the hub as systemd credentials.
-KEYS = {"hub.key": "YO_HUB_KEY_FILE", "server.cert": "YO_SERVER_CERT_FILE", "zk.params": "YO_ZK_PARAMS_FILE",
-        "ohttp.key": "YO_OHTTP_KEY_FILE"}
+KEYS = {"server.cert": "YO_SERVER_CERT_FILE", "zk.params": "YO_ZK_PARAMS_FILE", "ohttp.key": "YO_OHTTP_KEY_FILE"}
 # The server's YO_* settings (the legacy configuration: push and attestation ids, YO_MIN_APP, YO_ADMIN_TOKEN,
 # YO_BOT_ACCOUNTS, YO_TRUST_CLOUDFLARE, name rules ...): an environment file beside hub.toml, read by systemd (root,
 # 0600), copied node to node as the keys are. Optional: a server without it runs on the defaults.
@@ -43,8 +42,8 @@ CREDENTIALS = {"apns.p8": "YO_APNS_KEY_FILE", "fcm.json": "YO_FCM_SERVICE_ACCOUN
 # A server from before Oy (Yo's single hub, /etc/yo): where each of Oy's files comes from there. ("file", NAME) is
 # a file in the legacy /etc/yo, ("env", VAR) a value of its hub.env. `oy-deploy found` reads them over SSH into
 # memory and writes them on the new first node; nothing is printed or written on the operator's disk.
-LEGACY_KEYS = {"hub.key": ("file", "hub-key"), "server.cert": ("file", "server-cert"),
-               "zk.params": ("file", "zk-params"), "ohttp.key": ("file", "ohttp-key")}
+LEGACY_KEYS = {"server.cert": ("file", "server-cert"), "zk.params": ("file", "zk-params"),
+               "ohttp.key": ("file", "ohttp-key")}
 LEGACY_CREDENTIALS = {"apns.p8": ("file", "apns.p8"), "fcm.json": ("file", "fcm-service-account.json"),
                       "assetlinks.json": ("file", "assetlinks.json"), "ohttp-pq.key": ("file", "ohttp-pq-key")}
 LEGACY_APP_FILES = {"server.cert": ("file", "server-cert"), "zk.params": ("file", "zk-params"),

@@ -941,9 +941,7 @@ pub(crate) async fn post_envelope(
             }
             Ok((StatusCode::ACCEPTED, Vec::new()))
         }
-        Delivered::Mismatch(roster) => {
-            Err(Refusal(StatusCode::CONFLICT, hub.signed_answer(&headers, uri.path(), &body, encode(&roster))))
-        }
+        Delivered::Mismatch(roster) => Err(Refusal(StatusCode::CONFLICT, encode(&roster))),
         // This recipient has no room now: `507` holds back its deliveries only (a `429` stops the sender's round).
         Delivered::Full => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
         Delivered::Unknown => Err(refuse(StatusCode::NOT_FOUND)),

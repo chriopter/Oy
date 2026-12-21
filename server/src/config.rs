@@ -644,10 +644,6 @@ pub struct Config {
     pub blobs: BlobConfig,
     /// The apps this network serves (at least one; `yo` as before apps when the file names none).
     pub apps: Vec<AppConfig>,
-    /// The hub's Curve25519 private key (`YO_HUB_KEY_FILE`): it signs answers handing out keys (spec 4.1) to direct
-    /// clients that ask with a `Yo-Nonce`. Optional: inside OHTTP the answer is
-    /// authenticated by the OHTTP key, so a hub without it signs nothing and `/.well-known/yo-hub-key` is `404`.
-    pub hub_key: Option<[u8; 32]>,
     /// The X25519 OHTTP keys (spec 4.1), current first, then the spare: key id and 32 bytes of key material
     /// (`YO_OHTTP_KEY_FILE` with `YO_OHTTP_KEY_ID`, default 1; `YO_OHTTP_SPARE_FILE` with `YO_OHTTP_SPARE_KEY_ID`,
     /// default 2). Accepted until the cutoff, when `YO_MIN_APP` leaves no app that pins only them.
@@ -784,24 +780,8 @@ pub const TEST_OHTTP_KEY_ID: u8 = 1;
 pub const TEST_OHTTP_PQ_KEY: [u8; 32] = [0x50; 32];
 pub const TEST_OHTTP_PQ_KEY_ID: u8 = 3;
 
-/// The hub key of `Config::for_tests`: tests pin its public half.
-pub const TEST_HUB_KEY: [u8; 32] = [0x48; 32];
-
-/// The public half of a hub key (32 bytes, as `/.well-known/yo-hub-key` serves it and the apps pin it).
-pub fn hub_public_key(private: &[u8; 32]) -> [u8; 32] {
-    let key = libsignal_protocol::PrivateKey::deserialize(private).expect("32 bytes are a Curve25519 private key");
-    key.public_key().expect("a public key").public_key_bytes().try_into().expect("32 bytes")
-}
-
-/// A new hub key: its private key (32 bytes) and its public key.
-pub fn new_hub_key() -> ([u8; 32], [u8; 32]) {
-    let pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
-    let private: [u8; 32] = pair.private_key.serialize().try_into().expect("32 bytes");
-    (private, hub_public_key(&private))
-}
-
-/// The hub key in a file: exactly 32 bytes (the Curve25519 private key).
-pub fn read_hub_key(path: &str) -> Result<[u8; 32], String> {
+/// A key in a file: exactly 32 bytes.
+pub fn read_key(path: &str) -> Result<[u8; 32], String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     bytes.try_into().map_err(|_| format!("{path}: not 32 bytes"))
 }
@@ -835,7 +815,6 @@ impl Config {
             limits: Limits::unlimited(),
             blobs: BlobConfig::for_tests(),
             apps: vec![AppConfig::for_tests(DEFAULT_APP)],
-            hub_key: Some(TEST_HUB_KEY),
             ohttp_keys: vec![(TEST_OHTTP_KEY_ID, TEST_OHTTP_KEY)],
             ohttp_pq_keys: vec![(TEST_OHTTP_PQ_KEY_ID, TEST_OHTTP_PQ_KEY)],
             admin_socket: None,

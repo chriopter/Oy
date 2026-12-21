@@ -10,7 +10,6 @@ pub mod net {
     pub mod cert;
     pub mod devices;
     pub mod handle;
-    pub mod hubsig;
     pub mod limits;
     pub mod ohttp;
     pub mod request;

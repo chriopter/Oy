@@ -141,7 +141,6 @@ fn scope(zk: &[u8]) -> VaultScope {
 }
 
 fn ready(mut client: Client, zk: &[u8]) -> Client {
-    client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
     client.set_vault_scope(scope(zk));
     // The hub's mode, as an app takes it at each start (`/.well-known/yo-hub` direct, with its `Yo-App`): the old
@@ -1268,7 +1267,7 @@ fn the_dry_run_keeps_the_old_path() {
     assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&renewed)).is_ok());
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
     let (locator, door) = (oyip::seal::backup::locator(&code), oyip::seal::backup::Door::Code(&code));
-    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some(), "kept");
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door).unwrap().is_some(), "kept");
     a.put_backup(&backup).unwrap();
     let deleted = a.signed_for_tests("DELETE", oyip::net::api::BACKUP, &[]).unwrap();
     assert_eq!(deleted.status, 409, "the hub deletes nothing of the old path in the dry run");
@@ -1619,14 +1618,14 @@ fn the_backup_of_before_goes_with_the_migration() {
     a.put_backup(&backup).unwrap();
     let locator = oyip::seal::backup::locator(&code);
     let door = oyip::seal::backup::Door::Code(&code);
-    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some());
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door).unwrap().is_some());
     assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
     // Kept until the keychain door is saved: until then the backup of before is the account's way back too.
-    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_some(), "not yet");
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door).unwrap().is_some(), "not yet");
     a.keychain_door_saved().unwrap();
-    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "gone");
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door).unwrap().is_none(), "gone");
     a.put_backup(&backup).unwrap();
-    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door, &[]).unwrap().is_none(), "never again");
+    assert!(Client::fetch_backup(transport.as_ref(), &locator, &door).unwrap().is_none(), "never again");
     // Nor by an app that would write one anyway: the hub refuses it once the old path is off.
     let put = a.signed_for_tests("PUT", oyip::net::api::BACKUP, &oyip::encode(&backup)).unwrap();
     assert_eq!(put.status, 409);

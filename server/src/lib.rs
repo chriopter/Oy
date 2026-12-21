@@ -49,7 +49,7 @@ use config::Config;
 use db::Db;
 use limiter::{Limiter, Places, ReplayCache};
 use mail::Delivery;
-use oyip::{net::api, net::hubsig, net::limits, DeviceId, UserId};
+use oyip::{net::api, net::limits, DeviceId, UserId};
 use request::{admit, off_workers, too_old, Hubs, DAY, DAY_MS, MINUTE};
 use std::collections::HashMap;
 use std::future::Future;
@@ -510,7 +510,8 @@ impl Hub {
             .route(api::GROUP_AUTH, get(groups::get_group_auth))
             .route(api::GROUP_CREDENTIAL, post(groups::post_group_credential))
             .route("/v1/groups/{id}", put(groups::put_group).post(groups::post_group))
-            .route(hubsig::KEY_PATH, get(hub_key))
+            // No key any more: iOS builds take its `200` for "the hub answers" (spec 4.4, kept now).
+            .route("/.well-known/yo-hub-key", get(|| async {}))
             .route(api::TRUST_ROOT_PATH, get(trust_root))
             .route(api::ZK_PARAMS_PATH, get(zk_params))
             .route(api::FEATURES_PATH, get(features))
@@ -1141,14 +1142,6 @@ impl Hub {
 
 // ---- the keys apps pin: for tools, apps ship their own copies ----
 
-/// `GET /.well-known/yo-hub-key` (spec 4.1); `404` on a hub without one (after the cutoff).
-async fn hub_key(State(hub): Hubs) -> axum::response::Response {
-    match &hub.config.hub_key {
-        Some(key) => config::hub_public_key(key).to_vec().into_response(),
-        None => axum::http::StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
 /// `GET /.well-known/yo-trust-root` (spec 4.1): the network's, one for every app.
 async fn trust_root(State(hub): Hubs) -> Vec<u8> {
     let apps = hub.apps();
@@ -1223,7 +1216,7 @@ mod tests {
         };
         let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
         for (path, status) in [
-            (hubsig::KEY_PATH, StatusCode::OK),
+            ("/.well-known/yo-hub-key", StatusCode::OK),
             (api::INBOX, StatusCode::NOT_FOUND),
             (api::HELP_MESSAGES, StatusCode::NOT_FOUND),
         ] {
@@ -1240,12 +1233,12 @@ mod tests {
         use tower::ServiceExt;
         let hub = Hub::new(Config::for_tests(), Arc::new(push::Recorder::default())).unwrap();
         let get = |path: &str| Request::get(path).body(Body::empty()).unwrap();
-        assert_eq!(hub.router().oneshot(get(hubsig::KEY_PATH)).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(hub.router().oneshot(get("/")).await.unwrap().status(), StatusCode::OK);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let serving = tokio::spawn(hub.clone().serve(listener, std::future::pending()));
         let stale = "this data dir is an older copy of this node's, members know a later state of it";
         hub.halt(std::io::Error::new(std::io::ErrorKind::PermissionDenied, stale));
-        for path in [hubsig::KEY_PATH, "/", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA"] {
+        for path in ["/.well-known/yo-hub-key", "/", "/v1/blobs/AAAAAAAAAAAAAAAAAAAAAA"] {
             assert_eq!(hub.router().oneshot(get(path)).await.unwrap().status(), StatusCode::SERVICE_UNAVAILABLE);
         }
         let ended = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await.expect("serve ends");
@@ -1708,7 +1701,7 @@ mod tests {
 
     #[test]
     fn a_registration_id_out_of_range_or_an_auth_key_off_the_curve_is_refused() {
-        let good = config::hub_public_key(&[3; 32]);
+        let (_, good) = certificate::new_root();
         assert!(Hub::device_keys_usable(1, &good) && Hub::device_keys_usable(0x3fff, &good));
         assert!(!Hub::device_keys_usable(0, &good) && !Hub::device_keys_usable(0x4000, &good));
         // Not canonical: its top bit set.

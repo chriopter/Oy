@@ -229,7 +229,6 @@ class Local:
         n = {"id": "hub-1", "http": free_port(HTTP_PORT, set()), "mesh": free_port(MESH_PORT, set())}
         d = self.dir(n)
         (d / APP).mkdir(parents=True)
-        self.run(["hub-key", "new", "hub.key"], d)
         self.run(["trust-root", "server", "../root.key", "1", f"{APP}/server.cert"], d)
         self.run(["zk", "new", f"{APP}/zk.params"], d)
         (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
@@ -255,7 +254,6 @@ class Local:
             raise Error(f"{d} exists already")
         # The network's keys, as oy-deploy copies them from an existing node; the node key is the new node's own.
         shutil.copytree(src / APP, d / APP)
-        shutil.copy2(src / "hub.key", d / "hub.key")
         shutil.copy2(src / OHTTP_KEY, d / OHTTP_KEY)
         pin = (self.root / "pin").read_text().strip()
         (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))

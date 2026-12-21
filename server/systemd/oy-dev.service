@@ -43,8 +43,6 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged
 LoadCredential=fcm.json:/etc/yo/fcm-service-account.json
 Environment=YO_FCM_SERVICE_ACCOUNT_FILE=%d/fcm.json
-LoadCredential=hub-key:/etc/yo/hub-key-dev
-Environment=YO_HUB_KEY_FILE=/run/credentials/oy-dev.service/hub-key
 MemoryHigh=384M
 MemoryMax=512M
 LoadCredential=server-cert:/etc/yo/server-cert-dev

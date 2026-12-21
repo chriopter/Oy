@@ -620,8 +620,7 @@ class AppMesh(Mesh):
                         "signed_per_device_minute", "lookup_per_device_day", "requests_per_recipient",
                         "request_recipients_per_sender")))
         # The CLI talks through OHTTP only, with these pinned.
-        self.keys = {"YO_HUB_KEYS": self.local.run(["hub-key", "public", "hub.key"], d1).strip(),
-                     "YO_TRUST_ROOTS": (self.root / "root.pub").read_text().strip(), "YO_ZK_PARAMS": zk,
+        self.keys = {"YO_TRUST_ROOTS": (self.root / "root.pub").read_text().strip(), "YO_ZK_PARAMS": zk,
                      "YO_OHTTP_KEYS": self.local.run(["ohttp", "public", "ohttp-pq.key", "3", "--mlkem1024"],
                                                      d1).strip()}
         checkout = self.root / "services"

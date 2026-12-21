@@ -88,7 +88,6 @@ class OldAppsMesh(AppMesh):
                     "signed_per_device_minute", "lookup_per_device_day", "requests_per_recipient",
                     "request_recipients_per_sender")))
         self.keys = {
-            "YO_HUB_KEYS": self.local.run(["hub-key", "public", "hub.key"], d1).strip(),
             "YO_TRUST_ROOTS": (self.root / "root.pub").read_text().strip(),
             "YO_ZK_PARAMS": zk,
             "YO_OHTTP_KEYS": f"{ohttp_pq},{ohttp_classic}",

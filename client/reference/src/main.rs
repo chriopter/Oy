@@ -2,7 +2,7 @@
 //! One account per state directory; every command prints one JSON line.
 //!
 //! ```text
-//! oy-client [--state DIR] [--hub URL] [--hub-key B64]... [--trust-root B64]... [--zk-params B64]
+//! oy-client [--state DIR] [--hub URL] [--trust-root B64]... [--zk-params B64]
 //!           [--ohttp-key B64]... [--vault-scope NETWORK/APP] [ACCOUNT] COMMAND
 //!   register [NAME]   a new account named NAME (default: ACCOUNT) in the app demo
 //!   whoami            this account's user id, name and device
@@ -13,7 +13,7 @@
 //!   contacts          the contacts
 //!   serve             run as a service on the mesh (spec 4.5): Oy starts it so (bot.rs)
 //! ```
-//! Every flag also comes from the environment: OY_STATE, OY_HUB, OY_HUB_KEYS, OY_TRUST_ROOTS, OY_ZK_PARAMS,
+//! Every flag also comes from the environment: OY_STATE, OY_HUB, OY_TRUST_ROOTS, OY_ZK_PARAMS,
 //! OY_OHTTP_KEYS (comma-separated). With no OHTTP key given, the hub's own are asked of it (`/.well-known/yo-ohttp`):
 //! enough for trying a server; an app pins them.
 //!
@@ -50,7 +50,6 @@ struct Config {
     /// `--node N`: node N of the local mesh.
     node: Option<u32>,
     hub: Option<String>,
-    hub_keys: Vec<[u8; 32]>,
     trust_roots: Vec<[u8; 32]>,
     zk_params: Option<Vec<u8>>,
     ohttp_keys: Vec<Vec<u8>>,
@@ -89,7 +88,6 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
         state_set: std::env::var_os("OY_STATE").is_some(),
         node: None,
         hub: std::env::var("OY_HUB").ok(),
-        hub_keys: env_list("OY_HUB_KEYS").iter().map(|k| key32("OY_HUB_KEYS", k)).collect(),
         trust_roots: env_list("OY_TRUST_ROOTS").iter().map(|k| key32("OY_TRUST_ROOTS", k)).collect(),
         zk_params: std::env::var("OY_ZK_PARAMS").ok().map(|p| b64("OY_ZK_PARAMS", &p)),
         ohttp_keys: env_list("OY_OHTTP_KEYS").iter().map(|k| b64("OY_OHTTP_KEYS", k)).collect(),
@@ -106,7 +104,6 @@ fn parse(args: &[String]) -> (Config, Vec<String>) {
             }
             "--hub" => config.hub = Some(value()),
             "--node" => config.node = Some(value().parse().unwrap_or_else(|_| fail("--node: a number, e.g. 2"))),
-            "--hub-key" => config.hub_keys.push(key32("--hub-key", &value())),
             "--trust-root" => config.trust_roots.push(key32("--trust-root", &value())),
             "--zk-params" => config.zk_params = Some(b64("--zk-params", &value())),
             "--ohttp-key" => config.ohttp_keys.push(b64("--ohttp-key", &value())),
@@ -223,9 +220,6 @@ fn database(config: &Config, key: [u8; 32]) -> Arc<StateDb> {
 }
 
 fn configure(client: &mut Client, config: &Config) {
-    if !config.hub_keys.is_empty() {
-        client.set_hub_keys(config.hub_keys.clone());
-    }
     client.set_trust_roots(config.trust_roots.clone());
     if let Some(scope) = &config.vault_scope {
         client.set_vault_scope(scope.clone());

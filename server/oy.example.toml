@@ -1,4 +1,4 @@
-# oy.toml: one network's configuration. Place beside murmur.toml and hub.key; each app's keys in a directory of
+# oy.toml: one network's configuration. Place beside murmur.toml; each app's keys in a directory of
 # its name (NAME/server.cert from `oy trust-root server ROOT KEY_ID NAME/server.cert`, NAME/zk.params from
 # `oy zk new NAME/zk.params`), each app's certificate with a key id of its own under the one trust root.
 # `oy reload` (or SIGHUP) reads [apps.*] again; everything else takes a restart.

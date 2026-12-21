@@ -337,7 +337,6 @@ impl MurmCluster {
             .env("YO_ADD_DEVICES", if self.add_devices { "1" } else { "0" })
             .env("YO_BLOB_DIR", root.join(format!("blobs-{i}")))
             .env("YO_BLOB_MIN_FREE_MB", "0")
-            .env("YO_HUB_KEY_FILE", keys.join("hub.key"))
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
             .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"))
             // One OHTTP key on every hub, as in a mesh (the apps pin it): tickets open at each.

@@ -23,8 +23,6 @@ pub struct SecurityStatus {
     pub contacts: u32,
     /// Of them, those whose safety number was compared (verified).
     pub verified: u32,
-    /// Answers handing out keys are checked against the hub key the app ships (spec 4.1).
-    pub hub_signed: bool,
 }
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -47,7 +45,6 @@ impl<C: AppContent> Client<C> {
             prekeys_at_hub: self.state.prekeys.left,
             refill_pending: self.state.prekeys.upload.is_some(),
             signed_prekey_days: SecurityStatus::days(self.state.prekeys.signed_at, (self.clock)()),
-            hub_signed: self.hub_key_pinned(),
             ..SecurityStatus::default()
         };
         // Settings › Encryption, asked for: every contact read, a page at a time.

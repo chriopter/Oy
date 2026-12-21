@@ -34,15 +34,9 @@ pub fn serve_socket() -> Option<PathBuf> {
 /// the hub of this node on an Oy mesh (`hub_from_oy`).
 fn serve_env() -> Value {
     let mut env = serde_json::Map::new();
-    for key in [
-        "YO_HUB",
-        "YO_HUB_KEYS",
-        "YO_TRUST_ROOTS",
-        "YO_ZK_PARAMS",
-        "YO_OHTTP_KEYS",
-        "YO_SMALL_ENVELOPES",
-        "YO_RECOVERY_LOOKUPS",
-    ] {
+    for key in
+        ["YO_HUB", "YO_TRUST_ROOTS", "YO_ZK_PARAMS", "YO_OHTTP_KEYS", "YO_SMALL_ENVELOPES", "YO_RECOVERY_LOOKUPS"]
+    {
         if let Ok(value) = std::env::var(key) {
             env.insert(key.into(), json!(value));
         }

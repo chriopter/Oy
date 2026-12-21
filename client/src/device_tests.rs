@@ -383,19 +383,18 @@ fn a_later_sibling_is_announced_and_served_a_dropped_one_never() {
 }
 
 #[test]
-fn lookup_and_signed_conflict_keep_usable_sessions_and_reencrypt() {
+fn lookup_and_conflict_keep_usable_sessions_and_reencrypt() {
     use std::sync::Mutex;
     struct LookupHub {
         current: Mutex<api::LookupResult>,
         requests: Mutex<Vec<api::Lookup>>,
     }
-    let signer = || identity::account_pair(&[7; 32]).unwrap();
     impl Transport for LookupHub {
         fn request(
             &self,
             _: &str,
             path: &str,
-            headers: &[(String, String)],
+            _: &[(String, String)],
             body: &[u8],
         ) -> std::result::Result<Response, String> {
             if path == receive::inbox_path(0) {
@@ -406,14 +405,7 @@ fn lookup_and_signed_conflict_keep_usable_sessions_and_reencrypt() {
             let mut found = self.current.lock().unwrap().clone();
             found.bundles.retain(|b| !lookup.except.contains(&b.device_key));
             self.requests.lock().unwrap().push(lookup);
-            let mut answer = encode(&api::LookupNamed { found, username: Some(b"Peer".as_slice().into()) });
-            let nonce =
-                headers.iter().find(|(k, _)| k == hubsig::NONCE_HEADER).and_then(|(_, v)| hubsig::nonce(v)).unwrap();
-            let signature = identity::sign(
-                &identity::account_pair(&[7; 32]).unwrap(),
-                &hubsig::message(&nonce, path, body, &answer),
-            );
-            answer.extend(signature);
+            let answer = encode(&api::LookupNamed { found, username: Some(b"Peer".as_slice().into()) });
             Ok(Response { status: 200, body: answer })
         }
     }
@@ -432,14 +424,11 @@ fn lookup_and_signed_conflict_keep_usable_sessions_and_reencrypt() {
         requests: Mutex::default(),
     });
     c.transport = hub.clone();
-    c.set_hub_keys(vec![identity::account_key(&signer())]);
     c.start_chat(&Handle::user(&[2; 16])).unwrap();
     c.enqueue(&user, plaintext(None, Demo::Ping));
     let deliveries = c.deliveries().unwrap();
-    let item = &deliveries.items[0];
     let devices = vec![rostered(&q), rostered(&r)];
-    let mut body = encode(&api::Devices { account_key: key, devices: devices.clone() });
-    body.extend(identity::sign(&signer(), &hubsig::message(&item.nonce.unwrap(), &item.path, &item.envelope, &body)));
+    let body = encode(&api::Devices { account_key: key, devices: devices.clone() });
     assert!(c.delivered(&deliveries, vec![Some(Ok(Response { status: 409, body }))]).unwrap());
     assert!(c.state.outbox[0].payloads.is_empty());
     assert!(!c.records.usable(&c.address(&user, 2).unwrap()));

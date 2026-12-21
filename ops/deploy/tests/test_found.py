@@ -61,7 +61,7 @@ def test_found_reads_every_key_from_the_legacy_hub_and_starts_nothing(tmp_path, 
     legacy = config.Node(id="legacy", zone="legacy", ssh="root@198.51.100.1", run_as="")
     plan = steps.found_plan(s, legacy, s.node("hub-1"), "oy")
     titles = [st.title for st in plan]
-    for name in ("hub.key", "server.cert", "zk.params", "ohttp.key", "yo/server.cert", "yo/zk.params",
+    for name in ("server.cert", "zk.params", "ohttp.key", "yo/server.cert", "yo/zk.params",
                  "yo/apns.p8", "yo/fcm.json", "yo/play-decrypt.key", "yo/play-verify.key", "apns.p8", "fcm.json",
                  "assetlinks.json", "oy.env"):
         assert f"read {name}" in titles and f"write {name}" in titles, name
@@ -71,7 +71,7 @@ def test_found_reads_every_key_from_the_legacy_hub_and_starts_nothing(tmp_path, 
             assert st.node.id == "legacy" and st.capture
         if st.title.startswith("write "):
             assert st.node.id == "hub-1" and st.stdin[0] == "value"
-    assert "base64 -w0 /etc/yo/hub-key" in out and "YO_PLAY_INTEGRITY_DECRYPT_KEY" in out
+    assert "base64 -w0 /etc/yo/server-cert" in out and "YO_PLAY_INTEGRITY_DECRYPT_KEY" in out
     # no seeds (oy migrate takes a first node only), nothing started, no tailnet
     assert "#   seeds = []" in out
     assert "systemctl start" not in out and "systemctl restart" not in out and "YO_MURMUR_JOIN" not in out

@@ -715,8 +715,8 @@ install -d -m 0750 -o yo -g yo {q(n.data)}
 # --- backup: hourly, encrypted to the operator, off the server (OPERATING.md, Backups) -------------------------
 
 # Files of a backup's etc/ that a restored node gets anew instead: written for the new node (hub.toml, murmur.toml)
-# or by `backup install` from the config.
-RESTORE_SKIP = {"hub.toml", "murmur.toml", "backup.env", "backup.age-recipients", "rclone.conf"}
+# or by `backup install` from the config; hub.key (in backups of v0.7.9 and before) no hub reads any more.
+RESTORE_SKIP = {"hub.toml", "murmur.toml", "backup.env", "backup.age-recipients", "rclone.conf", "hub.key"}
 
 
 OFFSITE_CONF = "offsite-rclone-conf"
@@ -792,7 +792,7 @@ def restore_plan(s: Settings, n: Node, backup: Path, snapshot_tar: str, binary: 
     never rejoins as the old node)."""
     plan = base(s, n) + tailscale(s, n) + node_files(s, n, [n], binary)
     etc = backup / "etc"
-    if not (etc / "hub.key").is_file() or not (backup / "snapshot" / "app.db").is_file():
+    if not (etc / "server.cert").is_file() or not (backup / "snapshot" / "app.db").is_file():
         raise SystemExit(f"oy-deploy restore: {backup}: expected etc/ and snapshot/ (a decrypted backup, `backup fetch`)")
     for f in sorted(p for p in etc.rglob("*") if p.is_file()):
         rel = f.relative_to(etc).as_posix()

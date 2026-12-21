@@ -3,11 +3,9 @@
 //! the fetch. CryptoKit-compatible: HKDF-SHA256 without salt, ChaCha20-Poly1305 as nonce || ciphertext || tag.
 
 use crate::error::{Error, Result};
-use crate::identity::Key;
 use crate::AppContent;
 use crate::{Client, Transport};
 use oyip::net::api::{self, status, Backup, LOCATOR_LEN};
-use oyip::net::hubsig;
 use oyip::seal::backup;
 pub use oyip::seal::backup::{locator, open, parse_recovery_key, AccountEntropyPool, Door, Opened, PasskeyDoor};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,10 +33,8 @@ static SIGNED_AT: AtomicU64 = AtomicU64::new(0);
 
 impl<C: AppContent> Client<C> {
     /// Fetches a backup record by user id or locator (spec 2.4) before there is an account, signed with the door's auth
-    /// key; `None` when there is none this door may fetch. With the hub's keys pinned (`hub_keys`, spec 4.1) the
-    /// answer must be the hub's, signed for this request's nonce: no party between (a TLS proxy) can hand back an
-    /// older record it kept.
-    pub fn fetch_backup(transport: &dyn Transport, id: &[u8], door: &Door, hub_keys: &[Key]) -> Result<Option<Backup>> {
+    /// key; `None` when there is none this door may fetch.
+    pub fn fetch_backup(transport: &dyn Transport, id: &[u8], door: &Door) -> Result<Option<Backup>> {
         if id.len() != LOCATOR_LEN {
             return Err(Error::Protocol("backup id"));
         }
@@ -52,17 +48,11 @@ impl<C: AppContent> Client<C> {
             let signature = key.calculate_signature(message, &mut rand::rng()).expect("a Curve25519 key signs");
             (*signature).try_into().expect("an XEdDSA signature is 64 bytes")
         };
-        let mut headers = crate::signature_headers(sign, "GET", &path, time, &oyip::sha256(&[]));
-        let nonce =
-            (!hub_keys.is_empty() && !transport.authenticated()).then(crate::identity::random::<{ hubsig::NONCE_LEN }>);
-        if let Some(nonce) = &nonce {
-            headers.push((hubsig::NONCE_HEADER.to_owned(), oyip::b64(nonce)));
-        }
+        let headers = crate::signature_headers(sign, "GET", &path, time, &oyip::sha256(&[]));
         let response = transport.request("GET", &path, &headers, &[]).map_err(Error::Network)?;
         match response.status {
             status::OK => {
-                let body = crate::hub_signed(hub_keys, nonce.as_ref(), &path, &[], &response.body)?;
-                let backup: Backup = oyip::decode(body)?;
+                let backup: Backup = oyip::decode(&response.body)?;
                 backup.check()?;
                 Ok(Some(backup))
             }
@@ -71,20 +61,14 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Fetches and opens the record a door opens, by user id when given, else by the recovery key's locator; the
-    /// answer checked against `hub_keys` when pinned (`fetch_backup`).
-    pub fn open_backup(
-        transport: &dyn Transport,
-        user_id: Option<&[u8]>,
-        door: &Door,
-        hub_keys: &[Key],
-    ) -> Result<Option<Opened>> {
+    /// Fetches and opens the record a door opens, by user id when given, else by the recovery key's locator.
+    pub fn open_backup(transport: &dyn Transport, user_id: Option<&[u8]>, door: &Door) -> Result<Option<Opened>> {
         let id = match (user_id, door) {
             (Some(id), _) => id.to_vec(),
             (None, Door::Code(code)) => locator(code).to_vec(),
             (None, Door::Passkey(_)) => return Err(Error::Protocol("backup id")),
         };
-        Ok(Self::fetch_backup(transport, &id, door, hub_keys)?.and_then(|record| open(record, door)))
+        Ok(Self::fetch_backup(transport, &id, door)?.and_then(|record| open(record, door)))
     }
 }
 

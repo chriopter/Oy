@@ -125,7 +125,6 @@ pub fn http(url: &str) -> Arc<Http> {
 
 /// A client set up as an app sets one up at each start: the hub's key pinned, the app's zk params.
 pub fn ready(mut client: Client, zk: &[u8]) -> Client {
-    client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
     client
 }

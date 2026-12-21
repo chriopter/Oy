@@ -170,8 +170,6 @@ def node_env(etc):
     # Only the key files: never oy.env, hub.toml, or push/admin/peer credentials.
     env = {"YO_SERVER_CERT_FILE": str(etc / "server.cert"),
            "YO_ZK_PARAMS_FILE": str(etc / "zk.params"), "PATH": PATH}
-    if (etc / "hub.key").is_file():
-        env["YO_HUB_KEY_FILE"] = str(etc / "hub.key")
     if (etc / "ohttp.key").is_file():
         env["YO_OHTTP_KEY_FILE"] = str(etc / "ohttp.key")
     if (etc / "ohttp-pq.key").is_file():

@@ -135,7 +135,6 @@ fn pinned_client(url: &str, name: &str, zk: &[u8], configs: Vec<Vec<u8>>) -> (Cl
 
 fn client_over(transport: Arc<dyn Transport>, name: &str, zk: &[u8]) -> Client {
     let mut client = Client::register_username(transport, name, None, None, Push::none()).unwrap();
-    client.set_hub_keys(vec![oy_hub::config::hub_public_key(&oy_hub::config::TEST_HUB_KEY)]);
     client.set_zk_params(zk).unwrap();
     client
 }

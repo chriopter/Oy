@@ -75,7 +75,7 @@ def archive(tmp_path, out, stamp, manifest=None, broken=False):
     for f in ("app.db", "stray.db", "local.db"):
         (src / "snapshot" / f).write_bytes(os.urandom(4096))
     (src / "snapshot" / "manifest.json").write_text(json.dumps(manifest or {"accounts": 3, "messages": 1, "blobs": 0}))
-    (src / "etc" / "hub.key").write_text("k")
+    (src / "etc" / "server.cert").write_text("k")
     name = out / f"oy-hub-1-{stamp}.tar.zst.age"
     subprocess.run(f"tar -C {src} -cf - snapshot etc | zstd -q | age -R {tmp_path / 'pub'} -o {name}", shell=True,
                    check=True)
@@ -138,7 +138,7 @@ def test_pull_copies_checks_keeps_and_reports(tmp_path, capsys):
     assert cli.main(["--config", path, "backup", "status", "--max-age", "0.5"]) == 1
     # fetch takes the newest pulled copy and decrypts it
     assert cli.main(["--config", path, "backup", "fetch", "hub-1", "--to", str(tmp_path / "f")]) == 0
-    assert (tmp_path / "f" / "etc" / "hub.key").read_text() == "k"
+    assert (tmp_path / "f" / "etc" / "server.cert").read_text() == "k"
 
 
 @needs_tools

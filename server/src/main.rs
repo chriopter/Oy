@@ -23,9 +23,6 @@
 //!                         database's backup: blobs are fleeting.
 //!   YO_BLOB_BUDGET_MB     all blobs together at most, default 16384 (16 GiB); uploads beyond are refused (507)
 //!   YO_BLOB_MIN_FREE_MB   uploads are refused while the disk has less free, default 4096 (4 GiB)
-//!   YO_HUB_KEY_FILE       the hub's Curve25519 private key (32 bytes, `oy hub-key new`), which signs answers handing
-//!                         out keys to direct clients (spec 4.1, XEdDSA); its public half is pinned in the apps.
-//!                         Default hub.key beside the configuration; without the file, none
 //!   YO_SERVER_CERT_FILE   required: the server key and its certificate by the trust root (spec 4.1), which sign the
 //!                         devices' sender certificates; the trust root's public key is pinned in the apps
 //!   YO_OHTTP_KEY_FILE     optional: 32 bytes of key material for the OHTTP key (spec 4.1), key id
@@ -51,11 +48,6 @@
 //!                                                       its public key, base64url, for the apps
 //!   oy trust-root server ROOT_FILE KEY_ID OUT_FILE  a new server key with its certificate by that root: the hub's
 //!                                                       YO_SERVER_CERT_FILE (0600)
-//!
-//! The hub key (signed answers, spec 4.1):
-//!   oy hub-key new FILE                             a new hub key (its private key, 32 bytes, 0600): the hub's
-//!                                                       YO_HUB_KEY_FILE; prints its public key, base64url, for the apps
-//!   oy hub-key public FILE                          prints it again
 //!
 //! Group keys (Signal's zkgroup server params, spec 3.4):
 //!   oy zk new FILE                                  new ServerSecretParams (0600), the hub's YO_ZK_PARAMS_FILE;
@@ -83,7 +75,7 @@
 //!   oy service-keys hub SEED_FILE OUT_DIR [--keep DIR] [OPTIONS]
 //!                                                   the keys a hub needs, into a new OUT_DIR: ohttp-pq.key, and
 //!                                                       server.cert and zk.params derived unless DIR has today's
-//!                                                       (then kept, with its ohttp.key and hub.key: no rotation)
+//!                                                       (then kept, with its ohttp.key: no rotation)
 //!     OPTIONS: --app NAME --ohttp-id N --ohttp-version N --root-version N --server-key-id N --zk-version N
 //!   oy service-keys stats-read SEED_FILE OUT_FILE [--stats-read-version N] [--before]
 //!                                                   oy-node-stats' read key (hex) into a new OUT_FILE (0600)
@@ -95,7 +87,7 @@
 //!                                                       for `oy migrate --from OUT_DIR/yo-hub.sqlite` into a new node
 
 use oy_hub::config::{
-    parse_min_app, parse_ranges, read_hub_key, ApnsConfig, AppConfig, BlobConfig, Config, FcmConfig, Limits, PushText,
+    parse_min_app, parse_ranges, read_key, ApnsConfig, AppConfig, BlobConfig, Config, FcmConfig, Limits, PushText,
     ROBOT_RANGES,
 };
 use oy_hub::{push, Hub};
@@ -162,7 +154,6 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         new_mesh: var("YO_MURMUR_NEW_MESH").as_deref() == Some("1"),
         number: file_config.as_ref().and_then(|c| c.node_number),
     });
-    let credential = |env: &str, name: &str| var(env).map(std::path::PathBuf::from).unwrap_or_else(|| base.join(name));
     let push_enabled = file_config.as_ref().is_none_or(|c| c.push.enabled || !c.apps.is_empty());
     let db_path = var("YO_DB").unwrap_or_else(|| "yo-hub.sqlite".into());
     let blobs = BlobConfig {
@@ -196,7 +187,6 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         limits: server_limits(file_config.as_ref()),
         blobs,
         apps,
-        hub_key: hub_key(&credential("YO_HUB_KEY_FILE", "hub.key"), var("YO_HUB_KEY_FILE").is_some())?,
         ohttp_keys: ohttp_keys([
             ("YO_OHTTP_KEY_FILE", "YO_OHTTP_KEY_ID", 1),
             ("YO_OHTTP_SPARE_FILE", "YO_OHTTP_SPARE_KEY_ID", 2),
@@ -598,14 +588,6 @@ fn legacy_app(
     })
 }
 
-/// The hub key (`YO_HUB_KEY_FILE`, else `hub.key` beside the configuration, if it is there).
-fn hub_key(path: &std::path::Path, named: bool) -> Result<Option<[u8; 32]>, String> {
-    if !named && !path.exists() {
-        return Ok(None);
-    }
-    read_hub_key(path.to_str().ok_or("invalid key path")?).map(Some)
-}
-
 /// OHTTP keys from `(file variable, key id variable, default key id)`, the one in use first, then the spare.
 fn ohttp_keys(names: [(&str, &str, u8); 2]) -> Result<Vec<(u8, [u8; 32])>, String> {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
@@ -616,7 +598,7 @@ fn ohttp_keys(names: [(&str, &str, u8); 2]) -> Result<Vec<(u8, [u8; 32])>, Strin
             Some(text) => text.trim().parse().map_err(|_| format!("{id}: 0 to 255"))?,
             None => default,
         };
-        keys.push((id, read_hub_key(&path)?));
+        keys.push((id, read_key(&path)?));
     }
     if keys.len() == 2 && keys[0].0 == keys[1].0 {
         return Err(format!("{} and {} must differ", names[0].1, names[1].1));
@@ -641,7 +623,7 @@ fn write_new(path: &str, bytes: &[u8], public: Option<&[u8]>) -> Result<(), Stri
     Ok(())
 }
 
-/// `oy trust-root …`, `oy hub-key …`, `oy zk …` (see above).
+/// `oy trust-root …`, `oy zk …` (see above).
 fn tool(args: &[String]) -> Result<(), String> {
     let read = |file: &str| std::fs::read(file).map_err(|e| format!("{file}: {e}"));
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -652,14 +634,6 @@ fn tool(args: &[String]) -> Result<(), String> {
         ["trust-root", "server", root, key_id, out] => {
             let key_id = key_id.parse::<u32>().map_err(|_| "KEY_ID: a number".to_string())?;
             write_new(out, &oy_hub::certificate::server_file(&read(root)?, key_id)?, None)
-        }
-        ["hub-key", "new", file] => {
-            let (private, public) = oy_hub::config::new_hub_key();
-            write_new(file, &private, Some(&public))
-        }
-        ["hub-key", "public", file] => {
-            println!("{}", b64(&oy_hub::config::hub_public_key(&read_hub_key(file)?)));
-            Ok(())
         }
         ["zk", "new", file] => {
             let (secret, public) = oy_hub::groups::new_params();
@@ -678,20 +652,19 @@ fn tool(args: &[String]) -> Result<(), String> {
         }
         ["ohttp", "public", file, id] => {
             let id = id.parse().map_err(|_| "KEY_ID: 0 to 255")?;
-            println!("{}", b64(&oy_hub::ohttp::key_config(id, &read_hub_key(file)?)?));
+            println!("{}", b64(&oy_hub::ohttp::key_config(id, &read_key(file)?)?));
             Ok(())
         }
         ["ohttp", "public", file, id, "--mlkem1024"] => {
             let id = id.parse().map_err(|_| "KEY_ID: 0 to 255")?;
-            println!("{}", b64(&oy_hub::ohttp::pq_key_config(id, &read_hub_key(file)?)));
+            println!("{}", b64(&oy_hub::ohttp::pq_key_config(id, &read_key(file)?)));
             Ok(())
         }
         ["test-keys", dir] => {
             let dir = std::path::Path::new(dir);
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             for (name, data) in [
-                ("hub.key", oy_hub::config::TEST_HUB_KEY.as_slice()),
-                ("server.cert", &oy_hub::certificate::test_file()),
+                ("server.cert", oy_hub::certificate::test_file().as_slice()),
                 ("zk.params", &oy_hub::groups::test_params()),
                 ("ohttp.key", oy_hub::config::TEST_OHTTP_KEY.as_slice()),
             ] {
@@ -706,7 +679,6 @@ fn tool(args: &[String]) -> Result<(), String> {
         ["trust-root", ..] => {
             Err("usage: oy trust-root new ROOT_FILE | oy trust-root server ROOT_FILE KEY_ID OUT_FILE".into())
         }
-        ["hub-key", ..] => Err("usage: oy hub-key new FILE | oy hub-key public FILE".into()),
         _ => Err("usage: oy zk new FILE | oy zk public FILE".into()),
     }
 }
@@ -879,10 +851,7 @@ async fn main() {
         println!("{}", or_exit(result));
         return;
     }
-    if args
-        .first()
-        .is_some_and(|command| ["hub-key", "zk", "trust-root", "ohttp", "test-keys"].contains(&command.as_str()))
-    {
+    if args.first().is_some_and(|command| ["zk", "trust-root", "ohttp", "test-keys"].contains(&command.as_str())) {
         return or_exit(tool(&args));
     }
     // The operator's machine: the operator key and the join authorizations it signs (no node config).

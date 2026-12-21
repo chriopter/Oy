@@ -27,7 +27,7 @@ pub trait Transport: Send + Sync {
     }
 
     /// Whether every answer is the hub's and fresh by itself: Oblivious HTTP to a pinned key (`ohttp::Ohttp`, spec
-    /// 4.1). Answers handing out keys are then taken without the hub's signature (`Yo-Nonce`).
+    /// 4.1). The hub password goes only over such a transport.
     fn authenticated(&self) -> bool {
         false
     }
