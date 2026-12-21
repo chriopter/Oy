@@ -175,8 +175,8 @@ impl Hub {
 
     /// Makes a group (`409` if its id is taken).
     pub(crate) async fn create_group(
-        &self,
-        app: &App,
+        self: &std::sync::Arc<Self>,
+        app: &std::sync::Arc<App>,
         id: &[u8; api::GROUP_ID_LEN],
         request: &NewGroup,
     ) -> Res<GroupAnswer> {
@@ -192,11 +192,12 @@ impl Hub {
         if !users.contains(&maker) || duplicates(&users) {
             return Err(bad());
         }
-        let members = request
-            .members
-            .iter()
-            .map(|m| self.new_member(app, &params, m, &maker))
-            .collect::<Res<Vec<GroupMember>>>()?;
+        let (adding, of, by) = (request.members.clone(), app.clone(), maker.clone());
+        let members = self
+            .proving(move |hub| {
+                adding.iter().map(|m| hub.new_member(&of, &params, m, &by)).collect::<Res<Vec<GroupMember>>>()
+            })
+            .await?;
         let state = GroupState { revision: 1, title: request.title.clone(), members };
         let made = encode(&state);
         if !self.db.create_group(app.name(), id, request.public_params.as_slice(), &made, now_ms()).await? {
@@ -217,8 +218,8 @@ impl Hub {
 
     /// The group, or changed one revision on (`409` with the group as it is); the last member out ends it.
     pub(crate) async fn group_request(
-        &self,
-        app: &App,
+        self: &std::sync::Arc<Self>,
+        app: &std::sync::Arc<App>,
         id: &[u8; api::GROUP_ID_LEN],
         request: &api::GroupRequest,
     ) -> Res<GroupAnswer> {
@@ -255,9 +256,13 @@ impl Hub {
         // higher one) can still be left, renamed and made smaller.
         check_change(&state.members, &request.actions, self.group_size(app)?.max(state.members.len()))?;
         let before = state.revision;
-        for action in &request.actions {
-            self.apply(app, &params, &mut state, action, &me)?;
-        }
+        let (actions, of, by) = (request.actions.clone(), app.clone(), me.clone());
+        let mut state = self
+            .proving(move |hub| {
+                actions.iter().try_for_each(|action| hub.apply(&of, &params, &mut state, action, &by))?;
+                Ok(state)
+            })
+            .await?;
         state.revision = request.revision;
         let stored = match state.members.is_empty() {
             true => self.db.end_group(id, before, now_ms()).await?,
@@ -272,6 +277,18 @@ impl Hub {
             return Err(Refusal(StatusCode::CONFLICT, encode(&self.answer(app, now, &me)?)));
         }
         self.answer(app, state, &me)
+    }
+
+    /// Checks proofs on a blocking thread: about 0.7 ms each, 35 ms for a group of 50 all replaced, which would hold up
+    /// every request of that worker. Standalone the whole handler is on one already (`off_workers`).
+    async fn proving<T: Send + 'static>(
+        self: &std::sync::Arc<Self>,
+        check: impl FnOnce(&Hub) -> Res<T> + Send + 'static,
+    ) -> Res<T> {
+        match self.db.murm.is_some() {
+            true => self.blocking(check).await?,
+            false => check(self),
+        }
     }
 
     /// A group of `app` as stored: its params and state (`404` none, or another app's).
@@ -766,7 +783,7 @@ mod tests {
         let add = |i: u8| VLBytes::from(oyip::encode(&invited(&[i; 16], &secret)));
         let member = |i: u8| zkgroup::serialize(&secret.encrypt_service_id(aci(&[i; 16]).into())).into();
         let title = || secret.encrypt_blob_with_padding(random(), b"U", 31).into();
-        let run = |app: &App, request| hub.group_request(app, &id, &request).wait().map(|a| a.state.members.len());
+        let run = |app: &Arc<App>, request| hub.group_request(app, &id, &request).wait().map(|a| a.state.members.len());
         assert_eq!(run(&high, change(2, api::ACTION_ADD, add(5))).unwrap(), 5, "full");
         assert_eq!(run(&high, change(3, api::ACTION_ADD, add(6))).unwrap_err().0, bad);
         assert_eq!(run(&low, change(3, api::ACTION_ADD, add(6))).unwrap_err().0, bad);
@@ -888,7 +905,7 @@ mod tests {
             data: secret.encrypt_blob_with_padding(random(), b"U", 31).into(),
         };
         let remove = |who: &UserId| GroupAction { kind: api::ACTION_REMOVE, data: invited(who, &secret).user };
-        let status = |app: &App, actions: Vec<GroupAction>| {
+        let status = |app: &Arc<App>, actions: Vec<GroupAction>| {
             let request = api::GroupRequest { auth: auth(&hub, &ann, &secret), revision: 2, actions };
             hub.group_request(app, &id, &request).wait().unwrap_err().0
         };
