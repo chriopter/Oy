@@ -692,7 +692,6 @@ pub struct Client<C: AppContent> {
     probe_wake: Option<(String, [u8; 32], std::sync::mpsc::Sender<Option<Answer>>)>,
     /// App content for the app to take (`take_app_requests`).
     app_requests: Vec<(String, C)>,
-    /// The hub's public keys the app ships (spec 4.1): answers that hand out keys must be signed by one of them.
     /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
     vault_scope: Option<vault::VaultScope>,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
