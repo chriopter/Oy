@@ -3351,6 +3351,12 @@ impl Db {
         }
     }
 
+    /// When this node last noted that the device fetches here (`Store::note_inbox`), however long ago.
+    pub(crate) fn inbox_noted(&self, device: &DeviceId) -> Option<std::time::Instant> {
+        let murm = self.murm.as_ref()?;
+        murm.inbox_noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(device).copied()
+    }
+
     /// Whether this hub's own envelopes are all of a device's: a standalone hub's. In a mesh no node holds them all
     /// (`Store::store_envelope`: where it was taken and where the device fetched then).
     pub fn holds_all(&self) -> bool {
