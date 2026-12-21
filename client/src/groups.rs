@@ -325,12 +325,10 @@ impl<C: AppContent> Client<C> {
         let mut group = self.group(id)?;
         // Endorsements for the members, fresh: who has no profile key of theirs here still gets it sealed.
         if group.endorsed_until < self.now_s() + ENDORSED_MARGIN_S {
-            match self.fetch_group(id) {
-                // Too many requests: the Yo is taken and waits, the endorsements are fetched before it goes.
-                Err(error) if self.limited(&error) => _ = self.endorse_due.insert(id.to_owned()),
-                Err(error) if not_now(&error) => return Err(error),
-                Err(error) => self.note(format!("group: {error}")),
-                Ok(()) => {}
+            match self.fetch_endorsements(id) {
+                // Too many requests: the Yo is taken and waits, the endorsements are fetched before it goes (`prepare`).
+                Err(error) if self.limited(&error) => {}
+                fetched => fetched?,
             }
             group = self.group(id)?;
         }
@@ -966,11 +964,59 @@ impl<C: AppContent> Client<C> {
         Some(oyip::b64(&zkgroup::serialize(&full)))
     }
 
-    /// The hub refused a delivery's group send token: the endorsements for `user` are fetched anew before the next.
-    pub(crate) fn endorsement_refused(&mut self, user: &str) {
-        for group in self.state.groups.values_mut().filter(|g| g.endorsements.contains_key(user)) {
+    /// The hub refused a delivery's group send token: the endorsements for `user` are fetched anew before it goes again.
+    /// Refused `again` with new ones: it goes without.
+    pub(crate) fn endorsement_refused(&mut self, user: &str, again: bool) {
+        for (id, group) in self.state.groups.iter_mut().filter(|(_, g)| g.endorsements.contains_key(user)) {
             group.endorsed_until = 0;
+            if again {
+                self.endorse_none.insert(id.clone());
+            }
         }
+    }
+
+    /// Members a group's message waits for, without their key here and with the group's endorsements out of date, each
+    /// with that group: nothing goes to them before `prepare` fetched it. By what is saved, so also after a restart.
+    pub(crate) fn endorsements_due(&self) -> std::collections::BTreeMap<String, String> {
+        let old = self.now_s() + 60;
+        let mut due = std::collections::BTreeMap::new();
+        for item in self.state.outbox.iter().filter(|item| item.device.is_none() && item.user != self.state.user_id) {
+            if due.contains_key(&item.user)
+                || self.state.contacts.get(&item.user).is_some_and(|c| c.profile_key.is_some())
+                || self.group_send_token(&item.user).is_some()
+            {
+                continue;
+            }
+            let plain = crate::decode::<oyip::seal::envelope::Plain>(&item.plain).ok();
+            let message = plain.and_then(|p| crate::Message::<C>::decode(p.content.as_slice()).ok());
+            let Some(tag) = message.and_then(|m| m.group) else { continue };
+            let id = group_id_of(&tag.key);
+            let stale = |g: &Group| !g.left && g.revision > 0 && g.endorsed_until <= old;
+            if self.state.groups.get(&id).is_some_and(stale) && !self.endorse_none.contains(&id) {
+                due.insert(item.user.clone(), id);
+            }
+        }
+        due
+    }
+
+    /// The group from the hub for its endorsements. An error: not now, they are still due. Refused for good, or an
+    /// answer without any: what goes to its members goes without.
+    pub(crate) fn fetch_endorsements(&mut self, id: &str) -> Result<()> {
+        // Its params come from the app after a start: until then it waits.
+        if self.zk.is_none() {
+            return Ok(());
+        }
+        match self.fetch_group(id) {
+            Err(error) if not_now(&error) => return Err(error),
+            Err(error) => self.note(format!("group: {error}")),
+            Ok(()) => {}
+        }
+        let now = self.now_s();
+        match self.state.groups.get(id).is_some_and(|g| g.endorsed_until > now + 60) {
+            true => self.endorse_none.remove(id),
+            false => self.endorse_none.insert(id.to_owned()),
+        };
+        Ok(())
     }
 
     /// A session with each other member this device can reach (spec 3.1), without a chat of their own. One gone or

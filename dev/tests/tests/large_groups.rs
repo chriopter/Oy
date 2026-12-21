@@ -266,6 +266,112 @@ fn a_burst_to_changed_groups_loses_nothing() {
     }
 }
 
+/// A group's Yo to a member who takes no requests and whose key is not here, the group's endorsements out of date: it
+/// waits until the hub gave new ones, whatever it says first and over a restart of the app, then goes once, sealed.
+/// Never signed instead, which names its sender and is refused. So also after the hub refused an endorsement.
+#[test]
+fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let instead = Instead::default();
+    let line_to = || Arc::new(Answering(line(&url), instead.clone()));
+    let mut ann = client(&url, &zk, "ENDORSEANN", None);
+    let mut ben = client_on(line_to(), &zk, "ENDORSEBEN", None);
+    let mut cleo = client(&url, &zk, "ENDORSECLEO", None);
+    let cleo_id = cleo.user_id().to_owned();
+    let id = ann.create_group("ENDORSED", &[ben.user_id().to_owned(), cleo_id.clone()]).unwrap().0;
+    for c in [&mut cleo, &mut ben] {
+        c.sync(0).unwrap();
+        c.accept_group(&id).unwrap();
+        c.sync(0).unwrap();
+        c.after_sync().unwrap();
+    }
+    cleo.set_requests_open(false).unwrap();
+    cleo.sync(0).unwrap();
+    cleo.after_sync().unwrap();
+    cleo.maintenance().unwrap();
+    ben.sync(0).unwrap();
+    let texts = |c: &mut Client| -> Vec<String> {
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            for event in c.sync(0).unwrap() {
+                if let Event::GroupMessage { content: Demo::Text(text), .. } = event {
+                    texts.push(text);
+                }
+            }
+            c.acknowledge_only(|_| true);
+        }
+        texts
+    };
+    // Cleo's key not here; the endorsements of before.
+    let without_key = |ben: &Client, fresh: bool| {
+        let mut saved = ben.saved();
+        let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&cleo_id).unwrap());
+        contact.profile_key = None;
+        saved.state.contacts.insert(cleo_id.clone(), contact);
+        if !fresh {
+            saved.state.groups.get_mut(&id).unwrap().endorsed_until = 0;
+        }
+        let mut ben = Client::restore(line_to(), &saved).unwrap();
+        ben.set_zk_params(&zk).unwrap();
+        ben
+    };
+    let mut ben = without_key(&ben, false);
+    let dropped = ben.dropped();
+    answer(&instead, "/v1/group-auth", 429, "device");
+    ben.send_group(&id, Demo::Text("one".into())).expect("taken: it waits");
+    assert_eq!(
+        (texts(&mut cleo).len(), ben.waiting() > 0, ben.dropped()),
+        (0, true, dropped),
+        "{:?}",
+        ben.drop_reasons()
+    );
+    answer(&instead, "/v1/group-auth", 503, "");
+    ben.pass_time_for_tests(61_000);
+    let _ = ben.sync(0);
+    assert_eq!(
+        (texts(&mut cleo).len(), ben.waiting() > 0, ben.dropped()),
+        (0, true, dropped),
+        "{:?}",
+        ben.drop_reasons()
+    );
+    // The app ends: the group's params come only after the first delivery could go.
+    let mut ben = Client::restore(line_to(), &ben.saved()).unwrap();
+    let _ = ben.sync(0);
+    ben.set_zk_params(&zk).unwrap();
+    let _ = ben.sync(0);
+    assert_eq!((texts(&mut cleo).len(), ben.waiting() > 0), (0, true), "{:?}", ben.drop_reasons());
+    *instead.lock().unwrap() = None;
+    ben.sync(0).unwrap();
+    assert_eq!((ben.waiting(), ben.endorsed_deliveries() > 0), (0, true), "{:?}", ben.drop_reasons());
+    assert_eq!(texts(&mut cleo), ["one"]);
+
+    // The hub refuses an endorsement once: a new one, then it goes. Refused every time, it is not asked for ever.
+    ben.sync(0).unwrap();
+    let mut ben = without_key(&ben, true);
+    let mut left = 1;
+    *instead.lock().unwrap() = Some(Box::new(move |_, headers| {
+        let endorsed = headers.iter().any(|(name, _)| name == oyip::net::api::HEADER_GROUP_SEND);
+        (endorsed && std::mem::replace(&mut left, 0) == 1).then(|| Response { status: 403, body: Vec::new() })
+    }));
+    ben.send_group(&id, Demo::Text("two".into())).unwrap();
+    let _ = ben.sync(0);
+    assert_eq!((texts(&mut cleo), ben.waiting()), (vec!["two".to_owned()], 0), "{:?}", ben.drop_reasons());
+    let mut ben = without_key(&ben, true);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    *instead.lock().unwrap() = Some(Box::new(move |path, headers| {
+        count.fetch_add(path.starts_with("/v1/groups/") as usize, Ordering::Relaxed);
+        let endorsed = headers.iter().any(|(name, _)| name == oyip::net::api::HEADER_GROUP_SEND);
+        endorsed.then(|| Response { status: 403, body: Vec::new() })
+    }));
+    ben.send_group(&id, Demo::Text("three".into())).unwrap();
+    for _ in 0..4 {
+        let _ = ben.sync(0);
+    }
+    assert!(asked.load(Ordering::Relaxed) <= 2, "{asked:?}");
+    assert_eq!(ben.waiting(), 0, "{:?}", ben.outbox_view());
+}
+
 /// The line under OHTTP while the hub takes no more from this address: `429` before anything is unwrapped.
 struct TooMany(Arc<Http>, Arc<AtomicBool>, Arc<AtomicUsize>);
 

@@ -655,9 +655,8 @@ pub struct Client<C: AppContent> {
     /// Until when (`monotonic`) a `429` holds every delivery (the address's limit), and what goes signed (the
     /// device's), and the session lookups the outbox makes (spec 4.1). Not saved: a restart tries once more.
     held_until: Held,
-    /// Groups a Yo was queued for while a `429` kept their endorsements from being fetched: fetched before it goes
-    /// (`prepare`). In memory: after a restart it goes without, to a member of no key here as a request.
-    endorse_due: BTreeSet<String>,
+    /// Groups the hub gave no endorsements for though asked: what goes to their members goes without (`endorsements_due`).
+    endorse_none: BTreeSet<String>,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
     /// Keys of photos and videos received are forgotten before anything is kept (a bot that never opens them).
@@ -1209,7 +1208,7 @@ impl<C: AppContent> Client<C> {
             contact_wait: BTreeMap::new(),
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
-            endorse_due: BTreeSet::new(),
+            endorse_none: BTreeSet::new(),
             envelopes_unsaved: std::cell::Cell::new(false),
             media_keys_forgotten: false,
             small_envelopes: false,
@@ -3903,7 +3902,7 @@ mod handle_tests {
         client.send_group(&id, C::default()).expect("taken: it waits, it is not lost");
         assert_eq!(client.waiting(), 4, "for everyone, asked about or not");
         assert_eq!(transport.0.load(Ordering::SeqCst), asked + 1, "one 429, then nothing");
-        assert!(client.endorse_due.contains(&id), "the endorsements first, once the hub takes requests");
+        assert_eq!(client.endorsements_due().len(), 4, "the endorsements first, once the hub takes requests");
         let (reason, at) = client.waits_for(&hex(&[2; 16]), 1000);
         assert_eq!(reason, OutboxReason::RateLimited);
         assert!((25_000..=31_000).contains(&(at.unwrap())), "{at:?}");

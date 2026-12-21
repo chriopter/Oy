@@ -156,14 +156,14 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         self.lookup_wait.retain(|_, until| *until > mono);
-        for id in self.endorse_due.clone() {
-            let fetched = self.fetch_group(&id);
-            if fetched.as_ref().is_err_and(|error| self.limited(error)) {
-                return Ok(());
-            }
-            self.endorse_due.remove(&id);
-            if let Err(error) = fetched {
-                self.note(format!("group: {error}"));
+        for id in self.endorsements_due().into_values().collect::<BTreeSet<_>>() {
+            match self.fetch_endorsements(&id) {
+                Ok(()) => {}
+                Err(error) if self.limited(&error) => return Ok(()),
+                Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
+                // Not now: what needs them waits on (`deliveries`). No answer at all: none for the others either.
+                Err(Error::Refused(_)) => {}
+                Err(_) => break,
             }
         }
         for user in users {
@@ -298,6 +298,7 @@ impl<C: AppContent> Client<C> {
         let mut first = BTreeSet::new();
         // Users one of whose envelopes a `429` holds (4.1): their next ones wait behind it, in order.
         let mut limited = BTreeSet::new();
+        let unendorsed = self.endorsements_due();
         for item in &self.state.outbox {
             if item.payloads.is_empty() {
                 continue;
@@ -345,8 +346,10 @@ impl<C: AppContent> Client<C> {
             // Identified for want of a certificate, or as a request (spec 3.3); an envelope per device.
             let identity = signal::identity_of(&account_key)?;
             let sealed = certificate.as_ref().filter(|_| access.is_some() || endorsed);
-            // Held by a `429` for the time it named: not posted again before (4.1), so a limit is never hammered.
+            // Held by a `429` for the time it named: not posted again before (4.1), so a limit is never hammered. Or
+            // until the group's endorsements are here (3.4): signed instead, it names its sender and may be refused.
             if limited.contains(&item.user)
+                || (sealed.is_none() && unendorsed.contains_key(&item.user))
                 || self.held_until.deliveries > now
                 || (sealed.is_none() && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
@@ -474,7 +477,8 @@ impl<C: AppContent> Client<C> {
                     // A group send token refused (expired): the endorsements are fetched anew, it goes again after the
                     // next read.
                     if item.endorsed {
-                        self.endorsement_refused(&item.user);
+                        let again = self.state.outbox.iter().any(|o| o.seq == item.seq && o.refused);
+                        self.endorsement_refused(&item.user, again);
                     }
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
