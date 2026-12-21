@@ -2999,13 +2999,20 @@ fn devices_that_disagree_on_a_group_stop_writing_the_storage() {
     let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
     // One left for real by a device, the others told.
     a.leave_group(&groups[2]).unwrap();
+    let minute = std::sync::atomic::AtomicU64::new(0);
     let mut round = || {
         for device in [&mut a, &mut b, &mut c] {
+            minutes_later(device, minute.load(std::sync::atomic::Ordering::Relaxed));
             device.sync(1).unwrap();
             device.acknowledge_only(|_| true);
             device.maintenance().unwrap();
         }
     };
+    for _ in 0..4 {
+        round();
+    }
+    // A leave one of them has in the storage stands for a minute.
+    minute.store(2, std::sync::atomic::Ordering::Relaxed);
     for _ in 0..4 {
         round();
     }
@@ -3116,6 +3123,8 @@ struct Answers {
     /// The requests after so many fail on the way.
     offline_after: Option<usize>,
     asked: usize,
+    /// How many credentials.
+    credentials: usize,
 }
 struct GroupAnswers(Arc<dyn Transport>, Arc<std::sync::Mutex<Answers>>);
 
@@ -3133,6 +3142,7 @@ impl Transport for GroupAnswers {
             }
         }
         if path == oyip::net::api::GROUP_AUTH {
+            set.credentials += 1;
             if let Some(answer) = set.credential.clone() {
                 return answer;
             }
@@ -3199,6 +3209,7 @@ fn a_group_is_left_only_when_the_hub_says_so() {
             if once {
                 // Today's credential in hand already.
                 a.rename_group(&id, "warm").unwrap();
+                a.pass_time_for_tests(120_000);
             }
             *answers.lock().unwrap() =
                 Answers { groups: groups.clone(), credential: credential.clone(), once, ..Default::default() };
@@ -3213,6 +3224,7 @@ fn a_group_is_left_only_when_the_hub_says_so() {
             assert!(!state.storage.groups[&id].removed.value, "{what}: left in the storage (change {change})");
             *answers.lock().unwrap() = Answers::default();
             a.pass_time_for_tests(2 * 3_600_000);
+            minutes_later(&mut a, 120);
             a.sync(0).unwrap();
             let state = a.saved().state;
             assert!(state.groups[&id].named <= state.groups[&id].revision, "{what}: fetched again");
@@ -3360,13 +3372,13 @@ fn a_group_left_clears_on_the_accounts_other_device_and_comes_back_when_added_ag
         let state = device.saved().state;
         assert!(!state.groups[&id].left && state.groups[&id].members.len() == 2);
     }
-    // Yes said on one of them: joined on both.
-    a.accept_group(&id).unwrap();
-    a.write_storage().unwrap();
-    minutes_later(&mut b, 200);
-    told(&mut b, &id);
-    minutes_later(&mut b, 202);
-    told(&mut b, &id);
+    // In the storage again too, once the leave there is surely older than what the hub says.
+    for minute in [200, 202] {
+        minutes_later(&mut a, minute);
+        minutes_later(&mut b, minute);
+        told(&mut a, &id);
+        told(&mut b, &id);
+    }
     assert!(in_it(&a, &id) && in_it(&b, &id));
 
     // Removed by a member: both hear of it.
@@ -3504,9 +3516,7 @@ fn a_group_left_clears_though_every_process_ends_after_one_call() {
             drop(b);
             let mut saved = store.last().unwrap();
             let left = |saved: &oy_client::Saved<Demo>| saved.state.groups[&id].left;
-            // "No member" is asked twice: the second time with a credential made for it.
-            let once = if first == 0 { 2 } else { 1 };
-            assert_eq!(answers.lock().unwrap().asked, once, "{what}: asked in the call that read the storage");
+            assert_eq!(answers.lock().unwrap().asked, 1, "{what}: asked in the call that read the storage");
             assert_eq!(left(&saved), first == 0, "{what}: after the first");
             assert!(saved.state.storage.groups[&id].removed.value, "{what}: the leave stands");
             for (seconds, asked, out) in [(4010, 1, false), (4020, 1, false), (4070, 2, true), (4080, 2, true)] {
@@ -3516,7 +3526,7 @@ fn a_group_left_clears_though_every_process_ends_after_one_call() {
                 let mut c = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
                 call(&mut c, seconds);
                 saved = c.saved();
-                let asked = if first == 0 { once } else { asked };
+                let asked = if first == 0 { 1 } else { asked };
                 assert_eq!(answers.lock().unwrap().asked, asked, "{what}: asked by {seconds}");
                 assert_eq!(left(&saved), out || first == 0, "{what}: by {seconds}");
             }
@@ -3556,6 +3566,229 @@ fn a_group_fetched_again_waits_no_pause_of_before() {
     pal.rename_group(&id, "Three").unwrap();
     a.sync(1).unwrap();
     assert_eq!(a.saved().state.groups[&id].name, "Three", "fetched at once");
+}
+
+/// The device as its next process has it: what was saved, read again.
+fn again(c: Client, transport: &Arc<dyn Transport>, zk: &[u8], minute: u64) -> Client {
+    let mut c = ready(Client::restore(transport.clone(), &c.saved()).unwrap(), zk);
+    minutes_later(&mut c, minute);
+    c
+}
+
+fn leave_in_storage(c: &Client, id: &str) -> bool {
+    c.saved().state.storage.groups[id].removed.value
+}
+
+/// An answer that this account is in a group another device just left, from a node a moment behind, changes nothing in
+/// the storage, whatever the hub was asked for (a check, a newer revision named, a Yo to the group, a change), how
+/// often, and though the device was restarted between any two steps or its clock set back. And so for the next leave.
+#[test]
+fn a_leave_stands_against_an_answer_of_before_however_it_was_asked() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "STANDSPAL", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let kept = Arc::new(std::sync::Mutex::new(None));
+    let second: Arc<dyn Transport> =
+        Arc::new(GroupAnswers(Arc::new(Keeps(ohttp(&url, "duo"), kept.clone())), answers.clone()));
+    let (mut a, mut b, id) = two_in_a_group(ohttp(&url, "duo"), second.clone(), &mut pal, "STANDS", &zk);
+    for leave in 0..2_u64 {
+        let start = 100 + leave * 100;
+        // B's clock is set back by hours before its second leave's checks.
+        let start = if leave == 1 { 20 } else { start };
+        a.leave_group(&id).unwrap();
+        a.write_storage().unwrap();
+        let old = kept.lock().unwrap().clone().expect("b fetched it");
+        *answers.lock().unwrap() = Answers { groups: Some(Ok(old)), ..Default::default() };
+        b = again(b, &second, &zk, start);
+        b.read_storage_for_tests().unwrap();
+        for how in ["check", "named", "send", "change", "check"] {
+            let mut saved = b.saved();
+            let group = saved.state.groups.get_mut(&id).unwrap();
+            match how {
+                "named" => group.named = group.revision + 1,
+                "send" => group.endorsed_until = 0,
+                _ => {}
+            }
+            b = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
+            minutes_later(&mut b, start);
+            let _ = match how {
+                "send" => b.send_group(&id, Demo::Text("late".into())),
+                "change" => b.rename_group(&id, "Late"),
+                _ => b.sync(0),
+            };
+            assert!(leave_in_storage(&b, &id), "leave {leave}, {how}: it stands");
+            b = again(b, &second, &zk, start);
+            let _ = b.write_storage();
+            assert!(leave_in_storage(&b, &id), "leave {leave}, {how}: and at the hub");
+        }
+        *answers.lock().unwrap() = Answers::default();
+        b = again(b, &second, &zk, start + 2);
+        let _ = b.sync(0);
+        assert!(!in_it(&b, &id), "leave {leave}: left");
+        // Added again: in it on both, a minute later in the storage.
+        pal.sync(0).unwrap();
+        pal.acknowledge_only(|_| true);
+        pal.add_to_group(&id, &[a.user_id().to_owned()]).unwrap();
+        for minute in [start + 4, start + 6, start + 8] {
+            minutes_later(&mut a, minute);
+            told(&mut a, &id);
+            b = again(b, &second, &zk, minute);
+            told(&mut b, &id);
+        }
+        assert!(in_it(&a, &id) && in_it(&b, &id), "leave {leave}: back");
+    }
+}
+
+/// The hub cannot answer for hours after the other device's leave: nothing changes and the question stays, over
+/// restarts; its first word after settles it, one way or the other. So from a state of before the check was saved.
+#[test]
+fn a_leave_is_settled_by_the_first_word_after_a_long_outage() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "OUTAGEPAL", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let second: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    for (name, added_again) in [("OUTAGEONE", false), ("OUTAGETWO", true)] {
+        let (mut a, mut b, id) = two_in_a_group(ohttp(&url, "duo"), second.clone(), &mut pal, name, &zk);
+        a.leave_group(&id).unwrap();
+        a.write_storage().unwrap();
+        answers.lock().unwrap().groups = Some(Ok(Response { status: 503, body: Vec::new() }));
+        for minute in [60, 61, 100, 300, 600] {
+            b = again(b, &second, &zk, minute);
+            told(&mut b, &id);
+            assert!(leave_in_storage(&b, &id) && !b.saved().state.groups[&id].left, "nothing known at {minute}");
+        }
+        if added_again {
+            pal.sync(0).unwrap();
+            pal.acknowledge_only(|_| true);
+            pal.add_to_group(&id, &[a.user_id().to_owned()]).unwrap();
+        }
+        *answers.lock().unwrap() = Answers::default();
+        b = again(b, &second, &zk, 602);
+        told(&mut b, &id);
+        assert_eq!(in_it(&b, &id), added_again, "{name}: settled");
+        // Added again: the newer revision named and the own key put in are requests too.
+        assert!(answers.lock().unwrap().asked <= if added_again { 3 } else { 1 }, "{name}: at once");
+    }
+    // As v0.8.0 left it: a leave in the storage, the group to be fetched, nothing of when.
+    let (mut a, b, id) = two_in_a_group(ohttp(&url, "duo"), second.clone(), &mut pal, "OUTAGEOLD", &zk);
+    let mut saved = b.saved();
+    let group = saved.state.groups.get_mut(&id).unwrap();
+    (group.named, group.check) = (group.revision + 1, Default::default());
+    let removed = &mut saved.state.storage.groups.get_mut(&id).unwrap().removed;
+    removed.set(true, removed.at + 1);
+    let mut b = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
+    b.sync(0).unwrap();
+    assert!(leave_in_storage(&b, &id), "learned of only now");
+    b = again(b, &second, &zk, 2);
+    b.sync(0).unwrap();
+    assert!(in_it(&b, &id), "never left: the hub decides a minute on");
+    minutes_later(&mut a, 60);
+    told(&mut a, &id);
+    assert!(in_it(&a, &id));
+}
+
+/// A stranger's group is a request on each device of the account. Yes said on one counts on the other, which shows the
+/// group's Yos though it takes no requests. A request to a group left before is asked for no more than once.
+#[test]
+fn a_group_said_yes_to_on_one_device_is_joined_on_the_other() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut stranger = register(ohttp(&url, "duo"), "YESSTRANGER", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let second: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    let mut a = register(ohttp(&url, "duo"), "YESONE", None, &zk);
+    a.maintenance().unwrap();
+    a.write_storage().unwrap();
+    let mut b = register(second.clone(), "YESONE", Some(a.account_secret()), &zk);
+    for device in [&mut a, &mut b] {
+        device.set_requests_open(true).unwrap();
+        device.sync(0).unwrap();
+        device.maintenance().unwrap();
+    }
+    stranger.maintenance().unwrap();
+    let (id, _) = stranger.create_group("Strangers", &[a.user_id().to_owned()]).unwrap();
+    let accepted = |c: &Client| c.saved().state.groups[&id].accepted;
+    for device in [&mut a, &mut b] {
+        told(device, &id);
+        assert!(!accepted(device), "a request");
+    }
+    a.accept_group(&id).unwrap();
+    a.write_storage().unwrap();
+    b = again(b, &second, &zk, 60);
+    b.set_requests_open(false).unwrap();
+    told(&mut b, &id);
+    assert!(accepted(&b), "joined there too");
+    assert!(b.saved().state.groups[&id].keyed, "as the hub has it");
+    stranger.sync(0).unwrap();
+    stranger.acknowledge_only(|_| true);
+    stranger.send_group(&id, Demo::Text("to both".into())).unwrap();
+    let got = |events: &[Event<Demo>]| events.iter().any(|e| format!("{e:?}").contains("to both"));
+    assert!(got(&b.sync(1).unwrap()), "its Yo is shown");
+    b.acknowledge_only(|_| true);
+
+    // Left, and a stranger who never had this account's key adds it again: a request, no word against the leave.
+    a.leave_group(&id).unwrap();
+    a.write_storage().unwrap();
+    let mut saved = a.saved();
+    let group = saved.state.groups.get_mut(&id).unwrap();
+    (group.left, group.accepted, group.check) = (false, false, Default::default());
+    let mut c = ready(Client::restore(second.clone(), &saved).unwrap(), &zk);
+    let asked = answers.lock().unwrap().asked;
+    for minute in [60, 125, 190, 255] {
+        minutes_later(&mut c, minute);
+        c.sync(0).unwrap();
+        c.maintenance().unwrap();
+        c.read_storage_for_tests().unwrap();
+    }
+    assert_eq!(answers.lock().unwrap().asked, asked, "a request is asked for with no read of the storage");
+}
+
+/// Five groups the hub refuses, ten processes that live for one push each: asked once each and not again before their
+/// pause is over, with one credential.
+#[test]
+fn refused_groups_cost_short_processes_no_storm() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let transport: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    let mut a = register(transport.clone(), "STORM", None, &zk);
+    let pal = register(ohttp(&url, "duo"), "STORMPAL", None, &zk);
+    a.maintenance().unwrap();
+    for n in 0..5 {
+        a.create_group(&format!("S{n}"), &[pal.user_id().to_owned()]).unwrap();
+    }
+    a.write_storage().unwrap();
+    let mut saved = a.saved();
+    saved.state.groups.values_mut().for_each(|g| g.named += 1);
+    for (status, body) in [(403, "proof"), (403, "<html>blocked</html>"), (400, "")] {
+        let groups = Some(Ok(Response { status, body: body.into() }));
+        *answers.lock().unwrap() = Answers { groups, ..Default::default() };
+        let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let mut state = saved.clone();
+        let count = || {
+            let set = answers.lock().unwrap();
+            (set.credentials, set.asked)
+        };
+        for n in 0..10_u64 {
+            let mut c = ready(Client::restore(transport.clone(), &state).unwrap(), &zk);
+            c.set_clock(Arc::new(move || wall() + n * 5000));
+            c.sync(0).unwrap();
+            state = c.saved();
+        }
+        eprintln!("{status} {body}: (credentials, group requests) {:?}", count());
+        assert_eq!(count(), (1, 5), "{status} {body}");
+        // Two minutes on once more, then twice as long a pause; and fetched once the hub answers.
+        let mut c = ready(Client::restore(transport.clone(), &state).unwrap(), &zk);
+        minutes_later(&mut c, 2);
+        c.sync(0).unwrap();
+        assert_eq!(count(), (2, 10), "{status} {body}: after its pause");
+        *answers.lock().unwrap() = Answers::default();
+        minutes_later(&mut c, 5);
+        c.sync(0).unwrap();
+        assert!(c.saved().state.groups.values().all(|g| g.named == g.revision && !g.left), "{status} {body}");
+    }
 }
 
 /// Keeps the hub's last `200` to a group request.

@@ -963,17 +963,21 @@ pub struct Group {
     pub check: GroupCheck,
 }
 
-/// A group another device of the account says otherwise of than this one (left, or not): the hub decides. Saved, so a
-/// process that ends in between (a notification's, a worker's) leaves the question to the next.
+/// What is open between this device, the account's storage and the hub about a group (left, or not): the hub decides.
+/// Saved, so a process that ends in between (a notification's, a worker's) leaves it to the next. Times are this
+/// device's clock's (ms), 0 none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroupCheck {
-    /// Still to be asked, or not answered yet.
+    /// The hub is to be asked (`Client::recheck_groups`), or has not settled it yet.
     pub due: bool,
-    /// When it was last asked (ms): once a minute at most, whatever came of it.
+    /// When it was last asked for that: once a minute at most, whatever came of it.
     pub asked_at: u64,
-    /// The hub said "in it" once against a leave another device just made (`Client::doubt_left`).
-    pub doubted: bool,
+    /// When this device learned of the leave the storage has (`Client::leave_stands`).
+    pub left_at: u64,
+    /// When the hub last refused the group (or its answer could not be read), and how long it is not asked after.
+    pub refused_at: u64,
+    pub pause: u64,
 }
 
 impl GroupCheck {

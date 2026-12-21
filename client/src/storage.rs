@@ -73,9 +73,6 @@ pub(crate) struct Cache {
     theirs_since: bool,
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
-    /// The group being asked for the first time since another device left it (`doubt_left`): "in it" does not go into
-    /// the storage.
-    group_unsure: Option<String>,
 }
 
 /// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
@@ -87,9 +84,9 @@ fn record_digest(storage: &Storage) -> [u8; 32] {
     oyip::sha256(&serde_json::to_vec(&content).expect("storage encodes"))
 }
 
-/// A group another device left this short ago may still have the account in it at a node of the mesh (a fetch reads a
-/// copy at most 2 s old), the devices' clocks a little apart.
-const LEFT_JUST_NOW_MS: u64 = 20_000;
+/// How long after a leave a node of the mesh may still have the account in the group: a fetch reads a copy at most 2 s
+/// old, with room (`Client::leave_stands`).
+const LEAVE_SETTLED_MS: u64 = 10_000;
 
 /// Devices quiet for this long start over (`turn_wait`).
 const TURNS_FORGOTTEN_MS: u64 = 10 * 60 * 1000;
@@ -666,13 +663,14 @@ impl<C: AppContent> Client<C> {
     }
     /// A fetched group into the storage: its key while in it, and when it left. A group never kept and left stays out
     /// (a stranger's made-up key never goes up).
-    pub(crate) fn store_group(&mut self, id: &str) {
+    /// `asked`: when the hub was asked for what is stored now; none if it is not the hub's word.
+    pub(crate) fn store_group(&mut self, id: &str, asked: Option<u64>) {
         let Some(group) = self.state.groups.get(id).filter(|g| g.revision > 0 && (g.accepted || g.left)) else {
             return;
         };
         let Some(key) = crate::state::unhex(&group.key) else { return };
         let (left, accepted) = (group.left, group.accepted);
-        if !left && self.storage_cache.group_unsure.as_deref() == Some(id) {
+        if !left && self.leave_stands(id, asked) {
             return;
         }
         let storage = &mut self.state.storage;
@@ -688,7 +686,9 @@ impl<C: AppContent> Client<C> {
         if entry.removed.value != left {
             entry.removed.set(left, crate::wall_ms().max(entry.removed.at + 1));
             changed = true;
+            self.learned_leave(id, left);
         }
+        let entry = self.state.storage.groups.entry(id.to_owned()).or_default();
         if !left && entry.accepted.value != accepted {
             entry.accepted.set(accepted, crate::wall_ms().max(entry.accepted.at + 1));
             changed = true;
@@ -703,6 +703,37 @@ impl<C: AppContent> Client<C> {
         if let Some(entry) = self.state.storage.groups.get_mut(id).filter(|g| !g.removed.value) {
             entry.removed.set(true, crate::wall_ms().max(entry.removed.at + 1));
             self.state.storage_dirty = true;
+            self.learned_leave(id, true);
+        }
+    }
+
+    /// Whether the leave the storage has of a group stays, against the hub's word that this account is in it: unless
+    /// the hub was asked `LEAVE_SETTLED_MS` after this device learned of the leave, its word may be that of a node a
+    /// moment behind, whichever device left and whatever it was asked for. Until then the group is due to be asked
+    /// for again. By this device's clock alone; one set back, or a leave of before this was noted, starts the time.
+    fn leave_stands(&mut self, id: &str, asked: Option<u64>) -> bool {
+        if !self.state.storage.groups.get(id).is_some_and(|g| g.removed.value) {
+            return false;
+        }
+        let now = (self.clock)();
+        let Some(group) = self.state.groups.get_mut(id) else { return true };
+        let check = &mut group.check;
+        if check.left_at == 0 || check.left_at > now {
+            check.left_at = now;
+        }
+        if asked.is_some_and(|asked| asked >= check.left_at.saturating_add(LEAVE_SETTLED_MS)) {
+            return false;
+        }
+        check.due = true;
+        check.asked_at = asked.unwrap_or(check.asked_at);
+        true
+    }
+
+    /// The storage has a leave of the group from now on (`left`), or none any more.
+    fn learned_leave(&mut self, id: &str, left: bool) {
+        let now = (self.clock)();
+        if let Some(group) = self.state.groups.get_mut(id) {
+            group.check.left_at = if left { now } else { 0 };
         }
     }
 
@@ -739,31 +770,6 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         Ok(check)
-    }
-
-    /// Before the hub is asked of a group (`recheck_groups`): whether another device's word is that it was left just
-    /// now (`LEFT_JUST_NOW_MS`) and this is the first time the hub is asked since. An answer that this account is in
-    /// it then leaves that word.
-    pub(crate) fn doubt_left(&mut self, id: &str) -> bool {
-        let now = crate::wall_ms();
-        let left = (self.state.storage.groups.get(id))
-            .is_some_and(|g| g.removed.value && g.removed.at.abs_diff(now) < LEFT_JUST_NOW_MS);
-        let before = self.state.groups.get_mut(id).is_some_and(|g| std::mem::take(&mut g.check.doubted));
-        let first = left && !before;
-        self.storage_cache.group_unsure = first.then(|| id.to_owned());
-        first
-    }
-
-    /// After it, if the hub `answered`: asked once more if it is in it against that word (`doubted`), else settled.
-    pub(crate) fn doubt_over(&mut self, id: &str, doubted: bool, answered: bool) {
-        self.storage_cache.group_unsure = None;
-        if !answered {
-            return;
-        }
-        if let Some(group) = self.state.groups.get_mut(id) {
-            group.check.doubted = doubted && !group.left;
-            group.check.due = group.check.doubted;
-        }
     }
 
     fn storage_changed(&mut self) -> Result<()> {
@@ -905,6 +911,28 @@ impl<C: AppContent> Client<C> {
         Ok(())
     }
 
+    /// What a record just merged says of the groups this device has: one joined that it has as left, or the other way
+    /// round, is asked of the hub, also where this device's own word is the later one and stays (it may be the one that
+    /// is wrong). Never for a request (spec 3.4): the storage has none, only an older leave perhaps. One said yes to
+    /// on another device is joined here too. `leaves`: the storage's before.
+    fn take_groups(&mut self, theirs: &BTreeMap<String, GroupEntry>, leaves: &BTreeMap<String, u64>) {
+        for (id, theirs) in theirs {
+            let Some(entry) = self.state.storage.groups.get(id) else { continue };
+            let newer_leave = entry.removed.value && leaves.get(id) != Some(&entry.removed.at);
+            let joined = self.stored_group_key(id).is_some();
+            let Some(group) = self.state.groups.get_mut(id).filter(|g| g.revision > 0) else { continue };
+            group.check.due |= if group.left { !theirs.removed.value } else { group.accepted && theirs.removed.value };
+            if joined && !group.left && !group.accepted {
+                // Its entry at the hub has the key by now, or this device puts it in (`key_groups`).
+                (group.accepted, group.check.due) = (true, true);
+                self.push_event(crate::Event::GroupChanged { group: id.clone() });
+            }
+            if newer_leave {
+                self.learned_leave(id, true);
+            }
+        }
+    }
+
     /// `take_storage` once opened.
     fn take_opened(&mut self, version: u64, mut theirs: Storage, changed: &mut BTreeSet<String>) -> Result<()> {
         // Sealed with the version it was written as: an older blob under a newer number is a hub replaying it.
@@ -912,16 +940,15 @@ impl<C: AppContent> Client<C> {
             return Err(Error::Protocol("storage version"));
         }
         self.storage_cache.held = Some((record_digest(&theirs), self.sealing_storage_key()));
-        for (id, entry) in &theirs.groups {
-            // Also where this device's own word is the later one and stays: it may be the one that is wrong.
-            if let Some(group) = self.state.groups.get_mut(id) {
-                group.check.due |= group.revision > 0 && group.left != entry.removed.value;
-            }
-        }
+        let leaves: BTreeMap<String, u64> = (self.state.storage.groups.iter())
+            .filter(|(_, g)| g.removed.value)
+            .map(|(id, g)| (id.clone(), g.removed.at))
+            .collect();
         let before = self.state.storage.extra.clone();
         // The lists entry by entry (only theirs are looked at), the rest as `Storage::merge` does.
         let (friends, keys) = (std::mem::take(&mut theirs.friends), std::mem::take(&mut theirs.keys));
         self.state.storage.merge(&theirs);
+        self.take_groups(&theirs.groups, &leaves);
         if self.merge_lists(&friends, &keys, From::Record, changed) {
             self.state.storage_dirty = true;
         }
@@ -1264,7 +1291,7 @@ impl<C: AppContent> Client<C> {
         let groups: Vec<String> =
             self.state.groups.keys().filter(|id| !self.state.storage.groups.contains_key(*id)).cloned().collect();
         for id in groups {
-            self.store_group(&id);
+            self.store_group(&id, None);
         }
         if self.state.storage_locked {
             return Ok(());

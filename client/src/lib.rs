@@ -729,13 +729,10 @@ pub struct Client<C: AppContent> {
     /// The hub's zkgroup public params the app pins (spec 3.4, `set_zk_params`): none, no groups.
     zk: Option<zkgroup::ServerPublicParams>,
     /// Today's group auth credential, for the day it is (seconds), fetched once a day.
-    group_auth: Option<(u64, zkgroup::auth::AuthCredentialWithPniZkc)>,
+    group_auth: Option<GroupAuth>,
     /// The own key into the groups waits until then (wall ms), after the hub refused its credential, and the pause
     /// it waited (`key_groups`); in memory, a restart tries at once.
     key_pause: (u64, u64),
-    /// Groups whose fetch failed for good (a refusal that says nothing of being a member, an answer that cannot be
-    /// read): each waits until then (monotonic ms), and the pause it waited. In memory, a restart tries at once.
-    group_pause: BTreeMap<String, (u64, u64)>,
     /// Deliveries the hub took on a group send endorsement alone (`endorsed_deliveries`).
     endorsed_sent: u64,
     /// Contacts whose resend trail was taken in from the store since the last save (`take_trail`).
@@ -763,6 +760,13 @@ const HOUR_MS: u64 = 3_600_000;
 const KEY_WALK_PAGE: usize = 256;
 /// How long a rotation another device began may stay unfinished before this one delivers it (`take_over_rotation`).
 const ROTATION_TAKEOVER_MS: u64 = HOUR_MS;
+
+/// Today's auth credential for group requests (spec 3.4): the day it is for (s), and when it was taken (`monotonic`).
+struct GroupAuth {
+    day: u64,
+    at: u64,
+    credential: zkgroup::auth::AuthCredentialWithPniZkc,
+}
 
 /// Whether `every` has passed since `at` by a saved wall clock time; a time ahead of `now` (the clock was set back)
 /// counts as passed, so nothing waits until the clock catches up.
@@ -1251,7 +1255,6 @@ impl<C: AppContent> Client<C> {
             zk: groups::test_zk(),
             group_auth: None,
             key_pause: (0, 0),
-            group_pause: BTreeMap::new(),
             endorsed_sent: 0,
             trails: Vec::new(),
             atomic_depth: 0,

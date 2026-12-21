@@ -62,6 +62,8 @@ const ENDORSED_MARGIN_S: u64 = 3600;
 const KEY_PAUSE_FIRST_MS: u64 = 60_000;
 /// The longest pause.
 const KEY_PAUSE_MAX_MS: u64 = 3_600_000;
+/// How old a credential is before a `403` may be about it, and a new one is asked for.
+const GROUP_AUTH_NEW_MS: u64 = 60_000;
 /// The own credential from the hub that does not verify: paused as a refused one.
 const UNVERIFIED: Error = Error::Protocol("the own profile key credential does not verify");
 
@@ -174,6 +176,7 @@ impl<C: AppContent> Client<C> {
         for user in &others {
             new.push(self.new_member(&zk, &secret, user)?);
         }
+        let asked = (self.clock)();
         let body = encode(&api::NewGroup {
             public_params: zkgroup::serialize(&secret.get_public_params()).into(),
             auth: auth.into(),
@@ -184,7 +187,7 @@ impl<C: AppContent> Client<C> {
         let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
         let id = hex(&id);
         self.state.groups.insert(id.clone(), Group { key: hex(&key), accepted: true, ..Default::default() });
-        self.take_answer(&id, answer)?;
+        self.take_answer(&id, answer, asked)?;
         let members = self.state.groups[&id].members.clone();
         self.tell(&id, &members)?;
         Ok(id)
@@ -222,7 +225,7 @@ impl<C: AppContent> Client<C> {
             let members = group.members.clone();
             self.profile_key_due(&members);
             // Joined in the account's storage too, saved with it.
-            self.store_group(id);
+            self.store_group(id, None);
             self.persist()?;
             // The hub has the commitment first, so the own entry's key can go in, at once.
             self.profile_keys()?;
@@ -384,9 +387,9 @@ impl<C: AppContent> Client<C> {
                     zk,
                 )
                 .map_err(|_| Error::Protocol("an auth credential that does not verify"))?;
-            self.group_auth = Some((answer.redemption_s, credential));
+            self.group_auth = Some(crate::GroupAuth { day: answer.redemption_s, at: self.monotonic(), credential });
         }
-        let (_, credential) = self.group_auth.clone().expect("fetched above");
+        let credential = self.group_auth.as_ref().expect("fetched above").credential.clone();
         Ok(zkgroup::serialize(&AuthCredentialWithPni::Zkc(credential).present(zk, secret, crate::identity::random())))
     }
 
@@ -442,7 +445,8 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The group as the hub answered it, taken in: members and title decrypted, endorsements checked.
-    fn take_answer(&mut self, id: &str, answer: GroupAnswer) -> Result<()> {
+    /// `asked`: when the hub was asked for it.
+    fn take_answer(&mut self, id: &str, answer: GroupAnswer, asked: u64) -> Result<()> {
         let zk = self.zk()?;
         let me = self.state.user_id.clone();
         let old = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
@@ -530,7 +534,9 @@ impl<C: AppContent> Client<C> {
         let accepted = (old.accepted && !old.left && !left)
             || keyed
             || added_by == me
-            || self.state.contacts.get(&added_by).is_some_and(|c| c.accepted && !c.blocked);
+            || self.state.contacts.get(&added_by).is_some_and(|c| c.accepted && !c.blocked)
+            // On another device.
+            || (!left && self.stored_group_key(id).is_some());
         let revision = answer.state.revision;
         let changed = old.revision != revision || old.members != members || old.name != name || old.left != left;
         let joined = accepted && !left;
@@ -548,16 +554,15 @@ impl<C: AppContent> Client<C> {
             endorsed_until: if left { 0 } else { endorsed_until },
             endorsements: if left { Default::default() } else { endorsements },
             restored: false,
-            // Out of it, or in it again: no doubt of before is of this.
-            check: GroupCheck { doubted: old.check.doubted && !left && !old.left, ..old.check },
+            // Answered: settled, unless `store_group` says otherwise.
+            check: GroupCheck { asked_at: old.check.asked_at, left_at: old.check.left_at, ..Default::default() },
         };
         if group.endorsed_until > self.now_s() + 60 {
             self.endorse_none.remove(id);
         }
         self.state.groups.insert(id.to_owned(), group);
-        self.group_pause.remove(id);
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
-        self.store_group(id);
+        self.store_group(id, Some(asked));
         // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 3.3). Not for
         // one from the storage when the key came from there too: the device that joined it gave it them.
         if joined && !(old.restored && self.state.profile_key_taken) {
@@ -597,7 +602,7 @@ impl<C: AppContent> Client<C> {
     /// Whether today's auth credential is here already.
     fn group_auth_fresh(&self) -> bool {
         let now = self.now_s();
-        self.group_auth.as_ref().is_some_and(|(day, _)| now >= *day && now < day + SECONDS_PER_DAY)
+        self.group_auth.as_ref().is_some_and(|auth| now >= auth.day && now < auth.day + SECONDS_PER_DAY)
     }
 
     /// Fetches a group from the hub. No longer a member, or gone, by the hub's own word (`not_in`): left (one never
@@ -606,11 +611,12 @@ impl<C: AppContent> Client<C> {
         let zk = self.zk()?;
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let secret = secret(&key_of(&group)?);
-        let had = self.group_auth_fresh();
+        let asked = (self.clock)();
         let mut response = self.ask_group(&zk, &secret)?;
-        if had && response.status == status::FORBIDDEN {
-            // The credential of before, no member's, or one the hub takes no more (a hub from before the body says
-            // `403` to both alike): asked once more with a new one.
+        let taken = self.group_auth.as_ref().map_or(0, |auth| auth.at);
+        if response.status == status::FORBIDDEN && self.monotonic() >= taken + GROUP_AUTH_NEW_MS {
+            // No member, or a credential the hub takes no more (a hub from before the body says `403` to both alike):
+            // asked once more with a new one. Not after one just taken: many groups refused cost one, not one each.
             self.group_auth = None;
             response = self.ask_group(&zk, &secret)?;
         }
@@ -619,7 +625,7 @@ impl<C: AppContent> Client<C> {
                 let answer = decode(&response.body).map_err(|_| bad_answer());
                 // To a member only: one that does not list this account is no answer, never "left".
                 let answer = answer.and_then(|a| self.lists_me(&secret, &a)?.then_some(a).ok_or(bad_answer()));
-                match answer.and_then(|answer| self.take_answer(id, answer)) {
+                match answer.and_then(|answer| self.take_answer(id, answer, asked)) {
                     // One never fetched nor joined that cannot be read: forgotten, with its Yos held, so no stranger's
                     // group keeps their place. Named again, asked again.
                     Err(error) if group.revision == 0 && !group.accepted && !not_now(&error) => {
@@ -688,7 +694,6 @@ impl<C: AppContent> Client<C> {
     /// This account is not in the group (any more).
     fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
-        self.group_pause.remove(id);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
@@ -698,7 +703,8 @@ impl<C: AppContent> Client<C> {
             group.endorsed_until = 0;
             group.endorsements.clear();
             group.unreadable.clear();
-            group.check = GroupCheck { asked_at: group.check.asked_at, ..Default::default() };
+            let GroupCheck { asked_at, left_at, .. } = group.check;
+            group.check = GroupCheck { asked_at, left_at, ..Default::default() };
             if !std::mem::replace(&mut group.left, true) {
                 self.push_event(Event::GroupChanged { group: id.to_owned() });
             }
@@ -751,11 +757,11 @@ impl<C: AppContent> Client<C> {
         if self.zk.is_none() {
             return Ok(());
         }
-        let now = self.monotonic();
+        let now = (self.clock)();
         let due: Vec<String> = (self.state.groups.iter())
             .filter(|(_, g)| g.revision == 0 || g.named > g.revision)
+            .filter(|(_, g)| crate::passed(now, g.check.refused_at, g.check.pause))
             .map(|(id, _)| id.clone())
-            .filter(|id| self.group_pause.get(id).is_none_or(|(until, _)| now >= *until))
             .collect();
         for id in due {
             match self.fetch_group(&id) {
@@ -763,9 +769,12 @@ impl<C: AppContent> Client<C> {
                 Err(error) if not_now(&error) => return Err(error),
                 Err(error) => {
                     self.note(format!("group: {error}"));
-                    let before = self.group_pause.get(&id).map_or(0, |(_, pause)| *pause);
-                    let pause = (before * 2).clamp(KEY_PAUSE_FIRST_MS, KEY_PAUSE_MAX_MS);
-                    self.group_pause.insert(id, (self.monotonic() + pause, pause));
+                    // Saved with the group: a process that lives for one push asks no sooner either.
+                    if let Some(group) = self.state.groups.get_mut(&id) {
+                        group.check.pause = (group.check.pause * 2).clamp(KEY_PAUSE_FIRST_MS, KEY_PAUSE_MAX_MS);
+                        group.check.refused_at = now;
+                    }
+                    self.persist()?;
                 }
             }
         }
@@ -775,9 +784,8 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The groups another device says otherwise of than this one, asked of the hub (`groups_to_check`): with each read
-    /// of the storage, and again a minute later while the hub does not answer. Another device's "left" against a hub
-    /// that still has this account in it may be that hub's copy a moment behind (another node of the mesh took the
-    /// leave): that word stays in the storage until the hub says so again a minute later (`doubt_left`).
+    /// of the storage, and again a minute later while the hub does not answer, or says "in it" too soon after a leave
+    /// (`leave_stands`).
     pub(crate) fn recheck_groups(&mut self) -> Result<()> {
         // As `refresh_groups`: nothing can be fetched yet.
         if self.zk.is_none() {
@@ -785,11 +793,8 @@ impl<C: AppContent> Client<C> {
         }
         let due = self.groups_to_check()?;
         for id in &due {
-            let doubted = self.doubt_left(id);
-            let result = self.fetch_group(id);
-            self.doubt_over(id, doubted, result.is_ok());
-            match result {
-                Ok(()) => self.persist()?,
+            match self.fetch_group(id) {
+                Ok(()) => {}
                 // The hub's failure on one group (`5xx`) says nothing of the next.
                 Err(error) if not_now(&error) && !matches!(error, Error::Refused(500..)) => return Err(error),
                 Err(error) => self.note(format!("group: {error}")),
@@ -1001,6 +1006,7 @@ impl<C: AppContent> Client<C> {
             let auth = self.auth_presentation(&zk, &secret)?;
             let revision = group.revision.checked_add(1).ok_or(Error::Protocol("a group's last revision"))?;
             let body = encode(&api::GroupRequest { auth: auth.into(), revision, actions });
+            let asked = (self.clock)();
             let response = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)?;
             match response.status {
                 status::OK => {
@@ -1009,7 +1015,7 @@ impl<C: AppContent> Client<C> {
                     if !leaving && !self.lists_me(&secret, &answer)? {
                         return Err(bad_answer());
                     }
-                    self.take_answer(id, answer)?;
+                    self.take_answer(id, answer, asked)?;
                     let mut told: Vec<String> = group.members.iter().chain(&after).cloned().collect();
                     told.sort();
                     told.dedup();
@@ -1020,7 +1026,7 @@ impl<C: AppContent> Client<C> {
                 status::CONFLICT => {
                     let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
                     match self.lists_me(&secret, &answer)? {
-                        true => self.take_answer(id, answer)?,
+                        true => self.take_answer(id, answer, asked)?,
                         false => self.fetch_group(id)?,
                     }
                 }
