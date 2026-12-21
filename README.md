@@ -195,8 +195,8 @@ and join it again.
 | Backup key (age) | decrypts backups | your machine and offline, never a server |
 | Vultr token, SSH keys, admin login | servers, access, the admin page | password manager, your machine |
 
-**Going away (#20):** the X25519 OHTTP key (once all apps use ML-KEM), the hub key (with the direct routes), the
-admin token (the node is the admin through its admin socket, `oy admin`; the token is removed by configuration), and the Play Integrity keys.
+**Going away (#20):** the X25519 OHTTP key (once all apps use ML-KEM), the admin token (the node is the
+admin through its admin socket, `oy admin`; the token is removed by configuration), and the Play Integrity keys.
 
 </details>
 
@@ -204,8 +204,8 @@ admin token (the node is the admin through its admin socket, `oy admin`; the tok
 <details>
 <summary><b>Endpoints</b></summary>
 
-Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP ✓**: also served inside
-`/v1/ohttp`; after the cutoff (`YO_DIRECT_GONE=1`) only there, support's direct too. Without ✓: direct only. Bodies and answers:
+Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP ✓**: served inside
+`/v1/ohttp` only (direct `426`), support's direct too. Without ✓: direct only. Bodies and answers:
 [SPEC §4.1](protocol/SPEC.md#41-transport).
 
 | Route | For | Auth | OHTTP |
@@ -213,7 +213,7 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | **Discovery** | | | |
 | `GET /` | a landing page | none | |
 | `GET /.well-known/yo-hub` | the app's features | none | |
-| `GET /.well-known/yo-hub-key` | the hub key | none | |
+| `GET /.well-known/yo-hub-key` | empty; iOS builds ask it whether the hub answers | none | |
 | `GET /.well-known/yo-trust-root` | the trust root | none | |
 | `GET /.well-known/yo-zk-params` | the app's zkgroup params | none | |
 | `GET /.well-known/yo-ohttp` | the OHTTP key | none | |

@@ -58,7 +58,7 @@ every step with `sudo -n`.
 |---|---|---|
 | base | new | packages, user `yo`, SSH by key only and with post-quantum hybrid key exchange only (ML-KEM, else sntrup761: what the node's OpenSSH knows; `sshd -t` before the reload, which keeps open sessions; your own `ssh` needs OpenSSH 9.0 or later), ufw (all in on `tailscale0`, SSH public unless `public_ssh = false`), unattended-upgrades for every origin, never an automatic reboot (`oy-deploy reboot`, below) |
 | tailscale | new | install, `tailscale up --auth-key=file:…` (a file in `/run`, removed at once), hostname = node id |
-| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, the other nodes as seeds and `redundancy`, the tables of [`murmur.toml`](murmur.toml) with the operator's parity), the keys (`hub.key`, `server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
+| node | new | `/opt/yo/oy`, `/etc/yo/hub.toml` (Oy: listen, `[limits]`, modules), `/etc/yo/murmur.toml` (`[node]`, `[cluster]` mesh, operator keys, the other nodes as seeds and `redundancy`, the tables of [`murmur.toml`](murmur.toml) with the operator's parity), the keys (`server.cert`, `zk.params`, `ohttp.key`, copied from the existing node), `oy.service` |
 | join | new | `oy node-key new` as user `yo` (a key there from a try before is kept): its key id |
 | join | existing | its mesh address and key id (`oy status --json`: `key_id`) |
 | join | here | `oy authorize` with the operator key on stdin: this key may join this mesh as this node id, through the existing node, for `authorization_valid`; refused unless the key is one of `operator_keys` |
@@ -412,6 +412,28 @@ why; repeated, it goes on from there. A row the others released on purpose (Oy's
 counts as handed over once the leaving hub's prune released it too (its prune runs hourly: a remove that gave up at
 such rows goes on when repeated after it). A row only the leaving member keeps holds the remove, as before.
 
+### From v0.7.9: the hub key and `YO_DIRECT_GONE` go
+
+Releases after v0.7.9 answer OyIP only inside OHTTP and have no hub key. Every node needs an OHTTP key
+(`/.well-known/yo-ohttp` lists it); then `oy-deploy update` node by node, as any update. A node's `hub.key`,
+`YO_HUB_KEY_FILE` and `YO_DIRECT_GONE` are ignored: leave them until every node runs the new release and none goes back.
+
+Going back to v0.7.9 (`oy.prev`, above) needs either the unit's hub key lines with the file, or neither of them and
+`YO_DIRECT_GONE=1` in `oy.env`. A node added or restored by a newer oy-deploy has no hub key: there it needs the second.
+
+Then the hub key goes, node by node. The unit's line first: systemd starts no unit whose credential is missing.
+
+```sh
+sed -i -e '/^LoadCredential=hub\.key:/d' -e 's#YO_HUB_KEY_FILE=[^ ]* \{0,1\}##' /etc/systemd/system/oy.service
+systemctl cat oy | grep -i hub.key      # nothing, drop-ins included
+systemctl daemon-reload && systemctl restart oy
+rm /etc/yo/hub.key
+```
+
+Last, `YO_DIRECT_GONE` out of `oy.env`, and the hub keys, current and spare, out of the password manager. Backups made
+before still hold `hub.key`; a restore leaves it out. An app that pins the hub key loses nothing: inside OHTTP it
+never asked for a signature.
+
 ### Release-9 from release-8
 
 Node by node: `oy-deploy update NODE --binary OY` (Murmur 0.6.0, wire 2 as release-8's de294fe: `update` takes it node
@@ -546,7 +568,7 @@ oy service-keys hub seed out --keep /path/to/todays/keys   # a hub's set, into a
 
 `hub` writes `ohttp-pq.key` (the ML-KEM-1024 OHTTP key, id 3) and, unless `--keep DIR` holds today's file of that
 name, `server.cert` and `zk.params` derived from the seed. **Today's live keys stay:** with `--keep`, `server.cert`,
-`zk.params`, `ohttp.key` and `hub.key` are copied as they are (checked first), so apps keep working on the trust root,
+`zk.params` and `ohttp.key` are copied as they are (checked first), so apps keep working on the trust root,
 zk params and X25519 OHTTP key they pin; nothing rotates until the operator chooses (a new version, `--ohttp-version 2`,
 `--root-version 2`, `--zk-version 2`, derives the next key of that kind alone). The seed and the trust root's private
 key are never written.
@@ -574,8 +596,7 @@ ML-KEM-1024 OHTTP cutover: copy `ohttp-pq.key` to `/etc/yo/` on every node and a
 `credentials` in the oy-deploy config (it becomes `YO_OHTTP_PQ_KEY_FILE`; opt-in, as a credential systemd cannot find
 stops the unit); `oy-deploy update`. Check `/.well-known/yo-ohttp` lists it first. Only then pin the printed OHTTP
 configs (seed and spare) in the apps (`oy_client::ohttp::PINNED_PQ`). Once `YO_MIN_APP` leaves no app that pins only
-X25519, remove `ohttp.key` from every node and erase it everywhere, backups included. The hub key goes with the
-direct routes: with `YO_DIRECT_GONE=1` a hub runs without `hub.key`.
+X25519, remove `ohttp.key` from every node and erase it everywhere, backups included.
 
 ### admin
 
@@ -1207,11 +1228,11 @@ A node's report needs this release's `oy`; a hub from before answers nothing and
 2. `oy migrate --from yo-hub.sqlite` into a new Murmur data dir (the first node).
 3. Row by row, byte for byte: every synced table, every waiting envelope (id, device, bytes, time), every blob file;
    accounts, names, reserved names and groups are the app `yo`.
-4. Three Oy nodes on the same keys (hub key, server certificate, zk params, OHTTP key; the trust root's public key is
+4. Three Oy nodes on the same keys (server certificate, zk params, OHTTP key; the trust root's public key is
    the one the apps pin): the imported one and two that join with a join authorization
    for their own node key, signed by the rehearsal's operator key.
 5. Yo `main`'s CLI, unchanged, against the new nodes, each account on another node: waiting Yos, photo and group Yo
-   arrive; the migrated photo's blob comes byte for byte from both joined nodes; new Yos, a new photo and a group Yo
+   arrive; both joined nodes hold the migrated photo's blob byte for byte; new Yos, a new photo and a group Yo
    go both ways; a recovery-key sign-in finds its backup; the reserved name is still taken.
 
 ```sh
