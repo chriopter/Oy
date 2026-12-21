@@ -372,6 +372,140 @@ fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
     assert_eq!(ben.waiting(), 0, "{:?}", ben.outbox_view());
 }
 
+fn hex_byte(two: &[u8]) -> u8 {
+    u8::from_str_radix(std::str::from_utf8(two).unwrap(), 16).unwrap()
+}
+
+/// Ben in a group with Cleo, without her key; what the hub says to Ben first is `instead`.
+struct Fellows {
+    ben: Client,
+    cleo: Client,
+    id: String,
+    instead: Instead,
+    line: Arc<dyn Transport>,
+    zk: Vec<u8>,
+    /// Deliveries to Cleo that went signed, naming Ben, since `refuse_endorsed`.
+    signed: Arc<AtomicUsize>,
+}
+
+impl Fellows {
+    fn new(name: &str) -> Fellows {
+        let (url, zk) = hub(GROUP_SIZE);
+        let instead = Instead::default();
+        let line_to: Arc<dyn Transport> = Arc::new(Answering(line(&url), instead.clone()));
+        let mut ann = client(&url, &zk, &format!("{name}ANN"), None);
+        let mut cleo = client(&url, &zk, &format!("{name}CLEO"), None);
+        let ben = client_on(line_to.clone(), &zk, &format!("{name}BEN"), None);
+        let id = ann.create_group("FELLOWS", &[cleo.user_id().to_owned()]).unwrap().0;
+        cleo.sync(0).unwrap();
+        cleo.accept_group(&id).unwrap();
+        cleo.sync(0).unwrap();
+        cleo.after_sync().unwrap();
+        // Cleo's app is not opened from here on: her key does not come to Ben.
+        ann.add_to_group(&id, &[ben.user_id().to_owned()]).unwrap();
+        Fellows { ben, cleo, id, instead, line: line_to, zk, signed: Arc::default() }
+    }
+
+    /// Ben says yes, and his key is in his entry.
+    fn joined(mut self) -> Fellows {
+        self.ben.sync(0).unwrap();
+        self.ben.accept_group(&self.id).unwrap();
+        self.ben.sync(0).unwrap();
+        self.ben.after_sync().unwrap();
+        assert_eq!(self.ben.waiting(), 0, "{:?}", self.ben.outbox_view());
+        self
+    }
+
+    /// The hub refuses the first `times` deliveries to Cleo with an endorsement.
+    fn refuse_endorsed(&self, mut times: usize) {
+        let id: Vec<u8> = self.cleo.user_id().as_bytes().chunks(2).map(hex_byte).collect();
+        let cleo = oyip::net::api::deliver_path(&id.try_into().unwrap());
+        let signed = self.signed.clone();
+        *self.instead.lock().unwrap() = Some(Box::new(move |path, headers| {
+            let has = |wanted: &str| path == cleo && headers.iter().any(|(name, _)| name == wanted);
+            signed.fetch_add(has(oyip::net::request::HEADER_SIGNATURE) as usize, Ordering::Relaxed);
+            let endorsed = has(oyip::net::api::HEADER_GROUP_SEND);
+            (endorsed && times > 0).then(|| {
+                times -= 1;
+                Response { status: 403, body: Vec::new() }
+            })
+        }));
+    }
+
+    fn cleo_reads(&mut self) -> Vec<String> {
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            for event in self.cleo.sync(0).unwrap() {
+                if let Event::GroupMessage { content: Demo::Text(text), .. } = event {
+                    texts.push(text);
+                }
+            }
+            self.cleo.acknowledge_only(|_| true);
+        }
+        texts
+    }
+}
+
+/// A group whose endorsements the hub did not give at first (this account's key not in its entry yet) gives them later,
+/// by any answer about it: from then on a Yo waits for new ones as in every group, it does not go signed.
+#[test]
+fn a_group_once_without_endorsements_waits_for_them_later() {
+    let mut f = Fellows::new("LATER");
+    f.ben.sync(0).unwrap();
+    answer(&f.instead, "/v1/group-credential", 503, "");
+    let _ = f.ben.accept_group(&f.id);
+    let _ = f.ben.send_group(&f.id, Demo::Text("before".into()));
+    *f.instead.lock().unwrap() = None;
+    for _ in 0..3 {
+        f.ben.sync(0).unwrap();
+        f.ben.after_sync().unwrap();
+    }
+    let dropped = f.ben.dropped();
+    f.refuse_endorsed(1);
+    f.ben.send_group(&f.id, Demo::Text("one".into())).unwrap();
+    let _ = f.ben.sync(0);
+    assert_eq!((f.ben.waiting(), f.ben.dropped()), (0, dropped), "{:?}", f.ben.drop_reasons());
+    assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
+    assert!(f.cleo_reads().contains(&"one".to_owned()));
+}
+
+/// Cleo's key here is not hers any more, then the group's endorsement is refused too: that is its first refusal, a new
+/// one is fetched and the Yo goes sealed.
+#[test]
+fn an_endorsement_refused_after_a_key_is_fetched_anew() {
+    let mut f = Fellows::new("BOTH").joined();
+    let mut saved = f.ben.saved();
+    let cleo = f.cleo.user_id().to_owned();
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&cleo).unwrap());
+    contact.profile_key = Some([9; 32]);
+    saved.state.contacts.insert(cleo, contact);
+    f.ben = Client::restore(f.line.clone(), &saved).unwrap();
+    f.ben.set_zk_params(&f.zk).unwrap();
+    let dropped = f.ben.dropped();
+    f.refuse_endorsed(1);
+    f.ben.send_group(&f.id, Demo::Text("one".into())).unwrap();
+    let _ = f.ben.sync(0);
+    assert_eq!((f.ben.waiting(), f.ben.dropped()), (0, dropped), "{:?}", f.ben.drop_reasons());
+    assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
+    assert_eq!(f.cleo_reads(), ["one"]);
+}
+
+/// The word of a group's change, its endorsement refused once: fetched anew as for a Yo, never signed instead.
+#[test]
+fn a_groups_change_waits_for_endorsements_too() {
+    let mut f = Fellows::new("CHANGE").joined();
+    let dropped = f.ben.dropped();
+    let sealed = f.ben.endorsed_deliveries();
+    f.refuse_endorsed(1);
+    f.ben.rename_group(&f.id, "NAMED").unwrap();
+    let _ = f.ben.sync(0);
+    assert_eq!((f.ben.waiting(), f.ben.dropped()), (0, dropped), "{:?}", f.ben.drop_reasons());
+    assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
+    assert!(f.ben.endorsed_deliveries() > sealed);
+    f.cleo_reads();
+    assert_eq!(f.cleo.groups()[0].name, "NAMED");
+}
+
 /// The hold full, and the next Yo comes from a device of a member added since: it is read a second time once there is
 /// room, and not taken for a replaced device's.
 #[test]

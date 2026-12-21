@@ -382,7 +382,7 @@ impl<C: AppContent> Client<C> {
             }
             // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
             let endorsement = match (access, &certificate) {
-                (None, Some(_)) if !sibling => self.group_send_token(&item.user),
+                (None, Some(_)) if !sibling && !self.unendorsed(item.seq) => self.group_send_token(&item.user),
                 _ => None,
             };
             let endorsed = endorsement.is_some();
@@ -523,8 +523,7 @@ impl<C: AppContent> Client<C> {
                     // A group send token refused (expired): the endorsements are fetched anew, it goes again after the
                     // next read.
                     if item.endorsed {
-                        let again = self.state.outbox.iter().any(|o| o.seq == item.seq && o.refused);
-                        self.endorsement_refused(&item.user, again);
+                        self.endorsement_refused(item.seq, &item.user);
                     }
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
@@ -579,6 +578,8 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.state.outbox.retain(|item| !done.contains(&item.seq));
+        let outbox = &self.state.outbox;
+        self.endorse_refused.retain(|seq, _| outbox.iter().any(|o| o.seq == *seq));
         for user in gone {
             self.user_gone(&user);
         }

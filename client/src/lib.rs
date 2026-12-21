@@ -657,6 +657,9 @@ pub struct Client<C: AppContent> {
     held_until: Held,
     /// Groups the hub gave no endorsements for though asked: what goes to their members goes without (`endorsements_due`).
     endorse_none: BTreeSet<String>,
+    /// Messages (`Outgoing::seq`) whose group send token the hub refused, `true`: a fresh one too. Apart from
+    /// `Outgoing::refused`, a profile key's. Not saved: a restart tries once more.
+    endorse_refused: BTreeMap<u64, bool>,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
     /// Keys of photos and videos received are forgotten before anything is kept (a bot that never opens them).
@@ -1209,6 +1212,7 @@ impl<C: AppContent> Client<C> {
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
             endorse_none: BTreeSet::new(),
+            endorse_refused: BTreeMap::new(),
             envelopes_unsaved: std::cell::Cell::new(false),
             media_keys_forgotten: false,
             small_envelopes: false,
@@ -3984,6 +3988,14 @@ mod handle_tests {
         assert!(client.request_held(&hex(&[4; 16])) && !client.request_held(&hex(&[2; 16])));
         client.pass_time_for_tests(3_600_001);
         assert!(!client.request_held(&id), "it goes at the hub's time");
+        // This account's key to a member is the group's too: signed, it would name this account all the same.
+        client.state.outbox.clear();
+        let member = hex(&[3; 16]);
+        client.state.profile_key = Some([1; 32]);
+        client.state.contacts.insert(member.clone(), Contact { key_due: true, ..Contact::default() });
+        client.queue_key(&member).unwrap();
+        assert_eq!(client.waiting(), 1);
+        assert_eq!(client.endorsements_due().into_iter().collect::<Vec<_>>(), [(member, id)]);
     }
 
     /// A Yo queued, then a `429` to what its delivery's answer asks for (the inbox read after a `403`): it waits, and
