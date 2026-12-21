@@ -550,7 +550,7 @@ impl Hub {
         }
         let inner = router
             .layer(from_fn_with_state(self.clone(), too_old))
-            .layer(from_fn_with_state(self.clone(), ohttp::direct_gone))
+            .layer(from_fn_with_state(self.clone(), ohttp::refuse_direct))
             .layer(axum::middleware::from_fn(ohttp::mark_inside))
             .layer(from_fn_with_state(self.clone(), request::counted))
             .layer(from_fn_with_state(self.clone(), request::halted))
@@ -1227,7 +1227,7 @@ mod tests {
             (api::INBOX, StatusCode::NOT_FOUND),
             (api::HELP_MESSAGES, StatusCode::NOT_FOUND),
         ] {
-            let response = hub.router().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
+            let response = hub.inside().oneshot(Request::get(path).body(Body::empty()).unwrap()).await.unwrap();
             assert_eq!(response.status(), status, "{path}");
         }
     }
@@ -1589,7 +1589,7 @@ mod tests {
                 .body(Body::from(body.to_owned()))
                 .unwrap();
             request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 9))));
-            let router = hub.router();
+            let router = hub.inside();
             async move {
                 let response = router.oneshot(request).await.unwrap();
                 let status = response.status();
@@ -1695,11 +1695,11 @@ mod tests {
         };
         let never = || Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>());
         let slow: Vec<_> =
-            (0..64).map(|_| tokio::spawn(hub.router().oneshot(request([192, 0, 2, 1], never())))).collect();
+            (0..64).map(|_| tokio::spawn(hub.inside().oneshot(request([192, 0, 2, 1], never())))).collect();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let more = hub.router().oneshot(request([192, 0, 2, 1], Body::from(vec![0; 100]))).await.unwrap();
+        let more = hub.inside().oneshot(request([192, 0, 2, 1], Body::from(vec![0; 100]))).await.unwrap();
         assert_eq!(more.status(), StatusCode::SERVICE_UNAVAILABLE, "that address holds its places");
-        let other = hub.router().oneshot(request([198, 51, 100, 1], Body::from(vec![0; 100]))).await.unwrap();
+        let other = hub.inside().oneshot(request([198, 51, 100, 1], Body::from(vec![0; 100]))).await.unwrap();
         assert_eq!(other.status(), StatusCode::BAD_REQUEST, "another address is read (and its junk refused)");
         for request in slow {
             request.abort();
@@ -2424,7 +2424,7 @@ mod tests {
                     .body(Body::from(sealed))
                     .unwrap();
                 request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, i], 1))));
-                hub.router().oneshot(request)
+                hub.inside().oneshot(request)
             };
             for i in 0..3 {
                 assert_eq!(deliver(i, 1024).await.unwrap().status(), 202, "the burst, from three addresses");

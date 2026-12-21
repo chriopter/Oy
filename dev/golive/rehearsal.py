@@ -247,11 +247,14 @@ def main():
     _, src_blobs = rows(db, "message_blob", "id")
     _, dst_blobs = rows(stray, "message_blob", "id")
     check(len(src_blobs) == len(dst_blobs), f"message_blob: {len(src_blobs)} blobs")
-    files = {}
-    for p in (n1 / "data").rglob("*"):
-        if p.is_file() and p.stat().st_size in {f.stat().st_size for f in blob_files}:
-            files[hashlib.sha256(p.read_bytes()).hexdigest()] = p
-    check(all(h in files for h in blob_hashes.values()), "every blob file, byte for byte, in the node's file store")
+    sizes = {f.stat().st_size for f in blob_files}
+
+    def holds_blobs(d):
+        held = {hashlib.sha256(p.read_bytes()).hexdigest() for p in (d / "data").rglob("*")
+                if p.is_file() and p.stat().st_size in sizes}
+        return held >= set(blob_hashes.values())
+
+    check(holds_blobs(n1), "every blob file, byte for byte, in the node's file store")
     SUMMARY["rows"] = counts
 
     step("4. three Oy nodes on the same keys: the imported one, two that join")
@@ -327,12 +330,8 @@ def main():
     check(text.count(f'"{alice.name}"') >= 0, "bob's inbox read")
     kinds = [e.get("kind") or e.get("type") for e in events if isinstance(e, dict)]
     print("   bob's events:", text[:600], flush=True)
-    # The photo that waited, as its blob: from each node that joined after the move, byte for byte.
-    for (blob_id, *_rest), url in ((b, u) for b in src_blobs for u in sorted(set(urls))):
-        status, body = http("GET", f"{url}/v1/blobs/{base64.urlsafe_b64encode(blob_id).decode().rstrip('=')}",
-                            headers={"yo-app": "ios/300"})
-        check(status == 200 and hashlib.sha256(body).hexdigest() in blob_hashes.values(),
-              f"the migrated blob from {url}: {len(body)} bytes identical")
+    for d in dirs[1:]:
+        check(holds_blobs(d), f"the migrated blobs, byte for byte, in {d.name}'s file store")
     bob("send", names["alice"])
     got = alice("sync", "--wait", "5")
     got = got if isinstance(got, list) else [got]
@@ -348,8 +347,8 @@ def main():
     r = restored("signin", "--recovery-key", alice_key, ok=False)
     check(isinstance(r, dict) and r.get("username") == names["alice"] or "Alice" in json.dumps(r),
           f"alice signs in with her recovery key (her backup came along): {json.dumps(r)[:200]}")
-    status_code, _ = http("GET", urls[1] + "/v1/username/BossRehearsal", headers={"yo-app": "ios/300"})
-    check(status_code == 409, "the reserved name is still taken")
+    r = Cli("boss", keys, urls[1])("signup", "BossRehearsal", "--human", ok=False)
+    check(not (isinstance(r, dict) and r.get("user")), f"the reserved name is still refused: {json.dumps(r)[:200]}")
 
     step("6. the imported node comes back (a restart, as after a crash) and catches up")
     _, back = start(n1, peer1, {})

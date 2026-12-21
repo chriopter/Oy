@@ -8,6 +8,7 @@
 #![allow(dead_code)]
 
 use oy_client::demo::Demo;
+use oy_client::ohttp::Ohttp;
 use oy_client::statedb::{DbStore, StateDb};
 use oy_client::{Event, Push, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
@@ -72,10 +73,9 @@ impl Requests {
     }
 }
 
-/// Plain HTTP to the hub, as an app of `duo` (`Yo-App: duo/cli/1`); each request counted.
+/// To the hub inside OHTTP, as an app of `duo` sends its requests; each counted.
 pub struct Http {
-    base: String,
-    client: reqwest::blocking::Client,
+    inside: Ohttp,
     pub requests: Arc<Requests>,
 }
 
@@ -84,6 +84,22 @@ impl Transport for Http {
         // `/v1/inbox/USER` and the like: the kind of request, not whom it is about.
         let kind: Vec<&str> = path.split('?').next().unwrap_or("").split('/').take(3).collect();
         *self.requests.0.lock().unwrap().entry(format!("{method} {}", kind.join("/"))).or_default() += 1;
+        self.inside.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inside.authenticated()
+    }
+}
+
+/// The line under OHTTP (`Yo-App: duo/cli/1`).
+struct Line {
+    base: String,
+    client: reqwest::blocking::Client,
+}
+
+impl Transport for Line {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         let mut request =
             self.client.request(method.parse().unwrap(), format!("{}{}", self.base, path)).body(body.to_vec());
         for (name, value) in headers {
@@ -99,11 +115,12 @@ impl Transport for Http {
 }
 
 pub fn http(url: &str) -> Arc<Http> {
-    Arc::new(Http {
+    let line = Arc::new(Line {
         base: url.to_owned(),
         client: reqwest::blocking::Client::builder().timeout(Duration::from_secs(60)).build().unwrap(),
-        requests: Arc::default(),
-    })
+    });
+    let config = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
+    Arc::new(Http { inside: Ohttp::new(line.clone(), line, vec![config]), requests: Arc::default() })
 }
 
 /// A client set up as an app sets one up at each start: the hub's key pinned, the app's zk params.

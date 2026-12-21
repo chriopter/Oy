@@ -1,10 +1,14 @@
-//! hubload: a hub's own work under load, the requests made up front so the generator is never the limit.
+//! hubload: a hub's own work under load, its requests inside OHTTP (the hub holds `oy test-keys`' OHTTP key).
 //!   hubload URL [--recipients 64] [--steps 16,32,64,128] [--seconds 30] [--envelope 1024] [--no-fetch]
 //! Recipients sign up first (in parallel). Each step: CONNS closed-loop senders post sealed contact envelopes (the
 //! body and headers prepared once per recipient, a marker written in), round robin over the recipients; each
 //! recipient long-polls and acknowledges what it got (signed, as a phone). One JSON line per step: accepted/s,
 //! statuses, send latency p50/p99/max, delivered/s, the fetch+ack round, the generator's own CPU.
 
+#[path = "../tests/support/inside.rs"]
+mod inside;
+
+use inside::Inside;
 use libsignal_protocol::KeyPair;
 use oyip::net::{api, cert, devices, handle::Handle, request};
 use sha2::{Digest, Sha256};
@@ -65,7 +69,7 @@ impl Phone {
             },
         });
         loop {
-            let r = http.post(format!("{url}{}", api::REGISTER)).body(body.clone()).send().await;
+            let r = http.post(format!("{url}{}", api::REGISTER)).body(body.clone()).inside().await;
             match r {
                 Ok(r) if r.status().as_u16() == 200 => {
                     let bytes = r.bytes().await.unwrap();
@@ -170,7 +174,7 @@ async fn main() {
             fetchers.push(tokio::spawn(async move {
                 while !stop.load(Relaxed) {
                     let t = Instant::now();
-                    let r = phone.signed(&http, &url, reqwest::Method::GET, &api::inbox_path(2), vec![]).send().await;
+                    let r = phone.signed(&http, &url, reqwest::Method::GET, &api::inbox_path(2), vec![]).inside().await;
                     let Ok(r) = r else {
                         fetch_errors.fetch_add(1, Relaxed);
                         continue;
@@ -187,7 +191,7 @@ async fn main() {
                     let ids: Vec<u64> = inbox.items.iter().map(|i| i.id).collect();
                     let n = ids.len() as u64;
                     let body = oyip::encode(&api::Ack { ids });
-                    match phone.signed(&http, &url, reqwest::Method::POST, api::INBOX_ACK, body).send().await {
+                    match phone.signed(&http, &url, reqwest::Method::POST, api::INBOX_ACK, body).inside().await {
                         Ok(r) if r.status().as_u16() == 204 => {
                             delivered.fetch_add(n, Relaxed);
                             fetch_ms.lock().unwrap().push(t.elapsed().as_micros() as u32);
@@ -221,7 +225,7 @@ async fn main() {
                         let mut body = template.to_vec();
                         body[1..9].copy_from_slice(&marker.fetch_add(1, Relaxed).to_be_bytes());
                         let t = Instant::now();
-                        let r = http.post(path).header(api::HEADER_DEVICES, hash.as_str()).body(body).send().await;
+                        let r = http.post(path).header(api::HEADER_DEVICES, hash.as_str()).body(body).inside().await;
                         let status = match r {
                             Ok(r) => {
                                 let s = r.status().as_u16();

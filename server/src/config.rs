@@ -645,7 +645,7 @@ pub struct Config {
     /// The apps this network serves (at least one; `yo` as before apps when the file names none).
     pub apps: Vec<AppConfig>,
     /// The hub's Curve25519 private key (`YO_HUB_KEY_FILE`): it signs answers handing out keys (spec 4.1) to direct
-    /// clients that ask with a `Yo-Nonce`. Optional only with `direct_gone` (the cutoff): inside OHTTP the answer is
+    /// clients that ask with a `Yo-Nonce`. Optional: inside OHTTP the answer is
     /// authenticated by the OHTTP key, so a hub without it signs nothing and `/.well-known/yo-hub-key` is `404`.
     pub hub_key: Option<[u8; 32]>,
     /// The X25519 OHTTP keys (spec 4.1), current first, then the spare: key id and 32 bytes of key material
@@ -664,9 +664,6 @@ pub struct Config {
     /// alone (`GET /v1/admin/live`: each Yo's kind and this node's name, nothing of who), for oy-node-stats to relay
     /// to the admin page; every other path `404`.
     pub live_socket: Option<PathBuf>,
-    /// `YO_DIRECT_GONE=1`, after the cutoff (spec 4.1, migration): the direct OyIP routes answer `426`, so apps
-    /// before OHTTP learn they are outdated; discovery, `/v1/ohttp`, tickets, admin and support stay. Off by default.
-    pub direct_gone: bool,
     /// The operator's bot accounts (`YO_BOT_ACCOUNTS` "YoGPT:USERHEX,PING:USERHEX"), a stopgap: no rate limits per
     /// device or user, and what they send counted apart (`bot-yo`, `bot-media`, `bot-media:LABEL`), out of the Yo counts.
     pub bots: Vec<(String, oyip::UserId)>,
@@ -843,7 +840,6 @@ impl Config {
             ohttp_pq_keys: vec![(TEST_OHTTP_PQ_KEY_ID, TEST_OHTTP_PQ_KEY)],
             admin_socket: None,
             live_socket: None,
-            direct_gone: false,
             bots: Vec::new(),
             services: Default::default(),
             relay: RelaySection::default(),

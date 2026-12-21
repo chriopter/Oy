@@ -3926,13 +3926,13 @@ mod tests {
         };
         // The hub's own routes are not there; a service not here is `404` (nothing of it is told).
         assert_eq!(status(ask("api.example.org", "/")).await, StatusCode::NOT_FOUND);
-        assert_eq!(status(ask("api.example.org:443", "/v1/hub-key")).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(ask("api.example.org:443", "/v1/inbox")).await, StatusCode::NOT_FOUND);
         assert_eq!(status(ask("API.example.org", "/ifttt/connect")).await, StatusCode::NOT_FOUND);
         // Another host is the hub as it was.
         assert_eq!(status(ask("hub.example.org", "/")).await, StatusCode::OK);
         // A final dot, or the host in the request's own URI (absolute form; HTTP/2's authority), is that host.
         assert_eq!(status(ask("api.example.org.", "/")).await, StatusCode::NOT_FOUND);
-        assert_eq!(status(ask("hub.example.org", "http://api.example.org/v1/hub-key")).await, StatusCode::NOT_FOUND);
+        assert_eq!(status(ask("hub.example.org", "http://api.example.org/v1/inbox")).await, StatusCode::NOT_FOUND);
         assert_eq!(status(ask("api.example.org", "http://hub.example.org/")).await, StatusCode::OK);
         // Its own pages: the list (none here), no logo, and `/` leads nowhere without `service_api_home`.
         let answer = hub.router().oneshot(ask("api.example.org", "/services")).await.unwrap();

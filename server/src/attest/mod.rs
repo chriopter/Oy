@@ -241,7 +241,7 @@ mod tests {
                 .extension(ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 1))))
                 .body(Body::from(body))
                 .unwrap();
-            hub.router().oneshot(req)
+            hub.inside().oneshot(req)
         };
         let issued = send("GET", api::ATTEST_CHALLENGE, vec![]).await.unwrap();
         assert_eq!(issued.status(), StatusCode::OK);

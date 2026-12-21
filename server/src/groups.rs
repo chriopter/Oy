@@ -795,7 +795,7 @@ mod tests {
             }
             let mut request = request.body(Body::from(body)).unwrap();
             request.extensions_mut().insert(ConnectInfo(SocketAddr::from((ip, 1))));
-            let router = hub.router();
+            let router = hub.inside();
             async move { router.oneshot(request).await.unwrap().status() }
         };
         let made = |key: u8| {
@@ -832,7 +832,7 @@ mod tests {
             .body(Body::from(fetch()))
             .unwrap();
         forged.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 3], 1))));
-        assert_eq!(hub.router().oneshot(forged).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(hub.inside().oneshot(forged).await.unwrap().status(), StatusCode::UNAUTHORIZED);
         // Not a member: the proof decides, as signed.
         let stranger = api::GroupRequest { auth: auth(&hub, &[2; 16], &secret), revision: 0, actions: vec![] };
         let status = send("POST", path.clone(), oyip::encode(&stranger), [192, 0, 2, 4], false).await;

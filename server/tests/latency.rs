@@ -14,6 +14,10 @@
 // Nodes are numbered by NODES' order throughout (urls, hubs, ports): a loop over the index reads best.
 #![allow(clippy::needless_range_loop)]
 
+#[path = "support/inside.rs"]
+mod inside;
+
+use inside::Inside;
 use libsignal_protocol::KeyPair;
 use oyip::net::{api, cert, devices, handle::Handle, request};
 use sha2::{Digest, Sha256};
@@ -358,6 +362,7 @@ impl Mesh {
             .env("YO_HUB_KEY_FILE", keys.join("hub.key"))
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
             .env("YO_ZK_PARAMS_FILE", keys.join("zk.params"))
+            .env("YO_OHTTP_KEY_FILE", keys.join("ohttp.key"))
             .stderr(
                 fs::OpenOptions::new().create(true).append(true).open(self.root.join(format!("{name}.log"))).unwrap(),
             );
@@ -480,7 +485,7 @@ static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
 async fn timed(request: reqwest::RequestBuilder) -> (u16, Duration, bytes::Bytes) {
     let started = Instant::now();
     // A hub restarting refuses the connection: an answer like "later" (599), sent again by the caller.
-    let Ok(response) = request.send().await else { return (599, started.elapsed(), bytes::Bytes::new()) };
+    let Ok(response) = request.inside().await else { return (599, started.elapsed(), bytes::Bytes::new()) };
     let status = response.status().as_u16();
     let body = response.bytes().await.unwrap_or_default();
     (status, started.elapsed(), body)
@@ -621,7 +626,7 @@ async fn send(url: &str, to: &Phone, marker: u64) -> (u16, Duration) {
         .timeout(Duration::from_secs(20))
         .body(envelope(marker));
     let started = Instant::now();
-    let status = request.send().await.map_or(599, |r| r.status().as_u16());
+    let status = request.inside().await.map_or(599, |r| r.status().as_u16());
     (status, started.elapsed())
 }
 
@@ -633,7 +638,7 @@ async fn send_signed(url: &str, from: &Phone, to: &Phone, marker: u64) -> (u16, 
         .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
         .timeout(Duration::from_secs(20));
     let started = Instant::now();
-    let status = request.send().await.map_or(599, |r| r.status().as_u16());
+    let status = request.inside().await.map_or(599, |r| r.status().as_u16());
     (status, started.elapsed())
 }
 
@@ -1312,7 +1317,7 @@ async fn name_check(url: &str, name: &str, challenge: &str) -> (u16, String, Dur
     let resp = reqwest::Client::new()
         .get(format!("{url}{}", api::username_path(name)))
         .header(api::HEADER_ATTEST_CHALLENGE, challenge)
-        .send()
+        .inside()
         .await
         .unwrap();
     let min = resp.headers()[api::HEADER_NAME_MIN].to_str().unwrap().to_owned();
@@ -1858,7 +1863,7 @@ async fn a_leader_restart_under_load_fails_and_loses_nothing() {
                     let mut out = vec![];
                     while !stop.load(Ordering::Relaxed) {
                         let body = oyip::encode(&api::Push::none());
-                        let sent = phone.signed(&url, reqwest::Method::PUT, api::PUSH, body).send().await;
+                        let sent = phone.signed(&url, reqwest::Method::PUT, api::PUSH, body).inside().await;
                         out.push((sent.map_or(0, |r| r.status().as_u16()), Instant::now()));
                         tokio::time::sleep(Duration::from_millis(50)).await;
                     }
@@ -1993,7 +1998,7 @@ async fn bytes_per_yo() {
                     .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
                     .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
                     .body(envelope(marker))
-                    .send()
+                    .inside()
                     .await
                     .unwrap()
                     .status();

@@ -5,7 +5,7 @@ root and operator key (a real network keeps both in a password manager), `state.
 `hub` (the first node's URL, which `oy-client` uses when it is given no hub) and one directory per node with its keys,
 `oy.toml`, `murmur.toml`, data, log and pid. The nodes are `oy` processes in the background on 127.0.0.1.
 
-Every step is one of `oy`'s own commands, as on a server: `trust-root`, `hub-key`, `zk`, `operator-key`, `node-key`,
+Every step is one of `oy`'s own commands, as on a server: `trust-root`, `ohttp`, `zk`, `operator-key`, `node-key`,
 `authorize`, a start with YO_MURMUR_NEW_MESH or YO_MURMUR_JOIN, `status --json`.
 
     up       the first node, or every node again after `down` (keeps their data)
@@ -35,6 +35,7 @@ MESH = "local"
 APP = "demo"
 HTTP_PORT, MESH_PORT = 8080, 7400
 STATE = "state.json"
+OHTTP_KEY = "ohttp-pq.key"
 
 
 class Error(Exception):
@@ -152,6 +153,7 @@ class Local:
 
     def spawn(self, n: dict, env: dict[str, str]) -> subprocess.Popen:
         d = self.dir(n)
+        env = {"YO_OHTTP_PQ_KEY_FILE": OHTTP_KEY, **env}
         with open(d / "oy.log", "ab") as log:
             p = subprocess.Popen([self.oy, "--config", "oy.toml"], cwd=d, stdout=log, stderr=log,
                                  stdin=subprocess.DEVNULL, start_new_session=True,
@@ -198,11 +200,20 @@ class Local:
         (self.dir(n) / "oy.pid").unlink(missing_ok=True)
         return True
 
+    def ohttp_key(self, nodes: list[dict]) -> None:
+        """The mesh's one OHTTP key, on every node of it (a mesh made before nodes had one gets it here)."""
+        key = self.dir(nodes[0]) / OHTTP_KEY
+        if not key.exists():
+            self.run(["ohttp", "new", OHTTP_KEY, "3"], self.dir(nodes[0]))
+        for n in nodes[1:]:
+            shutil.copy2(key, self.dir(n) / OHTTP_KEY)
+
     # --- commands ------------------------------------------------------------------------------------------------
 
     def up(self) -> None:
         nodes = self.nodes()
         if nodes:
+            self.ohttp_key(nodes)
             started = [(n, self.spawn(n, {})) for n in nodes if not self.pid(n)]
             self.wait(started)
             for n in nodes:
@@ -223,6 +234,7 @@ class Local:
         self.run(["zk", "new", f"{APP}/zk.params"], d)
         (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
         (d / "oy.toml").write_text(oy_toml(n["http"], runtime(self.root, n["id"])))
+        self.ohttp_key([n])
         self.save([n])
         self.start(n, {"YO_MURMUR_NEW_MESH": "1"})
         (self.root / "hub").write_text(self.url(n) + "\n")
@@ -244,6 +256,7 @@ class Local:
         # The network's keys, as oy-deploy copies them from an existing node; the node key is the new node's own.
         shutil.copytree(src / APP, d / APP)
         shutil.copy2(src / "hub.key", d / "hub.key")
+        shutil.copy2(src / OHTTP_KEY, d / OHTTP_KEY)
         pin = (self.root / "pin").read_text().strip()
         (d / "murmur.toml").write_text(murmur_toml(n["id"], n["mesh"], pin))
         (d / "oy.toml").write_text(oy_toml(n["http"], runtime(self.root, n["id"])))

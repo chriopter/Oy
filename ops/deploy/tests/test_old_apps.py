@@ -75,14 +75,12 @@ class OldAppsMesh(AppMesh):
         zk = self.local.run(["zk", "new", "yo/zk.params"], d1).strip()
         # Both OHTTP key types: older cores speak X25519 (id 1), newer ones speak ML-KEM-1024 (id 3).
         ohttp_classic = self.local.run(["ohttp", "new", "ohttp.key", "1"], d1).strip()
-        self.local.run(["ohttp", "new", "ohttp-pq.key", "3"], d1)
         ohttp_pq = self.local.run(["ohttp", "public", "ohttp-pq.key", "3", "--mlkem1024"], d1).strip()
         for i in (1, 2, 3):
             d = self.local.dir(self.node(i))
             if i > 1:
                 shutil.copytree(d1 / "yo", d / "yo")
                 shutil.copy2(d1 / "ohttp.key", d / "ohttp.key")
-                shutil.copy2(d1 / "ohttp-pq.key", d / "ohttp-pq.key")
             with open(d / "oy.toml", "a") as f:
                 f.write('\n[apps.yo]\nserver_certificate = "yo/server.cert"\nzk_params = "yo/zk.params"\nlink = true\n')
                 f.write("[apps.yo.limits]\n" + "".join(f"{k} = 1000000\n" for k in (
@@ -96,9 +94,8 @@ class OldAppsMesh(AppMesh):
             "YO_OHTTP_KEYS": f"{ohttp_pq},{ohttp_classic}",
         }
         self.local.down(purge=False)
-        for var, val in (("YO_OHTTP_KEY_FILE", "ohttp.key"), ("YO_OHTTP_PQ_KEY_FILE", "ohttp-pq.key")):
-            self._saved_env[var] = os.environ.get(var)
-            os.environ[var] = val
+        self._saved_env["YO_OHTTP_KEY_FILE"] = os.environ.get("YO_OHTTP_KEY_FILE")
+        os.environ["YO_OHTTP_KEY_FILE"] = "ohttp.key"
         self.local.up()
 
     def finish(self) -> None:

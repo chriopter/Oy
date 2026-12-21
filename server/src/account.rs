@@ -787,7 +787,7 @@ mod short_names {
             .extension(ConnectInfo(address(from)))
             .body(Body::from(body))
             .unwrap();
-        let response = hub.router().oneshot(req).await.unwrap();
+        let response = hub.inside().oneshot(req).await.unwrap();
         let min = response.headers().get(api::HEADER_NAME_MIN).map(|v| v.to_str().unwrap().to_owned());
         (response.status().as_u16(), min, to_bytes(response.into_body(), 1 << 16).await.unwrap().to_vec())
     }

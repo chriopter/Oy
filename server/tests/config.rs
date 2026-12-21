@@ -1,9 +1,12 @@
 //! oy.toml with [apps.NAME] (SPEC.md, Apps): the binary `oy` reads each app's section and its key files, serves
 //! them, and reads [apps.*] again on SIGHUP; a section that does not check is refused and the apps stay.
 
+#[path = "support/inside.rs"]
+mod inside;
 #[path = "support/ports.rs"]
 mod ports;
 
+use inside::Inside;
 use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -160,6 +163,7 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     let dir = dir.path();
     oy(dir, &["trust-root", "new", "root.key"]);
     oy(dir, &["hub-key", "new", "hub.key"]);
+    fs::write(dir.join("ohttp.key"), oy_hub::config::TEST_OHTTP_KEY).unwrap();
     app_keys(dir, "yo", "1");
     app_keys(dir, "alpha", "2");
     let port = ports::free_port();
@@ -177,6 +181,7 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
         .current_dir(dir)
         .env_clear()
         .env("YO_MURMUR_NEW_MESH", "1")
+        .env("YO_OHTTP_KEY_FILE", "ohttp.key")
         .args(["--config", "oy.toml"])
         .stdout(Stdio::null())
         .spawn()
@@ -193,7 +198,7 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
         let req = reqwest::Client::new()
             .get(format!("{url}{}", oyip::net::api::username_path("Robin")))
             .header(oyip::net::api::HEADER_APP, format!("{app}/ios/100"));
-        async move { req.send().await.unwrap().status().as_u16() }
+        async move { req.inside().await.unwrap().status().as_u16() }
     };
     assert_eq!(name("yo").await, 426);
     assert_eq!(name("alpha").await, 204);

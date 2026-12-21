@@ -108,6 +108,7 @@ impl Transport for Http {
     }
 }
 
+/// Straight to the hub: what is served direct (`/.well-known/`), and the line under OHTTP.
 fn http(url: &str, app: &'static str) -> Arc<Http> {
     http_as(url, app, "cli/1")
 }
@@ -1469,7 +1470,7 @@ fn a_migration_cut_off_after_the_write_is_taken_up_at_the_next_start() {
     assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Done);
 }
 
-/// The hub password: inside OHTTP it signs a device in; a direct request with it is refused.
+/// The hub password signs a device in inside OHTTP; a direct request with it is refused as any other.
 #[test]
 fn the_hub_password_counts_only_inside_ohttp() {
     let (url, zk) = hub();
@@ -1483,7 +1484,7 @@ fn the_hub_password_counts_only_inside_ohttp() {
         (wire::HEADER_PASSWORD.to_owned(), oyip::b64(&password)),
     ];
     let answer = direct.request("GET", wire::VAULT, &headers, &[]).unwrap();
-    assert_eq!(answer.status, 401, "never outside OHTTP");
+    assert_eq!(answer.status, 426, "never outside OHTTP");
     let inside = ohttp(&url, "solo");
     let answer = inside.request("GET", wire::VAULT, &headers, &[]).unwrap();
     assert_eq!(answer.status, 200);
@@ -2039,8 +2040,8 @@ fn a_new_device_sends_nothing_to_the_account_s_friends() {
         until(friend, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "hi"));
     }
     assert_eq!(a.friends().len(), 20);
-    // The second device, its posts counted (directly, not through OHTTP, so each is seen).
-    let counting = Arc::new(Counting(http(&url, "duo"), Default::default()));
+    // The second device, its posts counted.
+    let counting = Arc::new(Counting(ohttp(&url, "duo"), Default::default()));
     let mut b = register(counting.clone(), "FRIENDLY", Some(a.account_secret()), &zk);
     b.sync(0).unwrap();
     b.maintenance().unwrap();
@@ -2095,7 +2096,7 @@ fn a_new_device_fetches_a_group_only_when_it_is_used() {
         )
     };
     // The second device, its group fetches counted.
-    let fetches = Arc::new(GroupFetches(http(&url, "duo"), Default::default()));
+    let fetches = Arc::new(GroupFetches(ohttp(&url, "duo"), Default::default()));
     let mut b = register(fetches.clone(), "GROUPIE", Some(a.account_secret()), &zk);
     b.sync(0).unwrap();
     b.maintenance().unwrap();
@@ -2142,7 +2143,7 @@ fn a_rotated_key_reaches_the_friends_though_its_device_is_gone_first() {
     let (url, zk) = hub();
     let zk = zk.of("duo").to_vec();
     let transport = ohttp(&url, "duo");
-    let offline = Arc::new(NoDeliveries(http(&url, "duo")));
+    let offline = Arc::new(NoDeliveries(ohttp(&url, "duo")));
     let mut a = register(offline.clone(), "ROTATOR", None, &zk);
     let mut b = register(transport.clone(), "ROTATOR", Some(a.account_secret()), &zk);
     let mut friend = register(transport.clone(), "ROTFRIEND", None, &zk);
@@ -2328,7 +2329,7 @@ fn a_guest_takes_in_what_waits_in_small_saved_batches() {
         }
         let log = Log::default();
         let store = Arc::new(Saves(log.clone(), Default::default(), good));
-        let transport = Arc::new(Acks(http(&url, "duo"), log.clone()));
+        let transport = Arc::new(Acks(ohttp(&url, "duo"), log.clone()));
         let mut g = Client::restore_guest(transport.clone(), &a.saved()).unwrap();
         g.keep_in(store.clone(), [42; 32]);
         let got = g.sync(0);
@@ -2367,7 +2368,7 @@ fn a_guest_takes_in_what_waits_in_small_saved_batches() {
             _ => assert!(got.is_err()),
         }
         // The extension's process is gone; the app opens what it saved last.
-        let mut app = Client::restore(http(&url, "duo"), &store.1.last().unwrap()).unwrap();
+        let mut app = Client::restore(ohttp(&url, "duo"), &store.1.last().unwrap()).unwrap();
         let mut texts = Vec::new();
         for _ in 0..4 {
             for event in app.sync(0).unwrap() {
@@ -2410,7 +2411,7 @@ fn a_guest_says_when_it_did_not_read_everything() {
             pal.send(a.user_id(), Demo::Text(i.to_string())).unwrap();
         }
         let store = Arc::new(oy_client::Memory::<Demo>::default());
-        let transport = Arc::new(Acks(http(&url, "duo"), fails, AtomicUsize::new(0)));
+        let transport = Arc::new(Acks(ohttp(&url, "duo"), fails, AtomicUsize::new(0)));
         let mut g = Client::restore_guest(transport.clone(), &a.saved()).unwrap();
         g.keep_in(store.clone(), [42; 32]);
         match fails {
@@ -2423,7 +2424,7 @@ fn a_guest_says_when_it_did_not_read_everything() {
             }
         }
         assert!(g.inbox_more());
-        let mut app = Client::restore(http(&url, "duo"), &store.last().unwrap()).unwrap();
+        let mut app = Client::restore(ohttp(&url, "duo"), &store.last().unwrap()).unwrap();
         let mut texts = Vec::new();
         for _ in 0..4 {
             for event in app.sync(0).unwrap() {
@@ -2963,7 +2964,7 @@ fn devices_that_disagree_on_a_group_stop_writing_the_storage() {
     let (url, zk) = hub();
     let zk = zk.of("duo").to_vec();
     let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(http(&url, "duo"), writes.clone()));
+    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(ohttp(&url, "duo"), writes.clone()));
     let mut a = register(transport.clone(), "LOOPBOT", None, &zk);
     let pal = register(ohttp(&url, "duo"), "LOOPPAL", None, &zk);
     a.set_stateless().unwrap();
@@ -3030,7 +3031,7 @@ fn a_record_the_hub_has_already_is_not_written_again() {
     let (url, zk) = hub();
     let zk = zk.of("duo").to_vec();
     let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(http(&url, "duo"), writes.clone()));
+    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(ohttp(&url, "duo"), writes.clone()));
     let mut a = register(transport.clone(), "SAMEREC", None, &zk);
     a.maintenance().unwrap();
     a.set_app_icon(Some("Negative".into())).unwrap();
@@ -3053,7 +3054,7 @@ fn devices_that_overwrite_each_other_slow_down() {
     let (url, zk) = hub();
     let zk = zk.of("duo").to_vec();
     let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(http(&url, "duo"), writes.clone()));
+    let transport: Arc<dyn Transport> = Arc::new(RecordWrites(ohttp(&url, "duo"), writes.clone()));
     let mut a = register(transport.clone(), "PINGPONG", None, &zk);
     a.maintenance().unwrap();
     a.write_storage().unwrap();

@@ -25,7 +25,7 @@
 //!   YO_BLOB_MIN_FREE_MB   uploads are refused while the disk has less free, default 4096 (4 GiB)
 //!   YO_HUB_KEY_FILE       the hub's Curve25519 private key (32 bytes, `oy hub-key new`), which signs answers handing
 //!                         out keys to direct clients (spec 4.1, XEdDSA); its public half is pinned in the apps.
-//!                         Required (default hub.key) until YO_DIRECT_GONE=1; after it, without the file, none
+//!                         Default hub.key beside the configuration; without the file, none
 //!   YO_SERVER_CERT_FILE   required: the server key and its certificate by the trust root (spec 4.1), which sign the
 //!                         devices' sender certificates; the trust root's public key is pinned in the apps
 //!   YO_OHTTP_KEY_FILE     optional: 32 bytes of key material for the OHTTP key (spec 4.1), key id
@@ -35,7 +35,6 @@
 //!                         key id YO_OHTTP_PQ_KEY_ID (default 3); YO_OHTTP_PQ_SPARE_FILE and YO_OHTTP_PQ_SPARE_KEY_ID
 //!                         (default 4) the spare's. Beside the X25519 key on /v1/ohttp, the key id selecting. With
 //!                         neither kind of key, /v1/ohttp is off.
-//!   YO_DIRECT_GONE        1: after the OHTTP cutoff the direct OyIP routes answer 426 (apps before it update)
 //!   YO_MINUTE_MS          tests only: the hub's minute (its counters' flushes, into the mesh too) this short
 //!   YO_MESH_STATS         tests only: 0 writes nothing into the mesh's statistics (a node of an older release)
 //!   YO_ADMIN_SOCKET       a Unix socket (0660) serving the admin routes, no token: the node is the admin (its user,
@@ -208,7 +207,6 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
         ])?,
         admin_socket: var("YO_ADMIN_SOCKET").map(Into::into),
         live_socket: var("YO_LIVE_SOCKET").map(Into::into),
-        direct_gone: var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1"),
         bots: var("YO_BOT_ACCOUNTS").map(|text| oy_hub::config::parse_bots(&text)).transpose()?.unwrap_or_default(),
         services,
         relay: relay_config(file_config.as_ref()),
@@ -600,17 +598,12 @@ fn legacy_app(
     })
 }
 
-/// The hub key (`YO_HUB_KEY_FILE`, else `hub.key` beside the configuration): required until `YO_DIRECT_GONE=1`; after
-/// it, a hub without the file runs without one (spec 4.1, migration: signed answers go with the direct routes).
+/// The hub key (`YO_HUB_KEY_FILE`, else `hub.key` beside the configuration, if it is there).
 fn hub_key(path: &std::path::Path, named: bool) -> Result<Option<[u8; 32]>, String> {
-    let direct_gone = var("YO_DIRECT_GONE").is_some_and(|v| v.trim() == "1");
-    if direct_gone && !named && !path.exists() {
+    if !named && !path.exists() {
         return Ok(None);
     }
-    read_hub_key(path.to_str().ok_or("invalid key path")?).map(Some).map_err(|error| match direct_gone {
-        true => error,
-        false => format!("{error} (the hub key is required until YO_DIRECT_GONE=1)"),
-    })
+    read_hub_key(path.to_str().ok_or("invalid key path")?).map(Some)
 }
 
 /// OHTTP keys from `(file variable, key id variable, default key id)`, the one in use first, then the spare.

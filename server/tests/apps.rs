@@ -12,6 +12,10 @@
 //! support threads by app, 23 totals under concurrent requests, 24 what a reload never changes, 25 minimum builds by
 //! the account's app. Drift in the mesh and a reload whose write fails: `apps.rs`'s own tests.
 
+#[path = "support/inside.rs"]
+mod inside;
+
+use inside::Inside;
 use libsignal_protocol::{Aci, KeyPair, Pni, SenderCertificate};
 use oy_hub::config::{AppConfig, Config, PushText};
 use oy_hub::{now_ms, push, Hub};
@@ -114,7 +118,7 @@ async fn register(url: &str, app: Option<&str>, name: &str, push: api::Push) -> 
     let mut post = reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body);
     // A client of before apps names its platform and build only.
     post = post.header(api::HEADER_APP, app.map_or("ios/100".to_owned(), named));
-    let answer = post.send().await.unwrap();
+    let answer = post.inside().await.unwrap();
     let status = answer.status().as_u16();
     if status != 200 {
         return Err(status);
@@ -155,7 +159,7 @@ impl Phone {
         for (name, value) in self.headers(method.as_str(), path, &hash) {
             req = req.header(name, value);
         }
-        req.body(body).send().await.unwrap()
+        req.body(body).inside().await.unwrap()
     }
 
     /// A lookup of `handle` by this phone: the status, and the user found.
@@ -181,7 +185,7 @@ async fn deliver(url: &str, app: &str, to: &Phone) -> u16 {
         .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
         .header(api::HEADER_APP, named(app))
         .body(body)
-        .send()
+        .inside()
         .await
         .unwrap()
         .status()
@@ -191,7 +195,7 @@ async fn deliver(url: &str, app: &str, to: &Phone) -> u16 {
 /// An anonymous GET as a client of `app` (`Yo-App` exactly `header`): the status.
 async fn get(url: &str, path: &str, header: &str) -> u16 {
     let req = reqwest::Client::new().get(format!("{url}{path}")).header(api::HEADER_APP, header);
-    req.send().await.unwrap().status().as_u16()
+    req.inside().await.unwrap().status().as_u16()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -244,7 +248,7 @@ async fn t03_lookups_never_find_another_apps_account() {
     for (name, value) in a.headers("POST", api::LOOKUP, &hash) {
         req = req.header(name, if name == api::HEADER_APP { named("beta") } else { value });
     }
-    assert_eq!(req.send().await.unwrap().status(), 400);
+    assert_eq!(req.inside().await.unwrap().status(), 400);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -311,7 +315,7 @@ async fn t05_groups_hold_by_each_apps_zk_params_only() {
             .put(format!("{}{}", hub.url, api::group_path(id)))
             .header(api::HEADER_APP, named(app))
             .body(oyip::encode(group));
-        async move { req.send().await.unwrap().status().as_u16() }
+        async move { req.inside().await.unwrap().status().as_u16() }
     };
     let (group, id) = new_group(&alpha_params, &issued, &a.user);
     assert_eq!(put("beta", &group, &id).await, 403, "alpha's credential does not hold under beta's params");
@@ -323,7 +327,7 @@ async fn t05_groups_hold_by_each_apps_zk_params_only() {
             .post(format!("{}{}", hub.url, api::group_path(&id)))
             .header(api::HEADER_APP, named(app))
             .body(oyip::encode(&ask));
-        async move { req.send().await.unwrap().status().as_u16() }
+        async move { req.inside().await.unwrap().status().as_u16() }
     };
     assert_eq!(post("beta").await, 404);
     assert_eq!(post("alpha").await, 200);
@@ -349,7 +353,7 @@ async fn upload(url: &str, phone: &Phone, id: [u8; 16], size: usize) -> u16 {
     for (name, value) in phone.headers("PUT", &path, &hash) {
         req = req.header(name, value);
     }
-    req.body(payload).send().await.unwrap().status().as_u16()
+    req.body(payload).inside().await.unwrap().status().as_u16()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -480,7 +484,7 @@ async fn t11b_the_name_minimum_without_attestation_is_8_or_the_apps() {
             .get(format!("{}{}", hub.url, api::username_path(name)))
             .header(api::HEADER_APP, named(app));
         async move {
-            let answer = req.send().await.unwrap();
+            let answer = req.inside().await.unwrap();
             let min = answer.headers().get(api::HEADER_NAME_MIN).map(|v| v.to_str().unwrap().to_owned());
             (answer.status().as_u16(), min)
         }
@@ -503,13 +507,13 @@ async fn t12_help_threads_are_each_apps() {
         .header(api::HEADER_INSTALL, install)
         .header(api::HEADER_APP, named("alpha"))
         .body(message);
-    assert_eq!(post.send().await.unwrap().status(), 204);
+    assert_eq!(post.inside().await.unwrap().status(), 204);
     let thread = |app: &str| {
         let req = reqwest::Client::new()
             .get(format!("{}{}", hub.url, api::HELP_MESSAGES))
             .header(api::HEADER_INSTALL, install)
             .header(api::HEADER_APP, named(app));
-        async move { oyip::decode::<api::SupportThread>(&req.send().await.unwrap().bytes().await.unwrap()).unwrap() }
+        async move { oyip::decode::<api::SupportThread>(&req.inside().await.unwrap().bytes().await.unwrap()).unwrap() }
     };
     assert_eq!(thread("alpha").await.messages.len(), 1);
     assert!(thread("beta").await.messages.is_empty(), "the same install id in beta: another thread");
@@ -583,7 +587,7 @@ fn blob_path(id: [u8; 16]) -> String {
 /// An anonymous DELETE as a client of `header`: the status.
 async fn delete(url: &str, path: &str, header: &str) -> u16 {
     let req = reqwest::Client::new().delete(format!("{url}{path}")).header(api::HEADER_APP, header);
-    req.send().await.unwrap().status().as_u16()
+    req.inside().await.unwrap().status().as_u16()
 }
 
 /// An operator's request (`Yo-Admin-Token`): the status and the body.
@@ -620,7 +624,7 @@ async fn t19_a_link_is_the_apps_it_was_opened_for() {
     let a = Phone::new(&hub.url, "alpha", "Ann").await;
     let b = Phone::new(&hub.url, "beta", "Ben").await;
     let open = reqwest::Client::new().post(format!("{}{}", hub.url, api::LINK)).header(api::HEADER_APP, named("alpha"));
-    let answer = open.send().await.unwrap();
+    let answer = open.inside().await.unwrap();
     assert_eq!(answer.status(), 200);
     let path = api::link_path(&answer.text().await.unwrap());
     let put = reqwest::Method::PUT;
@@ -654,7 +658,7 @@ async fn t20_a_backup_is_found_by_its_accounts_app_only() {
             .header(request::HEADER_TIME, time.to_string())
             .header(request::HEADER_SIGNATURE, oyip::b64(&signature))
             .header(api::HEADER_APP, named(app));
-        async move { req.send().await.unwrap().status().as_u16() }
+        async move { req.inside().await.unwrap().status().as_u16() }
     };
     assert_eq!(fetch("beta").await, 404, "alpha's record is none to beta");
     assert_eq!(fetch("alpha").await, 200);
@@ -707,7 +711,7 @@ async fn t22_the_operator_answers_each_apps_thread() {
             .header(api::HEADER_INSTALL, install)
             .header(api::HEADER_APP, named(app))
             .body(message);
-        assert_eq!(post.send().await.unwrap().status(), 204);
+        assert_eq!(post.inside().await.unwrap().status(), 204);
     }
     let (status, threads) = admin(&hub.url, reqwest::Method::GET, "/v1/admin/messages", "").await;
     assert_eq!(status, 200);
@@ -726,7 +730,7 @@ async fn t22_the_operator_answers_each_apps_thread() {
             .get(format!("{}{}", hub.url, api::HELP_MESSAGES))
             .header(api::HEADER_INSTALL, install)
             .header(api::HEADER_APP, named(app));
-        async move { oyip::decode::<api::SupportThread>(&req.send().await.unwrap().bytes().await.unwrap()).unwrap() }
+        async move { oyip::decode::<api::SupportThread>(&req.inside().await.unwrap().bytes().await.unwrap()).unwrap() }
     };
     assert_eq!(seen("beta").await.messages.len(), 2, "the answer is in beta's thread");
     assert_eq!(seen("alpha").await.messages.len(), 1, "and not in alpha's");
@@ -825,7 +829,7 @@ async fn t25_minimum_builds_go_by_the_accounts_app() {
     for (name, value) in a.headers("POST", api::LOOKUP, &hash) {
         req = req.header(name, if name == api::HEADER_APP { "android/100".into() } else { value });
     }
-    assert_eq!(req.send().await.unwrap().status(), 426);
+    assert_eq!(req.inside().await.unwrap().status(), 426);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -886,6 +890,29 @@ async fn t26_unifiedpush_is_per_app_and_410_clears_the_token() {
     assert_eq!(hub.pushes.sent.lock().unwrap().len(), 2);
 }
 
+/// The path of a ticket for uploading `size` bytes to `path`, asked for inside OHTTP with `headers`.
+async fn upload_ticket(hub: &str, path: &str, headers: &[(&str, String)], size: usize) -> String {
+    let mut ask = reqwest::Client::new()
+        .put(format!("{hub}{path}"))
+        .header(api::HEADER_TICKET, "1")
+        .header(api::HEADER_BLOB_LENGTH, size);
+    for (name, value) in headers {
+        ask = ask.header(*name, value);
+    }
+    let answer = ask.inside().await.unwrap();
+    assert_eq!(answer.status(), 200, "a ticket");
+    api::ticket_path(&answer.text().await.unwrap())
+}
+
+/// The next request on a raw connection: one served direct.
+async fn next_is_answered(tcp: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncWriteExt;
+    tcp.write_all(format!("GET {} HTTP/1.1\r\nhost: hub\r\n\r\n", api::OHTTP_KEYS_PATH).as_bytes()).await.unwrap();
+    let answer =
+        tokio::time::timeout(std::time::Duration::from_secs(10), read_answer(tcp)).await.expect("the next answer");
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
 /// One answer read off a raw connection: its head (the body, by its length, read and dropped).
 async fn read_answer(tcp: &mut tokio::net::TcpStream) -> String {
     use tokio::io::AsyncReadExt;
@@ -917,11 +944,10 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
     let payload = vec![9u8; size];
     let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[7u8; 16]));
     let hash: [u8; 32] = Sha256::digest(&payload).into();
-    let mut head = format!("PUT {path} HTTP/1.1\r\nhost: hub\r\ncontent-length: {size}\r\n");
-    head += &format!("{}: {}\r\n", api::HEADER_BODY_HASH, oyip::b64(&hash));
-    for (name, value) in a.headers("PUT", &path, &hash) {
-        head += &format!("{name}: {value}\r\n");
-    }
+    let mut headers = a.headers("PUT", &path, &hash);
+    headers.push((api::HEADER_BODY_HASH, oyip::b64(&hash)));
+    let ticket = upload_ticket(&hub.url, &path, &headers, size).await;
+    let head = format!("PUT {ticket} HTTP/1.1\r\nhost: hub\r\ncontent-length: {size}\r\n");
     let mut tcp = tokio::net::TcpStream::connect(hub.url.trim_start_matches("http://")).await.unwrap();
     tcp.write_all(format!("{head}\r\n").as_bytes()).await.unwrap();
     // Half the body: no answer yet, the connection open.
@@ -932,15 +958,7 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
     let answer = timeout(Duration::from_secs(10), read_answer(&mut tcp)).await.expect("its answer");
     assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
     // The connection stays open for the next request.
-    let next = format!(
-        "GET {} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n\r\n",
-        api::username_path("Free"),
-        api::HEADER_APP,
-        named("alpha")
-    );
-    tcp.write_all(next.as_bytes()).await.unwrap();
-    let answer = timeout(Duration::from_secs(10), read_answer(&mut tcp)).await.expect("the next answer");
-    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    next_is_answered(&mut tcp).await;
 }
 
 /// A request refused before anything is signed, its body far past the sockets' buffers, and the next request on the
@@ -952,15 +970,7 @@ async fn refused_after_body(hub: &str, head: &str, size: usize, status: &str) {
     tcp.write_all(&vec![9u8; size]).await.expect("the whole body taken");
     let answer = read_answer(&mut tcp).await;
     assert!(answer.starts_with(&format!("HTTP/1.1 {status}")), "{answer}");
-    let next = format!(
-        "GET {} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n\r\n",
-        api::username_path("Free"),
-        api::HEADER_APP,
-        named("alpha")
-    );
-    tcp.write_all(next.as_bytes()).await.unwrap();
-    let answer = read_answer(&mut tcp).await;
-    assert!(answer.starts_with("HTTP/1.1 204"), "{answer}");
+    next_is_answered(&mut tcp).await;
 }
 
 /// A ticket's upload to a node that never issued it (tickets live on the issuing node) or after it expired: its 404
@@ -978,13 +988,9 @@ async fn t29_an_unsigned_upload_is_answered_after_its_body() {
     let hub = serve(vec![alpha()], |_| {}).await;
     let size = 4 << 20;
     let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[8u8; 16]));
-    let head = format!(
-        "PUT {path} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n{}: {}\r\n",
-        api::HEADER_BODY_HASH,
-        oyip::b64(&[0u8; 32]),
-        api::HEADER_APP,
-        named("alpha")
-    );
+    let headers = [(api::HEADER_BODY_HASH, oyip::b64(&[0u8; 32])), (api::HEADER_APP, named("alpha"))];
+    let ticket = upload_ticket(&hub.url, &path, &headers, size).await;
+    let head = format!("PUT {ticket} HTTP/1.1\r\nhost: hub\r\n");
     refused_after_body(&hub.url, &head, size, "401").await;
 }
 
@@ -996,6 +1002,17 @@ async fn t30_a_too_old_apps_upload_is_answered_after_its_body() {
     alpha.min_app = vec![("android".into(), 200)];
     let hub = serve(vec![alpha], |_| {}).await;
     let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[9u8; 16]));
-    let head = format!("PUT {path} HTTP/1.1\r\nhost: hub\r\n{}: alpha/android/100\r\n", api::HEADER_APP);
+    let size = 4 << 20;
+    let headers = [(api::HEADER_APP, "alpha/android/100".to_owned())];
+    let ticket = upload_ticket(&hub.url, &path, &headers, size).await;
+    refused_after_body(&hub.url, &format!("PUT {ticket} HTTP/1.1\r\nhost: hub\r\n"), size, "426").await;
+}
+
+/// An upload straight to its route, as apps before OHTTP sent it: told to update after the body as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t31_a_direct_upload_is_answered_426_after_its_body() {
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[9u8; 16]));
+    let head = format!("PUT {path} HTTP/1.1\r\nhost: hub\r\n{}: {}\r\n", api::HEADER_APP, named("alpha"));
     refused_after_body(&hub.url, &head, 4 << 20, "426").await;
 }

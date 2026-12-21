@@ -283,7 +283,7 @@ pub fn served_inside(path: &str) -> bool {
         && !path.starts_with(&format!("{}/", api::TICKETS))
 }
 
-/// Marks a request served from inside OHTTP or by a ticket: never `426` by `direct_gone`.
+/// Marks a request served from inside OHTTP or by a ticket: never `426` by `refuse_direct`.
 #[derive(Clone, Copy)]
 struct Inside;
 
@@ -291,7 +291,7 @@ struct Inside;
 #[derive(Clone, Copy)]
 pub(crate) struct Arrived(pub(crate) std::time::Instant);
 
-/// What stays direct after the cutoff (spec 4.1, "Outside OHTTP"): all but OyIP's `/v1/` routes, admin, support, and
+/// What is served direct (spec 4.1, "Outside OHTTP"): all but OyIP's `/v1/` routes, admin, support, and
 /// services' web calls (`/v1/svc/NAME/hook/…`, spec 4.5): another server makes those, never an app, and has no OHTTP.
 fn stays_direct(path: &str) -> bool {
     let hook = path
@@ -301,18 +301,25 @@ fn stays_direct(path: &str) -> bool {
     !path.starts_with("/v1/") || path.starts_with("/v1/admin") || path.starts_with("/v1/help/") || hook
 }
 
-/// After the cutoff (`Config::direct_gone`): a direct OyIP request is answered `426`, as an app below the minimum,
-/// so an app before OHTTP learns it must update. Discovery, admin, support and services' web calls stay direct.
-pub(crate) async fn direct_gone(
+/// A direct OyIP request is answered `426`, as an app below the minimum: an app without OHTTP learns it must update
+/// (spec 4.1, "Outside OHTTP").
+pub(crate) async fn refuse_direct(
     axum::extract::State(hub): crate::request::Hubs,
     request: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let stays = stays_direct(request.uri().path());
-    if hub.config.direct_gone && !stays && request.extensions().get::<Inside>().is_none() {
+    if !stays_direct(request.uri().path()) && request.extensions().get::<Inside>().is_none() {
         return crate::request::refused_before(&hub, request, outer(StatusCode::UPGRADE_REQUIRED)).await;
     }
     next.run(request).await
+}
+
+#[cfg(test)]
+impl Hub {
+    /// The routes as a request inside OHTTP reaches them: for tests of the routes themselves.
+    pub(crate) fn inside(self: &Arc<Self>) -> Router {
+        self.router().layer(axum::Extension(Inside))
+    }
 }
 
 /// The header that tells a route its request came inside OHTTP or by a ticket (`Hub::authenticate` records it per
@@ -714,10 +721,9 @@ mod tests {
         let hub = hub(Config::for_tests());
         let (wrapped, opener) = wrap("GET", "/v1/username/Somebody", &[], std::time::SystemTime::now());
         let (status, _) = open(post(&hub, wrapped, [192, 0, 2, 1]).await, opener).await;
-        let direct = Request::get("/v1/username/Somebody").body(Body::empty()).unwrap();
-        let mut direct = direct;
-        direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
-        assert_eq!(status, hub.router().oneshot(direct).await.unwrap().status().as_u16());
+        let mut same = Request::get("/v1/username/Somebody").body(Body::empty()).unwrap();
+        same.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+        assert_eq!(status, hub.inside().oneshot(same).await.unwrap().status().as_u16());
         // The keys, for tools.
         let keys = hub.router().oneshot(Request::get(api::OHTTP_KEYS_PATH).body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(keys.headers()[CONTENT_TYPE], api::OHTTP_KEYS_TYPE);
@@ -800,10 +806,10 @@ mod tests {
         assert!(Gateway::new(&both.ohttp_keys, &both.ohttp_pq_keys).is_err());
     }
 
-    /// After the cutoff (`Config::hub_key` none): nothing signed, the hub key not served.
+    /// `Config::hub_key` none: nothing signed, the hub key not served.
     #[tokio::test]
     async fn a_hub_without_a_hub_key_signs_nothing() {
-        let hub = hub(Config { hub_key: None, direct_gone: true, ..Config::for_tests() });
+        let hub = hub(Config { hub_key: None, ..Config::for_tests() });
         let key = hub.router().oneshot(Request::get(oyip::net::hubsig::KEY_PATH).body(Body::empty()).unwrap()).await;
         assert_eq!(key.unwrap().status(), StatusCode::NOT_FOUND);
         let mut headers = HeaderMap::new();
@@ -846,7 +852,7 @@ mod tests {
         }
         let mut direct = direct.body(Body::empty()).unwrap();
         direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
-        assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);
         assert_eq!(ohttp_at(), None, "direct, whatever it says");
         let headers = signed();
         let headers: Vec<_> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
@@ -1272,10 +1278,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_the_cutoff_direct_routes_answer_426_and_wrapped_ones_are_served() {
-        let mut config = Config::for_tests();
-        config.direct_gone = true;
-        let hub = hub(config);
+    async fn direct_routes_answer_426_and_wrapped_ones_are_served() {
+        let hub = hub(Config::for_tests());
         let mut direct = Request::get("/v1/username/Somebody").body(Body::empty()).unwrap();
         direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
         assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED);

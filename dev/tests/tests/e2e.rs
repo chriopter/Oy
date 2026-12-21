@@ -68,9 +68,10 @@ impl Transport for Http {
 }
 
 fn client(url: &str, app: &'static str, name: &str, zk: &[u8]) -> Client {
-    client_over(http(url, app), name, zk)
+    client_over(ohttp(url, app), name, zk)
 }
 
+/// Straight to the hub: what is served direct (support, `/.well-known/`), and the line under OHTTP.
 fn http(url: &str, app: &'static str) -> Arc<Http> {
     Arc::new(Http {
         base: url.to_owned(),
@@ -79,10 +80,9 @@ fn http(url: &str, app: &'static str) -> Arc<Http> {
     })
 }
 
-/// `client`, every request wrapped in OHTTP to the hub's ML-KEM-1024 test key, as the apps send them (spec 4.1).
-fn ohttp_client(url: &str, name: &str, zk: &[u8]) -> Client {
-    let ohttp = oy_client::ohttp::Ohttp::new(http(url, "demo"), http(url, "demo"), vec![pq_config()]);
-    client_over(Arc::new(ohttp), name, zk)
+/// Every request wrapped in OHTTP to the hub's ML-KEM-1024 test key, as the apps send them (spec 4.1).
+fn ohttp(url: &str, app: &'static str) -> Arc<dyn Transport> {
+    Arc::new(oy_client::ohttp::Ohttp::new(http(url, app), http(url, app), vec![pq_config()]))
 }
 
 /// The test hubs' ML-KEM-1024 OHTTP key config, as a new app pins it.
@@ -183,8 +183,8 @@ fn two_demo_clients_talk_both_ways_and_in_a_group() {
 #[test]
 fn a_yo_through_ohttp_while_the_hub_clock_is_minutes_off_arrives() {
     let (url, zk, hub) = hub_handle();
-    let mut a = ohttp_client(&url, "ALICEALICE", &zk);
-    let mut b = ohttp_client(&url, "BOBBYBOBBY", &zk);
+    let mut a = client(&url, "demo", "ALICEALICE", &zk);
+    let mut b = client(&url, "demo", "BOBBYBOBBY", &zk);
     a.send("BOBBYBOBBY", Demo::Text("before".into())).unwrap();
     until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
     let off = oyip::net::limits::OHTTP_SKEW_MS as i64 + 60_000;
@@ -288,7 +288,7 @@ fn a_forged_outer_app_changes_nothing() {
     use oy_client::media;
     let (url, zk) = hub();
     let (mut a, line) = forged_client(&url, "APPAAAAAA", &zk);
-    let mut b = ohttp_client(&url, "APPBBBBBB", &zk);
+    let mut b = client(&url, "demo", "APPBBBBBB", &zk);
     let b_id = b.user_id().to_owned();
     a.send("APPBBBBBB", Demo::Text("before".into())).unwrap();
     until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
@@ -313,7 +313,7 @@ fn a_forged_outer_status_changes_nothing() {
     use oy_client::{retryable, Error};
     let (url, zk) = hub();
     let (mut a, line) = forged_client(&url, "FORGEAAAA", &zk);
-    let mut b = ohttp_client(&url, "FORGEBBBB", &zk);
+    let mut b = client(&url, "demo", "FORGEBBBB", &zk);
     let b_id = b.user_id().to_owned();
     a.send("FORGEBBBB", Demo::Text("before".into())).unwrap();
     until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "before"));
@@ -433,7 +433,7 @@ fn apps_on_one_hub_never_see_each_other() {
 }
 
 /// The probe's own long poll, held for its whole wait: the reply can only come through the listener's.
-struct Held(Arc<Http>);
+struct Held(Arc<dyn Transport>);
 
 impl Transport for Held {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
@@ -468,7 +468,7 @@ fn a_probe_ends_when_the_listener_took_its_answer() {
     }
 
     let (url, zk) = hub();
-    let mut prober = client_over(Arc::new(Held(http(&url, "demo"))), "PROBER", &zk);
+    let mut prober = client_over(Arc::new(Held(ohttp(&url, "demo"))), "PROBER", &zk);
     prober.set_requests_open(false).unwrap();
     let shared = Shared(Arc::new(Mutex::new(prober)));
     let mut ping = client(&url, "demo", "PING", &zk);
@@ -510,7 +510,7 @@ fn a_probe_ends_when_the_listener_took_its_answer() {
 }
 
 /// Every help route (`/v1/help/messages`, `/v1/help/read`, `/v1/help/report`, `/v1/help/crash`, `/v1/help/error`)
-/// works over ML-KEM-1024 OHTTP (as the apps send them) and directly (even after `direct_gone`).
+/// works over ML-KEM-1024 OHTTP (as the apps send them) and directly.
 #[test]
 fn help_works_over_ohttp_and_direct() {
     use oy_client::help::{self, Diagnostic};
@@ -519,9 +519,8 @@ fn help_works_over_ohttp_and_direct() {
 
     let (url, zk, _) = hub_with(|c| {
         c.admin_token = Some("test-admin-token".into());
-        c.direct_gone = true;
     });
-    let reported = ohttp_client(&url, "REPORTEDUSER", &zk);
+    let reported = client(&url, "demo", "REPORTEDUSER", &zk);
     let reported_id: oyip::UserId = oy_client::state::unhex(reported.user_id()).unwrap().try_into().unwrap();
     let other_app_user: oyip::UserId = {
         let ohttp = oy_client::ohttp::Ohttp::new(http(&url, "alpha"), http(&url, "alpha"), vec![pq_config()])
@@ -577,7 +576,7 @@ fn help_works_over_ohttp_and_direct() {
         assert_eq!(help::send_diagnostic(line, &install, Diagnostic::Error, b"{}").unwrap(), 400);
     }
 
-    // Direct help routes continue to work (even with direct_gone = true).
+    // Direct help routes stay.
     help::send_message(direct.as_ref(), &install, "direct message", "1.0.3 (42)").unwrap();
     let thread = help::thread(direct.as_ref(), &install).unwrap();
     assert_eq!(thread.messages.len(), 3);

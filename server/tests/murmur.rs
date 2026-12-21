@@ -3,9 +3,12 @@
 //! register, prekeys (take without duplicates), send at A / fetch at C / ack everywhere,
 //! blob upload at A / download & delete at C, concurrent username race, and device limits.
 
+#[path = "support/inside.rs"]
+mod inside;
 #[path = "support/ports.rs"]
 mod ports;
 
+use inside::Inside;
 use libsignal_protocol::KeyPair;
 use oy_hub::now_ms;
 use oyip::net::{api, cert, devices, handle::Handle, request};
@@ -606,7 +609,7 @@ async fn operator_status_and_leader_leave() {
     })
     .await;
     let survivor = &cluster.urls[(old + 1) % 3];
-    let response = reqwest::get(format!("{survivor}{}", api::blob_path(&blob_id))).await.unwrap();
+    let response = inside::get(format!("{survivor}{}", api::blob_path(&blob_id))).await.unwrap();
     assert_eq!(response.error_for_status().unwrap().bytes().await.unwrap().as_ref(), payload);
 
     // A member that is not running (stopped, crashed, refused at start) has not left: "ok" would tell the operator
@@ -691,7 +694,7 @@ impl Phone {
         let bytes = reqwest::Client::new()
             .post(format!("{url}{}", api::REGISTER))
             .body(encoded)
-            .send()
+            .inside()
             .await
             .unwrap()
             .error_for_status()
@@ -743,7 +746,7 @@ impl Phone {
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        req.body(body).send().await.unwrap()
+        req.body(body).inside().await.unwrap()
     }
 
     async fn inbox(&self, url: &str, wait: u64) -> api::Inbox {
@@ -782,7 +785,7 @@ impl Phone {
             .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&recipient.user)))
             .header(api::HEADER_DEVICES, oyip::b64(&recipient.hash))
             .body(body)
-            .send()
+            .inside()
             .await
             .unwrap();
         assert_eq!(resp.status(), 202);
@@ -799,7 +802,7 @@ impl Phone {
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        let resp = req.body(payload.to_vec()).send().await.unwrap();
+        let resp = req.body(payload.to_vec()).inside().await.unwrap();
         assert_eq!(resp.status(), 201);
     }
 }
@@ -870,7 +873,7 @@ async fn name_rules_reach_every_hub_of_the_mesh() {
     .await;
     let client = reqwest::Client::new();
     for (name, expected) in [("PornAnime", 409), ("kick_ass", 409), ("Scunthorpe", 204), ("classic", 204)] {
-        let status = client.get(format!("{}/v1/username/{name}", cluster.urls[2])).send().await.unwrap().status();
+        let status = client.get(format!("{}/v1/username/{name}", cluster.urls[2])).inside().await.unwrap().status();
         assert_eq!(status, expected, "{name}");
     }
     let account = KeyPair::generate(&mut rand::rng());
@@ -883,7 +886,8 @@ async fn name_rules_reach_every_hub_of_the_mesh() {
         kyber: vec![],
     };
     let body = build_register_body(&account, &auth, [7; 16], device_key, "p0rn_anime", prekeys);
-    let status = client.post(format!("{}{}", cluster.urls[1], api::REGISTER)).body(body).send().await.unwrap().status();
+    let status =
+        client.post(format!("{}{}", cluster.urls[1], api::REGISTER)).body(body).inside().await.unwrap().status();
     assert_eq!(status, 409, "a name a rule refuses is never registered");
     Phone::register_with_prekeys(&cluster.urls[1], "Scunthorpe", [8; 16], 1).await;
 }
@@ -907,7 +911,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
             })
         })
         .await;
-        let st = client.get(format!("{url}/v1/username/alice")).send().await.unwrap().status();
+        let st = client.get(format!("{url}/v1/username/alice")).inside().await.unwrap().status();
         assert_eq!(st, 409, "alice must appear taken on {url}");
     }
 
@@ -994,7 +998,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     alice.upload_blob(url_a, blob_id, 1, &payload).await;
 
     let blob_path = format!("{}/{}", api::BLOBS, oyip::b64(&blob_id));
-    let dl = client.get(format!("{url_c}{blob_path}")).send().await.unwrap();
+    let dl = client.get(format!("{url_c}{blob_path}")).inside().await.unwrap();
     assert_eq!(dl.status(), 200, "blob uploaded at A must be downloadable at C");
     let got_bytes = dl.bytes().await.unwrap();
     assert_eq!(got_bytes.as_ref(), payload.as_slice());
@@ -1021,16 +1025,16 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     for file in &files {
         fs::rename(file, file.with_extension("saved")).unwrap();
     }
-    let missing = client.get(format!("{url_c}{blob_path}")).send().await.unwrap();
+    let missing = client.get(format!("{url_c}{blob_path}")).inside().await.unwrap();
     assert_eq!(missing.status(), 404);
     for file in &files {
         fs::rename(file.with_extension("saved"), file).unwrap();
     }
 
-    let del = client.delete(format!("{url_c}{blob_path}")).send().await.unwrap();
+    let del = client.delete(format!("{url_c}{blob_path}")).inside().await.unwrap();
     assert_eq!(del.status(), 204);
     for url in [url_a, url_b, url_c] {
-        let again = client.get(format!("{url}{blob_path}")).send().await.unwrap();
+        let again = client.get(format!("{url}{blob_path}")).inside().await.unwrap();
         assert_eq!(again.status(), 404, "deleted blob must be gone immediately on {url}");
     }
     wait_until(Duration::from_secs(5), || {
@@ -1056,8 +1060,8 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     })
     .await;
     let (first, second) = tokio::join!(
-        client.delete(format!("{url_a}{group_path}")).send(),
-        client.delete(format!("{url_b}{group_path}")).send(),
+        client.delete(format!("{url_a}{group_path}")).inside(),
+        client.delete(format!("{url_b}{group_path}")).inside(),
     );
     assert_eq!(first.unwrap().status(), 204);
     assert_eq!(second.unwrap().status(), 204);
@@ -1075,12 +1079,12 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     })
     .await;
     assert_eq!(
-        client.get(format!("{url_c}{group_path}")).send().await.unwrap().bytes().await.unwrap().as_ref(),
+        client.get(format!("{url_c}{group_path}")).inside().await.unwrap().bytes().await.unwrap().as_ref(),
         payload
     );
-    assert_eq!(client.delete(format!("{url_c}{group_path}")).send().await.unwrap().status(), 204);
+    assert_eq!(client.delete(format!("{url_c}{group_path}")).inside().await.unwrap().status(), 204);
     for url in [url_a, url_b, url_c] {
-        let again = client.get(format!("{url}{group_path}")).send().await.unwrap();
+        let again = client.get(format!("{url}{group_path}")).inside().await.unwrap();
         assert_eq!(again.status(), 404, "group blob must be gone immediately after final ack on {url}");
     }
     wait_until(Duration::from_secs(5), || {
@@ -1105,7 +1109,8 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
                 kyber: Vec::new(),
             };
             let body = build_register_body(&account, &auth, [50 + idx as u8; 16], device_key, "satoshi", prekeys);
-            let resp = reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body).send().await.unwrap();
+            let resp =
+                reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body).inside().await.unwrap();
             let status = resp.status().as_u16();
             let bytes = resp.bytes().await.unwrap();
             (status, bytes)
@@ -1156,7 +1161,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     let group_id = [0x73; 16];
     let group_path = api::blob_path(&group_id);
     alice.upload_blob(url_a, group_id, 2, &payload).await;
-    assert_eq!(client.delete(format!("{url_c}{group_path}")).send().await.unwrap().status(), 204);
+    assert_eq!(client.delete(format!("{url_c}{group_path}")).inside().await.unwrap().status(), 204);
     wait_until(Duration::from_secs(10), || {
         (1..3)
             .any(|i| cluster.db(i, "stray").query_row("SELECT count(*)=1 FROM message_blob", [], |r| r.get(0)).unwrap())
@@ -1172,7 +1177,7 @@ async fn three_hubs_register_prekeys_mail_blobs_and_username_race() {
     .await;
     cluster.hubs[0].kill().unwrap();
     assert!(!cluster.hubs[0].wait().unwrap().success());
-    let dl = client.get(format!("{url_c}{group_path}")).send().await.unwrap();
+    let dl = client.get(format!("{url_c}{group_path}")).inside().await.unwrap();
     assert_eq!(dl.status(), 200);
     assert_eq!(dl.bytes().await.unwrap().as_ref(), payload.as_slice());
     let surviving = bob.inbox(url_c, 0).await;
@@ -1203,7 +1208,7 @@ async fn three_hubs_enforce_device_limits_network_wide() {
             kyber: Vec::new(),
         };
         let body = build_register_body(&account, &auth, [100 + i as u8; 16], device_key, "multidev", prekeys);
-        let resp = client.post(format!("{url}{}", api::REGISTER)).body(body).send().await.unwrap();
+        let resp = client.post(format!("{url}{}", api::REGISTER)).body(body).inside().await.unwrap();
         assert_eq!(resp.status(), 200, "device {i} should register");
         let reg: api::Registered = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
         assert!(numbers.insert(reg.device_id), "duplicate device number {}", reg.device_id);
@@ -1220,7 +1225,7 @@ async fn three_hubs_enforce_device_limits_network_wide() {
         kyber: Vec::new(),
     };
     let body = build_register_body(&account, &auth, [200u8; 16], device_key, "multidev", prekeys);
-    let resp = client.post(format!("{}{}", cluster.urls[2], api::REGISTER)).body(body).send().await.unwrap();
+    let resp = client.post(format!("{}{}", cluster.urls[2], api::REGISTER)).body(body).inside().await.unwrap();
     assert_eq!(resp.status(), 409);
     assert!(resp.bytes().await.unwrap().starts_with(api::DEVICE_LIMIT));
 }
@@ -1236,7 +1241,7 @@ async fn devices_of_one_account(cluster: &MurmCluster, name: &str, at: &[usize])
         let device_key = public(&KeyPair::generate(&mut rand::rng()));
         let device_id: [u8; 16] = rand::random();
         let body = build_register_body(&account, &auth, device_id, device_key, name, prekeys());
-        let resp = client.post(format!("{}{}", cluster.urls[i], api::REGISTER)).body(body).send().await.unwrap();
+        let resp = client.post(format!("{}{}", cluster.urls[i], api::REGISTER)).body(body).inside().await.unwrap();
         assert_eq!(resp.status(), 200, "device {n} at hub-{i}");
         let user = oyip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap().user_id;
         keys.push(device_key);
@@ -1454,7 +1459,7 @@ async fn register_retry_with_the_same_key_answers_as_the_first_time() {
     let mut answers = Vec::new();
     // The same request at its hub and again at the others (the app fails over).
     for url in [&cluster.urls[0], &cluster.urls[0], &cluster.urls[1], &cluster.urls[2]] {
-        let resp = client.post(format!("{url}{}", api::REGISTER)).body(body.clone()).send().await.unwrap();
+        let resp = client.post(format!("{url}{}", api::REGISTER)).body(body.clone()).inside().await.unwrap();
         assert_eq!(resp.status(), 200);
         answers.push(oyip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap());
     }
@@ -1468,20 +1473,20 @@ async fn register_retry_with_the_same_key_answers_as_the_first_time() {
     let auth = KeyPair::generate(&mut rand::rng());
     let device_key = public(&KeyPair::generate(&mut rand::rng()));
     let body = build_register_body(&account, &auth, [61; 16], device_key, "retrying", prekeys());
-    let resp = client.post(format!("{}{}", cluster.urls[1], api::REGISTER)).body(body).send().await.unwrap();
+    let resp = client.post(format!("{}{}", cluster.urls[1], api::REGISTER)).body(body).inside().await.unwrap();
     assert_eq!(resp.status(), 200);
     let again: api::Registered = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
     assert_eq!((again.user_id, &again.username), (answers[0].user_id, &answers[0].username));
     // Another key for the same name is still refused.
     let other = KeyPair::generate(&mut rand::rng());
     let body = build_register_body(&other, &auth, [62; 16], device_key, "retrying", prekeys());
-    let resp = client.post(format!("{}{}", cluster.urls[2], api::REGISTER)).body(body).send().await.unwrap();
+    let resp = client.post(format!("{}{}", cluster.urls[2], api::REGISTER)).body(body).inside().await.unwrap();
     assert_eq!(resp.status(), 409);
 }
 
 /// An unsigned App Attest challenge (`GET /attest/challenge`), as `Yo-Attest-Challenge` names it.
 async fn open_challenge(url: &str) -> String {
-    let resp = reqwest::get(format!("{url}{}", api::ATTEST_CHALLENGE)).await.unwrap();
+    let resp = inside::get(format!("{url}{}", api::ATTEST_CHALLENGE)).await.unwrap();
     assert_eq!(resp.status(), 200);
     let issued: api::AttestChallenge = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
     oyip::b64(issued.challenge.as_slice())
@@ -1493,7 +1498,7 @@ async fn name_check(url: &str, name: &str, challenge: Option<&str>) -> (u16, Str
     if let Some(challenge) = challenge {
         req = req.header(api::HEADER_ATTEST_CHALLENGE, challenge);
     }
-    let resp = req.send().await.unwrap();
+    let resp = req.inside().await.unwrap();
     let min = resp.headers()[api::HEADER_NAME_MIN].to_str().unwrap().to_owned();
     (resp.status().as_u16(), min)
 }
@@ -1525,7 +1530,7 @@ async fn register_attesting(url: &str, name: &str, challenge: &str) -> u16 {
         .post(format!("{url}{}", api::REGISTER))
         .header(api::HEADER_ATTEST_CHALLENGE, challenge)
         .body(oyip::encode(&request))
-        .send()
+        .inside()
         .await
         .unwrap();
     resp.status().as_u16()
@@ -1571,10 +1576,10 @@ async fn a_link_opened_at_one_hub_is_answered_and_taken_at_others() {
     let cluster = MurmCluster::start(true).await;
     let [a, b, c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
     let phone = Phone::register_with_prekeys(a, "linker", [12; 16], 1).await;
-    let opened = reqwest::Client::new().post(format!("{b}{}", api::LINK)).send().await.unwrap();
+    let opened = reqwest::Client::new().post(format!("{b}{}", api::LINK)).inside().await.unwrap();
     assert_eq!(opened.status(), 200);
     let path = api::link_path(&opened.text().await.unwrap());
-    let get = |url: &str, wait: u64| reqwest::get(format!("{url}{path}?wait={wait}"));
+    let get = |url: &str, wait: u64| inside::get(format!("{url}{path}?wait={wait}"));
     for url in &cluster.urls {
         assert_eq!(get(url, 0).await.unwrap().status(), 204, "open at {url}");
     }
@@ -1611,23 +1616,23 @@ async fn a_v2_links_key_and_bundle_are_found_at_other_hubs() {
     let phone = Phone::register_with_prekeys(a, "linkertwo", [13; 16], 1).await;
     let key = oyip::seal::vault::MailboxKey::from_seed(&[9; 64]).public();
     let http = reqwest::Client::new();
-    let opened = http.post(format!("{b}{}", api::LINK)).body(key.clone()).send().await.unwrap();
+    let opened = http.post(format!("{b}{}", api::LINK)).body(key.clone()).inside().await.unwrap();
     assert_eq!(opened.status(), 200);
     let answer = opened.text().await.unwrap();
     let id = answer.strip_suffix(".pq").expect("a v2 link");
-    let fetched = reqwest::get(format!("{c}{}", api::link_key_path(id))).await.unwrap();
+    let fetched = inside::get(format!("{c}{}", api::link_key_path(id))).await.unwrap();
     assert_eq!(fetched.status(), 200);
     assert_eq!(fetched.bytes().await.unwrap().as_ref(), key.as_slice());
     let path = api::link_path(id);
     let put = phone.signed(c, reqwest::Method::PUT, &path, vec![6; 2000]).await;
     assert_eq!(put.status(), 204);
-    let taken = reqwest::get(format!("{a}{path}?wait=10")).await.unwrap();
+    let taken = inside::get(format!("{a}{path}?wait=10")).await.unwrap();
     assert_eq!(taken.status(), 200);
     assert_eq!(taken.bytes().await.unwrap().as_ref(), [6; 2000]);
-    let v1 = http.post(format!("{a}{}", api::LINK)).send().await.unwrap().text().await.unwrap();
+    let v1 = http.post(format!("{a}{}", api::LINK)).inside().await.unwrap().text().await.unwrap();
     assert!(!v1.ends_with(".pq"));
     for url in &cluster.urls {
-        let status = reqwest::get(format!("{url}{}", api::link_key_path(&v1))).await.unwrap().status();
+        let status = inside::get(format!("{url}{}", api::link_key_path(&v1))).await.unwrap().status();
         assert_eq!(status, 404, "a v1 link has no key at {url}");
     }
 }
@@ -1665,7 +1670,7 @@ async fn download_with_recipient_home_and_hash_node_down() {
     cluster.hubs[1].kill().unwrap();
     cluster.hubs[1].wait().unwrap();
     let path = api::blob_path(&id);
-    let response = reqwest::get(format!("{c}{path}")).await.unwrap();
+    let response = inside::get(format!("{c}{path}")).await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), data.as_slice());
     // The recipient can ACK from another hub once the dead peer leaves the live set.
@@ -1690,10 +1695,10 @@ async fn a_help_thread_is_the_same_through_every_node() {
             .post(format!("{}{}", cluster.urls[i], api::HELP_MESSAGES))
             .header(api::HEADER_INSTALL, install)
             .body(message);
-        assert_eq!(post.send().await.unwrap().status(), 204, "posted through node {i}");
+        assert_eq!(post.inside().await.unwrap().status(), 204, "posted through node {i}");
     }
     let thread = client.get(format!("{}{}", cluster.urls[2], api::HELP_MESSAGES)).header(api::HEADER_INSTALL, install);
-    let thread = oyip::decode::<api::SupportThread>(&thread.send().await.unwrap().bytes().await.unwrap()).unwrap();
+    let thread = oyip::decode::<api::SupportThread>(&thread.inside().await.unwrap().bytes().await.unwrap()).unwrap();
     let texts: Vec<_> = thread.messages.iter().map(|m| m.text.as_slice().to_vec()).collect();
     assert_eq!(texts, [b"first".to_vec(), b"second".to_vec()], "both, read through node 2");
 }
@@ -1708,7 +1713,7 @@ async fn every_nodes_counts_and_reports_are_the_meshs() {
     let client = reqwest::Client::new();
     for (i, n) in [(0, 3), (1, 5), (2, 7)] {
         for _ in 0..n {
-            client.get(format!("{}/v1/username/nobody_here", cluster.urls[i])).send().await.unwrap();
+            client.get(format!("{}/v1/username/nobody_here", cluster.urls[i])).inside().await.unwrap();
         }
     }
     let one = |i: usize, db: &str, sql: &str, node: Option<usize>| -> i64 {
@@ -1749,7 +1754,7 @@ async fn every_nodes_counts_and_reports_are_the_meshs() {
     let install = "0123456789abcdef0123456789abcdef";
     let send = async |i: usize, body: String| {
         let post = client.post(format!("{}{}", cluster.urls[i], api::HELP_ERROR)).header(api::HEADER_INSTALL, install);
-        assert_eq!(post.body(body).send().await.unwrap().status(), 204, "a report through node {i}");
+        assert_eq!(post.body(body).inside().await.unwrap().status(), 204, "a report through node {i}");
     };
     let first = report("6f1c2a5e-0000-4000-8000-000000000001", "ios/202612050000");
     send(2, first.clone()).await;
@@ -1790,7 +1795,7 @@ async fn a_devices_build_and_day_reach_every_node() {
         for (k, v) in headers {
             req = req.header(k, v);
         }
-        req.send()
+        req.inside()
     };
     assert_eq!(ask(1, "ios/202612050000 1.0.0").await.unwrap().status(), 200);
     let seen = |at: usize| -> Option<(String, String, i64)> {
@@ -1821,7 +1826,7 @@ async fn a_nodes_answer_times_are_its_own_and_reach_every_node() {
     let cluster = MurmCluster::start_counting().await;
     let client = reqwest::Client::new();
     for (i, url) in cluster.urls.iter().enumerate() {
-        let answer = client.get(format!("{url}/v1/username/nobody_here")).send().await.unwrap();
+        let answer = client.get(format!("{url}/v1/username/nobody_here")).inside().await.unwrap();
         assert_eq!(
             answer.headers().get(api::HEADER_NODE).unwrap(),
             &format!("hub-{i}"),
@@ -1939,7 +1944,7 @@ async fn a_photo_goes_up_while_a_node_is_down() {
         let path = api::blob_path(&id);
         let mut got = None;
         for _ in 0..50 {
-            let response = reqwest::get(format!("{c}{path}")).await.unwrap();
+            let response = inside::get(format!("{c}{path}")).await.unwrap();
             if response.status() == 200 {
                 got = Some(response.bytes().await.unwrap());
                 break;
@@ -1956,7 +1961,7 @@ async fn a_photo_goes_up_while_a_node_is_down() {
         for (k, v) in uploader.headers_for_hash("PUT", &put, &body_hash) {
             req = req.header(k, v);
         }
-        assert_eq!(req.body(data.clone()).send().await.unwrap().status(), 409, "the same upload again");
+        assert_eq!(req.body(data.clone()).inside().await.unwrap().status(), 409, "the same upload again");
     }
 }
 
@@ -1980,7 +1985,7 @@ async fn lookup_under_concurrent_device_replacement_never_omits_bundle() {
         "carol",
         prekeys(),
     );
-    let resp = reqwest::Client::new().post(format!("{url_a}{}", api::REGISTER)).body(body).send().await.unwrap();
+    let resp = reqwest::Client::new().post(format!("{url_a}{}", api::REGISTER)).body(body).inside().await.unwrap();
     assert_eq!(resp.status(), 200);
     let carol_user = oyip::decode::<api::Registered>(&resp.bytes().await.unwrap()).unwrap().user_id;
     let bob = Arc::new(Phone::register_with_prekeys(&url_b, "bob2", [31; 16], 1).await);
@@ -2016,7 +2021,7 @@ async fn lookup_under_concurrent_device_replacement_never_omits_bundle() {
             "carol",
             prekeys(),
         );
-        let resp = client.post(format!("{url_a}{}", api::REGISTER)).body(body).send().await.unwrap();
+        let resp = client.post(format!("{url_a}{}", api::REGISTER)).body(body).inside().await.unwrap();
         assert_eq!(resp.status(), 200);
     }
     done.store(true, Ordering::Relaxed);
@@ -2058,7 +2063,7 @@ async fn deliver_status(url: &str, user: &oyip::UserId, hash: &[u8; 32]) -> u16 
         .post(format!("{url}{}/{}", api::INBOX, oyip::b64(user)))
         .header(api::HEADER_DEVICES, oyip::b64(hash))
         .body(vec![oyip::seal::envelope::SEALED; 1024])
-        .send()
+        .inside()
         .await
         .unwrap()
         .status()
@@ -2103,7 +2108,7 @@ async fn a_replacement_on_a_cut_off_leader_is_503_in_time_and_still_clears_the_o
     let register = format!("{url}{}", api::REGISTER);
     let client = reqwest::Client::new();
     let started = std::time::Instant::now();
-    let status = client.post(&register).body(body.clone()).send().await.unwrap().status();
+    let status = client.post(&register).body(body.clone()).inside().await.unwrap().status();
     let took = started.elapsed();
     for &i in &followers {
         cluster.signal(i, "-CONT");
@@ -2112,7 +2117,8 @@ async fn a_replacement_on_a_cut_off_leader_is_503_in_time_and_still_clears_the_o
     assert!(took < Duration::from_secs(10), "and that in time, not for as long as the split lasts: {took:?}");
 
     // The app sends the same registration again.
-    let replayed = definite(async || client.post(&register).body(body.clone()).send().await.unwrap().status().as_u16());
+    let replayed =
+        definite(async || client.post(&register).body(body.clone()).inside().await.unwrap().status().as_u16());
     assert_eq!(replayed.await, 200);
     let inbox = old.signed(&url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await;
     assert_eq!(inbox.status(), 410, "the old device is retired");
@@ -2226,7 +2232,7 @@ async fn a_hub_back_from_a_split_never_stores_for_a_replaced_device() {
     let register = format!("{}{}", cluster.urls[new_leader], api::REGISTER);
     let client = reqwest::Client::new();
     let registered =
-        definite(async || client.post(&register).body(body.clone()).send().await.unwrap().status().as_u16());
+        definite(async || client.post(&register).body(body.clone()).inside().await.unwrap().status().as_u16());
     assert_eq!(registered.await, 200);
     // The new leader goes quiet too, and the old one comes back: it has not heard of the new phone.
     cluster.signal(new_leader, "-STOP");
@@ -2412,7 +2418,7 @@ async fn a_registration_sent_again_into_the_last_place_answers_as_the_first_time
     let client = reqwest::Client::new();
     let mut answers = Vec::new();
     for _ in 0..2 {
-        let resp = client.post(format!("{url}{}", api::REGISTER)).body(last.clone()).send().await.unwrap();
+        let resp = client.post(format!("{url}{}", api::REGISTER)).body(last.clone()).inside().await.unwrap();
         answers.push(resp.status().as_u16());
     }
     assert_eq!(answers, [200, 200], "the last place, then the same registration again");
@@ -2569,7 +2575,7 @@ async fn a_hub_whose_node_stops_on_its_own_answers_503_and_exits_78() {
             for (k, v) in headers {
                 ask = ask.header(k, v);
             }
-            if let Ok(response) = ask.send().await {
+            if let Ok(response) = ask.inside().await {
                 last = Some(response.status().as_u16());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2736,16 +2742,16 @@ async fn a_photo_deleted_while_a_holder_is_down_is_gone_everywhere_once_it_is_ba
     let path = api::blob_path(&id);
     let url = cluster.urls[other].clone();
     for fetch in 0..2 {
-        let status = client.delete(format!("{url}{path}")).send().await.unwrap().status();
+        let status = client.delete(format!("{url}{path}")).inside().await.unwrap().status();
         assert_eq!(status, 204, "DELETE {fetch}");
     }
     // Not served again; "later" while a holder is out of reach (Murmur cannot tell gone from there yet).
-    let status = client.get(format!("{url}{path}")).send().await.unwrap().status();
+    let status = client.get(format!("{url}{path}")).inside().await.unwrap().status();
     assert!(matches!(status.as_u16(), 404 | 503), "{status}");
     cluster.restart(down).await;
     wait_for("no holder keeps the photo", Duration::from_secs(30), || cluster.stray_rows(copies, &key) == 0).await;
     for (i, url) in cluster.urls.iter().enumerate() {
-        let status = client.get(format!("{url}{path}")).send().await.unwrap().status();
+        let status = client.get(format!("{url}{path}")).inside().await.unwrap().status();
         assert_eq!(status, 404, "hub-{i}");
     }
 }
@@ -3350,7 +3356,7 @@ async fn new_accounts_per_address_count_across_the_mesh() {
         let device_key = public(&KeyPair::generate(&mut rand::rng()));
         let body = build_register_body(&account, &auth, [90 + n; 16], device_key, &format!("limit{n}"), prekeys());
         let url = format!("{}{}", cluster.urls[i], api::REGISTER);
-        reqwest::Client::new().post(url).body(body).send().await.unwrap().status().as_u16()
+        reqwest::Client::new().post(url).body(body).inside().await.unwrap().status().as_u16()
     };
     assert_eq!(register(0, 1).await, 200);
     assert_eq!(register(1, 2).await, 200);
@@ -3390,7 +3396,7 @@ async fn a_leader_whose_voters_stop_too_ends_its_stop_within_seconds() {
                     .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
                     .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
                     .body(body)
-                    .send()
+                    .inside()
                     .await;
                 if sent.is_err() {
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -3423,43 +3429,22 @@ async fn a_leader_whose_voters_stop_too_ends_its_stop_within_seconds() {
     assert!(ended.is_some_and(|e| e < Duration::from_secs(3)), "the leader's stop ended in {ended:?}");
 }
 
-/// A request wrapped to the test OHTTP key as a client wraps it (Binary HTTP, `date`, padded to a bucket).
-fn wrap_ohttp(method: &str, path: &str, headers: &[(&str, String)]) -> (Vec<u8>, ohttp::ClientResponse) {
-    use oyip::net::limits;
-    let mut message = bhttp::Message::request(method.into(), b"https".to_vec(), Vec::new(), path.into());
-    for (name, value) in headers {
-        message.put_header(*name, value.as_str());
-    }
-    message.put_header("date", httpdate::fmt_http_date(std::time::SystemTime::now()));
-    let mut plain = Vec::new();
-    message.write_bhttp(bhttp::Mode::KnownLength, &mut plain).unwrap();
-    plain.resize(limits::ohttp_padded(plain.len(), limits::OHTTP_REQUEST_OVERHEAD).unwrap(), 0);
-    let config = oy_hub::ohttp::key_config(oy_hub::config::TEST_OHTTP_KEY_ID, &oy_hub::config::TEST_OHTTP_KEY).unwrap();
-    ohttp::ClientRequest::from_encoded_config(&config).unwrap().encapsulate(&plain).unwrap()
-}
-
 impl Phone {
     /// A ticket for this phone's upload of `payload` as `blob_id` (spec 4.1), asked inside OHTTP at `url`.
     async fn upload_ticket(&self, url: &str, blob_id: [u8; 16], payload: &[u8]) -> String {
         let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&blob_id));
         let body_hash: [u8; 32] = Sha256::digest(payload).into();
-        let mut headers: Vec<(&str, String)> = self.headers_for_hash("PUT", &path, &body_hash).into();
-        headers.push((api::HEADER_BODY_HASH, oyip::b64(&body_hash)));
-        headers.push((api::HEADER_TICKET, "1".into()));
-        headers.push((api::HEADER_BLOB_LENGTH, payload.len().to_string()));
-        let (wrapped, opener) = wrap_ohttp("PUT", &path, &headers);
-        let response = reqwest::Client::new()
-            .post(format!("{url}{}", api::OHTTP))
-            .header(reqwest::header::CONTENT_TYPE, api::OHTTP_REQUEST_TYPE)
-            .body(wrapped)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), 200);
-        let plain = opener.decapsulate(&response.bytes().await.unwrap()).unwrap();
-        let message = bhttp::Message::read_bhttp(&mut std::io::Cursor::new(&plain[..])).unwrap();
-        assert_eq!(message.control().status().unwrap().code(), 200, "a ticket");
-        String::from_utf8(message.content().to_vec()).unwrap()
+        let mut ask = reqwest::Client::new()
+            .put(format!("{url}{path}"))
+            .header(api::HEADER_BODY_HASH, oyip::b64(&body_hash))
+            .header(api::HEADER_TICKET, "1")
+            .header(api::HEADER_BLOB_LENGTH, payload.len());
+        for (name, value) in self.headers_for_hash("PUT", &path, &body_hash) {
+            ask = ask.header(name, value);
+        }
+        let answer = ask.inside().await.unwrap();
+        assert_eq!(answer.status(), 200, "a ticket");
+        answer.text().await.unwrap()
     }
 }
 
@@ -3491,7 +3476,7 @@ async fn a_ticket_asked_at_one_hub_is_taken_at_every_hub() {
         let ticket = alice.upload_ticket(url_a, blob_id, &payload).await;
         assert_eq!(transfer_upload(url, &ticket, &payload).await, 201, "asked at A, taken at {url}");
         assert_eq!(transfer_upload(url, &ticket, &payload).await, 404, "once on a hub");
-        let fetched = client.get(format!("{url_a}{}", api::blob_path(&blob_id))).send().await.unwrap();
+        let fetched = client.get(format!("{url_a}{}", api::blob_path(&blob_id))).inside().await.unwrap();
         assert_eq!((fetched.status().as_u16(), fetched.bytes().await.unwrap().len()), (200, payload.len()));
     }
     // Changed, or another mesh's: no ticket, answered after its body (never a closed connection: a proxy's 502).

@@ -172,8 +172,6 @@ def node_env(etc):
            "YO_ZK_PARAMS_FILE": str(etc / "zk.params"), "PATH": PATH}
     if (etc / "hub.key").is_file():
         env["YO_HUB_KEY_FILE"] = str(etc / "hub.key")
-    else:
-        env["YO_DIRECT_GONE"] = "1"
     if (etc / "ohttp.key").is_file():
         env["YO_OHTTP_KEY_FILE"] = str(etc / "ohttp.key")
     if (etc / "ohttp-pq.key").is_file():

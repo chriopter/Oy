@@ -14,7 +14,8 @@
 //!   serve             run as a service on the mesh (spec 4.5): Oy starts it so (bot.rs)
 //! ```
 //! Every flag also comes from the environment: OY_STATE, OY_HUB, OY_HUB_KEYS, OY_TRUST_ROOTS, OY_ZK_PARAMS,
-//! OY_OHTTP_KEYS (comma-separated). With no OHTTP key every request goes straight to the hub.
+//! OY_OHTTP_KEYS (comma-separated). With no OHTTP key given, the hub's own are asked of it (`/.well-known/yo-ohttp`):
+//! enough for trying a server; an app pins them.
 //!
 //! ACCOUNT (letters, digits, `-`, `_`) keeps its state in `$XDG_DATA_HOME/oy-client/ACCOUNT` (default
 //! `~/.local/share`) unless `--state` or OY_STATE says otherwise; without it, one account in `~/.local/share/oy-demo`.
@@ -26,13 +27,15 @@
 mod bot;
 
 use oy_client::demo::{Demo, APP};
+use oy_client::ohttp::Ohttp;
 use oy_client::statedb::{DbStore, Loaded, StateDb};
 use oy_client::{Event, Push, Response, Transport};
+use oyip::net::api::OHTTP_KEYS_PATH;
 use serde_json::{json, Value};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 type Client = oy_client::Client<Demo>;
@@ -139,6 +142,43 @@ impl Transport for Http {
     }
 }
 
+/// OHTTP to the keys the hub itself names, asked for with the first request.
+struct Unpinned {
+    signed: Arc<Http>,
+    anonymous: Arc<Http>,
+    ohttp: OnceLock<Ohttp>,
+}
+
+impl Unpinned {
+    fn ohttp(&self) -> Result<&Ohttp, String> {
+        if let Some(ohttp) = self.ohttp.get() {
+            return Ok(ohttp);
+        }
+        let keys = self.anonymous.request("GET", OHTTP_KEYS_PATH, &[], &[])?;
+        if keys.status != 200 {
+            return Err(format!("the hub has no OHTTP keys ({})", keys.status));
+        }
+        let configs = oyip::net::ohttp::decode_list(&keys.body).map_err(|e| e.to_string())?;
+        Ok(self.ohttp.get_or_init(|| Ohttp::new(self.signed.clone(), self.anonymous.clone(), configs)))
+    }
+}
+
+impl Transport for Unpinned {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        self.ohttp()?.request(method, path, headers, body)
+    }
+
+    fn request_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(Response, Vec<(String, String)>), String> {
+        self.ohttp()?.request_headers(method, path, headers, body)
+    }
+}
+
 fn transport(config: &Config) -> Arc<dyn Transport> {
     let base = config.hub.clone().unwrap_or_else(|| fail("no hub: --hub URL or OY_HUB"));
     let line = || {
@@ -149,9 +189,9 @@ fn transport(config: &Config) -> Arc<dyn Transport> {
         Arc::new(Http { base: base.clone(), client })
     };
     if config.ohttp_keys.is_empty() {
-        return line();
+        return Arc::new(Unpinned { signed: line(), anonymous: line(), ohttp: OnceLock::new() });
     }
-    Arc::new(oy_client::ohttp::Ohttp::new(line(), line(), config.ohttp_keys.clone()))
+    Arc::new(Ohttp::new(line(), line(), config.ohttp_keys.clone()))
 }
 
 /// The state's key: 32 random bytes in `DIR/key` (0600). A reference client; an app keeps it in the keychain.

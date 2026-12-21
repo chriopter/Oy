@@ -312,7 +312,7 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
         m.wait_for("alice", "hook: ping2", 30)
         # Not pinned, or the hub's own routes on the API host: `404`, nothing of them told.
         for url, host in [("/v1/svc/nobody/hook/x", None), ("/nobody/x", API_HOST), ("/", API_HOST),
-                          ("/v1/hub-key", API_HOST)]:
+                          ("/v1/inbox", API_HOST)]:
             with pytest.raises(urllib.error.HTTPError) as unknown:
                 headers = {"host": host} if host else {}
                 urllib.request.urlopen(urllib.request.Request(m.local.url(m.node(3)) + url, headers=headers), timeout=5)
@@ -596,7 +596,7 @@ class AppMesh(Mesh):
         except json.JSONDecodeError:
             return {"stdout": r.stdout, "stderr": r.stderr}
 
-    def start_service(self, name: str, script: str, setenv, pinned=(1, 2, 3), many: bool = False,
+    def start_service(self, name: str, script: str, pinned=(1, 2, 3), many: bool = False,
                       shared: bool = False) -> None:
         """`pinned`: the nodes that pin it at first (`pin` adds one later); `many`: the app's limits for hundreds of
         accounts from this machine; `shared`: its account through the node's one `yo serve` (`[shared.yo]`), asleep
@@ -608,12 +608,10 @@ class AppMesh(Mesh):
         (d1 / "yo").mkdir()
         self.local.run(["trust-root", "server", "../root.key", "2", "yo/server.cert"], d1)
         zk = self.local.run(["zk", "new", "yo/zk.params"], d1).strip()
-        self.local.run(["ohttp", "new", "ohttp-pq.key", "3"], d1)
         for i in (1, 2, 3):
             d = self.local.dir(self.node(i))
             if i > 1:
                 shutil.copytree(d1 / "yo", d / "yo")
-                shutil.copy2(d1 / "ohttp-pq.key", d / "ohttp-pq.key")
             with open(d / "oy.toml", "a") as f:
                 f.write('\n[apps.yo]\nserver_certificate = "yo/server.cert"\nzk_params = "yo/zk.params"\nlink = true\n')
                 if many:
@@ -644,8 +642,7 @@ class AppMesh(Mesh):
         for i in pinned:
             self.pin(i)
         self.local.down(purge=False)
-        setenv("YO_OHTTP_PQ_KEY_FILE", "ohttp-pq.key")
-        self.local.up()  # the app, the OHTTP key and the pins are read at start
+        self.local.up()  # the app and the pins are read at start
         state = d1 / "services" / name / "account"
         state.mkdir(parents=True)
         assert "user" in self.cli(state, 1, "register", name.upper()), "the service's account"
@@ -682,7 +679,7 @@ class AppMesh(Mesh):
 
 @pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
-def test_a_slow_answer_survives_a_runner_restart_on_the_claim_holder(tmp_path, monkeypatch):
+def test_a_slow_answer_survives_a_runner_restart_on_the_claim_holder(tmp_path):
     """An answer that waits (`wait_ms` 5 s: a bot thinking, a photo's upload) while the runner of the node that
     claimed it restarts: the Yo is answered once, by another node once the claim ran out. Before, the claim was done
     before the wait, and that Yo went unanswered. Three rounds."""
@@ -691,7 +688,7 @@ def test_a_slow_answer_survives_a_runner_restart_on_the_claim_holder(tmp_path, m
     root = Path(tempfile.mkdtemp(prefix="oys", dir="/tmp"))
     m = AppMesh(root)
     try:
-        m.start_service("slow", SLOW, monkeypatch.setenv)
+        m.start_service("slow", SLOW)
         alice = m.root / "alice"
         alice.mkdir()
         assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
@@ -727,7 +724,7 @@ FAST = 'import json, sys\nevent = json.load(sys.stdin)\nprint(json.dumps([{"send
 
 @pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
-def test_a_bot_with_many_contacts_links_a_new_instance_and_answers(tmp_path, monkeypatch):
+def test_a_bot_with_many_contacts_links_a_new_instance_and_answers(tmp_path):
     """A bot with 400 contacts: a new node pins it, its instance links under the runner's limits (128 tasks a
     process) and, at its first maintenance, delivers to every contact. A thread a contact was past those tasks: a
     refused spawn ended its receiving, alive and idle. Then 5 Yos through the new node: each answered once, by it, and
@@ -738,7 +735,7 @@ def test_a_bot_with_many_contacts_links_a_new_instance_and_answers(tmp_path, mon
     m = AppMesh(root)
     contacts = int(os.environ.get("OY_TEST_CONTACTS", "400"))
     try:
-        m.start_service("ping", FAST, monkeypatch.setenv, pinned=(1, 2), many=True)
+        m.start_service("ping", FAST, pinned=(1, 2), many=True)
         account = m.local.dir(m.node(1)) / "services" / "ping" / "account"
         users = m.root / "u"
         users.mkdir()
@@ -796,7 +793,7 @@ THINKS = 'import json, sys, time\nevent = json.load(sys.stdin)\ntime.sleep(2)\np
 
 @pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
-def test_a_yo_is_answered_first_where_it_came_in_once_and_by_another_if_that_node_dies(tmp_path, monkeypatch):
+def test_a_yo_is_answered_first_where_it_came_in_once_and_by_another_if_that_node_dies(tmp_path):
     """Local first (spec 4.5): a Yo through hub-3 is answered by hub-3 at once, no claim before it, its claim and done
     written after in one: once each, done by hub-3, and its log says so. hub-3 dies (its runner with it) while its
     script thinks: another node answers, once. A node of a release before in the mesh: nobody answers first, each Yo
@@ -806,7 +803,7 @@ def test_a_yo_is_answered_first_where_it_came_in_once_and_by_another_if_that_nod
     m = AppMesh(root)
     try:
         since = time.strftime("%Y-%m-%d %H:%M:%S")
-        m.start_service("ping", THINKS, monkeypatch.setenv)
+        m.start_service("ping", THINKS)
         alice = m.root / "alice"
         alice.mkdir()
         assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
@@ -870,14 +867,14 @@ def here(m: "AppMesh", i: int) -> dict:
 
 @pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
-def test_a_service_sleeps_through_the_node_s_one_yo_and_a_yo_wakes_it(tmp_path, monkeypatch):
+def test_a_service_sleeps_through_the_node_s_one_yo_and_a_yo_wakes_it(tmp_path):
     """A service's account through the node's one `yo serve`: with nothing to do it sleeps on every node (none of its
     processes runs); a Yo wakes it, is answered once, and it sleeps again. Three rounds, through each node."""
     import tempfile
     root = Path(tempfile.mkdtemp(prefix="oyz", dir="/tmp"))
     m = AppMesh(root)
     try:
-        m.start_service("ping", FAST, monkeypatch.setenv, shared=True)
+        m.start_service("ping", FAST, shared=True)
         alice = m.root / "alice"
         alice.mkdir()
         assert "user" in m.cli(alice, 1, "register", "alice_tester", "--human")
@@ -934,7 +931,7 @@ def node_memory(m: "AppMesh") -> tuple[int, int, int]:
 
 @pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
 @pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
-def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path, monkeypatch):
+def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path):
     """OY_TEST_SERVICES services (default 40; the release gate 1,000) on one node, each its account through the node's
     one `yo serve`: once all sleep, the node's memory is about that of one service; a Yo to one of them, cold, is
     answered at once (said in seconds), and only that one wakes. With the release's static oy (OY_BIN): Oy itself
@@ -947,7 +944,7 @@ def test_many_services_asleep_cost_what_one_does_and_a_cold_one_answers(tmp_path
     names = [f"s{i:04d}" for i in range(n)]
     try:
         # One service first: the mesh, the app, the keys; then the others beside it in the pins.
-        m.start_service(names[0], FAST, monkeypatch.setenv, pinned=(1,), many=True, shared=True)
+        m.start_service(names[0], FAST, pinned=(1,), many=True, shared=True)
         d1 = m.local.dir(m.node(1))
         checkout = m.root / "services"
         for name in names[1:]:
