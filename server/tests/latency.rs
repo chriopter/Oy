@@ -1275,6 +1275,59 @@ async fn lookup_and_fetch(voters: u64) {
     eprintln!("{:<44} | {}", "first fetch after moving here, Yo away, 5", cells(&moved));
 }
 
+/// From a Yo's send to its delivery right after its phone moved, at each hub: one Yo waits at the hub moved to, the
+/// measured one is held at the two others only. The phone long-polls as the apps do (`wait`, 20 s here): each answer
+/// acknowledged, then the next poll at once; and as a client that acknowledges nothing, a poll every 100 ms. A phone
+/// of its own for each move. `OY_BIN` = another release's oy measures before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_yo_right_after_a_move() {
+    if !netem() {
+        return;
+    }
+    const WAIT: u64 = 20;
+    let mesh = Mesh::start(3).await;
+    let urls = &mesh.urls;
+    let pid = std::process::id() % 10000;
+    // As a mesh that has run a while: each hub's queries to the others set up (`Store::warm_queries`).
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    eprintln!("\n== a Yo right after a move, held at the two others only: send to delivery, sorted, ms");
+    for acks in [true, false] {
+        for (i, url) in urls.iter().enumerate() {
+            let (home, far) = (&urls[(i + 1) % 3], &urls[(i + 2) % 3]);
+            let mut took = vec![];
+            for n in 0..5 {
+                let (phone, _) = Phone::register(home, &format!("mv{i}{n}{}x{pid}", u8::from(acks))).await;
+                tokio::time::sleep(Duration::from_millis(1000)).await;
+                let (near, away) = (MARKER.fetch_add(1, Ordering::Relaxed), MARKER.fetch_add(1, Ordering::Relaxed));
+                assert_eq!(send(url, &phone, near).await.0, 202);
+                let started = Instant::now();
+                assert_eq!(send(far, &phone, away).await.0, 202);
+                let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
+                while !seen.contains_key(&away) {
+                    assert!(started.elapsed() < Duration::from_secs(60), "never delivered");
+                    let items = phone.inbox(url, WAIT).await.unwrap();
+                    for (_, marker) in &items {
+                        *seen.entry(*marker).or_default() += 1;
+                    }
+                    if acks && !items.is_empty() {
+                        assert_eq!(phone.ack(url, items.iter().map(|(id, _)| *id).collect()).await, 204);
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                took.push(started.elapsed());
+                if acks {
+                    assert!(phone.inbox(url, 0).await.unwrap().is_empty(), "acknowledged: not again");
+                    assert!(seen.values().all(|n| *n == 1), "once each: {seen:?}");
+                }
+            }
+            took.sort();
+            let label = if acks { "acknowledging" } else { "acknowledging nothing" };
+            eprintln!("{:<24} | {:<8} | {:?}", label, NODES[i].0, took.iter().map(|t| ms(*t)).collect::<Vec<_>>());
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn lookup_and_fetch_three_voters() {
     if netem() {
