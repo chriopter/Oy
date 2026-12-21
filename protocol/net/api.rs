@@ -736,6 +736,11 @@ pub const ZK_PARAMS_PATH: &str = "/.well-known/yo-zk-params";
 pub const HEADER_GROUP_SEND: &str = "yo-group-send";
 /// The length of a group's identifier at the hub.
 pub const GROUP_ID_LEN: usize = 32;
+/// The body of a group request's `403` whose auth presentation does not hold: not "no member of it", which has none
+/// (spec 3.4). Clients from before look at the status alone.
+pub const REFUSED_PROOF: &[u8] = b"proof";
+/// The body of a group request's `404` for an app the hub does not have: not "no such group", which has none.
+pub const REFUSED_APP: &[u8] = b"app";
 
 pub fn group_path(id: &[u8; GROUP_ID_LEN]) -> String {
     format!("{GROUPS}/{}", crate::b64(id))

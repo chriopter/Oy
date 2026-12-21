@@ -112,13 +112,15 @@ impl Hub {
         Ok(zkgroup::serialize(&response))
     }
 
-    /// The member an auth presentation names, if it holds for these params now: its `UuidCiphertext`'s bytes.
+    /// The member an auth presentation names, if it holds for these params now: its `UuidCiphertext`'s bytes. One
+    /// that does not is `403` with `REFUSED_PROOF`: a bare `403` says "not a member", and the app takes the account
+    /// for out of the group (one from before the body does so of either).
     fn presenter(&self, app: &App, params: &GroupPublicParams, auth: &[u8]) -> Res<Vec<u8>> {
         let presentation = AnyAuthCredentialPresentation::new(auth).map_err(|_| bad())?;
         app.zk
             .secret
             .verify_auth_credential_presentation(*params, &presentation, self.zk_now())
-            .map_err(|_| forbidden())?;
+            .map_err(|_| Refusal(StatusCode::FORBIDDEN, api::REFUSED_PROOF.to_vec()))?;
         Ok(zkgroup::serialize(&presentation.get_aci_ciphertext()))
     }
 
@@ -293,7 +295,12 @@ impl Hub {
 
     /// A group of `app` as stored: its params and state (`404` none, or another app's).
     fn group(&self, app: &App, id: &[u8]) -> Res<(GroupPublicParams, GroupState)> {
-        let (params, state) = self.db.group(app.name(), id)?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        // A database that fails (some of its errors are a `404` elsewhere) is never "no such group".
+        let found = self.db.group(app.name(), id).map_err(|error| match Refusal::from(error) {
+            Refusal(StatusCode::NOT_FOUND, _) => refuse(StatusCode::SERVICE_UNAVAILABLE),
+            other => other,
+        })?;
+        let (params, state) = found.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
         let broken = || refuse(StatusCode::INTERNAL_SERVER_ERROR);
         Ok((zkgroup::deserialize(&params).map_err(|_| broken())?, decode(&state).map_err(|_| broken())?))
     }
@@ -392,7 +399,11 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
         let app = match parts.headers.contains_key(oyip::net::request::HEADER_DEVICE) {
             true => hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body)?.app,
             // Anonymous: limited by its address, as every unsigned request (spec 4.1).
-            false => hub.limit_anonymous(peer, &parts.headers)?,
+            // An app this hub does not have: said so, a bare `404` is "no such group".
+            false => hub.limit_anonymous(peer, &parts.headers).map_err(|refusal| match refusal {
+                Refusal(StatusCode::NOT_FOUND, _) => Refusal(StatusCode::NOT_FOUND, api::REFUSED_APP.to_vec()),
+                other => other,
+            })?,
         };
         Ok(GroupAsk { body, app })
     }
@@ -615,6 +626,12 @@ mod tests {
             hub.group_request(&hub.app("yo").unwrap(), &id, &fetch(&cleo)).wait().unwrap_err().0,
             StatusCode::FORBIDDEN
         );
+        assert!(hub.group_request(&hub.app("yo").unwrap(), &id, &fetch(&cleo)).wait().unwrap_err().1.is_empty());
+        // A presentation that does not hold for this group says so, so no app takes it for "not a member".
+        let other = GroupSecretParams::generate(random());
+        let wrong = api::GroupRequest { auth: auth(&hub, &ann, &other), revision: 0, actions: vec![] };
+        let refused = hub.group_request(&hub.app("yo").unwrap(), &id, &wrong).wait().unwrap_err();
+        assert_eq!((refused.0, refused.1.as_slice()), (StatusCode::FORBIDDEN, api::REFUSED_PROOF));
         // Endorsements for Ann alone, who has her key in: Ben is only invited (spec 3.4), and none is for him.
         let response: GroupSendEndorsementsResponse = zkgroup::deserialize(made.endorsements.as_slice()).unwrap();
         let both = [aci(&ann).into(), aci(&ben).into()];

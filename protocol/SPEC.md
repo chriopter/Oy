@@ -443,7 +443,7 @@ sequenceDiagram
 | `GET /group-auth` (signed, daily) | – | `GroupAuthCredential { redemption_s, credential }`, `AuthCredentialWithPniZkc`, user id as ACI and PNI | – |
 | `POST /group-credential` | `ProfileCredentialRequest { user_id, request }` against the registered commitment (§3.3) | `ExpiringProfileKeyCredentialResponse`, 6–7 days | `404` no commitment, `403` wrong key |
 | `PUT /groups/{id}` | `NewGroup { public_params, auth, title, NewMember { user, presentation } members<V> }` | `GroupAnswer` | `400` id or parameters, `409` id taken or ended |
-| `POST /groups/{id}` | `GroupRequest { auth, revision, GroupAction { kind, data } actions<V> }`; no actions = fetch | `GroupAnswer` | `403` no member in the presentation, `409` stale, `404` ended |
+| `POST /groups/{id}` | `GroupRequest { auth, revision, GroupAction { kind, data } actions<V> }`; no actions = fetch | `GroupAnswer` | `403` no member in the presentation, with body `proof` a presentation that does not hold; `409` stale; `404` ended, with body `app` no such app |
 
 - Actions: 1 add `NewMember` · 2 remove a ciphertext (self = leave) · 3 replace title · 4 present own `🔑 profile key`.
 - The hub MUST require a zkgroup proof on every call except `group-auth` (signed calls are also accepted). The creator is a member. The last member out ends the group; ended ids MUST stay taken.
