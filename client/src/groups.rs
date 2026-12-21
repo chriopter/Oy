@@ -42,7 +42,8 @@ fn not_now(error: &Error) -> bool {
 
 /// Groups this device keeps at most: a sender naming new group keys cannot fill it.
 pub(crate) const MAX_GROUPS: usize = 256;
-/// Group Yos held at once while their group is fetched (`State::group_held`).
+/// Group Yos held at once while their group is fetched (`State::group_held`), of all groups together. The next one is
+/// taken in only once a group of theirs was fetched (`fetch_held`): until then it stays at the hub, not acknowledged.
 const MAX_HELD: usize = 64;
 /// How often a change is made again on what the hub has meanwhile (`409`) before it gives up.
 const CHANGE_TRIES: usize = 4;
@@ -628,6 +629,7 @@ impl<C: AppContent> Client<C> {
 
     /// This account is not in the group (any more).
     fn out_of(&mut self, id: &str) {
+        self.state.group_held.retain(|(g, _)| g != id);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
@@ -641,7 +643,35 @@ impl<C: AppContent> Client<C> {
                 self.push_event(Event::GroupChanged { group: id.to_owned() });
             }
         }
-        self.state.group_held.retain(|(g, _)| g != id);
+    }
+
+    /// Whether no more group Yos can be held (`MAX_HELD`).
+    pub(crate) fn hold_full(&self) -> bool {
+        self.state.group_held.len() >= MAX_HELD
+    }
+
+    /// Fetches the groups the held Yos wait for, so they show and make room. A group the hub has no answer for now does
+    /// not keep the others from it.
+    pub(crate) fn fetch_held(&mut self) -> Result<()> {
+        let ids: std::collections::BTreeSet<String> = self.state.group_held.iter().map(|(id, _)| id.clone()).collect();
+        let mut later = Ok(());
+        for id in ids {
+            match self.fetch_group(&id) {
+                Ok(()) => {}
+                Err(error) if not_now(&error) => {
+                    let answered = matches!(error, Error::Refused(_));
+                    later = Err(error);
+                    if !answered {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    self.note(format!("group: {error}"));
+                    self.out_of(&id);
+                }
+            }
+        }
+        later
     }
 
     /// Every group a message named a newer revision of (or never fetched) is fetched now. Not now: later.
@@ -770,14 +800,23 @@ impl<C: AppContent> Client<C> {
         Some(id)
     }
 
-    /// A Yo from `from` to a group: shown if they are a member; held while the group is fetched.
-    pub(crate) fn group_yo(&mut self, from: &str, tag: GroupTag, sent_at_ms: u64, content: C) {
-        let Some(id) = self.group_named(tag, from) else { return };
+    /// A Yo from `from` to a group: shown if they are a member; held while the group is fetched. No room to hold it:
+    /// an error, "not now", so nothing of it stays here (no receipt either) and the hub keeps it (`receive_batch`).
+    pub(crate) fn group_yo(&mut self, from: &str, tag: GroupTag, sent_at_ms: u64, content: C) -> Result<()> {
+        let Some(id) = self.group_named(tag, from) else { return Ok(()) };
         let group = self.state.groups[&id].clone();
         let current = group.revision > 0 && group.revision >= tag.revision;
         if current && (group.left || !group.members.iter().any(|m| m == from)) {
             self.note("a Yo to a group from no member".into());
-            return;
+            return Ok(());
+        }
+        if !current && self.hold_full() {
+            // Without the app's group params no group is ever fetched or shown here: no reason to stop the inbox.
+            if self.zk.is_none() {
+                self.note("a group's Yo without group params, too many held".into());
+                return Ok(());
+            }
+            return Err(Error::Network("too many group Yos wait for their group".into()));
         }
         // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 3.3), and not on a
         // stateless account (4.3).
@@ -788,17 +827,12 @@ impl<C: AppContent> Client<C> {
         }
         let content = self.forget_keys(content);
         let event = Event::GroupMessage { group: id.clone(), user: from.to_owned(), sent_at_ms, content };
-        self.show_or_hold(&id, current, event);
-    }
-
-    fn show_or_hold(&mut self, id: &str, current: bool, event: Event<C>) {
         if current {
             self.push_event(event);
-        } else if self.state.group_held.len() < MAX_HELD {
-            self.state.group_held.push((id.to_owned(), event));
         } else {
-            self.note("a group's Yo while its group is fetched, too many held".into());
+            self.state.group_held.push((id, event));
         }
+        Ok(())
     }
 
     /// A change at the hub as one revision on; on a `409`, made again on the hub's group. Everyone in it before and

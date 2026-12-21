@@ -7,7 +7,7 @@ use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
 use oyip::seal::control::{GROUP_SIZE, MAX_GROUP};
 use std::io::Read;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,8 +57,27 @@ fn http(url: &str) -> Arc<Http> {
 }
 
 fn client(url: &str, zk: &[u8], name: &str, account: Option<[u8; 32]>) -> Client {
+    client_on(line(url), zk, name, account)
+}
+
+fn line(url: &str) -> Arc<dyn Transport> {
     let pq = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
-    let line = Arc::new(oy_client::ohttp::Ohttp::new(http(url), http(url), vec![pq]));
+    Arc::new(oy_client::ohttp::Ohttp::new(http(url), http(url), vec![pq]))
+}
+
+/// A hub that answers "later" for groups while `1`.
+struct GroupsLater(Arc<dyn Transport>, Arc<AtomicBool>);
+
+impl Transport for GroupsLater {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path.starts_with("/v1/groups/") && self.1.load(Ordering::Relaxed) {
+            return Ok(Response { status: 503, body: Vec::new() });
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+fn client_on(line: Arc<dyn Transport>, zk: &[u8], name: &str, account: Option<[u8; 32]>) -> Client {
     let mut client = Client::register_username(line, name, account, None, Push::none()).unwrap();
     client.set_zk_params(zk).unwrap();
     client
@@ -127,6 +146,9 @@ fn a_group_at_the_limit_works_for_everyone_with_two_devices_each() {
     assert_eq!(full.to_string(), format!("a group has {MAX_GROUP} members at most"));
 
     assert_eq!(maker.strangers(&ids), MAX_GROUP - 1, "nobody's key yet, itself left out");
+    // As `create_group` takes them: in capitals too, and once each.
+    let twice: Vec<String> = ids.iter().cloned().chain(ids.iter().map(|id| id.to_uppercase())).collect();
+    assert_eq!(maker.strangers(&twice), MAX_GROUP - 1);
     let id = maker.create_group("BIG", &ids[1..MAX_GROUP - 1]).unwrap().0;
     maker.add_to_group(&id, &ids[MAX_GROUP - 1..]).unwrap();
     assert_eq!(maker.add_to_group(&id, &one_more).unwrap_err(), Error::GroupFull(MAX_GROUP));
@@ -172,4 +194,57 @@ fn a_group_at_the_limit_works_for_everyone_with_two_devices_each() {
     // Room again.
     devices[0].add_to_group(&id, &one_more).unwrap();
     assert_eq!(view(&devices[0]).members.len(), MAX_GROUP - 1);
+}
+
+/// More Yos than are held while their groups are fetched (`MAX_HELD`), in one inbox answer, to two groups changed since
+/// the receiver last read: all of them show, once each, whether the hub answers for the groups at once or "later" first.
+#[test]
+fn a_burst_to_changed_groups_loses_nothing() {
+    const EACH: usize = 45;
+    let (url, zk) = hub(MAX_GROUP);
+    let later = Arc::new(AtomicBool::new(false));
+    let mut from = client(&url, &zk, "BURSTFROM", None);
+    let mut to = client_on(Arc::new(GroupsLater(line(&url), later.clone())), &zk, "BURSTTO", None);
+    let member = [to.user_id().to_owned()];
+    let groups = ["FIRST", "SECOND"].map(|name| from.create_group(name, &member).unwrap().0);
+    to.sync(0).unwrap();
+    for id in &groups {
+        to.accept_group(id).unwrap();
+    }
+    from.sync(0).unwrap();
+    to.sync(0).unwrap();
+    let texts = |events: Vec<Event<Demo>>| -> Vec<String> {
+        (events.into_iter())
+            .filter_map(|event| match event {
+                Event::GroupMessage { content: Demo::Text(text), .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    for (round, hub_later) in [false, true].into_iter().enumerate() {
+        let mut sent = Vec::new();
+        for (g, id) in groups.iter().enumerate() {
+            from.rename_group(id, &format!("ROUND{round}")).unwrap();
+            for i in 0..EACH {
+                sent.push(format!("{round} {g} {i:02}"));
+                from.send_group(id, Demo::Text(sent.last().unwrap().clone())).unwrap();
+            }
+        }
+        later.store(hub_later, Ordering::Relaxed);
+        let mut got = Vec::new();
+        if hub_later {
+            for _ in 0..3 {
+                got.extend(to.sync(0).map(texts).unwrap_or_default());
+                to.acknowledge_only(|_| true);
+            }
+            assert_eq!(got.len(), 0, "their groups are not known at that revision yet");
+            later.store(false, Ordering::Relaxed);
+        }
+        for _ in 0..3 {
+            got.extend(texts(to.sync(0).unwrap()));
+            to.acknowledge_only(|_| true);
+        }
+        got.sort();
+        assert_eq!(got, sent, "hub later: {hub_later}");
+    }
 }

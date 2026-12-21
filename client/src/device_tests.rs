@@ -953,7 +953,7 @@ fn stateless_account_skips_receipts_and_transcripts_while_normal_keeps_both() {
             },
         );
         a.state.contacts.get_mut(&sender_id).unwrap().receipt_due = false;
-        a.group_yo(&sender_id, oyip::seal::control::GroupTag { key: group_key, revision: 1 }, 500, Demo::Ping);
+        a.group_yo(&sender_id, oyip::seal::control::GroupTag { key: group_key, revision: 1 }, 500, Demo::Ping).unwrap();
         assert_eq!(a.state.contacts[&sender_id].receipt_due, !stateless, "group receipt_due (stateless={stateless})");
     }
 

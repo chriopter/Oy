@@ -176,7 +176,16 @@ impl<C: AppContent> Client<C> {
             }
             let mut verified = false;
             self.receiving = Some(item.id);
-            let received = self.receive(&payload, &mut refreshed, &mut verified);
+            let mut received = self.receive(&payload, &mut refreshed, &mut verified);
+            if self.hold_full() && received.as_ref().is_err_and(crate::retry_later) && !self.guest_late() {
+                // No room for one more group Yo: the groups of those held are fetched first, then it is read again. No
+                // room still (the hub has no answer for them now): it stays at the hub, as anything not taken in now.
+                let fetched = self.fetch_held();
+                received = self.receive(&payload, &mut refreshed, &mut verified);
+                if let (Err(_), Err(why)) = (&received, fetched) {
+                    received = Err(why);
+                }
+            }
             self.receiving = None;
             match received {
                 Ok(()) => {}
@@ -772,8 +781,7 @@ impl<C: AppContent> Client<C> {
             }
             (_, content) if message.group.is_some() => {
                 let tag = message.group.expect("a group");
-                self.group_yo(user, tag, message.sent_at_ms, content);
-                Ok(())
+                self.group_yo(user, tag, message.sent_at_ms, content)
             }
             // A name from an app before profiles went: kept, so old apps' names still show.
             (Some(Control::Profile { name }), _) => {
