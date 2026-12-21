@@ -19,10 +19,12 @@ pub const MAX_ACK: usize = 1000;
 pub const MAX_WAIT_S: u64 = 60;
 /// The largest blob (spec 4.3): a photo or a short video, encrypted.
 pub const MAX_BLOB_LEN: usize = 10 * 1024 * 1024;
-/// The most fetches one blob is stored for: every device it goes to, 16 devices of a 20-member group (spec 4.3).
-pub const MAX_BLOB_FETCHES: u32 = 320;
-/// The most while every account has one device (the hub replaces, spec 4.2): a 20-member group and room.
+/// The most fetches one blob is stored for: every device it goes to, 16 devices of a 50-member group (spec 4.3).
+pub const MAX_BLOB_FETCHES: u32 = 800;
+/// The most while every account has one device (the hub replaces, spec 4.2): a 50-member group and room.
 pub const MAX_BLOB_FETCHES_ONE_DEVICE: u32 = 64;
+/// The new recipients a sender's requests reach at once by default, more only with time (spec 4.1).
+pub const NEW_RECIPIENTS: usize = 20;
 /// The largest request body: the largest envelope bucket and some room.
 pub const MAX_BODY: usize = 64 * 1024 + 1024;
 /// The largest delivery (spec 3.2): one envelope per device of the user, together at most this.

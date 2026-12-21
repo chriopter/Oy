@@ -447,9 +447,10 @@ sequenceDiagram
 
 - Actions: 1 add `NewMember` · 2 remove a ciphertext (self = leave) · 3 replace title · 4 present own `🔑 profile key`.
 - The hub MUST require a zkgroup proof on every call except `group-auth` (signed calls are also accepted). The creator is a member. The last member out ends the group; ended ids MUST stay taken.
+- **Size.** The hub names its most accounts in a group as `group_size` in `/.well-known/yo-hub` (none named: 20; at most 50). Clients MUST NOT make or grow a group past it. A group larger already (the limit lowered, or one node of a mesh configured before another) stays usable: the hub MUST take any change that leaves it no larger.
 - Title: 1–32 bytes, padded to 32, sealed. Receivers MUST treat an invalid title as absent.
 - Inviters SHOULD send an `ExpiringProfileKeyCredentialPresentation`, else the ciphertext. Invitees MUST join at once only if their entry has a key or the inviter is self or a contact; otherwise they see a request, accepted with action 4 or declined by leaving.
-- Senders MUST seal with `Yo-Group-Send` (endorsed `GroupSendFullToken`, base64url); invitees and members without a `🔑 profile key` get a request (§3.3). Group sends create no direct chat. One blob serves all current members (§4.3).
+- Senders MUST seal with `Yo-Group-Send` (endorsed `GroupSendFullToken`, base64url); invitees and members without a `🔑 profile key` get a request (§3.3), counted as any (§4.1): being named in a group by someone vouches for nobody, else a group of strangers would be a way past the limit. Group sends create no direct chat. One blob serves all current members (§4.3).
 - `GroupAnswer` returns endorsements for keyed entries in order, valid 25–49 h (zkgroup `default_expiration`). Clients SHOULD refresh with < 1 h left and MUST refresh after `403`.
 - Receivers SHOULD hold ≤ 64 messages for an unknown group or newer revision and fetch after the inbox read. They MUST accept a nonmember tag at most one revision ahead, MUST drop nonmembers' messages and MUST skip undecryptable entries. `403` or `404` marks the group left. Clients SHOULD track ≤ 256 groups per device.
 ### 3.5 Services
@@ -628,9 +629,9 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | `🔐 prekeys` | 2 KiB each, 32 one-time per kind per upload, 64 kept | `400`; `413` over 32 |
 | inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
 | push token / storage | 512 B / 60 KiB (each page too; 512 pages, 16 MiB) | `400` / `413` (`507` pages) |
-| blob | 1–64 fetches (320 with added devices), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
+| blob | 1–64 fetches (800 with added devices), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
 | blobs per user | 2000 and 2 GiB/day (`blobs_per_user_day`, `blob_bytes_per_user_day`), 1 GiB waiting (`blob_bytes_stored_per_user`), 4 uploads at once (256 per node) | `429` |
-| group | 20 accounts (`group_size`), title ≤ 256 B sealed | `400` |
+| group | 20 accounts (`group_size`, at most 50; only growing past it is refused), title ≤ 256 B sealed | `400` |
 | open attestation challenges / device links | 8192 / 10 000 per app | `429` / `503` |
 | disk | < 1 GiB free (`db_min_free_bytes`): deliveries and new groups | `507` |
 
@@ -779,6 +780,7 @@ One network of hubs serves several apps. Each app has accounts of its own; apps 
   | X25519 OHTTP key | hub `ohttp.rs` | old clients | `YO_MIN_APP` ≥ the first ML-KEM-only builds (§4.1) |
   | A registration saved without `attest` (`Register::saved`), sent with an empty one | protocol `net/api.rs`, client `lib.rs` | local data | never |
   | `Yo-App` without the app (`PLATFORM/BUILD[ VERSION]`, names `yo`) | hub `config.rs` (`app_header`) | old clients | `YO_MIN_APP` ≥ the first builds that name the app |
+  | Groups past 20 with clients before `group_size` in them (Yo before 1.1): such a client receives and sends as any member, but refuses by itself to rename the group, remove a member or leave until it is updated | nothing to serve (client `groups.rs`) | old clients | – |
   | A profile name from clients before profiles | client `receive.rs` | old clients | `YO_MIN_APP` ≥ the first builds without it |
   | Link v1, safety number v2, backup v3 writes | §2.4, §2.5, §2.3 | old clients | the vault cutoff (§5.2) |
   | Schemas 1–11 (a hub database from before the mesh, imported by `oy migrate`) | hub `migrations/` | old hub data | never while an archive with such a database is kept (the final archive of the first node holds schema 9 and 11 databases) |

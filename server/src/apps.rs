@@ -156,7 +156,12 @@ fn continuous(before: &Apps, after: &BTreeMap<String, Arc<App>>) -> Result<(), S
 /// The app `yo` of the test hubs, alone: for tests that need an `App` without a hub.
 #[cfg(test)]
 pub(crate) fn test_app() -> Arc<App> {
-    let config = AppConfig::for_tests(DEFAULT_APP);
+    app_of(AppConfig::for_tests(DEFAULT_APP))
+}
+
+/// `test_app` with a configuration of the test's.
+#[cfg(test)]
+pub(crate) fn app_of(config: AppConfig) -> Arc<App> {
     let apps = Apps::build(&[config], Arc::new(push::Recorder::default()), None, 3_600_000).expect("the test app");
     apps.default_app().expect("yo").clone()
 }

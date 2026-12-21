@@ -111,8 +111,10 @@ impl SyncMessage {
 /// the hub never does. The group's id at the hub (its `GroupIdentifier`) is derived from it.
 pub const GROUP_KEY_LEN: usize = 32;
 pub type GroupKey = [u8; GROUP_KEY_LEN];
-/// The most accounts in a group, its creator among them.
-pub const MAX_GROUP: usize = 20;
+/// The most accounts in a group, its creator among them, whatever a hub's config says (spec 3.4).
+pub const MAX_GROUP: usize = 50;
+/// The most where the hub says nothing (`group_size` in `/.well-known/yo-hub`): what every client from before it takes.
+pub const GROUP_SIZE: usize = 20;
 /// The longest name a profile message carries, in bytes.
 pub const MAX_NAME_LEN: usize = 32;
 /// The frame's version.

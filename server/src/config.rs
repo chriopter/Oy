@@ -1,6 +1,7 @@
 //! The hub's configuration: everything main.rs reads from the environment, and what tests set directly.
 
 use crate::db::{BlobQuota, Reserved};
+use oyip::seal::control::GROUP_SIZE;
 use std::path::PathBuf;
 
 /// The app of accounts, names, groups and help threads from before apps (schema 12, the Murmur import), and of
@@ -95,7 +96,7 @@ impl Default for Limits {
             push_backlog_interval_s: 600,
             db_min_free_bytes: GIB,
             requests_per_pair: 10,
-            request_recipients_per_sender: 20,
+            request_recipients_per_sender: oyip::net::limits::NEW_RECIPIENTS as u64,
             requests_per_recipient: 1000,
             request_hour_ms: 3_600_000,
             envelope_ttl_days: 30,
@@ -372,7 +373,8 @@ macro_rules! app_limits {
         #[serde(default, deny_unknown_fields)]
         pub struct AppLimits {
             $(pub $field: Option<$ty>,)*
-            /// The most members of one of its groups (at most the protocol's, `MAX_GROUP`).
+            /// The most members of one of its groups (default `GROUP_SIZE`, at most the protocol's `MAX_GROUP`):
+            /// clients follow it (`/.well-known/yo-hub`); ones from before that know 20 (spec 4.4, Kept).
             pub group_size: Option<usize>,
         }
 
@@ -540,7 +542,7 @@ impl AppConfig {
             name: name.into(),
             disabled: false,
             limits: Limits::unlimited(),
-            group_size: oyip::seal::control::MAX_GROUP,
+            group_size: GROUP_SIZE,
             total_accounts: None,
             total_blob_bytes: None,
             min_app: Vec::new(),

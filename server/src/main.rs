@@ -92,6 +92,7 @@ use oy_hub::config::{
 };
 use oy_hub::{push, Hub};
 use oyip::b64;
+use oyip::seal::control::{GROUP_SIZE, MAX_GROUP};
 use std::sync::Arc;
 
 fn var(name: &str) -> Option<String> {
@@ -415,7 +416,7 @@ fn load_apps(
             name: name.clone(),
             disabled: section.disabled,
             limits,
-            group_size: section.limits.group_size.unwrap_or(oyip::seal::control::MAX_GROUP),
+            group_size: section.limits.group_size.unwrap_or(GROUP_SIZE).min(MAX_GROUP),
             total_accounts: section.totals.accounts,
             total_blob_bytes: section.totals.blob_bytes,
             min_app: parse_min_app(&min_app).map_err(what)?,
@@ -541,7 +542,7 @@ fn legacy_app(
         name: oy_hub::config::DEFAULT_APP.into(),
         disabled: false,
         limits,
-        group_size: oyip::seal::control::MAX_GROUP,
+        group_size: GROUP_SIZE,
         total_accounts: None,
         total_blob_bytes: None,
         min_app: var("YO_MIN_APP").map(|text| parse_min_app(&text)).transpose()?.unwrap_or_default(),

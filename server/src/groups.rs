@@ -239,11 +239,13 @@ impl Hub {
             return Err(Refusal(StatusCode::CONFLICT, encode(&self.answer(app, state, &me)?)));
         }
         self.db_room()?;
-        let before = state.revision;
+        let (before, had) = (state.revision, state.members.len());
         for action in &request.actions {
             self.apply(app, &params, &mut state, action, &me)?;
         }
-        if state.members.len() > app.config.group_size.min(MAX_GROUP) || duplicates(&state.members) {
+        // Only growing is refused: a group larger already (made before the limit was lowered, or at a node that has the
+        // higher one) can still be left, renamed and made smaller.
+        if state.members.len() > app.config.group_size.min(MAX_GROUP).max(had) || duplicates(&state.members) {
             return Err(bad());
         }
         state.revision = request.revision;
@@ -684,6 +686,48 @@ mod tests {
         assert!(response
             .receive_with_service_ids_single_threaded([aci(&mallory).into()], now, &secret, test_public())
             .is_ok());
+    }
+
+    /// The app's `group_size`: one more than it is refused, made or added; a group larger already (the limit lowered
+    /// again, or a node without the higher one yet) can be renamed, left and made smaller, never larger.
+    #[test]
+    fn a_group_past_the_limit_only_gets_smaller() {
+        let hub = hub();
+        let app = |size: usize| {
+            let config = crate::config::AppConfig { group_size: size, ..crate::config::AppConfig::for_tests("yo") };
+            crate::apps::app_of(config)
+        };
+        let (low, high) = (app(3), app(5));
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x56; 32]));
+        let id = secret.get_group_identifier();
+        let ann = [1u8; 16];
+        let made = |n: u8| NewGroup {
+            public_params: zkgroup::serialize(&secret.get_public_params()).into(),
+            auth: auth(&hub, &ann, &secret),
+            title: secret.encrypt_blob_with_padding(random(), b"T", 31).into(),
+            members: std::iter::once(keyed(&hub, &ann, [9; 32], &secret))
+                .chain((2..=n).map(|i| invited(&[i; 16], &secret)))
+                .collect(),
+        };
+        let bad = StatusCode::BAD_REQUEST;
+        assert_eq!(hub.create_group(&low, &id, &made(4)).wait().unwrap_err().0, bad, "one too many");
+        assert_eq!(hub.create_group(&high, &id, &made(4)).wait().unwrap().state.members.len(), 4);
+        let change = |revision: u32, kind: u8, data: VLBytes| api::GroupRequest {
+            auth: auth(&hub, &ann, &secret),
+            revision,
+            actions: vec![GroupAction { kind, data }],
+        };
+        let add = |i: u8| VLBytes::from(oyip::encode(&invited(&[i; 16], &secret)));
+        let member = |i: u8| zkgroup::serialize(&secret.encrypt_service_id(aci(&[i; 16]).into())).into();
+        let title = || secret.encrypt_blob_with_padding(random(), b"U", 31).into();
+        let run = |app: &App, request| hub.group_request(app, &id, &request).wait().map(|a| a.state.members.len());
+        assert_eq!(run(&high, change(2, api::ACTION_ADD, add(5))).unwrap(), 5, "full");
+        assert_eq!(run(&high, change(3, api::ACTION_ADD, add(6))).unwrap_err().0, bad);
+        assert_eq!(run(&low, change(3, api::ACTION_ADD, add(6))).unwrap_err().0, bad);
+        assert_eq!(run(&low, change(3, api::ACTION_TITLE, title())).unwrap(), 5, "renamed");
+        assert_eq!(run(&low, change(4, api::ACTION_REMOVE, member(5))).unwrap(), 4, "still past it");
+        assert_eq!(run(&low, change(5, api::ACTION_ADD, add(5))).unwrap_err().0, bad, "never larger again");
+        assert_eq!(run(&low, change(5, api::ACTION_REMOVE, member(1))).unwrap(), 3, "left");
     }
 
     /// Audit G3: a member adds a `UuidCiphertext` that is no member of this group (one of another group's). The hub

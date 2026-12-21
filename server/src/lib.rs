@@ -1154,7 +1154,12 @@ async fn trust_root(State(hub): Hubs) -> Vec<u8> {
 async fn features(State(hub): Hubs, headers: HeaderMap) -> error::Res<axum::Json<serde_json::Value>> {
     let app = hub.request_app(&headers)?;
     let apps = hub.apps();
-    let mut features = serde_json::json!({ "link": app.config.add_devices, "apps": apps.names() });
+    let mut features = serde_json::json!({
+        "link": app.config.add_devices,
+        "apps": apps.names(),
+        // The most members of a group (spec 3.4): clients from before it know 20 only, and do not read this.
+        "group_size": app.config.group_size,
+    });
     // Named only where it is on and offered (spec 2.6), to a build it is shown to (`vault_min_build`); with
     // `vault_enforce` once the old path is off.
     // `vault_enforce` also while new migrations are paused: the devices that hold a vault go by it.

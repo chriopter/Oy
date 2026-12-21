@@ -191,6 +191,8 @@ async fn apps_come_from_their_sections_and_a_sighup_reads_them_again() {
     assert_eq!(body["apps"], serde_json::json!(["alpha", "yo"]));
     assert_eq!(body["link"], true, "alpha links");
     assert_eq!(features(&url, "yo").await.1["link"], false);
+    assert_eq!(features(&url, "yo").await.1["group_size"], 20, "the default");
+    assert_eq!(features(&url, "alpha").await.1["group_size"], 8);
     assert_eq!(features(&url, "gamma").await.0, 404, "no such app yet");
     // yo's minimum build is its own: build 100 of yo is too old, of alpha not.
     let name = |app: &str| {
