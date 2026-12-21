@@ -5,7 +5,7 @@ pub(crate) use challenge::Challenge;
 mod cleanup;
 pub(crate) mod dormant;
 mod inbox;
-pub(crate) use inbox::MESSAGE_SCHEMA;
+pub(crate) use inbox::{Arrivals, Fetching, MESSAGE_SCHEMA};
 pub mod admin_rows;
 mod leader;
 mod link;
@@ -953,7 +953,7 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
         })
 }
 
-/// How long after this node noted a device fetching here it still counts as just moved (`Db::inbox_here`): 30 s;
+/// How long after this node noted a device fetching here it still counts as just moved (`Fetching::moved`): 30 s;
 /// `YO_TEST_MOVED_MS` the tests' shorter, never set on a hub.
 fn moved_window() -> std::time::Duration {
     static WINDOW: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
@@ -3324,37 +3324,16 @@ impl Db {
         Ok(items)
     }
 
-    /// Whether the device's Yos come here: its fetch node is this one (`Store::inbox_node`) and was before the last
-    /// 30 s (not just noted by this node, `Store::note_inbox`: what came before is elsewhere); a standalone hub's
-    /// always.
-    pub fn inbox_here(&self, device: &DeviceId) -> rusqlite::Result<bool> {
-        let (here, noted) = self.inbox_since(device)?;
-        Ok(here && noted.is_none())
+    /// The number of the device's last coming here (`Arrivals`): 0 at a standalone hub.
+    pub(crate) fn arrival(&self, device: &DeviceId) -> u64 {
+        self.murm.as_ref().map_or(0, |murm| murm.arrivals.lock().unwrap_or_else(PoisonError::into_inner).number(device))
     }
 
-    /// Whether the device's fetch node is this one (`Store::inbox_node`), and when this node noted it, if within the
-    /// last 30 s (`Store::note_inbox`: what came before is elsewhere); a standalone hub's always, never noted.
-    pub fn inbox_since(&self, device: &DeviceId) -> rusqlite::Result<(bool, Option<std::time::Instant>)> {
-        match &self.murm {
-            Some(murm) => {
-                let noted =
-                    murm.inbox_noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(device).copied();
-                // A device this copy does not have yet (just signed up elsewhere): not here, the others asked.
-                let here = match murm.inbox_node(device, &self.conn()) {
-                    Ok(node) => node == murm.node_id(),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => false,
-                    Err(error) => return Err(error),
-                };
-                Ok((here, noted.filter(|at| at.elapsed() < moved_window())))
-            }
-            None => Ok((true, None)),
+    /// The others answered in full since the device came here (`Arrivals::caught_up`).
+    pub(crate) fn caught_up(&self, device: &DeviceId, arrival: u64) {
+        if let Some(murm) = &self.murm {
+            murm.arrivals.lock().unwrap_or_else(PoisonError::into_inner).caught_up(device, arrival);
         }
-    }
-
-    /// When this node last noted that the device fetches here (`Store::note_inbox`), however long ago.
-    pub(crate) fn inbox_noted(&self, device: &DeviceId) -> Option<std::time::Instant> {
-        let murm = self.murm.as_ref()?;
-        murm.inbox_noted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(device).copied()
     }
 
     /// Whether this hub's own envelopes are all of a device's: a standalone hub's. In a mesh no node holds them all
@@ -3366,14 +3345,24 @@ impl Db {
     /// The device's envelopes this hub holds itself, oldest first (`Store::fetch_here`); the standalone hub's all.
     /// Notes that the device fetches here: its next envelopes get a copy here too (`Store::note_inbox`).
     pub fn fetch_here(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+        Ok(self.fetch_noted(device, most)?.0)
+    }
+
+    /// `fetch_here`, and how the device came to fetch here, noted in the same step.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn fetch_noted(
+        &self,
+        device: &DeviceId,
+        most: usize,
+    ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, Fetching)> {
         self.note_fetched(device, crate::now_ms());
         match &self.murm {
             Some(murm) => {
                 let conn = self.conn();
-                murm.note_inbox(*device, &conn);
-                murm.fetch_here(device, most, &conn)
+                let fetching = murm.note_inbox(*device, &conn)?;
+                Ok((murm.fetch_here(device, most, &conn)?, fetching))
             }
-            None => self.fetch_local(device, most),
+            None => Ok((self.fetch_local(device, most)?, Fetching { here: true, moved: false, arrival: 0 })),
         }
     }
 

@@ -3234,7 +3234,6 @@ async fn a_yo_held_elsewhere_comes_with_the_next_fetch_right_after_a_move() {
         (copies(0), copies(1), copies(2)) == (2, 1, 1)
     })
     .await;
-    let markers = |inbox: &api::Inbox| inbox.items.iter().map(|i| i.envelope.as_slice()[1]).collect::<Vec<_>>();
     assert_eq!(markers(&phone.inbox(here, 10).await), [0x91], "what hub-1 holds, at once");
     // The others have answered by then.
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -3300,6 +3299,104 @@ async fn an_answer_kept_from_before_a_move_away_is_not_handed_out_after_it() {
     wait_for("it fetches at hub-0", Duration::from_secs(10), || fetches_at(&cluster, 1, &phone) == "hub-0").await;
     for wait in [1, 0] {
         assert!(phone.inbox(here, wait).await.items.is_empty(), "acknowledged at hub-0: not again");
+    }
+}
+
+/// The bytes 1 of the envelopes of an inbox, in order: which Yos these are (`Phone::deliver_to`).
+fn markers(inbox: &api::Inbox) -> Vec<u8> {
+    inbox.items.iter().map(|i| i.envelope.as_slice()[1]).collect()
+}
+
+/// A phone back at hub-1 within 5 minutes: its note is not written again, so for the mesh it fetches at hub-2 all the
+/// while. What the others hold comes with the next fetch all the same, poll after poll, each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_held_elsewhere_comes_though_the_mesh_says_the_phone_is_at_another_node() {
+    let cluster = MurmCluster::start(false).await;
+    let (before, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
+    let phone = Phone::register_with_prekeys(before, "flapper", [93; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    // A long poll, as the apps': no fetch that waits for the others.
+    phone.inbox(here, 1).await;
+    wait_for("it fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 2, &phone) == "hub-1").await;
+    phone.inbox(far, 0).await;
+    wait_for("it fetches at hub-2", Duration::from_secs(10), || fetches_at(&cluster, 1, &phone) == "hub-2").await;
+    Phone::deliver_to(here, &phone, 0x97).await;
+    Phone::deliver_to(before, &phone, 0x98).await;
+    assert_eq!(markers(&phone.inbox(here, 10).await), [0x97], "what hub-1 holds, at once");
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(markers(&phone.inbox(here, 10).await), [0x97, 0x98], "and what the others do");
+    }
+    let got = phone.inbox(here, 0).await;
+    phone.ack(here, got.items.iter().map(|i| i.id).collect()).await;
+    assert!(phone.inbox(here, 1).await.items.is_empty(), "once");
+    Phone::deliver_to(before, &phone, 0x99).await;
+    let started = std::time::Instant::now();
+    assert_eq!(markers(&phone.inbox(here, 15).await), [0x99]);
+    assert!(started.elapsed() < Duration::from_secs(5), "woken by the ask: {:?}", started.elapsed());
+    assert_eq!(fetches_at(&cluster, 1, &phone), "hub-2", "never noted again");
+}
+
+/// The same with the leader out of reach: the note waits, and hub-1 asks two of which one never answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_held_elsewhere_comes_though_the_leader_does_not_take_the_note() {
+    let cluster = MurmCluster::start(false).await;
+    let (here, home) = (&cluster.urls[1], &cluster.urls[2]);
+    let phone = Phone::register_with_prekeys(home, "leaderless", [94; 16], 1).await;
+    for i in 0..2 {
+        known_at(&cluster, i, &phone).await;
+    }
+    Phone::deliver_to(here, &phone, 0x9a).await;
+    Phone::deliver_to(home, &phone, 0x9b).await;
+    cluster.signal(0, "-STOP");
+    let started = std::time::Instant::now();
+    let mut got = vec![];
+    while !got.contains(&0x9b) && started.elapsed() < Duration::from_secs(12) {
+        got = markers(&phone.inbox(here, 10).await);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let took = started.elapsed();
+    cluster.signal(0, "-CONT");
+    eprintln!("after {took:?}");
+    assert_eq!(got, [0x9a, 0x9b], "after {took:?}");
+}
+
+/// Away from hub-1 and back at once, while an ask of hub-1's from before is still under way (hub-2 slow): what the
+/// phone acknowledged at hub-0 comes back at hub-1 with none of its fetches, the first of them cut off, two at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn away_and_back_with_a_slow_ask_brings_back_nothing_acknowledged() {
+    let cluster = MurmCluster::start(false).await;
+    let (before, here, far) = (&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]);
+    let phone = Phone::register_with_prekeys(before, "roundtrip", [95; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    Phone::deliver_to(far, &phone, 0x9c).await;
+    Phone::deliver_to(here, &phone, 0x9d).await;
+    let device = hex(&phone.device);
+    let copies = |i: usize| cluster.db(i, "stray").query_row(WAITING, [&device], |r| r.get::<_, i64>(0)).unwrap();
+    wait_for("both at hub-0", Duration::from_secs(10), || copies(0) == 2).await;
+    cluster.signal(2, "-STOP");
+    assert_eq!(markers(&phone.inbox(here, 10).await), [0x9d], "and the ask is under way");
+    let ids: Vec<u64> = cluster
+        .db(0, "stray")
+        .prepare("SELECT id FROM message WHERE device=?")
+        .unwrap()
+        .query_map([&device], |r| Ok(r.get::<_, String>(0)?.parse().unwrap()))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let (acked, ()) = tokio::join!(ack_status(&phone, before, ids), async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        cluster.signal(2, "-CONT");
+    });
+    assert_eq!(acked, 204);
+    let _ = tokio::time::timeout(Duration::from_millis(3), phone.inbox(here, 5)).await;
+    for wait in [1, 0] {
+        let (a, b) = tokio::join!(phone.inbox(here, wait), phone.inbox(here, wait));
+        assert!(a.items.is_empty() && b.items.is_empty(), "acknowledged at hub-0: not again");
     }
 }
 

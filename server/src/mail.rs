@@ -29,22 +29,16 @@ pub(crate) const READ_POINT_AGE: Duration = Duration::from_secs(2);
 
 /// What the other members hold of a device's envelopes, as their last ask found it (`Hub::ask_others`): a fetch here
 /// answers with this node's own at once and these beside them, while the next ask goes; kept for `OTHERS_KEEP`, each
-/// handed out once. A device that moved here starts afresh, once (`Hub::others_arrived`): what was kept, and answers
-/// of asks from before, may predate what it did elsewhere.
+/// handed out once. All of it is of one coming of the device to this node (`db::Arrivals`): what was asked before the
+/// device came may predate what it did elsewhere, and is no later fetch's.
 #[derive(Default)]
 pub(crate) struct Others {
+    /// The number of the coming all of this is of.
+    arrival: u64,
     items: std::collections::BTreeMap<u64, (Vec<u8>, u64)>,
     at: Option<Instant>,
-    /// The generation the ask under way is of.
-    asking: Option<u64>,
-    /// A new one at each `others_arrived`: an ask started before keeps nothing.
-    generation: u64,
-    /// The device's coming here as its last fetch found it: when this node noted it fetches here, and whether its
-    /// Yos came here already (`Hub::others_arrived`).
-    arrival: (Option<Instant>, bool),
-    /// When an ask of the others last answered for a device that moved here (`Hub::caught_up`).
-    caught_up: Option<Instant>,
-    /// When the last ask answered with nothing from every member, whole (`Hub::others_clean`).
+    asking: bool,
+    /// When the last ask answered with nothing from every member, whole (`OthersCache::clean`).
     clean: Option<Instant>,
     /// Acknowledged here while an ask was under way, and when: its answer may still have them (read before the
     /// delete). Kept no longer than such an ask can take.
@@ -58,22 +52,21 @@ impl Others {
 }
 
 /// The others' answers of every device, and their envelopes' bytes (at most `OTHERS_BYTES`: beyond, the oldest give
-/// way).
+/// way). A device has an entry while an ask is under way and at most `CLEAN_KEEP` after.
 #[derive(Default)]
 pub(crate) struct OthersCache {
     devices: HashMap<DeviceId, Others>,
     bytes: usize,
-    /// The last generation given (`Others::generation`): never given again, also to a device dropped meanwhile.
-    generations: u64,
 }
+
+/// Envelopes of a device: id, envelope, when it came (ms).
+type Envelopes = Vec<(u64, Vec<u8>, u64)>;
 
 const OTHERS_KEEP: Duration = Duration::from_secs(5);
 const OTHERS_BYTES: usize = 64 << 20;
 /// How long an ask takes at most (`Store::fetch_elsewhere`, 3 s a member), and some.
 const ASK_MOST: Duration = Duration::from_secs(5);
-/// How long a device's catching up after a move is kept (longer than `Db::inbox_since`'s 30 s).
-const MOVED_KEEP: Duration = Duration::from_secs(60);
-/// How long a clean answer of the others (`Hub::others_clean`) lets `split=1` answer whole: a Yo kept only elsewhere
+/// How long a clean answer of the others (`OthersCache::clean`) lets `split=1` answer whole: a Yo kept only elsewhere
 /// since comes with the next fetch, as it would after `split=2` (which waits for no ask).
 const CLEAN_KEEP: Duration = Duration::from_secs(60);
 
@@ -87,10 +80,9 @@ impl OthersCache {
                 o.items.clear();
             }
             o.acked.retain(|_, at| at.elapsed() < ASK_MOST);
-            o.asking.is_some()
+            o.asking
                 || !o.items.is_empty()
                 || !o.acked.is_empty()
-                || o.caught_up.is_some_and(|at| at.elapsed() < MOVED_KEEP)
                 || o.clean.is_some_and(|at| at.elapsed() < CLEAN_KEEP)
         });
         self.bytes -= freed;
@@ -117,6 +109,93 @@ impl OthersCache {
             }
         }
         self.bytes + bytes <= OTHERS_BYTES
+    }
+
+    /// Whether to ask the others for `device` now, come here as `arrival` says: one ask at a time. One from before it
+    /// came is not this one's: another beside it, and what that kept goes.
+    fn ask(&mut self, device: DeviceId, arrival: u64) -> bool {
+        self.expire();
+        let entry = self.devices.entry(device).or_default();
+        if entry.arrival != arrival {
+            self.bytes -= entry.bytes();
+            *entry = Others { arrival, ..Others::default() };
+        }
+        !std::mem::replace(&mut entry.asking, true)
+    }
+
+    /// The ask that began at `started` ended: what the others hold and whether that is all, none if it failed. Kept
+    /// but for what is acknowledged meanwhile or was `here` (this node hands that out itself), if the device did not
+    /// come anew since. Whether there is anything to hand out.
+    fn answered(
+        &mut self,
+        device: DeviceId,
+        arrival: u64,
+        started: Instant,
+        here: &HashSet<u64>,
+        found: Option<(Envelopes, bool)>,
+    ) -> bool {
+        let Some(entry) = self.devices.get_mut(&device).filter(|o| o.arrival == arrival) else { return false };
+        let Some((found, whole)) = found else {
+            (entry.asking, entry.clean) = (false, None);
+            return false;
+        };
+        entry.clean = (whole && found.is_empty()).then_some(started);
+        let items: std::collections::BTreeMap<u64, (Vec<u8>, u64)> = found
+            .into_iter()
+            .filter(|(id, _, _)| !entry.acked.contains_key(id) && !here.contains(id))
+            .map(|(id, e, at)| (id, (e, at)))
+            .collect();
+        let new = items.values().map(|(e, _)| e.len()).sum::<usize>();
+        self.bytes -= entry.bytes();
+        entry.items.clear();
+        // Still `asking`: the entry stays while room is made.
+        let fits = self.room(new, &device);
+        let Some(entry) = self.devices.get_mut(&device) else { return false };
+        entry.asking = false;
+        entry.at = Some(Instant::now());
+        let any = !items.is_empty();
+        if fits {
+            entry.items = items;
+            self.bytes += new;
+        }
+        any
+    }
+
+    /// What the last ask found that `here` lacks (none once older than `OTHERS_KEEP`), handed out once: taken from
+    /// what is kept. One handed out and not acknowledged comes again with a later ask.
+    fn found(&mut self, device: &DeviceId, arrival: u64, here: &HashSet<u64>) -> Envelopes {
+        let Some(found) = self.devices.get_mut(device).filter(|o| o.arrival == arrival) else { return Vec::new() };
+        self.bytes -= found.bytes();
+        let items = std::mem::take(&mut found.items);
+        if found.at.is_none_or(|at| at.elapsed() >= OTHERS_KEEP) {
+            return Vec::new();
+        }
+        items.into_iter().filter(|(id, _)| !here.contains(id)).map(|(id, (e, at))| (id, e, at)).collect()
+    }
+
+    /// Whether the last ask, at most `CLEAN_KEEP` ago, found nothing at any member, every one answering: then this
+    /// node's own envelopes are all of them (as `split=2` would add only that ask's answer).
+    fn clean(&self, device: &DeviceId, arrival: u64) -> bool {
+        self.devices
+            .get(device)
+            .filter(|o| o.arrival == arrival)
+            .and_then(|o| o.clean)
+            .is_some_and(|at| at.elapsed() < CLEAN_KEEP)
+    }
+
+    /// Envelopes acknowledged here: not handed out again from what is kept, nor from the ask under way.
+    fn acked(&mut self, device: &DeviceId, ids: &[u64]) {
+        let Some(found) = self.devices.get_mut(device) else { return };
+        let now = Instant::now();
+        found.acked.retain(|_, at| at.elapsed() < ASK_MOST);
+        for id in ids {
+            if let Some((e, _)) = found.items.remove(id) {
+                self.bytes -= e.len();
+            }
+            if found.asking {
+                found.acked.insert(*id, now);
+            }
+        }
     }
 }
 pub(crate) const READ_POINT_EVERY: Duration = Duration::from_secs(1);
@@ -489,147 +568,36 @@ fn inbox_items(rows: Vec<(u64, Vec<u8>, u64)>) -> Vec<api::InboxItem> {
 /// what the home adds; without it, with both. A long poll answers with this node's part; with none, it asks the home
 /// once, then waits: an envelope for the device comes here and wakes it.
 impl Hub {
-    /// What the others' last ask found of `device` that `here` lacks (none once older than `OTHERS_KEEP`), handed
-    /// out once: taken from what is kept. One handed out and not acknowledged comes again with a later ask.
-    fn others_found(&self, device: &DeviceId, here: &HashSet<u64>) -> Vec<(u64, Vec<u8>, u64)> {
-        let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache = &mut *guard;
-        let Some(found) = cache.devices.get_mut(device) else { return Vec::new() };
-        let items = std::mem::take(&mut found.items);
-        cache.bytes -= items.values().map(|(e, _)| e.len()).sum::<usize>();
-        if found.at.is_none_or(|at| at.elapsed() >= OTHERS_KEEP) {
-            return Vec::new();
-        }
-        items.into_iter().filter(|(id, _)| !here.contains(id)).map(|(id, (e, at))| (id, e, at)).collect()
-    }
-
-    /// Whether the others were asked, and answered, for `device` since `noted` (this node noting it fetches here):
-    /// what came before the move is in hand, and what comes now comes here.
-    fn caught_up(&self, device: &DeviceId, noted: Instant) -> bool {
-        let cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.devices.get(device).and_then(|o| o.caught_up).is_some_and(|at| at > noted)
-    }
-
-    /// Whether the others' last ask for `device`, at most `CLEAN_KEEP` ago, found nothing at any member, every one
-    /// answering: then this node's own envelopes are all of them (as `split=2` would add only that ask's answer).
-    fn others_clean(&self, device: &DeviceId) -> bool {
-        let cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.devices.get(device).and_then(|o| o.clean).is_some_and(|at| at.elapsed() < CLEAN_KEEP)
-    }
-
-    /// The others answered an ask for `device` started at `started`, after it moved here.
-    fn caught_up_at(&self, device: DeviceId, started: Instant) {
-        let mut cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.devices.entry(device).or_default().caught_up = Some(started);
-    }
-
-    /// A device fetches here: `noted` when this node last noted so (`Db::inbox_noted`), `here` whether its Yos came
-    /// here already. The first fetch after it moved here (noted anew, or its Yos went elsewhere since the fetch
-    /// before): what was kept of the others' answers goes, and an ask under way keeps nothing. Not at the ones after
-    /// it, though it counts as just moved for a while: what the others answered since is still to be handed out.
-    fn others_arrived(&self, device: DeviceId, noted: Option<Instant>, here: bool) {
-        let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache = &mut *guard;
-        let found = cache.devices.entry(device).or_default();
-        let (noted_before, here_before) = std::mem::replace(&mut found.arrival, (noted, here));
-        if !here && (noted != noted_before || here_before) {
-            cache.bytes -= found.bytes();
-            found.items.clear();
-            found.at = None;
-            found.clean = None;
-            cache.generations += 1;
-            found.generation = cache.generations;
-        }
+    fn others(&self) -> std::sync::MutexGuard<'_, OthersCache> {
+        self.others.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Asks every other member for `device`'s envelopes, in the background (one ask at a time per device): what they
     /// hold is ready for the next fetch here, and wakes a long poll waiting for it. One that does not answer is left
-    /// out (`Store::fetch_elsewhere`) and asked again with the next fetch. `here`: the envelopes this node holds.
-    fn ask_others(self: &Arc<Self>, device: DeviceId, here: HashSet<u64>) {
+    /// out (`Store::fetch_elsewhere`) and asked again with the next fetch. `here`: the envelopes this node holds. Not
+    /// for a fetch the device came here anew after (`arrival`): that later one asks.
+    fn ask_others(self: &Arc<Self>, device: DeviceId, arrival: u64, here: HashSet<u64>) {
         if self.db.holds_all() {
             return;
         }
-        let generation = {
-            let mut cache = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.expire();
-            let entry = cache.devices.entry(device).or_default();
-            // One from before the device moved here keeps nothing: another beside it.
-            if entry.asking == Some(entry.generation) {
+        {
+            let mut others = self.others();
+            if self.db.arrival(&device) != arrival || !others.ask(device, arrival) {
                 return;
             }
-            entry.asking = Some(entry.generation);
-            entry.generation
-        };
+        }
         let hub = self.clone();
         tokio::spawn(async move {
             let started = Instant::now();
             let found = hub.db.fetch_elsewhere(&device, MAX_INBOX_FETCH, &HashSet::new()).await;
-            let mut guard = hub.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let cache = &mut *guard;
-            let entry = cache.devices.entry(device).or_default();
-            if entry.asking == Some(generation) {
-                entry.asking = None;
-            }
-            if entry.generation != generation {
-                return;
-            }
-            let found = match found {
-                Ok((found, whole)) => {
-                    entry.clean = (whole && found.is_empty()).then_some(started);
-                    found
-                }
-                Err(error) => {
-                    entry.clean = None;
-                    drop(guard);
-                    eprintln!("oy: asking the others for a device's envelopes: {error}");
-                    return;
-                }
-            };
-            let acked = &entry.acked;
-            let items: std::collections::BTreeMap<u64, (Vec<u8>, u64)> = found
-                .into_iter()
-                // Held here too when asked: this node hands it out itself, or it is acknowledged by then.
-                .filter(|(id, _, _)| !acked.contains_key(id) && !here.contains(id))
-                .map(|(id, e, at)| (id, (e, at)))
-                .collect();
-            let woken = !items.is_empty();
-            let new = items.values().map(|(e, _)| e.len()).sum::<usize>();
-            let old = entry.bytes();
-            entry.items.clear();
-            cache.bytes -= old;
-            // Room first (it drops what is past use, maybe this very entry, emptied), then this answer.
-            let fits = cache.room(new, &device);
-            let entry = cache.devices.entry(device).or_default();
-            entry.at = Some(Instant::now());
-            if fits {
-                entry.items = items;
-                cache.bytes += new;
-            }
-            drop(guard);
-            if woken {
-                if let Some(notify) = hub.waiting.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&device)
-                {
+            let found =
+                found.inspect_err(|error| eprintln!("oy: asking the others for a device's envelopes: {error}")).ok();
+            if hub.others().answered(device, arrival, started, &here, found) {
+                if let Some(notify) = hub.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(&device) {
                     notify.notify_waiters();
                 }
             }
         });
-    }
-
-    /// Envelopes `device` acknowledged here: not handed out again from the others' answers, nor from one under way.
-    fn others_acked(&self, device: &DeviceId, ids: &[u64]) {
-        let mut guard = self.others.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cache = &mut *guard;
-        let Some(found) = cache.devices.get_mut(device) else { return };
-        let now = Instant::now();
-        found.acked.retain(|_, at| at.elapsed() < ASK_MOST);
-        for id in ids {
-            if let Some((e, _)) = found.items.remove(id) {
-                cache.bytes -= e.len();
-            }
-            if found.asking.is_some() {
-                found.acked.insert(*id, now);
-            }
-        }
     }
 }
 
@@ -639,18 +607,15 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
     // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
     // one answer, as before release-4), this node's part, and the prekeys left.
-    let (fetching, id, first, mut prekeys_left, (here_already, noted, moved_here), waking) = hub
+    let (fetching, id, first, mut prekeys_left, mut came, waking) = hub
         .blocking(move |hub| -> Res<_> {
             let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
-            // Before this node notes it (`Store::note_inbox`): whether its Yos were going elsewhere until now (its
-            // fetch node another, or this one only just noted and no ask of the others since).
-            let (here, noted) = hub.db.inbox_since(&id)?;
-            let moved_here = !here || noted.is_some_and(|at| !hub.caught_up(&id, at));
             let waking = hub.db.waking(&id, crate::now_ms())?;
-            let items = hub.db.fetch_here(&id, MAX_INBOX_FETCH)?;
-            let moved = (here, hub.db.inbox_noted(&id), moved_here);
-            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, moved, waking))
+            // With whether its Yos were going elsewhere until now (its fetch node another, or this one only just noted
+            // and no ask of the others since).
+            let (items, came) = hub.db.fetch_noted(&id, MAX_INBOX_FETCH)?;
+            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, came, waking))
         })
         .await??;
     // A device that may be dormant (db/dormant.rs) is awake in the mesh before it is answered: no Yo sent after this
@@ -665,13 +630,11 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     // In a mesh no node holds all of a device's envelopes (`Store::store_envelope`): this node's own at once, with
     // what the others held at their last ask (`Hub::ask_others`), and the next ask goes in the background.
     let mesh = !hub.db.holds_all();
-    if mesh {
-        hub.others_arrived(id, noted, here_already);
-    }
-    let here = async || hub.blocking(move |hub| hub.db.fetch_here(&id, MAX_INBOX_FETCH)).await?.map_err(Refusal::from);
-    let with_found = |mut items: Vec<(u64, Vec<u8>, u64)>| {
+    let moved_here = came.moved;
+    let here = async || hub.blocking(move |hub| hub.db.fetch_noted(&id, MAX_INBOX_FETCH)).await?.map_err(Refusal::from);
+    let with_found = |mut items: Vec<(u64, Vec<u8>, u64)>, arrival: u64| {
         let known: HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
-        items.extend(hub.others_found(&id, &known));
+        items.extend(hub.others().found(&id, arrival, &known));
         items.sort_by_key(|(id, _, _)| *id);
         items.truncate(MAX_INBOX_FETCH);
         items
@@ -696,13 +659,13 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     if wait_s == 0 {
         match split {
             Some(1) if mesh => {
-                items = with_found(items);
+                items = with_found(items, came.arrival);
                 // Clean: the others' last ask found nothing anywhere, so this answer is whole (`200`): the client
                 // sends no `split=2`. Read before the next ask starts, which may change it.
-                let clean = !moved_here && items.len() < MAX_INBOX_FETCH && hub.others_clean(&id);
+                let clean = !moved_here && items.len() < MAX_INBOX_FETCH && hub.others().clean(&id, came.arrival);
                 // Just moved here: `split=2` asks the others and waits; a second ask now would only queue before it.
                 if !moved_here {
-                    hub.ask_others(id, own);
+                    hub.ask_others(id, came.arrival, own);
                 }
                 if !clean {
                     hub.hand(id, items.iter().map(|(id, _, _)| *id).collect());
@@ -719,22 +682,21 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                     let mut known = handed;
                     known.extend(items.iter().map(|(id, _, _)| *id));
                     // Kept from a long poll's ask since it moved: handed out with this one's.
-                    items.extend(hub.others_found(&id, &known));
+                    items.extend(hub.others().found(&id, came.arrival, &known));
                     known.extend(items.iter().map(|(id, _, _)| *id));
-                    let started = Instant::now();
                     let whole;
                     (items, whole) = with_elsewhere(items, known).await?;
                     // Caught up only with all of it: every member answered, and not a full page (more to come).
                     if whole {
-                        hub.caught_up_at(id, started);
+                        hub.db.caught_up(&id, came.arrival);
                     }
                 } else {
                     let mut known = handed;
                     known.extend(items.iter().map(|(id, _, _)| *id));
-                    items.extend(hub.others_found(&id, &known));
+                    items.extend(hub.others().found(&id, came.arrival, &known));
                     items.sort_by_key(|(id, _, _)| *id);
                     items.truncate(MAX_INBOX_FETCH);
-                    hub.ask_others(id, own);
+                    hub.ask_others(id, came.arrival, own);
                 }
             }
         }
@@ -746,11 +708,11 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         // Mail that came between the first fetch and `enable` is found here; the others are asked now, and a long
         // poll with nothing waits for whichever comes first: a Yo here, or what the others hold.
         if items.is_empty() {
-            items = here().await?;
+            (items, came) = here().await?;
             own = held_here(&items);
         }
-        items = with_found(items);
-        hub.ask_others(id, own);
+        items = with_found(items, came.arrival);
+        hub.ask_others(id, came.arrival, own);
         if items.is_empty() {
             // A stopping hub answers at once: the client asks again and reaches the next process. So does one that
             // leaves the mesh or whose node stopped (`Hub::halt`): "later", its copy no longer follows the others.
@@ -769,12 +731,12 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             if gone() {
                 return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
             }
-            let (got, left) = hub
+            let ((got, came), left) = hub
                 .blocking(move |hub| {
-                    Ok::<_, rusqlite::Error>((hub.db.fetch_here(&id, MAX_INBOX_FETCH)?, hub.db.prekeys_left(&id)?))
+                    Ok::<_, rusqlite::Error>((hub.db.fetch_noted(&id, MAX_INBOX_FETCH)?, hub.db.prekeys_left(&id)?))
                 })
                 .await??;
-            (items, prekeys_left) = (with_found(got), left);
+            (items, prekeys_left) = (with_found(got, came.arrival), left);
         }
     }
     let mut response = held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching);
@@ -793,7 +755,7 @@ pub(crate) async fn post_ack(State(hub): Hubs, Auth(device, body): Auth) -> Res<
         return Err(refuse(StatusCode::BAD_REQUEST));
     }
     let (acked, bot) = hub.db.ack(&device.device_id, &request.ids).await?;
-    hub.others_acked(&device.device_id, &request.ids);
+    hub.others().acked(&device.device_id, &request.ids);
     hub.count_acked(&acked, hub.clock_ms(), bot);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -958,5 +920,143 @@ pub(crate) async fn post_envelope(
         // This recipient has no room now: `507` holds back its deliveries only (a `429` stops the sender's round).
         Delivered::Full => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
         Delivered::Unknown => Err(refuse(StatusCode::NOT_FOUND)),
+    }
+}
+
+#[cfg(test)]
+mod others_tests {
+    use super::*;
+
+    const PHONE: DeviceId = [7; 16];
+    const HERE: &str = "hub-1";
+
+    /// What hub-1 keeps of one phone, its fetches and asks step by step as `get_inbox` and `ask_others` do them.
+    #[derive(Default)]
+    struct Node {
+        arrivals: db::Arrivals,
+        others: OthersCache,
+        asks: usize,
+    }
+
+    struct Ask(u64, Instant, HashSet<u64>);
+
+    impl Node {
+        /// The blocking step of a fetch, the phone's fetch node being `node`.
+        fn fetch(&mut self, node: &str) -> u64 {
+            self.arrivals.fetched(PHONE, node, HERE, Instant::now()).0.arrival
+        }
+
+        /// The rest of it, with `own` held here: what it hands out, and the ask it starts.
+        fn answer(&mut self, arrival: u64, own: &[u64]) -> (Vec<u64>, Option<Ask>) {
+            let own: HashSet<u64> = own.iter().copied().collect();
+            let mut ids: Vec<u64> = own.iter().copied().collect();
+            ids.extend(self.others.found(&PHONE, arrival, &own).iter().map(|(id, _, _)| *id));
+            ids.sort_unstable();
+            let asks = self.arrivals.number(&PHONE) == arrival && self.others.ask(PHONE, arrival);
+            self.asks += usize::from(asks);
+            (ids, asks.then(|| Ask(arrival, Instant::now(), own)))
+        }
+
+        fn poll(&mut self, node: &str, own: &[u64]) -> (Vec<u64>, Option<Ask>) {
+            let arrival = self.fetch(node);
+            self.answer(arrival, own)
+        }
+
+        /// The others' answer to an ask; whether it wakes a long poll.
+        fn others(&mut self, ask: Ask, ids: &[u64], whole: bool) -> bool {
+            let found = ids.iter().map(|id| (*id, vec![0; 10], 0)).collect();
+            self.others.answered(PHONE, ask.0, ask.1, &ask.2, Some((found, whole)))
+        }
+    }
+
+    /// The mesh does not have the note that the phone fetches here (no leader, or not written again within 5
+    /// minutes): it comes once, not at each fetch, and gets what the others answered; one ask a fetch, as before.
+    #[test]
+    fn a_phone_whose_note_does_not_arrive_came_once() {
+        let mut node = Node::default();
+        let (_, ask) = node.poll("hub-2", &[1]);
+        // The next fetch while the ask is under way: no second one.
+        let (got, none) = node.poll("hub-2", &[1]);
+        assert!(got == [1] && none.is_none());
+        let mut ask = ask.unwrap();
+        for whole in [false, true, false, true] {
+            assert!(node.others(ask, &[1, 2], whole));
+            let (got, next) = node.poll("hub-2", &[1]);
+            assert_eq!(got, [1, 2], "kept for the next fetch");
+            ask = next.expect("asked again");
+        }
+        assert_eq!(node.asks, 5);
+        // The note is there: still the same coming.
+        node.others(ask, &[1, 2], true);
+        assert_eq!(node.poll(HERE, &[1]).0, [1, 2]);
+    }
+
+    /// An ask from before the phone went away ends after one from since it is back: it puts back nothing the phone
+    /// acknowledged elsewhere, takes nothing away, and the ask under way stays the only one.
+    #[test]
+    fn an_ask_from_before_a_move_changes_nothing_after_it() {
+        for (before, back) in [(HERE, "hub-0"), ("hub-2", "hub-0")] {
+            let mut node = Node::default();
+            let (_, old) = node.poll(before, &[]);
+            let (got, new) = node.poll(back, &[]);
+            assert!(got.is_empty());
+            assert!(node.others(new.expect("beside the old one"), &[3], false));
+            assert_eq!(node.poll(back, &[]).0, [3]);
+            // A third under way; the first ends now, with what was acknowledged at hub-0.
+            assert!(!node.others(old.unwrap(), &[1], true), "wakes nobody");
+            let (got, none) = node.poll(back, &[]);
+            assert!(got.is_empty() && none.is_none(), "{got:?}: nothing put back, no ask beside the one under way");
+            assert_eq!(node.asks, 3);
+        }
+    }
+
+    /// The same ending right after the newer one, before any fetch: what that one found stays.
+    #[test]
+    fn an_ask_from_before_a_move_ending_last_puts_nothing_back() {
+        let mut node = Node::default();
+        let (_, old) = node.poll(HERE, &[]);
+        let (_, new) = node.poll("hub-0", &[]);
+        assert!(node.others(new.unwrap(), &[3], false));
+        assert!(!node.others(old.unwrap(), &[1], true), "what was acknowledged at hub-0 wakes nobody");
+        assert_eq!(node.poll("hub-0", &[]).0, [3]);
+    }
+
+    /// The first fetch after a move is cut off once it noted the phone here, or another overtakes it: what was kept
+    /// from before the move is handed out by neither.
+    #[test]
+    fn a_fetch_cut_off_or_overtaken_still_counts_as_the_coming() {
+        for cut_off in [true, false] {
+            let mut node = Node::default();
+            let (_, ask) = node.poll(HERE, &[]);
+            assert!(node.others(ask.unwrap(), &[1], true));
+            // Away: 1 acknowledged at hub-0. Back: the note is written, and there at the second fetch.
+            let first = node.fetch("hub-0");
+            let second = node.fetch(HERE);
+            let (got, ask) = node.answer(second, &[]);
+            assert!(got.is_empty(), "acknowledged elsewhere: {got:?}");
+            assert!(node.others(ask.unwrap(), &[2], true));
+            if !cut_off {
+                assert_eq!(node.answer(first, &[]).0, [2], "the same coming");
+            }
+        }
+    }
+
+    /// Nothing is kept of a phone once its time is over, and the count of bytes ends at none.
+    #[test]
+    fn what_is_kept_is_counted_and_goes() {
+        let mut node = Node::default();
+        let (_, ask) = node.poll("hub-0", &[]);
+        node.others(ask.unwrap(), &[1, 2], true);
+        assert_eq!(node.others.bytes, 20);
+        node.others.acked(&PHONE, &[1]);
+        assert_eq!(node.others.bytes, 10);
+        // Moved again: the rest goes with the next ask, whose failure leaves nothing.
+        let (got, ask) = node.poll("hub-2", &[]);
+        assert!(got.is_empty());
+        assert_eq!(node.others.bytes, 0);
+        let Ask(arrival, started, own) = ask.unwrap();
+        assert!(!node.others.answered(PHONE, arrival, started, &own, None));
+        node.others.expire();
+        assert!(node.others.devices.is_empty());
     }
 }
