@@ -1,6 +1,6 @@
 # The hub as a container: built with the pinned Rust release, run on a slim Debian with nothing but the binary.
 # Build from the repository root:  docker build -f server/Dockerfile -t oy .
-FROM rust:1.100.0-slim-trixie AS build
+FROM rust:1.100.1-slim-trixie AS build
 WORKDIR /yo
 COPY . .
 RUN cargo build --release --locked -p oy-hub --bin oy
