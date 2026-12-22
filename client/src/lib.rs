@@ -2429,10 +2429,8 @@ impl<C: AppContent> Client<C> {
         if !self.state.contacts.get(user).is_some_and(|c| new(&c)) {
             return;
         }
-        if let Some(contact) = self.state.contacts.get_mut(user) {
-            contact.key_due |= !contact.accepted;
-            (contact.accepted, contact.written_to) = (true, true);
-        }
+        let accepted = self.state.contacts.get(user).is_some_and(|c| c.accepted);
+        self.said_yes(user).key_due |= !accepted;
     }
 
     // ---- what the app calls ----
@@ -3006,7 +3004,10 @@ impl<C: AppContent> Client<C> {
 
     /// `deliver` false: the keys queued go with the caller's outbox, and the hub is told in a later round, after them.
     fn profile_keys_with(&mut self, deliver: bool) -> Result<()> {
-        self.note_written_before();
+        if !self.state.written_noted {
+            self.note_written_before();
+            self.persist()?;
+        }
         if self.state.profile_key.is_none() {
             // A new phone goes on with the key in the storage (spec 4.3): fetched first. Not now: later, also while this
             // device is not let into the vault yet and cannot open it.
@@ -3184,22 +3185,28 @@ impl<C: AppContent> Client<C> {
         if self.state.written_noted {
             return;
         }
-        let mut open = Vec::new();
+        let (mut written, mut read) = (Vec::new(), true);
+        let store = self.store.as_ref().map(|(store, _)| store);
         self.state.contacts.each(|user, c| {
-            if c.accepted && !c.written_to && c.profile_key.is_none() {
-                open.push(user.to_owned());
+            if !c.accepted || c.written_to || c.profile_key.is_some() {
+                return true;
+            }
+            // Read only, one contact's at a time: `take_trail` would hold them all until the save, and write them again.
+            let sent = match (c.trail_out, store.map(|store| store.trail(user))) {
+                (false, _) => c.sent.clone(),
+                (true, Some(Ok(Some(trail)))) => trail.sent,
+                _ => {
+                    read = false;
+                    return true;
+                }
+            };
+            let shown = |m: Message<C>| m.group.is_none() && shown(&m.content);
+            if sent.iter().any(|sent| Message::<C>::decode(sent).is_ok_and(shown)) {
+                written.push(user.to_owned());
             }
             true
         });
-        // Not read (the database failed): looked at again.
-        let mut read = !self.state.contacts.unreadable();
-        for user in open {
-            read &= self.take_trail(&user).is_ok();
-            let shown = |m: Message<C>| m.group.is_none() && shown(&m.content);
-            let wrote = |c: &Contact| c.sent.iter().any(|sent| Message::<C>::decode(sent).is_ok_and(shown));
-            if !self.state.contacts.get(&user).is_some_and(|c| wrote(&c)) {
-                continue;
-            }
+        for user in written {
             if let Some(contact) = self.state.contacts.get_mut(&user) {
                 contact.written_to = true;
                 if contact.key_unheard.is_empty() {
@@ -3207,7 +3214,8 @@ impl<C: AppContent> Client<C> {
                 }
             }
         }
-        self.state.written_noted = read;
+        // Not read (the database failed): looked at again.
+        self.state.written_noted = read && !self.state.contacts.unreadable();
     }
 
     /// A walk done and its keys delivered (none waits in the outbox for anyone else): the storage notes the generation
@@ -3977,6 +3985,66 @@ mod handle_tests {
             let heard = client.state.contacts.get(&user).unwrap().key_unheard.is_empty();
             assert_eq!(heard, proof, "at {at}, receipt {receipt}, group {group}");
         }
+    }
+
+    /// Whom this device wrote to, looked up once after an update: saved though nothing else is to save, no message taken
+    /// in for it. A database that failed meanwhile: looked at again.
+    #[test]
+    fn whom_a_build_of_before_wrote_to_is_looked_up_once() {
+        let dir = std::env::temp_dir().join(format!("oy-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.db");
+        let open = || Arc::new(statedb::StateDb::open_fresh(&path, [7; 32], Arc::new(|_| {})).unwrap());
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "WRITTEN", None, None, None, Push::none(), None).unwrap();
+        let yo = Message { sent_at_ms: 1, group: None, content: C::default() }.encode().unwrap();
+        for i in 1..=2 {
+            let sent = std::iter::once(yo.clone()).collect();
+            let devices = vec![state::Slot { key: [i; 32], slot: 1 }];
+            client
+                .state
+                .contacts
+                .insert(hex(&[i; 16]), Contact { accepted: true, sent, devices, ..Contact::default() });
+        }
+        (client.state.written_noted, client.state.profile_key) = (false, Some([1; 32]));
+        (client.state.access_key_told, client.state.storage_fetched) = (true, true);
+        client.persist_to(Arc::new(statedb::DbStore::new(open(), None, None)), [7; 32]).unwrap();
+        let again = || Client::<C>::open_backed(Arc::new(Offline), open(), [7; 32]).unwrap();
+
+        /// Its database fails as soon as one contact's messages were read.
+        struct Fails(Arc<dyn Store<C>>, std::path::PathBuf);
+        impl Store<C> for Fails {
+            fn save_state(&self, _: &State<C>, _: signal::Entries) -> std::result::Result<(), String> {
+                Err("gone".into())
+            }
+            fn trail(&self, user: &str) -> std::result::Result<Option<state::Trail>, String> {
+                let trail = self.0.trail(user);
+                let db = rusqlite::Connection::open(&self.1).unwrap();
+                let _ = db.execute_batch("ALTER TABLE rows RENAME TO away");
+                trail
+            }
+        }
+        let mut client = again();
+        let (store, key) = client.store.clone().unwrap();
+        client.store = Some((Arc::new(Fails(store, path.clone())), key));
+        client.note_written_before();
+        assert!(!client.state.written_noted, "not all were read");
+        drop(client);
+        rusqlite::Connection::open(&path).unwrap().execute_batch("ALTER TABLE away RENAME TO rows").unwrap();
+
+        let mut client = again();
+        client.note_written_before();
+        assert!(client.beside.trails.is_empty(), "no message is held or written again");
+        let mut client = again();
+        client.profile_keys_with(true).unwrap();
+        let client = again();
+        assert!(client.state.written_noted, "saved");
+        for i in 1..=2 {
+            let contact = client.state.contacts.get(&hex(&[i; 16])).unwrap();
+            assert!(contact.written_to && contact.key_unheard == [[i; 32]]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The vault's key, made by another device, is taken as the storage's is: a block here the hub was not told of makes a

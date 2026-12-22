@@ -1113,6 +1113,103 @@ fn adding_who_is_a_contact_already_gives_them_the_key() {
     assert_eq!(line2.to(&ping_id), [true]);
 }
 
+/// Every way the person says yes to someone from here gives them the key, once, though they are a stranger, no contact
+/// yet, or one from another device's storage only: what they answer goes sealed.
+#[test]
+fn every_yes_from_here_gives_the_key() {
+    for case in ["SEND", "ECHO", "ACCEPT", "ADD", "ADDRESTART", "ADDLATER", "SENDBEGIN", "NEWDEVICE", "UNBLOCK"] {
+        let w = world();
+        let line = Watch::new(&w, 0);
+        let (mut a, mut c) = if ["SENDBEGIN", "NEWDEVICE", "UNBLOCK"].contains(&case) {
+            // Another device of the account wrote to them.
+            let (first, mut a, mut c, _, _) = written_by_the_first(&w, case, false);
+            rounds(2, &mut [&mut a]);
+            if case == "NEWDEVICE" {
+                // One no device knows, added by a new one that has not read the storage yet.
+                a = register(line.clone(), case, Some(first.account_secret()), &w.zk);
+                c = register(Watch::new(&w, 0), "NEWDEVICED", None, &w.zk);
+            }
+            (a, c)
+        } else {
+            let mut a = register(line.clone(), case, None, &w.zk);
+            rounds(1, &mut [&mut a]);
+            (a, register(Watch::new(&w, 0), &format!("{case}C"), None, &w.zk))
+        };
+        let again = |a: Client| {
+            let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
+            a.set_zk_params(&w.zk).unwrap();
+            a
+        };
+        a = again(a);
+        let c_id = c.user_id().to_owned();
+        assert!(!a.saved().state.contacts.get(&c_id).is_some_and(|c| c.written_to), "{case}: not from here");
+        line.to("");
+        match case {
+            "SEND" => drop(a.send(&c_id, text("yo")).unwrap()),
+            "ECHO" => drop(a.echo_ping(&c_id).unwrap()),
+            "SENDBEGIN" => {
+                a.open_chat(&c_id).unwrap();
+                let going = a.send_begin(&c_id, text("yo")).unwrap();
+                let answers = going.send();
+                a.send_end(&going, answers);
+            }
+            "ACCEPT" => drop(a.accept(&c_id).unwrap()),
+            "UNBLOCK" => {
+                a.set_blocked(&c_id, true).unwrap();
+                a.set_blocked(&c_id, false).unwrap();
+            }
+            "ADDLATER" => {
+                a.open_chat(&c_id).unwrap();
+                a.set_friend(&c_id, None, None).unwrap();
+            }
+            _ => {
+                a.set_friend(&c_id, None, None).unwrap();
+                if case == "ADDRESTART" {
+                    a = again(a);
+                }
+                a.open_chat(&c_id).unwrap();
+            }
+        }
+        rounds(2, &mut [&mut a]);
+        let wrote = ["SEND", "SENDBEGIN", "ECHO"].contains(&case) as usize;
+        assert_eq!(line.to(&c_id), vec![true; 1 + wrote], "{case}: the key, once, and what was written");
+        c.sync(0).unwrap();
+        assert_eq!(key_of(&c, a.user_id()), a.saved().state.profile_key, "{case}");
+    }
+}
+
+/// Taken off the list by another device while the key still waited here, and added again here: it goes.
+#[test]
+fn adding_who_another_device_removed_gives_them_the_key() {
+    let w = world();
+    let (line, line2) = (Watch::new(&w, 0), Watch::new(&w, 0));
+    let mut a = register(line.clone(), "READDED", None, &w.zk);
+    let mut a2 = register(line2, "READDED", Some(a.account_secret()), &w.zk);
+    rounds(2, &mut [&mut a, &mut a2]);
+    let mut c = register(Watch::new(&w, 0), "READDEDC", None, &w.zk);
+    let c_id = c.user_id().to_owned();
+    let to_c = api::deliver_path(&std::array::from_fn(|i| u8::from_str_radix(&c_id[2 * i..2 * i + 2], 16).unwrap()));
+    *line.instead.lock().unwrap() = Some(Box::new(move |asked| {
+        (asked == to_c).then(|| Ok(Response { status: 429, body: b"recipient 60".to_vec() }))
+    }));
+    a.send(&c_id, text("yo")).unwrap();
+    a.write_storage().unwrap();
+    rounds(1, &mut [&mut a2]);
+    a2.remove_friend(&c_id).unwrap();
+    // Written, then told: the word of it goes with the next.
+    rounds(2, &mut [&mut a2]);
+    rounds(2, &mut [&mut a]);
+    assert!(!a.friends().iter().any(|f| f.user == c_id), "off the list here too");
+    line.hub_itself();
+    line.to("");
+    a.pass_time_for_tests(2 * HOUR as u64);
+    a.set_friend(&c_id, None, None).unwrap();
+    rounds(2, &mut [&mut a]);
+    assert_eq!(line.to(&c_id), [true]);
+    assert_eq!(texts(&mut c), Vec::<String>::new());
+    assert_eq!(key_of(&c, a.user_id()), a.saved().state.profile_key);
+}
+
 /// The key the first device showed a stranger was no longer the account's: the new one comes from it, as it wrote to
 /// them, so their answer is not refused.
 #[test]

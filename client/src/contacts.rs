@@ -4,14 +4,22 @@ use super::*;
 type Side = (Vec<u8>, Key);
 
 impl<C: AppContent> Client<C> {
+    /// The person says yes to them here, whichever way (writes, adds, accepts, unblocks): a contact from now on, made if
+    /// there is none yet. The one place that notes it (`Contact::written_to`).
+    pub(crate) fn said_yes(&mut self, user: &str) -> &mut crate::state::Contact {
+        let contact = self.state.contacts.entry(user.to_owned()).or_default();
+        (contact.accepted, contact.written_to) = (true, true);
+        contact
+    }
+
     /// Says yes to a request (spec 3.3): a contact from now on, sent the profile key and a receipt.
     pub fn accept(&mut self, who: &str) -> Result<Vec<Event<C>>> {
         let result = (|| {
             let user = self.user_named(&Handle::parse(who)?)?.0;
-            let contact = self.state.contacts.entry(user.clone()).or_default();
-            (contact.accepted, contact.written_to) = (true, true);
+            let stateless = self.state.stateless;
+            let contact = self.said_yes(&user);
             contact.key_due = true;
-            if !self.state.stateless {
+            if !stateless {
                 contact.receipt_due = contact.chat;
             }
             self.keep_friend(&user);
@@ -355,7 +363,11 @@ impl<C: AppContent> Client<C> {
         self.page_of_opened(&user)?;
         // Saved, or not made at all: a block only in memory would be lost on restart with what came meanwhile.
         self.atomic(|c| {
+            let friend = c.state.contacts.get(&user).is_some_and(|c| c.blocked && c.accepted);
             c.apply_block(&user, blocked);
+            if friend && !blocked {
+                c.said_yes(&user);
+            }
             if blocked {
                 c.state.block_access_due = true;
                 if c.state.profile_key.is_some() {
