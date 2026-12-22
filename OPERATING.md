@@ -236,8 +236,9 @@ These keep the mesh inside what Murmur guarantees; each avoids a known gap (Murm
 - **Clocks on NTP** on every node (Ubuntu's systemd-timesyncd is on by default; keep it on). A large correction
   (minutes or more) is an incident: note the time, check every node's clock, and check that deletes and removals still
   behave.
-- **A Murmur change stops every node:** all at once, and only when no node joined in the last 5 minutes. Then update
-  all of them and start them again. A binary with the same Murmur goes one node at a time (`oy-deploy update NODE`).
+- **Another Murmur wire version stops every node:** all at once, and only when no node joined in the last 5 minutes.
+  Then update all of them and start them again. A binary whose Murmur speaks the same wire version goes one node at a
+  time (`oy-deploy update NODE`), the leader last; no node joins meanwhile.
 - **Limits:** an election takes about 6 s (synced writes and reads wait for it), up to about 100 nodes, clock skew well
   under 25 hours, and a lost or restored disk never returns.
 
@@ -254,7 +255,7 @@ hands its rows over; when the operator knows every such node is stopped after it
 its unit and socket disabled, its Murmur port unreachable), `--removed-stopped` (on `update` and `murmur`) lets those
 removals alone pass, and names them; any other reason still stops the plan. A binary other than the config's `binary_sha256` is refused before
 anything runs. Then: the binary uploaded beside the old one and its SHA-256 checked on the node; in a mesh of more
-than one node, a binary built with another Murmur refused (that update stops every node at once, above); the new
+than one node, a binary of another Murmur wire version refused (that update stops every node at once, above); the new
 binary reads the node's configuration as its start will (`oy check-config`, below) and the update is refused, the
 new binary removed and nothing restarted, if it would not start; the old binary kept as `BIN.prev`; the new one
 swapped in; an ingress node out of rotation (below); restart; wait until healthy and caught up; back into rotation.
