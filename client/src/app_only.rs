@@ -75,8 +75,8 @@ impl<C: AppContent> AppHost<C> for Host<'_, C> {
     }
 
     fn request(&mut self, user: &str, content: C) {
-        if !self.0.blocked(user) && self.0.app_requests.len() < MOST_REQUESTS {
-            self.0.app_requests.push((user.to_owned(), content));
+        if !self.0.blocked(user) && self.0.beside.app_requests.len() < MOST_REQUESTS {
+            self.0.beside.app_requests.push((user.to_owned(), content));
         }
     }
 }
@@ -96,7 +96,7 @@ impl<C: AppContent> Client<C> {
 
     /// What app content came for the app to take (`AppHost::request`), in order; never messages.
     pub fn take_app_requests(&mut self) -> Vec<(String, C)> {
-        std::mem::take(&mut self.app_requests)
+        std::mem::take(&mut self.beside.app_requests)
     }
 
     /// An automated account (a bot), as the hub says now: its user id and name. Not one: `Protocol("not a service")`.

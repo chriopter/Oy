@@ -41,7 +41,7 @@ impl<C: AppContent> Client<C> {
                 let item = &mut self.state.outbox[i];
                 item.payloads = payloads;
                 item.made_for = made_for;
-                self.envelopes_unsaved.set(true);
+                self.beside.envelopes_unsaved.set(true);
             }
         }
     }
@@ -318,12 +318,12 @@ impl<C: AppContent> Client<C> {
                         item.payloads = payloads;
                         item.made_for = made_for;
                         encrypted = true;
-                        self.envelopes_unsaved.set(true);
+                        self.beside.envelopes_unsaved.set(true);
                     }
                     Err(Error::Protocol("no devices")) => {
                         self.state.outbox.remove(i);
                         self.drop_one("encrypt: protocol: no devices".into());
-                        self.envelopes_unsaved.set(true);
+                        self.beside.envelopes_unsaved.set(true);
                         continue;
                     }
                     Err(error) => {
@@ -336,7 +336,7 @@ impl<C: AppContent> Client<C> {
         }
         // Saved before anything leaves: a crash after the hub took an envelope must not bring back the ratchet that
         // made it. A repeat after a crash is harmless: the receiver skips it.
-        if encrypted || self.envelopes_unsaved.get() {
+        if encrypted || self.beside.envelopes_unsaved.get() {
             self.persist()?;
         }
         let mut items = Vec::new();
@@ -352,7 +352,7 @@ impl<C: AppContent> Client<C> {
             if item.payloads.is_empty() {
                 continue;
             }
-            if waiting.contains(&item.user) || self.refused_until_read.contains(&item.user) {
+            if waiting.contains(&item.user) || self.beside.refused_until_read.contains(&item.user) {
                 continue;
             }
             // A request held back by the hub's limit (`429`) waits, all but the key ahead of it: keys first (3.3).

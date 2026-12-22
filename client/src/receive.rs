@@ -107,7 +107,7 @@ impl<C: AppContent> Client<C> {
             return Err(refused(&response));
         }
         let inbox: api::Inbox = decode(&response.body)?;
-        self.refused_until_read.clear();
+        self.beside.refused_until_read.clear();
         if requested_at > self.prekeys_known_ms {
             self.state.prekeys.left = inbox.prekeys_left;
             self.prekeys_known_ms = requested_at;
@@ -677,7 +677,7 @@ impl<C: AppContent> Client<C> {
             self.store_key(user, Some(key));
         }
         self.state.request_wait.remove(user);
-        self.refused_until_read.remove(user);
+        self.beside.refused_until_read.remove(user);
     }
 
     /// A message from `user` came identified (spec 3.3): an accepted contact or joined group member gets the current
@@ -714,8 +714,8 @@ impl<C: AppContent> Client<C> {
         if let Some(Control::Probe(token) | Control::ProbeReply(token)) = control {
             if self.first_time(user, device, plaintext) && message.group.is_none() {
                 if matches!(control, Some(Control::Probe(_))) {
-                    if self.probe_requests.len() < 256 {
-                        self.probe_requests.push((user.to_owned(), token));
+                    if self.beside.probe_requests.len() < 256 {
+                        self.beside.probe_requests.push((user.to_owned(), token));
                     }
                 } else if let Some(contact) = self.state.contacts.get_mut(user) {
                     if contact.probe_pending == Some(token) {

@@ -632,6 +632,8 @@ pub struct Client<C: AppContent> {
     store: Option<(Arc<dyn Store<C>>, [u8; 32])>,
     records: Records,
     state: State<C>,
+    /// What is known of `state` in memory only, taken back with it.
+    beside: Beside<C>,
     clock: Clock,
     last_request_ms: u64,
     /// The signing time of the answer that set `prekeys.left` last: an older answer does not overwrite it.
@@ -640,8 +642,6 @@ pub struct Client<C: AppContent> {
     drop_reasons: Vec<String>,
     /// Users whose envelopes are on their way to the hub (`deliveries`): nothing else to them goes meanwhile.
     delivering: BTreeSet<String>,
-    /// Users refused as a request though their key was shown (3.3): held until the inbox, where a new key may wait.
-    refused_until_read: BTreeSet<String>,
     /// The hub's last answer to a delivery to each user (0: none came, no network): why theirs wait (`outbox_view`).
     last_answer: BTreeMap<String, u16>,
     /// What the hub refused for good (`400`, `413`) and was dropped, by user, until the send it was for answers it
@@ -655,13 +655,9 @@ pub struct Client<C: AppContent> {
     /// Until when (`monotonic`) a `429` holds every delivery (the address's limit), and what goes signed (the
     /// device's), and the session lookups the outbox makes (spec 4.1). Not saved: a restart tries once more.
     held_until: Held,
-    /// Groups the hub gave no endorsements for though asked: what goes to their members goes without (`endorsements_due`).
-    endorse_none: BTreeSet<String>,
     /// Messages (`Outgoing::seq`) whose group send token the hub refused, `true`: a fresh one too. Apart from
     /// `Outgoing::refused`, a profile key's. Not saved: a restart tries once more.
     endorse_refused: BTreeMap<u64, bool>,
-    /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
-    envelopes_unsaved: std::cell::Cell<bool>,
     /// Keys of photos and videos received are forgotten before anything is kept (a bot that never opens them).
     media_keys_forgotten: bool,
     /// Envelopes may use `envelope::SMALL` (`set_small_envelopes`).
@@ -696,20 +692,14 @@ pub struct Client<C: AppContent> {
     replaced: std::cell::Cell<bool>,
     /// The hub said why with its 410: removed as dormant beside a device in use (`inactive`, Oy spec 2.1).
     removed_inactive: std::cell::Cell<bool>,
-    probe_requests: Vec<(String, [u8; 32])>,
     /// Wakes a waiting `Probe::receive` when another inbox fetch processes its reply.
     probe_wake: Option<(String, [u8; 32], std::sync::mpsc::Sender<Option<Answer>>)>,
-    /// App content for the app to take (`take_app_requests`).
-    app_requests: Vec<(String, C)>,
     /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
     vault_scope: Option<vault::VaultScope>,
     /// The most members a group may grow to (`set_group_size`). In memory.
     group_size: usize,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
     vault_remake: bool,
-    /// The last storage read took the hub's storage in (it opened), or the hub has none (`404`): what a vault made
-    /// again needs before its new key (`remake_vault`). In memory.
-    storage_read: bool,
     /// What the storage keeps in memory beside the state (`storage::Cache`).
     storage_cache: storage::Cache,
     /// Sender-certificate trust roots (spec 4.1): none, nothing sealed opens or is sent.
@@ -735,11 +725,36 @@ pub struct Client<C: AppContent> {
     key_pause: (u64, u64),
     /// Deliveries the hub took on a group send endorsement alone (`endorsed_deliveries`).
     endorsed_sent: u64,
-    /// Contacts whose resend trail was taken in from the store since the last save (`take_trail`).
-    trails: Vec<String>,
     /// Transactions open (`atomic`), and a save asked for inside one, made once the outermost stands (records read on
     /// demand: a rollback never goes back over a save, which would have to take back what stayed in the database).
     atomic_depth: usize,
+}
+
+/// What the client holds in memory only that says something of `state`: what is waited for, taken in, handed over or
+/// saved of it. `atomic` puts it back with the state, else it would tell of what never was. Everything of that kind
+/// belongs here. The other fields of `Client` stay as they are through a rollback, on purpose: what the hub said or
+/// was asked, true whatever became of an envelope (the limits, waits and lookups, the clocks, the certificate and
+/// credential, that this device is replaced), else it would be asked again at once; counts and notes for diagnostics;
+/// a probe's waiter, woken once; which inbox id a message came in (the same when it comes again); and what the inbox
+/// reads and hands over around its transactions, never inside one.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Beside<C: AppContent> {
+    /// Users refused as a request though their key was shown (3.3): held until the inbox, where a new key may wait.
+    refused_until_read: BTreeSet<String>,
+    /// Groups the hub gave no endorsements for though asked: what goes to their members goes without (`endorsements_due`).
+    endorse_none: BTreeSet<String>,
+    /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
+    envelopes_unsaved: std::cell::Cell<bool>,
+    /// Probes to echo, for the app to take (`take_probe_requests`).
+    probe_requests: Vec<(String, [u8; 32])>,
+    /// App content for the app to take (`take_app_requests`).
+    app_requests: Vec<(String, C)>,
+    /// The last storage read took the hub's storage in (it opened), or the hub has none (`404`): what a vault made
+    /// again needs before its new key (`remake_vault`). In memory.
+    storage_read: bool,
+    /// Contacts whose resend trail was taken in from the store since the last save (`take_trail`).
+    trails: Vec<String>,
+    /// A save asked for inside a transaction, made once the outermost stands (`atomic`).
     save_due: bool,
 }
 
@@ -1206,21 +1221,19 @@ impl<C: AppContent> Client<C> {
             store: None,
             records,
             state,
+            beside: Beside::default(),
             clock: Arc::new(wall_ms),
             last_request_ms: 0,
             prekeys_known_ms: 0,
             dropped: 0,
             drop_reasons: Vec::new(),
             delivering: BTreeSet::new(),
-            refused_until_read: BTreeSet::new(),
             last_answer: BTreeMap::new(),
             refused_for_good: BTreeMap::new(),
             contact_wait: BTreeMap::new(),
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
-            endorse_none: BTreeSet::new(),
             endorse_refused: BTreeMap::new(),
-            envelopes_unsaved: std::cell::Cell::new(false),
             media_keys_forgotten: false,
             small_envelopes: false,
             guest_events: None,
@@ -1238,13 +1251,10 @@ impl<C: AppContent> Client<C> {
             after_due: false,
             replaced: std::cell::Cell::new(false),
             removed_inactive: std::cell::Cell::new(false),
-            probe_requests: Vec::new(),
             probe_wake: None,
-            app_requests: Vec::new(),
             vault_scope: None,
             group_size: oyip::seal::control::GROUP_SIZE,
             vault_remake: false,
-            storage_read: false,
             storage_cache: Default::default(),
             trust_roots: test_trust_roots(),
             recovery_lookups_per_day: RECOVERY_LOOKUPS_PER_DAY,
@@ -1256,9 +1266,7 @@ impl<C: AppContent> Client<C> {
             group_auth: None,
             key_pause: (0, 0),
             endorsed_sent: 0,
-            trails: Vec::new(),
             atomic_depth: 0,
-            save_due: false,
         }
     }
 
@@ -1532,7 +1540,7 @@ impl<C: AppContent> Client<C> {
             _ if contact(|c| c.blocked) => OutboxReason::Blocked,
             _ if contact(|c| c.unconfirmed) => OutboxReason::Unconfirmed,
             _ if contact(|c| c.outdated_at > 0) => OutboxReason::Outdated,
-            _ if self.refused_until_read.contains(user) => OutboxReason::TheirKey,
+            _ if self.beside.refused_until_read.contains(user) => OutboxReason::TheirKey,
             _ if self.roster_unknown(user) || self.no_session(user) => OutboxReason::Roster,
             Some(status::INSUFFICIENT_STORAGE) => OutboxReason::InboxFull,
             Some(status::RATE_LIMITED) => OutboxReason::RateLimited,
@@ -1648,13 +1656,13 @@ impl<C: AppContent> Client<C> {
         let trail = store.trail(user).map_err(Error::Save)?.ok_or(Error::Internal("a trail not in its store"))?;
         let contact = self.state.contacts.unnoted(user).expect("checked");
         (contact.sent, contact.sent_devices, contact.trail_out) = (trail.sent, trail.sent_devices, false);
-        self.trails.push(user.to_owned());
+        self.beside.trails.push(user.to_owned());
         Ok(())
     }
 
     fn persist(&mut self) -> Result<()> {
         if self.atomic_depth > 0 && self.records.backing().is_some() {
-            self.save_due = true;
+            self.beside.save_due = true;
             return Ok(());
         }
         if let Some((store, _)) = self.store.clone() {
@@ -1679,7 +1687,7 @@ impl<C: AppContent> Client<C> {
             self.state.contacts.saved();
             self.state.lists.saved();
             // The trails taken in are saved: they go back to the store.
-            for user in std::mem::take(&mut self.trails) {
+            for user in std::mem::take(&mut self.beside.trails) {
                 if let Some(contact) = self.state.contacts.unnoted(&user) {
                     contact.sent = Default::default();
                     contact.sent_devices = Default::default();
@@ -1690,7 +1698,7 @@ impl<C: AppContent> Client<C> {
                 timing::note(&format!("persist {:?}", started.elapsed()));
             }
         }
-        self.envelopes_unsaved.set(false);
+        self.beside.envelopes_unsaved.set(false);
         Ok(())
     }
 
@@ -1749,14 +1757,14 @@ impl<C: AppContent> Client<C> {
     /// Runs `f` as one transaction: on an error, state and sessions are as before. Nothing the hub remembers may run
     /// inside: what it accepted cannot be rolled back.
     fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let state = self.state.clone();
+        let (state, beside) = (self.state.clone(), self.beside.clone());
         // The records keep aside only what the operation changes (they nest as these transactions do).
         self.records.begin();
         self.atomic_depth += 1;
         let mut result = f(self);
         self.atomic_depth -= 1;
         // A save asked for inside: made now that the outermost stood; one that fails takes it back as well.
-        if result.is_ok() && self.atomic_depth == 0 && std::mem::take(&mut self.save_due) {
+        if result.is_ok() && self.atomic_depth == 0 && std::mem::take(&mut self.beside.save_due) {
             if let Err(error) = self.persist() {
                 result = Err(error);
             }
@@ -1771,6 +1779,7 @@ impl<C: AppContent> Client<C> {
             state.contacts = self.state.contacts.rolled_back(std::mem::take(&mut state.contacts));
             state.lists = self.state.lists.rolled_back(std::mem::take(&mut state.lists));
             self.state = state;
+            self.beside = beside;
             self.storage_cache = Default::default();
             self.state.roster_asked = asked;
             self.state.recovery_lookups = lookups;
@@ -4013,13 +4022,49 @@ mod handle_tests {
         client.state.groups.insert(other.clone(), group);
         let key = || Demo::from_control(Control::ProfileKey([1; 32]));
         for (none, asked) in [(&id, &other), (&other, &id)] {
-            client.endorse_none = BTreeSet::from([none.clone()]);
+            client.beside.endorse_none = BTreeSet::from([none.clone()]);
             for content in [key(), Demo::Ping, Demo::from_control(Control::Receipt)] {
                 client.state.outbox.clear();
                 client.queue(std::slice::from_ref(&member), None, content).unwrap();
                 let due: Vec<_> = client.endorsements_due().into_iter().collect();
                 assert_eq!(due, [(member.clone(), asked.clone())]);
             }
+        }
+    }
+
+    /// What a step that failed changed in memory about the state is taken back with the state, each field of it.
+    #[test]
+    fn a_step_taken_back_takes_back_what_memory_says_of_the_state() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "BESIDE", None, None, None, Push::none(), None).unwrap();
+        let some = |name: &str| BTreeSet::from([name.to_owned()]);
+        let full = |name: &str, on: bool| Beside::<C> {
+            refused_until_read: some(name),
+            endorse_none: some(name),
+            envelopes_unsaved: std::cell::Cell::new(on),
+            probe_requests: vec![(name.into(), [1; 32])],
+            app_requests: vec![(name.into(), Demo::Ping)],
+            storage_read: on,
+            trails: vec![name.into()],
+            save_due: on,
+        };
+        for before in [Beside::default(), full("before", true), full("before", false)] {
+            client.beside = before.clone();
+            let failing = |c: &mut Client<C>| {
+                let failed = c.atomic(|c| {
+                    c.beside = full("after", !before.storage_read);
+                    Err::<(), _>(Error::Internal("taken back"))
+                });
+                assert!(failed.is_err());
+                assert_eq!(c.beside, before);
+            };
+            failing(&mut client);
+            // Also a step of its own inside one that stands.
+            let stands = client.atomic(|c| {
+                failing(c);
+                Ok(())
+            });
+            stands.unwrap();
         }
     }
 

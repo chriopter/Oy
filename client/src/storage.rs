@@ -1222,14 +1222,14 @@ impl<C: AppContent> Client<C> {
     /// The hub's record read and taken in.
     fn read_record(&mut self, changed: &mut BTreeSet<String>) -> Result<()> {
         let response = self.signed("GET", api::STORAGE, &[])?;
-        self.storage_read = false;
+        self.beside.storage_read = false;
         match response.status {
             status::OK => {
                 self.take_stored(decode(&response.body)?, changed);
-                self.storage_read = !self.state.storage_locked;
+                self.beside.storage_read = !self.state.storage_locked;
             }
             status::NOT_FOUND => {
-                self.storage_read = true;
+                self.beside.storage_read = true;
                 self.storage_cache.record = Some(Default::default());
                 self.storage_cache.held = None;
             }

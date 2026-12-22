@@ -561,7 +561,7 @@ impl<C: AppContent> Client<C> {
             check: GroupCheck { asked_at: old.check.asked_at, left_at: old.check.left_at, ..Default::default() },
         };
         if group.endorsed_until > self.now_s() + 60 {
-            self.endorse_none.remove(id);
+            self.beside.endorse_none.remove(id);
         }
         self.state.groups.insert(id.to_owned(), group);
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
@@ -1137,7 +1137,7 @@ impl<C: AppContent> Client<C> {
     fn stale_groups(&self, tried: &std::collections::BTreeSet<String>) -> Vec<(&String, &Group)> {
         let old = self.now_s() + 60;
         let stale = |g: &Group| g.accepted && !g.left && g.revision > 0 && g.endorsed_until <= old;
-        let had = |id: &String| !self.endorse_none.contains(id) && !tried.contains(id);
+        let had = |id: &String| !self.beside.endorse_none.contains(id) && !tried.contains(id);
         self.state.groups.iter().filter(|(id, g)| stale(g) && had(id)).collect()
     }
 
@@ -1155,7 +1155,7 @@ impl<C: AppContent> Client<C> {
         }
         let now = self.now_s();
         if self.state.groups.get(id).is_none_or(|g| g.endorsed_until <= now + 60) {
-            self.endorse_none.insert(id.to_owned());
+            self.beside.endorse_none.insert(id.to_owned());
         }
         Ok(())
     }

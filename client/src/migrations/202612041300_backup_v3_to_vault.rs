@@ -258,9 +258,9 @@ impl<C: AppContent> Client<C> {
         // What the storage holds now (a sibling's newer one too), merged under the vault key of now: the new key seals
         // it from the migration on. Not read (no connection): the next sync tries again.
         self.state.storage_fetched = false;
-        self.storage_read = false;
+        self.beside.storage_read = false;
         self.sync_storage_quietly()?;
-        if !self.storage_read || self.state.storage_locked {
+        if !self.beside.storage_read || self.state.storage_locked {
             return Ok(()); // not read, refused, or not opened (under a key this device lacks): nothing is made again
         }
         let keychain: [u8; 32] = identity::random();

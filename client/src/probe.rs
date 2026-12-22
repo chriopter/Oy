@@ -3,7 +3,7 @@ use super::*;
 impl<C: AppContent> Client<C> {
     /// Silent probe requests for an echo service; never app events or synced content.
     pub fn take_probe_requests(&mut self) -> Vec<(String, [u8; 32])> {
-        std::mem::take(&mut self.probe_requests)
+        std::mem::take(&mut self.beside.probe_requests)
     }
 
     /// Echoes a probe token without app events. Accepts protocol replies so subsequent probes can use sealed delivery
