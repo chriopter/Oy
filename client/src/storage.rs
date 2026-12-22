@@ -506,8 +506,9 @@ impl<C: AppContent> Client<C> {
         let page = self.page_of(user);
         let friend = self.state.lists.friend_mut(user, page);
         let mut touched = false;
-        if stranger {
-            friend.removed.set(true, crate::wall_ms());
+        if stranger && (self.state.stateless || friend.removed.unset()) {
+            // The earliest there is: a yes of another device, which this one has not heard of, stays.
+            friend.removed.set(true, if self.state.stateless { crate::wall_ms() } else { 1 });
             touched = true;
         }
         if friend.blocked.value != blocked || friend.blocked.at == 0 {
@@ -1791,6 +1792,29 @@ mod owed {
             assert_eq!(c.state.key_walk.is_some(), taken_over, "delivered {:?}", c.state.storage.profile_key_delivered);
         }
     }
+    /// A device that does not know a friend yet (just linked, or the storage read before) blocks them: a stranger there,
+    /// yet still the account's friend, and what waits for them on another device is not dropped.
+    #[test]
+    fn a_block_by_a_device_that_does_not_know_the_friend_leaves_them_one() {
+        let own = |name: &str| {
+            let line = std::sync::Arc::new(Offline);
+            Client::<Demo>::registering(line, name, None, None, None, crate::Push::none(), None).unwrap()
+        };
+        let user = "a5".repeat(16);
+        let (mut first, mut second) = (own("FIRST"), own("SECOND"));
+        first.state.contacts.insert(user.clone(), crate::state::Contact { accepted: true, ..Default::default() });
+        first.keep_friend(&user);
+        for blocked in [true, false] {
+            second.apply_block(&user, blocked);
+            second.storage_block(&user, blocked);
+        }
+        let page = first.page_of(&user);
+        let theirs = second.state.lists.friend(&user).unwrap().clone();
+        assert!(theirs.removed.value, "to that device a stranger");
+        first.state.lists.friend_mut(&user, page).merge(&theirs);
+        assert!(!first.state.lists.friend(&user).unwrap().removed.value);
+    }
+
     /// Another device's block of someone who has this device's key, given not knowing of it: a new one, whichever of the
     /// two is the later. Not where they had an earlier key, or the block came with a new one.
     #[test]
