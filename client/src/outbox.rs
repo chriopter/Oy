@@ -626,6 +626,7 @@ impl<C: AppContent> Client<C> {
     /// A `409` names the user's device as it is: taken in, and `true`, so the outbox goes again for it.
     pub(super) fn delivered(&mut self, deliveries: &Deliveries, answers: Vec<Option<Answer>>) -> Result<bool> {
         let mut done = BTreeSet::new();
+        let mut taken = BTreeSet::new();
         let mut gone = BTreeSet::new();
         let mut save_wait = false;
         let mut recover = BTreeSet::new();
@@ -646,6 +647,7 @@ impl<C: AppContent> Client<C> {
             match answer {
                 Some(Ok(response)) if response.status == status::ACCEPTED => {
                     done.insert(item.seq);
+                    taken.insert(item.seq);
                     if item.endorsed {
                         self.endorsed_sent += 1;
                     }
@@ -734,6 +736,7 @@ impl<C: AppContent> Client<C> {
                 _ => {}
             }
         }
+        self.commands_taken(&taken);
         self.state.outbox.retain(|item| !done.contains(&item.seq));
         let outbox = &self.state.outbox;
         self.endorse_refused.retain(|seq, _| outbox.iter().any(|o| o.seq == *seq));

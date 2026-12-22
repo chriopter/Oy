@@ -67,6 +67,7 @@ const STATE: &[Part] = &[
     ("received", Whole),
     ("deferred", List),
     ("roster_asked", Map(&[])),
+    ("commands", Map(&[])),
     ("unread_at", Map(&[])),
     ("contacts", Map(&[("handles", List), ("sent", List), ("decryption_errors", List)])),
     ("hub_groups", Map(&[("members", List), ("endorsements", Map(&[]))])),

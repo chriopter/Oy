@@ -1246,6 +1246,9 @@ pub struct State<C> {
     /// a restart or an extension does not reset the limits (spec 3.2).
     pub roster_asked: BTreeMap<String, u64>,
     pub recovery_lookups: (u64, u32),
+    /// The commands of a caller that asks again when it got no answer, by their ids (`once`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<String, crate::once::Done>,
     /// Group Yos waiting for their group to be fetched with their sender in it (at most `groups::MAX_HELD`).
     pub group_held: Vec<(String, crate::Event<C>)>,
     /// The devices those came from, for the receipts owed once they show. Beside them, as versions without it read

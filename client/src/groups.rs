@@ -194,6 +194,7 @@ impl<C: AppContent> Client<C> {
         self.state
             .groups
             .insert(id.clone(), Group { key: hex(&key), accepted: true, untold: others, ..Default::default() });
+        self.command_made(&id);
         self.take_answer(&id, answer, asked)?;
         self.tell(&id, None)?;
         Ok(id)
@@ -1342,12 +1343,17 @@ impl<C: AppContent> Client<C> {
         });
         let key = self.state.profile_key.filter(|_| accepted).map(|key| (key, self.state.profile_key_gen.max(1)));
         let transcript = group.is_none() && keep && users.len() == 1;
+        // Not what goes along with it by itself: this account's key, a group's change.
+        let asked = !matches!(content.control(), Some(Control::ProfileKey(_) | Control::Group(_)));
         let message = Message { sent_at_ms, group, content }.encode_with_key(key)?;
         if transcript {
             self.queue_transcript(&users[0], message.clone())?;
         }
         for user in &users {
             self.enqueue(user, encode(&oyip::seal::envelope::Plain { to: None, content: message.clone().into() }));
+            if asked {
+                self.command_queued();
+            }
             if keep {
                 self.take_trail(user)?;
                 if let Some(contact) = self.state.contacts.get_mut(user) {

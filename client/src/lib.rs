@@ -32,6 +32,7 @@ pub mod migrations;
 pub mod name_field;
 pub mod net;
 pub mod ohttp;
+pub mod once;
 mod outbox;
 mod prekeys;
 mod probe;
@@ -666,6 +667,8 @@ pub struct Client<C: AppContent> {
     prekeys_known_ms: u64,
     dropped: u64,
     drop_reasons: Vec<String>,
+    /// The caller's command whose step runs (`for_command`).
+    command: Option<String>,
     /// Users whose envelopes are on their way to the hub (`deliveries`): nothing else to them goes meanwhile.
     delivering: BTreeSet<String>,
     /// The hub's last answer to a delivery to each user (0: none came, no network): why theirs wait (`outbox_view`).
@@ -1271,6 +1274,7 @@ impl<C: AppContent> Client<C> {
             prekeys_known_ms: 0,
             dropped: 0,
             drop_reasons: Vec::new(),
+            command: None,
             delivering: BTreeSet::new(),
             last_answer: BTreeMap::new(),
             refused_for_good: BTreeMap::new(),

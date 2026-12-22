@@ -1173,6 +1173,10 @@ mod tests {
                         state.next_seq += 1;
                         state.seen.push_back([round as u8; 32]);
                         state.roster_asked.insert(asked.clone(), u64::from(round));
+                        state.commands.insert(asked.clone(), crate::once::Done::for_tests(u64::from(round)));
+                        if round % 7 == 0 {
+                            state.commands.pop_first();
+                        }
                     }
                 }
             }
@@ -1196,8 +1200,8 @@ mod tests {
                 let (_, saved) = read(&db);
                 assert_eq!(saved.contacts, truth.contacts, "round {round}: contacts");
                 assert_eq!(
-                    (saved.next_seq, &saved.seen, &saved.roster_asked),
-                    (truth.next_seq, &truth.seen, &truth.roster_asked)
+                    (saved.next_seq, &saved.seen, &saved.roster_asked, &saved.commands),
+                    (truth.next_seq, &truth.seen, &truth.roster_asked, &truth.commands)
                 );
                 assert_eq!(saved.storage, truth.storage, "round {round}: storage");
                 // And read on demand again: the same.
