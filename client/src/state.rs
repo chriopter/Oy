@@ -1320,6 +1320,9 @@ pub struct State<C> {
     /// The generation that walk gives (`Storage::profile_key_delivered` once done).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub key_walk_gen: u32,
+    /// `Contact::written_to` is noted, also for the contacts a build of before left (`Client::note_written_before`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written_noted: bool,
     /// When the account's storage was last read (wall clock, ms): read again after `storage::REREAD_MS`, so a change
     /// whose hint never came (its device gone first) is taken in all the same.
     #[serde(default, skip_serializing_if = "is_zero")]

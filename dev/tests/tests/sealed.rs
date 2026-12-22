@@ -1038,28 +1038,79 @@ fn who_is_tapped_here_gets_the_key_before_their_devices_are_known() {
     assert_eq!(line2.to(&c_id), [true]);
 }
 
-/// A state of a build that did not note whom this device wrote to: what it sent them says so, and a new key still goes
-/// to a stranger who has not answered.
+/// A state of a build that did not note whom this device wrote to: what it sent them says so, looked at once. The key
+/// still goes to a stranger who has not answered, however it comes to be due: a block here or on another device, an
+/// unblock, or still due from before.
 #[test]
-fn a_new_key_goes_to_a_stranger_written_to_by_a_build_of_before() {
+fn a_stranger_written_to_by_a_build_of_before_gets_the_key() {
+    for case in ["OWNBLOCK", "OTHERBLOCK", "UNBLOCK", "DUE"] {
+        let w = world();
+        let line = Watch::new(&w, 0);
+        let mut c = register(Watch::new(&w, 0), &format!("{case}C"), None, &w.zk);
+        let rude = register(Watch::new(&w, 0), &format!("{case}RUDE"), None, &w.zk);
+        let c_id = c.user_id().to_owned();
+        let mut a = register(line.clone(), case, None, &w.zk);
+        a.send(&c_id, text("yo")).unwrap();
+        if case == "UNBLOCK" {
+            a.set_blocked(&c_id, true).unwrap();
+        }
+        let mut saved = a.saved();
+        let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&c_id).unwrap());
+        (contact.written_to, contact.key_unheard, contact.key_due) = (false, Vec::new(), case == "DUE");
+        saved.state.contacts.insert(c_id.clone(), contact);
+        saved.state.written_noted = false;
+        let mut a = Client::restore(line.clone(), &saved).unwrap();
+        a.set_zk_params(&w.zk).unwrap();
+        let a_id = a.user_id().to_owned();
+        line.to("");
+        match case {
+            "OWNBLOCK" => a.set_blocked(rude.user_id(), true).unwrap(),
+            "OTHERBLOCK" => {
+                let mut a2 = register(Watch::new(&w, 0), case, Some(a.account_secret()), &w.zk);
+                rounds(1, &mut [&mut a2]);
+                a2.set_blocked(rude.user_id(), true).unwrap();
+                rounds(2, &mut [&mut a2, &mut a]);
+                assert_eq!(a.saved().state.profile_key, a2.saved().state.profile_key);
+            }
+            "UNBLOCK" => {
+                a.set_blocked(&c_id, false).unwrap();
+                rounds(1, &mut [&mut a]);
+            }
+            _ => rounds(1, &mut [&mut a]),
+        }
+        assert_eq!(line.to(&c_id), [true], "{case}: the key, once");
+        assert_eq!(texts(&mut c), ["yo"], "{case}");
+        assert_eq!(key_of(&c, &a_id), a.saved().state.profile_key, "{case}");
+        c.send(&a_id, text("back")).unwrap();
+        assert_eq!((texts(&mut a), c.waiting()), (vec!["back".to_owned()], 0), "{case}");
+    }
+}
+
+/// Added from here by the person, who another device of the account had wrote to and taken off the list, or the probe
+/// service: a contact here already, and not written to from here. The key goes.
+#[test]
+fn adding_who_is_a_contact_already_gives_them_the_key() {
     let w = world();
-    let line = Watch::new(&w, 0);
-    let mut a = register(line.clone(), "WROTEOLD", None, &w.zk);
-    let mut c = register(Watch::new(&w, 0), "WROTEOLDC", None, &w.zk);
-    let rude = register(Watch::new(&w, 0), "WROTEOLDRUDE", None, &w.zk);
-    let (a_id, c_id) = (a.user_id().to_owned(), c.user_id().to_owned());
-    a.send(&c_id, text("yo")).unwrap();
-    let mut saved = a.saved();
-    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&c_id).unwrap());
-    (contact.written_to, contact.key_unheard) = (false, Vec::new());
-    saved.state.contacts.insert(c_id.clone(), contact);
-    let mut a = Client::restore(line.clone(), &saved).unwrap();
-    line.to("");
-    a.set_blocked(rude.user_id(), true).unwrap();
-    assert_eq!(line.to(&c_id), [true], "the new key, once");
-    assert_eq!(texts(&mut c), ["yo"]);
-    c.send(&a_id, text("back")).unwrap();
-    assert_eq!((texts(&mut a), c.waiting()), (vec!["back".to_owned()], 0));
+    let (mut a, mut a2, c, _, line2) = written_by_the_first(&w, "ADDED", false);
+    let c_id = c.user_id().to_owned();
+    rounds(1, &mut [&mut a2]);
+    a.remove_friend(&c_id).unwrap();
+    rounds(1, &mut [&mut a, &mut a2]);
+    assert!(a2.saved().state.contacts.get(&c_id).unwrap().accepted, "a contact here still");
+    assert_eq!(line2.to(&c_id), Vec::<bool>::new());
+    a2.set_friend(&c_id, Some("CEE".into()), None).unwrap();
+    rounds(1, &mut [&mut a2]);
+    assert_eq!(line2.to(&c_id), [true]);
+
+    let ping = register(Watch::new(&w, 0), "PING", None, &w.zk);
+    let ping_id = ping.user_id().to_owned();
+    drop(a2.round_trip_probe_begin("PING", 1).unwrap());
+    assert_eq!(line2.to(&ping_id), [true, true], "the key, then the probe");
+    rounds(1, &mut [&mut a2]);
+    line2.to("");
+    a2.set_friend(&ping_id, None, None).unwrap();
+    rounds(1, &mut [&mut a2]);
+    assert_eq!(line2.to(&ping_id), [true]);
 }
 
 /// The key the first device showed a stranger was no longer the account's: the new one comes from it, as it wrote to

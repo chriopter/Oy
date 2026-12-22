@@ -1018,6 +1018,7 @@ impl<C: AppContent> Client<C> {
             client.state.own_roster_known = true;
         }
         client.state.legacy_storage_key = legacy_storage_key;
+        client.state.written_noted = true;
         Ok(client)
     }
 
@@ -3005,6 +3006,7 @@ impl<C: AppContent> Client<C> {
 
     /// `deliver` false: the keys queued go with the caller's outbox, and the hub is told in a later round, after them.
     fn profile_keys_with(&mut self, deliver: bool) -> Result<()> {
+        self.note_written_before();
         if self.state.profile_key.is_none() {
             // A new phone goes on with the key in the storage (spec 4.3): fetched first. Not now: later, also while this
             // device is not let into the vault yet and cannot open it.
@@ -3165,7 +3167,6 @@ impl<C: AppContent> Client<C> {
             (self.state.groups.values()).filter(|g| g.accepted && !g.left).flat_map(|g| &g.members).collect();
         let members: BTreeSet<String> = page.iter().filter(|user| members.contains(user)).cloned().collect();
         for user in &page {
-            self.note_written_before(user);
             let friend = self.state.lists.friend(user).is_some_and(|f| !f.removed.value);
             let member = members.contains(user);
             let Some(contact) = self.state.contacts.get_mut(user) else { continue };
@@ -3177,19 +3178,36 @@ impl<C: AppContent> Client<C> {
         self.state.key_walk = Some(last);
     }
 
-    /// A build of before did not note whom this device wrote to (`Contact::written_to`): a message it sent them says so.
-    fn note_written_before(&mut self, user: &str) {
-        let open = |c: &Contact| c.accepted && !c.written_to && c.profile_key.is_none();
-        if !self.state.contacts.get(user).is_some_and(|c| open(&c)) || self.take_trail(user).is_err() {
+    /// A build of before did not note whom this device wrote to (`Contact::written_to`), nor whose devices its key went
+    /// to: a message it sent them says so. Looked at once, for the contacts whose key is not here.
+    pub(crate) fn note_written_before(&mut self) {
+        if self.state.written_noted {
             return;
         }
-        let shown = |m: Message<C>| m.group.is_none() && shown(&m.content);
-        let wrote = |c: &Contact| c.sent.iter().any(|sent| Message::<C>::decode(sent).is_ok_and(shown));
-        if self.state.contacts.get(user).is_some_and(|c| wrote(&c)) {
-            if let Some(contact) = self.state.contacts.get_mut(user) {
+        let mut open = Vec::new();
+        self.state.contacts.each(|user, c| {
+            if c.accepted && !c.written_to && c.profile_key.is_none() {
+                open.push(user.to_owned());
+            }
+            true
+        });
+        // Not read (the database failed): looked at again.
+        let mut read = !self.state.contacts.unreadable();
+        for user in open {
+            read &= self.take_trail(&user).is_ok();
+            let shown = |m: Message<C>| m.group.is_none() && shown(&m.content);
+            let wrote = |c: &Contact| c.sent.iter().any(|sent| Message::<C>::decode(sent).is_ok_and(shown));
+            if !self.state.contacts.get(&user).is_some_and(|c| wrote(&c)) {
+                continue;
+            }
+            if let Some(contact) = self.state.contacts.get_mut(&user) {
                 contact.written_to = true;
+                if contact.key_unheard.is_empty() {
+                    contact.key_unheard = contact.devices.iter().map(|d| d.key).collect();
+                }
             }
         }
+        self.state.written_noted = read;
     }
 
     /// A walk done and its keys delivered (none waits in the outbox for anyone else): the storage notes the generation

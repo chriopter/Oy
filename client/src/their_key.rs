@@ -324,6 +324,7 @@ impl<C: AppContent> Client<C> {
     /// Whom this device wrote to and gave the key before, and who has not answered: no other device of the account knows
     /// more of them than their name on the list, so the new key goes from here.
     fn key_due_to_unanswered(&mut self) {
+        self.note_written_before();
         for user in self.state.contacts.indexed(&crate::state::Ix::KeyUnheard) {
             let unanswered = |c: &Contact| c.accepted && c.profile_key.is_none() && c.key_refused_at == 0;
             if self.state.contacts.get(&user).is_some_and(|c| unanswered(&c)) {

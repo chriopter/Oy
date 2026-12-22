@@ -52,8 +52,10 @@ impl<C: AppContent> Client<C> {
         let ticket = identity::random();
         let wait = self.probe_wait(timeout_ms);
         self.atomic(|c| {
+            // Written to from here: the key goes with the first one, not beside a later one.
+            let service = c.state.contacts.get_mut(&user).ok_or(Error::Internal("service"))?;
+            (service.written_to, service.probe_pending) = (true, Some(ticket));
             c.queue_key(&user)?;
-            c.state.contacts.get_mut(&user).expect("service").probe_pending = Some(ticket);
             c.send_message(&user, C::from_control(oyip::seal::control::Control::Probe(ticket)))?;
             c.encrypt_waiting(&user);
             c.persist()
