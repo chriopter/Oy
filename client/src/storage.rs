@@ -774,9 +774,10 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The groups another device says otherwise of than this one (`GroupCheck`), to be asked of the hub now
-    /// (`recheck_groups`), so it decides, the same for every device. Each at most once a minute, whatever comes of it
-    /// and however short a process lives: noted before the hub is asked, and due until it answered. Not in the pause
-    /// after a refusal (`refresh_groups`), an hour at most: a leave waits that long to be settled, and stands.
+    /// (`recheck_groups`), so it decides, the same for every device. A leave just made on another device at once, else
+    /// each at most once a minute, whatever comes of it and however short a process lives: noted before the hub is
+    /// asked, and due until it answered. Not in the pause after a refusal (`refresh_groups`), an hour at most: a leave
+    /// waits that long to be settled, and stands.
     pub(crate) fn groups_to_check(&mut self) -> Result<Vec<String>> {
         let now = (self.clock)();
         let mut ask = Vec::new();
@@ -959,6 +960,10 @@ impl<C: AppContent> Client<C> {
             }
             if newer_leave {
                 self.learned_leave(id, true);
+                // News: asked of the hub at once, whatever it was asked for before. Only again is once a minute.
+                if let Some(group) = self.state.groups.get_mut(id) {
+                    group.check.asked_at = 0;
+                }
             }
         }
     }
