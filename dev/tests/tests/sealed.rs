@@ -547,6 +547,39 @@ fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {
     assert_eq!(texts(&mut b), ["later"]);
 }
 
+/// A build of before threw a friend's new key away when a node that had not heard of it refused it, in the storage too,
+/// and the friend does not know (seen with 1.0.3 in the gate, chaos seed 62). The Yo waits, never signed: anything of
+/// the friend's brings the key and it goes, once; without a word of theirs it ends after a day, and is told.
+#[test]
+fn a_key_a_build_of_before_threw_away_comes_with_the_friends_next_yo() {
+    for heard in [true, false] {
+        let Pair { a, line, clock, mut b, b_id, _world } = pair(&format!("THROWN{}", heard as u8));
+        let mut saved = a.saved();
+        let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&b_id).unwrap());
+        contact.profile_key = None;
+        saved.state.contacts.insert(b_id.clone(), contact);
+        saved.state.insert_key_for_tests(&b_id, Field { value: None, at: wall_ms() });
+        let mut a = Client::restore(line.clone(), &saved).unwrap();
+        clock.on(&mut a);
+        a.send(&b_id, text("one")).unwrap();
+        a.sync(0).unwrap();
+        assert_eq!((kept(&a), line.to(&b_id)), (1, vec![]), "it waits");
+        if heard {
+            b.send(a.user_id(), text("hi")).unwrap();
+            assert_eq!(texts(&mut a), ["hi"]);
+            a.sync(0).unwrap();
+            assert_eq!((kept(&a), line.to(&b_id).contains(&true)), (0, false), "{:?}", a.outbox_view());
+            assert_eq!(texts(&mut b), ["one"]);
+        } else {
+            clock.pass(&mut a, 25 * HOUR);
+            let ended = a.sync(0).unwrap();
+            let told = |e: &Event<Demo>| matches!(e, Event::NotSent { user, .. } if *user == b_id);
+            assert_eq!((ended.iter().filter(|e| told(e)).count(), kept(&a)), (1, 0), "{ended:?}");
+            assert!(!line.to(&b_id).contains(&true), "never signed");
+        }
+    }
+}
+
 /// Both hold an old key of the other: neither's new one can come sealed. Both wait, and one tap of either mends both.
 #[test]
 fn two_friends_with_old_keys_of_each_other_are_mended_by_one_tap() {

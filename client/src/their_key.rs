@@ -34,6 +34,22 @@ impl Contact {
     /// A key named by a message made at `at`, of `generation` (0: not told): both the contact's word, only ever compared
     /// with other words of theirs. Whether it is the one used now.
     pub(crate) fn key_named(&mut self, key: [u8; 32], generation: u32, at: u64) -> bool {
+        // One held only from the storage says nothing of when: once the contact names the one held, it is the latest of
+        // all they named.
+        let unnamed = self.profile_key.is_some() && self.key_at == 0;
+        self.key_word(key, generation, at);
+        if let Some(key) = self.profile_key.filter(|_| unnamed && self.key_at > 0) {
+            let held = KeyAside { key, generation: self.key_held_gen, at: self.key_at, ..Default::default() };
+            let named = self.keys_aside.iter().filter(|k| k.refused_at == 0 && k.at > 0);
+            let latest = named.max_by(|a, b| made(a, b)).filter(|k| made(k, &held).is_gt()).cloned();
+            if let Some(k) = latest {
+                self.use_key(k.key, k.generation, k.at);
+            }
+        }
+        self.profile_key == Some(key)
+    }
+
+    fn key_word(&mut self, key: [u8; 32], generation: u32, at: u64) -> bool {
         let older = generation > 0 && generation < self.key_gen;
         self.key_gen = self.key_gen.max(generation);
         if self.profile_key == Some(key) {
@@ -46,6 +62,8 @@ impl Contact {
         // Refused, and no later word of theirs than before it.
         let refused = known.as_ref().is_some_and(|k| k.refused_at > 0 && generation <= k.generation && at <= k.at);
         let aside = known.is_some();
+        // Left for another one after a word of theirs, not only known from the storage.
+        let left = known.as_ref().is_some_and(|k| k.at > 0);
         let generation = match known {
             Some(k) => {
                 (k.generation, k.at) = (k.generation.max(generation), k.at.max(at));
@@ -62,7 +80,7 @@ impl Contact {
             None => !older,
             Some(_) if told => generation > self.key_held_gen,
             // One left before only with its generation: a type 10 of before may still come, a refusal is no proof.
-            Some(_) => !older && (!aside || carried) && at > self.key_at,
+            Some(_) => !older && (!left || carried) && at > self.key_at,
         };
         if later && !refused {
             self.use_key(key, generation, at);
@@ -153,8 +171,11 @@ impl<C: AppContent> Client<C> {
     /// them goes now as a contact's.
     pub(crate) fn take_key(&mut self, user: &str, key: [u8; 32], generation: u32, at: u64) {
         let Some(contact) = self.state.contacts.get_mut(user) else { return };
-        if contact.key_named(key, generation, at) {
-            self.key_used(user, key);
+        let before = contact.profile_key;
+        let named = contact.key_named(key, generation, at);
+        match contact.profile_key {
+            Some(used) if named || before != Some(used) => self.key_used(user, used),
+            _ => {}
         }
     }
 
@@ -351,6 +372,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A sibling's storage names one of the keys as well, before, between or after the contact's own words, which say
+    /// nothing of when: once all of those are here, the last key made is used (seen in the gate, chaos seed 63: the new
+    /// key lay beside an older one used).
+    #[test]
+    fn a_key_from_the_storage_never_keeps_the_last_one_away() {
+        let made = [(A, 1, 10), (B, 2, 20), (C, 3, 30)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            for told in 0..8u32 {
+                for stored in [A, B, C] {
+                    for when in 0..3 {
+                        let mut c = Contact::default();
+                        for (n, i) in order.into_iter().enumerate() {
+                            if n == when {
+                                c.key_stored(stored);
+                            }
+                            let (key, generation, at) = made[i];
+                            c.key_named(key, if told >> i & 1 == 1 { generation } else { 0 }, at);
+                        }
+                        let what = format!("{order:?} {told:03b}, {} stored before word {when}", stored[0]);
+                        assert_eq!(c.profile_key, Some(C), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A message of before, come late, does not bring its old key back over a newer one a sibling stored.
+    #[test]
+    fn a_late_message_does_not_replace_a_newer_key_from_the_storage() {
+        let mut c = Contact::default();
+        c.key_named(A, 1, 10);
+        c.key_named(B, 3, 30);
+        assert!(c.key_stored(C) && !c.key_named([4; 32], 2, 20));
+        assert_eq!(c.profile_key, Some(C));
     }
 
     /// A node that had not heard of the new key yet refuses it, the one before still works there: the new one is used
