@@ -1,11 +1,16 @@
 //! Random orders of events against a real hub, by seed: people with a vault, two devices each and one that comes and
-//! goes, sharing three groups. They send, read, change groups, restart; the hub fails here and there. Then it answers
-//! again and everyone reads: each Yo is shown once at each device that should have it, nothing waits any more, and
-//! nothing went signed to a fellow member that could go sealed. A seed that fails: `SEED=n`, and its steps are told.
+//! goes, sharing three groups, friends or not. They send, read, change groups, restart, block and unblock each other (a
+//! new key each time, on two devices of an account at once too); devices are offline for a while, receipts get lost, the
+//! hub fails here and there. Then it answers again, everyone reads, and writes to each other once more: each Yo is shown
+//! once at each device that should have it or told as not sent (never both), and what is then sent as a request arrives
+//! and brings both keys; nothing waits, nothing went signed to a friend or a fellow member but that, a blocked one's Yos
+//! show nowhere and they do not have the blocker's key. A seed that fails: `SEED=n`, and its steps are told.
 
 use super::*;
 use oyip::net::{api, request, vault as wire};
+use oyip::seal::control::Control;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::AtomicU64;
 
 /// SplitMix64: the seed's own numbers.
 struct Random(u64);
@@ -36,6 +41,8 @@ enum Route {
     Groups(u8),
     Deliver,
     Endorsed,
+    /// A delivery that shows the recipient's key.
+    Keyed,
     Vault,
     Inbox,
     Ack,
@@ -58,12 +65,10 @@ struct Net {
     hurt: bool,
     /// The vault was not to be had once.
     no_vault: bool,
-    /// Endorsements refused, by the path of who it went to.
-    refused: BTreeMap<String, usize>,
-    /// The paths of those this device shares a group with, joined and known to it.
-    fellows: BTreeSet<String>,
-    /// Deliveries to them that went signed, without their key: when, by path. (With their key: for want of a
-    /// certificate only.)
+    /// The paths of those this device shares a group with, joined and known to it, and of its friends whose key it has
+    /// or had (one whose key never came is written to as anyone: signed).
+    sealed_to: BTreeSet<String>,
+    /// Deliveries to them that went signed: when, by path.
     signed: Vec<(usize, String)>,
     step: usize,
 }
@@ -71,10 +76,11 @@ struct Net {
 struct Line(Arc<dyn Transport>, Arc<Mutex<Net>>);
 
 impl Line {
-    fn route(method: &str, path: &str, endorsed: bool) -> Vec<Route> {
+    fn route(method: &str, path: &str, endorsed: bool, keyed: bool) -> Vec<Route> {
         let deliver = path.starts_with(&format!("{}/", api::INBOX)) && path != api::INBOX_ACK;
         match path {
             _ if deliver && endorsed => vec![Route::Endorsed, Route::Deliver],
+            _ if deliver && keyed => vec![Route::Keyed, Route::Deliver],
             _ if deliver => vec![Route::Deliver],
             api::INBOX_ACK => vec![Route::Ack],
             api::LOOKUP => vec![Route::Lookup],
@@ -93,7 +99,7 @@ impl Transport for Line {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         let has = |wanted: &str| headers.iter().any(|(name, _)| name == wanted);
         let endorsed = has(api::HEADER_GROUP_SEND);
-        let routes = Line::route(method, path, endorsed);
+        let routes = Line::route(method, path, endorsed, has(api::HEADER_ACCESS));
         let fault = {
             let mut net = self.1.lock().unwrap();
             let fault = net.faults.iter_mut().find(|f| f.left > 0 && routes.contains(&f.route)).map(|f| {
@@ -102,11 +108,7 @@ impl Transport for Line {
             });
             net.hurt |= fault.is_some();
             net.no_vault |= fault.is_some_and(|f| f.route == Route::Vault);
-            if fault.is_some_and(|f| f.route == Route::Endorsed) {
-                *net.refused.entry(path.to_owned()).or_default() += 1;
-            }
-            let signed = has(request::HEADER_SIGNATURE) && !has(api::HEADER_ACCESS);
-            if routes.contains(&Route::Deliver) && signed && net.fellows.contains(path) {
+            if routes.contains(&Route::Deliver) && has(request::HEADER_SIGNATURE) && net.sealed_to.contains(path) {
                 let step = net.step;
                 net.signed.push((step, path.to_owned()));
             }
@@ -131,6 +133,8 @@ struct Device {
     /// The step it came in.
     born: usize,
     gone: bool,
+    /// Offline until this step.
+    away: usize,
     /// How often each text was shown here (as sent, for the account's own).
     shown: BTreeMap<String, usize>,
 }
@@ -147,6 +151,11 @@ struct Yo {
     /// Those of them the signed roster, as the sender had it, did not list yet: with the vault not to be had just then
     /// their copy is lost (known, from before groups past 20). `STRICT=1`: counted all the same.
     unlisted: BTreeSet<usize>,
+    /// Who alone it went to.
+    peer: Option<usize>,
+    /// The devices that had its sender blocked, or could still read so: another of the account's unblocked them, and its
+    /// word is not in the storage yet.
+    deaf: BTreeSet<usize>,
 }
 
 struct World<'a> {
@@ -160,8 +169,18 @@ struct World<'a> {
     /// The groups and who is in them.
     groups: Vec<(String, BTreeSet<usize>)>,
     yos: Vec<Yo>,
+    /// Who blocks whom: what an account's devices said last.
+    blocks: BTreeSet<(usize, usize)>,
+    /// What was told as not sent: by which device, which Yo, to whom.
+    ended: BTreeSet<(usize, String, usize)>,
+    /// What showed though its sender was blocked there.
+    broken: Vec<String>,
     log: Vec<String>,
     step: usize,
+    /// How often something was sent as a request at the end.
+    taps: usize,
+    /// How far the clocks of all are ahead, ms.
+    ahead: Arc<AtomicU64>,
 }
 
 type Checked = Result<(), String>;
@@ -181,14 +200,34 @@ impl World<'_> {
             devices: Vec::new(),
             groups: Vec::new(),
             yos: Vec::new(),
+            blocks: BTreeSet::new(),
+            ended: BTreeSet::new(),
+            broken: Vec::new(),
             log: Vec::new(),
             step: 0,
+            taps: 0,
+            ahead: Default::default(),
         };
         for person in 0..people {
             let (net, line) = world.line();
             let client = client_on(line.clone(), zk, &world.names[person]);
             world.ids.push(client.user_id().to_owned());
             world.add(person, client, net, line);
+        }
+        // In two of three worlds everyone is a friend of everyone; else they know each other from the groups.
+        if world.random.below(3) > 0 {
+            for from in 0..people {
+                for to in (0..people).filter(|to| *to != from) {
+                    let id = world.ids[to].clone();
+                    if from < to {
+                        world.client(from).send(&id, Demo::Text("hello".into())).unwrap();
+                    } else {
+                        world.client(from).sync(0).unwrap();
+                        world.client(from).accept(&id).unwrap();
+                        world.client(from).acknowledge_only(|_| true);
+                    }
+                }
+            }
         }
         for g in 0..3 {
             let in_it: BTreeSet<usize> = (0..people).filter(|p| *p < 2 || (*p + g) % 3 != 0).collect();
@@ -213,8 +252,9 @@ impl World<'_> {
                 world.client(d).after_sync().unwrap();
             }
         }
-        for device in &world.devices {
+        for device in &mut world.devices {
             *device.net.lock().unwrap() = Net::default();
+            device.shown.clear();
         }
         world.log.clear();
         world
@@ -226,8 +266,10 @@ impl World<'_> {
     }
 
     fn add(&mut self, person: usize, client: Client, net: Arc<Mutex<Net>>, line: Arc<dyn Transport>) -> usize {
+        let mut client = client;
+        clock(&self.ahead, &mut client);
         let (client, born) = (Mutex::new(client), self.step);
-        self.devices.push(Device { person, client, net, line, born, gone: false, shown: BTreeMap::new() });
+        self.devices.push(Device { person, client, net, line, born, gone: false, away: 0, shown: BTreeMap::new() });
         self.devices.len() - 1
     }
 
@@ -269,6 +311,16 @@ impl World<'_> {
 
     fn take(&mut self, d: usize, events: Vec<Event<Demo>>) {
         for event in events {
+            if let Event::Message { user, .. } | Event::GroupMessage { user, .. } = &event {
+                if self.has_blocked(d, user) {
+                    self.broken.push(format!("device {d}, step {}: shown though blocked: {event:?}", self.step));
+                }
+            }
+            if let Event::NotSent { user, content: Demo::Text(text), .. } = &event {
+                let to = self.ids.iter().position(|id| id == user).unwrap();
+                self.say(format!("device {d}: {text} to {to} told as not sent"));
+                self.ended.insert((d, text.clone(), to));
+            }
             if let Event::Message { content: Demo::Text(text), .. }
             | Event::GroupMessage { content: Demo::Text(text), .. }
             | Event::Sent { content: Demo::Text(text), .. } = event
@@ -295,8 +347,53 @@ impl World<'_> {
         let mut saved = self.client(d).saved();
         change(&mut saved.state);
         let line = self.devices[d].line.clone();
-        *self.client(d) = ready(Client::restore(line, &saved).unwrap(), self.zk);
+        let mut client = ready(Client::restore(line, &saved).unwrap(), self.zk);
+        clock(&self.ahead, &mut client);
+        *self.client(d) = client;
         self.devices[d].net.lock().unwrap().hurt = false;
+    }
+
+    /// Whether something this device did (a block, say) has not reached the storage yet.
+    fn unsaid(&mut self, d: usize) -> bool {
+        let state = self.client(d).saved().state;
+        state.storage_dirty || !state.storage_touched.is_empty() || !state.storage_pages_due.is_empty()
+    }
+
+    fn has_blocked(&mut self, d: usize, user: &str) -> bool {
+        self.client(d).saved().state.contacts.get(user).is_some_and(|c| c.blocked)
+    }
+
+    /// Device `d` blocks `whom`, or has them blocked and unblocks them. As far as it knows: another of the account's may
+    /// have said otherwise since; the last word stands.
+    fn block(&mut self, d: usize, whom: usize) {
+        let (person, id) = (self.devices[d].person, self.ids[whom].clone());
+        let blocked = !self.has_blocked(d, &id);
+        // Two devices' words in the same millisecond have no order.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let done = self.client(d).set_blocked(&id, blocked);
+        // As the apps do after every tap: the storage goes out.
+        if let Ok(events) = self.client(d).maintenance() {
+            self.client(d).acknowledge_only(|_| true);
+            self.take(d, events);
+        }
+        self.say(format!("device {d} of {person} {}blocks {whom}: {done:?}", if blocked { "" } else { "un" }));
+        if self.has_blocked(d, &id) != blocked {
+            return;
+        }
+        if !blocked {
+            self.blocks.remove(&(person, whom));
+            return;
+        }
+        self.blocks.insert((person, whom));
+        // What they sent before may be read before the block or after it.
+        let devices: Vec<usize> = self.devices.iter().map(|d| d.person).collect();
+        for yo in self.yos.iter_mut().filter(|y| devices[y.from] == whom) {
+            yo.to.remove(&person);
+        }
+        // Off the list by it: a copy for this account's other devices that still waits goes no more.
+        for yo in self.yos.iter_mut().filter(|y| devices[y.from] == person && y.peer == Some(whom)) {
+            yo.own.clear();
+        }
     }
 
     /// A Yo from device `d`; `group`: which, else to `to`.
@@ -315,10 +412,29 @@ impl World<'_> {
         } && self.client(d).waiting() == 0;
         let state = self.client(d).saved().state;
         let known: Vec<_> = state.siblings.iter().map(|s| s.key).collect();
-        let own: BTreeSet<usize> =
-            (0..self.devices.len()).filter(|o| direct && known.contains(&self.client(*o).device_key())).collect();
+        // (A copy makes no new chat: only where the one it went to is known.)
+        let peer = to.first().copied().filter(|_| direct);
+        let hidden = peer.is_some_and(|to| self.blocks.contains(&(from, to)));
+        let peer_id = peer.map(|to| self.ids[to].clone()).unwrap_or_default();
+        let own: BTreeSet<usize> = (0..self.devices.len())
+            .filter(|o| {
+                let client = self.client(*o);
+                // (Blocked by another device: a copy that waits here goes no more once this one hears of it.)
+                direct
+                    && !hidden
+                    && known.contains(&client.device_key())
+                    && client.saved().state.contacts.get(&peer_id).is_some()
+            })
+            .collect();
         let listed = |key| state.roster_devices.iter().any(|(k, _)| *k == key);
         let unlisted = own.iter().copied().filter(|o| !listed(self.client(*o).device_key())).collect();
+        let sender = self.ids[from].clone();
+        let alive = self.alive();
+        let unsaid: Vec<usize> = alive.iter().copied().filter(|o| self.unsaid(*o)).collect();
+        let unsaid: BTreeSet<usize> = unsaid.into_iter().map(|o| self.devices[o].person).collect();
+        let deaf = (alive.into_iter())
+            .filter(|o| self.has_blocked(*o, &sender) || unsaid.contains(&self.devices[*o].person))
+            .collect();
         let sent = shared::send(&Shared(&self.devices[d].client), &target, Demo::Text(text.clone()));
         let told = match &sent {
             Ok(_) => "ok".to_owned(),
@@ -328,12 +444,14 @@ impl World<'_> {
         if let Ok(events) = sent {
             self.client(d).acknowledge_only(|_| true);
             self.take(d, events);
-            let to = to.into_iter().filter(|p| *p != from && may).collect();
-            self.yos.push(Yo { text, from: d, step: self.step, to, direct, own, unlisted });
+            let to = to.into_iter().filter(|p| *p != from && may && !self.blocks.contains(&(*p, from))).collect();
+            self.yos.push(Yo { text, from: d, step: self.step, to, direct, own, unlisted, peer, deaf });
             // The CLI ends now: nothing may be left for a later start when nothing went wrong.
             // (Its copy to a new device of this account waits for that one's keys.)
             let mut left = self.client(d).outbox_view();
-            left.retain(|entry| entry.user != self.ids[from]);
+            // (And who has a new key: it waits for that.)
+            left.retain(|entry| entry.user != self.ids[from] && entry.reason != oy_client::OutboxReason::TheirKey);
+            left.retain(|entry| entry.reason != oy_client::OutboxReason::Blocked);
             if quiet && !left.is_empty() {
                 return Err(format!("left waiting by a send: {left:?}"));
             }
@@ -347,6 +465,8 @@ impl World<'_> {
                 direct: false,
                 own: BTreeSet::new(),
                 unlisted: BTreeSet::new(),
+                peer: None,
+                deaf: BTreeSet::new(),
             });
         }
         Ok(())
@@ -369,6 +489,10 @@ impl World<'_> {
     fn swap(&mut self, first: usize) -> Checked {
         let person = self.devices[first].person;
         if let Some(third) = self.alive().into_iter().filter(|d| self.devices[*d].person == person).nth(2) {
+            // A block of its own that never reached the storage would go with it.
+            if self.unsaid(third) {
+                return Ok(());
+            }
             let number = self.client(third).device_number();
             let removed = self.client(first).remove_device(number);
             self.say(format!("device {third} of {person} removed: {removed:?}"));
@@ -402,24 +526,84 @@ impl World<'_> {
         }
     }
 
-    fn note_fellows(&mut self) {
+    /// Whom each device must not write to signed.
+    fn note_sealed(&mut self) {
         for device in &mut self.devices {
             // Of the groups the device knows as joined, those it is in at the hub too: only they vouch for it.
-            let groups = device.client.get_mut().unwrap().groups();
+            let client = device.client.get_mut().unwrap();
+            let groups = client.groups();
             let known = |id: &String| groups.iter().find(|g| g.id == *id && g.accepted && !g.left);
             let shared =
                 self.groups.iter().filter(|(id, people)| people.contains(&device.person) && known(id).is_some());
-            let fellows = shared.flat_map(|(_, people)| people).filter(|p| **p != device.person);
+            let fellows: BTreeSet<usize> = shared.flat_map(|(_, people)| people).copied().collect();
+            let contacts = client.saved().state.contacts.clone();
+            let friend = |id: &String| {
+                contacts.get(id).is_some_and(|c| c.accepted && (c.profile_key.is_some() || c.key_refused_at > 0))
+            };
             let mut net = device.net.lock().unwrap();
-            net.fellows = fellows.map(|p| path_to(&self.ids[*p])).collect();
+            net.sealed_to = (0..self.ids.len())
+                .filter(|p| *p != device.person && (fellows.contains(p) || friend(&self.ids[*p])))
+                .map(|p| path_to(&self.ids[p]))
+                .collect();
             net.step = self.step;
         }
     }
 
     fn act(&mut self) -> Checked {
-        let alive = self.alive();
-        let d = *self.random.one(&alive);
+        let alive: Vec<usize> = self.alive().into_iter().filter(|d| self.devices[*d].away < self.step).collect();
+        let Some(d) = alive.first().map(|_| *self.random.one(&alive)) else { return Ok(()) };
         let person = self.devices[d].person;
+        let other = (person + 1 + self.random.below(self.ids.len() - 1)) % self.ids.len();
+        match self.random.below(100) {
+            0..12 => {
+                self.block(d, other);
+                return Ok(());
+            }
+            // Two devices of an account at once, neither knowing of the other's.
+            12..16 => {
+                let two: Vec<usize> = alive.iter().copied().filter(|o| self.devices[*o].person == person).collect();
+                for d in two.into_iter().take(2) {
+                    let whom = (person + 1 + self.random.below(self.ids.len() - 1)) % self.ids.len();
+                    self.block(d, whom);
+                }
+                return Ok(());
+            }
+            // Blocked by mistake.
+            16..18 => {
+                self.block(d, other);
+                self.block(d, other);
+                return Ok(());
+            }
+            18..21 => {
+                let steps = 5 + self.random.below(15);
+                self.devices[d].away = self.step + steps;
+                self.say(format!("device {d} is offline for {steps} steps"));
+                return Ok(());
+            }
+            // What it read is answered by nothing: its receipts are lost.
+            21..25 => {
+                let read = self.read(d, 0);
+                self.restart(d, |state| {
+                    for (user, contact) in
+                        state.contacts.iter().map(|(u, c)| (u.clone(), c.clone())).collect::<Vec<_>>()
+                    {
+                        let mut contact = oy_client::state::Contact::clone(&contact);
+                        contact.receipt_due = false;
+                        state.contacts.insert(user, contact);
+                    }
+                    let receipt = |plain: &[u8]| {
+                        let plain = oyip::decode::<oyip::seal::envelope::Plain>(plain).unwrap();
+                        let message = oy_client::Message::<Demo>::decode(plain.content.as_slice());
+                        message
+                            .is_ok_and(|m| matches!(oy_client::AppContent::control(&m.content), Some(Control::Receipt)))
+                    };
+                    state.outbox.retain(|item| item.device.is_some() || !receipt(&item.plain));
+                });
+                self.say(format!("device {d} reads, its receipts are lost: {read:?}"));
+                return Ok(());
+            }
+            _ => {}
+        }
         let g = self.random.below(self.groups.len());
         let id = self.groups[g].0.clone();
         match self.random.below(100) {
@@ -460,8 +644,6 @@ impl World<'_> {
                 self.say(format!("device {d} renames group {g}: {named:?}"));
             }
             80..82 if self.groups[g].1.contains(&person) && self.groups[g].1.len() > 2 && person > 0 => {
-                // Nobody vouches for this account in it any more: its word to the others may go signed.
-                self.devices[d].net.lock().unwrap().fellows.clear();
                 let left = self.client(d).leave_group(&id);
                 let left = self.took(d, left);
                 self.say(format!("device {d} leaves group {g}: {left:?}"));
@@ -470,7 +652,6 @@ impl World<'_> {
             82..84 if person == 0 && self.groups[g].1.len() > 2 => {
                 let last = *self.groups[g].1.last().unwrap();
                 let who = [self.ids[last].clone()];
-                self.devices[d].net.lock().unwrap().fellows.clear();
                 let removed = self.client(d).remove_from_group(&id, &who);
                 let removed = self.took(d, removed);
                 self.say(format!("device {d} removes {last} from group {g}: {removed:?}"));
@@ -492,6 +673,7 @@ impl World<'_> {
                     Route::Groups(1),
                     Route::Deliver,
                     Route::Endorsed,
+                    Route::Keyed,
                     Route::Vault,
                     Route::Inbox,
                     Route::Ack,
@@ -499,7 +681,7 @@ impl World<'_> {
                 ];
                 let route = *self.random.one(&routes);
                 let kinds: &[(u16, &'static str)] = match route {
-                    Route::Endorsed => &[(403, "")],
+                    Route::Endorsed | Route::Keyed => &[(403, "")],
                     Route::Deliver => &[(503, ""), (429, "ip 20"), (429, "pair 20"), (507, ""), (0, "")],
                     Route::Lookup | Route::Groups(_) => &[(503, ""), (429, "device 20"), (429, ""), (0, "")],
                     _ => &[(503, ""), (429, ""), (0, "")],
@@ -517,6 +699,9 @@ impl World<'_> {
         if self.random.below(6) == 0 {
             let ms = *self.random.one(&[5_000, 31_000, 61_000]);
             self.client(d).pass_time_for_tests(ms);
+        }
+        if self.random.below(10) == 0 {
+            self.ahead.fetch_add(*self.random.one(&[MINUTE, 5 * MINUTE, 20 * MINUTE]), Ordering::Relaxed);
         }
         Ok(())
     }
@@ -538,12 +723,15 @@ impl World<'_> {
         Ok(())
     }
 
-    /// The hub answers again, everyone reads a few rounds: everything is where it should be.
-    fn end(&mut self) -> Checked {
+    /// The hub answers again and everyone reads, ten rounds with `ms` before each; what went wrong in the last.
+    fn settle(&mut self, ms: u64) -> Vec<String> {
         let alive = self.alive();
         let mut last = Vec::new();
-        for round in 0..8 {
+        for round in 0..10 {
             last.clear();
+            self.step += 1;
+            self.note_sealed();
+            self.ahead.fetch_add(ms, Ordering::Relaxed);
             for d in &alive {
                 self.devices[*d].net.lock().unwrap().faults.clear();
                 self.client(*d).fail_receives_for_tests(0);
@@ -559,14 +747,98 @@ impl World<'_> {
                 self.take(*d, events.unwrap_or_default());
             }
         }
+        last
+    }
+
+    /// Everything settles, and everyone writes to everyone once more: everything is where it should be.
+    fn end(&mut self) -> Checked {
+        let mut last = self.settle(16 * MINUTE);
+        self.say("everyone writes to everyone".into());
+        for from in 0..self.ids.len() {
+            let own: Vec<usize> = self.alive().into_iter().filter(|d| self.devices[*d].person == from).collect();
+            for to in (0..self.ids.len()).filter(|to| *to != from) {
+                let d = *self.random.one(&own);
+                if !self.blocks.contains(&(from, to)) {
+                    self.send(d, None, to)?;
+                }
+            }
+        }
+        // Over a day: what waits for a key ends.
+        last.extend(self.settle(3 * HOUR));
+        let devices: Vec<usize> = self.devices.iter().map(|d| d.person).collect();
+        // Not sent, the person sends it again, as a request: that arrives, and both have the other's key.
+        let ended = std::mem::take(&mut self.ended);
+        let pairs: BTreeSet<(usize, usize)> = ended.iter().map(|(d, _, to)| (*d, *to)).collect();
+        for (d, to) in pairs {
+            let from = devices[d];
+            if self.blocks.contains(&(to, from)) || self.blocks.contains(&(from, to)) || self.devices[d].gone {
+                continue;
+            }
+            let path = path_to(&self.ids[to]);
+            self.devices[d].net.lock().unwrap().sealed_to.remove(&path);
+            self.send(d, None, to)?;
+            let id = self.ids[to].clone();
+            let sent = self.client(d).send_as_request(&id);
+            self.say(format!("device {d} sends it to {to} as a request: {:?}", sent.as_ref().err()));
+            self.take(d, sent.unwrap_or_default());
+            self.taps += 1;
+            last.extend(self.settle(MINUTE));
+        }
+        for (_, text, to) in &self.ended {
+            last.push(format!("{text} to {to}: not sent, though as a request"));
+        }
+        // What someone still blocked was sent waits for the unblock.
+        for yo in &mut self.yos {
+            yo.to.retain(|to| !self.blocks.contains(&(devices[yo.from], *to)));
+        }
+        for (from, text, to) in ended {
+            let yo = self.yos.iter_mut().find(|y| y.from == from && y.text == text).unwrap();
+            yo.to.remove(&to);
+            let shown = |d: &Device| d.person == to && d.shown.contains_key(&text);
+            if let Some(there) = self.devices.iter().position(shown) {
+                last.push(format!("{text} told as not sent, but shown at device {there}"));
+            }
+        }
+        let alive = self.alive();
+        last.append(&mut self.broken);
+        for d in &alive {
+            let person = self.devices[*d].person;
+            let state = self.client(*d).saved().state;
+            for other in (0..self.ids.len()).filter(|p| *p != person) {
+                let contact = state.contacts.get(&self.ids[other]);
+                let blocked = contact.as_ref().is_some_and(|c| c.blocked);
+                if blocked != self.blocks.contains(&(person, other)) {
+                    last.push(format!("device {d} of {person}: {other} blocked: {blocked}"));
+                }
+                // The key of who blocked them is not here; nor is an old one, or none, of whom they wrote to just now.
+                let theirs = alive.iter().copied().find(|o| self.devices[*o].person == other).unwrap();
+                let now = self.client(theirs).saved().state.profile_key;
+                let Some(contact) = contact else { continue };
+                let mut held = contact.keys_aside.iter().map(|k| k.key).chain(contact.profile_key);
+                if self.blocks.contains(&(other, person)) && held.any(|key| Some(key) == now) {
+                    last.push(format!("device {d} of {person} has the key of {other}, who blocked them"));
+                }
+                let apart = self.blocks.contains(&(other, person)) || self.blocks.contains(&(person, other));
+                if contact.accepted && !apart && contact.profile_key != now {
+                    let held = contact.profile_key.is_some();
+                    last.push(format!("device {d} of {person}: not the key of {other} (one held: {held})"));
+                }
+            }
+        }
         let mut wrong = last;
         let strict = std::env::var("STRICT").is_ok();
         for d in &alive {
             let saved = self.client(*d).saved();
-            let (waiting, parked) = (self.client(*d).waiting(), self.client(*d).deferred());
+            let parked = self.client(*d).deferred();
             let held = saved.state.group_held.len();
+            let mut view = self.client(*d).outbox_view();
+            // For whom this account has blocked itself it waits; for who blocked this account, a day (a key, a receipt).
+            let me = self.devices[*d].person;
+            let blockers: Vec<&String> =
+                self.blocks.iter().filter(|(_, whom)| *whom == me).map(|(by, _)| &self.ids[*by]).collect();
+            view.retain(|entry| entry.reason != oy_client::OutboxReason::Blocked && !blockers.contains(&&entry.user));
+            let waiting = view.len();
             if (waiting, parked, held) != (0, 0, 0) {
-                let view = self.client(*d).outbox_view();
                 wrong.push(format!("device {d}: {waiting} wait, {parked} parked, {held} held: {view:?}"));
             }
             let own = &self.devices[*d];
@@ -575,7 +847,7 @@ impl World<'_> {
             }
             for yo in self.yos.iter().filter(|y| y.from != *d && own.born < y.step) {
                 let lost = !strict && yo.unlisted.contains(d) && self.devices[yo.from].net.lock().unwrap().no_vault;
-                let theirs = yo.to.contains(&own.person) || (yo.own.contains(d) && !lost);
+                let theirs = yo.to.contains(&own.person) && !yo.deaf.contains(d) || (yo.own.contains(d) && !lost);
                 if theirs && !own.shown.contains_key(&yo.text) {
                     wrong.push(format!(
                         "device {d} of {}: {} of step {} by device {} of {} missing",
@@ -583,15 +855,10 @@ impl World<'_> {
                     ));
                 }
             }
-            // Signed names its sender: never to a fellow member, but after the hub refused two endorsements for them.
-            let net = own.net.lock().unwrap();
-            for (step, path) in &net.signed {
+            // Signed names its sender: never to a friend or a fellow member.
+            for (step, path) in &own.net.lock().unwrap().signed {
                 let to = self.ids.iter().position(|id| path_to(id) == *path);
-                let Some(to) = to.filter(|p| *p != own.person) else { continue };
-                let fellow = self.groups.iter().any(|(_, m)| m.contains(&to) && m.contains(&own.person));
-                if fellow && net.refused.get(path).copied().unwrap_or(0) < 2 {
-                    wrong.push(format!("device {d} of {}: signed to {to} at step {step}", own.person));
-                }
+                wrong.push(format!("device {d} of {}: signed to {to:?} at step {step}", own.person));
             }
         }
         if wrong.is_empty() {
@@ -608,15 +875,23 @@ impl World<'_> {
         let burst = (self.random.below(4) == 0).then(|| self.random.below(steps));
         for step in 0..steps {
             self.step = step + 1;
-            self.note_fellows();
+            self.note_sealed();
             if burst == Some(step) {
                 self.burst()?;
             }
             self.act()?;
         }
-        self.step += 1;
         self.end()
     }
+}
+
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+
+/// The client's clock, as far ahead as all of them are.
+fn clock(ahead: &Arc<AtomicU64>, client: &mut Client) {
+    let ahead = ahead.clone();
+    client.set_clock(Arc::new(move || oy_client::wall_ms() + ahead.load(Ordering::Relaxed)));
 }
 
 fn path_to(user: &str) -> String {
