@@ -879,11 +879,8 @@ impl<C: AppContent> Client<C> {
 
     /// A contact whose devices the pinned identity does not all vouch for: looked up again (its roster may be newer).
     pub(crate) fn refresh_identity(&mut self, user: &str) {
-        // This account's own: the roster comes with the vault.
+        // This account's own: the roster comes with the vault, asked for before the next delivery (`prepare`).
         if user == self.state.user_id {
-            if self.devices_of(user).iter().any(|d| !self.vouched(user, &d.key)) {
-                self.vault_sync_quietly();
-            }
             return;
         }
         let unvouched = self.devices_of(user).iter().any(|d| !self.vouched(user, &d.key));

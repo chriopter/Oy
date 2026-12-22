@@ -17,6 +17,8 @@ pub(super) const UNREAD_KEPT: usize = 32;
 pub(super) const UNREAD_THREADS: usize = 256;
 /// The most own devices kept as dropped from the roster (`siblings_retired`).
 const KEPT_RETIRED: usize = 64;
+/// The vault asked for a device its roster does not list: not again for this long at first.
+const VAULT_PAUSE_FIRST_MS: u64 = 60_000;
 
 impl<C: AppContent> Client<C> {
     /// A sync to this account's other devices; `false`: none to take it.
@@ -108,6 +110,69 @@ impl<C: AppContent> Client<C> {
     fn own_audience(&self) -> Vec<Key> {
         let retired = &self.state.siblings_retired;
         self.state.siblings.iter().map(|d| d.key).filter(|k| !retired.contains(k)).collect()
+    }
+
+    /// Whether this item is a copy only for own devices the signed roster does not list (yet): it gets them nothing
+    /// (spec 2.6), so it waits until the roster does, the device is gone, or it is as old as any message kept.
+    pub(super) fn waits_for_roster(&self, item: &Outgoing) -> bool {
+        let own = &self.state.user_id;
+        if item.user != *own || item.device.is_some() {
+            return false;
+        }
+        let mut to = self.state.siblings.iter().filter(|d| item.audience.contains(&d.key)).peekable();
+        to.peek().is_some() && to.all(|d| !self.vouched(own, &d.key))
+    }
+
+    /// A copy for own devices of which the signed roster lists only some becomes two: theirs goes now, the others'
+    /// waits (`waits_for_roster`) and keeps nobody from anything.
+    pub(super) fn split_for_roster(&mut self) {
+        let own = self.state.user_id.clone();
+        let (listed, unlisted): (Vec<Key>, Vec<Key>) =
+            self.roster_keys(&own).into_iter().partition(|key| self.vouched(&own, key));
+        if unlisted.is_empty() {
+            return;
+        }
+        let mut waiting = Vec::new();
+        for item in self.state.outbox.iter_mut().filter(|item| item.user == own && item.device.is_none()) {
+            let has = |keys: &[Key]| item.audience.iter().any(|key| keys.contains(key));
+            if !has(&listed) || !has(&unlisted) {
+                continue;
+            }
+            let (later, now) = item.audience.iter().copied().partition(|key| unlisted.contains(key));
+            item.audience = now;
+            item.payloads.clear();
+            self.state.next_seq += 1;
+            waiting.push(Outgoing { seq: self.state.next_seq, audience: later, ..item.clone() });
+        }
+        self.state.outbox.extend(waiting);
+    }
+
+    /// Asks for the vault while a copy waits for its roster (`waits_for_roster`), not sooner than a pause that doubles
+    /// up to an hour. A failure is for later, but one that says to hold everything (a `429`) or that nothing is saved.
+    pub(super) fn ask_vault_for_unlisted(&mut self) -> Result<()> {
+        self.split_for_roster();
+        let waits = |c: &Self| c.state.outbox.iter().any(|item| c.waits_for_roster(item));
+        if !waits(self) || self.monotonic() < self.vault_pause.0 {
+            return Ok(());
+        }
+        let asked = self.follow_vault(false);
+        self.vault_pause = match waits(self) {
+            true => {
+                let pause = (self.vault_pause.1 * 2).clamp(VAULT_PAUSE_FIRST_MS, HOUR_MS);
+                (self.monotonic() + pause, pause)
+            }
+            false => (0, 0),
+        };
+        match asked {
+            Err(
+                error @ (Error::Refused(status::RATE_LIMITED) | Error::Limited(_) | Error::Save(_) | Error::Replaced),
+            ) => Err(error),
+            Err(error) => {
+                self.note(format!("vault: {error}"));
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
     }
 
     /// Notes an own device the roster dropped: nothing goes to it from here again.

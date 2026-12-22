@@ -36,6 +36,7 @@ impl<C: AppContent> Client<C> {
         {
             return;
         }
+        self.split_for_roster();
         for i in 0..self.state.outbox.len() {
             let item = &self.state.outbox[i];
             if item.user != user || !item.payloads.is_empty() || item.device.is_some() || !self.still_in_group(item) {
@@ -66,14 +67,15 @@ impl<C: AppContent> Client<C> {
     /// The one place that ends what waits: past the retention limit; or, with the inbox just read to its end (a key may
     /// have been there), after `KEY_WAIT_MS` for a friend's new key, or `UNENDORSED_MS` for an endorsement once the hub
     /// said "no" again. Never what is on its way. Called when something is queued, the inbox was read, or the hub said
-    /// "no". Whether anything ended.
+    /// "no". Whether anything ended. Copies that wait for the signed roster have a cap of their own: they push out none
+    /// that can go.
     pub(super) fn settle(&mut self) -> bool {
         let now = (self.clock)();
         let read = self.beside.inbox_read_at.is_some_and(|at| !passed(self.monotonic(), at, INBOX_READ_MS));
         let mut counts = BTreeMap::new();
         let (mut kept, mut unendorsed, mut unkeyed) = (Vec::new(), Vec::new(), Vec::new());
         for item in self.state.outbox.iter().rev() {
-            let count = counts.entry(item.user.as_str()).or_insert(0usize);
+            let count = counts.entry((item.user.as_str(), self.waits_for_roster(item))).or_insert(0usize);
             let age = now.saturating_sub(item.queued_at);
             if self.delivering.contains(&item.user) {
                 *count += 1;
@@ -306,6 +308,16 @@ impl<C: AppContent> Client<C> {
 
     /// The sessions the outbox needs, from the hub. A user it cannot get them for now waits.
     pub(super) fn prepare(&mut self) -> Result<()> {
+        // A `429` to a lookup (or to what goes signed) holds them all for its time: never asked again at once.
+        let mono = self.monotonic();
+        if self.held_until.lookups > mono || self.held_until.signed > mono {
+            return Ok(());
+        }
+        // First, so a device listed by now gets its session below.
+        match self.ask_vault_for_unlisted() {
+            Err(error) if self.limited(&error) => return Ok(()),
+            asked => asked?,
+        }
         let now = (self.clock)();
         let outdated = self.state.contacts.indexed(&crate::state::Ix::Outdated);
         for user in outdated {
@@ -316,6 +328,7 @@ impl<C: AppContent> Client<C> {
             .outbox
             .iter()
             .filter(|item| item.device.is_none() && !self.blocked(&item.user) && !self.delivering.contains(&item.user))
+            .filter(|item| !self.waits_for_roster(item))
             .filter(|item| self.roster_unknown(&item.user) || self.missing_session(&item.user, &item.audience))
             .filter(|item| !self.state.contacts.get(&item.user).is_some_and(|c| c.unconfirmed))
             .filter(|item| {
@@ -323,11 +336,6 @@ impl<C: AppContent> Client<C> {
             })
             .map(|item| item.user.clone())
             .collect();
-        // A `429` to a lookup (or to what goes signed) holds them all for its time: never asked again at once.
-        let mono = self.monotonic();
-        if self.held_until.lookups > mono || self.held_until.signed > mono {
-            return Ok(());
-        }
         self.lookup_wait.retain(|_, until| *until > mono);
         // A group without any, or not to be had now: another one with the same member in it does as well.
         let mut tried = BTreeSet::new();
@@ -410,6 +418,7 @@ impl<C: AppContent> Client<C> {
         let unkeyed: BTreeSet<String> =
             (self.state.outbox.iter()).filter(|i| !self.has_key(&i.user)).map(|i| i.user.clone()).collect();
         let unread: BTreeSet<String> = unkeyed.into_iter().filter(|user| !self.open_page_of(user)).collect();
+        self.split_for_roster();
         // Users whose envelopes another flush is sending, or that cannot be written to now: theirs wait, in order.
         let mut waiting = self.delivering.clone();
         let now = self.monotonic();
@@ -446,6 +455,10 @@ impl<C: AppContent> Client<C> {
                 continue;
             }
             let item = &self.state.outbox[i];
+            if self.waits_for_roster(item) {
+                i += 1;
+                continue;
+            }
             if item.payloads.is_empty() || item.made_for != current {
                 // A plaintext (a decryption error) needs no session, only the device.
                 if (item.device.is_none() && self.missing_session(&user, &item.audience)) || self.roster_unknown(&user)

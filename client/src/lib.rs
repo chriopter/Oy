@@ -763,6 +763,9 @@ pub struct Client<C: AppContent> {
     /// The own key into the groups waits until then (wall ms), after the hub refused its credential, and the pause
     /// it waited (`key_groups`); in memory, a restart tries at once.
     key_pause: (u64, u64),
+    /// The vault is not asked until then (`monotonic`) for own devices the signed roster does not list, and the pause
+    /// it waited (`ask_vault_for_unlisted`); in memory, a restart asks at once.
+    vault_pause: (u64, u64),
     /// Deliveries the hub took on a group send endorsement alone (`endorsed_deliveries`).
     endorsed_sent: u64,
     /// Transactions open (`atomic`), and a save asked for inside one, made once the outermost stands (records read on
@@ -1318,6 +1321,7 @@ impl<C: AppContent> Client<C> {
             zk: groups::test_zk(),
             group_auth: None,
             key_pause: (0, 0),
+            vault_pause: (0, 0),
             endorsed_sent: 0,
             atomic_depth: 0,
         }
@@ -1560,9 +1564,10 @@ impl<C: AppContent> Client<C> {
         self.state.deferred.len()
     }
 
-    /// Envelopes waiting to be taken by the hub; not those held for a blocked user (spec 3.3).
+    /// Envelopes waiting to be taken by the hub; not those held for a blocked user (spec 3.3), nor for own devices
+    /// the signed roster does not list: an app tries again while this is not 0, and those can wait for weeks.
     pub fn waiting(&self) -> usize {
-        self.state.outbox.iter().filter(|item| !self.blocked(&item.user)).count()
+        self.state.outbox.iter().filter(|item| !self.blocked(&item.user) && !self.waits_for_roster(item)).count()
     }
 
     /// Whether what waits for `user` waits for this recipient alone: a request past its bucket (`429`, spec 3.3: it
@@ -1968,6 +1973,9 @@ impl<C: AppContent> Client<C> {
                     if !devices.iter().any(|d| d.key == old.key) {
                         self.retire_sibling(old.key);
                     }
+                }
+                if !added.is_empty() {
+                    self.vault_pause = (0, 0);
                 }
                 self.state.siblings = devices;
             } else {
@@ -3678,6 +3686,29 @@ mod handle_tests {
         assert_eq!(client.state.outbox.len(), OUTBOX_PER_RECIPIENT + 1);
         assert_eq!(client.state.outbox[1].plain, 3usize.to_be_bytes());
         assert_eq!(client.dropped(), 3);
+        // Copies that wait for the signed roster fill a cap of their own, push out nothing and are no work left.
+        let own = client.state.user_id.clone();
+        client.state.vault_enforced = true;
+        let contents = Default::default();
+        client.state.vault = Some(vault::Held { key: [0; 32], serial: 1, contents, admitting: vec![] });
+        client.state.siblings = vec![Slot { key: [7; 32], slot: 7 }, Slot { key: [8; 32], slot: 8 }];
+        client.state.roster_devices = vec![([7; 32], 7)];
+        let before = (client.state.outbox.clone(), client.waiting());
+        for (to, count) in [([7; 32], OUTBOX_PER_RECIPIENT), ([8; 32], OUTBOX_PER_RECIPIENT + 3)] {
+            for seq in 0..count as u64 {
+                let (user, plain) = (own.clone(), vec![1]);
+                let seq = 10_000 * u64::from(to[0]) + seq;
+                let copy = Outgoing { queued_at: 100, seq, user, plain, audience: vec![to], ..Default::default() };
+                client.state.outbox.push_back(copy);
+            }
+        }
+        client.settle();
+        let to = |key: [u8; 32]| client.state.outbox.iter().filter(|i| i.audience == [key]).count();
+        assert_eq!((to([7; 32]), to([8; 32])), (OUTBOX_PER_RECIPIENT, OUTBOX_PER_RECIPIENT));
+        assert_eq!(client.waiting(), before.1 + OUTBOX_PER_RECIPIENT);
+        client.state.vault = None;
+        client.state.siblings.clear();
+        client.state.outbox = before.0;
         let mut client = Client::<C>::restore(Arc::new(Offline), &client.saved()).unwrap();
         client.set_clock(Arc::new(|| 100 + OUTBOX_KEPT_MS));
         assert!(!client.settle(), "exactly 30 days is kept");

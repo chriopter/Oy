@@ -837,6 +837,163 @@ fn a_new_device_with_a_removed_ones_number_opens_what_it_gets() {
     }
 }
 
+/// An account whose first device does not know of its newest yet, let in by another; what the hub says to the first is
+/// `instead`. (Oy#17)
+struct NewDevice {
+    friend: String,
+    first: Client,
+    by: Client,
+    new: Client,
+    instead: Instead,
+    line: Arc<dyn Transport>,
+    zk: Vec<u8>,
+}
+
+impl NewDevice {
+    fn new(name: &str) -> NewDevice {
+        let (url, zk) = hub(GROUP_SIZE);
+        let instead = Instead::default();
+        let to: Arc<dyn Transport> = Arc::new(Answering(line(&url), instead.clone()));
+        let friend = client(&url, &zk, &format!("{name}FRIEND")).user_id().to_owned();
+        let mut first = client_on(to.clone(), &zk, name);
+        first.send(&friend, Demo::Text("known".into())).unwrap();
+        let mut by = second(&url, &zk, name, &mut first);
+        for _ in 0..2 {
+            for c in [&mut first, &mut by] {
+                c.sync(0).unwrap();
+                c.after_sync().unwrap();
+            }
+        }
+        by.send(&friend, Demo::Text("known here too".into())).unwrap();
+        let mut new = second(&url, &zk, name, &mut by);
+        new.send(&friend, Demo::Text("known there as well".into())).unwrap();
+        assert_eq!(first.waiting(), 0);
+        NewDevice { friend, first, by, new, instead, line: to, zk }
+    }
+
+    /// The vault away (`status`), the first device hears of the new one from the hub: what it sends from now on is for
+    /// that one too.
+    fn hears(&mut self, status: u16, body: &'static str) {
+        answer(&self.instead, "/v1/vault", status, body);
+        self.says("zero");
+    }
+
+    fn says(&mut self, text: &str) {
+        self.first.send(&self.friend, Demo::Text(text.into())).unwrap();
+    }
+
+    /// What waits at the first device, copies for unlisted devices too.
+    fn waits(&self) -> usize {
+        self.first.saved().state.outbox.len()
+    }
+
+    fn vault_back(&mut self) {
+        *self.instead.lock().unwrap() = None;
+        self.first.pass_time_for_tests(3_600_001);
+        self.first.sync(0).unwrap();
+        self.first.after_sync().unwrap();
+    }
+}
+
+/// What the account's device shows as sent from another one.
+fn sent_copies(c: &mut Client) -> Vec<String> {
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        for event in c.sync(0).unwrap() {
+            if let Event::Sent { content: Demo::Text(text), .. } = event {
+                texts.push(text);
+            }
+        }
+        c.acknowledge_only(|_| true);
+    }
+    texts
+}
+
+/// The vault not to be had when the hub names a new own device: its copy waits, over a restart too, and comes once
+/// when the vault can be read. The account's other device has its own at once.
+#[test]
+fn a_copy_for_a_new_device_waits_for_the_vault() {
+    for (status, body) in [(503, ""), (429, "device 20")] {
+        let mut a = NewDevice::new(&format!("AWAY{status}"));
+        a.hears(status, body);
+        a.says("one");
+        a.first.pass_time_for_tests(61_000);
+        a.says("two");
+        let theirs = sent_copies(&mut a.by);
+        assert!(theirs.ends_with(&["one".into(), "two".into()]), "{status}: the others do not wait: {theirs:?}");
+        assert!(sent_copies(&mut a.new).is_empty(), "{status}: nothing to a device no roster lists");
+        a.first = ready(Client::restore(a.line.clone(), &a.first.saved()).unwrap(), &a.zk);
+        assert_eq!(a.waits(), 2, "{status}: {:?}", a.first.outbox_view());
+        assert_eq!(a.first.waiting(), 0, "{status}: no work left for the app: {:?}", a.first.outbox_view());
+        a.vault_back();
+        assert_eq!(sent_copies(&mut a.new), ["one", "two"], "{status}: {:?}", a.first.drop_reasons());
+        assert_eq!((a.waits(), a.first.dropped()), (0, 0), "{status}");
+        assert!(sent_copies(&mut a.by).is_empty(), "{status}: once");
+    }
+}
+
+/// The same with no other device: nothing is dropped for want of one.
+#[test]
+fn a_copy_for_the_only_other_device_waits_for_the_vault() {
+    let mut a = NewDevice::new("VAULTONLY");
+    let number = a.by.device_number();
+    a.new.remove_device(number).unwrap();
+    a.hears(503, "");
+    a.says("one");
+    assert_eq!((a.waits(), a.first.dropped()), (1, 0), "{:?}", a.first.drop_reasons());
+    a.vault_back();
+    assert_eq!(sent_copies(&mut a.new), ["one"]);
+}
+
+/// The new device removed again while the vault is away: what waits for it goes with it.
+#[test]
+fn a_copy_for_a_device_gone_again_does_not_stay() {
+    let mut a = NewDevice::new("VAULTGONE");
+    a.hears(503, "");
+    a.says("one");
+    assert_eq!(a.waits(), 1);
+    let number = a.new.device_number();
+    a.by.remove_device(number).unwrap();
+    a.says("two");
+    assert_eq!(a.waits(), 0, "{:?}", a.first.outbox_view());
+    assert!(sent_copies(&mut a.by).ends_with(&["one".into(), "two".into()]));
+}
+
+/// A vault that stays away is asked for ever more rarely, never during a hold it named, and what waits for it ends as
+/// any message kept too long.
+#[test]
+fn a_vault_that_stays_away_is_not_hammered() {
+    let mut a = NewDevice::new("VAULTLONG");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let refuse = |a: &NewDevice, status, body: &'static str| {
+        let asked = asked.clone();
+        *a.instead.lock().unwrap() = Some(Box::new(move |path, _| {
+            path.starts_with("/v1/vault").then(|| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Response { status, body: body.as_bytes().to_vec() }
+            })
+        }));
+    };
+    refuse(&a, 503, "");
+    for n in 0..30 {
+        a.says(&format!("{n}"));
+        a.first.pass_time_for_tests(60_000);
+    }
+    // From the second on: at 1, 2, 4, 8 and 16 minutes.
+    assert_eq!(asked.swap(0, Ordering::Relaxed), 5);
+    refuse(&a, 429, "device 3000");
+    a.first.pass_time_for_tests(3_600_000);
+    for n in 30..40 {
+        a.says(&format!("{n}"));
+    }
+    assert_eq!(asked.load(Ordering::Relaxed), 1, "a 429 holds the next");
+    assert_eq!(a.waits(), 39, "{:?}", a.first.outbox_view());
+    a.first.set_clock(Arc::new(|| oy_client::wall_ms() + 31 * 24 * 3_600_000));
+    let _ = a.first.sync(0);
+    let _ = a.first.after_sync();
+    assert_eq!(a.waits(), 0, "{:?}", a.first.outbox_view());
+}
+
 /// The hold full, one of the groups in it not to be had now: the others' Yos show and their room is used again, for
 /// as many groups as come.
 #[test]
