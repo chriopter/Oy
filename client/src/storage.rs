@@ -396,7 +396,7 @@ impl<C: AppContent> Client<C> {
         // Added (again): a contact as a yes makes one (spec 3.3), told this account's key.
         let adding = self.state.lists.friend(user).is_none_or(|f| f.removed.value);
         if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| adding && !c.accepted && !c.probe_service) {
-            contact.accepted = true;
+            (contact.accepted, contact.written_to) = (true, true);
             contact.chat = true;
             contact.key_due = !contact.blocked && !contact.gone;
         }
@@ -443,7 +443,7 @@ impl<C: AppContent> Client<C> {
         self.open_page_of(user);
         let now = crate::wall_ms();
         if let Some(contact) = self.state.contacts.get_mut(user) {
-            contact.accepted = false;
+            (contact.accepted, contact.written_to) = (false, false);
             contact.chat = false;
             contact.key_due = false;
             contact.owe_nothing();

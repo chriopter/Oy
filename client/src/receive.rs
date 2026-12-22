@@ -706,14 +706,16 @@ impl<C: AppContent> Client<C> {
         if matches!(message.content.control(), Some(Control::Sync(_))) {
             return Ok(());
         }
-        if certified.is_none() && !self.probe_service(&user) {
-            self.identified_from(&user)?;
-        }
         if let (true, Some(at)) = (certified.is_some(), self.received_ms) {
             let receipt = matches!(message.content.control(), Some(Control::Receipt));
             self.key_heard(&user, &payload.device_key, at, receipt);
         }
-        self.received(&user, &payload.device_key, plain.content.as_slice(), message)
+        self.received(&user, &payload.device_key, plain.content.as_slice(), message)?;
+        // After it: a key of theirs it brought is taken, so this account's goes back sealed.
+        if certified.is_none() && !self.probe_service(&user) {
+            self.identified_from(&user)?;
+        }
+        Ok(())
     }
 
     /// Whether this plaintext from `user` comes for the first time (the last `SEEN` kept), noting it.

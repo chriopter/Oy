@@ -2423,10 +2423,14 @@ impl<C: AppContent> Client<C> {
 
     /// Writing to someone accepts them (spec 3.3): they get this account's profile key.
     fn accept_writing(&mut self, user: &str) {
-        if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| !c.accepted && (!c.probe_service || c.chat))
-        {
-            contact.accepted = true;
-            contact.key_due = true;
+        // Looked at first: one not changed is not noted (each noted is written again).
+        let new = |c: &Contact| !(c.accepted && c.written_to) && (!c.probe_service || c.chat);
+        if !self.state.contacts.get(user).is_some_and(|c| new(&c)) {
+            return;
+        }
+        if let Some(contact) = self.state.contacts.get_mut(user) {
+            contact.key_due |= !contact.accepted;
+            (contact.accepted, contact.written_to) = (true, true);
         }
     }
 
@@ -3161,6 +3165,7 @@ impl<C: AppContent> Client<C> {
             (self.state.groups.values()).filter(|g| g.accepted && !g.left).flat_map(|g| &g.members).collect();
         let members: BTreeSet<String> = page.iter().filter(|user| members.contains(user)).cloned().collect();
         for user in &page {
+            self.note_written_before(user);
             let friend = self.state.lists.friend(user).is_some_and(|f| !f.removed.value);
             let member = members.contains(user);
             let Some(contact) = self.state.contacts.get_mut(user) else { continue };
@@ -3170,6 +3175,21 @@ impl<C: AppContent> Client<C> {
             contact.key_due = owed && !contact.blocked && !contact.gone;
         }
         self.state.key_walk = Some(last);
+    }
+
+    /// A build of before did not note whom this device wrote to (`Contact::written_to`): a message it sent them says so.
+    fn note_written_before(&mut self, user: &str) {
+        let open = |c: &Contact| c.accepted && !c.written_to && c.profile_key.is_none();
+        if !self.state.contacts.get(user).is_some_and(|c| open(&c)) || self.take_trail(user).is_err() {
+            return;
+        }
+        let shown = |m: Message<C>| m.group.is_none() && shown(&m.content);
+        let wrote = |c: &Contact| c.sent.iter().any(|sent| Message::<C>::decode(sent).is_ok_and(shown));
+        if self.state.contacts.get(user).is_some_and(|c| wrote(&c)) {
+            if let Some(contact) = self.state.contacts.get_mut(user) {
+                contact.written_to = true;
+            }
+        }
     }
 
     /// A walk done and its keys delivered (none waits in the outbox for anyone else): the storage notes the generation
@@ -3225,11 +3245,11 @@ impl<C: AppContent> Client<C> {
         if !self.blocks_known(user) || self.blocked(user) {
             return Ok(false);
         }
-        // Known from the storage only: the device that wrote to them gave them the key. From here it goes, still due,
-        // once it can go sealed: signed, it would name the two for nothing, perhaps to a friend by now. A fellow member's
-        // waits in the outbox for the group's endorsement.
-        let from_storage = self.state.contacts.get(user).is_some_and(|c| c.devices.is_empty());
-        if from_storage && !self.in_joined_group(user) && !self.sealable(user) {
+        // Signed only to whom the person wrote from here: another device that wrote to them gave them the key. Else it
+        // stays due until it can go sealed: signed, it would name the two for nothing, perhaps to a friend by now. A
+        // fellow member's waits in the outbox for the group's endorsement.
+        let written = self.state.contacts.get(user).is_some_and(|c| c.written_to);
+        if !written && !self.in_joined_group(user) && !self.sealable(user) {
             return Ok(false);
         }
         // One word of it waits for them, never two.
@@ -3949,8 +3969,8 @@ mod handle_tests {
             let mut client =
                 Client::<C>::registering(Arc::new(Offline), "VAULTKEY", None, None, None, Push::none(), None).unwrap();
             let friend = hex(&[2; 16]);
-            let devices = vec![state::Slot { key: [7; 32], slot: 1 }];
-            client.state.contacts.insert(friend.clone(), Contact { accepted: true, devices, ..Contact::default() });
+            let contact = Contact { accepted: true, written_to: true, ..Contact::default() };
+            client.state.contacts.insert(friend.clone(), contact);
             (client.state.profile_key, client.state.profile_key_gen) = (Some([1; 32]), 2);
             client.state.block_access_due = blocked;
             client.profile_key_due(std::slice::from_ref(&friend));

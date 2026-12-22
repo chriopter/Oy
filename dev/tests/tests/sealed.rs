@@ -956,6 +956,112 @@ fn who_another_device_wrote_to_gets_nothing_signed_from_here() {
     }
 }
 
+/// The stranger said yes on one device, and the first the second device of the account hears of them is a sealed receipt
+/// of their other one: it knows their devices then, not their key. Nothing goes signed, a new key made here neither.
+#[test]
+fn a_friend_known_by_a_receipt_only_gets_nothing_signed() {
+    let w = world();
+    let (line, line2, c_line) = (Watch::new(&w, 0), Watch::new(&w, 0), Watch::new(&w, 0));
+    let mut a = register(line, "RECEIPT", None, &w.zk);
+    let mut a2 = register(line2.clone(), "RECEIPT", Some(a.account_secret()), &w.zk);
+    a2.maintenance().unwrap();
+    rounds(1, &mut [&mut a, &mut a2]);
+    let mut c = register(c_line.clone(), "RECEIPTC", None, &w.zk);
+    let mut c2 = register(Watch::new(&w, 0), "RECEIPTC", Some(c.account_secret()), &w.zk);
+    c.maintenance().unwrap();
+    rounds(2, &mut [&mut c2, &mut c]);
+    let rude = register(Watch::new(&w, 0), "RECEIPTRUDE", None, &w.zk);
+    let (a_id, c_id) = (a.user_id().to_owned(), c.user_id().to_owned());
+    a.send("RECEIPTC", text("yo")).unwrap();
+    a.write_storage().unwrap();
+    assert_eq!((texts(&mut c), texts(&mut c2)), (vec!["yo".to_owned()], vec!["yo".to_owned()]));
+    rounds(1, &mut [&mut a2]);
+    // What the first of C's devices says to A does not arrive yet; its own other one hears of the yes.
+    let to_a = api::deliver_path(&std::array::from_fn(|i| u8::from_str_radix(&a_id[2 * i..2 * i + 2], 16).unwrap()));
+    *c_line.instead.lock().unwrap() =
+        Some(Box::new(move |asked| (asked == to_a).then(|| Err("the line went down".into()))));
+    let _ = c.accept(&a_id);
+    c.write_storage().unwrap();
+    rounds(1, &mut [&mut c2]);
+    line2.to("");
+    rounds(2, &mut [&mut a2]);
+    let known = a2.saved().state.contacts.get(&c_id).unwrap();
+    assert!(!known.devices.is_empty() && known.profile_key.is_none(), "known by the receipt");
+    assert!(!line2.to(&c_id).contains(&true), "signed to a friend");
+    a2.set_blocked(rude.user_id(), true).unwrap();
+    assert!(!line2.to(&c_id).contains(&true), "a new key signed to a friend");
+    // Theirs is refused with the key of before, so both would wait: the device that wrote to them gives them the new one,
+    // and this one's goes sealed.
+    c_line.hub_itself();
+    rounds(3, &mut [&mut a, &mut c, &mut a2]);
+    let sent = line2.to(&c_id);
+    assert!(!sent.is_empty() && !sent.contains(&true), "{sent:?}");
+    c.send(&a_id, text("back")).unwrap();
+    assert_eq!((texts(&mut a2), c.waiting()), (vec!["back".to_owned()], 0));
+    assert_eq!(key_of(&c, &a_id), a2.saved().state.profile_key);
+}
+
+/// Whom the person writes to or says yes to from here gets the key first, though nothing of their devices is known yet:
+/// the hub's limit held the lookup, or the yes came before any word of theirs.
+#[test]
+fn who_is_tapped_here_gets_the_key_before_their_devices_are_known() {
+    let w = world();
+    let line = Watch::new(&w, 0);
+    let mut a = register(line.clone(), "TAPPED", None, &w.zk);
+    let clock = Moved::default();
+    clock.on(&mut a);
+    a.maintenance().unwrap();
+    let (mut c, mut d) =
+        (register(Watch::new(&w, 0), "TAPPEDC", None, &w.zk), register(Watch::new(&w, 0), "TAPPEDD", None, &w.zk));
+    let (c_id, d_id) = (c.user_id().to_owned(), d.user_id().to_owned());
+    line.answer(api::LOOKUP, Ok((429, "device 60")));
+    a.send(&c_id, text("one")).unwrap();
+    assert_eq!(kept(&a), 2, "the key, then the Yo");
+    line.hub_itself();
+    clock.pass(&mut a, 2 * MINUTE);
+    a.sync(0).unwrap();
+    assert_eq!((kept(&a), line.to(&c_id), texts(&mut c)), (0, vec![true, true], vec!["one".to_owned()]));
+    // Said yes to before any word of theirs was read (a group's member, say): what waits there for the key goes.
+    a.accept(&d_id).unwrap();
+    assert_eq!((kept(&a), line.to(&d_id)), (0, vec![true]));
+    d.sync(0).unwrap();
+    assert!(key_of(&d, a.user_id()).is_some() && key_of(&d, a.user_id()) == a.saved().state.profile_key);
+    // Taken off the list: not written to from here any more.
+    a.remove_friend(&d_id).unwrap();
+    assert!(!a.saved().state.contacts.get(&d_id).unwrap().written_to);
+    // Known to the second device from the storage only: a yes there is the person's as well.
+    let (_a, mut a2, c, _, line2) = written_by_the_first(&w, "TAPPEDTWO", false);
+    rounds(2, &mut [&mut a2]);
+    let c_id = c.user_id().to_owned();
+    assert_eq!(line2.to(&c_id), Vec::<bool>::new());
+    a2.accept(&c_id).unwrap();
+    assert_eq!(line2.to(&c_id), [true]);
+}
+
+/// A state of a build that did not note whom this device wrote to: what it sent them says so, and a new key still goes
+/// to a stranger who has not answered.
+#[test]
+fn a_new_key_goes_to_a_stranger_written_to_by_a_build_of_before() {
+    let w = world();
+    let line = Watch::new(&w, 0);
+    let mut a = register(line.clone(), "WROTEOLD", None, &w.zk);
+    let mut c = register(Watch::new(&w, 0), "WROTEOLDC", None, &w.zk);
+    let rude = register(Watch::new(&w, 0), "WROTEOLDRUDE", None, &w.zk);
+    let (a_id, c_id) = (a.user_id().to_owned(), c.user_id().to_owned());
+    a.send(&c_id, text("yo")).unwrap();
+    let mut saved = a.saved();
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&c_id).unwrap());
+    (contact.written_to, contact.key_unheard) = (false, Vec::new());
+    saved.state.contacts.insert(c_id.clone(), contact);
+    let mut a = Client::restore(line.clone(), &saved).unwrap();
+    line.to("");
+    a.set_blocked(rude.user_id(), true).unwrap();
+    assert_eq!(line.to(&c_id), [true], "the new key, once");
+    assert_eq!(texts(&mut c), ["yo"]);
+    c.send(&a_id, text("back")).unwrap();
+    assert_eq!((texts(&mut a), c.waiting()), (vec!["back".to_owned()], 0));
+}
+
 /// The key the first device showed a stranger was no longer the account's: the new one comes from it, as it wrote to
 /// them, so their answer is not refused.
 #[test]
@@ -1163,36 +1269,40 @@ fn a_device_just_linked_gives_no_key_to_who_is_blocked() {
 /// would name the two.
 #[test]
 fn a_key_for_who_was_only_a_fellow_member_does_not_go_signed() {
-    let Pair { mut a, b, b_id, _world: w, .. } = pair("EXFELLOW");
-    let mut c = befriend(&w, &mut a, "EXFELLOWC");
-    let c_id = c.user_id().to_owned();
-    let line = Watch::new(&w, 0);
-    let mut b = Client::restore(line.clone(), &b.saved()).unwrap();
-    b.set_zk_params(&w.zk).unwrap();
-    let id = a.create_group("EXFELLOW", &[b_id.clone(), c_id.clone()]).unwrap().0;
-    for x in [&mut b, &mut c] {
-        x.sync(0).unwrap();
-        x.accept_group(&id).unwrap();
+    // A friend too, said yes to on another device: neither.
+    for friend in [false, true] {
+        let Pair { mut a, b, b_id, _world: w, .. } = pair(&format!("EXFELLOW{}", friend as u8));
+        let mut c = befriend(&w, &mut a, "EXFELLOWC");
+        let c_id = c.user_id().to_owned();
+        let line = Watch::new(&w, 0);
+        let mut b = Client::restore(line.clone(), &b.saved()).unwrap();
+        b.set_zk_params(&w.zk).unwrap();
+        let id = a.create_group("EXFELLOW", &[b_id.clone(), c_id.clone()]).unwrap().0;
+        for x in [&mut b, &mut c] {
+            x.sync(0).unwrap();
+            x.accept_group(&id).unwrap();
+        }
+        rounds(3, &mut [&mut a, &mut b, &mut c]);
+        let mut saved = b.saved();
+        let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&c_id).unwrap());
+        assert!(!contact.accepted);
+        contact.profile_key = None;
+        contact.accepted = friend;
+        saved.state.contacts.insert(c_id.clone(), contact);
+        let mut b = Client::restore(line.clone(), &saved).unwrap();
+        b.set_zk_params(&w.zk).unwrap();
+        let rude = register(Watch::new(&w, 0), "EXFELLOWRUDE", None, &w.zk);
+        line.no_deliveries();
+        b.set_blocked(rude.user_id(), true).unwrap();
+        assert!(b.saved().state.outbox.iter().any(|item| item.user == c_id), "the key waits");
+        b.leave_group(&id).unwrap();
+        line.hub_itself();
+        line.to("");
+        rounds(3, &mut [&mut b]);
+        let sent = line.to(&c_id);
+        assert!(!sent.contains(&true), "{sent:?}");
+        assert!(!b.saved().state.outbox.iter().any(|item| item.user == c_id), "not waiting for ever");
     }
-    rounds(3, &mut [&mut a, &mut b, &mut c]);
-    let mut saved = b.saved();
-    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&c_id).unwrap());
-    assert!(!contact.accepted);
-    contact.profile_key = None;
-    saved.state.contacts.insert(c_id.clone(), contact);
-    let mut b = Client::restore(line.clone(), &saved).unwrap();
-    b.set_zk_params(&w.zk).unwrap();
-    let rude = register(Watch::new(&w, 0), "EXFELLOWRUDE", None, &w.zk);
-    line.no_deliveries();
-    b.set_blocked(rude.user_id(), true).unwrap();
-    assert!(b.saved().state.outbox.iter().any(|item| item.user == c_id), "the key waits");
-    b.leave_group(&id).unwrap();
-    line.hub_itself();
-    line.to("");
-    rounds(3, &mut [&mut b]);
-    let sent = line.to(&c_id);
-    assert!(!sent.contains(&true), "{sent:?}");
-    assert!(!b.saved().state.outbox.iter().any(|item| item.user == c_id), "not waiting for ever");
 }
 
 /// A photo that ended undelivered can be sent again: it is not taken for one that went.

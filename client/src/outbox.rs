@@ -784,15 +784,15 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// This account's key for who was a fellow member only and is none any more, with nothing else to say to them: signed,
-    /// it would name the two.
+    /// This account's key for who was a fellow member and is none any more, never written to from here and with nothing
+    /// else to say to them: signed, it would name the two.
     fn stray_key(&self, item: &Outgoing) -> bool {
         let user = &item.user;
         let key = |item: &Outgoing| crate::key_word::<C>(item).is_some();
         let more = |other: &Outgoing| other.user == *user && !key(other) && !self.is_parting(other);
         key(item)
             && !self.in_joined_group(user)
-            && !self.state.contacts.get(user).is_some_and(|c| c.accepted)
+            && !self.state.contacts.get(user).is_some_and(|c| c.written_to)
             && !self.state.outbox.iter().any(more)
     }
 

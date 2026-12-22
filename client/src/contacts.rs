@@ -9,7 +9,7 @@ impl<C: AppContent> Client<C> {
         let result = (|| {
             let user = self.user_named(&Handle::parse(who)?)?.0;
             let contact = self.state.contacts.entry(user.clone()).or_default();
-            contact.accepted = true;
+            (contact.accepted, contact.written_to) = (true, true);
             contact.key_due = true;
             if !self.state.stateless {
                 contact.receipt_due = contact.chat;

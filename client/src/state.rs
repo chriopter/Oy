@@ -839,6 +839,10 @@ pub struct Contact {
     pub outdated_at: u64,
     /// Accepted (spec 3.3): until then what comes from them is a request, with no receipt and no name back.
     pub accepted: bool,
+    /// The person wrote to them, added them or said yes to them on this device: only then may this account's key go to
+    /// them signed (spec 3.3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub written_to: bool,
     /// Their profile key, whose access key deliveries to them show.
     pub profile_key: Option<[u8; 32]>,
     /// When the hub refused the key held of them, a friend (ms; 0: not): what goes to them waits for the new one, never
