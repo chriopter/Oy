@@ -22,7 +22,8 @@ pub(crate) use short_names::{Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
 pub(crate) mod vault;
 use crate::murmur::{field, statement};
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use crate::murmur::params;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 // The in-file tests use these through `super::*`.
 #[cfg(test)]
 use migrations::before_the_mesh::{
@@ -2143,7 +2144,7 @@ impl Db {
     fn support_write(
         &self,
         sql: &str,
-        args: &[&dyn rusqlite::ToSql],
+        args: &[&dyn crate::murmur::Arg],
     ) -> impl std::future::Future<Output = rusqlite::Result<u64>> + Send + '_ {
         // Owned at once: the borrowed parameters are not Send, and the future holds none of them.
         let statement = crate::murmur::statement(sql, args);
@@ -6548,7 +6549,7 @@ mod node_number_tests {
         let m = db.murm.as_ref().unwrap();
         let held = crate::murmur::statement(
             "INSERT INTO node_number(number, node, member, at) VALUES (6, 'hub-6', '12345', 1)",
-            rusqlite::params![],
+            &[],
         )
         .unwrap();
         m.wait(m.execute(held)).unwrap();

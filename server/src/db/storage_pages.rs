@@ -3,10 +3,10 @@
 //! account's next change number, so a device reads only the pages written since it last read (`storage_pages`).
 
 use super::{Conflict, Db, Write};
+use crate::murmur::params;
 use crate::murmur::{field, statement};
 use oyip::net::limits::{MAX_STORAGE_PAGES_ANSWER, MAX_STORAGE_PAGES_LEN};
 use oyip::{DeviceId, UserId};
-use rusqlite::params;
 
 /// The table in a standalone store (`schema::upgrade`); on a mesh it comes with db/synced.sql.
 pub(super) const TABLE: &str = "

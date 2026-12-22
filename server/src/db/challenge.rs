@@ -9,10 +9,10 @@
 //! A standalone hub keeps the same table in its own store.
 
 use super::Db;
+use crate::murmur::params;
 use crate::murmur::statement;
 use oyip::net::api;
 use oyip::DeviceId;
-use rusqlite::params;
 
 pub(crate) type Challenge = [u8; api::ATTEST_CHALLENGE_LEN];
 

@@ -175,17 +175,61 @@ fn refuse_restored(cfg: &murmur::Config, joining: bool) -> std::io::Result<()> {
 }
 
 pub(crate) type Statement = (String, Vec<murmur::Value>);
-pub(crate) fn statement(sql: &str, args: &[&dyn rusqlite::ToSql]) -> rusqlite::Result<Statement> {
-    use rusqlite::types::ToSqlOutput;
-    let values = args
-        .iter()
-        .map(|v| match v.to_sql()? {
-            ToSqlOutput::Borrowed(v) => v.try_into().map_err(sql_err),
-            ToSqlOutput::Owned(v) => Ok(v),
-            _ => Err(rusqlite::Error::InvalidQuery),
-        })
-        .collect::<rusqlite::Result<_>>()?;
-    Ok((sql.to_string(), values))
+/// A parameter whose value can be read: a statement for Murmur carries values, and rusqlite's `ToSql` only binds them
+/// (since 0.44). With `params!` one list serves both.
+pub(crate) trait Arg: rusqlite::ToSql {
+    fn value(&self) -> rusqlite::Result<murmur::Value>;
+}
+macro_rules! args {
+    ($($t:ty: $v:ident => $value:expr;)+) => {$(
+        impl Arg for $t {
+            fn value(&self) -> rusqlite::Result<murmur::Value> {
+                let $v = self;
+                Ok($value)
+            }
+        }
+    )+};
+}
+args! {
+    bool: v => murmur::Value::Integer((*v).into());
+    u8: v => murmur::Value::Integer((*v).into());
+    u16: v => murmur::Value::Integer((*v).into());
+    u32: v => murmur::Value::Integer((*v).into());
+    i32: v => murmur::Value::Integer((*v).into());
+    i64: v => murmur::Value::Integer(*v);
+    u64: v => murmur::Value::Integer(i64::try_from(*v).map_err(sql_err)?);
+    usize: v => murmur::Value::Integer(i64::try_from(*v).map_err(sql_err)?);
+    f64: v => murmur::Value::Real(*v);
+    str: v => murmur::Value::Text(v.to_owned());
+    String: v => murmur::Value::Text(v.clone());
+    [u8]: v => murmur::Value::Blob(v.to_vec());
+    Vec<u8>: v => murmur::Value::Blob(v.clone());
+    murmur::Value: v => v.clone();
+}
+impl<const N: usize> Arg for [u8; N] {
+    fn value(&self) -> rusqlite::Result<murmur::Value> {
+        self.as_slice().value()
+    }
+}
+impl<T: Arg + ?Sized> Arg for &T {
+    fn value(&self) -> rusqlite::Result<murmur::Value> {
+        (**self).value()
+    }
+}
+impl<T: Arg> Arg for Option<T> {
+    fn value(&self) -> rusqlite::Result<murmur::Value> {
+        self.as_ref().map_or(Ok(murmur::Value::Null), T::value)
+    }
+}
+/// As `rusqlite::params!`, for a rusqlite statement and for `statement` alike (rusqlite takes 1 to 32 of them).
+macro_rules! params {
+    ($($param:expr),* $(,)?) => {
+        &[$(&$param as &dyn $crate::murmur::Arg),*]
+    };
+}
+pub(crate) use params;
+pub(crate) fn statement(sql: &str, args: &[&dyn Arg]) -> rusqlite::Result<Statement> {
+    Ok((sql.to_string(), args.iter().map(|a| a.value()).collect::<rusqlite::Result<_>>()?))
 }
 pub(crate) fn field<T: rusqlite::types::FromSql>(row: &[murmur::Value], i: usize) -> rusqlite::Result<T> {
     T::column_result(row.get(i).ok_or(rusqlite::Error::InvalidQuery)?.into()).map_err(sql_err)
@@ -832,5 +876,44 @@ mod table_tests {
         let mut cfg = murmur::Config::from_parts(&tables, &node_text(NODE, dir.path())).unwrap();
         let error = register_stray(&mut cfg).unwrap_err().to_string();
         assert!(error.starts_with("murmur.toml: blob_done is not a stray table here"), "{error}");
+    }
+
+    /// A statement for Murmur carries what rusqlite binds, for every type, by reference and as an option; a number
+    /// SQLite cannot hold is refused by both.
+    #[test]
+    fn a_parameters_value_is_what_rusqlite_binds() {
+        let db = Connection::open_in_memory().unwrap();
+        let text = String::from("né\0e");
+        let some: Option<&str> = Some("");
+        let none: Option<Vec<u8>> = None;
+        let value = murmur::Value::Real(-0.5);
+        let all: &[&dyn Arg] = &[
+            &true,
+            &u8::MAX,
+            &u16::MAX,
+            &u32::MAX,
+            &i32::MIN,
+            &i64::MIN,
+            &(i64::MAX as u64),
+            &7usize,
+            &1.5f64,
+            &"text",
+            &text,
+            &text.as_str(),
+            &[1u8, 0, 255],
+            &[1u8, 0, 255].as_slice(),
+            &Vec::<u8>::new(),
+            &some,
+            &none,
+            &Some(9u64),
+            &value,
+            &murmur::Value::Null,
+        ];
+        for (i, arg) in all.iter().enumerate() {
+            let bound: murmur::Value = db.query_row("SELECT ?1", params![*arg], |r| r.get(0)).unwrap();
+            assert_eq!(arg.value().unwrap(), bound, "parameter {i}");
+        }
+        assert!(statement("SELECT ?1", params![u64::MAX]).is_err());
+        assert!(db.query_row("SELECT ?1", params![u64::MAX], |r| r.get::<_, i64>(0)).is_err());
     }
 }

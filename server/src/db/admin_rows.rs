@@ -5,8 +5,9 @@
 //! answers. Counts, node names, units and reasons only: no account, address or device.
 
 use super::Db;
+use crate::murmur::params;
 use crate::murmur::statement;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 /// The table on a standalone store (`schema::upgrade`); on a mesh it comes with db/synced.sql.
 pub(super) const TABLE: &str = "
@@ -123,7 +124,8 @@ impl Db {
                     .iter()
                     .map(|c| {
                         let (sql, args) = one(c);
-                        let args: Vec<&dyn rusqlite::ToSql> = args.iter().map(|a| a as &dyn rusqlite::ToSql).collect();
+                        let args: Vec<&dyn crate::murmur::Arg> =
+                            args.iter().map(|a| a as &dyn crate::murmur::Arg).collect();
                         statement(sql, &args)
                     })
                     .collect();

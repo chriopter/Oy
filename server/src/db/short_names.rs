@@ -10,8 +10,9 @@
 //! prune).
 
 use super::Db;
+use crate::murmur::params;
 use crate::murmur::statement;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 /// New names below `LIMITED_MIN` one device may take per UTC day (spec 2.2).
 pub const SHORT_NAMES_PER_DEVICE: u64 = 3;

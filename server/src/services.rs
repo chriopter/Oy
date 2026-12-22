@@ -2,6 +2,7 @@
 //! linked device of the service's one account; the synced tables say which services run, which instance handles a
 //! trigger (a message, a timer, a web call), and what the service remembers. Oy starts and watches the instances
 //! itself, and serves each a Unix socket of its own (`OY_SVC_SOCKET`).
+use crate::murmur::params;
 use crate::murmur::{statement, Statement, Store};
 use crate::{now_ms, Hub};
 use axum::body::Bytes;
@@ -10,7 +11,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1292,7 +1293,7 @@ pub struct Swept {
 }
 
 /// A statement that fails the whole write unless its query is true (`service_guard`'s check).
-fn guard(query: &str, args: &[&dyn rusqlite::ToSql]) -> Result<Statement, Refused> {
+fn guard(query: &str, args: &[&dyn crate::murmur::Arg]) -> Result<Statement, Refused> {
     statement(&format!("INSERT INTO service_guard(ok) {query}"), args).map_err(|e| Refused::Bad(e.to_string()))
 }
 

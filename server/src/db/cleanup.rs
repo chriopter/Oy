@@ -11,10 +11,10 @@
 //! in this hub's `local.blob_cleanup`: no synced write owes it (the marker, a stray row, is already stored), and if
 //! this hub is gone for good the photo still goes with its time. Every hub settles its own such notes.
 use super::{array, Db};
+use crate::murmur::params;
 use crate::murmur::statement;
 use oyip::seal::control::BlobId;
 use oyip::{DeviceId, UserId};
-use rusqlite::params;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Owed {
@@ -29,7 +29,7 @@ pub(crate) enum Owed {
 pub(super) fn note(
     kind: &str,
     from: &str,
-    args: &[&dyn rusqlite::ToSql],
+    args: &[&dyn crate::murmur::Arg],
 ) -> rusqlite::Result<crate::murmur::Statement> {
     let since = args.len();
     statement(

@@ -188,10 +188,10 @@ impl Hub {
                 let Some(member) = member else { return Ok(()) };
                 crate::murmur::statement(
                     "INSERT OR REPLACE INTO node_relay(node, member, host, colo, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![me, member, host, colo, now_ms() as i64],
+                    crate::murmur::params![me, member, host, colo, now_ms() as i64],
                 )?
             }
-            None => crate::murmur::statement("DELETE FROM node_relay WHERE node = ?1", rusqlite::params![me])?,
+            None => crate::murmur::statement("DELETE FROM node_relay WHERE node = ?1", crate::murmur::params![me])?,
         };
         m.execute(statement).await.map(|_| ())
     }

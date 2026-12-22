@@ -4,8 +4,8 @@
 //! of a node that does not lead the mesh: only the leader uploads); a skip keeps the time of the last success.
 
 use super::Db;
+use crate::murmur::params;
 use crate::murmur::statement;
-use rusqlite::params;
 
 /// The checks there are.
 pub const CHECKS: [&str; 4] = ["backup", "offsite", "pull", "restore-test"];

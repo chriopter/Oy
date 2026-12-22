@@ -7,10 +7,11 @@
 //! A standalone hub keeps the same table in its own store.
 
 use super::Db;
+use crate::murmur::params;
 use crate::murmur::{sql_err, statement};
 use oyip::net::api;
 use oyip::seal::aead;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::OptionalExtension;
 
 pub type LinkId = [u8; 16];
 

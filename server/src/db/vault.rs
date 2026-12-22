@@ -7,10 +7,10 @@
 //! statements run in a standalone store's transaction and in one Murmur batch; the serial's guard fails the whole.
 
 use super::{row, Db};
+use crate::murmur::params;
 use crate::murmur::statement;
 use oyip::net::vault::{self as wire, Mailbox, PendingMailbox, VaultState};
 use oyip::{decode, encode, DeviceId, UserId};
-use rusqlite::params;
 use rusqlite::types::Value;
 
 /// The tables in a standalone store (`schema::upgrade`); on a mesh they come with db/synced.sql.
@@ -113,7 +113,9 @@ impl Db {
         if let Some(murm) = &self.murm {
             let batch = statements
                 .iter()
-                .map(|(sql, args)| statement(sql, &args.iter().map(|v| v as &dyn rusqlite::ToSql).collect::<Vec<_>>()))
+                .map(|(sql, args)| {
+                    statement(sql, &args.iter().map(|v| v as &dyn crate::murmur::Arg).collect::<Vec<_>>())
+                })
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             return Ok(murm.batch(batch).await?.iter().map(|r| r.changes).collect());
         }
