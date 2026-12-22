@@ -419,7 +419,12 @@ impl<C: AppContent> Client<C> {
     /// `verified`: its message opened in a session with the account it names (the sender is who it says).
     pub(super) fn receive(&mut self, opened: &[u8], refreshed: &mut BTreeSet<Key>, verified: &mut bool) -> Result<()> {
         let mut checked = None;
-        let result = self.atomic(|c| c.receive_opened(opened, refreshed, &mut checked, verified));
+        let result = self.atomic(|c| {
+            c.receive_opened(opened, refreshed, &mut checked, verified)?;
+            #[cfg(any(test, feature = "test-support"))]
+            c.received_for_tests()?;
+            Ok(())
+        });
         // A roster asked is shared, but only with what it told taken in: an envelope that did not commit took that back,
         // and the sender's next ones ask again (`may_ask_roster`: once a minute, committed or not).
         if result.is_ok() {

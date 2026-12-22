@@ -716,6 +716,9 @@ pub struct Client<C: AppContent> {
     hub_offset_ms: std::cell::Cell<i64>,
     /// Time passed in tests beyond the monotonic clock's (`pass_time_for_tests`).
     passed_ms: u64,
+    /// How many receives fail once done, taken back whole (`fail_receives_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    failing_receives: usize,
     /// The hub's zkgroup public params the app pins (spec 3.4, `set_zk_params`): none, no groups.
     zk: Option<zkgroup::ServerPublicParams>,
     /// Today's group auth credential, for the day it is (seconds), fetched once a day.
@@ -1262,6 +1265,8 @@ impl<C: AppContent> Client<C> {
             skew_ms: 0,
             hub_offset_ms: std::cell::Cell::new(0),
             passed_ms: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            failing_receives: 0,
             zk: groups::test_zk(),
             group_auth: None,
             key_pause: (0, 0),

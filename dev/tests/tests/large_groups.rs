@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "large_groups/random.rs"]
+mod random;
+
 type Client = oy_client::Client<Demo>;
 
 /// A hub serving `demo` with groups of `size`, on a free port of localhost, in a thread of its own.

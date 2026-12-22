@@ -78,6 +78,20 @@ impl<C: AppContent> Client<C> {
         self.skew_ms = ms;
     }
 
+    /// The next `times` envelopes fail at the end of their receive, as if the state could not be saved: all of it is
+    /// taken back and they come again.
+    pub fn fail_receives_for_tests(&mut self, times: usize) {
+        self.failing_receives = times;
+    }
+
+    pub(crate) fn received_for_tests(&mut self) -> Result<()> {
+        if self.failing_receives == 0 {
+            return Ok(());
+        }
+        self.failing_receives -= 1;
+        Err(Error::Network("failed for a test".into()))
+    }
+
     /// `ms` more passed on the monotonic clock that times what waits in memory (a `429`'s wait, the group key's pause).
     pub fn pass_time_for_tests(&mut self, ms: u64) {
         self.passed_ms += ms;
