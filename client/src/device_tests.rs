@@ -971,3 +971,32 @@ fn stateless_account_skips_receipts_and_transcripts_while_normal_keeps_both() {
     c.received(&peer, &[19; 32], b"after-heal", yo).unwrap();
     assert!(c.state.contacts[&peer].receipt_due, "subsequent message keeps healing receipt");
 }
+
+/// An envelope that names a contact without a name but does not open asks the hub nothing: a forger does not make this
+/// device look anyone up, and the contact's own next one still learns the name.
+#[test]
+fn a_name_is_asked_only_for_a_message_that_opened() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counting(AtomicUsize);
+    impl Transport for Counting {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Response { status: status::NOT_FOUND, body: vec![] })
+        }
+    }
+    let (mut from, mut to) = (phone(1, 1), phone(2, 2));
+    let (user, me) = (from.user_id().to_owned(), to.user_id().to_owned());
+    to.take_devices(&user, from.my_account_key(), &[rostered(&from)], None).unwrap();
+    from.take_devices(&me, to.my_account_key(), &[rostered(&to)], None).unwrap();
+    from.take_bundles(&me, to.my_account_key(), &[bundle(&mut to)]).unwrap();
+    let asked = Arc::new(Counting(AtomicUsize::new(0)));
+    to.transport = asked.clone();
+    let (made, _) = from.encrypt_for(&me, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+    let mut forged: Payload = decode(&made[0].payload).unwrap();
+    forged.copies[0].kind = 99;
+    let _ = receive(&mut to, &encode(&forged));
+    assert!(to.state.events.is_empty());
+    assert_eq!((asked.0.load(Ordering::SeqCst), to.names_asked.len()), (0, 0));
+    receive(&mut to, &made[0].payload).unwrap();
+    assert_eq!(asked.0.load(Ordering::SeqCst), 1, "asked with the one that opened");
+}

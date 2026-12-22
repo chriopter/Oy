@@ -339,9 +339,14 @@ impl<C: AppContent> Client<C> {
         true
     }
 
-    /// A contact known without a name (a group's member): the hub is asked once per process who it is, so its Yos say
-    /// who they are from; a failed lookup is asked again on the next Yo.
-    pub(super) fn learn_name(&mut self, user: &str, account_key: Key) {
+    /// The sender of an envelope that opened and was taken in, if known without a name (a group's member): the hub is
+    /// asked once per process who it is, so its Yos say who they are from; a failed lookup is asked again on the next.
+    pub(super) fn learn_name(&mut self, opened: &[u8]) {
+        let Some(payload) = opened.get(16..).and_then(|p| decode::<Payload>(p).ok()) else { return };
+        let account_key = payload.account_key;
+        let sender = self.state.contacts.find(&Ix::Key(account_key));
+        let Some((user, _)) = sender.filter(|(_, c)| c.handles.is_empty()) else { return };
+        let user = user.as_str();
         if !self.names_asked.insert(user.to_owned()) {
             return;
         }
@@ -375,11 +380,7 @@ impl<C: AppContent> Client<C> {
         if account_key == self.my_account_key() {
             return Ok(Some((self.state.user_id.clone(), None)));
         }
-        if let Some((user, c)) = self.state.contacts.find(&Ix::Key(account_key)) {
-            let unnamed = c.handles.is_empty();
-            if unnamed {
-                self.learn_name(&user, account_key);
-            }
+        if let Some((user, _)) = self.state.contacts.find(&Ix::Key(account_key)) {
             return Ok(Some((user, None)));
         }
         // Someone writing first, or a contact a rolled-back state forgot; a forger pays a delivery per lookup (4.1).
@@ -423,9 +424,9 @@ impl<C: AppContent> Client<C> {
         // and the sender's next ones ask again (`may_ask_roster`: once a minute, committed or not).
         if result.is_ok() {
             refreshed.extend(checked);
-        } else if *verified {
-            // A name learned with it went too: asked again with the next.
-            self.names_asked.clear();
+            if *verified {
+                self.learn_name(opened);
+            }
         }
         result
     }

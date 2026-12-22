@@ -3302,9 +3302,11 @@ mod handle_tests {
         let user = hex(&[7; 16]);
         let key = [8; 32];
         client.state.contacts.insert(user.clone(), Contact { account_key: key, ..Contact::default() });
-        // Each incoming Yo resolves its sender through this path; a failed name lookup must not suppress the next.
+        // Each Yo taken in asks for its sender's name; a failed lookup must not suppress the next.
+        let payload = Payload { device_key: key, device_id: 1, account_key: key, sent_at: 1, copies: Vec::new() };
+        let opened = [&[0; 16][..], &encode(&payload)].concat();
         for expected in 1..=2 {
-            assert_eq!(client.sender(key).unwrap().unwrap().0, user);
+            client.learn_name(&opened);
             assert_eq!(transport.0.load(Ordering::SeqCst), expected);
         }
     }
