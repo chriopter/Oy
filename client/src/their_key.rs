@@ -506,7 +506,7 @@ mod tests {
         c.state
             .groups
             .insert("g".into(), crate::state::Group { key: "07".repeat(32), revision: 1, ..Default::default() });
-        let _ = c.tell("g", &[], None);
+        let _ = c.tell("g", None);
         assert_eq!(c.state.outbox[0].parting.as_deref(), Some("theirs"));
     }
 

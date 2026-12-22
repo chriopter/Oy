@@ -3620,6 +3620,45 @@ fn a_group_left_clears_on_the_accounts_other_device_and_comes_back_when_added_ag
     settled(&mut b, &id);
 }
 
+/// A line that breaks off once the hub took a new group, or a change of one.
+struct BreaksAfterGroup(Arc<dyn Transport>, std::sync::atomic::AtomicBool);
+
+impl Transport for BreaksAfterGroup {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.1.load(SeqCst) {
+            return Err("offline".into());
+        }
+        let answer = self.0.request(method, path, headers, body);
+        if method == "PUT" && path.starts_with("/v1/groups/") {
+            self.1.store(true, SeqCst);
+        }
+        answer
+    }
+}
+
+/// The app ends after the hub took a new group and before its members were told: they are the next time it runs, not
+/// only with the first Yo in it.
+#[test]
+fn a_new_group_whose_word_was_cut_off_is_told_the_next_time() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "UNTOLDPAL", None, &zk);
+    let line = Arc::new(BreaksAfterGroup(ohttp(&url, "duo"), Default::default()));
+    let mut a = register(line, "UNTOLD", None, &zk);
+    a.maintenance().unwrap();
+    let _ = a.create_group("Cut", &[pal.user_id().to_owned()]);
+    let saved = a.saved();
+    let id = saved.state.groups.keys().next().expect("made").clone();
+    pal.sync(0).unwrap();
+    pal.acknowledge_only(|_| true);
+    assert!(pal.groups().is_empty(), "nobody told it");
+    let mut a = ready(Client::restore(ohttp(&url, "duo"), &saved).unwrap(), &zk);
+    a.sync(0).unwrap();
+    pal.sync(0).unwrap();
+    assert_eq!(pal.groups().into_iter().map(|g| g.id).collect::<Vec<_>>(), [id], "told now");
+}
+
 /// Both devices leave the same group at once, neither knowing of the other: the second is out of it as it asked, no
 /// error, whether the group goes on (`403`) or ended with the first (`404`).
 #[test]

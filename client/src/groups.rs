@@ -191,10 +191,11 @@ impl<C: AppContent> Client<C> {
         let response = expect(self.zk_request("PUT", &api::group_path(&id), &body)?, status::OK)?;
         let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
         let id = hex(&id);
-        self.state.groups.insert(id.clone(), Group { key: hex(&key), accepted: true, ..Default::default() });
+        self.state
+            .groups
+            .insert(id.clone(), Group { key: hex(&key), accepted: true, untold: others, ..Default::default() });
         self.take_answer(&id, answer, asked)?;
-        let members = self.state.groups[&id].members.clone();
-        self.tell(&id, &members, None)?;
+        self.tell(&id, None)?;
         Ok(id)
     }
 
@@ -562,6 +563,7 @@ impl<C: AppContent> Client<C> {
             endorsed_until: if left { 0 } else { endorsed_until },
             endorsements: if left { Default::default() } else { endorsements },
             restored: false,
+            untold: old.untold,
             // Answered: settled, unless `store_group` says otherwise.
             check: GroupCheck { asked_at: old.check.asked_at, left_at: old.check.left_at, ..Default::default() },
         };
@@ -820,6 +822,16 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.recheck_groups()?;
+        // A change made here whose word to the members was cut off (`Group::untold`).
+        let untold: Vec<String> =
+            self.state.groups.iter().filter(|(_, g)| !g.untold.is_empty()).map(|(id, _)| id.clone()).collect();
+        for id in &untold {
+            match self.tell(id, None) {
+                Err(error) if not_now(&error) => return Err(error),
+                Err(error) => self.note(format!("group: {error}")),
+                Ok(()) => {}
+            }
+        }
         self.purge_groups()?;
         self.key_groups()
     }
@@ -1073,11 +1085,13 @@ impl<C: AppContent> Client<C> {
                     if !leaving && !self.lists_me(&secret, &answer)? {
                         return Err(bad_answer());
                     }
+                    if let Some(group) = self.state.groups.get_mut(id) {
+                        group.untold.extend(group.members.iter().chain(&after).cloned());
+                        group.untold.sort();
+                        group.untold.dedup();
+                    }
                     self.take_answer(id, answer, asked)?;
-                    let mut told: Vec<String> = group.members.iter().chain(&after).cloned().collect();
-                    told.sort();
-                    told.dedup();
-                    return self.tell(id, &told, Some(&group));
+                    return self.tell(id, Some(&group));
                 }
                 // Another change first: the group as it is now, and this one made again on it.
                 // Without this account in it, removed meanwhile perhaps: a fetch says so.
@@ -1103,14 +1117,16 @@ impl<C: AppContent> Client<C> {
         Err(Error::Protocol("the group changed too often meanwhile"))
     }
 
-    /// Tells `users` (all but this account) that the group is at its revision now. Between this account and who is not in
-    /// it any more (one of them left) the hub endorses nothing now: that goes under the endorsement of the group `before`
-    /// the change, and without one, nor their key, not at all, never signed (spec 3.4).
-    pub(crate) fn tell(&mut self, id: &str, users: &[String], before: Option<&Group>) -> Result<()> {
+    /// Tells the members due it (`Group::untold`) that the group is at its revision
+    /// now. Only the device that made the change does; one told of it asks the hub (`refresh_groups`) and tells nobody.
+    /// Between this account and who is not in it any more (one of them left) the hub endorses nothing now: that goes
+    /// under the endorsement of the group `before` the change, and without one (after a restart, say), nor their key,
+    /// not at all, never signed (spec 3.4).
+    pub(crate) fn tell(&mut self, id: &str, before: Option<&Group>) -> Result<()> {
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let tag = GroupTag { key: key_of(&group)?, revision: group.revision };
         let mut parting = std::collections::BTreeMap::new();
-        for user in users.iter().filter(|u| **u != self.state.user_id) {
+        for user in group.untold.iter().filter(|u| **u != self.state.user_id) {
             if (group.left || !group.members.contains(user)) && self.group_send_token(user).is_none() {
                 match before.and_then(|g| self.token_of(g, user)) {
                     None if self.has_key(user) => {}
@@ -1119,13 +1135,17 @@ impl<C: AppContent> Client<C> {
             }
         }
         // Who cannot be told is not asked the hub about either.
-        let users: Vec<String> = users.iter().filter(|user| parting.get(*user) != Some(&None)).cloned().collect();
+        let users: Vec<String> =
+            group.untold.iter().filter(|user| parting.get(*user) != Some(&None)).cloned().collect();
         let reached = self.reach_all(&users)?;
         self.atomic(|c| {
             let first = c.state.next_seq; // the last one given
             c.queue(&reached, None, C::from_control(Control::Group(tag)))?;
             for item in c.state.outbox.iter_mut().filter(|item| item.seq > first) {
                 item.parting = parting.get(&item.user).cloned().flatten();
+            }
+            if let Some(group) = c.state.groups.get_mut(id) {
+                group.untold.clear();
             }
             c.persist()
         })?;

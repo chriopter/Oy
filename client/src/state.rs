@@ -1040,6 +1040,10 @@ pub struct Group {
     /// key from the device that joined it, when this one took its key from there too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restored: bool,
+    /// Who has not been told yet of a change made here (`Client::tell`): saved with it, so an app that ends in between
+    /// tells them the next time.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub untold: Vec<String>,
     /// Whether the hub is to be asked if this account is in it (`Client::recheck_groups`).
     #[serde(default, skip_serializing_if = "GroupCheck::is_none")]
     pub check: GroupCheck,
