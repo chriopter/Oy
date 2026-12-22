@@ -1022,7 +1022,7 @@ fn new_senders_under_a_lookup_limit_lose_nothing_and_hold_nobody_up() {
         };
         events.into_iter().filter_map(text).collect()
     };
-    let mut names: Vec<String> = (0..4).map(|n| format!("FLOOD{n}")).collect();
+    let mut names: Vec<String> = (0..3).map(|n| format!("FLOOD{n}")).collect();
     let my_id = me.user_id().to_owned();
     each(&mut names, |_, name| {
         let mut stranger = client(&url, &zk, name);
@@ -1033,7 +1033,7 @@ fn new_senders_under_a_lookup_limit_lose_nothing_and_hold_nobody_up() {
     friend.send(&my_id, Demo::Text("meanwhile".into())).unwrap();
     assert_eq!(texts(me.sync(0).unwrap()), ["meanwhile"], "{:?}", me.drop_reasons());
     me.acknowledge_only(|_| true);
-    assert_eq!((me.deferred(), me.dropped()), (320, 0), "{:?}", me.drop_reasons());
+    assert_eq!((me.deferred(), me.dropped()), (240, 0), "{:?}", me.drop_reasons());
     me.sync(0).unwrap();
     assert_eq!(asked.load(Ordering::Relaxed), 1, "one 429, then none asked for its time");
     *instead.lock().unwrap() = None;
@@ -1046,7 +1046,136 @@ fn new_senders_under_a_lookup_limit_lose_nothing_and_hold_nobody_up() {
         let all: Vec<String> = (0..80).map(|n| format!("{name} {n:02}")).collect();
         assert_eq!(theirs, all.iter().collect::<Vec<_>>(), "{name}");
     }
-    assert_eq!((got.len(), me.deferred(), me.dropped()), (320, 0, 0), "{:?}", me.drop_reasons());
+    assert_eq!((got.len(), me.deferred(), me.dropped()), (240, 0, 0), "{:?}", me.drop_reasons());
+}
+
+/// Who has a friend whose new device has the number of one removed: what it sends first, a Yo among it, waits, parked,
+/// for a lookup the hub does not answer now (`429`).
+struct Parked {
+    me: Client,
+    friend: Client,
+    instead: Instead,
+    url: String,
+    zk: Vec<u8>,
+}
+
+impl Parked {
+    fn new(name: &str) -> Parked {
+        let (url, zk) = hub(GROUP_SIZE);
+        let instead = Instead::default();
+        let mut me = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, name);
+        let theirs = format!("{name}FRIEND");
+        let mut friend = client(&url, &zk, &theirs);
+        me.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+        friend.sync(0).unwrap();
+        let mut gone = second(&url, &zk, &theirs, &mut friend);
+        for c in [&mut friend, &mut gone] {
+            c.send(me.user_id(), Demo::Text("hi".into())).unwrap();
+        }
+        me.sync(0).unwrap();
+        me.acknowledge_only(|_| true);
+        friend.remove_device(gone.device_number()).unwrap();
+        let mut new = second(&url, &zk, &theirs, &mut friend);
+        assert_eq!(new.device_number(), gone.device_number());
+        answer(&instead, "/v1/lookup", 429, "device 60");
+        new.send(me.user_id(), Demo::Text("real".into())).unwrap();
+        Parked { me, friend: new, instead, url, zk }
+    }
+
+    fn reads(&mut self) -> Vec<String> {
+        let text = |e| match e {
+            Event::Message { content: Demo::Text(text), .. } => Some(text),
+            _ => None,
+        };
+        let texts = self.me.sync(0).unwrap().into_iter().filter_map(text).collect();
+        self.me.acknowledge_only(|_| true);
+        texts
+    }
+
+    /// Two minutes later for how often a contact's devices are asked for.
+    fn may_ask_again(&mut self) {
+        self.me.set_clock(Arc::new(|| oy_client::wall_ms() + 120_000));
+    }
+}
+
+/// Requests that only claim to be a friend's, whose key anybody can look up, while a real Yo of theirs is parked: they
+/// are not parked behind it, however many and large, and do not push it out.
+#[test]
+fn forged_requests_do_not_push_a_friends_parked_yo_out() {
+    use oyip::net::api;
+    use oyip::seal::envelope;
+    let mut p = Parked::new("FORGED");
+    assert!(p.reads().is_empty());
+    let waiting = p.me.deferred();
+    assert!(waiting > 0, "{:?}", p.me.drop_reasons());
+    let mine = p.me.device_key();
+    let friend = p.me.saved().state.contacts.get(p.friend.user_id()).unwrap().account_key;
+    let forged = |id: u64| {
+        let copy = envelope::ForDevice { device_key: mine, kind: 1, message: vec![id as u8; 60_000].into() };
+        let payload = envelope::Payload {
+            account_key: friend,
+            device_key: [9; 32],
+            device_id: p.friend.device_number(),
+            sent_at: id,
+            copies: vec![copy],
+        };
+        let envelope = envelope::pad(&oyip::encode(&payload), &envelope::BUCKETS).unwrap().into();
+        api::InboxItem { id, received_ms: oy_client::wall_ms(), envelope }
+    };
+    let mut inbox = Some(api::Inbox { prekeys_left: 100, items: (1..40).map(forged).collect() });
+    *p.instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        let refused = path.starts_with("/v1/lookup").then(|| Response { status: 429, body: b"device 60".to_vec() });
+        let ack = path.starts_with(api::INBOX_ACK);
+        let inbox = (!ack && path.starts_with("/v1/inbox?")).then(|| inbox.take()).flatten();
+        refused.or(inbox.map(|inbox| Response { status: 200, body: oyip::encode(&inbox) }))
+    }));
+    assert_eq!((p.reads(), p.me.deferred()), (vec![], waiting), "{:?}", p.me.drop_reasons());
+    *p.instead.lock().unwrap() = None;
+    p.may_ask_again();
+    assert_eq!(p.reads(), ["real"], "{:?}", p.me.drop_reasons());
+}
+
+/// The limit on lookups ends while the parked ones are gone through: a new sender's second Yo does not overtake the
+/// first, which was not tried.
+#[test]
+fn a_limit_that_ends_midway_swaps_no_yos() {
+    let mut p = Parked::new("MIDWAY");
+    let mut stranger = client(&p.url, &p.zk, "MIDWAYNEW");
+    assert!(p.reads().is_empty());
+    let friends = p.me.deferred();
+    assert!(friends > 0, "{:?}", p.me.drop_reasons());
+    let mut waiting = vec![friends];
+    for text in ["one", "two"] {
+        stranger.send(p.me.user_id(), Demo::Text(text.into())).unwrap();
+        assert!(p.reads().is_empty());
+        assert!(p.me.deferred() > waiting[waiting.len() - 1], "{:?}", p.me.drop_reasons());
+        waiting.push(p.me.deferred());
+    }
+    // The last page is acknowledged with the next sync: else it came again.
+    assert!(p.reads().is_empty());
+    // The stranger's first before the friend's, the second after them.
+    let mut saved = p.me.saved();
+    saved.state.deferred.make_contiguous()[..waiting[1]].rotate_left(friends);
+    let line: Arc<dyn Transport> = Arc::new(Answering(line(&p.url), p.instead.clone()));
+    p.me = ready(Client::restore(line, &saved).unwrap(), &p.zk);
+    // The limit begins anew, and ends while the hub is asked for the friend's devices.
+    assert!(p.reads().is_empty());
+    assert_eq!(p.me.deferred(), waiting[2], "{:?}", p.me.drop_reasons());
+    stranger.send(p.me.user_id(), Demo::Text("three".into())).unwrap();
+    p.may_ask_again();
+    p.me.pass_time_for_tests(59_000);
+    *p.instead.lock().unwrap() = Some(Box::new(|path, _| {
+        if path.starts_with("/v1/lookup") {
+            std::thread::sleep(Duration::from_millis(1_500));
+        }
+        None
+    }));
+    let mut got = p.reads();
+    *p.instead.lock().unwrap() = None;
+    p.me.pass_time_for_tests(61_000);
+    got.extend(p.reads());
+    got.retain(|t| t != "real");
+    assert_eq!(got, ["one", "two", "three"], "{:?}", p.me.drop_reasons());
 }
 
 /// What becomes of a group's next change or making on its way (Oy#18).

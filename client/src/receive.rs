@@ -156,8 +156,10 @@ impl<C: AppContent> Client<C> {
         for payload in std::mem::take(&mut self.state.deferred) {
             let sender = sender_of(&payload);
             // Nobody asks the hub now who a stranger is: not tried in vain, one by one.
-            let unasked = self.lookups_held().is_err() && sender.is_some_and(|s| self.parks_by(&s, false));
-            if unasked || sender.is_some_and(|s| kept.contains(&s)) {
+            // Their next ones wait behind it, though the limit may end meanwhile.
+            let kept_already = sender.is_some_and(|s| kept.contains(&s));
+            if kept_already || self.lookups_held().is_err() && sender.is_some_and(|s| self.parks_by(&s, false)) {
+                kept.extend(sender);
                 parked.push_back(payload);
                 continue;
             }
@@ -195,7 +197,7 @@ impl<C: AppContent> Client<C> {
                 }
             };
             let sender = sender_of(&payload);
-            if sender.is_some_and(|s| kept.contains(&s)) {
+            if sender.is_some_and(|s| kept.contains(&s)) && self.proven(&payload) {
                 self.park(payload);
                 done.push(item.id);
                 continue;
@@ -274,6 +276,21 @@ impl<C: AppContent> Client<C> {
             || (*account_key != self.my_account_key() && self.state.contacts.find(&Ix::Key(*account_key)).is_none())
     }
 
+    /// Whether an envelope may wait behind a parked one of the account it names: its certificate names it (`open`), its
+    /// copy opens, or no contact has that account. Else anyone may have made it, and it goes the way of any (`receive`).
+    fn proven(&mut self, opened: &[u8]) -> bool {
+        let Some((certified, payload)) = opened.split_at_checked(16) else { return false };
+        let Ok(payload) = decode::<Payload>(payload) else { return false };
+        let contact = match certified == [0; 16] {
+            true => self.state.contacts.find(&Ix::Key(payload.account_key)),
+            false => None,
+        };
+        let Some((user, _)) = contact else { return true };
+        let copy = payload.copies.iter().find(|c| c.device_key == self.state.device_key);
+        let (Some(copy), Ok(address)) = (copy, self.address(&user, payload.device_id)) else { return false };
+        self.opens(&address, &payload.account_key, copy.kind, copy.message.as_slice()).unwrap_or(false)
+    }
+
     /// An opened envelope with only this device's copy left, the one `receive` reads.
     fn for_this_device(&self, opened: Vec<u8>) -> Vec<u8> {
         let Some((certified, payload)) = opened.split_at_checked(16) else { return opened };
@@ -283,17 +300,26 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Parks a payload for a later sync (`State::deferred`), so the inbox never stops behind it. Past `DEFERRED` the
-    /// sender with the most parked loses their oldest, a contact only when no stranger has any.
+    /// sender with the most parked (or the most bytes, past those) loses their oldest, a contact only when no stranger
+    /// has any.
     pub(crate) fn park(&mut self, payload: Vec<u8>) {
         self.parked.push_back(self.for_this_device(payload));
-        while self.parked.len() > DEFERRED || self.parked.iter().map(Vec::len).sum::<usize>() > DEFERRED_BYTES {
-            let senders: Vec<Option<Key>> = self.parked.iter().map(|p| sender_of(p)).collect();
-            let mut counts: BTreeMap<Option<Key>, usize> = BTreeMap::new();
-            for sender in &senders {
-                *counts.entry(*sender).or_default() += 1;
+        loop {
+            let many = self.parked.len() > DEFERRED;
+            if !many && self.parked.iter().map(Vec::len).sum::<usize>() <= DEFERRED_BYTES {
+                return;
             }
-            let most = counts.into_iter().max_by_key(|(s, n)| (s.is_none_or(|s| self.parks_by(&s, false)), *n));
-            let Some(at) = most.and_then(|(most, _)| senders.iter().position(|s| *s == most)) else { return };
+            let senders: Vec<Option<Key>> = self.parked.iter().map(|p| sender_of(p)).collect();
+            let mut held: BTreeMap<Option<Key>, usize> = BTreeMap::new();
+            for (sender, payload) in senders.iter().zip(&self.parked) {
+                *held.entry(*sender).or_default() += if many { 1 } else { payload.len() };
+            }
+            let mut most: Vec<(Option<Key>, usize)> = held.into_iter().collect();
+            most.sort_by_key(|(_, held)| std::cmp::Reverse(*held));
+            // Looked up one by one from the top: mostly the first is a stranger.
+            let stranger = most.iter().find(|(s, _)| s.is_none_or(|s| self.parks_by(&s, false)));
+            let Some((loses, _)) = stranger.or(most.first()) else { return };
+            let Some(at) = senders.iter().position(|s| s == loses) else { return };
             self.parked.remove(at);
             self.drop_one("a parked message, too many waiting for a lookup".into());
         }

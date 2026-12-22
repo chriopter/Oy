@@ -135,7 +135,7 @@ pub const RECOVERY_LOOKUPS_PER_DAY: u32 = 10;
 /// Payloads parked for a lookup or a roster that could not be had yet (`State::deferred`), and their bytes. The hub was
 /// told they are taken, so past it one is lost (`park`). Every open and save holds them all, at seven times their bytes at
 /// its peak: what the iOS notification service has room for.
-const DEFERRED: usize = 1024;
+const DEFERRED: usize = 256;
 const DEFERRED_BYTES: usize = 1 << 20;
 /// Names a contact is remembered by at most: the newest.
 const HANDLES_KEPT: usize = 4;
@@ -4156,18 +4156,14 @@ mod handle_tests {
         client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: [1; 32], ..Contact::default() });
         client.park(payload(1, 0));
         client.park(payload(2, 0));
-        for n in 0..1000 {
+        for n in 0..DEFERRED as u16 + 1 {
             client.park(payload(3, n));
         }
-        assert_eq!((client.parked.len(), client.dropped), (1002, 0), "none lost");
-        for n in 1000..DEFERRED as u16 {
-            client.park(payload(3, n));
-        }
-        assert_eq!((client.parked.len(), client.dropped), (DEFERRED, 2));
+        assert_eq!((client.parked.len(), client.dropped), (DEFERRED, 3));
         assert!(client.parked.contains(&payload(1, 0)), "the contact's");
         assert!(client.parked.contains(&payload(2, 0)), "nor another stranger's");
         assert!(
-            !client.parked.contains(&payload(3, 1)) && client.parked.contains(&payload(3, 2)),
+            !client.parked.contains(&payload(3, 2)) && client.parked.contains(&payload(3, 3)),
             "the flood's oldest"
         );
     }
@@ -4196,12 +4192,17 @@ mod handle_tests {
         client.park(payload(1, 2000, &[[8; 32], mine, [9; 32]]));
         assert_eq!(client.parked, [payload(1, 2000, &[mine])]);
         client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: [1; 32], ..Contact::default() });
-        for _ in 0..100 {
-            client.park(payload(2, 30_000, &[mine]));
+        for _ in 0..5 {
+            client.park(payload(9, 200, &[mine]));
+        }
+        for n in 0..100 {
+            client.park(payload(10 + n % 60, 30_000, &[mine]));
         }
         let bytes: usize = client.parked.iter().map(Vec::len).sum();
         assert!((900 << 10..=1 << 20).contains(&bytes), "{bytes}");
         assert!(client.parked.contains(&payload(1, 2000, &[mine])), "the contact's stays");
+        let small = client.parked.iter().filter(|p| **p == payload(9, 200, &[mine])).count();
+        assert_eq!(small, 5, "whoever takes the most bytes loses theirs, not who sent many small ones");
     }
 
     /// A `429` to the outbox's lookups holds them for a minute: not asked again with the next send or sync.
