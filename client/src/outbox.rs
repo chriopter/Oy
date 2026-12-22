@@ -183,7 +183,10 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         self.lookup_wait.retain(|_, until| *until > mono);
-        for id in self.endorsements_due().into_values().collect::<BTreeSet<_>>() {
+        // A group without any, or not to be had now: another one with the same member in it does as well.
+        let mut tried = BTreeSet::new();
+        while let Some(id) = self.endorsements_due_but(&tried).into_values().next() {
+            tried.insert(id.clone());
             match self.fetch_endorsements(&id) {
                 Ok(()) => {}
                 Err(error) if self.limited(&error) => return Ok(()),

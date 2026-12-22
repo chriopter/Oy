@@ -2550,7 +2550,8 @@ impl<C: AppContent> Client<C> {
 
     /// `send` in three steps, so a caller sharing the client behind a lock need not hold it while the message travels:
     /// `send_begin` (locked) encrypts and takes what can go, `Deliveries::send` (unlocked) posts, `send_end` (locked)
-    /// takes the answers. Only to a sendable contact with a session; `None`, with nothing changed: `send` instead.
+    /// takes the answers. Only to a sendable contact with a session, and with a group's endorsement if it needs one;
+    /// `None`, with nothing changed: `send` instead.
     pub fn send_begin(&mut self, to: &str, content: C) -> Option<Deliveries> {
         if self.replaced.get() {
             return None;
@@ -2567,6 +2568,7 @@ impl<C: AppContent> Client<C> {
             || contact.gone
             || contact.devices.is_empty()
             || self.no_session(&user)
+            || self.endorsements_first(&user)
         {
             return None;
         }
@@ -4002,7 +4004,21 @@ mod handle_tests {
         client.state.contacts.insert(member.clone(), Contact { key_due: true, ..Contact::default() });
         client.queue_key(&member).unwrap();
         assert_eq!(client.waiting(), 1);
-        assert_eq!(client.endorsements_due().into_iter().collect::<Vec<_>>(), [(member, id)]);
+        assert_eq!(client.endorsements_due().into_iter().collect::<Vec<_>>(), [(member.clone(), id.clone())]);
+        // Another group both are in, when the hub gives none for the first; whatever the message is.
+        let other = groups::group_id_of(&[10; 32]);
+        let group = state::Group { key: hex(&[10; 32]), ..client.state.groups[&id].clone() };
+        client.state.groups.insert(other.clone(), group);
+        let key = || Demo::from_control(Control::ProfileKey([1; 32]));
+        for (none, asked) in [(&id, &other), (&other, &id)] {
+            client.endorse_none = BTreeSet::from([none.clone()]);
+            for content in [key(), Demo::Ping, Demo::from_control(Control::Receipt)] {
+                client.state.outbox.clear();
+                client.queue(std::slice::from_ref(&member), None, content).unwrap();
+                let due: Vec<_> = client.endorsements_due().into_iter().collect();
+                assert_eq!(due, [(member.clone(), asked.clone())]);
+            }
+        }
     }
 
     /// A Yo queued, then a `429` to what its delivery's answer asks for (the inbox read after a `403`): it waits, and

@@ -265,6 +265,9 @@ impl<C: AppContent> Client<C> {
                 // A session to start first (`reach_all`, which asks the hub): `send_group`.
                 _ => return None,
             }
+            if self.endorsements_first(member) {
+                return None;
+            }
             others.push(member.clone());
         }
         let tag = GroupTag { key: key_of(&group).ok()?, revision: group.revision };
@@ -1090,40 +1093,52 @@ impl<C: AppContent> Client<C> {
         self.endorse_refused.get(&seq).copied().unwrap_or(false)
     }
 
-    /// The group a message to `user` is about, if one: what it is sent to, the change it tells of, or for this account's
-    /// key a group joined that `user` is in with endorsements out of date.
-    fn group_of(&self, message: &crate::Message<C>, user: &str, stale: impl Fn(&Group) -> bool) -> Option<String> {
-        match message.content.control() {
-            Some(Control::Group(tag)) => Some(group_id_of(&tag.key)),
-            Some(Control::ProfileKey(_)) => (self.state.groups.iter())
-                .find(|(_, g)| g.accepted && stale(g) && g.members.iter().any(|m| m == user))
-                .map(|(id, _)| id.clone()),
-            _ => message.group.as_ref().map(|tag| group_id_of(&tag.key)),
-        }
+    /// Users something waits for without their key here, who are in a group joined whose endorsements are out of date,
+    /// each with that group: whatever it is (the group's, a change of it, this account's key, a Yo or receipt to them
+    /// alone), it goes under the group's endorsement, so not before `prepare` fetched it. One group will do; not one the
+    /// hub gives none for (`endorse_none`). By what is saved, so also after a restart.
+    pub(crate) fn endorsements_due(&self) -> std::collections::BTreeMap<String, String> {
+        self.endorsements_due_but(&Default::default())
     }
 
-    /// Members a group's message waits for, without their key here and with the group's endorsements out of date, each
-    /// with that group: nothing goes to them before `prepare` fetched it. By what is saved, so also after a restart.
-    pub(crate) fn endorsements_due(&self) -> std::collections::BTreeMap<String, String> {
-        let old = self.now_s() + 60;
+    /// `endorsements_due`, but for the groups `tried` already: for their members another group, if there is one.
+    pub(crate) fn endorsements_due_but(
+        &self,
+        tried: &std::collections::BTreeSet<String>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let stale = self.stale_groups(tried);
         let mut due = std::collections::BTreeMap::new();
+        if stale.is_empty() {
+            return due;
+        }
         for item in self.state.outbox.iter().filter(|item| item.device.is_none() && item.user != self.state.user_id) {
-            if due.contains_key(&item.user)
-                || self.unendorsed(item.seq)
-                || self.state.contacts.get(&item.user).is_some_and(|c| c.profile_key.is_some())
-                || self.group_send_token(&item.user).is_some()
-            {
+            if due.contains_key(&item.user) || self.unendorsed(item.seq) || self.sealable(&item.user) {
                 continue;
             }
-            let plain = crate::decode::<oyip::seal::envelope::Plain>(&item.plain).ok();
-            let message = plain.and_then(|p| crate::Message::<C>::decode(p.content.as_slice()).ok());
-            let stale = |g: &Group| !g.left && g.revision > 0 && g.endorsed_until <= old;
-            let Some(id) = message.and_then(|m| self.group_of(&m, &item.user, stale)) else { continue };
-            if self.state.groups.get(&id).is_some_and(stale) && !self.endorse_none.contains(&id) {
-                due.insert(item.user.clone(), id);
+            if let Some((id, _)) = stale.iter().find(|(_, g)| g.members.contains(&item.user)) {
+                due.insert(item.user.clone(), (*id).clone());
             }
         }
         due
+    }
+
+    /// Whether what is sent to `user` now waits for a group's endorsements first (`endorsements_due`).
+    pub(crate) fn endorsements_first(&self, user: &str) -> bool {
+        !self.sealable(user)
+            && self.stale_groups(&Default::default()).iter().any(|(_, g)| g.members.iter().any(|m| m == user))
+    }
+
+    /// Whether what goes to `user` can be sealed: with their key, or a group's endorsement in date.
+    fn sealable(&self, user: &str) -> bool {
+        self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some()) || self.group_send_token(user).is_some()
+    }
+
+    /// Groups joined whose endorsements are out of date and to be had, as far as known; but for `tried`.
+    fn stale_groups(&self, tried: &std::collections::BTreeSet<String>) -> Vec<(&String, &Group)> {
+        let old = self.now_s() + 60;
+        let stale = |g: &Group| g.accepted && !g.left && g.revision > 0 && g.endorsed_until <= old;
+        let had = |id: &String| !self.endorse_none.contains(id) && !tried.contains(id);
+        self.state.groups.iter().filter(|(id, g)| stale(g) && had(id)).collect()
     }
 
     /// The group from the hub for its endorsements. An error: not now, they are still due. Refused for good, or an

@@ -2,6 +2,7 @@
 //! two devices each, renamed, left; one more refused by the phone; and beside it a client that knows 20 only.
 
 use oy_client::demo::Demo;
+use oy_client::shared::{self, Target};
 use oy_client::vault::{Migrated, VaultScope};
 use oy_client::{Error, Event, Push, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
@@ -121,6 +122,22 @@ fn client_on(line: Arc<dyn Transport>, zk: &[u8], name: &str) -> Client {
     assert!(matches!(client.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     client.set_vault_enforced(true).unwrap();
     client
+}
+
+/// A client behind a lock, as the CLI and the apps have it.
+struct Shared<'a>(&'a Mutex<Client>);
+
+impl shared::Locked for Shared<'_> {
+    type Error = Error;
+    type Content = Demo;
+
+    fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, Error> {
+        Ok(step(&mut self.0.lock().unwrap()))
+    }
+
+    fn forget(&self, deliveries: &oy_client::Deliveries) {
+        self.0.lock().unwrap().forget_deliveries(deliveries);
+    }
 }
 
 /// `f` for each, eight at a time.
@@ -446,6 +463,13 @@ impl Fellows {
         self
     }
 
+    /// Ben's app opened again after days.
+    fn out_of_date(&mut self) {
+        let mut saved = self.ben.saved();
+        saved.state.groups.values_mut().for_each(|g| g.endorsed_until = 0);
+        self.ben = ready(Client::restore(self.line.clone(), &saved).unwrap(), &self.zk);
+    }
+
     /// The hub refuses the first `times` deliveries to Cleo with an endorsement.
     fn refuse_endorsed(&self, mut times: usize) {
         let id: Vec<u8> = self.cleo.user_id().as_bytes().chunks(2).map(hex_byte).collect();
@@ -533,6 +557,110 @@ fn a_groups_change_waits_for_endorsements_too() {
     assert!(f.ben.endorsed_deliveries() > sealed);
     f.cleo_reads();
     assert_eq!(f.cleo.groups()[0].name, "NAMED");
+}
+
+/// A Yo to Cleo herself goes under the group's endorsement as well: refused once, it waits for a new one too, though
+/// it names no group.
+#[test]
+fn a_yo_to_a_fellow_member_waits_for_endorsements_too() {
+    let mut f = Fellows::new("DIRECT").joined();
+    // Ben's key goes with the first one, and that waits as the group's: so not with the next.
+    f.ben.send(f.cleo.user_id(), Demo::Text("first".into())).unwrap();
+    f.ben.sync(0).unwrap();
+    assert_eq!(f.ben.waiting(), 0);
+    let dropped = f.ben.dropped();
+    f.refuse_endorsed(1);
+    f.ben.send(f.cleo.user_id(), Demo::Text("one".into())).unwrap();
+    let _ = f.ben.sync(0);
+    assert_eq!((f.ben.waiting(), f.ben.dropped()), (0, dropped), "{:?}", f.ben.drop_reasons());
+    assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
+}
+
+/// The endorsements out of date, a Yo to Cleo herself sent as the CLI and the apps do (its way to the hub without the
+/// client): it fetches them and goes in the same call. The CLI ends right after.
+#[test]
+fn a_yo_to_a_fellow_member_goes_with_the_send_itself() {
+    let mut f = Fellows::new("CLISEND").joined();
+    f.ben.send(f.cleo.user_id(), Demo::Text("first".into())).unwrap();
+    f.ben.sync(0).unwrap();
+    f.refuse_endorsed(0);
+    f.out_of_date();
+    let id = f.id.clone();
+    for target in [Target::User(f.cleo.user_id().to_owned()), Target::Group(id)] {
+        f.out_of_date();
+        let ben = Mutex::new(f.ben);
+        shared::send(&Shared(&ben), &target, Demo::Text("one".into())).unwrap();
+        f.ben = ben.into_inner().unwrap();
+        assert_eq!(f.ben.waiting(), 0, "{target:?}: {:?}", f.ben.outbox_view());
+    }
+    assert_eq!(f.signed.load(Ordering::Relaxed), 0);
+}
+
+/// Something for Cleo waits for endorsements: a Yo to Ann, and one to a group with Ann alone, need none, so their way
+/// without the client begins without a request (it is under the lock).
+#[test]
+fn a_send_does_not_wait_for_somebody_elses_endorsements() {
+    let mut f = Fellows::new("OTHERS").joined();
+    let mut dora = client_on(f.line.clone(), &f.zk, "OTHERSDORA");
+    let other = dora.create_group("OTHER", &[f.ben.user_id().to_owned()]).unwrap().0;
+    f.ben.sync(0).unwrap();
+    f.ben.accept_group(&other).unwrap();
+    for _ in 0..2 {
+        f.ben.sync(0).unwrap();
+        f.ben.after_sync().unwrap();
+        dora.sync(0).unwrap();
+        dora.after_sync().unwrap();
+    }
+    f.ben.send(dora.user_id(), Demo::Text("known".into())).unwrap();
+    f.ben.send_group(&other, Demo::Text("known".into())).unwrap();
+    assert_eq!(f.ben.waiting(), 0, "{:?}", f.ben.outbox_view());
+    // The first group's are out of date and not to be had: what is for Cleo waits.
+    let mut saved = f.ben.saved();
+    saved.state.groups.get_mut(&f.id).unwrap().endorsed_until = 0;
+    f.ben = ready(Client::restore(f.line.clone(), &saved).unwrap(), &f.zk);
+    answer(&f.instead, "/v1/groups/", 503, "");
+    f.ben.send(f.cleo.user_id(), Demo::Text("later".into())).unwrap();
+    assert_ne!(f.ben.waiting(), 0);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    *f.instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        kept.lock().unwrap().push(path.to_owned());
+        Some(Response { status: 503, body: Vec::new() })
+    }));
+    for group in [false, true] {
+        let begun = match group {
+            false => f.ben.send_begin(dora.user_id(), Demo::Text("one".into())),
+            true => f.ben.send_group_begin(&other, Demo::Text("one".into())),
+        };
+        let deliveries = begun.expect("nothing it needs is missing");
+        assert_eq!(asked.lock().unwrap().as_slice(), [""; 0], "group: {group}");
+        assert!(!deliveries.is_empty(), "group: {group}");
+        f.ben.forget_deliveries(&deliveries);
+    }
+    // One to Cleo needs them: nothing is queued, `send` does it.
+    assert!(f.ben.send_begin(f.cleo.user_id(), Demo::Text("two".into())).is_none());
+}
+
+/// Two groups with Cleo, the first asked for its endorsements has none to give, or not now: the other's are asked for
+/// in the same call.
+#[test]
+fn another_groups_endorsements_do_as_well() {
+    for (name, status) in [("NOTNOW", 503), ("NEVER", 400)] {
+        let mut f = Fellows::new(name).joined();
+        let second = f.cleo.create_group("SECOND", &[f.ben.user_id().to_owned()]).unwrap().0;
+        f.ben.sync(0).unwrap();
+        f.ben.accept_group(&second).unwrap();
+        f.ben.sync(0).unwrap();
+        f.ben.after_sync().unwrap();
+        f.out_of_date();
+        let mut first = None;
+        *f.instead.lock().unwrap() = Some(Box::new(move |path, _| {
+            let asked = path.starts_with("/v1/groups/") && *first.get_or_insert_with(|| path.to_owned()) == path;
+            asked.then(|| Response { status, body: Vec::new() })
+        }));
+        f.ben.send(f.cleo.user_id(), Demo::Text("one".into())).unwrap();
+        assert_eq!(f.ben.waiting(), 0, "{status}: {:?}", f.ben.outbox_view());
+    }
 }
 
 /// A device of the account that knows neither of two that came meanwhile: what the one gone since sent is read first,
