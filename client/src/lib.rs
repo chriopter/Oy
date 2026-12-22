@@ -4023,6 +4023,31 @@ mod handle_tests {
         }
     }
 
+    /// The `429` to the inbox read first is the answer for the chat as well: the hub is not asked again at once.
+    #[test]
+    fn opening_a_chat_past_the_limit_asks_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Limited(AtomicUsize);
+        impl Transport for Limited {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Response { status: status::RATE_LIMITED, body: b"ip 30".to_vec() })
+            }
+        }
+        let transport = Arc::new(Limited(AtomicUsize::new(0)));
+        let mut client =
+            Client::<C>::registering(transport.clone(), "OPENING", None, None, None, Push::none(), None).unwrap();
+        client.state.storage_fetched = true;
+        assert!(matches!(client.open_chat(&hex(&[7; 16])), Err(Error::Limited(_))));
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1);
+    }
+
     /// A Yo queued, then a `429` to what its delivery's answer asks for (the inbox read after a `403`): it waits, and
     /// its send is never told as failed, or the app sends it a second time.
     #[test]

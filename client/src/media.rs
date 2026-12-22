@@ -164,6 +164,8 @@ impl<C: AppContent> Client<C> {
         }
         // As a send: what waits goes and is received first; offline, nothing can be opened.
         match self.deliver().and_then(|()| self.receive_all(0)) {
+            // Too many requests: the one for their devices would be the next.
+            Err(error) if self.limited(&error) => return Err(error),
             Err(error) if !crate::retryable(&error) => return Err(error),
             _ => {}
         }
