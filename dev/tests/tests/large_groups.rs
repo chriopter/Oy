@@ -2,6 +2,7 @@
 //! two devices each, renamed, left; one more refused by the phone; and beside it a client that knows 20 only.
 
 use oy_client::demo::Demo;
+use oy_client::receipts::Receipts;
 use oy_client::shared::{self, Target};
 use oy_client::vault::{Migrated, VaultScope};
 use oy_client::{Error, Event, Push, Response, Transport};
@@ -1180,4 +1181,86 @@ fn a_first_yo_past_the_address_limit_is_kept_over_a_restart() {
     from.set_blocked(&ids[1], false).unwrap();
     from.sync(0).unwrap();
     assert_eq!(got(1), ["one"], "paused until the unblock (spec 3.3)");
+}
+
+/// Receipts rare in half of the apps, the other half from before the choice (spec 3.2): every message arrives at every
+/// device, whoever answers when. A device that only reads answers a new session once, then nothing for the wait, then
+/// each session once more, also when its app ended before; an old one answers every message.
+#[test]
+fn rare_receipts_beside_old_apps_lose_nothing() {
+    const ACCOUNTS: usize = 6;
+    const DAY: u64 = 24 * 3600 * 1000;
+    let (url, zk) = hub(GROUP_SIZE);
+    // What each device delivered since asked last.
+    let sent: Vec<Arc<AtomicUsize>> = (0..2 * ACCOUNTS).map(|_| Arc::default()).collect();
+    let counted = |i: usize| {
+        let n = sent[i].clone();
+        let count = move |path: &str, _: &[(String, String)]| {
+            let delivery = path.starts_with("/v1/inbox/") && !path.starts_with("/v1/inbox/ack");
+            n.fetch_add(usize::from(delivery), Ordering::SeqCst);
+            None
+        };
+        Arc::new(Answering(line(&url), Arc::new(Mutex::new(Some(Box::new(count))))))
+    };
+    let take = || -> Vec<usize> { sent.iter().map(|n| n.swap(0, Ordering::SeqCst)).collect() };
+    let mut devices: Vec<Client> = Vec::new();
+    for i in 0..2 * ACCOUNTS {
+        let name = format!("RARE{:03}", i % ACCOUNTS);
+        let device = match i.checked_sub(ACCOUNTS) {
+            None => client_on(counted(i), &zk, &name),
+            Some(first) => second_on(counted(i), &zk, &name, &mut devices[first]),
+        };
+        devices.push(device);
+    }
+    let new = |i: usize| i.is_multiple_of(2);
+    let rare = Receipts::Rare { after: Duration::from_millis(DAY) };
+    for (_, c) in devices.iter_mut().enumerate().filter(|(i, _)| new(*i)) {
+        c.set_receipts(Receipts::Every, rare).unwrap();
+    }
+    let ids: Vec<String> = devices[1..ACCOUNTS].iter().map(|c| c.user_id().to_owned()).collect();
+    let id = devices[0].create_group("MIXED", &ids).unwrap().0;
+    read(&mut devices, |_| false);
+    each(&mut devices[1..ACCOUNTS], |_, c| c.accept_group(&id).map(drop)).into_iter().for_each(|r| r.unwrap());
+    read(&mut devices, |_| false);
+    let all_say = |devices: &mut [Client], what: &str| {
+        for c in &mut devices[..ACCOUNTS] {
+            c.send_group(&id, Demo::Text(what.into())).unwrap();
+        }
+        assert_eq!(read(devices, text(what)), ACCOUNTS * 2 * (ACCOUNTS - 1), "{what}: at every device");
+    };
+    let pass = |devices: &mut [Client], ms: u64| devices.iter_mut().for_each(|c| c.pass_receipt_time_for_tests(ms));
+
+    // The sessions made and answered.
+    for what in ["one", "two"] {
+        all_say(&mut devices, what);
+        pass(&mut devices, 15 * 60 * 1000);
+        read(&mut devices, |_| false);
+    }
+    take();
+    for what in ["three", "four", "five"] {
+        all_say(&mut devices, what);
+        pass(&mut devices, 15 * 60 * 1000);
+    }
+    read(&mut devices, |_| false);
+    let others = ACCOUNTS - 1;
+    for (i, n) in take().into_iter().enumerate().skip(ACCOUNTS) {
+        assert_eq!(n, if new(i) { 0 } else { 3 * others }, "device {i}, which only reads");
+    }
+
+    // A day later: owed, not sent yet; one app ends meanwhile.
+    pass(&mut devices, DAY);
+    all_say(&mut devices, "six");
+    let waiting = take();
+    devices[ACCOUNTS] = Client::restore(counted(ACCOUNTS), &devices[ACCOUNTS].saved()).unwrap();
+    devices[ACCOUNTS].set_zk_params(&zk).unwrap();
+    devices[ACCOUNTS].set_receipts(Receipts::Every, rare).unwrap();
+    pass(&mut devices, 15 * 60 * 1000);
+    read(&mut devices, |_| false);
+    for (i, n) in take().into_iter().enumerate().skip(ACCOUNTS) {
+        assert_eq!(waiting[i] + n, others, "device {i}: each session once");
+    }
+    all_say(&mut devices, "seven");
+    pass(&mut devices, 15 * 60 * 1000);
+    read(&mut devices, |_| false);
+    assert_eq!(take()[ACCOUNTS], 0, "rare still, in the app started again");
 }

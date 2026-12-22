@@ -145,7 +145,7 @@ impl Ix {
         if !contact.key_unheard.is_empty() && !blocked && !gone {
             ix.push(Ix::KeyUnheard);
         }
-        let receipt = contact.receipt_due && !contact.devices.is_empty();
+        let receipt = contact.receipt_due && !contact.devices.is_empty() || contact.owed().next().is_some();
         if !blocked && !gone && !contact.unconfirmed && (receipt || !contact.decryption_errors.is_empty()) {
             ix.push(Ix::Answer);
         }
@@ -828,8 +828,11 @@ pub struct Contact {
     /// Which devices the cached content was encrypted for, by its original timestamp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sent_devices: BTreeMap<u64, Vec<Key>>,
-    /// Something came from the user since the last receipt (spec 3.2).
+    /// Something came from the user since the last receipt (spec 3.2): one is due to all their devices.
     pub receipt_due: bool,
+    /// Whose turn it is on the sessions with their devices (`Receipts::Rare`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<Turn>,
     /// `DecryptionErrorMessage`s due to its device (spec 3.2).
     pub decryption_errors: Vec<DecryptionError>,
     /// When the hub last named its device without prekeys (ms; 0: not): an app too old for sessions (spec 3.1).
@@ -891,6 +894,31 @@ pub struct KeyAside {
 
 fn is_zero32(n: &u32) -> bool {
     *n == 0
+}
+
+impl Contact {
+    /// The sessions a receipt is owed on, with devices they still have.
+    pub fn owed(&self) -> impl Iterator<Item = &Turn> {
+        self.turns.iter().filter(|t| t.due > 0 && self.devices.iter().any(|d| d.key == t.device))
+    }
+
+    /// No receipt goes to them any more for what came until now.
+    pub fn owe_nothing(&mut self) {
+        self.receipt_due = false;
+        self.turns.iter_mut().for_each(|t| t.due = 0);
+    }
+}
+
+/// A session with a contact's device: what this one sent on it last, and whether it owes an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    pub device: Key,
+    /// When something was encrypted for it last (ms, this device's clock; to the hour).
+    pub sent: u64,
+    /// How much of the last third of the wait is left out (of 255), drawn anew with each `sent`.
+    pub early: u8,
+    /// From when on the answer owed may go (ms; 0: none is owed).
+    pub due: u64,
 }
 
 /// A contact's resend trail as the store has it (`Store::trail`).
@@ -1064,6 +1092,16 @@ pub struct Unread {
     pub at: Vec<u64>,
 }
 
+/// A device held group Yos came from (`State::held_from`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldFrom {
+    pub group: String,
+    pub user: String,
+    pub device: Key,
+    /// Whether it came on a session new or not answered yet.
+    pub new_session: bool,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct State<C> {
     #[serde(default)]
@@ -1206,6 +1244,10 @@ pub struct State<C> {
     pub recovery_lookups: (u64, u32),
     /// Group Yos waiting for their group to be fetched with their sender in it (at most `groups::MAX_HELD`).
     pub group_held: Vec<(String, crate::Event<C>)>,
+    /// The devices those came from, for the receipts owed once they show. Beside them, as versions without it read
+    /// `group_held` as it is; what one of those held has none here and is owed none (it noted its own).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_from: Vec<HeldFrom>,
     /// Payloads from an unknown device that could not be looked up now: received again later (at most `DEFERRED`).
     #[serde(with = "compact::list")]
     pub deferred: VecDeque<Vec<u8>>,

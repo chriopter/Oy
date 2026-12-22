@@ -2,7 +2,7 @@
 use super::*;
 type C = crate::demo::Demo;
 #[allow(dead_code)]
-type Client<X = C> = crate::Client<X>;
+pub(crate) type Client<X = C> = crate::Client<X>;
 #[allow(dead_code)]
 type State<X = C> = crate::state::State<X>;
 #[allow(dead_code)]
@@ -22,7 +22,7 @@ impl Transport for NoNetwork {
     }
 }
 
-fn phone(account: u8, number: u8) -> Client {
+pub(crate) fn phone(account: u8, number: u8) -> Client {
     let mut state = State::<C>::default();
     state.user_id = hex(&[account; 16]);
     state.account_secret = [account; 32];
@@ -34,11 +34,11 @@ fn phone(account: u8, number: u8) -> Client {
     Client::<C>::with(Arc::new(NoNetwork), records, state)
 }
 
-fn rostered(c: &Client) -> api::Device {
+pub(crate) fn rostered(c: &Client) -> api::Device {
     api::Device { key: c.state.device_key, id: c.state.device_number }
 }
 
-fn bundle(c: &mut Client) -> api::Bundle {
+pub(crate) fn bundle(c: &mut Client) -> api::Bundle {
     let mut p = c.make_prekeys(1, true).unwrap();
     api::Bundle {
         device_key: c.state.device_key,
@@ -49,16 +49,16 @@ fn bundle(c: &mut Client) -> api::Bundle {
     }
 }
 
-fn plaintext(to: Option<UserId>, content: C) -> Vec<u8> {
+pub(crate) fn plaintext(to: Option<UserId>, content: C) -> Vec<u8> {
     encode(&Plain { to, content: Message { sent_at_ms: 100, group: None, content }.encode().unwrap().into() })
 }
 
-fn receive(c: &mut Client, payload: &[u8]) -> Result<()> {
+pub(crate) fn receive(c: &mut Client, payload: &[u8]) -> Result<()> {
     c.receive(&[&[0; 16][..], payload].concat(), &mut Default::default(), &mut false)
 }
 
 /// The payload made for `c` among one per device.
-fn for_device(payloads: &[state::DevicePayload], device: u8) -> &[u8] {
+pub(crate) fn for_device(payloads: &[state::DevicePayload], device: u8) -> &[u8] {
     &payloads.iter().find(|p| p.device == device).expect("a payload for the device").payload
 }
 
@@ -953,7 +953,14 @@ fn stateless_account_skips_receipts_and_transcripts_while_normal_keeps_both() {
             },
         );
         a.state.contacts.get_mut(&sender_id).unwrap().receipt_due = false;
-        a.group_yo(&sender_id, oyip::seal::control::GroupTag { key: group_key, revision: 1 }, 500, Demo::Ping).unwrap();
+        a.group_yo(
+            &sender_id,
+            &[17; 32],
+            oyip::seal::control::GroupTag { key: group_key, revision: 1 },
+            500,
+            Demo::Ping,
+        )
+        .unwrap();
         assert_eq!(a.state.contacts[&sender_id].receipt_due, !stateless, "group receipt_due (stateless={stateless})");
     }
 

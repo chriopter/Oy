@@ -66,10 +66,19 @@ impl<C: AppContent> Client<C> {
         self.state.stateless = true;
         self.state.stateless_purge_due = true;
         // Server trust (spec 3.3): an identity hold from before goes; what it held goes out with the next delivery.
-        for contact in self.state.contacts.values_mut() {
+        // Every contact, also those not read yet.
+        let mut users = Vec::new();
+        self.state.contacts.each(|user, c| {
+            if c.unconfirmed || !was_stateless && (c.receipt_due || c.turns.iter().any(|t| t.due > 0)) {
+                users.push(user.to_owned());
+            }
+            true
+        });
+        for user in users {
+            let Some(contact) = self.state.contacts.get_mut(&user) else { continue };
             contact.unconfirmed = false;
             if !was_stateless {
-                contact.receipt_due = false;
+                contact.owe_nothing();
             }
         }
         self.purge_stateless();

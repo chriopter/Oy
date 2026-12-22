@@ -35,6 +35,9 @@ pub mod ohttp;
 mod outbox;
 mod prekeys;
 mod probe;
+#[cfg(test)]
+mod receipt_tests;
+pub mod receipts;
 mod receive;
 pub mod relay;
 pub mod sealed;
@@ -724,6 +727,10 @@ pub struct Client<C: AppContent> {
     vault_scope: Option<vault::VaultScope>,
     /// The most members a group may grow to (`set_group_size`). In memory.
     group_size: usize,
+    /// When messages between two people, and those of groups, get a receipt (`set_receipts`). In memory.
+    receipts: (receipts::Receipts, receipts::Receipts),
+    /// The message being taken in started its session anew (`KIND_PREKEY`).
+    new_session: bool,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
     vault_remake: bool,
     /// What the storage keeps in memory beside the state (`storage::Cache`).
@@ -1292,6 +1299,8 @@ impl<C: AppContent> Client<C> {
             probe_wake: None,
             vault_scope: None,
             group_size: oyip::seal::control::GROUP_SIZE,
+            receipts: Default::default(),
+            new_session: false,
             vault_remake: false,
             storage_cache: Default::default(),
             trust_roots: test_trust_roots(),
@@ -1975,6 +1984,8 @@ impl<C: AppContent> Client<C> {
                     contact.key_tries = 0;
                 }
                 // A contact's added device is no event (Signal tells of none): only this account's own are.
+                // A session deleted above, or one with a device new here, starts anew: nothing is known of it.
+                contact.turns.retain(|t| devices.iter().any(|d| d.key == t.device && known.contains(d)));
                 contact.devices = devices;
             }
         }
@@ -2215,6 +2226,9 @@ impl<C: AppContent> Client<C> {
         }
         if payloads.is_empty() {
             return Err(Error::Protocol("no devices"));
+        }
+        if !plaintext {
+            self.turned(user, &keys);
         }
         if !plaintext && audience.is_empty() && self.state.contacts.get(user).is_some_and(|c| c.trail_out) {
             self.take_trail(user)?;

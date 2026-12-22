@@ -97,6 +97,17 @@ impl<C: AppContent> Client<C> {
         self.passed_ms += ms;
     }
 
+    /// `ms` later for what receipts wait by (`Receipts::Rare`), and for nothing else: a day of a group in a minute, its
+    /// certificates still good.
+    pub fn pass_receipt_time_for_tests(&mut self, ms: u64) {
+        for user in self.state.contacts.users_after(None, usize::MAX) {
+            for turn in self.state.contacts.get_mut(&user).into_iter().flat_map(|c| &mut c.turns) {
+                turn.sent = turn.sent.saturating_sub(ms);
+                turn.due = if turn.due > 0 { turn.due.saturating_sub(ms).max(1) } else { 0 };
+            }
+        }
+    }
+
     /// How far off the hub told this device's clock is (spec 4.1), ms.
     pub fn hub_offset_for_tests(&self) -> i64 {
         self.hub_offset_ms.get()

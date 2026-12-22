@@ -1326,6 +1326,37 @@ mod tests {
         assert!(client.contact_info(&"bb".repeat(16)).is_some(), "the app's contact, read on demand");
         assert_eq!(client.state.contacts.keys().count(), 0, "none held for it");
     }
+    /// An account turned stateless owes no receipt and holds nobody, those of its contacts too that are only in the
+    /// database (spec 3.3, 4.3).
+    #[test]
+    fn turned_stateless_the_contacts_on_disk_are_owed_nothing() {
+        let dir = Dir::new("stateless-owed");
+        let db = Arc::new(open(&dir.0.join("state.sqlite")));
+        let mut state = initial();
+        let owed = |receipt_due: bool, due: u64| crate::state::Contact {
+            accepted: true,
+            devices: vec![crate::state::Slot { key: [5; 32], slot: 1 }],
+            receipt_due,
+            turns: vec![crate::state::Turn { device: [5; 32], sent: 1, early: 0, due }],
+            ..Default::default()
+        };
+        state.contacts.insert("aa".repeat(16), owed(false, 1));
+        state.contacts.insert("bb".repeat(16), owed(true, 0));
+        let held = crate::state::Contact { unconfirmed: true, ..Default::default() };
+        state.contacts.insert("cc".repeat(16), held);
+        let entries = crate::signal::Entries::from([("seen".to_owned(), Vec::new())]);
+        DbStore::new(db.clone(), None, None).save_state(&state, entries).unwrap();
+        let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        let (mut client, _) =
+            Client::from_backed_snapshot_as(Arc::new(Offline), *state, records, backing, false).unwrap();
+        client.keep_in(Arc::new(DbStore::new(db.clone(), Some(word), None).read_on_demand()), KEY);
+        assert_eq!(client.state.contacts.indexed(&crate::state::Ix::Answer).len(), 2);
+        client.set_stateless().unwrap();
+        assert!(client.state.contacts.indexed(&crate::state::Ix::Answer).is_empty(), "nothing owed");
+        let (Loaded::Newer { state: saved, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        assert!(saved.stateless && saved.contacts.indexed(&crate::state::Ix::Answer).is_empty(), "saved so");
+        assert!(!saved.contacts.get(&"cc".repeat(16)).unwrap().unconfirmed, "held no more");
+    }
     /// A read that failed (iOS refused the access, the app in the background) holds saves back only until the next
     /// step: it reads the state again, though no other process saved meanwhile.
     #[test]

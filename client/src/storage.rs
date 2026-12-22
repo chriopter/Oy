@@ -446,7 +446,7 @@ impl<C: AppContent> Client<C> {
             contact.accepted = false;
             contact.chat = false;
             contact.key_due = false;
-            contact.receipt_due = false;
+            contact.owe_nothing();
         }
         self.drop_waiting(user);
         if let Some(friend) = self.state.lists.existing_friend_mut(user) {

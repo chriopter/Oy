@@ -628,6 +628,7 @@ impl<C: AppContent> Client<C> {
         // It opened, so it is the account's. A device key unknown here is taken in only once the hub names it; else it
         // is a replaced device's, and dropped (3.2).
         *verified = true;
+        self.new_session = copy.kind == KIND_PREKEY;
         self.remember(copy.message.as_slice());
         if let Some(Unpinned { account_key, username, roster }) = unpinned {
             self.take_devices(&user, account_key, &roster, username)?;
@@ -784,12 +785,15 @@ impl<C: AppContent> Client<C> {
         if !self.first_time(user, device, plaintext) {
             return Ok(());
         }
-        // Everything but a receipt gets a receipt so the ratchet moves on (spec 3.2); not a request yet (3.3),
-        // and not on a stateless account (4.3: a service's devices answer on their own without extra receipts).
-        if !self.state.stateless && !matches!(control, Some(Control::Receipt)) {
-            if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| c.accepted && !c.blocked) {
-                contact.receipt_due = true;
-            }
+        // A Yo to a group: `group_yo` decides alone, its receipt too.
+        if let Some(tag) = message.group.filter(|_| control.is_none()) {
+            return self.group_yo(user, device, tag, message.sent_at_ms, message.content);
+        }
+        // Everything but a receipt may get a receipt so the ratchet moves on (spec 3.2, `Receipts`); not a request yet
+        // (3.3), and not on a stateless account (4.3: a service's devices answer on their own without extra receipts).
+        let friend = self.state.contacts.get(user).is_some_and(|c| c.accepted && !c.blocked);
+        if !self.state.stateless && friend && !matches!(control, Some(Control::Receipt)) {
+            self.owe_receipt(user, device, self.new_session, in_group);
         }
         match (control, message.content) {
             (Some(Control::Receipt), _) => Ok(()),
@@ -808,10 +812,6 @@ impl<C: AppContent> Client<C> {
                 self.group_named(tag, user);
                 Ok(())
             }
-            (_, content) if message.group.is_some() => {
-                let tag = message.group.expect("a group");
-                self.group_yo(user, tag, message.sent_at_ms, content)
-            }
             // A name from an app before profiles went: kept, so old apps' names still show.
             (Some(Control::Profile { name }), _) => {
                 if let Some(contact) = self.state.contacts.get_mut(user) {
@@ -822,10 +822,6 @@ impl<C: AppContent> Client<C> {
             }
             (_, content) => {
                 let contact = self.state.contacts.get_mut(user).ok_or(Error::Internal("contact"))?;
-                let accepted = contact.accepted;
-                if !self.state.stateless {
-                    contact.receipt_due = accepted;
-                }
                 if !std::mem::replace(&mut contact.chat, true) {
                     self.push_event(Event::NewChat { user: user.to_owned() });
                 }
@@ -902,29 +898,37 @@ impl<C: AppContent> Client<C> {
     /// The receipts and decryption errors due (spec 3.2).
     pub(super) fn answer_due(&mut self) -> Result<()> {
         // Those the index names (never every contact).
-        let due: Vec<(String, bool, Vec<DecryptionError>)> = (self.state.contacts.indexed(&Ix::Answer).into_iter())
-            .filter_map(|user| Some((self.state.contacts.get(&user)?, user)))
-            .filter(|(c, _)| !c.blocked && !c.gone && !c.unconfirmed)
-            .map(|(c, user)| {
-                let user = &user;
-                // Not to a request not said yes to (3.3); one whose first message never opened gets one so its session
-                // heals.
-                let answers = c.accepted || !c.chat || self.in_joined_group(user);
-                let errors = if answers { c.decryption_errors.clone() } else { Vec::new() };
-                (user.clone(), c.receipt_due && !c.devices.is_empty(), errors)
-            })
-            .filter(|(_, receipt, errors)| *receipt || !errors.is_empty())
-            .collect();
-        for (user, receipt, errors) in due {
+        let due: Vec<(String, bool, Vec<Key>, Vec<DecryptionError>)> =
+            (self.state.contacts.indexed(&Ix::Answer).into_iter())
+                .filter_map(|user| Some((self.state.contacts.get(&user)?, user)))
+                .filter(|(c, _)| !c.blocked && !c.gone && !c.unconfirmed)
+                .map(|(c, user)| {
+                    let user = &user;
+                    // Not to a request not said yes to (3.3); one whose first message never opened gets one so its session
+                    // heals.
+                    let answers = c.accepted || !c.chat || self.in_joined_group(user);
+                    let errors = if answers { c.decryption_errors.clone() } else { Vec::new() };
+                    (user.clone(), c.receipt_due && !c.devices.is_empty(), self.receipts_owed(user), errors)
+                })
+                .filter(|(_, receipt, owed, errors)| *receipt || !owed.is_empty() || !errors.is_empty())
+                .collect();
+        for (user, receipt, owed, errors) in due {
             self.atomic(|c| {
                 for error in &errors {
                     c.enqueue_plaintext(&user, error.device, error.content.clone());
                 }
-                if receipt {
+                if receipt || !owed.is_empty() {
                     c.send_message(&user, C::from_control(Control::Receipt))?;
                 }
+                // To all their devices, or only to those whose sessions wait for one.
+                if !receipt && !owed.is_empty() {
+                    c.state.outbox.back_mut().expect("enqueued").audience = owed.clone();
+                }
                 let contact = c.state.contacts.get_mut(&user).ok_or(Error::Internal("contact"))?;
-                contact.receipt_due &= !receipt;
+                if receipt {
+                    contact.owe_nothing();
+                }
+                contact.turns.iter_mut().filter(|t| owed.contains(&t.device)).for_each(|t| t.due = 0);
                 contact.decryption_errors.retain(|e| !errors.contains(e));
                 Ok(())
             })?;

@@ -3,7 +3,7 @@
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
 
-use crate::state::{hex, unhex, Group, GroupCheck};
+use crate::state::{hex, unhex, Group, GroupCheck, HeldFrom};
 use crate::AppContent;
 use crate::{expect, refused, retryable, shown, user_bytes, Client, Error, Event, Message, Result};
 use libsignal_protocol::{Aci, Pni};
@@ -586,25 +586,40 @@ impl<C: AppContent> Client<C> {
 
     /// Yos held for this group: shown if the fetched group has their sender in it, else dropped; never a blocked one's,
     /// nor with requests off anyone's in a group not joined (spec 3.3).
-    fn release_held(&mut self, id: &str) {
+    pub(crate) fn release_held(&mut self, id: &str) {
         let (theirs, rest): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.state.group_held).into_iter().partition(|(g, _)| g == id);
         self.state.group_held = rest;
+        let (from, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.state.held_from).into_iter().partition(|h| h.group == id);
+        self.state.held_from = rest;
         let Some(group) = self.state.groups.get(id).cloned() else { return };
         for (_, event) in theirs {
-            let shown = !group.left
-                && match &event {
-                    Event::GroupMessage { user, .. } => {
-                        group.members.contains(user)
-                            && !self.blocked(user)
-                            && (group.accepted || self.state.requests_open)
-                    }
-                    _ => false,
-                };
-            if shown {
-                self.push_event(event);
+            self.show_group_yo(&group, event, &from);
+        }
+    }
+
+    /// The one place a group's Yo is shown, and so the one where its receipt is owed: to those of `from` that are its
+    /// sender's devices. Whether it was shown.
+    fn show_group_yo(&mut self, group: &Group, event: Event<C>, from: &[HeldFrom]) -> bool {
+        let Event::GroupMessage { user, .. } = &event else { return false };
+        let shown = !group.left
+            && group.members.contains(user)
+            && !self.blocked(user)
+            && (group.accepted || self.state.requests_open);
+        if !shown {
+            return false;
+        }
+        // Only in a group joined, or to a contact: a request gets nothing back (spec 3.3), and not on a stateless
+        // account (4.3).
+        let answered = group.accepted || self.state.contacts.get(user).is_some_and(|c| c.accepted);
+        if answered && !self.state.stateless {
+            for held in from.iter().filter(|h| h.user == *user) {
+                self.owe_receipt(user, &held.device, held.new_session, true);
             }
         }
+        self.push_event(event);
+        true
     }
 
     /// Whether today's auth credential is here already.
@@ -702,6 +717,7 @@ impl<C: AppContent> Client<C> {
     /// This account is not in the group (any more).
     fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
+        self.state.held_from.retain(|h| h.group != id);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
@@ -915,14 +931,17 @@ impl<C: AppContent> Client<C> {
 
     /// A Yo from `from` to a group: shown if they are a member; held while the group is fetched. No room to hold it:
     /// an error, "not now", so nothing of it stays here (no receipt either) and the hub keeps it (`receive_batch`).
-    pub(crate) fn group_yo(&mut self, from: &str, tag: GroupTag, sent_at_ms: u64, content: C) -> Result<()> {
+    pub(crate) fn group_yo(
+        &mut self,
+        from: &str,
+        device: &crate::Key,
+        tag: GroupTag,
+        sent_at_ms: u64,
+        content: C,
+    ) -> Result<()> {
         let Some(id) = self.group_named(tag, from) else { return Ok(()) };
         let group = self.state.groups[&id].clone();
         let current = group.revision > 0 && group.revision >= tag.revision;
-        if current && (group.left || !group.members.iter().any(|m| m == from)) {
-            self.note("a Yo to a group from no member".into());
-            return Ok(());
-        }
         if !current && self.hold_full() {
             // Without the app's group params no group is ever fetched or shown here: no reason to stop the inbox.
             if self.zk.is_none() {
@@ -931,19 +950,17 @@ impl<C: AppContent> Client<C> {
             }
             return Err(Error::Network(NO_ROOM.into()));
         }
-        // A receipt only in a group joined, or to a contact: a request gets nothing back (spec 3.3), and not on a
-        // stateless account (4.3).
-        if !self.state.stateless {
-            if let Some(contact) = self.state.contacts.get_mut(from).filter(|c| group.accepted || c.accepted) {
-                contact.receipt_due = true;
-            }
-        }
         let content = self.forget_keys(content);
         let event = Event::GroupMessage { group: id.clone(), user: from.to_owned(), sent_at_ms, content };
-        if current {
-            self.push_event(event);
-        } else {
+        let from =
+            HeldFrom { group: id.clone(), user: from.to_owned(), device: *device, new_session: self.new_session };
+        if !current {
             self.state.group_held.push((id, event));
+            if !self.state.held_from.contains(&from) {
+                self.state.held_from.push(from);
+            }
+        } else if !self.show_group_yo(&group, event, &[from]) {
+            self.note("a Yo to a group from no member".into());
         }
         Ok(())
     }
