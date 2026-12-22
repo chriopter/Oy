@@ -611,7 +611,19 @@ impl<C: AppContent> Client<C> {
         if key.is_none() || self.state.profile_key.is_none() || key == self.state.profile_key {
             return;
         }
-        if generation > self.state.profile_key_gen {
+        // Two first keys, each made not knowing of the other's: no block is behind either. The one the contacts have
+        // stays (the storage says which), else the storage's; who had the other gets it.
+        let first = generation == 1 && self.state.profile_key_gen == 1 && !self.state.block_access_due;
+        if first && self.state.contacts.indexed(&crate::state::Ix::Blocked).is_empty() {
+            let mine = self.state.profile_key.map(|key| (1, storage::key_tag(&key)));
+            if Some(&self.state.storage.profile_key_delivered.value) == mine.as_ref() {
+                self.store_own_key();
+                (self.state.storage_dirty, self.state.access_key_told) = (true, false);
+                self.key_due_to_all();
+            } else {
+                self.state.storage.profile_key = theirs.profile_key.clone();
+            }
+        } else if generation > self.state.profile_key_gen {
             self.state.storage.profile_key = theirs.profile_key.clone();
             self.state.storage.profile_key_gen = theirs.profile_key_gen.clone();
         } else if generation == self.state.profile_key_gen || later {
@@ -1901,6 +1913,40 @@ mod owed {
         first.record_met(&theirs);
         first.apply_storage();
         assert_eq!((first.state.profile_key, first.state.profile_key_gen), (Some([9; 32]), generation));
+    }
+
+    /// Two devices each made the account's first key: the one the contacts were given stays on both, else the storage's,
+    /// and who had the other gets it. With someone blocked here neither will do.
+    #[test]
+    fn of_two_first_keys_the_one_the_contacts_have_stays() {
+        for (given, blocked, after) in
+            [(true, false, 1000), (true, false, -1000), (false, false, -1000), (true, true, 1000)]
+        {
+            let line = std::sync::Arc::new(Offline);
+            let mut c =
+                Client::<Demo>::registering(line, "ALICE", None, None, None, crate::Push::none(), None).unwrap();
+            (c.state.profile_key, c.state.profile_key_gen) = (Some([1; 32]), 1);
+            c.store_own_key();
+            (c.state.access_key_told, c.state.access_key_told_ms) = (true, 5);
+            c.state.storage_dirty = false;
+            if given {
+                c.state.storage.profile_key_delivered.set((1, storage::key_tag(&[1; 32])), 7);
+            }
+            c.state.contacts.insert("a5".repeat(16), crate::state::Contact { blocked, ..Default::default() });
+            let mut theirs = c.state.storage.clone();
+            let at = theirs.profile_key.at.saturating_add_signed(after);
+            theirs.profile_key = Field { value: Some(oyip::b64(&[8; 32])), at };
+            c.record_met(&theirs);
+            c.apply_storage();
+            let own = c.state.profile_key.unwrap();
+            assert_eq!(c.stored_own_key(), Some(own));
+            assert!(c.state.key_walk.is_some() && !c.state.access_key_told, "given and told");
+            match (blocked, given) {
+                (true, _) => assert!(own != [1; 32] && own != [8; 32] && c.state.profile_key_gen == 2),
+                (_, true) => assert!(own == [1; 32] && c.state.storage_dirty, "written there: {after}"),
+                (_, false) => assert_eq!((own, c.state.profile_key_gen), ([8; 32], 1)),
+            }
+        }
     }
 
     /// A friend's key the hub refused is gone from the storage too: a phone set up since waits for the new one as this

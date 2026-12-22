@@ -1587,6 +1587,7 @@ fn a_linked_vault_key_the_roster_does_not_commit_to_is_not_taken() {
     let mut a = register(transport.clone(), "LINKCOMMIT", None, &zk);
     assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
     a.keychain_door_saved().unwrap();
+    a.maintenance().unwrap();
     let request = oy_client::link::start(transport.as_ref()).unwrap();
     let offer = oy_client::link::offer(&request.text).unwrap();
     a.link_approve(&offer).unwrap();
@@ -1599,10 +1600,13 @@ fn a_linked_vault_key_the_roster_does_not_commit_to_is_not_taken() {
         &zk,
     );
     assert!(!b.has_vault(), "the key not taken");
+    b.maintenance().unwrap();
+    assert_eq!(b.profile_key_for_tests().0, None, "no profile key of its own while it cannot read the account's");
     a.vault_sync().unwrap();
     b.vault_sync().unwrap();
     assert!(b.has_vault());
     assert_eq!(a.vault_key_for_tests(), b.vault_key_for_tests());
+    assert_eq!(a.profile_key_for_tests(), b.profile_key_for_tests());
 }
 
 /// After the migration the backup v3 record goes at the hub; one written later is not.
@@ -2056,6 +2060,173 @@ fn a_new_device_sends_nothing_to_the_account_s_friends() {
     until(&mut b, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "to all of you"));
     b.send(friends[0].user_id(), Demo::Text("from the new one".into())).unwrap();
     until(&mut friends[0], |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "from the new one"));
+}
+
+/// To whom deliveries went signed (their sender named), and the checks of the profile keys the hub was told. While `full`
+/// nothing can be written to the storage.
+struct Signed {
+    inner: Arc<dyn Transport>,
+    signed: std::sync::Mutex<Vec<String>>,
+    told: std::sync::Mutex<std::collections::BTreeSet<Vec<u8>>>,
+    full: std::sync::atomic::AtomicBool,
+}
+
+impl Transport for Signed {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        use oyip::net::api;
+        let delivery = method == "POST" && path.starts_with("/v1/inbox/") && path != api::INBOX_ACK;
+        if delivery && headers.iter().any(|(name, _)| name == oyip::net::request::HEADER_DEVICE) {
+            self.signed.lock().unwrap().push(path["/v1/inbox/".len()..].to_owned());
+        }
+        if path == api::ACCESS_KEY {
+            let told: api::AccessKey = oyip::decode(body).unwrap();
+            self.told.lock().unwrap().insert(told.check.to_vec());
+        }
+        if method == "PUT" && path.starts_with(api::STORAGE) && self.full.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("the line went down".into());
+        }
+        self.inner.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inner.authenticated()
+    }
+}
+
+/// Two friends each get a second device, by a link or restored: adding one changes no key, so none is refused, and every
+/// device's Yo arrives sealed; the hub is never told of a second key, not for a moment. Also where the new device read
+/// the storage before the account had a key (`Young`), where the first could not write its own there (`Unsaved`), and
+/// where the friend is away meanwhile.
+#[test]
+fn friends_who_each_add_a_device_keep_their_keys() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    #[derive(Clone, Copy, PartialEq)]
+    enum When {
+        Young,
+        Unsaved,
+        Together,
+        OneAway,
+    }
+    use When::*;
+    for (n, (when, links)) in [
+        (Young, [false, false]),
+        (Young, [true, true]),
+        (Young, [true, false]),
+        (Unsaved, [true, false]),
+        (Together, [true, true]),
+        (Together, [true, false]),
+        (OneAway, [true, true]),
+        (OneAway, [false, true]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lines = [0, 1].map(|_| {
+            Arc::new(Signed {
+                inner: ohttp(&url, "demo"),
+                signed: Default::default(),
+                told: Default::default(),
+                full: Default::default(),
+            })
+        });
+        let add = |first: &mut Client, i: usize, door: &DoorSecret| -> Client {
+            let line = lines[i].clone();
+            if !links[i] {
+                return through(line, door, &zk);
+            }
+            let request = oy_client::link::start(line.as_ref()).unwrap();
+            first.link_approve(&oy_client::link::offer(&request.text).unwrap()).unwrap();
+            let linked = oy_client::link::wait(line.as_ref(), &request, 5).unwrap().expect("the bundle");
+            let store = Arc::new(Memory::<Demo>::default());
+            let vault = Some(scope(&zk));
+            ready(
+                Client::register_linked(line.clone(), store, [6; 32], &linked, None, Push::none(), vault).unwrap(),
+                &zk,
+            )
+        };
+        let rounds = |clients: &mut [&mut Client]| {
+            for _ in 0..3 {
+                for c in clients.iter_mut() {
+                    c.sync(0).unwrap();
+                    c.maintenance().unwrap();
+                }
+            }
+        };
+        let mut firsts = [0, 1].map(|i| register(lines[i].clone(), &format!("ADDS{i}{n:03}"), None, &zk));
+        let doors = [0, 1].map(|i| {
+            let Migrated::Made { keychain } = firsts[i].migrate_to_vault(None).unwrap() else { panic!("not made") };
+            DoorSecret::keychain(&keychain)
+        });
+        let ids = [firsts[0].user_id().to_owned(), firsts[1].user_id().to_owned()];
+        let mut added: Vec<Client> = Vec::new();
+        if matches!(when, Young | Unsaved) {
+            for i in 0..2 {
+                let mut c = add(&mut firsts[i], i, &doors[i]);
+                c.sync(0).unwrap();
+                added.push(c);
+            }
+        }
+        if when == Unsaved {
+            for i in 0..2 {
+                lines[i].full.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = firsts[i].maintenance();
+                assert!(firsts[i].profile_key_for_tests().0.is_some(), "made");
+                lines[i].full.store(false, std::sync::atomic::Ordering::Relaxed);
+                added[i].maintenance().unwrap();
+            }
+        }
+        let [a, b] = &mut firsts;
+        a.send(&ids[1], Demo::Text("hi".into())).unwrap();
+        rounds(&mut [&mut *b]);
+        b.send(&ids[0], Demo::Text("hi back".into())).unwrap();
+        rounds(&mut [&mut *a, &mut *b]);
+        // The first word to a stranger was a request; from here on they are friends.
+        lines.iter().for_each(|line| line.signed.lock().unwrap().clear());
+        let keys = [a.profile_key_for_tests(), b.profile_key_for_tests()];
+        assert!(keys.iter().all(|(key, generation)| key.is_some() && *generation == 1), "{n}: {keys:?}");
+        for i in added.len()..2 {
+            let mut c = add(&mut firsts[i], i, &doors[i]);
+            if when == OneAway {
+                rounds(&mut [&mut c, &mut firsts[i]]);
+            }
+            added.push(c);
+        }
+        // The new devices first: what they do not know shows.
+        let [a, b] = &mut firsts;
+        let (a2, b2) = added.split_at_mut(1);
+        let mut all = [(&mut a2[0], 0), (&mut b2[0], 1), (a, 0), (b, 1)];
+        for (c, _) in &mut all {
+            c.sync(0).unwrap();
+            c.maintenance().unwrap();
+        }
+        for (i, (c, of)) in all.iter_mut().enumerate() {
+            c.send(&ids[1 - *of], Demo::Text(format!("yo {i}"))).unwrap();
+        }
+        let mut shown = vec![Vec::new(); 4];
+        for _ in 0..3 {
+            for (i, (c, _)) in all.iter_mut().enumerate() {
+                for event in c.sync(0).unwrap() {
+                    match event {
+                        Event::Message { content: Demo::Text(t), .. } if t.starts_with("yo") => shown[i].push(t),
+                        Event::NotSent { .. } => panic!("{n}: not sent"),
+                        _ => {}
+                    }
+                }
+                c.maintenance().unwrap();
+            }
+        }
+        shown.iter_mut().for_each(|s| s.sort());
+        assert_eq!(shown, [["yo 1", "yo 3"], ["yo 0", "yo 2"], ["yo 1", "yo 3"], ["yo 0", "yo 2"]], "{n}: arrived");
+        let own = [0, 1, 2, 3].map(|i| all[i].0.profile_key_for_tests());
+        assert_eq!(own, [keys[0], keys[1], keys[0], keys[1]], "{n}: no key changed");
+        assert!(all.iter().all(|(c, _)| c.waiting() == 0), "{n}: nothing waits");
+        for (line, id) in lines.iter().zip(&ids) {
+            let own = oyip::b64(&hex_user(id));
+            assert!(line.signed.lock().unwrap().iter().all(|user| *user == own), "{n}: signed to a friend");
+            assert_eq!(line.told.lock().unwrap().len(), 1, "{n}: one key told");
+        }
+    }
 }
 
 /// What a client fetches of groups: the ids (base64url) of the groups it posts to.
@@ -2926,7 +3097,8 @@ fn a_block_on_a_page_not_opened_yet_holds_on_a_new_device() {
     let (url, zk) = hub();
     let zk = zk.of("duo").to_vec();
     let transport = ohttp(&url, "duo");
-    let a = register(transport.clone(), "PAGEDBLOCK", None, &zk);
+    let mut a = register(transport.clone(), "PAGEDBLOCK", None, &zk);
+    a.maintenance().unwrap();
     let mut saved = a.saved();
     for i in 0..3000u64 {
         let name = oyip::seal::storage::Field { value: Some(format!("A named friend {i}")), at: i + 1 };

@@ -320,6 +320,8 @@ fn a_forged_outer_status_changes_nothing() {
     b.accept(a.user_id()).unwrap();
     b.send(a.user_id(), Demo::Text("back".into())).unwrap();
     until(&mut a, |e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "back"));
+    // A's own key is out, so only what is sent below waits.
+    a.maintenance().unwrap();
     // The contact, its sessions and safety number (its account key), and whether its profile key is held (else what
     // is sent goes as a request).
     let contact = |a: &Client| {

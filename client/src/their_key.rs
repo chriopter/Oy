@@ -214,8 +214,13 @@ impl<C: AppContent> Client<C> {
     /// made it gives it to the contacts (`take_over_rotation`, should that device be gone). With a block here the hub was
     /// not told of, the other device may have given its key to the blocked one: a new one is made.
     pub(crate) fn own_key_taken(&mut self, key: [u8; 32], generation: u32) {
+        // Of two first keys the other stays (`record_met`): whoever was given this one, perhaps with a message, gets that.
+        let of_two = self.state.profile_key.is_some() && self.state.profile_key_gen == generation;
         (self.state.profile_key, self.state.profile_key_gen) = (Some(key), generation);
         (self.state.key_walk, self.state.key_walk_gen) = (None, 0);
+        if of_two {
+            self.key_due_to_all();
+        }
         self.drop_old_key_words();
         self.state.profile_key_taken = true;
         // The hub's check is told again; it may be this key's already.

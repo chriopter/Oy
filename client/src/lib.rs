@@ -2964,10 +2964,14 @@ impl<C: AppContent> Client<C> {
     /// `deliver` false: the keys queued go with the caller's outbox, and the hub is told in a later round, after them.
     fn profile_keys_with(&mut self, deliver: bool) -> Result<()> {
         if self.state.profile_key.is_none() {
-            // A new phone goes on with the key in the storage (spec 4.3): fetched first. Not now: later.
+            // A new phone goes on with the key in the storage (spec 4.3): fetched first. Not now: later, also while this
+            // device is not let into the vault yet and cannot open it.
             match self.storage_fetched() {
                 Err(error) if retryable(&error) => return Ok(()),
                 other => other?,
+            }
+            if self.state.storage_locked && !self.state.siblings.is_empty() {
+                return Ok(());
             }
         }
         if self.state.profile_key.is_none() {
@@ -2980,11 +2984,10 @@ impl<C: AppContent> Client<C> {
         }
         self.take_over_rotation();
         self.key_due_again();
-        // After a block the account's other devices first, so whichever runs next goes on should this one be gone
-        // (`take_over_rotation`); then every contact; then the hub (spec 3.3): whoever is refused with the old key has
-        // the new one in the inbox, also two who make a new one at the same time.
-        let revoking = self.state.block_access_due;
-        if revoking && self.state.storage_dirty && !self.state.storage_locked {
+        // The account's other devices first: one key of two made at once stays (`record_met`), and after a block whichever
+        // runs next goes on should this one be gone (`take_over_rotation`). Then every contact; then the hub (spec 3.3):
+        // whoever is refused with the old key has the new one in the inbox, also two who make a new one at the same time.
+        if !self.state.access_key_told && self.state.storage_dirty && !self.state.storage_locked {
             match self.sync_storage() {
                 Err(error) if retryable(&error) => return Ok(()),
                 Err(Error::Replaced) => return Err(Error::Replaced),
