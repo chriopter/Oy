@@ -14,6 +14,10 @@ pub(crate) fn is_limit(error: &Error) -> bool {
     matches!(error, Error::Limited(_) | Error::Refused(status::RATE_LIMITED))
 }
 
+/// How long a message waits for a friend's new key after the hub refused the one held (spec 3.3): a rotation reaches
+/// everyone within minutes, or when the friend's app next runs.
+const KEY_WAIT_MS: u64 = 24 * HOUR_MS;
+
 impl<C: AppContent> Client<C> {
     /// Sends the outbox now, the message just queued and saved. What cannot go now waits: the send succeeded (3.2), so
     /// the app never sends it a second time.
@@ -76,21 +80,68 @@ impl<C: AppContent> Client<C> {
         !dropped.is_empty()
     }
 
-    /// Ends a message's wait: it goes no more, and the app is told if the user sent it (`Event::NotSent`).
-    pub(crate) fn end_waiting(&mut self, seq: u64, why: &str) {
-        let Some(at) = self.state.outbox.iter().position(|item| item.seq == seq) else { return };
-        let Some(item) = self.state.outbox.get(at).cloned() else { return };
+    /// Takes a message that goes no more out of the outbox.
+    fn forget_waiting(&mut self, seq: u64, why: &str) -> Option<Outgoing> {
+        let at = self.state.outbox.iter().position(|item| item.seq == seq)?;
+        let item = self.state.outbox.get(at).cloned()?;
         self.key_lost(seq, &item.user);
         self.state.outbox.remove(at);
         self.drop_one(why.to_owned());
+        Some(item)
+    }
+
+    /// Ends a message's wait: it goes no more, and the app is told if the user sent it (`Event::NotSent`).
+    pub(crate) fn end_waiting(&mut self, seq: u64, why: &str) {
+        let Some(item) = self.forget_waiting(seq, why) else { return };
         if !urgent::<C>(&item.plain, item.non_urgent || item.device.is_some()) {
             return;
         }
         let plain = decode::<Plain>(&item.plain).ok();
         if let Some(message) = plain.and_then(|p| Message::<C>::decode(p.content.as_slice()).ok()) {
             let group = message.group.map(|tag| groups::group_id_of(&tag.key));
-            self.push_event(Event::NotSent { user: item.user, group, sent_at_ms: message.sent_at_ms });
+            let (sent_at_ms, content) = (message.sent_at_ms, message.content);
+            self.push_event(Event::NotSent { user: item.user, group, sent_at_ms, content });
         }
+    }
+
+    /// Whether `user` is on the account's friend list (added, written to or accepted; a stateless account has none).
+    pub(crate) fn is_friend(&mut self, user: &str) -> bool {
+        self.open_page_of(user);
+        self.state.lists.friend(user).is_some_and(|f| !f.removed.value)
+    }
+
+    /// Whether the hub refused the key held of a friend and the new one is not here yet (spec 3.3).
+    pub(crate) fn key_awaited(&self, user: &str) -> bool {
+        self.state.contacts.get(user).is_some_and(|c| c.key_refused_at > 0 && c.profile_key.is_none())
+    }
+
+    /// Ends what waited `KEY_WAIT_MS` for a friend's new key; called with the inbox read, where it would be.
+    pub(crate) fn end_unkeyed(&mut self) {
+        let now = (self.clock)();
+        let refused_at = |user: &str| self.state.contacts.get(user).map_or(0, |c| c.key_refused_at);
+        let ended: Vec<u64> = (self.state.outbox.iter())
+            .filter(|item| now.saturating_sub(item.queued_at) > KEY_WAIT_MS && !item.as_request)
+            .filter(|item| self.key_awaited(&item.user) && self.group_send_token(&item.user).is_none())
+            .filter(|item| now.saturating_sub(refused_at(&item.user)) > KEY_WAIT_MS)
+            .map(|item| item.seq)
+            .collect();
+        for seq in ended {
+            self.forget_waiting(seq, "a friend's new key did not come");
+        }
+    }
+
+    /// The person chose to send what waits for `user` as a request (spec 3.3): signed, so the hub learns who writes to
+    /// them; a friend answers it with their new key. Only what waits now, never what is written later. After
+    /// `Event::NotSent`: `send` its content again, then this.
+    pub fn send_as_request(&mut self, user: &str) -> Result<Vec<Event<C>>> {
+        let result = (|| {
+            for item in self.state.outbox.iter_mut().filter(|item| item.user == user) {
+                item.as_request = true;
+            }
+            self.persist()?;
+            self.deliver_now()
+        })();
+        self.finish(result)
     }
 
     /// Queues a `PlaintextContent` for one device of a user (a decryption error, spec 3.2): no session needed.
@@ -424,7 +475,10 @@ impl<C: AppContent> Client<C> {
                 headers.push((api::HEADER_ACCESS.to_owned(), oyip::b64(&access_key(&key))));
             }
             // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
-            let endorsement = if access.is_none() && !sibling { self.group_send_token(&item.user) } else { None };
+            let endorsement = match access {
+                None if !sibling && !item.as_request => self.group_send_token(&item.user),
+                _ => None,
+            };
             let endorsed = endorsement.is_some();
             if let Some(token) = endorsement {
                 headers.push((api::HEADER_GROUP_SEND.to_owned(), token));
@@ -433,11 +487,12 @@ impl<C: AppContent> Client<C> {
             let identity = signal::identity_of(&account_key)?;
             let seals = access.is_some() || endorsed;
             // Held by a `429` for the time it named: not posted again before (4.1), so a limit is never hammered. Or
-            // until the group's endorsements are here, or the hub takes them again (3.4): signed instead, it names its
-            // sender and may be refused.
+            // until the group's endorsements are here, or the hub takes them again (3.4), or a friend's new key (3.3):
+            // signed instead, it names its sender. Only the person may choose that (`send_as_request`).
             if limited.contains(&item.user)
-                || (!seals && unendorsed.contains_key(&item.user))
-                || (access.is_none() && self.unendorsed(item.seq))
+                || (!seals && !item.as_request && unendorsed.contains_key(&item.user))
+                || (access.is_none() && !item.as_request && self.unendorsed(item.seq))
+                || (!seals && !item.as_request && self.key_awaited(&item.user))
                 || self.held_until.deliveries > now
                 || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
@@ -566,6 +621,13 @@ impl<C: AppContent> Client<C> {
                     {
                         contact.profile_key = None;
                         self.forget_key_stored(&item.user);
+                        // A friend's: what goes to them waits for the new one (`key_awaited`).
+                        if item.access.is_some() && self.is_friend(&item.user) {
+                            let now = (self.clock)().max(1);
+                            if let Some(contact) = self.state.contacts.get_mut(&item.user) {
+                                contact.key_refused_at = now;
+                            }
+                        }
                     }
                     // A group send token refused (expired): the endorsements are fetched anew, it goes again after the
                     // next read.
@@ -578,19 +640,15 @@ impl<C: AppContent> Client<C> {
                     }
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
-                            // One refresh for this envelope; refused again it waits (`unendorsed`), or without any
-                            // endorsement goes as a request.
+                            // One refresh for this envelope; then it waits (`key_awaited`, `unendorsed`), or to
+                            // someone neither a friend nor in a group goes as a request.
                             if !kept.refused {
                                 recover.insert(item.user.clone());
                             }
                             kept.refused = true;
                             changed = true;
                         }
-                        _ => {
-                            done.insert(item.seq);
-                            self.key_lost(item.seq, &item.user);
-                            self.drop_one("the recipient takes no requests".into());
-                        }
+                        _ => self.end_waiting(item.seq, "the recipient takes no requests"),
                     }
                 }
                 // A `429` holds what shares its limit for the time it names (spec 4.1), then it goes by itself.
@@ -631,9 +689,11 @@ impl<C: AppContent> Client<C> {
         }
         for user in recover {
             // The hub never has the plaintext profile key: its encrypted update is read first, then the device
-            // refreshed.
+            // refreshed; not a friend's, as a signed lookup right after the refusal names who wrote to whom.
             self.receive_all(0)?;
-            self.fetch_bundles(&user)?;
+            if !self.is_friend(&user) {
+                self.fetch_bundles(&user)?;
+            }
         }
         result.map(|()| changed)
     }

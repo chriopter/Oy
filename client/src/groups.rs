@@ -1105,7 +1105,7 @@ impl<C: AppContent> Client<C> {
         if self.endorse_refused.is_empty() && self.beside.endorse_none.is_empty() || keyed(user) {
             return None;
         }
-        let item = self.state.outbox.iter().find(|item| item.user == user)?;
+        let item = self.state.outbox.iter().find(|item| item.user == user).filter(|item| !item.as_request)?;
         let refused = self.endorse_refused.get(&item.seq).copied().flatten();
         let until = refused.or_else(|| self.beside.endorse_none.get(&self.endorsement_due(item)?).copied());
         until.filter(|until| *until > self.monotonic())
@@ -1120,7 +1120,7 @@ impl<C: AppContent> Client<C> {
 
     /// The groups joined whose endorsements, out of date, would let a message go: its user in them, their key not here.
     fn groups_due(&self, item: &crate::state::Outgoing) -> Vec<&String> {
-        if item.user == self.state.user_id || self.sealable(&item.user) {
+        if item.user == self.state.user_id || item.as_request || self.sealable(&item.user) {
             return Vec::new();
         }
         self.stale_groups().filter(|(_, g)| g.members.contains(&item.user)).map(|(id, _)| id).collect()

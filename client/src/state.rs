@@ -832,6 +832,10 @@ pub struct Contact {
     pub accepted: bool,
     /// Their profile key, whose access key deliveries to them show.
     pub profile_key: Option<[u8; 32]>,
+    /// When the hub refused the key held of them, a friend (ms; 0: not): what goes to them waits for the new one, never
+    /// signed instead (spec 3.3).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub key_refused_at: u64,
     /// This account's profile key is still to go to them.
     pub key_due: bool,
     /// The current profile key was queued for them.
@@ -908,6 +912,9 @@ pub struct Outgoing {
     /// Refused (`403`) with the recipient's key: their new key may wait in the inbox, so it goes again after the
     /// next receive (spec 3.3).
     pub refused: bool,
+    /// The person chose to send it as a request, which names this account to the hub (`Client::send_as_request`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_request: bool,
 }
 
 /// One device's payload of a message: its number and the payload (`envelope::Payload` with its one copy).

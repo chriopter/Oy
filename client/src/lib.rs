@@ -184,8 +184,8 @@ pub enum Event<C> {
     /// sent ("Sent Yo!"), and the contact is accepted.
     Sent { user: String, sent_at_ms: u64, content: C },
     /// What the user sent to `user` (in a group: its id, hex) waited until its end and goes no more (spec 3.2): for the
-    /// app to say on its row, once for each.
-    NotSent { user: String, group: Option<String>, sent_at_ms: u64 },
+    /// app to say on its row, once for each, and to offer sending `content` again (`Client::send_as_request`).
+    NotSent { user: String, group: Option<String>, sent_at_ms: u64, content: C },
 }
 
 /// What waits in the outbox for one recipient in one conversation (`Client::outbox_view`).
@@ -1488,8 +1488,10 @@ impl<C: AppContent> Client<C> {
                 None => {
                     let (reason, retry_at_ms) = self.waits_for(&item.user, now);
                     let sealed = self.state.contacts.get(&item.user).is_some_and(|c| c.profile_key.is_some())
-                        || self.group_send_token(&item.user).is_some()
-                        || self.endorsement_due(item).is_some();
+                        || !item.as_request
+                            && (self.group_send_token(&item.user).is_some()
+                                || self.key_awaited(&item.user)
+                                || self.endorsement_due(item).is_some());
                     entries.push(OutboxEntry {
                         user: item.user.clone(),
                         group,
@@ -3153,8 +3155,9 @@ impl<C: AppContent> Client<C> {
         self.queue(&[user.to_owned()], None, C::from_control(Control::ProfileKey(key)))?;
         // Ahead of what waits for them: a key never waits behind a request's limit.
         if let Some(first) = self.state.outbox.iter().position(|item| item.user == user) {
+            let as_request = self.state.outbox[first].as_request;
             if let Some(item) = self.state.outbox.pop_back() {
-                self.state.outbox.insert(first, item);
+                self.state.outbox.insert(first, Outgoing { as_request, ..item });
             }
         }
         if let Some(contact) = self.state.contacts.get_mut(user) {

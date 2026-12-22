@@ -440,6 +440,119 @@ fn what_is_not_a_yo_waits_too_and_a_request_does_not() {
     assert!(texts(&mut b).contains(&"endorsed".to_owned()));
 }
 
+/// `c` holds a key of `user` that is not theirs any more, as if the word of the new one never came.
+fn with_an_old_key(c: &Client, line: Arc<Watch>, clock: &Moved, user: &str) -> Client {
+    let mut saved = c.saved();
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(user).unwrap());
+    contact.profile_key = Some([9; 32]);
+    saved.state.contacts.insert(user.to_owned(), contact);
+    let mut c = Client::restore(line, &saved).unwrap();
+    clock.on(&mut c);
+    c
+}
+
+/// A client's lines looked up at the hub since the last call: a signed lookup of a friend names the two as well.
+fn lookups(line: &Watch) -> usize {
+    std::mem::take(&mut *line.asked.lock().unwrap()).iter().filter(|p| *p == api::LOOKUP).count()
+}
+
+/// How many messages the outbox keeps, told to the person or not.
+fn kept(c: &Client) -> usize {
+    c.saved().state.outbox.len()
+}
+
+/// A friend blocks someone else: their key is new, and the word of it waits in the inbox. The Yo sent with the old one
+/// is refused, the inbox read, and it goes sealed in the same go.
+#[test]
+fn a_yo_after_a_friend_blocked_someone_goes_sealed_in_the_same_go() {
+    let Pair { mut a, line, mut b, b_id, _world: w, .. } = pair("ROTATED");
+    let rude = befriend(&w, &mut b, "ROTATEDRUDE");
+    b.set_blocked(rude.user_id(), true).unwrap();
+    lookups(&line);
+    a.send(&b_id, text("one")).unwrap();
+    assert_eq!((a.waiting(), line.to(&b_id), lookups(&line)), (0, vec![false, false], 0), "refused, then taken");
+    assert_eq!(texts(&mut b), ["one"]);
+}
+
+/// Blocked by a friend: the Yo waits and is never signed instead. Unblocked within the day, their
+/// key comes by itself and it goes sealed, once.
+#[test]
+fn a_yo_to_a_friend_who_blocked_waits_and_goes_after_the_unblock() {
+    let Pair { mut a, line, clock, mut b, b_id, _world } = pair("BLOCKED");
+    b.set_blocked(a.user_id(), true).unwrap();
+    lookups(&line);
+    a.send(&b_id, text("one")).expect("taken: it waits");
+    clock.pass(&mut a, 23 * HOUR);
+    for _ in 0..3 {
+        a.sync(0).unwrap();
+    }
+    assert_eq!(kept(&a), 1);
+    assert_eq!((line.to(&b_id), lookups(&line)), (vec![false], 0), "refused once, then neither signed nor looked up");
+    b.set_blocked(a.user_id(), false).unwrap();
+    b.sync(0).unwrap();
+    a.sync(0).unwrap();
+    a.sync(0).unwrap();
+    let sent = line.to(&b_id);
+    assert!(a.waiting() == 0 && !sent.is_empty() && !sent.contains(&true), "{sent:?} {:?}", a.outbox_view());
+    assert_eq!(texts(&mut b), ["one"]);
+}
+
+/// A friend's new key that never comes: over a restart it waits a day, without a network longer; then it ends. Only the person's tap sends it as a request, that one alone; the friend answers with the key.
+#[test]
+fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {
+    let Pair { a, line, clock, mut b, b_id, _world } = pair("NEVER");
+    let mut a = with_an_old_key(&a, line.clone(), &clock, &b_id);
+    a.send(&b_id, text("one")).unwrap();
+    let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
+    clock.on(&mut a);
+    line.answer("/", Err("offline"));
+    clock.pass(&mut a, 30 * HOUR);
+    let _ = a.sync(0);
+    assert_eq!(kept(&a), 1, "the inbox was not read: the key may be there");
+    line.hub_itself();
+    a.sync(0).unwrap();
+    assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false]), "never signed by itself");
+
+    a.send(&b_id, text("again")).unwrap();
+    assert_eq!((kept(&a), line.to(&b_id)), (1, vec![]), "it waits as well");
+    a.send_as_request(&b_id).unwrap();
+    assert_eq!((kept(&a), line.to(&b_id)), (0, vec![true]), "tapped: a request");
+    a.send(&b_id, text("later")).unwrap();
+    assert_eq!((kept(&a), line.to(&b_id)), (1, vec![]), "what is written after the tap waits again");
+    assert_eq!(texts(&mut b), ["again"]);
+    a.sync(0).unwrap();
+    a.sync(0).unwrap();
+    let sent = line.to(&b_id);
+    assert!(a.waiting() == 0 && !sent.is_empty() && !sent.contains(&true), "the friend sent the key back: {sent:?}");
+    assert_eq!(texts(&mut b), ["later"]);
+}
+
+/// Both hold an old key of the other: neither's new one can come sealed. Both wait, and one tap of either mends both.
+#[test]
+fn two_friends_with_old_keys_of_each_other_are_mended_by_one_tap() {
+    let Pair { a, line, clock, b, b_id, _world: w } = pair("MUTUAL");
+    let (b_line, a_id) = (Watch::new(&w, 0), a.user_id().to_owned());
+    let mut a = with_an_old_key(&a, line.clone(), &clock, &b_id);
+    let mut b = with_an_old_key(&b, b_line.clone(), &Moved::default(), &a_id);
+    a.send(&b_id, text("from a")).unwrap();
+    b.send(&a_id, text("from b")).unwrap();
+    for _ in 0..3 {
+        a.sync(0).unwrap();
+        b.sync(0).unwrap();
+    }
+    assert_eq!((kept(&a) > 0, kept(&b) > 0), (true, true));
+    assert_eq!((line.to(&b_id), b_line.to(&a_id)), (vec![false], vec![false]));
+    a.send_as_request(&b_id).unwrap();
+    let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+    for _ in 0..3 {
+        to_b.extend(texts(&mut b));
+        to_a.extend(texts(&mut a));
+    }
+    assert_eq!((to_a, to_b), (vec!["from b".to_owned()], vec!["from a".to_owned()]));
+    assert_eq!((a.waiting(), b.waiting()), (0, 0));
+    assert!(b_line.to(&a_id).iter().all(|signed| !signed), "only the one who tapped was named");
+}
+
 /// Renewed with whatever asks the hub anyway once 3 hours old: the app's start and fetches, and a push's wake (a
 /// guest), whose answer it never holds up. Not before, and not twice.
 #[test]

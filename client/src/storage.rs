@@ -660,6 +660,18 @@ impl<C: AppContent> Client<C> {
                 self.adopt_key(&user, key);
             }
         }
+        // A friend's key the hub refused before this phone was set up: here too nothing goes signed for want of it.
+        for user in users {
+            let forgotten = self.state.lists.key(user).is_some_and(|f| f.value.is_none() && !f.unset());
+            let without =
+                self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_none() && c.key_refused_at == 0);
+            if forgotten && without && self.is_friend(user) {
+                let now = (self.clock)().max(1);
+                if let Some(contact) = self.state.contacts.get_mut(user) {
+                    contact.key_refused_at = now;
+                }
+            }
+        }
     }
     /// A fetched group into the storage: its key while in it, and when it left. A group never kept and left stays out
     /// (a stranger's made-up key never goes up).
@@ -1777,6 +1789,37 @@ mod owed {
             assert_eq!(c.state.key_walk.is_some(), taken_over, "delivered {:?}", c.state.storage.profile_key_delivered);
         }
     }
+    /// A friend's key the hub refused is gone from the storage too: a phone set up since waits for the new one as this
+    /// one does, it does not write to them signed. One whose key never came gets a request, as any first word.
+    #[test]
+    fn a_friends_refused_key_is_awaited_on_a_new_phone_too() {
+        for (had_one, awaited) in [(true, true), (false, false)] {
+            let mut c = Client::<Demo>::registering(
+                std::sync::Arc::new(Offline),
+                "AWAITED",
+                None,
+                None,
+                None,
+                crate::Push::none(),
+                None,
+            )
+            .unwrap();
+            let user = "ab".repeat(16);
+            c.state.insert_friend_for_tests(&user, Friend::default());
+            if had_one {
+                c.store_key(&user, Some([3; 32]));
+                c.forget_key_stored(&user);
+            }
+            c.apply_storage();
+            assert_eq!(c.key_awaited(&user), awaited);
+            let saved = serde_json::to_string(&*c.state.contacts.get(&user).unwrap()).unwrap();
+            let contact: crate::state::Contact = serde_json::from_str(&saved).unwrap();
+            assert_eq!(contact.key_refused_at > 0, awaited, "saved");
+            c.adopt_key(&user, [4; 32]);
+            assert!(!c.key_awaited(&user));
+        }
+    }
+
     /// A friend from the storage is owed this account's profile key only when this device made its key itself (the
     /// storage could not be read yet, say): one taken from another device the friends have already.
     #[test]

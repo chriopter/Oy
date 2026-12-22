@@ -209,6 +209,10 @@ impl<C: AppContent> Client<C> {
             done.push(item.id);
         }
         self.state.deferred = std::mem::take(&mut self.parked);
+        // Read to its end: a key that waited there is here by now.
+        if !full && !guest && stopped.is_none() {
+            self.end_unkeyed();
+        }
         if later && !full && stopped.is_none() {
             return Ok((false, done));
         }
@@ -679,6 +683,7 @@ impl<C: AppContent> Client<C> {
         let Some(contact) = self.state.contacts.get_mut(user) else { return };
         if contact.profile_key != Some(key) {
             contact.profile_key = Some(key);
+            contact.key_refused_at = 0;
             self.store_key(user, Some(key));
         }
         self.state.request_wait.remove(user);
