@@ -424,6 +424,26 @@ mod tests {
         assert_eq!(c.profile_key, Some(C));
     }
 
+    /// Named again by a late message, the key before is used once more; refused, it makes way for the stored one, which
+    /// is still held: a delivery refused more, none lost.
+    #[test]
+    fn a_stored_key_pushed_aside_by_a_late_message_is_used_after_the_refusal() {
+        for (late, generation, at) in [(B, 3, 25), (B, 3, 35), ([4; 32], 0, 20)] {
+            let mut c = Contact::default();
+            c.key_named(A, 1, 10);
+            c.key_named(B, 3, 30);
+            assert!(c.key_stored(C));
+            c.key_named(late, generation, at);
+            let mut refused = 0;
+            while let Some(key) = c.profile_key.filter(|k| *k != C) {
+                c.key_refused(key, 100 + refused);
+                refused += 1;
+                assert!(refused < 4, "never back at the stored one");
+            }
+            assert_eq!(c.profile_key, Some(C), "late {generation} at {at}");
+        }
+    }
+
     /// A node that had not heard of the new key yet refuses it, the one before still works there: the new one is used
     /// again as soon as it is named again, whatever is known of the one held.
     #[test]
