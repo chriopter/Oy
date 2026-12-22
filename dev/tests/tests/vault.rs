@@ -3620,6 +3620,58 @@ fn a_group_left_clears_on_the_accounts_other_device_and_comes_back_when_added_ag
     settled(&mut b, &id);
 }
 
+/// A change of a group reaches the account's other device as it does the members: that one asks the hub and sends to a
+/// member just added, never to the list of before. It tells nobody of it: neither device asks or sends again.
+#[test]
+fn a_member_added_on_one_device_gets_what_the_other_sends_next() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "ADDPAL", None, &zk);
+    let mut new = register(ohttp(&url, "duo"), "ADDNEW", None, &zk);
+    let answers = [(); 2].map(|()| Arc::new(std::sync::Mutex::new(Answers::default())));
+    let [first, second] =
+        [0, 1].map(|i| -> Arc<dyn Transport> { Arc::new(GroupAnswers(ohttp(&url, "duo"), answers[i].clone())) });
+    let (mut a, mut b, id) = two_in_a_group(first, second, &mut pal, "ADDONE", &zk);
+    assert_eq!(a.own_devices().unwrap().len(), 2);
+    a.sync(0).unwrap();
+    a.maintenance().unwrap();
+    told(&mut b, &id);
+
+    // Before the new member said a word: its yes is a change of its own, which it tells everyone.
+    a.add_to_group(&id, &[new.user_id().to_owned()]).unwrap();
+    // What came is read, no more: no storage, no later round.
+    b.sync(0).unwrap();
+    b.acknowledge_only(|_| true);
+    assert_eq!(b.groups().iter().find(|g| g.id == id).unwrap().members.len(), 3, "the other device has the new list");
+    b.send_group(&id, Demo::Text("to all three".into())).unwrap();
+    let mut got = new.sync(0).unwrap();
+    new.acknowledge_only(|_| true);
+    got.extend(new.accept_group(&id).unwrap());
+    got.extend(new.sync(0).unwrap());
+    new.acknowledge_only(|_| true);
+    assert!(
+        got.iter().any(|e| matches!(e, Event::GroupMessage { group, user, .. } if *group == id && user == a.user_id())),
+        "the new member has it: {got:?}"
+    );
+    for _ in 0..2 {
+        told(&mut a, &id);
+        told(&mut b, &id);
+    }
+
+    // Renamed on the other one, nobody else says a word: heard of on the first. Then both are at rest.
+    b.rename_group(&id, "Three").unwrap();
+    assert!(told(&mut a, &id), "told");
+    assert_eq!(a.groups().iter().find(|g| g.id == id).unwrap().name, "Three");
+    told(&mut b, &id);
+    let asked = || [0, 1].map(|i| answers[i].lock().unwrap().asked);
+    let before = asked();
+    for _ in 0..3 {
+        assert!(!told(&mut a, &id) && !told(&mut b, &id), "no news of its own making");
+    }
+    assert_eq!(asked(), before, "nothing more to ask");
+    assert!(a.saved().state.outbox.is_empty() && b.saved().state.outbox.is_empty());
+}
+
 /// A line that breaks off once the hub took a new group, or a change of one.
 struct BreaksAfterGroup(Arc<dyn Transport>, std::sync::atomic::AtomicBool);
 

@@ -1117,7 +1117,7 @@ impl<C: AppContent> Client<C> {
         Err(Error::Protocol("the group changed too often meanwhile"))
     }
 
-    /// Tells the members due it (`Group::untold`) that the group is at its revision
+    /// Tells the members due it (`Group::untold`), and this account's other devices, that the group is at its revision
     /// now. Only the device that made the change does; one told of it asks the hub (`refresh_groups`) and tells nobody.
     /// Between this account and who is not in it any more (one of them left) the hub endorses nothing now: that goes
     /// under the endorsement of the group `before` the change, and without one (after a restart, say), nor their key,
@@ -1144,6 +1144,7 @@ impl<C: AppContent> Client<C> {
             for item in c.state.outbox.iter_mut().filter(|item| item.seq > first) {
                 item.parting = parting.get(&item.user).cloned().flatten();
             }
+            c.queue_own(C::from_control(Control::Group(tag)))?;
             if let Some(group) = c.state.groups.get_mut(id) {
                 group.untold.clear();
             }

@@ -361,6 +361,14 @@ impl<C: AppContent> Client<C> {
                 self.state.storage_fetched = false;
                 self.after_due = true;
             }
+            // A group it changed, as a member says so: asked of the hub, or this device sends to the members of before.
+            // One not known here comes with the storage, as joined; made from this it would be an invitation.
+            Some(oyip::seal::control::Control::Group(tag))
+                if self.state.groups.contains_key(&crate::groups::group_id_of(&tag.key)) =>
+            {
+                let own = self.state.user_id.clone();
+                self.group_named(tag, &own);
+            }
             _ => {}
         }
         Ok(())

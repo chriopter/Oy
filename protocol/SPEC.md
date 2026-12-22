@@ -312,7 +312,7 @@ devices_hash = SHA-256("yo devices v1" || account_key || sorted device keys)
 - Receivers SHOULD drop duplicates: the last 2000 plaintexts per sender device and the last 2000 opened hashes.
 - Self-delivery MUST be identified and signed; the hub MUST reject sealed self-delivery. It excludes the sender and is never a request.
 
-**Own devices.** Clients track their own list like a contact's and trust the first one. Siblings learn chats and groups from storage (§4.3).
+**Own devices.** Clients track their own list like a contact's and trust the first one. Siblings learn chats and groups from storage (§4.3). A device that changed a group MUST send the group message (type 8) it sends the members to its siblings too; a sibling in that group asks the hub for it and tells nobody.
 ```mermaid
 sequenceDiagram
   participant N as New phone
