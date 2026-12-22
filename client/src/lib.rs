@@ -13,6 +13,7 @@ pub mod app_only;
 pub mod backup;
 #[cfg(feature = "ffi")]
 pub mod bindings;
+mod certificate;
 mod contacts;
 pub mod demo;
 #[cfg(test)]
@@ -97,8 +98,6 @@ const SIGN_AHEAD_MS: u64 = 60 * 1000;
 const SEEN: usize = 2000;
 /// Messages kept per contact to resend when a decryption error names one, and decryption errors due at most (3.2).
 const KEPT_FOR_RESEND: usize = 64;
-/// A sender certificate holds a day at the hub (spec 4.1); used for an hour less by this device's own clock.
-const CERTIFICATE_USED_MS: u64 = 23 * 3600 * 1000;
 
 /// A new profile key (Signal's, zkgroup): 32 bytes, sent to contacts (spec 3.3).
 fn new_profile_key() -> [u8; 32] {
@@ -197,7 +196,7 @@ pub struct OutboxEntry {
     pub reason: OutboxReason,
     /// Until when (this clock, ms) the hub holds it back (`RateLimited`), if it said.
     pub retry_at_ms: Option<u64>,
-    /// It goes sealed (their key and a sender certificate here); else identified.
+    /// It goes sealed: their key is here (without a sender certificate it waits for one); else identified.
     pub sealed: bool,
     /// It goes as a request: their profile key is not here (spec 3.3).
     pub request: bool,
@@ -297,12 +296,18 @@ pub struct InboxWait {
     path: String,
     headers: Vec<(String, String)>,
     time: u64,
+    /// A guest's new sender certificate, asked for beside it: a push's wake renews it (spec 4.1).
+    certificate: Option<certificate::Beside>,
 }
 
 impl InboxWait {
     /// The long poll: blocks up to the wait the request asks for.
     pub fn send(&self) -> std::result::Result<Response, String> {
-        self.transport.request("GET", &self.path, &self.headers, &[])
+        let inbox = || self.transport.request("GET", &self.path, &self.headers, &[]);
+        match &self.certificate {
+            Some(beside) => beside.send(inbox),
+            None => inbox(),
+        }
     }
 }
 
@@ -388,6 +393,7 @@ fn spelled(username: Option<oyip::VLBytes>) -> Option<String> {
 }
 
 /// A request signed under the client and sent without it, so the client's lock is not held for the round trip.
+#[derive(Clone)]
 pub struct Request {
     transport: Arc<dyn Transport>,
     method: &'static str,
@@ -403,7 +409,11 @@ impl Request {
     }
 
     fn response(&self) -> Result<Response> {
-        self.transport.request(self.method, self.path, &self.headers, &self.body).map_err(Error::Network)
+        self.answer().map_err(Error::Network)
+    }
+
+    fn answer(&self) -> Answer {
+        self.transport.request(self.method, self.path, &self.headers, &self.body)
     }
 }
 
@@ -442,6 +452,10 @@ pub struct Deliveries {
     items: Vec<Delivery>,
     /// The user `send_begin` sent a message to.
     to: Option<String>,
+    /// A new sender certificate asked for with them; its answer comes last (`send`).
+    certificate: Option<Request>,
+    /// Envelopes wait for that certificate: they go as soon as it is here.
+    awaited: bool,
 }
 
 struct Delivery {
@@ -449,7 +463,7 @@ struct Delivery {
     access: Option<[u8; 32]>,
     /// Without the profile key, a group send token for the recipient instead (spec 3.4): a contact's as well.
     endorsed: bool,
-    /// Sealed with this device's sender certificate; else identified (none to hand), signed (spec 4.1).
+    /// Sealed with this device's sender certificate; else identified and signed: a request, or an own device (spec 4.1).
     sealed: bool,
     seq: u64,
     user: String,
@@ -558,7 +572,8 @@ impl Limits {
 
 impl Deliveries {
     /// Posts each user's envelopes in order, users in parallel. After one the hub did not take, that user's next are
-    /// held (`None`) to keep their order; after a `429`, what shares its limit is held (4.1).
+    /// held (`None`) to keep their order; after a `429`, what shares its limit is held (4.1). The certificate asked for
+    /// with them (`certificate`) is one answer more, the last.
     pub fn send(&self) -> Vec<Option<Answer>> {
         let mut users: Vec<&str> = Vec::new();
         for item in &self.items {
@@ -586,7 +601,8 @@ impl Deliveries {
             }
             answers
         };
-        let mut answers: Vec<Option<Answer>> = (0..self.items.len()).map(|_| None).collect();
+        let mut answers: Vec<Option<Answer>> = (0..self.answers()).map(|_| None).collect();
+        let jobs = users.len() + usize::from(self.certificate.is_some());
         // Users in parallel, but never a thread each: a bot's deliveries to thousands at once would take as many
         // threads, past what its process may have (a service's cgroup, spec 4.5), and a refused spawn ended it. At
         // most `DELIVERY_THREADS`, each taking the next user; one that cannot be started is not needed (this thread
@@ -597,14 +613,21 @@ impl Deliveries {
         let kept = Mutex::new(Vec::new());
         let work = || loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(user) = users.get(i) else { return };
-            if let Ok(answers) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| chain(user))) {
+            let job = || match (users.get(i), &self.certificate) {
+                (Some(user), _) => chain(user),
+                (None, Some(ask)) => vec![(self.items.len(), Some(ask.answer()))],
+                (None, None) => Vec::new(),
+            };
+            if i >= jobs {
+                return;
+            }
+            if let Ok(answers) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)) {
                 kept.lock().unwrap_or_else(PoisonError::into_inner).push(answers);
             }
         };
-        if users.len() > 1 {
+        if jobs > 1 {
             std::thread::scope(|scope| {
-                let helpers: Vec<_> = (1..users.len().min(DELIVERY_THREADS))
+                let helpers: Vec<_> = (1..jobs.min(DELIVERY_THREADS))
                     .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
                     .collect();
                 work();
@@ -623,7 +646,12 @@ impl Deliveries {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.answers() == 0
+    }
+
+    /// How many answers `send` gives.
+    fn answers(&self) -> usize {
+        self.items.len() + usize::from(self.certificate.is_some())
     }
 }
 
@@ -706,8 +734,8 @@ pub struct Client<C: AppContent> {
     trust_roots: Vec<Key>,
     /// Lookups a day that unopened payloads may cause (`RECOVERY_LOOKUPS_PER_DAY`).
     recovery_lookups_per_day: u32,
-    /// When (this clock) a sender certificate was last asked for: at most once a minute.
-    certificate_asked_at: u64,
+    /// Asking for a sender certificate: when last, and what came (spec 4.1).
+    asked: certificate::Asked,
     /// How far this device's clock is off (tests: a phone set to the wrong time); the signing time is wall time plus
     /// it.
     skew_ms: i64,
@@ -1043,7 +1071,7 @@ impl<C: AppContent> Client<C> {
                 }
             }
         }
-        // A sender certificate at once, so the first Yo goes sealed (without one it would go identified).
+        // A sender certificate at once, so the first Yo to a contact waits for none.
         if self.refresh_certificate().is_err() {
             self.note("sender certificate: not now".into());
         }
@@ -1261,7 +1289,7 @@ impl<C: AppContent> Client<C> {
             storage_cache: Default::default(),
             trust_roots: test_trust_roots(),
             recovery_lookups_per_day: RECOVERY_LOOKUPS_PER_DAY,
-            certificate_asked_at: 0,
+            asked: Default::default(),
             skew_ms: 0,
             hub_offset_ms: std::cell::Cell::new(0),
             passed_ms: 0,
@@ -1284,68 +1312,6 @@ impl<C: AppContent> Client<C> {
     /// Pins the hub's sender-certificate trust roots (spec 4.1), 32 bytes each (Curve25519).
     pub fn set_trust_roots(&mut self, keys: Vec<Key>) {
         self.trust_roots = keys;
-    }
-
-    /// This device's sender certificate while in date by this clock and the trust roots are pinned.
-    fn certificate(&mut self) -> Option<libsignal_protocol::SenderCertificate> {
-        let now = (self.clock)();
-        self.state.certificate_clock = self.state.certificate_clock.max(now);
-        let fresh = self.certificate_left(now).is_some_and(|left| left > 0);
-        let (bytes, _) = self.state.sender_certificate.as_ref()?;
-        (fresh && !self.trust_roots.is_empty())
-            .then(|| libsignal_protocol::SenderCertificate::deserialize(bytes).ok())
-            .flatten()
-    }
-
-    /// How long the sender certificate is still used by this clock: none if absent or the clock went back.
-    fn certificate_left(&self, now: u64) -> Option<u64> {
-        let (_, at) = self.state.sender_certificate.as_ref()?;
-        let back = now < *at || now + 60_000 < self.state.certificate_clock;
-        (!back).then(|| CERTIFICATE_USED_MS.saturating_sub(now - at))
-    }
-
-    /// Fetches a sender certificate when none is in date or it is due, at most once a minute. Quietly: without one,
-    /// deliveries go identified.
-    fn refresh_certificate(&mut self) -> Result<()> {
-        let now = (self.clock)();
-        self.state.certificate_clock = self.state.certificate_clock.max(now);
-        let due = self.certificate_left(now).is_none_or(|left| left <= sealed::REFRESH_MS);
-        if !due || self.trust_roots.is_empty() || self.state.user_id.is_empty() {
-            return Ok(());
-        }
-        if self.certificate_asked_at != 0
-            && now >= self.certificate_asked_at
-            && now - self.certificate_asked_at < 60_000
-        {
-            return Ok(());
-        }
-        self.certificate_asked_at = now;
-        let response = match self.signed("GET", api::CERTIFICATE, &[]) {
-            Ok(response) => response,
-            Err(error) if retryable(&error) => return Ok(()),
-            Err(error) => return Err(error),
-        };
-        if response.status == status::GONE {
-            return Err(Error::Replaced);
-        }
-        if response.status != status::OK {
-            self.note(format!("sender certificate: {}", response.status));
-            return Ok(());
-        }
-        let roots = sealed::roots(&self.trust_roots);
-        let own = identity::account_pair(&self.state.account_secret)?;
-        let user = user_bytes(&self.state.user_id)?;
-        match sealed::check_own(&response.body, &roots, &user, self.state.device_number, own.identity_key()) {
-            Ok(_) => {
-                self.state.sender_certificate = Some((response.body, now));
-                self.state.certificate_clock = now;
-                self.persist()
-            }
-            Err(error) => {
-                self.note(format!("sender certificate: {error}"));
-                Ok(())
-            }
-        }
     }
 
     /// Reloads rows read in a single database snapshot.
@@ -1521,7 +1487,7 @@ impl<C: AppContent> Client<C> {
                         count: 1,
                         reason,
                         retry_at_ms,
-                        sealed: sealed && self.state.sender_certificate.is_some(),
+                        sealed,
                         request: !sealed,
                     });
                 }
@@ -1539,6 +1505,7 @@ impl<C: AppContent> Client<C> {
             .or_else(|| Some(self.held_until.deliveries).filter(|until| *until > mono))
             .map(|until| now + until.saturating_sub(mono));
         let contact = |flag: fn(&Contact) -> bool| self.state.contacts.get(user).is_some_and(|c| flag(&c));
+        let uncertified = self.waits_for_certificate(user, now);
         let reason = match self.last_answer.get(user).copied() {
             _ if self.delivering.contains(user) => OutboxReason::Sending,
             _ if wait.is_some() => return (OutboxReason::RateLimited, wait),
@@ -1547,6 +1514,7 @@ impl<C: AppContent> Client<C> {
             _ if contact(|c| c.outdated_at > 0) => OutboxReason::Outdated,
             _ if self.beside.refused_until_read.contains(user) => OutboxReason::TheirKey,
             _ if self.roster_unknown(user) || self.no_session(user) => OutboxReason::Roster,
+            _ if uncertified.is_some() => return uncertified.unwrap_or((OutboxReason::Next, None)),
             Some(status::INSUFFICIENT_STORAGE) => OutboxReason::InboxFull,
             Some(status::RATE_LIMITED) => OutboxReason::RateLimited,
             Some(status) if status == 0 || status >= 500 => OutboxReason::Offline,
@@ -2610,7 +2578,7 @@ impl<C: AppContent> Client<C> {
     }
 
     fn no_deliveries(&self) -> Deliveries {
-        Deliveries { transport: self.transport.clone(), items: Vec::new(), to: None }
+        Deliveries { transport: self.transport.clone(), items: Vec::new(), to: None, certificate: None, awaited: false }
     }
 
     /// The outbox without the client, like `send_begin` without a message. Ended with `send_end`.
@@ -2619,7 +2587,12 @@ impl<C: AppContent> Client<C> {
             return Err(Error::Replaced);
         }
         self.prepare()?;
-        self.deliveries()
+        let mut deliveries = self.deliveries()?;
+        // The hub is asked anyway: a certificate due soon is renewed beside it.
+        if deliveries.certificate.is_none() {
+            deliveries.certificate = self.certificate_ask(false);
+        }
+        Ok(deliveries)
     }
 
     /// Deliveries whose answers were never taken (`shared::Locked::forget`): their users are no longer on their way.
@@ -2627,29 +2600,33 @@ impl<C: AppContent> Client<C> {
         for item in &deliveries.items {
             self.delivering.remove(&item.user);
         }
+        if deliveries.certificate.is_some() {
+            self.certificate_unasked();
+        }
     }
 
     /// Takes the answers to deliveries: `More` when the hub took them all and more can go now; else what `send`
     /// returns. What the hub did not take waits in the outbox.
     pub fn send_end(&mut self, deliveries: &Deliveries, answers: Vec<Option<Answer>>) -> Sent<C> {
-        let all_taken = answers.len() == deliveries.items.len()
+        let certified = self.certified(deliveries, &answers);
+        let all_taken = answers.len() == deliveries.answers()
             && answers
                 .iter()
                 .zip(&deliveries.items)
                 .all(|(answer, item)| matches!(answer, Some(Ok(r)) if settled(r.status, item)));
+        // What waited for the certificate goes with it; a renewal that failed holds nothing back.
+        let more = if deliveries.awaited { matches!(certified, Ok(true)) } else { all_taken };
         let result = match self.delivered(deliveries, answers) {
             Ok(true) => self.deliver(),
-            Ok(false) if all_taken && self.check_sendable(deliveries.to.as_deref()).is_ok() => {
-                match self.deliveries() {
-                    Ok(mut more) if !more.is_empty() => {
-                        more.to = deliveries.to.clone();
-                        return Sent::More(more);
-                    }
-                    Ok(_) => Ok(()),
-                    Err(error) => Err(error),
+            Ok(false) if more && self.check_sendable(deliveries.to.as_deref()).is_ok() => match self.deliveries() {
+                Ok(mut more) if !more.is_empty() => {
+                    more.to = deliveries.to.clone();
+                    return Sent::More(more);
                 }
-            }
-            Ok(false) => Ok(()),
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            },
+            Ok(false) => certified.map(drop),
             Err(error) => Err(error),
         };
         // As `send`: what was queued waits, it is not told as unsent (the app would send it a second time).
@@ -2744,7 +2721,7 @@ impl<C: AppContent> Client<C> {
         // What the last sync left (`after_sync`), then the outbox; a guest leaves the outbox to the app.
         let before = self.after_sync_inner(deliver, ack).and_then(|()| match self.guest_events {
             Some(_) => Ok(()),
-            None if deliver => self.deliver(),
+            None if deliver => self.deliver().and_then(|()| self.refresh_certificate()),
             None => Ok(()),
         });
         if let Err(error) = before {
@@ -2758,7 +2735,10 @@ impl<C: AppContent> Client<C> {
         let path = receive::inbox_path(wait_s);
         let (headers, time) = self.sign("GET", &path, &[]);
         // Idempotent GET: a signature collision after a crash is retried by sync_end.
-        let wait = InboxWait { transport: self.transport.clone(), path, headers, time };
+        let mut wait = InboxWait { transport: self.transport.clone(), path, headers, time, certificate: None };
+        if self.guest_events.is_some() {
+            wait.certificate = self.certificate_ask(false).map(certificate::Beside::new);
+        }
         // Taken last: nothing after it may fail and leave its users marked as on their way.
         let deliveries = match self.guest_events {
             Some(_) => None,
@@ -2784,6 +2764,10 @@ impl<C: AppContent> Client<C> {
     ) -> Result<Vec<Event<C>>> {
         let mut saved_later = Vec::new();
         (self.guest_more, self.guest_left) = (false, false);
+        if let Some(answer) = wait.certificate.as_ref().and_then(certificate::Beside::take) {
+            // Not taken in: asked for again with the next request (a `410` the inbox says as well).
+            let _ = self.certificate_answered(&answer);
+        }
         let received = response
             .map_err(Error::Network)
             .and_then(|response| match response.status {
@@ -2900,9 +2884,8 @@ impl<C: AppContent> Client<C> {
         self.profile_keys_with(deliver)?;
         if deliver {
             self.deliver()?;
+            self.refresh_certificate()?;
         }
-        // After what waits went (identified, if the certificate is out of date): never a send held for it.
-        self.refresh_certificate()?;
         self.sync_storage_quietly()?;
         self.after_due = false;
         Ok(())
@@ -3637,6 +3620,8 @@ mod handle_tests {
             let deliveries = Deliveries {
                 transport: Arc::new(Offline),
                 to: None,
+                certificate: None,
+                awaited: false,
                 items: vec![Delivery {
                     access: None,
                     endorsed: false,
@@ -3698,7 +3683,7 @@ mod handle_tests {
         };
         let items: Vec<Delivery> = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
         let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-        let deliveries = Deliveries { transport: slow.clone(), to: None, items };
+        let deliveries = Deliveries { transport: slow.clone(), to: None, items, certificate: None, awaited: false };
         let answers = deliveries.send();
         assert_eq!(answers.len(), 800);
         for (answer, path) in answers.iter().zip(&paths) {
@@ -3722,6 +3707,8 @@ mod handle_tests {
         Deliveries {
             transport: Arc::new(Offline),
             to: None,
+            certificate: None,
+            awaited: false,
             items: vec![Delivery {
                 access,
                 endorsed: false,

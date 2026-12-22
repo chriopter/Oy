@@ -115,7 +115,7 @@ impl<C: AppContent> Client<C> {
     pub fn set_sender_certificate_for_tests(&mut self, bytes: Option<Vec<u8>>) {
         self.state.sender_certificate = bytes.map(|b| (b, (self.clock)()));
         self.state.certificate_clock = (self.clock)();
-        self.certificate_asked_at = 0;
+        self.certificate_unasked();
     }
 
     /// The storage read from the hub now (its pages and its record), as a sibling's StorageChanged makes it.

@@ -410,7 +410,8 @@ sequenceDiagram
 
 - **`🔑 Profile key`.** One zkgroup `ProfileKey` per account. Clients MUST attach it to every shown app message (§3.2) to contacts and joined members (`With` 7) and MUST send type 10 before first content, on acceptance, rotation and unblock. Generations start at 1; receivers MUST ignore older ones and MUST accept type 10 even from blocked senders.
 - **`🔑 Access key`.** Senders MUST put the 16 bytes from `derive_access_key` as base64url in `Yo-Access` (their own for siblings). Each client MUST publish `AccessKey { check[32], uint8 requests_open, commitment<V> }` signed. The hub MUST store only `SHA-256("yo access key" || access key)` and compare in constant time.
-- **Identified contacts.** Clients SHOULD send them the current key first, at most hourly per key. On request `429` the sender MUST hold that recipient's envelopes until expiry or key arrival; the priority key MAY still go.
+- **Contacts.** What goes to one whose `🔑 profile key` is here MUST go sealed or wait (§4.1), never identified.
+- **Identified contacts** (their key is not here). Clients SHOULD send them the current key first, at most hourly per key. On request `429` the sender MUST hold that recipient's envelopes until expiry or key arrival; the priority key MAY still go.
 - **Blocking.** Blocks are local. Clients MUST publish the new check at once, MUST discard blocked messages unseen and MUST pause sends until unblock. With `ro` off (default on, §4.3) they MUST drop strangers and unjoined groups silently; the hub is unchanged.
 - **Requests.** Clients MUST NOT send receipts, profile keys or decryption errors to a sender whose shown message waits as a request, until it is accepted (accepting, adding or replying). A sender with no such message (none opened, only control messages, or a declined request) still gets decryption errors (§3.2), so its session heals.
 - **Rejection.** On keyed `403` the sender MUST forget the key and keep the envelope, SHOULD read the inbox, and retries with a fresh key or as a request. A request on `403` MUST be dropped.
@@ -495,14 +496,14 @@ The hub is reached only over HTTPS (plain HTTP redirects, HSTS 6 months).
 
 The OHTTP request itself shows the TLS proxy its IP, time and padded size; a client that also names `Yo-App` on the outer request (apps from before) shows it the app, platform, build and version too (App above).
 
-Contact deliveries use unsigned, padded, sealed envelopes. The hub sees inbox and size. Without a valid 24 h `🎟️ sender certificate`, send once identified and fetch one.
+Contact deliveries use unsigned, padded, sealed envelopes. The hub sees inbox and size. Without a valid 24 h `🎟️ sender certificate` they MUST wait in the outbox, never go identified instead: that names the sender. The sender SHOULD fetch one first and send in the same go.
 ```
 Padded { uint8 version = 1; uint32 length; opaque payload[length]; opaque zeros[...]; }
 envelope = SealedSenderV1(UnidentifiedSenderMessageContent {
     type plaintext, SenderCertificate, contents = Padded(Payload) })
 ```
-- Envelope: padded to 736 B, 1, 4, 16 or 64 KiB (736 B only once receivers accept it; senders keep 1 KiB until then); first byte sealed `0x11`, identified `1`; the hub MUST reject others with `400`. Identified fallback: signed `Padded`, `Yo-Access` if known.
-- Certificates bind ACI, device number and `🔐 account key` under an offline Curve25519 root; apps pin current and spare roots. Clients SHOULD fetch one at registration and when < 2 h of 23 h remain, ≤ 1/min. Receivers MUST verify root, key, number and user at inbox `received_ms` and MUST drop on failure.
+- Envelope: padded to 736 B, 1, 4, 16 or 64 KiB (736 B only once receivers accept it; senders keep 1 KiB until then); first byte sealed `0x11`, identified `1`; the hub MUST reject others with `400`. Identified: signed `Padded`, only for requests (§3.3) and the account's own devices; clients of before also sent it to contacts for want of a certificate, with `Yo-Access`: hubs and receivers MUST still take it.
+- Certificates bind ACI, device number and `🔐 account key` under an offline Curve25519 root; apps pin current and spare roots. Clients SHOULD fetch one at registration and, once < 20 h of 23 h remain, beside whatever else asks the hub (app start, a push's wake, an inbox fetch), never waking up for it; ≤ 1/min, an ask without an answer not counted for what waits. They SHOULD count its age from when it came by their own clock, so a clock set wrong asks no more often. Receivers MUST verify root, key, number and user at inbox `received_ms` and MUST drop on failure.
 
 **Hub keys.** The hub holds these secrets, each for live and dev; apps pin the public halves marked as pinned. Losing a pinned key without its spare strands every app, so each lives offline in the operator's vault as well.
 

@@ -48,6 +48,7 @@ impl<C: AppContent> Client<C> {
         };
         self.storage_fetched()?;
         self.acknowledge_inbox()?;
+        self.certificate_first()?; // its fetch is none of the time measured
         let ticket = identity::random();
         let wait = self.probe_wait(timeout_ms);
         self.atomic(|c| {
@@ -90,7 +91,7 @@ impl<C: AppContent> Client<C> {
     pub(super) fn probe_wait(&mut self, timeout_ms: u64) -> InboxWait {
         let path = api::inbox_path(timeout_ms.div_ceil(1000).clamp(1, 10));
         let (headers, time) = self.sign("GET", &path, &[]);
-        InboxWait { transport: self.transport.clone(), path, headers, time }
+        InboxWait { transport: self.transport.clone(), path, headers, time, certificate: None }
     }
 
     /// Processes a completed long poll, preserving ordinary events for the app.

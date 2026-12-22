@@ -1,7 +1,8 @@
 //! Sealed sender (spec 4.1), libsignal's: every envelope is a sealed sender v1 message to the recipient's account
 //! key, with the sender's certificate from the hub and the payload, padded to exactly one bucket. The recipient checks
 //! the certificate against its pinned trust roots at the time the hub took the envelope.
-//! Without a certificate an envelope goes identified: the padded payload, signed by the sending device, as Signal's.
+//! A request, and what goes to the own devices, goes identified: the padded payload, signed by the sending device, as
+//! Signal's.
 
 use crate::error::{Error, Result};
 #[cfg(feature = "test-support")]
@@ -18,9 +19,6 @@ use oyip::seal::envelope::BUCKETS;
 use oyip::seal::sealed;
 pub use oyip::seal::sealed::roots;
 use oyip::UserId;
-
-/// A sender certificate is fetched anew once it has less than this left (the hub's hold a day).
-pub const REFRESH_MS: u64 = 2 * 3600 * 1000;
 
 /// The two identities a sealed sender message is between, and nothing else: libsignal asks its store for them.
 struct Between {
@@ -145,7 +143,7 @@ pub mod testing {
 
     /// The payload and the sender certificate of an envelope sealed to the account with `account_secret`.
     pub fn open(account_secret: &[u8; 32], sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-        // Identified (a request, or none in date): the payload padded, no certificate.
+        // Identified (a request, or from a client that had none in date): the payload padded, no certificate.
         if sealed.first() == Some(&oyip::VERSION) {
             return Ok((envelope::unpad(sealed, &BUCKETS)?.to_vec(), Vec::new()));
         }

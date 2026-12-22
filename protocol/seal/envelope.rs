@@ -56,7 +56,7 @@ pub struct Plain {
 }
 
 /// What the hub checks of a delivery: a bucket, sealed; or, `signed` by its sending device (the hub knows who sends),
-/// identified: the padded payload as it is (`pad`, version 1), for a sender without a certificate (spec 4.1).
+/// identified: the padded payload as it is (`pad`, version 1), for a request or an own device (spec 4.1).
 pub fn check(envelope: &[u8], signed: bool) -> Result<(), Error> {
     if !SMALL_BUCKETS.contains(&envelope.len()) {
         return Err(Error::Size);

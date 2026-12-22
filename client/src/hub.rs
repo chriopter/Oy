@@ -65,9 +65,15 @@ impl<C: AppContent> Client<C> {
     ) -> Result<Response> {
         let response = self.transport.request(method, path, headers, body).map_err(Error::Network)?;
         if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(HEADER_DEVICE)) {
-            self.hub_told_time(&response);
+            self.signed_answer(&response);
         }
-        if response.status == status::GONE && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(HEADER_DEVICE)) {
+        Ok(response)
+    }
+
+    /// What the answer to any signed request says besides: the hub's time, or that this device is gone.
+    pub(super) fn signed_answer(&self, response: &Response) {
+        self.hub_told_time(response);
+        if response.status == status::GONE {
             self.replaced.set(true);
             // Removed by the hub after a long time unused beside another device (Oy spec 2.1): the app says "removed,
             // link it again" instead of "in use on another device".
@@ -75,7 +81,6 @@ impl<C: AppContent> Client<C> {
                 self.removed_inactive.set(true);
             }
         }
-        Ok(response)
     }
 
     /// Signs a request to send without the client; the signing clock is saved first (spec 4.1).

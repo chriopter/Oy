@@ -124,26 +124,51 @@ impl<C: AppContent> Client<C> {
 
     /// Sends the outbox in order per user, taking in any device the hub names (3.2), until the outbox moves.
     pub(super) fn deliver(&mut self) -> Result<()> {
-        let mut identified = false;
-        let mut result = Ok(());
-        for _ in 0..DEVICE_ROUNDS {
+        // One that fetches the certificate others wait for is a round more; it may be signed anew once.
+        let (mut rounds, mut fetches) = (DEVICE_ROUNDS, 2);
+        while rounds > 0 {
+            rounds -= 1;
             self.prepare()?;
             let deliveries = self.deliveries()?;
-            identified |= deliveries.items.iter().any(|d| !d.sealed && d.access.is_some());
             let answers = deliveries.send();
-            match self.delivered(&deliveries, answers) {
-                Ok(true) => {}
-                other => {
-                    result = other.map(|_| ());
-                    break;
-                }
+            let certified = self.certified(&deliveries, &answers);
+            let again = self.delivered(&deliveries, answers)?;
+            let certified = certified? && deliveries.awaited;
+            if certified && fetches > 0 {
+                (rounds, fetches) = (rounds + 1, fetches - 1);
+            } else if !again {
+                break;
             }
         }
-        // Sent identified for want of a certificate: one now, for the next to go sealed.
-        if identified {
-            self.refresh_certificate()?;
+        Ok(())
+    }
+
+    /// Takes the answer to the certificate asked for with `deliveries`, if one was: whether what waits for it may go
+    /// on (`certificate_answered`).
+    pub(super) fn certified(&mut self, deliveries: &Deliveries, answers: &[Option<Answer>]) -> Result<bool> {
+        if deliveries.certificate.is_none() {
+            return Ok(true);
         }
-        result
+        let unanswered = Err("no answer".to_owned());
+        let answer = answers.get(deliveries.items.len()).and_then(Option::as_ref);
+        self.certificate_answered(answer.unwrap_or(&unanswered))
+    }
+
+    /// Holds what shares the limit a `429` named for its time (spec 4.1): every delivery, or what goes signed.
+    pub(super) fn limit_holds(&mut self, response: &Response) {
+        let now = self.monotonic();
+        match limit_of(response) {
+            Some(Limit::Address(wait) | Limit::All(wait)) => {
+                // Not all phones behind one address at once (one told outside has it in it).
+                let wait = match ohttp::limit_told(response) {
+                    Some(ms) => ms,
+                    None => wait + ohttp::jitter(wait),
+                };
+                self.held_until.deliveries = self.held_until.deliveries.max(now + wait);
+            }
+            Some(Limit::Device(wait)) => self.held_until.signed = self.held_until.signed.max(now + wait),
+            Some(Limit::Recipient(_)) | None => {}
+        }
     }
 
     /// Whether a queued message may still go: one of a group only while this account and its user are in the group.
@@ -341,8 +366,9 @@ impl<C: AppContent> Client<C> {
         }
         let mut items = Vec::new();
         let mut too_large = Vec::new();
-        // Sealed while the certificate is in date; else identified and signed at once, and a fresh one fetched after.
+        // What goes sealed waits for a certificate in date: never identified instead, that names its sender (4.1).
         let certificate = self.certificate();
+        let mut awaited = false;
         let own = identity::account_pair(&self.state.account_secret)?;
         let mut first = BTreeSet::new();
         // Users one of whose envelopes a `429` holds (4.1): their next ones wait behind it, in order.
@@ -384,25 +410,31 @@ impl<C: AppContent> Client<C> {
                 headers.push((api::HEADER_ACCESS.to_owned(), oyip::b64(&access_key(&key))));
             }
             // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
-            let endorsement = match (access, &certificate) {
-                (None, Some(_)) if !sibling && !self.unendorsed(item.seq) => self.group_send_token(&item.user),
+            let endorsement = match access {
+                None if !sibling && !self.unendorsed(item.seq) => self.group_send_token(&item.user),
                 _ => None,
             };
             let endorsed = endorsement.is_some();
             if let Some(token) = endorsement {
                 headers.push((api::HEADER_GROUP_SEND.to_owned(), token));
             }
-            // Identified for want of a certificate, or as a request (spec 3.3); an envelope per device.
+            // Identified only as a request (spec 3.3) or to an own device; an envelope per device.
             let identity = signal::identity_of(&account_key)?;
-            let sealed = certificate.as_ref().filter(|_| access.is_some() || endorsed);
+            let seals = access.is_some() || endorsed;
             // Held by a `429` for the time it named: not posted again before (4.1), so a limit is never hammered. Or
             // until the group's endorsements are here (3.4): signed instead, it names its sender and may be refused.
             if limited.contains(&item.user)
-                || (sealed.is_none() && unendorsed.contains_key(&item.user))
+                || (!seals && unendorsed.contains_key(&item.user))
                 || self.held_until.deliveries > now
-                || (sealed.is_none() && self.held_until.signed > now)
+                || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
             {
+                limited.insert(item.user.clone());
+                continue;
+            }
+            let sealed = certificate.as_ref().filter(|_| seals);
+            if seals && sealed.is_none() {
+                awaited = true;
                 limited.insert(item.user.clone());
                 continue;
             }
@@ -445,15 +477,14 @@ impl<C: AppContent> Client<C> {
                 self.drop_one("too large for an envelope".into());
             }
         }
-        if items.iter().any(|d| !d.sealed && d.access.is_some()) {
-            self.note("sent identified: no sender certificate in date".into());
-        }
         for delivery in items.iter_mut().filter(|d| !d.sealed) {
             let (signed, _) = self.sign("POST", &delivery.path, &delivery.envelope);
             delivery.headers.extend(signed);
         }
         self.delivering.extend(items.iter().map(|d| d.user.clone()));
-        Ok(Deliveries { transport: self.transport.clone(), items, to: None })
+        let certificate = if awaited { self.certificate_ask(true) } else { None };
+        let awaited = certificate.is_some();
+        Ok(Deliveries { transport: self.transport.clone(), items, to: None, certificate, awaited })
     }
 
     /// Takes the hub's answers: what it took leaves the outbox, what it refused for good is dropped, the rest waits.
@@ -558,16 +589,7 @@ impl<C: AppContent> Client<C> {
                             self.state.request_wait.insert(item.user.clone(), (now + wait, key_refused));
                             save_wait = true;
                         }
-                        Some(Limit::Address(wait) | Limit::All(wait)) => {
-                            // Not all phones behind one address at once (one told outside has it in it).
-                            let wait = match ohttp::limit_told(&response) {
-                                Some(ms) => ms,
-                                None => wait + ohttp::jitter(wait),
-                            };
-                            self.held_until.deliveries = self.held_until.deliveries.max(now + wait);
-                        }
-                        Some(Limit::Device(wait)) => self.held_until.signed = self.held_until.signed.max(now + wait),
-                        None => {}
+                        _ => self.limit_holds(&response),
                     }
                 }
                 Some(Ok(response)) if gone_for_good(response.status) => {
