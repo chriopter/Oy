@@ -24,7 +24,7 @@ toml = "=1.2.3+spec-1.1.0"
 tokio = { version = "=1.55.0", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
 axum = "=0.8.9"
 # fallible_uint: u64 columns (times, counts), behind a feature since rusqlite 0.35.
-rusqlite = { version = "=0.43.0", features = ["bundled", "fallible_uint"] }
+rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
 # Its crypto from aws-lc-rs, which reqwest's rustls already links.
 jsonwebtoken = { version = "=12.0.0", features = ["aws_lc_rs"] }
@@ -45,7 +45,7 @@ uniffi = "=0.33.0"
 rand = "=0.9.5"
 # Murmur (MIT): the mesh the hub's synced tables live in. A reviewed commit here, the same in Cargo.lock; a newer
 # Murmur is a deliberate bump of this line ("Hub on Murmur <commit>: …").
-murmur = { git = "https://github.com/chriopter/murmur", tag = "v0.7.3" }
+murmur = { git = "https://github.com/chriopter/murmur", tag = "v0.7.4" }
 
 [profile.release]
 lto = "thin"
