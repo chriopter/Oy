@@ -58,7 +58,9 @@ impl<C: AppContent> Client<C> {
     pub fn command(&self, id: &str) -> Option<Became> {
         let done = self.state.commands.get(id)?;
         if let Some(group) = &done.group {
-            return Some(Became::Group(group.clone()));
+            // Asked for, not known to be made (`Group::asked`): run again it is the same one.
+            let made = self.state.groups.get(group).is_some_and(|g| g.revision > 0);
+            return made.then(|| Became::Group(group.clone()));
         }
         Some(match done.seqs.iter().any(|seq| self.state.outbox.iter().any(|item| item.seq == *seq)) {
             true => Became::Waits,
@@ -179,6 +181,8 @@ mod tests {
         c.state.outbox.clear();
         assert_eq!(c.command("g"), Some(Became::Taken));
         c.for_command(Some("made"), |c| c.command_made("ab"));
+        assert_eq!(c.command("made"), None, "asked for only");
+        c.state.groups.insert("ab".into(), crate::state::Group { revision: 1, ..Default::default() });
         assert_eq!(c.command("made"), Some(Became::Group("ab".into())));
     }
 
@@ -197,6 +201,7 @@ mod tests {
     #[test]
     fn ids_are_bounded_in_number_and_time() {
         let mut c = client();
+        c.state.groups.insert("g".into(), crate::state::Group { revision: 1, ..Default::default() });
         for i in 0..MOST as u64 + 5 {
             c.set_clock(Arc::new(move || i));
             c.for_command(Some(&format!("{i:032}")), |c| c.command_made("g"));

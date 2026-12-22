@@ -994,6 +994,499 @@ fn a_vault_that_stays_away_is_not_hammered() {
     assert_eq!(a.waits(), 0, "{:?}", a.first.outbox_view());
 }
 
+/// What becomes of a group's next change or making on its way (Oy#18).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fate {
+    /// `503`, and the hub did nothing.
+    NotStored,
+    /// `503`, though the hub has it.
+    Stored,
+    /// The hub has it, its answer does not arrive.
+    Lost,
+}
+
+#[derive(Default)]
+struct Fates {
+    next: Option<Fate>,
+    /// After it nothing about groups is answered.
+    then_away: bool,
+    away: bool,
+    /// Another member's doing, right after the hub has it.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    /// After it a fetch is answered from a node's copy of before.
+    stale: bool,
+    copy: Option<Vec<u8>>,
+    changes: usize,
+    what: Vec<Vec<u8>>,
+    /// Messages handed to the hub.
+    sent: usize,
+}
+
+struct Fateful(Arc<dyn Transport>, Arc<Mutex<Fates>>);
+
+impl Transport for Fateful {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if !path.starts_with(&format!("{}/", oyip::net::api::GROUPS)) {
+            self.1.lock().unwrap().sent += path.starts_with("/v1/inbox/") as usize;
+            return self.0.request(method, path, headers, body);
+        }
+        let request = oyip::decode::<oyip::net::api::GroupRequest>(body);
+        let change = method == "PUT" || request.as_ref().is_ok_and(|r| r.revision > 0 && !r.actions.is_empty());
+        let fetch = method == "POST" && request.is_ok_and(|r| r.actions.is_empty());
+        let (fate, meanwhile) = {
+            let mut fates = self.1.lock().unwrap();
+            if fates.away {
+                return Err("no way to the hub".into());
+            }
+            if let Some(copy) = fates.copy.clone().filter(|_| fetch && fates.stale && fates.next.is_none()) {
+                return Ok(Response { status: 200, body: copy });
+            }
+            fates.changes += change as usize;
+            if let Some(r) = oyip::decode::<oyip::net::api::GroupRequest>(body).ok().filter(|_| change) {
+                fates.what.push(r.actions.iter().map(|a| a.kind).collect());
+            }
+            let fate = if change { fates.next.take() } else { None };
+            fates.away = fate.is_some() && fates.then_away;
+            (fate, fate.and_then(|_| fates.meanwhile.take()))
+        };
+        let later = Ok(Response { status: 503, body: Vec::new() });
+        if fate == Some(Fate::NotStored) {
+            return later;
+        }
+        let answer = self.0.request(method, path, headers, body)?;
+        if fate.is_some() {
+            assert_eq!(answer.status, 200, "stored");
+        } else if answer.status == 200 {
+            self.1.lock().unwrap().copy = Some(answer.body.clone());
+        }
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        match fate {
+            Some(Fate::Stored) => later,
+            Some(Fate::Lost) => Err("the answer is lost".into()),
+            _ => Ok(answer),
+        }
+    }
+}
+
+type Wish = fn(&mut Client, &str, &[String]) -> Result<Vec<Event<Demo>>, Error>;
+
+const RENAME: Wish = |c, id, _| c.rename_group(id, "TWO");
+const ADD: Wish = |c, id, ids| c.add_to_group(id, &ids[2..]);
+const REMOVE: Wish = |c, id, ids| c.remove_from_group(id, &ids[1..2]);
+const LEAVE: Wish = |c, id, _| c.leave_group(id);
+const LEAVE_WITH: Wish = |c, id, ids| {
+    let me = c.user_id().to_owned();
+    c.remove_from_group(id, &[ids[1].clone(), me])
+};
+const END: Wish = |c, id, ids| {
+    let me = c.user_id().to_owned();
+    c.remove_from_group(id, &[ids[0].clone(), ids[1].clone(), me])
+};
+const WISHES: [(&str, Wish); 6] =
+    [("rename", RENAME), ("add", ADD), ("remove", REMOVE), ("leave", LEAVE), ("leave with", LEAVE_WITH), ("end", END)];
+
+/// Ann in a group with Ben and Cleo; Dan beside it. What becomes of what Ann asks for is `fates`.
+struct Four {
+    ann: Client,
+    others: Arc<Mutex<Vec<Client>>>,
+    ids: Vec<String>,
+    id: String,
+    fates: Arc<Mutex<Fates>>,
+    line: Arc<dyn Transport>,
+    zk: Vec<u8>,
+}
+
+impl Four {
+    fn new(url: &str, zk: &[u8], name: &str) -> Four {
+        let fates = Arc::new(Mutex::new(Fates::default()));
+        let to: Arc<dyn Transport> = Arc::new(Fateful(line(url), fates.clone()));
+        let mut ann = client_on(to.clone(), zk, &format!("{name}ANN"));
+        let mut others: Vec<Client> =
+            ["BEN", "CLEO", "DAN"].iter().map(|who| client(url, zk, &format!("{name}{who}"))).collect();
+        let ids: Vec<String> = others.iter().map(|c| c.user_id().to_owned()).collect();
+        let id = ann.create_group("ONE", &ids[..2]).unwrap().0;
+        for c in &mut others[..2] {
+            c.sync(0).unwrap();
+            c.accept_group(&id).unwrap();
+        }
+        let mut four = Four { ann, others: Arc::new(Mutex::new(others)), ids, id, fates, line: to, zk: zk.to_vec() };
+        four.all_read();
+        four.fates.lock().unwrap().changes = 0;
+        four
+    }
+
+    fn all_read(&mut self) {
+        for _ in 0..2 {
+            for c in std::iter::once(&mut self.ann).chain(self.others.lock().unwrap().iter_mut()) {
+                c.sync(0).unwrap();
+                c.after_sync().unwrap();
+                c.acknowledge_only(|_| true);
+            }
+        }
+    }
+
+    fn fate(&self, next: Fate, then_away: bool) {
+        *self.fates.lock().unwrap() = Fates { next: Some(next), then_away, ..Fates::default() };
+    }
+
+    /// How many changes Ann asked for.
+    fn made(&self, count: usize, when: &str) {
+        let fates = self.fates.lock().unwrap();
+        assert_eq!(fates.changes, count, "{when}: {:?}", fates.what);
+    }
+
+    fn back(&self) {
+        self.fates.lock().unwrap().away = false;
+    }
+
+    fn restart(&mut self) {
+        self.ann = ready(Client::restore(self.line.clone(), &self.ann.saved()).unwrap(), &self.zk);
+    }
+
+    fn wish(&mut self, wish: Wish) -> Result<Vec<Event<Demo>>, Error> {
+        wish(&mut self.ann, &self.id, &self.ids)
+    }
+
+    /// The group as each of Ann, Ben, Cleo and Dan has it: revision, name, how many are in it; none: not in it.
+    fn seen(&self) -> Vec<Option<(u32, String, usize)>> {
+        let others = self.others.lock().unwrap();
+        std::iter::once(&self.ann)
+            .chain(others.iter())
+            .map(|c| c.groups().into_iter().find(|g| g.id == self.id && !g.left))
+            .map(|g| g.map(|g| (g.revision, g.name, g.members.len())))
+            .collect()
+    }
+}
+
+/// A change the hub made though it said `503`, or whose answer did not arrive: done, once, and everyone hears of it
+/// from this account, the removed too.
+#[test]
+fn a_groups_change_made_without_an_answer_is_told() {
+    let (url, zk) = hub(GROUP_SIZE);
+    for (n, (what, wish)) in WISHES.into_iter().enumerate() {
+        let mut usual = Four::new(&url, &zk, &format!("USUAL{n}"));
+        usual.wish(wish).unwrap();
+        usual.all_read();
+        for (f, fate) in [Fate::Stored, Fate::Lost].into_iter().enumerate() {
+            let mut four = Four::new(&url, &zk, &format!("TOLD{n}{f}"));
+            four.fate(fate, false);
+            four.wish(wish).unwrap_or_else(|e| panic!("{what}, {fate:?}: {e}"));
+            four.made(1, &format!("{what}, {fate:?}"));
+            four.all_read();
+            assert_eq!(four.seen(), usual.seen(), "{what}, {fate:?}");
+        }
+    }
+}
+
+/// The node asked after it is behind the others: it is not taken at its copy's word, that nothing was made.
+#[test]
+fn a_change_made_is_seen_past_a_copy_that_is_behind() {
+    let (url, zk) = hub(GROUP_SIZE);
+    for (n, (what, wish)) in WISHES.into_iter().enumerate() {
+        let mut four = Four::new(&url, &zk, &format!("BEHIND{n}"));
+        let id = four.id.clone();
+        four.ann.rename_group(&id, "ONCE").unwrap();
+        {
+            let mut fates = four.fates.lock().unwrap();
+            assert!(fates.copy.is_some());
+            (fates.next, fates.stale) = (Some(Fate::Lost), true);
+        }
+        four.wish(wish).unwrap_or_else(|e| panic!("{what}: {e}"));
+        four.fates.lock().unwrap().stale = false;
+        four.all_read();
+        four.made(2, what);
+        assert!(four.seen().iter().flatten().all(|(revision, ..)| *revision == 5), "{what}: {:?}", four.seen());
+    }
+}
+
+/// The app is killed when the hub has the change and the app does not know: what was saved before it was sent is enough.
+/// The next start's first sync settles it and tells everyone, one time.
+#[test]
+fn an_app_killed_before_the_answer_settles_it_at_its_next_start() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let new: Wish = |c, _, ids| c.create_group("NEW", &ids[..2]).map(|(_, events)| events);
+    for (n, (what, wish)) in WISHES.into_iter().chain([("new", new)]).enumerate() {
+        let mut usual = Four::new(&url, &zk, &format!("KUSUAL{n}"));
+        usual.wish(wish).unwrap();
+        usual.all_read();
+        let mut four = Four::new(&url, &zk, &format!("KILLED{n}"));
+        let store = Arc::new(oy_client::Memory::<Demo>::default());
+        four.ann.persist_to(store.clone(), [8; 32]).unwrap();
+        let disk = Arc::new(Mutex::new(None));
+        four.fate(Fate::Lost, true);
+        let kept = disk.clone();
+        four.fates.lock().unwrap().meanwhile = Some(Box::new(move || *kept.lock().unwrap() = store.last()));
+        assert!(four.wish(wish).is_err(), "{what}");
+        let disk = disk.lock().unwrap().take().unwrap();
+        four.ann = ready(Client::restore(four.line.clone(), &disk).unwrap(), &four.zk);
+        four.back();
+        four.all_read();
+        assert_eq!(four.seen(), usual.seen(), "{what}");
+        assert_eq!(four.ann.groups().len(), usual.ann.groups().len(), "{what}");
+        assert_eq!(four.others.lock().unwrap()[0].groups().len(), usual.others.lock().unwrap()[0].groups().len());
+        four.made(1, what);
+        four.fates.lock().unwrap().sent = 0;
+        four.restart();
+        four.all_read();
+        assert_eq!(four.fates.lock().unwrap().sent, 0, "{what}: told once");
+    }
+}
+
+/// The hub not to be had right after it as well: an error. What was made is found by the next sync, also after a
+/// restart, or by the person's next try, which does not make it twice.
+#[test]
+fn a_groups_change_made_unseen_is_told_later() {
+    let (url, zk) = hub(GROUP_SIZE);
+    for (n, (what, wish)) in WISHES.into_iter().enumerate() {
+        let mut usual = Four::new(&url, &zk, &format!("LUSUAL{n}"));
+        usual.wish(wish).unwrap();
+        usual.all_read();
+        for again in [false, true] {
+            let mut four = Four::new(&url, &zk, &format!("LATER{n}{again}"));
+            four.fate(Fate::Lost, true);
+            assert!(matches!(four.wish(wish), Err(Error::Network(_))), "{what}");
+            assert_eq!(four.seen()[0], Some((four.seen()[1].clone().unwrap().0, "ONE".into(), 3)), "{what}");
+            four.restart();
+            four.back();
+            if again {
+                four.wish(wish).unwrap_or_else(|e| panic!("{what} again: {e}"));
+            }
+            four.all_read();
+            assert_eq!(four.seen(), usual.seen(), "{what}, again: {again}");
+            four.made(1, &format!("{what}, again: {again}"));
+        }
+    }
+}
+
+/// Not made: an error, nobody is told, and it is not made by itself later. Tried again it is.
+#[test]
+fn a_groups_change_not_made_is_an_error_and_works_the_next_time() {
+    let (url, zk) = hub(GROUP_SIZE);
+    for (n, (what, wish)) in WISHES.into_iter().enumerate() {
+        let mut usual = Four::new(&url, &zk, &format!("NUSUAL{n}"));
+        usual.wish(wish).unwrap();
+        usual.all_read();
+        for away in [false, true] {
+            let mut four = Four::new(&url, &zk, &format!("NOT{n}{away}"));
+            let before = four.seen();
+            four.fate(Fate::NotStored, away);
+            assert!(matches!(four.wish(wish), Err(Error::Refused(503))), "{what}");
+            four.back();
+            four.all_read();
+            assert_eq!(four.seen(), before, "{what}");
+            four.wish(wish).unwrap();
+            four.all_read();
+            assert_eq!(four.seen(), usual.seen(), "{what}");
+        }
+    }
+}
+
+/// An older version runs between the question and its answer (an update taken back, or its extension): it loses the note,
+/// so perhaps nobody is told, but nothing of the state. By hand: `OLD_BIN` is `old_client.rs` built in that version.
+#[test]
+#[ignore = "needs OLD_BIN"]
+fn a_state_an_older_client_saved_in_between_is_whole() {
+    let old = std::env::var("OLD_BIN").expect("OLD_BIN");
+    let (url, zk) = hub(GROUP_SIZE);
+    let new: Wish = |c, _, ids| c.create_group("NEW", &ids[..2]).map(|(_, events)| events);
+    let dir = std::env::temp_dir().join(format!("oy-old-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (n, (what, wish)) in WISHES.into_iter().chain([("new", new)]).enumerate() {
+        for online in [false, true] {
+            let mut four = Four::new(&url, &zk, &format!("OLD{n}{online}"));
+            four.fate(Fate::Lost, true);
+            assert!(four.wish(wish).is_err(), "{what}");
+            four.back();
+            let file = dir.join("state.json");
+            std::fs::write(&file, serde_json::to_vec(&(&url, &zk, online, four.ann.saved())).unwrap()).unwrap();
+            let ran = std::process::Command::new(&old).env("STATE", &file).arg("--nocapture").output().unwrap();
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stdout));
+            let before = four.ann.saved().state;
+            let saved: oy_client::Saved<Demo> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            if !online {
+                assert_eq!(saved.state.contacts.len(), before.contacts.len(), "{what}");
+                let mut groups = before.groups.clone();
+                groups.values_mut().for_each(|g| g.asked = None);
+                assert_eq!(saved.state.groups, groups, "{what}: all but the note");
+            }
+            four.ann = ready(Client::restore(four.line.clone(), &saved).unwrap(), &four.zk);
+            four.all_read();
+            // Whatever nobody was told of, each finds with their own next change: made, or refused as they are out.
+            let id = four.id.clone();
+            let _ = four.ann.rename_group(&id, "AFTER");
+            for c in four.others.lock().unwrap().iter_mut() {
+                let _ = c.rename_group(&id, "AFTER");
+            }
+            for g in four.ann.groups().into_iter().filter(|g| g.name == "NEW") {
+                four.ann.rename_group(&g.id, "NEWER").unwrap();
+            }
+            four.all_read();
+            let seen: Vec<_> = four.seen().into_iter().flatten().collect();
+            assert!(seen.iter().all(|s| *s == seen[0]), "{what}, {online}: {seen:?}");
+            let ben = four.ids[0].clone();
+            four.ann.send(&ben, Demo::Text("still".into())).unwrap();
+            let got = four.others.lock().unwrap()[0].sync(0).unwrap();
+            assert!(got.iter().any(|e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "still")));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Another member acts between the change and its next try. Theirs stands: what they took back is not made again, and
+/// what they left alone is told by this account all the same.
+#[test]
+fn another_members_change_meanwhile_stands() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let back: Wish = |c, id, ids| {
+        c.rename_group(id, "BENS")?;
+        c.add_to_group(id, &ids[1..2])
+    };
+    // Ben hears of Dan from the hub first, with a change of his own.
+    let out: Wish = |c, id, ids| {
+        c.rename_group(id, "BENS")?;
+        c.remove_from_group(id, &ids[2..])
+    };
+    let other: Wish = |c, id, _| c.rename_group(id, "BENS");
+    // What Ann wants, what Ben does then, whether Ann's was undone, the name and who is in it in the end.
+    #[allow(clippy::type_complexity)]
+    let cases: [(&str, Wish, Wish, bool, &str, usize, [bool; 4]); 5] = [
+        ("name", RENAME, other, true, "BENS", 3, [true, true, true, false]),
+        ("in and out", ADD, out, true, "BENS", 3, [true, true, true, false]),
+        ("out and in", REMOVE, back, true, "BENS", 3, [true, true, true, false]),
+        ("out, and a name", REMOVE, other, false, "BENS", 2, [true, true, false, false]),
+        ("in, and a name", ADD, other, false, "BENS", 4, [true, true, true, true]),
+    ];
+    for (n, (what, wish, bens, undone, name, size, there)) in cases.into_iter().enumerate() {
+        for away in [false, true] {
+            let mut four = Four::new(&url, &zk, &format!("MEAN{n}{away}"));
+            four.fate(Fate::Lost, away);
+            let (others, id, ids) = (four.others.clone(), four.id.clone(), four.ids.clone());
+            four.fates.lock().unwrap().meanwhile = Some(Box::new(move || {
+                let mut others = others.lock().unwrap();
+                bens(&mut others[0], &id, &ids).unwrap();
+            }));
+            let mut said = four.wish(wish);
+            if away {
+                assert!(matches!(said, Err(Error::Network(_))), "{what}");
+                four.back();
+                said = four.wish(wish);
+            }
+            assert_eq!(said.is_err(), undone, "{what}, {away}: {said:?}");
+            four.all_read();
+            let seen = four.seen();
+            assert_eq!(seen.iter().map(Option::is_some).collect::<Vec<_>>(), there, "{what}, {away}: {seen:?}");
+            let (revision, ..) = seen[0].clone().unwrap();
+            assert!(seen.iter().flatten().all(|s| *s == (revision, name.into(), size)), "{what}, {away}: {seen:?}");
+            four.made(1, &format!("{what}, {away}: not made again by itself"));
+            // Asked for once more, with the group as it is now to be seen: a wish of its own.
+            four.wish(wish).unwrap();
+        }
+    }
+}
+
+/// Two members remove the same one at once, the first without an answer: the hub's note of who made it may be either's.
+/// Everyone hears of it.
+#[test]
+fn the_same_change_by_two_at_once_is_told() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let mut four = Four::new(&url, &zk, "EQUAL");
+    four.fate(Fate::Stored, true);
+    let (others, id, ids) = (four.others.clone(), four.id.clone(), four.ids.clone());
+    four.fates.lock().unwrap().meanwhile = Some(Box::new(move || {
+        let mut others = others.lock().unwrap();
+        REMOVE(&mut others[0], &id, &ids).unwrap();
+    }));
+    assert!(four.wish(REMOVE).is_err());
+    four.restart();
+    four.back();
+    four.all_read();
+    let seen = four.seen();
+    assert!(seen[0].is_some() && seen[0] == seen[1] && seen[2].is_none(), "{seen:?}");
+    assert!(four.ann.saved().state.groups[&four.id].asked.is_none());
+}
+
+/// Making a group without an answer: one group, whether found at once, by a sync or by trying again.
+#[test]
+fn a_group_made_without_an_answer_is_one_group() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let new = |four: &mut Four| four.ann.create_group("NEW", &four.ids[..2]).map(|(id, _)| id);
+    let count = |four: &Four| -> Vec<usize> {
+        let others = four.others.lock().unwrap();
+        let new = |c: &Client| c.groups().iter().filter(|g| g.name == "NEW").count();
+        std::iter::once(&four.ann).chain(others.iter()).map(new).collect()
+    };
+    for (f, fate) in [Fate::Stored, Fate::Lost, Fate::NotStored].into_iter().enumerate() {
+        let mut four = Four::new(&url, &zk, &format!("MADE{f}"));
+        four.fate(fate, false);
+        let made = new(&mut four);
+        assert_eq!(made.is_ok(), fate != Fate::NotStored, "{fate:?}: {made:?}");
+        four.all_read();
+        assert_eq!(count(&four), if made.is_ok() { [1, 1, 1, 0] } else { [0; 4] }, "{fate:?}");
+        for again in [false, true] {
+            let mut four = Four::new(&url, &zk, &format!("MADE{f}{again}"));
+            four.fate(fate, true);
+            let command = "a".repeat(32);
+            let made = four.ann.for_command(Some(&command), |c| c.create_group("NEW", &four.ids[..2]));
+            assert!(made.is_err(), "{fate:?}");
+            assert_eq!(four.ann.command(&command), None, "{fate:?}: not known to be made");
+            four.restart();
+            four.back();
+            if again {
+                let id = new(&mut four).unwrap();
+                assert_eq!(four.ann.command(&command), Some(oy_client::once::Became::Group(id)), "{fate:?}");
+            }
+            four.all_read();
+            let there = again || fate != Fate::NotStored;
+            assert_eq!(count(&four), if there { [1, 1, 1, 0] } else { [0; 4] }, "{fate:?}, again: {again}");
+            assert_eq!(four.ann.command(&command).is_some(), there);
+            // One more on purpose is one more.
+            new(&mut four).unwrap();
+            assert_eq!(count(&four)[0], 1 + there as usize, "{fate:?}, again: {again}");
+        }
+    }
+}
+
+/// Made without an answer, then tried again and refused for now (`429`): still the one group.
+#[test]
+fn a_group_tried_again_and_refused_is_not_forgotten() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let instead = Instead::default();
+    let fates = Arc::new(Mutex::new(Fates { next: Some(Fate::Lost), then_away: true, ..Fates::default() }));
+    let to = Arc::new(Fateful(Arc::new(Answering(line(&url), instead.clone())), fates.clone()));
+    let mut ann = client_on(to, &zk, "AGAINANN");
+    let mut ben = client(&url, &zk, "AGAINBEN");
+    let ids = [ben.user_id().to_owned()];
+    assert!(ann.create_group("NEW", &ids).is_err());
+    fates.lock().unwrap().away = false;
+    answer(&instead, "/v1/groups/", 429, "ip 20");
+    assert!(ann.create_group("NEW", &ids).is_err());
+    *instead.lock().unwrap() = None;
+    let asked: Vec<String> = ann.saved().state.groups.keys().cloned().collect();
+    let (id, _) = ann.create_group("NEW", &ids).unwrap();
+    assert_eq!(asked, [id], "the one the hub has");
+    ben.sync(0).unwrap();
+    assert_eq!((ann.groups().len(), ben.groups().len()), (1, 1));
+}
+
+/// The change is made and answered, but the members cannot be reached now: done, and they are told later.
+#[test]
+fn a_change_made_is_done_though_nobody_can_be_told_now() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let instead = Instead::default();
+    let mut ann = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, "UNTOLDANN");
+    let mut ben = client(&url, &zk, "UNTOLDBEN");
+    answer(&instead, "/v1/lookup", 503, "");
+    let made = ann.create_group("ONCE", &[ben.user_id().to_owned()]);
+    assert!(made.is_ok(), "{made:?}");
+    *instead.lock().unwrap() = None;
+    ann.sync(0).unwrap();
+    ann.after_sync().unwrap();
+    ben.sync(0).unwrap();
+    assert_eq!((ann.groups().len(), ben.groups().len()), (1, 1));
+}
+
 /// The hold full, one of the groups in it not to be had now: the others' Yos show and their room is used again, for
 /// as many groups as come.
 #[test]

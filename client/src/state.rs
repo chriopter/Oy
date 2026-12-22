@@ -1047,6 +1047,38 @@ pub struct Group {
     /// Whether the hub is to be asked if this account is in it (`Client::recheck_groups`).
     #[serde(default, skip_serializing_if = "GroupCheck::is_none")]
     pub check: GroupCheck,
+    /// A change asked of the hub whose answer is not here yet: saved before it is sent (`Client::change`). At revision
+    /// 0 the group itself, being made with this name and these members (`Client::create_group`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
+}
+
+/// A change of a group the hub may have made though no answer said so. Any later answer about the group settles it: at
+/// this revision or past it, whoever was or is in the group is told (`Group::untold`). Whether it was this very change
+/// need not be known: who is told asks the hub. Times are this device's clock's (ms).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asked {
+    /// The revision it makes.
+    pub revision: u32,
+    /// What it does, to know the same wish again.
+    pub what: String,
+    pub at: u64,
+    /// When the hub last had the group at a revision before it (0: not looked yet).
+    pub looked_at: u64,
+}
+
+impl Asked {
+    /// The hub is looked at again: at once, then a minute later, then after as long as it took so far, an hour at most.
+    pub fn due(&self, now: u64) -> bool {
+        let wait = self.looked_at.saturating_sub(self.at).clamp(60_000, 3_600_000);
+        self.looked_at == 0 || crate::passed(now, self.looked_at, wait)
+    }
+
+    /// Not made within a day: it will not be.
+    pub fn over(&self, now: u64) -> bool {
+        crate::passed(now, self.at, 24 * 3_600_000)
+    }
 }
 
 /// What is open between this device, the account's storage and the hub about a group (left, or not): the hub decides.

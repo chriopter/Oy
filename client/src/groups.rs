@@ -3,7 +3,7 @@
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
 
-use crate::state::{hex, unhex, Group, GroupCheck, HeldFrom};
+use crate::state::{hex, unhex, Asked, Group, GroupCheck, HeldFrom};
 use crate::AppContent;
 use crate::{expect, refused, retryable, shown, user_bytes, Client, Error, Event, Message, Result};
 use libsignal_protocol::{Aci, Pni};
@@ -45,6 +45,12 @@ pub(crate) fn not_now(error: &Error) -> bool {
 /// something else's on the way (a proxy's page).
 fn not_in(response: &crate::Response) -> bool {
     matches!(response.status, status::FORBIDDEN | status::NOT_FOUND) && response.body.is_empty()
+}
+
+/// Whether the hub may have done what was asked though this is no answer to it: none, or a failure of its own (`5xx`:
+/// its "later" can come after the write). Not one that tells its clock: nothing was processed (spec 4.1).
+fn unsure(answer: &Result<crate::Response>) -> bool {
+    answer.as_ref().map_or(true, |r| r.status >= 500 && crate::ohttp::clock_told(r).is_none())
 }
 
 /// Groups this device keeps at most: a sender naming new group keys cannot fill it.
@@ -108,6 +114,7 @@ pub(crate) fn test_zk() -> Option<ServerPublicParams> {
 }
 
 /// What a change is to do, made again on the group as the hub has it after a `409`.
+#[derive(Debug)]
 enum Intent {
     Add(Vec<String>),
     Remove(Vec<String>),
@@ -165,7 +172,10 @@ impl<C: AppContent> Client<C> {
         if others.len() + 1 > self.group_size {
             return Err(Error::GroupFull(self.group_size));
         }
-        if self.state.groups.len() >= MAX_GROUPS {
+        // Asked for before without an answer: the same one again, or there would be two.
+        let same = |g: &&Group| g.revision == 0 && g.asked.is_some() && g.name == name && g.members == others;
+        let before = self.state.groups.values().find(same).map(key_of).transpose()?;
+        if before.is_none() && self.state.groups.len() >= MAX_GROUPS {
             return Err(Error::Protocol("too many groups"));
         }
         // The hub has this account's commitment (with its access key): its own entry goes in with its key.
@@ -173,7 +183,7 @@ impl<C: AppContent> Client<C> {
             Err(error) if !retryable(&error) => return Err(error),
             _ => {}
         }
-        let key: GroupKey = crate::identity::random();
+        let key: GroupKey = before.unwrap_or_else(crate::identity::random);
         let secret = secret(&key);
         let id = secret.get_group_identifier();
         let auth = self.auth_presentation(&zk, &secret)?;
@@ -188,15 +198,51 @@ impl<C: AppContent> Client<C> {
             title: title(&secret, name)?.into(),
             members: new,
         });
-        let response = expect(self.zk_request("PUT", &api::group_path(&id), &body)?, status::OK)?;
-        let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
+        let path = api::group_path(&id);
         let id = hex(&id);
-        self.state
-            .groups
-            .insert(id.clone(), Group { key: hex(&key), accepted: true, untold: others, ..Default::default() });
-        self.command_made(&id);
-        self.take_answer(&id, answer, asked)?;
-        self.tell(&id, None)?;
+        let group = Group {
+            key: hex(&key),
+            name: name.to_owned(),
+            members: others,
+            accepted: true,
+            asked: Some(Asked { revision: 1, at: asked, ..Default::default() }),
+            ..Default::default()
+        };
+        self.atomic(|c| {
+            c.state.groups.insert(id.clone(), group);
+            c.command_made(&id);
+            c.persist()
+        })?;
+        let answered = self.zk_request("PUT", &path, &body);
+        let taken = answered.as_ref().is_ok_and(|r| r.status == status::CONFLICT);
+        match answered {
+            Ok(response) if response.status == status::OK => {
+                let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
+                self.take_answer(&id, answer, asked)?;
+            }
+            // Made after all, by this request or (its id taken) by the one before: the hub has it then.
+            answered if taken || unsure(&answered) => {
+                let error = answered.map_or_else(|error| error, |r| refused(&r));
+                if self.fetch_group(&id).is_err() {
+                    return Err(error);
+                }
+                if self.group(&id).is_err() {
+                    // Its id is taken for good: the next try makes another.
+                    if taken {
+                        self.state.groups.remove(&id);
+                    }
+                    return Err(error);
+                }
+            }
+            // Not made: nothing to look for, but for one asked before without an answer.
+            answered => {
+                if before.is_none() {
+                    self.state.groups.remove(&id);
+                }
+                return Err(answered.map_or_else(|error| error, |r| refused(&r)));
+            }
+        }
+        self.tell_due(&id, None)?;
         Ok(id)
     }
 
@@ -550,6 +596,17 @@ impl<C: AppContent> Client<C> {
         let revision = answer.state.revision;
         let changed = old.revision != revision || old.members != members || old.name != name || old.left != left;
         let joined = accepted && !left;
+        // At the revision asked for, or past it: whoever was in the group before or is now is to be told. Not made so
+        // far: looked at again later.
+        let (mut untold, mut change) = (old.untold, old.asked);
+        if change.as_ref().is_some_and(|c| revision >= c.revision) {
+            change = None;
+            untold.extend(old.members.iter().chain(&members).cloned());
+            untold.sort();
+            untold.dedup();
+        }
+        let now = (self.clock)();
+        let change = change.filter(|c| !c.over(now)).map(|c| Asked { looked_at: now, ..c });
         let group = Group {
             key: old.key,
             name,
@@ -564,7 +621,8 @@ impl<C: AppContent> Client<C> {
             endorsed_until: if left { 0 } else { endorsed_until },
             endorsements: if left { Default::default() } else { endorsements },
             restored: false,
-            untold: old.untold,
+            untold,
+            asked: change,
             // Answered: settled, unless `store_group` says otherwise.
             check: GroupCheck { asked_at: old.check.asked_at, left_at: old.check.left_at, ..Default::default() },
         };
@@ -638,16 +696,18 @@ impl<C: AppContent> Client<C> {
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let secret = secret(&key_of(&group)?);
         let asked = (self.clock)();
-        let mut response = self.ask_group(&zk, &secret)?;
+        // After a change whose answer is missing, never from a copy that may be behind it.
+        let fresh = group.asked.is_some();
+        let mut response = self.ask_group(&zk, &secret, fresh)?;
         let taken = self.group_auth.as_ref().map_or(0, |auth| auth.at);
         if response.status == status::FORBIDDEN && self.monotonic() >= taken + GROUP_AUTH_NEW_MS {
             // No member, or a credential the hub takes no more (a hub from before the body says `403` to both alike):
             // asked once more with a new one. Not after one just taken: many groups refused cost one, not one each.
             self.group_auth = None;
-            response = self.ask_group(&zk, &secret)?;
+            response = self.ask_group(&zk, &secret, fresh)?;
         }
         match response.status {
-            status::OK => {
+            status::OK | status::CONFLICT => {
                 let answer = decode(&response.body).map_err(|_| bad_answer());
                 // To a member only: one that does not list this account is no answer, never "left".
                 let answer = answer.and_then(|a| self.lists_me(&secret, &a)?.then_some(a).ok_or(bad_answer()));
@@ -662,6 +722,8 @@ impl<C: AppContent> Client<C> {
                     taken => taken,
                 }
             }
+            // Not made so far, a group being made (`create_group`): looked for again later.
+            _ if not_in(&response) && self.still_making(id) => self.persist(),
             _ if not_in(&response) => {
                 self.out_of(id);
                 self.unstore_group(id);
@@ -677,10 +739,19 @@ impl<C: AppContent> Client<C> {
         Ok(answer.state.members.iter().any(|m| m.user.as_slice() == me))
     }
 
-    /// A member's fetch of a group (`GroupRequest` without actions).
-    fn ask_group(&mut self, zk: &ServerPublicParams, secret: &GroupSecretParams) -> Result<crate::Response> {
+    /// A member's fetch of a group (`GroupRequest` without actions). `fresh`: a node may answer that from a copy up to
+    /// 2 s behind the others, but a change only from the newest (spec 3.4). So it is asked as a change to revision 0,
+    /// which no group ever takes: every hub answers it `409` with the group as it is, and changes nothing.
+    fn ask_group(
+        &mut self,
+        zk: &ServerPublicParams,
+        secret: &GroupSecretParams,
+        fresh: bool,
+    ) -> Result<crate::Response> {
         let auth = self.auth_presentation(zk, secret)?;
-        let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions: Vec::new() });
+        let none = GroupAction { kind: api::ACTION_TITLE, data: Vec::new().into() };
+        let actions = if fresh { vec![none] } else { Vec::new() };
+        let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions });
         self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)
     }
 
@@ -717,7 +788,17 @@ impl<C: AppContent> Client<C> {
         self.finish(result)
     }
 
-    /// This account is not in the group (any more).
+    /// Whether a group asked for and not found at the hub may still come: noted as looked for.
+    fn still_making(&mut self, id: &str) -> bool {
+        let now = (self.clock)();
+        let Some(group) = self.state.groups.get_mut(id).filter(|g| g.revision == 0) else { return false };
+        let Some(asked) = group.asked.as_mut().filter(|a| !a.over(now)) else { return false };
+        asked.looked_at = now;
+        true
+    }
+
+    /// This account is not in the group (any more). A change it asked for may be why: whoever was in it is to be told
+    /// then, that the group is at that revision (any way out makes one).
     fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
         self.state.held_from.retain(|h| h.group != id);
@@ -725,6 +806,12 @@ impl<C: AppContent> Client<C> {
         if group.revision == 0 {
             self.state.groups.remove(id);
         } else {
+            if let Some(asked) = group.asked.take() {
+                group.revision = group.revision.max(asked.revision);
+                group.untold.extend(group.members.iter().cloned());
+                group.untold.sort();
+                group.untold.dedup();
+            }
             group.named = group.revision;
             group.accepted = false;
             group.endorsed_until = 0;
@@ -807,7 +894,10 @@ impl<C: AppContent> Client<C> {
         }
         let now = (self.clock)();
         let due: Vec<String> = (self.state.groups.iter())
-            .filter(|(_, g)| g.revision == 0 || g.named > g.revision)
+            .filter(|(_, g)| match &g.asked {
+                Some(asked) if g.named <= g.revision => asked.due(now),
+                _ => g.revision == 0 || g.named > g.revision,
+            })
             .filter(|(_, g)| crate::passed(now, g.check.refused_at, g.check.pause))
             .map(|(id, _)| id.clone())
             .collect();
@@ -996,12 +1086,18 @@ impl<C: AppContent> Client<C> {
     }
 
     /// A change at the hub as one revision on; on a `409`, made again on the hub's group. Everyone in it before and
-    /// after is told (type 8).
+    /// after is told (type 8). It is noted before it is sent (`Group::asked`): without an answer the hub's group says
+    /// what became of it, now or with a later sync or change.
     fn change(&mut self, id: &str, intent: Intent) -> Result<()> {
         let zk = self.zk()?;
         let me = self.state.user_id.clone();
         self.want_group(id)?;
-        if self.state.groups.get(id).is_some_and(|g| g.named > g.revision) {
+        let what = format!("{intent:?}");
+        // The revision at which this very change may have been made already.
+        let asked = self.state.groups.get(id).and_then(|g| g.asked.as_ref());
+        let mut maybe_made = asked.filter(|a| a.what == what).map(|a| a.revision);
+        let looked = asked.is_some();
+        if self.state.groups.get(id).is_some_and(|g| g.named > g.revision || g.asked.is_some()) {
             self.fetch_group(id)?;
         }
         // Who goes is told under the endorsements from before (`tell`): fetched if out of date. Not now: without.
@@ -1015,11 +1111,15 @@ impl<C: AppContent> Client<C> {
         }
         let leaving = matches!(&intent, Intent::Remove(users) if users.contains(&me));
         let mut was_refused = false;
-        let mut asked = matches!(intent, Intent::Purge | Intent::Key); // nothing the user waits for
+        // Whether the hub said how the group is now; for a purge or a key it need not: nothing the user waits for.
+        let mut sure = looked || matches!(intent, Intent::Purge | Intent::Key);
+        // The group as it was when the change was sent: under its endorsements who goes is told, however it is learned
+        // that the change is made.
+        let mut before: Option<Group> = None;
         for _ in 0..CHANGE_TRIES {
             // Out of it already (another device of this account was first, or a member removed it): as asked.
             if leaving && self.state.groups.get(id).is_some_and(|g| g.left) {
-                return Ok(());
+                return self.tell_due(id, before.as_ref());
             }
             let group = self.group(id)?;
             let secret = secret(&key_of(&group)?);
@@ -1031,6 +1131,7 @@ impl<C: AppContent> Client<C> {
                     actions.push(GroupAction { kind: api::ACTION_REMOVE, data: bytes.into() });
                 }
             }
+            let cleaned = actions.len();
             match &intent {
                 Intent::Purge => {}
                 Intent::Add(users) => {
@@ -1063,14 +1164,21 @@ impl<C: AppContent> Client<C> {
                 Intent::Key => {}
             }
             // Done already, as the group is known here: only if the hub says so too. Not every change is told (`tell`).
-            if actions.is_empty() && asked {
-                return Ok(());
+            if actions.is_empty() && sure {
+                return self.tell_due(id, before.as_ref());
             }
             if actions.is_empty() {
                 self.fetch_group(id)?;
-                asked = true;
+                sure = true;
                 continue;
             }
+            // The group went on past it: made perhaps, and taken back by another member. Not made again over theirs;
+            // whoever asks once more does so with the group as it is now.
+            if actions.len() > cleaned && maybe_made.is_some_and(|made| group.revision > made) {
+                self.tell_due(id, before.as_ref())?;
+                return Err(Error::Protocol("the group changed meanwhile"));
+            }
+            maybe_made = maybe_made.filter(|made| group.revision < *made);
             if after.len() > self.group_size.max(group.members.len()) {
                 return Err(Error::GroupFull(self.group_size));
             }
@@ -1078,7 +1186,24 @@ impl<C: AppContent> Client<C> {
             let revision = group.revision.checked_add(1).ok_or(Error::Protocol("a group's last revision"))?;
             let body = encode(&api::GroupRequest { auth: auth.into(), revision, actions });
             let asked = (self.clock)();
-            let response = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)?;
+            let note = Asked { revision, what: what.clone(), at: asked, looked_at: 0 };
+            self.atomic(|c| {
+                if let Some(group) = c.state.groups.get_mut(id) {
+                    group.asked = Some(note);
+                }
+                c.persist()
+            })?;
+            before = Some(group);
+            let answered = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body);
+            if unsure(&answered) {
+                let looked = self.fetch_group(id);
+                if looked.is_err() || self.state.groups.get(id).is_some_and(|g| g.asked.is_some()) {
+                    return answered.and_then(|r| Err(refused(&r)));
+                }
+                (maybe_made, sure) = (Some(revision), true);
+                continue;
+            }
+            let response = answered?;
             match response.status {
                 status::OK => {
                     let answer: GroupAnswer = decode(&response.body).map_err(|_| bad_answer())?;
@@ -1086,13 +1211,8 @@ impl<C: AppContent> Client<C> {
                     if !leaving && !self.lists_me(&secret, &answer)? {
                         return Err(bad_answer());
                     }
-                    if let Some(group) = self.state.groups.get_mut(id) {
-                        group.untold.extend(group.members.iter().chain(&after).cloned());
-                        group.untold.sort();
-                        group.untold.dedup();
-                    }
                     self.take_answer(id, answer, asked)?;
-                    return self.tell(id, Some(&group));
+                    return self.tell_due(id, before.as_ref());
                 }
                 // Another change first: the group as it is now, and this one made again on it.
                 // Without this account in it, removed meanwhile perhaps: a fetch says so.
@@ -1112,10 +1232,25 @@ impl<C: AppContent> Client<C> {
                     }
                     self.fetch_group(id)?;
                 }
-                _ => return Err(refused(&response)),
+                // Not made: nothing to look for, but for one asked before without an answer.
+                _ => {
+                    if let Some(group) = self.state.groups.get_mut(id).filter(|_| maybe_made.is_none()) {
+                        group.asked = None;
+                    }
+                    return Err(refused(&response));
+                }
             }
         }
         Err(Error::Protocol("the group changed too often meanwhile"))
+    }
+
+    /// Tells whoever is due it, after a change that is made: it is done also if they cannot be told now. They are with
+    /// a later sync (`refresh_groups`).
+    fn tell_due(&mut self, id: &str, before: Option<&Group>) -> Result<()> {
+        match self.state.groups.get(id).is_some_and(|g| !g.untold.is_empty()) {
+            true => crate::outbox::queued(self.tell(id, before)),
+            false => Ok(()),
+        }
     }
 
     /// Tells the members due it (`Group::untold`), and this account's other devices, that the group is at its revision
