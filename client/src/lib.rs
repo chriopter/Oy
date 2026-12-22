@@ -1115,6 +1115,15 @@ impl<C: AppContent> Client<C> {
         expect(response, status::NO_CONTENT).map(drop)
     }
 
+    /// `put_backup` that replaces none (spec 2.4): `Refused(409)` where the account has another backup or a vault;
+    /// `Refused(405)` from a hub, or a node of its mesh, that does not know the request. Nothing is written then.
+    pub fn put_first_backup(&mut self, backup: &api::Backup) -> Result<()> {
+        backup.check()?;
+        let response = self.signed("POST", api::BACKUP, &encode(backup))?;
+        self.persist()?; // its signing time kept, as every signed request's
+        expect(response, status::NO_CONTENT).map(drop)
+    }
+
     /// Whether a username (NFC) is free, also in other spellings and look-alikes (spec 2.2). `Refused(400)`: no
     /// username; `Refused(429)`: asked too often.
     pub fn username_free(transport: &dyn Transport, username: &str) -> Result<bool> {

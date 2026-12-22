@@ -231,7 +231,7 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | `PUT /v1/push` | the push token | signed device | ✓ |
 | `PUT /v1/access-key` | who may write to me | signed device | ✓ |
 | `PUT /v1/bot` | mark as a bot | signed device | ✓ |
-| `GET /v1/devices` | my devices | signed device | ✓ |
+| `GET /v1/devices` | my devices, and whether the account has a backup | signed device | ✓ |
 | `DELETE /v1/devices/{n}` | remove a device | signed device | ✓ |
 | `DELETE /v1/account` | delete the account | signed device | ✓ |
 | `POST /v1/link` | start linking a device | none | ✓ |
@@ -251,6 +251,7 @@ Every route the server answers ([server/src/lib.rs](server/src/lib.rs)). **OHTTP
 | `PUT` `POST /v1/groups/{id}` | create, read or change a group | zkgroup proof | ✓ |
 | **Backup and storage** | | | |
 | `PUT /v1/backup` | store the backup | signed device | ✓ |
+| `POST /v1/backup` | store a first backup, replacing none | signed device | ✓ |
 | `GET /v1/backup/{id}` | fetch the backup | door key | ✓ |
 | `GET` `PUT /v1/storage` | the account's encrypted settings | signed device | ✓ |
 | `GET /v1/storage/pages/{since}`, `PUT /v1/storage/pages` | its friends and profile keys, in pages | signed device | ✓ |

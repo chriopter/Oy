@@ -6,7 +6,7 @@ use crate::error::{refuse, Refusal, Res};
 use crate::request::{bad, named_app, path_id, signature_of, Auth, Hubs, Peer, DAY, DAY_MS};
 use crate::{now_ms, Hub};
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use bytes::Bytes;
 use oyip::net::cert::DeviceCertificate;
 use oyip::net::handle::{Handle, KIND_USERNAME};
@@ -505,11 +505,17 @@ pub(crate) async fn put_push(State(hub): Hubs, Auth(device, body): Auth) -> Res<
 }
 
 /// `GET /v1/devices` (multi-device): the account's devices, for the owner to choose one to remove.
-pub(crate) async fn get_devices(State(hub): Hubs, Auth(device, _): Auth) -> Res<Vec<u8>> {
+pub(crate) async fn get_devices(State(hub): Hubs, Auth(device, _): Auth) -> Res<(HeaderMap, Vec<u8>)> {
     // The owner removes one of them by its number: the list as it is, not as a copy behind the others has it.
     hub.db.fresh().await?;
     let devices = hub.db.own_devices(&device.device_id)?.done()?;
-    Ok(encode(&api::OwnDevices { devices }))
+    let mut headers = HeaderMap::new();
+    // Not before every node takes a first backup (`post_backup`): the save it leads to may reach any.
+    if hub.db.first_backups_on()? {
+        let backup = hub.db.has_backup(&device.user_id)? || hub.db.has_vault(&device.user_id)?;
+        headers.insert(api::HEADER_BACKUP, HeaderValue::from_static(if backup { "1" } else { "0" }));
+    }
+    Ok((headers, encode(&api::OwnDevices { devices })))
 }
 
 /// `DELETE /v1/devices/{n}` (multi-device): removes another device of the account; it gets `410` from then on and
@@ -667,7 +673,17 @@ pub(crate) async fn put_storage_pages(State(hub): Hubs, Auth(device, body): Auth
 
 /// `PUT /v1/backup`: the account's backup record, replacing the one before.
 pub(crate) async fn put_backup(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
-    let backup: api::Backup = decode(&body)?;
+    store_backup(&hub, &device, &body, false).await
+}
+
+/// `POST /v1/backup`: the account's first backup record; `409` where it has another or a vault, nothing written. Its own
+/// request, as a node of a release before refuses it (`405`) where it would take a condition it does not know for none.
+pub(crate) async fn post_backup(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
+    store_backup(&hub, &device, &body, true).await
+}
+
+async fn store_backup(hub: &Hub, device: &crate::request::Signed, body: &Bytes, first: bool) -> Res<StatusCode> {
+    let backup: api::Backup = decode(body)?;
     backup.check()?;
     // Once the old path is off (spec 2.6, `vault_enforce`) an account with a vault keeps no backup of before: its doors
     // are its way back, and a record written now would be one more way in.
@@ -681,7 +697,11 @@ pub(crate) async fn put_backup(State(hub): Hubs, Auth(device, body): Auth) -> Re
     }
     let locator = backup.locator();
     let auth = db::BackupAuth { passkey, code };
-    hub.db.put_backup(&device.device_id, locator.as_ref().map(|l| &l[..]), &body, &auth, now_ms()).await?.done()?;
+    let locator = locator.as_ref().map(|l| &l[..]);
+    match first {
+        true => hub.db.put_first_backup(&device.device_id, locator, body, &auth, now_ms()).await?.done()?,
+        false => hub.db.put_backup(&device.device_id, locator, body, &auth, now_ms()).await?.done()?,
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

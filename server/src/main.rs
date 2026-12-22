@@ -1164,22 +1164,21 @@ async fn main() {
             }
         });
     }
-    if let Err(error) = hub.note_apps() {
-        eprintln!("oy: noting the apps in the mesh: {error}");
-    }
-    // This node's number (inbox ids), confirmed as this member's before it serves: another member's already, it gives
-    // no id at all (78: for good). Tried for two minutes while the mesh has no leader, then a failure systemd starts
-    // again: a hub never serves on a number the mesh has not confirmed.
+    // Its apps and its features (`node_feature`) in the mesh before it serves: started again on a release before, it would
+    // else serve while the others still count on what the later one did. Then this node's number (inbox ids), confirmed
+    // as this member's before it serves: another member's already, it gives no id at all (78: for good). Tried for two
+    // minutes while the mesh has no leader, then a failure systemd starts again: a hub never serves on a number the mesh
+    // has not confirmed.
     let claim_until = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
-        match hub.claim_number() {
+        match hub.note_apps().and_then(|()| hub.claim_number()) {
             Ok(None) => break,
             Ok(Some(refused)) => {
                 eprintln!("oy: refused: {refused}");
                 std::process::exit(78);
             }
             Err(error) if std::time::Instant::now() >= claim_until => {
-                eprintln!("oy: the node number not confirmed by the mesh in two minutes ({error}): stopping");
+                eprintln!("oy: its apps and node number not confirmed by the mesh in two minutes ({error}): stopping");
                 std::process::exit(1);
             }
             Err(_) => tokio::time::sleep(std::time::Duration::from_secs(5)).await,

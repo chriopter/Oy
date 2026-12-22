@@ -42,12 +42,15 @@ const HOUR_MS: u64 = 3600 * 1000;
 /// (spec 4.5, rolling updates). 2: its services answer a message that came in at its node first and claim it after
 /// (local first, `services::Tables::claim`), and it keeps the storage's pages (`account_storage_page`, spec 4.3).
 /// 3: it takes changes of groups past `GROUP_SIZE` (spec 3.4). Each is asked for by its own number: a new level turns
-/// off nothing the release before has too.
-pub const LEVEL: i64 = 3;
+/// off nothing the release before has too. 4: it says whether an account has a backup and stores a first one only as one
+/// (`HEADER_BACKUP`, spec 2.4).
+pub const LEVEL: i64 = 4;
 /// Local first and the storage's pages.
 pub const LEVEL_PAGES: i64 = 2;
 /// Groups past `GROUP_SIZE`.
 const LEVEL_LARGER_GROUPS: i64 = 3;
+/// First backups (`put_first_backup`).
+const LEVEL_FIRST_BACKUPS: i64 = 4;
 /// A standalone hub's own row of `node_dormant` (its node and member).
 const STANDALONE: &str = "standalone";
 /// A device's fetch noted again from this node at most this often while the mesh has not taken the last one yet.
@@ -202,6 +205,8 @@ pub enum Conflict {
     UsernameTaken,
     /// Another user's backup has this locator, or a user this id.
     LocatorTaken,
+    /// The account has a backup under another recovery key, or a vault (`put_first_backup`): nothing written.
+    BackupThere,
     /// The device was replaced, or its account removed.
     DeviceGone,
     /// A hub that adds devices: the account has 16 already (`409 device_limit`); one goes only by the owner's choice.
@@ -2641,6 +2646,48 @@ impl Db {
         })
     }
 
+    /// `put_backup` where the account has none and no vault; never a change to a row that is there. One under the same
+    /// recovery key is this write sent again, its answer lost: done, and left as it is (a passkey may have come to it).
+    /// Checked in the write itself, in a mesh at its leader, so of two devices' first backups one is stored and the
+    /// other refused.
+    pub async fn put_first_backup(
+        &self,
+        device: &DeviceId,
+        locator: Option<&[u8]>,
+        record: &[u8],
+        auth: &BackupAuth,
+        now: u64,
+    ) -> rusqlite::Result<Write<()>> {
+        const STORE: &str =
+            "INSERT OR IGNORE INTO account_backup SELECT user_id,?2,?3,?4,?5,?6 FROM account_device d WHERE id=?1
+            AND NOT EXISTS(SELECT 1 FROM account WHERE id=?2)
+            AND NOT EXISTS(SELECT 1 FROM account_backup WHERE locator=?2 OR user_id=d.user_id)
+            AND NOT EXISTS(SELECT 1 FROM account_vault v WHERE v.user_id=d.user_id)";
+        const THERE: &str = "SELECT 1 FROM account_backup b JOIN account_device d ON d.user_id=b.user_id
+            WHERE d.id=?1 AND b.locator=?2 AND NOT EXISTS(SELECT 1 FROM account_vault v WHERE v.user_id=d.user_id)";
+        let answer = |stored: bool, there: bool| match stored || there {
+            true => Write::Done(()),
+            false => Write::Refused(Conflict::BackupThere),
+        };
+        if let Some(m) = &self.murm {
+            let batch = vec![
+                statement("SELECT id FROM account_device WHERE id=?", params![device])?,
+                statement(STORE, params![device, locator, record, now, auth.passkey, auth.code])?,
+                statement(THERE, params![device, locator])?,
+            ];
+            let r = m.batch(batch).await?;
+            return Ok(match r[0].rows.is_empty() {
+                true => Write::Refused(Conflict::DeviceGone),
+                false => answer(r[1].changes > 0, !r[2].rows.is_empty()),
+            });
+        }
+        self.as_device(device, |tx, _| {
+            let stored =
+                tx.prepare_cached(STORE)?.execute(params![device, locator, record, now, auth.passkey, auth.code])?;
+            Ok(answer(stored > 0, tx.prepare_cached(THERE)?.exists(params![device, locator])?))
+        })
+    }
+
     /// A backup record by its user id or, where no user has that id, by its locator.
     pub fn backup(&self, id: &[u8]) -> rusqlite::Result<Option<(Vec<u8>, BackupAuth)>> {
         let key = |value: Option<Vec<u8>>| value.and_then(|v| v.try_into().ok());
@@ -2653,6 +2700,11 @@ impl Db {
             [id],
             |row| Ok((row.get(0)?, BackupAuth { passkey: key(row.get(1)?), code: key(row.get(2)?) })),
         )
+    }
+
+    /// Whether the account has a backup, for its own devices (`HEADER_BACKUP`).
+    pub fn has_backup(&self, user: &UserId) -> rusqlite::Result<bool> {
+        self.conn().prepare_cached("SELECT 1 FROM account_backup WHERE user_id = ?1")?.exists([user])
     }
 
     /// The app of the account whose backup `backup` finds by `id`.
@@ -3581,6 +3633,13 @@ impl Db {
     /// message that came in here first and claim it after (`LEVEL`, spec 4.5 "local first"). A node started
     /// again on a release before writes 1 over it at its start.
     pub fn note_features(&self) -> rusqlite::Result<()> {
+        // YO_TEST_NOTE_FAILS=1 (tests only, never on a hub): the first try fails, as without a leader for a moment.
+        static FAILED: std::sync::Once = std::sync::Once::new();
+        let mut fails = false;
+        FAILED.call_once(|| fails = std::env::var("YO_TEST_NOTE_FAILS").is_ok_and(|v| v == "1"));
+        if fails {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let now = crate::now_ms();
         // YO_TEST_OLD_DORMANT=1 (tests only, never on a hub): as a node of a release before dormant devices.
         let dormant = !std::env::var("YO_TEST_OLD_DORMANT").is_ok_and(|v| v == "1");
@@ -3749,6 +3808,12 @@ impl Db {
     pub fn larger_groups_on(&self) -> rusqlite::Result<bool> {
         let conn = self.conn();
         self.all_at_level(&conn, LEVEL_LARGER_GROUPS)
+    }
+
+    /// Whether every member stores a first backup only as one (`put_first_backup`).
+    pub fn first_backups_on(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        self.all_at_level(&conn, LEVEL_FIRST_BACKUPS)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).
@@ -5354,6 +5419,38 @@ mod tests {
         // No name at all: the same user, without one.
         db.conn().execute("DELETE FROM account_name WHERE user_id = ?1", [leo]).unwrap();
         assert!(matches!(register(&db, b"LEON", 1, 5, 0), Write::Done((user, None, _)) if user == leo));
+    }
+
+    #[test]
+    fn a_first_backup_replaces_no_other() {
+        let db = Db::open(":memory:").unwrap();
+        let ana = user(register(&db, b"ANA", 1, 1, 0));
+        user(register(&db, b"BEN", 2, 2, 0));
+        let auth = BackupAuth::default();
+        let first = |device: &[u8; 16], locator: &[u8; 16], record: &[u8]| {
+            db.put_first_backup(device, Some(locator), record, &auth, 0).wait().unwrap()
+        };
+        let there = |w: Write<()>| matches!(w, Write::Refused(Conflict::BackupThere));
+        assert!(!db.has_backup(&ana).unwrap());
+        assert!(matches!(first(&[1; 16], &[9; 16], b"one"), Write::Done(())));
+        assert!(db.has_backup(&ana).unwrap());
+        // A passkey added under the same key, then the first write sent again (its answer was lost): done, and the row as
+        // it was, its passkey too.
+        let passkey = BackupAuth { passkey: Some([5; 32]), code: Some([6; 32]) };
+        db.put_backup(&[1; 16], Some(&[9; 16]), b"with a passkey", &passkey, 0).wait().unwrap();
+        assert!(matches!(first(&[1; 16], &[9; 16], b"one"), Write::Done(())));
+        let kept = || db.backup(&[9; 16]).unwrap().map(|(record, auth)| (record, auth.passkey));
+        assert_eq!(kept(), Some((b"with a passkey".to_vec(), Some([5; 32]))));
+        // Another key: refused, the one before still opens.
+        assert!(there(first(&[1; 16], &[8; 16], b"two")));
+        assert_eq!(kept(), Some((b"with a passkey".to_vec(), Some([5; 32]))));
+        // One without a locator is another one too.
+        db.put_backup(&[1; 16], None, b"three", &auth, 0).wait().unwrap();
+        assert!(there(first(&[1; 16], &[8; 16], b"four")));
+        // Another account's locator, and a device that is gone.
+        db.put_backup(&[1; 16], Some(&[9; 16]), b"five", &auth, 0).wait().unwrap();
+        assert!(there(first(&[2; 16], &[9; 16], b"six")));
+        assert!(matches!(first(&[7; 16], &[7; 16], b"seven"), Write::Refused(Conflict::DeviceGone)));
     }
 
     #[test]

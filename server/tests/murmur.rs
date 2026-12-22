@@ -294,7 +294,8 @@ impl MurmCluster {
 
     /// `spawn` with more environment variables.
     async fn spawn_with(&self, i: usize, launch: Launch, env: &[(&str, &str)]) -> (Child, String) {
-        let bin = env!("CARGO_BIN_EXE_oy");
+        // YO_TEST_BIN: another release's `oy` for this node.
+        let bin = env.iter().find(|(name, _)| *name == "YO_TEST_BIN").map_or(env!("CARGO_BIN_EXE_oy"), |(_, bin)| *bin);
         let (root, keys) = (&self.root, self.root.join("keys"));
         let config_dir = root.join(format!("config-{i}"));
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3954,6 +3955,146 @@ async fn storage_pages_wait_until_every_node_keeps_them() {
     cluster.restart_with(2, &[]).await;
     wait_until_async(Duration::from_secs(30), async || put(page(1, b"three")).await == 200).await;
     assert_eq!(get().await, (200, vec![(2, b"three".to_vec())]), "the page of before, then replaced at its version");
+}
+
+/// A backup record under recovery key `key`, as an app makes one.
+fn backup_of(key: u8) -> Vec<u8> {
+    oyip::encode(&api::Backup {
+        version: api::BACKUP_VERSION,
+        by_passkey: vec![].into(),
+        by_code: vec![key; 60].into(),
+        sealed: vec![key; 100].into(),
+        locator: vec![key; 16].into(),
+        auth_passkey: vec![].into(),
+        auth_code: public(&KeyPair::generate(&mut rand::rng())).to_vec().into(),
+    })
+}
+
+/// What a device's own list says of its account's backup (`Yo-Backup`).
+async fn said(phone: &Phone, url: &str) -> (u16, Option<String>) {
+    let answer = phone.signed(url, reqwest::Method::GET, api::DEVICES, vec![]).await;
+    let said = answer.headers().get(api::HEADER_BACKUP).map(|v| v.to_str().unwrap().to_owned());
+    (answer.status().as_u16(), said)
+}
+
+async fn put_first(phone: &Phone, url: &str, body: Vec<u8>) -> u16 {
+    phone.signed(url, reqwest::Method::POST, api::BACKUP, body).await.status().as_u16()
+}
+
+/// A node started again on a release before, whose first word to the mesh fails, does not serve before it is said: no
+/// node counts on what it no longer does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_serves_only_once_the_mesh_has_its_features() {
+    let mut cluster = MurmCluster::start(true).await;
+    cluster.three_voters().await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "goesback", [92; 16], 1).await;
+    wait_until_async(Duration::from_secs(30), async || {
+        said(&phone, &cluster.urls[2]).await == (200, Some("0".to_owned()))
+    })
+    .await;
+    cluster.kill(2);
+    cluster.restart_with(2, &[("YO_TEST_OLD_SERVICES", "1"), ("YO_TEST_NOTE_FAILS", "1")]).await;
+    for url in &cluster.urls {
+        wait_until_async(Duration::from_secs(10), async || said(&phone, url).await == (200, None)).await;
+    }
+}
+
+/// A node rolled back to the release before (`OY_OLD_BIN`, its `oy`) between the question and the save: it refuses the
+/// first backup (`405`), also inside OHTTP, and what another device saved meanwhile stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OY_OLD_BIN, the release before"]
+async fn a_node_of_the_release_before_refuses_a_first_backup() {
+    let old = std::env::var("OY_OLD_BIN").expect("OY_OLD_BIN");
+    let mut cluster = MurmCluster::start(true).await;
+    cluster.three_voters().await;
+    let (phones, _) = devices_of_one_account(&cluster, "rolled", &[0, 1]).await;
+    wait_until_async(Duration::from_secs(30), async || {
+        said(&phones[0], &cluster.urls[2]).await == (200, Some("0".to_owned()))
+    })
+    .await;
+    assert_eq!(put_first(&phones[1], &cluster.urls[1], backup_of(2)).await, 204);
+    cluster.kill(2);
+    cluster.restart_with(2, &[("YO_TEST_BIN", &old)]).await;
+    assert_eq!(put_first(&phones[0], &cluster.urls[2], backup_of(1)).await, 405);
+    let there = |key: u8| -> i64 {
+        let sql = "SELECT count(*) FROM account_backup WHERE locator = ?1";
+        cluster.db(0, "app").query_row(sql, [vec![key; 16]], |r| r.get(0)).unwrap()
+    };
+    assert_eq!((there(1), there(2)), (0, 1), "the other device's key stays");
+    for url in &cluster.urls {
+        wait_until_async(Duration::from_secs(10), async || said(&phones[0], url).await == (200, None)).await;
+    }
+}
+
+/// Whether an account has a backup (`Yo-Backup`, spec 2.4), told to its own devices only once every node stores a first
+/// one only as one; and of two devices' first backups, sent at once to two nodes, one is stored and the other refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_backup_replaces_none_on_any_node_and_waits_for_a_rolling_update() {
+    let mut cluster = MurmCluster::start(true).await;
+    cluster.three_voters().await;
+    let (phones, _) = devices_of_one_account(&cluster, "firsts", &[0, 1]).await;
+    let none = || (200, Some("0".to_owned()));
+    wait_until_async(Duration::from_secs(30), async || said(&phones[0], &cluster.urls[0]).await == none()).await;
+    // hub-2 as a node of a release before: no node says anything, so no app counts on the condition.
+    cluster.kill(2);
+    cluster.restart_with(2, &[("YO_TEST_OLD_SERVICES", "1")]).await;
+    for url in &cluster.urls {
+        wait_until_async(Duration::from_secs(30), async || said(&phones[0], url).await == (200, None)).await;
+    }
+    cluster.kill(2);
+    cluster.restart_with(2, &[]).await;
+    for url in &cluster.urls {
+        wait_until_async(Duration::from_secs(30), async || said(&phones[0], url).await == none()).await;
+    }
+    // Both were told "none", and both save, each at its own node.
+    let (one, two) = (backup_of(1), backup_of(2));
+    let (a, b) = tokio::join!(
+        put_first(&phones[0], &cluster.urls[0], one.clone()),
+        put_first(&phones[1], &cluster.urls[1], two.clone())
+    );
+    assert!((a, b) == (204, 409) || (a, b) == (409, 204), "{a} {b}");
+    // The one stored, sent again (its answer lost), is taken; the other's still is not, at any node.
+    let ((winner, kept), (loser, refused)) =
+        if a == 204 { ((&phones[0], &one), (&phones[1], &two)) } else { ((&phones[1], &two), (&phones[0], &one)) };
+    for url in &cluster.urls {
+        assert_eq!(put_first(winner, url, kept.clone()).await, 204);
+        assert_eq!(put_first(loser, url, refused.clone()).await, 409);
+        assert_eq!(said(loser, url).await, (200, Some("1".to_owned())));
+    }
+    // A passkey added under the same key while the first write is under way again: done, and the passkey stays.
+    let locator = vec![if a == 204 { 1 } else { 2 }; 16];
+    let mut with_passkey: api::Backup = oyip::decode(kept).unwrap();
+    with_passkey.by_passkey = vec![7; 60].into();
+    with_passkey.auth_passkey = public(&KeyPair::generate(&mut rand::rng())).to_vec().into();
+    let with_passkey = oyip::encode(&with_passkey);
+    let put = winner.signed(&cluster.urls[0], reqwest::Method::PUT, api::BACKUP, with_passkey.clone()).await;
+    assert_eq!(put.status().as_u16(), 204);
+    assert_eq!(put_first(winner, &cluster.urls[1], kept.clone()).await, 204);
+    let record = |i: usize| -> Vec<u8> {
+        let sql = "SELECT record FROM account_backup WHERE locator = ?1";
+        cluster.db(i, "app").query_row(sql, [&locator], |r| r.get(0)).unwrap()
+    };
+    wait_for("the passkey's record at every node", Duration::from_secs(10), || {
+        (0..3).all(|i| record(i) == with_passkey)
+    })
+    .await;
+    // A node cut off while another account's backup is made: back, and asked at once, it never says "none".
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "behind", [91; 16], 1).await;
+    wait_until_async(Duration::from_secs(30), async || said(&phone, &cluster.urls[2]).await == none()).await;
+    let behind = (0..3).find(|&i| cluster.status(i)["role"] == "follower").unwrap();
+    let other = (0..3).find(|&i| i != behind).unwrap();
+    cluster.signal(behind, "-STOP");
+    let saved = put_first(&phone, &cluster.urls[other], backup_of(3)).await;
+    cluster.signal(behind, "-CONT");
+    assert_eq!(saved, 204);
+    let answer = said(&phone, &cluster.urls[behind]).await;
+    assert!(answer.1 != Some("0".to_owned()), "{answer:?}");
+    // Alone it can know nothing: no answer, which is no "none" either.
+    for i in (0..3).filter(|&i| i != behind) {
+        cluster.kill(i);
+    }
+    let answer = said(&phone, &cluster.urls[behind]).await;
+    assert!(answer.0 == 503 && answer.1.is_none(), "{answer:?}");
 }
 
 async fn wait_until_async(timeout: Duration, mut pred: impl AsyncFnMut() -> bool) {

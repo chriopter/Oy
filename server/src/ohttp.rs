@@ -851,6 +851,63 @@ mod tests {
         assert!(ohttp_at().is_some(), "inside: recorded at once, though seen just now");
     }
 
+    /// The device list tells an account's own device whether a backup is there (`HEADER_BACKUP`), also inside OHTTP.
+    #[tokio::test]
+    async fn the_device_list_says_whether_the_account_has_a_backup() {
+        let hub = hub(Config::for_tests());
+        let pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+        let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
+        for (id, name) in [(1, "ANN"), (2, "BEN")] {
+            let device = crate::db::NewDevice {
+                device_id: [id; 16],
+                device_key: [id; 32],
+                auth_key: pair.public_key.public_key_bytes().try_into().unwrap(),
+                registration_id: 1,
+                push_platform: 0,
+                push_token: Vec::new(),
+                app: None,
+                version: None,
+            };
+            hub.db
+                .register("yo", name.as_bytes(), name, &[id; 16], &[id; 32], &device, &prekeys, 10, None, 0)
+                .wait()
+                .unwrap();
+        }
+        let said = async || {
+            let time = crate::now_ms();
+            let message = oyip::net::request::to_be_signed("GET", api::DEVICES, time, b"");
+            let signature = pair.private_key.calculate_signature(&message, &mut rand::rng()).unwrap();
+            let (device, time) = (oyip::b64(&[1; 16]), time.to_string());
+            let signature = oyip::b64(&signature);
+            let headers = [
+                (oyip::net::request::HEADER_DEVICE, device.as_str()),
+                (oyip::net::request::HEADER_TIME, time.as_str()),
+                (oyip::net::request::HEADER_SIGNATURE, signature.as_str()),
+            ];
+            let (wrapped, opener) = wrap("GET", api::DEVICES, &headers, std::time::SystemTime::now());
+            let answer = post(&hub, wrapped, [192, 0, 2, 1]).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            let plain = opener.decapsulate(&to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+            let message = bhttp::Message::read_bhttp(&mut Cursor::new(&plain[..])).unwrap();
+            let value = message.header().get(api::HEADER_BACKUP.to_ascii_lowercase().as_bytes()).unwrap();
+            String::from_utf8(value.to_vec()).unwrap()
+        };
+        let auth = crate::db::BackupAuth::default();
+        assert_eq!(said().await, "0");
+        hub.db.put_backup(&[2; 16], None, b"ben", &auth, 0).wait().unwrap();
+        assert_eq!(said().await, "0", "another account's");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        hub.db.put_backup(&[1; 16], None, b"ann", &auth, 0).wait().unwrap();
+        assert_eq!(said().await, "1");
+        // Nobody else learns it: without a signature there is no answer to read it from.
+        let (wrapped, opener) = wrap("GET", api::DEVICES, &[], std::time::SystemTime::now());
+        let answer = post(&hub, wrapped, [192, 0, 2, 1]).await;
+        let plain = opener.decapsulate(&to_bytes(answer.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let message = bhttp::Message::read_bhttp(&mut Cursor::new(&plain[..])).unwrap();
+        assert_eq!(message.control().status().unwrap().code(), 401);
+        assert!(message.header().get(b"yo-backup").is_none());
+    }
+
     #[tokio::test]
     async fn replays_old_dates_and_routes_not_served_inside_are_refused_inside() {
         let hub = hub(Config::for_tests());
