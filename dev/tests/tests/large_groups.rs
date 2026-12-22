@@ -2,6 +2,7 @@
 //! two devices each, renamed, left; one more refused by the phone; and beside it a client that knows 20 only.
 
 use oy_client::demo::Demo;
+use oy_client::vault::{Migrated, VaultScope};
 use oy_client::{Error, Event, Push, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
@@ -21,6 +22,8 @@ fn hub(size: usize) -> (String, Vec<u8>) {
             let mut demo = AppConfig::for_tests("demo");
             demo.group_size = size;
             demo.add_devices = true;
+            demo.vault = true;
+            demo.vault_enforce = true;
             let zk = demo.zk_params.clone();
             let config = Config { apps: vec![demo], ..Config::for_tests() };
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
@@ -56,8 +59,36 @@ fn http(url: &str) -> Arc<Http> {
     Arc::new(Http(url.to_owned(), client))
 }
 
-fn client(url: &str, zk: &[u8], name: &str, account: Option<[u8; 32]>) -> Client {
-    client_on(line(url), zk, name, account)
+fn client(url: &str, zk: &[u8], name: &str) -> Client {
+    client_on(line(url), zk, name)
+}
+
+/// The account's next device, let in by `first`.
+fn second(url: &str, zk: &[u8], name: &str, first: &mut Client) -> Client {
+    second_on(line(url), zk, name, first)
+}
+
+fn second_on(line: Arc<dyn Transport>, zk: &[u8], name: &str, first: &mut Client) -> Client {
+    let (secret, admit) = (first.account_secret(), first.admit_device().unwrap());
+    let store = Arc::new(oy_client::Memory::<Demo>::default());
+    let added = Client::register_admitted(line, store, [8; 32], name, secret, admit, None, Push::none(), scope());
+    let mut added = ready(added.unwrap(), zk);
+    added.set_vault_enforced(true).unwrap();
+    first.vault_sync().unwrap();
+    added.vault_sync().unwrap();
+    assert!(added.has_vault());
+    added
+}
+
+fn scope() -> VaultScope {
+    VaultScope::new("test.example", "demo").unwrap()
+}
+
+/// What an app sets at each start.
+fn ready(mut client: Client, zk: &[u8]) -> Client {
+    client.set_zk_params(zk).unwrap();
+    client.set_vault_scope(scope());
+    client
 }
 
 fn line(url: &str) -> Arc<dyn Transport> {
@@ -84,9 +115,11 @@ fn answer(instead: &Instead, prefix: &'static str, status: u16, body: &'static s
     }));
 }
 
-fn client_on(line: Arc<dyn Transport>, zk: &[u8], name: &str, account: Option<[u8; 32]>) -> Client {
-    let mut client = Client::register_username(line, name, account, None, Push::none()).unwrap();
-    client.set_zk_params(zk).unwrap();
+/// An account with a vault (spec 2.6), as every live one: its devices are those its signed roster lists.
+fn client_on(line: Arc<dyn Transport>, zk: &[u8], name: &str) -> Client {
+    let mut client = ready(Client::register_username(line, name, None, None, Push::none()).unwrap(), zk);
+    assert!(matches!(client.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    client.set_vault_enforced(true).unwrap();
     client
 }
 
@@ -134,11 +167,10 @@ fn a_group_at_the_limit_works_for_everyone_with_two_devices_each() {
     let (url, zk) = hub(MAX_GROUP);
     // One more than fits; each account's first device, then the second ones of those in the group.
     let mut names: Vec<String> = (0..=MAX_GROUP).map(|i| format!("LIMITTEST{i:03}")).collect();
-    let mut devices = each(&mut names, |_, name| client(&url, &zk, name, None));
-    let mut accounts: Vec<(String, [u8; 32])> =
-        names[..MAX_GROUP].iter().zip(&devices).map(|(n, c)| (n.clone(), c.account_secret())).collect();
+    let mut devices = each(&mut names, |_, name| client(&url, &zk, name));
     let extra = devices.pop().unwrap();
-    devices.extend(each(&mut accounts, |_, (name, secret)| client(&url, &zk, name, Some(*secret))));
+    let seconds = each(&mut devices, |i, first| second(&url, &zk, &names[i], first));
+    devices.extend(seconds);
     let ids: Vec<String> = devices[..MAX_GROUP].iter().map(|c| c.user_id().to_owned()).collect();
     let one_more = [extra.user_id().to_owned()];
 
@@ -211,8 +243,8 @@ fn a_burst_to_changed_groups_loses_nothing() {
     const EACH: usize = 45;
     let (url, zk) = hub(MAX_GROUP);
     let instead = Instead::default();
-    let mut from = client(&url, &zk, "BURSTFROM", None);
-    let mut to = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, "BURSTTO", None);
+    let mut from = client(&url, &zk, "BURSTFROM");
+    let mut to = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, "BURSTTO");
     let member = [to.user_id().to_owned()];
     let groups = ["FIRST", "SECOND"].map(|name| from.create_group(name, &member).unwrap().0);
     to.sync(0).unwrap();
@@ -253,8 +285,7 @@ fn a_burst_to_changed_groups_loses_nothing() {
             assert_eq!(to.deferred(), 0, "{status}: the hub keeps them");
             *instead.lock().unwrap() = None;
             if status == 410 {
-                to = Client::restore(line(&url), &to.saved()).unwrap();
-                to.set_zk_params(&zk).unwrap();
+                to = ready(Client::restore(line(&url), &to.saved()).unwrap(), &zk);
             }
         }
         for _ in 0..3 {
@@ -274,9 +305,9 @@ fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
     let (url, zk) = hub(GROUP_SIZE);
     let instead = Instead::default();
     let line_to = || Arc::new(Answering(line(&url), instead.clone()));
-    let mut ann = client(&url, &zk, "ENDORSEANN", None);
-    let mut ben = client_on(line_to(), &zk, "ENDORSEBEN", None);
-    let mut cleo = client(&url, &zk, "ENDORSECLEO", None);
+    let mut ann = client(&url, &zk, "ENDORSEANN");
+    let mut ben = client_on(line_to(), &zk, "ENDORSEBEN");
+    let mut cleo = client(&url, &zk, "ENDORSECLEO");
     let cleo_id = cleo.user_id().to_owned();
     let id = ann.create_group("ENDORSED", &[ben.user_id().to_owned(), cleo_id.clone()]).unwrap().0;
     for c in [&mut cleo, &mut ben] {
@@ -311,9 +342,7 @@ fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
         if !fresh {
             saved.state.groups.get_mut(&id).unwrap().endorsed_until = 0;
         }
-        let mut ben = Client::restore(line_to(), &saved).unwrap();
-        ben.set_zk_params(&zk).unwrap();
-        ben
+        ready(Client::restore(line_to(), &saved).unwrap(), &zk)
     };
     let mut ben = without_key(&ben, false);
     let dropped = ben.dropped();
@@ -336,6 +365,7 @@ fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
     );
     // The app ends: the group's params come only after the first delivery could go.
     let mut ben = Client::restore(line_to(), &ben.saved()).unwrap();
+    ben.set_vault_scope(scope());
     let _ = ben.sync(0);
     ben.set_zk_params(&zk).unwrap();
     let _ = ben.sync(0);
@@ -393,9 +423,9 @@ impl Fellows {
         let (url, zk) = hub(GROUP_SIZE);
         let instead = Instead::default();
         let line_to: Arc<dyn Transport> = Arc::new(Answering(line(&url), instead.clone()));
-        let mut ann = client(&url, &zk, &format!("{name}ANN"), None);
-        let mut cleo = client(&url, &zk, &format!("{name}CLEO"), None);
-        let ben = client_on(line_to.clone(), &zk, &format!("{name}BEN"), None);
+        let mut ann = client(&url, &zk, &format!("{name}ANN"));
+        let mut cleo = client(&url, &zk, &format!("{name}CLEO"));
+        let ben = client_on(line_to.clone(), &zk, &format!("{name}BEN"));
         let id = ann.create_group("FELLOWS", &[cleo.user_id().to_owned()]).unwrap().0;
         cleo.sync(0).unwrap();
         cleo.accept_group(&id).unwrap();
@@ -479,8 +509,7 @@ fn an_endorsement_refused_after_a_key_is_fetched_anew() {
     let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&cleo).unwrap());
     contact.profile_key = Some([9; 32]);
     saved.state.contacts.insert(cleo, contact);
-    f.ben = Client::restore(f.line.clone(), &saved).unwrap();
-    f.ben.set_zk_params(&f.zk).unwrap();
+    f.ben = ready(Client::restore(f.line.clone(), &saved).unwrap(), &f.zk);
     let dropped = f.ben.dropped();
     f.refuse_endorsed(1);
     f.ben.send_group(&f.id, Demo::Text("one".into())).unwrap();
@@ -506,14 +535,108 @@ fn a_groups_change_waits_for_endorsements_too() {
     assert_eq!(f.cleo.groups()[0].name, "NAMED");
 }
 
+/// A device of the account that knows neither of two that came meanwhile: what the one gone since sent is read first,
+/// then what the new one did. That one's is shown, also when the hub cannot say at first whether it is the account's.
+#[test]
+fn a_new_siblings_yo_after_a_removed_ones_is_shown() {
+    for vault_later in [false, true] {
+        let (url, zk) = hub(GROUP_SIZE);
+        let name = "SIBLINGS";
+        let instead = Instead::default();
+        let friend = client(&url, &zk, "SIBLINGSFRIEND").user_id().to_owned();
+        let mut first = client(&url, &zk, name);
+        first.send(&friend, Demo::Text("known".into())).unwrap();
+        let mut other = second_on(Arc::new(Answering(line(&url), instead.clone())), &zk, name, &mut first);
+        for _ in 0..2 {
+            first.sync(0).unwrap();
+            other.sync(0).unwrap();
+            other.after_sync().unwrap();
+        }
+        other.send(&friend, Demo::Text("known here too".into())).unwrap();
+        let mut gone = second(&url, &zk, name, &mut first);
+        gone.send(&friend, Demo::Text("gone".into())).unwrap();
+        first.remove_device(gone.device_number()).unwrap();
+        let mut new = second(&url, &zk, name, &mut first);
+        new.send(&friend, Demo::Text("new".into())).unwrap();
+        if vault_later {
+            answer(&instead, "/v1/vault", 503, "");
+        }
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            for event in other.sync(0).unwrap_or_default() {
+                if let Event::Sent { content: Demo::Text(text), .. } = event {
+                    got.push(text);
+                }
+            }
+            other.acknowledge_only(|_| true);
+            *instead.lock().unwrap() = None;
+            other.reset_recovery_limits_for_tests();
+        }
+        assert!(got.contains(&"new".to_owned()), "vault later {vault_later}: {got:?} {:?}", other.drop_reasons());
+    }
+}
+
+/// The hold full, one of the groups in it not to be had now: the others' Yos show and their room is used again, for
+/// as many groups as come.
+#[test]
+fn a_group_not_to_be_had_does_not_keep_the_others_from_room() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let instead = Instead::default();
+    let mut from = client(&url, &zk, "ROOMSFROM");
+    let mut to = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, "ROOMSTO");
+    let member = [to.user_id().to_owned()];
+    let groups = ["A", "B", "C"].map(|name| from.create_group(name, &member).unwrap().0);
+    to.sync(0).unwrap();
+    for id in &groups {
+        to.accept_group(id).unwrap();
+    }
+    from.sync(0).unwrap();
+    to.sync(0).unwrap();
+    // The path of the first, by asking for it alone.
+    let path = Arc::new(Mutex::new(String::new()));
+    let kept = path.clone();
+    from.rename_group(&groups[0], "CHANGED").unwrap();
+    *instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        if path.starts_with("/v1/groups/") {
+            *kept.lock().unwrap() = path.to_owned();
+        }
+        None
+    }));
+    to.sync(0).unwrap();
+    let path = path.lock().unwrap().clone();
+    assert!(!path.is_empty());
+    for (id, many) in groups.iter().zip([32, 32, 34]) {
+        from.rename_group(id, "MANY").unwrap();
+        for i in 0..many {
+            from.send_group(id, Demo::Text(format!("{i}"))).unwrap();
+        }
+    }
+    *instead.lock().unwrap() =
+        Some(Box::new(move |asked, _| (asked == path).then(|| Response { status: 503, body: Vec::new() })));
+    let shown = to.sync(0).unwrap_or_default().into_iter().filter(|e| matches!(e, Event::GroupMessage { .. })).count();
+    assert_eq!(shown, 32 + 34, "{:?}", to.drop_reasons());
+}
+
 /// The hold full, and the next Yo comes from a device of a member added since: it is read a second time once there is
 /// room, and not taken for a replaced device's.
 #[test]
 fn a_new_devices_yo_with_no_room_is_not_lost() {
+    new_device_with_no_room(false);
+}
+
+/// So also with the groups not to be had at first: the Yo stays at the hub, and read again it does not make this device
+/// ask for its sender's devices again (once a minute; the receipts due look the new device up themselves, later).
+#[test]
+fn a_new_devices_yo_with_no_room_for_long_asks_once() {
+    new_device_with_no_room(true);
+}
+
+fn new_device_with_no_room(for_long: bool) {
     const HELD: usize = 64;
     let (url, zk) = hub(GROUP_SIZE);
-    let mut from = client(&url, &zk, "ROOMFROM", None);
-    let mut to = client(&url, &zk, "ROOMTO", None);
+    let mut from = client(&url, &zk, "ROOMFROM");
+    let instead = Instead::default();
+    let mut to = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, "ROOMTO");
     let id = from.create_group("ROOM", &[to.user_id().to_owned()]).unwrap().0;
     to.sync(0).unwrap();
     to.accept_group(&id).unwrap();
@@ -526,12 +649,30 @@ fn a_new_devices_yo_with_no_room_is_not_lost() {
     }
     from.after_sync().unwrap();
     from.maintenance().unwrap();
-    let mut added = client(&url, &zk, "ROOMFROM", Some(from.account_secret()));
+    let mut added = second(&url, &zk, "ROOMFROM", &mut from);
     added.sync(0).unwrap();
     added.after_sync().unwrap();
     for text in ["new 1", "new 2"] {
         added.send_group(&id, Demo::Text(text.into())).unwrap();
         sent.push(text.into());
+    }
+    if for_long {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        *instead.lock().unwrap() = Some(Box::new(move |path, _| {
+            count.fetch_add((path == oyip::net::api::LOOKUP) as usize, Ordering::Relaxed);
+            path.starts_with("/v1/groups/").then(|| Response { status: 503, body: Vec::new() })
+        }));
+        for _ in 0..2 {
+            _ = to.sync(0);
+            assert_eq!(asked.load(Ordering::Relaxed), 1, "its devices, once");
+        }
+        for _ in 0..3 {
+            _ = to.sync(0);
+        }
+        *instead.lock().unwrap() = None;
+        let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        to.set_clock(Arc::new(move || wall() + 61_000));
     }
     let mut got = Vec::new();
     for _ in 0..4 {
@@ -579,9 +720,9 @@ fn a_group_yo_past_the_address_limit_goes_once_after_it() {
     let limited = Arc::new(TooMany(http(&url), full.clone(), refused.clone()));
     let pq = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
     let ohttp = Arc::new(oy_client::ohttp::Ohttp::new(limited.clone(), limited, vec![pq]));
-    let mut from = client_on(ohttp, &zk, "WIFIFROM", None);
+    let mut from = client_on(ohttp, &zk, "WIFIFROM");
     let mut names: Vec<String> = (0..6).map(|i| format!("WIFIMEMBER{i}")).collect();
-    let mut others = each(&mut names, |_, name| client(&url, &zk, name, None));
+    let mut others = each(&mut names, |_, name| client(&url, &zk, name));
     let ids: Vec<String> = others.iter().map(|c| c.user_id().to_owned()).collect();
     // Made by another, so nobody in it was written to from here.
     let mut members = ids[1..].to_vec();
@@ -644,9 +785,9 @@ fn a_first_yo_past_the_address_limit_is_kept_over_a_restart() {
         let pq = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
         Arc::new(oy_client::ohttp::Ohttp::new(limited.clone(), limited, vec![pq]))
     };
-    let mut from = client_on(line(), &zk, "FIRSTFROM", None);
+    let mut from = client_on(line(), &zk, "FIRSTFROM");
     let mut others: Vec<Client> =
-        ["FIRSTKEPT", "FIRSTBLOCKED", "FIRSTREMOVED"].map(|name| client(&url, &zk, name, None)).into();
+        ["FIRSTKEPT", "FIRSTBLOCKED", "FIRSTREMOVED"].map(|name| client(&url, &zk, name)).into();
     let ids: Vec<String> = others.iter().map(|c| c.user_id().to_owned()).collect();
 
     full.store(true, Ordering::Relaxed);
@@ -660,13 +801,12 @@ fn a_first_yo_past_the_address_limit_is_kept_over_a_restart() {
     // The app ends and starts twice, once with the limit still on.
     let mut saved = from.saved();
     drop(from);
-    let mut from = Client::restore(line(), &saved).unwrap();
+    let mut from = ready(Client::restore(line(), &saved).unwrap(), &zk);
     assert!(matches!(from.sync(0), Err(Error::Limited(_))));
     saved = from.saved();
     drop(from);
     full.store(false, Ordering::Relaxed);
-    let mut from = Client::restore(line(), &saved).unwrap();
-    from.set_zk_params(&zk).unwrap();
+    let mut from = ready(Client::restore(line(), &saved).unwrap(), &zk);
     for _ in 0..3 {
         from.sync(0).unwrap();
         from.after_sync().unwrap();

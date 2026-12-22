@@ -10,10 +10,6 @@ pub(super) fn inbox_path(wait: u64) -> String {
     }
 }
 
-/// What the hub said of an account's devices (and its username), asked once an inbox answer, by account key.
-type Answered = (api::LookupResult, Option<String>);
-pub(super) type Asked = BTreeMap<Key, Answered>;
-
 impl<C: AppContent> Client<C> {
     /// Fetches and processes the inbox until it is empty. Transport failures stop it with nothing lost.
     pub(super) fn receive_all(&mut self, wait_s: u64) -> Result<()> {
@@ -122,6 +118,7 @@ impl<C: AppContent> Client<C> {
         self.guest_left |= guest && full;
         let mut done = Vec::new();
         let mut stopped = None;
+        let mut room = Ok(());
         // Parked payloads go first; after one is parked again, its sender's next ones are too, keeping their order.
         // They stay out of the state while the batch is received: each envelope's transaction copies the state.
         // A sender is parked by its account key only once one of its messages opened (or a key no contact here has,
@@ -129,7 +126,7 @@ impl<C: AppContent> Client<C> {
         // contact must never hold back the contact's own messages (spec 3.2).
         let sender_of = |opened: &[u8]| opened.get(16..).and_then(|p| decode::<Payload>(p).ok()).map(|p| p.account_key);
         let mut kept: BTreeSet<Key> = BTreeSet::new();
-        let mut refreshed = Asked::new();
+        let mut refreshed = BTreeSet::new();
         let mut parked = VecDeque::new();
         // All of them until each is tried: a save on the way has those tried too, seen before if they come again.
         self.parked = self.state.deferred.clone();
@@ -178,22 +175,21 @@ impl<C: AppContent> Client<C> {
                 done.push(item.id);
                 continue;
             }
+            // No room for one more group Yo: the groups of those held are fetched before the next envelope is read, so
+            // none is read twice. None of them to be had: not asked again for this answer of the inbox.
+            if room.is_ok() && self.hold_full() && !self.guest_late() {
+                room = self.fetch_held().or_else(|error| if self.hold_full() { Err(error) } else { Ok(()) });
+            }
             let mut verified = false;
             self.receiving = Some(item.id);
-            let mut received = self.receive(&payload, &mut refreshed, &mut verified);
-            if received.as_ref().is_err_and(Self::no_room) && !self.guest_late() {
-                // No room for one more group Yo: the groups of those held are fetched first, then it is read again. Not
-                // fetched, whatever the reason, and no room still: it stays at the hub.
-                let fetched = self.fetch_held();
-                received = self.receive(&payload, &mut refreshed, &mut verified);
-                if let (Err(_), Err(why)) = (&received, fetched) {
-                    self.receiving = None;
-                    stopped = Some(why);
-                    break;
-                }
-            }
+            let received = self.receive(&payload, &mut refreshed, &mut verified);
             self.receiving = None;
             match received {
+                // A group Yo and still no room, whatever the reason: it stays at the hub.
+                Err(error) if Self::no_room(&error) => {
+                    stopped = Some(std::mem::replace(&mut room, Ok(())).err().unwrap_or(error));
+                    break;
+                }
                 Ok(()) => {}
                 // A lookup limit for this sender: its envelopes are parked here and acknowledged, so what comes after
                 // them is read and received (no envelope holds up the inbox).
@@ -310,16 +306,21 @@ impl<C: AppContent> Client<C> {
         };
         self.take_devices(user, found.account_key, &found.devices, username)?;
         // The hub's list is not enough (spec 2.6): the account's signed roster must list the device too.
-        Ok(self.roster_vouches(user, &payload.device_key))
+        self.roster_vouches(user, &payload.device_key)
     }
 
     /// Whether `user`'s signed roster lists device `key` (`vouched`), this account's own roster fetched again first
     /// when it does not (a sibling let in since): content is never taken from a device it does not list (spec 2.6).
-    pub(super) fn roster_vouches(&mut self, user: &str, key: &Key) -> bool {
+    /// An error: not to be had now, so nothing is said of the device.
+    pub(super) fn roster_vouches(&mut self, user: &str, key: &Key) -> Result<bool> {
         if !self.vouched(user, key) && user == self.state.user_id {
-            self.vault_sync_quietly();
+            match self.follow_vault(false) {
+                Err(error) if crate::groups::not_now(&error) => return Err(error),
+                Err(error) => self.note(format!("vault: {error}")),
+                Ok(()) => {}
+            }
         }
-        self.vouched(user, key)
+        Ok(self.vouched(user, key))
     }
 
     /// Whether a payload may make this device look `user` up now: once a minute a user, within the day's limit.
@@ -415,14 +416,15 @@ impl<C: AppContent> Client<C> {
 
     /// Processes one opened envelope: the copy for this device, decrypted in the session with its sender's device.
     /// `verified`: its message opened in a session with the account it names (the sender is who it says).
-    pub(super) fn receive(&mut self, opened: &[u8], refreshed: &mut Asked, verified: &mut bool) -> Result<()> {
+    pub(super) fn receive(&mut self, opened: &[u8], refreshed: &mut BTreeSet<Key>, verified: &mut bool) -> Result<()> {
         let mut checked = None;
         let result = self.atomic(|c| c.receive_opened(opened, refreshed, &mut checked, verified));
-        // A roster asked is shared, whether or not the envelope committed: the lookup was made. Its answer with it: the
-        // devices taken in went with an envelope that did not commit, and the next one needs them.
-        refreshed.extend(checked);
-        // So did a name learned with it: asked again with the next.
-        if result.is_err() && *verified {
+        // A roster asked is shared, but only with what it told taken in: an envelope that did not commit took that back,
+        // and the sender's next ones ask again (`may_ask_roster`: once a minute, committed or not).
+        if result.is_ok() {
+            refreshed.extend(checked);
+        } else if *verified {
+            // A name learned with it went too: asked again with the next.
             self.names_asked.clear();
         }
         result
@@ -471,8 +473,8 @@ impl<C: AppContent> Client<C> {
     pub(super) fn receive_opened(
         &mut self,
         opened: &[u8],
-        refreshed: &Asked,
-        checked: &mut Option<(Key, Answered)>,
+        refreshed: &BTreeSet<Key>,
+        checked: &mut Option<Key>,
         verified: &mut bool,
     ) -> Result<()> {
         let (certified, payload) = opened.split_at_checked(16).ok_or(Error::Protocol("opened"))?;
@@ -504,33 +506,30 @@ impl<C: AppContent> Client<C> {
         let bytes = copy.message.as_slice();
         if other && copy.kind != KIND_PLAINTEXT && self.opens(&address, &payload.account_key, copy.kind, bytes)? {
             *verified = true;
-            // Every envelope in this batch arrived before the lookup: no second lookup for it, the same answer.
-            let (found, username) = match refreshed.get(&payload.account_key) {
-                Some(answered) => answered.clone(),
+            // Every envelope in this batch arrived before the lookup: no second one, what it told says for each device
+            // whether it is the account's.
+            let mut theirs = true;
+            if !refreshed.contains(&payload.account_key) {
                 // Asked at most once a minute a user: a forger claiming numbers costs a lookup a minute, no more.
-                None if !self.may_ask_roster(&user) => {
+                if !self.may_ask_roster(&user) {
                     // As under a lookup limit: this envelope and the sender's next ones are deferred.
                     self.note("a device under another's number: later".into());
                     return Err(Error::Refused(status::RATE_LIMITED));
                 }
-                None => self.lookup(&Handle::user(&user_bytes(&user)?), 0, Vec::new())?,
-            };
-            let current = found.account_key == payload.account_key
-                && found.devices.iter().any(|d| d.key == payload.device_key && d.id == payload.device_id);
-            // An answer had before is taken in again only for a device it names.
-            let first = !refreshed.contains_key(&payload.account_key);
-            if found.account_key == payload.account_key && (first || current) {
-                self.take_devices(&user, found.account_key, &found.devices, username.clone())?;
+                let (found, username) = self.lookup(&Handle::user(&user_bytes(&user)?), 0, Vec::new())?;
+                theirs = found.account_key == payload.account_key;
+                if theirs {
+                    self.take_devices(&user, found.account_key, &found.devices, username)?;
+                }
+                *checked = Some(payload.account_key);
             }
-            if first {
-                *checked = Some((payload.account_key, (found, username)));
-            }
-            if !current {
+            let from = Slot { key: payload.device_key, slot: payload.device_id };
+            if !theirs || !self.devices_of(&user).contains(&from) {
                 self.note("a message from a replaced device".into());
                 return Ok(());
             }
             // Listed by the hub, but content only from a device the account's signed roster lists (spec 2.6).
-            if !self.roster_vouches(&user, &payload.device_key) {
+            if !self.roster_vouches(&user, &payload.device_key)? {
                 self.drop_one("a message from a device the signed roster does not list".into());
                 return Ok(());
             }
@@ -608,7 +607,7 @@ impl<C: AppContent> Client<C> {
             self.take_devices(&user, account_key, &roster, username)?;
             // A first contact too: content only from a device the account's signed roster lists (spec 2.6), as the
             // identity just pinned says.
-            if !self.roster_vouches(&user, &payload.device_key) {
+            if !self.roster_vouches(&user, &payload.device_key)? {
                 self.drop_one("a message from a device the signed roster does not list".into());
                 return Ok(());
             }

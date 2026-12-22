@@ -712,7 +712,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether no more group Yos can be held (`MAX_HELD`).
-    fn hold_full(&self) -> bool {
+    pub(crate) fn hold_full(&self) -> bool {
         self.state.group_held.len() >= MAX_HELD
     }
 
