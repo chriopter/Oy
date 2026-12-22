@@ -53,10 +53,6 @@ use Shape::*;
 
 type Part = (&'static str, Shape);
 
-/// `Event::NotSent` stands apart from the other events, under `<list>.not_sent`: a build that does not know it could not
-/// read the state with it among them, and reads past a kind of row it does not know.
-const NOT_SENT: &str = "not_sent";
-
 /// How the state splits. What no part names stays in the root row.
 const STATE: &[Part] = &[
     ("outbox", List),
@@ -74,6 +70,24 @@ const STATE: &[Part] = &[
     ("storage", One(&[("friends", Map(&[])), ("g", Map(&[])), ("k", Map(&[]))])),
     ("prekeys", One(&[("retired", List)])),
 ];
+
+/// The lists of events, and the kinds of event every build reads (Oy 0.4.0 on). One it does not know makes a build
+/// refuse the whole state, so any other kind is saved beside them (`<field>.later`, at its place in the list), in rows
+/// an older build passes over as it reads. Its first save deletes them, as any row it does not know: that event is then
+/// gone for good, also for this build. So no such event may be all that tells of something that must not be lost.
+const EVENTS: [&str; 2] = ["events", "handed"];
+const EVENTS_OF_BEFORE: [&str; 8] =
+    ["NewChat", "Message", "Profile", "IdentityChanged", "GroupMessage", "GroupChanged", "DeviceAdded", "Sent"];
+
+fn later(field: &str) -> String {
+    format!("{field}.later")
+}
+
+/// Whether this item of the list `field` is an event an older build may not know.
+fn is_later(field: &str, item: &Value) -> bool {
+    let kind = item.as_object().and_then(|event| event.keys().next());
+    EVENTS.contains(&field) && kind.is_some_and(|kind| !EVENTS_OF_BEFORE.contains(&kind.as_str()))
+}
 
 const ROOT: &str = "state";
 /// libsignal's records, one row each; the Kyber replay list in 37-byte entries, as it only grows.
@@ -199,8 +213,8 @@ fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
                 let items: Vec<&RawValue> = serde_json::from_str(field.get()).expect("a list");
                 for (index, item) in items.into_iter().enumerate() {
                     let item: Value = serde_json::from_str(item.get()).expect("an item");
-                    let apart = item.get("NotSent").is_some().then(|| path(&name, NOT_SENT));
-                    put(&mut rows, apart.as_ref().unwrap_or(&name), "", &ordinal(index), json(&item));
+                    let kind = if is_later(&name, &item) { later(&name) } else { name.clone() };
+                    put(&mut rows, &kind, "", &ordinal(index), json(&item));
                 }
             }
             false => drop(root.insert(name, serde_json::from_str(field.get()).expect("a field"))),
@@ -1018,8 +1032,14 @@ fn read_into<C: AppContent>(
             text.extend_from_slice(if first { b"\"" } else { b",\"" });
             text.extend_from_slice(field.as_bytes());
             text.extend_from_slice(b"\":[");
-            let apart = path(field, NOT_SENT);
-            for (n, (_, value)) in under(&rest.0, field, "").chain(under(&rest.0, &apart, "")).enumerate() {
+            let mut items: Vec<(&str, &[u8])> = under(&rest.0, field, "").collect();
+            if EVENTS.contains(field) {
+                // Those saved beside them, back at their places; a kind of a build after this one is passed over.
+                let known = |value: &[u8]| serde_json::from_slice::<crate::Event<C>>(value).is_ok();
+                items.extend(under(&rest.0, &later(field), "").filter(|(_, value)| known(value)));
+                items.sort_by_key(|(place, _)| *place);
+            }
+            for (n, (_, value)) in items.into_iter().enumerate() {
                 if n > 0 {
                     text.push(b',');
                 }
@@ -1427,6 +1447,46 @@ mod tests {
         state.seen = (0..crate::SEEN as u32).map(|i| crate::sha256(&i.to_be_bytes())).collect();
         state.received = state.seen.iter().rev().copied().collect();
         state
+    }
+
+    /// Whatever kinds of event wait, an older build reads the state: those it may not know lie beside the others, and
+    /// come back at their places. One of a build after this one costs only itself. (1.0.3 refused the whole account
+    /// for an unread `AppChanged`.)
+    #[test]
+    fn an_event_an_older_build_does_not_know_never_costs_it_the_state() {
+        let db = db();
+        let changed = |key: &str| crate::Event::<C>::AppChanged { key: key.into(), user: "u".into() };
+        let chat = |user: &str| crate::Event::<C>::NewChat { user: user.into() };
+        let mut state = State::<C>::default();
+        state.events = vec![changed("a"), chat("b"), changed("c"), chat("d")];
+        state.handed = vec![chat("e"), changed("f")];
+        let mut rows = Rows::new();
+        let records = Entries::new();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut rows, &mut Written::new()), false, 0).unwrap();
+        let load = || select(&db, &KEY, "SELECT kind, owner, entry, value FROM rows", []).unwrap();
+        let saved = load();
+        for (field, n) in [("events", 2), ("handed", 1)] {
+            let kinds: Vec<Value> = under(&saved, field, "").map(|(_, v)| parse(v).unwrap()).collect();
+            assert_eq!(kinds.len(), n, "{field}");
+            assert!(kinds.iter().all(|e| e.get("NewChat").is_some()), "{field}: {kinds:?}");
+        }
+        let (read_back, _, _) = read::<C>(&db, &KEY, false).unwrap();
+        assert_eq!((&read_back.events, &read_back.handed), (&state.events, &state.handed));
+        let mut beyond = Rows::new();
+        put(&mut beyond, "events.later", "", &ordinal(9), br#"{"OfTomorrow":{"x":1}}"#.to_vec());
+        for ((kind, owner, entry), value) in beyond {
+            let sealed = super::super::cipher::seal(&KEY, aad(&kind, &owner, &entry), &value).unwrap();
+            db.execute("INSERT INTO rows VALUES (?1, ?2, ?3, ?4)", params![kind, owner, entry, sealed]).unwrap();
+        }
+        assert_eq!(read::<C>(&db, &KEY, true).unwrap().0.events, state.events);
+        // An older build that saves deletes the rows it does not know: those events are gone, all else is as it was.
+        db.execute("DELETE FROM rows WHERE kind LIKE '%.later'", []).unwrap();
+        let after = read::<C>(&db, &KEY, false).unwrap().0;
+        assert_eq!((&after.events, &after.handed), (&vec![chat("b"), chat("d")], &vec![chat("e")]));
+        // Read, none is left behind.
+        state.events.clear();
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut rows, &mut Written::new()), false, 0).unwrap();
+        assert_eq!(under(&load(), "events.later", "").count(), 0);
     }
 
     /// A full guard list takes one hash and drops its first: one row changes, not one per position.

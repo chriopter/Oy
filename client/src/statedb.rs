@@ -659,12 +659,12 @@ mod tests {
         state.events = vec![not_sent(1), text(), not_sent(2)];
         state.handed = vec![not_sent(3)];
         let word = write(&db, None, &state).unwrap();
-        let rows = [("events", 1), ("events.not_sent", 2), ("handed.not_sent", 1)];
+        let rows = [("events", 1), ("events.later", 2), ("handed.later", 1)];
         assert_eq!(kinds(), rows.map(|(kind, n)| (kind.to_owned(), n)));
         let (_, whole) = read(&db);
         let (Loaded::Newer { state: lazy, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
         for held in [&whole, &*lazy] {
-            assert_eq!(held.events, [text(), not_sent(1), not_sent(2)]);
+            assert_eq!(held.events, [not_sent(1), text(), not_sent(2)]);
             assert_eq!(held.handed, [not_sent(3)]);
         }
         (state.events, state.handed) = (vec![], vec![]);
