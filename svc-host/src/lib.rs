@@ -302,6 +302,10 @@ pub fn host(args: &[&str]) -> ! {
             on_event(event)
         });
         if !activity.stopping.load(Ordering::SeqCst) {
+            // `yo serve` starts again: what was on its way when it ended is asked after first (`Yo::once`).
+            if executor.yo.served() && code != yo::GONE {
+                activity.settle(yo::LOST);
+            }
             finish(code, &state)
         }
         // It stopped listening to sleep: what came before is done first, then Oy is asked.
@@ -373,6 +377,14 @@ impl Activity {
         while quiet < 3 {
             std::thread::sleep(Duration::from_millis(200));
             quiet = if self.busy.load(Ordering::SeqCst) == 0 { quiet + 1 } else { 0 };
+        }
+    }
+
+    /// Until nothing is under way, for `most` at most.
+    fn settle(&self, most: Duration) {
+        let started = Instant::now();
+        while self.busy.load(Ordering::SeqCst) > 0 && started.elapsed() < most {
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 

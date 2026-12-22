@@ -5,7 +5,7 @@ use crate::book::{Book, Changes, Reminder};
 use crate::gatekeeper::{action, Action, Asked, Header, Limits, Trigger, Verdict};
 use crate::partner::{Call, Partner};
 use crate::script::Script;
-use crate::yo::{Failure, Yo};
+use crate::yo::{Failure, Yo, UNKNOWN};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -507,7 +507,9 @@ impl Executor {
                 self.book.finished(id);
                 locked(&self.under_way).remove(&id);
             }
-            (Ok(()), Some(id)) if self.book.done(id, now()).is_ok() => drop(locked(&self.under_way).remove(&id)),
+            (Ok(()) | Err(Failure { code: UNKNOWN, .. }), Some(id)) if self.book.done(id, now()).is_ok() => {
+                locked(&self.under_way).remove(&id);
+            }
             _ => self.put_off(job),
         }
         if let Err(failure) = done {
@@ -560,7 +562,8 @@ impl Executor {
         // Sent after the done: its marker goes now; one that failed is set again (its occurrence ended with the done).
         if let Some(id) = job.reminder {
             match &acted {
-                Ok(()) => drop(self.book.done(id, now())),
+                // What may have gone is not sent again.
+                Ok(()) | Err(Failure { code: UNKNOWN, .. }) => drop(self.book.done(id, now())),
                 Err(_) => self.book.again(id, now()),
             }
         }
@@ -1118,7 +1121,8 @@ mod tests {
         format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}", body.len())
     }
 
-    /// Oy's socket of one test at a time (`OY_SVC_SOCKET`, one for the process), gone again however it ends.
+    /// Oy's socket of one test at a time (`OY_SVC_SOCKET`, one for the process), gone again however it ends. Taken
+    /// before anything whose time counts (`far_from_the_leader`): others hold it meanwhile.
     struct Socket(#[allow(dead_code)] MutexGuard<'static, ()>);
     static SOCKET: Mutex<()> = Mutex::new(());
     impl Socket {
@@ -1126,6 +1130,11 @@ mod tests {
             let held = SOCKET.lock().unwrap_or_else(PoisonError::into_inner);
             std::env::set_var("OY_SVC_SOCKET", path);
             Socket(held)
+        }
+
+        /// No socket, and no other test's either.
+        fn none() -> Socket {
+            Socket(SOCKET.lock().unwrap_or_else(PoisonError::into_inner))
         }
     }
     impl Drop for Socket {
@@ -1244,8 +1253,8 @@ mod tests {
     #[test]
     fn a_yo_that_came_in_here_is_answered_before_any_write() {
         let dir = std::env::temp_dir().join(format!("svc-local-{}", std::process::id()));
-        let (executor, oy, yo) = on_mesh(&dir, far_from_the_leader(5_000), |_| r#"[{"send": "yo"}]"#.into());
         let _socket = Socket::set(&dir.join("oy.sock"));
+        let (executor, oy, yo) = on_mesh(&dir, far_from_the_leader(5_000), |_| r#"[{"send": "yo"}]"#.into());
         let job = executor.take(&a_yo()).expect("a job");
         let started = Instant::now();
         executor.run(&job);
@@ -1262,6 +1271,34 @@ mod tests {
             .all(|e| !e.file_name().to_string_lossy().starts_with(ANSWERED)));
         let times = executor.times().expect("its steps");
         assert!(times.contains("1 answered at once"), "{times}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The listener ends with the bot's answer to a Yo unanswered: asked again under the same id, which `yo` carries out
+    /// once, and counted as one sent.
+    #[test]
+    fn a_bots_answer_goes_under_one_id_though_its_listener_ends() {
+        let dir = std::env::temp_dir().join(format!("svc-lost-answer-{}", std::process::id()));
+        let _socket = Socket::set(&dir.join("oy.sock"));
+        let (mut executor, _oy, _) = on_mesh(&dir, far_from_the_leader(5_000), |_| r#"[{"send": "yo"}]"#.into());
+        std::fs::create_dir_all(dir.join("killed")).unwrap();
+        let sends = AtomicU64::new(0);
+        let yo = serve(&dir.join("killed/control.sock"), move |_| match sends.fetch_add(1, Ordering::SeqCst) {
+            0 => String::new(),
+            _ => "{\"code\":0,\"out\":{\"sent\":true}}\n".into(),
+        });
+        executor.yo = Yo::new(&dir.join("killed"));
+        let job = executor.take(&a_yo()).expect("a job");
+        executor.run(&job);
+        let asked: Vec<Value> =
+            yo.lock().unwrap().iter().map(|(text, _)| serde_json::from_str(text).unwrap()).collect();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(asked[0]["id"].is_string() && asked[0]["command"][0] == "send", "{asked:?}");
+        assert_eq!(asked[0], asked[1], "the same Yo under the same id");
+        assert_eq!(
+            (executor.counts.sent.load(Ordering::SeqCst), executor.counts.failed.load(Ordering::SeqCst)),
+            (1, 0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1289,11 +1326,11 @@ mod tests {
     #[test]
     fn a_slow_script_s_yo_is_claimed_in_time() {
         let dir = std::env::temp_dir().join(format!("svc-local-slow-{}", std::process::id()));
+        let _socket = Socket::set(&dir.join("oy.sock"));
         let (executor, oy, yo) = on_mesh(&dir, far_from_the_leader(800), |_| {
             std::thread::sleep(Duration::from_millis(1500));
             r#"[{"send": "yo"}]"#.into()
         });
-        let _socket = Socket::set(&dir.join("oy.sock"));
         let job = executor.take(&a_yo()).expect("a job");
         let started = Instant::now();
         executor.run(&job);
@@ -1440,6 +1477,7 @@ mod tests {
             assert!(dones.iter().all(|d| d.contains("\"round\":1")), "{dones:?}");
         }
         // Without a mesh socket, a rate-limited Yo returns None.
+        let _none = Socket::none();
         assert!(executor.take(&make_ev(6)).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

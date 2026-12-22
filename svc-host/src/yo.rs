@@ -5,10 +5,16 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_ANSWER: u64 = 16 * 1024 * 1024;
+/// How long what must not go twice is asked after when no answer came (`yo serve` starting again), and how often.
+pub const LOST: Duration = Duration::from_secs(20);
+const LOST_PAUSE: Duration = Duration::from_millis(250);
+/// `Failure::code` of what may have gone or not (as `yo`'s own): never sent again.
+pub const UNKNOWN: i32 = 6;
 
 /// Why a command did not work: a class, never an id.
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +26,11 @@ pub struct Failure {
 pub struct Yo {
     socket: PathBuf,
     timeout: Duration,
+    lost: Duration,
+    /// Whether the `yo` there carries a command out once for its id: the `yo serve` of one that does gives the id back
+    /// with each answer, the listener of one that does not takes no such request. Not known: none sent (`yo serve`),
+    /// or tried (a listener).
+    ids: AtomicU8,
     /// Through the node's `yo serve` (`YO_SERVE`, its socket): the account's directory there, and what it is told of
     /// the hub (`serve_env`).
     serve: Option<(PathBuf, Value)>,
@@ -55,13 +66,13 @@ impl Yo {
         let drain = std::env::var("SERVICES_DRAIN").is_ok_and(|v| v == "1");
         let serve =
             serve_socket().map(|socket| (socket, json!({ "state": state, "env": serve_env(), "drain": drain })));
-        Yo { socket: state.join("control.sock"), timeout: TIMEOUT, serve }
+        Yo { socket: state.join("control.sock"), timeout: TIMEOUT, lost: LOST, ids: AtomicU8::new(IDS_ASK), serve }
     }
 
     /// Its commands given up after `timeout` (tests).
     #[cfg(test)]
     pub fn with_timeout(state: &Path, timeout: Duration) -> Yo {
-        Yo { socket: state.join("control.sock"), timeout, serve: None }
+        Yo { timeout, lost: Duration::from_secs(2), serve: None, ..Yo::new(state) }
     }
 
     /// Whether it goes through the node's `yo serve`.
@@ -158,9 +169,20 @@ impl Yo {
     }
 
     fn run(&self, command: &[&str]) -> Result<Value, Failure> {
-        let answer = match self.exchange(command) {
+        // What sends something each time it runs. The rest only reads, sets what is so already the second time, or is
+        // refused then (a link used).
+        let once = matches!(command[0], "send" | "echo-probe" | "service-answer");
+        let answer = match if once {
+            self.once(command)
+        } else {
+            self.exchange(command, self.asks_ids(command)).map_err(|_| false)
+        } {
             Ok(answer) => answer,
-            Err(_) => {
+            Err(true) => {
+                eprintln!("yo {}: no answer, it may have gone or not: not again", command[0]);
+                return Err(Failure { code: UNKNOWN, retryable: false });
+            }
+            Err(false) => {
                 let lost = json!({ "code": 1, "out": { "error": "no answer from yo listen", "retryable": true } });
                 eprintln!("{}", failure_line(command, &lost));
                 return Err(Failure { code: 1, retryable: true });
@@ -174,23 +196,105 @@ impl Yo {
         Err(Failure { code, retryable: answer["out"]["retryable"] == true })
     }
 
-    fn exchange(&self, command: &[&str]) -> io::Result<Value> {
+    /// `whoami` goes with an id, which tells whether the node's `yo serve` knows them before a command needs it.
+    fn asks_ids(&self, command: &[&str]) -> Option<&'static str> {
+        (self.serve.is_some() && command == ["whoami"]).then_some("ids")
+    }
+
+    /// What must not go twice, under an id of its own: with no answer (`yo` ended meanwhile) asked again under that id
+    /// for a while, which carries it out once, whatever became of it the first time. Err: nothing there took it
+    /// (false), or it may have gone or not (true).
+    fn once(&self, command: &[&str]) -> Result<Value, bool> {
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random).map_err(|_| false)?;
+        let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let started = Instant::now();
+        let mut taken = false;
+        loop {
+            // The `yo serve` there now may be of before ids, unlike the one that gave no answer: asked first.
+            if taken && self.serve.is_some() {
+                match self.exchange(&["whoami"], Some("ids")) {
+                    Ok(_) if self.ids.load(Ordering::SeqCst) != IDS_YES => return Err(true),
+                    Ok(_) => {}
+                    Err(_) if started.elapsed() >= self.lost => return Err(true),
+                    Err(_) => {
+                        std::thread::sleep(LOST_PAUSE);
+                        continue;
+                    }
+                }
+            }
+            let ids = self.ids.load(Ordering::SeqCst);
+            match self.exchange(command, (ids != IDS_NO).then_some(id.as_str())) {
+                // A listener of before ids: it did nothing.
+                Ok(answer) if ids != IDS_NO && self.serve.is_none() && no_ids(&answer) => {
+                    self.ids.store(IDS_NO, Ordering::SeqCst);
+                    if taken {
+                        return Err(true);
+                    }
+                    continue;
+                }
+                Ok(answer) => return Ok(answer),
+                Err(Lost::Taken) => {
+                    taken = true;
+                    // Whether it is asked for once only is known of a `yo serve` that said so, and of any listener that
+                    // takes an id: one of before ends with none of them, it refuses them.
+                    if ids == IDS_NO || (self.serve.is_some() && ids != IDS_YES) {
+                        return Err(true);
+                    }
+                }
+                Err(Lost::NotTaken) => {}
+            }
+            if started.elapsed() >= self.lost {
+                return Err(taken);
+            }
+            std::thread::sleep(LOST_PAUSE);
+        }
+    }
+
+    fn exchange(&self, command: &[&str], id: Option<&str>) -> Result<Value, Lost> {
         let (socket, request) = match &self.serve {
             Some((socket, account)) => {
                 let mut request = account.clone();
                 request["command"] = json!(command);
+                if let Some(id) = id {
+                    request["id"] = json!(id);
+                }
                 (socket, request)
             }
-            None => (&self.socket, json!(command)),
+            None => (&self.socket, id.map_or_else(|| json!(command), |id| json!({ "id": id, "command": command }))),
         };
-        let mut stream = UnixStream::connect(socket)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        stream.write_all(format!("{request}\n").as_bytes())?;
-        let mut line = String::new();
-        BufReader::new(stream.take(MAX_ANSWER)).read_line(&mut line)?;
-        Ok(serde_json::from_str(&line)?)
+        let mut stream = UnixStream::connect(socket).map_err(|_| Lost::NotTaken)?;
+        let asked = (|| {
+            stream.set_read_timeout(Some(self.timeout))?;
+            stream.set_write_timeout(Some(self.timeout))?;
+            stream.write_all(format!("{request}\n").as_bytes())?;
+            let mut line = String::new();
+            BufReader::new(stream.take(MAX_ANSWER)).read_line(&mut line)?;
+            Ok::<Value, io::Error>(serde_json::from_str(&line)?)
+        })();
+        let answer = asked.map_err(|_| Lost::Taken)?;
+        if self.serve.is_some() && id.is_some() {
+            let known = answer["id"].as_str() == id;
+            self.ids.store(if known { IDS_YES } else { IDS_ASK }, Ordering::SeqCst);
+        }
+        Ok(answer)
     }
+}
+
+/// `Yo::ids`.
+const IDS_ASK: u8 = 0;
+const IDS_YES: u8 = 1;
+const IDS_NO: u8 = 2;
+
+/// Why no answer came: the command may have been taken, or nobody was there.
+enum Lost {
+    Taken,
+    NotTaken,
+}
+
+/// A listener of before ids reads a request with one as none of its commands.
+fn no_ids(answer: &Value) -> bool {
+    answer["code"] == 2 && answer["out"]["error"].as_str().is_some_and(|e| e.starts_with("not here: "))
 }
 
 /// A line of `yo listen` that is no event (`{"error": …, "retryable": …}` before it ends), for the log: its kind,
@@ -345,6 +449,106 @@ impl Drop for Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
+
+    type Answer = Option<fn(&Value) -> Value>;
+
+    /// A `yo` played on `socket`: what each request gets, none for one it ends with; and what it was asked.
+    fn yo(socket: &Path, answers: Vec<Answer>) -> std::thread::JoinHandle<Vec<Value>> {
+        let listener = UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in answers {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                if let Some(answer) = answer {
+                    (&stream).write_all(format!("{}\n", answer(&request)).as_bytes()).unwrap();
+                }
+                asked.push(request);
+            }
+            asked
+        })
+    }
+
+    fn done(request: &Value) -> Value {
+        json!({ "code": 0, "out": { "sent": true }, "id": request["id"] })
+    }
+
+    fn of_before(_: &Value) -> Value {
+        json!({ "code": 0, "out": { "sent": true } })
+    }
+
+    fn refused(_: &Value) -> Value {
+        json!({ "code": 2, "out": { "error": "not here: register and listen run on their own", "retryable": false } })
+    }
+
+    fn in_dir(name: &str, test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("svc-yo-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        test(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn served(dir: &Path) -> Yo {
+        let serve = Some((dir.join("serve.sock"), json!({ "state": dir })));
+        Yo { serve, ..Yo::with_timeout(dir, Duration::from_secs(5)) }
+    }
+
+    /// `yo serve` ends with a Yo unanswered: the same id again, once it is known to take ids.
+    #[test]
+    fn a_yo_without_an_answer_is_asked_after_under_its_id() {
+        in_dir("again", |dir| {
+            let there = yo(&dir.join("serve.sock"), vec![Some(done), None, Some(done), Some(done)]);
+            let yo = served(dir);
+            yo.whoami().unwrap();
+            assert_eq!(yo.send("finn"), Ok(()));
+            let asked = there.join().unwrap();
+            assert_eq!(asked[1]["command"], json!(["send", "finn"]));
+            assert_eq!(asked[2]["command"], json!(["whoami"]));
+            assert_eq!(asked[3], asked[1], "the same id");
+            assert!(asked[1]["id"].as_str().is_some_and(|id| id.len() == 32));
+        });
+    }
+
+    /// One that never gave an id back may send twice: not asked again, nor after another took its place that does not.
+    #[test]
+    fn a_yo_without_an_answer_is_not_sent_again_where_ids_are_not_known() {
+        in_dir("before", |dir| {
+            let there = yo(&dir.join("serve.sock"), vec![Some(of_before), None]);
+            let yo = served(dir);
+            yo.whoami().unwrap();
+            assert_eq!(yo.send("finn"), Err(Failure { code: UNKNOWN, retryable: false }));
+            there.join().unwrap();
+        });
+        in_dir("back", |dir| {
+            let there = yo(&dir.join("serve.sock"), vec![Some(done), None, Some(of_before)]);
+            let yo = served(dir);
+            yo.whoami().unwrap();
+            assert_eq!(yo.send("finn"), Err(Failure { code: UNKNOWN, retryable: false }));
+            there.join().unwrap();
+        });
+    }
+
+    /// A listener of before ids takes the words alone, once; nobody there at all is a failure to try again later.
+    #[test]
+    fn a_listener_of_before_is_asked_with_the_words_alone() {
+        in_dir("words", |dir| {
+            let there = yo(&dir.join("control.sock"), vec![Some(refused), Some(of_before), None]);
+            let yo = Yo::with_timeout(dir, Duration::from_secs(5));
+            assert_eq!(yo.send("finn"), Ok(()));
+            assert_eq!(yo.send("finn"), Err(Failure { code: UNKNOWN, retryable: false }));
+            let asked = there.join().unwrap();
+            assert!(asked[0]["id"].is_string());
+            assert_eq!(asked[1..], [json!(["send", "finn"]), json!(["send", "finn"])]);
+        });
+        in_dir("nobody", |dir| {
+            let yo = Yo::with_timeout(dir, Duration::from_secs(5));
+            assert_eq!(yo.send("finn"), Err(Failure { code: 1, retryable: true }));
+        });
+    }
 
     #[test]
     fn a_failure_is_logged_by_its_kind_never_by_whom_or_its_words() {
