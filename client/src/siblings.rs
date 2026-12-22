@@ -137,12 +137,21 @@ impl<C: AppContent> Client<C> {
             true => self.remove_device_with_new_key(number, None)?,
             false => drop(expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?),
         }
-        // Asked again with the next roster refresh: its sessions go then.
         if let Some(gone) = named {
             self.retire_sibling(gone);
         }
-        self.state.siblings.retain(|d| d.slot != number);
+        self.drop_siblings(|d| d.slot == number)?;
         self.persist()
+    }
+
+    /// Takes own devices off the list, their sessions with them: a device given the same number later starts its own.
+    fn drop_siblings(&mut self, gone: impl Fn(&crate::state::Slot) -> bool) -> Result<()> {
+        let user = self.state.user_id.clone();
+        for old in self.devices_of(&user).iter().filter(|d| gone(d)) {
+            self.records.delete_session(&self.address(&user, old.slot)?);
+        }
+        self.state.siblings.retain(|d| !gone(d));
+        Ok(())
     }
 
     /// This device leaves the account at the hub (a sign-out), before its local state goes: `true` gone there (or gone
@@ -179,14 +188,14 @@ impl<C: AppContent> Client<C> {
             }
             expect(response, status::NO_CONTENT)?;
             self.retire_sibling(*key);
-            self.state.siblings.retain(|d| d.key != *key);
+            self.drop_siblings(|d| d.key == *key)?;
             self.persist()?;
             return Ok(true);
         }
         match self.remove_device_with_new_key(number, Some(*key)) {
             Ok(()) => {
                 self.retire_sibling(*key);
-                self.state.siblings.retain(|d| d.key != *key);
+                self.drop_siblings(|d| d.key == *key)?;
                 self.persist()?;
                 Ok(true)
             }

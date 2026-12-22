@@ -704,6 +704,35 @@ fn a_new_siblings_yo_after_a_removed_ones_is_shown() {
     }
 }
 
+/// A device that gets the number of one removed starts its own session: what the account's other device sends, before it
+/// got anything from the new one, is not made in the one of before.
+#[test]
+fn a_new_device_with_a_removed_ones_number_opens_what_it_gets() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let friend = client(&url, &zk, "NUMBERFRIEND").user_id().to_owned();
+    let mut first = client(&url, &zk, "NUMBER");
+    // One that stays: with a copy for it the hub names the others.
+    let mut stays = second(&url, &zk, "NUMBER", &mut first);
+    stays.send(&friend, Demo::Text("known".into())).unwrap();
+    first.sync(0).unwrap();
+    let mut number = None;
+    for round in 0..2 {
+        let mut other = second(&url, &zk, "NUMBER", &mut first);
+        assert_eq!(*number.get_or_insert(other.device_number()), other.device_number());
+        // It knows the friend; the first one reads nothing of it.
+        other.send(&friend, Demo::Text("hi".into())).unwrap();
+        // The hub names the new device with the first; the second is for it as well.
+        for text in ["hello", "one"] {
+            first.send(&friend, Demo::Text(format!("{text} {round}"))).unwrap();
+        }
+        let got = other.sync(0).unwrap();
+        let one =
+            |e: &Event<Demo>| matches!(e, Event::Sent { content: Demo::Text(t), .. } if *t == format!("one {round}"));
+        assert_eq!(got.iter().filter(|e| one(e)).count(), 1, "{round}: {got:?} {:?}", other.drop_reasons());
+        first.remove_device(other.device_number()).unwrap();
+    }
+}
+
 /// The hold full, one of the groups in it not to be had now: the others' Yos show and their room is used again, for
 /// as many groups as come.
 #[test]
