@@ -4359,6 +4359,52 @@ mod handle_tests {
         assert!(client.state.groups.contains_key(&id));
     }
 
+    /// The hub refuses the fetch of a group held Yos wait for, and says nothing of being a member: one this device is in
+    /// stays as it is, with its pause (spec 3.4); only what is held of it goes, so the inbox does not stop for it. One
+    /// never fetched is forgotten.
+    #[test]
+    fn a_held_group_the_hub_refuses_is_not_left() {
+        struct Refusing;
+        impl Transport for Refusing {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                Ok(Response { status: 400, body: vec![] })
+            }
+        }
+        let mut client =
+            Client::<C>::registering(Arc::new(Refusing), "HELDIN", None, None, None, Push::none(), None).unwrap();
+        let params = zkgroup::ServerSecretParams::generate([7; 32]).get_public_params();
+        client.set_zk_params(&zkgroup::serialize(&params)).unwrap();
+        for (n, revision) in [(8, 3), (9, 0)] {
+            let key = [n; 32];
+            let id = groups::group_id_of(&key);
+            let group =
+                state::Group { key: hex(&key), revision, named: 4, accepted: revision > 0, ..Default::default() };
+            client.state.groups.insert(id.clone(), group);
+            let held =
+                Event::GroupMessage { group: id.clone(), user: hex(&[2; 16]), sent_at_ms: 1, content: Demo::Ping };
+            client.state.group_held.push((id.clone(), held));
+            client.state.held_from.push(state::HeldFrom {
+                group: id,
+                user: hex(&[2; 16]),
+                device: [3; 32],
+                new_session: false,
+            });
+        }
+        client.fetch_held().unwrap();
+        let known = &client.state.groups[&groups::group_id_of(&[8; 32])];
+        assert!(!known.left && known.accepted, "in it still: the hub did not say otherwise");
+        assert!(known.check.pause > 0, "not asked again at once");
+        assert!(!client.state.groups.contains_key(&groups::group_id_of(&[9; 32])));
+        assert!(client.state.group_held.is_empty(), "room again");
+        assert!(client.state.held_from.is_empty(), "nor whose they were");
+    }
+
     /// A contact renamed again and again is remembered by its newest few names, the latest last, not by every one.
     #[test]
     fn a_contact_keeps_only_its_newest_names() {

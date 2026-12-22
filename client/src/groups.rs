@@ -768,11 +768,32 @@ impl<C: AppContent> Client<C> {
                 }
                 Err(error) => {
                     self.note(format!("group: {error}"));
-                    self.out_of(&id);
+                    self.fetch_refused(&id);
                 }
             }
         }
         later
+    }
+
+    /// A group held Yos wait for, its fetch refused for good: what is held of it goes, or the inbox stops for it. One
+    /// never fetched is forgotten; one this device is in stays (only the hub's word marks it left, `not_in`), paused.
+    fn fetch_refused(&mut self, id: &str) {
+        self.state.group_held.retain(|(g, _)| g != id);
+        self.state.held_from.retain(|h| h.group != id);
+        match self.state.groups.get(id).is_some_and(|g| g.revision > 0) {
+            true => self.pause_fetch(id),
+            false => self.out_of(id),
+        }
+    }
+
+    /// No fetch of this group for a while, twice as long each time. Saved with the group: a process that lives for one
+    /// push asks no sooner either.
+    fn pause_fetch(&mut self, id: &str) {
+        let now = (self.clock)();
+        if let Some(group) = self.state.groups.get_mut(id) {
+            group.check.pause = (group.check.pause * 2).clamp(KEY_PAUSE_FIRST_MS, KEY_PAUSE_MAX_MS);
+            group.check.refused_at = now;
+        }
     }
 
     /// Every group a message named a newer revision of (or never fetched) is fetched now. Not now: later.
@@ -793,11 +814,7 @@ impl<C: AppContent> Client<C> {
                 Err(error) if not_now(&error) => return Err(error),
                 Err(error) => {
                     self.note(format!("group: {error}"));
-                    // Saved with the group: a process that lives for one push asks no sooner either.
-                    if let Some(group) = self.state.groups.get_mut(&id) {
-                        group.check.pause = (group.check.pause * 2).clamp(KEY_PAUSE_FIRST_MS, KEY_PAUSE_MAX_MS);
-                        group.check.refused_at = now;
-                    }
+                    self.pause_fetch(&id);
                     self.persist()?;
                 }
             }
