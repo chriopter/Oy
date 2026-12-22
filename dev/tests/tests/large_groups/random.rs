@@ -192,8 +192,10 @@ struct World<'a> {
     /// account, which did not know of them; or any, the changer removed before they read (a removed one's word is not
     /// taken).
     unheard: BTreeSet<(String, usize)>,
-    /// Which person's device had a group at a revision first: they made it.
+    /// Which person's device had a group at a revision first: they made it, unless only others tried to (`tried`).
     authors: BTreeMap<(String, u32), usize>,
+    /// Who set out to make a group's revision: done by the hub with its answer lost, another one's device has it first.
+    tried: BTreeMap<(String, u32), BTreeSet<usize>>,
     /// Pairs, both ways, of whom one had the other blocked once: what one did with a group need not reach the other,
     /// who hears of it with the next Yo there.
     were_apart: BTreeSet<(usize, usize)>,
@@ -230,6 +232,7 @@ impl World<'_> {
             changes: Vec::new(),
             unheard: BTreeSet::new(),
             authors: BTreeMap::new(),
+            tried: BTreeMap::new(),
             were_apart: BTreeSet::new(),
             log: Vec::new(),
             step: 0,
@@ -569,6 +572,11 @@ impl World<'_> {
             }
         }
         self.changes.push((id.to_owned(), d));
+        let next = self.client(d).groups().into_iter().find(|g| g.id == id).map(|g| g.revision + 1);
+        if let Some(next) = next {
+            let person = self.devices[d].person;
+            self.tried.entry((id.to_owned(), next)).or_default().insert(person);
+        }
     }
 
     fn of(&self, person: usize) -> Vec<usize> {
@@ -644,8 +652,12 @@ impl World<'_> {
             let has: Vec<_> = has.iter().filter(|(d, _)| heard(*d)).cloned().collect();
             let newest = has.iter().map(|(_, g)| g).filter(|g| !g.left).max_by_key(|g| g.revision);
             let Some(newest) = newest.cloned() else { continue };
-            let author = self.authors.get(&(id.clone(), newest.revision)).copied();
-            let told = |person: usize| gaps || !author.is_some_and(|by| self.were_apart.contains(&(by, person)));
+            let at = (id.clone(), newest.revision);
+            let mut author: BTreeSet<usize> = self.authors.get(&at).copied().into_iter().collect();
+            if let Some(tried) = self.tried.get(&at).filter(|tried| tried.is_disjoint(&author)) {
+                author = tried.clone();
+            }
+            let told = |person: usize| gaps || !author.iter().any(|by| self.were_apart.contains(&(*by, person)));
             for (d, g) in has.iter().filter(|(_, g)| !g.left) {
                 let same = (g.revision, &g.name, &g.members) == (newest.revision, &newest.name, &newest.members);
                 if !same && told(self.devices[*d].person) {
