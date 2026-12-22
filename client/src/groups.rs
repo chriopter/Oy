@@ -194,7 +194,7 @@ impl<C: AppContent> Client<C> {
         self.state.groups.insert(id.clone(), Group { key: hex(&key), accepted: true, ..Default::default() });
         self.take_answer(&id, answer, asked)?;
         let members = self.state.groups[&id].members.clone();
-        self.tell(&id, &members)?;
+        self.tell(&id, &members, None)?;
         Ok(id)
     }
 
@@ -957,6 +957,15 @@ impl<C: AppContent> Client<C> {
         if self.state.groups.get(id).is_some_and(|g| g.named > g.revision) {
             self.fetch_group(id)?;
         }
+        // Who goes is told under the endorsements from before (`tell`): fetched if out of date. Not now: without.
+        let old = self.now_s() + 60;
+        if matches!(intent, Intent::Remove(_)) && self.state.groups.get(id).is_some_and(|g| g.endorsed_until <= old) {
+            match self.fetch_endorsements(id) {
+                Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
+                Err(error) => self.note(format!("endorsements: {error}")),
+                Ok(()) => {}
+            }
+        }
         let leaving = matches!(&intent, Intent::Remove(users) if users.contains(&me));
         let mut was_refused = false;
         for _ in 0..CHANGE_TRIES {
@@ -1027,7 +1036,7 @@ impl<C: AppContent> Client<C> {
                     let mut told: Vec<String> = group.members.iter().chain(&after).cloned().collect();
                     told.sort();
                     told.dedup();
-                    return self.tell(id, &told);
+                    return self.tell(id, &told, Some(&group));
                 }
                 // Another change first: the group as it is now, and this one made again on it.
                 // Without this account in it, removed meanwhile perhaps: a fetch says so.
@@ -1053,13 +1062,30 @@ impl<C: AppContent> Client<C> {
         Err(Error::Protocol("the group changed too often meanwhile"))
     }
 
-    /// Tells `users` (all but this account) that the group is at its revision now.
-    fn tell(&mut self, id: &str, users: &[String]) -> Result<()> {
+    /// Tells `users` (all but this account) that the group is at its revision now. Between this account and who is not in
+    /// it any more (one of them left) the hub endorses nothing now: that goes under the endorsement of the group `before`
+    /// the change, and without one, nor their key, not at all, never signed (spec 3.4).
+    fn tell(&mut self, id: &str, users: &[String], before: Option<&Group>) -> Result<()> {
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let tag = GroupTag { key: key_of(&group)?, revision: group.revision };
-        let reached = self.reach_all(users)?;
+        let mut reached = self.reach_all(users)?;
+        let mut parting = std::collections::BTreeMap::new();
+        for user in &reached {
+            let keyed = self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some());
+            if (group.left || !group.members.contains(user)) && self.group_send_token(user).is_none() {
+                match before.and_then(|g| self.token_of(g, user)) {
+                    None if keyed => {}
+                    token => _ = parting.insert(user.clone(), token),
+                }
+            }
+        }
+        reached.retain(|user| parting.get(user) != Some(&None));
         self.atomic(|c| {
+            let first = c.state.next_seq;
             c.queue(&reached, None, C::from_control(Control::Group(tag)))?;
+            for item in c.state.outbox.iter_mut().filter(|item| item.seq >= first) {
+                item.parting = parting.get(&item.user).cloned().flatten();
+            }
             c.persist()
         })?;
         self.deliver_now()
@@ -1067,12 +1093,14 @@ impl<C: AppContent> Client<C> {
 
     /// A group send token for `user` from a shared group (spec 3.4), base64url: sealed without their profile key.
     pub(crate) fn group_send_token(&self, user: &str) -> Option<String> {
-        let now = self.now_s();
-        let group = self
-            .state
-            .groups
-            .values()
-            .find(|g| !g.left && g.endorsed_until > now + 60 && g.endorsements.contains_key(user))?;
+        self.state.groups.values().filter(|g| !g.left).find_map(|group| self.token_of(group, user))
+    }
+
+    /// `group_send_token` of one group, as it is or was before a change.
+    fn token_of(&self, group: &Group, user: &str) -> Option<String> {
+        if group.endorsed_until <= self.now_s() + 60 {
+            return None;
+        }
         let compressed = unhex(group.endorsements.get(user)?)?;
         let endorsement: GroupSendEndorsement = zkgroup::deserialize(&compressed).ok()?;
         let token = endorsement.to_token(secret(&key_of(group).ok()?));
@@ -1120,7 +1148,7 @@ impl<C: AppContent> Client<C> {
 
     /// The groups joined whose endorsements, out of date, would let a message go: its user in them, their key not here.
     fn groups_due(&self, item: &crate::state::Outgoing) -> Vec<&String> {
-        if item.user == self.state.user_id || item.as_request || self.sealable(&item.user) {
+        if item.user == self.state.user_id || item.as_request || item.parting.is_some() || self.sealable(&item.user) {
             return Vec::new();
         }
         self.stale_groups().filter(|(_, g)| g.members.contains(&item.user)).map(|(id, _)| id).collect()

@@ -915,6 +915,10 @@ pub struct Outgoing {
     /// The person chose to send it as a request, which names this account to the hub (`Client::send_as_request`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub as_request: bool,
+    /// The word of a group left, or of its user taken out: the group send token of before (spec 3.4), as the hub gives
+    /// no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parting: Option<String>,
 }
 
 /// One device's payload of a message: its number and the payload (`envelope::Payload` with its one copy).

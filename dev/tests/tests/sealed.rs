@@ -49,6 +49,7 @@ fn world() -> World {
     World { url, zk: zkgroup::serialize(&secret.get_public_params()), _mesh: None }
 }
 
+type Ends = Box<dyn FnMut() + Send>;
 type Instead = Box<dyn FnMut(&str) -> Option<Result<Response, String>> + Send>;
 
 /// A client's line: what it asked for, how each delivery went, and what the hub answers instead of itself.
@@ -59,7 +60,7 @@ struct Watch {
     delivered: Mutex<Vec<(String, bool)>>,
     instead: Mutex<Option<Instead>>,
     /// Run at a delivery, whose answer never comes; whether the hub gets it.
-    ends: Mutex<Option<(bool, Box<dyn FnMut() + Send>)>>,
+    ends: Mutex<Option<(bool, Ends)>>,
 }
 
 impl Watch {
@@ -200,7 +201,8 @@ fn pair(name: &str) -> Pair {
     let mut pair = Pair { a, line, clock, b, b_id, _world: world };
     assert_eq!(texts(&mut pair.b), ["sealed"]);
     texts(&mut pair.a);
-    (pair.line.to(""), pair.line.certificates());
+    pair.line.to("");
+    pair.line.certificates();
     pair
 }
 
@@ -264,7 +266,8 @@ fn without_a_certificate_a_yo_waits_and_goes_once_later() {
         assert_eq!((line.certificates(), a.waiting(), line.to(&b_id)), (1, 0, vec![false]), "{answer:?}");
         assert_eq!(texts(&mut b), [format!("{i}")]);
         texts(&mut a);
-        (line.to(""), line.certificates());
+        line.to("");
+        line.certificates();
     }
     assert_eq!((a.dropped(), b.dropped()), (0, 0), "{:?} {:?}", a.drop_reasons(), b.drop_reasons());
 }
@@ -293,7 +296,8 @@ fn a_crash_between_the_certificate_and_the_yo_sends_it_once() {
         assert!(line.to(&b_id).iter().all(|signed| !signed));
         assert_eq!(texts(&mut b), ["once"]);
         texts(&mut a);
-        (line.to(""), line.certificates());
+        line.to("");
+        line.certificates();
     }
 }
 
@@ -391,7 +395,8 @@ fn a_certificate_that_runs_out_in_the_outbox_is_replaced_first() {
     let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
     clock.on(&mut a);
     line.hub_itself();
-    (line.to(""), line.certificates());
+    line.to("");
+    line.certificates();
     a.sync(0).unwrap();
     assert_eq!((a.waiting(), line.certificates(), line.to(&b_id)), (0, 1, vec![false, false]));
     assert_eq!(texts(&mut b), ["one", "two"]);
@@ -412,7 +417,8 @@ fn what_is_not_a_yo_waits_too_and_a_request_does_not() {
     let stranger = register(Watch::new(&w, 0), "OTHERSNEW", None, &w.zk);
     clock.pass(&mut a, 24 * HOUR - 5 * MINUTE);
     b.send(a.user_id(), text("a receipt for this")).unwrap();
-    (line.to(""), line.certificates());
+    line.to("");
+    line.certificates();
     line.answer(api::CERTIFICATE, Ok((503, "")));
     a.sync(0).unwrap();
     a.after_sync().unwrap();
@@ -551,6 +557,35 @@ fn two_friends_with_old_keys_of_each_other_are_mended_by_one_tap() {
     assert_eq!((to_a, to_b), (vec!["from b".to_owned()], vec!["from a".to_owned()]));
     assert_eq!((a.waiting(), b.waiting()), (0, 0));
     assert!(b_line.to(&a_id).iter().all(|signed| !signed), "only the one who tapped was named");
+}
+
+/// The same pair with a group in common: each one's Yo goes under its endorsement, with the key in it, and both are
+/// mended by themselves.
+#[test]
+fn two_friends_with_old_keys_of_each_other_are_mended_by_a_group() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("MENDED");
+    let (b_line, a_id) = (Watch::new(&w, 0), a.user_id().to_owned());
+    let id = a.create_group("MENDED", std::slice::from_ref(&b_id)).unwrap().0;
+    b.sync(0).unwrap();
+    b.accept_group(&id).unwrap();
+    for _ in 0..2 {
+        b.sync(0).unwrap();
+        b.after_sync().unwrap();
+        a.sync(0).unwrap();
+        a.after_sync().unwrap();
+    }
+    let mut a = with_an_old_key(&a, line.clone(), &clock, &b_id);
+    let mut b = with_an_old_key(&b, b_line.clone(), &Moved::default(), &a_id);
+    a.set_zk_params(&w.zk).unwrap();
+    b.set_zk_params(&w.zk).unwrap();
+    line.to("");
+    a.send(&b_id, text("from a")).unwrap();
+    a.sync(0).unwrap();
+    assert_eq!(texts(&mut b), ["from a"]);
+    b.send(&a_id, text("from b")).unwrap();
+    assert_eq!(texts(&mut a), ["from b"]);
+    assert_eq!((kept(&a), kept(&b)), (0, 0));
+    assert!(!line.to(&b_id).contains(&true) && !b_line.to(&a_id).contains(&true), "never signed");
 }
 
 /// Renewed with whatever asks the hub anyway once 3 hours old: the app's start and fetches, and a push's wake (a

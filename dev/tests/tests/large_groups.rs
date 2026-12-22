@@ -877,6 +877,59 @@ fn a_group_not_to_be_had_does_not_keep_the_others_from_room() {
     assert_eq!(shown, 32 + 34, "{:?}", to.drop_reasons());
 }
 
+/// Ben leaves, or takes Cleo out, and has no key of hers: she is told under the endorsement from before, also if that
+/// was out of date. The hub giving none, she is not told at all rather than signed, and learns it from the group itself
+/// with her next fetch, before a Yo of hers once her own endorsements are out of date (two days at most).
+#[test]
+fn the_word_of_leaving_goes_under_the_endorsement_from_before() {
+    for (name, fresh, given, leaves) in [
+        ("LEAVES", true, true, true),
+        ("LEAVESOLD", false, true, true),
+        ("LEAVESNONE", false, false, true),
+        ("TAKESOUT", true, true, false),
+    ] {
+        let mut f = Fellows::new(name).joined();
+        if !fresh {
+            let mut saved = f.ben.saved();
+            saved.state.groups.get_mut(&f.id).unwrap().endorsed_until = 0;
+            f.ben = Client::restore(f.line.clone(), &saved).unwrap();
+            f.ben.set_zk_params(&f.zk).unwrap();
+        }
+        f.refuse_endorsed(0);
+        f.cleo_reads(); // Ben is in her group; her key waits in his inbox, not read
+        if !given {
+            let mut asked = 0;
+            *f.instead.lock().unwrap() = Some(Box::new(move |path, _| {
+                asked += path.starts_with("/v1/groups/") as usize;
+                (asked == 1 && path.starts_with("/v1/groups/")).then(|| Response { status: 503, body: Vec::new() })
+            }));
+        }
+        let (cleo, sealed) = (f.cleo.user_id().to_owned(), f.ben.endorsed_deliveries());
+        match leaves {
+            true => f.ben.leave_group(&f.id).unwrap(),
+            false => f.ben.remove_from_group(&f.id, std::slice::from_ref(&cleo)).unwrap(),
+        };
+        f.ben.sync(0).unwrap();
+        assert_eq!((f.ben.waiting(), f.signed.load(Ordering::Relaxed)), (0, 0), "{name}: never signed");
+        assert_eq!(f.ben.endorsed_deliveries() > sealed, given, "{name}");
+        f.cleo_reads();
+        let ben = f.ben.user_id().to_owned();
+        let knows = |cleo: &Client| {
+            let group = cleo.groups().into_iter().find(|g| g.id == f.id);
+            group.is_none_or(|g| g.left || !g.members.contains(&ben))
+        };
+        assert_eq!(knows(&f.cleo), given, "{name}");
+        if !given {
+            let mut saved = f.cleo.saved();
+            saved.state.groups.get_mut(&f.id).unwrap().endorsed_until = 0;
+            let mut cleo = Client::restore(f.line.clone(), &saved).unwrap();
+            cleo.set_zk_params(&f.zk).unwrap();
+            cleo.send_group(&f.id, Demo::Text("who is here".into())).unwrap();
+            assert!(knows(&cleo), "from the group itself");
+        }
+    }
+}
+
 /// The hold full, and the next Yo comes from a device of a member added since: it is read a second time once there is
 /// room, and not taken for a replaced device's.
 #[test]

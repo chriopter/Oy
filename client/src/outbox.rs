@@ -476,7 +476,9 @@ impl<C: AppContent> Client<C> {
             }
             // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
             let endorsement = match access {
-                None if !sibling && !item.as_request => self.group_send_token(&item.user),
+                None if !sibling && !item.as_request => {
+                    self.group_send_token(&item.user).or_else(|| item.parting.clone())
+                }
                 _ => None,
             };
             let endorsed = endorsement.is_some();
