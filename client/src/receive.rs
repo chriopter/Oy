@@ -277,15 +277,16 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether an envelope may wait behind a parked one of the account it names: its certificate names it (`open`), its
-    /// copy opens, or no contact has that account. Else anyone may have made it, and it goes the way of any (`receive`).
-    fn proven(&mut self, opened: &[u8]) -> bool {
+    /// copy opens, or the account is no contact's nor this one. Else anyone may have made it, and it goes the way of any (`receive`).
+    pub(super) fn proven(&mut self, opened: &[u8]) -> bool {
         let Some((certified, payload)) = opened.split_at_checked(16) else { return false };
         let Ok(payload) = decode::<Payload>(payload) else { return false };
-        let contact = match certified == [0; 16] {
-            true => self.state.contacts.find(&Ix::Key(payload.account_key)),
+        let known = match certified == [0; 16] {
+            true if payload.account_key == self.my_account_key() => Some(self.state.user_id.clone()),
+            true => self.state.contacts.find(&Ix::Key(payload.account_key)).map(|(user, _)| user),
             false => None,
         };
-        let Some((user, _)) = contact else { return true };
+        let Some(user) = known else { return true };
         let copy = payload.copies.iter().find(|c| c.device_key == self.state.device_key);
         let (Some(copy), Ok(address)) = (copy, self.address(&user, payload.device_id)) else { return false };
         self.opens(&address, &payload.account_key, copy.kind, copy.message.as_slice()).unwrap_or(false)

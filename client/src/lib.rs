@@ -4168,6 +4168,33 @@ mod handle_tests {
         );
     }
 
+    /// Everybody's account key can be looked up. So whoever it names, one known here (a contact, this account) is not
+    /// believed for the name alone: that would push out what of theirs is parked.
+    #[test]
+    fn no_known_account_is_believed_by_its_name() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "NAMED", None, None, None, Push::none(), None).unwrap();
+        client.state.user_id = hex(&[3; 16]);
+        let contact = [1; 32];
+        client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: contact, ..Contact::default() });
+        let (own, unknown) = (client.my_account_key(), [2; 32]);
+        for (who, account_key, waits) in
+            [("a contact", contact, false), ("own", own, false), ("unknown", unknown, true)]
+        {
+            for kind in [KIND_PREKEY, KIND_MESSAGE, KIND_PLAINTEXT] {
+                let copy = oyip::seal::envelope::ForDevice {
+                    device_key: client.state.device_key,
+                    kind,
+                    message: vec![7; 200].into(),
+                };
+                let payload =
+                    Payload { device_id: 1, sent_at: 1, account_key, device_key: [9; 32], copies: vec![copy] };
+                let forged = [&[0; 16][..], &encode(&payload)].concat();
+                assert_eq!(client.proven(&forged), waits, "{who}, kind {kind}");
+            }
+        }
+    }
+
     /// Of a parked payload only this device's copy is kept, and all of them within what an iOS extension can open.
     #[test]
     fn what_is_parked_stays_small() {
