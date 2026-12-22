@@ -571,6 +571,49 @@ fn outbox_drops_a_photo_with_no_remaining_sibling() {
     assert_eq!(sender.state.outbox[0].user, user);
 }
 
+/// A copy encrypted for own devices goes to none the signed roster does not list by the time it is sent: the vault
+/// enforced since, or the device off the roster. With others that are listed, theirs goes, made anew without it.
+#[test]
+fn a_copy_made_before_goes_to_no_device_off_the_roster() {
+    for enforced_before in [false, true] {
+        for (others, listed) in [(1, 0), (2, 0), (2, 1)] {
+            let what = format!("enforced before: {enforced_before}, {listed} of {others} listed");
+            let mut a = phone(1, 1);
+            let (user, key) = (a.user_id().to_owned(), a.my_account_key());
+            let mut theirs: Vec<Client> = (0..others).map(|n| phone(1, 2 + n)).collect();
+            let roster: Vec<_> = [&a].into_iter().chain(&theirs).map(rostered).collect();
+            a.take_devices(&user, key, &roster, None).unwrap();
+            let bundles: Vec<_> = theirs.iter_mut().map(bundle).collect();
+            a.take_bundles(&user, key, &bundles).unwrap();
+            let all: Vec<(Key, u8)> = theirs.iter().map(|c| (c.state.device_key, c.state.device_number)).collect();
+            let contents = Default::default();
+            a.state.vault = Some(vault::Held { key: [0; 32], serial: 1, contents, admitting: vec![] });
+            (a.state.vault_enforced, a.state.roster_devices) = (enforced_before, all.clone());
+            // Whom each copy that goes now is for.
+            let goes = |a: &mut Client| -> Vec<Vec<u8>> {
+                let deliveries = a.deliveries().unwrap();
+                a.forget_deliveries(&deliveries);
+                let copies = |d: &Delivery| decode::<api::Copies>(&d.envelope).unwrap().copies;
+                deliveries.items.iter().map(|d| copies(d).iter().map(|c| c.device).collect()).collect()
+            };
+            assert!(a.queue_own(Demo::Control(Control::Sync(SyncMessage::StorageChanged))).unwrap());
+            let numbers = |of: &[(Key, u8)]| of.iter().map(|(_, n)| *n).collect::<Vec<u8>>();
+            assert_eq!(goes(&mut a), [numbers(&all)], "{what}: the answer is lost");
+
+            (a.state.vault_enforced, a.state.roster_devices) = (true, all[..listed].to_vec());
+            let now: Vec<_> = [numbers(&all[..listed])].into_iter().filter(|n| !n.is_empty()).collect();
+            assert_eq!(goes(&mut a), now, "{what}: only to who is listed");
+            assert_eq!(goes(&mut a), now, "{what}: as often as asked");
+            assert_eq!(a.state.outbox.len(), 1 + listed, "{what}: the others' waits");
+            // Listed again: to each once.
+            a.state.roster_devices = all.clone();
+            let mut later = goes(&mut a).concat();
+            later.sort();
+            assert_eq!(later, numbers(&all), "{what}");
+        }
+    }
+}
+
 fn attach_store(c: &mut Client) -> Arc<Memory<C>> {
     let store = Arc::new(Memory::<C>::default());
     c.keep_in(store.clone(), [0; 32]);

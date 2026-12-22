@@ -507,7 +507,8 @@ impl<C: AppContent> Client<C> {
         let mut limited = BTreeSet::new();
         let unendorsed = self.endorsements_due();
         for item in &self.state.outbox {
-            if item.payloads.is_empty() {
+            // Made before the roster dropped its device, or before the vault was enforced: not sent all the same.
+            if item.payloads.is_empty() || self.waits_for_roster(item) {
                 continue;
             }
             if waiting.contains(&item.user) || self.beside.refused_until_read.contains(&item.user) {
