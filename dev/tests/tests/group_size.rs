@@ -8,6 +8,9 @@
 //! Knobs: OY_SIZES (`5,20,50`), OY_DEVICES (1; devices per member), OY_NODES (1 or 3), OY_RTT_MS (80; added to each of
 //! the phone's requests), OY_PHONE_CPUS (`20,21`: the phone's cores), OY_DEFAULT_LIMITS (the hub's own rates instead
 //! of none), OY_BURST (ten Yos, everyone answering each), OY_OUT (a file each result is added to as a JSON line).
+//! `group_day`: days of a group whose members all write: OY_YOS (`1,20` a day each), OY_DAYS (1; how much of a day is
+//! measured, `0.15` for a part), OY_RECEIPTS (`every`, or the wait of `Receipts::Rare` in hours), OY_OLD (every n-th
+//! member's app is an old one: a receipt for each message; 0: none).
 //! Each result is printed as `GROUP-SIZE {json}`: per step the time, the phone's CPU, its requests by kind, the bytes
 //! as wrapped, the largest request and answer, the nodes' CPU and what they wrote.
 
@@ -15,6 +18,7 @@ mod mesh_harness;
 
 use mesh_harness::*;
 use oy_client::demo::Demo;
+use oy_client::receipts::Receipts;
 use oy_client::statedb::StateDb;
 use oy_client::Event;
 use serde_json::{json, Value};
@@ -131,6 +135,40 @@ fn crowd_child() {
                 });
                 json!({})
             }
+            // A group of them all, made by the first.
+            ["found", ref others @ ..] => {
+                let others: Vec<String> = others.iter().map(|id| id.to_string()).collect();
+                members[0].client.set_group_size(count);
+                let (id, _) = members[0].client.create_group("DAYS", &others).unwrap();
+                read_all(&mut members);
+                each(&mut members[1..count], |_, m| drop(m.client.accept_group(&id).unwrap()));
+                read_all(&mut members);
+                json!({ "group": id })
+            }
+            // When their apps send receipts for a group's messages; every `old`-th member's as before the choice.
+            ["receipts", hours, old] => {
+                let old: usize = old.parse().unwrap();
+                for (i, m) in
+                    members.iter_mut().enumerate().filter(|(i, _)| old == 0 || !(i % count).is_multiple_of(old))
+                {
+                    let hours: u64 = hours.parse().unwrap();
+                    let rare = Receipts::Rare { after: Duration::from_secs(hours * 3600) };
+                    m.client.set_receipts(Receipts::Every, rare).unwrap_or_else(|e| panic!("{i}: {e}"));
+                }
+                json!({})
+            }
+            // Every `of`-th member says something from the first device, everyone reads, and `ms` pass.
+            ["some", group, tick, of, ms] => {
+                let [tick, of, ms] = [tick, of, ms].map(|n| n.parse::<usize>().unwrap());
+                each(&mut members[..count], |i, m| {
+                    if i % of == tick {
+                        m.client.send_group(group, Demo::Text(format!("from {i}"))).unwrap();
+                    }
+                });
+                let texts = read_all(&mut members);
+                members.iter_mut().for_each(|m| m.client.pass_receipt_time_for_tests(ms as u64));
+                json!({ "texts": texts })
+            }
             // How the first member sees the group.
             ["group", group] => {
                 let view = members[0].client.groups().into_iter().find(|g| g.id == group);
@@ -146,6 +184,8 @@ fn crowd_child() {
             out[key] = json!(sum(key));
         }
         out["most_requests_of_one"] = json!(most("requests"));
+        let posts = |t: &Value| t["kinds"]["POST /v1/inbox"].as_u64().unwrap_or(0);
+        out["sent"] = json!(taken.iter().map(posts).sum::<u64>());
         let lookups = |t: &Value| t["kinds"]["POST /v1/lookup"].as_u64().unwrap_or(0);
         out["lookups"] = json!(taken.iter().map(lookups).sum::<u64>());
         let mut refused = std::collections::BTreeMap::<String, u64>::new();
@@ -507,6 +547,74 @@ fn a_mesh_updated_node_by_node_then_takes_larger_groups() {
     everywhere(&mut members, "49 after one left");
     let view = members[7].client.groups().into_iter().find(|g| g.id == id).unwrap();
     assert_eq!((view.members.len(), view.name.as_str()), (49, "STILL"));
+}
+
+/// Days of a group of `size` whose members each say something `yos` times a day, at their own time in each round; the
+/// second devices only read. Every message must arrive at every device, whoever answers when.
+#[test]
+#[ignore = "a measurement: needs OY_BIN"]
+fn group_day() {
+    let [devices, nodes, old] = [("OY_DEVICES", "2"), ("OY_NODES", "1"), ("OY_OLD", "0")]
+        .map(|(name, usual)| env_or(name, usual).parse::<usize>().unwrap());
+    let (receipts, days) = (env_or("OY_RECEIPTS", "every"), env_or("OY_DAYS", "1").parse::<f64>().unwrap());
+    const DAY: u64 = 24 * 3600 * 1000;
+    const TICKS: u64 = 5;
+    for size in env_or("OY_SIZES", "20").split(',').map(|n| n.parse::<usize>().unwrap()) {
+        let huge = 4_000_000_000u64;
+        let limits = format!(
+            "group_size = {size}\naccounts_per_ip_per_day = 100000\nexpensive_per_ip_hour = {huge}\n\
+             anonymous_per_ip_minute = {huge}\nsigned_per_device_minute = {huge}\nrequests_per_pair = 1000000\n\
+             request_recipients_per_sender = 1000000\n"
+        );
+        let mesh = Mesh::start(&binary(), nodes, "", &limits, true);
+        let mut crowd = Crowd::start(&mesh, size, devices);
+        if receipts != "every" {
+            crowd.ask(&format!("receipts {receipts} {old}"));
+        }
+        let others = crowd.ids[1..].join(" ");
+        let id = crowd.ask(&format!("found {others}"))["group"].as_str().unwrap().to_owned();
+        let due = (size * (size * devices - devices)) as u64;
+        let round = |crowd: &mut Crowd, gap: u64| {
+            let mut sum = std::collections::BTreeMap::<&str, u64>::new();
+            for tick in 0..TICKS {
+                let out = crowd.ask(&format!("some {id} {tick} {TICKS} {}", gap / TICKS));
+                for key in ["texts", "requests", "sent", "out", "in", "ms"] {
+                    *sum.entry(key).or_default() += out[key].as_u64().unwrap();
+                }
+            }
+            sum
+        };
+        // The sessions made and answered, then a day of two rounds: from here on it is a day like any other.
+        for _ in 0..4 {
+            round(&mut crowd, DAY / 2);
+        }
+        for yos in env_or("OY_YOS", "1,20").split(',').map(|n| n.parse::<u64>().unwrap()) {
+            let rounds = ((yos as f64 * days).round() as u64).max(1);
+            std::thread::sleep(Duration::from_secs(8));
+            crowd.ask("sync");
+            let (before, mut sum) = (mesh.used(), std::collections::BTreeMap::<&str, u64>::new());
+            for _ in 0..rounds {
+                for (key, n) in round(&mut crowd, DAY / yos) {
+                    *sum.entry(key).or_default() += n;
+                }
+            }
+            // What the nodes still do for it.
+            std::thread::sleep(Duration::from_secs(8));
+            let after = mesh.used();
+            // A late copy between nodes comes with the next round; none may be missing in the end.
+            sum.entry("texts").and_modify(|n| *n += crowd.ask("sync")["texts"].as_u64().unwrap());
+            assert_eq!(sum["texts"], due * rounds, "every message at every device");
+            let result = json!({
+                "size": size, "devices": devices, "nodes": nodes, "receipts": receipts, "old": old, "yos": yos,
+                "rounds": rounds, "hub_cpu_ms": after.0 - before.0, "hub_wrote": after.1 - before.1, "all": sum,
+            });
+            println!("\nGROUP-DAY {result}");
+            if let Some(file) = std::env::var_os("OY_OUT") {
+                let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+                writeln!(file, "{result}").unwrap();
+            }
+        }
+    }
 }
 
 #[test]

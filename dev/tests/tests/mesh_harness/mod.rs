@@ -318,7 +318,9 @@ impl Inside {
 
 impl Transport for Inside {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-        let kind: Vec<&str> = path.split('?').next().unwrap_or("").split('/').take(3).collect();
+        // An acknowledgement apart from a delivery (`/v1/inbox/{user}`).
+        let parts = if path.starts_with("/v1/inbox/ack") { 4 } else { 3 };
+        let kind: Vec<&str> = path.split('?').next().unwrap_or("").split('/').take(parts).collect();
         *self.traffic.kinds.lock().unwrap().entry(format!("{method} {}", kind.join("/"))).or_default() += 1;
         let answer = self.ohttp.request(method, path, headers, body)?;
         if answer.status == 429 {
