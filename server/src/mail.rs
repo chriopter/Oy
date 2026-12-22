@@ -47,11 +47,17 @@ pub(crate) struct Others {
 
 impl Others {
     fn bytes(&self) -> usize {
-        self.items.values().map(|(e, _)| e.len()).sum()
+        self.items.values().map(|(e, _)| kept(e)).sum()
     }
 }
 
-/// The others' answers of every device, and their envelopes' bytes (at most `OTHERS_BYTES`: beyond, the oldest give
+/// What an envelope kept takes: its bytes, and beside them its place in the maps, the allocations' own and its device's
+/// entry (measured: about 300 bytes with four a device, 800 with one).
+fn kept(envelope: &[u8]) -> usize {
+    envelope.len() + 1024
+}
+
+/// The others' answers of every device, and what they take (`kept`, at most `OTHERS_BYTES`: beyond, the oldest give
 /// way). A device has an entry while an ask is under way and at most `CLEAN_KEEP` after.
 #[derive(Default)]
 pub(crate) struct OthersCache {
@@ -145,7 +151,7 @@ impl OthersCache {
             .filter(|(id, _, _)| !entry.acked.contains_key(id) && !here.contains(id))
             .map(|(id, e, at)| (id, (e, at)))
             .collect();
-        let new = items.values().map(|(e, _)| e.len()).sum::<usize>();
+        let new = items.values().map(|(e, _)| kept(e)).sum::<usize>();
         self.bytes -= entry.bytes();
         entry.items.clear();
         // Still `asking`: the entry stays while room is made.
@@ -190,7 +196,7 @@ impl OthersCache {
         found.acked.retain(|_, at| at.elapsed() < ASK_MOST);
         for id in ids {
             if let Some((e, _)) = found.items.remove(id) {
-                self.bytes -= e.len();
+                self.bytes -= kept(&e);
             }
             if found.asking {
                 found.acked.insert(*id, now);
@@ -1068,15 +1074,25 @@ mod others_tests {
         }
     }
 
+    /// Small envelopes take more than their bytes: `OTHERS_BYTES` holds for them too.
+    #[test]
+    fn small_envelopes_count_with_what_keeping_them_takes() {
+        let mut others = OthersCache::default();
+        others.ask(PHONE, 1);
+        let found = (0..70_000).map(|id| (id, vec![7; 10], 1)).collect();
+        others.answered(PHONE, 1, Instant::now(), &HashSet::new(), Some((found, true)));
+        assert!(others.devices[&PHONE].items.len() * 1000 <= OTHERS_BYTES);
+    }
+
     /// Nothing is kept of a phone once its time is over, and the count of bytes ends at none.
     #[test]
     fn what_is_kept_is_counted_and_goes() {
         let mut node = Node::default();
         let (_, ask) = node.poll("hub-0", &[]);
         node.others(ask.unwrap(), &[1, 2], true);
-        assert_eq!(node.others.bytes, 20);
+        assert_eq!(node.others.bytes, 2 * kept(&[0; 10]));
         node.others.acked(&PHONE, &[1]);
-        assert_eq!(node.others.bytes, 10);
+        assert_eq!(node.others.bytes, kept(&[0; 10]));
         // Moved again: the rest goes with the next ask, whose failure leaves nothing.
         let (got, ask) = node.poll("hub-2", &[]);
         assert!(got.is_empty());
