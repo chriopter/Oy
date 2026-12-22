@@ -141,7 +141,7 @@ const DEFERRED_BYTES: usize = 1 << 20;
 /// Names a contact is remembered by at most: the newest.
 const HANDLES_KEPT: usize = 4;
 /// Events a guest (the notification service) keeps for the app at most: bounds its state while the app is closed.
-/// Past it the oldest go (`bound_guest_events`), so the guest never stops reading.
+/// Past it the oldest Yos go (`bound_guest_events`), so the guest never stops reading.
 pub const GUEST_EVENTS: usize = 2048;
 /// Envelopes a guest (an extension with little memory, iOS's notification service) takes in before it saves and
 /// acknowledges them, letting go of the sessions and contacts they used: its memory does not grow with what waits.

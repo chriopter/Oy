@@ -1189,3 +1189,41 @@ fn the_first_yo_of_a_device_removed_meanwhile_is_shown() {
     assert_eq!(shown(15_000), (0, 0), "within the margin");
     assert_eq!(shown(30_000), (0, 0), "after its removal");
 }
+
+/// Many strangers wrote while the app was closed: a guest past its limit lets the oldest Yos go, never who they are from
+/// (told once only), and keeps the newest Yo, which it is about to show.
+#[test]
+fn past_the_limit_a_guest_lets_yos_go_and_no_new_chat() {
+    let mut c = phone(1, 1);
+    c.guest_events = Some(0);
+    let yo = |user: String, sent_at_ms| Event::Message { user, sent_at_ms, content: Demo::Ping };
+    let (mut told, mut shown) = (0, 0);
+    let strangers = GUEST_EVENTS as u64 / 2 + 26;
+    for at in 0..strangers {
+        let user = format!("{at:032x}");
+        c.state.events.extend([Event::NewChat { user: user.clone() }, yo(user, at)]);
+        c.bound_guest_events();
+        // Each call hands out what came since the last one, however much went before it.
+        let new = &c.state.events[c.guest_events.unwrap()..];
+        told += new.iter().filter(|e| matches!(e, Event::NewChat { .. })).count() as u64;
+        shown += new.iter().filter(|e| matches!(e, Event::Message { .. })).count() as u64;
+        c.guest_events = Some(c.state.events.len());
+    }
+    assert_eq!((told, shown), (strangers, strangers));
+    let count = |c: &Client, yos| c.state.events.iter().filter(|e| matches!(e, Event::Message { .. }) == yos).count();
+    assert_eq!((c.state.events.len(), count(&c, false) as u64), (GUEST_EVENTS, strangers));
+    assert!(matches!(
+        c.state.events.iter().find(|e| matches!(e, Event::Message { .. })),
+        Some(Event::Message { sent_at_ms: 52, .. })
+    ));
+    assert_eq!(c.dropped, 52);
+    // Nothing but new chats left to go: still bounded, and the newest Yo stays.
+    for at in 0..GUEST_EVENTS as u64 {
+        c.state.events.extend([Event::NewChat { user: format!("{at:032x}") }, yo("ab".repeat(16), at)]);
+    }
+    c.bound_guest_events();
+    assert_eq!((c.state.events.len(), count(&c, true)), (GUEST_EVENTS, 1));
+    assert!(
+        matches!(c.state.events.last(), Some(Event::Message { sent_at_ms, .. }) if *sent_at_ms == GUEST_EVENTS as u64 - 1)
+    );
+}

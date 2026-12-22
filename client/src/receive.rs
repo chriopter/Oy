@@ -261,17 +261,32 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// A guest holds at most `GUEST_EVENTS` events for the app (an app not opened for long): past them the oldest go,
-    /// so the newest envelope is always read and shown, and the state stays bounded.
-    fn bound_guest_events(&mut self) {
+    /// A guest holds at most `GUEST_EVENTS` events for the app (an app not opened for long), so its state stays bounded.
+    /// Past them the oldest Yos go first: who wrote for the first time, a group or a key that changed is told once only,
+    /// and an app that never heard of a new chat has no row for it. The newest Yo stays: it is always read and shown.
+    pub(super) fn bound_guest_events(&mut self) {
         let Some(returned) = self.guest_events else { return };
         let over = self.state.events.len().saturating_sub(GUEST_EVENTS);
-        if over > 0 {
-            self.state.events.drain(..over);
-            self.guest_events = Some(returned.saturating_sub(over));
-            self.dropped += over as u64;
-            self.note(format!("{over} events held for the app, too many waiting"));
+        if over == 0 {
+            return;
         }
+        let is_yo = |event: &Event<C>| matches!(event, Event::Message { .. } | Event::GroupMessage { .. });
+        let mut yos = over.min(self.state.events.iter().filter(|e| is_yo(e)).count().saturating_sub(1));
+        let mut others = over - yos;
+        let (mut at, mut gone_returned) = (0, 0);
+        self.state.events.retain(|event| {
+            let left = if is_yo(event) { &mut yos } else { &mut others };
+            let goes = *left > 0;
+            if goes {
+                *left -= 1;
+                gone_returned += usize::from(at < returned);
+            }
+            at += 1;
+            !goes
+        });
+        self.guest_events = Some(returned - gone_returned);
+        self.dropped += over as u64;
+        self.note(format!("{over} events held for the app, too many waiting"));
     }
 
     /// Whether a sender's next payloads are parked behind one of theirs: its message opened, or no contact here has
