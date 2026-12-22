@@ -2134,6 +2134,46 @@ impl Transport for NoDeliveries {
     }
 }
 
+/// A device away while another took one out (a new vault key, the storage under it) takes one out itself: the storage is
+/// under the key it replaced, not the one it last had, and stays readable for the account.
+#[test]
+fn a_device_that_missed_a_vault_key_and_makes_the_next_keeps_the_storage() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let mut a = register(transport.clone(), "MISSEDKEY", None, &zk);
+    let secret = a.account_secret();
+    let mut others: Vec<Client> = (0..3).map(|_| register(transport.clone(), "MISSEDKEY", Some(secret), &zk)).collect();
+    a.migrate_to_vault(None).unwrap();
+    for c in &mut others {
+        c.migrate_to_vault(None).unwrap();
+        a.vault_sync().unwrap();
+        c.vault_sync().unwrap();
+        c.sync(0).unwrap();
+        c.maintenance().unwrap();
+    }
+    a.sync(0).unwrap();
+    a.maintenance().unwrap();
+    let rude = register(transport.clone(), "MISSEDRUDE", None, &zk);
+    let (third, second) = (others.pop().unwrap(), others.pop().unwrap());
+    let mut b = others.pop().unwrap();
+    b.remove_device(third.device_number()).unwrap();
+    b.set_blocked(rude.user_id(), true).unwrap();
+    b.maintenance().unwrap();
+    a.remove_device(second.device_number()).unwrap();
+    for _ in 0..3 {
+        for c in [&mut a, &mut b] {
+            c.sync(0).unwrap();
+            c.maintenance().unwrap();
+        }
+    }
+    for c in [&a, &b] {
+        let state = c.saved().state;
+        assert!(!state.storage_locked, "device {}", c.device_number());
+        assert!(state.contacts.get(rude.user_id()).is_some_and(|c| c.blocked), "device {}", c.device_number());
+    }
+}
+
 /// A block's new profile key is not lost when the device that made it is removed before it delivered it: the key is
 /// in the account's storage before the hub takes its check, and another device of the account, an hour on, delivers
 /// it to every friend. Before, the hub had the new check, no friend had the key, and no device would ever send it.

@@ -1152,6 +1152,7 @@ impl<C: AppContent> Client<C> {
                 self.sync_storage_quietly()?;
                 continue;
             }
+            let replaced = key;
             let key = if change.new_key || dropped { identity::random() } else { key };
             let mut mailboxes = Vec::new();
             let mut roster_devices = Vec::new();
@@ -1207,8 +1208,10 @@ impl<C: AppContent> Client<C> {
                     let rekeyed = self.state.vault.as_ref().is_none_or(|held| held.key != key);
                     // The key before opens what a sibling wrote under it since the last read (a page, say), read and
                     // sealed anew with the next write (`storage_resealed`); forgotten once written.
+                    // That is the key replaced, which a sibling may have made since this device's.
                     if let Some(held) = self.state.vault.as_ref().filter(|_| rekeyed) {
-                        self.state.storage_key_before = Some(seal::storage_key(&held.key));
+                        let before = if key != replaced { replaced } else { held.key };
+                        self.state.storage_key_before = Some(seal::storage_key(&before));
                     }
                     self.state.vault_profile_due = false;
                     self.state.vault = Some(Held { key, serial, contents, admitting });
