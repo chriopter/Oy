@@ -387,7 +387,7 @@ sequenceDiagram
 - Error: out-of-session `PlaintextContent` with ratchet key, `sent_at`, sender number. Clients SHOULD keep ≤ 64 pending per contact and for siblings.
 - Before a sender's first decryption, receivers MAY look up its `🔐 account key` and check its roster ≤ 1/min/user, plus 10 recovery lookups/day (§4.1). They MUST discard unverified claims and MUST pin only after opening, or after an error if the roster confirms key and number.
 - If another device holds the number, receivers MUST decrypt in a transaction and commit only after roster confirmation; they SHOULD park the envelope while the check is unavailable.
-- Parked envelopes keep per-sender order: a parked sender's later envelopes wait behind it. A lookup refused by its limit parks and acks the envelope. An error from an unknown sibling is dropped.
+- Parked envelopes keep per-sender order: a parked sender's later envelopes wait behind it. A lookup refused by its limit parks and acks the envelope, and no other is made for its time. Of a parked envelope only the device's own copy is kept; when there is no more room, a contact's envelope MUST NOT go for a stranger's. An error from an unknown sibling is dropped.
 - Senders MUST resend group content only while both are members and MUST NOT resend sync. Receivers MUST NOT treat an identified envelope alone as proof of its sender.
 ### 3.3 Contacts
 Clients show, hold or block incoming content by contact state. The hub checks a profile-derived `🔑 access key` to filter strangers without learning contacts.

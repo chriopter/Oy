@@ -13,6 +13,11 @@ pub(super) fn inbox_path(wait: u64) -> String {
 /// How often this account's key goes back at most to a contact who writes identified.
 const KEY_BACK_MS: u64 = 60_000;
 
+/// The account key an opened envelope names, if it can be read: nothing says yet that it is from them.
+fn sender_of(opened: &[u8]) -> Option<Key> {
+    opened.get(16..).and_then(|p| decode::<Payload>(p).ok()).map(|p| p.account_key)
+}
+
 impl<C: AppContent> Client<C> {
     /// Fetches and processes the inbox until it is empty. Transport failures stop it with nothing lost.
     pub(super) fn receive_all(&mut self, wait_s: u64) -> Result<()> {
@@ -143,7 +148,6 @@ impl<C: AppContent> Client<C> {
         // A sender is parked by its account key only once one of its messages opened (or a key no contact here has,
         // whose first message waits for its lookup): a payload names any account it likes, and a forgery naming a
         // contact must never hold back the contact's own messages (spec 3.2).
-        let sender_of = |opened: &[u8]| opened.get(16..).and_then(|p| decode::<Payload>(p).ok()).map(|p| p.account_key);
         let mut kept: BTreeSet<Key> = BTreeSet::new();
         let mut refreshed = BTreeSet::new();
         let mut parked = VecDeque::new();
@@ -151,7 +155,9 @@ impl<C: AppContent> Client<C> {
         self.parked = self.state.deferred.clone();
         for payload in std::mem::take(&mut self.state.deferred) {
             let sender = sender_of(&payload);
-            if sender.is_some_and(|s| kept.contains(&s)) {
+            // Nobody asks the hub now who a stranger is: not tried in vain, one by one.
+            let unasked = self.lookups_held().is_err() && sender.is_some_and(|s| self.parks_by(&s, false));
+            if unasked || sender.is_some_and(|s| kept.contains(&s)) {
                 parked.push_back(payload);
                 continue;
             }
@@ -268,14 +274,29 @@ impl<C: AppContent> Client<C> {
             || (*account_key != self.my_account_key() && self.state.contacts.find(&Ix::Key(*account_key)).is_none())
     }
 
-    /// Parks a payload for a later sync (`State::deferred`); past `DEFERRED` the oldest parked one is dropped, so
-    /// the inbox never stops behind them.
-    fn park(&mut self, payload: Vec<u8>) {
-        if self.parked.len() >= DEFERRED {
-            self.parked.pop_front();
-            self.drop_one("a parked message, too many waiting for a roster".into());
+    /// An opened envelope with only this device's copy left, the one `receive` reads.
+    fn for_this_device(&self, opened: Vec<u8>) -> Vec<u8> {
+        let Some((certified, payload)) = opened.split_at_checked(16) else { return opened };
+        let Ok(mut payload) = decode::<Payload>(payload) else { return opened };
+        payload.copies.retain(|c| c.device_key == self.state.device_key);
+        [certified, &encode(&payload)].concat()
+    }
+
+    /// Parks a payload for a later sync (`State::deferred`), so the inbox never stops behind it. Past `DEFERRED` the
+    /// sender with the most parked loses their oldest, a contact only when no stranger has any.
+    pub(crate) fn park(&mut self, payload: Vec<u8>) {
+        self.parked.push_back(self.for_this_device(payload));
+        while self.parked.len() > DEFERRED || self.parked.iter().map(Vec::len).sum::<usize>() > DEFERRED_BYTES {
+            let senders: Vec<Option<Key>> = self.parked.iter().map(|p| sender_of(p)).collect();
+            let mut counts: BTreeMap<Option<Key>, usize> = BTreeMap::new();
+            for sender in &senders {
+                *counts.entry(*sender).or_default() += 1;
+            }
+            let most = counts.into_iter().max_by_key(|(s, n)| (s.is_none_or(|s| self.parks_by(&s, false)), *n));
+            let Some(at) = most.and_then(|(most, _)| senders.iter().position(|s| *s == most)) else { return };
+            self.parked.remove(at);
+            self.drop_one("a parked message, too many waiting for a lookup".into());
         }
-        self.parked.push_back(payload);
     }
 
     /// Acknowledges inbox ids saved as processed; `false` when the ack did not arrive (the hub repeats, they are seen).
@@ -371,7 +392,7 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let Ok(id) = user_bytes(user) else { return };
-        match self.lookup(&Handle::user(&id), 0, Vec::new()) {
+        match self.asking(|c| c.lookup(&Handle::user(&id), 0, Vec::new())) {
             Ok((found, Some(username))) if found.account_key == account_key => self.take_handle(user, username),
             Ok(_) => {}
             Err(error) => {
@@ -404,7 +425,11 @@ impl<C: AppContent> Client<C> {
             return Ok(Some((user, None)));
         }
         // Someone writing first, or a contact a rolled-back state forgot; a forger pays a delivery per lookup (4.1).
-        match self.lookup(&Handle::account_key(&account_key), 0, Vec::new()) {
+        // Not while a `429` holds lookups: parked as under one (`receive_batch`).
+        if self.lookups_held().is_err() {
+            return Err(Error::Refused(status::RATE_LIMITED));
+        }
+        match self.asking(|c| c.lookup(&Handle::account_key(&account_key), 0, Vec::new())) {
             Ok((found, username)) if found.account_key == account_key => {
                 let user = hex(&found.user_id);
                 // Their page of the storage, if kept unopened: a friend's contact is made from it before anything

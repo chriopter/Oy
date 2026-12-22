@@ -994,6 +994,61 @@ fn a_vault_that_stays_away_is_not_hammered() {
     assert_eq!(a.waits(), 0, "{:?}", a.first.outbox_view());
 }
 
+/// Many Yos of new senders while the hub answers no lookup (`429`): asked once for them all, a friend's are shown
+/// meanwhile, and each of theirs comes once, in order, when the limit is over; over a restart too.
+#[test]
+fn new_senders_under_a_lookup_limit_lose_nothing_and_hold_nobody_up() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let instead = Instead::default();
+    let to: Arc<dyn Transport> = Arc::new(Answering(line(&url), instead.clone()));
+    let mut me = client_on(to.clone(), &zk, "FLOODED");
+    let mut friend = client(&url, &zk, "FLOODFRIEND");
+    me.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+    friend.sync(0).unwrap();
+    friend.send(me.user_id(), Demo::Text("hi".into())).unwrap();
+    me.sync(0).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    *instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        path.starts_with("/v1/lookup").then(|| {
+            count.fetch_add(1, Ordering::Relaxed);
+            Response { status: 429, body: b"device 60".to_vec() }
+        })
+    }));
+    let texts = |events: Vec<Event<Demo>>| -> Vec<String> {
+        let text = |e| match e {
+            Event::Message { content: Demo::Text(text), .. } => Some(text),
+            _ => None,
+        };
+        events.into_iter().filter_map(text).collect()
+    };
+    let mut names: Vec<String> = (0..4).map(|n| format!("FLOOD{n}")).collect();
+    let my_id = me.user_id().to_owned();
+    each(&mut names, |_, name| {
+        let mut stranger = client(&url, &zk, name);
+        for n in 0..80 {
+            stranger.send(&my_id, Demo::Text(format!("{name} {n:02}"))).unwrap();
+        }
+    });
+    friend.send(&my_id, Demo::Text("meanwhile".into())).unwrap();
+    assert_eq!(texts(me.sync(0).unwrap()), ["meanwhile"], "{:?}", me.drop_reasons());
+    me.acknowledge_only(|_| true);
+    assert_eq!((me.deferred(), me.dropped()), (320, 0), "{:?}", me.drop_reasons());
+    me.sync(0).unwrap();
+    assert_eq!(asked.load(Ordering::Relaxed), 1, "one 429, then none asked for its time");
+    *instead.lock().unwrap() = None;
+    let mut me = ready(Client::restore(to, &me.saved()).unwrap(), &zk);
+    let mut got = texts(me.sync(0).unwrap());
+    me.acknowledge_only(|_| true);
+    got.extend(texts(me.sync(0).unwrap()));
+    for name in &names {
+        let theirs: Vec<&String> = got.iter().filter(|t| t.starts_with(&format!("{name} "))).collect();
+        let all: Vec<String> = (0..80).map(|n| format!("{name} {n:02}")).collect();
+        assert_eq!(theirs, all.iter().collect::<Vec<_>>(), "{name}");
+    }
+    assert_eq!((got.len(), me.deferred(), me.dropped()), (320, 0, 0), "{:?}", me.drop_reasons());
+}
+
 /// What becomes of a group's next change or making on its way (Oy#18).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fate {

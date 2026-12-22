@@ -132,8 +132,11 @@ const ROSTER_ASK_EVERY_MS: u64 = 60 * 1000;
 /// Lookups a day that unopened payloads may cause, by default: the rest of the hub's allowance (4.1) stays for the
 /// app. A bot the hub does not limit raises it (`set_recovery_lookups_per_day`).
 pub const RECOVERY_LOOKUPS_PER_DAY: u32 = 10;
-/// Payloads parked for a roster that could not be asked yet (`State::deferred`); past it the oldest is dropped.
-const DEFERRED: usize = 256;
+/// Payloads parked for a lookup or a roster that could not be had yet (`State::deferred`), and their bytes. The hub was
+/// told they are taken, so past it one is lost (`park`). Every open and save holds them all, at seven times their bytes at
+/// its peak: what the iOS notification service has room for.
+const DEFERRED: usize = 1024;
+const DEFERRED_BYTES: usize = 1 << 20;
 /// Names a contact is remembered by at most: the newest.
 const HANDLES_KEPT: usize = 4;
 /// Events a guest (the notification service) keeps for the app at most: bounds its state while the app is closed.
@@ -4092,6 +4095,105 @@ mod handle_tests {
         client.pass_time_for_tests(OUTDATED_RETRY_MS);
         client.prepare().unwrap();
         assert_eq!(transport.0.load(Ordering::SeqCst), 2, "asked again later");
+    }
+
+    /// Yos of many new senders under a `429`: who they are is asked once, then not for its time.
+    #[test]
+    fn new_senders_are_not_asked_for_under_a_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Limited(AtomicUsize);
+        impl Transport for Limited {
+            fn request(
+                &self,
+                _: &str,
+                path: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                if path == api::LOOKUP {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Response { status: status::RATE_LIMITED, body: b"device".to_vec() })
+            }
+        }
+        let transport = Arc::new(Limited(AtomicUsize::new(0)));
+        let mut client =
+            Client::<C>::registering(transport.clone(), "SENDERS", None, None, None, Push::none(), None).unwrap();
+        for n in 0..300u16 {
+            let sender = client.sender([n as u8; 32]);
+            assert!(matches!(sender, Err(Error::Refused(status::RATE_LIMITED))), "parked, not dropped");
+        }
+        assert_eq!(transport.0.load(Ordering::SeqCst), 1, "one 429, then none asked for its time");
+        client.pass_time_for_tests(LOOKUP_LIMIT_WAIT_MS);
+        assert!(client.sender([1; 32]).is_err());
+        assert_eq!(transport.0.load(Ordering::SeqCst), 2, "asked again after it");
+    }
+
+    /// What is parked is acknowledged, so dropping it loses it: as many as the hub lets strangers send at once have
+    /// room, and past it a contact's stays while the stranger with the most loses their oldest.
+    #[test]
+    fn strangers_do_not_push_a_contacts_parked_message_out() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "PARKED", None, None, None, Push::none(), None).unwrap();
+        let payload = |account: u8, n: u16| {
+            let payload = Payload {
+                device_id: 1,
+                sent_at: n.into(),
+                account_key: [account; 32],
+                device_key: [account; 32],
+                copies: vec![],
+            };
+            [&[0; 16][..], &encode(&payload)].concat()
+        };
+        client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: [1; 32], ..Contact::default() });
+        client.park(payload(1, 0));
+        client.park(payload(2, 0));
+        for n in 0..1000 {
+            client.park(payload(3, n));
+        }
+        assert_eq!((client.parked.len(), client.dropped), (1002, 0), "none lost");
+        for n in 1000..DEFERRED as u16 {
+            client.park(payload(3, n));
+        }
+        assert_eq!((client.parked.len(), client.dropped), (DEFERRED, 2));
+        assert!(client.parked.contains(&payload(1, 0)), "the contact's");
+        assert!(client.parked.contains(&payload(2, 0)), "nor another stranger's");
+        assert!(
+            !client.parked.contains(&payload(3, 1)) && client.parked.contains(&payload(3, 2)),
+            "the flood's oldest"
+        );
+    }
+
+    /// Of a parked payload only this device's copy is kept, and all of them within what an iOS extension can open.
+    #[test]
+    fn what_is_parked_stays_small() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "SMALL", None, None, None, Push::none(), None).unwrap();
+        let mine = client.state.device_key;
+        let payload = |account: u8, size: usize, devices: &[Key]| {
+            let copy = |d: &Key| oyip::seal::envelope::ForDevice {
+                device_key: *d,
+                kind: 1,
+                message: vec![account; size].into(),
+            };
+            let payload = Payload {
+                device_id: 1,
+                sent_at: 1,
+                account_key: [account; 32],
+                device_key: [account; 32],
+                copies: devices.iter().map(copy).collect(),
+            };
+            [&[0; 16][..], &encode(&payload)].concat()
+        };
+        client.park(payload(1, 2000, &[[8; 32], mine, [9; 32]]));
+        assert_eq!(client.parked, [payload(1, 2000, &[mine])]);
+        client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: [1; 32], ..Contact::default() });
+        for _ in 0..100 {
+            client.park(payload(2, 30_000, &[mine]));
+        }
+        let bytes: usize = client.parked.iter().map(Vec::len).sum();
+        assert!((900 << 10..=1 << 20).contains(&bytes), "{bytes}");
+        assert!(client.parked.contains(&payload(1, 2000, &[mine])), "the contact's stays");
     }
 
     /// A `429` to the outbox's lookups holds them for a minute: not asked again with the next send or sync.
