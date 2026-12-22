@@ -50,6 +50,11 @@ const INBOX_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(300
 /// How long a fetch waits for each other member's part (`Store::fetch_elsewhere`): one that does not answer by then is
 /// left out, asked again with the next fetch.
 const ELSEWHERE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a member has to say which waiting devices it holds envelopes for (`Store::held_at`): shorter than
+/// `ELSEWHERE_WAIT`, asked again soon.
+const HELD_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+/// The most envelopes in its answer, one a device: devices left out come with the next question.
+const HELD_ROWS: usize = 128;
 /// The most devices `Arrivals` has (some 150 bytes each, 10 MB in all): beyond, those past `INBOX_NOTE_EVERY` go, then
 /// the older half.
 const ARRIVALS: usize = 65_536;
@@ -125,6 +130,13 @@ impl Arrivals {
         if let Some(arrival) = self.devices.get_mut(device).filter(|a| a.noted == noted) {
             me.clone_into(&mut arrival.node);
         }
+    }
+
+    /// Whether the device came here lately and the others were not all asked since (`Fetching::moved`).
+    fn just_came(&self, device: &DeviceId, now: Instant) -> bool {
+        self.devices
+            .get(device)
+            .is_some_and(|a| !a.caught_up && now.duration_since(a.noted) < crate::db::moved_window())
     }
 
     fn make_room(&mut self, now: Instant) {
@@ -227,6 +239,49 @@ impl Store {
             });
         }
         Ok(fetching)
+    }
+
+    /// Those of `devices` whose Yos go to another node as this copy has it, or did until a moment ago: one waiting here
+    /// is not woken by them (`mail::Hub::ask_for_waiting`). One read for all of them, `ro` the asker's own connection.
+    pub(crate) fn away(&self, devices: &[DeviceId], ro: &Connection) -> rusqlite::Result<Vec<DeviceId>> {
+        let elsewhere = ro
+            .prepare_cached(
+                "SELECT d.id FROM json_each(?1) w CROSS JOIN account_device d ON d.id=unhex(w.value)
+                 WHERE coalesce(d.inbox_node, d.home_node) IS NOT ?2",
+            )?
+            .query_map([hex_list(devices).as_str(), self.node_id()], |r| r.get(0))?
+            .collect::<rusqlite::Result<std::collections::HashSet<DeviceId>>>()?;
+        let (now, arrivals) = (Instant::now(), self.arrivals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        Ok(devices.iter().filter(|d| elsewhere.contains(*d) || arrivals.just_came(d, now)).copied().collect())
+    }
+
+    /// The other members by name, but for this node.
+    pub(crate) fn others(&self) -> Vec<String> {
+        let me = self.node_id();
+        self.handle.members().into_iter().filter(|m| !m.retired && m.name != me).map(|m| m.name).collect()
+    }
+
+    /// The oldest envelope `node` holds for each of `devices`, one question for all of them, and whether that is its
+    /// whole answer. None if it did not answer within `HELD_WAIT`. A stray query as any other: every release answers it.
+    pub(crate) async fn held_at(&self, node: &str, devices: &[DeviceId]) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
+        note_asked(node, devices.len());
+        // One seek in `message_idx1` a device, however many envelopes one has.
+        let oldest = "id IN (SELECT (SELECT min(m.id) FROM message m WHERE m.device=w.value) FROM json_each(?) w)";
+        let params = [murmur::Value::Text(hex_list(devices))];
+        let hint = [node];
+        let page = self.handle.query_stray("message", oldest, &params, "id", HELD_ROWS, &hint);
+        let page = tokio::time::timeout(HELD_WAIT, page).await.ok()?.ok()?;
+        let whole = page.complete && page.rows.len() < HELD_ROWS;
+        // Nothing and not whole: the node was not reached (`query_stray` leaves such a one out).
+        if page.rows.is_empty() && !page.complete {
+            return None;
+        }
+        let read = |row: Row| {
+            let held: Held = serde_json::from_str(&row.value).ok()?;
+            let envelope = (row.id.parse().ok()?, oyip::unb64(&held.envelope).ok()?, held.received_at);
+            Some((crate::blobs::unhex(&held.device)?, envelope))
+        };
+        Some((page.rows.into_iter().filter_map(read).collect(), whole))
     }
 
     /// The device's envelopes this node holds, oldest first: no other node asked.
@@ -427,6 +482,32 @@ pub(crate) fn cleared(complete: bool) -> rusqlite::Result<()> {
     } else {
         Err(sql_err(std::io::Error::new(std::io::ErrorKind::NotConnected, "incomplete: a holder did not answer")))
     }
+}
+
+/// An envelope: id, its bytes, when it came (ms).
+pub(crate) type Envelope = (u64, Vec<u8>, u64);
+
+/// Devices as the parameter of one query for all of them (`json_each`), as `message.device` has them.
+fn hex_list(devices: &[DeviceId]) -> String {
+    serde_json::json!(devices.iter().map(|device| hex(device)).collect::<Vec<_>>()).to_string()
+}
+
+/// `YO_TEST_ASK_LOG=PATH` (tests of hub processes only, never set on a hub): each question of `held_at` a line there,
+/// the node asked and for how many devices.
+fn note_asked(node: &str, devices: usize) {
+    static LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    let Some(path) = LOG.get_or_init(|| std::env::var_os("YO_TEST_ASK_LOG").map(Into::into)) else { return };
+    if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = std::io::Write::write_all(&mut log, format!("{node} {devices}\n").as_bytes());
+    }
+}
+
+/// A row of `Store::held_at`.
+#[derive(Deserialize)]
+struct Held {
+    device: String,
+    envelope: String,
+    received_at: u64,
 }
 
 #[derive(Deserialize)]
@@ -675,6 +756,30 @@ mod tests {
         let store = Store::start(config, None, true).unwrap();
         crate::db::initialize(&store).unwrap();
         store
+    }
+
+    /// The others are asked only for a device whose Yos go to another node, or did until it came here a moment ago.
+    #[test]
+    fn only_devices_whose_yos_go_elsewhere_are_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE account_device(id BLOB, home_node TEXT, inbox_node TEXT)").unwrap();
+        let devices = [[1u8; 16], [2; 16], [3; 16], [4; 16]];
+        let [home, elsewhere, back, far] = devices;
+        for (device, home, inbox) in [
+            (home, "hub-0", None),
+            (elsewhere, "hub-0", Some("hub-1")),
+            (back, "hub-1", Some("hub-0")),
+            (far, "hub-1", None),
+        ] {
+            conn.execute("INSERT INTO account_device VALUES(?1,?2,?3)", (&device[..], home, inbox)).unwrap();
+        }
+        assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, far]);
+        let (came, _) = store.arrivals.lock().unwrap().fetched(back, "hub-1", "hub-0", Instant::now());
+        assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, back, far], "it only just came");
+        store.arrivals.lock().unwrap().caught_up(&back, Fetching { here: true, ..came });
+        assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, far], "all asked since");
     }
 
     fn devices_left(store: &Store) -> Vec<String> {

@@ -278,8 +278,8 @@ pub struct Hub {
     halted: std::sync::OnceLock<std::io::Error>,
     /// Each device's last push and the one held for the end of its window (spec 4.2, `mail::Pushes`).
     pushes: Mutex<mail::Pushes>,
-    /// Long polls waiting for mail, by device.
-    waiting: Mutex<HashMap<DeviceId, Arc<Notify>>>,
+    /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
+    waiting: Mutex<std::collections::BTreeMap<DeviceId, Arc<Notify>>>,
     /// What the other members hold of devices' envelopes, per device, from the last ask (`mail::Others`).
     others: Mutex<mail::OthersCache>,
     /// What each device's last `split=1` fetch handed out, and when: its `split=2` leaves those out (`mail::Handed`).
@@ -648,6 +648,7 @@ impl Hub {
             _ => None,
         };
         let watcher = self.db.murm.is_some().then(|| tokio::spawn(self.clone().watch_node()));
+        let asker = self.db.murm.is_some().then(|| tokio::spawn(self.clone().ask_for_waiting()));
         // The nearest node's host on the answers (spec 4.1 Relay): this node's own checked and noted every minute.
         let relayer = Some(tokio::spawn(self.clone().keep_relays()));
         // A recent read point for the deliveries (`mail::READ_POINT_AGE`): no round trip to the leader in a send.
@@ -698,7 +699,7 @@ impl Hub {
             // It stops the instances once the hub closes; it is given the time to.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), supervisor).await;
         }
-        for task in [watcher, keeper, relayer].into_iter().flatten() {
+        for task in [watcher, asker, keeper, relayer].into_iter().flatten() {
             task.abort();
         }
         match self.halted.get() {

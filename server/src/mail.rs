@@ -68,6 +68,14 @@ pub(crate) struct OthersCache {
 /// Envelopes of a device: id, envelope, when it came (ms).
 type Envelopes = Vec<(u64, Vec<u8>, u64)>;
 
+/// How often the others are asked for the devices that wait here while their Yos go to another node
+/// (`Hub::ask_for_waiting`), in ms: each round anew somewhere between, so the nodes' rounds do not fall together.
+const ASK_FOR_WAITING_MS: std::ops::Range<u64> = 1500..2500;
+/// The most waiting devices one round looks at (one read), and the most it asks for: the next goes on from there.
+const WAITING_LOOKED_AT: usize = 2048;
+const WAITING_ASKED_FOR: usize = 512;
+/// A node that did not answer such a question in time is left out so long.
+const ASK_REST: Duration = Duration::from_secs(15);
 const OTHERS_KEEP: Duration = Duration::from_secs(5);
 const OTHERS_BYTES: usize = 64 << 20;
 /// How long an ask takes at most (`Store::fetch_elsewhere`, 3 s a member), and some.
@@ -121,6 +129,11 @@ impl OthersCache {
     /// came is not this one's: another beside it, and what that kept goes.
     fn ask(&mut self, device: DeviceId, arrival: u64) -> bool {
         self.expire();
+        self.begin(device, arrival)
+    }
+
+    /// `ask` for one of many, `expire` done.
+    fn begin(&mut self, device: DeviceId, arrival: u64) -> bool {
         let entry = self.devices.entry(device).or_default();
         if entry.arrival != arrival {
             self.bytes -= entry.bytes();
@@ -572,7 +585,7 @@ fn inbox_items(rows: Vec<(u64, Vec<u8>, u64)>) -> Vec<api::InboxItem> {
 /// but for one taken elsewhere a moment ago or before the device fetched here; its home holds every one. At its home
 /// one answer. Elsewhere a short fetch with `split=1` is answered `206` with this node's part at once, `split=2` with
 /// what the home adds; without it, with both. A long poll answers with this node's part; with none, it asks the home
-/// once, then waits: an envelope for the device comes here and wakes it.
+/// once, then waits: an envelope for the device comes here and wakes it, or is asked for (`Hub::ask_for_waiting`).
 impl Hub {
     fn others(&self) -> std::sync::MutexGuard<'_, OthersCache> {
         self.others.lock().unwrap_or_else(PoisonError::into_inner)
@@ -604,6 +617,115 @@ impl Hub {
                 }
             }
         });
+    }
+
+    /// While serving in a mesh: a device whose requests reach one node and another may wait here while its Yos go
+    /// there (`Store::note_inbox` writes seldom), and nothing would wake it before its poll ends. So every two seconds
+    /// or so the others are asked for all such devices at once: one question to each, whatever the number of devices,
+    /// never a second before the first is answered or given up, none if there is no such device, and none for a while to
+    /// a node that did not answer in time. The oldest envelope found is kept as an ask of the device's own is
+    /// (`ask_others`) and wakes its poll; the rest comes with its next fetch.
+    pub(crate) async fn ask_for_waiting(self: Arc<Self>) {
+        let Some(store) = &self.db.murm else { return };
+        let mut after: Option<DeviceId> = None;
+        let mut own: Option<rusqlite::Connection> = None;
+        let mut resting: HashMap<String, Instant> = HashMap::new();
+        loop {
+            tokio::time::sleep(Duration::from_millis(rand::random_range(ASK_FOR_WAITING_MS))).await;
+            if self.halted() || store.handle.leaving() {
+                continue;
+            }
+            let waiting = self.waiting_after(&mut after);
+            if waiting.is_empty() {
+                continue;
+            }
+            // On a connection of its own: the hub's shared one is the requests'.
+            let conn = own.take();
+            let looked = self.blocking(move |hub| -> rusqlite::Result<_> {
+                let Some(store) = &hub.db.murm else { return Ok(None) };
+                let conn = conn.map_or_else(|| store.read(), Ok)?;
+                Ok(Some((store.away(&waiting, &conn)?, conn)))
+            });
+            let away = match looked.await {
+                Ok(Ok(Some((away, conn)))) => {
+                    own = Some(conn);
+                    away
+                }
+                Ok(Err(error)) => {
+                    eprintln!("oy: which waiting devices' Yos go elsewhere: {error}");
+                    continue;
+                }
+                _ => continue,
+            };
+            let started = Instant::now();
+            resting.retain(|_, until| *until > started);
+            let mut nodes = store.others();
+            let all = nodes.len();
+            nodes.retain(|node| !resting.contains_key(node));
+            if away.is_empty() || nodes.is_empty() {
+                continue;
+            }
+            // Asked as by the device itself: one with an ask under way is left out, and an acknowledgement meanwhile counts.
+            let mut open: HashMap<DeviceId, u64> = {
+                let mut others = self.others();
+                others.expire();
+                let mine = away.into_iter().map(|device| (device, self.db.arrival(&device)));
+                mine.filter(|(device, arrival)| others.begin(*device, *arrival)).take(WAITING_ASKED_FOR).collect()
+            };
+            if open.is_empty() {
+                continue;
+            }
+            let devices: Vec<DeviceId> = open.keys().copied().collect();
+            let asks = nodes.into_iter().map(|node| {
+                let devices = &devices;
+                async move {
+                    let held = store.held_at(&node, devices).await;
+                    (node, held)
+                }
+            });
+            let (mut answers, mut whole) = (asks.collect::<futures_util::stream::FuturesUnordered<_>>(), 0);
+            while let Some((node, held)) = futures_util::StreamExt::next(&mut answers).await {
+                let Some((held, all_of_it)) = held else {
+                    resting.insert(node, Instant::now() + ASK_REST);
+                    continue;
+                };
+                whole += usize::from(all_of_it);
+                // The first to have one wakes the device: not held up by a slower node.
+                for (device, envelope) in held {
+                    if let Some(arrival) = open.remove(&device) {
+                        self.found_elsewhere(device, arrival, started, Some((vec![envelope], false)));
+                    }
+                }
+            }
+            // The others hold nothing for these: sure only if every one said so.
+            for (device, arrival) in open {
+                self.found_elsewhere(device, arrival, started, (whole == all).then(|| (Vec::new(), true)));
+            }
+        }
+    }
+
+    /// The next waiting devices after `after`, at most `WAITING_LOOKED_AT`, from the start again past the last one.
+    fn waiting_after(&self, after: &mut Option<DeviceId>) -> Vec<DeviceId> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let from = after.map_or(Unbounded, Excluded);
+        let mut next: Vec<DeviceId> =
+            waiting.range((from, Unbounded)).take(WAITING_LOOKED_AT).map(|(device, _)| *device).collect();
+        if let (Some(last), true) = (*after, next.len() < WAITING_LOOKED_AT) {
+            let room = WAITING_LOOKED_AT - next.len();
+            next.extend(waiting.range(..=last).take(room).map(|(device, _)| *device));
+        }
+        *after = next.last().copied();
+        next
+    }
+
+    /// An ask for `device` ended: what it found is kept for its next answer and wakes its long poll.
+    fn found_elsewhere(&self, device: DeviceId, arrival: u64, started: Instant, found: Option<(Envelopes, bool)>) {
+        if self.others().answered(device, arrival, started, &HashSet::new(), found) {
+            if let Some(notify) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(&device) {
+                notify.notify_waiters();
+            }
+        }
     }
 }
 

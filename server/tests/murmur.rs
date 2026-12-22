@@ -3527,6 +3527,154 @@ async fn the_fetch_node_follows_the_device_and_a_flapping_one_writes_little() {
     assert_eq!(fetches_at(&cluster, 0, &phone), "hub-2", "a flapping device: one write per node in 5 minutes");
 }
 
+/// A phone whose requests go to one node and another gets its Yos while it waits, though the mesh has the other one as
+/// its fetch node (`INBOX_NOTE_EVERY`: hub-1 does not write again): the waiting node asks the others again. Before, it
+/// asked once at the start, and a Yo sent later came only with the next fetch, up to 25 s after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_poll_back_at_a_node_gets_the_yos_that_still_go_to_the_other() {
+    let cluster = MurmCluster::start(false).await;
+    let urls = &cluster.urls;
+    let phone = Phone::register_with_prekeys(&urls[0], "swinger", [93; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    for i in [1, 2] {
+        phone.inbox(&urls[i], 0).await;
+        let there = format!("hub-{i}");
+        wait_for("it fetches there", Duration::from_secs(10), || {
+            (0..3).all(|n| fetches_at(&cluster, n, &phone) == there)
+        })
+        .await;
+    }
+    // Back at hub-1, twice: the Yo sent while it waits is kept at hub-0, which took it, and hub-2.
+    for marker in [0x97, 0x98] {
+        let sent = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Phone::deliver_to(&urls[0], &phone, marker).await;
+            std::time::Instant::now()
+        };
+        let waits = async { (phone.inbox(&urls[1], 20).await, std::time::Instant::now()) };
+        let ((got, answered), sent) = tokio::join!(waits, sent);
+        assert_eq!(fetches_at(&cluster, 0, &phone), "hub-2", "not written again");
+        assert_eq!(markers(&got), [marker], "in the answer of the fetch that waited");
+        let took = answered.saturating_duration_since(sent);
+        assert!(took < Duration::from_secs(5), "woken, not at its end: {took:?}");
+        phone.ack(&urls[1], got.items.iter().map(|i| i.id).collect()).await;
+        assert!(phone.inbox(&urls[1], 1).await.items.is_empty(), "once");
+    }
+}
+
+/// The same when the phone's fetch node changes only while it waits: a short fetch of its goes to another node. What was
+/// asked before the hub saw it come back is not handed out (`Arrivals`), so the poll woken may be answered with nothing,
+/// once: the next one, which a client sends at once, has the Yo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_poll_gets_the_yos_that_go_elsewhere_since_it_waits() {
+    let cluster = MurmCluster::start(false).await;
+    let urls = &cluster.urls;
+    let phone = Phone::register_with_prekeys(&urls[0], "splitter", [94; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    phone.inbox(&urls[1], 0).await;
+    wait_for("it fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1").await;
+    let sent = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        phone.inbox(&urls[2], 0).await;
+        wait_for("then at hub-2", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-2").await;
+        Phone::deliver_to(&urls[0], &phone, 0x99).await;
+        std::time::Instant::now()
+    };
+    let waits = async {
+        let mut got = phone.inbox(&urls[1], 20).await;
+        if got.items.is_empty() {
+            got = phone.inbox(&urls[1], 20).await;
+        }
+        (got, std::time::Instant::now())
+    };
+    let ((got, answered), sent) = tokio::join!(waits, sent);
+    assert_eq!(markers(&got), [0x99], "in the answer of the fetch that waited, or the next");
+    let took = answered.saturating_duration_since(sent);
+    assert!(took < Duration::from_secs(5), "woken, not at its end: {took:?}");
+}
+
+/// Many phones wait at a node their Yos do not go to, and the third node is slow, then dead: each gets its Yo well
+/// before its poll ends, and the waiting node asks each other one at most once a round for all of them together, the one
+/// that does not answer hardly at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_phones_are_asked_for_together_and_a_slow_or_dead_node_is_left_alone() {
+    const PHONES: u8 = 24;
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    // The leader takes the Yos: neither it nor the waiting node is the one that fails.
+    let taking = cluster.leader().await;
+    let (waiting, failing) = ((taking + 1) % 3, (taking + 2) % 3);
+    let log = cluster.root.join("asked");
+    cluster.kill(waiting);
+    cluster.restart_with(waiting, &[("YO_TEST_ASK_LOG", log.to_str().unwrap())]).await;
+    let urls = cluster.urls.clone();
+    let mut phones = Vec::new();
+    for n in 0..PHONES {
+        let phone = Phone::register_with_prekeys(&urls[taking], &format!("crowd{n}"), [100 + n; 16], 1).await;
+        known_at(&cluster, waiting, &phone).await;
+        phones.push(phone);
+    }
+    // To the waiting node, back to the taking one: that is where their Yos go, and the waiting node does not write again.
+    for at in [waiting, taking] {
+        for phone in &phones {
+            phone.inbox(&urls[at], 0).await;
+        }
+        let there = format!("hub-{at}");
+        wait_for("they fetch there", Duration::from_secs(20), || {
+            phones.iter().all(|p| [waiting, taking].iter().all(|n| fetches_at(&cluster, *n, p) == there))
+        })
+        .await;
+    }
+    let asked = |node: usize| {
+        let lines = std::fs::read_to_string(&log).unwrap_or_default();
+        lines.lines().filter(|l| l.starts_with(&format!("hub-{node} "))).count()
+    };
+    for (round, how) in ["slow", "dead"].into_iter().enumerate() {
+        match how {
+            "slow" => cluster.signal(failing, "-STOP"),
+            _ => cluster.kill(failing),
+        }
+        let (before, began) = ([asked(taking), asked(failing)], std::time::Instant::now());
+        let marker = 0xa0 + round as u8;
+        let polls = futures_util::future::join_all(phones.iter().map(|phone| {
+            let url = &urls[waiting];
+            async move {
+                let mut got = phone.inbox(url, 25).await;
+                if got.items.is_empty() {
+                    got = phone.inbox(url, 25).await;
+                }
+                assert_eq!(markers(&got), [marker], "{how}: the Yo, once");
+                let took = began.elapsed();
+                phone.ack(url, got.items.iter().map(|i| i.id).collect()).await;
+                took
+            }
+        }));
+        let sends = async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            for phone in &phones {
+                Phone::deliver_to(&urls[taking], phone, marker).await;
+            }
+        };
+        let (took, ()) = tokio::join!(polls, sends);
+        let longest = took.into_iter().max().unwrap();
+        assert!(longest < Duration::from_secs(16), "{how}: woken, not at the poll's end: {longest:?}");
+        let secs = began.elapsed().as_secs_f64();
+        let now = [asked(taking) - before[0], asked(failing) - before[1]];
+        // A round takes 1.5 s at least, and the one under way at the start counts too.
+        assert!(now[0] >= 1 && now[0] as f64 <= secs / 1.5 + 2.0, "{how}: {now:?} questions in {secs:.0} s");
+        assert!(now[1] as f64 <= secs / 15.0 + 2.0, "{how}: the node that does not answer: {now:?} in {secs:.0} s");
+    }
+    // Nobody waits: nobody is asked.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let before = asked(taking) + asked(failing);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(asked(taking) + asked(failing), before, "no question without a device that waits");
+}
+
 /// A rolling update: while a member of a release before is in the mesh (its fetches ask the device's home only), a
 /// Yo keeps a copy at the device's home too (`node_feature`); with every member new, two copies (see
 /// `a_device_fetches_where_it_is_and_its_yos_come_there`).
