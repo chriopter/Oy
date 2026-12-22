@@ -116,6 +116,8 @@ pub enum Ix {
     Outdated,
     /// This account's profile key is to go to them (`key_due`, neither blocked nor gone).
     KeyDue,
+    /// It went to them, and a device of theirs was not heard of since (`Client::key_due_again`).
+    KeyUnheard,
     /// A receipt or a decryption error is due to them (`answer_due`).
     Answer,
     /// Pinned to this account key (not gone).
@@ -140,6 +142,9 @@ impl Ix {
         if contact.key_due && !blocked && !gone {
             ix.push(Ix::KeyDue);
         }
+        if !contact.key_unheard.is_empty() && !blocked && !gone {
+            ix.push(Ix::KeyUnheard);
+        }
         let receipt = contact.receipt_due && !contact.devices.is_empty();
         if !blocked && !gone && !contact.unconfirmed && (receipt || !contact.decryption_errors.is_empty()) {
             ix.push(Ix::Answer);
@@ -163,6 +168,7 @@ impl Ix {
             Ix::Blocked => "b".into(),
             Ix::Outdated => "o".into(),
             Ix::KeyDue => "d".into(),
+            Ix::KeyUnheard => "u".into(),
             Ix::Answer => "a".into(),
             Ix::Key(key) => format!("k{}", hex(key)),
             Ix::Name(name) => format!("n{name}"),
@@ -840,14 +846,51 @@ pub struct Contact {
     pub key_due: bool,
     /// The current profile key was queued for them.
     pub key_given: bool,
+    /// Its generation.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub key_given_gen: u32,
     /// When the key last went back for an identified message of theirs: once an hour at most (spec 3.3).
     pub key_resent_at: u64,
     /// The latest generation of their profile key seen: an older carried key is not taken.
     pub key_gen: u32,
+    /// The generation of the key held (0: not told), and when the message that named it last was made.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub key_held_gen: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub key_at: u64,
+    /// Other keys of theirs seen: left for a later one, or refused by the hub (`their_key`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys_aside: Vec<KeyAside>,
+    /// Their devices this account's key went to and that did not show it since (`Client::key_due_again`), when it went
+    /// last (by the hub's clock, and by this device's), and how often.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_unheard: Vec<Key>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub key_sent_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub key_sent_at: u64,
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub key_tries: u32,
     /// Its resend trail (`sent`, `sent_devices`) is in the store, not here (records read on demand, `statedb`):
     /// taken in when used (`Client::take_trail`), let go once saved.
     #[serde(skip)]
     pub trail_out: bool,
+}
+
+/// A key of a contact's beside the one held.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyAside {
+    pub key: [u8; 32],
+    /// Its generation (0: not told), and when the message that named it last was made.
+    pub generation: u32,
+    pub at: u64,
+    /// When the hub refused it, first and last (ms; 0: never).
+    pub refused_at: u64,
+    pub tried_at: u64,
+}
+
+fn is_zero32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A contact's resend trail as the store has it (`Store::trail`).
@@ -916,7 +959,7 @@ pub struct Outgoing {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub as_request: bool,
     /// The word of a group left, or of its user taken out: the group send token of before (spec 3.4), as the hub gives
-    /// no other.
+    /// no other. (None: it goes with their key or not at all, `Client::is_parting`.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parting: Option<String>,
 }
@@ -1143,6 +1186,9 @@ pub struct State<C> {
     pub requests_open: bool,
     /// The hub has the current access key check and `requests_open`.
     pub access_key_told: bool,
+    /// When (the hub's clock; 0: not noted).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub access_key_told_ms: u64,
     /// A block must revoke the old access check before the outbox goes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_access_due: bool,

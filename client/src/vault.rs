@@ -433,15 +433,14 @@ impl<C: AppContent> Client<C> {
         Ok(drift(&self.account_devices()?))
     }
 
-    /// The vault's profile key where it is newer than this device's (a sibling rotated it, a new phone): taken.
-    fn take_vault_profile_key(&mut self, contents: &Contents) {
+    /// The vault's profile key where it is newer than this device's (a sibling rotated it, a new phone): taken. Not put
+    /// into the storage: that may have a newer one, which the vault gets last.
+    pub(crate) fn take_vault_profile_key(&mut self, contents: &Contents) {
         let key: Option<[u8; 32]> = contents.profile_key.as_deref().and_then(|k| k.try_into().ok());
         if let Some(key) = key.filter(|_| contents.profile_key_gen > self.state.profile_key_gen) {
-            self.state.profile_key = Some(key);
-            self.state.profile_key_gen = contents.profile_key_gen;
-            self.state.profile_key_taken = true;
-            self.state.access_key_told = false;
-            self.store_own_key();
+            self.own_key_taken(key, contents.profile_key_gen);
+            // Made for a block this device may not know of: the storage is read before the key goes to anyone.
+            self.state.storage_fetched = false;
         }
     }
 

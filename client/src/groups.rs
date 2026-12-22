@@ -69,7 +69,7 @@ const GROUP_AUTH_NEW_MS: u64 = 60_000;
 const UNENDORSED_RETRY_MS: u64 = 3_600_000;
 /// It ends, told (`Event::NotSent`), when the hub says no after this long: an endorsement lives two days at most, so by
 /// then every one was made anew.
-const UNENDORSED_MS: u64 = 3 * 24 * 3_600_000;
+pub(crate) const UNENDORSED_MS: u64 = 3 * 24 * 3_600_000;
 const UNVERIFIED: Error = Error::Protocol("the own profile key credential does not verify");
 
 fn secret(key: &GroupKey) -> GroupSecretParams {
@@ -968,6 +968,7 @@ impl<C: AppContent> Client<C> {
         }
         let leaving = matches!(&intent, Intent::Remove(users) if users.contains(&me));
         let mut was_refused = false;
+        let mut asked = matches!(intent, Intent::Purge | Intent::Key); // nothing the user waits for
         for _ in 0..CHANGE_TRIES {
             // Out of it already (another device of this account was first, or a member removed it): as asked.
             if leaving && self.state.groups.get(id).is_some_and(|g| g.left) {
@@ -1014,8 +1015,14 @@ impl<C: AppContent> Client<C> {
                 }
                 Intent::Key => {}
             }
-            if actions.is_empty() {
+            // Done already, as the group is known here: only if the hub says so too. Not every change is told (`tell`).
+            if actions.is_empty() && asked {
                 return Ok(());
+            }
+            if actions.is_empty() {
+                self.fetch_group(id)?;
+                asked = true;
+                continue;
             }
             if after.len() > self.group_size.max(group.members.len()) {
                 return Err(Error::GroupFull(self.group_size));
@@ -1065,25 +1072,25 @@ impl<C: AppContent> Client<C> {
     /// Tells `users` (all but this account) that the group is at its revision now. Between this account and who is not in
     /// it any more (one of them left) the hub endorses nothing now: that goes under the endorsement of the group `before`
     /// the change, and without one, nor their key, not at all, never signed (spec 3.4).
-    fn tell(&mut self, id: &str, users: &[String], before: Option<&Group>) -> Result<()> {
+    pub(crate) fn tell(&mut self, id: &str, users: &[String], before: Option<&Group>) -> Result<()> {
         let group = self.state.groups.get(id).cloned().ok_or(Error::Internal("a group"))?;
         let tag = GroupTag { key: key_of(&group)?, revision: group.revision };
-        let mut reached = self.reach_all(users)?;
         let mut parting = std::collections::BTreeMap::new();
-        for user in &reached {
-            let keyed = self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some());
+        for user in users.iter().filter(|u| **u != self.state.user_id) {
             if (group.left || !group.members.contains(user)) && self.group_send_token(user).is_none() {
                 match before.and_then(|g| self.token_of(g, user)) {
-                    None if keyed => {}
+                    None if self.has_key(user) => {}
                     token => _ = parting.insert(user.clone(), token),
                 }
             }
         }
-        reached.retain(|user| parting.get(user) != Some(&None));
+        // Who cannot be told is not asked the hub about either.
+        let users: Vec<String> = users.iter().filter(|user| parting.get(*user) != Some(&None)).cloned().collect();
+        let reached = self.reach_all(&users)?;
         self.atomic(|c| {
-            let first = c.state.next_seq;
+            let first = c.state.next_seq; // the last one given
             c.queue(&reached, None, C::from_control(Control::Group(tag)))?;
-            for item in c.state.outbox.iter_mut().filter(|item| item.seq >= first) {
+            for item in c.state.outbox.iter_mut().filter(|item| item.seq > first) {
                 item.parting = parting.get(&item.user).cloned().flatten();
             }
             c.persist()
@@ -1109,17 +1116,16 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The hub refused the group send token of the message `seq` to `user`: the endorsements are fetched anew before it
-    /// goes again. `true`: refused with new ones too, so that message waits (`unendorsed`), no other.
-    pub(crate) fn endorsement_refused(&mut self, seq: u64, user: &str) -> bool {
+    /// goes again. Refused with new ones too, that message waits (`unendorsed`), no other.
+    pub(crate) fn endorsement_refused(&mut self, seq: u64, user: &str) {
         if self.endorse_refused.get(&seq) == Some(&None) {
             self.endorse_refused.insert(seq, Some(self.monotonic() + UNENDORSED_RETRY_MS));
-            return true;
+            return;
         }
         self.endorse_refused.insert(seq, None);
         for (_, group) in self.state.groups.iter_mut().filter(|(_, g)| g.endorsements.contains_key(user)) {
             group.endorsed_until = 0;
         }
-        false
     }
 
     /// Whether a message waits, the hub having refused it with two group send tokens: never signed instead.
@@ -1182,7 +1188,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether what goes to `user` can be sealed: with their key, or a group's endorsement in date.
-    fn sealable(&self, user: &str) -> bool {
+    pub(crate) fn sealable(&self, user: &str) -> bool {
         self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some()) || self.group_send_token(user).is_some()
     }
 
@@ -1200,25 +1206,8 @@ impl<C: AppContent> Client<C> {
         self.beside.endorse_none.get(id).is_none_or(|until| *until <= self.monotonic())
     }
 
-    /// The hub gives no endorsements for a group now: what waits for them since `UNENDORSED_MS` ends, told.
-    fn no_endorsements(&mut self, id: &str) {
-        self.beside.endorse_none.insert(id.to_owned(), self.monotonic() + UNENDORSED_RETRY_MS);
-        let ended: Vec<u64> = (self.state.outbox.iter())
-            .filter(|item| self.waited_out(item) && self.endorsement_due(item).as_deref() == Some(id))
-            .map(|item| item.seq)
-            .collect();
-        for seq in ended {
-            self.end_waiting(seq, "a group's member without an endorsement");
-        }
-    }
-
-    /// Whether a message waited long enough for an endorsement: it ends with the hub's next "no", never without asking.
-    pub(crate) fn waited_out(&self, item: &crate::state::Outgoing) -> bool {
-        (self.clock)().saturating_sub(item.queued_at) > UNENDORSED_MS
-    }
-
     /// The group from the hub for its endorsements. An error: not now, they are still due. Refused for good, or an
-    /// answer without any: what goes to its members waits, asked again in a while (`no_endorsements`).
+    /// answer without any: what goes to its members waits, asked again in a while (`settle`).
     pub(crate) fn fetch_endorsements(&mut self, id: &str) -> Result<()> {
         // Its params come from the app after a start: until then it waits.
         if self.zk.is_none() {
@@ -1231,7 +1220,9 @@ impl<C: AppContent> Client<C> {
         }
         let now = self.now_s();
         if self.state.groups.get(id).is_none_or(|g| g.endorsed_until <= now + 60) {
-            self.no_endorsements(id);
+            // None now: what waits for them is not tried for a while, or ends.
+            self.beside.endorse_none.insert(id.to_owned(), self.monotonic() + UNENDORSED_RETRY_MS);
+            self.settle();
         }
         Ok(())
     }
@@ -1287,9 +1278,12 @@ impl<C: AppContent> Client<C> {
         }
         let sent_at_ms = self.next_sent_at();
         let keep = shown(&content);
-        // A Yo to accepted contacts or joined members carries the profile key (spec 3.3); never to a request.
+        // A Yo to accepted contacts or joined members carries the profile key (spec 3.3); never to a request, nor to who
+        // may be blocked on another device.
         let accepted = users.iter().all(|user| {
-            self.in_joined_group(user) || self.state.contacts.get(user).is_some_and(|c| c.accepted && !c.blocked)
+            self.blocks_known(user)
+                && (self.in_joined_group(user)
+                    || self.state.contacts.get(user).is_some_and(|c| c.accepted && !c.blocked))
         });
         let key = self.state.profile_key.filter(|_| accepted).map(|key| (key, self.state.profile_key_gen.max(1)));
         let transcript = group.is_none() && keep && users.len() == 1;
@@ -1313,6 +1307,17 @@ impl<C: AppContent> Client<C> {
             }
         }
         Ok(())
+    }
+
+    /// Whether this is the word of a group's change to who is not in it with this account any more: never signed, that
+    /// names the two (spec 3.4). By what it says, so also if a build before `Outgoing::parting` saved it.
+    pub(crate) fn is_parting(&self, item: &crate::state::Outgoing) -> bool {
+        let plain = oyip::decode::<oyip::seal::envelope::Plain>(&item.plain).ok().filter(|_| item.device.is_none());
+        let message = plain.and_then(|plain| crate::Message::<C>::decode(plain.content.as_slice()).ok());
+        message.is_some_and(|m| match m.content.control() {
+            Some(Control::Group(tag)) => item.user != self.state.user_id && !self.both_in(Some(&tag), &item.user),
+            _ => false,
+        })
     }
 
     /// Whether this account and `user` are both in the group a message names (one of no group: yes).

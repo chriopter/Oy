@@ -17,6 +17,8 @@ pub(crate) fn is_limit(error: &Error) -> bool {
 /// How long a message waits for a friend's new key after the hub refused the one held (spec 3.3): a rotation reaches
 /// everyone within minutes, or when the friend's app next runs.
 const KEY_WAIT_MS: u64 = 24 * HOUR_MS;
+/// How long the inbox counts as just read (`settle`): the round that read it.
+const INBOX_READ_MS: u64 = 60_000;
 
 impl<C: AppContent> Client<C> {
     /// Sends the outbox now, the message just queued and saved. What cannot go now waits: the send succeeded (3.2), so
@@ -58,26 +60,58 @@ impl<C: AppContent> Client<C> {
         self.state.next_seq += 1;
         let (queued_at, seq, user) = ((self.clock)(), self.state.next_seq, user.to_owned());
         self.state.outbox.push_back(Outgoing { queued_at, seq, user, plain, non_urgent, ..Default::default() });
-        self.prune_outbox();
+        self.settle();
     }
 
-    /// Keep recent envelopes, newest first for the cap, without changing their delivery order.
-    pub(super) fn prune_outbox(&mut self) -> bool {
+    /// The one place that ends what waits: past the retention limit; or, with the inbox just read to its end (a key may
+    /// have been there), after `KEY_WAIT_MS` for a friend's new key, or `UNENDORSED_MS` for an endorsement once the hub
+    /// said "no" again. Never what is on its way. Called when something is queued, the inbox was read, or the hub said
+    /// "no". Whether anything ended.
+    pub(super) fn settle(&mut self) -> bool {
         let now = (self.clock)();
+        let read = self.beside.inbox_read_at.is_some_and(|at| !passed(self.monotonic(), at, INBOX_READ_MS));
         let mut counts = BTreeMap::new();
-        let mut dropped = Vec::new();
+        let (mut kept, mut unendorsed, mut unkeyed) = (Vec::new(), Vec::new(), Vec::new());
         for item in self.state.outbox.iter().rev() {
-            let count = counts.entry(item.user.clone()).or_insert(0usize);
-            if now.saturating_sub(item.queued_at) > OUTBOX_KEPT_MS || *count >= OUTBOX_PER_RECIPIENT {
-                dropped.push(item.seq);
+            let count = counts.entry(item.user.as_str()).or_insert(0usize);
+            let age = now.saturating_sub(item.queued_at);
+            if self.delivering.contains(&item.user) {
+                *count += 1;
+            } else if age > OUTBOX_KEPT_MS || *count >= OUTBOX_PER_RECIPIENT {
+                kept.push(item.seq);
             } else {
                 *count += 1;
+                if !read || age <= KEY_WAIT_MS || item.as_request {
+                    continue;
+                }
+                let refused = self.unendorsed(item.seq) && !self.has_key(&item.user);
+                let due = self.endorsement_due(item);
+                if refused || due.is_some() {
+                    let no = refused || due.is_some_and(|id| !self.may_ask_endorsements(&id));
+                    if no && age > groups::UNENDORSED_MS {
+                        unendorsed.push(item.seq);
+                    }
+                } else if self.key_awaited(&item.user)
+                    && self.group_send_token(&item.user).is_none()
+                    && item.parting.is_none()
+                    && now.saturating_sub(self.state.contacts.get(&item.user).map_or(0, |c| c.key_refused_at))
+                        > KEY_WAIT_MS
+                {
+                    unkeyed.push(item.seq);
+                }
             }
         }
-        for seq in &dropped {
-            self.end_waiting(*seq, "outbox retention limit");
+        let ended = !kept.is_empty() || !unendorsed.is_empty() || !unkeyed.is_empty();
+        for seq in kept {
+            self.end_waiting(seq, "outbox retention limit");
         }
-        !dropped.is_empty()
+        for seq in unendorsed {
+            self.end_waiting(seq, "a group's member without an endorsement");
+        }
+        for seq in unkeyed {
+            self.end_waiting(seq, "a friend's new key did not come");
+        }
+        ended
     }
 
     /// Takes a message that goes no more out of the outbox.
@@ -85,9 +119,27 @@ impl<C: AppContent> Client<C> {
         let at = self.state.outbox.iter().position(|item| item.seq == seq)?;
         let item = self.state.outbox.get(at).cloned()?;
         self.key_lost(seq, &item.user);
+        self.forget_sent(&item);
         self.state.outbox.remove(at);
         self.drop_one(why.to_owned());
         Some(item)
+    }
+
+    /// What did not go is not among what was sent: sent again, a photo is not taken for one that arrived (`sent_media`).
+    fn forget_sent(&mut self, item: &Outgoing) {
+        let plain = decode::<Plain>(&item.plain).ok().filter(|_| item.device.is_none());
+        let Some(message) = plain.and_then(|p| Message::<C>::decode(p.content.as_slice()).ok()) else { return };
+        if message.content.media().is_none() {
+            return;
+        }
+        if let Err(error) = self.take_trail(&item.user) {
+            self.note(format!("resend trail: {error}"));
+        }
+        let at = message.sent_at_ms;
+        if let Some(contact) = self.state.contacts.get_mut(&item.user) {
+            contact.sent.retain(|sent| Message::<C>::decode(sent).map_or(true, |m| m.sent_at_ms != at));
+            contact.sent_devices.remove(&at);
+        }
     }
 
     /// Ends a message's wait: it goes no more, and the app is told if the user sent it (`Event::NotSent`).
@@ -104,30 +156,37 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Whether `user` is on the account's friend list (added, written to or accepted; a stateless account has none).
+    pub(crate) fn has_key(&self, user: &str) -> bool {
+        self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some())
+    }
+
+    /// Whether this account said yes to `user`, however this device learned it: added, written to or accepted here, on
+    /// another device, or on the friend list. A stateless account has no friends.
     pub(crate) fn is_friend(&mut self, user: &str) -> bool {
         self.open_page_of(user);
+        self.befriended(user)
+    }
+
+    fn befriended(&self, user: &str) -> bool {
         self.state.lists.friend(user).is_some_and(|f| !f.removed.value)
+            || !self.state.stateless && self.state.contacts.get(user).is_some_and(|c| c.accepted)
     }
 
-    /// Whether the hub refused the key held of a friend and the new one is not here yet (spec 3.3).
+    /// Whether what goes next to `user` waits for a friend's new key, no group standing for it.
+    pub(crate) fn waits_for_key(&self, user: &str) -> bool {
+        self.key_awaited(user)
+            && self.group_send_token(user).is_none()
+            && self.state.outbox.iter().find(|item| item.user == user).is_some_and(|item| !item.as_request)
+    }
+
+    /// Whether the hub refused the key held of a friend and the new one is not here yet (spec 3.3): here, or as the
+    /// storage tells it, forgotten by another device or by a build that did not note it.
     pub(crate) fn key_awaited(&self, user: &str) -> bool {
-        self.state.contacts.get(user).is_some_and(|c| c.key_refused_at > 0 && c.profile_key.is_none())
-    }
-
-    /// Ends what waited `KEY_WAIT_MS` for a friend's new key; called with the inbox read, where it would be.
-    pub(crate) fn end_unkeyed(&mut self) {
-        let now = (self.clock)();
-        let refused_at = |user: &str| self.state.contacts.get(user).map_or(0, |c| c.key_refused_at);
-        let ended: Vec<u64> = (self.state.outbox.iter())
-            .filter(|item| now.saturating_sub(item.queued_at) > KEY_WAIT_MS && !item.as_request)
-            .filter(|item| self.key_awaited(&item.user) && self.group_send_token(&item.user).is_none())
-            .filter(|item| now.saturating_sub(refused_at(&item.user)) > KEY_WAIT_MS)
-            .map(|item| item.seq)
-            .collect();
-        for seq in ended {
-            self.forget_waiting(seq, "a friend's new key did not come");
+        if self.has_key(user) {
+            return false;
         }
+        self.state.contacts.get(user).is_some_and(|c| c.key_refused_at > 0)
+            || self.befriended(user) && self.state.lists.key(user).is_some_and(|f| f.value.is_none() && !f.unset())
     }
 
     /// The person chose to send what waits for `user` as a request (spec 3.3): signed, so the hub learns who writes to
@@ -247,9 +306,6 @@ impl<C: AppContent> Client<C> {
 
     /// The sessions the outbox needs, from the hub. A user it cannot get them for now waits.
     pub(super) fn prepare(&mut self) -> Result<()> {
-        if self.prune_outbox() {
-            self.persist()?;
-        }
         let now = (self.clock)();
         let outdated = self.state.contacts.indexed(&crate::state::Ix::Outdated);
         for user in outdated {
@@ -350,12 +406,10 @@ impl<C: AppContent> Client<C> {
         if self.replaced.get() {
             return Err(Error::Replaced);
         }
-        if self.prune_outbox() {
-            self.persist()?;
-        }
-        if self.state.block_access_due {
-            return Ok(self.no_deliveries());
-        }
+        // Whether a friend's key was refused is on their page of the storage too.
+        let unkeyed: BTreeSet<String> =
+            (self.state.outbox.iter()).filter(|i| !self.has_key(&i.user)).map(|i| i.user.clone()).collect();
+        let unread: BTreeSet<String> = unkeyed.into_iter().filter(|user| !self.open_page_of(user)).collect();
         // Users whose envelopes another flush is sending, or that cannot be written to now: theirs wait, in order.
         let mut waiting = self.delivering.clone();
         let now = self.monotonic();
@@ -430,7 +484,7 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         let mut items = Vec::new();
-        let mut too_large = Vec::new();
+        let (mut too_large, mut unsealed) = (Vec::new(), Vec::new());
         // What goes sealed waits for a certificate in date: never identified instead, that names its sender (4.1).
         let certificate = self.certificate();
         let mut awaited = false;
@@ -457,7 +511,11 @@ impl<C: AppContent> Client<C> {
             let (account_key, access) = if sibling {
                 (self.my_account_key(), None)
             } else if let Some(contact) = self.state.contacts.get(&item.user) {
-                (contact.account_key, contact.profile_key)
+                let again = contact.key_again((self.clock)()).filter(|_| !item.as_request);
+                (
+                    contact.account_key,
+                    contact.profile_key.or(again.filter(|_| self.group_send_token(&item.user).is_none())),
+                )
             } else {
                 continue;
             };
@@ -494,12 +552,16 @@ impl<C: AppContent> Client<C> {
             if limited.contains(&item.user)
                 || (!seals && !item.as_request && unendorsed.contains_key(&item.user))
                 || (access.is_none() && !item.as_request && self.unendorsed(item.seq))
-                || (!seals && !item.as_request && self.key_awaited(&item.user))
+                || (!seals && !item.as_request && (self.key_awaited(&item.user) || unread.contains(&item.user)))
                 || self.held_until.deliveries > now
                 || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
             {
                 limited.insert(item.user.clone());
+                continue;
+            }
+            if !seals && (self.is_parting(item) || self.stray_key(item)) {
+                unsealed.push(item.seq);
                 continue;
             }
             let sealed = certificate.as_ref().filter(|_| seals);
@@ -547,6 +609,9 @@ impl<C: AppContent> Client<C> {
                 self.drop_one("too large for an envelope".into());
             }
         }
+        for seq in unsealed {
+            self.forget_waiting(seq, "a word to who cannot be told sealed");
+        }
         for delivery in items.iter_mut().filter(|d| !d.sealed) {
             let (signed, _) = self.sign("POST", &delivery.path, &delivery.envelope);
             delivery.headers.extend(signed);
@@ -584,6 +649,10 @@ impl<C: AppContent> Client<C> {
                     if item.endorsed {
                         self.endorsed_sent += 1;
                     }
+                    if let Some(key) = item.access {
+                        self.their_key_worked(&item.user, key);
+                    }
+                    self.key_word_taken(item.seq);
                 }
                 Some(Ok(response)) if response.status == status::CONFLICT => {
                     let roster = decode::<api::Devices>(&response.body).map_err(Error::from);
@@ -618,27 +687,13 @@ impl<C: AppContent> Client<C> {
                 {
                     // A contact's key that changed: forgotten, the new one may wait in the inbox; it goes again after
                     // the next receive. Only a request's `403` drops it: a forgotten key never loses a message.
-                    if let Some(contact) =
-                        self.state.contacts.get_mut(&item.user).filter(|c| c.profile_key == item.access)
-                    {
-                        contact.profile_key = None;
-                        self.forget_key_stored(&item.user);
-                        // A friend's: what goes to them waits for the new one (`key_awaited`).
-                        if item.access.is_some() && self.is_friend(&item.user) {
-                            let now = (self.clock)().max(1);
-                            if let Some(contact) = self.state.contacts.get_mut(&item.user) {
-                                contact.key_refused_at = now;
-                            }
-                        }
+                    if let Some(key) = item.access {
+                        self.their_key_refused(&item.user, key);
                     }
                     // A group send token refused (expired): the endorsements are fetched anew, it goes again after the
                     // next read.
-                    if item.endorsed && self.endorsement_refused(item.seq, &item.user) {
-                        let old = self.state.outbox.iter().any(|o| o.seq == item.seq && self.waited_out(o));
-                        if old {
-                            self.end_waiting(item.seq, "a group's member, its endorsement refused");
-                            continue;
-                        }
+                    if item.endorsed {
+                        self.endorsement_refused(item.seq, &item.user);
                     }
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
@@ -672,8 +727,7 @@ impl<C: AppContent> Client<C> {
                 }
                 Some(Ok(response)) if gone_for_good(response.status) => {
                     done.insert(item.seq);
-                    self.key_lost(item.seq, &item.user);
-                    self.drop_one(format!("hub refused delivery: {}", response.status));
+                    self.forget_waiting(item.seq, &format!("hub refused delivery: {}", response.status));
                     self.refused_for_good.insert(item.user.clone(), response.status);
                 }
                 // Rate limit, hub trouble, no network, or held behind such an answer: later, in the same order.
@@ -683,6 +737,7 @@ impl<C: AppContent> Client<C> {
         self.state.outbox.retain(|item| !done.contains(&item.seq));
         let outbox = &self.state.outbox;
         self.endorse_refused.retain(|seq, _| outbox.iter().any(|o| o.seq == *seq));
+        self.settle();
         for user in gone {
             self.user_gone(&user);
         }
@@ -691,21 +746,47 @@ impl<C: AppContent> Client<C> {
         }
         for user in recover {
             // The hub never has the plaintext profile key: its encrypted update is read first, then the device
-            // refreshed; not a friend's, as a signed lookup right after the refusal names who wrote to whom.
+            // refreshed; not a friend's or a fellow member's, nor for a group's last word: a signed lookup right after
+            // the refusal names who wrote to whom.
             self.receive_all(0)?;
-            if !self.is_friend(&user) {
+            let request = self.state.outbox.iter().any(|item| item.user == user && !self.is_parting(item));
+            if request && !self.is_friend(&user) && !self.in_joined_group(&user) {
                 self.fetch_bundles(&user)?;
             }
         }
         result.map(|()| changed)
     }
 
-    /// A key's envelope the hub would not take: due again with the next occasion (spec 3.3).
+    /// The hub took the word of this account's key for `user`'s devices.
+    fn key_word_taken(&mut self, seq: u64) {
+        let Some(item) = self.state.outbox.iter().find(|item| item.seq == seq) else { return };
+        let Some(key) = crate::key_word::<C>(item) else { return };
+        if Some(key) == self.state.profile_key {
+            let (user, devices) = (item.user.clone(), item.made_for.clone());
+            self.key_went(&user, &devices);
+        }
+    }
+
+    /// This account's key for who was a fellow member only and is none any more, with nothing else to say to them: signed,
+    /// it would name the two.
+    fn stray_key(&self, item: &Outgoing) -> bool {
+        let user = &item.user;
+        let key = |item: &Outgoing| crate::key_word::<C>(item).is_some();
+        let more = |other: &Outgoing| other.user == *user && !key(other) && !self.is_parting(other);
+        key(item)
+            && !self.in_joined_group(user)
+            && !self.state.contacts.get(user).is_some_and(|c| c.accepted)
+            && !self.state.outbox.iter().any(more)
+    }
+
+    /// A key's word that goes no more, not taken: due again in a while like one that went, if it can go sealed then
+    /// (`key_due_again`, spec 3.3).
     pub(super) fn key_lost(&mut self, seq: u64, user: &str) {
         if self.state.outbox.iter().any(|o| o.seq == seq && is_key::<C>(o)) {
-            if let Some(contact) = self.state.contacts.get_mut(user) {
-                (contact.key_given, contact.key_resent_at) = (false, 0);
-            }
+            let Some(contact) = self.state.contacts.get_mut(user) else { return };
+            (contact.key_given, contact.key_resent_at) = (false, 0);
+            let devices: Vec<Key> = contact.devices.iter().map(|d| d.key).collect();
+            self.key_went(user, &devices);
         }
     }
 

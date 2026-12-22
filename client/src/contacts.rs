@@ -97,6 +97,7 @@ impl<C: AppContent> Client<C> {
         let at = now.max(delivered.at + 1);
         delivered.set((self.state.profile_key_gen - 1, String::new()), at);
         self.state.access_key_told = false;
+        self.drop_old_key_words();
         self.key_due_to_all();
     }
 
@@ -372,9 +373,9 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn apply_block(&mut self, user: &str, blocked: bool) {
         let in_group = self.in_joined_group(user);
         let contact = self.state.contacts.entry(user.to_owned()).or_default();
-        // Unblocked: the key made at the block goes to them, else what they send comes as a request (spec 3.3).
-        if contact.blocked && !blocked && !contact.key_given && (contact.accepted || in_group) {
-            contact.key_due = true;
+        // Unblocked: the key made at the block goes to them, else what they send is refused (spec 3.3).
+        if contact.blocked && !blocked && (contact.accepted || in_group) {
+            (contact.key_due, contact.key_tries) = (true, 0);
         }
         contact.blocked = blocked;
         if blocked {

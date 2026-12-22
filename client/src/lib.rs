@@ -47,6 +47,8 @@ pub mod statedb;
 pub mod storage;
 #[cfg(any(test, feature = "test-support"))]
 mod testing;
+mod their_key;
+use their_key::key_word;
 pub mod timing;
 pub mod vault;
 #[cfg(any(test, feature = "test-support"))]
@@ -139,7 +141,7 @@ pub const GUEST_BATCH: usize = 25;
 /// How often a registration whose answer did not come is tried again, with the same account key.
 const REGISTER_TRIES: usize = 2;
 /// How often a send updates its view of a user's device and tries again before it leaves the rest to the next call.
-const DEVICE_ROUNDS: usize = 3;
+const DEVICE_ROUNDS: usize = 10;
 /// A contact whose app is too old for sessions is asked about again at most this often (spec 3.1).
 const OUTDATED_RETRY_MS: u64 = 3600 * 1000;
 
@@ -184,7 +186,7 @@ pub enum Event<C> {
     /// sent ("Sent Yo!"), and the contact is accepted.
     Sent { user: String, sent_at_ms: u64, content: C },
     /// What the user sent to `user` (in a group: its id, hex) waited until its end and goes no more (spec 3.2): for the
-    /// app to say on its row, once for each, and to offer sending `content` again (`Client::send_as_request`).
+    /// app to say on its row, once for each, with no reason (it may be a block), push or banner, and to offer sending `content` again (`Client::send_as_request`).
     NotSent { user: String, group: Option<String>, sent_at_ms: u64, content: C },
 }
 
@@ -477,21 +479,9 @@ struct Delivery {
     envelope: Vec<u8>,
 }
 
-/// Whether a carried key of `generation` replaces the one held: only a later generation does (spec 3.3).
-fn carried_key_taken(contact: &Contact, key: &[u8; 32], generation: u32) -> bool {
-    match contact.profile_key {
-        Some(held) if held == *key => true,
-        Some(_) => generation > contact.key_gen,
-        None => generation >= contact.key_gen,
-    }
-}
-
 /// Whether a queued message is this account's profile key (type 10).
 fn is_key<C: AppContent>(item: &state::Outgoing) -> bool {
-    decode::<oyip::seal::envelope::Plain>(&item.plain)
-        .ok()
-        .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
-        .is_some_and(|m| matches!(m.content.control(), Some(Control::ProfileKey(_))))
+    key_word::<C>(item).is_some()
 }
 
 /// Sync copies and protocol traffic must never trigger a visible push.
@@ -717,6 +707,8 @@ pub struct Client<C: AppContent> {
     /// The inbox item being received (`inbox_batch`), and the inbox id each message of this process came in
     /// (by sender and `sent_at`, the latest 4096): a service on a mesh claims with it (Oy spec 4.5). In memory only.
     receiving: Option<u64>,
+    /// When the hub took it.
+    received_ms: Option<u64>,
     inbox_ids: std::collections::VecDeque<((String, u64), u64)>,
     /// What it handed out is not saved yet.
     handed_pending: bool,
@@ -740,7 +732,8 @@ pub struct Client<C: AppContent> {
     trust_roots: Vec<Key>,
     /// Lookups a day that unopened payloads may cause (`RECOVERY_LOOKUPS_PER_DAY`).
     recovery_lookups_per_day: u32,
-    /// Asking for a sender certificate: when last, and what came (spec 4.1).
+    /// Asking for a sender certificate: when last, and what came (spec 4.1). What the hub was asked, not of the state: a
+    /// step taken back does not make it ask again.
     asked: certificate::Asked,
     /// How far this device's clock is off (tests: a phone set to the wrong time); the signing time is wall time plus
     /// it.
@@ -781,6 +774,10 @@ struct Beside<C: AppContent> {
     /// Groups the hub gave no endorsements for though asked, until when (`monotonic`) it is not asked again: what goes
     /// to their members waits (`endorsements_due`). Not saved: a restart asks once more.
     endorse_none: BTreeMap<String, u64>,
+    /// When the inbox was last read to its end (`monotonic`; `settle`).
+    inbox_read_at: Option<u64>,
+    /// When `key_due_again` looks next (`monotonic`).
+    key_unheard_next: u64,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
     /// Probes to echo, for the app to take (`take_probe_requests`).
@@ -812,7 +809,9 @@ const HOUR_MS: u64 = 3_600_000;
 /// Contacts a rotation's walk owes the key per page (`key_walk_step`): one save and one delivery each.
 const KEY_WALK_PAGE: usize = 256;
 /// How long a rotation another device began may stay unfinished before this one delivers it (`take_over_rotation`).
-const ROTATION_TAKEOVER_MS: u64 = HOUR_MS;
+const ROTATION_TAKEOVER_MS: u64 = 10 * 60_000;
+/// How long the hub is told of a new key at the latest after it was made, though not every contact could be told yet.
+const KEY_WORDS_FIRST_MS: u64 = 60_000;
 
 /// Today's auth credential for group requests (spec 3.4): the day it is for (s), and when it was taken (`monotonic`).
 struct GroupAuth {
@@ -1284,6 +1283,7 @@ impl<C: AppContent> Client<C> {
             received_ids: Vec::new(),
             hand_unsaved: false,
             receiving: None,
+            received_ms: None,
             inbox_ids: std::collections::VecDeque::new(),
             handed_pending: false,
             after_due: false,
@@ -1527,6 +1527,7 @@ impl<C: AppContent> Client<C> {
             _ if self.beside.refused_until_read.contains(user) => OutboxReason::TheirKey,
             _ if self.roster_unknown(user) || self.no_session(user) => OutboxReason::Roster,
             _ if unendorsed.is_some() => return (OutboxReason::TheirKey, unendorsed),
+            _ if self.waits_for_key(user) => OutboxReason::TheirKey,
             _ if uncertified.is_some() => return uncertified.unwrap_or((OutboxReason::Next, None)),
             Some(status::INSUFFICIENT_STORAGE) => OutboxReason::InboxFull,
             Some(status::RATE_LIMITED) => OutboxReason::RateLimited,
@@ -1591,6 +1592,7 @@ impl<C: AppContent> Client<C> {
             || until(&self.contact_wait)
             || until(&self.lookup_wait)
             || self.unendorsed_until(user).is_some()
+            || self.waits_for_key(user)
             || self.last_answer.get(user) == Some(&status::INSUFFICIENT_STORAGE)
     }
 
@@ -1970,6 +1972,7 @@ impl<C: AppContent> Client<C> {
                 }
                 if !contact.devices.is_empty() && !added.is_empty() {
                     contact.key_due |= contact.accepted && !contact.blocked;
+                    contact.key_tries = 0;
                 }
                 // A contact's added device is no event (Signal tells of none): only this account's own are.
                 contact.devices = devices;
@@ -2976,61 +2979,67 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         self.take_over_rotation();
+        self.key_due_again();
+        // After a block the account's other devices first, so whichever runs next goes on should this one be gone
+        // (`take_over_rotation`); then every contact; then the hub (spec 3.3): whoever is refused with the old key has
+        // the new one in the inbox, also two who make a new one at the same time.
         let revoking = self.state.block_access_due;
-        // A rotation's walk, a page at a time, each saved and delivered before the next.
-        while self.state.key_walk.is_some() {
-            self.key_walk_step();
-            let me = self.state.user_id.clone();
-            let page: Vec<String> =
-                self.state.contacts.indexed(&Ix::KeyDue).into_iter().filter(|user| *user != me).collect();
-            for user in &page {
-                self.queue_key(user)?;
+        if revoking && self.state.storage_dirty && !self.state.storage_locked {
+            match self.sync_storage() {
+                Err(error) if retryable(&error) => return Ok(()),
+                Err(Error::Replaced) => return Err(Error::Replaced),
+                // Never written (a storage full): the block holds all the same, only without that safety.
+                Err(error) => self.drop_one(format!("storage: {error}")),
+                Ok(()) if self.state.storage_dirty && !self.state.storage_locked && !self.key_words_late() => {
+                    return Ok(())
+                }
+                Ok(()) => {}
             }
-            self.persist()?;
-            if !deliver || (revoking && !self.state.access_key_told) {
-                break;
-            }
-            // Nothing queued by this step (the walk's end): no delivery of its own; what waits goes as it waits
-            // (a refused one is not sent again at once).
-            if page.is_empty() {
-                continue;
-            }
-            match self.deliver() {
+        }
+        // Whom the account's other devices blocked is read before the key goes to anyone (`blocks_known`).
+        if !self.state.storage_fetched {
+            match self.storage_fetched() {
+                Err(error) if retryable(&error) && self.key_words_late() => {}
                 Err(error) if retryable(&error) => return Ok(()),
                 other => other?,
             }
         }
-        let me = self.state.user_id.clone();
-        // Those the index names (never every contact).
-        let due: Vec<String> =
-            self.state.contacts.indexed(&Ix::KeyDue).into_iter().filter(|user| *user != me).collect();
-        for user in &due {
-            self.queue_key(user)?;
-        }
-        if revoking || !self.state.access_key_told {
-            // A block's new key in the account's storage before the hub takes its check: whichever device runs next
-            // has it and delivers it, should this one be gone first (`take_over_rotation`).
-            if revoking && self.state.storage_dirty && !self.state.storage_locked {
-                match self.sync_storage() {
-                    Err(error) if retryable(&error) => return Ok(()),
-                    Err(Error::Replaced) => return Err(Error::Replaced),
-                    // Never written (a storage full): the block holds all the same, only without that safety.
-                    Err(error) => self.drop_one(format!("storage: {error}")),
-                    Ok(()) if self.state.storage_dirty && !self.state.storage_locked => return Ok(()),
-                    Ok(()) => {}
-                }
+        // A rotation's walk, a page at a time, each saved and delivered before the next.
+        while self.state.key_walk.is_some() {
+            self.key_walk_step();
+            let queued = self.queue_due_keys()?;
+            self.persist()?;
+            if !deliver {
+                break;
             }
-            // Except on a block, contacts receive the key before the hub takes its check (all of a walk's).
-            if !revoking && self.state.key_walk.is_some() {
+            // Nothing queued by this step (the walk's end): no delivery of its own; what waits goes as it waits
+            // (a refused one is not sent again at once).
+            if !queued {
+                continue;
+            }
+            match self.deliver() {
+                Err(error) if retryable(&error) && self.key_words_late() => break,
+                Err(error) if retryable(&error) => return Ok(()),
+                other => other?,
+            }
+        }
+        let queued = self.queue_due_keys()?;
+        // Another device gives the contacts this key, and tells the hub after them.
+        if !self.state.access_key_told && !self.rotation_elsewhere() {
+            if self.state.key_walk.is_some() && !self.key_words_late() {
                 return Ok(());
             }
-            if !revoking && !due.is_empty() {
-                if !deliver {
-                    return Ok(());
+            if queued || self.key_words_leaving() {
+                if deliver {
+                    match self.deliver() {
+                        Err(error) if retryable(&error) && self.key_words_late() => {}
+                        Err(error) if retryable(&error) => return Ok(()),
+                        other => other?,
+                    }
                 }
-                match self.deliver() {
-                    Err(error) if retryable(&error) => return Ok(()),
-                    other => other?,
+                // Held back after a break of the line, or by a limit: not told yet.
+                if self.key_words_leaving() && !self.key_words_late() {
+                    return Ok(());
                 }
             }
             let key = self.state.profile_key.expect("made above");
@@ -3044,6 +3053,7 @@ impl<C: AppContent> Client<C> {
             match self.signed("PUT", api::ACCESS_KEY, &body) {
                 Ok(response) if response.status == status::NO_CONTENT => {
                     self.state.access_key_told = true;
+                    self.state.access_key_told_ms = self.wall();
                     self.state.block_access_due = false;
                     self.persist()?;
                 }
@@ -3052,19 +3062,45 @@ impl<C: AppContent> Client<C> {
                 Err(error) => return Err(error),
             }
         }
-        if revoking && !self.state.block_access_due && deliver && !self.state.outbox.is_empty() {
-            self.deliver()?;
-        }
-        // A block's walk goes on once the hub has the check.
-        if revoking && !self.state.block_access_due && deliver && self.state.key_walk.is_some() {
-            return self.profile_keys_with(deliver);
-        }
         let open = self.state.storage.profile_key_delivered.value.clone();
         self.finish_rotation();
         if self.state.storage.profile_key_delivered.value != open {
             self.persist()?;
         }
         Ok(())
+    }
+
+    /// Whether the hub is told of the present key now, though not every contact could be told yet.
+    fn key_words_late(&self) -> bool {
+        passed((self.clock)(), self.state.storage.profile_key_gen.at, KEY_WORDS_FIRST_MS)
+    }
+
+    /// Whether this device knows if another one of the account blocked `user`: the storage read, and their page of it open.
+    /// A device just linked does not yet, and gives this account's key to nobody before.
+    pub(crate) fn blocks_known(&mut self, user: &str) -> bool {
+        self.state.storage_fetched && !self.state.storage_locked && self.open_page_of(user)
+    }
+
+    /// Queues this account's key for the contacts it is due to (the index names them, never every contact); whether any.
+    fn queue_due_keys(&mut self) -> Result<bool> {
+        let me = self.state.user_id.clone();
+        let due = self.state.contacts.indexed(&Ix::KeyDue).into_iter().filter(|user| *user != me).collect::<Vec<_>>();
+        let mut any = false;
+        for user in &due {
+            any |= self.queue_key(user)?;
+        }
+        Ok(any)
+    }
+
+    /// Whether another device of the account made the key and has not given it to every contact yet.
+    pub(crate) fn rotation_elsewhere(&self) -> bool {
+        let Some(stored) = self.stored_own_key() else { return false };
+        let (generation, delivered) =
+            (self.state.storage.profile_key_gen.value, &self.state.storage.profile_key_delivered);
+        let begun = !delivered.unset() && delivered.value != (generation, oyip::seal::storage::key_tag(&stored));
+        let mine = self.state.profile_key_gen == generation && self.state.profile_key == Some(stored);
+        // Walked here (its deliveries may still wait in the outbox): this device's own.
+        begun && mine && self.state.key_walk_gen != generation
     }
 
     /// The next page of the walk (`key_due_to_all`): each contact there owed the key if accepted and written with or
@@ -3087,9 +3123,8 @@ impl<C: AppContent> Client<C> {
             let friend = self.state.lists.friend(user).is_some_and(|f| !f.removed.value);
             let member = members.contains(user);
             let Some(contact) = self.state.contacts.get_mut(user) else { continue };
-            contact.key_given = false;
-            // Once an hour per key: a new key goes back at once to a contact that writes identified.
-            contact.key_resent_at = 0;
+            (contact.key_given, contact.key_resent_at) = (false, 0);
+            (contact.key_tries, contact.key_unheard) = (0, Vec::new());
             let owed = contact.key_due || member || contact.accepted && (contact.chat || friend);
             contact.key_due = owed && !contact.blocked && !contact.gone;
         }
@@ -3121,23 +3156,17 @@ impl<C: AppContent> Client<C> {
     }
 
     /// This account's profile key as the storage has it.
-    fn stored_own_key(&self) -> Option<[u8; 32]> {
+    pub(crate) fn stored_own_key(&self) -> Option<[u8; 32]> {
         self.state.storage.profile_key.value.as_deref().and_then(oyip::seal::storage::decode_key)
     }
 
     /// A rotation another device of the account began and has not finished (`Storage::profile_key_delivered` not the
-    /// storage's key) an hour on: that device may be gone, so this one walks it. Only a rotation a device of this
+    /// storage's key) a while on: that device may be gone, so this one walks it. Only a rotation a device of this
     /// build began says so (one of before sets no `pd`).
     pub(crate) fn take_over_rotation(&mut self) {
-        let Some(stored) = self.stored_own_key() else { return };
-        let storage = &self.state.storage;
-        let (generation, delivered) = (storage.profile_key_gen.value, &storage.profile_key_delivered);
-        let begun = !delivered.unset() && delivered.value != (generation, oyip::seal::storage::key_tag(&stored));
-        let mine = self.state.profile_key_gen == generation && self.state.profile_key == Some(stored);
-        let due = (self.clock)() >= storage.profile_key_gen.at.saturating_add(ROTATION_TAKEOVER_MS);
-        // Walked here already (its deliveries may still wait in the outbox): not again.
-        let walked = self.state.key_walk_gen == generation;
-        if begun && mine && due && !walked && self.state.key_walk.is_none() {
+        let made_at = self.state.storage.profile_key_gen.at;
+        let due = (self.clock)() >= made_at.saturating_add(ROTATION_TAKEOVER_MS);
+        if due && self.state.key_walk.is_none() && self.rotation_elsewhere() {
             self.note("profile key: a rotation another device began, delivered from here".into());
             self.key_due_to_all();
         }
@@ -3145,12 +3174,24 @@ impl<C: AppContent> Client<C> {
 
     /// Queues the profile key for `user` if due, ahead of what waits for them, so their answer comes as a contact's,
     /// not a request (spec 3.3). Without a key yet, `profile_keys` sends it later.
-    fn queue_key(&mut self, user: &str) -> Result<()> {
-        let Some(key) = self.state.profile_key else { return Ok(()) };
+    fn queue_key(&mut self, user: &str) -> Result<bool> {
+        let (Some(key), generation) = (self.state.profile_key, self.state.profile_key_gen) else { return Ok(false) };
         if user == self.state.user_id
             || !self.state.contacts.get(user).is_some_and(|c| c.key_due && !c.blocked && !c.gone)
         {
-            return Ok(());
+            return Ok(false);
+        }
+        if !self.blocks_known(user) || self.blocked(user) {
+            return Ok(false);
+        }
+        // One word of it waits for them, never two.
+        let waits = self.state.outbox.iter().any(|i| i.user == user && key_word::<C>(i) == Some(key));
+        if waits {
+            if let Some(contact) = self.state.contacts.get_mut(user) {
+                (contact.key_due, contact.key_given) = (false, true);
+                contact.key_given_gen = generation;
+            }
+            return Ok(false);
         }
         self.queue(&[user.to_owned()], None, C::from_control(Control::ProfileKey(key)))?;
         // Ahead of what waits for them: a key never waits behind a request's limit.
@@ -3162,8 +3203,9 @@ impl<C: AppContent> Client<C> {
         }
         if let Some(contact) = self.state.contacts.get_mut(user) {
             (contact.key_due, contact.key_given) = (false, true);
+            contact.key_given_gen = generation;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// A member of a group this account is in and said yes to: no request, though perhaps no contact.
@@ -3617,17 +3659,21 @@ mod handle_tests {
         assert_eq!(client.dropped(), 3);
         let mut client = Client::<C>::restore(Arc::new(Offline), &client.saved()).unwrap();
         client.set_clock(Arc::new(|| 100 + OUTBOX_KEPT_MS));
-        assert!(!client.prune_outbox(), "exactly 30 days is kept");
+        assert!(!client.settle(), "exactly 30 days is kept");
         client.enqueue("fresh", vec![3]);
         client.set_clock(Arc::new(|| 101 + OUTBOX_KEPT_MS));
-        client.prune_outbox();
+        client.settle();
         assert_eq!(client.state.outbox.len(), 1);
         assert_eq!(client.state.outbox[0].user, "fresh");
         assert_eq!(client.state.events, [], "nothing the user sent");
         // A Yo that waited to its end is told, whatever it waited for.
         client.enqueue("friend", yo());
         client.set_clock(Arc::new(|| 102 + 2 * OUTBOX_KEPT_MS));
-        assert!(client.prune_outbox());
+        client.delivering.insert("friend".into());
+        client.settle();
+        assert!(client.state.outbox.iter().any(|i| i.user == "friend"), "on its way: it may be there already");
+        client.delivering.clear();
+        assert!(client.settle());
         let told = |e: &Event<C>| matches!(e, Event::NotSent { user, group: None, .. } if user == "friend");
         assert!(client.state.events.len() == 1 && told(&client.state.events[0]), "{:?}", client.state.events);
     }
@@ -3747,6 +3793,148 @@ mod handle_tests {
     fn yo() -> Vec<u8> {
         let message = Message { sent_at_ms: 1, group: None, content: Demo::Ping }.encode().unwrap();
         encode(&oyip::seal::envelope::Plain { to: None, content: message.into() })
+    }
+
+    /// What waits for a friend's new key ends only once the inbox was read to its end, on every node and with nothing
+    /// parked, and not while a group's endorsement is still to be asked for.
+    #[test]
+    fn what_waits_ends_only_once_the_inbox_was_really_read() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "READFIRST", None, None, None, Push::none(), None).unwrap();
+        let friend = hex(&[2; 16]);
+        let refused = Contact { accepted: true, key_refused_at: 1, ..Contact::default() };
+        client.state.contacts.insert(friend.clone(), refused);
+        client.set_clock(Arc::new(|| 1));
+        let group = |n: u8| {
+            let members = vec![hex(&[1; 16]), hex(&[2; 16])];
+            state::Group { key: hex(&[n; 32]), revision: 1, accepted: true, members, ..Default::default() }
+        };
+        let answer = |status| {
+            let empty = api::Inbox { prekeys_left: 100, items: vec![] };
+            Response { status, body: encode(&empty) }
+        };
+        client.enqueue(&friend, yo());
+        client.set_clock(Arc::new(|| 25 * HOUR_MS));
+        assert!(client.inbox(answer(206), 1, true).is_err(), "the other nodes' half did not come");
+        assert_eq!(client.state.outbox.len(), 1);
+        client.state.deferred.push_back(vec![1]);
+        client.inbox_read(false).unwrap();
+        assert_eq!(client.state.outbox.len(), 1, "something parked: it may be the key");
+        client.state.deferred.clear();
+        let ids = [groups::group_id_of(&[8; 32]), groups::group_id_of(&[9; 32])];
+        for (id, n) in ids.iter().zip([8, 9]) {
+            client.state.groups.insert(id.clone(), group(n));
+        }
+        client.inbox(answer(200), 2, true).unwrap();
+        assert_eq!(client.state.outbox.len(), 1, "a group stands for it: its endorsements are asked for first");
+        // Neither group gives any: it ends, but not before the time of a group's.
+        client.beside.endorse_none = ids.iter().map(|id| (id.clone(), u64::MAX)).collect();
+        client.inbox(answer(200), 3, true).unwrap();
+        assert_eq!(client.state.outbox.len(), 1);
+        client.set_clock(Arc::new(|| 73 * HOUR_MS));
+        client.inbox(answer(200), 4, true).unwrap();
+        assert_eq!(client.state.outbox.len(), 0);
+        client.state.groups.clear();
+        client.enqueue(&friend, yo());
+        client.set_clock(Arc::new(|| 98 * HOUR_MS));
+        client.inbox(answer(200), 5, true).unwrap();
+        assert_eq!(client.state.outbox.len(), 0, "no group: after a day");
+    }
+
+    /// What proves that a device has this account's key: anything sealed since its word that the hub took once it knew the
+    /// new key alone; with a group in common, that could stand for it, a receipt.
+    #[test]
+    fn a_device_has_the_key_once_it_showed_so() {
+        let (user, device) = (hex(&[2; 16]), [5; 32]);
+        for (at, receipt, group, proof) in [
+            (301 + 60_000, true, true, true),
+            (300 + 60_000, true, false, false),
+            (300 + 60_000, false, false, false),
+            (301 + 60_000, false, false, true),
+            (301 + 60_000, false, true, false),
+        ] {
+            let mut client =
+                Client::<C>::registering(Arc::new(Offline), "PROOF", None, None, None, Push::none(), None).unwrap();
+            let contact = Contact { accepted: true, key_unheard: vec![device], key_sent_ms: 100, ..Contact::default() };
+            client.state.contacts.insert(user.clone(), contact);
+            (client.state.access_key_told, client.state.access_key_told_ms) = (true, 300);
+            if group {
+                let members = vec![user.clone()];
+                let group =
+                    state::Group { key: hex(&[8; 32]), revision: 1, accepted: true, members, ..Default::default() };
+                client.state.groups.insert(groups::group_id_of(&[8; 32]), group);
+            }
+            client.key_heard(&user, &device, at, receipt);
+            let heard = client.state.contacts.get(&user).unwrap().key_unheard.is_empty();
+            assert_eq!(heard, proof, "at {at}, receipt {receipt}, group {group}");
+        }
+    }
+
+    /// The vault's key, made by another device, is taken as the storage's is: a block here the hub was not told of makes a
+    /// new one, as the blocked one may have been given that; and words of the key before go no more.
+    #[test]
+    fn a_key_from_the_vault_never_undoes_a_block() {
+        for blocked in [false, true] {
+            let mut client =
+                Client::<C>::registering(Arc::new(Offline), "VAULTKEY", None, None, None, Push::none(), None).unwrap();
+            let friend = hex(&[2; 16]);
+            client.state.contacts.insert(friend.clone(), Contact { accepted: true, ..Contact::default() });
+            (client.state.profile_key, client.state.profile_key_gen) = (Some([1; 32]), 2);
+            client.state.block_access_due = blocked;
+            client.profile_key_due(std::slice::from_ref(&friend));
+            client.queue_key(&friend).unwrap();
+            assert_eq!(client.state.outbox.len(), 1);
+            let mut contents = oyip::seal::vault::Contents::default();
+            (contents.profile_key, contents.profile_key_gen) = (Some([3; 32].to_vec()), 3);
+            client.take_vault_profile_key(&contents);
+            let own = client.state.profile_key.unwrap();
+            assert_eq!((own == [3; 32], client.state.profile_key_gen), (!blocked, 3 + u32::from(blocked)));
+            assert!(own != [1; 32] && client.state.key_walk.is_some() == blocked && client.state.outbox.is_empty());
+        }
+    }
+
+    /// Whether a friend's key was refused may be on their page of the storage: while that does not open, what goes to
+    /// them waits, not signed.
+    #[test]
+    fn a_friend_whose_page_does_not_open_is_not_written_to_signed() {
+        for opens in [true, false] {
+            let mut client =
+                Client::<C>::registering(Arc::new(Offline), "NOPAGE", None, None, None, Push::none(), None).unwrap();
+            client.state.user_id = hex(&[1; 16]);
+            let friend = hex(&[2; 16]);
+            let account_key = client.my_account_key();
+            client.state.contacts.insert(friend.clone(), Contact { accepted: true, account_key, ..Contact::default() });
+            client.enqueue(&friend, yo());
+            client.state.outbox[0].payloads = vec![state::DevicePayload { device: 1, payload: vec![1] }];
+            if !opens {
+                client.state.storage_unopened = (0..=u16::MAX).collect();
+            }
+            assert_eq!(client.deliveries().unwrap().items.len(), usize::from(opens));
+        }
+    }
+
+    /// A friend is whom this account said yes to, however this device learned it; and a key a build of before forgot
+    /// after a refusal is awaited like one refused here.
+    #[test]
+    fn a_friend_whose_key_was_refused_is_awaited_however_this_device_knows_them() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "ANYWAY", None, None, None, Push::none(), None).unwrap();
+        // Refused in a build that kept no note of it: only the storage's forgotten key tells.
+        let shipped = hex(&[2; 16]);
+        client.state.contacts.insert(shipped.clone(), Contact { accepted: true, ..Contact::default() });
+        assert!(!client.key_awaited(&shipped), "no key ever came");
+        client.state.insert_key_for_tests(&shipped, oyip::seal::storage::Field { value: None, at: 7 });
+        assert!(client.key_awaited(&shipped));
+        // Accepted on another device, whose word of it came before the storage did.
+        let sibling = hex(&[3; 16]);
+        let contact = Contact { accepted: true, chat: true, profile_key: Some([1; 32]), ..Contact::default() };
+        client.state.contacts.insert(sibling.clone(), contact);
+        assert!(!client.state.lists.has_friend(&sibling));
+        client.their_key_refused(&sibling, [1; 32]);
+        assert!(client.key_awaited(&sibling));
+        client.state.stateless = true;
+        client.state.contacts.get_mut(&sibling).unwrap().key_refused_at = 0;
+        assert!(!client.is_friend(&sibling), "a stateless account has none");
     }
 
     /// The banner stayed on though every Yo went: a bot's echo queues a receipt, on its way (or waiting) just as the
@@ -4055,6 +4243,8 @@ mod handle_tests {
         let full = |name: &str, on: bool| Beside::<C> {
             refused_until_read: some(name),
             endorse_none: BTreeMap::from([(name.to_owned(), 1)]),
+            inbox_read_at: on.then_some(5),
+            key_unheard_next: u64::from(on),
             envelopes_unsaved: std::cell::Cell::new(on),
             probe_requests: vec![(name.into(), [1; 32])],
             app_requests: vec![(name.into(), Demo::Ping)],
@@ -4162,21 +4352,5 @@ mod handle_tests {
         assert_eq!(contact.handles, ["NAME16", "NAME17", "NAME18", "NAME19"]);
         note_handle(&mut contact, "name19".into());
         assert_eq!(contact.handles.last().map(String::as_str), Some("name19"), "a spelling replaces its name");
-    }
-
-    /// Keys are ordered by their generation, never by a message's time (spec 3.3).
-    #[test]
-    fn a_carried_key_replaces_only_an_older_one() {
-        let mut contact = Contact { profile_key: Some([2; 32]), key_gen: 2, ..Contact::default() };
-        assert!(!carried_key_taken(&contact, &[1; 32], 1), "a Yo sent again (4.6), with the key before");
-        assert!(carried_key_taken(&contact, &[3; 32], 3), "the next key");
-        assert!(carried_key_taken(&contact, &[2; 32], 2), "the same");
-        contact.profile_key = Some([3; 32]);
-        assert!(!carried_key_taken(&contact, &[2; 32], 2), "a type 10's key since: the one before is its bound");
-        contact.profile_key = None;
-        assert!(!carried_key_taken(&contact, &[1; 32], 1), "forgotten (a 403): still not an older one");
-        assert!(carried_key_taken(&contact, &[4; 32], 2), "a key of its generation or later");
-        let unknown = Contact { profile_key: None, ..Contact::default() };
-        assert!(carried_key_taken(&unknown, &[5; 32], 1));
     }
 }

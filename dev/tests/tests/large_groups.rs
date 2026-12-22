@@ -930,6 +930,43 @@ fn the_word_of_leaving_goes_under_the_endorsement_from_before() {
     }
 }
 
+/// The word of leaving waits (the hub takes no deliveries now), and another group is made: it keeps its endorsement, and
+/// goes under it. And someone who cannot be told is not looked up at the hub.
+#[test]
+fn the_word_of_leaving_keeps_its_endorsement_while_it_waits() {
+    let mut f = Fellows::new("KEEPS").joined();
+    f.cleo_reads();
+    let busy = || Some(Response { status: 503, body: Vec::new() });
+    *f.instead.lock().unwrap() = Some(Box::new(move |path, _| path.starts_with("/v1/inbox/").then(busy).flatten()));
+    let _ = f.ben.leave_group(&f.id);
+    assert!(f.ben.waiting() > 0);
+    let _ = f.ben.create_group("OTHER", &[]);
+    f.refuse_endorsed(0);
+    let sealed = f.ben.endorsed_deliveries();
+    f.ben.sync(0).unwrap();
+    f.ben.maintenance().unwrap();
+    assert_eq!((f.ben.waiting(), f.signed.load(Ordering::Relaxed)), (0, 0), "never signed");
+    assert!(f.ben.endorsed_deliveries() > sealed);
+
+    let mut f = Fellows::new("UNASKED").joined();
+    let mut saved = f.ben.saved();
+    saved.state.groups.get_mut(&f.id).unwrap().endorsed_until = 0;
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(f.cleo.user_id()).unwrap());
+    (contact.devices, contact.profile_key) = (Vec::new(), None);
+    saved.state.contacts.insert(f.cleo.user_id().to_owned(), contact);
+    f.ben = Client::restore(f.line.clone(), &saved).unwrap();
+    f.ben.set_zk_params(&f.zk).unwrap();
+    let (mut asked, lookups) = (0, Arc::new(AtomicUsize::new(0)));
+    let seen = lookups.clone();
+    *f.instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        asked += path.starts_with("/v1/groups/") as usize;
+        seen.fetch_add((path == oyip::net::api::LOOKUP) as usize, Ordering::Relaxed);
+        (asked == 1 && path.starts_with("/v1/groups/")).then(|| Response { status: 503, body: Vec::new() })
+    }));
+    f.ben.remove_from_group(&f.id, &[f.cleo.user_id().to_owned()]).unwrap();
+    assert_eq!(lookups.load(Ordering::Relaxed), 0, "she cannot be told: not looked up");
+}
+
 /// The hold full, and the next Yo comes from a device of a member added since: it is read a second time once there is
 /// room, and not taken for a replaced device's.
 #[test]

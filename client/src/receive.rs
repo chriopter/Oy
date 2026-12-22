@@ -10,6 +10,9 @@ pub(super) fn inbox_path(wait: u64) -> String {
     }
 }
 
+/// How often this account's key goes back at most to a contact who writes identified.
+const KEY_BACK_MS: u64 = 60_000;
+
 impl<C: AppContent> Client<C> {
     /// Fetches and processes the inbox until it is empty. Transport failures stop it with nothing lost.
     pub(super) fn receive_all(&mut self, wait_s: u64) -> Result<()> {
@@ -64,8 +67,10 @@ impl<C: AppContent> Client<C> {
     /// `later`, a complete answer is neither saved nor acknowledged here: its ids are returned for `sync_end`.
     pub(super) fn inbox(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
         let partial = response.status == 206;
+        self.beside.inbox_read_at = None;
         let (local_full, mut ids) = self.inbox_batch(response, requested_at, later)?;
         if !partial {
+            self.inbox_read(local_full)?;
             return Ok((local_full, ids));
         }
         if self.guest_late() {
@@ -85,12 +90,26 @@ impl<C: AppContent> Client<C> {
         };
         ids.extend(peer_ids);
         let more = local_full || peer_full;
+        self.inbox_read(more)?;
         if more && !ids.is_empty() {
             // The shorter half also has to advance before asking for another page.
             self.persist()?;
             return Ok((self.ack(ids)?, Vec::new()));
         }
         Ok((more, ids))
+    }
+
+    /// The inbox is read to its end (nothing `more`, on this node or the others, nothing parked): what waited in vain for
+    /// something in it ends (`settle`).
+    pub(crate) fn inbox_read(&mut self, more: bool) -> Result<()> {
+        if more || self.guest_events.is_some() || !self.state.deferred.is_empty() {
+            return Ok(());
+        }
+        self.beside.inbox_read_at = Some(self.monotonic());
+        match self.settle() {
+            true => self.persist(),
+            false => Ok(()),
+        }
     }
 
     fn inbox_batch(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
@@ -182,8 +201,9 @@ impl<C: AppContent> Client<C> {
             }
             let mut verified = false;
             self.receiving = Some(item.id);
+            self.received_ms = Some(item.received_ms);
             let received = self.receive(&payload, &mut refreshed, &mut verified);
-            self.receiving = None;
+            (self.receiving, self.received_ms) = (None, None);
             match received {
                 // A group Yo and still no room, whatever the reason: it stays at the hub.
                 Err(error) if Self::no_room(&error) => {
@@ -209,10 +229,6 @@ impl<C: AppContent> Client<C> {
             done.push(item.id);
         }
         self.state.deferred = std::mem::take(&mut self.parked);
-        // Read to its end: a key that waited there is here by now.
-        if !full && !guest && stopped.is_none() {
-            self.end_unkeyed();
-        }
         if later && !full && stopped.is_none() {
             return Ok((false, done));
         }
@@ -640,6 +656,10 @@ impl<C: AppContent> Client<C> {
         if certified.is_none() && !self.probe_service(&user) {
             self.identified_from(&user)?;
         }
+        if let (true, Some(at)) = (certified.is_some(), self.received_ms) {
+            let receipt = matches!(message.content.control(), Some(Control::Receipt));
+            self.key_heard(&user, &payload.device_key, at, receipt);
+        }
         self.received(&user, &payload.device_key, plain.content.as_slice(), message)
     }
 
@@ -667,31 +687,8 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// A carried profile key with its generation: taken unless older than the one held (spec 3.3).
-    pub(super) fn take_key_carried(&mut self, user: &str, key: [u8; 32], generation: u32) {
-        let Some(contact) = self.state.contacts.get_mut(user) else { return };
-        if carried_key_taken(contact, &key, generation) {
-            contact.key_gen = contact.key_gen.max(generation);
-            self.adopt_key(user, key);
-        }
-    }
-
-    /// The one way a contact's key is taken: kept, also in the storage (spec 4.3), and what waits for them goes now as
-    /// a contact's. A type 10 tells no generation: the one held stays the bound until a content message tells it
-    /// (3.3).
-    pub(crate) fn adopt_key(&mut self, user: &str, key: [u8; 32]) {
-        let Some(contact) = self.state.contacts.get_mut(user) else { return };
-        if contact.profile_key != Some(key) {
-            contact.profile_key = Some(key);
-            contact.key_refused_at = 0;
-            self.store_key(user, Some(key));
-        }
-        self.state.request_wait.remove(user);
-        self.beside.refused_until_read.remove(user);
-    }
-
     /// A message from `user` came identified (spec 3.3): an accepted contact or joined group member gets the current
-    /// key back at once, at most once an hour per key, so a missed key heals and request limits bind only strangers.
+    /// key back at once, at most once a minute, so a missed key heals and request limits bind only strangers.
     pub(super) fn identified_from(&mut self, user: &str) -> Result<()> {
         let now = (self.clock)();
         let in_group = self.in_joined_group(user);
@@ -699,7 +696,7 @@ impl<C: AppContent> Client<C> {
         if !(contact.accepted || in_group)
             || contact.blocked
             || contact.gone
-            || !passed(now, contact.key_resent_at, HOUR_MS)
+            || !passed(now, contact.key_resent_at, KEY_BACK_MS)
         {
             return Ok(());
         }
@@ -708,7 +705,7 @@ impl<C: AppContent> Client<C> {
         if self.guest_events.is_some() {
             return Ok(());
         }
-        self.queue_key(user)
+        self.queue_key(user).map(drop)
     }
 
     /// A message from a contact.
@@ -748,17 +745,17 @@ impl<C: AppContent> Client<C> {
         if self.probe_service(user) && !in_group {
             // Kept locally so repeated probes are not stranger requests; `store_key` keeps them out of the storage.
             if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
-                self.take_key_carried(user, key, generation);
+                self.take_key(user, key, generation, message.sent_at_ms);
             }
             if let Some(Control::ProfileKey(key)) = &control {
-                self.adopt_key(user, *key);
+                self.take_key(user, *key, 0, message.sent_at_ms);
             }
             self.first_time(user, device, plaintext);
             return Ok(());
         }
         // The carried key is kept even from a blocked user: after an unblock theirs is a contact's again (spec 3.3).
         if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
-            self.take_key_carried(user, key, generation);
+            self.take_key(user, key, generation, message.sent_at_ms);
         }
         // A blocked user's messages are opened (sessions go on) and dropped unseen (3.3); group changes still count.
         if self.blocked(user) && !matches!(control, Some(Control::Group(_) | Control::ProfileKey(_))) {
@@ -797,7 +794,14 @@ impl<C: AppContent> Client<C> {
         match (control, message.content) {
             (Some(Control::Receipt), _) => Ok(()),
             (Some(Control::ProfileKey(key)), _) => {
-                self.adopt_key(user, key);
+                self.take_key(user, key, 0, message.sent_at_ms);
+                // Always answered at once, however rare the app has receipts: until then it is sent again
+                // (`Client::key_heard`).
+                if !self.state.stateless {
+                    if let Some(contact) = self.state.contacts.get_mut(user).filter(|c| c.accepted && !c.blocked) {
+                        contact.receipt_due = true;
+                    }
+                }
                 Ok(())
             }
             (Some(Control::Group(tag)), _) => {

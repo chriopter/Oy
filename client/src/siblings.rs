@@ -118,6 +118,10 @@ impl<C: AppContent> Client<C> {
         }
         let over = retired.len().saturating_sub(KEPT_RETIRED);
         retired.drain(..over);
+        // The device that began to give a new key to the contacts may be the one gone.
+        if self.rotation_elsewhere() {
+            self.key_due_to_all();
+        }
     }
 
     /// This account's devices as the hub lists them (number, registered, last seen, app), for the owner to choose one

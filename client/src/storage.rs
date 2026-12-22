@@ -597,16 +597,31 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// A contact's key forgotten (refused by the hub): not taken back from the storage.
-    pub(crate) fn forget_key_stored(&mut self, user: &str) {
-        self.open_page_of(user);
-        if self.state.lists.key(user).is_some_and(|f| f.value.is_some()) {
-            self.store_key(user, None);
+    /// The hub's record merged with this device's, which goes by time; of two keys of this account the later generation
+    /// is taken. One of the same or an earlier generation written there since this device's: two devices each made a key,
+    /// or one put back that of before (from the vault), not knowing of the other's block. So neither will do: a new one,
+    /// given out once the storage is read to its end, whoever is blocked there left out.
+    fn record_met(&mut self, theirs: &Storage) {
+        let mine = &self.state.storage;
+        let later = theirs.profile_key.at >= mine.profile_key.at;
+        let key = theirs.profile_key.value.as_deref().and_then(decode_key);
+        let generation = theirs.profile_key_gen.value;
+        self.state.storage.merge(theirs);
+        if key.is_none() || self.state.profile_key.is_none() || key == self.state.profile_key {
+            return;
+        }
+        if generation > self.state.profile_key_gen {
+            self.state.storage.profile_key = theirs.profile_key.clone();
+            self.state.storage.profile_key_gen = theirs.profile_key_gen.clone();
+        } else if generation == self.state.profile_key_gen || later {
+            self.state.block_access_due = true;
+            self.rotate_profile_key();
+            self.state.storage_fetched = false;
         }
     }
 
-    /// Applies the profile keys the storage holds: this account's, and those of the contacts among `users` not known
-    /// here (a new phone).
+    /// Applies the profile keys the storage holds: this account's, and those of the contacts among `users` it has later
+    /// ones of than this device (a new phone, or a sibling was told first).
     fn apply_keys(&mut self, users: &BTreeSet<String>) {
         let friends: Vec<String> = users
             .iter()
@@ -620,20 +635,7 @@ impl<C: AppContent> Client<C> {
         let own = self.state.storage.profile_key.value.as_deref().and_then(decode_key);
         match own {
             Some(key) if self.state.profile_key != Some(key) => {
-                self.state.profile_key = Some(key);
-                self.state.profile_key_gen = self.state.storage.profile_key_gen.value;
-                // A walk of this device's key of before ends: the new key's maker walks it (`take_over_rotation`).
-                (self.state.key_walk, self.state.key_walk_gen) = (None, 0);
-                self.state.profile_key_taken = true;
-                // The hub's check is told again; it may be this key's already.
-                self.state.access_key_told = false;
-                // A key made elsewhere while this device had its own: every contact gets it; a new phone's first key
-                // not.
-                // Who made it delivers it; if that device is gone first, one of the others does an hour on
-                // (`take_over_rotation`).
-                if self.state.block_access_due {
-                    self.rotate_profile_key();
-                }
+                self.own_key_taken(key, self.state.storage.profile_key_gen.value);
             }
             Some(_) => {}
             None if self.state.profile_key.is_some() => self.store_own_key(),
@@ -654,22 +656,13 @@ impl<C: AppContent> Client<C> {
             if self.state.stateless && !self.state.contacts.contains_key(&user) {
                 continue;
             }
-            // Looked at first: one that has a key is not noted changed.
-            if self.state.contacts.get(&user).is_none_or(|c| c.profile_key.is_none()) {
-                self.state.contacts.entry(user.clone()).or_default();
-                self.adopt_key(&user, key);
-            }
-        }
-        // A friend's key the hub refused before this phone was set up: here too nothing goes signed for want of it.
-        for user in users {
-            let forgotten = self.state.lists.key(user).is_some_and(|f| f.value.is_none() && !f.unset());
-            let without =
-                self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_none() && c.key_refused_at == 0);
-            if forgotten && without && self.is_friend(user) {
-                let now = (self.clock)().max(1);
-                if let Some(contact) = self.state.contacts.get_mut(user) {
-                    contact.key_refused_at = now;
-                }
+            // Looked at first: one that has the key is not noted changed.
+            let news =
+                |c: &crate::state::Contact| c.profile_key != Some(key) && !c.keys_aside.iter().any(|k| k.key == key);
+            if self.state.contacts.get(&user).is_none_or(|c| news(&c))
+                && self.state.contacts.entry(user.clone()).or_default().key_stored(key)
+            {
+                self.key_used(&user, key);
             }
         }
     }
@@ -819,8 +812,13 @@ impl<C: AppContent> Client<C> {
                 Some((user.clone(), f.blocked.clone(), f.removed.value, !f.removed.unset()))
             })
             .collect();
+        // Blocked on another device, not known here when this account's key went to them from here: not that one any more.
+        let (own, generation) = (self.state.profile_key, self.state.profile_key_gen);
+        let mut out = false;
         for (user, blocked, removed, said_yes) in friends {
             if blocked.at > 0 {
+                let has = |c: &crate::state::Contact| !c.blocked && c.key_given && c.key_given_gen == generation;
+                out |= blocked.value && self.state.contacts.get(&user).is_some_and(|c| has(&c));
                 self.apply_block(&user, blocked.value);
             }
             // Taken off the list on another device: whoever is written to from here is on it (`keep_friend`).
@@ -851,6 +849,10 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.apply_keys(users);
+        if out && self.state.profile_key == own {
+            self.state.block_access_due = true;
+            self.rotate_profile_key();
+        }
         // "Requests from Strangers" as another device of this account set it: the hub is told again (3.3).
         if let Some(open) = self.state.storage.requests_open.value {
             if open != self.state.requests_open {
@@ -962,7 +964,7 @@ impl<C: AppContent> Client<C> {
         let before = self.state.storage.extra.clone();
         // The lists entry by entry (only theirs are looked at), the rest as `Storage::merge` does.
         let (friends, keys) = (std::mem::take(&mut theirs.friends), std::mem::take(&mut theirs.keys));
-        self.state.storage.merge(&theirs);
+        self.record_met(&theirs);
         self.take_groups(&theirs.groups, &leaves);
         if self.merge_lists(&friends, &keys, From::Record, changed) {
             self.state.storage_dirty = true;
@@ -1789,6 +1791,94 @@ mod owed {
             assert_eq!(c.state.key_walk.is_some(), taken_over, "delivered {:?}", c.state.storage.profile_key_delivered);
         }
     }
+    /// Another device's block of someone who has this device's key, given not knowing of it: a new one, whichever of the
+    /// two is the later. Not where they had an earlier key, or the block came with a new one.
+    #[test]
+    fn a_block_from_the_storage_of_who_has_the_key_makes_a_new_one() {
+        for (given, came_with, new) in [(3, None, true), (2, None, false), (3, Some(4), false)] {
+            let line = std::sync::Arc::new(Offline);
+            let mut c =
+                Client::<Demo>::registering(line, "ALICE", None, None, None, crate::Push::none(), None).unwrap();
+            (c.state.profile_key, c.state.profile_key_gen) = (Some([3; 32]), 3);
+            c.store_own_key();
+            let user = "a5".repeat(16);
+            let contact = crate::state::Contact { accepted: true, ..Default::default() };
+            c.state.contacts.insert(user.clone(), contact);
+            {
+                let contact = c.state.contacts.get_mut(&user).unwrap();
+                (contact.key_given, contact.key_given_gen) = (true, given);
+            }
+            c.storage_block(&user, true);
+            if let Some(generation) = came_with {
+                let at = c.state.storage.profile_key.at + 1;
+                c.state.storage.profile_key.set(Some(oyip::b64(&[4; 32])), at);
+                c.state.storage.profile_key_gen.set(generation, at);
+            }
+            c.apply_storage();
+            assert!(c.blocked(&user));
+            let expected = if came_with.is_some() { [4; 32] } else { [3; 32] };
+            assert_eq!(c.state.profile_key != Some(expected), new, "{given} {came_with:?}");
+            assert_eq!(c.state.block_access_due, new, "the hub is told");
+        }
+    }
+
+    /// A device just linked has the key of before a block from the vault, not up to date yet: the storage's newer one
+    /// wins there. Where another device's key stands in the storage, made not knowing of this one's, a new one is made.
+    #[test]
+    fn a_key_of_before_a_block_never_comes_back_into_the_storage() {
+        let own = |name: &str| {
+            let line = std::sync::Arc::new(Offline);
+            Client::<Demo>::registering(line, name, None, None, None, crate::Push::none(), None).unwrap()
+        };
+        let mut first = own("FIRST");
+        (first.state.profile_key, first.state.profile_key_gen) = (Some([1; 32]), 1);
+        first.rotate_profile_key();
+        let new = first.state.profile_key;
+
+        let mut linked = own("LINKED");
+        let mut contents = oyip::seal::vault::Contents::default();
+        (contents.profile_key, contents.profile_key_gen) = (Some([1; 32].to_vec()), 1);
+        linked.state.storage_fetched = true;
+        linked.take_vault_profile_key(&contents);
+        assert_eq!(linked.state.profile_key, Some([1; 32]));
+        assert!(!linked.state.storage_fetched, "whom it was made for is read first");
+        linked.record_met(&first.state.storage);
+        linked.apply_storage();
+        assert_eq!(linked.state.profile_key, new, "the storage's, whenever each was written");
+
+        // The hub's record as another device wrote it: with which key, of which generation, how long after this one's.
+        for (key, generation, after, stays) in [
+            ([1; 32], 1, -1000, true),  // the one before this device's: no other device's doing
+            ([1; 32], 1, 1000, false),  // put back
+            ([8; 32], 2, -1000, false), // made by another one at the same time
+            ([8; 32], 2, 1000, false),
+        ] {
+            first.state.profile_key = new;
+            first.state.profile_key_gen = 2;
+            first.store_own_key();
+            (first.state.block_access_due, first.state.storage_fetched) = (false, true);
+            let mut theirs = first.state.storage.clone();
+            let at = theirs.profile_key.at.saturating_add_signed(after);
+            theirs.profile_key = Field { value: Some(oyip::b64(&key)), at };
+            theirs.profile_key_gen = Field { value: generation, at };
+            first.record_met(&theirs);
+            first.apply_storage();
+            let own = first.state.profile_key;
+            assert_eq!(first.stored_own_key(), own);
+            assert!(own != Some(key) && (own == new) == stays, "{generation} {after}");
+            assert_eq!((first.state.block_access_due, first.state.storage_fetched), (!stays, stays));
+        }
+        // Another one's later key, by a clock behind this one's: taken.
+        let mut theirs = first.state.storage.clone();
+        let (at, generation) = (theirs.profile_key.at - 1000, first.state.profile_key_gen + 1);
+        theirs.profile_key = Field { value: Some(oyip::b64(&[9; 32])), at };
+        theirs.profile_key_gen = Field { value: generation, at };
+        first.state.block_access_due = false;
+        first.record_met(&theirs);
+        first.apply_storage();
+        assert_eq!((first.state.profile_key, first.state.profile_key_gen), (Some([9; 32]), generation));
+    }
+
     /// A friend's key the hub refused is gone from the storage too: a phone set up since waits for the new one as this
     /// one does, it does not write to them signed. One whose key never came gets a request, as any first word.
     #[test]
@@ -1808,14 +1898,11 @@ mod owed {
             c.state.insert_friend_for_tests(&user, Friend::default());
             if had_one {
                 c.store_key(&user, Some([3; 32]));
-                c.forget_key_stored(&user);
+                c.store_key(&user, None);
             }
             c.apply_storage();
             assert_eq!(c.key_awaited(&user), awaited);
-            let saved = serde_json::to_string(&*c.state.contacts.get(&user).unwrap()).unwrap();
-            let contact: crate::state::Contact = serde_json::from_str(&saved).unwrap();
-            assert_eq!(contact.key_refused_at > 0, awaited, "saved");
-            c.adopt_key(&user, [4; 32]);
+            c.take_key(&user, [4; 32], 0, 1);
             assert!(!c.key_awaited(&user));
         }
     }

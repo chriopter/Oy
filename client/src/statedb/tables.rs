@@ -53,6 +53,10 @@ use Shape::*;
 
 type Part = (&'static str, Shape);
 
+/// `Event::NotSent` stands apart from the other events, under `<list>.not_sent`: a build that does not know it could not
+/// read the state with it among them, and reads past a kind of row it does not know.
+const NOT_SENT: &str = "not_sent";
+
 /// How the state splits. What no part names stays in the root row.
 const STATE: &[Part] = &[
     ("outbox", List),
@@ -194,7 +198,8 @@ fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
                 let items: Vec<&RawValue> = serde_json::from_str(field.get()).expect("a list");
                 for (index, item) in items.into_iter().enumerate() {
                     let item: Value = serde_json::from_str(item.get()).expect("an item");
-                    put(&mut rows, &name, "", &ordinal(index), json(&item));
+                    let apart = item.get("NotSent").is_some().then(|| path(&name, NOT_SENT));
+                    put(&mut rows, apart.as_ref().unwrap_or(&name), "", &ordinal(index), json(&item));
                 }
             }
             false => drop(root.insert(name, serde_json::from_str(field.get()).expect("a field"))),
@@ -1012,7 +1017,8 @@ fn read_into<C: AppContent>(
             text.extend_from_slice(if first { b"\"" } else { b",\"" });
             text.extend_from_slice(field.as_bytes());
             text.extend_from_slice(b"\":[");
-            for (n, (_, value)) in under(&rest.0, field, "").enumerate() {
+            let apart = path(field, NOT_SENT);
+            for (n, (_, value)) in under(&rest.0, field, "").chain(under(&rest.0, &apart, "")).enumerate() {
                 if n > 0 {
                     text.push(b',');
                 }
@@ -1111,7 +1117,7 @@ fn read_into<C: AppContent>(
 const IX: &str = "ix";
 const IX_USER: &str = "ix.u";
 /// Its version: an index of another (an entry kind added since) is built again.
-const IX_BUILT: (&str, &str, &str) = ("ix.v", "", "2");
+const IX_BUILT: (&str, &str, &str) = ("ix.v", "", "3");
 
 /// An index entry's name in the database: the hash of its label under the state key (a handle or a key is not
 /// written down in the clear).
@@ -1621,6 +1627,20 @@ mod tests {
         assert!(!kinds.iter().any(|k| k == PAGES_BUILT.0), "the pages' index to build again");
         assert!(kinds.iter().any(|k| k == UNOPENED), "the unopened page stays");
     }
+    /// An index a build before one of its entries made is built again: whom a key is still to be shown by is in it.
+    #[test]
+    fn an_index_of_before_is_built_again() {
+        let db = db();
+        let (mut state, records) = bot(1);
+        let user = state.contacts.keys().next().unwrap().clone();
+        state.contacts.get_mut(&user).unwrap().key_unheard = vec![[1; 32]];
+        let mut held = (Rows::new(), Written::new());
+        write(&db, &KEY, &state, &Signal::Entries(&records), (&mut held.0, &mut held.1), false, 0).unwrap();
+        writer(&db, &KEY).unwrap().put_lazy_row(&("ix.v".into(), "".into(), "2".into()), Vec::new()).unwrap();
+        assert!(build_index(&db, &KEY).unwrap());
+        assert_eq!(indexed(&db, &KEY, &crate::state::Ix::KeyUnheard).unwrap(), [user]);
+    }
+
     /// A save after one contact changed writes that contact's rows, and none of the others'.
     #[test]
     fn a_save_writes_the_rows_of_the_contact_that_changed_only() {

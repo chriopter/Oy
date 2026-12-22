@@ -1,0 +1,516 @@
+//! A contact's profile key (spec 3.3): which of the keys seen of them is used, whatever arrives when.
+//!
+//! A key carried by a message has a generation, the word of a new one (type 10) and the storage's none; two devices of
+//! theirs may make a new one at once, and one not up to date yet may still name the old one. So a later generation wins,
+//! without one the message made later, a key left for a later one never comes back beside one held, and none is thrown
+//! away: refused by the hub, the next best goes at once, sealed as well.
+
+use crate::state::{Contact, KeyAside};
+use crate::{is_key, passed, AppContent, Client, HOUR_MS};
+use oyip::seal::control::Control;
+
+/// The keys kept beside the one used.
+const KEYS_ASIDE: usize = 6;
+/// The latest key refused is tried again once a minute, after ten minutes once an hour: the hub may not have been told
+/// of it yet.
+const TRY_AGAIN_MS: u64 = 60_000;
+/// When this account's key goes again to a contact with a device that did not show it: so long after the first, then ...
+/// (the hub keeps an envelope 30 days: one away for longer finds the last).
+const KEY_AGAIN_MS: [u64; 5] = [5 * 60_000, HOUR_MS, 24 * HOUR_MS, 7 * 24 * HOUR_MS, 14 * 24 * HOUR_MS];
+/// Told the hub, the new key is the only one taken on every node after this.
+const TOLD_EVERYWHERE_MS: u64 = 60_000;
+/// How often those are looked for.
+const UNHEARD_EVERY_MS: u64 = 60_000;
+
+/// Which of a contact's two keys was made later: by generation, where one is not told by the message that named it.
+fn made(a: &KeyAside, b: &KeyAside) -> std::cmp::Ordering {
+    match a.generation > 0 && b.generation > 0 {
+        true => (a.generation, a.at).cmp(&(b.generation, b.at)),
+        false => a.at.cmp(&b.at),
+    }
+}
+
+impl Contact {
+    /// A key named by a message made at `at`, of `generation` (0: not told): both the contact's word, only ever compared
+    /// with other words of theirs. Whether it is the one used now.
+    pub(crate) fn key_named(&mut self, key: [u8; 32], generation: u32, at: u64) -> bool {
+        let older = generation > 0 && generation < self.key_gen;
+        self.key_gen = self.key_gen.max(generation);
+        if self.profile_key == Some(key) {
+            self.key_held_gen = self.key_held_gen.max(generation);
+            self.key_at = self.key_at.max(at);
+            return true;
+        }
+        let carried = generation > 0;
+        let known = self.keys_aside.iter_mut().find(|k| k.key == key);
+        // Refused, and no later word of theirs than before it.
+        let refused = known.as_ref().is_some_and(|k| k.refused_at > 0 && generation <= k.generation && at <= k.at);
+        let aside = known.is_some();
+        let generation = match known {
+            Some(k) => {
+                (k.generation, k.at) = (k.generation.max(generation), k.at.max(at));
+                // Named anew: theirs still, or again (a phone set up from an older storage).
+                if !refused {
+                    (k.refused_at, k.tried_at) = (0, 0);
+                }
+                k.generation
+            }
+            None => generation,
+        };
+        let told = generation > 0 && self.key_held_gen > 0 && generation != self.key_held_gen;
+        let later = match self.profile_key {
+            None => !older,
+            Some(_) if told => generation > self.key_held_gen,
+            // One left before only with its generation: a type 10 of before may still come, a refusal is no proof.
+            Some(_) => !older && (!aside || carried) && at > self.key_at,
+        };
+        if later && !refused {
+            self.use_key(key, generation, at);
+            return true;
+        }
+        if !aside {
+            self.put_aside(KeyAside { key, generation, at, ..Default::default() });
+        }
+        false
+    }
+
+    /// A key a sibling keeps in the storage, later than what this device wrote there: used unless it is known here as
+    /// left or refused. When the contact named it is not told there, so any word of theirs is later.
+    pub(crate) fn key_stored(&mut self, key: [u8; 32]) -> bool {
+        if self.profile_key == Some(key) {
+            return true;
+        }
+        if self.keys_aside.iter().any(|k| k.key == key) {
+            return false;
+        }
+        self.use_key(key, 0, 0);
+        true
+    }
+
+    fn use_key(&mut self, key: [u8; 32], generation: u32, at: u64) {
+        self.keys_aside.retain(|k| k.key != key);
+        if let Some(held) = self.profile_key.replace(key) {
+            let (generation, at) = (self.key_held_gen, self.key_at);
+            self.put_aside(KeyAside { key: held, generation, at, ..Default::default() });
+        }
+        (self.key_held_gen, self.key_at, self.key_refused_at) = (generation, at, 0);
+    }
+
+    fn put_aside(&mut self, key: KeyAside) {
+        self.keys_aside.push(key);
+        if self.keys_aside.len() > KEYS_ASIDE {
+            self.keys_aside.remove(0);
+        }
+    }
+
+    /// The hub refused `key`: the latest one it has not refused is used instead, if there is one.
+    pub(crate) fn key_refused(&mut self, key: [u8; 32], now: u64) {
+        let now = now.max(1);
+        if self.profile_key != Some(key) {
+            if let Some(k) = self.keys_aside.iter_mut().find(|k| k.key == key) {
+                k.tried_at = now;
+            }
+            return;
+        }
+        self.profile_key = None;
+        let (generation, at) = (self.key_held_gen, self.key_at);
+        self.put_aside(KeyAside { key, generation, at, refused_at: now, tried_at: now });
+        let next = self.keys_aside.iter().filter(|k| k.refused_at == 0).max_by(|a, b| made(a, b)).cloned();
+        if let Some(k) = next {
+            self.use_key(k.key, k.generation, k.at);
+        }
+    }
+
+    /// The hub took a delivery showing `key`: it is theirs. One refused though later than it (the hub not told yet)
+    /// counts again.
+    pub(crate) fn key_worked(&mut self, key: [u8; 32]) {
+        if self.profile_key.is_none() {
+            if let Some(k) = self.keys_aside.iter().find(|k| k.key == key).cloned() {
+                self.use_key(k.key, k.generation, k.at);
+            }
+        }
+        if self.profile_key == Some(key) {
+            let held = KeyAside { key, generation: self.key_held_gen, at: self.key_at, ..Default::default() };
+            for k in self.keys_aside.iter_mut().filter(|k| made(k, &held).is_gt()) {
+                (k.refused_at, k.tried_at) = (0, 0);
+            }
+        }
+    }
+
+    /// While a friend's new key is awaited: the latest one refused, when it may be tried again.
+    pub(crate) fn key_again(&self, now: u64) -> Option<[u8; 32]> {
+        if self.profile_key.is_some() || self.key_refused_at == 0 {
+            return None;
+        }
+        let latest = self.keys_aside.iter().max_by(|a, b| made(a, b))?;
+        let wait = if passed(now, latest.refused_at, 10 * TRY_AGAIN_MS) { HOUR_MS } else { TRY_AGAIN_MS };
+        passed(now, latest.tried_at, wait).then_some(latest.key)
+    }
+}
+
+impl<C: AppContent> Client<C> {
+    /// A contact's key a message named (`Contact::key_named`): kept, also in the storage (spec 4.3), and what waits for
+    /// them goes now as a contact's.
+    pub(crate) fn take_key(&mut self, user: &str, key: [u8; 32], generation: u32, at: u64) {
+        let Some(contact) = self.state.contacts.get_mut(user) else { return };
+        if contact.key_named(key, generation, at) {
+            self.key_used(user, key);
+        }
+    }
+
+    pub(crate) fn key_used(&mut self, user: &str, key: [u8; 32]) {
+        self.store_key(user, Some(key));
+        self.state.request_wait.remove(user);
+        self.beside.refused_until_read.remove(user);
+    }
+
+    /// The hub refused the key shown for `user` (spec 3.3).
+    pub(crate) fn their_key_refused(&mut self, user: &str, key: [u8; 32]) {
+        let now = (self.clock)().max(1);
+        let Some(contact) = self.state.contacts.get_mut(user) else { return };
+        let held = contact.profile_key == Some(key);
+        contact.key_refused(key, now);
+        if !held {
+            return;
+        }
+        let mut next = contact.profile_key;
+        // A sibling may have the new one already: only the refused one is forgotten there.
+        self.open_page_of(user);
+        let stored = self.state.lists.key(user).unwrap_or_default();
+        let other = stored.value.as_deref().and_then(oyip::seal::storage::decode_key).filter(|k| *k != key);
+        if let (None, Some(other), Some(contact)) = (next, other, self.state.contacts.get_mut(user)) {
+            next = contact.key_stored(other).then_some(other);
+        }
+        match next {
+            Some(next) => self.key_used(user, next),
+            None => {
+                if other.is_none() && stored.value.is_some() {
+                    self.store_key(user, None);
+                }
+                // A friend's: what goes to them waits for the new one (`key_awaited`).
+                if self.is_friend(user) {
+                    if let Some(contact) = self.state.contacts.get_mut(user) {
+                        contact.key_refused_at = now;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The hub took what showed `key` for `user`: theirs, also in the storage, whatever a sibling wrote there.
+    pub(crate) fn their_key_worked(&mut self, user: &str, key: [u8; 32]) {
+        let settled = |c: &Contact| c.profile_key == Some(key) && c.keys_aside.is_empty();
+        if self.state.contacts.get(user).is_some_and(|c| !settled(&c)) {
+            if let Some(contact) = self.state.contacts.get_mut(user) {
+                contact.key_worked(key);
+            }
+        }
+        if self.state.contacts.get(user).is_some_and(|c| c.profile_key == Some(key)) {
+            self.store_key(user, Some(key));
+        }
+    }
+
+    /// The vault or the storage has a key of this account's made by another device: it is the key from now on, and who
+    /// made it gives it to the contacts (`take_over_rotation`, should that device be gone). With a block here the hub was
+    /// not told of, the other device may have given its key to the blocked one: a new one is made.
+    pub(crate) fn own_key_taken(&mut self, key: [u8; 32], generation: u32) {
+        (self.state.profile_key, self.state.profile_key_gen) = (Some(key), generation);
+        (self.state.key_walk, self.state.key_walk_gen) = (None, 0);
+        self.drop_old_key_words();
+        self.state.profile_key_taken = true;
+        // The hub's check is told again; it may be this key's already.
+        self.state.access_key_told = false;
+        if self.state.block_access_due {
+            self.rotate_profile_key();
+        }
+    }
+
+    // ---- this account's key, until each contact's devices have it ----
+
+    /// The word of this account's key went to `user`, or was lost: due again until each of their devices showed it.
+    pub(crate) fn key_went(&mut self, user: &str, devices: &[crate::Key]) {
+        let (hub, now) = (self.wall(), (self.clock)());
+        let Some(contact) = self.state.contacts.get_mut(user) else { return };
+        if contact.key_tries == 0 {
+            contact.key_unheard = devices.to_vec();
+        }
+        (contact.key_sent_ms, contact.key_sent_at) = (hub, now);
+        contact.key_tries = contact.key_tries.saturating_add(1);
+    }
+
+    /// Something sealed of `device` came, which the hub took at `received_ms`: it has this account's key if that was
+    /// after the key's word, and after the hub took the new key alone. With a group in common, whose endorsement may stand
+    /// for the key, only a receipt counts (every version answers the key's word with one). In doubt the key goes once more.
+    pub(crate) fn key_heard(&mut self, user: &str, device: &crate::Key, received_ms: u64, receipt: bool) {
+        let unheard = |c: &Contact| c.key_unheard.contains(device) && received_ms > c.key_sent_ms;
+        if !self.state.contacts.get(user).is_some_and(|c| unheard(&c)) {
+            return;
+        }
+        let told = self.state.access_key_told && self.state.access_key_told_ms > 0;
+        let shown = told && received_ms > self.state.access_key_told_ms + TOLD_EVERYWHERE_MS;
+        if !shown || !receipt && self.in_joined_group(user) {
+            return;
+        }
+        if let Some(contact) = self.state.contacts.get_mut(user) {
+            contact.key_unheard.retain(|d| d != device);
+        }
+    }
+
+    /// Contacts with a device that did not show the key since it went to them get it again, at growing times. Only what
+    /// can go sealed: signed, it would name the two again and again, and who took no request takes none now.
+    pub(crate) fn key_due_again(&mut self) {
+        let now = self.monotonic();
+        if now < self.beside.key_unheard_next {
+            return;
+        }
+        self.beside.key_unheard_next = now + UNHEARD_EVERY_MS;
+        let now = (self.clock)();
+        for user in self.state.contacts.indexed(&crate::state::Ix::KeyUnheard) {
+            let due = self.state.contacts.get(&user).is_some_and(|c| {
+                let wait = KEY_AGAIN_MS[(c.key_tries.saturating_sub(1) as usize).min(KEY_AGAIN_MS.len() - 1)];
+                let there = c.key_unheard.iter().any(|key| c.devices.iter().any(|d| d.key == *key));
+                there && c.accepted && passed(now, c.key_sent_at, wait)
+            });
+            if due && self.sealable(&user) {
+                if let Some(contact) = self.state.contacts.get_mut(&user) {
+                    contact.key_due = true;
+                }
+            }
+        }
+    }
+
+    /// The words of a key of this account's that is no longer its own leave the outbox: the present one goes instead.
+    pub(crate) fn drop_old_key_words(&mut self) {
+        let own = self.state.profile_key;
+        let old: Vec<(u64, String)> = (self.state.outbox.iter())
+            .filter(|item| crate::key_word::<C>(item).is_some_and(|key| Some(key) != own))
+            .map(|item| (item.seq, item.user.clone()))
+            .collect();
+        for (seq, user) in old {
+            self.state.outbox.retain(|item| item.seq != seq);
+            if let Some(contact) = self.state.contacts.get_mut(&user) {
+                (contact.key_due, contact.key_tries) = (!contact.blocked && !contact.gone, 0);
+            }
+        }
+    }
+
+    /// Whether the word of this account's key still leaves the outbox for someone it can go to now.
+    pub(crate) fn key_words_leaving(&self) -> bool {
+        self.state.outbox.iter().any(|item| {
+            is_key::<C>(item)
+                && self.has_key(&item.user) // else it waits for more than the line: endorsements, which need the hub told
+                && self.state.contacts.get(&item.user).is_some_and(|c| !c.blocked && !c.gone && !c.unconfirmed)
+        })
+    }
+}
+
+/// The key a type 10 in the outbox names.
+pub(crate) fn key_word<C: AppContent>(item: &crate::state::Outgoing) -> Option<[u8; 32]> {
+    if item.device.is_some() {
+        return None;
+    }
+    let plain = oyip::decode::<oyip::seal::envelope::Plain>(&item.plain).ok()?;
+    let message = crate::Message::<C>::decode(plain.content.as_slice()).ok()?;
+    match message.content.control() {
+        Some(Control::ProfileKey(key)) if plain.to.is_none() => Some(key),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: [u8; 32] = [1; 32];
+    const B: [u8; 32] = [2; 32];
+    const C: [u8; 32] = [3; 32];
+
+    /// Every order in which the words of three keys can arrive, with and without their generations, each once more at
+    /// the end from a device not up to date: the last key made is used.
+    #[test]
+    fn an_older_key_never_replaces_a_newer_one() {
+        let made = [(A, 1, 10), (B, 2, 20), (C, 3, 30)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            for told in 0..8u32 {
+                let mut c = Contact::default();
+                for i in order {
+                    let (key, generation, at) = made[i];
+                    c.key_named(key, if told >> i & 1 == 1 { generation } else { 0 }, at);
+                }
+                assert_eq!(c.profile_key, Some(C), "{order:?} {told:03b}");
+                for i in [0, 1] {
+                    c.key_named(made[i].0, 0, 99);
+                    assert_eq!(c.profile_key, Some(C), "named again by another device: {order:?} {told:03b}");
+                    c.key_named(made[i].0, made[i].1, 5);
+                    assert_eq!(c.profile_key, Some(C), "a Yo sent again: {order:?} {told:03b}");
+                }
+            }
+        }
+    }
+
+    /// A node that had not heard of the new key yet refuses it, the one before still works there: the new one is used
+    /// again as soon as it is named again, whatever is known of the one held.
+    #[test]
+    fn a_key_refused_too_early_is_used_again_once_named_again() {
+        for held in [0, 1, 2] {
+            let mut c = Contact::default();
+            c.key_named(A, held, 10);
+            assert!(c.key_named(B, 2, 20));
+            c.key_refused(B, 100);
+            c.key_worked(A);
+            assert_eq!(c.profile_key, Some(A));
+            assert!(held == 1 || !c.key_named(B, 2, 9), "a message of before");
+            assert!(c.key_named(B, 2, 30) && c.profile_key == Some(B), "generation held: {held}");
+            // The one before, named by a device of theirs that has not heard of it: not again.
+            assert!(!c.key_named(A, 1, 40), "generation held: {held}");
+        }
+    }
+
+    #[test]
+    fn a_refused_key_is_not_taken_again_and_the_next_best_is_used() {
+        let mut c = Contact::default();
+        c.key_named(A, 1, 10);
+        c.key_refused(A, 100);
+        c.key_refused_at = 100;
+        assert_eq!((c.profile_key, c.key_named(A, 0, 10), c.key_named(A, 1, 5)), (None, false, false));
+        assert!(!c.key_stored(A) && c.profile_key.is_none(), "nor from the storage");
+        assert_eq!(c.key_again(100), None);
+        assert_eq!(c.key_again(100 + TRY_AGAIN_MS), Some(A), "the hub may not have known it yet");
+        assert!(c.key_named(B, 0, 20) && c.key_again(HOUR_MS).is_none());
+
+        // Two of their devices made a key at once: the wrong one refused, the other goes in the same go.
+        let mut c = Contact::default();
+        c.key_named(A, 2, 10);
+        c.key_named(B, 2, 11);
+        assert_eq!(c.profile_key, Some(B));
+        c.key_refused(B, 100);
+        assert_eq!(c.profile_key, Some(A));
+
+        // The new key before the hub was told: the old one still goes, then the new one.
+        let mut c = Contact::default();
+        c.key_named(A, 1, 10);
+        c.key_named(B, 2, 20);
+        c.key_refused(B, 100);
+        assert_eq!(c.profile_key, Some(A));
+        c.key_worked(A);
+        c.key_refused(A, 101);
+        assert_eq!(c.profile_key, Some(B));
+    }
+
+    /// A key theirs again after another (their phone set up from an older storage): used once the one held is refused, at
+    /// the latest.
+    #[test]
+    fn a_key_made_theirs_again_is_used_again() {
+        let mut c = Contact::default();
+        c.key_named(A, 1, 10);
+        c.key_refused(A, 15);
+        c.key_named(B, 2, 20);
+        c.key_named(A, 0, 30);
+        c.key_refused(B, 31);
+        assert_eq!(c.profile_key, Some(A));
+        c.key_refused(A, 32);
+        c.key_named(B, 2, 20);
+        assert_eq!(c.profile_key, None);
+        assert!(c.key_named(A, 3, 40), "its new generation told");
+    }
+
+    /// The later generation wins, also if the device that made it has its clock behind.
+    #[test]
+    fn a_later_generation_wins_whatever_the_clocks() {
+        let mut c = Contact::default();
+        c.key_named(A, 2, 100);
+        assert!(c.key_named(B, 3, 50) && !c.key_named(A, 2, 200));
+        assert_eq!(c.profile_key, Some(B));
+    }
+
+    /// A key named anew after a refusal is used again however far this device's clock is ahead of theirs, and of two
+    /// refused the later generation is the one tried again.
+    #[test]
+    fn a_refusal_is_never_measured_against_their_clock() {
+        let two_days = 48 * HOUR_MS;
+        let mut c = Contact::default();
+        c.key_named(A, 0, 10);
+        c.key_refused(A, two_days);
+        assert!(c.key_named(A, 0, 20), "their word of after the last one");
+        c.key_refused(A, two_days);
+        assert!(c.key_named(A, 1, 20), "its generation told");
+        // The device that made the later one has its clock behind.
+        let mut c = Contact::default();
+        c.key_named(A, 2, 100);
+        c.key_named(B, 3, 50);
+        c.key_refused(B, two_days);
+        c.key_refused(A, two_days);
+        c.key_refused_at = two_days;
+        assert_eq!(c.key_again(two_days + TRY_AGAIN_MS), Some(B));
+        // Kept in the storage by a sibling whose clock is ahead: their next word is later all the same.
+        let mut c = Contact::default();
+        assert!(c.key_stored(A) && c.key_named(B, 0, 1));
+    }
+
+    struct Offline;
+    impl crate::Transport for Offline {
+        fn request(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> std::result::Result<crate::Response, String> {
+            Err("offline".into())
+        }
+    }
+
+    fn client(friend: &str, held: [u8; 32]) -> Client<crate::demo::Demo> {
+        let line = std::sync::Arc::new(Offline);
+        let mut client = Client::registering(line, "KEYS", None, None, None, crate::Push::none(), None).unwrap();
+        client
+            .state
+            .contacts
+            .insert(friend.into(), Contact { accepted: true, profile_key: Some(held), ..Default::default() });
+        client
+    }
+
+    /// The held key refused, a sibling has another in the storage: used at once; or, refused here before, left there.
+    #[test]
+    fn a_siblings_key_in_the_storage_is_used_and_never_wiped() {
+        let user = "ab".repeat(16);
+        for refused_before in [false, true] {
+            let mut c = client(&user, A);
+            c.store_key(&user, Some(B));
+            if refused_before {
+                c.state.contacts.get_mut(&user).unwrap().put_aside(KeyAside {
+                    key: B,
+                    refused_at: 1,
+                    ..Default::default()
+                });
+            }
+            c.their_key_refused(&user, A);
+            let held = c.state.contacts.get(&user).unwrap().profile_key;
+            assert_eq!(held, (!refused_before).then_some(B));
+            assert_eq!(c.state.lists.key(&user).unwrap().value, Some(oyip::b64(&B)), "kept for the sibling");
+        }
+    }
+
+    /// The word of a group's change leaves the endorsement of an earlier word as it is.
+    #[test]
+    fn a_groups_word_touches_no_earlier_one() {
+        let user = "ab".repeat(16);
+        let mut c = client(&user, A);
+        c.enqueue(&user, vec![1]);
+        c.state.outbox[0].parting = Some("theirs".into());
+        c.state
+            .groups
+            .insert("g".into(), crate::state::Group { key: "07".repeat(32), revision: 1, ..Default::default() });
+        let _ = c.tell("g", &[], None);
+        assert_eq!(c.state.outbox[0].parting.as_deref(), Some("theirs"));
+    }
+
+    #[test]
+    fn the_keys_kept_are_bounded() {
+        let mut c = Contact::default();
+        for i in 0..100u8 {
+            c.key_named([i; 32], 0, u64::from(i));
+        }
+        assert_eq!((c.profile_key, c.keys_aside.len()), (Some([99; 32]), KEYS_ASIDE));
+    }
+}

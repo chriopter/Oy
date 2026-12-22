@@ -2165,7 +2165,7 @@ fn a_rotated_key_reaches_the_friends_though_its_device_is_gone_first() {
     assert_ne!(rotated, first);
     let number = a.device_number();
     b.remove_device(number).unwrap();
-    // B, an hour on: it has the key from the storage, and delivers it.
+    // B, a while on: it has the key from the storage, and delivers it.
     for _ in 0..3 {
         b.sync(0).unwrap();
         b.maintenance().unwrap();

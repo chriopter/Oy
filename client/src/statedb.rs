@@ -637,6 +637,41 @@ mod tests {
             }
         }
     }
+
+    /// A build of before `Event::NotSent` still opens the state: it stands in rows of its own, which that build does
+    /// not know, and goes from them once the app has it.
+    #[test]
+    fn what_was_not_sent_is_no_event_to_an_older_build() {
+        use crate::{demo::Demo, Event};
+        let text = || Event::Message { user: "ab".into(), sent_at_ms: 7, content: Demo::Ping };
+        let not_sent = |n| Event::NotSent { user: "ab".into(), group: None, sent_at_ms: n, content: Demo::Ping };
+        let dir = Dir::new("notsent");
+        let db = Arc::new(open(&dir.0.join("state.sqlite")));
+        let kinds = || -> Vec<(String, u32)> {
+            let conn = db.cipher.connect(&db.path, false).unwrap();
+            let query =
+                "SELECT kind, count(*) FROM rows WHERE kind LIKE 'events%' OR kind LIKE 'handed%' GROUP BY kind";
+            let mut stmt = conn.prepare(query).unwrap();
+            let found = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            found.map(|r| r.unwrap()).collect()
+        };
+        let mut state = initial();
+        state.events = vec![not_sent(1), text(), not_sent(2)];
+        state.handed = vec![not_sent(3)];
+        let word = write(&db, None, &state).unwrap();
+        let rows = [("events", 1), ("events.not_sent", 2), ("handed.not_sent", 1)];
+        assert_eq!(kinds(), rows.map(|(kind, n)| (kind.to_owned(), n)));
+        let (_, whole) = read(&db);
+        let (Loaded::Newer { state: lazy, .. }, _) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
+        for held in [&whole, &*lazy] {
+            assert_eq!(held.events, [text(), not_sent(1), not_sent(2)]);
+            assert_eq!(held.handed, [not_sent(3)]);
+        }
+        (state.events, state.handed) = (vec![], vec![]);
+        write(&db, Some(&word), &state).unwrap();
+        assert_eq!(kinds(), []);
+    }
+
     #[test]
     fn wal_and_compare_and_swap() {
         let dir = Dir::new("cas");
