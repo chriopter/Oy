@@ -65,6 +65,11 @@ const KEY_PAUSE_MAX_MS: u64 = 3_600_000;
 /// How old a credential is before a `403` may be about it, and a new one is asked for.
 const GROUP_AUTH_NEW_MS: u64 = 60_000;
 /// The own credential from the hub that does not verify: paused as a refused one.
+/// What waits for a group's endorsement the hub does not give, or refuses, is tried again this often (spec 3.4).
+const UNENDORSED_RETRY_MS: u64 = 3_600_000;
+/// It ends, told (`Event::NotSent`), when the hub says no after this long: an endorsement lives two days at most, so by
+/// then every one was made anew.
+const UNENDORSED_MS: u64 = 3 * 24 * 3_600_000;
 const UNVERIFIED: Error = Error::Protocol("the own profile key credential does not verify");
 
 fn secret(key: &GroupKey) -> GroupSecretParams {
@@ -1076,56 +1081,76 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The hub refused the group send token of the message `seq` to `user`: the endorsements are fetched anew before it
-    /// goes again. Refused with new ones too, that message goes without (`unendorsed`), no other.
-    pub(crate) fn endorsement_refused(&mut self, seq: u64, user: &str) {
-        if let Some(again) = self.endorse_refused.get_mut(&seq) {
-            *again = true;
-            return;
+    /// goes again. `true`: refused with new ones too, so that message waits (`unendorsed`), no other.
+    pub(crate) fn endorsement_refused(&mut self, seq: u64, user: &str) -> bool {
+        if self.endorse_refused.get(&seq) == Some(&None) {
+            self.endorse_refused.insert(seq, Some(self.monotonic() + UNENDORSED_RETRY_MS));
+            return true;
         }
-        self.endorse_refused.insert(seq, false);
+        self.endorse_refused.insert(seq, None);
         for (_, group) in self.state.groups.iter_mut().filter(|(_, g)| g.endorsements.contains_key(user)) {
             group.endorsed_until = 0;
         }
+        false
     }
 
-    /// Whether a message goes without a group send token: the hub refused it twice.
+    /// Whether a message waits, the hub having refused it with two group send tokens: never signed instead.
     pub(crate) fn unendorsed(&self, seq: u64) -> bool {
-        self.endorse_refused.get(&seq).copied().unwrap_or(false)
+        self.endorse_refused.get(&seq).copied().flatten().is_some_and(|until| until > self.monotonic())
     }
 
-    /// Users something waits for without their key here, who are in a group joined whose endorsements are out of date,
-    /// each with that group: whatever it is (the group's, a change of it, this account's key, a Yo or receipt to them
-    /// alone), it goes under the group's endorsement, so not before `prepare` fetched it. One group will do; not one the
-    /// hub gives none for (`endorse_none`). By what is saved, so also after a restart.
-    pub(crate) fn endorsements_due(&self) -> std::collections::BTreeMap<String, String> {
-        self.endorsements_due_but(&Default::default())
-    }
-
-    /// `endorsements_due`, but for the groups `tried` already: for their members another group, if there is one.
-    pub(crate) fn endorsements_due_but(
-        &self,
-        tried: &std::collections::BTreeSet<String>,
-    ) -> std::collections::BTreeMap<String, String> {
-        let stale = self.stale_groups(tried);
-        let mut due = std::collections::BTreeMap::new();
-        if stale.is_empty() {
-            return due;
+    /// Until when (`monotonic`) what waits for `user` is not tried for want of an endorsement the hub takes or gives.
+    pub(crate) fn unendorsed_until(&self, user: &str) -> Option<u64> {
+        let keyed = |user: &str| self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some());
+        if self.endorse_refused.is_empty() && self.beside.endorse_none.is_empty() || keyed(user) {
+            return None;
         }
-        for item in self.state.outbox.iter().filter(|item| item.device.is_none() && item.user != self.state.user_id) {
-            if due.contains_key(&item.user) || self.unendorsed(item.seq) || self.sealable(&item.user) {
-                continue;
-            }
-            if let Some((id, _)) = stale.iter().find(|(_, g)| g.members.contains(&item.user)) {
-                due.insert(item.user.clone(), (*id).clone());
+        let item = self.state.outbox.iter().find(|item| item.user == user)?;
+        let refused = self.endorse_refused.get(&item.seq).copied().flatten();
+        let until = refused.or_else(|| self.beside.endorse_none.get(&self.endorsement_due(item)?).copied());
+        until.filter(|until| *until > self.monotonic())
+    }
+
+    /// The group whose endorsements a message waits for, whatever it is (the group's, a change of it, this account's key,
+    /// a Yo or receipt to them alone): one group will do, one the hub is asked for now before one it gives none for.
+    pub(crate) fn endorsement_due(&self, item: &crate::state::Outgoing) -> Option<String> {
+        let groups = self.groups_due(item);
+        groups.iter().find(|id| self.may_ask_endorsements(id)).or(groups.first()).map(|id| (*id).clone())
+    }
+
+    /// The groups joined whose endorsements, out of date, would let a message go: its user in them, their key not here.
+    fn groups_due(&self, item: &crate::state::Outgoing) -> Vec<&String> {
+        if item.user == self.state.user_id || self.sealable(&item.user) {
+            return Vec::new();
+        }
+        self.stale_groups().filter(|(_, g)| g.members.contains(&item.user)).map(|(id, _)| id).collect()
+    }
+
+    /// A group to ask the hub for now, but for those `tried` already: something waits for its endorsements.
+    pub(crate) fn endorsements_to_ask(&self, tried: &std::collections::BTreeSet<String>) -> Option<String> {
+        let waits = self.state.outbox.iter().filter(|item| !self.unendorsed(item.seq));
+        let mut groups = waits.flat_map(|item| self.groups_due(item));
+        groups.find(|id| self.may_ask_endorsements(id) && !tried.contains(*id)).cloned()
+    }
+
+    /// Members a message waits for, without their key here and with the group's endorsements out of date, each with that
+    /// group: nothing goes to them before `prepare` fetched it. By what is saved, so also after a restart.
+    pub(crate) fn endorsements_due(&self) -> std::collections::BTreeMap<String, String> {
+        let mut due = std::collections::BTreeMap::new();
+        for item in &self.state.outbox {
+            if !due.contains_key(&item.user) {
+                if let Some(id) = self.endorsement_due(item) {
+                    due.insert(item.user.clone(), id);
+                }
             }
         }
         due
     }
 
-    /// Whether what is sent to `user` now waits for a group's endorsements first (`endorsements_due`).
+    /// Whether what is sent to `user` now waits for a group's endorsements first, to be asked for now (`prepare`).
     pub(crate) fn endorsements_first(&self, user: &str) -> bool {
         !self.sealable(user)
-            && self.stale_groups(&Default::default()).iter().any(|(_, g)| g.members.iter().any(|m| m == user))
+            && self.stale_groups().any(|(id, g)| self.may_ask_endorsements(id) && g.members.iter().any(|m| m == user))
     }
 
     /// Whether what goes to `user` can be sealed: with their key, or a group's endorsement in date.
@@ -1133,16 +1158,39 @@ impl<C: AppContent> Client<C> {
         self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some()) || self.group_send_token(user).is_some()
     }
 
-    /// Groups joined whose endorsements are out of date and to be had, as far as known; but for `tried`.
-    fn stale_groups(&self, tried: &std::collections::BTreeSet<String>) -> Vec<(&String, &Group)> {
+    /// Groups joined whose endorsements are out of date.
+    fn stale_groups(&self) -> impl Iterator<Item = (&String, &Group)> {
         let old = self.now_s() + 60;
-        let stale = |g: &Group| g.accepted && !g.left && g.revision > 0 && g.endorsed_until <= old;
-        let had = |id: &String| !self.beside.endorse_none.contains(id) && !tried.contains(id);
-        self.state.groups.iter().filter(|(id, g)| stale(g) && had(id)).collect()
+        self.state
+            .groups
+            .iter()
+            .filter(move |(_, g)| g.accepted && !g.left && g.revision > 0 && g.endorsed_until <= old)
+    }
+
+    /// Whether the hub is asked for a group's endorsements now: not for a while after it gave none.
+    pub(crate) fn may_ask_endorsements(&self, id: &str) -> bool {
+        self.beside.endorse_none.get(id).is_none_or(|until| *until <= self.monotonic())
+    }
+
+    /// The hub gives no endorsements for a group now: what waits for them since `UNENDORSED_MS` ends, told.
+    fn no_endorsements(&mut self, id: &str) {
+        self.beside.endorse_none.insert(id.to_owned(), self.monotonic() + UNENDORSED_RETRY_MS);
+        let ended: Vec<u64> = (self.state.outbox.iter())
+            .filter(|item| self.waited_out(item) && self.endorsement_due(item).as_deref() == Some(id))
+            .map(|item| item.seq)
+            .collect();
+        for seq in ended {
+            self.end_waiting(seq, "a group's member without an endorsement");
+        }
+    }
+
+    /// Whether a message waited long enough for an endorsement: it ends with the hub's next "no", never without asking.
+    pub(crate) fn waited_out(&self, item: &crate::state::Outgoing) -> bool {
+        (self.clock)().saturating_sub(item.queued_at) > UNENDORSED_MS
     }
 
     /// The group from the hub for its endorsements. An error: not now, they are still due. Refused for good, or an
-    /// answer without any: what goes to its members goes without.
+    /// answer without any: what goes to its members waits, asked again in a while (`no_endorsements`).
     pub(crate) fn fetch_endorsements(&mut self, id: &str) -> Result<()> {
         // Its params come from the app after a start: until then it waits.
         if self.zk.is_none() {
@@ -1155,7 +1203,7 @@ impl<C: AppContent> Client<C> {
         }
         let now = self.now_s();
         if self.state.groups.get(id).is_none_or(|g| g.endorsed_until <= now + 60) {
-            self.beside.endorse_none.insert(id.to_owned());
+            self.no_endorsements(id);
         }
         Ok(())
     }

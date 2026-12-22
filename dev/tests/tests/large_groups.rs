@@ -419,7 +419,7 @@ fn a_group_yo_waits_for_endorsements_and_never_goes_signed() {
         let _ = ben.sync(0);
     }
     assert!(asked.load(Ordering::Relaxed) <= 2, "{asked:?}");
-    assert_eq!(ben.waiting(), 0, "{:?}", ben.outbox_view());
+    assert_eq!(ben.waiting(), 2, "for Ann and Cleo: {:?}", ben.outbox_view());
 }
 
 fn hex_byte(two: &[u8]) -> u8 {
@@ -436,6 +436,8 @@ struct Fellows {
     zk: Vec<u8>,
     /// Deliveries to Cleo that went signed, naming Ben, since `refuse_endorsed`.
     signed: Arc<AtomicUsize>,
+    /// Deliveries to Cleo with an endorsement it refused.
+    refused: Arc<AtomicUsize>,
 }
 
 impl Fellows {
@@ -453,7 +455,7 @@ impl Fellows {
         cleo.after_sync().unwrap();
         // Cleo's app is not opened from here on: her key does not come to Ben.
         ann.add_to_group(&id, &[ben.user_id().to_owned()]).unwrap();
-        Fellows { ben, cleo, id, instead, line: line_to, zk, signed: Arc::default() }
+        Fellows { ben, cleo, id, instead, line: line_to, zk, signed: Arc::default(), refused: Arc::default() }
     }
 
     /// Ben says yes, and his key is in his entry.
@@ -477,13 +479,14 @@ impl Fellows {
     fn refuse_endorsed(&self, mut times: usize) {
         let id: Vec<u8> = self.cleo.user_id().as_bytes().chunks(2).map(hex_byte).collect();
         let cleo = oyip::net::api::deliver_path(&id.try_into().unwrap());
-        let signed = self.signed.clone();
+        let (signed, refused) = (self.signed.clone(), self.refused.clone());
         *self.instead.lock().unwrap() = Some(Box::new(move |path, headers| {
             let has = |wanted: &str| path == cleo && headers.iter().any(|(name, _)| name == wanted);
             signed.fetch_add(has(oyip::net::request::HEADER_SIGNATURE) as usize, Ordering::Relaxed);
             let endorsed = has(oyip::net::api::HEADER_GROUP_SEND);
             (endorsed && times > 0).then(|| {
                 times -= 1;
+                refused.fetch_add(1, Ordering::Relaxed);
                 Response { status: 403, body: Vec::new() }
             })
         }));
@@ -511,12 +514,15 @@ fn a_group_once_without_endorsements_waits_for_them_later() {
     f.ben.sync(0).unwrap();
     answer(&f.instead, "/v1/group-credential", 503, "");
     let _ = f.ben.accept_group(&f.id);
-    let _ = f.ben.send_group(&f.id, Demo::Text("before".into()));
+    f.ben.send_group(&f.id, Demo::Text("before".into())).unwrap();
+    assert!(f.ben.waiting() > 0 && f.ben.request_held(&f.id), "it waits: {:?}", f.ben.outbox_view());
     *f.instead.lock().unwrap() = None;
     for _ in 0..3 {
         f.ben.sync(0).unwrap();
         f.ben.after_sync().unwrap();
+        f.ben.pass_time_for_tests(3_600_001);
     }
+    assert_eq!((f.ben.waiting(), f.cleo_reads()), (0, vec!["before".to_owned()]));
     let dropped = f.ben.dropped();
     f.refuse_endorsed(1);
     f.ben.send_group(&f.id, Demo::Text("one".into())).unwrap();
@@ -544,6 +550,100 @@ fn an_endorsement_refused_after_a_key_is_fetched_anew() {
     assert_eq!((f.ben.waiting(), f.ben.dropped()), (0, dropped), "{:?}", f.ben.drop_reasons());
     assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
     assert_eq!(f.cleo_reads(), ["one"]);
+}
+
+/// The hub refuses every endorsement: the Yo waits, told as waiting for this member, tried once an hour, never signed
+/// instead. It goes once, sealed, when the hub takes them again, or at once when Cleo's key comes.
+#[test]
+fn a_group_yo_refused_twice_waits_and_goes_sealed_later() {
+    let mut f = Fellows::new("TWICE").joined();
+    let dropped = f.ben.dropped();
+    f.refuse_endorsed(usize::MAX);
+    f.ben.send_group(&f.id, Demo::Text("one".into())).expect("taken: it waits");
+    for _ in 0..4 {
+        f.ben.sync(0).unwrap();
+    }
+    let view = f.ben.outbox_view();
+    let entry = view.iter().find(|e| e.user == f.cleo.user_id()).expect("it waits");
+    assert_eq!((entry.reason, entry.sealed, entry.request), (oy_client::OutboxReason::TheirKey, true, false));
+    assert!(entry.retry_at_ms.is_some() && f.ben.request_held(&f.id), "her row says so: {view:?}");
+    assert_eq!(f.ben.waiting_unheld(), 0, "no banner over everyone else");
+    assert_eq!(f.refused.swap(0, Ordering::Relaxed), 2, "not tried again and again");
+    f.ben.pass_time_for_tests(3_600_001);
+    for _ in 0..4 {
+        f.ben.sync(0).unwrap();
+    }
+    assert_eq!((f.refused.load(Ordering::Relaxed), f.ben.waiting()), (2, 1), "once more an hour later");
+    f.refuse_endorsed(0);
+    f.ben.pass_time_for_tests(3_600_001);
+    f.ben.sync(0).unwrap();
+    assert_eq!((f.ben.waiting(), f.ben.dropped()), (0, dropped), "{:?}", f.ben.drop_reasons());
+    assert_eq!((f.cleo_reads(), f.signed.load(Ordering::Relaxed)), (vec!["one".to_owned()], 0));
+
+    let mut f = Fellows::new("KEYCOMES").joined();
+    f.refuse_endorsed(usize::MAX);
+    f.ben.send_group(&f.id, Demo::Text("two".into())).unwrap();
+    f.ben.sync(0).unwrap();
+    assert_eq!(f.ben.waiting(), 1);
+    let (ben, cleo) = (f.ben.user_id().to_owned(), f.cleo.user_id().to_owned());
+    f.cleo.after_sync().unwrap();
+    f.cleo.send(&ben, Demo::Text("hi".into())).unwrap();
+    f.ben.sync(0).unwrap();
+    f.ben.sync(0).unwrap();
+    assert!(f.ben.saved().state.contacts.get(&cleo).unwrap().profile_key.is_some());
+    assert_eq!((f.ben.waiting(), f.cleo_reads()), (0, vec!["two".to_owned()]), "{:?}", f.ben.outbox_view());
+    assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
+}
+
+/// A member the hub never endorses to: after three days the Yo ends with the hub's next "no", and the app is told,
+/// once, over a restart too. Days without a network end nothing by themselves. So also where the hub gives none at all.
+#[test]
+fn a_group_yo_that_can_never_go_ends_and_is_told() {
+    for none_given in [false, true] {
+        let mut f = Fellows::new(["REFUSED", "NONE"][none_given as usize]);
+        if none_given {
+            f.ben.sync(0).unwrap();
+            answer(&f.instead, "/v1/group-credential", 503, "");
+            let _ = f.ben.accept_group(&f.id);
+        } else {
+            f = f.joined();
+            f.refuse_endorsed(usize::MAX);
+        }
+        f.ben.send_group(&f.id, Demo::Text("one".into())).unwrap();
+        let _ = f.ben.sync(0);
+        assert!(f.ben.waiting() > 0);
+        let hours = |ben: &mut Client, n: u64| {
+            ben.set_clock(Arc::new(move || oy_client::wall_ms() + n * 3_600_000));
+            ben.pass_time_for_tests(3_600_001);
+        };
+        let told = |events: Vec<Event<Demo>>| -> Vec<(String, Option<String>)> {
+            let ends = events.into_iter().filter_map(|e| match e {
+                Event::NotSent { user, group, .. } => Some((user, group)),
+                _ => None,
+            });
+            ends.collect()
+        };
+        hours(&mut f.ben, 48);
+        assert_eq!(told(f.ben.sync(0).unwrap()), []);
+        assert!(f.ben.waiting() > 0, "two days: it waits");
+        let before = std::mem::take(&mut *f.instead.lock().unwrap());
+        *f.instead.lock().unwrap() = Some(Box::new(|_, _| Some(Response { status: 503, body: Vec::new() })));
+        hours(&mut f.ben, 96);
+        let _ = f.ben.sync(0);
+        assert!(f.ben.waiting() > 0, "no answer ends nothing");
+        *f.instead.lock().unwrap() = before;
+        hours(&mut f.ben, 98);
+        let ends = told(f.ben.sync(0).unwrap());
+        let cleo = (f.cleo.user_id().to_owned(), Some(f.id.clone()));
+        assert_eq!(ends.iter().filter(|e| **e == cleo).count(), 1, "{ends:?} {:?}", f.ben.outbox_view());
+        assert_eq!(f.signed.load(Ordering::Relaxed), 0, "never signed instead");
+        // Not acknowledged by the app: told again after a restart, then no more.
+        let mut ben = Client::restore(f.line.clone(), &f.ben.saved()).unwrap();
+        assert_eq!(told(ben.sync(0).unwrap()), ends);
+        ben.acknowledge_only(|_| true);
+        assert_eq!(told(ben.sync(0).unwrap()), []);
+        assert!(f.cleo_reads().is_empty());
+    }
 }
 
 /// The word of a group's change, its endorsement refused once: fetched anew as for a Yo, never signed instead.

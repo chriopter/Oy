@@ -65,18 +65,32 @@ impl<C: AppContent> Client<C> {
         for item in self.state.outbox.iter().rev() {
             let count = counts.entry(item.user.clone()).or_insert(0usize);
             if now.saturating_sub(item.queued_at) > OUTBOX_KEPT_MS || *count >= OUTBOX_PER_RECIPIENT {
-                dropped.push((item.seq, item.user.clone()));
+                dropped.push(item.seq);
             } else {
                 *count += 1;
             }
         }
-        for (seq, user) in &dropped {
-            self.key_lost(*seq, user);
-            self.drop_one("outbox retention limit".into());
+        for seq in &dropped {
+            self.end_waiting(*seq, "outbox retention limit");
         }
-        let seqs: BTreeSet<_> = dropped.iter().map(|(seq, _)| *seq).collect();
-        self.state.outbox.retain(|item| !seqs.contains(&item.seq));
         !dropped.is_empty()
+    }
+
+    /// Ends a message's wait: it goes no more, and the app is told if the user sent it (`Event::NotSent`).
+    pub(crate) fn end_waiting(&mut self, seq: u64, why: &str) {
+        let Some(at) = self.state.outbox.iter().position(|item| item.seq == seq) else { return };
+        let Some(item) = self.state.outbox.get(at).cloned() else { return };
+        self.key_lost(seq, &item.user);
+        self.state.outbox.remove(at);
+        self.drop_one(why.to_owned());
+        if !urgent::<C>(&item.plain, item.non_urgent || item.device.is_some()) {
+            return;
+        }
+        let plain = decode::<Plain>(&item.plain).ok();
+        if let Some(message) = plain.and_then(|p| Message::<C>::decode(p.content.as_slice()).ok()) {
+            let group = message.group.map(|tag| groups::group_id_of(&tag.key));
+            self.push_event(Event::NotSent { user: item.user, group, sent_at_ms: message.sent_at_ms });
+        }
     }
 
     /// Queues a `PlaintextContent` for one device of a user (a decryption error, spec 3.2): no session needed.
@@ -210,7 +224,7 @@ impl<C: AppContent> Client<C> {
         self.lookup_wait.retain(|_, until| *until > mono);
         // A group without any, or not to be had now: another one with the same member in it does as well.
         let mut tried = BTreeSet::new();
-        while let Some(id) = self.endorsements_due_but(&tried).into_values().next() {
+        while let Some(id) = self.endorsements_to_ask(&tried) {
             tried.insert(id.clone());
             match self.fetch_endorsements(&id) {
                 Ok(()) => {}
@@ -410,10 +424,7 @@ impl<C: AppContent> Client<C> {
                 headers.push((api::HEADER_ACCESS.to_owned(), oyip::b64(&access_key(&key))));
             }
             // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
-            let endorsement = match access {
-                None if !sibling && !self.unendorsed(item.seq) => self.group_send_token(&item.user),
-                _ => None,
-            };
+            let endorsement = if access.is_none() && !sibling { self.group_send_token(&item.user) } else { None };
             let endorsed = endorsement.is_some();
             if let Some(token) = endorsement {
                 headers.push((api::HEADER_GROUP_SEND.to_owned(), token));
@@ -422,9 +433,11 @@ impl<C: AppContent> Client<C> {
             let identity = signal::identity_of(&account_key)?;
             let seals = access.is_some() || endorsed;
             // Held by a `429` for the time it named: not posted again before (4.1), so a limit is never hammered. Or
-            // until the group's endorsements are here (3.4): signed instead, it names its sender and may be refused.
+            // until the group's endorsements are here, or the hub takes them again (3.4): signed instead, it names its
+            // sender and may be refused.
             if limited.contains(&item.user)
                 || (!seals && unendorsed.contains_key(&item.user))
+                || (access.is_none() && self.unendorsed(item.seq))
                 || self.held_until.deliveries > now
                 || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
@@ -556,12 +569,17 @@ impl<C: AppContent> Client<C> {
                     }
                     // A group send token refused (expired): the endorsements are fetched anew, it goes again after the
                     // next read.
-                    if item.endorsed {
-                        self.endorsement_refused(item.seq, &item.user);
+                    if item.endorsed && self.endorsement_refused(item.seq, &item.user) {
+                        let old = self.state.outbox.iter().any(|o| o.seq == item.seq && self.waited_out(o));
+                        if old {
+                            self.end_waiting(item.seq, "a group's member, its endorsement refused");
+                            continue;
+                        }
                     }
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
-                            // One refresh for this envelope; a second refusal goes identified.
+                            // One refresh for this envelope; refused again it waits (`unendorsed`), or without any
+                            // endorsement goes as a request.
                             if !kept.refused {
                                 recover.insert(item.user.clone());
                             }

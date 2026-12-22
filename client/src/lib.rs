@@ -183,6 +183,9 @@ pub enum Event<C> {
     /// Another device of this account sent `content` to `user` (Signal's sent transcript): the thread shows it as
     /// sent ("Sent Yo!"), and the contact is accepted.
     Sent { user: String, sent_at_ms: u64, content: C },
+    /// What the user sent to `user` (in a group: its id, hex) waited until its end and goes no more (spec 3.2): for the
+    /// app to say on its row, once for each.
+    NotSent { user: String, group: Option<String>, sent_at_ms: u64 },
 }
 
 /// What waits in the outbox for one recipient in one conversation (`Client::outbox_view`).
@@ -196,9 +199,10 @@ pub struct OutboxEntry {
     pub reason: OutboxReason,
     /// Until when (this clock, ms) the hub holds it back (`RateLimited`), if it said.
     pub retry_at_ms: Option<u64>,
-    /// It goes sealed: their key is here (without a sender certificate it waits for one); else identified.
+    /// It goes sealed: their key is here, or they are in a group with this account; without a sender certificate, or
+    /// the group's endorsement, it waits for one. Else identified.
     pub sealed: bool,
-    /// It goes as a request: their profile key is not here (spec 3.3).
+    /// It goes as a request (spec 3.3): not `sealed`.
     pub request: bool,
 }
 
@@ -211,7 +215,8 @@ pub enum OutboxReason {
     Next,
     /// A request past its limit (`429`): until `retry_at_ms`, or until their key comes.
     RateLimited,
-    /// Refused with their old key (`403`): after the next inbox read, with the new one.
+    /// Refused with their old key (`403`): after the next inbox read, with the new one. Or a group member's, whom the
+    /// hub endorses to nobody now: with their key, or tried again at `retry_at_ms`.
     TheirKey,
     /// Their device is being asked of the hub (a new phone).
     Roster,
@@ -683,9 +688,10 @@ pub struct Client<C: AppContent> {
     /// Until when (`monotonic`) a `429` holds every delivery (the address's limit), and what goes signed (the
     /// device's), and the session lookups the outbox makes (spec 4.1). Not saved: a restart tries once more.
     held_until: Held,
-    /// Messages (`Outgoing::seq`) whose group send token the hub refused, `true`: a fresh one too. Apart from
-    /// `Outgoing::refused`, a profile key's. Not saved: a restart tries once more.
-    endorse_refused: BTreeMap<u64, bool>,
+    /// Messages (`Outgoing::seq`) whose group send token the hub refused; a fresh one too: until when (`monotonic`) it
+    /// is not tried again. Apart from `Outgoing::refused`, a profile key's. Not saved: a restart tries once more. The
+    /// hub's answer, not of the state: a step taken back does not take it back.
+    endorse_refused: BTreeMap<u64, Option<u64>>,
     /// Keys of photos and videos received are forgotten before anything is kept (a bot that never opens them).
     media_keys_forgotten: bool,
     /// Envelopes may use `envelope::SMALL` (`set_small_envelopes`).
@@ -772,8 +778,9 @@ pub struct Client<C: AppContent> {
 struct Beside<C: AppContent> {
     /// Users refused as a request though their key was shown (3.3): held until the inbox, where a new key may wait.
     refused_until_read: BTreeSet<String>,
-    /// Groups the hub gave no endorsements for though asked: what goes to their members goes without (`endorsements_due`).
-    endorse_none: BTreeSet<String>,
+    /// Groups the hub gave no endorsements for though asked, until when (`monotonic`) it is not asked again: what goes
+    /// to their members waits (`endorsements_due`). Not saved: a restart asks once more.
+    endorse_none: BTreeMap<String, u64>,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
     /// Probes to echo, for the app to take (`take_probe_requests`).
@@ -1480,7 +1487,9 @@ impl<C: AppContent> Client<C> {
                 Some(entry) => entry.count += 1,
                 None => {
                     let (reason, retry_at_ms) = self.waits_for(&item.user, now);
-                    let sealed = self.state.contacts.get(&item.user).is_some_and(|c| c.profile_key.is_some());
+                    let sealed = self.state.contacts.get(&item.user).is_some_and(|c| c.profile_key.is_some())
+                        || self.group_send_token(&item.user).is_some()
+                        || self.endorsement_due(item).is_some();
                     entries.push(OutboxEntry {
                         user: item.user.clone(),
                         group,
@@ -1506,6 +1515,7 @@ impl<C: AppContent> Client<C> {
             .map(|until| now + until.saturating_sub(mono));
         let contact = |flag: fn(&Contact) -> bool| self.state.contacts.get(user).is_some_and(|c| flag(&c));
         let uncertified = self.waits_for_certificate(user, now);
+        let unendorsed = self.unendorsed_until(user).map(|until| now + until.saturating_sub(mono));
         let reason = match self.last_answer.get(user).copied() {
             _ if self.delivering.contains(user) => OutboxReason::Sending,
             _ if wait.is_some() => return (OutboxReason::RateLimited, wait),
@@ -1514,6 +1524,7 @@ impl<C: AppContent> Client<C> {
             _ if contact(|c| c.outdated_at > 0) => OutboxReason::Outdated,
             _ if self.beside.refused_until_read.contains(user) => OutboxReason::TheirKey,
             _ if self.roster_unknown(user) || self.no_session(user) => OutboxReason::Roster,
+            _ if unendorsed.is_some() => return (OutboxReason::TheirKey, unendorsed),
             _ if uncertified.is_some() => return uncertified.unwrap_or((OutboxReason::Next, None)),
             Some(status::INSUFFICIENT_STORAGE) => OutboxReason::InboxFull,
             Some(status::RATE_LIMITED) => OutboxReason::RateLimited,
@@ -1577,6 +1588,7 @@ impl<C: AppContent> Client<C> {
         self.request_holds(user, now)
             || until(&self.contact_wait)
             || until(&self.lookup_wait)
+            || self.unendorsed_until(user).is_some()
             || self.last_answer.get(user) == Some(&status::INSUFFICIENT_STORAGE)
     }
 
@@ -3608,6 +3620,13 @@ mod handle_tests {
         client.prune_outbox();
         assert_eq!(client.state.outbox.len(), 1);
         assert_eq!(client.state.outbox[0].user, "fresh");
+        assert_eq!(client.state.events, [], "nothing the user sent");
+        // A Yo that waited to its end is told, whatever it waited for.
+        client.enqueue("friend", yo());
+        client.set_clock(Arc::new(|| 102 + 2 * OUTBOX_KEPT_MS));
+        assert!(client.prune_outbox());
+        let told = |e: &Event<C>| matches!(e, Event::NotSent { user, group: None, .. } if user == "friend");
+        assert!(client.state.events.len() == 1 && told(&client.state.events[0]), "{:?}", client.state.events);
     }
 
     #[test]
@@ -4014,7 +4033,7 @@ mod handle_tests {
         client.state.groups.insert(other.clone(), group);
         let key = || Demo::from_control(Control::ProfileKey([1; 32]));
         for (none, asked) in [(&id, &other), (&other, &id)] {
-            client.beside.endorse_none = BTreeSet::from([none.clone()]);
+            client.beside.endorse_none = BTreeMap::from([(none.clone(), u64::MAX)]);
             for content in [key(), Demo::Ping, Demo::from_control(Control::Receipt)] {
                 client.state.outbox.clear();
                 client.queue(std::slice::from_ref(&member), None, content).unwrap();
@@ -4032,7 +4051,7 @@ mod handle_tests {
         let some = |name: &str| BTreeSet::from([name.to_owned()]);
         let full = |name: &str, on: bool| Beside::<C> {
             refused_until_read: some(name),
-            endorse_none: some(name),
+            endorse_none: BTreeMap::from([(name.to_owned(), 1)]),
             envelopes_unsaved: std::cell::Cell::new(on),
             probe_requests: vec![(name.into(), [1; 32])],
             app_requests: vec![(name.into(), Demo::Ping)],
