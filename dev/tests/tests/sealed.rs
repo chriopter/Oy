@@ -901,6 +901,78 @@ fn a_month(a: &mut Client, line: &Watch, clock: &Moved, user: &str) -> (usize, u
     (signed, sent.len() - signed)
 }
 
+/// Two devices of A, whose key the second made; the first writes to C, a stranger.
+fn written_by_the_first(w: &World, name: &str, new_key: bool) -> (Client, Client, Client, Arc<Watch>, Arc<Watch>) {
+    let (line, line2) = (Watch::new(w, 0), Watch::new(w, 0));
+    let mut a = register(line.clone(), name, None, &w.zk);
+    let mut a2 = register(line2.clone(), name, Some(a.account_secret()), &w.zk);
+    a2.maintenance().unwrap();
+    rounds(1, &mut [&mut a, &mut a2]);
+    if new_key {
+        // Made for a block the first device does not know of yet.
+        let rude = register(Watch::new(w, 0), &format!("{name}RUDE"), None, &w.zk);
+        a2.set_blocked(rude.user_id(), true).unwrap();
+    }
+    let mut c = register(Watch::new(w, 0), &format!("{name}C"), None, &w.zk);
+    line2.certificates();
+    a.send(&format!("{name}C"), text("yo")).unwrap();
+    assert_eq!(texts(&mut c), ["yo"]);
+    a.write_storage().unwrap();
+    (a, a2, c, line, line2)
+}
+
+/// Another device of the account wrote to a stranger: this one, whose key it is, asks the hub nothing of them and sends
+/// them nothing signed, whatever they did meanwhile. Once they said yes they have its key, sealed.
+#[test]
+fn who_another_device_wrote_to_gets_nothing_signed_from_here() {
+    for (name, yes, block) in [("STRANGER", false, false), ("YESMEANWHILE", true, false), ("NOTHANKS", false, true)] {
+        let w = world();
+        let (mut a, mut a2, mut c, _, line2) = written_by_the_first(&w, name, false);
+        let (a_id, c_id) = (a.user_id().to_owned(), c.user_id().to_owned());
+        a2.sync(0).unwrap();
+        // After its inbox was read, before it reads the storage.
+        if yes {
+            c.accept(&a_id).unwrap();
+            c.maintenance().unwrap();
+        }
+        c.set_blocked(&a_id, block).unwrap();
+        a2.after_sync().unwrap();
+        a2.maintenance().unwrap();
+        assert!(a2.contacts().iter().any(|contact| contact.user == c_id), "{name}: known from the storage");
+        assert!(!line2.to(&c_id).contains(&true), "{name}: signed");
+        let asked = std::mem::take(&mut *line2.asked.lock().unwrap());
+        assert!(yes || !asked.iter().any(|path| path == api::LOOKUP), "{name}: asked of the hub");
+        if block {
+            continue;
+        }
+        c.send(&a_id, text("back")).unwrap();
+        assert_eq!((texts(&mut a), texts(&mut a2)), (vec!["back".to_owned()], vec!["back".to_owned()]), "{name}");
+        rounds(2, &mut [&mut a2, &mut a, &mut c]);
+        a2.send(&c_id, text("from the second")).unwrap();
+        c.send(&a_id, text("sealed")).unwrap();
+        assert_eq!((texts(&mut c), texts(&mut a2)), (vec!["from the second".to_owned()], vec!["sealed".to_owned()]));
+        assert!(!line2.to(&c_id).contains(&true) && a2.waiting() == 0 && c.waiting() == 0, "{name}");
+        assert_eq!(key_of(&c, &a_id), a2.saved().state.profile_key, "{name}");
+    }
+}
+
+/// The key the first device showed a stranger was no longer the account's: the new one comes from it, as it wrote to
+/// them, so their answer is not refused.
+#[test]
+fn a_stranger_shown_the_key_before_gets_the_new_one_from_who_wrote() {
+    let w = world();
+    let (mut a, mut a2, mut c, line, line2) = written_by_the_first(&w, "SHOWNOLD", true);
+    let (a_id, c_id) = (a.user_id().to_owned(), c.user_id().to_owned());
+    rounds(2, &mut [&mut a, &mut a2]);
+    assert!(!line2.to(&c_id).contains(&true), "the second signs nothing");
+    let sent = line.to(&c_id).len();
+    c.send(&a_id, text("back")).unwrap();
+    assert_eq!((texts(&mut a), texts(&mut a2), c.waiting()), (vec!["back".to_owned()], vec!["back".to_owned()], 0));
+    rounds(2, &mut [&mut a, &mut a2]);
+    assert_eq!(key_of(&c, &a_id), a.saved().state.profile_key);
+    assert!(sent <= 3, "the Yo and the key, before and new: {sent}");
+}
+
 /// This account's key goes again to who was not heard of: a few times a month, sealed, and never again to who took no
 /// request. So whatever is wrong at the other end, and with the clock two days off.
 #[test]

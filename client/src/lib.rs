@@ -3225,6 +3225,13 @@ impl<C: AppContent> Client<C> {
         if !self.blocks_known(user) || self.blocked(user) {
             return Ok(false);
         }
+        // Known from the storage only: the device that wrote to them gave them the key. From here it goes, still due,
+        // once it can go sealed: signed, it would name the two for nothing, perhaps to a friend by now. A fellow member's
+        // waits in the outbox for the group's endorsement.
+        let from_storage = self.state.contacts.get(user).is_some_and(|c| c.devices.is_empty());
+        if from_storage && !self.in_joined_group(user) && !self.sealable(user) {
+            return Ok(false);
+        }
         // One word of it waits for them, never two.
         let waits = self.state.outbox.iter().any(|i| i.user == user && key_word::<C>(i) == Some(key));
         if waits {
@@ -3942,7 +3949,8 @@ mod handle_tests {
             let mut client =
                 Client::<C>::registering(Arc::new(Offline), "VAULTKEY", None, None, None, Push::none(), None).unwrap();
             let friend = hex(&[2; 16]);
-            client.state.contacts.insert(friend.clone(), Contact { accepted: true, ..Contact::default() });
+            let devices = vec![state::Slot { key: [7; 32], slot: 1 }];
+            client.state.contacts.insert(friend.clone(), Contact { accepted: true, devices, ..Contact::default() });
             (client.state.profile_key, client.state.profile_key_gen) = (Some([1; 32]), 2);
             client.state.block_access_due = blocked;
             client.profile_key_due(std::slice::from_ref(&friend));

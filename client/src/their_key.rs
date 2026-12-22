@@ -243,6 +243,7 @@ impl<C: AppContent> Client<C> {
             self.key_due_to_all();
         }
         self.drop_old_key_words();
+        self.key_due_to_unanswered();
         self.state.profile_key_taken = true;
         // The hub's check is told again; it may be this key's already.
         self.state.access_key_told = false;
@@ -316,6 +317,19 @@ impl<C: AppContent> Client<C> {
             self.state.outbox.retain(|item| item.seq != seq);
             if let Some(contact) = self.state.contacts.get_mut(&user) {
                 (contact.key_due, contact.key_tries) = (!contact.blocked && !contact.gone, 0);
+            }
+        }
+    }
+
+    /// Whom this device wrote to and gave the key before, and who has not answered: no other device of the account knows
+    /// more of them than their name on the list, so the new key goes from here.
+    fn key_due_to_unanswered(&mut self) {
+        for user in self.state.contacts.indexed(&crate::state::Ix::KeyUnheard) {
+            let unanswered = |c: &Contact| c.accepted && c.profile_key.is_none() && c.key_refused_at == 0;
+            if self.state.contacts.get(&user).is_some_and(|c| unanswered(&c)) {
+                if let Some(contact) = self.state.contacts.get_mut(&user) {
+                    (contact.key_due, contact.key_tries) = (true, 0);
+                }
             }
         }
     }
