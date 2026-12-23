@@ -546,6 +546,33 @@ fn the_key_goes_out_with_the_unblock() {
     }
 }
 
+/// The word of the key at an unblock is refused, so the inbox is read there and then: what came with it is saved when the
+/// unblock returns, and may be acknowledged.
+#[test]
+fn what_an_unblock_reads_is_saved_with_it() {
+    let Pair { mut a, line, b_id, _world: w, .. } = pair("UNBLOCKREAD");
+    let mut c = befriend(&w, &mut a, "UNBLOCKREADC");
+    rounds(2, &mut [&mut a, &mut c]);
+    let store = Arc::new(Memory::default());
+    a.persist_to(store.clone(), [7; 32]).unwrap();
+    a.set_blocked(&b_id, true).unwrap();
+    rounds(2, &mut [&mut a, &mut c]);
+    c.send(a.user_id(), text("meanwhile")).unwrap();
+    let mut refusals = 1;
+    *line.instead.lock().unwrap() = Some(Box::new(move |asked| {
+        let refused = refusals > 0 && asked.starts_with("/v1/inbox/") && asked != api::INBOX_ACK;
+        refusals -= refused as u32;
+        refused.then(|| Ok(Response { status: 403, body: vec![] }))
+    }));
+    a.set_blocked(&b_id, false).unwrap();
+    line.hub_itself();
+    assert!(a.ack_begin().is_some(), "read, and to be acknowledged");
+    let mut a = Client::restore(line, &store.last().unwrap()).unwrap();
+    let saved = a.saved_for_app().unwrap();
+    let came = |e: &Event<Demo>| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "meanwhile");
+    assert_eq!(saved.iter().filter(|e| came(e)).count(), 1, "{saved:?}");
+}
+
 /// A friend's new key that never comes: over a restart it waits a day, without a network longer; then it ends. Only the person's tap sends it as a request, that one alone; the friend answers with the key.
 #[test]
 fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {

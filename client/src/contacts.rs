@@ -389,10 +389,11 @@ impl<C: AppContent> Client<C> {
         self.persist()?;
         // Unblocked: the hub has the key already, so nothing above sent the word of it. Now, not with the next round: what
         // they wrote meanwhile waits for it.
-        if !blocked {
-            self.deliver_now()?;
-        }
-        Ok(())
+        let delivered = if blocked { Ok(()) } else { self.deliver_now() };
+        // What it changed, and what it read if the hub refused a key, whether it went or not; saved, it is acknowledged.
+        self.persist()?;
+        self.unacked.extend(std::mem::take(&mut self.received_ids));
+        delivered
     }
 
     /// Blocks or unblocks a user on this device, also hiding what of theirs waits to be handed out.
