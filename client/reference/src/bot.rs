@@ -11,7 +11,7 @@
 //! - `slow S`: holds its claim S seconds (renewing it), then answers `slow: NODE` (a takeover, in tests).
 //!
 //! Answers name the node that gave them (`(hub-N)`), for tests.
-use crate::{configure, database, events, fail, open, state_key, transport, Client, Config};
+use crate::{configure, database, events, fail, open, state_key, transport, trust_roots, Client, Config};
 use oy_client::demo::Demo;
 use oy_client::statedb::DbStore;
 use oy_client::{Event, Push};
@@ -381,6 +381,14 @@ pub fn serve(mut config: Config) -> ! {
     if config.hub.is_none() {
         config.hub = std::env::var("OY_SVC_HUB").ok();
     }
+    // Asked until answered: this process runs for long, and without a trust root its answers would wait for good.
+    config.trust_roots = loop {
+        match trust_roots(&config) {
+            Ok(roots) => break roots,
+            Err(error) => eprintln!("oy-client serve: {error}"),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
     let client = account(&config, &socket);
     let device = client.device_number();
     let _ = call(&socket, "POST", "/instance", Some(&json!({"device": device})));

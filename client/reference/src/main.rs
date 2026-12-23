@@ -14,8 +14,8 @@
 //!   serve             run as a service on the mesh (spec 4.5): Oy starts it so (bot.rs)
 //! ```
 //! Every flag also comes from the environment: OY_STATE, OY_HUB, OY_TRUST_ROOTS, OY_ZK_PARAMS,
-//! OY_OHTTP_KEYS (comma-separated). With no OHTTP key given, the hub's own are asked of it (`/.well-known/yo-ohttp`):
-//! enough for trying a server; an app pins them.
+//! OY_OHTTP_KEYS (comma-separated). With no OHTTP key or trust root given, the hub's own are asked of it
+//! (`/.well-known/yo-ohttp`, `/.well-known/yo-trust-root`): enough for trying a server; an app pins them.
 //!
 //! ACCOUNT (letters, digits, `-`, `_`) keeps its state in `$XDG_DATA_HOME/oy-client/ACCOUNT` (default
 //! `~/.local/share`) unless `--state` or OY_STATE says otherwise; without it, one account in `~/.local/share/oy-demo`.
@@ -30,7 +30,7 @@ use oy_client::demo::{Demo, APP};
 use oy_client::ohttp::Ohttp;
 use oy_client::statedb::{DbStore, Loaded, StateDb};
 use oy_client::{Event, Push, Response, Transport};
-use oyip::net::api::OHTTP_KEYS_PATH;
+use oyip::net::api::{OHTTP_KEYS_PATH, TRUST_ROOT_PATH};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -176,15 +176,32 @@ impl Transport for Unpinned {
     }
 }
 
-fn transport(config: &Config) -> Arc<dyn Transport> {
+/// A connection of its own to the hub.
+fn line(config: &Config) -> Arc<Http> {
     let base = config.hub.clone().unwrap_or_else(|| fail("no hub: --hub URL or OY_HUB"));
-    let line = || {
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|e| fail(format!("http: {e}")));
-        Arc::new(Http { base: base.clone(), client })
-    };
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|e| fail(format!("http: {e}")));
+    Arc::new(Http { base, client })
+}
+
+/// The trust roots given, else the hub's own (none if it has none). Without one nothing goes sealed (spec 4.1), and
+/// what goes to someone whose key is here waits for good.
+fn trust_roots(config: &Config) -> Result<Vec<[u8; 32]>, String> {
+    if !config.trust_roots.is_empty() {
+        return Ok(config.trust_roots.clone());
+    }
+    let root = line(config).request("GET", TRUST_ROOT_PATH, &[], &[])?;
+    match root.status {
+        200 => Ok(vec![root.body.try_into().map_err(|_| "the hub's trust root is not 32 bytes")?]),
+        404 => Ok(Vec::new()),
+        status => Err(format!("the hub's trust root: {status}")),
+    }
+}
+
+fn transport(config: &Config) -> Arc<dyn Transport> {
+    let line = || line(config);
     if config.ohttp_keys.is_empty() {
         return Arc::new(Unpinned { signed: line(), anonymous: line(), ohttp: OnceLock::new() });
     }
@@ -220,7 +237,11 @@ fn database(config: &Config, key: [u8; 32]) -> Arc<StateDb> {
 }
 
 fn configure(client: &mut Client, config: &Config) {
-    client.set_trust_roots(config.trust_roots.clone());
+    // Not to be had now: what waits for it goes with a later command.
+    match trust_roots(config) {
+        Ok(roots) => client.set_trust_roots(roots),
+        Err(error) => eprintln!("oy-client: {error}"),
+    }
     if let Some(scope) = &config.vault_scope {
         client.set_vault_scope(scope.clone());
     }
