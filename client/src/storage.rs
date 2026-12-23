@@ -73,6 +73,10 @@ pub(crate) struct Cache {
     theirs_since: bool,
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
+    /// The person let someone in here (an unblock, a yes to a person or a group, requests from strangers on) and the
+    /// record does not say so yet: it waits for no turn. A device of before the pages reads the record alone, and drops
+    /// their Yos unseen until then. After a restart no turn is waited for either.
+    let_in: bool,
 }
 
 /// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
@@ -416,6 +420,7 @@ impl<C: AppContent> Client<C> {
         if new || *friend != before {
             self.storage_touch(user);
         }
+        self.storage_cache.let_in |= adding;
         self.persist()
     }
 
@@ -434,6 +439,7 @@ impl<C: AppContent> Client<C> {
         let friend = self.state.lists.friend_mut(user, page);
         friend.removed.set(false, crate::wall_ms().max(friend.removed.at + 1));
         self.storage_touch(user);
+        self.storage_cache.let_in = true;
     }
 
     /// Takes a friend off the list (a block stays as it is). No contact from then on, as after a no and as a phone
@@ -492,6 +498,7 @@ impl<C: AppContent> Client<C> {
         if self.state.storage.requests_open.value != Some(open) {
             self.state.storage.requests_open.set(Some(open), crate::wall_ms());
             self.state.storage_dirty = true;
+            self.storage_cache.let_in |= open;
         }
     }
 
@@ -517,7 +524,14 @@ impl<C: AppContent> Client<C> {
         }
         if touched {
             self.storage_touch(user);
+            self.storage_cache.let_in |= !blocked;
         }
+    }
+
+    /// The person said yes to a group here (`accept_group`), kept in the storage too.
+    pub(crate) fn storage_joined(&mut self, id: &str) {
+        self.store_group(id, None);
+        self.storage_cache.let_in = true;
     }
 
     /// The profile key into the storage, timed after the one there whatever the clock says, so a later key wins.
@@ -1575,16 +1589,17 @@ impl<C: AppContent> Client<C> {
         if !(self.state.storage_dirty || added || holds) {
             // Each user changed here is on its page, none of them in the record.
             self.state.storage_touched.clear();
+            self.storage_cache.let_in = false;
             return Ok(Record::Unchanged);
         }
         next.groups.retain(|_, group| group.accepted.value || group.removed.value);
         next.version = self.state.storage_version + 1;
         // Before anything is shed or sealed. Never held back: a record to seal under a new key (`held` not known), or
-        // one a block waits for.
+        // one a block or someone let in waits for.
         let (turns, last) = self.storage_cache.turns;
         let sealing = self.sealing_storage_key();
         let resealed = self.storage_cache.held.is_none_or(|(_, under)| under != sealing);
-        let free = resealed || self.state.block_access_due;
+        let free = resealed || self.state.block_access_due || self.storage_cache.let_in;
         if !free && self.storage_cache.theirs_since && !crate::passed((self.clock)(), last, turn_wait(turns)) {
             return Ok(Record::Later);
         }
@@ -1597,6 +1612,7 @@ impl<C: AppContent> Client<C> {
             self.state.storage_dirty = false;
             self.state.storage_touched.clear();
             self.state.stateless_purge_due = false;
+            self.storage_cache.let_in = false;
             return Ok(Record::Unchanged);
         }
         let body = encode(&api::Storage { version: self.state.storage_version, data: data.into() });
@@ -1610,6 +1626,7 @@ impl<C: AppContent> Client<C> {
                 // The drop is on the hub now: a sibling's list taken in later stays (`purge_stateless`).
                 self.state.stateless_purge_due = false;
                 self.storage_cache.held = Some(digest);
+                self.storage_cache.let_in = false;
                 if std::mem::take(&mut self.storage_cache.theirs_since) {
                     let quiet = crate::passed(now, last, TURNS_FORGOTTEN_MS);
                     self.storage_cache.turns = (if quiet { 1 } else { turns + 1 }, now);

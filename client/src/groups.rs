@@ -278,7 +278,7 @@ impl<C: AppContent> Client<C> {
             let members = group.members.clone();
             self.profile_key_due(&members);
             // Joined in the account's storage too, saved with it.
-            self.store_group(id, None);
+            self.storage_joined(id);
             self.persist()?;
             // The hub has the commitment first, so the own entry's key can go in, at once.
             self.profile_keys()?;
