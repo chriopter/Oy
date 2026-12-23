@@ -176,14 +176,20 @@ struct Change {
     remove_doors: Vec<Vec<u8>>,
     /// Passkey note to set or rename.
     passkey_note: Option<PasskeyEdit>,
-    /// A device to take out, by its number.
-    remove: Option<u8>,
-    /// The key that device is to have: its number may have gone to another.
-    remove_key: Option<Key>,
+    /// A device to take out.
+    remove: Option<Going>,
     /// Doors to mark confirmed, by kind.
     confirm: Vec<u8>,
     /// A device's name (by device key; empty: none).
     device_name: Option<(Key, String)>,
+}
+
+/// The device a write takes out: by its number, as the person chose it from the account's, or by its key (its number may
+/// go to another).
+#[derive(Clone, Copy)]
+pub(crate) enum Going {
+    Number(u8),
+    Key(Key),
 }
 
 pub(crate) fn vault_error(_: oyip::Error) -> Error {
@@ -612,8 +618,8 @@ impl<C: AppContent> Client<C> {
 
     /// Takes device `number` out of the account: a new vault key it never sees, the roster without it, and the hub
     /// removes it (spec 2.6).
-    pub(crate) fn remove_device_with_new_key(&mut self, number: u8, key: Option<Key>) -> Result<()> {
-        self.write_vault(Change { new_key: true, remove: Some(number), remove_key: key, ..Change::default() })
+    pub(crate) fn remove_device_with_new_key(&mut self, device: Going) -> Result<()> {
+        self.write_vault(Change { new_key: true, remove: Some(device), ..Change::default() })
     }
 
     /// A new vault key (on suspicion): every mailbox gets it, nothing else changes.
@@ -1008,10 +1014,12 @@ impl<C: AppContent> Client<C> {
             let state = self.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
             let roster = self.check_state(&state)?;
             let listed = self.account_slots()?;
-            let gone = change.remove.and_then(|number| device_going(&roster, &listed, number));
-            // The number is another device's by now.
-            if change.remove_key.is_some() && gone.is_some() && change.remove_key != gone {
-                return Err(Error::Refused(status::NOT_FOUND));
+            let (gone, remove) = match change.remove {
+                Some(device) => device_going(&roster, &listed, device).map(|(key, number)| (Some(key), number))?,
+                None => (None, None),
+            };
+            if gone == Some(self.state.device_key) {
+                return Err(Error::Refused(status::BAD_REQUEST));
             }
             let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
             let me = self.state.device_key;
@@ -1199,7 +1207,7 @@ impl<C: AppContent> Client<C> {
                 roster: sign_roster(&identity, &roster),
                 identity: None,
                 mailboxes,
-                remove: change.remove,
+                remove,
             };
             let response = self.signed("PUT", wire::VAULT, &encode(&write))?;
             match response.status {
@@ -1217,6 +1225,11 @@ impl<C: AppContent> Client<C> {
                     self.state.vault = Some(Held { key, serial, contents, admitting });
                     self.state.roster_serial = serial;
                     self.state.roster_devices = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
+                    // Noted with the vault that has it no more: listed again (by an older answer, say) it gets nothing.
+                    if let Some(gone) = gone {
+                        self.retire_sibling(gone);
+                        self.drop_siblings(|d| d.key == gone || Some(d.slot) == remove)?;
+                    }
                     // The storage under the new vault key at once: the old key opens nothing new. One this device could
                     // not open before is read again first (it stays locked unless it opens now).
                     if rekeyed {
@@ -1353,17 +1366,33 @@ fn trim_name(name: &str) -> String {
     name.trim().chars().take(32).collect()
 }
 
-/// The device that goes with `number`: the one the signed roster gives it, never another the hub names for it, as long as
-/// the account has that one. Else the one the hub gives it (`listed`): registered and not in the roster yet, as each
-/// device linked in the dry run is until the next vault write, or a removal left half done. The write must not list it
-/// either, or the hub refuses it (`409`) however often it is made anew.
-fn device_going(roster: &Roster, listed: &[(Key, u8)], number: u8) -> Option<Key> {
-    let signed = roster.devices.iter().find(|d| d.slot == number).map(|d| d.device_key);
-    if signed.is_some_and(|key| listed.iter().any(|(k, _)| *k == key)) {
-        return signed;
+/// The device a removal takes out, its key and its number for the hub (none: only the roster has it still). The signed
+/// roster says which device a number is and which number a device has, never the hub (`listed`), as long as the account
+/// has that device. One the roster does not list goes by the hub's number: registered and not in it yet, as each device
+/// linked in the dry run is until the next vault write, or left by a removal half done. The write must not list it either,
+/// or the hub refuses it (`409`) however often it is made anew. `404`: neither has it. Where the hub's number says another
+/// device than the roster's nothing is written: said to be gone, the device would keep its place and get the new key.
+fn device_going(roster: &Roster, listed: &[(Key, u8)], device: Going) -> Result<(Key, Option<u8>)> {
+    let signed: Vec<(Key, u8)> = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
+    let by_key = |devices: &[(Key, u8)], key: Key| devices.iter().find(|(k, _)| *k == key).copied();
+    let by_number = |devices: &[(Key, u8)], number: u8| devices.iter().find(|(_, n)| *n == number).copied();
+    let there = |key: Key| by_key(listed, key).is_some();
+    let (in_roster, at_hub) = match device {
+        Going::Number(number) => (by_number(&signed, number), by_number(listed, number)),
+        Going::Key(key) => (by_key(&signed, key), by_key(listed, key)),
+    };
+    match (in_roster, at_hub) {
+        (Some((key, number)), _) if there(key) => Ok((key, Some(number))),
+        (_, Some((key, number))) => {
+            let others = by_number(&signed, number).is_some_and(|(k, _)| there(k)) || by_key(&signed, key).is_some();
+            match others {
+                true => Err(Error::Protocol("device number")),
+                false => Ok((key, Some(number))),
+            }
+        }
+        (Some((key, _)), None) => Ok((key, None)),
+        (None, None) => Err(Error::Refused(status::NOT_FOUND)),
     }
-    let named = listed.iter().find(|(_, slot)| *slot == number).map(|(key, _)| *key);
-    named.filter(|key| !roster.devices.iter().any(|d| d.device_key == *key)).or(signed)
 }
 
 /// A door's mailbox as a write carries it again: kind, id, public key, verifier, its binding (K3a).
@@ -1608,13 +1637,26 @@ mod tests {
             doors: vec![],
         };
         let hub = |devices: &[(u8, u8)]| devices.iter().map(|(n, slot)| ([*n; 32], *slot)).collect::<Vec<_>>();
-        let going = |listed: &[(u8, u8)], number| device_going(&roster, &hub(listed), number).map(|key| key[0]);
-        assert_eq!(going(&[(1, 1), (2, 2)], 2), Some(2));
-        assert_eq!(going(&[(1, 1), (2, 2), (3, 3)], 3), Some(3), "not in the roster yet");
-        assert_eq!(going(&[(1, 1), (4, 2)], 2), Some(4), "the number given again after the old path took 2 out");
-        assert_eq!(going(&[(1, 1), (2, 3), (4, 2)], 2), Some(2), "a hub that names another for it");
-        assert_eq!(going(&[(1, 2)], 2), Some(2), "nor one the roster knows by another number");
-        assert_eq!(going(&[(1, 1)], 5), None);
+        let going = |listed: &[(u8, u8)], device| device_going(&roster, &hub(listed), device).map(|(k, n)| (k[0], n));
+        let number = |listed: &[(u8, u8)], n| going(listed, Going::Number(n));
+        let key = |listed: &[(u8, u8)], n: u8| going(listed, Going::Key([n; 32]));
+        let nowhere = |went| matches!(went, Err(Error::Refused(status::NOT_FOUND)));
+        let odd = |went| matches!(went, Err(Error::Protocol("device number")));
+        assert_eq!(number(&[(1, 1), (2, 2)], 2).unwrap(), (2, Some(2)));
+        assert_eq!(key(&[(1, 1), (2, 2)], 2).unwrap(), (2, Some(2)));
+        assert_eq!(number(&[(1, 1), (2, 2), (3, 3)], 3).unwrap(), (3, Some(3)), "not in the roster yet");
+        assert_eq!(key(&[(1, 1), (2, 2), (3, 3)], 3).unwrap(), (3, Some(3)));
+        // The number given again after the old path took 2 out.
+        assert_eq!(number(&[(1, 1), (4, 2)], 2).unwrap(), (4, Some(2)));
+        assert_eq!(key(&[(1, 1), (4, 2)], 4).unwrap(), (4, Some(2)));
+        assert_eq!(key(&[(1, 1), (4, 2)], 2).unwrap(), (2, None), "out of the roster, and not the other at the hub");
+        assert_eq!(number(&[(1, 1)], 2).unwrap(), (2, None), "only the roster has it still");
+        // A hub that names other numbers than the roster.
+        assert_eq!(number(&[(1, 1), (2, 3), (4, 2)], 2).unwrap(), (2, Some(2)));
+        assert_eq!(key(&[(1, 1), (2, 9)], 2).unwrap(), (2, Some(2)));
+        assert!(odd(number(&[(1, 1), (2, 9)], 9)) && odd(number(&[(1, 2)], 2)));
+        assert!(odd(key(&[(1, 1), (2, 3), (4, 2)], 4)), "the roster's 2 is there");
+        assert!(nowhere(number(&[(1, 1)], 5)) && nowhere(key(&[(1, 1)], 5)));
     }
 
     #[test]

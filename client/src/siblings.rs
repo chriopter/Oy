@@ -3,6 +3,7 @@
 //! Signal, the app is told of every device added. One the roster dropped (removed or replaced, `siblings_retired`)
 //! gets nothing from here even if the hub lists it again. None of it is an app event.
 use super::*;
+use crate::vault::Going;
 use oyip::seal::control::{Read, SyncMessage, MAX_READ};
 
 /// Names from own devices' transcripts (`WITH_NAME`) of contacts not known here yet, kept until the storage brings
@@ -198,14 +199,14 @@ impl<C: AppContent> Client<C> {
 
     /// Removes another device of this account at the hub (by its number): it gets `410` from then on and forgets
     /// what it held. `Refused(404)`: none of that number; `Refused(400)`: this device itself.
-    /// With the vault (spec 2.6) it goes with a new vault key it never sees, and the roster without it.
+    /// With the vault (spec 2.6) it goes with a new vault key it never sees, and the roster without it;
+    /// `Protocol("device number")`: the hub gives a device of the roster that number, the roster another. Nothing done.
     pub fn remove_device(&mut self, number: u8) -> Result<()> {
-        // The device as the signed roster numbers it, before the write that takes it out.
-        let named = self.signed_device(number);
-        match self.state.vault.is_some() {
-            true => self.remove_device_with_new_key(number, None)?,
-            false => drop(expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?),
+        if self.state.vault.is_some() {
+            return self.remove_device_with_new_key(Going::Number(number));
         }
+        let named = self.signed_device(number);
+        expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?;
         if let Some(gone) = named {
             self.retire_sibling(gone);
         }
@@ -214,7 +215,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Takes own devices off the list, their sessions with them: a device given the same number later starts its own.
-    fn drop_siblings(&mut self, gone: impl Fn(&crate::state::Slot) -> bool) -> Result<()> {
+    pub(super) fn drop_siblings(&mut self, gone: impl Fn(&crate::state::Slot) -> bool) -> Result<()> {
         let user = self.state.user_id.clone();
         for old in self.devices_of(&user).iter().filter(|d| gone(d)) {
             self.records.delete_session(&self.address(&user, old.slot)?);
@@ -245,32 +246,28 @@ impl<C: AppContent> Client<C> {
         if *key == self.state.device_key {
             return Ok(false);
         }
+        // By the vault read for that very write, not by a number asked for before it.
+        if self.state.vault.is_some() {
+            return match self.remove_device_with_new_key(Going::Key(*key)) {
+                Ok(()) => Ok(true),
+                Err(Error::Refused(status::NOT_FOUND)) => Ok(false),
+                Err(error) => Err(error),
+            };
+        }
         let handle = Handle::user(&user_bytes(&self.state.user_id)?);
         let (found, _) = self.lookup(&handle, 0, Vec::new())?;
         let Some(number) = found.devices.iter().find(|d| d.key == *key).map(|d| d.id) else { return Ok(false) };
         // The hub takes it only from the device with this key, should the number go to another meanwhile.
-        if self.state.vault.is_none() {
-            let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
-            let response = self.signed("DELETE", &path, &[])?;
-            if response.status == status::NOT_FOUND {
-                return Ok(false);
-            }
-            expect(response, status::NO_CONTENT)?;
-            self.retire_sibling(*key);
-            self.drop_siblings(|d| d.key == *key)?;
-            self.persist()?;
-            return Ok(true);
+        let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
+        let response = self.signed("DELETE", &path, &[])?;
+        if response.status == status::NOT_FOUND {
+            return Ok(false);
         }
-        match self.remove_device_with_new_key(number, Some(*key)) {
-            Ok(()) => {
-                self.retire_sibling(*key);
-                self.drop_siblings(|d| d.key == *key)?;
-                self.persist()?;
-                Ok(true)
-            }
-            Err(Error::Refused(404)) => Ok(false),
-            Err(error) => Err(error),
-        }
+        expect(response, status::NO_CONTENT)?;
+        self.retire_sibling(*key);
+        self.drop_siblings(|d| d.key == *key)?;
+        self.persist()?;
+        Ok(true)
     }
 
     /// Notes the newest message of a thread (user or group id), for what `mark_seen` names.
