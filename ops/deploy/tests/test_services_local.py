@@ -324,7 +324,10 @@ def test_a_service_answers_once_from_a_mesh_and_survives_its_nodes(tmp_path):
                            capture_output=True, text=True, cwd=m.local.dir(m.node(2)),
                            env={**os.environ, "MURMUR_CONFIG": "", "YO_CONFIG": ""})
         assert r.returncode == 0, r.stderr
-        listed = m.oy(1, "service", "list")
+        # Another node than the one it was set at lists what its own copy has, which may be a moment behind.
+        deadline = time.monotonic() + 30
+        while "API_KEY" not in (listed := m.oy(1, "service", "list")) and time.monotonic() < deadline:
+            time.sleep(0.2)
         assert "API_KEY" in listed and "s3cret" not in listed
     finally:
         m.finish()
