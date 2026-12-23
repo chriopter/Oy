@@ -105,6 +105,9 @@ impl OthersCache {
     /// Room for `bytes` more within `OTHERS_BYTES`, the oldest answers of other devices dropped for it; false when
     /// even that is not enough (one answer beyond the whole budget).
     fn room(&mut self, bytes: usize, device: &DeviceId) -> bool {
+        if self.bytes + bytes <= OTHERS_BYTES {
+            return true;
+        }
         self.expire();
         let mut oldest: Vec<(Instant, DeviceId)> = self
             .devices
@@ -1301,6 +1304,17 @@ mod others_tests {
             arrivals.caught_up(&PHONE, came);
             assert_eq!(arrivals.fetched(PHONE, HERE, HERE, Instant::now()).0.moved, moved_after);
         }
+    }
+
+    /// While there is room nothing is looked through for it: what is past use goes with the next ask or round.
+    #[test]
+    fn room_looks_through_the_others_only_when_there_is_none() {
+        let mut others = OthersCache::default();
+        others.devices.insert([8; 16], Others::default());
+        assert!(others.room(OTHERS_BYTES, &PHONE));
+        assert_eq!(others.devices.len(), 1);
+        assert!(!others.room(OTHERS_BYTES + 1, &PHONE));
+        assert!(others.devices.is_empty());
     }
 
     /// Small envelopes take more than their bytes: `OTHERS_BYTES` holds for them too.
