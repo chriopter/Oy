@@ -1202,6 +1202,12 @@ pub struct State<C> {
     pub sibling_names: Vec<(String, String)>,
     pub outbox: VecDeque<Outgoing>,
     pub next_seq: u64,
+    /// Uploads several chats share, and those closed as long as their blob may live (`shared_media`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_media: Vec<crate::shared_media::SharedMedia>,
+    /// Whether the hub knows such uploads, and when it said so (`Client::hub_shares`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_shares: Option<(u64, bool)>,
     /// Request 429 deadlines in Unix milliseconds, and whether the leading key was refused too.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub request_wait: BTreeMap<String, (u64, bool)>,

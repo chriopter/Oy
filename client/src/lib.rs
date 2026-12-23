@@ -47,6 +47,7 @@ pub mod relay;
 pub mod sealed;
 pub mod security;
 pub mod shared;
+pub mod shared_media;
 mod siblings;
 pub mod signal;
 pub mod state;
@@ -2969,6 +2970,7 @@ impl<C: AppContent> Client<C> {
         if ack {
             self.acknowledge_inbox()?;
         }
+        self.close_shared_media();
         if !self.after_due {
             return Ok(());
         }
@@ -3027,6 +3029,7 @@ impl<C: AppContent> Client<C> {
             if deliver {
                 self.deliver()?;
             }
+            self.close_shared_media();
             self.sync_storage_quietly()
         })();
         self.finish_receiving(result)

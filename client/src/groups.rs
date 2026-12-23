@@ -1494,6 +1494,9 @@ impl<C: AppContent> Client<C> {
         if users.is_empty() {
             return Ok(());
         }
+        if let Some(media) = content.media() {
+            self.share_with(&media.id, &users, group.as_ref())?;
+        }
         let sent_at_ms = self.next_sent_at();
         let keep = shown(&content);
         // A Yo to accepted contacts or joined members carries the profile key (spec 3.3); never to a request, nor to who

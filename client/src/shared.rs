@@ -2,7 +2,11 @@
 //! without holding it, so receiving goes on meanwhile. The same for every app and the CLI.
 
 use crate::media::Media;
+use crate::shared_media::Share;
 use crate::{AppContent, Client, Error, Event, Sent};
+use oyip::net::api::status;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What `group:` and a group's id name; anything else is a user id or a name.
 pub const GROUP_PREFIX: &str = "group:";
@@ -107,20 +111,91 @@ pub fn upload<L: Locked>(
     media: &Media,
     ciphertext: &[u8],
 ) -> Result<Vec<Event<L::Content>>, L::Error> {
-    let (fetches, received) = locked.step(|c| match target {
+    let (fetches, received) = opened(locked, target)?;
+    match upload_alone(locked, media, fetches, ciphertext) {
+        Ok(()) => Ok(received),
+        Err(error) => Err(handed_back(locked, &received, error)),
+    }
+}
+
+/// `upload` for media sent to several chats (`shared_media`), `key` naming what was picked: the first uploads, the others
+/// share that. The media the Yo is to name, this one's own or the shared, and what opening received. A Yo refused later
+/// with `Error::MediaClosed` names it too late: `media::again`, then `upload`.
+pub fn upload_shared<L: Locked>(
+    locked: &L,
+    turns: &Turns,
+    target: &Target,
+    key: &str,
+    media: &Media,
+    ciphertext: &[u8],
+) -> Result<(Media, Vec<Event<L::Content>>), L::Error> {
+    let (fetches, received) = opened(locked, target)?;
+    let uploaded = turns.with(key, || {
+        let chat = match target {
+            Target::User(to) => user_for(locked, to)?,
+            Target::Group(id) => format!("{GROUP_PREFIX}{id}"),
+        };
+        match locked.step(|c| c.share_media(key, &chat, media))?? {
+            Share::Uploaded(shared) => return Ok(shared),
+            // There from a try before: maybe for this chat's fetches only, so no other chat gets it.
+            Share::Open(upload) => match upload.send_new(ciphertext) {
+                Ok(true) => locked.step(|c| c.shared(key, &chat, media))??,
+                Ok(false) => {}
+                // A hub from before beside new ones, for an app of one device per account.
+                Err(Error::Refused(status::BAD_REQUEST)) => upload_alone(locked, media, fetches, ciphertext)?,
+                Err(error) => return Err(error.into()),
+            },
+            Share::Alone => upload_alone(locked, media, fetches, ciphertext)?,
+        }
+        Ok(media.clone())
+    });
+    match uploaded {
+        Ok(media) => Ok((media, received)),
+        Err(error) => Err(handed_back(locked, &received, error)),
+    }
+}
+
+/// How many fetches media to the target is for, its chat or sessions opened first if needed, and what that received.
+#[allow(clippy::type_complexity)]
+fn opened<L: Locked>(locked: &L, target: &Target) -> Result<(u32, Vec<Event<L::Content>>), L::Error> {
+    Ok(locked.step(|c| match target {
         Target::User(to) => match c.media_fetches(to) {
             Some(fetches) => Ok((fetches, Vec::new())),
             None => c.open_chat(to),
         },
         Target::Group(id) => c.open_group(id),
-    })??;
-    let uploaded = locked.step(|c| c.upload(media, fetches)).and_then(|upload| Ok(upload?.send(ciphertext)?));
-    if let Err(error) = uploaded {
-        // What opening received is not lost with the upload: the next call hands it out again.
-        _ = locked.step(|c| c.hand_back(&received));
-        return Err(error);
+    })??)
+}
+
+fn upload_alone<L: Locked>(locked: &L, media: &Media, fetches: u32, ciphertext: &[u8]) -> Result<(), L::Error> {
+    Ok(locked.step(|c| c.upload(media, fetches))??.send(ciphertext)?)
+}
+
+/// What opening received is not lost with the upload: the next call hands it out again.
+fn handed_back<L: Locked>(locked: &L, received: &[Event<L::Content>], error: L::Error) -> L::Error {
+    if !received.is_empty() {
+        _ = locked.step(|c| c.hand_back(received));
     }
-    Ok(received)
+    error
+}
+
+/// One at a time per key: of the chats one thing is sent to at once, the first uploads and the others wait for it.
+#[derive(Default)]
+pub struct Turns(Mutex<HashMap<String, Arc<Mutex<()>>>>);
+
+impl Turns {
+    fn with<T>(&self, key: &str, run: impl FnOnce() -> T) -> T {
+        let turns = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn = turns().entry(key.to_owned()).or_default().clone();
+        let done = {
+            let _turn = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            run()
+        };
+        drop(turn);
+        // Nobody else has it or waits for it.
+        turns().retain(|_, turn| Arc::strong_count(turn) > 1);
+        done
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +220,25 @@ mod tests {
         assert_eq!(Target::parse("group:abc"), Target::Group("abc".into()));
         assert_eq!(Target::parse("YoGPT"), Target::User("YoGPT".into()));
         assert_eq!(Target::parse("groupie"), Target::User("groupie".into()));
+    }
+
+    #[test]
+    fn the_same_key_takes_turns_and_another_does_not_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (turns, inside, most) = (Turns::default(), AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    turns.with("a", || {
+                        most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    })
+                });
+            }
+        });
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+        assert!(turns.with("a", || turns.with("b", || true)), "another key's turn within");
+        assert!(turns.0.lock().unwrap().is_empty(), "none kept");
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::AppContent;
 use crate::{Client, Error, Response, Result, Transport};
-use oyip::net::api::{self, status, HEADER_BODY_HASH};
+use oyip::net::api::{self, status, HEADER_BLOB_ACK, HEADER_BODY_HASH};
 use oyip::net::limits::MAX_BLOB_FETCHES;
 use oyip::sha256;
 use std::sync::Arc;
@@ -17,6 +17,12 @@ pub fn seal(plain: &[u8], width: u16, height: u16) -> Result<(Media, Vec<u8>)> {
         oyip::Error::Size => Error::Protocol("media size"),
         _ => Error::Internal("seal"),
     })
+}
+
+/// The same sealed media for an upload of its own (`Error::MediaClosed`): under a new id, as a hub may still count the
+/// fetches of the blob before.
+pub fn again(media: &Media) -> Media {
+    Media { id: crate::identity::random(), ..media.clone() }
 }
 
 /// Opens a fetched blob: its size and hash must be the ones the Yo named, then it must decrypt.
@@ -77,9 +83,36 @@ pub fn fetch_checked(transport: &dyn Transport, media: &Media) -> Result<Option<
     }
 }
 
-/// Acknowledges a durably stored blob anonymously. A lost answer can consume another fetch on retry.
+/// What a device's acknowledgements are tagged with (`Client::ack_key`, `ack_once`): the hub cannot tell whose they
+/// are, nor that two blobs' are the same device's, but counts one sent again once.
+#[derive(Clone)]
+pub struct AckKey([u8; 32]);
+
+impl AckKey {
+    fn tag(&self, id: &oyip::seal::control::BlobId) -> [u8; 16] {
+        let mut tag = [0; 16];
+        oyip::seal::storage::hkdf(&self.0, &[b"oy blob ack v1", id.as_slice()].concat(), &mut tag);
+        tag
+    }
+}
+
+/// Acknowledges a durably stored blob anonymously. A lost answer can consume another fetch on retry (`ack_once` not).
 pub fn ack(transport: &dyn Transport, id: &oyip::seal::control::BlobId) -> Result<()> {
-    let response = transport.request("DELETE", &api::blob_path(id), &[], &[]).map_err(Error::Network)?;
+    acknowledge(transport, id, &[])
+}
+
+/// `ack`, tagged: sent again after a lost answer it is the same acknowledgement (a hub from before the tag counts
+/// another fetch).
+pub fn ack_once(transport: &dyn Transport, key: &AckKey, id: &oyip::seal::control::BlobId) -> Result<()> {
+    acknowledge(transport, id, &[(HEADER_BLOB_ACK.to_owned(), oyip::b64(&key.tag(id)))])
+}
+
+fn acknowledge(
+    transport: &dyn Transport,
+    id: &oyip::seal::control::BlobId,
+    headers: &[(String, String)],
+) -> Result<()> {
+    let response = transport.request("DELETE", &api::blob_path(id), headers, &[]).map_err(Error::Network)?;
     match response.status {
         status::NO_CONTENT | status::NOT_FOUND => Ok(()),
         other => Err(Error::Refused(other)),
@@ -106,12 +139,17 @@ pub struct Upload {
 impl Upload {
     /// Sends the blob. `Refused(429)` and `Refused(507)` are "later": sign anew with `Client::upload` and send again.
     pub fn send(&self, ciphertext: &[u8]) -> Result<()> {
+        self.send_new(ciphertext).map(|_| ())
+    }
+
+    /// `send`, telling whether this try stored it (else one before did, maybe for another number of fetches).
+    pub(crate) fn send_new(&self, ciphertext: &[u8]) -> Result<bool> {
         let response: Response =
             self.transport.request("PUT", &self.path, &self.headers, ciphertext).map_err(Error::Network)?;
         match response.status {
-            status::CREATED => Ok(()),
+            status::CREATED => Ok(true),
             // The id is random: a blob with it is this one, stored by a try whose answer was lost.
-            status::CONFLICT => Ok(()),
+            status::CONFLICT => Ok(false),
             status::GONE => Err(Error::Replaced),
             other => Err(Error::Refused(other)),
         }
@@ -124,7 +162,11 @@ pub use crate::retry_later;
 impl<C: AppContent> Client<C> {
     /// Signs the upload of a sealed blob for `fetches` fetches; each try needs its own signature.
     pub fn upload(&mut self, media: &Media, fetches: u32) -> Result<Upload> {
-        let path = api::blob_put_path(&media.id, fetches.clamp(1, MAX_BLOB_FETCHES));
+        self.upload_at(media, api::blob_put_path(&media.id, fetches.clamp(1, MAX_BLOB_FETCHES)))
+    }
+
+    /// Signs the upload of a sealed blob to `path`.
+    pub(crate) fn upload_at(&mut self, media: &Media, path: String) -> Result<Upload> {
         let (mut headers, _) = self.sign_hash("PUT", &path, &media.sha256);
         headers.push((HEADER_BODY_HASH.to_owned(), oyip::b64(&media.sha256)));
         self.persist()?;
@@ -140,6 +182,11 @@ impl<C: AppContent> Client<C> {
     /// Drops the keys of received media before any event is kept, for a client that never opens them (YoGPT).
     pub fn forget_media_keys(&mut self) {
         self.media_keys_forgotten = true;
+    }
+
+    /// What this device's acknowledgements are tagged with (`ack_once`), the same as long as it is registered.
+    pub fn ack_key(&self) -> AckKey {
+        AckKey(self.state.auth_secret)
     }
 
     /// The transport, for fetches that need no client (`fetch`).
@@ -285,8 +332,18 @@ mod tests {
             [(204, Ok(())), (404, Ok(())), (429, Err(Error::Refused(429))), (503, Err(Error::Refused(503)))]
         {
             let wire = Wire { response: Response { status, body: vec![] }, calls: Mutex::new(vec![]) };
+            let key = AckKey([3; 32]);
             assert_eq!(ack(&wire, &[1; 16]), expected);
-            assert_eq!(*wire.calls.lock().unwrap(), vec![("DELETE".into(), vec![])]);
+            assert_eq!(ack_once(&wire, &key, &[1; 16]), expected);
+            assert_eq!(ack_once(&wire, &key, &[1; 16]), expected);
+            let calls = wire.calls.lock().unwrap();
+            assert_eq!(calls[0], ("DELETE".into(), vec![]));
+            // Its tag alone, the same again: nothing of who asks.
+            assert_eq!((calls[1].0.as_str(), calls[1].1.len()), ("DELETE", 1));
+            assert_eq!(calls[1].1[0].0, HEADER_BLOB_ACK);
+            assert_eq!(calls[1], calls[2]);
         }
+        let tag = |key: u8, id: u8| AckKey([key; 32]).tag(&[id; 16]);
+        assert!(tag(1, 1) != tag(1, 2) && tag(1, 1) != tag(2, 1), "another blob's, another device's");
     }
 }

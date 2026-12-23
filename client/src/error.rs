@@ -22,6 +22,10 @@ pub enum Error {
     /// A Yo to a group with no other member left: nobody to send it to (leave it instead).
     #[error("the group is empty")]
     GroupEmpty,
+    /// The upload this content shares with other chats is closed (`shared_media`): it may be gone before this one fetches
+    /// it. Nothing was queued: upload the media for this chat, then send that.
+    #[error("the shared upload is closed")]
+    MediaClosed,
     /// More members than the hub's groups may have (`Client::set_group_size`): that many at most.
     #[error("a group has {0} members at most")]
     GroupFull(usize),
