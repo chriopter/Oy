@@ -1206,6 +1206,10 @@ struct Fates {
     meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// After it a fetch is answered from a node's copy of before.
     stale: bool,
+    /// So many asks of the newest are answered `403` without a word, as an older hub does to an old credential.
+    refused: usize,
+    /// Credentials fetched to ask with.
+    credentials: usize,
     copy: Option<Vec<u8>>,
     changes: usize,
     what: Vec<Vec<u8>>,
@@ -1218,7 +1222,10 @@ struct Fateful(Arc<dyn Transport>, Arc<Mutex<Fates>>);
 impl Transport for Fateful {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         if !path.starts_with(&format!("{}/", oyip::net::api::GROUPS)) {
-            self.1.lock().unwrap().sent += path.starts_with("/v1/inbox/") as usize;
+            let mut fates = self.1.lock().unwrap();
+            fates.sent += path.starts_with("/v1/inbox/") as usize;
+            fates.credentials += path.starts_with(oyip::net::api::GROUP_AUTH) as usize;
+            drop(fates);
             return self.0.request(method, path, headers, body);
         }
         let request = oyip::decode::<oyip::net::api::GroupRequest>(body);
@@ -1231,6 +1238,10 @@ impl Transport for Fateful {
             }
             if let Some(copy) = fates.copy.clone().filter(|_| fetch && fates.stale && fates.next.is_none()) {
                 return Ok(Response { status: 200, body: copy });
+            }
+            if !fetch && !change && fates.refused > 0 {
+                fates.refused -= 1;
+                return Ok(Response { status: 403, body: Vec::new() });
             }
             fates.changes += change as usize;
             if let Some(r) = oyip::decode::<oyip::net::api::GroupRequest>(body).ok().filter(|_| change) {
@@ -1348,6 +1359,29 @@ impl Four {
             .map(|c| c.groups().into_iter().find(|g| g.id == self.id && !g.left))
             .map(|g| g.map(|g| (g.revision, g.name, g.members.len())))
             .collect()
+    }
+}
+
+/// Word of a change comes before the change itself is at the node this device asks: the copy of before is not taken for
+/// the newest, which nobody would tell of again.
+#[test]
+fn a_change_told_of_is_not_missed_at_a_node_behind() {
+    let (url, zk) = hub(1000);
+    for (refused, name) in [(0, "BEHIND"), (1, "REFUSED")] {
+        let mut four = Four::new(&url, &zk, name);
+        four.others.lock().unwrap()[0].add_to_group(&four.id, &four.ids[2..]).unwrap();
+        {
+            let mut fates = four.fates.lock().unwrap();
+            (fates.stale, fates.refused, fates.credentials) = (true, refused, 0);
+        }
+        // A credential the first node still takes and the newest no more: a new one is fetched, it is not out of it.
+        four.ann.pass_time_for_tests(61_000);
+        four.ann.sync(0).unwrap();
+        four.ann.after_sync().unwrap();
+        let seen = four.seen();
+        assert_eq!((&seen[0], seen[0].as_ref().map(|g| g.2)), (&seen[1], Some(4)), "{name}: as the one who made it");
+        let fates = four.fates.lock().unwrap();
+        assert_eq!((fates.refused, fates.credentials), (0, refused), "{name}: a new credential only when refused");
     }
 }
 

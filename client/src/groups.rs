@@ -699,12 +699,14 @@ impl<C: AppContent> Client<C> {
         // After a change whose answer is missing, never from a copy that may be behind it.
         let fresh = group.asked.is_some();
         let mut response = self.ask_group(&zk, &secret, fresh)?;
-        let taken = self.group_auth.as_ref().map_or(0, |auth| auth.at);
-        if response.status == status::FORBIDDEN && self.monotonic() >= taken + GROUP_AUTH_NEW_MS {
-            // No member, or a credential the hub takes no more (a hub from before the body says `403` to both alike):
-            // asked once more with a new one. Not after one just taken: many groups refused cost one, not one each.
-            self.group_auth = None;
-            response = self.ask_group(&zk, &secret, fresh)?;
+        // A copy from before the change a member told of (a change is told at once): asked of the newest, or that change
+        // would not be looked for again (`Group::named`).
+        let behind = |r: &crate::Response| {
+            r.status == status::OK
+                && decode::<GroupAnswer>(&r.body).is_ok_and(|a| a.state.revision < group.named.max(group.revision))
+        };
+        if !fresh && behind(&response) {
+            response = self.ask_group(&zk, &secret, true)?;
         }
         match response.status {
             status::OK | status::CONFLICT => {
@@ -748,11 +750,25 @@ impl<C: AppContent> Client<C> {
         secret: &GroupSecretParams,
         fresh: bool,
     ) -> Result<crate::Response> {
-        let auth = self.auth_presentation(zk, secret)?;
-        let none = GroupAction { kind: api::ACTION_TITLE, data: Vec::new().into() };
-        let actions = if fresh { vec![none] } else { Vec::new() };
-        let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions });
-        self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)
+        let mut ask = || {
+            let auth = self.auth_presentation(zk, secret)?;
+            let none = GroupAction { kind: api::ACTION_TITLE, data: Vec::new().into() };
+            let actions = if fresh { vec![none] } else { Vec::new() };
+            let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions });
+            let response = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)?;
+            let taken = self.group_auth.as_ref().map_or(0, |auth| auth.at);
+            let old = response.status == status::FORBIDDEN && self.monotonic() >= taken + GROUP_AUTH_NEW_MS;
+            if old {
+                self.group_auth = None;
+            }
+            Ok::<_, Error>((response, old))
+        };
+        // No member, or a credential the hub takes no more (a hub from before the body says `403` to both alike): asked
+        // once more with a new one. Not after one just taken: many groups refused cost one, not one each.
+        match ask()? {
+            (_, true) => Ok(ask()?.0),
+            (response, false) => Ok(response),
+        }
     }
 
     /// A group used here (a Yo to it, a change, the app opening it) that only the account's storage knows: taken in as
