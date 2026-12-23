@@ -600,6 +600,91 @@ fn a_probe_behind_a_delivery_on_its_way_is_sent_after_it() {
     assert!(answered, "PING never had it");
 }
 
+/// Over a client's OHTTP: the probe's long poll is refused as seen before (`401`), or the inbox's answers are halves
+/// (`206`) whose second one is lost. Records the paths.
+struct Halved {
+    inner: Arc<dyn Transport>,
+    refused: bool,
+    half: bool,
+    on: std::sync::atomic::AtomicBool,
+    paths: std::sync::Mutex<Vec<String>>,
+}
+
+impl Transport for Halved {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        self.paths.lock().unwrap().push(path.to_owned());
+        if !path.starts_with("/v1/inbox?wait=") || !self.on.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.inner.request(method, path, headers, body);
+        }
+        if self.refused && !path.contains("wait=0") {
+            return Ok(Response { status: 401, body: Vec::new() });
+        }
+        if path.contains("split=2") {
+            return Err("lost".into());
+        }
+        let mut response = self.inner.request(method, path, headers, body)?;
+        if self.half && response.status == 200 {
+            response.status = 206;
+        }
+        Ok(response)
+    }
+}
+
+/// The last state saved, as a restart finds it.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<Option<oy_client::Saved<Demo>>>);
+
+impl oy_client::Store<Demo> for Kept {
+    fn save_state(
+        &self,
+        state: &oy_client::state::State<Demo>,
+        records: oy_client::signal::Entries,
+    ) -> Result<(), String> {
+        *self.0.lock().unwrap() = Some(oy_client::Saved::of(state, &records));
+        Ok(())
+    }
+}
+
+/// An ordinary message a probe's poll takes in is saved and then acknowledged, also when the poll was refused and
+/// asked anew, or failed after the first half: a restart has it, once.
+#[test]
+fn a_message_a_probes_poll_took_in_is_there_once_after_a_restart() {
+    use std::sync::atomic::Ordering;
+    let messages = |events: &[Event<Demo>]| events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+    let mut found = Vec::new();
+    for (refused, half) in [(true, false), (true, true), (false, true)] {
+        let (url, zk) = hub();
+        let _ping = client(&url, "demo", "PING", &zk);
+        let mut bob = client(&url, "demo", "PROBEBOB", &zk);
+        let inner = ohttp(&url, "demo");
+        let line = Arc::new(Halved { inner, refused, half, on: false.into(), paths: Default::default() });
+        let mut a = client_over(line.clone(), "PROBETAKER", &zk);
+        a.set_requests_open(true).unwrap();
+        let store = Arc::new(Kept::default());
+        a.persist_to(store.clone(), [7; 32]).unwrap();
+        a.sync(0).unwrap();
+        line.on.store(true, Ordering::Relaxed);
+        let probe = a.round_trip_probe_begin("PING", 3000).unwrap();
+        bob.send("PROBETAKER", Demo::Ping).unwrap();
+        let polled = a.round_trip_probe_poll(&mut probe.receive(5000).expect("the poll's answer"));
+        assert_eq!(polled.is_err(), half, "{polled:?}");
+        line.on.store(false, Ordering::Relaxed);
+
+        // The restart: what was saved, before the hub is asked; then with what the hub sends again.
+        let mut again = Client::restore(ohttp(&url, "demo"), store.0.lock().unwrap().as_ref().unwrap()).unwrap();
+        again.set_zk_params(&zk).unwrap();
+        let saved = messages(&again.saved_for_app().unwrap());
+        let all = saved + messages(&again.sync(0).unwrap()) + messages(&again.sync(0).unwrap());
+        // Without one: the next probe acknowledges it before it waits.
+        line.paths.lock().unwrap().clear();
+        drop(a.round_trip_probe_begin("PING", 1000).unwrap());
+        let acked = line.paths.lock().unwrap().iter().any(|path| path == oyip::net::api::INBOX_ACK);
+        found.push((refused, half, saved, all, acked));
+    }
+    let good = [(true, false, 1, 1, true), (true, true, 1, 1, true), (false, true, 1, 1, true)];
+    assert_eq!(found, good, "(refused, half, saved, in all, acknowledged)");
+}
+
 /// The probe's own long poll, held for its whole wait: the reply can only come through the listener's.
 struct Held(Arc<dyn Transport>);
 

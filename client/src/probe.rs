@@ -121,16 +121,28 @@ impl<C: AppContent> Client<C> {
             // hub's window: asked anew.
             if response.status == status::UNAUTHORIZED {
                 self.hub_told_time(&response);
-                self.receive_all(0)?;
-                return Ok(self.probe_answered(&reply.user, reply.ticket));
-            }
-            let (_, ids) = self.inbox(response, reply.wait.time, true)?;
-            if !ids.is_empty() {
-                self.persist()?;
-                self.unacked.extend(ids);
+                let received = self.receive_all(0);
+                self.save_received(received)?;
+            } else {
+                let received = self.inbox(response, reply.wait.time, true);
+                let received = received.map(|(_, ids)| self.received_ids.extend(ids));
+                self.save_received(received)?;
             }
         }
         Ok(self.probe_answered(&reply.user, reply.ticket))
+    }
+
+    /// Saves what a poll took in, all of it or up to a failure, told only then; from now on the hub may forget it. Not
+    /// saved: its ids wait for the next save.
+    fn save_received(&mut self, received: Result<()>) -> Result<()> {
+        if self.received_ids.is_empty() {
+            return received;
+        }
+        let saved = self.persist();
+        if saved.is_ok() {
+            self.unacked.extend(std::mem::take(&mut self.received_ids));
+        }
+        received.and(saved)
     }
 
     /// Continues waiting when unrelated mail woke the first long poll.
