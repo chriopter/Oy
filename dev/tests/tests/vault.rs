@@ -646,7 +646,7 @@ fn a_cut_off_migration_keeps_no_recovery_key_and_one_saved_before_finishes() {
     struct NoVaultWrite(Arc<dyn Transport>);
     impl Transport for NoVaultWrite {
         fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-            match method == "PUT" && path == wire::VAULT {
+            match vault_write(method, path) {
                 true => Err("cut off".into()),
                 false => self.0.request(method, path, h, body),
             }
@@ -817,7 +817,7 @@ fn a_roster_naming_another_before_it_is_refused() {
     }
     impl Transport for OtherPrevious {
         fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-            if method != "PUT" || path != wire::VAULT {
+            if !vault_write(method, path) {
                 return self.inner.request(method, path, h, body);
             }
             let mut write: wire::VaultWrite = oyip::decode(body).unwrap();
@@ -1630,6 +1630,11 @@ fn a_hub_that_numbers_a_device_wrongly_keeps_it_for_nobody() {
     }
 }
 
+/// A vault write, with the key of the device it takes out in its query or without.
+fn vault_write(method: &str, path: &str) -> bool {
+    method == "PUT" && path.split('?').next() == Some(wire::VAULT)
+}
+
 /// What another device does meanwhile.
 type Meanwhile = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
@@ -1647,7 +1652,7 @@ impl Transport for Before {
         use std::sync::atomic::Ordering::SeqCst;
         let due = match path {
             oyip::net::api::LOOKUP if self.lookups.fetch_sub(1, SeqCst) == 0 => self.lookup.lock().unwrap().take(),
-            wire::VAULT if method == "PUT" => self.write.lock().unwrap().take(),
+            _ if vault_write(method, path) => self.write.lock().unwrap().take(),
             _ => None,
         };
         if let Some(what) = due {
@@ -1793,7 +1798,7 @@ fn a_hub_that_denies_a_device_at_each_write_is_an_error() {
     struct Denies(Arc<dyn Transport>, std::sync::atomic::AtomicUsize, &'static str);
     impl Transport for Denies {
         fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-            if method == "PUT" && path == wire::VAULT || path == self.2 {
+            if vault_write(method, path) || path == self.2 {
                 self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Ok(Response { status: 404, body: vec![] });
             }
@@ -1839,7 +1844,7 @@ fn a_device_swept_away_during_its_removal_goes_from_the_roster() {
     struct Sweeps(Arc<dyn Transport>, Arc<std::sync::atomic::AtomicBool>);
     impl Transport for Sweeps {
         fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-            match method == "PUT" && path == wire::VAULT && !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            match vault_write(method, path) && !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 true => Ok(Response { status: 404, body: vec![] }),
                 false => self.0.request(method, path, h, body),
             }
@@ -1969,6 +1974,8 @@ struct Meddles {
     gone: Gone,
     /// What happens before which request, from here on.
     steps: std::sync::Mutex<Vec<(usize, Step)>>,
+    /// And just before the next vault write.
+    write: std::sync::Mutex<Vec<Step>>,
 }
 
 /// Key and number.
@@ -1977,13 +1984,13 @@ type Step = Box<dyn FnOnce() -> bool + Send>;
 
 impl Meddles {
     fn new(inner: Arc<dyn Transport>, user: [u8; 16], gone: Gone) -> Arc<Meddles> {
-        Arc::new(Meddles { inner, user, gone, steps: Default::default() })
+        Arc::new(Meddles { inner, user, gone, steps: Default::default(), write: Default::default() })
     }
 }
 
 impl Transport for Meddles {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-        let due: Vec<Step> = {
+        let mut due: Vec<Step> = {
             let mut steps = self.steps.lock().unwrap();
             steps.iter_mut().for_each(|(at, _)| *at = at.wrapping_sub(1));
             let (now, later) = steps.drain(..).partition(|(at, _)| *at == usize::MAX);
@@ -1991,10 +1998,13 @@ impl Transport for Meddles {
             let now: Vec<(usize, Step)> = now;
             now.into_iter().map(|(_, step)| step).collect()
         };
+        if vault_write(method, path) {
+            due.append(&mut self.write.lock().unwrap());
+        }
         // `false`: this request's answer is lost.
         let answered = due.into_iter().map(|step| step()).fold(true, |all, one| all & one);
         let gone = self.gone.lock().unwrap().clone();
-        if method == "PUT" && path == wire::VAULT && !gone.is_empty() {
+        if vault_write(method, path) && !gone.is_empty() {
             let write: wire::VaultWrite = oyip::decode(body).unwrap();
             if write.remove.is_some_and(|n| gone.iter().any(|(_, number)| *number == n)) {
                 return Ok(Response { status: 404, body: vec![] });
@@ -2130,7 +2140,7 @@ fn one_removal(url: &str, zks: &Zk, seed: u64) -> &'static str {
         struct NoWrite(Arc<dyn Transport>);
         impl Transport for NoWrite {
             fn request(&self, m: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
-                match m == "PUT" && path == wire::VAULT {
+                match vault_write(m, path) {
                     true => Err("ended".into()),
                     false => self.0.request(m, path, h, body),
                 }
@@ -2176,32 +2186,54 @@ fn one_removal(url: &str, zks: &Zk, seed: u64) -> &'static str {
     assert_eq!(holds, knows, "{what}: whether it holds the key");
     // And what happens meanwhile.
     let c = Arc::new(std::sync::Mutex::new(c));
-    let new = Arc::new(std::sync::Mutex::new(None));
-    let mut steps = Vec::new();
+    let new = Arc::new(std::sync::Mutex::new(Vec::<Client>::new()));
+    let nobody = !in_roster && !at_hub;
     for _ in 0..chance(4) {
-        let (at, kind) = (chance(9), chance(6));
-        what += &format!(", {kind} before {at}");
+        // Before that request, or just before the vault is written, between the look and the write.
+        let (mut at, mut kind) = ((chance(3) > 0).then(|| chance(9)), chance(6));
+        // Often: a new device gets the number between the look and the write.
+        if !enforced && chance(4) == 0 {
+            (at, kind) = (None, 5);
+        }
+        what += &format!(", {kind} before {}", at.map_or("the write".into(), |at| at.to_string()));
         let sibling = c.clone();
         let step: Step = match kind {
             0 | 1 => Box::new(goes(key, number)),
             2 => Box::new(move || sibling.lock().unwrap().remove_device_by_key(&key).is_ok() | true),
             3 => Box::new(move || sibling.lock().unwrap().rekey_vault().is_ok() | true),
             4 => Box::new(|| false),
-            // Its number another's (by its number that one would be meant).
-            _ if by_key && !enforced => {
+            // Its number another's, or nobody's before; that one stays, by its number too once it was looked for. Half of
+            // the times it is in the vault at once, the write after the look a `409`.
+            _ if !enforced && (by_key || at.is_none()) => {
                 let (own, its_name, new, goes) = (direct.clone(), name.clone(), new.clone(), goes(key, number));
+                let written = nobody || chance(2) == 0;
                 Box::new(move || {
                     goes();
-                    let made = Client::register_username(own, &its_name, Some(secret), None, Push::none());
-                    *new.lock().unwrap() = Some(made.unwrap());
+                    // Lower numbers may be free too.
+                    for _ in 0..4 {
+                        let made = Client::register_username(own.clone(), &its_name, Some(secret), None, Push::none());
+                        let made = made.unwrap();
+                        let its = made.device_number();
+                        new.lock().unwrap().push(made);
+                        if its >= number {
+                            break;
+                        }
+                    }
+                    if written {
+                        let _ = sibling.lock().unwrap().rekey_vault();
+                    }
                     true
                 })
             }
             _ => continue,
         };
-        steps.push((at, step));
+        match at {
+            Some(at) => line.steps.lock().unwrap().push((at, step)),
+            None => line.write.lock().unwrap().push(step),
+        }
     }
-    *line.steps.lock().unwrap() = steps;
+    // A copy for the account's devices that waits as the removal begins.
+    a.queue_own_for_tests(vec![key, c.lock().unwrap().device_key()], Demo::Text("waits".into())).unwrap();
     let take = |a: &mut Client| match by_key {
         true => a.remove_device_by_key(&key),
         false => match a.remove_device(number) {
@@ -2211,12 +2243,16 @@ fn one_removal(url: &str, zks: &Zk, seed: u64) -> &'static str {
     };
     let went = take(&mut a);
     line.steps.lock().unwrap().clear();
+    line.write.lock().unwrap().clear();
     let began = roster(&mut c.lock().unwrap());
     let (went, since, outcome) = match went {
         Ok(true) => (true, before, "removed"),
         Ok(false) => (false, before, "none such"),
         Err(error) => {
             what += &format!(", first {error:?}");
+            // Its number is another's by now: said once more by that, the other one would be meant.
+            let another = !new.lock().unwrap().is_empty();
+            let take = |a: &mut Client| if another { a.remove_device_by_key(&key) } else { take(a) };
             (take(&mut a).unwrap_or_else(|error| panic!("{what}: once more: {error:?}")), began, "error first")
         }
     };
@@ -2237,9 +2273,12 @@ fn one_removal(url: &str, zks: &Zk, seed: u64) -> &'static str {
     let retired = store.last().unwrap().state.siblings_retired.clone();
     assert!(retired.contains(&key) || !(went || by_key), "{what}: noted");
     assert!(!retired.contains(&c.device_key()), "{what}");
-    if let Some(new) = new.lock().unwrap().as_mut() {
+    for new in new.lock().unwrap().iter_mut() {
         assert!(new.sync(0).is_ok() && !retired.contains(&new.device_key()), "{what}: the new one stays");
     }
+    let waits = &store.last().unwrap().state.outbox;
+    let named = |key: [u8; 32]| waits.iter().any(|item| item.audience.contains(&key));
+    assert!(!named(key) || !(went || by_key), "{what}: a copy waits for it");
     outcome
 }
 
@@ -2301,6 +2340,22 @@ fn a_removal_drops_siblings_by_key_never_by_number() {
     }
 }
 
+/// Posts nothing to an inbox while it is on.
+struct NoPost(Arc<dyn Transport>, std::sync::atomic::AtomicBool);
+
+impl Transport for NoPost {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        match self.1.load(std::sync::atomic::Ordering::SeqCst) && method == "POST" && path.starts_with("/v1/inbox/") {
+            true => Err("away".into()),
+            false => self.0.request(method, path, headers, body),
+        }
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
 /// A device taken out that an older answer of the hub (or one that lies) lists again: noted as gone with the write that
 /// took it out, it gets no copy of what goes to the account's devices. In the vault, linked just now, by number, by key.
 #[test]
@@ -2329,6 +2384,7 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         a.persist_to(store.clone(), [9; 32]).unwrap();
         a.migrate_to_vault(None).unwrap();
         let mut b = register(transport.clone(), &name, Some(a.account_secret()), &zk);
+        let post = Arc::new(NoPost(transport.clone(), Default::default()));
         if in_vault {
             b.migrate_to_vault(None).unwrap();
             a.vault_sync().unwrap();
@@ -2336,9 +2392,12 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         let c = register(transport.clone(), &name, Some(a.account_secret()), &zk);
         let user = hex_user(a.user_id());
         drop(a);
-        let line = Arc::new(Lying { inner: transport.clone(), user, devices: old_answer, pending: vec![] });
+        let line = Arc::new(Lying { inner: post.clone(), user, devices: old_answer, pending: vec![] });
         let mut a = ready(Client::restore(line, &store.last().unwrap()).unwrap(), &zk);
         a.persist_to(store.clone(), [9; 32]).unwrap();
+        // Copies that wait as it goes: for it and the other one, and for it alone.
+        a.queue_own_for_tests(vec![b.device_key(), c.device_key()], Demo::Text("both".into())).unwrap();
+        a.queue_own_for_tests(vec![b.device_key()], Demo::Text("alone".into())).unwrap();
         take.store(true, std::sync::atomic::Ordering::SeqCst);
         match by_key {
             false => a.remove_device(b.device_number()).unwrap(),
@@ -2346,10 +2405,16 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         }
         assert!(again.lock().unwrap().is_some(), "{what}: seen before it went");
         take.store(false, std::sync::atomic::Ordering::SeqCst);
-        let retired = store.last().unwrap().state.siblings_retired.clone();
-        assert_eq!(retired, [b.device_key()], "{what}: noted as gone");
+        let saved = store.last().unwrap().state.clone();
+        assert_eq!(saved.siblings_retired, [b.device_key()], "{what}: noted as gone");
         assert!(matches!(b.sync(0), Err(Error::Replaced)), "{what}");
-        // Listed again, and taken in as one of the account's: a copy for them is for the other one alone.
+        let own: Vec<_> = saved.outbox.iter().filter(|i| i.user == a.user_id()).map(|i| i.audience.clone()).collect();
+        assert_eq!(own, [vec![c.device_key()]], "{what}: what waits is for the other one alone");
+        // One that names it still (saved by a build of before): it comes to the other one, and to it not.
+        a.queue_own_for_tests(vec![b.device_key(), c.device_key()], Demo::Text("late".into())).unwrap();
+        // Listed again, and taken in as one of the account's: a copy for them is for the other one alone. (What is
+        // posted waits: the hub answers it with the devices as they are.)
+        post.1.store(true, std::sync::atomic::Ordering::SeqCst);
         minutes_later(&mut a, 25 * 60);
         a.sync(0).unwrap();
         assert!(listed.load(std::sync::atomic::Ordering::SeqCst) > 0, "{what}: listed again");
@@ -2357,6 +2422,17 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         assert!(known.contains(&b.device_key()) && known.contains(&c.device_key()), "{what}: known again");
         let to = a.own_audience_for_tests();
         assert_eq!(to, [c.device_key()], "{what}: no copy for it");
+        let saved = store.last().unwrap().state.clone();
+        let made: Vec<u8> = saved.outbox.iter().flat_map(|i| i.payloads.iter().map(|p| p.device)).collect();
+        assert_eq!(made, [c.device_number(); 2], "{what}: encrypted for the other one alone");
+        post.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            minutes_later(&mut a, 60);
+            a.after_sync().unwrap();
+            a.sync(0).unwrap();
+        }
+        assert_eq!(store.last().unwrap().state.outbox.len(), 0, "{what}: {:?}", a.outbox_view());
+        assert_eq!(a.dropped(), 0, "{what}: {:?}", a.drop_reasons());
     }
 }
 
@@ -2461,7 +2537,7 @@ struct LostAnswer {
 impl Transport for LostAnswer {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         let response = self.inner.request(method, path, headers, body)?;
-        if method == "PUT" && path == wire::VAULT && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if vault_write(method, path) && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err("cut off".into());
         }
         Ok(response)

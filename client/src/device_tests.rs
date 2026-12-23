@@ -370,6 +370,8 @@ fn a_later_sibling_is_announced_and_served_a_dropped_one_never() {
     assert_eq!(a.state.events, [Event::DeviceAdded { user: user.clone() }]);
     assert!(!a.queue_sync(SyncMessage::StorageChanged).unwrap());
     assert!(a.state.outbox.is_empty(), "nothing for a dropped device");
+    let to_it = a.encrypt_for(&user, &plaintext(None, Demo::Text("late".into())), false, &[b.state.device_key]);
+    assert_eq!(to_it.unwrap_err(), Error::Protocol("no devices"), "nor is anything encrypted for it");
 
     // A contact's roster that grows, or one device in place of another, is no event: only this account's own.
     let peer = hex(&[2; 16]);

@@ -127,6 +127,7 @@ impl<C: AppContent> Client<C> {
     /// A copy for own devices of which the signed roster lists only some becomes two: theirs goes now, the others'
     /// waits (`waits_for_roster`) and keeps nobody from anything.
     pub(super) fn split_for_roster(&mut self) {
+        self.drop_copies_for_retired();
         let own = self.state.user_id.clone();
         let (listed, unlisted): (Vec<Key>, Vec<Key>) =
             self.roster_keys(&own).into_iter().partition(|key| self.vouched(&own, key));
@@ -146,6 +147,29 @@ impl<C: AppContent> Client<C> {
             waiting.push(Outgoing { seq: self.state.next_seq, audience: later, ..item.clone() });
         }
         self.state.outbox.extend(waiting);
+    }
+
+    /// What waits for own devices is for none the roster dropped (`siblings_retired`), should it be listed again: a copy
+    /// for others too is made anew without it, one for it alone goes.
+    fn drop_copies_for_retired(&mut self) {
+        let (own, retired) = (&self.state.user_id, &self.state.siblings_retired);
+        let gone = |key: &Key| retired.contains(key);
+        let named = |item: &Outgoing| {
+            item.user == *own && (item.device.as_ref().is_some_and(gone) || item.audience.iter().any(gone))
+        };
+        let found: Vec<usize> = (0..self.state.outbox.len()).filter(|i| named(&self.state.outbox[*i])).collect();
+        for i in found.into_iter().rev() {
+            let retired = &self.state.siblings_retired;
+            let to: Vec<Key> =
+                self.state.outbox[i].audience.iter().filter(|key| !retired.contains(key)).copied().collect();
+            if to.is_empty() {
+                self.state.outbox.remove(i);
+                continue;
+            }
+            let item = &mut self.state.outbox[i];
+            item.audience = to;
+            item.payloads.clear();
+        }
     }
 
     /// Asks for the vault while a copy waits for its roster (`waits_for_roster`), not sooner than a pause that doubles
@@ -184,6 +208,7 @@ impl<C: AppContent> Client<C> {
         }
         let over = retired.len().saturating_sub(KEPT_RETIRED);
         retired.drain(..over);
+        self.drop_copies_for_retired();
         // The device that began to give a new key to the contacts may be the one gone.
         if self.rotation_elsewhere() {
             self.key_due_to_all();

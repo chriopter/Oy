@@ -8,7 +8,7 @@ use crate::error::{refuse, Refusal, Res};
 use crate::request::{bad, header, path_id, Auth, Hubs, Peer};
 use crate::{now_ms, Hub};
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use oyip::net::vault::{self as wire, VaultWrite};
 use oyip::seal::vault as seal;
 use oyip::{decode, encode, sha256, unb64, UserId};
@@ -70,9 +70,16 @@ pub(crate) async fn get_vault(
     Ok(response)
 }
 
-/// `PUT /v1/vault`: the vault anew (`VaultWrite`). A first one only while migrations are offered.
-pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
+/// `PUT /v1/vault`: the vault anew (`VaultWrite`). A first one only while migrations are offered. `?key=` the device
+/// `remove` means: `404` if that number is another's by now.
+pub(crate) async fn put_vault(
+    State(hub): Hubs,
+    headers: HeaderMap,
+    uri: Uri,
+    Auth(device, body): Auth,
+) -> Res<StatusCode> {
     on(&device.app, &headers)?;
+    let meant = crate::account::meant_key(&uri)?;
     let write: VaultWrite = decode(&body)?;
     if write.replaces == 0 && !device.app.config.vault_offer {
         return Err(refuse(StatusCode::NOT_FOUND));
@@ -124,12 +131,15 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
     // may have more: a device registered and not let in yet (its offer to come), or one a removal left half done.
     let own = hub.db.own_device_key(&device.device_id)?.ok_or_else(|| refuse(StatusCode::GONE))?;
     let mut devices = hub.db.device_slots(&user)?;
+    let mut going = None;
     if let Some(number) = write.remove {
-        let gone = hub.db.device_key_of(&user, number)?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        let gone = hub.db.device_key_of(&user, number)?.filter(|key| meant.is_none_or(|meant| meant == *key));
+        let gone = gone.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
         if gone == own {
             return Err(bad());
         }
         devices.retain(|(key, _)| *key != gone);
+        going = Some((number, gone));
     }
     if !roster.devices.iter().all(|d| devices.contains(&(d.device_key, d.slot))) {
         return Err(Refusal(StatusCode::CONFLICT, b"devices".to_vec()));
@@ -155,9 +165,10 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
             return Err(Refusal(StatusCode::CONFLICT, encode(&current)));
         }
     }
-    // The vault key is new and the device no longer in the roster: now it goes at the hub too.
-    if let Some(number) = write.remove {
-        hub.db.remove_own_device(&device.device_id, number, None, now_ms()).await?.done()?;
+    // The vault key is new and the device no longer in the roster: now it goes at the hub too, that one and none
+    // given its number since.
+    if let Some((number, key)) = going {
+        hub.db.remove_own_device(&device.device_id, number, Some(&key), now_ms()).await?.done()?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

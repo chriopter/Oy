@@ -1033,8 +1033,8 @@ impl<C: AppContent> Client<C> {
             if gone == Some(self.state.device_key) {
                 return Err(Error::Refused(status::BAD_REQUEST));
             }
-            // Looked at again, it is this device still: its number may be another's by then.
-            change.remove = gone.map(Going::Key).or(change.remove);
+            // Looked at again, it is this device still, or nobody still: the number may be another's by then.
+            change.remove = gone.map(Going::Key);
             let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
             let me = self.state.device_key;
             // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox. Newer
@@ -1230,7 +1230,12 @@ impl<C: AppContent> Client<C> {
                 mailboxes,
                 remove,
             };
-            let response = self.signed("PUT", wire::VAULT, &encode(&write))?;
+            // By its key at the hub too (one of before looks at the number alone).
+            let path = match gone.filter(|_| remove.is_some()) {
+                Some(key) => format!("{}?key={}", wire::VAULT, oyip::b64(&key)),
+                None => wire::VAULT.to_owned(),
+            };
+            let response = self.signed("PUT", &path, &encode(&write))?;
             match response.status {
                 status::NO_CONTENT => {
                     let admitting = self.state.vault.as_ref().map(|held| held.admitting.clone()).unwrap_or_default();
@@ -1265,8 +1270,8 @@ impl<C: AppContent> Client<C> {
                 }
                 // Another device wrote first, or a device came or went meanwhile: read again.
                 status::CONFLICT => continue,
-                // The hub no longer has the device to take out (it signed out, an app of before was first): the roster
-                // has it still, and it the vault key. Read again, it goes from there.
+                // The hub no longer has the device to take out (it signed out, an app of before was first), its number
+                // nobody's or another's: the roster has it still, and it the vault key. Read again, it goes from there.
                 status::NOT_FOUND if remove.is_some() => continue,
                 _ => return Err(refused(&response)),
             }

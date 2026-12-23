@@ -135,6 +135,16 @@ impl<C: AppContent> Client<C> {
         self.persist()
     }
 
+    /// A copy for these own devices, queued and not sent yet.
+    pub fn queue_own_for_tests(&mut self, to: Vec<Key>, content: C) -> Result<()> {
+        let content = Message { sent_at_ms: self.next_sent_at(), group: None, content }.encode()?;
+        let own = self.state.user_id.clone();
+        let friend = Some(user_bytes("000102030405060708090a0b0c0d0e0f")?);
+        self.enqueue(&own, encode(&Plain { to: friend, content: content.into() }));
+        self.state.outbox.back_mut().expect("enqueued").audience = to;
+        self.persist()
+    }
+
     /// The own devices a copy queued now goes to.
     pub fn own_audience_for_tests(&self) -> Vec<Key> {
         self.own_audience()

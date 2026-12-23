@@ -527,6 +527,15 @@ pub(crate) async fn get_devices(State(hub): Hubs, Auth(device, _): Auth) -> Res<
     Ok((headers, encode(&api::OwnDevices { devices })))
 }
 
+/// The key of the device a removal means (`?key=`), beside its number, which is given again: none from a client of
+/// before.
+pub(crate) fn meant_key(uri: &Uri) -> Res<Option<Key>> {
+    match uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("key="))) {
+        Some(key) => oyip::unb64(key).ok().and_then(|k| k.try_into().ok()).ok_or_else(bad).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// `DELETE /v1/devices/{n}` (multi-device): removes another device of the account; it gets `410` from then on and
 /// forgets what it held. Its own number is `400`, an unknown one `404`.
 pub(crate) async fn delete_device(
@@ -540,10 +549,7 @@ pub(crate) async fn delete_device(
     if device.app.config.vault && device.app.config.vault_enforce && hub.db.has_vault(&device.user_id)? {
         return Err(Refusal(StatusCode::CONFLICT, b"vault".to_vec()));
     }
-    let key: Option<Key> = match uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("key="))) {
-        Some(key) => Some(oyip::unb64(key).ok().and_then(|k| k.try_into().ok()).ok_or_else(bad)?),
-        None => None,
-    };
+    let key = meant_key(&uri)?;
     match hub.db.remove_own_device(&device.device_id, number, key.as_ref(), now_ms()).await?.done()? {
         Some(true) => Ok(StatusCode::NO_CONTENT),
         Some(false) => Err(bad()),

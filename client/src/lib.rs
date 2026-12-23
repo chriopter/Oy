@@ -2231,8 +2231,9 @@ impl<C: AppContent> Client<C> {
             if !audience.is_empty() && !audience.contains(&device.key) {
                 continue;
             }
-            // A device the contact's identity does not vouch for (spec 2.6) gets nothing.
-            if !self.vouched(user, &device.key) {
+            // A device the contact's identity does not vouch for (spec 2.6) gets nothing, nor an own one gone before.
+            let retired = user == self.state.user_id && self.state.siblings_retired.contains(&device.key);
+            if retired || !self.vouched(user, &device.key) {
                 continue;
             }
             let copy = if plaintext {
