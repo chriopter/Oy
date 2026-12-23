@@ -440,6 +440,118 @@ fn apps_on_one_hub_never_see_each_other() {
     assert!(demo.send(other.user_id(), Demo::Ping).is_err());
 }
 
+/// The line under OHTTP with a relay in front of the same hub (spec 4.1 Relay). While `lose` holds a failure, what goes
+/// to the relay reaches the hub and its answer is lost with that failure. Records where each request went.
+struct Losing {
+    inner: Arc<Http>,
+    lose: std::sync::Mutex<Option<&'static str>>,
+    to_relay: std::sync::Mutex<Vec<(Vec<u8>, bool)>>,
+}
+
+impl Transport for Losing {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        self.request_headers(method, path, headers, body).map(|(response, _)| response)
+    }
+
+    fn request_headers(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<(Response, Vec<(String, String)>), String> {
+        let relay = headers.iter().any(|(name, _)| name == oy_client::relay::HEADER_HOST);
+        self.to_relay.lock().unwrap().push((body.to_vec(), relay));
+        let response = self.inner.request(method, path, headers, body)?;
+        match *self.lose.lock().unwrap() {
+            Some(why) if relay => Err(why.into()),
+            _ => Ok((response, vec![(oyip::net::api::HEADER_RELAY.into(), "hub-2.example.org".into())])),
+        }
+    }
+}
+
+impl Losing {
+    /// Whether each request went to the relay, in order; no wrapping ever went twice.
+    fn went(&self) -> Vec<bool> {
+        let sent = self.to_relay.lock().unwrap();
+        let wrappings: std::collections::BTreeSet<_> = sent.iter().map(|(body, _)| body).collect();
+        assert_eq!(wrappings.len(), sent.len(), "the same wrapping twice");
+        sent.iter().map(|(_, relay)| *relay).collect()
+    }
+}
+
+/// A client whose wrapped requests go to a relay of the hub at `url`, and the line of its signed ones.
+fn relayed_client(url: &str, name: &str, zk: &[u8]) -> (Client, Arc<Losing>, Arc<oy_client::relay::Relay>) {
+    use oy_client::relay::{Relay, Relayed};
+    let line = || Arc::new(Losing { inner: http(url, "demo"), lose: Default::default(), to_relay: Default::default() });
+    let relay = Arc::new(Relay::new("https://hub.example.org", None));
+    let (signed, anonymous) = (line(), line());
+    let to = |line: &Arc<Losing>| Arc::new(Relayed::new(line.clone(), relay.clone()));
+    let ohttp = oy_client::ohttp::Ohttp::new(to(&signed), to(&anonymous), vec![pq_config()]);
+    (client_over(Arc::new(ohttp), name, zk), signed, relay)
+}
+
+/// The relay's answer to an inbox request is lost after the hub had it, and the shared host leads to the same hub: it
+/// is asked anew, never with the same wrapping, which that hub refuses as a replay (`400`, a failed receive).
+#[test]
+fn an_inbox_answer_lost_at_the_relay_is_asked_for_anew() {
+    let (url, zk) = hub();
+    let mut a = client(&url, "demo", "RELAYSENDER", &zk);
+    let (mut b, line, relay) = relayed_client(&url, "RELAYTAKER", &zk);
+    b.set_requests_open(true).unwrap();
+    a.send("RELAYTAKER", Demo::Ping).unwrap();
+    assert!(relay.current(std::time::Instant::now()).is_some(), "the relay is known");
+    *line.lose.lock().unwrap() = Some("timed out");
+    line.to_relay.lock().unwrap().clear();
+    let events = b.sync(1).expect("asked anew at the shared host");
+    assert_eq!(line.went()[..2], [true, false]);
+    assert!(events.iter().any(|e| matches!(e, Event::Message { .. })), "{events:?}");
+}
+
+/// The same for a probe's own long poll: its answer lost at the relay fails no probe.
+#[test]
+fn a_probe_outlives_an_answer_lost_at_the_relay() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (url, zk) = hub();
+    let mut ping = client(&url, "demo", "PING", &zk);
+    let (mut a, line, _) = relayed_client(&url, "RELAYPROBER", &zk);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let responder = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            ping.sync(1).unwrap();
+            for (user, token) in ping.take_probe_requests() {
+                ping.echo_probe(&user, token).unwrap();
+            }
+        }
+    });
+    let first = a.round_trip_probe("PING", 5000);
+    a.sync(0).unwrap(); // nothing left to acknowledge
+    *line.lose.lock().unwrap() = Some("timed out");
+    line.to_relay.lock().unwrap().clear();
+    let second = a.round_trip_probe("PING", 5000);
+    stop.store(true, Ordering::Relaxed);
+    responder.join().unwrap();
+    assert!(first.unwrap().is_some());
+    assert!(second.unwrap().is_some());
+    let went = line.went();
+    assert!(went.contains(&true) && went.contains(&false), "lost at the relay, then at the shared host: {went:?}");
+}
+
+/// A wait the app cut off itself (`relay::CUT`) is not asked again and says nothing of the relay.
+#[test]
+fn a_wait_cut_off_by_the_app_leaves_the_relay_as_it_was() {
+    let (url, zk) = hub();
+    let (mut b, line, relay) = relayed_client(&url, "RELAYCUT", &zk);
+    b.sync(0).unwrap();
+    assert!(relay.current(std::time::Instant::now()).is_some(), "the relay is known");
+    *line.lose.lock().unwrap() = Some("cut: cancelled");
+    line.to_relay.lock().unwrap().clear();
+    assert!(matches!(b.sync(1), Err(oy_client::Error::Network(_))));
+    assert!(line.went().iter().all(|relay| *relay), "nothing again at the shared host");
+    assert!(relay.current(std::time::Instant::now()).is_some(), "the relay is used on");
+}
+
 /// The probe's own long poll, held for its whole wait: the reply can only come through the listener's.
 struct Held(Arc<dyn Transport>);
 

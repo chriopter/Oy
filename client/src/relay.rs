@@ -3,9 +3,10 @@
 //! of that node alone). The client keeps it (`Relay`, also across restarts by a file of the app's) and sends there what
 //! it sends wrapped in OHTTP and its ticket transfers (`Relayed`), nothing else: discovery, help, every direct request
 //! and everything that binds the hub's identity (its pinned OHTTP keys, trust roots, the vault's scope) stay with the
-//! shared host. A relay that fails is left for a while; the same request goes once more to the shared host (whose
+//! shared host. A relay that fails is left for a while; the request goes once more to the shared host (whose
 //! answer names the next relay) only when no hub can have taken it, or when taking it twice changes nothing
-//! (`idempotent`): nothing is lost or taken twice by the relay.
+//! (`idempotent`): nothing is lost or taken twice by the relay. What a hub may have had goes in a new wrapping
+//! (`Ohttp`): it refuses the same one as a replay (`400`).
 //!
 //! The platform's transport reaches the relay by `HEADER_HOST` on the request: never sent, it swaps the base URL's host
 //! for that one and keeps everything else (scheme, path, connection pools by line). A transport that does not know the
@@ -59,18 +60,21 @@ fn judged(answer: &Answered) -> Outcome {
     }
 }
 
+/// How the error of a request begins that the platform's transport cut off itself (Yo left the front, another network):
+/// it says nothing of the relay, and nobody waits for its answer any more.
+pub const CUT: &str = "cut: ";
+
 std::thread_local! {
-    /// Whether the request this thread sends now is safe to send twice (`marked`): set by `Ohttp` from the request
-    /// inside its wrapping, which the line does not see.
-    static SAFE_AGAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The wrapped request this thread sends got no answer from a relay that may have passed it on (`watched`): told to
+    /// `Ohttp`, which alone knows the request inside and can wrap it anew.
+    static UNANSWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Runs `send` with the request it sends marked safe to send twice or not (`idempotent`).
-pub(crate) fn marked<T>(safe: bool, send: impl FnOnce() -> T) -> T {
-    let before = SAFE_AGAIN.with(|s| s.replace(safe));
+/// Runs `send`; whether a relay left its wrapped request without an answer, a hub maybe having taken it.
+pub(crate) fn watched<T>(send: impl FnOnce() -> T) -> (T, bool) {
+    let before = UNANSWERED.with(|u| u.replace(false));
     let out = send();
-    SAFE_AGAIN.with(|s| s.set(before));
-    out
+    (out, UNANSWERED.with(|u| u.replace(before)))
 }
 
 /// Whether a request inside OHTTP changes nothing when a hub takes it twice: a list, never a rule by method. Reads
@@ -207,8 +211,9 @@ impl Relay {
 }
 
 /// A line of the platform's transport whose OHTTP posts and ticket transfers go to the relay (`Relay`), every other
-/// request as before; every answer's `Oy-Relay` learned. A relay's failure (an error, a `5xx`) sends the same request
-/// once more without it, to the shared host.
+/// request as before; every answer's `Oy-Relay` learned. After a relay's failure (an error, a `5xx`) the same request
+/// goes once more to the shared host if no hub can have had it; a wrapped one that a hub may have had is `Ohttp`'s to
+/// send again.
 pub struct Relayed {
     line: Arc<dyn Transport>,
     relay: Arc<Relay>,
@@ -247,13 +252,20 @@ impl Transport for Relayed {
                 }
                 return answer;
             }
+            if matches!(&answer, Err(why) if why.starts_with(CUT)) {
+                return answer;
+            }
             self.relay.failed(&host, Instant::now());
             // Nothing lost or taken twice: once more to the shared host only when no hub took it, or when taking it
-            // twice changes nothing (a ticket's download, which spends no fetch; a listed request inside OHTTP). An
-            // upload by ticket is not: its failure is the request's, as every other one's, as without a relay (the
-            // app's own retry asks a new ticket, and the hub answers 409 for a blob it holds).
-            let safe = if path == api::OHTTP { SAFE_AGAIN.with(std::cell::Cell::get) } else { method == "GET" };
-            if outcome == Outcome::Unknown && !safe {
+            // twice changes nothing (a ticket's download, which spends no fetch). A wrapped one never as it is: a hub
+            // that had it refuses the same wrapping (`Ohttp` wraps a listed one anew). Nor an upload by ticket: its
+            // failure is the request's, as without a relay (the app's own retry asks a new ticket, and the hub answers
+            // 409 for a blob it holds).
+            if outcome == Outcome::Unknown && path == api::OHTTP {
+                UNANSWERED.with(|u| u.set(true));
+                return answer;
+            }
+            if outcome == Outcome::Unknown && method != "GET" {
                 return answer;
             }
         }
@@ -391,7 +403,7 @@ mod tests {
             let (relayed, relay) = relayed(&line, None);
             relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
             line.sent();
-            // A delivery (not marked safe): still once more, as nothing took it.
+            // Whatever is inside: still once more, as nothing took it.
             let answer = relayed.request("POST", "/v1/ohttp", &[], b"x").unwrap();
             assert_eq!(answer.status, 200, "{failure}: the shared host's answer");
             let to = Some("hub-2.example.org".to_owned());
@@ -443,11 +455,10 @@ mod tests {
             );
             assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to())], "{failure:?}: once only");
             assert_eq!(relay.current(Instant::now()), None, "{failure:?}: resting, the next goes to the shared host");
-            // A read inside OHTTP (`Ohttp` marks it), a ticket transfer: once more to the shared host.
+            // `Ohttp` hears of it, for a read inside to go in a new wrapping.
             let (relayed, _) = fresh();
-            let got = marked(true, || relayed.request("POST", "/v1/ohttp", &[], b"x")).unwrap();
-            assert_eq!(got.status, 200, "{failure:?}");
-            assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), to()), ("/v1/ohttp".to_owned(), None)]);
+            assert!(watched(|| relayed.request("POST", "/v1/ohttp", &[], b"x")).1, "{failure:?}");
+            assert_eq!(line.sent().len(), 1, "{failure:?}: never the same wrapping twice");
             // A ticket's download spends no fetch: once more. An upload by ticket: never twice from here.
             let (relayed, _) = fresh();
             assert_eq!(relayed.request("GET", "/v1/blobs/t/abc", &[], b"").unwrap().status, 200);
@@ -482,7 +493,6 @@ mod tests {
         ] {
             assert_eq!(idempotent(method, path), safe, "{method} {path}");
         }
-        assert!(!SAFE_AGAIN.with(std::cell::Cell::get), "unmarked again after `marked`");
     }
 
     #[test]

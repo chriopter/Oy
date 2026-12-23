@@ -106,7 +106,15 @@ impl<C: AppContent> Client<C> {
             return Ok(true);
         }
         if let Some(response) = reply.response.take() {
-            let (_, ids) = self.inbox(response.map_err(Error::Network)?, reply.wait.time, true)?;
+            let response = response.map_err(Error::Network)?;
+            // As `sync_end`: the same signature seen before (sent again after a relay's failure), or a time outside the
+            // hub's window: asked anew.
+            if response.status == status::UNAUTHORIZED {
+                self.hub_told_time(&response);
+                self.receive_all(0)?;
+                return Ok(self.probe_answered(&reply.user, reply.ticket));
+            }
+            let (_, ids) = self.inbox(response, reply.wait.time, true)?;
             if !ids.is_empty() {
                 self.persist()?;
                 self.unacked.extend(ids);

@@ -224,12 +224,18 @@ impl Ohttp {
         for i in self.order(started) {
             let mut plain = message.clone();
             plain.resize(limits::ohttp_pq_request_padded(plain.len()).ok_or("request too large")?, 0);
-            let (request, opener) = self.configs[i].encapsulate(&plain).map_err(|e| e.to_string())?;
+            let (mut request, mut opener) = self.configs[i].encapsulate(&plain).map_err(|e| e.to_string())?;
             let wrapped = started.elapsed();
-            // A relay's failure sends it again only if the request inside is safe to take twice (relay.rs).
-            let safe = crate::relay::idempotent(method, path.split('?').next().unwrap_or(path));
-            let (response, answer_headers) =
-                crate::relay::marked(safe, || line.request_headers("POST", api::OHTTP, &outer, &request))?;
+            let send = |request: &[u8]| line.request_headers("POST", api::OHTTP, &outer, request);
+            let (mut answer, unanswered) = crate::relay::watched(|| send(&request));
+            // No answer from the relay, a hub maybe having had it: once more (the relay rests) if the request inside is
+            // safe to take twice, in a wrapping of its own, for the hub refuses one it has seen. A signed one that it
+            // had is a `401` then, which the client signs anew.
+            if unanswered && crate::relay::idempotent(method, path) {
+                (request, opener) = self.configs[i].encapsulate(&plain).map_err(|e| e.to_string())?;
+                answer = send(&request);
+            }
+            let (response, answer_headers) = answer?;
             let answered = started.elapsed();
             match response.status {
                 200 => {
