@@ -666,12 +666,7 @@ impl Hub {
                 continue;
             }
             // Asked as by the device itself: one with an ask under way is left out, and an acknowledgement meanwhile counts.
-            let mut open: HashMap<DeviceId, u64> = {
-                let mut others = self.others();
-                others.expire();
-                let mine = away.into_iter().map(|device| (device, self.db.arrival(&device)));
-                mine.filter(|(device, arrival)| others.begin(*device, *arrival)).take(WAITING_ASKED_FOR).collect()
-            };
+            let mut open = self.to_ask(away, &mut after);
             if open.is_empty() {
                 continue;
             }
@@ -717,6 +712,25 @@ impl Hub {
         }
         *after = next.last().copied();
         next
+    }
+
+    /// Those of `away` to ask for now, each with its arrival and its ask begun: at most `WAITING_ASKED_FOR`. With more
+    /// than that the next round goes on after the last one asked for here (`after`), not after the last one looked at.
+    fn to_ask(&self, away: Vec<DeviceId>, after: &mut Option<DeviceId>) -> HashMap<DeviceId, u64> {
+        let mut others = self.others();
+        others.expire();
+        let mut open = HashMap::new();
+        for device in away {
+            let arrival = self.db.arrival(&device);
+            if others.begin(device, arrival) {
+                open.insert(device, arrival);
+                if open.len() == WAITING_ASKED_FOR {
+                    *after = Some(device);
+                    break;
+                }
+            }
+        }
+        open
     }
 
     /// An ask for `device` ended: what it found is kept for its next answer and wakes its long poll.
@@ -1223,5 +1237,28 @@ mod others_tests {
         assert!(!node.others.answered(PHONE, arrival, started, &own, None));
         node.others.expire();
         assert!(node.others.devices.is_empty());
+    }
+
+    /// More waiting phones than one round asks for, or looks at: each is asked for within as many rounds as they need,
+    /// also with those between them left out whose Yos come here.
+    #[test]
+    fn every_waiting_phone_gets_its_turn_however_many_there_are() {
+        for (phones, every) in [(600, 1), (2048, 1), (2048, 3), (4096, 1)] {
+            let hub = Hub::new(crate::config::Config::for_tests(), Arc::new(crate::push::Recorder::default())).unwrap();
+            let id = |n: u32| -> DeviceId { std::array::from_fn(|i| if i < 4 { n.to_be_bytes()[i] } else { 7 }) };
+            hub.waiting.lock().unwrap().extend((0..phones).map(|n| (id(n), Arc::default())));
+            let away: HashSet<DeviceId> = (0..phones).step_by(every).map(id).collect();
+            let (mut after, mut asked) = (None, HashSet::new());
+            for _ in 0..away.len().div_ceil(WAITING_ASKED_FOR) + phones as usize / WAITING_LOOKED_AT {
+                let looked = hub.waiting_after(&mut after);
+                let open = hub.to_ask(looked.into_iter().filter(|d| away.contains(d)).collect(), &mut after);
+                assert!(open.len() <= WAITING_ASKED_FOR);
+                for (device, arrival) in open {
+                    asked.insert(device);
+                    hub.found_elsewhere(device, arrival, Instant::now(), Some((Vec::new(), true)));
+                }
+            }
+            assert_eq!(asked.len(), away.len(), "{phones} wait, every {every}. away: all asked for");
+        }
     }
 }
