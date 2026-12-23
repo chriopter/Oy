@@ -122,6 +122,13 @@ CREATE TABLE IF NOT EXISTS account_device_removed (
     PRIMARY KEY (user_id, device_key)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS account_device_removed_by_time ON account_device_removed(at);
+-- A device number that went, and when: not given to a new device for a while.
+CREATE TABLE IF NOT EXISTS account_slot_gone (
+    user_id BLOB NOT NULL,
+    number INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, number)
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS device_removed AFTER DELETE ON account_device
 WHEN EXISTS (SELECT 1 FROM account WHERE id=OLD.user_id) AND EXISTS (SELECT 1 FROM account_device_gone WHERE id=OLD.id)
 BEGIN
@@ -129,7 +136,11 @@ BEGIN
         SELECT OLD.user_id, OLD.device_key, gone_at FROM account_device_gone WHERE id=OLD.id;
     DELETE FROM account_device_removed
         WHERE at < (SELECT gone_at FROM account_device_gone WHERE id=OLD.id) - 2592000000;
+    INSERT OR REPLACE INTO account_slot_gone(user_id, number, at)
+        SELECT OLD.user_id, OLD.number, gone_at FROM account_device_gone WHERE id=OLD.id;
 END;
+CREATE TRIGGER IF NOT EXISTS account_numbers_gone AFTER DELETE ON account
+BEGIN DELETE FROM account_slot_gone WHERE user_id=OLD.id; END;
 -- Each device's prekeys (spec 3.1), as it uploaded them: kind 0 its signed prekey, 1 its last resort Kyber prekey
 -- (one of each), 2 one-time EC prekeys, 3 one-time Kyber prekeys (each handed out once).
 CREATE TABLE IF NOT EXISTS account_prekey (

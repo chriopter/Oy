@@ -188,9 +188,10 @@ impl Gone {
         Gone { url, zk, hub, me, first, old, line }
     }
 
-    /// The old device removed, another in its place (with its number): `me` learns of it by what that one says.
+    /// The old device removed, another in its place (with its number, as days later or from an older hub): `me` learns of it by what that one says.
     fn replaced(&mut self) -> Client {
         self.first.remove_device(self.old.device_number()).unwrap();
+        self.hub.numbers_rested();
         let mut new = second(Line::new(&self.url), &self.zk, "REPLACEDFRIEND", &mut self.first);
         assert_eq!(new.device_number(), self.old.device_number());
         say(&mut new, &self.me, "after");

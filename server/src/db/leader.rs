@@ -84,14 +84,22 @@ impl Store {
         )?);
         // Their envelopes are owed (`cleanup`): noted in this batch, so also if its outcome stays unknown.
         batch.push(super::cleanup::note("device", retiring, params![account_key, !add_devices, replace, now])?);
+        // Not by a trigger: a node of before finds no other number for a device in place of one of 16.
+        batch.push(statement(
+            &format!("INSERT OR REPLACE INTO account_slot_gone SELECT user_id,number,?4 {retiring}"),
+            params![account_key, !add_devices, replace, now],
+        )?);
         batch.push(statement(&format!("DELETE {retiring} RETURNING id"), params![account_key, !add_devices, replace])?);
+        // The lowest number that did not go within `SLOT_REST_MS`, else the one that rested longest; none past the limit.
         batch.push(statement(
             "INSERT INTO account_device(id,user_id,device_key,auth_key,push_platform,push_token,
             created_at,last_seen_at,app,registration_id,version,home_node,number)
             SELECT ?1,id,?3,?4,?5,?6,?7,?8,?9,?10,?11,?13,(
-                WITH RECURSIVE slots(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM slots WHERE n<?12)
-                SELECT min(n) FROM slots WHERE n NOT IN (SELECT number FROM account_device WHERE user_id=a.id)
-                AND n NOT IN (SELECT number FROM account_slot_gone WHERE user_id=a.id AND at>?14)
+                WITH RECURSIVE slots(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM slots WHERE n<127)
+                SELECT n FROM slots LEFT JOIN account_slot_gone g ON g.user_id=a.id AND g.number=n
+                WHERE n NOT IN (SELECT number FROM account_device WHERE user_id=a.id)
+                AND (SELECT count(*) FROM account_device WHERE user_id=a.id)<?12 AND coalesce(g.at,0)<=?14
+                ORDER BY CASE WHEN g.at>?15 THEN g.at ELSE 0 END,n LIMIT 1
             ) FROM account a WHERE account_key=?2 RETURNING user_id,number",
             params![
                 id,
@@ -107,7 +115,8 @@ impl Store {
                 device.version,
                 oyip::net::limits::MAX_DEVICES,
                 self.node_id(),
-                now.saturating_sub(super::SLOT_KEPT_MS)
+                now.saturating_sub(super::SLOT_KEPT_MS),
+                now.saturating_sub(super::SLOT_REST_MS)
             ],
         )?);
         if !device.push_token.is_empty() {
@@ -173,7 +182,7 @@ impl Store {
                 return Ok((Write::Refused(conflict), Vec::new()));
             }
         };
-        let Some(device_row) = result[7].rows.first() else {
+        let Some(device_row) = result[8].rows.first() else {
             return Ok((Write::Refused(Conflict::Full), Vec::new()));
         };
         // Their envelopes are the caller's to clear now (`Db::register`); noted for later either way.

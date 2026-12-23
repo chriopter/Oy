@@ -1140,6 +1140,11 @@ impl Hub {
         self.shifted_ms.store(ms, Ordering::Relaxed);
     }
 
+    /// For tests: every device number that went may be given again, as days later.
+    pub fn numbers_rested(&self) {
+        self.db.numbers_rested();
+    }
+
     /// The hub's clock as tests move it (`shift_clock`), ms.
     fn clock_ms(&self) -> u64 {
         now_ms().saturating_add_signed(self.shifted_ms.load(Ordering::Relaxed))

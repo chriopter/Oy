@@ -501,6 +501,128 @@ mod tests {
         one_vault_per_account(&mesh(dir.path()));
     }
 
+    /// A device's number is not given again for 25 h, whichever way it went, but before none is given at all.
+    fn a_number_rests_before_it_is_given_again(db: &Db) {
+        const MINUTE: u64 = 60_000;
+        let user = account(db, 1);
+        let register = |n: u8, replace: Option<u8>, now: u64| {
+            let device = NewDevice {
+                device_id: [n; 16],
+                device_key: [n; 32],
+                auth_key: [n; 32],
+                registration_id: 1,
+                push_platform: 0,
+                push_token: vec![],
+                app: None,
+                version: None,
+            };
+            let keys = api::Prekeys { signed: None, last_resort: None, one_time: vec![], kyber: vec![] };
+            let (id, key) = ([n; 16], [1; 32]);
+            let written = db.register("yo", b"name1", "name1", &id, &key, &device, &keys, 100, replace, now);
+            let written = run(db, written).unwrap();
+            fresh(db);
+            match written {
+                Write::Done((_, _, number)) => number,
+                Write::Refused(c) => panic!("{n}: {c:?}"),
+            }
+        };
+        assert_eq!(register(2, None, NOW), 2);
+        assert!(matches!(run(db, db.remove_own_device(&[1; 16], 2, None, NOW)), Ok(Write::Done(Some(true)))));
+        assert_eq!(register(3, None, NOW + 11 * MINUTE), 3, "2 was removed");
+        assert_eq!(register(4, Some(3), NOW + 12 * MINUTE), 4, "3 went for this one");
+        assert_eq!(register(5, None, NOW + 24 * 60 * MINUTE), 5);
+        assert_eq!(register(6, None, NOW + 25 * 60 * MINUTE + MINUTE), 2, "rested");
+        // More devices in a day than there are numbers: the one that rested longest.
+        let (mut held, mut now, mut given) = (5, NOW + 100 * 60 * MINUTE, Vec::new());
+        for n in 10..150 {
+            now += 7 * MINUTE;
+            held = register(n, Some(held), now);
+            given.push(held);
+        }
+        assert_eq!(given.iter().max(), Some(&127));
+        assert!(given.windows(100).all(|w| w[1..].iter().all(|n| *n != w[0])), "{given:?}");
+        assert_eq!(db.devices_of_user(&user).unwrap().len(), 4);
+        // And nothing of it is left once the account is gone.
+        let numbers =
+            || -> i64 { db.conn().query_row("SELECT count(*) FROM account_slot_gone", [], |r| r.get(0)).unwrap() };
+        assert!(numbers() > 100);
+        assert!(run(db, db.admin_delete_user(&user, now)).unwrap().is_some());
+        fresh(db);
+        assert_eq!(numbers(), 0);
+    }
+
+    /// A node of before (v0.8.0 to v0.9.1) beside this one registers in its own words: at 16 devices it replaces one,
+    /// and adds none, though a number up to 16 is free.
+    #[test]
+    fn a_node_of_before_replaces_at_the_limit_and_never_passes_it() {
+        use crate::murmur::statement;
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = mesh(dir.path());
+        db.add_devices = true;
+        let user = account(&db, 1);
+        let store = db.murm.as_ref().unwrap();
+        let before = |id: u8, replace: Option<u8>, now: u64| {
+            let retiring = "FROM account_device WHERE user_id=?1 AND number=?2";
+            let batch = vec![
+                statement(&format!("INSERT INTO account_device_gone SELECT id,?3 {retiring}"), params![user, replace, now])
+                    .unwrap(),
+                statement(&format!("DELETE {retiring}"), params![user, replace]).unwrap(),
+                statement(
+                    "INSERT INTO account_device(id,user_id,device_key,auth_key,push_platform,push_token,created_at,last_seen_at,registration_id,home_node,number)
+                     SELECT ?1,id,?1||?1,?1||?1,0,x'',?3,?3,1,'hub-0',(
+                        WITH RECURSIVE slots(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM slots WHERE n<16)
+                        SELECT min(n) FROM slots WHERE n NOT IN (SELECT number FROM account_device WHERE user_id=a.id)
+                        AND n NOT IN (SELECT number FROM account_slot_gone WHERE user_id=a.id AND at>?4)
+                     ) FROM account a WHERE id=?2 RETURNING number",
+                    params![[id; 16], user, now, now - 600_000],
+                )
+                .unwrap(),
+            ];
+            let written = store.wait(store.batch(batch)).map(|r| r[2].rows.len()).map_err(|e| e.to_string());
+            fresh(&db);
+            written
+        };
+        for id in 2..=16 {
+            assert_eq!(before(id, None, NOW), Ok(1), "{id}");
+        }
+        assert_eq!(before(40, Some(5), NOW + 1), Ok(1), "one in place of another");
+        // 1 is free for it and rests here: this node's own gets 17.
+        let gone = run(&db, db.remove_own_device(&[2; 16], 1, None, NOW));
+        assert!(matches!(gone, Ok(Write::Done(Some(true)))));
+        let device = NewDevice {
+            device_id: [50; 16],
+            device_key: [50; 32],
+            auth_key: [50; 32],
+            registration_id: 1,
+            push_platform: 0,
+            push_token: vec![],
+            app: None,
+            version: None,
+        };
+        let keys = api::Prekeys { signed: None, last_resort: None, one_time: vec![], kyber: vec![] };
+        let now = NOW + 3_600_000;
+        let ours = db.register("yo", b"name1", "name1", &[50; 16], &[1; 32], &device, &keys, 100, None, now);
+        assert!(matches!(run(&db, ours).unwrap(), Write::Done((_, _, 17))));
+        let refused = before(60, None, now + 1).unwrap_err();
+        assert!(refused.contains("account_device.number"), "as it knows the limit: {refused}");
+        assert_eq!(db.devices_of_user(&user).unwrap().len(), 16);
+    }
+
+    #[test]
+    fn a_number_rests_standalone() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.add_devices = true;
+        a_number_rests_before_it_is_given_again(&db);
+    }
+
+    #[test]
+    fn a_number_rests_through_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = mesh(dir.path());
+        db.add_devices = true;
+        a_number_rests_before_it_is_given_again(&db);
+    }
+
     /// An admit token is consumed with the device it lets in, in the registration's write: one refused for the
     /// device limit keeps it, the one naming the device to go takes it, and then it lets nobody in.
     fn an_admit_token_goes_with_its_device(db: &Db) {

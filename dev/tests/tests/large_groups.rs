@@ -21,6 +21,11 @@ type Client = oy_client::Client<Demo>;
 
 /// A hub serving `demo` with groups of `size`, on a free port of localhost, in a thread of its own.
 fn hub(size: usize) -> (String, Vec<u8>) {
+    let (url, zk, _) = hub_itself(size);
+    (url, zk)
+}
+
+fn hub_itself(size: usize) -> (String, Vec<u8>, Arc<Hub>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async move {
@@ -33,13 +38,13 @@ fn hub(size: usize) -> (String, Vec<u8>) {
             let config = Config { apps: vec![demo], ..Config::for_tests() };
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tx.send((format!("http://{}", listener.local_addr().unwrap()), zk)).unwrap();
+            tx.send((format!("http://{}", listener.local_addr().unwrap()), zk, hub.clone())).unwrap();
             hub.serve(listener, std::future::pending::<()>()).await
         })
     });
-    let (url, zk) = rx.recv().unwrap();
+    let (url, zk, hub) = rx.recv().unwrap();
     let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(&zk).expect("the app's zk params");
-    (url, zkgroup::serialize(&secret.get_public_params()))
+    (url, zkgroup::serialize(&secret.get_public_params()), hub)
 }
 
 struct Http(String, reqwest::blocking::Client);
@@ -812,7 +817,7 @@ fn a_new_siblings_yo_after_a_removed_ones_is_shown() {
 /// got anything from the new one, is not made in the one of before.
 #[test]
 fn a_new_device_with_a_removed_ones_number_opens_what_it_gets() {
-    let (url, zk) = hub(GROUP_SIZE);
+    let (url, zk, hub) = hub_itself(GROUP_SIZE);
     let friend = client(&url, &zk, "NUMBERFRIEND").user_id().to_owned();
     let mut first = client(&url, &zk, "NUMBER");
     // One that stays: with a copy for it the hub names the others.
@@ -834,6 +839,7 @@ fn a_new_device_with_a_removed_ones_number_opens_what_it_gets() {
             |e: &Event<Demo>| matches!(e, Event::Sent { content: Demo::Text(t), .. } if *t == format!("one {round}"));
         assert_eq!(got.iter().filter(|e| one(e)).count(), 1, "{round}: {got:?} {:?}", other.drop_reasons());
         first.remove_device(other.device_number()).unwrap();
+        hub.numbers_rested();
     }
 }
 
@@ -1061,7 +1067,7 @@ struct Parked {
 
 impl Parked {
     fn new(name: &str) -> Parked {
-        let (url, zk) = hub(GROUP_SIZE);
+        let (url, zk, hub) = hub_itself(GROUP_SIZE);
         let instead = Instead::default();
         let mut me = client_on(Arc::new(Answering(line(&url), instead.clone())), &zk, name);
         let theirs = format!("{name}FRIEND");
@@ -1075,6 +1081,7 @@ impl Parked {
         me.sync(0).unwrap();
         me.acknowledge_only(|_| true);
         friend.remove_device(gone.device_number()).unwrap();
+        hub.numbers_rested();
         let mut new = second(&url, &zk, &theirs, &mut friend);
         assert_eq!(new.device_number(), gone.device_number());
         answer(&instead, "/v1/lookup", 429, "device 60");

@@ -55,8 +55,8 @@ CREATE TABLE IF NOT EXISTS account_device_gone (
 ) WITHOUT ROWID;
 -- What a write owes the stray tables (db/cleanup.rs), written in the write's own batch: kind 'device' (its envelopes)
 -- or 'account' (its photos and reports), until a hub has cleared them.
--- A device number removed by its account (DELETE /v1/devices/{n}) and when: not given to a new device for a while,
--- so that the removal sent again after a "later" finds it gone instead of retiring the new device.
+-- A device number that went and when: not given to a new device for a while, so that
+-- the removal sent again after a "later" finds it gone instead of retiring the new device.
 CREATE TABLE IF NOT EXISTS account_slot_gone (
     user_id BLOB NOT NULL,
     number INTEGER NOT NULL,
@@ -455,6 +455,13 @@ BEGIN
     DELETE FROM account_device_removed
         WHERE at < (SELECT gone_at FROM account_device_gone WHERE id=OLD.id) - 2592000000;
 END;
+-- 16 devices an account (`MAX_DEVICES`), said as every version reads it: one of before only looks for a free number up to
+-- 16, and there may be one while a device has a number above.
+CREATE TRIGGER IF NOT EXISTS device_limit BEFORE INSERT ON account_device
+WHEN (SELECT count(*) FROM account_device WHERE user_id=NEW.user_id)>=16
+BEGIN SELECT RAISE(ABORT,'account_device.number'); END;
+CREATE TRIGGER IF NOT EXISTS account_numbers_gone AFTER DELETE ON account
+BEGIN DELETE FROM account_slot_gone WHERE user_id=OLD.id; END;
 
 -- Services on the mesh (spec 4.5). `service`: what runs (names and arguments, never a program); `service_instance`:
 -- each node's instance (its device, a link code it offers, when it was last seen running); `service_claim`: which

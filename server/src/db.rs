@@ -765,6 +765,8 @@ fn blob_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(BlobId, u64)> {
 /// How long a device number its account removed stays unused (`Db::remove_own_device`): far longer than an app
 /// takes to send a removal again.
 pub(crate) const SLOT_KEPT_MS: u64 = 10 * 60 * 1000;
+/// And how long any device's number rests, whichever way it went, while there are others.
+pub(crate) const SLOT_REST_MS: u64 = 25 * 3600 * 1000;
 
 /// The kind of a reserved name (names.rs): `exact` for every row from before, `contains`, `word` or `allow` for a
 /// rule. A column of its own, no schema step: added once by the first hub that knows it (through the leader on a
@@ -887,7 +889,8 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             startup_write(&mut db, |tx| tx.execute_batch(LOCAL)).map_err(std::io::Error::other)?;
             while !db
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM synchronized.sqlite_schema WHERE name='account_prekey')",
+                    "SELECT count(*)=5 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
+                     'account_device_removed','device_removed','account_numbers_gone','device_limit')",
                     [],
                     |r| r.get::<_, bool>(0),
                 )
@@ -1306,6 +1309,10 @@ impl Db {
         devices_of(&self.conn(), user)
     }
 
+    pub(crate) fn numbers_rested(&self) {
+        self.conn().execute("DELETE FROM account_slot_gone", []).unwrap();
+    }
+
     /// Removes another device of the signing device's account (`DELETE /v1/devices/{n}`): `None` none of that
     /// number, `Some(false)` the signing device itself. With
     /// `key` only the device that has that key: a number is given again to another.
@@ -1654,7 +1661,15 @@ impl Db {
                 .prepare_cached("SELECT number FROM account_device WHERE user_id = ?1")?
                 .query_map([&user], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
-            let number = (1..=127u8).find(|n| !taken.contains(n)).ok_or(rusqlite::Error::InvalidQuery)?;
+            // The lowest that did not go within `SLOT_REST_MS`, else the one that rested longest.
+            let resting = tx
+                .prepare_cached("SELECT number, at FROM account_slot_gone WHERE user_id = ?1 AND at > ?2")?
+                .query_map(params![user, now.saturating_sub(SLOT_REST_MS)], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<std::collections::HashMap<u8, i64>, _>>()?;
+            let number = (1..=127u8)
+                .filter(|n| !taken.contains(n))
+                .min_by_key(|n| (resting.get(n).copied().unwrap_or(0), *n))
+                .ok_or(rusqlite::Error::InvalidQuery)?;
             tx.execute(
                 "INSERT INTO account_device
                      (id, user_id, device_key, auth_key, push_platform, push_token, created_at, last_seen_at, app,
@@ -5233,7 +5248,7 @@ mod tests {
             .register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(17), &prekeys(0), 100, Some(5), 7_200_002)
             .wait()
             .unwrap();
-        assert!(matches!(replacing, Write::Done((_, _, 5))));
+        assert!(matches!(replacing, Write::Done((_, _, 17))), "5 rests");
         assert!(db.is_gone(&device(5).device_id).unwrap());
         assert!(db.fetch(&device(5).device_id, 10).wait().unwrap().is_empty());
         assert_eq!(db.devices_of_user(&[1; 16]).unwrap().len(), 16);
@@ -5243,7 +5258,7 @@ mod tests {
             .register("yo", b"test", "Test", &[1; 16], &[2; 32], &device(18), &prekeys(0), 100, None, 8_000_000)
             .wait()
             .unwrap();
-        assert!(matches!(replaced, Write::Done((_, _, 1))));
+        assert!(matches!(replaced, Write::Done((_, _, 18))));
         assert_eq!(db.lookup("yo", KIND_USER, &[1; 16], false, &[]).wait().unwrap().unwrap().devices.len(), 1);
     }
 
@@ -5900,6 +5915,7 @@ mod tests {
                     "account_key_by_user",
                     "account_mailbox_by_id",
                     "account_name_by_user",
+                    "account_numbers_gone",
                     "account_storage_page_by_change",
                     "attest_challenge_by_device",
                     "attest_challenge_by_expiry",
