@@ -1157,7 +1157,7 @@ async fn main() {
         tokio::spawn(async move {
             let Ok(mut hup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else { return };
             while hup.recv().await.is_some() {
-                match reloading.reload_apps() {
+                match reloading.reload_apps().await {
                     Ok(digest) => eprintln!("oy: apps reloaded ({digest})"),
                     Err(error) => eprintln!("oy: reload refused, the apps stay as they were: {error}"),
                 }

@@ -196,7 +196,8 @@ def test_update_dry_run_shows_the_steps_and_asks_no_node(tmp_path, capsys, monke
     assert cli.main(["--config", str(cfg), "update", "hub-1", "--dry-run", "--binary", "oy"]) == 0
     heads = [line for line in capsys.readouterr().out.splitlines() if line.startswith("# [")]
     names = [h.split("] ", 1)[1].split(" -- ")[0] for h in heads]
-    assert names.index(OUT) < names.index("restart") and names[-1] == BACK
+    assert names.index(OUT) < names.index("restart") < names.index(BACK)
+    assert names[names.index(BACK) + 1:] == ["the leader answers this node"] * 2
 
 
 class Runner:

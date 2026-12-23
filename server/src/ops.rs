@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -546,7 +547,7 @@ impl Admin {
     }
 
     /// Answers operator commands; returns once a `leave` is done (the node handed over and stopped).
-    pub async fn serve(&self, hub: &Hub) -> io::Result<()> {
+    pub async fn serve(&self, hub: &Arc<Hub>) -> io::Result<()> {
         let store = hub.db.murm.as_ref().ok_or_else(|| io::Error::other("missing Murmur node"))?;
         let uid = fs::metadata(&self.path)?.uid();
         loop {
@@ -602,7 +603,7 @@ impl Admin {
                 // Before a planned stop (`oy leader-handoff`; also on SIGTERM): leadership to another voter.
                 ["leader-handoff"] => hand_off_leadership(store).await,
                 // The apps of the configuration file again (`oy reload`): the digest of what it serves now.
-                ["reload"] => hub.reload_apps().map_err(io::Error::other),
+                ["reload"] => hub.reload_apps().await.map_err(io::Error::other),
                 // A rules file into an app's name rules (`oy names import FILE`), read by the hub: the same user.
                 ["names-import", path, app] => import_name_rules(hub, path, app).await,
                 // A check's result for the admin page's Problems (`oy report`): this node's, or `node`'s.
@@ -632,7 +633,7 @@ impl Admin {
         }
     }
 
-    async fn status(&self, hub: &Hub, store: &crate::murmur::Store) -> io::Result<Value> {
+    async fn status(&self, hub: &Arc<Hub>, store: &crate::murmur::Store) -> io::Result<Value> {
         let node = &store.handle;
         let members = node.members();
         // A node removed from the mesh is in no member list of its own any more: its own name, while it hands over.
@@ -642,58 +643,32 @@ impl Admin {
         };
         // Rows a removed or leaving node still has to hand over (none: no handover under way).
         let handover_pending = node.handover_pending().await;
-        let dir = self.dir();
-        let read_db = |name| {
-            let db = Connection::open_with_flags(dir.join(name), OpenFlags::SQLITE_OPEN_READ_ONLY)
-                .map_err(io::Error::other)?;
-            // Murmur writes these meanwhile: wait for it a little instead of failing with "database is locked".
-            db.busy_timeout(std::time::Duration::from_secs(2)).map_err(io::Error::other)?;
-            Ok::<_, io::Error>(db)
-        };
-        // Raft IDs are unsigned 64-bit values. Decode the persisted voter sets without SQLite's numeric coercion.
-        let role = if node.leader() == Some(node.id()) {
-            "leader"
-        } else {
-            let membership: Option<Vec<u8>> = read_db("synchronized.db")?
-                .query_row("SELECT value FROM raft_meta WHERE key='members'", [], |r| r.get(0))
-                .optional()
-                .map_err(io::Error::other)?;
-            let voter = match membership {
-                Some(bytes) => {
-                    let value: Value = serde_json::from_slice(&bytes)?;
-                    let configs: Vec<Vec<u64>> = serde_json::from_value(value["membership"]["configs"].clone())?;
-                    configs.iter().any(|ids| ids.contains(&node.id()))
-                }
-                None => false,
-            };
-            if voter {
-                "follower"
-            } else {
-                "learner"
-            }
-        };
         let sync = store.sync_progress();
         let (done, committed) = (sync.applied, sync.leader_committed);
         let barrier =
             store.last_barrier_failure().map(|(why, ago)| json!({"reason": why, "ago_ms": ago.as_millis() as u64}));
         // Safe to stop every node and update (Murmur's `upgrade_blockers`: no retired member, no recent removal or
         // join, ...). It asks the leader first (a read barrier), so it can say "not safe" because nobody answers.
-        let upgrade = match tokio::time::timeout(std::time::Duration::from_secs(8), node.upgrade_blockers()).await {
+        // Beside it how long the leader takes to answer this node now, on the connection its writes go by: `lag` and
+        // `serving` go by what the leader sends here, and stay good when nothing gets through to it. None: no answer.
+        let limit = std::time::Duration::from_secs(8);
+        let asked = std::time::Instant::now();
+        let leader =
+            async { tokio::time::timeout(limit, node.read_barrier()).await.ok()?.ok().map(|_| asked.elapsed()) };
+        let (leader_answers, blockers) = tokio::join!(leader, tokio::time::timeout(limit, node.upgrade_blockers()));
+        // After the leader's answer: what is read here is no older than it.
+        let (dir, me) = (self.dir().to_owned(), node.id());
+        let here = Here::of(hub, dir, me).await?;
+        let role = match node.leader() == Some(me) {
+            true => "leader",
+            false if here.voter => "follower",
+            false => "learner",
+        };
+        let upgrade = match blockers {
             Ok(Ok(blockers)) => json!({"safe": blockers.is_empty(), "blockers": blockers}),
             Ok(Err(e)) => json!({"safe": false, "blockers": [format!("cannot tell: {e}")]}),
             Err(_) => json!({"safe": false, "blockers": ["cannot tell: no answer within 8 s"]}),
         };
-        // spread has one queued parity job per record. Include outstanding media tombstones in both counts.
-        let (pending, media, distributing): (u64, u64, u64) = read_db("stray.db")?
-            .query_row(
-                "SELECT (SELECT count(*) FROM spread), count(*), count(spread.slot)
-             FROM records LEFT JOIN spread USING(slot)
-             WHERE records.id >= 'message_blob' || char(0) AND records.id < 'message_blob' || char(1)
-               AND (records.deleted IS NULL OR spread.slot IS NOT NULL)",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .map_err(io::Error::other)?;
         let members: Vec<_> = members
             .iter()
             .map(|m| {
@@ -725,21 +700,79 @@ impl Admin {
             "leaving": node.leaving(), "handover_pending": handover_pending,
             "lag": sync.behind, "sync": {"done": done, "total": committed.max(done)},
             "leader_heard_ms": sync.leader_heard.map(|d| d.as_millis() as u64),
+            "leader_answers_ms": leader_answers.map(|d| d.as_millis() as u64),
             "serving": serving.serving, "stale_reason": serving.stale_reason, "seats": seats, "tables": tables,
             "read_barrier_failed": barrier, "upgrade": upgrade,
             // Members' words that did not check (Murmur's `[cluster] verify`): taken with "warn", refused with "enforce".
             "verify_warnings": node.verify_warnings(),
             "verify": if node.verify_enforced() { "enforce" } else { "warn" },
-            "pending_parity_copies": pending,
-            "media": {"starts_in": 0, "done": media - distributing, "total": media},
-            "apps": apps_status(hub),
+            "pending_parity_copies": here.pending,
+            "media": {"starts_in": 0, "done": here.media - here.distributing, "total": here.media},
+            "apps": here.apps,
             // This node's number (the lowest ten bits of its inbox ids) and every number the mesh gave out, for good.
             "number": store.node_tag,
             // None when it cannot be read: `oy-deploy add` then refuses a node of a free name.
-            "numbers": hub.db.node_numbers().ok().map(|rows| rows.into_iter()
-                .map(|(number, node, member)| json!({"number": number, "node": node, "member": member}))
-                .collect::<Vec<_>>())
+            "numbers": here.numbers
         }))
+    }
+}
+
+/// What `oy status` reads from this node's databases.
+struct Here {
+    voter: bool,
+    pending: u64,
+    media: u64,
+    distributing: u64,
+    apps: Value,
+    numbers: Option<Vec<Value>>,
+}
+
+impl Here {
+    /// Read on a blocking thread: it counts every photo's row and waits for a lock Murmur holds, and the hub's runtime,
+    /// one thread on a server with one CPU, serves meanwhile.
+    async fn of(hub: &Arc<Hub>, dir: PathBuf, me: u64) -> io::Result<Self> {
+        let read = hub.blocking(move |hub| Self::read(hub, &dir, me)).await;
+        read.unwrap_or_else(|_| Err(io::Error::other("this node's databases could not be read")))
+    }
+
+    fn read(hub: &Hub, dir: &Path, me: u64) -> io::Result<Self> {
+        let read_db = |name| {
+            let db = Connection::open_with_flags(dir.join(name), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(io::Error::other)?;
+            // Murmur writes these meanwhile: wait for it a little instead of failing with "database is locked".
+            db.busy_timeout(std::time::Duration::from_secs(2)).map_err(io::Error::other)?;
+            Ok::<_, io::Error>(db)
+        };
+        // Raft IDs are unsigned 64-bit values. Decode the persisted voter sets without SQLite's numeric coercion.
+        let membership: Option<Vec<u8>> = read_db("synchronized.db")?
+            .query_row("SELECT value FROM raft_meta WHERE key='members'", [], |r| r.get(0))
+            .optional()
+            .map_err(io::Error::other)?;
+        let voter = match membership {
+            Some(bytes) => {
+                let value: Value = serde_json::from_slice(&bytes)?;
+                let configs: Vec<Vec<u64>> = serde_json::from_value(value["membership"]["configs"].clone())?;
+                configs.iter().any(|ids| ids.contains(&me))
+            }
+            None => false,
+        };
+        // spread has one queued parity job per record. Include outstanding media tombstones in both counts.
+        let (pending, media, distributing) = read_db("stray.db")?
+            .query_row(
+                "SELECT (SELECT count(*) FROM spread), count(*), count(spread.slot)
+             FROM records LEFT JOIN spread USING(slot)
+             WHERE records.id >= 'message_blob' || char(0) AND records.id < 'message_blob' || char(1)
+               AND (records.deleted IS NULL OR spread.slot IS NOT NULL)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(io::Error::other)?;
+        let numbers = hub.db.node_numbers().ok().map(|rows| {
+            rows.into_iter()
+                .map(|(number, node, member)| json!({"number": number, "node": node, "member": member}))
+                .collect()
+        });
+        Ok(Here { voter, pending, media, distributing, apps: apps_status(hub), numbers })
     }
 }
 
@@ -848,6 +881,29 @@ mod tests {
             markers: Vec::new(),
             voter,
         }
+    }
+
+    /// `oy status` waits for a lock on a node's database without holding the hub, one thread on a server with one CPU.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_status_does_not_hold_the_hub_while_it_waits() {
+        let hub = Hub::new(crate::config::Config::for_tests(), Arc::new(crate::push::Recorder::default())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let raft = Connection::open(dir.path().join("synchronized.db")).unwrap();
+        raft.execute_batch("CREATE TABLE raft_meta(key, value)").unwrap();
+        let members = json!({"membership": {"configs": [[7, u64::MAX]]}}).to_string().into_bytes();
+        raft.execute("INSERT INTO raft_meta VALUES ('members', ?1)", [members]).unwrap();
+        let stray = Connection::open(dir.path().join("stray.db")).unwrap();
+        stray
+            .execute_batch(
+                "CREATE TABLE records(slot, id, deleted); CREATE TABLE spread(slot);
+                 INSERT INTO records VALUES (1, 'message_blob' || char(0) || 'a', NULL); INSERT INTO spread VALUES (1);
+                 BEGIN EXCLUSIVE",
+            )
+            .unwrap();
+        // Given back by the hub's own thread: held by the status, it never is.
+        tokio::spawn(async move { stray.execute_batch("COMMIT").unwrap() });
+        let here = Here::of(&hub, dir.path().to_owned(), u64::MAX).await.expect("the lock was given back meanwhile");
+        assert_eq!((here.voter, here.pending, here.media, here.distributing), (true, 1, 1, 1));
     }
 
     /// Three voters in three zones and a learner in a fourth.

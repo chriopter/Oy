@@ -261,6 +261,23 @@ mod tests {
         serde_json::json!(names)
     }
 
+    /// A reload waits for the leader of the mesh, up to ten seconds, and the connection the answer comes on may be driven
+    /// by the hub's own runtime, which has one thread on a server with one CPU: the wait must not hold that thread.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reload_does_not_hold_the_hub_while_it_waits() {
+        let hub =
+            crate::Hub::new(crate::config::Config::for_tests(), Arc::new(crate::push::Recorder::default())).unwrap();
+        let (answer, answered) = std::sync::mpsc::channel();
+        let answered = std::sync::Mutex::new(answered);
+        hub.set_reloader(move || {
+            let wait = std::time::Duration::from_secs(5);
+            answered.lock().unwrap().recv_timeout(wait).map_err(|_| "the hub stood still".to_owned())?;
+            Err("read".into())
+        });
+        tokio::spawn(async move { answer.send(()) });
+        assert_eq!(hub.reload_apps().await, Err("read".into()));
+    }
+
     /// Every node notes its apps and their digest in the mesh; a row of a node no longer a member answers nothing;
     /// a reload whose write to the mesh fails is refused and leaves the apps served before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

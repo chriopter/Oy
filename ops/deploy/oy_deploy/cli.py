@@ -223,7 +223,7 @@ def cmd_update(s: config.Settings, a) -> int:
                          "(update binary_sha256 for a new release)")
     around = steps.around_restart(s, n, run.connector_stays(s, n, a.force, a.dry_run))
     plan = steps.update_plan(n, path, digest, alone=len(s.nodes) == 1, removed_stopped=a.removed_stopped, around=around,
-                             services=bool(s.services))
+                             services=bool(s.services), mesh=[m for m in s.nodes if not m.planned])
     if use_tui(a):
         from .tui import RunApp
         return RunApp(s, plan, f"update {n.id}").run() or 0

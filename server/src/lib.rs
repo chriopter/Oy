@@ -970,16 +970,31 @@ impl Hub {
     }
 
     /// Reads the apps' configuration again and serves it from the next request on (`oy reload`). Refused, the old one
-    /// stays: a configuration that does not check, or one without an app that has accounts.
-    pub fn reload_apps(&self) -> Result<String, String> {
-        let reload = self.reloader.get().ok_or("this hub was not started from a configuration file")?;
-        let configs = reload()?;
-        self.set_apps(configs)
+    /// stays: a configuration that does not check, or one without an app that has accounts. On a blocking thread: it
+    /// waits for the leader of the mesh, and the hub's runtime, one thread on a server with one CPU, serves meanwhile
+    /// and may be what reads the leader's answer.
+    pub async fn reload_apps(self: &Arc<Self>) -> Result<String, String> {
+        let reloaded = self.blocking(|hub| {
+            let reload = hub.reloader.get().ok_or("this hub was not started from a configuration file")?;
+            // Read in turn too: of two reloads at once none puts back what it read before the other.
+            let one = hub.reloading.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.serve_apps(reload()?, &one)
+        });
+        reloaded.await.unwrap_or_else(|_| Err("the reload broke off: run `oy reload` again".into()))
     }
 
     /// Serves `configs` from the next request on (`reload_apps`, tests).
     pub fn set_apps(&self, configs: Vec<config::AppConfig>) -> Result<String, String> {
-        let _one = self.reloading.lock().unwrap_or_else(PoisonError::into_inner);
+        let one = self.reloading.lock().unwrap_or_else(PoisonError::into_inner);
+        self.serve_apps(configs, &one)
+    }
+
+    /// `set_apps`, one at a time: `_one` is `reloading` held.
+    fn serve_apps(
+        &self,
+        configs: Vec<config::AppConfig>,
+        _one: &std::sync::MutexGuard<'_, ()>,
+    ) -> Result<String, String> {
         let before = self.apps();
         let apps = apps::Apps::build(
             &configs,

@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import os
 import subprocess
@@ -90,8 +91,10 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
                       steps.SAME_WIRE, steps.CONFIG_CHECK, steps.NO_SERVICES_CHECK, steps.UNIT_SETTINGS,
                       "hand leadership over (if it leads)",
-                      "swap binary (the one before kept as .prev)", "restart", "wait healthy", "catch up"]
-    assert "-- hub-1" not in out, "only the node named"
+                      "swap binary (the one before kept as .prev)", "restart", "wait healthy", "catch up",
+                      "the leader answers this node", "the leader answers this node"]
+    others = [line for line in out.splitlines() if line.startswith("# [") and "-- hub-1" in line]
+    assert len(others) == 1 and "the leader answers this node" in others[0], "the others are only asked"
     assert " leave" not in out, "never oy leave: it is final"
     assert "sha256sum -c" in out and ".prev" in out
 
@@ -492,3 +495,22 @@ def test_grant_apply_applies_a_node_s_own_authorization_there_and_restarts_it(tm
                       "hand leadership over (if it leads)", "restart", "wait healthy", "catch up"]
     assert "grant --apply -" in out and "#   AUTHORIZATION-TEXT" in out
     assert "-- hub-1" not in out, "only the node named"
+
+
+def test_an_update_ends_with_every_node_asking_the_leader(tmp_path):
+    n = config.Node("fra", "eu", "root@192.0.2.10")
+    far = config.Node("nrt", "as", "root@192.0.2.11")
+    plan = steps.update_plan(n, "oy", "0" * 64, alone=False, mesh=[n, far])
+    assert [(st.title, st.node.id) for st in plan[-2:]] == [("the leader answers this node", i) for i in ("fra", "nrt")]
+    for status, code, said in (('{"leader_answers_ms": 141}', 0, "141 ms"), ('{"lag": 0}', 0, "an oy of before"),
+                               ('{"lag": 0, "serving": true, "leader_answers_ms": null}', 1, "nrt: no answer"),
+                               ('{"upgrade": {"safe": false, "blockers": ["a recent join"]}}', 0, "an oy of before"),
+                               ('{"upgrade": {"safe": false, "blockers": ["cannot tell: no answer within 8 s"]}}', 1,
+                                "nrt: no answer")):
+        oy = tmp_path / "oy"
+        oy.write_text(f"#!/bin/sh\necho '{status}'\n")
+        oy.chmod(0o755)
+        here = dataclasses.replace(far, bin=str(oy), run_as="")
+        script = steps.leader_way(here).script.replace("sleep 3", "sleep 0")
+        done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        assert (done.returncode, said in done.stdout + done.stderr) == (code, True), (status, done)

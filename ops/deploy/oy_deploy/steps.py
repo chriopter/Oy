@@ -1589,8 +1589,26 @@ def config_check(n: Node, new: str) -> str:
     return f"if ! {run}then\n  rm -f {new}\n  exit 1\nfi\n"
 
 
+def leader_way(n: Node) -> Step:
+    """Whether the leader answers this node on the connection its writes go by. `serving` and `lag` do not tell: they go
+    by what the leader sends here (23 Dec: nrt was healthy by both, while its `oy reload` got no answer). Asked three
+    times: an election may be under way. An oy of before
+    says it only by its upgrade check, which asks the leader too ("cannot tell")."""
+    unsaid = 'any(b.startswith("cannot tell") for b in s.get("upgrade", {}).get("blockers") or [])'
+    word = json_field(f'("no answer" if {unsaid} else "an oy of before does not say") if "leader_answers_ms" not in s '
+                      'else "no answer" if s["leader_answers_ms"] is None else "%s ms" % s["leader_answers_ms"]')
+    return Step("check", "the leader answers this node", n, f"""for i in 1 2 3; do
+  r=$({mesh_cmd(n, "status", "--json")} | {word}) || r="no status"
+  case "$r" in "no answer"|"no status"|"") sleep 3 ;; *) echo "$r"; exit 0 ;; esac
+done
+echo "{n.id}: ${{r:-no status}}: nothing it writes reaches the leader; restart its hub before the next node" >&2
+exit 1
+""")
+
+
 def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped: bool = False,
-                around: tuple[list[Step], list[Step]] = ([], []), services: bool = False) -> list[Step]:
+                around: tuple[list[Step], list[Step]] = ([], []), services: bool = False,
+                mesh: list[Node] = []) -> list[Step]:
     """One node's update in place: no `oy leave` (final in Murmur 0.2: a node that left never comes back), only a
     restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
@@ -1599,7 +1617,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     stays beside it (`.prev`) for a rollback by hand. Before the swap the new binary reads the node's configuration
     (`config_check`): one it would not start with refuses the update. With `services` ([services] in the config) the
     runner's unit is written anew by the new binary right before the restart: the hub starts no service beside a unit
-    it would not write itself (10 Dec: 0.7.0's differed, every service of an updated node stayed down)."""
+    it would not write itself (10 Dec: 0.7.0's differed, every service of an updated node stayed down). At the end every
+    node of `mesh` is asked whether the leader, another one after this restart perhaps, answers it (`leader_way`)."""
     new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
     steps = [upgrade_check(n, removed_stopped)]
     steps.append(Step("update", "upload binary (checksum checked on the node)", n,
@@ -1625,6 +1644,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
         Step("online", "wait healthy", n, wait="online"),
         Step("sync", "catch up", n, wait="sync"),
         *around[1],
+        *(leader_way(m) for m in mesh),
     ]
     return steps
 
