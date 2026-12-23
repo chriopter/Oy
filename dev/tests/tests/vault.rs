@@ -1331,6 +1331,60 @@ fn the_dry_run_keeps_the_old_path() {
     assert!(d.vault_enforced());
 }
 
+/// The vault offered only (the dry run): a device linked just now, which no vault write has listed yet, is taken out at
+/// the first try, one of an app of before (no vault for it) and one of this app, by number and by key; and by a device
+/// whose vault is behind. The account's others stay, and nothing else about the vault needs a look first either.
+#[test]
+fn a_device_no_vault_write_listed_yet_is_taken_out_in_the_dry_run() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let (app, before) = (ohttp_as(&url, "dry", "ios/100"), ohttp_as(&url, "dry", "ios/99"));
+    let mut a = register(app.clone(), "OUTATONCE", None, &zk);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let secret = a.account_secret();
+    let mut b = register(app.clone(), "OUTATONCE", Some(secret), &zk);
+    b.migrate_to_vault(None).unwrap();
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    assert!(b.has_vault());
+    let mut old = register(before.clone(), "OUTATONCE", Some(secret), &zk);
+    let numbers = |c: &mut Client| c.own_devices().unwrap().into_iter().map(|d| d.number).collect::<Vec<_>>();
+    for (transport, by_key) in [(&before, false), (&app, false), (&before, true), (&app, true)] {
+        let mut gone = register(transport.clone(), "OUTATONCE", Some(secret), &zk);
+        let (number, key, held) = (gone.device_number(), gone.device_key(), a.vault_key_for_tests());
+        match by_key {
+            false => a.remove_device(number).unwrap(),
+            true => assert!(a.remove_device_by_key(&key).unwrap()),
+        }
+        assert!(!numbers(&mut a).contains(&number), "gone at the hub, by key {by_key}");
+        assert!(matches!(gone.sync(0), Err(Error::Replaced)), "and it hears so");
+        assert_ne!(a.vault_key_for_tests(), held, "a new vault key");
+        let roster: seal::Roster = oyip::decode(vault_at_hub(&mut a).roster.roster.as_slice()).unwrap();
+        let mut listed: Vec<u8> = roster.devices.iter().map(|d| d.slot).collect();
+        listed.sort();
+        assert_eq!(listed, [a.device_number(), b.device_number(), old.device_number()], "the others stay");
+    }
+    // By one whose vault is behind: b missed all of it.
+    let gone = register(app.clone(), "OUTATONCE", Some(secret), &zk);
+    b.remove_device(gone.device_number()).unwrap();
+    assert!(!numbers(&mut b).contains(&gone.device_number()));
+    // Beside one not listed yet: a name, a door, its confirmation, a new key.
+    let late = register(before.clone(), "OUTATONCE", Some(secret), &zk);
+    a.set_device_name("phone a").unwrap();
+    let recovery = a.new_recovery_key().unwrap();
+    a.confirm_door(wire::DOOR_RECOVERY_KEY).unwrap();
+    a.rekey_vault().unwrap();
+    // The app of before takes one out itself, by the old path; the vault follows, and so does the next removal.
+    let plain = old.signed_for_tests("DELETE", &oyip::net::api::device_path(late.device_number()), &[]).unwrap();
+    assert_eq!(plain.status, 204);
+    a.remove_device(old.device_number()).unwrap();
+    assert_eq!(numbers(&mut a), [a.device_number(), b.device_number()]);
+    b.vault_sync().unwrap();
+    assert_eq!(b.vault_key_for_tests(), a.vault_key_for_tests());
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&recovery).unwrap());
+    assert!(Client::open_door(app.as_ref(), &scope(&zk), &door).is_ok(), "the door still opens");
+}
+
 /// A transport whose first storage read is lost.
 struct NoStorageOnce {
     inner: Arc<dyn Transport>,
