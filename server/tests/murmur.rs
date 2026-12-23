@@ -3965,6 +3965,13 @@ async fn homes(cluster: &MurmCluster, device: [u8; 16]) -> (String, Option<Strin
     seen
 }
 
+/// Waits until every hub has the device's push token.
+async fn push_known(cluster: &MurmCluster, device: [u8; 16]) {
+    const TOKEN: &str = "SELECT length(push_token) > 0 FROM account_device WHERE id=?1";
+    let known = |i: usize| cluster.db(i, "app").query_row(TOKEN, [&device[..]], |r| r.get(0)).unwrap_or(false);
+    wait_for("the push token on every hub", Duration::from_secs(10), || (0..3).all(known)).await;
+}
+
 /// Fetches at `url`, acknowledging each answer at once, until every marker of `want` came (and a few fetches more find
 /// nothing): each marker it got, in order. A marker twice, or one not sent, fails.
 async fn drain(phone: &Phone, url: &str, want: &[u8], got: &mut Vec<u8>) {
@@ -4002,6 +4009,7 @@ async fn a_readers_home_and_fetch_node_with_the_relay_every_yo_once_one_push_eac
     let reader = Phone::register_with_prekeys(&via[2], "relayreader", [81; 16], 1).await;
     let push = oyip::encode(&unifiedpush("relayreader"));
     assert_eq!(reader.signed(&via[2], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    push_known(&cluster, reader.device).await;
     assert_eq!(homes(&cluster, reader.device).await, ("hub-2".to_owned(), None));
     let hex = hex(&reader.device);
     let mut got = Vec::new();
@@ -4051,6 +4059,7 @@ async fn a_mesh_with_one_node_without_the_relay_loses_and_doubles_nothing() {
     let reader = Phone::register_with_prekeys(&kix, "mixedreader", [82; 16], 1).await;
     let push = oyip::encode(&unifiedpush("mixedreader"));
     assert_eq!(reader.signed(&kix, reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    push_known(&cluster, reader.device).await;
     assert_eq!(homes(&cluster, reader.device).await.0, "hub-0");
     let hex = hex(&reader.device);
     let mut got = Vec::new();
