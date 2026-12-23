@@ -4378,7 +4378,7 @@ if (document.body.classList.contains("login")) {
     Media: "Share of Yos with a photo or video.",
     Bots: "Share of the Yos sent by the operator's bots; not in Sent, Media or Accounts.",
   };
-  // A card's small heading over its rows (the three cards by topic).
+  // A card's small heading over its rows (the cards by topic).
   const cardCap = (text) => el("h2", "card-cap", text);
   const sparkRows = (rows, heading = false) => {
     const box = el("div", "srows");
@@ -4791,9 +4791,11 @@ if (document.body.classList.contains("login")) {
       const groups = row("user", "Groups", "group-create", h.groups ?? 0, false);
       const [active, secured, attested, yos, daily] = statsRows(h);
       const vault = vaultRow(h), sources = sourceRow(h);
-      // By topic: Performance (ping, delivery, the queues, push), Users (activity, the accounts' devices and shares).
+      // By topic: Performance (ping, delivery, the queues, push), Users (activity), Accounts & security (the accounts'
+      // devices and shares).
       $("delivery-rows").replaceChildren(cardCap("Performance"), sparkRows([...perfRows(h), ...(pushData ? [pushRow(h)] : [])]));
-      $("uc-rows").replaceChildren(cardCap("Users"), sparkRows([daily, active, yos, deviceRow(), groups, ...(sources ? [sources] : []), secured, ...(vault ? [vault] : []), attested, media, ...botCards(h)]));
+      $("uc-rows").replaceChildren(cardCap("Users"), sparkRows([daily, active, yos, groups, media, ...botCards(h)]));
+      $("acc-rows").replaceChildren(cardCap("Accounts & security"), sparkRows([deviceRow(), ...(sources ? [sources] : []), secured, ...(vault ? [vault] : []), attested]));
     };
     // Vault (spec 2.6), under Secured: the share of accounts with a vault; the hover splits all accounts into vault,
     // old backup only and neither, and counts the vaults with one way back (or none). None where the hub has no vault
@@ -4944,7 +4946,7 @@ if (document.body.classList.contains("login")) {
   const TITLE = { yc: "Yos", uc: "Accounts", md: "Media", gr: "Groups", sc: "Secured", pl: "Platforms", vr: "App", pr: "Problems", dl: "Speed", ps: "Push", server: "Server", upd: "Updates", svc: "Services" };
   const SLUG = { yc: "yos", uc: "accounts", md: "media", gr: "groups", sc: "secured", pl: "platforms", vr: "app", pr: "problems", dl: "speed", ps: "push",
     cpu: "cpu", mem: "memory", disk: "disk", net: "lan", upd: "updates", "svc:hub": "hub", "svc:tunnel": "tunnel", "svc:bots": "bots" };
-  const detailHosts = [$("grp-vr"), $("delivery-rows"), $("grp-pr"), $("uc-rows")];
+  const detailHosts = [$("grp-vr"), $("delivery-rows"), $("grp-pr"), $("uc-rows"), $("acc-rows")];
   let detailPending = false;
   const drawDetail = () => {
     if (!hubNow) return;
@@ -4973,7 +4975,7 @@ if (document.body.classList.contains("login")) {
       if (location.pathname.startsWith("/detail/")) history.replaceState(history.state, "", path);
       else navigate(path, { from: location.pathname + location.search });
     }
-    const target = { yc: "t-yc", uc: "t-yc", md: "t-yc", gr: "uc-rows", sc: "uc-rows", pl: "uc-rows", vr: "grp-vr",
+    const target = { yc: "t-yc", uc: "t-yc", md: "t-yc", gr: "uc-rows", sc: "acc-rows", pl: "acc-rows", vr: "grp-vr",
       pr: "grp-pr", ps: "uc-rows", dl: "delivery-rows", server: "detail", svc: "detail", upd: "detail" }[TOPIC(key)];
     if (target) $(target).scrollIntoView({ behavior: "smooth", block: "start" });
   };

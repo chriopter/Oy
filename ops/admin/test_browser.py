@@ -74,7 +74,7 @@ class BrowserTests(unittest.TestCase):
             if REQUIRED:
                 self.fail(f"{engine} did not start: {out['launch']}")
             self.skipTest(f"{engine} cannot start here: {out['launch'][:200]}")
-        self.assertEqual(len(out["runs"]), 13, "10 on a phone, 3 at 1,280 px")
+        self.assertEqual(len(out["runs"]), 14, "10 on a phone, 3 at 1,280 px, 1 at 1,000 px")
         for key, r in out["runs"].items():
             with self.subTest(engine=engine, run=key):
                 self.assertEqual(r["errors"], [])
@@ -100,20 +100,36 @@ class BrowserTests(unittest.TestCase):
                     self.assertIn("Ping p90", mh["text"])
                     self.assertTrue(s["nodeLine"].startswith("p90 "), s["nodeLine"])
                 caps = {c["id"]: c for c in s["cards"]}
-                self.assertEqual([caps[i]["cap"] for i in ("grp-pr", "delivery-rows", "uc-rows")], ["Problems & operations", "Performance", "Users"])
+                self.assertEqual([caps[i]["cap"] for i in ("delivery-rows", "uc-rows", "acc-rows", "grp-pr")],
+                                 ["Performance", "Users", "Accounts & security", "Problems & operations"])
                 self.assertEqual(caps["grp-pr"]["rows"][:3], ["Problems", "Support", "Reports"])
                 self.assertIn("Incidents", caps["grp-pr"]["rows"])
                 self.assertEqual(caps["delivery-rows"]["rows"][:4], ["Ping p90", "Delivered < 1 s", "Queue", "Media queue"])
-                self.assertEqual(caps["uc-rows"]["rows"][:3], ["Daily active", "Active", "Yos / user"])
+                self.assertEqual(caps["uc-rows"]["rows"], ["Daily active", "Active", "Yos / user", "Groups", "Media", "Bots"])
+                # Sources and the vault only where the hub has them.
+                self.assertEqual([r for r in caps["acc-rows"]["rows"] if r != "Sources" and not r.startswith("Vault")], ["Devices", "Secured", "Attested"])
                 self.assertNotIn("Speed", sum((c["rows"] for c in s["cards"]), []))
                 for label in sum((c["rows"] for c in s["cards"]), []):
                     self.assertIn(label, ROW_DEFS, f"a one-line definition for the row {label!r} (app.js ROW_DEFS)")
                 self.assertGreater(s["pingBars"], 0, "the Ping p90 bars, by their thresholds")
+                # Each card's [left, top, right, bottom]: Performance under App, Accounts & security under Users, a gap apart.
+                pl = s["place"]
+                for above, below in (("grp-vr", "delivery-rows"), ("uc-rows", "acc-rows")):
+                    self.assertEqual((pl[above][0], pl[above][2]), (pl[below][0], pl[below][2]), f"{below} as wide as {above}")
+                    self.assertTrue(8 <= pl[below][1] - pl[above][3] <= 20, f"{below} right under {above}: {pl}")
                 if key.endswith("1280"):
-                    pl = s["place"]
-                    self.assertEqual(pl["grp-pr"][1], pl["uc-rows"][1], "Problems and Users side by side at the top")
-                    self.assertEqual(pl["grp-pr"][0], pl["delivery-rows"][0], "Performance under Problems")
-                    self.assertLess(pl["delivery-rows"][1] - pl["grp-pr"][2], 40, "no empty space between them")
+                    self.assertEqual(pl["grp-vr"][1], pl["uc-rows"][1], "App, Users and Problems side by side at the top")
+                    self.assertEqual(pl["uc-rows"][1], pl["grp-pr"][1])
+                    self.assertTrue(pl["grp-vr"][0] < pl["uc-rows"][0] < pl["grp-pr"][0], "App left, Users in the middle, Problems right")
+                    bottoms = [pl[i][3] for i in ("delivery-rows", "acc-rows", "grp-pr")]
+                    self.assertLessEqual(max(bottoms) - min(bottoms), 1, "the three columns equally high")
+                elif key.endswith("1000"):
+                    self.assertEqual(pl["t-mesh"][1], pl["grp-pr"][1], "Problems beside the Mesh")
+                    self.assertEqual(pl["grp-vr"][1], pl["uc-rows"][1], "below them App and Users side by side")
+                    self.assertLessEqual(abs(pl["delivery-rows"][3] - pl["acc-rows"][3]), 1, "the two columns equally high")
+                else:
+                    tops = [pl[i][1] for i in ("grp-vr", "delivery-rows", "uc-rows", "acc-rows", "grp-pr")]
+                    self.assertEqual(tops, sorted(tops), "on a phone one under the other, in this order")
 
     def actions(self, engine):
         # A fresh demo each: the actions change it (every problem marked done), the next engine starts from the same.

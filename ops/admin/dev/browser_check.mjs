@@ -16,8 +16,8 @@ for (const name of engines.split(",")) {
     continue;
   }
   const runs = {};
-  // Every environment and range on an iPhone's screen; a few on a laptop's (1,280 px).
-  const RUNS = [...ENVS.flatMap((env) => RANGES.map((range) => [env, range, 390])), ["live", "7", 1280], ["live", "0", 1280], ["live", "1", 1280]];
+  // Every environment and range on an iPhone's screen; a few on a laptop's (1,280 px), one between (1,000 px).
+  const RUNS = [...ENVS.flatMap((env) => RANGES.map((range) => [env, range, 390])), ["live", "7", 1280], ["live", "0", 1280], ["live", "1", 1280], ["live", "7", 1000]];
   for (const [env, range, width] of RUNS) {
     // The range and environment kept as a visitor's from before.
     const ctx = await browser.newContext(width === 390 ? { viewport: { width: 390, height: 844 }, deviceScaleFactor: 3, hasTouch: name === "webkit" } : { viewport: { width, height: 900 } });
@@ -43,7 +43,7 @@ for (const name of engines.split(",")) {
       lines: document.querySelectorAll("#yc-svg path.line, #uc-svg path.line").length, area: document.querySelectorAll("#uc-svg polygon").length,
       services: document.querySelector("#grp-pr")?.textContent.includes("Services") || false,
       hubs: document.querySelectorAll("#mesh-globe .hc").length, rows: document.querySelectorAll("#uc-rows .srow").length,
-      order: [...document.getElementById("detail").children].filter((x) => x.offsetParent).map((x) => x.id),
+      order: [...document.querySelectorAll("#detail > :not(.ovcol), #detail > .ovcol > *")].filter((x) => x.offsetParent).map((x) => x.id),
       // The Mesh card's header: nothing beyond its card, nothing cut; each node's line says p90.
       meshHead: (() => {
         const sum = document.querySelector("#mesh-globe .mg-sum"), card = document.getElementById("t-mesh");
@@ -55,9 +55,9 @@ for (const name of engines.split(",")) {
           clear: sumBottom <= Number(g.dataset.zoneTop) + 0.5, sumBottom: Math.round(sumBottom), zoneTop: Number(g.dataset.zoneTop) };
       })(),
       nodeLine: document.querySelector("#mesh-globe .mg-hubs .m")?.textContent || null,
-      cards: ["grp-pr", "delivery-rows", "uc-rows"].map((id) => ({ id, cap: document.querySelector(`#${id} .card-cap`)?.textContent || null,
+      cards: ["grp-pr", "delivery-rows", "uc-rows", "acc-rows"].map((id) => ({ id, cap: document.querySelector(`#${id} .card-cap`)?.textContent || null,
         rows: [...document.querySelectorAll(`#${id} .srow .sl`)].map((e) => e.textContent) })),
-      place: Object.fromEntries(["grp-vr", "grp-pr", "delivery-rows", "uc-rows"].map((id) => { const r = document.getElementById(id).getBoundingClientRect(); return [id, [Math.round(r.left), Math.round(r.top), Math.round(r.bottom)]]; })),
+      place: Object.fromEntries(["t-mesh", "grp-vr", "grp-pr", "delivery-rows", "uc-rows", "acc-rows"].map((id) => { const r = document.getElementById(id)?.getBoundingClientRect(); return [id, r ? [r.left, r.top, r.right, r.bottom].map(Math.round) : null]; })),
       pingBars: document.querySelectorAll("#delivery-rows .srow .spark .b[class*=lat-]").length,
     }));
     runs[`${env} ${range}${width === 390 ? "" : " " + width}`] = { errors: [...new Set(errors)], seen };

@@ -1417,9 +1417,8 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 .ctip :is(.th.cap, .tsec), .tside .tside-k { font-size: 12px; }
 @media (min-width: 1200px) {
   .overview-grid { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-  .overview-grid > :is(.chartw, #grp-vr, #grp-pr) { grid-column: span 2 !important; }
+  .overview-grid > :is(.chartw, #grp-pr) { grid-column: span 2 !important; }
   .overview-grid > #t-mesh { grid-column: span 4; }
-  .overview-grid > #uc-rows, .overview-grid > #delivery-rows { grid-column: span 3; }
 }
 
 @media (width < 760px) {
@@ -1670,10 +1669,10 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 
 /* Every dashboard card a third of the page on a wide screen (three a row), half on a medium one, whole on a phone. */
 @media (min-width: 1200px) {
-  .overview-grid > :is(.chartw, #grp-vr, #t-mesh, #grp-pr, #uc-rows, #delivery-rows) { grid-column: span 2 !important; grid-row: auto; }
+  .overview-grid > :is(.chartw, #t-mesh, #grp-pr, .ovcol) { grid-column: span 2 !important; grid-row: auto; }
 }
 @media (760px <= width < 1200px) {
-  .overview-grid > :is(.chartw, #grp-vr, #t-mesh, #grp-pr, #uc-rows, #delivery-rows) { grid-column: span 1 !important; grid-row: auto; }
+  .overview-grid > :is(.chartw, #t-mesh, #grp-pr, .ovcol) { grid-column: span 1 !important; grid-row: auto; }
 }
 /* The Mesh table at a third: its name column narrower, the Yos bar thinner. */
 .mdata .mdata-row { grid-template-columns: minmax(78px, 1.2fr) repeat(var(--mcols, 3), minmax(0, 1fr)); column-gap: 12px; }
@@ -1807,21 +1806,19 @@ body.dash { --gap: 16px; --inset: 16px; --caption: 13px; max-width: 2400px; padd
 #grp-pr .srow .sv.ok { color: var(--ok); } #grp-pr .srow .sv.bad { color: var(--bad); }
 table[data-name=service_health] td.ok { color: var(--ok); } table[data-name=service_health] td.warn { color: var(--warn); } table[data-name=service_health] td.bad { color: var(--bad); }
 
-/* The three cards by topic: a small heading each; each as tall as its rows. */
-.overview-grid > :is(#grp-pr, #uc-rows, #delivery-rows) { align-self: start; }
+/* The cards by topic: a small heading each. App over Performance and Users over Accounts & security are a column each,
+   Problems & operations one alone; the columns end together: App's chart and the rows take what is left. */
+.ovcol { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.ovcol > * { flex: 1 1 auto; min-width: 0; }
+.ovcol > #delivery-rows { flex-grow: 0; }
+:is(#grp-pr, #uc-rows, #acc-rows, #delivery-rows) > .srows { flex: 1 1 auto; }
 .card-cap { margin: 0 0 6px; font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
 /* A row's one-line definition under its hover card's head. */
 .ctip .tdef { display: block; max-width: 260px; white-space: normal; margin: 2px 0 6px; color: var(--muted); font-size: 11.5px; line-height: 15px; }
 /* Ping p90: each bar by its thresholds. */
 .spark .b.lat-ok { fill: var(--ok); } .spark .b.lat-warn { fill: var(--warn); } .spark .b.lat-bad { fill: var(--bad); }
-/* Wide: App and Users beside Problems over Performance (each as tall as its rows); medium and phone: in their order. */
-@media (min-width: 1200px) {
-  .overview-grid > #grp-vr { grid-column: 1 / span 2 !important; grid-row: 2 / span 2; }
-  .overview-grid > #grp-pr { grid-column: 3 / span 2 !important; grid-row: 2; }
-  .overview-grid > #delivery-rows { grid-column: 3 / span 2 !important; grid-row: 3; }
-  .overview-grid > #uc-rows { grid-column: 5 / span 2 !important; grid-row: 2 / span 2; }
-  .overview-grid > #grp-vr { align-self: start; }
-}
+/* Medium, two a row: Problems beside the Mesh, the two columns below; wide and phone: in their order. */
+@media (760px <= width < 1200px) { .overview-grid > .ovcol { order: 1; } }
 /* Incidents in the Problems view: the going on red, the unseen yellow, the rest and our restarts quiet. */
 .incident.calm { border-color: var(--line); } .incident.calm .diag-title span { color: var(--muted); }
 .incident.warn-item .diag-title span { color: var(--warn); }

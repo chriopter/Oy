@@ -62,8 +62,8 @@ class DailyActiveTests(unittest.TestCase):
 class PageTests(unittest.TestCase):
     def test_sent_then_accounts_then_mesh_then_app_then_the_rest(self):
         html = (HERE / "dashboard.html").read_text()
-        ids = re.findall(r'<(?:article|div)[^>]*\bid="(t-yc|t-uc|t-mesh|grp-vr|grp-pr|uc-rows|delivery-rows)"', html)
-        self.assertEqual(ids, ["t-yc", "t-uc", "t-mesh", "grp-vr", "grp-pr", "delivery-rows", "uc-rows"])
+        ids = re.findall(r'<(?:article|div)[^>]*\bid="(t-yc|t-uc|t-mesh|grp-vr|grp-pr|uc-rows|acc-rows|delivery-rows)"', html)
+        self.assertEqual(ids, ["t-yc", "t-uc", "t-mesh", "grp-vr", "delivery-rows", "uc-rows", "acc-rows", "grp-pr"])
         for i in ("yc-t", "yc-n", "uc-t", "uc-n", "yc-svg", "uc-svg"):
             self.assertIn(f'id="{i}"', html)
 
