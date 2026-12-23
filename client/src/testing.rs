@@ -135,6 +135,11 @@ impl<C: AppContent> Client<C> {
         self.persist()
     }
 
+    /// The own devices a copy queued now goes to.
+    pub fn own_audience_for_tests(&self) -> Vec<Key> {
+        self.own_audience()
+    }
+
     /// Any request, signed by this device, as only a broken client would send it.
     pub fn signed_for_tests(&mut self, method: &str, path: &str, body: &[u8]) -> Result<Response> {
         self.signed(method, path, body)

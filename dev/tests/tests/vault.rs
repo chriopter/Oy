@@ -1656,65 +1656,326 @@ impl Transport for Before {
     }
 }
 
-/// A device taken out by its key as an app of before takes it out too, before this one looks who is there, and its
-/// number goes to a new device before the write: that one stays. The one taken out may be in the roster or not listed
-/// there yet. (Gone only after the look, the hub gives its number to nobody for ten minutes; the one of these tests,
-/// without a mesh, does at once.)
+/// What the account's devices do while one takes `b` out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meantime {
+    Nothing,
+    /// `b` goes by the old path (an app of before, its own sign-out, the hub's sweep) before the look or the write.
+    GoneBeforeLook,
+    GoneBeforeWrite,
+    /// As the first, and its number is another device's by the look.
+    Reused,
+    /// Another device with the vault takes `b` out before the write.
+    TakenBeforeWrite,
+}
+
+/// Every way through a removal: the device in the signed roster or not, at the hub or not, by its number or its key, and
+/// what happens meanwhile. After it the device is out of both and noted, the others have the new vault key, a device
+/// that came to its number stays; "none such" is said only where neither had it.
 #[test]
-fn a_number_given_to_another_device_meanwhile_costs_that_one_nothing() {
+fn a_removal_whatever_happens_meanwhile() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let (url, zk) = hub();
     let zk = zk.of("dry").to_vec();
     let transport = ohttp_as(&url, "dry", "ios/100");
-    for in_vault in [true, false] {
-        let mut over = false;
-        for at in 0..6 {
-            let what = format!("before lookup {at}, in the vault {in_vault}");
-            let name = format!("REUSED{at:02}{in_vault}").to_uppercase();
-            let (lookups, lookup, write) = Default::default();
-            let line = Arc::new(Before { inner: transport.clone(), lookups, lookup, write });
-            let mut a = register(line.clone(), &name, None, &zk);
-            a.migrate_to_vault(None).unwrap();
-            let secret = a.account_secret();
-            let mut b = register(transport.clone(), &name, Some(secret), &zk);
-            if in_vault {
-                b.migrate_to_vault(None).unwrap();
-                a.vault_sync().unwrap();
-            }
-            let mut old = register(ohttp_as(&url, "dry", "ios/99"), &name, Some(secret), &zk);
-            let number = b.device_number();
-            let new = Arc::new(std::sync::Mutex::new(None));
-            let (kept, own, its_name) = (new.clone(), transport.clone(), name.clone());
-            let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let is_gone = gone.clone();
-            line.lookups.store(at, std::sync::atomic::Ordering::SeqCst);
-            *line.lookup.lock().unwrap() = Some(Box::new(move || {
-                let plain = old.signed_for_tests("DELETE", &oyip::net::api::device_path(number), &[]).unwrap();
-                gone.store(plain.status == 204, std::sync::atomic::Ordering::SeqCst);
-            }));
-            let joins = move || {
-                if is_gone.load(std::sync::atomic::Ordering::SeqCst) {
-                    let new = Client::register_username(own, &its_name, Some(secret), None, Push::none()).unwrap();
-                    assert_eq!(new.device_number(), number, "the same number");
-                    *kept.lock().unwrap() = Some(new);
+    let mut case = 0;
+    for in_roster in [true, false] {
+        for at_hub in [true, false] {
+            for by_key in [true, false] {
+                for meantime in [
+                    Meantime::Nothing,
+                    Meantime::GoneBeforeLook,
+                    Meantime::GoneBeforeWrite,
+                    Meantime::Reused,
+                    Meantime::TakenBeforeWrite,
+                ] {
+                    // Nothing can go that is not there; and by its number a device is another's by then.
+                    if !at_hub && meantime != Meantime::Nothing || !by_key && meantime == Meantime::Reused {
+                        continue;
+                    }
+                    case += 1;
+                    let what = format!("roster {in_roster}, hub {at_hub}, by key {by_key}, {meantime:?}");
+                    let name = format!("PATHS{case:03}");
+                    let (lookups, lookup, write) = Default::default();
+                    let line = Arc::new(Before { inner: transport.clone(), lookups, lookup, write });
+                    let mut a = register(line.clone(), &name, None, &zk);
+                    let store = Arc::new(Memory::<Demo>::default());
+                    a.persist_to(store.clone(), [9; 32]).unwrap();
+                    a.migrate_to_vault(None).unwrap();
+                    let secret = a.account_secret();
+                    let mut c = register(transport.clone(), &name, Some(secret), &zk);
+                    c.migrate_to_vault(None).unwrap();
+                    a.vault_sync().unwrap();
+                    c.vault_sync().unwrap();
+                    let mut old = register(ohttp_as(&url, "dry", "ios/99"), &name, Some(secret), &zk);
+                    a.vault_sync().unwrap();
+                    let mut b = register(transport.clone(), &name, Some(secret), &zk);
+                    if in_roster {
+                        b.migrate_to_vault(None).unwrap();
+                        a.vault_sync().unwrap();
+                        b.vault_sync().unwrap();
+                        assert!(b.has_vault());
+                    }
+                    assert_eq!(devices_twice(&mut a).1.contains(&b.device_number()), in_roster, "{what}");
+                    let (number, key) = (b.device_number(), b.device_key());
+                    let mut goes = move || {
+                        let path = oyip::net::api::device_path(number);
+                        assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+                    };
+                    let (ran, new) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(None)));
+                    let (did, kept) = (ran.clone(), new.clone());
+                    let (own, its_name) = (transport.clone(), name.clone());
+                    let taker = Arc::new(std::sync::Mutex::new(c));
+                    let other = taker.clone();
+                    let step: Box<dyn FnOnce() + Send> = Box::new(move || {
+                        match meantime {
+                            Meantime::TakenBeforeWrite => other.lock().unwrap().remove_device(number).unwrap(),
+                            _ => goes(),
+                        }
+                        if meantime == Meantime::Reused {
+                            let new = Client::register_username(own, &its_name, Some(secret), None, Push::none());
+                            *kept.lock().unwrap() = Some(new.unwrap());
+                        }
+                        did.store(true, SeqCst);
+                    });
+                    let meanwhile = at_hub && meantime != Meantime::Nothing;
+                    match meantime {
+                        _ if !at_hub => step(),
+                        Meantime::Nothing => {}
+                        Meantime::GoneBeforeLook | Meantime::Reused => *line.lookup.lock().unwrap() = Some(step),
+                        _ => *line.write.lock().unwrap() = Some(step),
+                    }
+                    line.lookups.store(0, SeqCst);
+                    let held = a.vault_key_for_tests();
+                    let went = match by_key {
+                        true => a.remove_device_by_key(&key).map(|there| there.then_some(())),
+                        false => match a.remove_device(number) {
+                            Err(Error::Refused(404)) => Ok(None),
+                            went => went.map(Some),
+                        },
+                    };
+                    assert_eq!(ran.load(SeqCst), meanwhile || !at_hub, "{what}: the step ran");
+                    // There as this device looked, or in the roster still: it took it out.
+                    let seen = in_roster || at_hub && !matches!(meantime, Meantime::GoneBeforeLook | Meantime::Reused);
+                    assert_eq!(went.unwrap(), seen.then_some(()), "{what}");
+                    let roster: seal::Roster = oyip::decode(vault_at_hub(&mut a).roster.roster.as_slice()).unwrap();
+                    assert!(roster.devices.iter().all(|d| d.device_key != key), "{what}: out of the roster");
+                    assert!(matches!(b.sync(0), Err(Error::Replaced)), "{what}: out at the hub");
+                    let retired = store.last().unwrap().state.siblings_retired.clone();
+                    assert!(!(seen || by_key) || retired.contains(&key), "{what}: noted");
+                    let new = new.lock().unwrap().take();
+                    assert_eq!(new.is_some(), meantime == Meantime::Reused, "{what}");
+                    if let Some(mut new) = new {
+                        assert_eq!(new.device_number(), number, "{what}: the same number");
+                        assert!(new.sync(0).is_ok(), "{what}: the new one stays");
+                        assert!(!retired.contains(&new.device_key()), "{what}");
+                    }
+                    a.vault_sync().unwrap();
+                    let mut c = taker.lock().unwrap();
+                    c.vault_sync().unwrap();
+                    assert!(!in_roster || a.vault_key_for_tests() != held, "{what}: a new key");
+                    assert_eq!(a.vault_key_for_tests(), c.vault_key_for_tests(), "{what}");
+                    assert!(c.sync(0).is_ok() && !retired.contains(&c.device_key()), "{what}: the others stay");
                 }
-            };
-            *line.write.lock().unwrap() = Some(Box::new(joins));
-            let went = a.remove_device_by_key(&b.device_key());
-            assert!(went.is_ok(), "{what}: {went:?}");
-            assert!(matches!(b.sync(0), Err(Error::Replaced)), "{what}");
-            over = line.lookup.lock().unwrap().take().is_some();
-            line.write.lock().unwrap().take();
-            if let Some(mut new) = new.lock().unwrap().take() {
-                assert!(new.sync(0).is_ok(), "{what}: the new one stays");
-            }
-            a.vault_sync().unwrap();
-            let roster: seal::Roster = oyip::decode(vault_at_hub(&mut a).roster.roster.as_slice()).unwrap();
-            assert!(roster.devices.iter().all(|d| d.device_key != b.device_key()), "{what}: out of the roster");
-            if over {
-                break;
             }
         }
-        assert!(over, "in the vault {in_vault}");
+    }
+    assert_eq!(case, 22);
+}
+
+/// A hub that says of each write that it knows no such device: an error, by number and by key, never "gone" (the
+/// device is in the roster still and has the vault key), and not asked for ever.
+#[test]
+fn a_hub_that_denies_a_device_at_each_write_is_an_error() {
+    struct Denies(Arc<dyn Transport>, std::sync::atomic::AtomicUsize, &'static str);
+    impl Transport for Denies {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            if method == "PUT" && path == wire::VAULT || path == self.2 {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Response { status: 404, body: vec![] });
+            }
+            self.0.request(method, path, h, body)
+        }
+    }
+    let (url, zk) = hub();
+    for app in ["dry", "demo"] {
+        let zk = zk.of(app).to_vec();
+        for (what, path) in [("write", ""), ("look", oyip::net::api::LOOKUP)] {
+            let name = format!("DENY{app}{what}").to_uppercase();
+            let transport = ohttp_as(&url, app, "ios/100");
+            let mut a = register(transport.clone(), &name, None, &zk);
+            let store = Arc::new(Memory::<Demo>::default());
+            a.persist_to(store.clone(), [9; 32]).unwrap();
+            let b = register(transport.clone(), &name, Some(a.account_secret()), &zk);
+            a.migrate_to_vault(None).unwrap();
+            drop(a);
+            let line = Arc::new(Denies(transport, Default::default(), path));
+            let mut a = ready(Client::restore(line.clone(), &store.last().unwrap()).unwrap(), &zk);
+            let held = a.vault_key_for_tests();
+            for by_key in [false, true] {
+                let before = line.1.load(std::sync::atomic::Ordering::SeqCst);
+                let went = match by_key {
+                    true => a.remove_device_by_key(&b.device_key()).map(drop),
+                    false => a.remove_device(b.device_number()),
+                };
+                assert!(went.is_err(), "{app}, {what}, by key {by_key}: said to be gone");
+                assert!(!matches!(went, Err(Error::Refused(404))), "{app}, {what}, by key {by_key}: \"none such\"");
+                let asked = line.1.load(std::sync::atomic::Ordering::SeqCst) - before;
+                assert!((1..=4).contains(&asked), "{app}, {what}: {asked}");
+                assert_eq!(devices_twice(&mut a).1, [1, 2], "{app}, {what}: there still");
+                assert_eq!(a.vault_key_for_tests(), held);
+            }
+        }
+    }
+}
+
+/// Enforced, a device goes at the hub without a vault write only by the sweep of those long unused: gone between the
+/// look and the write (`404`, and not listed after it), it goes from the roster with the next one.
+#[test]
+fn a_device_swept_away_during_its_removal_goes_from_the_roster() {
+    struct Sweeps(Arc<dyn Transport>, Arc<std::sync::atomic::AtomicBool>);
+    impl Transport for Sweeps {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match method == "PUT" && path == wire::VAULT && !self.1.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                true => Ok(Response { status: 404, body: vec![] }),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    for by_key in [false, true] {
+        let swept = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let name = format!("SWEPT{by_key}").to_uppercase();
+        let [mut a, b, mut c] = three_in_a_vault(&url, &zk, "demo", &name, Box::new(|_| {}));
+        let store = Arc::new(Memory::<Demo>::default());
+        a.persist_to(store.clone(), [9; 32]).unwrap();
+        let user = hex_user(a.user_id());
+        let held = a.vault_key_for_tests();
+        drop(a);
+        let hidden = swept.clone();
+        let lists: Rewrite =
+            Box::new(move |devices| devices.retain(|d| d.id != 2 || !hidden.load(std::sync::atomic::Ordering::SeqCst)));
+        let line = Lying { inner: ohttp_as(&url, "demo", "ios/100"), user, devices: lists, pending: vec![] };
+        let line = Arc::new(Sweeps(Arc::new(line), swept.clone()));
+        let mut a = ready(Client::restore(line, &store.last().unwrap()).unwrap(), &zk);
+        a.persist_to(store.clone(), [9; 32]).unwrap();
+        match by_key {
+            true => assert!(a.remove_device_by_key(&b.device_key()).unwrap()),
+            false => a.remove_device(2).unwrap(),
+        }
+        assert!(swept.load(std::sync::atomic::Ordering::SeqCst), "the write that found it gone");
+        assert_eq!(devices_twice(&mut a).1, [1, 3], "by key {by_key}: out of the roster");
+        assert_ne!(a.vault_key_for_tests(), held);
+        assert_eq!(store.last().unwrap().state.siblings_retired, [b.device_key()]);
+        c.vault_sync().unwrap();
+        assert_eq!(c.vault_key_for_tests(), a.vault_key_for_tests());
+    }
+}
+
+/// Without the vault here a device goes by the old path, by its key as well: whoever has its number meanwhile stays, one
+/// that is gone is noted, and a hub that does not find the account says nothing about the device.
+#[test]
+fn a_removal_by_the_old_path_goes_by_key_too() {
+    struct Lost(Arc<dyn Transport>);
+    impl Transport for Lost {
+        fn request(&self, method: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            match path == oyip::net::api::LOOKUP {
+                true => Ok(Response { status: 404, body: vec![] }),
+                false => self.0.request(method, path, h, body),
+            }
+        }
+    }
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/99");
+    for reused in [false, true] {
+        let name = format!("OLDPATH{reused}").to_uppercase();
+        let (lookups, lookup, write) = Default::default();
+        let line = Arc::new(Before { inner: transport.clone(), lookups, lookup, write });
+        let mut a = register(line.clone(), &name, None, &zk);
+        let store = Arc::new(Memory::<Demo>::default());
+        a.persist_to(store.clone(), [9; 32]).unwrap();
+        let secret = a.account_secret();
+        let mut b = register(transport.clone(), &name, Some(secret), &zk);
+        let mut old = register(transport.clone(), &name, Some(secret), &zk);
+        if reused {
+            let path = oyip::net::api::device_path(2);
+            assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+            let mut new = register(transport.clone(), &name, Some(secret), &zk);
+            assert_eq!(new.device_number(), 2);
+            assert!(!a.remove_device_by_key(&b.device_key()).unwrap());
+            assert!(new.sync(0).is_ok(), "the new one stays");
+            continue;
+        }
+        assert!(matches!(a.remove_device(1), Err(Error::Refused(400))), "never itself");
+        assert!(matches!(a.remove_device(9), Err(Error::Refused(404))));
+        let mut lost = Client::restore(Arc::new(Lost(transport.clone())), &store.last().unwrap()).unwrap();
+        for went in [lost.remove_device(2), lost.remove_device_by_key(&b.device_key()).map(drop)] {
+            assert!(!matches!(went, Ok(()) | Err(Error::Refused(404))), "{went:?}");
+        }
+        a.remove_device(2).unwrap();
+        assert!(matches!(b.sync(0), Err(Error::Replaced)));
+        assert_eq!(store.last().unwrap().state.siblings_retired, [b.device_key()]);
+        assert!(old.sync(0).is_ok());
+    }
+}
+
+/// A removal by number where the siblings known here have other numbers than the roster: the device before at that
+/// number is noted as gone with the one that has it now, and a device in use whose number a hub swapped stays known.
+#[test]
+fn a_removal_drops_siblings_by_key_never_by_number() {
+    let (url, its_zk) = hub();
+    let zk = its_zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let store = Arc::new(Memory::<Demo>::default());
+    let known = |store: &Memory<Demo>| -> Vec<(u8, [u8; 32])> {
+        let mut known: Vec<_> = store.last().unwrap().state.siblings.iter().map(|d| (d.slot, d.key)).collect();
+        known.sort();
+        known
+    };
+    // Its number another's: both go, both are noted.
+    let mut a = register(transport.clone(), "BYKEYONE", None, &zk);
+    a.persist_to(store.clone(), [9; 32]).unwrap();
+    let secret = a.account_secret();
+    let b = register(transport.clone(), "BYKEYONE", Some(secret), &zk);
+    let mut old = register(ohttp_as(&url, "dry", "ios/99"), "BYKEYONE", Some(secret), &zk);
+    a.migrate_to_vault(None).unwrap();
+    minutes_later(&mut a, 25 * 60);
+    a.sync(0).unwrap();
+    assert_eq!(known(&store), [(2, b.device_key()), (3, old.device_key())], "known here");
+    let path = oyip::net::api::device_path(2);
+    assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+    let d = register(transport.clone(), "BYKEYONE", Some(secret), &zk);
+    assert_eq!(d.device_number(), 2);
+    a.remove_device(2).unwrap();
+    let mut retired = store.last().unwrap().state.siblings_retired.clone();
+    let mut both = vec![b.device_key(), d.device_key()];
+    retired.sort();
+    both.sort();
+    assert_eq!(retired, both, "both noted");
+    assert_eq!(known(&store), [(3, old.device_key())]);
+    // The hub swapped two numbers (once, or once enforced for good): the one that stays is known still.
+    for app in ["dry", "demo"] {
+        let zk = its_zk.of(app).to_vec();
+        let lies = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let still = lies.clone();
+        let swapped: Rewrite = Box::new(move |devices| {
+            if still.load(std::sync::atomic::Ordering::SeqCst) {
+                devices.iter_mut().filter(|d| d.id > 1).for_each(|d| d.id = 5 - d.id);
+            }
+        });
+        let [mut a, b, mut c] = three_in_a_vault(&url, &zk, app, &format!("SWAP{app}").to_uppercase(), swapped);
+        let store = Arc::new(Memory::<Demo>::default());
+        a.persist_to(store.clone(), [9; 32]).unwrap();
+        minutes_later(&mut a, 25 * 60);
+        a.sync(0).unwrap();
+        assert_eq!(known(&store), [(2, c.device_key()), (3, b.device_key())], "{app}: swapped here");
+        lies.store(app == "demo", std::sync::atomic::Ordering::SeqCst);
+        a.remove_device(2).unwrap();
+        assert_eq!(store.last().unwrap().state.siblings_retired, [b.device_key()], "{app}");
+        assert_eq!(known(&store), [(2, c.device_key())], "{app}: in use still");
+        assert!(c.sync(0).is_ok());
     }
 }
 
@@ -1731,10 +1992,13 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         let again: Arc<std::sync::Mutex<Option<oyip::net::api::Device>>> = Default::default();
         let (seen, take) = (again.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let taking = take.clone();
+        let listed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lists = listed.clone();
         let old_answer: Rewrite = Box::new(move |devices| {
             if taking.load(std::sync::atomic::Ordering::SeqCst) {
                 *seen.lock().unwrap() = devices.iter().find(|d| d.id == 2).cloned();
             } else if let Some(gone) = *seen.lock().unwrap() {
+                lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 devices.push(gone);
             }
         });
@@ -1747,6 +2011,7 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
             b.migrate_to_vault(None).unwrap();
             a.vault_sync().unwrap();
         }
+        let c = register(transport.clone(), &name, Some(a.account_secret()), &zk);
         let user = hex_user(a.user_id());
         drop(a);
         let line = Arc::new(Lying { inner: transport.clone(), user, devices: old_answer, pending: vec![] });
@@ -1762,6 +2027,14 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         let retired = store.last().unwrap().state.siblings_retired.clone();
         assert_eq!(retired, [b.device_key()], "{what}: noted as gone");
         assert!(matches!(b.sync(0), Err(Error::Replaced)), "{what}");
+        // Listed again, and taken in as one of the account's: a copy for them is for the other one alone.
+        minutes_later(&mut a, 25 * 60);
+        a.sync(0).unwrap();
+        assert!(listed.load(std::sync::atomic::Ordering::SeqCst) > 0, "{what}: listed again");
+        let known: Vec<_> = store.last().unwrap().state.siblings.iter().map(|d| d.key).collect();
+        assert!(known.contains(&b.device_key()) && known.contains(&c.device_key()), "{what}: known again");
+        let to = a.own_audience_for_tests();
+        assert_eq!(to, [c.device_key()], "{what}: no copy for it");
     }
 }
 

@@ -108,7 +108,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// This account's other devices as the roster lists them, but one it dropped before (`siblings_retired`).
-    fn own_audience(&self) -> Vec<Key> {
+    pub(crate) fn own_audience(&self) -> Vec<Key> {
         let retired = &self.state.siblings_retired;
         self.state.siblings.iter().map(|d| d.key).filter(|k| !retired.contains(k)).collect()
     }
@@ -198,30 +198,64 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Removes another device of this account at the hub (by its number): it gets `410` from then on and forgets
-    /// what it held. `Refused(404)`: none of that number; `Refused(400)`: this device itself.
+    /// what it held. `Refused(404)`: none of that number, at the hub or in the signed roster; `Refused(400)`: this
+    /// device itself.
     /// With the vault (spec 2.6) it goes with a new vault key it never sees, and the roster without it;
     /// `Protocol("device number")`: the hub gives a device of the roster that number, the roster another. Nothing done.
     pub fn remove_device(&mut self, number: u8) -> Result<()> {
         if self.state.vault.is_some() {
-            return self.remove_device_with_new_key(Going::Number(number));
+            return match self.remove_device_with_new_key(Going::Number(number))? {
+                true => Ok(()),
+                false => Err(Error::Refused(status::NOT_FOUND)),
+            };
         }
-        let named = self.signed_device(number);
-        expect(self.signed("DELETE", &api::device_path(number), &[])?, status::NO_CONTENT)?;
-        if let Some(gone) = named {
-            self.retire_sibling(gone);
+        if number == self.state.device_number {
+            return Err(Error::Refused(status::BAD_REQUEST));
         }
-        self.drop_siblings(|d| d.slot == number)?;
-        self.persist()
+        // The device of that number now, and from here on by its key.
+        match self.listed_device(|d| d.id == number)? {
+            Some((key, _)) if self.remove_listed(&key, number)? => Ok(()),
+            _ => Err(Error::Refused(status::NOT_FOUND)),
+        }
     }
 
-    /// Takes own devices off the list, their sessions with them: a device given the same number later starts its own.
-    pub(super) fn drop_siblings(&mut self, gone: impl Fn(&crate::state::Slot) -> bool) -> Result<()> {
+    /// Own devices gone for good: noted (`retire_sibling`) and off the list, their sessions with them (a device given
+    /// the same number later starts its own). By their keys: a number may be another device's by now.
+    pub(super) fn forget_siblings(&mut self, gone: &[Key]) -> Result<()> {
+        for key in gone {
+            self.retire_sibling(*key);
+        }
         let user = self.state.user_id.clone();
-        for old in self.devices_of(&user).iter().filter(|d| gone(d)) {
+        for old in self.devices_of(&user).iter().filter(|d| gone.contains(&d.key)) {
             self.records.delete_session(&self.address(&user, old.slot)?);
         }
-        self.state.siblings.retain(|d| !gone(d));
+        self.state.siblings.retain(|d| !gone.contains(&d.key));
         Ok(())
+    }
+
+    /// A device of this account as the hub lists it now: its key and number.
+    fn listed_device(&mut self, wanted: impl Fn(&api::Device) -> bool) -> Result<Option<(Key, u8)>> {
+        let handle = Handle::user(&user_bytes(&self.state.user_id)?);
+        let (found, _) = self.lookup(&handle, 0, Vec::new()).map_err(|error| match error {
+            // Of the account, not of the device: it is not said to be gone.
+            Error::Refused(status::NOT_FOUND) => Error::Protocol("own devices"),
+            other => other,
+        })?;
+        Ok(found.devices.iter().find(|d| wanted(d)).map(|d| (d.key, d.id)))
+    }
+
+    /// Without the vault: the hub takes the device out, only the one with this key, should the number go to another
+    /// meanwhile. `false`: it was gone.
+    fn remove_listed(&mut self, key: &Key, number: u8) -> Result<bool> {
+        let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
+        let response = self.signed("DELETE", &path, &[])?;
+        let there = response.status != status::NOT_FOUND;
+        if there {
+            expect(response, status::NO_CONTENT)?;
+        }
+        self.forget_siblings(&[*key])?;
+        self.persist()?;
+        Ok(there)
     }
 
     /// This device leaves the account at the hub (a sign-out), before its local state goes: `true` gone there (or gone
@@ -248,26 +282,12 @@ impl<C: AppContent> Client<C> {
         }
         // By the vault read for that very write, not by a number asked for before it.
         if self.state.vault.is_some() {
-            return match self.remove_device_with_new_key(Going::Key(*key)) {
-                Ok(()) => Ok(true),
-                Err(Error::Refused(status::NOT_FOUND)) => Ok(false),
-                Err(error) => Err(error),
-            };
+            return self.remove_device_with_new_key(Going::Key(*key));
         }
-        let handle = Handle::user(&user_bytes(&self.state.user_id)?);
-        let (found, _) = self.lookup(&handle, 0, Vec::new())?;
-        let Some(number) = found.devices.iter().find(|d| d.key == *key).map(|d| d.id) else { return Ok(false) };
-        // The hub takes it only from the device with this key, should the number go to another meanwhile.
-        let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
-        let response = self.signed("DELETE", &path, &[])?;
-        if response.status == status::NOT_FOUND {
-            return Ok(false);
+        match self.listed_device(|d| d.key == *key)? {
+            Some((key, number)) => self.remove_listed(&key, number),
+            None => Ok(false),
         }
-        expect(response, status::NO_CONTENT)?;
-        self.retire_sibling(*key);
-        self.drop_siblings(|d| d.key == *key)?;
-        self.persist()?;
-        Ok(true)
     }
 
     /// Notes the newest message of a thread (user or group id), for what `mark_seen` names.
