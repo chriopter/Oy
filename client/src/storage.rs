@@ -73,8 +73,8 @@ pub(crate) struct Cache {
     theirs_since: bool,
     /// How often in a row this device wrote over another's record, and when last (`turn_wait`).
     turns: (u32, u64),
-    /// The person let someone in here (an unblock, a yes to a person or a group, requests from strangers on) and the
-    /// record does not say so yet: it waits for no turn. A device of before the pages reads the record alone, and drops
+    /// The person let someone in here (an unblock, a yes to a person or a group, a group made, requests from strangers
+    /// on) and the record does not say so yet: it waits for no turn. A device of before the pages reads the record alone, and drops
     /// their Yos unseen until then. After a restart no turn is waited for either.
     let_in: bool,
 }
@@ -528,10 +528,10 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// The person said yes to a group here (`accept_group`), kept in the storage too.
+    /// The person made a group here or said yes to one, kept in the storage too.
     pub(crate) fn storage_joined(&mut self, id: &str) {
         self.store_group(id, None);
-        self.storage_cache.let_in = true;
+        self.storage_cache.let_in |= self.state.storage_dirty;
     }
 
     /// The profile key into the storage, timed after the one there whatever the clock says, so a later key wins.

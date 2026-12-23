@@ -242,6 +242,8 @@ impl<C: AppContent> Client<C> {
                 return Err(answered.map_or_else(|error| error, |r| refused(&r)));
             }
         }
+        // The account's other devices know it from the storage alone.
+        self.storage_joined(&id);
         self.tell_due(&id, None)?;
         Ok(id)
     }

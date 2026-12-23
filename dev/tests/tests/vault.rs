@@ -5305,6 +5305,18 @@ impl Transport for Keeps {
     }
 }
 
+/// A device of before the storage's pages: it reads and writes the record alone.
+struct NoPages(Arc<dyn Transport>);
+
+impl Transport for NoPages {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path.starts_with(&format!("{}/pages", oyip::net::api::STORAGE)) {
+            return Ok(Response { status: 404, body: Vec::new() });
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
 /// Whoever the person lets in on one device is let in on the account's others at once, however long the two have been
 /// writing over each other's record: a device of before the pages reads that record alone (Yo 1.0.3), and until it says
 /// so it drops their Yos unseen. A name may wait for its turn.
@@ -5317,6 +5329,7 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
     let mut a = register(transport.clone(), "LETSIN", None, &zk);
     let mut pal = register(ohttp(&url, "duo"), "LETPAL", None, &zk);
     let mut asks = register(ohttp(&url, "duo"), "LETASKS", None, &zk);
+    let added = register(ohttp(&url, "duo"), "LETADD", None, &zk).user_id().to_owned();
     let (friend, asking) = (pal.user_id().to_owned(), asks.user_id().to_owned());
     a.set_friend(&friend, None, None).unwrap();
     a.maintenance().unwrap();
@@ -5324,7 +5337,9 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
     // A group and a request of someone this account said no yes to yet.
     let (group, _) = asks.create_group("LET", &[a.user_id().to_owned()]).unwrap();
     asks.maintenance().unwrap();
-    let mut b = register(transport.clone(), "LETSIN", Some(a.account_secret()), &zk);
+    // The other device reads the record alone.
+    let old: Arc<dyn Transport> = Arc::new(NoPages(transport.clone()));
+    let mut b = register(old.clone(), "LETSIN", Some(a.account_secret()), &zk);
     for device in [&mut a, &mut b] {
         device.sync(1).unwrap();
         device.maintenance().unwrap();
@@ -5342,7 +5357,7 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
         b.read_storage_for_tests().unwrap();
         b.set_app_icon(Some(format!("B{i}"))).unwrap();
         b.write_storage().unwrap();
-        *b = ready(Client::restore(transport.clone(), &b.saved()).unwrap(), &zk);
+        *b = ready(Client::restore(old.clone(), &b.saved()).unwrap(), &zk);
         a.read_storage_for_tests().unwrap();
         a.set_app_icon(Some(format!("A{i}"))).unwrap();
         let before = count();
@@ -5352,11 +5367,13 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
         }
     };
     type Step = (&'static str, Box<dyn Fn(&mut Client)>);
-    let (f, s, g) = (friend.clone(), asking.clone(), group.clone());
-    let steps: [Step; 4] = [
+    let (f, s, g, n, m) = (friend.clone(), asking.clone(), group.clone(), added.clone(), friend.clone());
+    let steps: [Step; 6] = [
         ("an unblock", Box::new(move |a| a.set_blocked(&f, false).unwrap())),
         ("a yes to a person", Box::new(move |a| drop(a.accept(&s).unwrap()))),
         ("a yes to a group", Box::new(move |a| drop(a.accept_group(&g).unwrap()))),
+        ("a friend added", Box::new(move |a| a.set_friend(&n, None, None).unwrap())),
+        ("a group made", Box::new(move |a| drop(a.create_group("MADE", std::slice::from_ref(&m)).unwrap()))),
         ("requests on", Box::new(|a| a.set_requests_open(true).unwrap())),
     ];
     for (what, step) in steps {
@@ -5370,9 +5387,16 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
         let held = match what {
             "an unblock" => record.lists.friend(&friend).is_some_and(|f| !f.blocked.value),
             "a yes to a person" => record.lists.friend(&asking).is_some_and(|f| !f.removed.value),
+            "a friend added" => record.lists.friend(&added).is_some_and(|f| !f.removed.value),
+            "a group made" => {
+                a.saved().state.groups.iter().filter(|(id, g)| **id != group && g.accepted).count() == 1
+                    && record.storage.groups.iter().filter(|(id, g)| **id != group && g.accepted.value).count() == 1
+            }
             "a yes to a group" => record.storage.groups.get(&group).is_some_and(|g| g.accepted.value),
             _ => record.storage.requests_open.value == Some(true),
         };
         assert!(held, "{what}: not on the other device");
     }
+    // The last one is told: what comes after waits again.
+    slow_down(&mut a, &mut b);
 }
