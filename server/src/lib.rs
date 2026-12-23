@@ -278,6 +278,8 @@ pub struct Hub {
     halted: std::sync::OnceLock<std::io::Error>,
     /// Each device's last push and the one held for the end of its window (spec 4.2, `mail::Pushes`).
     pushes: Mutex<mail::Pushes>,
+    /// Pushes APNs refused for now that wait to go again (`mail::push`): past these a refused one is given up.
+    pushes_again: Arc<Semaphore>,
     /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
     waiting: Mutex<std::collections::BTreeMap<DeviceId, Arc<Notify>>>,
     /// What the other members hold of devices' envelopes, per device, from the last ask (`mail::Others`).
@@ -318,6 +320,9 @@ const LIVE_QUEUE: usize = 256;
 
 /// Blocking work at once (`Hub::blocking`): the database is one connection, more would only wait for it.
 const BLOCKING_AT_ONCE: usize = 32;
+
+/// How many refused pushes wait at once to go again (`Hub::pushes_again`).
+const PUSHES_AGAIN: usize = 4096;
 
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -411,6 +416,7 @@ impl Hub {
             closing: tokio::sync::watch::channel(false).0,
             halted: std::sync::OnceLock::new(),
             pushes: Mutex::default(),
+            pushes_again: Arc::new(Semaphore::new(PUSHES_AGAIN)),
             waiting: Mutex::default(),
             others: Mutex::default(),
             handed: Mutex::default(),
@@ -1966,6 +1972,120 @@ mod tests {
         assert_eq!((payload["domain"].as_str(), payload["code"].as_str()), (Some("push"), Some("500")));
         assert_eq!(payload["place"].as_str(), Some("APNs"));
         assert!(!rows[0]["payload"].as_str().unwrap().contains("a1b2c3"), "no token");
+    }
+
+    /// Answers each push with the next status, the last one from then on, and keeps when each came.
+    struct Statuses(Mutex<Vec<u16>>, Mutex<Vec<(tokio::time::Instant, push::Request)>>);
+    impl push::Transport for Statuses {
+        fn send(&self, request: push::Request) -> push::Fut<Result<(u16, Vec<u8>), String>> {
+            self.1.lock().unwrap().push((tokio::time::Instant::now(), request));
+            let mut left = self.0.lock().unwrap();
+            let status = if left.len() > 1 { left.remove(0) } else { left[0] };
+            Box::pin(async move { Ok((status, br#"{"reason":"TooManyProviderTokenUpdates"}"#.to_vec())) })
+        }
+        fn send_untrusted(&self, request: push::Request) -> push::Fut<Result<(u16, Vec<u8>), String>> {
+            self.send(request)
+        }
+    }
+
+    /// A push APNs refuses as too many goes again after a while, always as the same push and with the same token, at most
+    /// five times: until it is taken, the device has its Yos, or a later push stands for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_push_refused_as_too_many_goes_again_as_the_same_push() {
+        let apns = config::ApnsConfig {
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
+            key_id: "KEYID12345".into(),
+            team_id: "TEAMID1234".into(),
+            topic: "co.justyo.app".into(),
+        };
+        let start = |statuses: &[u16]| {
+            let service = Arc::new(Statuses(Mutex::new(statuses.to_vec()), Mutex::default()));
+            let mut config = Config::for_tests();
+            config.yo_mut().apns = Some(apns.clone());
+            let hub = Hub::new(config, service.clone()).unwrap();
+            let hash = leo(&hub, None);
+            let yo = db::Incoming { user: [1; 16], devices_hash: hash, from: None, copies: vec![(1, &[7; 40])] };
+            assert!(matches!(hub.db.deliver(&[yo], 10, 5000).wait().unwrap()[0], db::Delivered::Stored(_)));
+            (hub, service)
+        };
+        let wake = || db::Wake {
+            app: "yo".into(),
+            device_id: [1; 16],
+            push_platform: api::PUSH_APNS,
+            push_token: b"a1b2c3".to_vec(),
+            bot: false,
+            waiting: 1,
+        };
+        let sent = |service: &Statuses| service.1.lock().unwrap().iter().map(|(_, r)| r.clone()).collect::<Vec<_>>();
+        let header = |r: &push::Request, name: &str| r.headers.iter().find(|(n, _)| n == name).unwrap().1.clone();
+
+        let (hub, service) = start(&[429, 429, 200]);
+        hub.clone().push(wake(), true).await;
+        let all = sent(&service);
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().all(|r| *r == all[0]), "the same push, by the same token");
+        assert_eq!(header(&all[0], "apns-id"), header(&all[0], "apns-collapse-id"));
+        assert_eq!(counted(&hub), kinds(&[("push-ok", 1)]), "refused for a while is no failure");
+        hub.clone().push(wake(), true).await;
+        assert_ne!(header(&sent(&service)[3], "apns-id"), header(&all[0], "apns-id"), "another push");
+
+        let (hub, service) = start(&[429]);
+        hub.clone().push(wake(), true).await;
+        let at: Vec<_> = service.1.lock().unwrap().iter().map(|(at, _)| *at).collect();
+        let waited: Vec<_> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(waited, [5, 30, 120, 480, 900], "at most five times");
+        assert_eq!(counted(&hub), kinds(&[("push-fail", 1)]), "given up, once");
+
+        for status in [500, 503, 403] {
+            let (hub, service) = start(&[status]);
+            hub.clone().push(wake(), true).await;
+            assert_eq!(sent(&service).len(), 1, "{status}: only a refusal that says too many");
+        }
+
+        let (hub, service) = start(&[429]);
+        let ids: Vec<u64> = hub.db.fetch(&[1; 16], 10).wait().unwrap().iter().map(|(id, _, _)| *id).collect();
+        hub.db.ack(&[1; 16], &ids).wait().unwrap();
+        hub.clone().push(wake(), true).await;
+        assert_eq!((sent(&service).len(), counted(&hub)), (1, kinds(&[])), "fetched meanwhile: nothing to say");
+
+        let (hub, service) = start(&[429, 200]);
+        let first = tokio::spawn(hub.clone().push(wake(), true));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        hub.push_paced(wake(), true, std::time::Duration::ZERO, &tokio::runtime::Handle::current());
+        first.await.unwrap();
+        assert_eq!(sent(&service).len(), 2, "the later push stands for both");
+
+        // A later one that shows nothing does not stand for one that does; and the hub knows of it as long as it waits.
+        let (hub, service) = start(&[429, 200]);
+        let first = tokio::spawn(hub.clone().push(wake(), true));
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        hub.clone().push(wake(), false).await;
+        assert_eq!(hub.pushes_again.available_permits(), PUSHES_AGAIN - 1);
+        hub.forget_pushes(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        first.await.unwrap();
+        let types: Vec<_> = sent(&service).iter().map(|r| header(r, "apns-push-type")).collect();
+        assert_eq!(types, ["alert", "background", "alert"]);
+        assert_eq!(hub.pushes_again.available_permits(), PUSHES_AGAIN);
+
+        let mut pushed = mail::Pushed::new(std::time::Instant::now());
+        let (alert, silent, _) = (pushed.next(true), pushed.next(false), pushed.next(false));
+        assert!(!pushed.went_after(alert, true) && pushed.went_after(silent, false), "refused only after later ones");
+        pushed.next(true);
+        assert!(pushed.went_after(alert, true) && pushed.went_after(silent, false));
+        let mut forgotten = mail::Pushed::new(std::time::Instant::now());
+        forgotten.next(true);
+        assert!(forgotten.went_after(alert, true), "though the device was forgotten in between");
+
+        // One waits for each device at most, the last; the others end at once.
+        let (hub, service) = start(&[429]);
+        let all: Vec<_> = (0..5).map(|_| tokio::spawn(hub.clone().push(wake(), true))).collect();
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(all.iter().filter(|push| !push.is_finished()).count(), 1);
+        assert_eq!(hub.pushes_again.available_permits(), PUSHES_AGAIN - 1);
+        hub.forget_pushes(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        hub.clone().push(wake(), true).await;
+        assert_eq!(sent(&service).len(), 5 + 6, "the newest, five times again");
+        assert!(all.iter().all(|push| push.is_finished()));
     }
 
     /// A dead token (APNs `DeviceTokenNotForTopic`, 410): forgotten, counted as `push-token-rejected` (not a failure),

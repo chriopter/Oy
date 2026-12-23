@@ -28,6 +28,8 @@ rusqlite = { version = "=0.44.0", features = ["bundled", "fallible_uint"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
 # Its crypto from aws-lc-rs, which reqwest's rustls already links.
 jsonwebtoken = { version = "=12.0.0", features = ["aws_lc_rs"] }
+# For the APNs provider token: its signature is deterministic (RFC 6979), which aws-lc-rs's is not.
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pem"] }
 proptest = "=1.12.0"
 # libsignal (AGPL-3.0) for the sessions: PQXDH, the Double Ratchet with SPQR. Its tag here, its commit in Cargo.lock (--locked).
 # The client core links it, and the hub for its sender certificates (spec 4.1).

@@ -258,6 +258,45 @@ pub(crate) struct Delivery {
 pub(crate) struct Pushed {
     at: Instant,
     held: Option<(db::Wake, bool, Instant)>,
+    /// The number of its last push, and of its last urgent one (0: none).
+    last: u64,
+    last_urgent: u64,
+    /// The one APNs refused for now that waits to go again, at most one.
+    again: Option<Again>,
+}
+
+/// A refused push that waits; dropped, it goes no more and its place (`Hub::pushes_again`) is free.
+pub(crate) struct Again {
+    urgent: bool,
+    _place: tokio::sync::OwnedSemaphorePermit,
+    _end: tokio::sync::oneshot::Sender<()>,
+}
+
+impl Pushed {
+    pub(crate) fn new(at: Instant) -> Pushed {
+        Pushed { at, held: None, last: 0, last_urgent: 0, again: None }
+    }
+
+    /// Numbers a push that goes now. One that waits to go again is not needed beside it, unless it is urgent and this
+    /// one is not: that one shows nothing.
+    pub(crate) fn next(&mut self, urgent: bool) -> u64 {
+        // Of all devices' pushes together: one forgotten meanwhile (`forget_pushes`) does not begin again below one
+        // still under way.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.last = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if urgent {
+            self.last_urgent = self.last;
+        }
+        if self.again.as_ref().is_some_and(|again| urgent || !again.urgent) {
+            self.again = None;
+        }
+        self.last
+    }
+
+    /// Whether one that says as much went after push `n`.
+    pub(crate) fn went_after(&self, n: u64, urgent: bool) -> bool {
+        (if urgent { self.last_urgent } else { self.last }) > n
+    }
 }
 
 pub(crate) type Pushes = HashMap<DeviceId, Pushed>;
@@ -457,16 +496,17 @@ impl Hub {
                     }
                     None => {
                         pushed.at = now;
+                        let n = pushed.next(urgent);
                         drop(pushes);
-                        runtime.spawn(self.clone().push(wake, urgent));
+                        runtime.spawn(self.clone().send_push(wake, urgent, n));
                         return false;
                     }
                 }
             }
             None => {
-                pushes.insert(device, Pushed { at: now, held: None });
+                let n = pushes.entry(device).or_insert(Pushed::new(now)).next(urgent);
                 drop(pushes);
-                runtime.spawn(self.clone().push(wake, urgent));
+                runtime.spawn(self.clone().send_push(wake, urgent, n));
                 return false;
             }
         };
@@ -480,20 +520,20 @@ impl Hub {
                     // Only the timer of the push held now: one made due sooner has sent it already.
                     Some((_, _, held_due)) if *held_due == due => {
                         pushed.at = Instant::now();
-                        pushed.held.take()
+                        pushed.held.take().map(|(wake, urgent, _)| (wake, urgent, pushed.next(urgent)))
                     }
                     _ => None,
                 })
             };
-            if let Some((wake, urgent, _)) = held {
-                hub.push(wake, urgent).await;
+            if let Some((wake, urgent, n)) = held {
+                hub.send_push(wake, urgent, n).await;
             }
         });
         folded
     }
 
-    /// Devices pushed longer ago than the longest window (`push_window`) with nothing held: a push to them goes at
-    /// once anyway. One forgotten sooner would lose a backlog device's pacing.
+    /// Devices pushed longer ago than the longest window (`push_window`) with nothing held or to go again: a push to them
+    /// goes at once anyway. One forgotten sooner would lose a backlog device's pacing.
     pub(crate) fn forget_pushes(&self, now: Instant) {
         let longest = self
             .apps()
@@ -506,19 +546,72 @@ impl Hub {
             .max()
             .unwrap_or_default()
             .max(Duration::from_secs(60));
-        self.pushes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, pushed| pushed.held.is_some() || now.saturating_duration_since(pushed.at) < longest);
+        self.pushes.lock().unwrap_or_else(PoisonError::into_inner).retain(|_, pushed| {
+            pushed.held.is_some() || pushed.again.is_some() || now.saturating_duration_since(pushed.at) < longest
+        });
     }
 
+    #[cfg(test)]
     pub(crate) async fn push(self: Arc<Self>, wake: db::Wake, urgent: bool) {
+        let n = {
+            let mut pushes = self.pushes.lock().unwrap();
+            pushes.entry(wake.device_id).or_insert(Pushed::new(Instant::now())).next(urgent)
+        };
+        self.send_push(wake, urgent, n).await;
+    }
+
+    /// Sends the device's push `n` (`Pushed::next`), again if APNs refuses it as too many.
+    async fn send_push(self: Arc<Self>, wake: db::Wake, urgent: bool, n: u64) {
         if !self.config.push_enabled {
             return;
         }
-        // By its app's credentials and text; an app gone since (a reload) gets none.
-        let Some(app) = self.apps().get(&wake.app).cloned() else { return };
-        let outcome = app.pusher.wake(wake.push_platform, &wake.push_token, urgent).await;
+        let (device, started) = (wake.device_id, Instant::now());
+        let (id, mut again) = (push::push_id(), push::AGAIN_AFTER.iter());
+        let outcome = loop {
+            // By its app's credentials and text; an app gone since (a reload) gets none.
+            let Some(app) = self.apps().get(&wake.app).cloned() else { return };
+            let outcome = app.pusher.wake(wake.push_platform, &wake.push_token, urgent, &id).await;
+            let refused = matches!(&outcome, push::Outcome::Failed(f) if f.service == "APNs" && f.status == 429);
+            let Some(after) = again.next().filter(|_| refused) else { break outcome };
+            // Not taken, for now: the same push later, unless one that says as much went or waits.
+            let mut ended = {
+                let mut pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
+                let pushed = pushes.entry(device).or_insert(Pushed::new(started));
+                if pushed.went_after(n, urgent) || pushed.again.as_ref().is_some_and(|a| a.urgent && !urgent) {
+                    return;
+                }
+                pushed.again = None;
+                let Ok(_place) = self.pushes_again.clone().try_acquire_owned() else { break outcome };
+                let (_end, ended) = tokio::sync::oneshot::channel();
+                pushed.again = Some(Again { urgent, _place, _end });
+                ended
+            };
+            if let push::Outcome::Failed(failure) = &outcome {
+                eprintln!("oy: push: {}: again in {} s", failure.detail, after.as_secs());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(*after) => {}
+                _ = &mut ended => return,
+            }
+            // It waits no more: one refused from now on waits itself.
+            {
+                let mut pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
+                if !matches!(ended.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)) {
+                    return;
+                }
+                if let Some(pushed) = pushes.get_mut(&device) {
+                    pushed.again = None;
+                }
+            }
+            // Not once the device has its Yos, nor beside one that went meanwhile.
+            let waits = self.blocking(move |hub| hub.db.still_waits(&device)).await;
+            let pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
+            let went = pushes.get(&device).is_some_and(|pushed| pushed.went_after(n, urgent));
+            drop(pushes);
+            if matches!(waits, Ok(Ok(false))) || went {
+                return;
+            }
+        };
         match outcome {
             push::Outcome::TokenInvalid | push::Outcome::TokenRejected(_) => {
                 // The service says the app was deleted (410 Unregistered, UNREGISTERED, UnifiedPush 404/410): beside a

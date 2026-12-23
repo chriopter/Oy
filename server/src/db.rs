@@ -3188,6 +3188,16 @@ impl Db {
 
     // ---- delivery ----
 
+    /// Whether an envelope for the device still waits at this hub, which keeps a copy of each it took until the device
+    /// has it.
+    pub(crate) fn still_waits(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        if let Some(murm) = &self.murm {
+            return Ok(murm.message_count(device, 1, &conn)? > 0);
+        }
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM inbox_message WHERE device_id = ?1)", [device], |r| r.get(0))
+    }
+
     /// Returns one outcome per delivery, in input order. Standalone SQLite group-commits the batch.
     pub async fn deliver(&self, items: &[Incoming<'_>], now: u64, most: u32) -> rusqlite::Result<Vec<Delivered>> {
         if let Some(murm) = &self.murm {

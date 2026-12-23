@@ -1,7 +1,9 @@
 //! Waking a device (spec 4.2): a push says only "there is mail"; requests go through `Transport` for tests.
 
 use crate::config::{ApnsConfig, FcmConfig, PushText};
+use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use p256::{ecdsa::signature::Signer as _, pkcs8::DecodePrivateKey as _};
 use serde_json::json;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -240,8 +242,51 @@ struct Cached {
 
 struct Apns {
     config: ApnsConfig,
-    key: EncodingKey,
-    jwt: Mutex<Option<Cached>>,
+    key: p256::ecdsa::SigningKey,
+    /// The provider token in use and the start of its time.
+    jwt: Mutex<(u64, String)>,
+}
+
+impl Apns {
+    /// The provider token at `now` (seconds). Apple takes one for an hour, and refuses pushes for a while (`429
+    /// TooManyProviderTokenUpdates`) when the token changes more than every 20 minutes. So it is the same for 40 minutes
+    /// wherever this key signs it: at every node, for every app, after a reload or a restart, with nothing kept on disk.
+    /// Its time starts at the clock's last multiple of 40 minutes (a minute late, for a clock ahead of Apple's) and its
+    /// signature is deterministic (RFC 6979).
+    fn token(&self, now: u64) -> String {
+        const LASTS: u64 = 40 * 60;
+        let iat = now.saturating_sub(60) / LASTS * LASTS;
+        let mut jwt = self.jwt.lock().unwrap_or_else(PoisonError::into_inner);
+        // Kept if the clock goes back a little over that time's start; far back, Apple would see a time to come.
+        if jwt.1.is_empty() || iat > jwt.0 || jwt.0 > now {
+            let part = |json: serde_json::Value| BASE64_URL_SAFE_NO_PAD.encode(json.to_string());
+            let signed = format!(
+                "{}.{}",
+                part(json!({ "alg": "ES256", "kid": self.config.key_id, "typ": "JWT" })),
+                part(json!({ "iat": iat, "iss": self.config.team_id }))
+            );
+            let signature: p256::ecdsa::Signature = self.key.sign(signed.as_bytes());
+            *jwt = (iat, format!("{signed}.{}", BASE64_URL_SAFE_NO_PAD.encode(signature.to_bytes())));
+        }
+        jwt.1.clone()
+    }
+}
+
+/// How long after a push APNs refused as too many (`429`) it goes again, each time: the last past the 20 minutes for
+/// which it may refuse a token.
+pub(crate) const AGAIN_AFTER: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(2 * 60),
+    Duration::from_secs(8 * 60),
+    Duration::from_secs(15 * 60),
+];
+
+/// Names one push at APNs (`apns-id`, a UUID) whenever it is sent, and as its `apns-collapse-id`: should one refused have
+/// come after all, the device shows it once. Random: it says nothing of the device or the Yo.
+pub(crate) fn push_id() -> String {
+    let id = crate::blobs::hex(&rand::random::<[u8; 16]>());
+    format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..])
 }
 
 struct Fcm {
@@ -446,9 +491,10 @@ impl Pusher {
         let apns = apns
             .map(|config| {
                 Ok::<_, String>(Apns {
-                    key: EncodingKey::from_ec_pem(config.key_pem.as_bytes()).map_err(|e| format!("APNs key: {e}"))?,
+                    key: p256::ecdsa::SigningKey::from_pkcs8_pem(&config.key_pem)
+                        .map_err(|e| format!("APNs key: {e}"))?,
                     config: config.clone(),
-                    jwt: Mutex::new(None),
+                    jwt: Mutex::default(),
                 })
             })
             .transpose()?;
@@ -479,7 +525,8 @@ impl Pusher {
     /// 86400, Urgency high/normal.
     /// The alert, sound and category are the app's (`PushText`).
     /// Pacing (one push per device per window, backlog interval) is the caller's: `config.rs`, `push_window_*`.
-    pub async fn wake(&self, platform: u8, token: &[u8], urgent: bool) -> Outcome {
+    /// `id`: this push's (`push_id`), the same when it goes again.
+    pub async fn wake(&self, platform: u8, token: &[u8], urgent: bool, id: &str) -> Outcome {
         let Ok(token) = std::str::from_utf8(token) else { return Outcome::TokenInvalid };
         if token.is_empty() {
             return Outcome::Skipped;
@@ -490,7 +537,7 @@ impl Pusher {
                 Outcome::TokenInvalid
             }
             (PUSH_APNS | PUSH_APNS_SANDBOX, Some(apns), _, _) => {
-                self.apns(apns, platform == PUSH_APNS_SANDBOX, token, urgent).await
+                self.apns(apns, platform == PUSH_APNS_SANDBOX, token, urgent, id).await
             }
             (PUSH_FCM, _, Some(fcm), _) => self.fcm(fcm, token, urgent).await,
             (PUSH_UNIFIEDPUSH, _, _, true) => self.unifiedpush(token, urgent).await,
@@ -498,25 +545,8 @@ impl Pusher {
         }
     }
 
-    async fn apns(&self, apns: &Apns, sandbox: bool, token: &str, urgent: bool) -> Outcome {
-        let jwt = {
-            let mut cached = apns.jwt.lock().unwrap_or_else(PoisonError::into_inner);
-            match cached.as_ref().filter(|c| c.until > Instant::now()) {
-                Some(c) => c.value.clone(),
-                None => {
-                    let mut header = Header::new(Algorithm::ES256);
-                    header.kid = Some(apns.config.key_id.clone());
-                    let claims = json!({ "iss": apns.config.team_id, "iat": crate::now_ms() / 1000 });
-                    let Ok(value) = jsonwebtoken::encode(&header, &claims, &apns.key) else {
-                        return Outcome::Failed(Failure::new("APNs", "token", "APNs token", "auth", 0));
-                    };
-                    // Apple accepts a token for an hour and refuses one renewed more than every 20 minutes.
-                    *cached =
-                        Some(Cached { value: value.clone(), until: Instant::now() + Duration::from_secs(40 * 60) });
-                    value
-                }
-            }
-        };
+    async fn apns(&self, apns: &Apns, sandbox: bool, token: &str, urgent: bool, id: &str) -> Outcome {
+        let jwt = apns.token(crate::now_ms() / 1000);
         let host = if sandbox { "api.sandbox.push.apple.com" } else { "api.push.apple.com" };
         let body = if urgent {
             let mut aps =
@@ -533,6 +563,8 @@ impl Pusher {
             headers: vec![
                 ("authorization".into(), format!("bearer {jwt}")),
                 ("apns-topic".into(), apns.config.topic.clone()),
+                ("apns-id".into(), id.into()),
+                ("apns-collapse-id".into(), id.into()),
                 ("apns-push-type".into(), if urgent { "alert" } else { "background" }.into()),
                 ("apns-priority".into(), if urgent { "10" } else { "5" }.into()),
                 ("content-type".into(), "application/json".into()),
@@ -696,6 +728,56 @@ mod tests {
         assert_eq!((failure.service, failure.reason.as_str()), ("APNs", "400 DeviceTokenNotForTopic"));
     }
 
+    /// The same token for 40 minutes from every hub that has the key, though started anew; Apple's to check, never older
+    /// than an hour nor of a time to come. Another key, key id or team: another.
+    #[test]
+    fn the_apns_token_stays_the_same_over_a_restart() {
+        let config = ApnsConfig {
+            key_pem: include_str!("../tests/fixtures/test-apns.p8").into(),
+            key_id: "KEYID12345".into(),
+            team_id: "TEAMID1234".into(),
+            topic: "co.justyo.app".into(),
+        };
+        let started = |config: &ApnsConfig| {
+            Pusher::new(Arc::new(Recorder::default()), Some(config), None, false, PushText::yo()).unwrap().apns.unwrap()
+        };
+        let at = |now: u64| started(&config).token(now);
+        let start = 1_798_000_800 / 2400 * 2400 + 60;
+        let first = at(start);
+        assert_eq!((at(start + 1200), at(start + 2399)), (first.clone(), first.clone()), "a restart");
+        assert_ne!(at(start - 1), first);
+        assert_ne!(at(start + 2400), first);
+        let held = started(&config);
+        assert_eq!(
+            (held.token(start), held.token(start + 2400)),
+            (first.clone(), at(start + 2400)),
+            "one that runs on"
+        );
+        assert_eq!(held.token(start + 2399), at(start + 2400), "the clock a second back");
+        assert_eq!(held.token(start - 2400), at(start - 2400), "the clock far back");
+
+        for (key_id, team_id) in [("KEYID67890", "TEAMID1234"), ("KEYID12345", "TEAMID5678")] {
+            let other = ApnsConfig { key_id: key_id.into(), team_id: team_id.into(), ..config.clone() };
+            assert_ne!(started(&other).token(start), first);
+        }
+        for (now, age) in [(start, 60), (start + 2399, 2459)] {
+            let token = at(now);
+            let claims = token.split('.').nth(1).unwrap();
+            let claims: serde_json::Value =
+                serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+            assert_eq!(claims, json!({ "iss": "TEAMID1234", "iat": now - age }));
+        }
+        // As another library checks it.
+        let public = started(&config).key.verifying_key().to_sec1_point(false);
+        let point = public.as_bytes();
+        let (x, y) = (BASE64_URL_SAFE_NO_PAD.encode(&point[1..33]), BASE64_URL_SAFE_NO_PAD.encode(&point[33..]));
+        let mut check = jsonwebtoken::Validation::new(Algorithm::ES256);
+        (check.validate_exp, check.required_spec_claims) = (false, Default::default());
+        let key = jsonwebtoken::DecodingKey::from_ec_components(&x, &y).unwrap();
+        let read = jsonwebtoken::decode::<serde_json::Value>(&first, &key, &check).unwrap();
+        assert_eq!(read.header.kid.as_deref(), Some("KEYID12345"));
+    }
+
     #[tokio::test]
     async fn fcm_urgency_sets_data_and_android_priority() {
         let config = FcmConfig {
@@ -709,7 +791,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let pusher = Pusher::new(recorder.clone(), None, Some(&config), false, PushText::yo()).unwrap();
         for urgent in [true, false] {
-            assert!(matches!(pusher.wake(PUSH_FCM, b"test-token", urgent).await, Outcome::Sent));
+            assert!(matches!(pusher.wake(PUSH_FCM, b"test-token", urgent, "id").await, Outcome::Sent));
             let sent = recorder.sent.lock().unwrap();
             let body: serde_json::Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
             assert_eq!(body["message"]["data"]["urgent"], urgent.to_string());
@@ -730,7 +812,7 @@ mod tests {
         let pusher = Pusher::new(recorder.clone(), Some(&config), None, false, PushText::yo()).unwrap();
         let token = "ab".repeat(32);
         for urgent in [true, false] {
-            assert!(matches!(pusher.wake(PUSH_APNS, token.as_bytes(), urgent).await, Outcome::Sent));
+            assert!(matches!(pusher.wake(PUSH_APNS, token.as_bytes(), urgent, "id").await, Outcome::Sent));
             let sent = recorder.sent.lock().unwrap();
             let body: serde_json::Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
             // "Yo Back" on the Lock Screen even when the notification extension runs out of time.
@@ -765,7 +847,7 @@ mod tests {
         let endpoint = "https://ntfy.example/up_secret123";
         for (urgent, status) in [(true, 200), (false, 201), (true, 204)] {
             *recorder.device_status.lock().unwrap() = Some(status);
-            let out = pusher.wake(PUSH_UNIFIEDPUSH, up_token(endpoint).as_bytes(), urgent).await;
+            let out = pusher.wake(PUSH_UNIFIEDPUSH, up_token(endpoint).as_bytes(), urgent, "id").await;
             assert!(matches!(out, Outcome::Sent));
             let sent = recorder.sent.lock().unwrap();
             let req = sent.last().unwrap();
@@ -817,7 +899,7 @@ mod tests {
         let pusher = Pusher::new(recorder.clone(), None, None, true, PushText::yo()).unwrap();
         let off = oyip::b64(&[4u8; 65]);
         let token = format!("https://ntfy.example/up {off} {AUTH}");
-        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true).await, Outcome::TokenInvalid);
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true, "id").await, Outcome::TokenInvalid);
         assert!(recorder.sent.lock().unwrap().is_empty());
     }
 
@@ -829,7 +911,7 @@ mod tests {
         let endpoint = endpoint.as_bytes();
         for status in [404, 410] {
             *recorder.device_status.lock().unwrap() = Some(status);
-            let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, true).await;
+            let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, true, "id").await;
             assert!(
                 matches!(
                     &out,
@@ -841,7 +923,7 @@ mod tests {
         }
         for (status, category) in [(302, "other"), (401, "auth"), (429, "throttled"), (503, "server")] {
             *recorder.device_status.lock().unwrap() = Some(status);
-            let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, false).await;
+            let out = pusher.wake(PUSH_UNIFIEDPUSH, endpoint, false, "id").await;
             assert!(
                 matches!(
                     &out,
@@ -879,9 +961,13 @@ mod tests {
             &too_long,
         ] {
             let token = up_token(bad);
-            assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true).await, Outcome::TokenInvalid, "{bad}");
+            assert_eq!(
+                pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true, "id").await,
+                Outcome::TokenInvalid,
+                "{bad}"
+            );
         }
-        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, &[0xff, 0xfe], true).await, Outcome::TokenInvalid);
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, &[0xff, 0xfe], true, "id").await, Outcome::TokenInvalid);
         assert!(recorder.sent.lock().unwrap().is_empty());
     }
 
@@ -890,7 +976,7 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         let pusher = Pusher::new(recorder.clone(), None, None, false, PushText::yo()).unwrap();
         let token = up_token("https://ntfy.example/up_secret");
-        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true).await, Outcome::Skipped);
+        assert_eq!(pusher.wake(PUSH_UNIFIEDPUSH, token.as_bytes(), true, "id").await, Outcome::Skipped);
         assert!(recorder.sent.lock().unwrap().is_empty());
     }
 
