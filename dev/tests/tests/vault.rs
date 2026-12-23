@@ -73,10 +73,13 @@ thread_local! {
     static RUNNING: std::cell::RefCell<Option<Arc<Hub>>> = const { std::cell::RefCell::new(None) };
 }
 
+fn running() -> Arc<Hub> {
+    RUNNING.with(|hub| hub.borrow().clone()).expect("a hub of this test")
+}
+
 /// `oy vault reset --app APP` on this test's hub.
 fn reset(app: &str) -> std::io::Result<String> {
-    let hub = RUNNING.with(|hub| hub.borrow().clone()).expect("a hub of this test");
-    tokio::runtime::Runtime::new().unwrap().block_on(hub.reset_vaults(app))
+    tokio::runtime::Runtime::new().unwrap().block_on(running().reset_vaults(app))
 }
 
 impl Zk {
@@ -208,9 +211,9 @@ impl Transport for Lying {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         let mut response = self.inner.request(method, path, headers, body)?;
         if response.status == 200 && path == oyip::net::api::LOOKUP {
-            let mut answer = oyip::net::api::LookupIdentity::read(&response.body).unwrap();
-            if answer.bot.named.found.user_id == self.user {
-                (self.devices)(&mut answer.bot.named.found.devices);
+            let mut answer = oyip::net::api::LookupRemoved::read(&response.body).unwrap();
+            if answer.identity.bot.named.found.user_id == self.user {
+                (self.devices)(&mut answer.identity.bot.named.found.devices);
                 response.body = oyip::encode(&answer);
             }
         }
@@ -1730,7 +1733,7 @@ fn a_removal_whatever_happens_meanwhile() {
                     };
                     let (ran, new) = (Arc::new(AtomicBool::new(false)), Arc::new(std::sync::Mutex::new(None)));
                     let (did, kept) = (ran.clone(), new.clone());
-                    let (own, its_name) = (transport.clone(), name.clone());
+                    let (own, its_name, hub) = (transport.clone(), name.clone(), running());
                     let taker = Arc::new(std::sync::Mutex::new(c));
                     let other = taker.clone();
                     let step: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -1739,6 +1742,7 @@ fn a_removal_whatever_happens_meanwhile() {
                             _ => goes(),
                         }
                         if meantime == Meantime::Reused {
+                            hub.numbers_rested();
                             let new = Client::register_username(own, &its_name, Some(secret), None, Push::none());
                             *kept.lock().unwrap() = Some(new.unwrap());
                         }
@@ -1932,10 +1936,11 @@ fn a_removal_by_the_old_path_goes_by_key_too() {
             assert!(matches!(a.remove_device(1), Err(Error::Refused(400))), "never itself");
             assert!(matches!(a.remove_device(9), Err(Error::Refused(404))));
             let new = Arc::new(std::sync::Mutex::new(None));
-            let (made, own, its_name) = (new.clone(), transport.clone(), name.clone());
+            let (made, own, its_name, hub) = (new.clone(), transport.clone(), name.clone(), running());
             let step: Step = Box::new(move || {
                 let path = oyip::net::api::device_path(2);
                 assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+                hub.numbers_rested();
                 let new = Client::register_username(own, &its_name, Some(secret), None, Push::none()).unwrap();
                 assert_eq!(new.device_number(), 2);
                 *made.lock().unwrap() = Some(new);
@@ -2012,9 +2017,9 @@ impl Transport for Meddles {
         }
         let mut response = self.inner.request(method, path, headers, body)?;
         if response.status == 200 && path == oyip::net::api::LOOKUP && !gone.is_empty() {
-            let mut answer = oyip::net::api::LookupIdentity::read(&response.body).unwrap();
-            if answer.bot.named.found.user_id == self.user {
-                answer.bot.named.found.devices.retain(|d| !gone.contains(&(d.key, d.id)));
+            let mut answer = oyip::net::api::LookupRemoved::read(&response.body).unwrap();
+            if answer.identity.bot.named.found.user_id == self.user {
+                answer.identity.bot.named.found.devices.retain(|d| !gone.contains(&(d.key, d.id)));
                 response.body = oyip::encode(&answer);
             }
         }
@@ -2050,6 +2055,7 @@ fn a_removal_by_a_number_two_devices_had_takes_out_both() {
     assert_eq!(b.vault_key_for_tests(), held);
     let path = oyip::net::api::device_path(2);
     assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+    running().numbers_rested();
     let d = register(transport.clone(), "TWOHADIT", Some(secret), &zk);
     assert_eq!(d.device_number(), 2);
     let line = Arc::new(Before {
@@ -2206,9 +2212,10 @@ fn one_removal(url: &str, zks: &Zk, seed: u64) -> &'static str {
             // the times it is in the vault at once, the write after the look a `409`.
             _ if !enforced && (by_key || at.is_none()) => {
                 let (own, its_name, new, goes) = (direct.clone(), name.clone(), new.clone(), goes(key, number));
-                let written = nobody || chance(2) == 0;
+                let (written, hub) = (nobody || chance(2) == 0, running());
                 Box::new(move || {
                     goes();
+                    hub.numbers_rested();
                     // Lower numbers may be free too.
                     for _ in 0..4 {
                         let made = Client::register_username(own.clone(), &its_name, Some(secret), None, Push::none());
@@ -2307,6 +2314,7 @@ fn a_removal_drops_siblings_by_key_never_by_number() {
     assert_eq!(known(&store), [(2, b.device_key()), (3, old.device_key())], "known here");
     let path = oyip::net::api::device_path(2);
     assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+    running().numbers_rested();
     let d = register(transport.clone(), "BYKEYONE", Some(secret), &zk);
     assert_eq!(d.device_number(), 2);
     a.remove_device(2).unwrap();
