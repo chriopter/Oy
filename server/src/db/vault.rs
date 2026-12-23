@@ -97,6 +97,8 @@ pub struct NewVault<'a> {
     pub identity: Option<(&'a wire::BoundIdentity, &'a [u8])>,
     pub mailboxes: &'a [Mailbox],
     pub now: u64,
+    /// The number of the device this write takes out.
+    pub remove: Option<u8>,
 }
 
 fn blob(bytes: &[u8]) -> Value {
@@ -245,6 +247,14 @@ impl Db {
              AND device_key IN (SELECT id FROM account_mailbox WHERE user_id=?1 AND kind=0)",
             vec![user],
         ));
+        // With the roster that leaves it out, not when it goes after (`remove_own_device`, which may fail and come later).
+        if let Some(number) = new.remove {
+            statements.push((
+                "INSERT OR IGNORE INTO account_device_removed(user_id,device_key,at)
+                 SELECT user_id,device_key,?3 FROM account_device WHERE user_id=?1 AND number=?2",
+                vec![blob(&new.user), Value::Integer(number.into()), int(new.now)],
+            ));
+        }
         match self.write_all(statements).await {
             Ok(_) => Ok(Put::Done),
             Err(error) if error.to_string().contains(STALE) => Ok(Put::Stale),
@@ -438,6 +448,7 @@ mod tests {
             identity: (replaces == 0).then_some((&bound, &[7u8; 4][..])),
             mailboxes,
             now: NOW,
+            remove: None,
         };
         run(db, db.put_vault(&new)).unwrap()
     }

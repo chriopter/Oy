@@ -154,11 +154,18 @@ impl<C: AppContent> Client<C> {
         &mut self,
         handle: &Handle,
         flags: u8,
-        except: Vec<Key>,
+        mut except: Vec<Key>,
     ) -> Result<(api::LookupResult, Option<String>)> {
+        if handle.kind == oyip::net::handle::KIND_USER {
+            self.ask_after(&hex(handle.value.as_slice()), flags & api::LOOKUP_PREKEYS != 0, &mut except);
+        }
         let body = encode(&api::Lookup {
             handle: handle.clone(),
-            flags: flags | api::LOOKUP_USERNAME | api::LOOKUP_BOT | api::LOOKUP_IDENTITY,
+            flags: flags
+                | api::LOOKUP_USERNAME
+                | api::LOOKUP_BOT
+                | api::LOOKUP_IDENTITY
+                | if except.is_empty() { 0 } else { api::LOOKUP_REMOVED },
             except,
         });
         let (headers, _) = self.sign("POST", api::LOOKUP, &body);
@@ -175,14 +182,17 @@ impl<C: AppContent> Client<C> {
             status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => return Err(refused(&response)),
         }
-        let api::LookupIdentity { bot: api::LookupBot { named, bot }, identity } =
-            api::LookupIdentity::read(&response.body)?;
+        let api::LookupRemoved {
+            identity: api::LookupIdentity { bot: api::LookupBot { named, bot }, identity },
+            removed,
+        } = api::LookupRemoved::read(&response.body)?;
         crate::validate_roster(&named.found.devices)?;
         self.check_identity(&named.found, identity.as_ref())?;
         if handle.kind == oyip::net::handle::KIND_USER && handle.value.as_slice() != named.found.user_id {
             return Err(Error::Protocol("the hub answered for another user"));
         }
         let user = hex(&named.found.user_id);
+        self.told_removed(&user, &removed);
         match bot == 1 {
             true => self.state.bots.insert(user),
             false => self.state.bots.remove(&user),

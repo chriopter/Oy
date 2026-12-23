@@ -423,6 +423,11 @@ fn session_key(address: &ProtocolAddress) -> String {
     format!("{}.{}", address.name(), u32::from(address.device_id()))
 }
 
+/// Where the session of a device that is gone is (`set_aside`).
+fn aside_key(address: &ProtocolAddress, device: &[u8; 32]) -> String {
+    format!("{}/{}", session_key(address), oyip::b64(device))
+}
+
 /// The parts of the entries, by the prefix of their names (`s/…`), in `Records::parts`' order.
 const PREFIXES: [&str; 5] = ["s", "i", "p", "sp", "k"];
 /// The Kyber replay list's entry.
@@ -683,6 +688,86 @@ impl Records {
 
     pub fn delete_session(&mut self, address: &ProtocolAddress) {
         self.sessions.0.remove(&session_key(address));
+    }
+
+    /// The session at `address` moved aside, under the key of the device that had it: nothing finds it but
+    /// `decrypt_aside`, and the number is free for the next. Whether there was one.
+    pub fn set_aside(&mut self, address: &ProtocolAddress, device: &[u8; 32]) -> Result<bool> {
+        let held = self.sessions.0.get(&session_key(address))?.map(|session| session.to_vec());
+        let any = held.is_some();
+        if let Some(session) = held {
+            self.sessions.0.insert(aside_key(address, device), session);
+        }
+        self.delete_session(address);
+        Ok(any)
+    }
+
+    /// And back again: the device has its number still. A session made there meanwhile stays.
+    pub fn bring_back(&mut self, address: &ProtocolAddress, device: &[u8; 32]) -> Result<()> {
+        let there = self.sessions.0.get(&session_key(address))?.is_some();
+        let held = self.sessions.0.get(&aside_key(address, device))?.map(|session| session.to_vec());
+        if let (false, Some(session)) = (there, held) {
+            self.sessions.0.insert(session_key(address), session);
+        }
+        self.delete_aside(address, device);
+        Ok(())
+    }
+
+    pub fn delete_aside(&mut self, address: &ProtocolAddress, device: &[u8; 32]) {
+        self.sessions.0.remove(&aside_key(address, device));
+    }
+
+    /// Opens a message in a session set aside. `None`: it does not open in it. Only with `first` one that begins a
+    /// session: it uses this device's prekeys, and that session is set aside too. A session that could not be read now is
+    /// an error.
+    pub fn decrypt_aside(
+        &mut self,
+        address: &ProtocolAddress,
+        device: &[u8; 32],
+        identity: IdentityKey,
+        local: &ProtocolAddress,
+        message: &libsignal_protocol::CiphertextMessage,
+        first: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let key = aside_key(address, device);
+        let Some(session) = self.sessions.0.get(&key)?.and_then(|b| SessionRecord::deserialize(&b).ok()) else {
+            return Ok(None);
+        };
+        let mut sessions = libsignal_protocol::InMemSessionStore::new();
+        now(sessions.store_session(address, &session)).map_err(signal)?;
+        self.trust(address, identity);
+        let opened = match first {
+            true => now(libsignal_protocol::message_decrypt(
+                message,
+                address,
+                local,
+                &mut sessions,
+                &mut self.identities,
+                &mut self.prekeys,
+                &self.signed,
+                &mut self.kyber,
+                &mut rand::rng(),
+            )),
+            false => now(libsignal_protocol::message_decrypt(
+                message,
+                address,
+                local,
+                &mut sessions,
+                &mut self.identities,
+                &mut libsignal_protocol::InMemPreKeyStore::new(),
+                &libsignal_protocol::InMemSignedPreKeyStore::new(),
+                &mut libsignal_protocol::InMemKyberPreKeyStore::new(),
+                &mut rand::rng(),
+            )),
+        };
+        if let Some(not_now) = opened.as_ref().err().and_then(unread) {
+            return Err(not_now);
+        }
+        let Ok(opened) = opened else { return Ok(None) };
+        if let Some(session) = now(sessions.load_session(address)).map_err(signal)? {
+            self.sessions.0.insert(key, session.serialize().map_err(signal)?);
+        }
+        Ok(Some(opened))
     }
 
     /// Signal's answer to a `DecryptionErrorMessage` (spec 3.2): archives the session if it still sends with

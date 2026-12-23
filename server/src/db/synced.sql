@@ -437,6 +437,24 @@ BEGIN SELECT RAISE(ABORT,'reserved username'); END;
 CREATE TRIGGER IF NOT EXISTS retired_device BEFORE INSERT ON account_device
 WHEN EXISTS (SELECT 1 FROM account_device_gone WHERE id=NEW.id)
 BEGIN SELECT RAISE(ABORT,'retired device'); END;
+-- When a device was removed, by its key, for its contacts (`LOOKUP_REMOVED`, spec 3.2): what the hub took from it
+-- before is still theirs to read. Written as it goes (the trigger: whichever node and way), or with the roster that
+-- leaves it out (`put_vault`): the first time counts. Kept 30 days, and with its account.
+CREATE TABLE IF NOT EXISTS account_device_removed (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    device_key BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_device_removed_by_time ON account_device_removed(at);
+CREATE TRIGGER IF NOT EXISTS device_removed AFTER DELETE ON account_device
+WHEN EXISTS (SELECT 1 FROM account WHERE id=OLD.user_id) AND EXISTS (SELECT 1 FROM account_device_gone WHERE id=OLD.id)
+BEGIN
+    INSERT OR IGNORE INTO account_device_removed(user_id, device_key, at)
+        SELECT OLD.user_id, OLD.device_key, gone_at FROM account_device_gone WHERE id=OLD.id;
+    DELETE FROM account_device_removed
+        WHERE at < (SELECT gone_at FROM account_device_gone WHERE id=OLD.id) - 2592000000;
+END;
 
 -- Services on the mesh (spec 4.5). `service`: what runs (names and arguments, never a program); `service_instance`:
 -- each node's instance (its device, a link code it offers, when it was last seen running); `service_claim`: which

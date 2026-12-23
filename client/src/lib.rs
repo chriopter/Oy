@@ -19,6 +19,7 @@ pub mod demo;
 #[cfg(test)]
 mod device_tests;
 pub mod error;
+mod gone;
 pub mod group_size;
 pub mod groups;
 pub mod help;
@@ -705,6 +706,8 @@ pub struct Client<C: AppContent> {
     guest_until: Option<std::time::Instant>,
     /// Payloads parked while an inbox answer is received, out of the state (`receive::inbox_batch`): in every save.
     parked: std::collections::VecDeque<Vec<u8>>,
+    /// The devices the last lookup said were removed, and when: taken in with their list (`gone`).
+    removed_told: Vec<(String, api::RemovedDevice)>,
     /// Inbox ids saved and handed out, not yet acknowledged at the hub. Lost with the process, they come again.
     unacked: Vec<u64>,
     /// Users this process asked the hub the name of (a contact known without one: a group's member), once each.
@@ -1305,6 +1308,7 @@ impl<C: AppContent> Client<C> {
             guest_left: false,
             guest_until: None,
             parked: Default::default(),
+            removed_told: Vec::new(),
             unacked: Vec::new(),
             names_asked: BTreeSet::new(),
             received_ids: Vec::new(),
@@ -1934,6 +1938,7 @@ impl<C: AppContent> Client<C> {
     }
 
     fn forget_device(&mut self, user: &str) {
+        self.forget_gone(|g| g.user == user);
         if let Some(contact) = self.state.contacts.get_mut(user) {
             for device in std::mem::take(&mut contact.devices) {
                 if let Ok(address) = self.address(user, device.slot) {
@@ -1943,7 +1948,18 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// All of it or nothing: a session set aside belongs to a device no longer listed.
     fn take_devices(
+        &mut self,
+        user: &str,
+        account_key: Key,
+        roster: &[api::Device],
+        username: Option<String>,
+    ) -> Result<()> {
+        self.atomic(|c| c.devices_taken(user, account_key, roster, username))
+    }
+
+    fn devices_taken(
         &mut self,
         user: &str,
         account_key: Key,
@@ -1971,8 +1987,15 @@ impl<C: AppContent> Client<C> {
         if known != devices {
             for old in &known {
                 if !devices.contains(old) {
-                    self.records.delete_session(&self.address(user, old.slot)?);
+                    // Another account's device gone altogether: what the hub took from it before is still read (`gone`).
+                    match own || devices.iter().any(|d| d.key == old.key) {
+                        true => self.records.delete_session(&self.address(user, old.slot)?),
+                        false => self.device_gone(user, *old)?,
+                    }
                 }
+            }
+            for device in devices.iter().filter(|d| !own && !known.contains(d)) {
+                self.device_back(user, *device)?;
             }
             let added: Vec<Key> =
                 devices.iter().filter(|d| !known.iter().any(|k| k.key == d.key)).map(|d| d.key).collect();
@@ -4260,10 +4283,10 @@ mod handle_tests {
             [&[0; 16][..], &encode(&payload)].concat()
         };
         client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: [1; 32], ..Contact::default() });
-        client.park(payload(1, 0));
-        client.park(payload(2, 0));
+        client.park(payload(1, 0), 0);
+        client.park(payload(2, 0), 0);
         for n in 0..DEFERRED as u16 + 1 {
-            client.park(payload(3, n));
+            client.park(payload(3, n), 0);
         }
         assert_eq!((client.parked.len(), client.dropped), (DEFERRED, 3));
         assert!(client.parked.contains(&payload(1, 0)), "the contact's");
@@ -4322,14 +4345,14 @@ mod handle_tests {
             };
             [&[0; 16][..], &encode(&payload)].concat()
         };
-        client.park(payload(1, 2000, &[[8; 32], mine, [9; 32]]));
+        client.park(payload(1, 2000, &[[8; 32], mine, [9; 32]]), 0);
         assert_eq!(client.parked, [payload(1, 2000, &[mine])]);
         client.state.contacts.insert(hex(&[1; 16]), Contact { account_key: [1; 32], ..Contact::default() });
         for _ in 0..5 {
-            client.park(payload(9, 200, &[mine]));
+            client.park(payload(9, 200, &[mine]), 0);
         }
         for n in 0..100 {
-            client.park(payload(10 + n % 60, 30_000, &[mine]));
+            client.park(payload(10 + n % 60, 30_000, &[mine]), 0);
         }
         let bytes: usize = client.parked.iter().map(Vec::len).sum();
         assert!((900 << 10..=1 << 20).contains(&bytes), "{bytes}");

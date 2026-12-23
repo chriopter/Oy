@@ -404,7 +404,8 @@ pub struct Lookup {
     pub handle: Handle,
     /// `LOOKUP_PREKEYS` and `LOOKUP_USERNAME`; 0: only who it is.
     pub flags: u8,
-    /// Devices whose bundles are not wanted: those the sender has sessions with.
+    /// Devices whose bundles are not wanted: those the sender has sessions with. With `LOOKUP_REMOVED` also those it
+    /// asks after.
     pub except: Vec<[u8; KEY_LEN]>,
 }
 
@@ -488,6 +489,32 @@ impl LookupIdentity {
     /// Also of a hub that knows no identities (a `LookupBot`, or older).
     pub fn read(answer: &[u8]) -> Result<LookupIdentity, crate::Error> {
         crate::decode(answer).or_else(|_| Ok(LookupIdentity { bot: LookupBot::read(answer)?, identity: None }))
+    }
+}
+
+/// `Lookup::flags`, bit 4, with the three before: answer `LookupRemoved` (spec 3.2). A hub before it answers without.
+pub const LOOKUP_REMOVED: u8 = 16;
+
+/// A device its account removed: its key, and when, by the hub's clock (as `InboxItem::received_ms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct RemovedDevice {
+    pub key: [u8; KEY_LEN],
+    pub at_ms: u64,
+}
+
+/// The answer to a lookup with `LOOKUP_REMOVED` too: of the devices named in `except`, those the account removed in the
+/// last 30 days. Only those named: who does not know a device's key learns nothing of it.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct LookupRemoved {
+    pub identity: LookupIdentity,
+    pub removed: Vec<RemovedDevice>,
+}
+
+impl LookupRemoved {
+    /// Also of a hub that does not tell it (a `LookupIdentity`, or older).
+    pub fn read(answer: &[u8]) -> Result<LookupRemoved, crate::Error> {
+        crate::decode(answer)
+            .or_else(|_| Ok(LookupRemoved { identity: LookupIdentity::read(answer)?, removed: Vec::new() }))
     }
 }
 

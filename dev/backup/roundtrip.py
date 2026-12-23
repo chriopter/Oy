@@ -189,7 +189,8 @@ SYNCED = (("account", "id"), ("account_key", "key"), ("account_name", "app, kind
           ("account_prekey", "device_id, kind, id"), ("account_backup", "user_id"),
           ("account_contact_key", "user_id"), ("account_attestation", "user_id"), ("account_storage", "user_id"),
           ("account_profile", "user_id"), ("grp", "id"), ("grp_gone", "id"), ("grp_change", "id"),
-          ("account_slot_gone", "user_id, number"))
+          ("account_slot_gone", "user_id, number"),
+          ("account_device_removed", "user_id, device_key"))
 
 
 def main():

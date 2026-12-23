@@ -459,7 +459,16 @@ pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(devic
                 true => hub.db.identity_proof(&found.user_id)?,
                 false => None,
             };
-            encode(&api::LookupIdentity { bot, identity })
+            let identity = api::LookupIdentity { bot, identity };
+            match asked(api::LOOKUP_REMOVED) {
+                true => {
+                    let there: Vec<_> = identity.bot.named.found.devices.iter().map(|d| d.key).collect();
+                    let asked: Vec<_> = request.except.iter().filter(|key| !there.contains(key)).copied().collect();
+                    let removed = hub.db.removed_devices(&found.user_id, &asked).await?;
+                    encode(&api::LookupRemoved { identity, removed })
+                }
+                false => encode(&identity),
+            }
         }
         (true, true) => encode(&api::LookupBot { named: named(result), bot: found.bot.into() }),
     };

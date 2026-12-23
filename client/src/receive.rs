@@ -111,7 +111,8 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         self.beside.inbox_read_at = Some(self.monotonic());
-        match self.settle() {
+        let forgotten = self.forget_gone_in_time();
+        match self.settle() || forgotten {
             true => self.persist(),
             false => Ok(()),
         }
@@ -164,7 +165,10 @@ impl<C: AppContent> Client<C> {
                 continue;
             }
             let mut verified = false;
-            match self.receive(&payload, &mut refreshed, &mut verified) {
+            self.received_ms = self.parked_at(&payload);
+            let received = self.receive(&payload, &mut refreshed, &mut verified);
+            self.received_ms = None;
+            match received {
                 Ok(()) => {}
                 Err(error) if crate::groups::not_now(&error) => {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
@@ -198,7 +202,7 @@ impl<C: AppContent> Client<C> {
             };
             let sender = sender_of(&payload);
             if sender.is_some_and(|s| kept.contains(&s)) && self.proven(&payload) {
-                self.park(payload);
+                self.park(payload, item.received_ms);
                 done.push(item.id);
                 continue;
             }
@@ -223,7 +227,7 @@ impl<C: AppContent> Client<C> {
                 // them is read and received (no envelope holds up the inbox).
                 Err(Error::Refused(status::RATE_LIMITED)) => {
                     kept.extend(sender.filter(|s| self.parks_by(s, verified)));
-                    self.park(payload);
+                    self.park(payload, item.received_ms);
                 }
                 // Not this envelope's fault (the network, this device refused or replaced, the state not readable now):
                 // it stays at the hub and is read again next time.
@@ -237,6 +241,7 @@ impl<C: AppContent> Client<C> {
             done.push(item.id);
         }
         self.state.deferred = std::mem::take(&mut self.parked);
+        self.note_parked();
         if later && !full && stopped.is_none() {
             return Ok((false, done));
         }
@@ -303,8 +308,12 @@ impl<C: AppContent> Client<C> {
     /// Parks a payload for a later sync (`State::deferred`), so the inbox never stops behind it. Past `DEFERRED` the
     /// sender with the most parked (or the most bytes, past those) loses their oldest, a contact only when no stranger
     /// has any.
-    pub(crate) fn park(&mut self, payload: Vec<u8>) {
-        self.parked.push_back(self.for_this_device(payload));
+    pub(crate) fn park(&mut self, payload: Vec<u8>, received_ms: u64) {
+        let payload = self.for_this_device(payload);
+        if self.parked_at(&payload).is_none() {
+            self.state.deferred_at.push((sha256(&payload), received_ms));
+        }
+        self.parked.push_back(payload);
         loop {
             let many = self.parked.len() > DEFERRED;
             if !many && self.parked.iter().map(Vec::len).sum::<usize>() <= DEFERRED_BYTES {
@@ -579,9 +588,17 @@ impl<C: AppContent> Client<C> {
         // device can still deliver). Nothing the payload claims is taken in before its message opens: anyone can seal
         // one. So it is opened first (and undone): only a message of that account's asks the hub, or waits for it; one
         // that does not open is no one's to ask about, and goes the way of any that does not (a decryption error).
-        let other = unpinned.is_none() && !self.knows_device(&user, &payload.device_key, payload.device_id);
+        let mut other = unpinned.is_none() && !self.knows_device(&user, &payload.device_key, payload.device_id);
         let address = self.address(&user, payload.device_id)?;
         let bytes = copy.message.as_slice();
+        // Sealed by a device its account removed, whose session is still here: apart from whoever has its number now.
+        let from = Slot { key: payload.device_key, slot: payload.device_id };
+        if other && certified.is_some() && copy.kind != KIND_PLAINTEXT && self.is_gone(&user, &from) {
+            if !self.asked_after(&user, &payload, &copy, verified)? {
+                return self.receive_gone(&user, &payload, &copy, verified);
+            }
+            other = !self.knows_device(&user, &payload.device_key, payload.device_id);
+        }
         if other && copy.kind != KIND_PLAINTEXT && self.opens(&address, &payload.account_key, copy.kind, bytes)? {
             *verified = true;
             // Every envelope in this batch arrived before the lookup: no second one, what it told says for each device
@@ -594,16 +611,19 @@ impl<C: AppContent> Client<C> {
                     self.note("a device under another's number: later".into());
                     return Err(Error::Refused(status::RATE_LIMITED));
                 }
-                let (found, username) = self.lookup(&Handle::user(&user_bytes(&user)?), 0, Vec::new())?;
+                let (found, username) = self.lookup(&Handle::user(&user_bytes(&user)?), 0, vec![payload.device_key])?;
                 theirs = found.account_key == payload.account_key;
                 if theirs {
                     self.take_devices(&user, found.account_key, &found.devices, username)?;
                 }
                 *checked = Some(payload.account_key);
             }
-            let from = Slot { key: payload.device_key, slot: payload.device_id };
             if !theirs || !self.devices_of(&user).contains(&from) {
-                self.note("a message from a replaced device".into());
+                // Known until the hub was asked just now, and it said when it went.
+                if theirs && certified.is_some() && self.is_gone(&user, &from) {
+                    return self.receive_gone(&user, &payload, &copy, verified);
+                }
+                self.drop_one("a message from a replaced device".into());
                 return Ok(());
             }
             // Listed by the hub, but content only from a device the account's signed roster lists (spec 2.6).
@@ -992,7 +1012,7 @@ impl<C: AppContent> Client<C> {
 }
 
 /// A copy's session message by its kind (spec 3.2).
-fn session_message(kind: u8, bytes: &[u8]) -> Result<CiphertextMessage> {
+pub(crate) fn session_message(kind: u8, bytes: &[u8]) -> Result<CiphertextMessage> {
     match kind {
         KIND_PREKEY => PreKeySignalMessage::try_from(bytes).map(CiphertextMessage::PreKeySignalMessage),
         KIND_MESSAGE => SignalMessage::try_from(bytes).map(CiphertextMessage::SignalMessage),

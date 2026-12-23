@@ -1413,6 +1413,33 @@ impl Db {
         })
     }
 
+    /// Of these devices, those `user` removed in the last 30 days, and when (`LOOKUP_REMOVED`). One not found is read
+    /// again at a barrier: this copy may be behind the roster that left it out.
+    pub async fn removed_devices(&self, user: &UserId, keys: &[Key]) -> rusqlite::Result<Vec<api::RemovedDevice>> {
+        let read = || -> rusqlite::Result<Vec<api::RemovedDevice>> {
+            let conn = self.conn();
+            let mut at = conn.prepare_cached(
+                "SELECT at FROM account_device_removed WHERE user_id = ?1 AND device_key = ?2 AND at >= ?3",
+            )?;
+            let since = crate::now_ms().saturating_sub(30 * DAY_MS);
+            let mut found = Vec::new();
+            for key in keys {
+                if let Some(at) = at.query_row(params![user, key, since], |r| r.get::<_, i64>(0)).optional()? {
+                    found.push(api::RemovedDevice { key: *key, at_ms: at as u64 });
+                }
+            }
+            Ok(found)
+        };
+        let found = read()?;
+        match &self.murm {
+            Some(murm) if found.len() < keys.len() => {
+                murm.fresh().await?;
+                read()
+            }
+            _ => Ok(found),
+        }
+    }
+
     pub fn is_gone(&self, device: &DeviceId) -> rusqlite::Result<bool> {
         self.conn().prepare_cached("SELECT 1 FROM account_device_gone WHERE id = ?1")?.exists([device])
     }
@@ -5869,6 +5896,7 @@ mod tests {
                 [
                     "account_by_app",
                     "account_device_by_user",
+                    "account_device_removed_by_time",
                     "account_key_by_user",
                     "account_mailbox_by_id",
                     "account_name_by_user",
@@ -5876,6 +5904,7 @@ mod tests {
                     "attest_challenge_by_device",
                     "attest_challenge_by_expiry",
                     "device_link_by_expiry",
+                    "device_removed",
                     "diag_install_by_day",
                     "diag_recent",
                     "diag_stat_deleted",

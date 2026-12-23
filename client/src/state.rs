@@ -792,6 +792,17 @@ where
     })
 }
 
+/// A contact's device its account removed (`gone`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoneDevice {
+    pub user: String,
+    pub device: Slot,
+    /// When this device learned of it (its own clock, ms): kept for an hour from then.
+    pub learned: u64,
+    /// When the hub removed it (the hub's clock, ms); none: not told yet.
+    pub removed: Option<u64>,
+}
+
 /// A user's device: its key and its number from the hub, the session's address (spec 3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slot {
@@ -1294,6 +1305,12 @@ pub struct State<C> {
     /// Payloads from an unknown device that could not be looked up now: received again later (at most `DEFERRED`).
     #[serde(with = "compact::list")]
     pub deferred: VecDeque<Vec<u8>>,
+    /// When the hub took each of them, by its hash: beside them, as versions without it read `deferred` as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_at: Vec<(Key, u64)>,
+    /// Contacts' devices removed lately, whose sessions still open what the hub took from them before (`gone`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gone_devices: Vec<GoneDevice>,
     /// Yos received (by the app or the notification service) since the app last showed them: the badge.
     #[serde(default)]
     pub unread: u32,

@@ -455,6 +455,7 @@ fn lookup_and_conflict_keep_usable_sessions_and_reencrypt() {
     assert_eq!(requests.len(), 2);
     assert!(requests.iter().all(|r| r.flags & api::LOOKUP_PREKEYS != 0));
     assert_eq!(requests[1].except, [q.state.device_key]);
+    assert!(requests[1].flags & api::LOOKUP_REMOVED != 0);
 }
 
 #[test]
@@ -1049,4 +1050,142 @@ fn a_name_is_asked_only_for_a_message_that_opened() {
     assert_eq!((asked.0.load(Ordering::SeqCst), to.names_asked.len()), (0, 0));
     receive(&mut to, &made[0].payload).unwrap();
     assert_eq!(asked.0.load(Ordering::SeqCst), 1, "asked with the one that opened");
+}
+
+/// What the hub says of a device of one account says nothing of another's with the same key, and does not end it here.
+#[test]
+fn a_removed_device_is_its_accounts_alone() {
+    struct Hub(api::LookupResult);
+    impl Transport for Hub {
+        fn request(
+            &self,
+            _: &str,
+            path: &str,
+            _: &[(String, String)],
+            _: &[u8],
+        ) -> std::result::Result<Response, String> {
+            let body = match path == api::LOOKUP {
+                true => encode(&api::LookupNamed { found: self.0.clone(), username: Some(b"Peer".as_slice().into()) }),
+                false => encode(&api::Inbox { items: vec![], prekeys_left: 10 }),
+            };
+            Ok(Response { status: 200, body })
+        }
+    }
+    let (mut c, mut p) = (phone(1, 1), phone(2, 2));
+    c.state.storage_fetched = true;
+    let (user, other, key) = (p.user_id().to_owned(), hex(&[9; 16]), p.state.device_key);
+    c.transport = Arc::new(Hub(api::LookupResult {
+        user_id: [2; 16],
+        account_key: p.my_account_key(),
+        devices: vec![rostered(&p)],
+        bundles: vec![bundle(&mut p)],
+    }));
+    c.start_chat(&Handle::user(&[2; 16])).unwrap();
+    c.enqueue(&user, plaintext(None, Demo::Ping));
+    c.deliveries().unwrap();
+    let device = crate::state::Slot { key, slot: p.state.device_number };
+    assert!(c.records.usable(&c.address(&user, device.slot).unwrap()));
+    c.told_removed(&other, &[api::RemovedDevice { key, at_ms: u64::MAX }]);
+    c.device_gone(&user, device).unwrap();
+    assert!(c.is_gone(&user, &device));
+    assert_eq!(c.state.gone_devices[0].removed, None);
+    c.told_removed(&user, &[api::RemovedDevice { key, at_ms: 7 }]);
+    c.told_removed(&other, &[api::RemovedDevice { key, at_ms: u64::MAX }]);
+    // The other account's device, in a session of its own.
+    let mut o = phone(9, 2);
+    o.state.device_key = key;
+    c.take_devices(&other, o.my_account_key(), &[rostered(&o)], None).unwrap();
+    c.take_bundles(&other, o.my_account_key(), &[bundle(&mut o)]).unwrap();
+    let at = c.address(&other, device.slot).unwrap();
+    assert_eq!(o.state.device_number, device.slot);
+    c.encrypt_for(&other, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+    assert!(c.records.usable(&at));
+    c.device_gone(&other, device).unwrap();
+    assert_eq!(c.state.gone_devices.iter().map(|g| g.removed).collect::<Vec<_>>(), [Some(7), Some(u64::MAX)]);
+    c.device_back(&other, device).unwrap();
+    assert!(c.records.usable(&at) && !c.is_gone(&other, &device));
+    assert!(c.is_gone(&user, &device));
+    assert_eq!(c.state.gone_devices[0].removed, Some(7));
+    let back = c.address(&user, device.slot).unwrap();
+    assert!(!c.records.usable(&back));
+    c.device_back(&user, device).unwrap();
+    assert!(c.records.usable(&back), "its own session");
+}
+
+/// The device whose message makes this one ask the hub is asked after, whatever else is known of its account.
+#[test]
+fn the_device_that_wrote_is_asked_after_first() {
+    struct Asked(Mutex<Vec<api::Lookup>>);
+    impl Transport for Asked {
+        fn request(
+            &self,
+            _: &str,
+            path: &str,
+            _: &[(String, String)],
+            body: &[u8],
+        ) -> std::result::Result<Response, String> {
+            if path == api::LOOKUP {
+                self.0.lock().unwrap().push(decode(body).unwrap());
+            }
+            Ok(Response { status: status::NOT_FOUND, body: vec![] })
+        }
+    }
+    let (mut from, mut to) = (phone(1, 1), phone(2, 2));
+    let (user, me) = (from.user_id().to_owned(), to.user_id().to_owned());
+    to.take_devices(&user, from.my_account_key(), &[rostered(&from)], None).unwrap();
+    from.take_devices(&me, to.my_account_key(), &[rostered(&to)], None).unwrap();
+    from.take_bundles(&me, to.my_account_key(), &[bundle(&mut to)]).unwrap();
+    let (made, _) = from.encrypt_for(&me, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+    to.state.contacts.get_mut(&user).unwrap().devices =
+        (1..=16).map(|n| crate::state::Slot { key: [100 + n; 32], slot: n }).collect();
+    let hub = Arc::new(Asked(Mutex::default()));
+    to.transport = hub.clone();
+    let _ = receive(&mut to, &made[0].payload);
+    let asked = hub.0.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].except.contains(&from.state.device_key) && asked[0].except.len() == 16);
+}
+
+/// What comes again while it waits has one time, the first.
+#[test]
+fn a_payload_parked_again_keeps_one_time() {
+    let mut c = phone(1, 1);
+    for at in [5, 6, 7] {
+        c.park(vec![1; 40], at);
+    }
+    assert_eq!(c.state.deferred_at.iter().map(|(_, at)| *at).collect::<Vec<_>>(), [5]);
+    assert_eq!(c.parked_at(&[1; 40]), Some(5));
+}
+
+/// A Yo with which a device began its session, read only after its account removed it: shown like any other the hub took
+/// well before, and never one it took later, which uses up none of this device's prekeys.
+#[test]
+fn the_first_yo_of_a_device_removed_meanwhile_is_shown() {
+    let one_time = |c: &Client| c.records.export().unwrap().keys().filter(|k| k.starts_with("p/")).count();
+    let shown = |taken: u64| {
+        let (mut from, mut to) = (phone(2, 2), phone(1, 1));
+        let (user, me) = (from.user_id().to_owned(), to.user_id().to_owned());
+        from.take_devices(&me, to.my_account_key(), &[rostered(&to)], None).unwrap();
+        from.take_bundles(&me, to.my_account_key(), &[bundle(&mut to)]).unwrap();
+        let (made, _) = from.encrypt_for(&me, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+        // Known here by a session this device began, as after a delivery answered with their list.
+        to.take_devices(&user, from.my_account_key(), &[rostered(&from)], None).unwrap();
+        to.take_bundles(&user, from.my_account_key(), &[bundle(&mut from)]).unwrap();
+        to.encrypt_for(&user, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+        let device = crate::state::Slot { key: from.state.device_key, slot: from.state.device_number };
+        to.told_removed(&user, &[api::RemovedDevice { key: device.key, at_ms: 20_000 }]);
+        to.take_devices(&user, from.my_account_key(), &[], None).unwrap();
+        let prekeys = one_time(&to);
+        to.received_ms = Some(taken);
+        let opened = [&user_bytes(&user).unwrap()[..], &made[0].payload].concat();
+        to.receive(&opened, &mut Default::default(), &mut false).unwrap();
+        let again = to.receive(&opened, &mut Default::default(), &mut false);
+        assert!(again.is_ok());
+        assert!(!to.records.usable(&to.address(&user, device.slot).unwrap()), "nothing goes to it");
+        let yos = to.state.events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+        (yos, prekeys - one_time(&to))
+    };
+    assert_eq!(shown(10_000), (1, 1));
+    assert_eq!(shown(15_000), (0, 0), "within the margin");
+    assert_eq!(shown(30_000), (0, 0), "after its removal");
 }

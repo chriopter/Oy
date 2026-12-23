@@ -112,6 +112,24 @@ CREATE TABLE IF NOT EXISTS account_device_gone (
     id BLOB PRIMARY KEY,
     gone_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- When a device was removed, by its key, for its contacts (`LOOKUP_REMOVED`, spec 3.2): what the hub took from it
+-- before is still theirs to read. Written as it goes (the trigger: whichever node and way), or with the roster that
+-- leaves it out (`put_vault`): the first time counts. Kept 30 days, and with its account.
+CREATE TABLE IF NOT EXISTS account_device_removed (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    device_key BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS account_device_removed_by_time ON account_device_removed(at);
+CREATE TRIGGER IF NOT EXISTS device_removed AFTER DELETE ON account_device
+WHEN EXISTS (SELECT 1 FROM account WHERE id=OLD.user_id) AND EXISTS (SELECT 1 FROM account_device_gone WHERE id=OLD.id)
+BEGIN
+    INSERT OR IGNORE INTO account_device_removed(user_id, device_key, at)
+        SELECT OLD.user_id, OLD.device_key, gone_at FROM account_device_gone WHERE id=OLD.id;
+    DELETE FROM account_device_removed
+        WHERE at < (SELECT gone_at FROM account_device_gone WHERE id=OLD.id) - 2592000000;
+END;
 -- Each device's prekeys (spec 3.1), as it uploaded them: kind 0 its signed prekey, 1 its last resort Kyber prekey
 -- (one of each), 2 one-time EC prekeys, 3 one-time Kyber prekeys (each handed out once).
 CREATE TABLE IF NOT EXISTS account_prekey (

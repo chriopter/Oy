@@ -56,6 +56,9 @@ pub struct IdentityPin {
     pub serial: u64,
     /// The device keys the latest roster vouches for.
     pub devices: Vec<Key>,
+    /// Those a roster checked here before it did and this one does not (the last few).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub before: Vec<Key>,
 }
 
 mod pin_b64 {
@@ -919,6 +922,8 @@ impl<C: AppContent> Client<C> {
         if roster.user_id != found.user_id {
             return Err(Error::Protocol("roster of another account"));
         }
+        let devices: Vec<Key> = roster.devices.iter().map(|d| d.device_key).collect();
+        let mut before = Vec::new();
         if let Some(pin) = self.state.identities.get(&user) {
             if pin.key != binding.identity_key.as_slice() {
                 return Err(Error::Protocol("identity changed"));
@@ -926,9 +931,11 @@ impl<C: AppContent> Client<C> {
             if roster.serial < pin.serial {
                 return Err(Error::Protocol("roster older"));
             }
+            before = pin.devices.iter().chain(&pin.before).filter(|key| !devices.contains(key)).copied().collect();
+            before.truncate(crate::gone::PER_CONTACT);
         }
-        let devices = roster.devices.iter().map(|d| d.device_key).collect();
-        let pin = IdentityPin { key: binding.identity_key.as_slice().to_vec(), serial: roster.serial, devices };
+        let key = binding.identity_key.as_slice().to_vec();
+        let pin = IdentityPin { key, serial: roster.serial, devices, before };
         self.state.identities.insert(user, pin);
         Ok(())
     }

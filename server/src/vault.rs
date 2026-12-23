@@ -144,6 +144,7 @@ pub(crate) async fn put_vault(State(hub): Hubs, headers: HeaderMap, Auth(device,
         identity: bound,
         mailboxes: &write.mailboxes,
         now: now_ms(),
+        remove: write.remove,
     };
     match hub.db.put_vault(&new).await? {
         Put::Done => {}
