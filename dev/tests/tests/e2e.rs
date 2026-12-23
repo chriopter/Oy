@@ -552,6 +552,54 @@ fn a_wait_cut_off_by_the_app_leaves_the_relay_as_it_was() {
     assert!(relay.current(std::time::Instant::now()).is_some(), "the relay is used on");
 }
 
+/// A probe begun while another flush has an envelope on its way to PING (the listener's, right after a chat began) goes
+/// after it: it was dropped unsent, and "No answer" came after its whole time.
+#[test]
+fn a_probe_behind_a_delivery_on_its_way_is_sent_after_it() {
+    use oy_client::Sent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (url, zk) = hub();
+    let mut ping = client(&url, "demo", "PING", &zk);
+    ping.set_requests_open(true).unwrap();
+    let id = ping.user_id().to_owned();
+    let mut a = client(&url, "demo", "BUSYPROBER", &zk);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let responder = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            ping.sync(1).unwrap();
+            for (user, token) in ping.take_probe_requests() {
+                ping.echo_probe(&user, token).unwrap();
+            }
+        }
+    });
+    let first = a.round_trip_probe("PING", 5000);
+    let mut flush = a.send_begin(&id, Demo::Ping).expect("a session is there");
+    let mut probe = a.round_trip_probe_begin("PING", 5000).unwrap();
+    let began = probe.began;
+    loop {
+        let answers = flush.send();
+        match a.send_end(&flush, answers) {
+            Sent::More(more) => flush = more,
+            Sent::Done(done) => break drop(done.unwrap()),
+        }
+    }
+    let answered = loop {
+        let Some(mut reply) = probe.receive(5000) else { break false };
+        if a.round_trip_probe_poll(&mut reply).unwrap() {
+            break true;
+        }
+        if began.elapsed() > Duration::from_secs(4) {
+            break false;
+        }
+        probe = a.round_trip_probe_wait(&reply, 2000).unwrap();
+    };
+    stop.store(true, Ordering::Relaxed);
+    responder.join().unwrap();
+    assert!(first.unwrap().is_some());
+    assert!(answered, "PING never had it");
+}
+
 /// The probe's own long poll, held for its whole wait: the reply can only come through the listener's.
 struct Held(Arc<dyn Transport>);
 

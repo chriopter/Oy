@@ -49,6 +49,7 @@ impl<C: AppContent> Client<C> {
         self.storage_fetched()?;
         self.acknowledge_inbox()?;
         self.certificate_first()?; // its fetch is none of the time measured
+        self.drop_probes(&user); // one left behind a flush that failed
         let ticket = identity::random();
         let wait = self.probe_wait(timeout_ms);
         self.atomic(|c| {
@@ -69,16 +70,12 @@ impl<C: AppContent> Client<C> {
             let _ = received.send(Some(sending.send()));
         });
         let delivered = self.deliver_now();
-        // A probe never becomes a deferred send; the ratchet state stays saved.
-        self.state.outbox.retain(|item| {
-            item.user != user
-                || !decode::<Plain>(&item.plain)
-                    .ok()
-                    .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
-                    .is_some_and(|message| {
-                        message.content.control() == Some(oyip::seal::control::Control::Probe(ticket))
-                    })
-        });
+        // A probe never becomes a deferred send; the ratchet state stays saved. But for one behind an envelope of
+        // another flush on its way to the service (`deliveries` passed it over): that flush sends it next (`send_end`).
+        // Dropped, the service never had it and the probe waited out its time for nothing.
+        if !self.delivering.contains(&user) {
+            self.drop_probes(&user);
+        }
         self.persist()?;
         delivered?;
         self.unacked.extend(std::mem::take(&mut self.received_ids));
@@ -88,6 +85,19 @@ impl<C: AppContent> Client<C> {
             self.probe_wake = Some((user.clone(), ticket, wake));
         }
         Ok(Probe { user, ticket, began, wait, response })
+    }
+
+    /// The probes still in the outbox for the service, gone.
+    fn drop_probes(&mut self, user: &str) {
+        self.state.outbox.retain(|item| {
+            item.user != user
+                || !decode::<Plain>(&item.plain)
+                    .ok()
+                    .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
+                    .is_some_and(|message| {
+                        matches!(message.content.control(), Some(oyip::seal::control::Control::Probe(_)))
+                    })
+        });
     }
 
     pub(super) fn probe_wait(&mut self, timeout_ms: u64) -> InboxWait {
