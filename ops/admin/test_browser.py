@@ -112,23 +112,23 @@ class BrowserTests(unittest.TestCase):
                 for label in sum((c["rows"] for c in s["cards"]), []):
                     self.assertIn(label, ROW_DEFS, f"a one-line definition for the row {label!r} (app.js ROW_DEFS)")
                 self.assertGreater(s["pingBars"], 0, "the Ping p90 bars, by their thresholds")
-                # Each card's [left, top, right, bottom]: Performance under App, Accounts & security under Users, a gap apart.
+                # Each card's [left, top, right, bottom]: Accounts & security under Users, Performance under Problems, a gap apart.
                 pl = s["place"]
-                for above, below in (("grp-vr", "delivery-rows"), ("uc-rows", "acc-rows")):
+                for above, below in (("uc-rows", "acc-rows"), ("grp-pr", "delivery-rows")):
                     self.assertEqual((pl[above][0], pl[above][2]), (pl[below][0], pl[below][2]), f"{below} as wide as {above}")
                     self.assertTrue(8 <= pl[below][1] - pl[above][3] <= 20, f"{below} right under {above}: {pl}")
                 if key.endswith("1280"):
                     self.assertEqual(pl["grp-vr"][1], pl["uc-rows"][1], "App, Users and Problems side by side at the top")
                     self.assertEqual(pl["uc-rows"][1], pl["grp-pr"][1])
                     self.assertTrue(pl["grp-vr"][0] < pl["uc-rows"][0] < pl["grp-pr"][0], "App left, Users in the middle, Problems right")
-                    bottoms = [pl[i][3] for i in ("delivery-rows", "acc-rows", "grp-pr")]
+                    bottoms = [pl[i][3] for i in ("grp-vr", "acc-rows", "delivery-rows")]
                     self.assertLessEqual(max(bottoms) - min(bottoms), 1, "the three columns equally high")
                 elif key.endswith("1000"):
-                    self.assertEqual(pl["t-mesh"][1], pl["grp-pr"][1], "Problems beside the Mesh")
-                    self.assertEqual(pl["grp-vr"][1], pl["uc-rows"][1], "below them App and Users side by side")
+                    self.assertEqual(pl["t-mesh"][1], pl["grp-vr"][1], "App beside the Mesh")
+                    self.assertEqual(pl["uc-rows"][1], pl["grp-pr"][1], "below them Users and Problems side by side")
                     self.assertLessEqual(abs(pl["delivery-rows"][3] - pl["acc-rows"][3]), 1, "the two columns equally high")
                 else:
-                    tops = [pl[i][1] for i in ("grp-vr", "delivery-rows", "uc-rows", "acc-rows", "grp-pr")]
+                    tops = [pl[i][1] for i in ("grp-vr", "uc-rows", "acc-rows", "grp-pr", "delivery-rows")]
                     self.assertEqual(tops, sorted(tops), "on a phone one under the other, in this order")
 
     def actions(self, engine):
