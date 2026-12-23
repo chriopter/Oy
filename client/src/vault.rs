@@ -617,12 +617,15 @@ impl<C: AppContent> Client<C> {
     // ---- devices ----
 
     /// Takes a device out of the account: a new vault key it never sees, the roster without it, and the hub removes it
-    /// (spec 2.6). `false`: neither the signed roster nor the hub has it. That alone says "none such": a `404` to any
-    /// request on the way is an error here, the device may be in the roster still, with the vault key.
+    /// (spec 2.6). One rule: it always writes, whoever has the device or was first. `Ok` says that a new vault key
+    /// without the device was written since this began; `false`, that no device has that number, which one that was
+    /// never in the roster and is gone from the hub may have had, with the vault key. A `404` to any request on the way
+    /// is an error.
     pub(crate) fn remove_device_with_new_key(&mut self, device: Going) -> Result<bool> {
-        match self.write_or_nowhere(Change { new_key: true, remove: Some(device), ..Change::default() }) {
+        match self.write_change(Change { new_key: true, remove: Some(device), ..Change::default() }) {
+            Ok(written) => Ok(matches!(written.remove, Some(Going::Key(_)))),
             Err(Error::Refused(status::NOT_FOUND)) => Err(Error::Protocol("vault: not found")),
-            went => went,
+            Err(error) => Err(error),
         }
     }
 
@@ -1009,42 +1012,29 @@ impl<C: AppContent> Client<C> {
 
     /// The change made to the hub's vault and written, read again on `409`.
     fn write_vault(&mut self, change: Change) -> Result<()> {
-        self.write_or_nowhere(change).map(drop)
+        self.write_change(change).map(drop)
     }
 
-    /// `write_vault`; `false`, and nothing written: the device to take out is neither in the signed roster nor at the hub.
-    fn write_or_nowhere(&mut self, mut change: Change) -> Result<bool> {
+    /// `write_vault`; the change as it was written, the device to take out by its key where there was one.
+    fn write_change(&mut self, mut change: Change) -> Result<Change> {
         let user = user_bytes(&self.state.user_id)?;
         // The storage read under the key of now before a new one: a device just in through a door has not read it.
         if change.new_key && !self.state.storage_fetched {
             self.sync_storage_quietly()?;
         }
-        let mut looked = false;
         for _ in 0..WRITE_TRIES {
             let state = self.vault_get()?.flatten().ok_or(Error::Protocol("no vault"))?;
             let roster = self.check_state(&state)?;
             let listed = self.account_slots()?;
             let (gone, remove) = match change.remove {
-                Some(device) => match device_going(&roster, &listed, device)? {
-                    Some((key, number)) => (Some(key), number),
-                    None => {
-                        // By its key from the second look on (below): it was there, and another took it out meanwhile.
-                        if let Going::Key(key) = device {
-                            self.forget_siblings(&[key])?;
-                            self.persist()?;
-                        }
-                        return Ok(looked);
-                    }
-                },
+                Some(device) => device_going(&roster, &listed, device)?,
                 None => (None, None),
             };
             if gone == Some(self.state.device_key) {
                 return Err(Error::Refused(status::BAD_REQUEST));
             }
             // Looked at again, it is this device still: its number may be another's by then.
-            if let Some(gone) = gone {
-                (change.remove, looked) = (Some(Going::Key(gone)), true);
-            }
+            change.remove = gone.map(Going::Key).or(change.remove);
             let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
             let me = self.state.device_key;
             // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox. Newer
@@ -1271,7 +1261,7 @@ impl<C: AppContent> Client<C> {
                     if rekeyed {
                         let _ = self.sync_storage_quietly();
                     }
-                    return Ok(true);
+                    return Ok(change);
                 }
                 // Another device wrote first, or a device came or went meanwhile: read again.
                 status::CONFLICT => continue,
@@ -1398,13 +1388,14 @@ fn trim_name(name: &str) -> String {
     name.trim().chars().take(32).collect()
 }
 
-/// The device a removal takes out, its key and its number for the hub (none: only the roster has it still). The signed
-/// roster says which device a number is and which number a device has, never the hub (`listed`), as long as the account
-/// has that device. One the roster does not list goes by the hub's number: registered and not in it yet, as each device
-/// linked in the dry run is until the next vault write, or left by a removal half done. The write must not list it either,
-/// or the hub refuses it (`409`) however often it is made anew. `None`: neither has it. Where the hub's number says another
-/// device than the roster's nothing is written: said to be gone, the device would keep its place and get the new key.
-fn device_going(roster: &Roster, listed: &[(Key, u8)], device: Going) -> Result<Option<(Key, Option<u8>)>> {
+/// The device a removal takes out: its key (none: no device has that number) and its number for the hub (none: it does
+/// not have it, or no longer). The signed roster says which device a number is and which number a device has, never
+/// the hub (`listed`), as long as the account has that device. One the roster does not list goes by the hub's number:
+/// registered and not in it yet, as each device linked in the dry run is until the next vault write, or left by a
+/// removal half done. The write must not list it either, or the hub refuses it (`409`) however often it is made anew.
+/// Where the hub's number says another device than the roster's nothing is written: said to be gone, the device would
+/// keep its place and get the new key.
+fn device_going(roster: &Roster, listed: &[(Key, u8)], device: Going) -> Result<(Option<Key>, Option<u8>)> {
     let signed: Vec<(Key, u8)> = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
     let by_key = |devices: &[(Key, u8)], key: Key| devices.iter().find(|(k, _)| *k == key).copied();
     let by_number = |devices: &[(Key, u8)], number: u8| devices.iter().find(|(_, n)| *n == number).copied();
@@ -1414,16 +1405,19 @@ fn device_going(roster: &Roster, listed: &[(Key, u8)], device: Going) -> Result<
         Going::Key(key) => (by_key(&signed, key), by_key(listed, key)),
     };
     match (in_roster, at_hub) {
-        (Some((key, number)), _) if there(key) => Ok(Some((key, Some(number)))),
+        (Some((key, number)), _) if there(key) => Ok((Some(key), Some(number))),
         (_, Some((key, number))) => {
             let others = by_number(&signed, number).is_some_and(|(k, _)| there(k)) || by_key(&signed, key).is_some();
             match others {
                 true => Err(Error::Protocol("device number")),
-                false => Ok(Some((key, Some(number)))),
+                false => Ok((Some(key), Some(number))),
             }
         }
-        (Some((key, _)), None) => Ok(Some((key, None))),
-        (None, None) => Ok(None),
+        (Some((key, _)), None) => Ok((Some(key), None)),
+        (None, None) => match device {
+            Going::Key(key) => Ok((Some(key), None)),
+            Going::Number(_) => Ok((None, None)),
+        },
     }
 }
 
@@ -1670,31 +1664,31 @@ mod tests {
         };
         let hub = |devices: &[(u8, u8)]| devices.iter().map(|(n, slot)| ([*n; 32], *slot)).collect::<Vec<_>>();
         let going = |listed: &[(u8, u8)], device| {
-            device_going(&roster, &hub(listed), device).map(|went| went.map(|(k, n)| (k[0], n)))
+            device_going(&roster, &hub(listed), device).map(|(k, n)| (k.map(|k| k[0]), n))
         };
         let number = |listed: &[(u8, u8)], n| going(listed, Going::Number(n));
         let key = |listed: &[(u8, u8)], n: u8| going(listed, Going::Key([n; 32]));
-        let nowhere = |went| matches!(went, Ok(None));
         let odd = |went| matches!(went, Err(Error::Protocol("device number")));
-        assert_eq!(number(&[(1, 1), (2, 2)], 2).unwrap(), Some((2, Some(2))));
-        assert_eq!(key(&[(1, 1), (2, 2)], 2).unwrap(), Some((2, Some(2))));
-        assert_eq!(number(&[(1, 1), (2, 2), (3, 3)], 3).unwrap(), Some((3, Some(3))), "not in the roster yet");
-        assert_eq!(key(&[(1, 1), (2, 2), (3, 3)], 3).unwrap(), Some((3, Some(3))));
+        assert_eq!(number(&[(1, 1), (2, 2)], 2).unwrap(), (Some(2), Some(2)));
+        assert_eq!(key(&[(1, 1), (2, 2)], 2).unwrap(), (Some(2), Some(2)));
+        assert_eq!(number(&[(1, 1), (2, 2), (3, 3)], 3).unwrap(), (Some(3), Some(3)), "not in the roster yet");
+        assert_eq!(key(&[(1, 1), (2, 2), (3, 3)], 3).unwrap(), (Some(3), Some(3)));
         // The number given again after the old path took 2 out.
-        assert_eq!(number(&[(1, 1), (4, 2)], 2).unwrap(), Some((4, Some(2))));
-        assert_eq!(key(&[(1, 1), (4, 2)], 4).unwrap(), Some((4, Some(2))));
+        assert_eq!(number(&[(1, 1), (4, 2)], 2).unwrap(), (Some(4), Some(2)));
+        assert_eq!(key(&[(1, 1), (4, 2)], 4).unwrap(), (Some(4), Some(2)));
         assert_eq!(
             key(&[(1, 1), (4, 2)], 2).unwrap(),
-            Some((2, None)),
+            (Some(2), None),
             "out of the roster, and not the other at the hub"
         );
-        assert_eq!(number(&[(1, 1)], 2).unwrap(), Some((2, None)), "only the roster has it still");
+        assert_eq!(number(&[(1, 1)], 2).unwrap(), (Some(2), None), "only the roster has it still");
         // A hub that names other numbers than the roster.
-        assert_eq!(number(&[(1, 1), (2, 3), (4, 2)], 2).unwrap(), Some((2, Some(2))));
-        assert_eq!(key(&[(1, 1), (2, 9)], 2).unwrap(), Some((2, Some(2))));
+        assert_eq!(number(&[(1, 1), (2, 3), (4, 2)], 2).unwrap(), (Some(2), Some(2)));
+        assert_eq!(key(&[(1, 1), (2, 9)], 2).unwrap(), (Some(2), Some(2)));
         assert!(odd(number(&[(1, 1), (2, 9)], 9)) && odd(number(&[(1, 2)], 2)));
         assert!(odd(key(&[(1, 1), (2, 3), (4, 2)], 4)), "the roster's 2 is there");
-        assert!(nowhere(number(&[(1, 1)], 5)) && nowhere(key(&[(1, 1)], 5)));
+        assert_eq!(number(&[(1, 1)], 5).unwrap(), (None, None));
+        assert_eq!(key(&[(1, 1)], 5).unwrap(), (Some(5), None), "out, whether or not it was in");
     }
 
     #[test]

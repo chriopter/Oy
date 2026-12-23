@@ -1614,8 +1614,9 @@ fn a_hub_that_numbers_a_device_wrongly_keeps_it_for_nobody() {
             let went = a.remove_device(9);
             assert!(went.is_err(), "{app}: no device of that number, {went:?}");
             assert!(hidden || !matches!(went, Err(Error::Refused(404))), "{app}: the hub does name one: not \"gone\"");
-            assert_eq!(a.vault_key_for_tests(), held, "{app}: nothing written");
-            assert_eq!(devices_twice(&mut a).1, [1, 2, 3]);
+            // Hidden, nobody has the number: a new key all the same, and the one the hub hides is out with it.
+            assert_eq!(a.vault_key_for_tests() == held, !hidden, "{app}, hidden {hidden}: nothing written");
+            assert_eq!(devices_twice(&mut a).1, if hidden { vec![1, 3] } else { vec![1, 2, 3] });
             assert!(a.remove_device_by_key(&b.device_key()).unwrap(), "{app}, hidden {hidden}: taken out");
             let (at_hub, signed) = devices_twice(&mut a);
             assert_eq!(signed, [1, 3], "{app}, hidden {hidden}: out of the roster");
@@ -1671,7 +1672,7 @@ enum Meantime {
 
 /// Every way through a removal: the device in the signed roster or not, at the hub or not, by its number or its key, and
 /// what happens meanwhile. After it the device is out of both and noted, the others have the new vault key, a device
-/// that came to its number stays; "none such" is said only where neither had it.
+/// that came to its number stays; "none such" is said only of a number neither had.
 #[test]
 fn a_removal_whatever_happens_meanwhile() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -1755,14 +1756,16 @@ fn a_removal_whatever_happens_meanwhile() {
                         },
                     };
                     assert_eq!(ran.load(SeqCst), meanwhile || !at_hub, "{what}: the step ran");
-                    // There as this device looked, or in the roster still: it took it out.
-                    let seen = in_roster || at_hub && !matches!(meantime, Meantime::GoneBeforeLook | Meantime::Reused);
+                    // There as this device looked, or in the roster still, or named by its key: it took it out.
+                    let seen = by_key
+                        || in_roster
+                        || at_hub && !matches!(meantime, Meantime::GoneBeforeLook | Meantime::Reused);
                     assert_eq!(went.unwrap(), seen.then_some(()), "{what}");
                     let roster: seal::Roster = oyip::decode(vault_at_hub(&mut a).roster.roster.as_slice()).unwrap();
                     assert!(roster.devices.iter().all(|d| d.device_key != key), "{what}: out of the roster");
                     assert!(matches!(b.sync(0), Err(Error::Replaced)), "{what}: out at the hub");
                     let retired = store.last().unwrap().state.siblings_retired.clone();
-                    assert!(!(seen || by_key) || retired.contains(&key), "{what}: noted");
+                    assert!(!seen || retired.contains(&key), "{what}: noted");
                     let new = new.lock().unwrap().take();
                     assert_eq!(new.is_some(), meantime == Meantime::Reused, "{what}");
                     if let Some(mut new) = new {
@@ -1773,7 +1776,7 @@ fn a_removal_whatever_happens_meanwhile() {
                     a.vault_sync().unwrap();
                     let mut c = taker.lock().unwrap();
                     c.vault_sync().unwrap();
-                    assert!(!in_roster || a.vault_key_for_tests() != held, "{what}: a new key");
+                    assert_ne!(a.vault_key_for_tests(), held, "{what}: a new key");
                     assert_eq!(a.vault_key_for_tests(), c.vault_key_for_tests(), "{what}");
                     assert!(c.sync(0).is_ok() && !retired.contains(&c.device_key()), "{what}: the others stay");
                 }
@@ -1889,36 +1892,355 @@ fn a_removal_by_the_old_path_goes_by_key_too() {
     let (url, zk) = hub();
     let zk = zk.of("dry").to_vec();
     let transport = ohttp_as(&url, "dry", "ios/99");
-    for reused in [false, true] {
-        let name = format!("OLDPATH{reused}").to_uppercase();
-        let (lookups, lookup, write) = Default::default();
-        let line = Arc::new(Before { inner: transport.clone(), lookups, lookup, write });
-        let mut a = register(line.clone(), &name, None, &zk);
-        let store = Arc::new(Memory::<Demo>::default());
-        a.persist_to(store.clone(), [9; 32]).unwrap();
-        let secret = a.account_secret();
-        let mut b = register(transport.clone(), &name, Some(secret), &zk);
-        let mut old = register(transport.clone(), &name, Some(secret), &zk);
-        if reused {
-            let path = oyip::net::api::device_path(2);
-            assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
-            let mut new = register(transport.clone(), &name, Some(secret), &zk);
-            assert_eq!(new.device_number(), 2);
-            assert!(!a.remove_device_by_key(&b.device_key()).unwrap());
-            assert!(new.sync(0).is_ok(), "the new one stays");
-            continue;
-        }
-        assert!(matches!(a.remove_device(1), Err(Error::Refused(400))), "never itself");
-        assert!(matches!(a.remove_device(9), Err(Error::Refused(404))));
-        let mut lost = Client::restore(Arc::new(Lost(transport.clone())), &store.last().unwrap()).unwrap();
-        for went in [lost.remove_device(2), lost.remove_device_by_key(&b.device_key()).map(drop)] {
-            assert!(!matches!(went, Ok(()) | Err(Error::Refused(404))), "{went:?}");
-        }
-        a.remove_device(2).unwrap();
-        assert!(matches!(b.sync(0), Err(Error::Replaced)));
-        assert_eq!(store.last().unwrap().state.siblings_retired, [b.device_key()]);
-        assert!(old.sync(0).is_ok());
+    /// When the device is gone and its number another's.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Reused {
+        Never,
+        BeforeLook,
+        BeforeDelete,
     }
+    for by_key in [false, true] {
+        for reused in [Reused::Never, Reused::BeforeLook, Reused::BeforeDelete] {
+            // By its number the new device is meant once the look finds it there.
+            if !by_key && reused == Reused::BeforeLook {
+                continue;
+            }
+            let what = format!("by key {by_key}, {reused:?}");
+            let name = format!("OLDPATH{}{}", by_key as u8, reused as u8);
+            let mut a = register(transport.clone(), &name, None, &zk);
+            let store = Arc::new(Memory::<Demo>::default());
+            a.persist_to(store.clone(), [9; 32]).unwrap();
+            let secret = a.account_secret();
+            let mut b = register(transport.clone(), &name, Some(secret), &zk);
+            let mut old = register(transport.clone(), &name, Some(secret), &zk);
+            minutes_later(&mut a, 25 * 60);
+            a.sync(0).unwrap();
+            let known = store.last().unwrap().state.siblings.clone();
+            assert!(known.iter().any(|d| d.key == b.device_key()), "{what}: known here");
+            let mut lost = Client::restore(Arc::new(Lost(transport.clone())), &store.last().unwrap()).unwrap();
+            for went in [lost.remove_device(2), lost.remove_device_by_key(&b.device_key()).map(drop)] {
+                assert!(!matches!(went, Ok(()) | Err(Error::Refused(404))), "{what}: {went:?}");
+            }
+            let line = Meddles::new(transport.clone(), hex_user(a.user_id()), Gone::default());
+            let mut a = ready(Client::restore(line.clone(), &store.last().unwrap()).unwrap(), &zk);
+            a.persist_to(store.clone(), [9; 32]).unwrap();
+            assert!(matches!(a.remove_device(1), Err(Error::Refused(400))), "never itself");
+            assert!(matches!(a.remove_device(9), Err(Error::Refused(404))));
+            let new = Arc::new(std::sync::Mutex::new(None));
+            let (made, own, its_name) = (new.clone(), transport.clone(), name.clone());
+            let step: Step = Box::new(move || {
+                let path = oyip::net::api::device_path(2);
+                assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+                let new = Client::register_username(own, &its_name, Some(secret), None, Push::none()).unwrap();
+                assert_eq!(new.device_number(), 2);
+                *made.lock().unwrap() = Some(new);
+                true
+            });
+            // A removal is a lookup, then the `DELETE`.
+            match reused {
+                Reused::Never => {}
+                Reused::BeforeLook => line.steps.lock().unwrap().push((0, step)),
+                Reused::BeforeDelete => line.steps.lock().unwrap().push((1, step)),
+            }
+            let went = match by_key {
+                true => a.remove_device_by_key(&b.device_key()),
+                false => match a.remove_device(2) {
+                    Err(Error::Refused(404)) => Ok(false),
+                    went => went.map(|()| true),
+                },
+            };
+            assert_eq!(went.unwrap(), reused == Reused::Never, "{what}");
+            assert!(matches!(b.sync(0), Err(Error::Replaced)), "{what}");
+            let saved = store.last().unwrap().state.clone();
+            assert_eq!(saved.siblings_retired, [b.device_key()], "{what}: noted, and it alone");
+            assert!(saved.siblings.iter().all(|d| d.key != b.device_key()), "{what}: known no more");
+            let mut new = new.lock().unwrap();
+            assert_eq!(new.is_some(), reused != Reused::Never, "{what}: its number was given again");
+            assert!(new.as_mut().is_none_or(|new| new.sync(0).is_ok()), "{what}: the new one stays");
+        }
+    }
+}
+
+/// The hub as one removal's test has it: something happens before the request of that number, devices are gone at it
+/// without a vault write (`gone`, where the hub of these tests takes none out so), an answer is lost.
+struct Meddles {
+    inner: Arc<dyn Transport>,
+    user: [u8; 16],
+    gone: Gone,
+    /// What happens before which request, from here on.
+    steps: std::sync::Mutex<Vec<(usize, Step)>>,
+}
+
+/// Key and number.
+type Gone = Arc<std::sync::Mutex<Vec<([u8; 32], u8)>>>;
+type Step = Box<dyn FnOnce() -> bool + Send>;
+
+impl Meddles {
+    fn new(inner: Arc<dyn Transport>, user: [u8; 16], gone: Gone) -> Arc<Meddles> {
+        Arc::new(Meddles { inner, user, gone, steps: Default::default() })
+    }
+}
+
+impl Transport for Meddles {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let due: Vec<Step> = {
+            let mut steps = self.steps.lock().unwrap();
+            steps.iter_mut().for_each(|(at, _)| *at = at.wrapping_sub(1));
+            let (now, later) = steps.drain(..).partition(|(at, _)| *at == usize::MAX);
+            *steps = later;
+            let now: Vec<(usize, Step)> = now;
+            now.into_iter().map(|(_, step)| step).collect()
+        };
+        // `false`: this request's answer is lost.
+        let answered = due.into_iter().map(|step| step()).fold(true, |all, one| all & one);
+        let gone = self.gone.lock().unwrap().clone();
+        if method == "PUT" && path == wire::VAULT && !gone.is_empty() {
+            let write: wire::VaultWrite = oyip::decode(body).unwrap();
+            if write.remove.is_some_and(|n| gone.iter().any(|(_, number)| *number == n)) {
+                return Ok(Response { status: 404, body: vec![] });
+            }
+        }
+        let mut response = self.inner.request(method, path, headers, body)?;
+        if response.status == 200 && path == oyip::net::api::LOOKUP && !gone.is_empty() {
+            let mut answer = oyip::net::api::LookupIdentity::read(&response.body).unwrap();
+            if answer.bot.named.found.user_id == self.user {
+                answer.bot.named.found.devices.retain(|d| !gone.contains(&(d.key, d.id)));
+                response.body = oyip::encode(&answer);
+            }
+        }
+        match answered {
+            true => Ok(response),
+            false => Err("answer lost".into()),
+        }
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inner.authenticated()
+    }
+}
+
+/// By a number that was a device's of the roster and is another's now, both gone at the hub before the write: both are
+/// out, and the one that held the vault key does not hold the new one.
+#[test]
+fn a_removal_by_a_number_two_devices_had_takes_out_both() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let mut a = register(transport.clone(), "TWOHADIT", None, &zk);
+    let store = Arc::new(Memory::<Demo>::default());
+    a.persist_to(store.clone(), [9; 32]).unwrap();
+    a.migrate_to_vault(None).unwrap();
+    let secret = a.account_secret();
+    let mut b = register(transport.clone(), "TWOHADIT", Some(secret), &zk);
+    b.migrate_to_vault(None).unwrap();
+    let mut old = register(ohttp_as(&url, "dry", "ios/99"), "TWOHADIT", Some(secret), &zk);
+    a.vault_sync().unwrap();
+    b.vault_sync().unwrap();
+    let held = a.vault_key_for_tests();
+    assert_eq!(b.vault_key_for_tests(), held);
+    let path = oyip::net::api::device_path(2);
+    assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+    let d = register(transport.clone(), "TWOHADIT", Some(secret), &zk);
+    assert_eq!(d.device_number(), 2);
+    let line = Arc::new(Before {
+        inner: transport.clone(),
+        lookups: Default::default(),
+        lookup: Default::default(),
+        write: std::sync::Mutex::new(Some(Box::new(move || {
+            assert_eq!(old.signed_for_tests("DELETE", &path, &[]).unwrap().status, 204);
+        }))),
+    });
+    drop(a);
+    let mut a = ready(Client::restore(line.clone(), &store.last().unwrap()).unwrap(), &zk);
+    a.persist_to(store.clone(), [9; 32]).unwrap();
+    a.remove_device(2).unwrap();
+    assert!(line.write.lock().unwrap().is_none(), "gone just before the write");
+    assert_eq!(devices_twice(&mut a), (vec![1, 3], vec![1, 3]));
+    assert_ne!(a.vault_key_for_tests(), held, "a new key");
+    let retired = store.last().unwrap().state.siblings_retired.clone();
+    assert!(retired.contains(&b.device_key()) && retired.contains(&d.device_key()), "both noted");
+}
+
+/// The rule of a removal, over every kind of device to take out and whatever happens meanwhile: said to be gone (or to
+/// be none), a new vault key was written since it began, one the device never held, and the roster has neither the
+/// device nor another the hub no longer has. An error says nothing, and the next try, undisturbed, does it.
+#[test]
+fn a_removal_said_to_be_done_has_a_new_vault_key_without_the_device() {
+    let given = std::env::var("REMOVE_SEEDS").ok().and_then(|s| {
+        let (from, to) = s.split_once("..")?;
+        Some(from.parse().ok()?..to.parse().ok()?)
+    });
+    let (url, zk) = hub();
+    let mut said = std::collections::BTreeMap::new();
+    let by_hand = given.is_some();
+    for seed in given.unwrap_or(0..64u64) {
+        *said.entry(one_removal(&url, &zk, seed)).or_insert(0) += 1;
+    }
+    println!("{said:?}");
+    for outcome in ["removed", "none such", "error first"] {
+        assert!(by_hand || said.contains_key(outcome), "{outcome} never: {said:?}");
+    }
+}
+
+/// One account and one removal, the kind of device by the seed's lowest bits, the rest by chance.
+fn one_removal(url: &str, zks: &Zk, seed: u64) -> &'static str {
+    let bit = |n: u32| seed >> n & 1 == 1;
+    let (enforced, in_roster, at_hub, knows, another_gone, by_key) = (bit(0), bit(1), bit(2), bit(3), bit(4), bit(5));
+    // Enforced, one comes in only through a door: with the vault's key.
+    let knows = knows || enforced;
+    let mut state = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut chance = move |of: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % of
+    };
+    let app = if enforced { "demo" } else { "dry" };
+    let zk = zks.of(app).to_vec();
+    let mut what = format!(
+        "seed {seed}: {app}, in the roster {in_roster}, at the hub {at_hub}, knows the key {knows}, another gone \
+         {another_gone}, by key {by_key}"
+    );
+    let name = format!("RULE{seed}");
+    let direct = ohttp_as(url, app, "ios/100");
+    let store = Arc::new(Memory::<Demo>::default());
+    let mut a = register(direct.clone(), &name, None, &zk);
+    a.persist_to(store.clone(), [9; 32]).unwrap();
+    let Migrated::Made { .. } = a.migrate_to_vault(None).unwrap() else { panic!("no vault") };
+    let words = a.new_recovery_key().unwrap();
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&words).unwrap());
+    let (user, secret) = (hex_user(a.user_id()), a.account_secret());
+    let gone = Gone::default();
+    let line = Meddles::new(direct.clone(), user, gone.clone());
+    let mut c = through(Meddles::new(direct.clone(), user, gone.clone()), &door, &zk);
+    let old = (!enforced).then(|| register(ohttp_as(url, app, "ios/99"), &name, Some(secret), &zk));
+    let old = Arc::new(std::sync::Mutex::new(old));
+    let another = another_gone.then(|| through(direct.clone(), &door, &zk));
+    // The device to take out; one that is in the roster and knows no key is from before the vault.
+    let make = |knows: bool| match knows {
+        true => through(direct.clone(), &door, &zk),
+        false => register(ohttp_as(url, app, "ios/99"), &name, Some(secret), &zk),
+    };
+    let mut b = in_roster.then(|| make(knows));
+    a.vault_sync().unwrap();
+    c.vault_sync().unwrap();
+    a.vault_sync().unwrap();
+    if b.is_none() && knows {
+        // In through the door with the key, and its app ended before it wrote itself in.
+        struct NoWrite(Arc<dyn Transport>);
+        impl Transport for NoWrite {
+            fn request(&self, m: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+                match m == "PUT" && path == wire::VAULT {
+                    true => Err("ended".into()),
+                    false => self.0.request(m, path, h, body),
+                }
+            }
+        }
+        let kept = Arc::new(Memory::<Demo>::default());
+        let opened = Client::open_door(direct.as_ref(), &scope(&zk), &door).unwrap();
+        let line = Arc::new(NoWrite(direct.clone()));
+        let _ = Client::register_through_door(line, kept.clone(), [9; 32], opened, &door, None, Push::none());
+        b = Some(ready(Client::restore(direct.clone(), &kept.last().unwrap()).unwrap(), &zk));
+    }
+    let mut b = b.unwrap_or_else(|| make(false));
+    let (key, number) = (b.device_key(), b.device_number());
+    let goes = |key: [u8; 32], number: u8| {
+        let (old, gone) = (old.clone(), gone.clone());
+        move || {
+            match old.lock().unwrap().as_mut() {
+                Some(old) => {
+                    let path = format!("{}?key={}", oyip::net::api::device_path(number), oyip::b64(&key));
+                    drop(old.signed_for_tests("DELETE", &path, &[]).unwrap());
+                }
+                None => gone.lock().unwrap().push((key, number)),
+            }
+            true
+        }
+    };
+    drop(a);
+    let mut a = ready(Client::restore(line.clone(), &store.last().unwrap()).unwrap(), &zk);
+    a.persist_to(store.clone(), [9; 32]).unwrap();
+    // As the removal finds it.
+    if let Some(another) = &another {
+        goes(another.device_key(), another.device_number())();
+    }
+    if !at_hub {
+        goes(key, number)();
+    }
+    let roster = |c: &mut Client| -> seal::Roster { oyip::decode(vault_at_hub(c).roster.roster.as_slice()).unwrap() };
+    let has = |roster: &seal::Roster, key: [u8; 32]| roster.devices.iter().any(|d| d.device_key == key);
+    let before = roster(&mut c);
+    assert_eq!(has(&before, key), in_roster, "{what}");
+    assert!(another.as_ref().is_none_or(|x| has(&before, x.device_key())), "{what}: the other in the roster");
+    let holds = b.vault_key_for_tests().is_some_and(|key| seal::vault_commit(&key) == before.vault_commit);
+    assert_eq!(holds, knows, "{what}: whether it holds the key");
+    // And what happens meanwhile.
+    let c = Arc::new(std::sync::Mutex::new(c));
+    let new = Arc::new(std::sync::Mutex::new(None));
+    let mut steps = Vec::new();
+    for _ in 0..chance(4) {
+        let (at, kind) = (chance(9), chance(6));
+        what += &format!(", {kind} before {at}");
+        let sibling = c.clone();
+        let step: Step = match kind {
+            0 | 1 => Box::new(goes(key, number)),
+            2 => Box::new(move || sibling.lock().unwrap().remove_device_by_key(&key).is_ok() | true),
+            3 => Box::new(move || sibling.lock().unwrap().rekey_vault().is_ok() | true),
+            4 => Box::new(|| false),
+            // Its number another's (by its number that one would be meant).
+            _ if by_key && !enforced => {
+                let (own, its_name, new, goes) = (direct.clone(), name.clone(), new.clone(), goes(key, number));
+                Box::new(move || {
+                    goes();
+                    let made = Client::register_username(own, &its_name, Some(secret), None, Push::none());
+                    *new.lock().unwrap() = Some(made.unwrap());
+                    true
+                })
+            }
+            _ => continue,
+        };
+        steps.push((at, step));
+    }
+    *line.steps.lock().unwrap() = steps;
+    let take = |a: &mut Client| match by_key {
+        true => a.remove_device_by_key(&key),
+        false => match a.remove_device(number) {
+            Err(Error::Refused(404)) => Ok(false),
+            went => went.map(|()| true),
+        },
+    };
+    let went = take(&mut a);
+    line.steps.lock().unwrap().clear();
+    let began = roster(&mut c.lock().unwrap());
+    let (went, since, outcome) = match went {
+        Ok(true) => (true, before, "removed"),
+        Ok(false) => (false, before, "none such"),
+        Err(error) => {
+            what += &format!(", first {error:?}");
+            (take(&mut a).unwrap_or_else(|error| panic!("{what}: once more: {error:?}")), began, "error first")
+        }
+    };
+    let mut c = c.lock().unwrap();
+    let now = roster(&mut c);
+    assert_ne!(now.vault_commit, since.vault_commit, "{what}: a new key since it began");
+    assert!(!has(&now, key), "{what}: out of the roster");
+    assert!(another.as_ref().is_none_or(|x| !has(&now, x.device_key())), "{what}: the other gone one too");
+    if let Some(its) = b.vault_key_for_tests() {
+        assert_ne!(seal::vault_commit(&its), now.vault_commit, "{what}: it holds the key");
+    }
+    let _ = b.vault_sync();
+    a.vault_sync().unwrap();
+    c.vault_sync().unwrap();
+    assert_eq!(a.vault_key_for_tests(), c.vault_key_for_tests(), "{what}");
+    assert_ne!(a.vault_key_for_tests(), b.vault_key_for_tests(), "{what}: it got the key");
+    assert!(has(&now, a.device_key()) && has(&now, c.device_key()) && c.sync(0).is_ok(), "{what}: the others stay");
+    let retired = store.last().unwrap().state.siblings_retired.clone();
+    assert!(retired.contains(&key) || !(went || by_key), "{what}: noted");
+    assert!(!retired.contains(&c.device_key()), "{what}");
+    if let Some(new) = new.lock().unwrap().as_mut() {
+        assert!(new.sync(0).is_ok() && !retired.contains(&new.device_key()), "{what}: the new one stays");
+    }
+    outcome
 }
 
 /// A removal by number where the siblings known here have other numbers than the roster: the device before at that

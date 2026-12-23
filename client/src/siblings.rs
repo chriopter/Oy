@@ -214,7 +214,7 @@ impl<C: AppContent> Client<C> {
         }
         // The device of that number now, and from here on by its key.
         match self.listed_device(|d| d.id == number)? {
-            Some((key, _)) if self.remove_listed(&key, number)? => Ok(()),
+            Some((key, _)) if self.remove_listed(&key, Some(number))? => Ok(()),
             _ => Err(Error::Refused(status::NOT_FOUND)),
         }
     }
@@ -245,13 +245,16 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Without the vault: the hub takes the device out, only the one with this key, should the number go to another
-    /// meanwhile. `false`: it was gone.
-    fn remove_listed(&mut self, key: &Key, number: u8) -> Result<bool> {
-        let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
-        let response = self.signed("DELETE", &path, &[])?;
-        let there = response.status != status::NOT_FOUND;
-        if there {
-            expect(response, status::NO_CONTENT)?;
+    /// meanwhile. `false`: it was gone (`number` none: not listed any more). Noted either way.
+    fn remove_listed(&mut self, key: &Key, number: Option<u8>) -> Result<bool> {
+        let mut there = false;
+        if let Some(number) = number {
+            let path = format!("{}?key={}", api::device_path(number), oyip::b64(key));
+            let response = self.signed("DELETE", &path, &[])?;
+            there = response.status != status::NOT_FOUND;
+            if there {
+                expect(response, status::NO_CONTENT)?;
+            }
         }
         self.forget_siblings(&[*key])?;
         self.persist()?;
@@ -275,7 +278,8 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Removes the account's device with this key, if it has one (`remove_device` goes by number, and a number is
-    /// given again to another device): `false` none, or this device itself.
+    /// given again to another device): `false` none, or this device itself. With the vault `true` once it is out of it,
+    /// also where it was gone before: the vault key is a new one either way.
     pub fn remove_device_by_key(&mut self, key: &Key) -> Result<bool> {
         if *key == self.state.device_key {
             return Ok(false);
@@ -284,10 +288,8 @@ impl<C: AppContent> Client<C> {
         if self.state.vault.is_some() {
             return self.remove_device_with_new_key(Going::Key(*key));
         }
-        match self.listed_device(|d| d.key == *key)? {
-            Some((key, number)) => self.remove_listed(&key, number),
-            None => Ok(false),
-        }
+        let number = self.listed_device(|d| d.key == *key)?.map(|(_, number)| number);
+        self.remove_listed(key, number)
     }
 
     /// Notes the newest message of a thread (user or group id), for what `mark_seen` names.
