@@ -517,6 +517,35 @@ fn a_yo_to_a_friend_who_blocked_waits_and_goes_after_the_unblock() {
     assert_eq!(texts(&mut b), ["one"]);
 }
 
+/// The key goes with the unblock itself, not with whatever this device does next (a listener's long poll may take 25 s
+/// more): the friend's next Yo is there at once. Without a network the unblock holds all the same, and the key goes later.
+#[test]
+fn the_key_goes_out_with_the_unblock() {
+    for offline in [false, true] {
+        let Pair { mut a, line, b, b_id, _world: w, .. } = pair(&format!("UNBLOCKED{}", offline as u8));
+        let b_line = Watch::new(&w, 0);
+        let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();
+        b.set_blocked(a.user_id(), true).unwrap();
+        a.send(&b_id, text("one")).unwrap();
+        assert_eq!(kept(&a), 1, "it waits for their key");
+        if offline {
+            b_line.no_deliveries();
+        }
+        b_line.to("");
+        b.set_blocked(a.user_id(), false).unwrap();
+        if offline {
+            b_line.hub_itself();
+            assert_eq!(b.waiting(), 1, "the key waits");
+            b.sync(0).unwrap();
+        }
+        assert_eq!(b_line.to(a.user_id()), [false], "the key, once and sealed (offline: {offline})");
+        a.sync(0).unwrap();
+        a.sync(0).unwrap();
+        assert_eq!((a.waiting(), texts(&mut b)), (0, vec!["one".to_owned()]));
+        assert!(!line.to(&b_id).contains(&true), "never signed");
+    }
+}
+
 /// A friend's new key that never comes: over a restart it waits a day, without a network longer; then it ends. Only the person's tap sends it as a request, that one alone; the friend answers with the key.
 #[test]
 fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {

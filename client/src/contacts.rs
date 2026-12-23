@@ -387,6 +387,11 @@ impl<C: AppContent> Client<C> {
             other => other?,
         }
         self.persist()?;
+        // Unblocked: the hub has the key already, so nothing above sent the word of it. Now, not with the next round: what
+        // they wrote meanwhile waits for it.
+        if !blocked {
+            self.deliver_now()?;
+        }
         Ok(())
     }
 
