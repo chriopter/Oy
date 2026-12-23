@@ -1,7 +1,7 @@
 //! Photos and videos (spec 4.3): one file each, streamed in and out, never held whole in memory.
 
 use crate::config::BlobConfig;
-use crate::db::{BlobPut, Db};
+use crate::db::{BlobClose, BlobPut, Db};
 use crate::error::{failed, refuse, Refusal, Res};
 use crate::limiter::{take_place, Place, Places};
 use crate::now_ms;
@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use bytes::Bytes;
 use futures_core::Stream;
-use oyip::net::api::HEADER_BODY_HASH;
+use oyip::net::api::{HEADER_BLOB_ACK, HEADER_BODY_HASH};
 use oyip::seal::control::{BlobId, BLOB_ID_LEN};
 use oyip::{net::limits, UserId};
 use std::collections::HashSet;
@@ -69,6 +69,39 @@ CREATE TABLE IF NOT EXISTS blob_done(id TEXT PRIMARY KEY, from_node TEXT, hash_n
 CREATE INDEX IF NOT EXISTS blob_done_by_blob ON blob_done(blob_id);
 CREATE INDEX IF NOT EXISTS blob_done_idx1 ON blob_done(created_at);
 ";
+
+/// The mark in `blob_done` that names an open blob's final number of fetches (`close_blob`): `{blob}/+{n}`, before
+/// every acknowledgement's (`{blob}/{hex}`) in their order. A hub from before counts it as one of them, which an open
+/// blob never has enough of there.
+const FINAL: char = '+';
+
+/// Whether a blob stored for `recipients` fetches had them all, by its marks' ids: an open one once its number is named.
+fn all_fetched<'a>(recipients: u32, marks: impl Iterator<Item = &'a str>) -> bool {
+    let (mut fetched, mut named) = (0, None);
+    for id in marks {
+        match id.rsplit('/').next().and_then(|mark| mark.strip_prefix(FINAL)) {
+            // Two only if two hubs took the uploader's word at once: the larger.
+            Some(n) => named = named.max(n.parse::<u32>().ok()),
+            None => fetched += 1,
+        }
+    }
+    let needed = if is_open(recipients) { named } else { Some(recipients.max(1)) };
+    needed.is_some_and(|needed| fetched >= needed)
+}
+
+/// Whether a blob was stored without its number of fetches (`OPEN_BLOB`).
+fn is_open(recipients: u32) -> bool {
+    recipients > limits::MAX_BLOB_FETCHES
+}
+
+/// As many of a blob's marks as `all_fetched` can need.
+fn marks_needed(recipients: u32) -> usize {
+    if is_open(recipients) {
+        limits::MAX_BLOB_FETCHES as usize + 1
+    } else {
+        recipients.max(1) as usize
+    }
+}
 
 /// A file in `tmp/` older than this belongs to no upload under way.
 const TMP_KEPT: Duration = Duration::from_secs(3600);
@@ -391,7 +424,8 @@ async fn admit_upload(
     let (device, claim, quota) = hub
         .blocking(move |hub| {
             let app = &device.app.config;
-            if fetches > if app.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE } {
+            let most = if app.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
+            if fetches > most && !is_open(fetches) {
                 return Err(bad());
             }
             // Held before the body comes, so a second upload of the same id is "later" at once (spec 4.3).
@@ -490,7 +524,10 @@ pub(crate) async fn put_blob(
         let named = hub.request_app(&headers)?;
         let most =
             if named.config.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
-        let fetches: u32 = query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?;
+        let fetches: u32 = match query::<u8>(&uri, "open") {
+            Some(1) => limits::OPEN_BLOB,
+            _ => query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?,
+        };
         let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
         let device = hub.blocking(move |hub| hub.authenticate_hash(&method, &uri, &headers, &body_hash)).await??;
         Ok((id, size, fetches, body_hash, device))
@@ -715,6 +752,11 @@ pub(crate) async fn delete_blob(
     let app = hub.limit_anonymous(peer, &headers)?;
     let id: BlobId = path_id(&id)?;
     let ttl = app.config.limits.blob_ttl_days * DAY_MS;
+    // One that is no tag is refused, never counted as an acknowledgement without.
+    let tag: Option<[u8; 16]> = match header(&headers, HEADER_BLOB_ACK) {
+        Some(text) => Some(b64_array(text).ok_or_else(bad)?),
+        None => None,
+    };
 
     if let Some(store) = &hub.db.murm {
         if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
@@ -723,7 +765,7 @@ pub(crate) async fn delete_blob(
         // Another app's blob is none to this one: nothing marked.
         if let Some(meta) = store.find_blob(&id).await?.filter(|meta| owned(&hub, &app, meta).unwrap_or(false)) {
             let key = hex(&id);
-            store.mark_done(&key, &meta).await?;
+            store.mark_done(&key, &meta, tag).await?;
             // The fetch counts from here: whatever fails now, the answer is 204. A 503 would make the app send the
             // DELETE again, and that one would count as another recipient's fetch (a photo gone before they saw
             // it). What is left is finished by `Db::settle_cleanups`.
@@ -741,13 +783,59 @@ pub(crate) async fn delete_blob(
         if hub.db.blob_app(&id)?.is_some_and(|owner| owner != name) {
             return Ok(());
         }
-        if let Some(created_at) = hub.db.ack_blob(&id, now_ms(), ttl)? {
+        if let Some(created_at) = hub.db.ack_blob(&id, tag.as_ref(), now_ms(), ttl)? {
             hub.blobs.remove(&(id, created_at));
         }
         Ok(())
     })
     .await??;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// `POST /v1/blobs/{id}?fetches=n`, signed by the uploader: how many fetches an open blob is for in all. From then on it
+/// goes with the last of them, at once if they are all there; never named, it stays for its time.
+pub(crate) async fn close_blob(
+    State(hub): Hubs,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Res<StatusCode> {
+    let id: BlobId = path_id(&id)?;
+    let fetches: u32 = query(&uri, "fetches").filter(|n| *n <= limits::MAX_BLOB_FETCHES).ok_or_else(bad)?;
+    let device = hub.blocking(move |hub| hub.authenticate(&method, &uri, &headers, &body)).await??;
+    let ttl = device.app.config.limits.blob_ttl_days * DAY_MS;
+    if let Some(store) = &hub.db.murm {
+        let user = hex(&device.user_id);
+        let meta = store.find_blob(&id).await?;
+        let meta = meta
+            .filter(|meta| meta.user_id == user && meta.created_at >= now_ms().saturating_sub(ttl))
+            .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+        let key = hex(&id);
+        if !is_open(meta.recipients) || store.is_closed(&key).await? {
+            return Err(refuse(StatusCode::CONFLICT));
+        }
+        store.mark(&key, &meta, &format!("{FINAL}{fetches}")).await?;
+        // Named from here, whatever fails now: as an acknowledgement (`delete_blob`).
+        if let Err(error) = store.finish_blob_delete(&key, &meta).await {
+            eprintln!("oy: delete of blob {key} left for later: {error}");
+            if let Err(error) = hub.db.owe_blob(&id, now_ms()) {
+                eprintln!("oy: noting blob {key} for later: {error}");
+            }
+        }
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    hub.blocking(move |hub| match hub.db.close_blob(&id, &device.user_id, fetches, now_ms(), ttl)? {
+        BlobClose::Unknown => Err(refuse(StatusCode::NOT_FOUND)),
+        BlobClose::NotOpen => Err(refuse(StatusCode::CONFLICT)),
+        BlobClose::Closed => Ok(StatusCode::NO_CONTENT),
+        BlobClose::Gone(created_at) => {
+            hub.blobs.remove(&(id, created_at));
+            Ok(StatusCode::NO_CONTENT)
+        }
+    })
+    .await?
 }
 
 /// Whether a blob is `app`'s: its uploader's account is of it (an uploader gone: whoever asks, until the blob goes).
@@ -796,7 +884,7 @@ impl crate::murmur::Store {
     /// markers' holders and here, where an ACK just taken may still wait for its parity copies.
     pub(crate) async fn blob_taken(&self, key: &str, meta: &BlobMeta) -> rusqlite::Result<bool> {
         let args = [murmur::Value::Text(key.to_owned())];
-        let most = meta.recipients.max(1) as usize;
+        let most = marks_needed(meta.recipients);
         let hints = [meta.from_node.as_str(), meta.hash_node.as_str(), self.node_id()];
         let ask = async |hints: &[&str]| {
             self.handle
@@ -808,19 +896,40 @@ impl crate::murmur::Store {
         if !page.complete {
             page = ask(&[]).await?;
         }
-        Ok(page.rows.len() >= most)
+        Ok(all_fetched(meta.recipients, page.rows.iter().map(|row| row.id.as_str())))
     }
 
-    /// Stores one fetch's marker (`blob_done`): from then on that fetch counts.
-    async fn mark_done(&self, key: &str, meta: &BlobMeta) -> rusqlite::Result<()> {
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(crate::murmur::sql_err)?;
+    /// Whether an open blob's number was named, as far as the hubs in reach know (its mark is the first).
+    async fn is_closed(&self, key: &str) -> rusqlite::Result<bool> {
+        let page = self
+            .handle
+            .query_stray("blob_done", "blob_id=?", &[key.to_owned().into()], "id", 1, &[])
+            .await
+            .map_err(crate::murmur::sql_err)?;
+        Ok(page.rows.first().is_some_and(|row| row.id.contains(FINAL)))
+    }
+
+    /// Stores one fetch's marker (`blob_done`): from then on that fetch counts, one with the same `tag` once.
+    async fn mark_done(&self, key: &str, meta: &BlobMeta, tag: Option<[u8; 16]>) -> rusqlite::Result<()> {
+        let tag = match tag {
+            Some(tag) => tag,
+            None => {
+                let mut nonce = [0; 16];
+                getrandom::fill(&mut nonce).map_err(crate::murmur::sql_err)?;
+                nonce
+            }
+        };
+        self.mark(key, meta, &hex(&tag)).await
+    }
+
+    /// Stores a blob's marker `{key}/{mark}`; the same one again is the one that is there.
+    async fn mark(&self, key: &str, meta: &BlobMeta, mark: &str) -> rusqlite::Result<()> {
         let value = serde_json::json!({"from_node":meta.from_node,"hash_node":meta.hash_node,
             "blob_id":key,"created_at":meta.created_at});
         self.handle
             .put_stray(
                 "blob_done",
-                murmur::Row { id: format!("{key}/{}", hex(&nonce)), value: value.to_string(), blob: None },
+                murmur::Row { id: format!("{key}/{mark}"), value: value.to_string(), blob: None },
                 &[&meta.from_node, &meta.hash_node],
             )
             .await
@@ -832,14 +941,14 @@ impl crate::murmur::Store {
     /// so that it is tried again: no later DELETE may come, and a holder's own `finish_blob` releases only its
     /// copy, and only once every marker reached it.
     pub(crate) async fn finish_blob_delete(&self, key: &str, meta: &BlobMeta) -> rusqlite::Result<()> {
-        let most = meta.recipients.max(1) as usize;
+        let most = marks_needed(meta.recipients);
         if most > 1 {
             let page = self
                 .handle
                 .query_stray("blob_done", "blob_id=?", &[key.to_owned().into()], "id", most, &[])
                 .await
                 .map_err(crate::murmur::sql_err)?;
-            if page.rows.len() < most {
+            if !all_fetched(meta.recipients, page.rows.iter().map(|row| row.id.as_str())) {
                 return match page.complete {
                     true => Ok(()),
                     false => Err(crate::murmur::sql_err(io::Error::new(
@@ -977,13 +1086,15 @@ fn reconcile_acks(db: &mut rusqlite::Connection, node: &murmur::Node) -> rusqlit
 }
 
 fn finish_blob(db: &mut rusqlite::Connection, node: &murmur::Node, key: &str) -> rusqlite::Result<()> {
-    let complete = db
-        .prepare_cached(
-            "SELECT 1 FROM stray.message_blob WHERE id=?1 AND recipients <=
-        (SELECT count(*) FROM stray.blob_done WHERE blob_id=?1)",
-        )?
-        .exists([key])?;
-    if complete {
+    let recipients: Option<u32> = rusqlite::OptionalExtension::optional(
+        db.prepare_cached("SELECT recipients FROM stray.message_blob WHERE id=?1")?.query_row([key], |r| r.get(0)),
+    )?;
+    let Some(recipients) = recipients else { return Ok(()) };
+    let marks = db
+        .prepare_cached("SELECT id FROM stray.blob_done WHERE blob_id=?1 ORDER BY id LIMIT ?2")?
+        .query_map(rusqlite::params![key, marks_needed(recipients) as i64], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if all_fetched(recipients, marks.iter().map(String::as_str)) {
         match node.forget_local("message_blob", key) {
             // Held back while this node hands over its rows: its file goes with the handover or its time.
             Err(error) if held_back(&error) => {}
@@ -999,6 +1110,20 @@ fn finish_blob(db: &mut rusqlite::Connection, node: &murmur::Node, key: &str) ->
 mod tests {
     use super::*;
     use futures_util::StreamExt;
+
+    /// An open blob is done once its number is named and reached, in whichever order; any other by its count alone.
+    #[test]
+    fn an_open_blob_is_done_once_its_number_is_named_and_reached() {
+        let done = |recipients, marks: &[&str]| all_fetched(recipients, marks.iter().copied());
+        assert!(!done(limits::OPEN_BLOB, &["ab/01", "ab/02"]), "not named");
+        assert!(!done(limits::OPEN_BLOB, &["ab/+3", "ab/01", "ab/02"]));
+        assert!(done(limits::OPEN_BLOB, &["ab/+2", "ab/01", "ab/02"]));
+        assert!(done(limits::OPEN_BLOB, &["ab/+0"]), "for nobody");
+        assert!(!done(limits::OPEN_BLOB, &["ab/+1", "ab/+2", "ab/01"]), "named twice: the larger");
+        assert!(done(2, &["ab/01", "ab/02"]) && !done(2, &["ab/01"]) && !done(0, &[]));
+        assert!(FINAL < '0', "read first, however many acknowledge");
+        assert!(limits::OPEN_BLOB as usize > marks_needed(limits::OPEN_BLOB), "never reached on a hub from before");
+    }
 
     /// A fetch of three chunks, which records how it ended.
     fn counted(

@@ -249,6 +249,15 @@ CREATE TABLE IF NOT EXISTS message_blob (
     gets_left INTEGER NOT NULL DEFAULT 192,
     ready INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
+-- Fetches acknowledged with a tag (`Yo-Blob-Ack`): the same one again counts once. Gone with the blob.
+CREATE TABLE IF NOT EXISTS message_blob_ack (
+    blob_id BLOB NOT NULL,
+    tag BLOB NOT NULL,
+    PRIMARY KEY (blob_id, tag)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS message_blob_gone AFTER DELETE ON message_blob BEGIN
+    DELETE FROM message_blob_ack WHERE blob_id = OLD.id;
+END;
 CREATE INDEX IF NOT EXISTS message_blob_by_user ON message_blob(user_id);
 CREATE INDEX IF NOT EXISTS message_blob_by_age ON message_blob(created_at);
 -- Each user's profile key commitment (zkgroup's `ProfileKeyCommitment`, spec 3.4), told with its access key: what

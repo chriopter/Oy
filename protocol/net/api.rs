@@ -115,6 +115,23 @@ pub fn blob_put_path(id: &crate::seal::control::BlobId, fetches: u32) -> String 
     format!("{BLOBS}/{}?fetches={fetches}", crate::b64(id))
 }
 
+/// `PUT`: stores a blob whose number of fetches is not known yet (spec 4.3): it stays until `blob_close_path` names it.
+/// The most fetches beside it are for a hub that does not know `open`: it keeps the blob for its time, never less.
+pub fn blob_open_path(id: &crate::seal::control::BlobId) -> String {
+    format!("{}&open=1", blob_put_path(id, crate::net::limits::MAX_BLOB_FETCHES))
+}
+
+/// `POST /v1/blobs/{id}?fetches={n}`, signed by the uploader, no body: an open blob is for `n` fetches in all, those
+/// acknowledged before counted (`204`). `409`: it is not open (any more). `404`: no such blob of this account. A hub
+/// from before open blobs: `405`.
+pub fn blob_close_path(id: &crate::seal::control::BlobId, fetches: u32) -> String {
+    blob_put_path(id, fetches)
+}
+
+/// On a blob's `DELETE`: 16 random-looking bytes (base64url), the same each time one device acknowledges one blob, so
+/// one whose answer was lost and that is sent again counts once (spec 4.3). It names neither device nor account.
+pub const HEADER_BLOB_ACK: &str = "yo-blob-ack";
+
 /// `POST`: a request wrapped to the hub's OHTTP key (spec 4.1, RFC 9458), answered wrapped.
 pub const OHTTP: &str = "/v1/ohttp";
 /// What this hub offers, as JSON: `{"link": true}` when it adds devices (`YO_ADD_DEVICES`, spec 2.5).

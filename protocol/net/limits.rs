@@ -21,6 +21,9 @@ pub const MAX_WAIT_S: u64 = 60;
 pub const MAX_BLOB_LEN: usize = 10 * 1024 * 1024;
 /// The most fetches one blob is stored for: every device it goes to, 16 devices of a 50-member group (spec 4.3).
 pub const MAX_BLOB_FETCHES: u32 = 800;
+/// What an open blob is stored for (spec 4.3, `api::blob_open_path`): more than any blob's fetches, so nothing takes it
+/// away before its uploader names the final number, on a hub from before neither.
+pub const OPEN_BLOB: u32 = 1_000_000;
 /// The most while every account has one device (the hub replaces, spec 4.2): a 50-member group and room.
 pub const MAX_BLOB_FETCHES_ONE_DEVICE: u32 = 64;
 /// The new recipients a sender's requests reach at once by default, more only with time (spec 4.1).

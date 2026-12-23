@@ -582,7 +582,8 @@ Clients MUST send each header once and MUST persist strictly increasing request 
 | `POST /backup` | signed | `Backup` | `204` stored, or the same one again; `409` another backup or a vault is there; `405` a hub from before | §2.4 |
 | `DELETE /backup` | signed | – | `204`; `409` no vault; `404` off | §2.6 |
 | `GET /backup/{user id or locator}` | `🔐 door key` | – | record, else `404` | §2.4 |
-| `PUT /blobs/{id}?fetches=n` | signed by body hash | ciphertext | `201` | §4.3 |
+| `PUT /blobs/{id}?fetches=n` (`&open=1`) | signed by body hash | ciphertext | `201` | §4.3 |
+| `POST /blobs/{id}?fetches=n` | signed, the uploader | – | `204`; `404` none of theirs; `409` not open | §4.3 |
 | `GET /blobs/{id}` | none | – | ciphertext, consumes no fetch | §4.3 |
 | `DELETE /blobs/{id}` | none | – | `204`, consumes one fetch | §4.3 |
 | `GET /devices` | signed | – | `OwnDevices { OwnDevice { number, created_at, last_seen_at, app } devices<V> }` | §4.2 |
@@ -667,7 +668,7 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | `🔐 prekeys` | 2 KiB each, 32 one-time per kind per upload, 64 kept | `400`; `413` over 32 |
 | inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
 | push token / storage | 512 B / 60 KiB (each page too; 512 pages, 16 MiB) | `400` / `413` (`507` pages) |
-| blob | 1–64 fetches (800 with added devices), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
+| blob | 1–64 fetches (800 with added devices; an open one named 0–800 later), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
 | blobs per user | 2000 and 2 GiB/day (`blobs_per_user_day`, `blob_bytes_per_user_day`), 1 GiB waiting (`blob_bytes_stored_per_user`), 4 uploads at once (256 per node) | `429` |
 | group | 20 accounts (`group_size`, 2 to 50; only growing past it is refused); a change: ≤ members + `group_size` + 2 actions, one title, one key; title ≤ 256 B sealed | `400` |
 | open attestation challenges / device links | 8192 / 10 000 per app | `429` / `503` |
@@ -747,6 +748,12 @@ sequenceDiagram
 - Answers: 201 stored · 409 id taken (after that upload completes) · 503 same id in progress · 400 < 16 bytes · 411 no length · 408 > 5 min · 413 > 10 MiB · 429 quota · 507 no room; retry later on `429`/`503`/`507`.
 - The hub MUST persist the GET budget (§4.1), reserved at start and refunded on cut-off; exhausted → `404`. `DELETE` MUST still work and return `204`, also for unknown or expired ids.
 - The hub MUST delete an uploader's blobs with the account; others expire per §4.1.
+- **One upload for several chats.** Media sent to several chats at once MAY share one blob. The hub then knows that its anonymous fetches belong to one sending, and a recipient can tell that others were sent it, not who.
+  - What the hub learns by it, exactly. For any blob it knows the uploader's account, size and time, for how many devices it is, and the IP and time of each fetch and acknowledgement. New: that the fetches of several chats are of one file, so the IPs that fetched it were sent the same by this account (as in a group; before, only a guess from equal sizes at about the same time); the number of all their devices together, not how many are whose; that it was picked for sharing (`open=1`), and when the sender was done. Not: any recipient's account, name, inbox or group, nor whether one is a contact. The TLS proxy sees equal ciphertext in the transfers. It keeps no IP; what it keeps until the blob goes are the count and the tags below.
+  - Uploaded with `open=1`, its number of fetches is not known yet: no `DELETE` takes it, whoever fetches first. The uploader names the number once, signed (`POST`), when nobody is added any more; the hub counts the `DELETE`s before it too and deletes the blob with the last, at once if all are there. Never named, it expires per §4.1.
+  - Once it decided the number, the sender MUST NOT name the blob in a message to a further chat, and it MUST save that decision before the `POST`. A message undone before it was queued is not in the number; one the hub refused stays in it, as it may be sent again.
+  - A hub from before answers the `POST` with `405` (one that knows it `404` for an id nobody has): the sender then uploads per chat.
+- A `DELETE` SHOULD carry `Yo-Blob-Ack`: 16 bytes (base64url), HKDF of a secret of the device and the blob id, so the hub counts one sent again (a lost answer) once. They name neither device nor account and differ for every blob.
 - Receivers MUST verify size and hash before storing, SHOULD persist the ack intent and write atomically, and SHOULD retry on later wakes.
 
 **Storage.** The hub versions one encrypted record per account and up to 512 encrypted pages. Settings, contacts and groups converge across devices; the pages hold every friend and profile key, so the storage has no limit in friends below some 80,000.

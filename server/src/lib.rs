@@ -548,7 +548,10 @@ impl Hub {
             .route("/", get(|| async { axum::response::Html(include_str!("index.html")) }))
             .route("/v1/link/{id}", get(link::get_link))
             .route("/v1/link/{id}/key", get(link::get_link_key))
-            .route("/v1/blobs/{id}", put(blobs::put_blob).get(blobs::get_blob).delete(blobs::delete_blob))
+            .route(
+                "/v1/blobs/{id}",
+                put(blobs::put_blob).get(blobs::get_blob).delete(blobs::delete_blob).post(blobs::close_blob),
+            )
             // A web call to a service (spec 4.5): its node's instance answers it.
             .route(
                 "/v1/svc/{name}/hook/{*rest}",

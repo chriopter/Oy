@@ -793,7 +793,10 @@ impl Phone {
     }
 
     async fn upload_blob(&self, url: &str, blob_id: [u8; 16], fetches: u32, payload: &[u8]) {
-        let path = format!("{}/{}?fetches={fetches}", api::BLOBS, oyip::b64(&blob_id));
+        self.upload_to(url, format!("{}/{}?fetches={fetches}", api::BLOBS, oyip::b64(&blob_id)), payload).await;
+    }
+
+    async fn upload_to(&self, url: &str, path: String, payload: &[u8]) {
         let body_hash: [u8; 32] = Sha256::digest(payload).into();
         let headers = self.headers_for_hash("PUT", &path, &body_hash);
         let mut req = reqwest::Client::new()
@@ -1682,6 +1685,159 @@ async fn download_with_recipient_home_and_hash_node_down() {
         cluster.db(0, "stray").query_row("SELECT NOT EXISTS(SELECT 1 FROM message_blob)", [], |r| r.get(0)).unwrap()
     })
     .await;
+}
+
+/// A blob for several chats (spec 4.3) on a mesh: acknowledged, named and fetched at different hubs, in any order. It
+/// stays while its number is not named or not reached, a tag counts once at whichever hub, and goes with the last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_blob_stays_on_every_hub_until_all_it_is_for_have_it() {
+    let cluster = MurmCluster::start(false).await;
+    let [a, b, c] = [cluster.urls[0].as_str(), cluster.urls[1].as_str(), cluster.urls[2].as_str()];
+    let sender = Phone::register_with_prekeys(a, "opener", [61; 16], 1).await;
+    let other = Phone::register_with_prekeys(b, "notopener", [62; 16], 1).await;
+    wait_for("both accounts on every hub", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            cluster.db(i, "app").query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 2
+        })
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let fetched = async |url: &str, id: &[u8; 16]| {
+        client.get(format!("{url}{}", api::blob_path(id))).inside().await.unwrap().status().as_u16()
+    };
+    let ack = async |url: &str, id: &[u8; 16], tag: u8| {
+        let request = client.delete(format!("{url}{}", api::blob_path(id)));
+        let request = request.header(api::HEADER_BLOB_ACK, oyip::b64(&[tag; 16]));
+        assert_eq!(request.inside().await.unwrap().status(), 204);
+    };
+    let named = async |url: &str, by: &Phone, id: &[u8; 16], fetches: u32| {
+        let path = api::blob_close_path(id, fetches);
+        by.signed(url, reqwest::Method::POST, &path, vec![]).await.status().as_u16()
+    };
+    let data = vec![7; 50_000];
+
+    // The first has it, and says so twice, before the second is sent it.
+    let id = [0x71; 16];
+    assert_eq!(named(a, &sender, &id, 0).await, 404, "none yet: how a client asks whether a hub knows open blobs");
+    sender.upload_to(a, api::blob_open_path(&id), &data).await;
+    ack(c, &id, 1).await;
+    ack(b, &id, 1).await;
+    for url in [a, b, c] {
+        assert_eq!(fetched(url, &id).await, 200, "nobody named the number");
+    }
+    assert_eq!(named(b, &other, &id, 1).await, 404, "not theirs");
+    assert_eq!(named(b, &sender, &id, 2).await, 204);
+    assert_eq!(named(c, &sender, &id, 1).await, 409, "once");
+    ack(a, &id, 1).await;
+    for url in [a, b, c] {
+        assert_eq!(fetched(url, &id).await, 200, "the second still has to fetch it");
+    }
+    ack(c, &id, 2).await;
+    for url in [a, b, c] {
+        assert_eq!(fetched(url, &id).await, 404, "gone with the last");
+    }
+
+    // All of them before the number is named: gone with it.
+    let id = [0x72; 16];
+    sender.upload_to(b, api::blob_open_path(&id), &data).await;
+    for (url, tag) in [(a, 1), (b, 2), (c, 3)] {
+        ack(url, &id, tag).await;
+    }
+    assert_eq!(fetched(a, &id).await, 200);
+    assert_eq!(named(c, &sender, &id, 3).await, 204);
+    for url in [a, b, c] {
+        assert_eq!(fetched(url, &id).await, 404);
+    }
+    wait_for("no copy left", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            cluster.db(i, "stray").query_row("SELECT NOT EXISTS(SELECT 1 FROM message_blob)", [], |r| r.get(0)).unwrap()
+        })
+    })
+    .await;
+    // One uploaded for a number has it already.
+    let id = [0x73; 16];
+    sender.upload_blob(a, id, 2, &data).await;
+    assert_eq!(named(a, &sender, &id, 1).await, 409);
+}
+
+/// An open blob while a hub of the release before (`OY_OLD_BIN`, its `oy`) is in the mesh, updated or rolled back: that
+/// one serves it, takes its acknowledgements and never deletes it, however many; it knows neither its number nor the
+/// question (`405`). Once every hub is new, what was open meanwhile is named and goes as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OY_OLD_BIN, the release before"]
+async fn an_open_blob_beside_a_hub_of_the_release_before() {
+    let old = std::env::var("OY_OLD_BIN").expect("OY_OLD_BIN");
+    let mut cluster = MurmCluster::start(true).await;
+    cluster.three_voters().await;
+    let sender = Phone::register_with_prekeys(&cluster.urls[0], "openold", [63; 16], 1).await;
+    wait_for("the account on every hub", Duration::from_secs(10), || {
+        (0..3).all(|i| {
+            cluster.db(i, "app").query_row("SELECT count(*) FROM account", [], |r| r.get::<_, i64>(0)).unwrap_or(0) == 1
+        })
+    })
+    .await;
+    let client = reqwest::Client::new();
+    let fetched = async |url: &str, id: &[u8; 16]| {
+        client.get(format!("{url}{}", api::blob_path(id))).inside().await.unwrap().status().as_u16()
+    };
+    // As a client from before does it with `None`.
+    let ack = async |url: &str, id: &[u8; 16], tag: Option<u8>| {
+        let mut request = client.delete(format!("{url}{}", api::blob_path(id)));
+        if let Some(tag) = tag {
+            request = request.header(api::HEADER_BLOB_ACK, oyip::b64(&[tag; 16]));
+        }
+        assert_eq!(request.inside().await.unwrap().status(), 204);
+    };
+    let named = async |url: &str, id: &[u8; 16], fetches: u32| {
+        let path = api::blob_close_path(id, fetches);
+        sender.signed(url, reqwest::Method::POST, &path, vec![]).await.status().as_u16()
+    };
+    let data = vec![7; 50_000];
+    let (before, beside, at_old) = ([0x81; 16], [0x82; 16], [0x83; 16]);
+
+    // Uploaded while all are new; then one is rolled back.
+    sender.upload_to(&cluster.urls[2], api::blob_open_path(&before), &data).await;
+    cluster.kill(2);
+    cluster.restart_with(2, &[("YO_TEST_BIN", &old)]).await;
+    let urls = cluster.urls.clone();
+    assert_eq!(named(&urls[2], &[0x80; 16], 0).await, 405, "how a client finds it is one from before");
+    sender.upload_to(&urls[0], api::blob_open_path(&beside), &data).await;
+    // A client asked a new hub, its upload came to the old one: that keeps it for its time.
+    sender.upload_to(&urls[2], api::blob_open_path(&at_old), &data).await;
+    for id in [&before, &beside, &at_old] {
+        ack(&urls[2], id, None).await;
+        ack(&urls[2], id, None).await;
+        ack(&urls[0], id, Some(1)).await;
+        for url in &urls {
+            assert_eq!(fetched(url, id).await, 200, "{id:?}: three have it, the fourth may only now be sent it");
+        }
+    }
+    assert_eq!(named(&urls[0], &at_old, 4).await, 409);
+    assert_eq!(named(&urls[2], &beside, 4).await, 405);
+    assert_eq!(named(&urls[1], &beside, 4).await, 204);
+    for url in &urls {
+        assert_eq!(fetched(url, &beside).await, 200, "the fourth still has to fetch it");
+    }
+    ack(&urls[1], &beside, Some(2)).await;
+    for url in &urls[..2] {
+        assert_eq!(fetched(url, &beside).await, 404, "gone with the last");
+    }
+
+    // Updated: all new again.
+    cluster.kill(2);
+    cluster.restart(2).await;
+    let urls = cluster.urls.clone();
+    for id in [&before, &at_old] {
+        for url in &urls {
+            wait_until_async(Duration::from_secs(20), async || fetched(url, id).await == 200).await;
+        }
+    }
+    assert_eq!(named(&urls[2], &before, 4).await, 204);
+    assert_eq!(fetched(&urls[2], &before).await, 200);
+    ack(&urls[2], &before, Some(2)).await;
+    for url in &urls {
+        assert_eq!(fetched(url, &before).await, 404);
+    }
 }
 
 /// Help threads are synced: a message posted through one node is in the thread read through another.

@@ -33,6 +33,7 @@ use migrations::before_the_mesh::{
 
 use oyip::net::api;
 use oyip::net::handle::{KIND_ACCOUNT_KEY, KIND_USER, KIND_USERNAME};
+use oyip::net::limits::{MAX_BLOB_FETCHES, OPEN_BLOB};
 use oyip::seal::control::BlobId;
 use oyip::{DeviceId, UserId, KEY_LEN};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -273,6 +274,18 @@ pub enum BlobPut {
     Full,
     /// The device was replaced, or its account removed, since it authenticated.
     DeviceGone,
+}
+
+/// What naming an open blob's number of fetches did (`Db::close_blob`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlobClose {
+    /// No such blob of this account.
+    Unknown,
+    /// Its number is known.
+    NotOpen,
+    Closed,
+    /// All of them were there: its row is gone, its file (stored then) to go.
+    Gone(u64),
 }
 
 /// A row, if there is one.
@@ -2937,9 +2950,27 @@ impl Db {
         )
     }
 
-    /// One anonymous acknowledgement is one fetch; the last deletes the row immediately.
-    pub fn ack_blob(&self, id: &BlobId, now: u64, ttl_ms: u64) -> rusqlite::Result<Option<u64>> {
+    /// One anonymous acknowledgement is one fetch, one with a `tag` counted already none; the last deletes the row
+    /// immediately.
+    pub fn ack_blob(
+        &self,
+        id: &BlobId,
+        tag: Option<&[u8; 16]>,
+        now: u64,
+        ttl_ms: u64,
+    ) -> rusqlite::Result<Option<u64>> {
         self.write(|tx| {
+            if let Some(tag) = tag {
+                let new = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO message_blob_ack (blob_id, tag)
+                         SELECT id, ?2 FROM message_blob WHERE id = ?1 AND ready = 1 AND created_at >= ?3",
+                    )?
+                    .execute(params![id, tag, now.saturating_sub(ttl_ms) as i64])?;
+                if new == 0 {
+                    return Ok(None);
+                }
+            }
             let last: Option<u64> = tx.prepare_cached(
                 "UPDATE message_blob SET fetches_left = fetches_left - 1 WHERE id = ?1 AND ready = 1
                  AND fetches_left > 0 AND created_at >= ?2 RETURNING CASE WHEN fetches_left = 0 THEN created_at ELSE NULL END"
@@ -2948,6 +2979,43 @@ impl Db {
                 tx.execute("DELETE FROM message_blob WHERE id = ?1", [id])?;
             }
             Ok(last)
+        })
+    }
+
+    /// Names the final number of fetches of an open blob (`OPEN_BLOB`), those acknowledged before counted.
+    pub fn close_blob(
+        &self,
+        id: &BlobId,
+        user: &UserId,
+        fetches: u32,
+        now: u64,
+        ttl_ms: u64,
+    ) -> rusqlite::Result<BlobClose> {
+        self.write(|tx| {
+            let found: Option<(i64, i64, i64)> = row(
+                tx,
+                "SELECT fetches_left, gets_left, created_at FROM message_blob
+                 WHERE id = ?1 AND user_id = ?2 AND ready = 1 AND created_at >= ?3",
+                params![id, user, now.saturating_sub(ttl_ms) as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let Some((left, gets_left, created_at)) = found else { return Ok(BlobClose::Unknown) };
+            if left <= i64::from(MAX_BLOB_FETCHES) {
+                return Ok(BlobClose::NotOpen);
+            }
+            let (open, fetches) = (i64::from(OPEN_BLOB), i64::from(fetches));
+            let left = fetches - (open - left);
+            if left <= 0 {
+                tx.execute("DELETE FROM message_blob WHERE id = ?1", [id])?;
+                return Ok(BlobClose::Gone(created_at as u64));
+            }
+            // The GETs so far count as they would have, but whoever is still to fetch it always can.
+            let gets_left = (fetches + 3 - (open + 3 - gets_left)).max(left + 3);
+            tx.execute(
+                "UPDATE message_blob SET fetches_left = ?2, gets_left = ?3 WHERE id = ?1",
+                params![id, left, gets_left],
+            )?;
+            Ok(BlobClose::Closed)
         })
     }
 
@@ -5722,8 +5790,8 @@ mod tests {
             assert_eq!(db.take_blob_get(&[9; 16], 5, 100).unwrap(), Some((100, 5)));
             assert_eq!(db.take_blob_get(&[9; 16], 5, 100).unwrap(), None);
             assert!(!db.blob_ready(&[9; 16], 5).unwrap(), "cannot reset an existing budget");
-            assert_eq!(db.ack_blob(&[9; 16], 5, 100).unwrap(), None);
-            assert_eq!(db.ack_blob(&[9; 16], 5, 100).unwrap(), Some(5));
+            assert_eq!(db.ack_blob(&[9; 16], None, 5, 100).unwrap(), None);
+            assert_eq!(db.ack_blob(&[9; 16], None, 5, 100).unwrap(), Some(5));
         }
         std::fs::remove_file(path).unwrap();
     }
@@ -5736,7 +5804,7 @@ mod tests {
         let id = [9; 16];
         db.put_blob(&[1; 16], &id, 100, 2, 5, &quota).unwrap();
         assert_eq!(db.take_blob_get(&id, 5, 100).unwrap(), None);
-        assert_eq!(db.ack_blob(&id, 5, 100).unwrap(), None, "not ready");
+        assert_eq!(db.ack_blob(&id, None, 5, 100).unwrap(), None, "not ready");
         db.blob_ready(&id, 5).unwrap();
         // Its two fetches and three more (spec 4.3).
         for _ in 0..5 {
@@ -5747,12 +5815,12 @@ mod tests {
         assert_eq!(db.take_blob_get(&id, 5, 100).unwrap(), None, "recovery never resets budget");
         db.return_blob_get(&id, 5).unwrap();
         assert_eq!(db.take_blob_get(&id, 5, 100).unwrap(), Some((100, 5)), "cut-off slot returned");
-        assert_eq!(db.ack_blob(&id, 5, 100).unwrap(), None, "one fetch remains despite five GETs");
-        assert_eq!(db.ack_blob(&id, 106, 100).unwrap(), None, "expired ack never consumes");
+        assert_eq!(db.ack_blob(&id, None, 5, 100).unwrap(), None, "one fetch remains despite five GETs");
+        assert_eq!(db.ack_blob(&id, None, 106, 100).unwrap(), None, "expired ack never consumes");
         assert_eq!(db.take_blob_get(&id, 106, 100).unwrap(), None);
-        assert_eq!(db.ack_blob(&id, 5, 100).unwrap(), Some(5), "last ack deletes immediately");
+        assert_eq!(db.ack_blob(&id, None, 5, 100).unwrap(), Some(5), "last ack deletes immediately");
         assert!(!db.blob_exists(&id).wait().unwrap());
-        assert_eq!(db.ack_blob(&id, 5, 100).unwrap(), None);
+        assert_eq!(db.ack_blob(&id, None, 5, 100).unwrap(), None);
     }
 
     #[test]
@@ -5774,8 +5842,8 @@ mod tests {
         db.return_blob_get(&id, 5).unwrap();
         assert_eq!(db.take_blob_get(&id, 5, ttl).unwrap(), Some((100, 5)));
         assert!(db.recover_blobs().unwrap().is_empty());
-        assert_eq!(db.ack_blob(&id, 5, ttl).unwrap(), None);
-        assert_eq!(db.ack_blob(&id, 5, ttl).unwrap(), Some(5));
+        assert_eq!(db.ack_blob(&id, None, 5, ttl).unwrap(), None);
+        assert_eq!(db.ack_blob(&id, None, 5, ttl).unwrap(), Some(5));
         assert!(!db.blob_exists(&id).wait().unwrap());
         // Stored, never ready (a crash before its file was in place): gone at the next start, its id free again.
         assert_eq!(db.put_blob(&[1; 16], &id, 100, 1, 6, &quota).unwrap(), BlobPut::Stored);
@@ -6000,6 +6068,7 @@ mod tests {
                     "diag_stat_deleted",
                     "message_blob_by_age",
                     "message_blob_by_user",
+                    "message_blob_gone",
                     "message_by_age",
                     "message_by_device",
                     "support_by_install",
@@ -6246,6 +6315,49 @@ mod tests {
         assert_eq!(db.put_blob(&[1; 16], &[7; 16], 100, 2, 5, &quota).unwrap(), BlobPut::Stored);
         db.delete_blob(&[7; 16]).unwrap();
         assert!(!db.blob_ready(&[7; 16], 5).unwrap());
+    }
+
+    /// An open blob (spec 4.3): no number of acknowledgements takes it before the uploader names the final one, once.
+    /// What came before counts, a tag counts once, and who is still to fetch it can, however often the others did.
+    #[test]
+    fn an_open_blob_stays_until_its_number_is_named_and_reached() {
+        let db = Db::open(":memory:").unwrap();
+        let (leo, mia) = (user(register(&db, b"LEO", 1, 1, 0)), user(register(&db, b"MIA", 2, 2, 0)));
+        let quota = BlobQuota { per_day: 10, bytes_per_day: 1 << 20, stored: 1 << 20 };
+        let (id, ttl) = ([7; 16], 100);
+        let open = || {
+            assert_eq!(db.put_blob(&[1; 16], &id, 100, OPEN_BLOB, 5, &quota).unwrap(), BlobPut::Stored);
+            assert!(db.blob_ready(&id, 5).unwrap());
+        };
+        let ack = |tag: u8| db.ack_blob(&id, Some(&[tag; 16]), 5, ttl).unwrap();
+        open();
+        // The first contact fetches three times and acknowledges twice (an answer lost) before the second is sent it.
+        for _ in 0..3 {
+            assert!(db.take_blob_get(&id, 5, ttl).unwrap().is_some());
+        }
+        assert_eq!((ack(1), ack(1)), (None, None));
+        assert_eq!(db.close_blob(&id, &mia, 2, 5, ttl).unwrap(), BlobClose::Unknown, "not hers");
+        assert_eq!(db.close_blob(&id, &leo, 2, 5, ttl).unwrap(), BlobClose::Closed);
+        assert_eq!(db.close_blob(&id, &leo, 1, 5, ttl).unwrap(), BlobClose::NotOpen, "once");
+        assert_eq!(ack(1), None, "again, after: still one");
+        assert!(db.take_blob_get(&id, 5, ttl).unwrap().is_some(), "the second still can");
+        assert_eq!(ack(2), Some(5), "the last");
+        assert_eq!(db.close_blob(&id, &leo, 2, 5, ttl).unwrap(), BlobClose::Unknown, "gone");
+        // All there before the number: gone with it. The tags of the blob before went with that one.
+        open();
+        assert_eq!((ack(1), ack(2)), (None, None));
+        assert_eq!(db.close_blob(&id, &leo, 2, 5, ttl).unwrap(), BlobClose::Gone(5));
+        // Nobody got it (every Yo undone).
+        open();
+        assert_eq!(db.close_blob(&id, &leo, 0, 5, ttl).unwrap(), BlobClose::Gone(5));
+        // Never named: until its time.
+        open();
+        assert_eq!(db.close_blob(&id, &leo, 1, 106, ttl).unwrap(), BlobClose::Unknown);
+        assert_eq!(db.prune_blobs(106, &[("yo", ttl)]).unwrap(), [(id, 5)]);
+        // Stored for a number at once: nothing to name.
+        db.put_blob(&[1; 16], &id, 100, 2, 5, &quota).unwrap();
+        assert!(db.blob_ready(&id, 5).unwrap());
+        assert_eq!(db.close_blob(&id, &leo, 1, 5, ttl).unwrap(), BlobClose::NotOpen);
     }
 
     // ---- dormant devices (db/dormant.rs, spec 2.1) ----
