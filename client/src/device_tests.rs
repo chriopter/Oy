@@ -93,6 +93,37 @@ fn a_stranger_only_has_a_chat_after_a_visible_yo() {
     assert!(client.has_direct_chat(&user));
 }
 
+/// Only a request the person has not answered is open; `request_users` goes on naming all not said yes to.
+#[test]
+fn only_an_unanswered_request_is_open() {
+    let mut client = phone(1, 1);
+    client.state.requests_open = true;
+    let users: Vec<String> = (2..=8).map(|n| hex(&[n; 16])).collect();
+    let [open, declined, removed, blocked, gone, accepted, silent] = &users[..] else { panic!() };
+    for (n, user) in (2u8..).zip(&users) {
+        client.state.contacts.insert(user.clone(), Contact { account_key: [n; 32], ..Default::default() });
+    }
+    let yo = |client: &mut Client, user: &String, hash: &[u8]| {
+        let yo = Message { sent_at_ms: 1, group: None, content: Demo::Ping };
+        client.received(user, &[3; 32], hash, yo).unwrap();
+    };
+    for (n, user) in (2u8..).zip(users.iter().filter(|user| *user != silent)) {
+        yo(&mut client, user, &[n]);
+    }
+    client.decline(declined).unwrap();
+    client.set_friend(removed, None, None).unwrap();
+    client.remove_friend(removed).unwrap();
+    client.state.contacts.get_mut(blocked).unwrap().blocked = true;
+    client.state.contacts.get_mut(gone).unwrap().gone = true;
+    client.set_friend(accepted, None, None).unwrap();
+    assert_eq!(client.open_request_users(), [open.clone()]);
+    let listed: Vec<String> = users.iter().filter(|user| *user != accepted).cloned().collect();
+    assert_eq!(client.request_users(), listed, "as before");
+    // They write again after the no: a request again.
+    yo(&mut client, declined, b"again");
+    assert_eq!(client.open_request_users(), [open.clone(), declined.clone()]);
+}
+
 #[test]
 fn sixteen_devices_get_a_payload_each_and_every_device_can_answer() {
     use libsignal_protocol::{Aci, KeyPair, SenderCertificate, ServerCertificate};

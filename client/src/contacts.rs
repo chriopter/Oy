@@ -168,6 +168,16 @@ impl<C: AppContent> Client<C> {
         self.state.contacts.indexed(&crate::state::Ix::Request)
     }
 
+    /// The users with an open request: they wrote, and the person said neither yes nor no since. Unlike `request_users`
+    /// without those declined, taken off the list, blocked or gone, nor one known only from a group: what an app that
+    /// lost its own list shows again. After a failed read it may be short (`reads_failed`).
+    pub fn open_request_users(&self) -> Vec<String> {
+        let mut users = self.request_users();
+        let open = |c: &crate::state::Contact| c.chat && !c.accepted && !c.blocked && !c.gone;
+        users.retain(|user| self.state.contacts.get(user).is_some_and(|c| open(&c)));
+        users
+    }
+
     /// One contact as the app shows it (none: not a contact, or a probe without a chat).
     pub fn contact_info(&self, user: &str) -> Option<ContactInfo> {
         let c = self.state.contacts.get(user).filter(|c| !c.probe_service || c.chat)?;
