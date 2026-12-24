@@ -845,20 +845,34 @@ PHONE_APP = "(" + " OR ".join(f"coalesce({{0}}, '') LIKE '{p}/%'" for p in ("ios
 
 
 # The network's own errors (domain, code), not the app's: a lost, timed-out or refused connection, a busy or failing
-# server, a slow request. They never count against a phone in the Error-free stat. The hub keeps the same list for its
-# hourly levels (`NETWORK_ERRORS` in server/hub/src/db.rs): change both together.
+# server, a slow request. With EXPECTED_REPORTS they never count against a phone in the Error-free stat (not_the_apps).
 NETWORK_ERRORS = [("NSURLErrorDomain", code) for code in ("-1001", "-1004", "-1005", "-1009", "-1020")] \
     + [("HTTP", code) for code in ("429", "502", "503", "504")] \
     + [("NotificationFallback", "network"), ("SharedAccess", "a slow request")]
 
 
+def not_the_apps() -> list:
+    """What an app reports that is no fault of its own, as (domain, code, a text its place must contain or ""): the
+    network's errors and the expected ones, but for the rules that hold for builds before a date only (no such build
+    reaches a hub any more). The hub keeps the same list for its hourly levels (`NOT_THE_APPS` in server/src/db.rs):
+    change both together (test_problems.py compares them)."""
+    expected = [(domain, code, place or "") for domain, codes, place, *before in EXPECTED_REPORTS if not before for code in codes]
+    return sorted({*expected, *((domain, code, "") for domain, code in NETWORK_ERRORS)})
+
+
 def problem_groups() -> str:
-    """SQL that begins a query on the installs: `problem`, each diagnostics row's narrow columns and whether it is none of
-    NETWORK_ERRORS (`own`), made once a query. Joined itself, a row's report (tens of KB, a crash's) would be read again
-    for every install of it."""
-    each = " OR ".join(f"(coalesce(json_extract(payload, '$.domain'), '') = '{domain}'"
-                       f" AND coalesce(json_extract(payload, '$.code'), '') = '{code}')" for domain, code in NETWORK_ERRORS)
-    return f"WITH problem AS MATERIALIZED (SELECT id, kind, app, os, NOT ({each}) AS own FROM diag) "
+    """SQL that begins a query on the installs: `problem`, each diagnostics row's narrow columns and whether it is a
+    problem of the app (`own`): none of not_the_apps and not marked expected by the app. Made once a query. Joined
+    itself, a row's report (tens of KB, a crash's) would be read again for every install of it."""
+    field = lambda name: f"coalesce(CAST(json_extract(payload, '$.{name}') AS TEXT), '')"
+    rules = {}
+    for domain, code, place in not_the_apps():
+        rules.setdefault((domain, place), []).append(f"'{code}'")
+    each = " OR ".join(f"({field('domain')} = '{domain}' AND {field('code')} IN ({','.join(codes)})"
+                       + (f" AND instr({field('place')}, '{place}') > 0" if place else "") + ")"
+                       for (domain, place), codes in rules.items())
+    own = f"({field('severity')} <> 'expected' AND NOT ({each}))"
+    return f"WITH problem AS MATERIALIZED (SELECT id, kind, app, os, {own} AS own FROM diag) "
 
 
 def crash_free(db, now: int):

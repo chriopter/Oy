@@ -4362,7 +4362,7 @@ if (document.body.classList.contains("login")) {
     Problems: "Open causes of app errors and crashes, plus failed operations checks (backups, hubs).",
     Support: "Support messages from users not yet handled.",
     Reports: "Users reported by others (spam, abuse, …), not yet marked handled.",
-    "Error-free": "Share of the phones seen in 24 h that sent no error or crash report in those 24 h.",
+    "Error-free": "Share of the phones seen in 24 h that sent no error or crash report in those 24 h; what is expected (no network, a busy server, a locked phone) does not count.",
     Services: "Bot services up on every node, of those configured; the bars: the share of their triggers handled per hour.",
     Incidents: "Outages found by themselves (mesh, hubs, services, backups), our own restarts left out; kept 90 days.",
     "Ping p90": "90 % of the apps' pings to the hub are answered within this time (the last finished hour).",
@@ -4913,7 +4913,7 @@ if (document.body.classList.contains("login")) {
           tip: (i) => ({ head: names[i], rows: [{ color: "#e67e22", label: "Reports", value: num(rp[i]) }] }) },
         ...(() => {
           const pt = problemTotals, pc = (n, d) => (d ? pctText((100 * n) / d) : "–");
-          const explanation = "Share of the phones seen in the 24 hours before each point that sent no error or crash in those 24 hours (the network's own errors left out). The value is the latest point.";
+          const explanation = "Share of the phones seen in the 24 hours before each point that sent no error or crash in those 24 hours (what is expected left out: no network, a busy server, a locked phone). The value is the latest point.";
           // Every point counts only the phones seen in the 24 hours before it, and of them those without a report in the same
           // 24 hours (the hub's hourly levels, per platform): as many bars as the other graphs, an empty one where there is no level.
           const efl = h.error_free_levels || {};

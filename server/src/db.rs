@@ -592,34 +592,50 @@ fn is_reserved(tx: &Transaction<'_>, app: &str, skeleton: &[u8]) -> rusqlite::Re
         .exists(params![app, skeleton])
 }
 
-/// The network's own errors (domain, code), which are not the app's: a lost, timed-out or refused connection, a
-/// busy or failing server, a slow request. They never count against a phone in the error-free share (levels
-/// `problem-installs-24h`); the operator page keeps the same list (`NETWORK_ERRORS` in ops/admin/users.py).
-const NETWORK_ERRORS: [(&str, &str); 11] = [
-    ("NSURLErrorDomain", "-1001"),
-    ("NSURLErrorDomain", "-1004"),
-    ("NSURLErrorDomain", "-1005"),
-    ("NSURLErrorDomain", "-1009"),
-    ("NSURLErrorDomain", "-1020"),
-    ("HTTP", "429"),
-    ("HTTP", "502"),
-    ("HTTP", "503"),
-    ("HTTP", "504"),
-    ("NotificationFallback", "network"),
-    ("SharedAccess", "a slow request"),
+/// What an app reports that is no fault of its own (domain, codes, a text its place must contain): the network's errors
+/// (a lost, timed-out or refused connection, a busy or failing server, a slow request) and what is expected (a limit, a
+/// locked phone, iOS taking the time back). None counts against a phone in the error-free share (levels
+/// `problem-installs-24h`), nor does what the app itself marks expected (`severity`). The operator page's rules are the
+/// same (`NETWORK_ERRORS` and `EXPECTED_REPORTS` in ops/admin/users.py; its test_problems.py compares them), but for
+/// those that hold for builds before a date only: no such build reaches a hub any more.
+const NOT_THE_APPS: [(&str, &[&str], &str); 11] = [
+    (
+        "NSURLErrorDomain",
+        &["-999", "-1000", "-1001", "-1003", "-1004", "-1005", "-1006", "-1009", "-1017", "-1018", "-1020"],
+        "",
+    ),
+    ("HTTP", &["429", "502", "503", "504", "507"], ""),
+    ("HTTP", &["403"], "POST v1/inbox"),
+    ("NotificationFallback", &["network", "busy", "timeout", "lockedBeforeFirstUnlock"], ""),
+    ("Keychain", &["-25308"], ""),
+    ("SharedAccess", &["a slow request"], ""),
+    (
+        "YoCore.YoError",
+        &["Save/Busy", "Save/TurnEnded", "Save/Io/6922", "Replaced", "NotOnYo", "Blocked", "GroupEmpty", "Clock"],
+        "",
+    ),
+    ("StateMigration", &["StateMigration V1 Io/6922"], ""),
+    ("com.apple.AuthenticationServices.AuthorizationError", &["1004"], ""),
+    ("LiveActivity", &["request visibility", "disabled"], ""),
+    ("attest", &["unrecognized_app"], ""),
 ];
 
-/// SQL (on `diagnostics d`) true for a report that is not one of `NETWORK_ERRORS`.
-fn network_errors_sql() -> String {
-    let each: Vec<String> = NETWORK_ERRORS
+/// SQL (on `diagnostics d`) true for a report that is a problem of the app: neither marked expected nor one of
+/// `NOT_THE_APPS`.
+fn own_problem_sql() -> String {
+    let field = |name: &str| format!("coalesce(CAST(json_extract(d.payload, '$.{name}') AS TEXT), '')");
+    let each: Vec<String> = NOT_THE_APPS
         .iter()
-        .map(|(domain, code)| {
-            format!(
-                "(coalesce(json_extract(d.payload, '$.domain'), '') = '{domain}' AND coalesce(json_extract(d.payload, '$.code'), '') = '{code}')"
-            )
+        .map(|(domain, codes, place)| {
+            let codes: Vec<String> = codes.iter().map(|code| format!("'{code}'")).collect();
+            let place = match *place {
+                "" => String::new(),
+                place => format!(" AND instr({}, '{place}') > 0", field("place")),
+            };
+            format!("({} = '{domain}' AND {} IN ({}){place})", field("domain"), field("code"), codes.join(","))
         })
         .collect();
-    format!("NOT ({})", each.join(" OR "))
+    format!("{} <> 'expected' AND NOT ({})", field("severity"), each.join(" OR "))
 }
 
 /// SQL true where the app in column `col` is a person's own device: a phone (`ios/…`, `android/…`) or a watch
@@ -2410,9 +2426,10 @@ impl Db {
             }
             if !problems_only {
                 // The devices (phones and watches, `device_app`) seen within 24 hours, and of them the installs that
-                // sent an error or crash in those 24 hours (a row without `at`: its day's start; the network's errors
-                // left out, `NETWORK_ERRORS`): the error-free share of who is still here, in all and per phone platform.
-                let net = network_errors_sql();
+                // sent an error or crash in those 24 hours (a row without `at`: its day's start; what is no fault of
+                // the app left out, `NOT_THE_APPS`): the error-free share of who is still here, in all and per phone
+                // platform.
+                let own = own_problem_sql();
                 let (on_device, on_report) = (device_app("app"), device_app("d.app"));
                 for (suffix, like) in [("", "%"), (":ios", "ios/%"), (":android", "android/%")] {
                     let phones = on_devices(&format!(
@@ -2422,7 +2439,7 @@ impl Db {
                     let hit = format!(
                         "SELECT count(DISTINCT i.install) FROM {installs} i JOIN {groups} d ON {same} \
                          WHERE coalesce(i.at, i.day * 86400000) > ?1 - 86400000 AND d.os NOT LIKE 'mac%' \
-                         AND d.app LIKE ?2 AND {on_report} AND {net}"
+                         AND d.app LIKE ?2 AND {on_report} AND {own}"
                     );
                     for (kind, sql) in [("phones-24h", phones.clone()), ("problem-installs-24h", hit)] {
                         let value: i64 = tx.prepare_cached(&sql)?.query_row(params![now as i64, like], |r| r.get(0))?;
@@ -4973,6 +4990,10 @@ mod tests {
         report(91, 1, r#"{"domain":"NSURLErrorDomain","code":"-1001"}"#);
         report(92, 2, r#"{"domain":"YoCore.YoError","code":"bad"}"#);
         report(93, 3, r#"{"domain":"SharedAccess","code":"a slow request"}"#);
+        // Expected ones neither: marked so by the app, a locked phone, a delivery refused for its key.
+        report(94, 4, r#"{"domain":"Anything","code":"1","severity":"expected"}"#);
+        report(95, 5, r#"{"domain":"Keychain","code":"-25308"}"#);
+        report(96, 6, r#"{"domain":"HTTP","code":"403","place":"Hub.swift:273 POST v1/inbox"}"#);
         db.sample_levels(now + 3 * hour, false).unwrap();
         let level = |kind: &str| -> i64 {
             db.conn()
@@ -4987,6 +5008,20 @@ mod tests {
             (level("phones-24h:ios"), level("problem-installs-24h"), level("problem-installs-24h:ios")),
             (2, 1, 1)
         );
+        // A `403` elsewhere is a problem, as is every crash.
+        report(97, 7, r#"{"domain":"HTTP","code":"403","place":"Hub.swift:273 GET v1/vault"}"#);
+        report(98, 8, r#"{"exception":"SIGSEGV"}"#);
+        db.conn().execute("UPDATE diag SET kind = 'crash' WHERE id = 98", []).unwrap();
+        db.sample_levels(now + 4 * hour, false).unwrap();
+        let later: i64 = db
+            .conn()
+            .query_row(
+                "SELECT value FROM stat WHERE key = '' AND metric = 'problem-installs-24h' AND hour = ?1",
+                [h + 4],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(later, 3);
         assert_eq!((level("phones-24h:android"), level("problem-installs-24h:android")), (0, 0));
         let hourly = rows(&db);
         db.prune(now + 1000 * DAY, &[("yo", DAY)]).unwrap();

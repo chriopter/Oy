@@ -1,8 +1,10 @@
 """Problems: each group's builds and its reports of the last 24 hours, per hour (spec 4.2), for "still reported"."""
+import json
 import re
 import sqlite3
 import time
 import unittest
+from pathlib import Path
 
 import users
 
@@ -33,6 +35,39 @@ class ProblemTests(unittest.TestCase):
         users.prepare_stats(db)
         row = users.diagnostics(db)[0]
         self.assertEqual((row["builds"], sum(row["hours_24h"])), ([], 0))
+
+    def test_the_hub_and_the_page_leave_out_the_same_reports(self):
+        source = (Path(__file__).parents[2] / "server/src/db.rs").read_text()
+        table = source[source.index("const NOT_THE_APPS"):]
+        table = table[table.index("= [") + 3:table.index("];")]
+        rules = re.findall(r'\(\s*"([^"]*)",\s*&\[([^\]]*)\],\s*"([^"]*)",?\s*\)', table)
+        hub = sorted((domain, code, place) for domain, codes, place in rules for code in re.findall(r'"([^"]*)"', codes))
+        self.assertEqual(hub, users.not_the_apps())
+
+    def test_only_the_apps_own_problems_count_against_a_phone(self):
+        now = 1000 * users.DAY_MS + 3600000
+        db = sqlite3.connect(":memory:")
+        db.executescript("""
+        CREATE TABLE diag (id INTEGER PRIMARY KEY, kind TEXT, app TEXT, os TEXT, payload TEXT);
+        CREATE TABLE diag_install (diagnostic_id INTEGER, install BLOB, day INTEGER, at INTEGER);
+        CREATE TABLE account_device (id BLOB, user_id BLOB, last_seen_at INTEGER, app TEXT);""")
+        reports = [
+            ("error", {"domain": "NSURLErrorDomain", "code": "-1001"}, False),
+            ("error", {"domain": "HTTP", "code": "503"}, False),
+            ("error", {"domain": "HTTP", "code": 507}, False),
+            ("error", {"domain": "Keychain", "code": "-25308"}, False),
+            ("error", {"domain": "HTTP", "code": "403", "place": "Hub.swift:273 POST v1/inbox"}, False),
+            ("error", {"domain": "Anything", "code": "1", "severity": "expected"}, False),
+            ("error", {"domain": "HTTP", "code": "403", "place": "Hub.swift:273 GET v1/vault"}, True),
+            ("error", {"domain": "YoCore.YoError", "code": "Save/Io/13"}, True),
+            ("crash", {"exception": "SIGSEGV"}, True),
+        ]
+        for i, (kind, payload, _) in enumerate(reports):
+            db.execute("INSERT INTO diag VALUES (?, ?, 'ios/202612100000', '26', ?)", (i, kind, json.dumps(payload)))
+            db.execute("INSERT INTO diag_install VALUES (?, ?, ?, ?)", (i, bytes([i]), now // users.DAY_MS, now))
+        own = dict(db.execute(users.problem_groups() + "SELECT id, own FROM problem"))
+        self.assertEqual([bool(own[i]) for i in range(len(reports))], [counts for *_, counts in reports])
+        self.assertEqual(users.problem_installs(db, now)["1"][:2], [2, 3])
 
     def test_what_is_no_fault_of_the_app_is_expected_whichever_build_sent_it(self):
         expected = lambda payload, kind="error", apps=(): users.expected_report(kind, payload, apps)
