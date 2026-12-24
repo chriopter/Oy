@@ -566,26 +566,37 @@ impl Store {
 
     /// Has another member's copies of envelopes deleted that this node knows to be deleted (`Db::deleted_here`): a
     /// member that was down then came back with them. Beside whoever found them; failed, the next to find them does it.
-    pub(crate) fn delete_again(&self, ids: Vec<u64>) {
-        let handle = self.handle.clone();
+    pub(crate) fn delete_again(&self, table: &'static str, ids: Vec<u64>) {
+        let (handle, others) = (self.handle.clone(), self.having(table));
         self.spawn(async move {
             let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-            let others: Vec<u64> = handle.members().into_iter().map(|m| m.id).collect();
-            handle.delete_stray_many("message", &ids, &others).await;
+            let others: Vec<u64> = others.into_iter().map(|m| m.id).collect();
+            handle.delete_stray_many(table, &ids, &others).await;
         });
     }
 
-    /// Those of the device's envelopes `ids` that a member, asked by itself, has a living copy of. Asked together, one
+    /// The members that have `table`, one of `INBOX_TABLES`.
+    fn having(&self, table: &str) -> Vec<murmur::Member> {
+        let mut members = self.handle.members();
+        if table != "message" {
+            let nodes = self.group_nodes();
+            members.retain(|m| nodes.contains(&m.name));
+        }
+        members
+    }
+
+    /// Those of the device's envelopes `ids` in `table` that a member, asked by itself, has a living copy of. Asked together, one
     /// member's delete hides another's copy, as it should but to delete that copy.
-    async fn copies_left(&self, device: &str, ids: &[u64]) -> std::collections::BTreeSet<u64> {
+    async fn copies_left(&self, table: &str, device: &str, ids: &[u64]) -> std::collections::BTreeSet<u64> {
         let texts: Vec<String> = ids.iter().map(u64::to_string).collect();
         let params = [device.to_owned().into(), murmur::Value::Text(serde_json::json!(texts).to_string())];
         let params = &params;
-        let asks = self.others().into_iter().map(|name| async move {
-            let hint = [name.as_str()];
+        let others = self.having(table).into_iter().filter(|m| !m.retired && m.name != self.node_id());
+        let asks = others.map(|member| async move {
+            let hint = [member.name.as_str()];
             let wanted = "device=? AND id IN (SELECT value FROM json_each(?))";
-            let page = self.handle.query_stray("message", wanted, params, "id", ids.len(), &hint);
+            let page = self.handle.query_stray(table, wanted, params, "id", ids.len(), &hint);
             tokio::time::timeout(HELD_WAIT, page).await.ok().and_then(Result::ok).map_or(Vec::new(), |page| page.rows)
         });
         let rows = futures_util::future::join_all(asks).await.into_iter().flatten();
@@ -965,11 +976,14 @@ impl super::Db {
         // Handed out all the same: a member that was down when they were deleted has a copy still.
         done.retain(|id| !rows.iter().any(|(_, row, _)| *row == id.to_string()));
         for page in done.chunks(128) {
-            let left: Vec<String> = store.copies_left(&device_hex, page).await.iter().map(u64::to_string).collect();
-            if !left.is_empty() {
-                let left: Vec<&str> = left.iter().map(String::as_str).collect();
-                let everyone: Vec<u64> = members.iter().map(|m| m.id).collect();
-                store.handle.delete_stray_many("message", &left, &everyone).await;
+            for table in tables {
+                let left = store.copies_left(table, &device_hex, page).await;
+                let left: Vec<String> = left.iter().map(u64::to_string).collect();
+                if !left.is_empty() {
+                    let left: Vec<&str> = left.iter().map(String::as_str).collect();
+                    let everyone: Vec<u64> = store.having(table).iter().map(|m| m.id).collect();
+                    store.handle.delete_stray_many(table, &left, &everyone).await;
+                }
             }
         }
         match failure {

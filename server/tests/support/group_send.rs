@@ -1332,3 +1332,108 @@ async fn a_build_not_known_at_the_first_switching_on_loses_nothing() {
         assert_eq!(inbox(his, url, NEW, 0).await.len(), 0, "once");
     }
 }
+
+/// The living rows of `phone` at hub `i`.
+fn rows_at(cluster: &MurmCluster, i: usize, phone: &Phone) -> i64 {
+    let sql = "SELECT count(*) FROM group_message m WHERE device=?1 AND NOT EXISTS
+               (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL)";
+    cluster.db(i, "stray").query_row(sql, [&hex(&phone.device)], |r| r.get(0)).unwrap()
+}
+
+/// Four messages, taken at `taken`, lie there and at hub 1, where the phone fetched; hub 1 goes, and the phone takes and
+/// acknowledges them at hub 2. No delete is owed to hub 1, which is still down. The ids.
+async fn had_while_hub_1_was_down(
+    cluster: &mut MurmCluster,
+    ann: &Member,
+    sender: &mut Sender,
+    taken: usize,
+) -> Vec<u64> {
+    let phone = &ann.phones[0];
+    for n in 0..4u8 {
+        let body = sender.seal(&[to(ann)], &[n], SIZE).await;
+        assert_eq!(sent(&cluster.urls[taken], &token(&[ann.user()]), body).await, []);
+    }
+    wait_for("at both", Duration::from_secs(10), || {
+        rows_at(cluster, taken, phone) == 4 && rows_at(cluster, 1, phone) == 4
+    })
+    .await;
+    cluster.kill(1);
+    let (mut had, until) = (std::collections::BTreeSet::new(), std::time::Instant::now() + Duration::from_secs(40));
+    while had.len() < 4 {
+        assert!(std::time::Instant::now() < until, "all of them at hub 2, acknowledged: {had:?}");
+        let ids: Vec<u64> = inbox(phone, &cluster.urls[2], NEW, 1).await.iter().map(|i| i.id).collect();
+        if !ids.is_empty() && ack_status(phone, &cluster.urls[2], ids.clone()).await == 204 {
+            had.extend(ids);
+        }
+    }
+    assert_eq!(rows_at(cluster, taken, phone), 0);
+    owe_no_delete(cluster).await;
+    assert_eq!(rows_at(cluster, 1, phone), 4, "it comes back with them");
+    had.into_iter().collect()
+}
+
+/// `a_node_that_was_down_brings_back_nothing_acknowledged`, for these: neither a phone that waits meanwhile is woken by
+/// what the hub that is back still holds, nor is a fetch handed it, and it is deleted there. A new one comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_was_down_brings_back_no_message_for_many() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "downann", &[1], NEW).await;
+    let (phone, mut sender) = (&ann.phones[0], Sender::new());
+    // Taken at hub 2, which so keeps the deletes itself.
+    let had = had_while_hub_1_was_down(&mut cluster, &ann, &mut sender, 2).await;
+    let url = cluster.urls[2].clone();
+    let polls = async {
+        let until = std::time::Instant::now() + Duration::from_secs(22);
+        let mut polls = 0;
+        while std::time::Instant::now() < until {
+            let got = inbox(phone, &url, NEW, 25).await;
+            assert!(got.iter().all(|i| !had.contains(&i.id)), "acknowledged, handed out again");
+            polls += 1;
+            if !got.is_empty() {
+                return (got, polls);
+            }
+        }
+        (Vec::new(), polls)
+    };
+    let back = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cluster.restart(1).await;
+        // Past the rest a node is given that did not answer.
+        tokio::time::sleep(Duration::from_secs(18)).await;
+        all_on(&cluster).await;
+        let body = sender.seal(&[to(&ann)], b"new", SIZE).await;
+        assert_eq!(sent(&cluster.urls[1], &token(&[ann.user()]), body).await, []);
+    };
+    let ((got, polls), ()) = tokio::join!(polls, back);
+    assert!(polls <= 3, "woken for nothing: {polls} polls");
+    let got = if got.is_empty() { gets(phone, &url, 1).await } else { got };
+    assert_eq!(got.len(), 1);
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"new");
+    wait_until_async(Duration::from_secs(20), async || {
+        assert!(inbox(phone, &url, NEW, 0).await.iter().all(|i| i.id == got[0].id));
+        rows_at(&cluster, 1, phone) == 1
+    })
+    .await;
+}
+
+/// `acknowledged_again_deletes_the_copy_of_a_node_that_was_down`, for these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_again_a_message_for_many_goes_where_it_still_lies() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let (ann, ben) = (member(&cluster, "againann", &[1], NEW).await, member(&cluster, "againben", &[1], NEW).await);
+    let mut sender = Sender::new();
+    let had = had_while_hub_1_was_down(&mut cluster, &ann, &mut sender, 0).await;
+    cluster.restart(1).await;
+    let (hers, his) = (&ann.phones[0], &ben.phones[0]);
+    assert_eq!(rows_at(&cluster, 1, hers), 4);
+    all_on(&cluster).await;
+    let body = sender.seal(&[to(&ben)], b"his", SIZE).await;
+    assert_eq!(sent(&cluster.urls[1], &token(&[ben.user()]), body).await, []);
+    let theirs = gets(his, &cluster.urls[1], 1).await[0].id;
+    let ids = had.iter().copied().chain([theirs]).collect();
+    assert_eq!(ack_status(hers, &cluster.urls[2], ids).await, 204);
+    assert_eq!(rows_at(&cluster, 1, hers), 0, "deleted at hub 1 with this acknowledgement");
+    assert_eq!(gets(his, &cluster.urls[1], 1).await[0].id, theirs, "another's stays");
+}

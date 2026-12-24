@@ -4001,7 +4001,7 @@ impl Db {
                     return Ok((found, whole));
                 }
                 found.retain(|(id, _, _)| !gone.contains(id));
-                murm.delete_again(gone);
+                murm.delete_again("message", gone);
                 // They may have taken the place of others in a full answer.
                 Ok((found, false))
             }

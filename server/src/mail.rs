@@ -1018,7 +1018,7 @@ impl Hub {
                 held.retain(|(_, (id, _, _))| !gone.contains(id));
                 whole += usize::from(all_of_it && gone.is_empty());
                 if !gone.is_empty() {
-                    store.delete_again(gone);
+                    store.delete_again("message", gone);
                 }
                 // The first to have one wakes the device: not held up by a slower node.
                 for (device, envelope) in held {

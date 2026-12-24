@@ -425,9 +425,11 @@ impl Store {
         });
         let answers = futures_util::future::join_all(asks).await;
         let whole = answers.iter().all(|(_, complete)| *complete);
+        let answered = answers.into_iter().flat_map(|(rows, _)| rows).map(|row| lacking(&row));
+        let (living, all) = self.living(answered.collect::<rusqlite::Result<_>>()?)?;
+        let whole = whole && all;
         let mut rows = BTreeMap::new();
-        for row in answers.into_iter().flat_map(|(rows, _)| rows) {
-            let row = lacking(&row)?.1;
+        for (_, row) in living {
             if !here.contains(&row.id) {
                 rows.insert(row.id, row);
             }
@@ -458,10 +460,39 @@ impl Store {
         if page.rows.is_empty() && !page.complete {
             return None;
         }
-        let rows: Vec<(DeviceId, Lacking)> = page.rows.iter().filter_map(|row| lacking(row).ok()).collect();
+        let (rows, all) = self.living(page.rows.iter().filter_map(|row| lacking(row).ok()).collect()).ok()?;
+        let whole = whole && all;
         let whose: HashMap<u64, DeviceId> = rows.iter().map(|(device, row)| (row.id, *device)).collect();
         let (found, complete) = self.with_bodies(rows.into_iter().map(|(_, row)| row).collect()).await.ok()?;
         Some((found.into_iter().map(|e| (whose[&e.0], e)).collect(), whole && complete))
+    }
+
+    /// Other members' `rows` but for those this node knows to be deleted, which it has deleted there: a member that was
+    /// down then came back with them (`Db::deleted_here`, the same for `message`). And whether that is all of them: one
+    /// left out may have taken the place of another. One made an ordinary envelope and acknowledged as that is deleted.
+    fn living(&self, mut rows: Vec<(DeviceId, Lacking)>) -> rusqlite::Result<(Vec<(DeviceId, Lacking)>, bool)> {
+        if rows.is_empty() {
+            return Ok((rows, true));
+        }
+        let mut gone = Vec::new();
+        {
+            let conn = self.read()?;
+            let mut deleted = conn.prepare(
+                "SELECT 1 FROM stray.records WHERE id IN ('group_message'||char(0)||?1, 'message'||char(0)||?1)
+                 AND deleted IS NOT NULL",
+            )?;
+            for (_, row) in &rows {
+                if deleted.exists([row.id.to_string()])? {
+                    gone.push(row.id);
+                }
+            }
+        }
+        if gone.is_empty() {
+            return Ok((rows, true));
+        }
+        rows.retain(|(_, row)| !gone.contains(&row.id));
+        self.delete_again("group_message", gone);
+        Ok((rows, false))
     }
 
     /// How many rows `node` holds for the device, up to `most`; none if it does not say.

@@ -3972,7 +3972,14 @@ async fn acknowledged_while_hub_1_was_down(cluster: &mut MurmCluster, phone: &Ph
         }
     }
     assert_eq!(copies_at(cluster, taken, phone), 0);
-    // Murmur brings the deletes to a member that is back, at once or minutes later (chaos, 24 Dec 2026): here not at all.
+    owe_no_delete(cluster).await;
+    cluster.restart(1).await;
+    assert_eq!(copies_at(cluster, 1, phone), 8);
+    had.into_iter().collect()
+}
+
+/// Murmur brings the deletes to a member that is back, at once or minutes later (chaos, 24 Dec 2026): here not at all.
+async fn owe_no_delete(cluster: &MurmCluster) {
     for i in [0, 2] {
         let db = rusqlite::Connection::open(cluster.root.join(format!("hub-{i}/stray.db"))).unwrap();
         db.busy_timeout(Duration::from_secs(5)).unwrap();
@@ -3987,9 +3994,6 @@ async fn acknowledged_while_hub_1_was_down(cluster: &mut MurmCluster, phone: &Ph
     }
     // One on its way already gives up on a member that is down.
     tokio::time::sleep(Duration::from_secs(4)).await;
-    cluster.restart(1).await;
-    assert_eq!(copies_at(cluster, 1, phone), 8);
-    had.into_iter().collect()
 }
 
 /// A node back from being down has copies of what was acknowledged meanwhile. A node that knows they are deleted hands
