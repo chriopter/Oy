@@ -462,8 +462,8 @@ impl<C: AppContent> Client<C> {
 
     /// Whether a payload of `device` may make this device look `user` up now: `ROSTER_ASKS` at once a user, then one a
     /// minute, within the day's limit. The same device again only a minute later: what the hub said of it holds that long,
-    /// also where its message could not be taken in and is read again with each sync. `opened`: the message opened, so a device of that account made it; one that did not is anyone's,
-    /// and spends nothing of what those have.
+    /// also where its message could not be taken in and is read again with each sync. `opened`: the message opened, so a
+    /// device of that account made it; one that did not is anyone's, and spends nothing of what those have.
     pub(super) fn may_ask_roster(&mut self, user: &str, device: &Key, opened: bool) -> bool {
         let now = (self.clock)();
         let asked = if opened { format!("{user}/opened") } else { user.to_owned() };
@@ -771,7 +771,16 @@ impl<C: AppContent> Client<C> {
                 return Ok(());
             }
             // Listed by the hub, but content only from a device the account's signed roster lists (spec 2.6).
-            if !self.roster_vouches(&user, &payload.device_key)? {
+            let vouched = match self.roster_vouches(&user, &payload.device_key) {
+                // The hub cannot give the vault now: this message waits here, as under a lookup limit, and the inbox is
+                // read on. Else this sync stopped at it, and a delivery that had to read first did not take the new device in.
+                Err(error @ Error::Refused(500..)) => {
+                    self.note(format!("a device the roster may list: later: {error}"));
+                    return Err(Error::Refused(status::RATE_LIMITED));
+                }
+                vouched => vouched?,
+            };
+            if !vouched {
                 self.drop_one("a message from a device the signed roster does not list".into());
                 return Ok(());
             }

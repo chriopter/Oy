@@ -956,6 +956,31 @@ fn a_copy_for_the_only_other_device_waits_for_the_vault() {
     assert_eq!(sent_copies(&mut a.new), ["one"]);
 }
 
+/// A message of the new device in the inbox while the vault is away: it waits, and what others sent after it comes.
+#[test]
+fn a_new_devices_message_without_the_vault_holds_up_nobody_elses() {
+    let mut a = NewDevice::new("VAULTINBOX");
+    let mut other = client_on(a.line.clone(), &a.zk, "VAULTINBOXOTHER");
+    other.send(a.first.user_id(), Demo::Text("behind it".into())).unwrap();
+    answer(&a.instead, "/v1/vault", 503, "");
+    let events = a.first.sync(0).unwrap();
+    let texts = |events: &[Event<Demo>]| {
+        let text = |e: &Event<Demo>| match e {
+            Event::Message { content: Demo::Text(t), .. } | Event::Sent { content: Demo::Text(t), .. } => {
+                Some(t.clone())
+            }
+            _ => None,
+        };
+        events.iter().filter_map(text).collect::<Vec<_>>()
+    };
+    assert_eq!(texts(&events), ["known here too", "behind it"], "{:?}", a.first.drop_reasons());
+    a.first.acknowledge_only(|_| true);
+    *a.instead.lock().unwrap() = None;
+    a.first.pass_time_for_tests(3_600_001);
+    a.first.reset_recovery_limits_for_tests();
+    assert_eq!(sent_copies(&mut a.first), ["known there as well"], "{:?}", a.first.drop_reasons());
+}
+
 /// The new device removed again while the vault is away: what waits for it goes with it.
 #[test]
 fn a_copy_for_a_device_gone_again_does_not_stay() {
