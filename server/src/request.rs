@@ -1,6 +1,6 @@
 //! What every route shares: admission of a request, its signature (spec 4.1), its limits (spec 4.1), small parsers.
 
-use crate::error::{self, refuse, Refusal, Res};
+use crate::error::{self, failed, failed_bare, refuse, Refusal, Res};
 use crate::{config, Hub};
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
 use axum::http::header::{AsHeaderName, CONTENT_LENGTH, CONTENT_TYPE};
@@ -33,7 +33,8 @@ const BODY_DEADLINE: Duration = Duration::from_secs(20);
 
 /// An app older than `YO_MIN_APP` for its platform gets `426` on every request (spec 4.1).
 /// Round trips by continent and bucket: counts only, nothing of who (spec 4.1 Round trip).
-/// Every answer counted, and its class (4xx, 429, 5xx): counts only, nothing of the request (1).
+/// Every answer counted, and its class (4xx, 429, 5xx; a 5xx by why too, `error::REASONS`): counts only, nothing of
+/// the request (1). A reason's first `5xx` in a minute is logged, with the method and the route as a `429` is.
 /// A `429` is also logged, with what the operator needs to find the limit and nothing of who: the method, the route's
 /// first two parts (`/v1/inbox/*`: never a name or id) and the refusal's scope (`device`, `bytes 12`).
 /// Each answer's time (from here to the response being ready) by its kind (`answer_time`), the Cloudflare data
@@ -73,6 +74,14 @@ pub(crate) async fn counted(State(hub): Hubs, request: Request, next: Next) -> R
     hub.count(crate::Event::Http, 1);
     if let Some(class) = crate::Event::http(response.status().as_u16()) {
         hub.count(class, 1);
+    }
+    if response.status().is_server_error() {
+        let service = route.starts_with("/v1/svc");
+        let reason = response.extensions().get::<error::Reason>().copied();
+        let reason = reason.unwrap_or_else(|| error::Reason::named(if service { b"service" } else { b"other" }));
+        if hub.count_failed(reason) {
+            eprintln!("oy: {} {method} {route} {}", response.status().as_u16(), error::REASONS[reason.0]);
+        }
     }
     if response.status() != StatusCode::TOO_MANY_REQUESTS {
         return response;
@@ -169,7 +178,7 @@ pub(crate) async fn admit(State(hub): Hubs, request: Request, next: Next) -> Res
     // A hub leaving the mesh answers from a copy that no longer follows (a device replaced meanwhile, a name taken
     // again): "later", the app goes to another hub.
     if hub.db.murm.as_ref().is_some_and(|store| store.handle.leaving()) {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return failed_bare(StatusCode::SERVICE_UNAVAILABLE, "leaving");
     }
     let said = header(request.headers(), CONTENT_LENGTH).and_then(|v| v.parse::<usize>().ok());
     let most = body_limit(request.method(), request.uri().path());
@@ -186,13 +195,13 @@ pub(crate) async fn admit(State(hub): Hubs, request: Request, next: Next) -> Res
             };
             match crate::limiter::take_place(&hub.reading_by_ip, key, hub.config.limits.reading_per_ip, None) {
                 Some(place) => Some(place),
-                None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                None => return failed_bare(StatusCode::SERVICE_UNAVAILABLE, "busy-address"),
             }
         }
         None => None,
     };
     let Ok(_place) = hub.reading.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return failed_bare(StatusCode::SERVICE_UNAVAILABLE, "busy");
     };
     let _by_ip = by_ip;
     let (parts, body) = request.into_parts();
@@ -325,7 +334,7 @@ impl Hub {
                     None => refuse(StatusCode::GONE),
                 }
             } else if self.db.murm.as_ref().is_some_and(|store| store.replication_lagging()) {
-                refuse(StatusCode::SERVICE_UNAVAILABLE)
+                failed(StatusCode::SERVICE_UNAVAILABLE, "behind")
             } else if let Some(store) = self.db.murm.as_ref().filter(|_| {
                 tokio::runtime::Handle::try_current()
                     .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
@@ -338,7 +347,7 @@ impl Hub {
                     tokio::runtime::Handle::current().block_on(store.known_device_at_leader(&device_id))
                 })?;
                 if known {
-                    refuse(StatusCode::SERVICE_UNAVAILABLE)
+                    failed(StatusCode::SERVICE_UNAVAILABLE, "behind")
                 } else {
                     unauthorized()
                 }
@@ -555,7 +564,7 @@ impl Hub {
             self.disk_full.store(full, Ordering::Relaxed);
         }
         match self.disk_full.load(Ordering::Relaxed) {
-            true => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
+            true => Err(failed(StatusCode::INSUFFICIENT_STORAGE, "disk-full")),
             false => Ok(()),
         }
     }

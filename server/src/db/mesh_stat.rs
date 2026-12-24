@@ -99,14 +99,15 @@ pub(crate) const MESH_DEVICES: &str = "(SELECT d.id, d.user_id,
      FROM synchronized.account_device d LEFT JOIN local.device_activity a ON a.id = d.id
      LEFT JOIN synchronized.device_seen m ON m.id = d.id)";
 
-/// SQL: whether a local `stat` row (alias `l`) is a counter (the hub's events, the bots' media, the round trips,
-/// deliveries, the reports per kind): what the nodes add up. Not the levels (an hour's sample of synced or held
+/// SQL: whether a local `stat` row (alias `l`) is a counter (the hub's events, the 5xx by reason, the bots' media, the
+/// round trips, deliveries, the reports per kind): what the nodes add up. Not the levels (an hour's sample of synced or held
 /// data: the same or a share on every node), nor a group's reports per hour (`diag`, by its local id; see `flush_mesh`).
 fn counters(alias: &str) -> String {
     let kinds: Vec<String> =
         crate::Event::KINDS.iter().chain(["deliveries"].iter()).map(|k| format!("'{k}'")).collect();
     format!(
         "{a}.key = '' AND ({a}.metric IN ({}) OR {a}.metric GLOB 'bot-media:*' OR {a}.metric GLOB 'rtt-*' \
+         OR {a}.metric GLOB 'http-5xx:*' \
          OR {a}.metric GLOB 'diagnostics:*')",
         kinds.join(","),
         a = alias

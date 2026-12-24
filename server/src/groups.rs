@@ -1,7 +1,7 @@
 //! Groups at the hub (spec 3.4): Signal's Groups v2 with zkgroup; every request checked by proof, nothing learned.
 
 use crate::apps::App;
-use crate::error::{refuse, Refusal, Res};
+use crate::error::{failed, refuse, Refusal, Res};
 use crate::request::{bad, path_id, Auth, Hubs, Peer};
 use crate::{now_ms, Hub};
 use axum::extract::{Path, State};
@@ -158,7 +158,7 @@ impl Hub {
                     .filter(keyed)
                     .map(|m| zkgroup::deserialize::<UuidCiphertext>(m.user.as_slice()))
                     .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
+                    .map_err(|_| failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
                 let expiration = GroupSendEndorsementsResponse::default_expiration(self.zk_now());
                 let key = GroupSendDerivedKeyPair::for_expiration(expiration, &app.zk.secret);
                 zkgroup::serialize(&GroupSendEndorsementsResponse::issue(users, &key, random()))
@@ -297,11 +297,11 @@ impl Hub {
     fn group(&self, app: &App, id: &[u8]) -> Res<(GroupPublicParams, GroupState)> {
         // A database that fails (some of its errors are a `404` elsewhere) is never "no such group".
         let found = self.db.group(app.name(), id).map_err(|error| match Refusal::from(error) {
-            Refusal(StatusCode::NOT_FOUND, _) => refuse(StatusCode::SERVICE_UNAVAILABLE),
+            Refusal(StatusCode::NOT_FOUND, _) => failed(StatusCode::SERVICE_UNAVAILABLE, "mesh"),
             other => other,
         })?;
         let (params, state) = found.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
-        let broken = || refuse(StatusCode::INTERNAL_SERVER_ERROR);
+        let broken = || failed(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         Ok((zkgroup::deserialize(&params).map_err(|_| broken())?, decode(&state).map_err(|_| broken())?))
     }
 
@@ -385,7 +385,7 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
             .extensions()
             .get::<Peer>()
             .map(|axum::extract::ConnectInfo(peer)| *peer)
-            .ok_or_else(|| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
+            .ok_or_else(|| failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
         let (parts, body) = request.into_parts();
         let body = axum::body::to_bytes(body, oyip::net::limits::MAX_BODY)
             .await

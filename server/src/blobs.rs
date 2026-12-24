@@ -2,7 +2,7 @@
 
 use crate::config::BlobConfig;
 use crate::db::{BlobPut, Db};
-use crate::error::{refuse, Refusal, Res};
+use crate::error::{failed, refuse, Refusal, Res};
 use crate::limiter::{take_place, Place, Places};
 use crate::now_ms;
 use crate::request::{b64_array, bad, header, octets, path_id, query, Hubs, Peer, DAY_MS};
@@ -353,15 +353,15 @@ impl<S: Stream<Item = io::Result<Bytes>> + Unpin> Stream for Counted<S> {
 }
 
 /// The outcome of storing a blob's row, as the route answers it.
-fn refused(put: &BlobPut) -> Option<StatusCode> {
+fn refused(put: &BlobPut) -> Option<Refusal> {
     match put {
         BlobPut::Stored => None,
-        BlobPut::Taken => Some(StatusCode::CONFLICT),
+        BlobPut::Taken => Some(refuse(StatusCode::CONFLICT)),
         // Not "there" yet: a 409 would tell the uploader it is, and its message would name a blob nobody can fetch.
-        BlobPut::Unfinished => Some(StatusCode::SERVICE_UNAVAILABLE),
-        BlobPut::Quota => Some(StatusCode::TOO_MANY_REQUESTS),
-        BlobPut::Full => Some(StatusCode::INSUFFICIENT_STORAGE),
-        BlobPut::DeviceGone => Some(StatusCode::GONE),
+        BlobPut::Unfinished => Some(failed(StatusCode::SERVICE_UNAVAILABLE, "upload")),
+        BlobPut::Quota => Some(refuse(StatusCode::TOO_MANY_REQUESTS)),
+        BlobPut::Full => Some(failed(StatusCode::INSUFFICIENT_STORAGE, "media-full")),
+        BlobPut::DeviceGone => Some(refuse(StatusCode::GONE)),
     }
 }
 
@@ -395,7 +395,7 @@ async fn admit_upload(
                 return Err(bad());
             }
             // Held before the body comes, so a second upload of the same id is "later" at once (spec 4.3).
-            let claim = hub.blobs.claim(id).ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE))?;
+            let claim = hub.blobs.claim(id).ok_or_else(|| failed(StatusCode::SERVICE_UNAVAILABLE, "upload"))?;
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
             let quota = match hub.bot(&device.user_id) {
                 Some(_) => crate::config::Limits::unlimited().blob_quota(),
@@ -404,7 +404,7 @@ async fn admit_upload(
             // One app's blobs at its `totals.blob_bytes`: no more of its uploads, whatever the others leave free.
             if let Some(most) = device.app.config.total_blob_bytes {
                 if hub.db.blob_bytes_of(device.app.name())?.saturating_add(size) > most {
-                    return Err(refuse(StatusCode::INSUFFICIENT_STORAGE));
+                    return Err(failed(StatusCode::INSUFFICIENT_STORAGE, "app-full"));
                 }
             }
             Ok::<_, Refusal>((device, claim, quota))
@@ -420,7 +420,7 @@ async fn admit_upload(
     match state {
         Some(true) => return Err(refuse(StatusCode::CONFLICT)),
         // Another upload of it is not done: "later", not "there" (spec 4.3).
-        Some(false) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE)),
+        Some(false) => return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "upload")),
         None => {}
     }
     // A few uploads of one user at once, no more: none can hold the room of everyone's.
@@ -432,10 +432,10 @@ async fn admit_upload(
                 return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
             }
             let room = hub.blobs.reserve(size, || hub.db.blobs_stored())?;
-            let room = room.ok_or_else(|| refuse(StatusCode::INSUFFICIENT_STORAGE))?;
+            let room = room.ok_or_else(|| failed(StatusCode::INSUFFICIENT_STORAGE, "media-full"))?;
             let (file, incoming) = hub.blobs.incoming().map_err(|error| {
                 eprintln!("oy: blob upload: {error}");
-                refuse(StatusCode::INTERNAL_SERVER_ERROR)
+                failed(StatusCode::INTERNAL_SERVER_ERROR, "file")
             })?;
             Ok::<_, Refusal>((room, file, incoming))
         })
@@ -522,7 +522,7 @@ pub(crate) async fn put_blob(
     };
     let failed = |error: std::io::Error| {
         eprintln!("oy: blob upload: {error}");
-        refuse(StatusCode::INTERNAL_SERVER_ERROR)
+        failed(StatusCode::INTERNAL_SERVER_ERROR, "file")
     };
     let taken = async {
         let mut stream = body.into_data_stream();
@@ -599,8 +599,8 @@ pub(crate) async fn put_blob(
         let _room = room;
         let total = device.app.config.total_blob_bytes;
         let put = hub.db.put_blob_within(&device.device_id, &id, size, fetches, stored_at, &quota, total)?;
-        if let Some(status) = refused(&put) {
-            return Err(refuse(status));
+        if let Some(refusal) = refused(&put) {
+            return Err(refusal);
         }
         if let Err(error) = hub.blobs.keep(incoming, &(id, stored_at)) {
             let _ = hub.db.delete_blob(&id);
@@ -653,7 +653,7 @@ pub(crate) async fn get_blob(
             store.handle.open_stray_file_from("message_blob", &key, preferred).await.map_err(|error| {
                 match error.kind() {
                     io::ErrorKind::NotFound => refuse(StatusCode::NOT_FOUND),
-                    io::ErrorKind::ConnectionRefused => refuse(StatusCode::SERVICE_UNAVAILABLE),
+                    io::ErrorKind::ConnectionRefused => failed(StatusCode::SERVICE_UNAVAILABLE, "mesh"),
                     _ => Refusal::from(crate::murmur::sql_err(error)),
                 }
             })?;

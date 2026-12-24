@@ -544,8 +544,12 @@ EVENT_KINDS = ("yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-i
                "latency-10m", "latency-1h", "latency-6h", "latency-24h", "vault-not-offered", "vault-migrated", "vault-failed",
                "push-token-rejected")
 EVENT_KINDS += tuple(f"rtt-{c}-{b}" for c in ("eu", "am", "as", "other") for b in range(5))  # spec 4.1
+# Kinds whose names only the hub knows: its bots' (bot-yo, bot-media:LABEL) and the 5xx answers by why
+# (http-5xx:REASON, server/src/error.rs REASONS).
+NAMED_KINDS = ("bot-", "http-5xx:")
 # The same event metrics in each history, without reading the other hourly summaries.
-EVENT_FILTER = "(metric IN (" + ",".join("?" for _ in EVENT_KINDS) + ") OR metric GLOB 'bot-*') AND key = ''"
+EVENT_FILTER = ("(metric IN (" + ",".join("?" for _ in EVENT_KINDS) + ")"
+                + "".join(f" OR metric GLOB '{k}*'" for k in NAMED_KINDS) + ") AND key = ''")
 
 
 def bot_user(bots) -> str:
@@ -575,7 +579,7 @@ COUNTER_KINDS = (
     "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
     "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed", "push-token-rejected")
 COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER_KINDS) + ") OR metric GLOB 'bot-media:*'"
-               " OR metric GLOB 'rtt-*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
+               " OR metric GLOB 'rtt-*' OR metric GLOB 'http-5xx:*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 
 
 # The levels' history (active users, builds, the queue, ...) is the admin node's own local stat: each node samples
@@ -752,7 +756,7 @@ def events(db, now: int, fast: bool = False) -> dict:
         by_minute.setdefault(kind, {})[m] = n
     if fast:
         out = {}
-        for kind in set(EVENT_KINDS) | {k for k in by_hour if k.startswith("bot-")}:
+        for kind in set(EVENT_KINDS) | {k for k in by_hour if k.startswith(NAMED_KINDS)}:
             hours = by_hour.get(kind, {})
             out[kind] = {"hours": [hours.get(h, 0) for h in range(hour - 23, hour + 1)],
                          "today": sum(n for h, n in hours.items() if h // 24 == day),
@@ -764,9 +768,9 @@ def events(db, now: int, fast: bool = False) -> dict:
                                  (*EVENT_KINDS, (day - 364) * 24)):
         by_day.setdefault(kind, {})[d] = n
     out = {}
-    # The operator's bots, counted apart (bot-yo, bot-media, bot-media:LABEL): out of the kinds above.
-    bots = sorted(k for k in totals if k.startswith("bot-"))
-    for kind in EVENT_KINDS + tuple(bots):
+    # The operator's bots, counted apart (bot-yo, bot-media, bot-media:LABEL): out of the kinds above; and the 5xx by why.
+    named = sorted(k for k in totals if k.startswith(NAMED_KINDS))
+    for kind in EVENT_KINDS + tuple(named):
         hours = by_hour.get(kind, {})
         days = [sum(n for h, n in hours.items() if h // 24 == d) for d in range(day - 13, day + 1)]
         out[kind] = {"hours": [hours.get(h, 0) for h in range(hour - 23, hour + 1)], "days": days, "today": days[-1], "minutes": [by_minute.get(kind, {}).get(m, 0) for m in range(minute - 59, minute + 1)],

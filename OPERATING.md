@@ -657,6 +657,11 @@ node's synced database, summed over the nodes, and says under the header which m
 (a node of an older release writes none). The first release-7 start of a node adds its problem groups from before
 once (`mesh_diag_backfill`); its counters of the last 30 days by the hour and the days before by the day.
 
+The server errors (5xx) are counted by why as well, one counter a reason (`http-5xx:mesh`, `http-5xx:database-busy`,
+`http-5xx:inbox-full` …; the fixed list with what each means is `REASONS` in `server/src/error.rs`), never by who or
+what for. The page lists them in the hover of the Problems row. A reason's first in a minute is also a line in the
+hub's log, with the method and the route's first two parts: `oy: 503 POST /v1/inbox/* writer`.
+
 The devices likewise: each hub keeps its per-request activity local (`local.device_activity`: last seen to the hour,
 the build the app named, OHTTP), and once a minute writes a device's row in the synced `device_seen` (its last build
 and version, the UTC day it was last seen, the last day it came inside OHTTP; days, never times) only when its day is

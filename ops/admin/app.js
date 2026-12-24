@@ -1714,6 +1714,10 @@ if (document.body.classList.contains("login")) {
       (i) => (he[i][1] ? `${num(he[i][0])} 5xx (${pctText(rate(he[i]))}) · ${num(he[i][2])} 4xx · ${num(he[i][3])} 429 of ${num(he[i][1])}` : "no answers"),
       `Hub errors: answers that were 5xx · ${num(heAll[0])} (${pctText(rate(heAll))}) of ${num(heAll[1])} · ${span}`);
     if (!heAll[1]) none("he", "answers");
+    // The same by why (the hub's http-5xx:REASON, most first); what a hub from before named no reason for is "not named".
+    const heWhy = Object.keys(h.events || {}).filter((k) => k.startsWith("http-5xx:")).map((k) => [k.slice(9), whole(sums([k]))[0]]).filter(([, n]) => n).sort((a, b) => b[1] - a[1]);
+    const unnamed = heAll[0] - heWhy.reduce((n, [, v]) => n + v, 0);
+    if (unnamed > 0) heWhy.push(["not named", unnamed]);
     $("c-he").classList.add("bad-up");
     // Accounts' detail: DAU/MAU (users seen today of those seen in 30 days) and the accounts deleted in the range.
     const gone = sums(["account-gone"]).reduce((a, [n]) => a + n, 0);
@@ -1729,7 +1733,7 @@ if (document.body.classList.contains("login")) {
     const reports = (kind) => (days ? (h.diagnostic_days || []).filter((r) => r.day >= from && (!kind || r.kind === kind)).reduce((n, r) => n + r.count, 0) : null);
     const cb = h.current_build_installs || null;
     problemTotals = { current: cb ? [[cb[0], cb[1]], [cb[2], cb[3]], [cb[4], cb[5]]] : null, reports: reports(), installs: pi ? pi[1] : null, seen, errInstalls: pi ? pi[0] : null, crashInstalls, platforms: pi ? [["iOS", pi[2], pi[3], pi[4]], ["Android", pi[5], pi[6], pi[7]]] : [] };
-    healthData = { span, ps, psAll, psRejected: whole(sums(["push-token-rejected"]))[0], he, heAll, names, crashInstalls, seen, free: crashFree(crashInstalls, seen), gone, dau, mau, stick, heRate: rate(heAll) };
+    healthData = { span, ps, psAll, psRejected: whole(sums(["push-token-rejected"]))[0], he, heAll, names, crashInstalls, seen, free: crashFree(crashInstalls, seen), gone, dau, mau, stick, heRate: rate(heAll), heWhy };
   };
   // The two chart widgets: a running total over the range (a point an hour, a day, or for Total up to 60 points),
   // ending at the total since the start; a click opens their detail.
@@ -4902,7 +4906,7 @@ if (document.body.classList.contains("login")) {
           const stillCount = causeCount(stillProblemGroups(h).filter(d => !open.some(o => diagCause(o) === diagCause(d))));
           problemCard = { head: "Problems", nodes: [trend], rows: [...ops.map((o) => ({ color: "var(--bad)", label: `${OPS_NAMES[o.check] || o.check} ${o.node}`, value: opsState(o) })), { label: "Open causes", value: num(openCount - ops.length) }, { label: "Incidents in 24 h, not seen", value: num(incidentView(incidents, Date.now()).unseen.length) }, { label: "Done, still reported in 24 h", value: num(stillCount) }],
             note: "Reports of the open problems per hour, the last 24 hours, crashes included." };
-          return { ico: "warn", label: "Problems", title: { cap: 1, head: "Problems", rows: [{ label: "Open causes", value: num(openCount) }, { label: "Done, still reported in 24 h", value: num(stillCount) }, { label: "Occurrences", value: num(reports) }, { label: "Phones affected in range", value: problemTotals?.installs != null && problemTotals.seen ? pctText((100 * problemTotals.installs) / problemTotals.seen) : "–" }, { label: "1  Occurrence", value: "from a phone" }, { label: "2  Fingerprint", value: "kind · code · line" }, { label: "3  Group", value: "same fingerprint, count goes up" }, { label: "4  Problem", value: "the cause: its groups together" }], note: "Ticked stays closed for the builds it was ticked in; a newer build reporting it opens it again." }, value: num(openCount), cls: openCount ? "warn" : "", values: p.er, top: p.cr, recorded: p.recorded, scls: "warm",
+          return { ico: "warn", label: "Problems", title: { cap: 1, head: "Problems", rows: [{ label: "Open causes", value: num(openCount) }, { label: "Done, still reported in 24 h", value: num(stillCount) }, { label: "Occurrences", value: num(reports) }, { label: "Phones affected in range", value: problemTotals?.installs != null && problemTotals.seen ? pctText((100 * problemTotals.installs) / problemTotals.seen) : "–" }, ...(healthData?.heWhy?.length ? [{ section: "Server errors (5xx) in the range" }, ...healthData.heWhy.map(([why, n]) => ({ label: why, value: num(n) })), { section: "How problems are counted" }] : []), { label: "1  Occurrence", value: "from a phone" }, { label: "2  Fingerprint", value: "kind · code · line" }, { label: "3  Group", value: "same fingerprint, count goes up" }, { label: "4  Problem", value: "the cause: its groups together" }], note: "Ticked stays closed for the builds it was ticked in; a newer build reporting it opens it again." }, value: num(openCount), cls: openCount ? "warn" : "", values: p.er, top: p.cr, recorded: p.recorded, scls: "warm",
             tip: (i) => problemTip(p, i) }; })(),
         { ico: "chat", label: "Support", value: num(supportCount), cls: supportCount ? "warn" : "", title: summary("Support", supportCount, weekly ? fb.reduce((a, b) => a + b, 0) : kinds.Support), values: fb, go: () => showTable("v-support"), goTitle: "Open the support chat", tip: (i) => ({ head: names[i], rows: [{ color: "var(--ok)", label: "Support", value: num(fb[i]) }] }) },
         { ico: "flag", label: "Reports", value: num(openReports), cls: openReports ? "warn" : "", title: summary("Reports", openReports, weekly ? rp.reduce((a, b) => a + b, 0) : kinds.Reports), values: rp, scls: "warm",

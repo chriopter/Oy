@@ -371,7 +371,8 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
         busy = 0.15 + 0.85 * max(0.0, 1 - abs((m // 60) % 24 - 15) / 9)
         answers = int((60 if live else 6) * busy * 7 * rng.uniform(0.7, 1.3))
         for kind, n in (("http", answers), ("http-4xx", int(answers * rng.uniform(0.01, 0.04))),
-                        ("http-429", int(rng.random() < 0.05)), ("http-5xx", int(rng.random() < (0.04 if live else 0.01))),
+                        ("http-429", int(rng.random() < 0.05)), ("http-5xx", (failed := int(rng.random() < (0.04 if live else 0.01)))),
+                        ("http-5xx:" + ("mesh", "busy", "database-busy")[m % 3], failed),
                         ("account-gone", int(rng.random() < (0.004 if live else 0.001)))):
             if n:
                 db.execute("INSERT INTO stat_minute VALUES (?,?,?)", (kind, m, n))

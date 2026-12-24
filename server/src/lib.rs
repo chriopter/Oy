@@ -260,6 +260,8 @@ pub struct Hub {
     events: [AtomicU64; Event::KINDS.len()],
     /// The blobs each bot account (`Config::bots`, in its order) uploaded since the last flush: `bot-media:LABEL`.
     bot_media: Vec<AtomicU64>,
+    /// The `5xx` answers since the last flush by why (`error::REASONS`, in its order): `http-5xx:REASON`.
+    failed: [AtomicU64; error::REASONS.len()],
     rtt: [AtomicU64; RTT_KINDS.len()],
     /// This node's answer times since the last flush, per kind of request (`answer_time`).
     pub(crate) answer: answer_time::Recorder,
@@ -411,6 +413,7 @@ impl Hub {
             deliveries,
             queued_bytes: Arc::default(),
             events: std::array::from_fn(|_| AtomicU64::new(0)),
+            failed: Default::default(),
             rtt: Default::default(),
             answer: Default::default(),
             colos: Mutex::default(),
@@ -966,7 +969,7 @@ impl Hub {
             // One another node of the mesh serves (its [apps.*] newer than ours, a reload under way): "later".
             // One that cannot be told now is "later" too, never "none such" (a client gives that up).
             if self.db.murm.is_some() && self.db.app_known_in_mesh(name).unwrap_or(true) {
-                return Err(error::refuse(StatusCode::SERVICE_UNAVAILABLE));
+                return Err(error::failed(StatusCode::SERVICE_UNAVAILABLE, "app-unknown"));
             }
             return Err(error::refuse(StatusCode::NOT_FOUND));
         };
@@ -1056,6 +1059,12 @@ impl Hub {
         self.config.bots.iter().position(|(_, id)| id == user)
     }
 
+    /// Counts a `5xx` by why. True for a reason's first since the last flush: worth a line in the log, so an outage
+    /// writes a few a minute, not one a request.
+    pub(crate) fn count_failed(&self, reason: error::Reason) -> bool {
+        self.failed[reason.0].fetch_add(1, Ordering::Relaxed) == 0
+    }
+
     pub(crate) fn count_rtt(&self, continent: usize, bucket: u8) {
         self.rtt[continent * 5 + usize::from(bucket)].fetch_add(1, Ordering::Relaxed);
     }
@@ -1063,11 +1072,13 @@ impl Hub {
     /// The events counted since the last flush into the live strip's minute and the hourly summaries.
     pub fn flush_events(&self, now: u64) -> rusqlite::Result<()> {
         let bots: Vec<_> = self.config.bots.iter().map(|(label, _)| format!("bot-media:{label}")).collect();
+        let failed = error::REASONS.map(|reason| format!("http-5xx:{reason}"));
         let counts: Vec<(&str, u64)> = Event::KINDS
             .iter()
             .copied()
             .zip(&self.events)
             .chain(bots.iter().map(String::as_str).zip(&self.bot_media))
+            .chain(failed.iter().map(String::as_str).zip(&self.failed))
             .chain(RTT_KINDS.into_iter().zip(&self.rtt))
             .map(|(kind, n)| (kind, n.swap(0, Ordering::Relaxed)))
             .filter(|(_, n)| *n > 0)
@@ -1164,13 +1175,13 @@ impl Hub {
     ) -> error::Res<T> {
         use axum::http::StatusCode;
         let place = self.blocking.clone().acquire_owned().await;
-        let place = place.map_err(|_| error::refuse(StatusCode::SERVICE_UNAVAILABLE))?;
+        let place = place.map_err(|_| error::failed(StatusCode::SERVICE_UNAVAILABLE, "leaving"))?;
         let hub = self.clone();
         let done = tokio::task::spawn_blocking(move || {
             let _place = place;
             f(&hub)
         });
-        done.await.map_err(|_| error::refuse(StatusCode::INTERNAL_SERVER_ERROR))
+        done.await.map_err(|_| error::failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
     }
 }
 
@@ -1861,6 +1872,31 @@ mod tests {
         assert_eq!(Event::http(429).map(|e| Event::KINDS[e as usize]), Some("http-429"));
         assert_eq!(Event::http(503).map(|e| Event::KINDS[e as usize]), Some("http-5xx"));
         assert!(Event::http(204).is_none() && Event::http(304).is_none());
+    }
+
+    /// A `5xx` is counted by why beside its class, the reason in no answer.
+    #[tokio::test]
+    async fn a_server_error_is_counted_by_its_reason() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let mut config = Config::for_tests();
+        config.limits.reading_per_ip = 1;
+        let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+        // The address has its one place taken.
+        let address = std::net::Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped().octets();
+        let _held = limiter::take_place(&hub.reading_by_ip, address, 1, None).unwrap();
+        for _ in 0..2 {
+            let mut request = Request::post(api::REGISTER).body(Body::empty()).unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 9], 1))));
+            let refused = hub.inside().oneshot(request).await.unwrap();
+            assert_eq!(refused.status(), 503);
+            assert!(axum::body::to_bytes(refused.into_body(), 64).await.unwrap().is_empty());
+        }
+        let counted = counted(&hub);
+        let of = |kind: &str| counted.iter().find(|(k, _)| k == kind).map_or(0, |(_, n)| *n);
+        assert_eq!((of("http-5xx"), of("http-5xx:busy-address")), (2, 2), "{counted:?}");
+        assert!(hub.count_failed(error::Reason::named(b"mesh")), "a reason's first since the flush");
+        assert!(!hub.count_failed(error::Reason::named(b"mesh")));
     }
 
     /// An app's crash report counts as `crash` and its error report as `error`, each by its `count` (per minute, so per

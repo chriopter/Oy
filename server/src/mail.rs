@@ -1,7 +1,7 @@
 //! Mail (spec 3.2, 4.1, 4.2): sealed deliveries stored in batches, long polls, pushes.
 
 use crate::db::{self, Db, Delivered, Incoming};
-use crate::error::{self, refuse, Refusal, Res};
+use crate::error::{self, failed, refuse, Refusal, Res};
 use crate::limiter::{self, Place};
 use crate::request::{b64_array, bad, header, held, path_id, query, Auth, Hubs, Peer};
 use crate::{now_ms, push, Hub};
@@ -293,7 +293,7 @@ pub(crate) struct Delivery {
     /// A request (signed, 3.3): its pushes are paced by the requests' window, a contact's by the contacts'.
     pub request: Option<limiter::RequestReservation>,
     /// The outcome, or the status of a batch that failed as a whole (`503` for the mesh's "later").
-    pub stored: tokio::sync::oneshot::Sender<Result<Delivered, StatusCode>>,
+    pub stored: tokio::sync::oneshot::Sender<Result<Delivered, Refusal>>,
     /// Where its pushes are sent from.
     pub runtime: tokio::runtime::Handle,
 }
@@ -433,10 +433,10 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
             Err(error) => {
                 // As any request's database error answers (`Refusal::from`, which logs it): the mesh's "later" is
                 // `503`, not `500`.
-                let status = Refusal::from(error).0;
+                let Refusal(status, reason) = Refusal::from(error);
                 for delivery in batch {
                     drop(delivery.request);
-                    let _ = delivery.stored.send(Err(status));
+                    let _ = delivery.stored.send(Err(Refusal(status, reason.clone())));
                 }
             }
         }
@@ -1078,7 +1078,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     }
     // A removed or stopping node answers "later", never from a copy that no longer follows.
     if hub.halted() || hub.db.murm.as_ref().is_some_and(|store| store.handle.leaving()) {
-        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+        return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "leaving"));
     }
     // In a mesh no node holds all of a device's envelopes (`Store::store_envelope`): this node's own at once, with
     // what the others held at their last ask (`Hub::ask_others`), and the next ask goes in the background.
@@ -1183,7 +1183,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                 _ = leaving => {}
             }
             if gone() {
-                return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+                return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "leaving"));
             }
             let ((got, came), left) = hub
                 .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.fetch_here(&id)?, hub.db.prekeys_left(&id)?)))
@@ -1334,7 +1334,7 @@ pub(crate) async fn post_envelope(
     let queued = &hub.queued_bytes;
     if queued.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size > QUEUED_BYTES {
         queued.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
-        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+        return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "writer"));
     }
     let (stored, outcome) = tokio::sync::oneshot::channel();
     let runtime = tokio::runtime::Handle::current();
@@ -1354,12 +1354,12 @@ pub(crate) async fn post_envelope(
         })
         .map_err(|_| {
             queued.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
-            refuse(StatusCode::SERVICE_UNAVAILABLE)
+            failed(StatusCode::SERVICE_UNAVAILABLE, "writer")
         })?;
     let outcome = match outcome.await {
         Ok(Ok(outcome)) => outcome,
-        Ok(Err(status)) => return Err(refuse(status)),
-        Err(_) => return Err(refuse(StatusCode::INTERNAL_SERVER_ERROR)),
+        Ok(Err(refusal)) => return Err(refusal),
+        Err(_) => return Err(failed(StatusCode::INTERNAL_SERVER_ERROR, "writer")),
     };
     match outcome {
         Delivered::Failed(error) => Err(error.into()),
@@ -1375,7 +1375,7 @@ pub(crate) async fn post_envelope(
         }
         Delivered::Mismatch(roster) => Err(Refusal(StatusCode::CONFLICT, encode(&roster))),
         // This recipient has no room now: `507` holds back its deliveries only (a `429` stops the sender's round).
-        Delivered::Full => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
+        Delivered::Full => Err(failed(StatusCode::INSUFFICIENT_STORAGE, "inbox-full")),
         Delivered::Unknown => Err(refuse(StatusCode::NOT_FOUND)),
     }
 }

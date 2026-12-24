@@ -3,7 +3,7 @@
 //! keeps no id. Only on a hub that adds devices (`YO_ADD_DEVICES`); elsewhere every route is `404`.
 
 use crate::db::LinkPut;
-use crate::error::{refuse, Refusal, Res};
+use crate::error::{failed, refuse, Refusal, Res};
 use crate::request::{path_id, query, Auth, Hubs, Peer};
 use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -43,7 +43,7 @@ pub(crate) async fn post_link(
         _ => None,
     };
     let id = hub.db.open_link(app.name(), key.as_deref(), hub.clock_ms()).await?;
-    let id = id.ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE))?;
+    let id = id.ok_or_else(|| failed(StatusCode::SERVICE_UNAVAILABLE, "links"))?;
     // A v2 link (its key kept) answers `ID.pq`: the new device shows the v2 code; else the id as before.
     let answer = match key.is_some() {
         true => format!("{}.pq", oyip::b64(&id)),
@@ -123,7 +123,7 @@ pub(crate) async fn get_link(
     loop {
         // A hub that leaves the mesh or whose node stopped: "later", its copy no longer follows the others.
         if hub.halted() || hub.db.murm.as_ref().is_some_and(|store| store.handle.leaving()) {
-            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+            return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "leaving"));
         }
         match answered().await? {
             None => return Err(refuse(StatusCode::NOT_FOUND)),

@@ -2,7 +2,7 @@
 //! sender certificates, push token, access key, storage (4.3), backup (2.4), deletion.
 
 use crate::db::{self, Key, NewDevice, Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
-use crate::error::{refuse, Refusal, Res};
+use crate::error::{failed, refuse, Refusal, Res};
 use crate::request::{bad, named_app, path_id, signature_of, Auth, Hubs, Peer, DAY, DAY_MS};
 use crate::{now_ms, Hub};
 use axum::extract::{ConnectInfo, Path, State};
@@ -196,7 +196,7 @@ async fn register(
         // Asked early, so a full app spends nothing more; held where the account is written (`register_within`).
         if let Some(most) = app.config.total_accounts {
             if hub.db.accounts_of(app.name())? >= most {
-                return Err(refuse(StatusCode::INSUFFICIENT_STORAGE));
+                return Err(failed(StatusCode::INSUFFICIENT_STORAGE, "app-full"));
             }
         }
     }
@@ -302,7 +302,7 @@ async fn write_account(
         version: named_app(headers).and_then(|(_, _, version)| version).map(str::to_owned),
     };
     let mut fresh: UserId = [0; 16];
-    getrandom::fill(&mut fresh).map_err(|_| refuse(StatusCode::INTERNAL_SERVER_ERROR))?;
+    getrandom::fill(&mut fresh).map_err(|_| failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
     let spelling = std::str::from_utf8(handle.value.as_slice()).map_err(|_| bad())?;
     let skeleton = hub.stored_handle(&handle);
     let most = PREKEY_TARGET * 2;
@@ -502,7 +502,7 @@ pub(crate) async fn get_certificate(State(hub): Hubs, Auth(device, _): Auth) -> 
     let account_key = hub.db.account_key(&device.user_id)?.ok_or_else(|| refuse(StatusCode::UNAUTHORIZED))?;
     device.app.signer.issue(&device.user_id, number, &account_key, hub.clock_ms()).map_err(|error| {
         eprintln!("oy: sender certificate: {error}");
-        refuse(StatusCode::INTERNAL_SERVER_ERROR)
+        failed(StatusCode::INTERNAL_SERVER_ERROR, "internal")
     })
 }
 
@@ -691,7 +691,7 @@ pub(crate) async fn put_storage_pages(State(hub): Hubs, Auth(device, body): Auth
                 refused.into_iter().map(|page| api::StoragePage { data: Vec::new().into(), ..page_out(page) });
             Ok(encode(&api::StoragePages { pages: refused.collect(), more: 0 }))
         }
-        PagesPut::Full => Err(refuse(StatusCode::INSUFFICIENT_STORAGE)),
+        PagesPut::Full => Err(failed(StatusCode::INSUFFICIENT_STORAGE, "pages-full")),
     }
 }
 
