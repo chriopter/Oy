@@ -26,6 +26,10 @@ class Failed(Exception):
     pass
 
 
+# A node that was online may give no answer this long while it catches up; then the run stops.
+SILENT_S = 300.0
+
+
 def git_archive(spec: str) -> bytes:
     """`CHECKOUT@COMMIT`: that commit of the checkout as a tar archive (`git archive`), for `tar -x -C DEST` on a
     node. Exactly the commit the pins name: nothing of the working tree (changes, untracked or ignored files)."""
@@ -91,6 +95,7 @@ class Runner:
         self.obs = observer or Printer()
         self.poll = poll
         self.timeout = timeout
+        self.silent = SILENT_S
         self.out = out
         self.voters = voters
         # Downloads, once per run for all nodes: (url, sha256) -> body.
@@ -188,15 +193,24 @@ class Runner:
         return out
 
     def wait(self, step: Step) -> None:
-        end = time.monotonic() + self.timeout
+        began = heard = time.monotonic()
+        end = began + self.timeout
         if step.wait == "ssh":
             return self.wait_ssh(step.node, end)
         while True:
             st = probe(step.node)
             if done(step.wait, st, self.obs, self.voters, learner=step.node.role == "learner"):
                 return
-            if time.monotonic() > end:
-                raise Failed(f"{step.node.id}: not {step.wait} after {self.timeout:g} s")
+            now = time.monotonic()
+            if st.get("status"):
+                heard = now
+            # Before it is online it may take its time to start: the step's own timeout alone.
+            if now > end or (step.wait != "online" and now - heard > self.silent):
+                if heard == now:
+                    why = st["status"].get("stale_reason")
+                    raise Failed(f"{step.node.id}: not {step.wait} after {self.timeout:g} s" + (f": {why}" if why else ""))
+                raise Failed(f"{step.node.id}: this node does not answer ({now - heard:.0f} s), so it is not {step.wait}: "
+                             "stopped here, no further node touched. Look at its hub, then run the same command again")
             time.sleep(self.poll)
 
     def wait_ssh(self, n: Node, end: float) -> None:
@@ -220,8 +234,11 @@ class Runner:
 
 
 def done(kind: str, st: dict, obs, voters: int | None = None, learner: bool = False) -> bool:
-    """Whether a wait is over, given a probe; reports progress on the way."""
+    """Whether a wait is over, given a probe; reports progress on the way. Never for a node whose `oy status` does not
+    answer."""
     hub = st.get("status") or {}
+    if not hub:
+        return False
     if kind == "online":
         # A new member is a learner until Murmur makes it a voter; one beyond the mesh's `voters` stays a learner
         # (the first `voters` members vote): online as such once there are more members than voters. A node signed
@@ -230,6 +247,8 @@ def done(kind: str, st: dict, obs, voters: int | None = None, learner: bool = Fa
         beyond = voters is not None and len(hub.get("members", [])) > voters
         return bool(st.get("healthy")) and (role in ("leader", "follower") or (role == "learner" and (beyond or learner)))
     if kind == "sync":
+        if hub.get("serving") is False:  # the leader not heard (yet): nobody knows how far behind it is
+            return False
         sync = hub.get("sync")
         if sync is None:  # a hub without the counters: its lag is all there is
             return hub.get("lag", 0) == 0
@@ -257,10 +276,17 @@ def probe(n: Node, ingress_unit: str = "") -> dict:
     return {"reachable": False} if st is None else {"reachable": True, **st}
 
 
+def serves(st: dict) -> bool:
+    """Whether a probed node takes clients: its hub answers, and says nothing against it."""
+    hub = st.get("status") or {}
+    return bool(st.get("healthy") and hub) and hub.get("serving") is not False
+
+
 def connector_stays(s, n: Node, force: bool, dry_run: bool, log=print, probe=probe) -> bool:
     """Whether `n`'s connector stays in rotation through its restart (no steps around it): it has none, or no other
-    connector is in rotation (refused unless `force`: taking out the last one stops the service). A node out of rotation
-    already gets the steps (they leave it as the operator set it). A dry run asks no node: it shows the steps."""
+    connector is in rotation at a hub that serves (refused unless `force`: taking out the last one stops the service).
+    A node out of rotation already gets the steps (they leave it as the operator set it). A dry run asks no node: it
+    shows the steps."""
     from .steps import connector
     if not connector(s, n) or dry_run:
         return not connector(s, n)
@@ -273,8 +299,8 @@ def connector_stays(s, n: Node, force: bool, dry_run: bool, log=print, probe=pro
     unit = s.ingress.unit
     if probe(n, unit).get("rotation") != "on":
         return False
-    others = [m.id for m in s.nodes if m.id != n.id and not m.planned and connector(s, m)
-              and probe(m, unit).get("rotation") == "on"]
+    probed = ((m.id, probe(m, unit)) for m in s.nodes if m.id != n.id and not m.planned and connector(s, m))
+    others = [name for name, st in probed if st.get("rotation") == "on" and serves(st)]
     if others:
         log(f"{n.id}: out of rotation for the restart ({', '.join(others)} serve meanwhile)")
         return False

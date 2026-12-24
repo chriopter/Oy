@@ -228,7 +228,8 @@ def test_waits_read_the_status_contract():
     obs = Seen()
     st = lambda hub, healthy=True: {"reachable": True, "healthy": healthy, "status": hub}  # noqa: E731
     assert not run.done("online", st({}, healthy=False), obs)
-    assert run.done("online", st({}), obs)  # a hub without status: healthy is enough
+    assert not run.done("online", st({}), obs)  # its page answers, its status does not
+    assert run.done("online", st({"role": "follower"}), obs)
     assert not run.done("online", st({"role": "learner"}), obs)
     assert not run.done("sync", st({"sync": {"done": 3, "total": 10}}), obs)
     assert run.done("sync", st({"sync": {"done": 10, "total": 10}}), obs)

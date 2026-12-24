@@ -1614,8 +1614,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
     version refused, since nodes of two wire versions refuse each other: that update stops every node at once
     (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. The binary before
-    stays beside it (`.prev`) for a rollback by hand. Before the swap the new binary reads the node's configuration
-    (`config_check`): one it would not start with refuses the update. With `services` ([services] in the config) the
+    stays beside it (`.prev`) for a rollback by hand, also when the update runs again. Before the swap the new binary
+    reads the node's configuration (`config_check`): one it would not start with refuses the update. With `services` ([services] in the config) the
     runner's unit is written anew by the new binary right before the restart: the hub starts no service beside a unit
     it would not write itself (10 Dec: 0.7.0's differed, every service of an updated node stayed down). At the end every
     node of `mesh` is asked whether the leader, another one after this restart perhaps, answers it (`leader_way`)."""
@@ -1636,7 +1636,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
         handoff(n),
         # The binary and its runner unit together, last before the restart: a hub that restarts by itself meanwhile, or
         # a run that stops before here, is still the one before with its own unit.
-        Step("update", "swap binary (the one before kept as .prev)", n, f"cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
+        Step("update", "swap binary (the one before kept as .prev)", n,
+             f"cmp -s {new} {cur} || cp -a {cur} {prev}\nmv -f {new} {cur}\n"),
         *([service_units(n)] if services else []),
         # A hub the start limit stopped (unit: StartLimitBurst) starts again only once its failure is cleared.
         Step("update", "restart", n, f"systemctl reset-failed {n.service} 2>/dev/null || true\n"

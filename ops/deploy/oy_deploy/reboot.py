@@ -30,6 +30,8 @@ def problems(nodes: list[Node], probe=run.probe) -> tuple[list[str], str | None]
             out.append(f"{n.id}: role {hub.get('role')}")
         elif hub.get("lag", 0) != 0:
             out.append(f"{n.id}: lag {hub.get('lag')}")
+        elif hub.get("serving") is False:
+            out.append(f"{n.id}: not serving ({hub.get('stale_reason')})")
         if hub.get("role") == "leader":
             leader = n.id
     return out, leader

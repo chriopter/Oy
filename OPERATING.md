@@ -260,6 +260,11 @@ binary reads the node's configuration as its start will (`oy check-config`, belo
 new binary removed and nothing restarted, if it would not start; the old binary kept as `BIN.prev`; the new one
 swapped in; an ingress node out of rotation (below); restart; wait until healthy and caught up; back into rotation.
 
+A node that does not answer (`oy status`) is never taken for healthy or caught up. The run waits, and stops with "this
+node does not answer" after 5 minutes without a word while it catches up (after `--timeout`, an hour, while it starts or
+is behind): no other node touched, an ingress node still out of rotation. Look at its hub, then run the same command
+again: it goes on from there, and `BIN.prev` stays the binary of before.
+
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
 
 `oy check-config [--config DIR|FILE]` (Oy 0.6.13 on) reads hub.toml strictly (an unknown key, or a top-level key that

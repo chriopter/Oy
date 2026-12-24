@@ -164,7 +164,7 @@ def probing(states):
 
     def probe(n, unit=""):
         asked.append((n.id, unit))
-        return {"reachable": True, "rotation": states.get(n.id, "")}
+        return {"reachable": True, "healthy": True, "status": {"role": "follower"}, "rotation": states.get(n.id, "")}
     return probe, asked
 
 
