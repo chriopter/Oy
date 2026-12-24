@@ -695,6 +695,10 @@ impl<C: AppContent> Client<C> {
     /// How a contact's account key was checked here (spec 2.3), kept in the storage too: the key itself, so another
     /// device holds the hub to it. One never checked leaves nothing there.
     pub(crate) fn store_binding(&mut self, user: &str) {
+        self.store_binding_at(user, crate::wall_ms());
+    }
+
+    fn store_binding_at(&mut self, user: &str, at: u64) {
         let Some(contact) = self.state.contacts.get(user) else { return };
         let (key, verified, code) = (contact.account_key, contact.verified, contact.code);
         if self.state.stateless || key == [0; 32] || !self.open_page_of(user) {
@@ -717,7 +721,7 @@ impl<C: AppContent> Client<C> {
             // No friend: the entry is marked removed, the earliest there is, as a stranger's block (`storage_block`).
             friend.removed.set(true, 1);
         }
-        friend.binding.set(binding, crate::wall_ms().max(held.at + 1));
+        friend.binding.set(binding, at.max(held.at + 1));
         self.storage_touch(user);
     }
 
@@ -765,7 +769,8 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// The contacts verified before the storage kept bindings go into it, once.
+    /// The contacts verified before the storage kept bindings go into it, once: as said at the earliest there is, for when
+    /// it was is not known. What a device says since then stands, also where its page is read only later.
     fn store_bindings(&mut self) {
         if self.state.bindings_stored || self.state.storage_locked {
             return;
@@ -781,7 +786,7 @@ impl<C: AppContent> Client<C> {
             self.open_page_of(&user);
             // One the storage has a say of is applied already (`apply_binding`).
             if self.binding_of(&user).is_none() {
-                self.store_binding(&user);
+                self.store_binding_at(&user, 1);
             }
         }
         self.state.bindings_stored = true;
@@ -2622,5 +2627,30 @@ mod limit {
         let tries = std::cell::Cell::new(0);
         within_limit(&mut storage.clone(), sealer(all, &tries)).unwrap();
         assert_eq!(tries.get(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was verified before the storage kept it goes into it, but says nothing over what another device said since, also
+    /// where that is read only later.
+    #[test]
+    fn what_was_verified_before_is_older_than_what_was_said_since() {
+        let (mut c, user, key) = (crate::device_tests::phone(1, 1), crate::hex(&[2; 16]), [7; 32]);
+        let contact = crate::Contact { accepted: true, verified: true, account_key: key, ..Default::default() };
+        c.state.contacts.insert(user.clone(), contact);
+        c.store_bindings();
+        assert_eq!(c.binding_of(&user), Some((key, storage::BOUND_PERSON)), "it goes in");
+        assert!(c.state.contacts.get(&user).unwrap().verified);
+        let cleared = Binding { how: storage::BOUND_NOT, key: oyip::b64(&key) };
+        let theirs = Friend { binding: Field { value: Some(cleared), at: 1_000 }, ..Default::default() };
+        let page = c.page_of(&user);
+        let mut changed = BTreeSet::new();
+        c.merge_lists(&BTreeMap::from([(user.clone(), theirs)]), &BTreeMap::new(), From::Page(page), &mut changed);
+        c.apply_storage_to(&changed);
+        assert_eq!(c.binding_of(&user), Some((key, storage::BOUND_NOT)), "said later");
+        assert!(!c.state.contacts.get(&user).unwrap().verified);
     }
 }
