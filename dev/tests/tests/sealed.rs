@@ -1213,6 +1213,32 @@ fn what_a_device_began_that_is_off_is_finished_soon() {
     assert_eq!(kept(&l.third), 1, "not taken from the third");
 }
 
+/// The same, and the friend wrote before the hub was told: refused then, it comes by itself minutes later.
+#[test]
+fn what_was_written_before_it_was_finished_comes_too() {
+    let mut l = left("OFFWROTE", false);
+    let clock = Moved::default();
+    clock.on(&mut l.b);
+    l.b.read_storage_for_tests().unwrap();
+    rounds(1, &mut [&mut l.b, &mut l.a]);
+    assert!(!l.b.saved().state.access_key_told, "not finished yet");
+    rounds(3, &mut [&mut l.a]);
+    // Given to the friend, who has no other.
+    let mut saved = l.a.saved();
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&l.b_id).unwrap());
+    contact.profile_key = l.new;
+    contact.keys_aside.clear();
+    saved.state.contacts.insert(l.b_id.clone(), contact);
+    let stored = Field { value: l.new.map(|key| oyip::b64(&key)), at: wall_ms() };
+    saved.state.insert_key_for_tests(&l.b_id, stored);
+    let mut a = Client::restore(l.line.clone(), &saved).unwrap();
+    a.set_zk_params(&l.world.zk).unwrap();
+    let _ = a.send(&l.b_id, text("one"));
+    assert_eq!(unsent(&a), 1, "refused");
+    let came = comes(&mut l.b, &clock, &mut a, 30);
+    assert!(l.b.saved().state.access_key_told && came.is_some_and(|m| m <= 4), "{came:?}");
+}
+
 /// One device missed a friend's new key, its sibling has it: refused, it takes the sibling's from the storage and does
 /// not wipe it there.
 #[test]
