@@ -173,6 +173,7 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     (True, True, {"on": True, "rows": {"hub-1": 5}}, True),  # another release that has them
     (False, False, {}, True),
     (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 0}}, True),
+    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 0}, "kept": {"hub-2": 4}}, True),  # they stay for later
     (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}, False),
     (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": None}}, False),  # hub-2 does not say
     (True, False, {"on": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),

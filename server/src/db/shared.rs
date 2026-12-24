@@ -133,8 +133,26 @@ struct RowOf {
     to_node: String,
     device: String,
     received_at: u64,
+    least: i64,
     body: String,
     part: String,
+}
+
+/// What waits, for `oy status`: by member the rows the way back would make ordinary envelopes (none: it does not say) and
+/// those it keeps (`Store::unshare`); and the bodies here.
+pub(crate) struct Left {
+    pub rows: BTreeMap<String, Option<usize>>,
+    pub kept: BTreeMap<String, usize>,
+    pub bodies: Option<u64>,
+}
+
+/// One pass of the way back: rows made ordinary envelopes, kept for devices whose app does not read them, and those that
+/// could not be made one this time.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Pass {
+    pub made: usize,
+    pub kept: usize,
+    pub stay: usize,
 }
 
 #[derive(Deserialize)]
@@ -513,31 +531,71 @@ impl Store {
         Ok(swept)
     }
 
-    /// How many rows each member that has these tables holds (at most `COUNTED`, or nothing if it does not say), and how
-    /// many bodies lie here: for `oy status` and the way back.
-    pub(crate) async fn shared_left(&self) -> (BTreeMap<String, Option<usize>>, Option<u64>) {
+    /// Whether each of `rows` is one its device reads, by what the mesh last heard of its build; else it is kept on the
+    /// way back. A device's build is no older than its last fetch left (`device_build`), unless it was seen with one
+    /// since, at a node of a release before (`device_seen`). Not known: not read, for that loses nothing.
+    fn read_by_device<'a>(&self, rows: impl Iterator<Item = &'a RowOf>) -> rusqlite::Result<Vec<bool>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.read()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT b.build,s.app FROM device_build b LEFT JOIN device_seen s ON s.id=b.device_id WHERE b.device_id=?1",
+        )?;
+        let mut known: HashMap<&str, i64> = HashMap::new();
+        rows.map(|row| {
+            if let Some(build) = known.get(row.device.as_str()) {
+                return Ok(row.least <= *build);
+            }
+            let device = crate::blobs::unhex(&row.device).ok_or(rusqlite::Error::InvalidQuery)?;
+            let told = stmt.query_row([device], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))).optional()?;
+            let build = told.map_or(NONE, |(build, seen)| {
+                let seen = seen.as_deref().and_then(crate::config::app).and_then(|(_, seen)| i64::try_from(seen).ok());
+                seen.map_or(build, |seen| seen.min(build))
+            });
+            known.insert(&row.device, build);
+            Ok(row.least <= build)
+        })
+        .collect()
+    }
+
+    /// How many rows each member that has these tables holds (at most `COUNTED`), and how many bodies lie here: for `oy
+    /// status` and the way back.
+    pub(crate) async fn shared_left(&self) -> Left {
         const COUNTED: usize = 10_000;
         let asks = self.group_nodes().into_iter().map(|node| async move {
             let hint = [node.as_str()];
             let page = self.handle.query_stray("group_message", "1", &[], "id", COUNTED, &hint);
             let page = tokio::time::timeout(Duration::from_secs(5), page).await;
-            let rows = page.ok().and_then(Result::ok).filter(|p| p.complete || !p.rows.is_empty());
-            (node, rows.map(|p| p.rows.len()))
+            let page = page.ok().and_then(Result::ok).filter(|p| p.complete || !p.rows.is_empty());
+            let read = page.and_then(|page| {
+                let rows: Vec<RowOf> = page.rows.iter().filter_map(|r| serde_json::from_str(&r.value).ok()).collect();
+                let read = self.read_by_device(rows.iter()).ok()?.into_iter().filter(|read| *read).count();
+                Some((read, page.rows.len() - read))
+            });
+            (node, read)
         });
-        let rows = futures_util::future::join_all(asks).await.into_iter().collect();
+        let (mut rows, mut kept) = (BTreeMap::new(), BTreeMap::new());
+        for (node, read) in futures_util::future::join_all(asks).await {
+            if let Some((_, some @ 1..)) = read {
+                kept.insert(node.clone(), some);
+            }
+            rows.insert(node, read.map(|(read, _)| read));
+        }
         let sql = format!("SELECT count(*) FROM stray.group_body WHERE {}", undeleted_in("group_body"));
         let bodies = self.read().and_then(|conn| conn.query_row(&sql, [], |r| r.get::<_, i64>(0)));
-        (rows, bodies.ok().map(|n| n.max(0) as u64))
+        Left { rows, kept, bodies: bodies.ok().map(|n| n.max(0) as u64) }
     }
 
     /// One pass of the way back: every row the members hold becomes an ordinary one of `message` with the whole
     /// envelope, the same id and the same time, which a release before hands out. The envelope is there before its row
     /// goes: what ends in between leaves both, one to whoever fetches since their id is one (`Store::fetch_here`), and
-    /// the next pass ends it. Returns how many rows it saw and how many of them it could not make anew; an error if not
-    /// every member answered.
-    pub(crate) async fn unshare(&self) -> rusqlite::Result<(usize, usize)> {
+    /// the next pass ends it. An error if not every member answered.
+    ///
+    /// One whose device is not known to read it stays as it is: a release before would hand the envelope to any build,
+    /// and an app that cannot open one drops and acknowledges it. A release before leaves both tables alone; the next one
+    /// that has them hands it out once the device's app reads it.
+    pub(crate) async fn unshare(&self) -> rusqlite::Result<Pass> {
         const PAGE: usize = 128;
-        let (mut seen, mut stay) = (0, 0);
+        let mut pass = Pass::default();
         let mut after = String::new();
         loop {
             let nodes = self.group_nodes();
@@ -546,22 +604,28 @@ impl Store {
             let page = self.handle.query_stray("group_message", PAST, &from, "id", PAGE, &hints).await;
             let page = page.map_err(sql_err)?;
             super::cleared(page.complete)?;
-            let Some(last) = page.rows.last().map(|row| row.id.clone()) else { return Ok((seen, stay)) };
+            let Some(last) = page.rows.last().map(|row| row.id.clone()) else { return Ok(pass) };
             let read = |row: &Row| serde_json::from_str::<RowOf>(&row.value).map_err(sql_err);
             let rows =
                 page.rows.iter().map(|row| Ok((row.id.as_str(), read(row)?))).collect::<rusqlite::Result<Vec<_>>>()?;
+            let all = rows.len();
+            let readable = self.read_by_device(rows.iter().map(|(_, row)| row))?;
+            let rows: Vec<_> = rows.into_iter().zip(readable).filter_map(|(row, read)| read.then_some(row)).collect();
+            pass.kept += all - rows.len();
             let bodies =
                 self.bodies(rows.iter().map(|(_, row)| number(&row.body)).collect::<rusqlite::Result<_>>()?).await;
-            seen += rows.len();
             for (id, row) in rows {
                 // Without its body it stays, and with it the way back is not free: asked again with the next pass.
                 let Some(body) = bodies.get(&number(&row.body)?) else {
-                    stay += 1;
+                    pass.stay += 1;
                     continue;
                 };
-                if let Err(error) = self.unshare_one(id, &row, &envelope(&row.part, body)?).await {
-                    stay += 1;
-                    eprintln!("oy: a waiting message to several accounts stays for the next pass: {error}");
+                match self.unshare_one(id, &row, &envelope(&row.part, body)?).await {
+                    Ok(()) => pass.made += 1,
+                    Err(error) => {
+                        pass.stay += 1;
+                        eprintln!("oy: a waiting message to several accounts stays for the next pass: {error}");
+                    }
                 }
             }
             after = last;
@@ -693,7 +757,7 @@ mod tests {
 
     /// The bodies here that no delete holds for.
     fn bodies(store: &Store) -> u64 {
-        store.wait(store.shared_left()).1.unwrap()
+        store.wait(store.shared_left()).bodies.unwrap()
     }
 
     fn sweep(store: &Store, now: u64) -> usize {
@@ -702,6 +766,77 @@ mod tests {
 
     fn delete(store: &Store, table: &str, id: u64) {
         store.wait(store.delete_found(table, &id.to_string())).unwrap();
+    }
+
+    /// The device, in the directory, with the build its last fetch named and the app it was last seen with.
+    fn builds(store: &Store, device: &DeviceId, fetched: Option<i64>, seen: Option<&str>) {
+        let run = |sql, args: &[&dyn crate::murmur::Arg]| {
+            store.wait(store.execute(crate::murmur::statement(sql, args).unwrap())).unwrap();
+        };
+        run("INSERT OR IGNORE INTO account(id,account_key,created_at) VALUES(?1,?1,0)", &[device]);
+        run(
+            "INSERT OR IGNORE INTO account_device(id,user_id,home_node,device_key,auth_key,push_platform,push_token,
+             created_at,last_seen_at) VALUES(?1,?1,'hub-0',?1,?1,0,x'',0,0)",
+            &[device],
+        );
+        run("DELETE FROM device_build WHERE device_id=?1", &[device]);
+        run("DELETE FROM device_seen WHERE id=?1", &[device]);
+        if let Some(build) = fetched {
+            run("INSERT INTO device_build VALUES(?1,?2)", &[device, &build]);
+        }
+        if let Some(app) = seen {
+            run("INSERT INTO device_seen(id,app,seen_day) VALUES(?1,?2,1)", &[device, &app]);
+        }
+        store.wait(store.fresh()).unwrap();
+    }
+
+    /// The way back leaves a row whose device is not known to read it, with its body: a release before would hand it to an
+    /// app that drops and acknowledges it. By the older of the builds known; none known: it stays.
+    #[test]
+    fn a_way_back_keeps_what_its_device_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        let ids = [row(&store, &ANN, &shared, 7), row(&store, &ANN, &shared, 9)];
+        row(&store, &BEN, &shared, NEVER);
+        let pass = |made, kept| Pass { made, kept, stay: 0 };
+        for (fetched, seen) in [(None, None), (None, Some("ios/9")), (Some(6), Some("ios/9")), (Some(9), Some("ios/6"))]
+        {
+            builds(&store, &ANN, fetched, seen);
+            assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 3), "{fetched:?} {seen:?}");
+        }
+        drop(shared);
+        assert_eq!((sweep(&store, NOW + ORPHANED_MS + 1), bodies(&store)), (0, 1), "with its body");
+        builds(&store, &ANN, Some(7), Some("ios/9"));
+        builds(&store, &BEN, Some(i64::MAX - 2), None);
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(1, 2));
+        let left = store.wait(store.shared_left());
+        assert_eq!((left.rows["hub-0"], left.kept["hub-0"], left.bodies), (Some(0), 2, Some(1)));
+        // What was made one is still not for a build known not to read it, though it lies among the ordinary ones.
+        let other = plain(&store, &ANN);
+        assert_eq!(handed(&store, &ANN, NONE), (vec![other], 0));
+        assert_eq!(handed(&store, &ANN, ALL), (vec![ids[0], ids[1], other], 0), "once each");
+    }
+
+    /// A node that could not say at once that an app was put back says it with its next minute: the way back makes nothing
+    /// an ordinary envelope before that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_way_back_waits_for_the_builds_other_nodes_have_to_tell() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::groups::tests::murmur_hub(dir.path());
+        let store = hub.db.murm.as_ref().unwrap();
+        tokio::task::block_in_place(|| {
+            row(store, &ANN, &body(store, b"shared"), 7);
+            builds(store, &ANN, Some(9), None);
+        });
+        let lower = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let sql = "UPDATE device_build SET build=5";
+            store.execute(crate::murmur::statement(sql, &[]).unwrap()).await.unwrap();
+        };
+        let (done, ()) = tokio::join!(hub.go_back_after(Duration::from_secs(2)), lower);
+        let done = done.unwrap();
+        assert!(done.starts_with("ok: 0 waiting") && done.contains(" 1 kept "), "{done}");
     }
 
     /// Both kinds come in the order of their ids; a build that does not read the one gets the other, and what it is not
@@ -893,7 +1028,11 @@ mod tests {
         assert_eq!(handed(&store, &ANN, ALL), (vec![ids[7]], 0));
         assert_eq!(count(&store, &ANN), 1);
         assert!(store.waits(&ANN, &store.read().unwrap()).unwrap());
-        assert_eq!(store.wait(store.shared_left()).0["hub-0"], Some(1));
+        let left = store.wait(store.shared_left());
+        assert_eq!((left.rows["hub-0"], left.kept["hub-0"]), (Some(0), 1), "no build of its device is known");
+        builds(&store, &ANN, Some(1), None);
+        let left = store.wait(store.shared_left());
+        assert_eq!((left.rows["hub-0"], left.kept.len()), (Some(1), 0));
         let held = store.wait(store.shared_held_at("hub-0", &[(ANN, ALL)], 10)).unwrap();
         assert!(held.1 && held.0.len() == 1 && held.0[0].1 .0 == ids[7]);
         assert_eq!(store.wait(store.shared_count_at(&ANN, "hub-0", 100)), Some(1));
@@ -940,12 +1079,15 @@ mod tests {
         let id = next(&store);
         let nowhere = Body { id, nodes: vec!["hub-0".into()], _placing: Placing(store.sharing.placing.clone(), id) };
         let lost = row(&store, &BEN, &nowhere, 1);
-        assert_eq!(store.wait(store.unshare()).unwrap(), (5, 1));
-        assert_eq!(store.wait(store.unshare()).unwrap(), (1, 1), "only the one without its body");
+        builds(&store, &ANN, Some(1), Some("ios/1"));
+        builds(&store, &BEN, Some(1), None);
+        let pass = |made, stay| Pass { made, kept: 0, stay };
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(4, 1));
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 1), "only the one without its body");
         delete(&store, "group_message", lost);
-        assert_eq!(store.wait(store.unshare()).unwrap(), (0, 0));
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 0));
         // To a build that reads no rows of the other table: a release before hands out just these.
-        let after = store.plain_here(&ANN, 10, &store.read().unwrap()).unwrap();
+        let after = store.plain_here(&ANN, ALL, 10, &store.read().unwrap()).unwrap();
         assert_eq!(after, [before[0].clone(), before[2].clone(), before[3].clone()]);
         assert_eq!(handed(&store, &ANN, ALL), (vec![ids[0], ids[2], ids[3]], 0));
         drop((shared, nowhere));

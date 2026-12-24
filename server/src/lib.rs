@@ -394,6 +394,13 @@ const RUNS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often owed cleanups are retried (`Db::settle_cleanups`): a local query when nothing is owed.
 const CLEANUP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// A hub's minute. YO_MINUTE_MS: a shorter one for the tests (the counters' flushes, local and into the mesh); never set
+/// on a hub.
+fn minute() -> std::time::Duration {
+    let short = std::env::var("YO_MINUTE_MS").ok().and_then(|ms| ms.parse().ok());
+    short.map_or(MINUTE, std::time::Duration::from_millis)
+}
+
 impl Hub {
     pub fn new(config: Config, push_transport: Arc<dyn push::Transport>) -> Result<Arc<Self>, String> {
         Self::open(config, push_transport).map_err(|failure| failure.message)
@@ -505,28 +512,44 @@ impl Hub {
 
     /// `oy group-send-back`, before this node goes back to a release that does not know messages to several accounts: the
     /// mesh takes none until its next start (`node_feature`), and all that wait, at whichever node, become ordinary
-    /// envelopes. Safe to repeat; done once two passes in a row, further apart than the others need to hear of it, find
-    /// none.
+    /// envelopes; all but those of a device whose app does not read them, which would acknowledge them unread: they stay
+    /// for the next release that has them (`Store::unshare`). Safe to repeat; done once two passes in a row, further apart
+    /// than the others need to hear of it, find none to make one.
     pub(crate) async fn go_back(self: &Arc<Self>) -> std::io::Result<String> {
+        self.go_back_after(minute() + std::time::Duration::from_secs(5)).await
+    }
+
+    /// `go_back`, `told` between the last message taken and the first made an ordinary envelope: what is made one goes by
+    /// the build each device's last fetch named. Told of an older one, a node writes it at once, or failing that with its
+    /// next minute; once none are taken no node writes a newer (`Db::build_rows`).
+    pub(crate) async fn go_back_after(self: &Arc<Self>, told: std::time::Duration) -> std::io::Result<String> {
         const PASSES: usize = 60;
         let store = self.db.murm.as_ref().ok_or_else(|| std::io::Error::other("no mesh: nothing waits"))?;
         store.sharing.go_back();
         let noted = self.blocking(|hub| hub.db.note_features()).await.map_err(|_| std::io::Error::other("stopping"))?;
         noted.map_err(std::io::Error::other)?;
-        let (mut made, mut none, mut last) = (0, 0, String::new());
+        tokio::time::sleep(told).await;
+        let (mut made, mut kept, mut none, mut last) = (0, 0, 0, String::new());
         for _ in 0..PASSES {
-            match store.unshare().await {
-                Ok((0, _)) => none += 1,
-                Ok((seen, stay)) => {
-                    (none, made) = (0, made + seen - stay);
-                    last = format!("{stay} stay: their body is at no node that answers");
+            // By what the mesh knows of each device's build now.
+            let pass = match store.fresh().await {
+                Ok(()) => store.unshare().await,
+                Err(error) => Err(error),
+            };
+            match pass {
+                Ok(pass) => {
+                    kept = pass.kept;
+                    made += pass.made;
+                    none = if pass.made + pass.stay == 0 { none + 1 } else { 0 };
+                    last = format!("{} stay: their body is at no node that answers", pass.stay);
                 }
                 Err(error) => (none, last) = (0, error.to_string()),
             }
             if none == 2 {
                 store.sweep_bodies(self.clock_ms(), false).await.map_err(std::io::Error::other)?;
                 return Ok(format!(
-                    "ok: {made} waiting messages are ordinary ones now, none is left; none taken until oy starts again"
+                    "ok: {made} waiting messages are ordinary ones now, {kept} kept for devices on an app that cannot read them; \
+                     none taken until oy starts again"
                 ));
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -934,11 +957,7 @@ impl Hub {
     }
 
     async fn every_minute(self: Arc<Self>) {
-        // YO_MINUTE_MS: a shorter "minute" for the tests (the counters' flushes, local and into the mesh); never set
-        // on a hub.
-        let minute =
-            std::env::var("YO_MINUTE_MS").ok().and_then(|ms| ms.parse().ok()).map(std::time::Duration::from_millis);
-        let mut every = tokio::time::interval(minute.unwrap_or(MINUTE));
+        let mut every = tokio::time::interval(minute());
         let mut minutes = 0u64;
         let mut sampled = None;
         let mut mesh_full = None;

@@ -1,4 +1,4 @@
-use super::shared::{undeleted_in, Lacking, Reads, INBOX_TABLES};
+use super::shared::{undeleted_in, Lacking, Reads, INBOX_TABLES, NONE};
 use crate::{
     blobs::hex,
     murmur::{sql_err, Store},
@@ -331,6 +331,10 @@ impl Store {
         let plain: Vec<DeviceId> = devices.iter().map(|(device, _)| *device).collect();
         let (plain, shared) = tokio::join!(self.plain_held_at(node, &plain), shared);
         let ((mut held, whole), (shared, all)) = (plain?, shared.ok()??);
+        // As in `plain_here`: its poll would answer with nothing.
+        let kept: std::collections::HashSet<DeviceId> =
+            devices.iter().filter(|(_, reads)| *reads == NONE).map(|(device, _)| *device).collect();
+        held.retain(|(d, e)| !kept.contains(d) || e.1.first() != Some(&oyip::seal::envelope::KEPT_ONCE));
         // The older of the two, if a device has both.
         let mut oldest: std::collections::HashMap<DeviceId, u64> = held.iter().map(|(d, e)| (*d, e.0)).collect();
         for (device, envelope) in shared {
@@ -434,7 +438,7 @@ impl Store {
         most: usize,
         ro: &Connection,
     ) -> rusqlite::Result<(Vec<Envelope>, Vec<Lacking>)> {
-        let mut items = self.plain_here(device, most, ro)?;
+        let mut items = self.plain_here(device, reads, most, ro)?;
         let (shared, mut lacking) = self.shared_here(device, reads, most, ro)?;
         if !shared.is_empty() || !lacking.is_empty() {
             // One id is one envelope, though it lies in both tables for a moment (`Store::unshare`).
@@ -447,20 +451,23 @@ impl Store {
         Ok((items, lacking))
     }
 
-    /// `fetch_here` of `message` alone.
+    /// `fetch_here` of `message` alone. An envelope of the way back (`Store::unshare`) not to a build that is known not to
+    /// read it: one put back since would acknowledge it unread. 0x22 in base64: `I`, then one of `g` to `v`.
     pub(crate) fn plain_here(
         &self,
         device: &DeviceId,
+        reads: Reads,
         most: usize,
         ro: &Connection,
     ) -> rusqlite::Result<Vec<Envelope>> {
         let mut stmt = ro.prepare_cached(concat!(
-            "SELECT id, envelope, received_at FROM stray.message WHERE device=? AND ",
+            "SELECT id, envelope, received_at FROM stray.message WHERE device=?1
+             AND (?3 OR NOT (substr(envelope,1,1)='I' AND substr(envelope,2,1) BETWEEN 'g' AND 'v')) AND ",
             undeleted!(),
-            " ORDER BY CAST(id AS INTEGER) LIMIT ?"
+            " ORDER BY CAST(id AS INTEGER) LIMIT ?2"
         ))?;
         let rows = stmt
-            .query_map(rusqlite::params![hex(device), most as i64], |r| {
+            .query_map(rusqlite::params![hex(device), most as i64, reads != NONE], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -495,7 +502,7 @@ impl Store {
         here: &std::collections::HashSet<u64>,
     ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
         let shared = self.shared_elsewhere(device, reads, most, here, ELSEWHERE_WAIT);
-        let (plain, shared) = tokio::join!(self.plain_elsewhere(device, most, here), shared);
+        let (plain, shared) = tokio::join!(self.plain_elsewhere(device, reads, most, here), shared);
         let ((mut items, whole), (shared, all)) = (plain?, shared?);
         if !shared.is_empty() {
             let known: std::collections::HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
@@ -511,6 +518,7 @@ impl Store {
     async fn plain_elsewhere(
         &self,
         device: &DeviceId,
+        reads: Reads,
         most: usize,
         here: &std::collections::HashSet<u64>,
     ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
@@ -544,7 +552,11 @@ impl Store {
                 continue;
             }
             let meta: Message = serde_json::from_str(&row.value).map_err(sql_err)?;
-            found.insert(id, (oyip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at));
+            let envelope = oyip::unb64(&meta.envelope).map_err(sql_err)?;
+            // As in `plain_here`.
+            if reads != NONE || envelope.first() != Some(&oyip::seal::envelope::KEPT_ONCE) {
+                found.insert(id, (envelope, meta.received_at));
+            }
         }
         let full = found.len() >= most;
         Ok((found.into_iter().take(most).map(|(id, (envelope, at))| (id, envelope, at)).collect(), whole && !full))
@@ -1131,10 +1143,15 @@ pub(crate) mod tests {
         }
         assert_eq!(devices_left(&store).len(), 5, "they still lie there");
         let conn = store.read().unwrap();
-        let here: Vec<u64> = store.plain_here(&device, 10, &conn).unwrap().iter().map(|(id, ..)| *id).collect();
+        let here: Vec<u64> = store
+            .plain_here(&device, super::super::shared::ALL, 10, &conn)
+            .unwrap()
+            .iter()
+            .map(|(id, ..)| *id)
+            .collect();
         assert_eq!(here, ids[3..]);
         // The most asked for is of those that wait, not of those that lie there.
-        assert_eq!(store.plain_here(&device, 1, &conn).unwrap()[0].0, ids[3]);
+        assert_eq!(store.plain_here(&device, super::super::shared::ALL, 1, &conn).unwrap()[0].0, ids[3]);
         assert_eq!(store.message_count(&device, 10, &conn).unwrap(), 2);
         assert_eq!(store.message_count(&device, 1, &conn).unwrap(), 1);
         assert!(store.waits(&device, &conn).unwrap());

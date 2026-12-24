@@ -485,7 +485,7 @@ fn duplicates(users: &[Vec<u8>]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::Config;
     use crate::TestWait;
@@ -538,7 +538,7 @@ mod tests {
     }
 
     /// A hub on a one-node Murmur mesh in `dir` (where a "later" may follow a change committed after all).
-    fn murmur_hub(dir: &std::path::Path) -> Arc<Hub> {
+    pub(crate) fn murmur_hub(dir: &std::path::Path) -> Arc<Hub> {
         let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
@@ -553,7 +553,8 @@ mod tests {
             number: None,
             collect_deletes: Default::default(),
         };
-        let config = Config { murmur: Some(murmur), ..Config::for_tests() };
+        let mut config = Config { murmur: Some(murmur), ..Config::for_tests() };
+        config.blobs.dir = dir.join("blobs");
         tokio::task::block_in_place(|| Hub::new(config, Arc::new(crate::push::Recorder::default()))).unwrap()
     }
 

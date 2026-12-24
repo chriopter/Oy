@@ -712,10 +712,11 @@ impl Admin {
         let contact = node.contact();
         let trust = json!({"mesh": store.mesh, "operator_keys": store.operator_keys});
         // Messages to several accounts (spec 3.4): whether an app's are taken, the rows each node holds that wait (null:
-        // it does not say) and the bodies here. A node goes back to a release before only once none wait anywhere.
-        let (rows, bodies) = store.shared_left().await;
+        // it does not say), those kept for devices on an app that cannot read them, and the bodies here. A node goes back
+        // to a release before only once none of the first wait anywhere; it leaves the kept ones where they are.
+        let left = store.shared_left().await;
         let configured = hub.apps().iter().any(|app| app.config.group_send.is_some());
-        let group_send = json!({"on": configured && !store.sharing.going_back(), "rows": rows, "bodies": bodies});
+        let group_send = json!({"on": configured && !store.sharing.going_back(), "rows": left.rows, "kept": left.kept, "bodies": left.bodies});
         // Every table as murmur.toml makes it and where it lives here, one line each; what does not fit says so.
         let tables: Vec<String> = node.tables().map(|t| t.iter().map(|t| t.line()).collect()).unwrap_or_default();
         Ok(json!({
