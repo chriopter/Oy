@@ -99,9 +99,13 @@ impl<C: AppContent> Client<C> {
 
     /// The hub has `media`, uploaded open for `chat`: further chats may share it.
     pub fn shared(&mut self, key: &str, chat: &str, media: &Media) -> Result<()> {
+        let known = self.state.shared_media.iter_mut().find(|s| s.media.id == media.id);
+        // Its number is decided: the hub deletes it with the last of those, so nobody more is given it.
+        if known.as_ref().is_some_and(|s| s.fetches.is_some()) {
+            return Ok(());
+        }
         // Who was sent it meanwhile, by an upload beside this one, still counts.
-        let to = (self.state.shared_media.iter_mut().find(|s| s.media.id == media.id))
-            .map_or_else(Vec::new, |s| std::mem::take(&mut s.to));
+        let to = known.map_or_else(Vec::new, |s| std::mem::take(&mut s.to));
         self.add_shared(key, chat, media, to);
         self.persist()
     }
@@ -370,6 +374,27 @@ mod tests {
         c.age_shared_media_for_tests();
         c.close_shared_media();
         assert!(hub.asked().is_empty(), "never open: nothing more to name");
+    }
+
+    /// The answer of an upload comes after its number was named, for a message an upload beside it let go: no further chat
+    /// is given it, as the hub deletes it with the last fetch named.
+    #[test]
+    fn an_answer_after_the_number_was_named_opens_it_to_nobody() {
+        let (mut c, hub) = client(404);
+        assert!(matches!(c.share_media("pick", "one", &media(1)).unwrap(), Share::Open(_)));
+        send(&mut c, 1, &media(1)).unwrap();
+        c.state.outbox.clear();
+        hub.asked();
+        hub.now(204);
+        c.age_shared_media_for_tests();
+        c.close_shared_media();
+        assert_eq!(hub.asked(), closing(1));
+        c.shared("pick", "one", &media(1)).unwrap();
+        assert!(matches!(c.share_media("pick", "two", &media(2)).unwrap(), Share::Open(_)), "an upload of its own");
+        assert!(matches!(send(&mut c, 2, &media(1)), Err(Error::MediaClosed)));
+        c.age_shared_media_for_tests();
+        c.close_shared_media();
+        assert!(hub.asked().is_empty(), "named once");
     }
 
     #[test]
