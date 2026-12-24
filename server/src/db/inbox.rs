@@ -966,12 +966,14 @@ mod tests {
         assert_eq!(store.message_count(&device, 10, &conn).unwrap(), 2);
         assert_eq!(store.message_count(&device, 1, &conn).unwrap(), 1);
         assert!(store.waits(&device, &conn).unwrap());
-        // Deleted again (an ACK sent twice): done, nothing new.
-        store.wait(store.delete_found("message", &ids[0].to_string())).unwrap();
         // The prune does not count them either.
         assert_eq!(store.wait(store.prune_local_messages(&[], now + 1)).unwrap(), 2);
         assert_eq!(devices_left(&store).len(), 5);
         assert!(!store.waits(&device, &conn).unwrap(), "no push for those that only lie there");
+        // Deleted again a second later (an ACK sent twice): done, and that row leaves with it.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        store.wait(store.delete_found("message", &ids[0].to_string())).unwrap();
+        assert_eq!(devices_left(&store).len(), 4);
         drop(conn);
         drop(store);
         let store = Store::start(config(0), None, false).unwrap();
