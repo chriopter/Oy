@@ -150,6 +150,7 @@ pub struct Reserved {
 pub type Roster = api::Devices;
 
 /// A device to wake after a delivery.
+#[derive(Clone)]
 pub struct Wake {
     pub device_id: DeviceId,
     pub push_platform: u8,
@@ -1089,6 +1090,16 @@ fn moved_window() -> std::time::Duration {
 fn stale_inbox() -> bool {
     static STALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STALE.get_or_init(|| std::env::var("YO_TEST_STALE_INBOX").is_ok_and(|v| v == "1"))
+}
+
+/// `YO_TEST_LATE_LOOKS=N`: the first N looks for a token that came late find neither a leader nor the token (tests only,
+/// never on a hub).
+pub(crate) fn late_look_fails() -> bool {
+    static LEFT: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    let left =
+        LEFT.get_or_init(|| std::env::var("YO_TEST_LATE_LOOKS").ok().and_then(|n| n.parse().ok()).unwrap_or(0).into());
+    use std::sync::atomic::Ordering::Relaxed;
+    left.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok()
 }
 
 /// `YO_TEST_STALE_PUSH=TOKEN` (empty: none): deliveries read this as every device's push token, as at a node whose copy

@@ -4685,6 +4685,74 @@ async fn a_yo_at_a_node_without_the_new_push_token_still_pushes_once() {
     }
 }
 
+/// No leader answers as a node looks for a push token it lacks: it looks again a few times. One push for a Yo, also for
+/// two that wait together; none for one fetched meanwhile; and with no answer at all it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_push_token_is_looked_for_again_while_no_leader_answers() {
+    let mut cluster = relay_mesh().await;
+    for (id, fails, name) in
+        [(120, "1", "again1"), (122, "2", "again2"), (123, "2", "againfetched"), (124, "4", "againnever")]
+    {
+        cluster.restart_with(2, &[("YO_TEST_STALE_PUSH", ""), ("YO_TEST_LATE_LOOKS", fails)]).await;
+        cluster.three_voters().await;
+        let node = cluster.urls[2].clone();
+        let reader = Phone::register_with_prekeys(&cluster.urls[0], name, [id; 16], 1).await;
+        homes(&cluster, reader.device).await;
+        let push = oyip::encode(&unifiedpush(name));
+        assert_eq!(reader.signed(&cluster.urls[0], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+        push_known(&cluster, reader.device).await;
+        Phone::deliver_to(&node, &reader, 1).await;
+        let want = match name {
+            // A second one while the first waits for its next look: one push for both.
+            "again2" => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Phone::deliver_to(&node, &reader, 2).await;
+                1
+            }
+            "againfetched" => {
+                drain(&reader, &node, &[1], &mut Vec::new()).await;
+                0
+            }
+            "againnever" => 0,
+            _ => 1,
+        };
+        if want > 0 {
+            wait_for("its push", Duration::from_secs(20), || pushes(&cluster, name) >= want).await;
+        }
+        // Past every look (0.25, 1, 5 and 20 s) of the one that never gets an answer.
+        tokio::time::sleep(Duration::from_secs(if name == "againnever" { 30 } else { 9 })).await;
+        assert_eq!(pushes(&cluster, name), want, "{name}");
+    }
+}
+
+/// The same with the others really gone for a while: the push goes, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_taken_as_the_leader_goes_still_pushes_once() {
+    let mut cluster = relay_mesh().await;
+    cluster.restart_with(2, &[("YO_TEST_STALE_PUSH", "")]).await;
+    cluster.three_voters().await;
+    let node = cluster.urls[2].clone();
+    let reader = Phone::register_with_prekeys(&cluster.urls[0], "leadergone", [121; 16], 1).await;
+    homes(&cluster, reader.device).await;
+    let push = oyip::encode(&unifiedpush("leadergone"));
+    assert_eq!(reader.signed(&cluster.urls[0], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    push_known(&cluster, reader.device).await;
+    // A read point of its own, so that it takes the Yo without the others.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    for i in [0, 1] {
+        cluster.signal(i, "-STOP");
+    }
+    let taken = deliver_status(&node, &reader.user, &reader.hash, 1).await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    for i in [0, 1] {
+        cluster.signal(i, "-CONT");
+    }
+    assert_eq!(taken, 202);
+    wait_for("its push", Duration::from_secs(40), || pushes(&cluster, "leadergone") >= 1).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(pushes(&cluster, "leadergone"), 1, "once");
+}
+
 /// Delivers a kilobyte of `marker` that shows `key`, as what may be a key of before (`Yo-Retired`) if `word`.
 async fn showing(phone: &Phone, url: &str, key: [u8; 16], marker: u8, word: bool) -> u16 {
     let mut body = vec![oyip::seal::envelope::SEALED; 1024];

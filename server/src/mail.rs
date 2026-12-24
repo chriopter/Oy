@@ -323,6 +323,15 @@ pub(crate) struct Late {
     pushed: u64,
 }
 
+impl Late {
+    /// The newer of two that wait together: one push says "there is mail" for both.
+    fn with(mut self, before: &Late) -> Late {
+        self.urgent |= before.urgent;
+        self.request &= before.request;
+        self
+    }
+}
+
 /// The devices with a look for their token under way, and what came for them since it began.
 pub(crate) type LateTokens = HashMap<DeviceId, Option<Late>>;
 
@@ -330,6 +339,10 @@ pub(crate) type LateTokens = HashMap<DeviceId, Option<Late>>;
 /// pause before the next look for the same device: most without a token have none (the CLI, bots).
 const LATE_AFTER: Duration = Duration::from_millis(250);
 const LATE_PAUSE: Duration = Duration::from_secs(2);
+/// When no leader gave a read point for that look (an election, a node overloaded): asked again after each of these, then
+/// given up. Not while more than `LATE_MOST` devices are looked for.
+const LATE_AGAIN: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(20)];
+const LATE_MOST: usize = 1024;
 
 /// Store queued deliveries in FIFO batches, then wake the devices and answer each.
 pub(crate) fn writer(
@@ -507,29 +520,39 @@ impl Hub {
     /// A Yo for a device without a token here: after a read barrier the token set at another node before the Yo came is
     /// in this copy, and its push goes then, unless the device has the Yo already or was pushed since. Beside the
     /// delivery, which waits for none of it. One look at a time per device: what comes meanwhile gets one more after it
-    /// (one push says "there is mail" for all). No barrier to be had (the node cut off): no push, as before.
+    /// (one push says "there is mail" for all). No barrier to be had (no leader answers, the node cut off): this copy may
+    /// have the token by now, else it is looked for a few times more (`LATE_AGAIN`), while the Yo waits.
     fn push_late(self: &Arc<Self>, wake: db::Wake, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
         let device = wake.device_id;
         let pushed = self.pushes.lock().unwrap_or_else(PoisonError::into_inner).get(&device).map_or(0, |p| p.last);
-        let mut late = Late { wake, urgent, request, at: Instant::now(), pushed };
+        let late = Late { wake, urgent, request, at: Instant::now(), pushed };
         {
             let mut looks = self.late_tokens.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(next) = looks.get_mut(&device) {
                 // One look for those waiting together, by the newest of them.
-                if let Some(before) = next {
-                    late.urgent |= before.urgent;
-                    late.request &= before.request;
-                }
-                *next = Some(late);
+                *next = Some(match next.take() {
+                    Some(before) => late.with(&before),
+                    None => late,
+                });
                 return;
             }
             looks.insert(device, None);
         }
         let (hub, here) = (self.clone(), runtime.clone());
         runtime.spawn(async move {
+            let mut late = late;
             loop {
                 tokio::time::sleep(LATE_AFTER).await;
-                hub.look_late(late, &here).await;
+                for wait in LATE_AGAIN.iter().map(Some).chain([None]) {
+                    let done = hub.look_late(&late, &here).await;
+                    let few = hub.late_tokens.lock().unwrap_or_else(PoisonError::into_inner).len() <= LATE_MOST;
+                    let Some(wait) = wait.filter(|_| !done && few) else { break };
+                    tokio::time::sleep(*wait).await;
+                    let mut looks = hub.late_tokens.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(newer) = looks.get_mut(&device).and_then(Option::take) {
+                        late = newer.with(&late);
+                    }
+                }
                 tokio::time::sleep(LATE_PAUSE).await;
                 let mut looks = hub.late_tokens.lock().unwrap_or_else(PoisonError::into_inner);
                 match looks.get_mut(&device).and_then(Option::take) {
@@ -543,24 +566,34 @@ impl Hub {
         });
     }
 
-    async fn look_late(self: &Arc<Self>, late: Late, runtime: &tokio::runtime::Handle) {
+    /// Whether that settles it: pushed, or nothing to push for. Else no leader answered and this copy has no token.
+    async fn look_late(self: &Arc<Self>, late: &Late, runtime: &tokio::runtime::Handle) -> bool {
         let device = late.wake.device_id;
         let waits = self.blocking(move |hub| hub.db.still_waits(&device)).await;
-        // `fresh_within`: a barrier asked for after the Yo was stored, this look's own or another's.
-        if !matches!(waits, Ok(Ok(true))) || self.db.fresh_within(late.at.elapsed()).await.is_err() {
-            return;
+        if !matches!(waits, Ok(Ok(true))) {
+            return true;
         }
+        if db::late_look_fails() {
+            return false;
+        }
+        // `fresh_within`: a barrier asked for after the Yo was stored, this look's own or another's.
+        let fresh = self.db.fresh_within(late.at.elapsed()).await.is_ok();
         let found = self
             .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.db.still_waits(&device)?)));
-        let Ok(Ok((Some((platform, token)), true))) = found.await else { return };
+        let (platform, token) = match found.await {
+            Ok(Ok((Some(token), true))) => token,
+            Ok(Ok((None, true))) => return fresh,
+            _ => return true,
+        };
         let went = {
             let pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
             pushes.get(&device).is_some_and(|p| p.went_after(late.pushed, late.urgent))
         };
         if !went {
-            let wake = db::Wake { push_platform: platform, push_token: token, ..late.wake };
+            let wake = db::Wake { push_platform: platform, push_token: token, ..late.wake.clone() };
             self.push_stored(wake, late.urgent, late.request, runtime);
         }
+        true
     }
 
     /// The device's token if it is another than `refused`, which its push service just did: replaced at another node a
