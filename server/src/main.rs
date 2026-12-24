@@ -1231,6 +1231,7 @@ async fn main() {
         });
     }
     let running = hub.clone();
+    let ending = hub.clone();
     let left = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let leaving = left.clone();
     let handed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1264,6 +1265,8 @@ async fn main() {
     if handed.load(std::sync::atomic::Ordering::SeqCst) {
         tokio::time::sleep(HANDED_OFF_SETTLE).await;
     }
+    // After `serve`: what is still served needs the node.
+    ending.stop_node().await;
     if let Err(error) = result {
         eprintln!("oy: {error}");
         std::process::exit(oy_hub::exit_status(&error, 1));

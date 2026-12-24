@@ -757,6 +757,21 @@ impl Hub {
         }
     }
 
+    /// The last of a stop, once nothing is served any more: the Murmur node ends in order (it saves what it heard of the
+    /// others and takes deleted envelopes that still lie in their table out), not with the process. At most
+    /// `NODE_STOP`: what did not get done, the next start does.
+    pub async fn stop_node(&self) {
+        const NODE_STOP: std::time::Duration = std::time::Duration::from_secs(5);
+        let Some(store) = &self.db.murm else { return };
+        match tokio::time::timeout(NODE_STOP, store.handle.stop()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!("oy: Murmur node stop: {error}"),
+            Err(_) => {
+                eprintln!("oy: the Murmur node did not stop in {} s: ended with the process", NODE_STOP.as_secs())
+            }
+        }
+    }
+
     /// Whether this hub's node, in a mesh with other voters, has gone longer than `CUT_OFF_ON_STOP` without a
     /// majority answering it (it leads) or without hearing the leader (it follows; not with `leading`), and so why.
     /// `None` while the mesh answers in time, before it ever answered (`leader_heard` unknown: the stop keeps its
