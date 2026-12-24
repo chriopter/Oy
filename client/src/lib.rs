@@ -3234,14 +3234,15 @@ impl<C: AppContent> Client<C> {
                 }
             }
             let key = self.state.profile_key.expect("made above");
-            let me = libsignal_protocol::Aci::from_uuid_bytes(user_bytes(&self.state.user_id)?);
-            let commitment = zkgroup::profiles::ProfileKey::create(key).get_commitment(me);
-            let body = encode(&api::AccessKey {
-                check: api::access_check(&access_key(&key)),
-                requests_open: self.state.requests_open as u8,
-                commitment: zkgroup::serialize(&commitment).into(),
-            });
-            match self.signed("PUT", api::ACCESS_KEY, &body) {
+            while let Some(before) = self.state.access_keys_untold.first().copied() {
+                match self.tell_access_key(&before) {
+                    Err(error) if retryable(&error) => return Ok(()),
+                    Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
+                    // One the hub does not take keeps the present one back in no case.
+                    _ => drop(self.state.access_keys_untold.remove(0)),
+                }
+            }
+            match self.tell_access_key(&key) {
                 Ok(response) if response.status == status::NO_CONTENT => {
                     self.state.access_key_told = true;
                     self.state.access_key_told_ms = self.wall();
@@ -3259,6 +3260,17 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         Ok(())
+    }
+
+    fn tell_access_key(&mut self, key: &[u8; 32]) -> Result<Response> {
+        let me = libsignal_protocol::Aci::from_uuid_bytes(user_bytes(&self.state.user_id)?);
+        let commitment = zkgroup::profiles::ProfileKey::create(*key).get_commitment(me);
+        let body = encode(&api::AccessKey {
+            check: api::access_check(&access_key(key)),
+            requests_open: self.state.requests_open as u8,
+            commitment: zkgroup::serialize(&commitment).into(),
+        });
+        self.signed("PUT", api::ACCESS_KEY, &body)
     }
 
     /// Whether the hub is told of the present key now, though not every contact could be told yet.

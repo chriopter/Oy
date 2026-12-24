@@ -1312,6 +1312,10 @@ pub struct State<C> {
     /// When (the hub's clock; 0: not noted).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub access_key_told_ms: u64,
+    /// Keys of before that the hub was not told of, though someone may have been given them: told ahead of the present one,
+    /// so that the hub knows them as this account's (`api::HEADER_RETIRED`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub access_keys_untold: Vec<[u8; 32]>,
     /// A block must revoke the old access check before the outbox goes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_access_due: bool,

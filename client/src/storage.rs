@@ -913,6 +913,7 @@ impl<C: AppContent> Client<C> {
             self.state.storage.profile_key_gen = theirs.profile_key_gen.clone();
         } else if generation == self.state.profile_key_gen || later {
             self.state.block_access_due = true;
+            self.key_untold(key);
             self.rotate_profile_key();
             self.state.storage_fetched = false;
         }

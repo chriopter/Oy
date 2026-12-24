@@ -801,7 +801,14 @@ impl<C: AppContent> Client<C> {
             // The hub never has the plaintext profile key: its encrypted update is read first, then the device
             // refreshed; not a friend's or a fellow member's, nor for a group's last word: a signed lookup right after
             // the refusal names who wrote to whom.
-            self.receive_all(0)?;
+            let read = self.receive_all(0);
+            // Not in the inbox: they answer this account's key with theirs, also who never had it or lost it (`word_key`).
+            if self.key_awaited(&user) && self.is_friend(&user) {
+                if let Some(contact) = self.state.contacts.get_mut(&user) {
+                    contact.key_due = !contact.blocked && !contact.gone;
+                }
+            }
+            read?;
             let request = self.state.outbox.iter().any(|item| item.user == user && !self.is_parting(item));
             if request && !self.is_friend(&user) && !self.in_joined_group(&user) {
                 self.fetch_bundles(&user)?;

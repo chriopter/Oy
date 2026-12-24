@@ -556,6 +556,11 @@ fn kept(c: &Client) -> usize {
     c.saved().state.outbox.len()
 }
 
+/// How many texts the person wrote wait: not the word of this account's key that goes ahead of them.
+fn unsent(c: &Client) -> usize {
+    c.outbox_view().len()
+}
+
 /// A friend blocks someone else: their key is new, and the word of it waits in the inbox. The Yo sent with the old one
 /// is refused, the inbox read, and it goes sealed in the same go.
 #[test]
@@ -654,6 +659,7 @@ fn what_an_unblock_reads_is_saved_with_it() {
 #[test]
 fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {
     let Pair { a, line, clock, mut b, b_id, _world } = pair("NEVER");
+    line.hub_of_before();
     let mut a = with_an_old_key(&a, line.clone(), &clock, &b_id);
     a.send(&b_id, text("one")).unwrap();
     let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
@@ -661,17 +667,18 @@ fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {
     line.answer("/", Err("offline"));
     clock.pass(&mut a, 30 * HOUR);
     let _ = a.sync(0);
-    assert_eq!(kept(&a), 1, "the inbox was not read: the key may be there");
+    assert_eq!(unsent(&a), 1, "the inbox was not read: the key may be there");
     line.hub_itself();
     a.sync(0).unwrap();
-    assert!(kept(&a) == 0 && !line.to(&b_id).contains(&true), "never signed by itself");
+    assert!(unsent(&a) == 0 && !line.to(&b_id).contains(&true), "never signed by itself");
 
     a.send(&b_id, text("again")).unwrap();
-    assert_eq!((kept(&a), line.to(&b_id)), (1, vec![]), "it waits as well");
+    assert!(unsent(&a) == 1 && !line.to(&b_id).contains(&true), "it waits as well");
     a.send_as_request(&b_id).unwrap();
-    assert_eq!((kept(&a), line.to(&b_id)), (0, vec![true]), "tapped: a request");
+    let sent = line.to(&b_id);
+    assert!(unsent(&a) == 0 && !sent.is_empty() && !sent.contains(&false), "tapped: a request, {sent:?}");
     a.send(&b_id, text("later")).unwrap();
-    assert_eq!((kept(&a), line.to(&b_id)), (1, vec![]), "what is written after the tap waits again");
+    assert!(unsent(&a) == 1 && !line.to(&b_id).contains(&true), "what is written after the tap waits again");
     assert_eq!(texts(&mut b), ["again"]);
     a.sync(0).unwrap();
     a.sync(0).unwrap();
@@ -1012,6 +1019,132 @@ fn what_a_device_began_and_left_may_be_finished_by_two() {
     l.is_finished();
 }
 
+/// An account with two devices, on lines of their own.
+struct Two {
+    one: Client,
+    one_line: Arc<Watch>,
+    one_clock: Moved,
+    two: Client,
+    two_line: Arc<Watch>,
+    id: String,
+    world: World,
+}
+
+fn two(name: &str) -> Two {
+    let world = world();
+    let (one_line, two_line, one_clock) = (Watch::new(&world, 0), Watch::new(&world, 0), Moved::default());
+    let mut one = register(one_line.clone(), name, None, &world.zk);
+    one_clock.on(&mut one);
+    one.maintenance().unwrap();
+    let mut two = register(two_line.clone(), name, Some(one.account_secret()), &world.zk);
+    rounds(2, &mut [&mut one, &mut two]);
+    let id = one.user_id().to_owned();
+    Two { one, one_line, one_clock, two, two_line, id, world }
+}
+
+/// What came of the friend's message, and after how many minutes: looked for as long as `minutes`.
+fn comes(of: &mut Client, clock: &Moved, friend: &mut Client, minutes: usize) -> Option<usize> {
+    let friends = Moved::default();
+    friends.on(friend);
+    for minute in 0..=minutes {
+        if texts(of).contains(&"one".to_owned()) {
+            return Some(minute);
+        }
+        let _ = of.maintenance();
+        let _ = friend.sync(0);
+        let _ = friend.maintenance();
+        clock.pass(of, MINUTE);
+        friends.pass(friend, MINUTE);
+    }
+    None
+}
+
+/// The account's second device added a friend, who has not written yet, and is out. What it gave the friend the hub never
+/// heard of, as the next came at once (`unheard`), or did hear of. The friend's first message comes all the same.
+#[test]
+fn a_friend_the_device_that_left_added_is_heard() {
+    added_and_left("ADDEDHEARD", false);
+}
+
+#[test]
+fn a_friend_the_device_that_left_added_is_heard_also_with_a_key_the_hub_never_heard_of() {
+    added_and_left("ADDED", true);
+}
+
+fn added_and_left(name: &str, unheard: bool) {
+    {
+        let Two { mut one, one_line, one_clock, mut two, two_line, id, world: w } = two(name);
+        let friend_line = Watch::new(&w, 0);
+        let mut friend = register(friend_line.clone(), &format!("{name}FRIEND"), None, &w.zk);
+        let friend_id = friend.user_id().to_owned();
+        let others: Vec<Client> =
+            (0..2).map(|i| register(Watch::new(&w, 0), &format!("{name}OTHER{i}"), None, &w.zk)).collect();
+        if unheard {
+            for line in [&one_line, &two_line] {
+                line.answer(api::ACCESS_KEY, Err("the line went down"));
+            }
+        }
+        one.set_blocked(others[0].user_id(), true).unwrap();
+        rounds(2, &mut [&mut one, &mut two]);
+        two.accept(&friend_id).unwrap();
+        two.write_storage().unwrap();
+        friend.sync(0).unwrap();
+        let given = key_of(&friend, &id);
+        assert!(given.is_some() && given == one.saved().state.profile_key);
+        assert_eq!(one.saved().state.access_key_told, !unheard);
+        one.read_storage_for_tests().unwrap();
+        assert!(one.remove_device_by_key(&two.device_key()).unwrap());
+        one_line.hub_itself();
+        one.set_blocked(others[1].user_id(), true).unwrap();
+        rounds(2, &mut [&mut one]);
+        let state = one.saved().state;
+        assert!(state.access_key_told && state.profile_key != given);
+        let contact = state.contacts.get(&friend_id).unwrap();
+        assert!(contact.accepted && contact.profile_key.is_none(), "nobody has it: they never wrote");
+        assert!(state.lists.key(&friend_id).is_none_or(|k| k.value.is_none()), "nor the storage");
+        one_line.to("");
+        friend_line.to("");
+        let _ = friend.send(&id, text("one"));
+        let came = comes(&mut one, &one_clock, &mut friend, 30);
+        assert!(came.is_some_and(|m| m <= 3), "{name}: {came:?}");
+    }
+}
+
+/// A friend asks for the key and has it back, and in the same minute the account's other device makes a new one, whose word
+/// the friend misses too: asked again, it is another key, so the minute does not hold it back.
+#[test]
+fn a_friend_who_missed_two_keys_in_a_minute_has_the_second_too() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("TWICE");
+    let mut b2 = register(Watch::new(&w, 0), "TWICEBBB", Some(b.account_secret()), &w.zk);
+    rounds(2, &mut [&mut a, &mut b, &mut b2]);
+    for (who, name) in ["TWICERUDE0", "TWICERUDE1"].into_iter().enumerate() {
+        let before = a.saved();
+        let rude = register(Watch::new(&w, 0), name, None, &w.zk);
+        [&mut b, &mut b2][who].set_blocked(rude.user_id(), true).unwrap();
+        rounds(2, &mut [&mut b2, &mut b]);
+        assert_eq!(b.saved().state.profile_key, b2.saved().state.profile_key);
+        assert!(b.saved().state.access_key_told || b2.saved().state.access_key_told);
+        // What came is gone, as if the friend's phone had never opened.
+        line.no_deliveries();
+        a.sync(0).unwrap();
+        let _ = a.after_sync();
+        line.hub_itself();
+        a = Client::restore(line.clone(), &before).unwrap();
+        clock.on(&mut a);
+        a.set_zk_params(&w.zk).unwrap();
+        line.to("");
+        a.send(&b_id, text("one")).unwrap();
+        // Only the first device is on.
+        let mut came = Vec::new();
+        for _ in 0..4 {
+            came.extend(texts(&mut b));
+            rounds(1, &mut [&mut a]);
+        }
+        assert_eq!((came, kept(&a)), (vec!["one".to_owned()], 0), "{name}");
+        assert!(!line.to(&b_id).contains(&true));
+    }
+}
+
 /// One device missed a friend's new key, its sibling has it: refused, it takes the sibling's from the storage and does
 /// not wipe it there.
 #[test]
@@ -1044,6 +1177,7 @@ fn a_device_that_missed_a_friends_new_key_has_it_from_its_sibling() {
 #[test]
 fn a_new_key_goes_again_until_the_friends_phone_is_heard_of() {
     let Pair { mut a, line, mut b, b_id, _world: w, .. } = pair("AGAIN");
+    line.hub_of_before();
     let a_id = a.user_id().to_owned();
     let rude = register(Watch::new(&w, 0), "AGAINRUDE", None, &w.zk);
     b.set_blocked(rude.user_id(), true).unwrap();
@@ -1056,7 +1190,7 @@ fn a_new_key_goes_again_until_the_friends_phone_is_heard_of() {
     line.to("");
     a.send(&b_id, text("one")).unwrap();
     rounds(2, &mut [&mut b, &mut a]);
-    assert_eq!(kept(&a), 1, "not here yet");
+    assert_eq!(unsent(&a), 1, "not here yet");
     // B's app starts again, its own clock on from now.
     let (b_line, clock) = (Watch::new(&w, 0), Moved::default());
     let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();

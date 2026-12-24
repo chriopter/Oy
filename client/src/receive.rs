@@ -656,8 +656,9 @@ impl<C: AppContent> Client<C> {
     }
 
     /// An envelope that showed a key this account had before (`envelope::EARLIER`): only type 10, sealed, from a friend's
-    /// known device, if the account accepts them. Their key is taken and this account's goes back with it, as to any
-    /// contact who missed it (`identified_from`). Else an error, and nothing of it stays or is answered.
+    /// known device (or a friend none is known of yet: another device of the account added them), if the account accepts
+    /// them. Their key is taken and this account's goes back with it, as to any contact who missed it
+    /// (`identified_from`). Else an error, and nothing of it stays or is answered.
     fn receive_earlier(&mut self, envelope: &[u8], received_ms: u64) -> Result<()> {
         const NO: Error = Error::Protocol("not a friend's new key, with a key of before");
         let opened = self.open(envelope, received_ms)?;
@@ -669,10 +670,20 @@ impl<C: AppContent> Client<C> {
                 return Err(NO);
             }
             c.page_of_opened(&user)?;
+            // Their account key as with any first message; against the one checked on another device, if any (`pin`).
+            let new = c.state.contacts.get(&user).is_some_and(|k| k.account_key == [0; 32] && k.devices.is_empty());
+            if new {
+                c.pin(&user, payload.account_key, None);
+            }
             let friend = c.state.contacts.get(&user).is_some_and(|contact| {
-                contact.accepted && !contact.blocked && !contact.gone && contact.account_key == payload.account_key
+                contact.accepted
+                    && !contact.blocked
+                    && !contact.gone
+                    && !contact.unconfirmed
+                    && contact.account_key == payload.account_key
             });
-            if !friend || !c.knows_device(&user, &payload.device_key, payload.device_id) {
+            let none = c.devices_of(&user).is_empty();
+            if !friend || !none && !c.knows_device(&user, &payload.device_key, payload.device_id) {
                 return Err(NO);
             }
             let mine = c.state.device_key;
@@ -693,6 +704,11 @@ impl<C: AppContent> Client<C> {
             c.remember(bytes);
             let generation = Message::<C>::profile_key_of(plain.content.as_slice()).filter(|(named, _)| *named == key);
             c.take_key(&user, key, generation.map_or(0, |(_, generation)| generation), message.sent_at_ms);
+            // They hold a key of before. Answered this minute with another one than now, that is no answer.
+            let generation = c.state.profile_key_gen;
+            if let Some(contact) = c.state.contacts.get_mut(&user).filter(|k| k.key_given_gen != generation) {
+                contact.key_resent_at = 0;
+            }
             c.identified_from(&user)
         })
     }

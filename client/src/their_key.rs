@@ -266,6 +266,10 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn own_key_taken(&mut self, key: [u8; 32], generation: u32) {
         // Of two first keys the other stays (`record_met`): whoever was given this one, perhaps with a message, gets that.
         let of_two = self.state.profile_key.is_some() && self.state.profile_key_gen == generation;
+        // A first one was in the storage before anyone had it, or nobody has.
+        if !of_two {
+            self.key_untold(self.state.profile_key.filter(|_| !self.state.access_key_told));
+        }
         (self.state.profile_key, self.state.profile_key_gen) = (Some(key), generation);
         (self.state.key_walk, self.state.key_walk_gen) = (None, 0);
         if of_two {
@@ -279,6 +283,17 @@ impl<C: AppContent> Client<C> {
         if self.state.block_access_due {
             self.rotate_profile_key();
         }
+    }
+
+    /// `key` is this account's no more, and the hub may not have heard of it.
+    pub(crate) fn key_untold(&mut self, key: Option<[u8; 32]>) {
+        let Some(key) = key else { return };
+        let untold = &mut self.state.access_keys_untold;
+        untold.retain(|k| *k != key);
+        untold.push(key);
+        // As many as the hub keeps.
+        let more = untold.len().saturating_sub(8);
+        untold.drain(..more);
     }
 
     // ---- this account's key, until each contact's devices have it ----
@@ -327,7 +342,7 @@ impl<C: AppContent> Client<C> {
                 let there = c.key_unheard.iter().any(|key| c.devices.iter().any(|d| d.key == *key));
                 there && c.accepted && passed(now, c.key_sent_at, wait)
             });
-            if due && self.sealable(&user) {
+            if due && (self.sealable(&user) || self.word_way(&user)) {
                 if let Some(contact) = self.state.contacts.get_mut(&user) {
                     contact.key_due = true;
                 }
