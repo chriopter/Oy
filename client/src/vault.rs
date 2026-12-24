@@ -1,11 +1,12 @@
 //! The account's vault on this device (spec 2.6): restoring through a door (recovery key, passkey, synced keychain),
-//! doors added and replaced, the signed roster, devices taken out with a new vault key, and the hub password. The
+//! doors added and taken out, the signed roster, devices taken out with a new vault key, and the hub password. The
 //! one-time migration of an account from before is in `migrations/`.
 //!
 //! The hub holds the sealed vault, the mailboxes and the roster; a device holds the vault key, the identity's seed,
 //! its own mailbox seed and its hub password, all in its state (under the state key). Every write goes through
 //! `write_vault`: read what the hub has, check it (the binding, the roster's signature, a serial not older than seen),
 //! change it, seal the vault key to every mailbox again, sign the new roster, write with the serial; `409` reads again.
+//! What a device changes about doors is decided there too, on the vault just read (`Change`), never before on a copy.
 
 use super::*;
 use ml_dsa::{MlDsa87, SigningKey};
@@ -20,8 +21,14 @@ pub use crate::migrations::backup_v3_to_vault::Migrated;
 
 /// Writes tried before a vault change gives up (each `409` reads the hub's again).
 const WRITE_TRIES: usize = 4;
-/// Passkey doors an account may hold at once (room left for the recovery key and synced keychain doors).
-pub const MAX_PASSKEYS: usize = wire::MAX_DOORS - 2;
+/// Passkey doors an account may hold at once. With the recovery key's one and `MAX_KEYCHAIN_DOORS` all a hub takes
+/// (`MAX_DOORS`), so no kind takes another's place. (An account of a build before may hold more: they stay.)
+pub const MAX_PASSKEYS: usize = 7;
+/// Synced keychain doors an account may hold at once: one per cloud account or phone that backs it up.
+pub const MAX_KEYCHAIN_DOORS: usize = wire::MAX_DOORS - 1 - MAX_PASSKEYS;
+/// The vault's field (spec 2.6) that says which devices have a keychain door's secret: device keys by door id (hex).
+/// Kept by builds that do not know it, as every field of the vault.
+const KEYCHAIN_DEVICES: &str = "keychain_devices";
 
 /// The vault as this device holds it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,10 +177,13 @@ enum PasskeyEdit {
 struct Change {
     /// A new vault key: on a new recovery key, a passkey removed, a device taken out, a device in through a door.
     new_key: bool,
-    /// Doors to add (replaces doors of the same kind, except passkeys: only the same id).
+    /// Doors to add. A recovery key's replaces the one before; passkeys' and keychain doors only one of the same id.
     add_doors: Vec<DoorSecret>,
-    /// Passkey doors to take out, by door id.
-    remove_doors: Vec<Vec<u8>>,
+    /// Passkey or keychain doors to take out, by kind and door id.
+    remove_doors: Vec<(u8, Vec<u8>)>,
+    /// This device's keychain door (`keychain_door`), with the secrets its app has: the first whose door is there is
+    /// this device's, else one made in this write.
+    keychain: Option<Vec<[u8; 32]>>,
     /// Passkey note to set or rename.
     passkey_note: Option<PasskeyEdit>,
     /// A device to take out.
@@ -231,8 +241,8 @@ impl<C: AppContent> Client<C> {
         self.state.vault_enforced
     }
 
-    /// Whether `secret` is the keychain door the vault has now (a newer one, renewed here or by a sibling, replaced
-    /// it otherwise): what the app checks before it writes a secret it kept aside over its keychain item.
+    /// Whether `secret` is a keychain door the vault has now (else it was taken out, or a build of before replaced it):
+    /// what the app checks before it writes a secret it kept aside over its keychain item.
     pub fn keychain_door_current(&self, secret: &[u8; 32]) -> bool {
         let id = DoorSecret::keychain(secret).id();
         self.state.vault.as_ref().is_some_and(|held| {
@@ -346,7 +356,7 @@ impl<C: AppContent> Client<C> {
                 let admitting = self.state.vault.as_ref().map(|held| held.admitting.clone()).unwrap_or_default();
                 self.take_vault_profile_key(&contents);
                 self.latch_enforced(&contents);
-                self.state.vault = Some(Held { key: *key, serial: state.vault.serial, contents, admitting });
+                self.hold_vault(Held { key: *key, serial: state.vault.serial, contents, admitting });
                 // A storage this device could not open (sealed under this key before it held it) is read again.
                 if self.state.storage_locked {
                     self.state.storage_fetched = false;
@@ -392,6 +402,23 @@ impl<C: AppContent> Client<C> {
             self.write_vault(Change::default())?;
         }
         Ok(())
+    }
+
+    /// The vault as the hub has it now, held here. A keychain door still to be saved that was in the one before and is
+    /// not in this one was taken out: its secret is not handed out again, nor its door made again.
+    fn hold_vault(&mut self, held: Held) {
+        let had = self.state.keychain_door_due.filter(|due| self.keychain_door_current(due));
+        self.state.vault = Some(held);
+        if had.is_some_and(|due| !self.keychain_door_current(&due)) {
+            self.set_keychain_door_due(None);
+        }
+    }
+
+    /// The secret of the keychain door this device made and its app has not saved yet: set and cleared only here,
+    /// saved with the next `persist`.
+    pub(crate) fn set_keychain_door_due(&mut self, due: Option<[u8; 32]>) {
+        self.state.keychain_door_due.zeroize();
+        self.state.keychain_door_due = due;
     }
 
     /// The vault says the old path is off (`Contents::enforced`, sealed by a device that knew it and had the storage
@@ -580,7 +607,8 @@ impl<C: AppContent> Client<C> {
         if id.len() != wire::DOOR_ID_LEN {
             return Err(Error::Protocol("door"));
         }
-        self.write_vault(Change { new_key: true, remove_doors: vec![id.to_vec()], ..Change::default() })
+        let remove_doors = vec![(wire::DOOR_PASSKEY, id.to_vec())];
+        self.write_vault(Change { new_key: true, remove_doors, ..Change::default() })
     }
 
     /// Renames a passkey door by id, in the vault (empty: no name); keeps the vault key.
@@ -594,19 +622,61 @@ impl<C: AppContent> Client<C> {
         })
     }
 
-    /// A new keychain door (a compromised cloud account: only this door changes). Its secret, for the item.
-    pub fn renew_keychain_door(&mut self) -> Result<[u8; 32]> {
-        let secret: [u8; 32] = identity::random();
-        self.write_vault(Change {
-            add_doors: vec![DoorSecret::keychain(&secret)],
-            new_key: true,
-            ..Change::default()
-        })?;
-        // The migration's secret, if not saved yet, opens nothing now: this one is the app's to save.
-        if self.state.keychain_door_due.take().is_some() {
+    /// This device's door for the synced keychain (spec 2.6): its secret, for the app to save there and then call
+    /// `keychain_door_saved`. `held`: the secrets the app has, the first that opens the vault given back. Else one
+    /// begun here and not saved yet, else a new door beside the others: none of theirs changes, and the vault key
+    /// stays. Saved here before the vault is written, so one whose write broke off (or whose app ended) is gone on
+    /// with, never left at the hub with nobody knowing it. `Protocol("keychain doors")`: `MAX_KEYCHAIN_DOORS`, each a
+    /// device's.
+    pub fn keychain_door(&mut self, held: &[[u8; 32]]) -> Result<[u8; 32]> {
+        // The vault of now first: a sibling may have made the door meanwhile, or a build of before taken it out.
+        self.follow_vault(true)?;
+        let has = |c: &Self| held.iter().copied().chain(c.state.keychain_door_due).find(|s| c.keychain_door_current(s));
+        // Its door is there and noted as its own: nothing to write. All else is decided by the write.
+        if !has(self).is_some_and(|secret| self.keychain_door_is_mine(&secret)) {
+            self.write_vault(Change { keychain: Some(held.to_vec()), ..Change::default() })?;
+        }
+        let secret = has(self).ok_or(Error::Protocol("door"))?;
+        // One begun here and not the app's now (it has another's, of the same keychain): never handed out.
+        if self.state.keychain_door_due.is_some_and(|due| due != secret) {
+            self.set_keychain_door_due(None);
             self.persist()?;
         }
         Ok(secret)
+    }
+
+    /// Whether the vault notes this device at `secret`'s door, and at no other.
+    fn keychain_door_is_mine(&self, secret: &[u8; 32]) -> bool {
+        let (id, me) = (hex(&DoorSecret::keychain(secret).id()), hex(&self.state.device_key));
+        let noted = self.state.vault.as_ref().map(|held| keychain_devices(&held.contents)).unwrap_or_default();
+        noted.iter().all(|(door, devices)| devices.contains(&me) == (*door == id)) && noted.contains_key(&id)
+    }
+
+    /// The secret of a keychain door to make now, saved before the write that makes it: the one begun before, unless its
+    /// door was there and is gone (then it was taken out, and is never made again).
+    fn keychain_door_to_make(&mut self, held: &[[u8; 32]]) -> Result<[u8; 32]> {
+        let begun = self.state.keychain_door_due.filter(|due| !held.contains(due) && !self.keychain_door_current(due));
+        if let Some(secret) = begun {
+            return Ok(secret);
+        }
+        let secret: [u8; 32] = identity::random();
+        self.set_keychain_door_due(Some(secret));
+        if let Err(error) = self.persist() {
+            self.set_keychain_door_due(None);
+            return Err(error);
+        }
+        Ok(secret)
+    }
+
+    /// Takes one keychain door out by id, under a new vault key so its mailbox opens nothing written after (a cloud
+    /// account someone else is in). A device that still has its secret makes itself a new one (`keychain_door`): signed
+    /// out of that cloud account, or taken out with it (`remove_device`), it does not.
+    pub fn remove_keychain_door(&mut self, id: &[u8]) -> Result<()> {
+        if id.len() != wire::DOOR_ID_LEN {
+            return Err(Error::Protocol("door"));
+        }
+        let remove_doors = vec![(wire::DOOR_KEYCHAIN, id.to_vec())];
+        self.write_vault(Change { new_key: true, remove_doors, ..Change::default() })
     }
 
     /// The person confirmed a door: typed part of the recovery key back, saved its code (spec 2.6).
@@ -616,11 +686,11 @@ impl<C: AppContent> Client<C> {
 
     // ---- devices ----
 
-    /// Takes a device out of the account: a new vault key it never sees, the roster without it, and the hub removes it
-    /// (spec 2.6). One rule: it always writes, whoever has the device or was first. `Ok` says that a new vault key
-    /// without the device was written since this began; `false`, that no device has that number, which one that was
-    /// never in the roster and is gone from the hub may have had, with the vault key. A `404` to any request on the way
-    /// is an error.
+    /// Takes a device out of the account: a new vault key it never sees, the roster without it and without a keychain
+    /// door only it has (it keeps the secret, and would come back through it), and the hub removes it (spec 2.6). One
+    /// rule: it always writes, whoever has the device or was first. `Ok` says that a new vault key without the device
+    /// was written since this began; `false`, that no device has that number, which one that was never in the roster and
+    /// is gone from the hub may have had, with the vault key. A `404` to any request on the way is an error.
     pub(crate) fn remove_device_with_new_key(&mut self, device: Going) -> Result<bool> {
         match self.write_change(Change { new_key: true, remove: Some(device), ..Change::default() }) {
             Ok(written) => Ok(matches!(written.remove, Some(Going::Key(_)))),
@@ -737,9 +807,6 @@ impl<C: AppContent> Client<C> {
         ];
         client.state.hub_password = Some(password);
         let mut contents = opened.contents.clone();
-        for note in contents.doors.iter_mut().filter(|d| d.kind == door.kind && d.id == door.id()) {
-            note.confirmed = true;
-        }
         client.take_vault_profile_key(&contents);
         // Before registering: a vault that says the old path is off makes this new device enforce it from the start.
         client.latch_enforced(&contents);
@@ -748,9 +815,13 @@ impl<C: AppContent> Client<C> {
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting: Vec::new() });
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
+        client.state.vault_join_door = Some(door.id().to_vec());
         client.persist_to(store, key)?;
         let mut client = client.backed()?;
-        client.finish_registration()?;
+        client.joining = Some(door.clone());
+        let joined = client.finish_registration();
+        client.joining = None;
+        joined?;
         Ok(client)
     }
 
@@ -859,9 +930,27 @@ impl<C: AppContent> Client<C> {
         if !self.state.vault_join_due {
             return Ok(());
         }
-        self.write_vault(Change { new_key: true, ..Change::default() })?;
-        self.state.vault_join_due = false;
-        self.persist()
+        self.write_vault(Change { new_key: true, ..Change::default() })
+    }
+
+    /// The vault of now for a device in through a door and not written in yet: under the key the door opened, or, where
+    /// another device drew a new one meanwhile, opened through the door again (never the copy it came with, which
+    /// lacks what others wrote since). The door gone, or not known any more (the app ended): it offers its mailbox and
+    /// waits, or the person signs in again.
+    fn joining_vault(&mut self, state: &VaultState, roster: &Roster, held: [u8; 32]) -> Result<([u8; 32], Contents)> {
+        let mut key = held;
+        if seal::vault_commit(&key) != roster.vault_commit {
+            let Some(door) = self.joining.clone() else {
+                self.offer_mailbox()?;
+                return Err(Error::Protocol("vault: this device is out"));
+            };
+            key = Self::open_door(self.transport.as_ref(), self.scope()?, &door)?.key;
+            if seal::vault_commit(&key) != roster.vault_commit {
+                return Err(Error::Refused(status::CONFLICT)); // written once more just now
+            }
+        }
+        let user = user_bytes(&self.state.user_id)?;
+        Ok((key, seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?))
     }
 
     // ---- contacts' identities ----
@@ -1035,11 +1124,11 @@ impl<C: AppContent> Client<C> {
             }
             // Looked at again, it is this device still, or nobody still: the number may be another's by then.
             change.remove = gone.map(Going::Key);
-            let held = self.state.vault.as_ref().ok_or(Error::Protocol("no vault"))?;
+            let held = self.state.vault.clone().ok_or(Error::Protocol("no vault"))?;
             let me = self.state.device_key;
             // The hub's vault is newer than this device's (a sibling wrote): its contents, opened from its mailbox. Newer
             // and none for this device: it is out (taken out, or dropped by a hub), and writes nothing over the vault.
-            // (A device in through a door and not written in yet is not out: it joins with this write.)
+            // (A device in through a door and not written in yet is not out: it joins with this write, `joining_vault`.)
             let mine = state.mailboxes.iter().find(|m| m.kind == 0 && m.id.as_slice() == me);
             if mine.is_none() && state.vault.serial != held.serial && !self.state.vault_join_due {
                 return Err(Error::Protocol("vault: this device is out"));
@@ -1053,6 +1142,10 @@ impl<C: AppContent> Client<C> {
                     }
                     (*key, seal::open_vault(&key, &user, &state.vault).map_err(vault_error)?)
                 }
+                None if state.vault.serial != held.serial => match self.joining_vault(&state, &roster, held.key) {
+                    Err(Error::Refused(status::CONFLICT)) => continue,
+                    joined => joined?,
+                },
                 _ => (held.key, held.contents.clone()),
             };
             // A sibling's newer vault: its identity and account the bound ones, and a day X it says latched here before
@@ -1062,24 +1155,47 @@ impl<C: AppContent> Client<C> {
             let seed: [u8; 32] = contents.identity_seed.as_slice().try_into().map_err(|_| Error::Protocol("vault"))?;
             let identity = Identity::from_seed(&seed);
             let now = wall_ms();
-            for id in &change.remove_doors {
-                if !state.mailboxes.iter().any(|m| m.kind == wire::DOOR_PASSKEY && m.id.as_slice() == id.as_slice()) {
+            for (kind, id) in &change.remove_doors {
+                if !state.mailboxes.iter().any(|m| m.kind == *kind && m.id.as_slice() == id.as_slice()) {
                     return Err(Error::Protocol("door"));
                 }
             }
-            // Doors: the hub's, removed ones gone; added doors replace their kind, except passkeys (same id only).
+            // This device's keychain door, on the doors there are now: one its app has the secret of, else one to make.
+            // Without being asked, the one it came in through.
+            let there = |id: &[u8]| {
+                state.mailboxes.iter().any(|m| m.kind == wire::DOOR_KEYCHAIN && m.id.as_slice() == id)
+                    && !change.remove_doors.iter().any(|(_, gone)| gone.as_slice() == id)
+            };
+            let came_in = self.state.vault_join_door.clone().filter(|_| self.state.vault_join_due);
+            let (hold, made) = match &change.keychain {
+                None => (came_in.clone().filter(|id| there(id)), None),
+                Some(has) => {
+                    let mut ids = has.iter().chain(&self.state.keychain_door_due).map(|s| DoorSecret::keychain(s).id());
+                    let found = ids.find(|id| there(id));
+                    match found {
+                        Some(id) => (Some(id.to_vec()), None),
+                        None => {
+                            let door = DoorSecret::keychain(&self.keychain_door_to_make(has)?);
+                            (Some(door.id().to_vec()), Some(door))
+                        }
+                    }
+                }
+            };
+            // Doors: the hub's, removed ones gone; an added recovery key's replaces the one before, any other only one
+            // of the same id.
             let previous_notes = std::mem::take(&mut contents.doors);
             let mut doors: Vec<DoorParts> = state
                 .mailboxes
                 .iter()
                 .filter(|m| {
                     m.kind != wire::MAILBOX_DEVICE
-                        && !(m.kind == wire::DOOR_PASSKEY
-                            && change.remove_doors.iter().any(|id| id.as_slice() == m.id.as_slice()))
                         && !change
-                            .add_doors
+                            .remove_doors
                             .iter()
-                            .any(|d| d.kind == m.kind && (d.kind != wire::DOOR_PASSKEY || m.id.as_slice() == d.id()))
+                            .any(|(kind, id)| *kind == m.kind && id.as_slice() == m.id.as_slice())
+                        && !change.add_doors.iter().any(|d| {
+                            d.kind == m.kind && (d.kind == wire::DOOR_RECOVERY_KEY || m.id.as_slice() == d.id())
+                        })
                 })
                 .map(|m| {
                     // Its binding as the roster carries it (the identity never changes; `mailboxes_match` saw it there).
@@ -1097,14 +1213,24 @@ impl<C: AppContent> Client<C> {
                 .filter(|note| doors.iter().any(|(kind, id, ..)| *kind == note.kind && *id == note.id))
                 .cloned()
                 .collect();
-            for door in &change.add_doors {
+            // A door the vault does not note (a build of before lost its note as another device came in): noted again.
+            for (kind, id, ..) in &doors {
+                if !contents.doors.iter().any(|n| n.kind == *kind && n.id == *id) {
+                    contents.doors.push(DoorNote { kind: *kind, id: id.clone(), created_ms: now, confirmed: false });
+                }
+            }
+            for note in contents.doors.iter_mut().filter(|n| came_in.as_ref() == Some(&n.id)) {
+                note.confirmed = true;
+            }
+            for door in change.add_doors.iter().chain(&made) {
                 let id = door.id().to_vec();
                 // Bound to this account's identity, which only the door's secret can (issue #20, K3a).
                 let binding = door.binding(&user, &identity.public());
                 doors.push((door.kind, id.clone(), door.mailbox().public(), door.verifier().to_vec(), binding));
-                // The same passkey again keeps its note (when made, confirmed).
-                let kept =
-                    previous_notes.iter().find(|n| n.kind == wire::DOOR_PASSKEY && n.kind == door.kind && n.id == id);
+                // The same passkey or keychain door again keeps its note (when made, confirmed).
+                let kept = previous_notes
+                    .iter()
+                    .find(|n| n.kind != wire::DOOR_RECOVERY_KEY && n.kind == door.kind && n.id == id);
                 let note = kept.cloned().unwrap_or(DoorNote { kind: door.kind, id, created_ms: now, confirmed: false });
                 contents.doors.push(note);
             }
@@ -1172,9 +1298,29 @@ impl<C: AppContent> Client<C> {
                 .filter(|key| !at_hub.contains(key) && !devices.iter().any(|(k, _)| k == key))
                 .chain(gone)
                 .collect();
+            // Room for a new keychain door: the recovery key's and the passkeys' places are not it (a build of before may
+            // have made more of these).
+            // Another door too many for the hub (a recovery key's, beside those): room is made for it the same way.
+            let passkeys = doors.iter().filter(|(kind, ..)| *kind == wire::DOOR_PASSKEY).count();
+            let others = doors.iter().filter(|(kind, ..)| *kind != wire::DOOR_KEYCHAIN).count();
+            let most = match made {
+                Some(_) => Some(MAX_KEYCHAIN_DOORS.min((wire::MAX_DOORS - 1).saturating_sub(passkeys))),
+                None => (doors.len() > wire::MAX_DOORS).then(|| wire::MAX_DOORS.saturating_sub(others)),
+            };
+            let present: Vec<Key> = devices.iter().map(|(key, _)| *key).collect();
+            let closed = settle_keychain_doors(
+                &mut contents,
+                &present,
+                hold.as_deref().map(|id| (id, &me)),
+                gone.as_ref(),
+                most,
+            )?;
+            doors.retain(|(kind, id, ..)| *kind != wire::DOOR_KEYCHAIN || !closed.contains(id));
             // A device the roster listed and the account no longer has (taken out now, or by the old path) took the
             // vault key with it: a new one, whatever the change asked.
             let dropped = roster.devices.iter().any(|d| !devices.iter().any(|(key, _)| *key == d.device_key));
+            // A door closed too: what it opened is the vault of before.
+            let dropped = dropped || !closed.is_empty();
             // The storage read under the key of now before a new one, as for `new_key` above: one left unread would
             // stay sealed under a key no device holds any more.
             if dropped && !change.new_key && !self.state.storage_fetched {
@@ -1248,7 +1394,9 @@ impl<C: AppContent> Client<C> {
                         self.state.storage_key_before = Some(seal::storage_key(&before));
                     }
                     self.state.vault_profile_due = false;
-                    self.state.vault = Some(Held { key, serial, contents, admitting });
+                    self.hold_vault(Held { key, serial, contents, admitting });
+                    self.state.vault_join_due = false;
+                    self.state.vault_join_door = None;
                     self.state.roster_serial = serial;
                     self.state.roster_devices = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
                     // Noted with the vault that has them no more: listed again (by an older answer, say) they get
@@ -1436,6 +1584,85 @@ pub(crate) fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedR
     wire::SignedRoster { roster: bytes.into(), signature: signature.into() }
 }
 
+/// Which devices have each keychain door's secret (`KEYCHAIN_DEVICES`): device keys by door id, all hex. A door a build
+/// of before made is in none.
+fn keychain_devices(contents: &Contents) -> BTreeMap<String, Vec<String>> {
+    let noted = contents.other.get(KEYCHAIN_DEVICES).cloned().unwrap_or_default();
+    serde_json::from_value(noted).unwrap_or_default()
+}
+
+fn set_keychain_devices(contents: &mut Contents, noted: &BTreeMap<String, Vec<String>>) {
+    match noted.is_empty() {
+        true => contents.other.remove(KEYCHAIN_DEVICES),
+        false => contents.other.insert(KEYCHAIN_DEVICES.to_owned(), serde_json::json!(noted)),
+    };
+}
+
+/// The one keychain door of a vault made here, `device`'s.
+pub(crate) fn first_keychain_door(contents: &mut Contents, id: &[u8], device: &Key) {
+    set_keychain_devices(contents, &BTreeMap::from([(hex(id), vec![hex(device)])]));
+}
+
+/// Whose keychain doors these are after a write (spec 2.6), on the vault just read: `present` its devices, `hold` the
+/// door that is this device's, `gone` the device the person takes out, `most` the doors there may be as one is made.
+/// The doors that go with it are out of the notes, and returned.
+fn settle_keychain_doors(
+    contents: &mut Contents,
+    present: &[Key],
+    hold: Option<(&[u8], &Key)>,
+    gone: Option<&Key>,
+    most: Option<usize>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut open: Vec<(u64, String)> =
+        contents.doors.iter().filter(|d| d.kind == wire::DOOR_KEYCHAIN).map(|d| (d.created_ms, hex(&d.id))).collect();
+    let mut noted = keychain_devices(contents);
+    // A device gone from the account leaves its door, a way back that is nobody's now, and no key behind.
+    let (present, gone): (Vec<String>, _) = (present.iter().map(|key| hex(key)).collect(), gone.map(|key| hex(key)));
+    noted.retain(|id, _| open.iter().any(|(_, door)| door == id));
+    noted.values_mut().for_each(|keys| keys.retain(|key| present.contains(key) || gone.as_ref() == Some(key)));
+    let mut closed: Vec<String> = Vec::new();
+    // Out of `device`'s hands: a door only it had goes, for it keeps the secret.
+    let mut let_go = |noted: &mut BTreeMap<String, Vec<String>>, device: &String, but: Option<&String>| {
+        for (id, keys) in noted.iter_mut().filter(|(id, keys)| Some(*id) != but && keys.contains(device)) {
+            keys.retain(|key| key != device);
+            if keys.is_empty() {
+                closed.push(id.clone());
+            }
+        }
+    };
+    if let Some((id, me)) = hold {
+        let (id, me) = (hex(id), hex(me));
+        let_go(&mut noted, &me, Some(&id));
+        let keys = noted.entry(id).or_default();
+        if !keys.contains(&me) {
+            keys.push(me);
+        }
+    }
+    if let Some(gone) = &gone {
+        let known = noted.values().any(|keys| keys.contains(gone));
+        let_go(&mut noted, gone, None);
+        // A build of before noted no device: a door no device is noted for may be this one's.
+        if !known {
+            let nobodys = |id: &String| noted.get(id).is_none_or(|keys| keys.is_empty());
+            closed.extend(open.iter().filter(|(_, id)| nobodys(id)).map(|(_, id)| id.clone()));
+        }
+    }
+    open.retain(|(_, id)| !closed.contains(id));
+    // Full: the oldest door no device of the account has any more goes; never another.
+    open.sort();
+    while most.is_some_and(|most| open.len() > most) {
+        let unused = open.iter().position(|(_, id)| noted.get(id).is_some_and(|keys| keys.is_empty()));
+        closed.push(open.remove(unused.ok_or(Error::Protocol("keychain doors"))?).1);
+    }
+    noted.retain(|id, _| !closed.contains(id));
+    set_keychain_devices(contents, &noted);
+    let (out, left) = std::mem::take(&mut contents.doors)
+        .into_iter()
+        .partition(|d| d.kind == wire::DOOR_KEYCHAIN && closed.contains(&hex(&d.id)));
+    contents.doors = left;
+    Ok(out.into_iter().map(|d: DoorNote| d.id).collect())
+}
+
 /// A recovery key an older build kept in the vault (issue #20, K1): out of the contents (its door stays, bound in the
 /// roster). Whether there was one.
 pub(crate) fn drop_legacy_recovery_key(contents: &mut Contents) -> bool {
@@ -1464,6 +1691,21 @@ mod tests {
     }
 
     const NETWORK: &str = "test.example";
+
+    /// A door a build of before made, noted since for a device that is gone too, is nobody's: it goes with a device no
+    /// door is noted for, which may have made it.
+    #[test]
+    fn a_door_noted_for_nobody_goes_with_a_device_of_a_build_of_before() {
+        let door = |n: u8| DoorNote { kind: wire::DOOR_KEYCHAIN, id: vec![n; 16], created_ms: 1, confirmed: false };
+        let (old, b, c) = ([1; 32], [2; 32], [3; 32]);
+        let mut contents = Contents::default();
+        contents.doors = vec![door(1), door(2)];
+        let noted = BTreeMap::from([(hex(&[1; 16]), vec![hex(&c)]), (hex(&[2; 16]), vec![hex(&b)])]);
+        set_keychain_devices(&mut contents, &noted);
+        assert_eq!(settle_keychain_doors(&mut contents, &[old, b], None, None, None).unwrap(), Vec::<Vec<u8>>::new());
+        let closed = settle_keychain_doors(&mut contents, &[b], None, Some(&old), None).unwrap();
+        assert_eq!(closed, [vec![1; 16]]);
+    }
 
     /// A waiting mailbox gets the vault key only as this account's key offered it for the vault of now: a sibling the
     /// roster lists without a mailbox; a device it does not list, in the dry run, or once enforced only with the hash of

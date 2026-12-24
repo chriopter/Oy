@@ -1265,9 +1265,11 @@ fn the_dry_run_keeps_the_old_path() {
     a.put_backup(&backup).unwrap();
     assert_eq!(Client::vault_mode(http(&url, "dry").as_ref()).unwrap(), Some(false), "offered, a dry run");
     assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
-    // A keychain door renewed before the first was saved: the first is not handed out again (it opens nothing).
-    let renewed = a.renew_keychain_door().unwrap();
-    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&renewed)).is_ok());
+    // Asked for a keychain door before the first was saved: the same one, until the app has it.
+    let door = a.keychain_door(&[]).unwrap();
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &DoorSecret::keychain(&door)).is_ok());
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Made { keychain: door });
+    a.keychain_door_saved().unwrap();
     assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
     let (locator, door) = (oyip::seal::backup::locator(&code), oyip::seal::backup::Door::Code(&code));
     assert!(Client::fetch_backup(transport.as_ref(), &locator, &door).unwrap().is_some(), "kept");
@@ -5673,4 +5675,898 @@ fn a_checked_key_goes_through_a_device_of_before() {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+}
+
+/// Whether a keychain door's secret opens the account's vault now, as on a new phone.
+fn opens(transport: &Arc<dyn Transport>, zk: &[u8], secret: &[u8; 32]) -> bool {
+    match Client::open_door(transport.as_ref(), &scope(zk), &DoorSecret::keychain(secret)) {
+        Ok(_) => true,
+        Err(Error::NoSuchAccount) => false,
+        Err(error) => panic!("the door not asked: {error}"),
+    }
+}
+
+fn keychain_doors(c: &Client) -> usize {
+    c.vault_doors().iter().filter(|d| d.kind == wire::DOOR_KEYCHAIN).count()
+}
+
+/// An account whose first device made its vault with a recovery key: the device, its keychain door, the key's door.
+fn with_doors(transport: &Arc<dyn Transport>, zk: &[u8], name: &str) -> (Client, [u8; 32], DoorSecret) {
+    let mut a = register(transport.clone(), name, None, zk);
+    let code = oy_client::backup::new_recovery_key();
+    let Migrated::Made { keychain } = a.migrate_to_vault(Some(&code.to_string())).unwrap() else { panic!("not made") };
+    a.keychain_door_saved().unwrap();
+    (a, keychain, DoorSecret::recovery_key(&code))
+}
+
+/// Signing in on a second device never makes the first one's keychain door invalid (spec 2.6): each device adds its
+/// own, both open the vault, also after a new recovery key and after a device was taken out.
+#[test]
+fn two_devices_each_keep_their_own_keychain_door() {
+    for app in ["demo", "dry"] {
+        let (url, zk) = hub();
+        let zk = zk.of(app).to_vec();
+        let transport = ohttp_as(&url, app, "ios/100");
+        let (mut a, first, recovery) = with_doors(&transport, &zk, "TWODOORSTW");
+        let mut b = through(transport.clone(), &recovery, &zk);
+        let key = b.vault_key_for_tests();
+        let second = b.keychain_door(&[]).unwrap();
+        b.keychain_door_saved().unwrap();
+        assert_ne!(first, second);
+        assert!(opens(&transport, &zk, &second), "{app}: the second device's");
+        assert!(opens(&transport, &zk, &first), "{app}: the first device's still");
+        assert_eq!(b.vault_key_for_tests(), key, "{app}: nothing lost access, so the same vault key");
+        // Each keeps the one it has, asked again at every start.
+        assert_eq!(a.keychain_door(&[first]).unwrap(), first);
+        assert_eq!(b.keychain_door(&[second]).unwrap(), second);
+        assert_eq!(keychain_doors(&b), 2);
+        let serial = vault_at_hub(&mut a).vault.serial;
+        a.keychain_door(&[first]).unwrap();
+        assert_eq!(vault_at_hub(&mut a).vault.serial, serial, "{app}: nothing to change, nothing written");
+        // A new recovery key: the one before opens nothing, the keychain doors all do.
+        let new = b.new_recovery_key().unwrap();
+        assert!(matches!(Client::open_door(transport.as_ref(), &scope(&zk), &recovery), Err(Error::NoSuchAccount)));
+        assert!(opens(&transport, &zk, &first) && opens(&transport, &zk, &second), "{app}: after a new recovery key");
+        // A phone in through the new key and taken out again: the doors of the others stay.
+        let new = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&new).unwrap());
+        let c = through(transport.clone(), &new, &zk);
+        a.vault_sync().unwrap();
+        a.remove_device(c.device_number()).unwrap();
+        assert!(opens(&transport, &zk, &first) && opens(&transport, &zk, &second), "{app}: after a device went");
+        // And a new phone comes back through either.
+        for secret in [first, second] {
+            let phone = through(transport.clone(), &DoorSecret::keychain(&secret), &zk);
+            assert_eq!(phone.user_id(), a.user_id(), "{app}");
+        }
+    }
+}
+
+/// How a vault write goes wrong for the device that sends it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lost {
+    No,
+    /// It never reaches the hub.
+    Request,
+    /// The hub took it, its answer never came.
+    Answer,
+    /// The hub took it, and the app ended there and then.
+    Crash,
+}
+
+struct LosesVaultWrite(Arc<dyn Transport>, std::sync::Mutex<Lost>);
+
+impl Transport for LosesVaultWrite {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let lost = if method == "PUT" && path == wire::VAULT { *self.1.lock().unwrap() } else { Lost::No };
+        if lost == Lost::Request {
+            return Err("cut off".into());
+        }
+        let response = self.0.request(method, path, headers, body)?;
+        match lost {
+            Lost::Answer => Err("cut off".into()),
+            Lost::Crash => std::panic::panic_any("the app ended"),
+            _ => Ok(response),
+        }
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// A keychain door whose making breaks off (the request or its answer lost, the app ended before it heard or before
+/// it saved the secret) is the same door at the next try: no door is left at the hub that nobody has the secret of.
+#[test]
+fn a_keychain_door_that_broke_off_is_gone_on_with() {
+    for (n, lost) in [Lost::Request, Lost::Answer, Lost::Crash, Lost::No].into_iter().enumerate() {
+        for by_migration in [false, true] {
+            let (url, zk) = hub();
+            let zk = zk.of("demo").to_vec();
+            let transport = ohttp(&url, "demo");
+            let (_a, first, recovery) = with_doors(&transport, &zk, &format!("BROKEOFF{n}{by_migration}"));
+            let line = Arc::new(LosesVaultWrite(transport.clone(), std::sync::Mutex::new(Lost::No)));
+            let store = Arc::new(Memory::<Demo>::default());
+            let opened = Client::open_door(transport.as_ref(), &scope(&zk), &recovery).unwrap();
+            let b = Client::register_through_door(
+                line.clone(),
+                store.clone(),
+                [9; 32],
+                opened,
+                &recovery,
+                None,
+                Push::none(),
+            );
+            let mut b = ready(b.unwrap(), &zk);
+            *line.1.lock().unwrap() = lost;
+            let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.keychain_door(&[])));
+            let heard = tried.ok().and_then(|made| made.ok());
+            assert_eq!(heard.is_some(), lost == Lost::No, "{lost:?}");
+            // The app is started again, from what it had saved.
+            let mut b = ready(Client::restore(transport.clone(), &store.last().unwrap()).unwrap(), &zk);
+            let secret = match by_migration {
+                // As the apps ask at each start: handed out like the migration's, while it is there.
+                true => match b.migrate_to_vault(None).unwrap() {
+                    Migrated::Made { keychain } => keychain,
+                    Migrated::Done if lost == Lost::Request => b.keychain_door(&[]).unwrap(),
+                    other => panic!("{lost:?}: {other:?}"),
+                },
+                false => b.keychain_door(&[]).unwrap(),
+            };
+            assert!(heard.is_none_or(|heard| heard == secret), "{lost:?}");
+            assert!(opens(&transport, &zk, &secret) && opens(&transport, &zk, &first), "{lost:?}");
+            assert_eq!(keychain_doors(&b), 2, "{lost:?}: none that nobody knows");
+            // Saved by the app: not handed out again.
+            b.keychain_door_saved().unwrap();
+            assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Done);
+            assert_eq!(b.keychain_door(&[secret]).unwrap(), secret);
+        }
+    }
+}
+
+/// A device's keychain door that opens nothing any more (a build of before took all others out as it made its own) is
+/// made anew, beside whatever is there now.
+#[test]
+fn a_dead_keychain_door_is_made_anew_beside_the_others() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (mut a, first, recovery) = with_doors(&transport, &zk, "DEADDOORSD");
+    let mut b = through(transport.clone(), &recovery, &zk);
+    let second = b.keychain_door(&[]).unwrap();
+    b.keychain_door_saved().unwrap();
+    // One door taken out alone: a new vault key, the other stays; none of that id, or another kind's: refused.
+    let key = b.vault_key_for_tests();
+    b.remove_keychain_door(&DoorSecret::keychain(&first).id()).unwrap();
+    assert_ne!(b.vault_key_for_tests(), key, "what it opened is the vault of before");
+    assert!(!opens(&transport, &zk, &first) && opens(&transport, &zk, &second));
+    assert!(matches!(b.remove_keychain_door(&[9; 16]), Err(Error::Protocol("door"))));
+    assert!(matches!(b.remove_keychain_door(&recovery.id()), Err(Error::Protocol("door"))));
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &recovery).is_ok());
+    let renewed = a.keychain_door(&[first]).unwrap();
+    assert_ne!(renewed, first);
+    assert!(opens(&transport, &zk, &renewed) && opens(&transport, &zk, &second));
+    // An unsaved one taken out is not handed out again.
+    a.remove_keychain_door(&DoorSecret::keychain(&renewed).id()).unwrap();
+    assert_eq!(a.migrate_to_vault(None).unwrap(), Migrated::Done);
+    assert_ne!(a.keychain_door(&[]).unwrap(), renewed);
+}
+
+/// A device taken out takes its own keychain door with it; a door
+/// another device has too (one iCloud Keychain on two iPhones, a phone that came in through it) stays.
+#[test]
+fn a_device_taken_out_loses_the_keychain_door_only_it_has() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (a, first, recovery) = with_doors(&transport, &zk, "TAKENOUTTA");
+    let mut b = through(transport.clone(), &recovery, &zk);
+    let second = b.keychain_door(&[]).unwrap();
+    b.keychain_door_saved().unwrap();
+    // c comes in through a's door; d has b's from the synced keychain.
+    let mut c = through(transport.clone(), &DoorSecret::keychain(&first), &zk);
+    let mut d = through(transport.clone(), &recovery, &zk);
+    assert_eq!(d.keychain_door(&[second]).unwrap(), second);
+    c.vault_sync().unwrap();
+    c.remove_device(a.device_number()).unwrap();
+    assert!(opens(&transport, &zk, &first), "c came in through it: it is c's way back too");
+    c.remove_device(b.device_number()).unwrap();
+    assert!(opens(&transport, &zk, &second), "d has it as well");
+    c.remove_device(d.device_number()).unwrap();
+    assert!(!opens(&transport, &zk, &second), "nobody else has it");
+    assert!(opens(&transport, &zk, &first));
+    assert_eq!(keychain_doors(&c), 1);
+}
+
+/// The most keychain doors: one more is refused while each is a device's, and none goes for it. One whose devices are
+/// all gone from the account makes room, the oldest first; the recovery key and passkeys keep their places.
+#[test]
+fn a_full_account_never_drops_a_keychain_door_in_use() {
+    use oy_client::vault::{MAX_KEYCHAIN_DOORS, MAX_PASSKEYS};
+    assert_eq!(1 + MAX_PASSKEYS + MAX_KEYCHAIN_DOORS, wire::MAX_DOORS);
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, first, recovery) = with_doors(&transport, &zk, "FULLFULLFU");
+    let mut devices = vec![];
+    let mut secrets = vec![first];
+    while secrets.len() < MAX_KEYCHAIN_DOORS {
+        let mut c = through(transport.clone(), &recovery, &zk);
+        secrets.push(c.keychain_door(&[]).unwrap());
+        c.keychain_door_saved().unwrap();
+        devices.push(c);
+    }
+    for n in 0..MAX_PASSKEYS {
+        a.add_passkey_door(&[n as u8 + 100; 32], &[], "").unwrap();
+    }
+    let mut last = through(transport.clone(), &recovery, &zk);
+    assert!(matches!(last.keychain_door(&[]), Err(Error::Protocol("keychain doors"))));
+    assert!(secrets.iter().all(|s| opens(&transport, &zk, s)), "none dropped for it");
+    assert!(a.new_recovery_key().is_ok(), "a place left for the recovery key's");
+    // Two devices leave by themselves (the old path of the dry run): their doors stay, a way back, until the place is
+    // needed; then the older goes.
+    for c in &mut devices[1..3] {
+        assert!(c.leave().unwrap());
+    }
+    a.vault_sync().unwrap();
+    assert!(secrets.iter().all(|s| opens(&transport, &zk, s)), "a device that left alone closes nothing");
+    let key = a.vault_key_for_tests();
+    let made = last.keychain_door(&[]).unwrap();
+    assert!(opens(&transport, &zk, &made));
+    let open: Vec<bool> = secrets.iter().map(|s| opens(&transport, &zk, s)).collect();
+    let expected: Vec<bool> = (0..secrets.len()).map(|n| n != 2).collect();
+    assert_eq!(open, expected, "only the oldest one no device has");
+    assert_ne!(last.vault_key_for_tests(), key, "a door closed: a new vault key");
+}
+
+/// A build of v0.8.0 in between, which makes a keychain door the old way (it takes out all others): the new builds
+/// make theirs anew beside its, and it follows. The states of before, of 0.4.0 too, open what this one saved. By hand:
+/// `OLD_BIN` is `old_client.rs` built in v0.8.0, `OLDER_BIN` in v0.4.0 (it only opens and saves).
+#[test]
+#[ignore = "needs OLD_BIN and OLDER_BIN"]
+fn an_old_client_in_between_costs_nobody_the_keychain_door_for_good() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let dir = std::env::temp_dir().join(format!("oy-doors-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("state.json");
+    // Opened and saved by the old build; `doors`: "renew" as an app of before does on signing in.
+    let old = |bin: &str, c: &Client, doors: &str| -> (Client, Option<[u8; 32]>) {
+        let bin = std::env::var(bin).expect(bin);
+        std::fs::write(&file, serde_json::to_vec(&(&url, &zk, doors, c.saved())).unwrap()).unwrap();
+        let ran = std::process::Command::new(bin).env("STATE", &file).arg("--nocapture").output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
+        let (saved, secret): (oy_client::Saved<Demo>, Option<[u8; 32]>) =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        (ready(Client::restore(transport.clone(), &saved).unwrap(), &zk), secret)
+    };
+    let (mut a, first, recovery) = with_doors(&transport, &zk, "OLDBETWEEN");
+    let mut b = through(transport.clone(), &recovery, &zk);
+    let second = b.keychain_door(&[]).unwrap();
+    // The door not saved by the app yet: the old builds keep it for it.
+    let (b2, _) = old("OLD_BIN", &b, "");
+    assert_eq!(b2.saved().state.keychain_door_due, Some(second), "0.8.0 keeps it");
+    old("OLDER_BIN", &b, "");
+    b = b2;
+    assert!(matches!(b.migrate_to_vault(None).unwrap(), Migrated::Made { keychain } if keychain == second));
+    b.keychain_door_saved().unwrap();
+    // b goes back to 0.8.0 and changes the vault: the doors and whose they are stay.
+    let (b2, _) = old("OLD_BIN", &b, "name");
+    b = b2;
+    assert!(opens(&transport, &zk, &first) && opens(&transport, &zk, &second));
+    let c = through(transport.clone(), &recovery, &zk);
+    // It renews as before: all others are out. The new build's own is made anew, the old one's stays.
+    let (b2, renewed) = old("OLD_BIN", &b, "renew");
+    b = b2;
+    let renewed = renewed.unwrap();
+    assert!(opens(&transport, &zk, &renewed) && !opens(&transport, &zk, &first), "the old rule");
+    let again = a.keychain_door(&[first]).unwrap();
+    a.keychain_door_saved().unwrap();
+    assert!(opens(&transport, &zk, &again) && opens(&transport, &zk, &renewed), "both");
+    // The old build follows, and nothing goes back and forth.
+    let (mut b, _) = old("OLD_BIN", &b, "sync");
+    assert_eq!(a.keychain_door(&[again]).unwrap(), again);
+    assert_eq!(b.keychain_door(&[renewed]).unwrap(), renewed);
+    assert_eq!(keychain_doors(&b), 2);
+    // A device taken out by the old build takes no door along; one taken out by this build does.
+    let mut c = c;
+    let third = c.keychain_door(&[]).unwrap();
+    b.vault_sync().unwrap();
+    let (mut b, _) = old("OLD_BIN", &b, &format!("remove {}", c.device_number()));
+    assert!(opens(&transport, &zk, &third), "0.8.0 knows of no devices' doors");
+    b.vault_sync().unwrap();
+    a.vault_sync().unwrap();
+    a.remove_device(b.device_number()).unwrap();
+    assert!(!opens(&transport, &zk, &renewed) && opens(&transport, &zk, &again));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Does something else (another device's step) just before this device's next vault write reaches the hub: what the
+/// write was made of is older than the hub's vault by then.
+#[derive(Default)]
+struct Moment(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl Moment {
+    fn then(&self, what: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some(Box::new(what));
+    }
+}
+
+struct WhileWriting(Arc<dyn Transport>, Arc<Moment>);
+
+impl Transport for WhileWriting {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if method == "PUT" && path == wire::VAULT {
+            let what = self.1 .0.lock().unwrap().take();
+            if let Some(what) = what {
+                what();
+            }
+        }
+        self.0.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// Whose doors the vault says they are (`keychain_devices`), as `c` last read it: how many devices, by door id.
+fn whose(c: &Client) -> std::collections::BTreeMap<String, Vec<String>> {
+    let held = c.saved().state.vault.clone().expect("a vault");
+    held.contents.other.get("keychain_devices").map(|v| serde_json::from_value(v.clone()).unwrap()).unwrap_or_default()
+}
+
+fn door_id(secret: &[u8; 32]) -> String {
+    DoorSecret::keychain(secret).id().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A keychain door taken out is never made again with the same secret, though the
+/// device that made it had not said yet that its app saved it: neither with the secret in hand, nor without.
+#[test]
+fn a_keychain_door_taken_out_never_comes_back() {
+    for in_hand in [false, true] {
+        let (url, zk) = hub();
+        let zk = zk.of("demo").to_vec();
+        let transport = ohttp(&url, "demo");
+        let (mut a, _, recovery) = with_doors(&transport, &zk, &format!("REVOKED{in_hand}"));
+        let mut b = through(transport.clone(), &recovery, &zk);
+        let taken = b.keychain_door(&[]).unwrap();
+        a.vault_sync().unwrap();
+        a.remove_keychain_door(&DoorSecret::keychain(&taken).id()).unwrap();
+        let held = if in_hand { vec![taken] } else { vec![] };
+        let made = b.keychain_door(&held).unwrap();
+        assert_ne!(made, taken);
+        assert!(opens(&transport, &zk, &made) && !opens(&transport, &zk, &taken));
+        // Taken out just as it asks: decided on the vault of now all the same.
+        b.vault_sync().unwrap();
+        a.vault_sync().unwrap();
+    }
+}
+
+/// Two phones of one iCloud Keychain that came in before it synced: the one that finds the other's door in its keychain
+/// takes that one, its own begun door goes (nobody has it), and is not handed out at the next start.
+#[test]
+fn a_device_that_finds_a_door_in_its_keychain_forgets_the_one_it_began() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (_a, first, recovery) = with_doors(&transport, &zk, "FINDSFINDS");
+    let mut b = through(transport.clone(), &recovery, &zk);
+    let begun = b.keychain_door(&[]).unwrap();
+    assert_eq!(b.keychain_door(&[first]).unwrap(), first);
+    assert_eq!(b.migrate_to_vault(None).unwrap(), Migrated::Done, "the begun one is not handed out over it");
+    assert!(!opens(&transport, &zk, &begun) && opens(&transport, &zk, &first));
+    assert_eq!(whose(&b).into_iter().map(|(id, d)| (id, d.len())).collect::<Vec<_>>(), [(door_id(&first), 2)]);
+}
+
+/// A device comes in through a door while another adds its keychain door (the same vault key) or while the vault key
+/// changes: what the other wrote stays in the vault, so its door goes with it when it is taken out.
+#[test]
+fn a_device_that_comes_in_loses_nothing_another_wrote_meanwhile() {
+    for new_key in [false, true] {
+        let (url, zk) = hub();
+        let zk = zk.of("demo").to_vec();
+        let transport = ohttp(&url, "demo");
+        let (mut a, first, recovery) = with_doors(&transport, &zk, &format!("COMESIN{new_key}"));
+        let b = Arc::new(std::sync::Mutex::new(through(transport.clone(), &recovery, &zk)));
+        let moment = Arc::new(Moment::default());
+        let line = Arc::new(WhileWriting(transport.clone(), moment.clone()));
+        let made = Arc::new(std::sync::Mutex::new([0; 32]));
+        let (other, told) = (b.clone(), made.clone());
+        moment.then(move || {
+            let mut b = other.lock().unwrap();
+            *told.lock().unwrap() = b.keychain_door(&[]).unwrap();
+            b.keychain_door_saved().unwrap();
+            if new_key {
+                b.rekey_vault().unwrap();
+            }
+            b.set_device_name("B").unwrap();
+        });
+        let door = DoorSecret::keychain(&first);
+        let opened = Client::open_door(line.as_ref(), &scope(&zk), &door).unwrap();
+        let store = Arc::new(Memory::<Demo>::default());
+        let c = Client::register_through_door(line, store, [9; 32], opened, &door, None, Push::none()).unwrap();
+        let c = ready(c, &zk);
+        let made = *made.lock().unwrap();
+        assert!(c.keychain_door_current(&made), "{new_key}: noted in the vault c wrote");
+        let noted: Vec<usize> = [&made, &first].iter().map(|s| whose(&c)[&door_id(s)].len()).collect();
+        assert_eq!(noted, [1, 2], "{new_key}: b's own, and a's that c came in through");
+        assert!(c.vault_doors().iter().any(|d| d.id == door.id() && d.confirmed));
+        assert_eq!(c.device_name(b.lock().unwrap().device_number()).as_deref(), Some("B"), "{new_key}");
+        a.vault_sync().unwrap();
+        a.remove_device(b.lock().unwrap().device_number()).unwrap();
+        assert!(!opens(&transport, &zk, &made), "{new_key}: the device taken out does not come back");
+        assert!(opens(&transport, &zk, &first));
+    }
+}
+
+/// A door that is taken out just as a device takes it over: it gets one that opens, never the dead one, and stays noted
+/// at a door.
+#[test]
+fn a_door_gone_as_it_is_taken_over_is_not_handed_out() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (a, first, recovery) = with_doors(&transport, &zk, "GONEASTAKE");
+    let moment = Arc::new(Moment::default());
+    let mut b = through(Arc::new(WhileWriting(transport.clone(), moment.clone())), &recovery, &zk);
+    let a = Arc::new(std::sync::Mutex::new(a));
+    let other = a.clone();
+    moment.then(move || {
+        let mut a = other.lock().unwrap();
+        a.vault_sync().unwrap();
+        a.remove_keychain_door(&DoorSecret::keychain(&first).id()).unwrap();
+    });
+    let made = b.keychain_door(&[first]).unwrap();
+    assert_ne!(made, first);
+    assert!(opens(&transport, &zk, &made) && !opens(&transport, &zk, &first));
+    assert_eq!(whose(&b).keys().collect::<Vec<_>>(), [&door_id(&made)]);
+    b.keychain_door_saved().unwrap();
+    assert_eq!(b.keychain_door(&[made]).unwrap(), made);
+}
+
+/// The devices a door notes are the account's now: phones that came in through it and went again leave no key behind,
+/// however many they were. A device that goes over to another door takes its old one along, which only it had.
+#[test]
+fn the_notes_of_a_door_do_not_grow_with_devices_gone() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (mut a, first, recovery) = with_doors(&transport, &zk, "NOTESNOTES");
+    for _ in 0..4 {
+        let c = through(transport.clone(), &DoorSecret::keychain(&first), &zk);
+        a.vault_sync().unwrap();
+        assert_eq!(whose(&a)[&door_id(&first)].len(), 2);
+        a.remove_device(c.device_number()).unwrap();
+        assert_eq!(whose(&a)[&door_id(&first)].len(), 1, "gone with it");
+    }
+    let mut b = through(transport.clone(), &recovery, &zk);
+    let second = b.keychain_door(&[]).unwrap();
+    b.keychain_door_saved().unwrap();
+    assert_eq!(b.keychain_door(&[first]).unwrap(), first);
+    assert!(!opens(&transport, &zk, &second), "b keeps its secret, and could come back through it once taken out");
+    a.vault_sync().unwrap();
+    a.remove_device(b.device_number()).unwrap();
+    assert!(opens(&transport, &zk, &first), "a's too");
+}
+
+/// A cloud account's keychain: its item, and when it was written (the last one written wins, whenever it syncs).
+#[derive(Clone, Copy, Default)]
+struct Item {
+    at: u64,
+    secret: Option<[u8; 32]>,
+}
+
+/// A phone of the random test: its app (none: wiped, or taken out), its view of its cloud's keychain, and every secret
+/// it ever saw.
+struct Phone {
+    name: usize,
+    client: Option<Client>,
+    store: Arc<Memory<Demo>>,
+    line: Arc<LosesVaultWrite>,
+    moment: Arc<Moment>,
+    cloud: usize,
+    item: Item,
+    /// The app's note that a door is to come (it signed in with the recovery key).
+    due: bool,
+    /// The app is v0.8.0: every step of it by `OLD_BIN`.
+    old: bool,
+    seen: std::collections::BTreeSet<[u8; 32]>,
+}
+
+struct World {
+    transport: Arc<dyn Transport>,
+    url: String,
+    zk: Vec<u8>,
+    clouds: [Item; 2],
+    clock: u64,
+    trace: Vec<String>,
+}
+
+impl World {
+    /// The keychain syncs: this phone's write goes up if it is the newest, and the newest comes down.
+    fn sync_keychain(&mut self, p: &mut Phone) {
+        let cloud = &mut self.clouds[p.cloud];
+        if p.item.at > cloud.at {
+            *cloud = p.item;
+        }
+        p.item = *cloud;
+        p.seen.extend(p.item.secret);
+    }
+
+    fn save(&mut self, p: &mut Phone, secret: [u8; 32]) {
+        if p.item.secret != Some(secret) {
+            self.clock += 1;
+            p.item = Item { at: self.clock, secret: Some(secret) };
+        }
+        p.seen.insert(secret);
+        p.due = false;
+    }
+
+    /// v0.8.0 opens the state, does `what` and saves it.
+    fn old_app(&mut self, p: &mut Phone, what: &str) {
+        let file = std::env::temp_dir().join(format!("oy-door-{}-{:p}.json", std::process::id(), p));
+        let state = (&self.url, &self.zk, what, p.client.as_ref().unwrap().saved());
+        std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let ran = std::process::Command::new(std::env::var("OLD_BIN").unwrap()).env("STATE", &file).output().unwrap();
+        if ran.status.success() {
+            let (saved, secret): (oy_client::Saved<Demo>, Option<[u8; 32]>) =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            p.client = Some(ready(Client::restore(p.line.clone(), &saved).unwrap(), &self.zk));
+            if let Some(secret) = secret {
+                self.save(p, secret);
+            }
+        }
+        self.trace.push(format!("  v0.8.0 {what}: {}", ran.status.success()));
+        let _ = std::fs::remove_file(file);
+    }
+
+    /// The app starts, as Yo does (`vaultStep`, `keepDoor`). `lost`: how its next vault write goes; `ends`: it ends
+    /// after the door is in the keychain and before it says so.
+    fn start(&mut self, p: &mut Phone, lost: Lost, ends: bool) {
+        self.trace.push(format!("start {} lost {lost:?} ends {ends}", p.name));
+        if p.old {
+            return self.old_app(p, "sync");
+        }
+        let Some(mut c) = p.client.take() else { return };
+        *p.line.1.lock().unwrap() = lost;
+        let went = (|| -> Result<(), Error> {
+            if let Migrated::Made { keychain } = c.migrate_to_vault(None)? {
+                self.save(p, keychain);
+                if ends {
+                    return Ok(());
+                }
+                c.keychain_door_saved()?;
+            }
+            c.vault_sync()?;
+            if p.due || p.item.secret.is_some() {
+                let held: Vec<_> = p.item.secret.into_iter().collect();
+                let secret = c.keychain_door(&held)?;
+                assert!(c.keychain_door_current(&secret), "handed out dead");
+                self.save(p, secret);
+                if !ends {
+                    c.keychain_door_saved()?;
+                }
+            }
+            Ok(())
+        })();
+        *p.line.1.lock().unwrap() = Lost::No;
+        p.seen.extend(c.saved().state.keychain_door_due);
+        if let Err(error) = &went {
+            self.trace.push(format!("  {error}"));
+        }
+        // Ended, or its write went wrong: the next start opens what it had saved.
+        if ends || went.is_err() {
+            c = ready(Client::restore(p.line.clone(), &p.store.last().unwrap()).unwrap(), &self.zk);
+            c.keep_in(p.store.clone(), [9; 32]);
+        }
+        p.client = Some(c);
+    }
+
+    /// A phone signs in: through the door in its keychain where that opens, else with the recovery key.
+    fn sign_in(&mut self, p: &mut Phone, recovery: &DoorSecret) {
+        let own = p.item.secret.as_ref().map(DoorSecret::keychain);
+        for (keychain, door) in own.iter().map(|own| (true, own)).chain([(false, recovery)]) {
+            let Ok(opened) = Client::open_door(self.transport.as_ref(), &scope(&self.zk), door) else { continue };
+            p.store = Arc::new(Memory::default());
+            let new = Client::register_through_door(
+                p.line.clone(),
+                p.store.clone(),
+                [9; 32],
+                opened,
+                door,
+                None,
+                Push::none(),
+            );
+            self.trace.push(format!("sign in {} keychain {keychain}: {:?}", p.name, new.as_ref().err()));
+            if let Ok(new) = new {
+                p.client = Some(ready(new, &self.zk));
+                p.due = !keychain;
+                return;
+            }
+        }
+    }
+}
+
+/// A door's notes and the phones' keychains, after any mix of steps: phones that sign in, start, are wiped and signed in
+/// again, take each other out, take a door out, on two keychains whose sync comes late, with answers lost, the app ended
+/// in between, two at once, and (with `OLD_BIN`, as above) a v0.8.0 among them. Once all is quiet: every phone has a
+/// door that opens; none of a phone taken out does, unless a phone still there has that very door in its keychain (one
+/// cloud account), or a v0.8.0 took it out; at most `MAX_KEYCHAIN_DOORS`; and nothing changes any more.
+/// `DOOR_SEEDS=FROM..TO` for others than the usual.
+#[test]
+fn any_mix_of_devices_and_keychains_comes_to_rest() {
+    let seeds = std::env::var("DOOR_SEEDS").unwrap_or("0..10".into());
+    let (from, to) = seeds.split_once("..").expect("FROM..TO");
+    let with_old = std::env::var("OLD_BIN").is_ok();
+    let (url, zk) = hub();
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let app = ["demo", "dry"][seed as usize % 2];
+        let zk = zk.of(app).to_vec();
+        let world = World {
+            transport: ohttp_as(&url, app, "ios/100"),
+            url: url.clone(),
+            zk,
+            clouds: Default::default(),
+            clock: 0,
+            trace: vec![],
+        };
+        let world = Arc::new(std::sync::Mutex::new(world));
+        let ran =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mix(&world, seed, with_old && seed % 4 > 1)));
+        if let Err(why) = ran {
+            let trace = world.lock().unwrap_or_else(|w| w.into_inner()).trace.join("\n");
+            println!("seed {seed} on {app}, v0.8.0 {}:\n{trace}", with_old && seed % 4 > 1);
+            std::panic::resume_unwind(why);
+        }
+    }
+}
+
+fn mix(world: &Arc<std::sync::Mutex<World>>, seed: u64, with_old: bool) {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD00F;
+    let mut roll = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % n
+    };
+    let (transport, zk) = {
+        let w = world.lock().unwrap();
+        (w.transport.clone(), w.zk.clone())
+    };
+    let phone = |name: usize, cloud: usize| {
+        let moment = Arc::new(Moment::default());
+        let line: Arc<dyn Transport> = Arc::new(WhileWriting(transport.clone(), moment.clone()));
+        let line = Arc::new(LosesVaultWrite(line, std::sync::Mutex::new(Lost::No)));
+        let (store, item, seen) = (Arc::new(Memory::default()), Item::default(), Default::default());
+        Phone { name, client: None, store, line, moment, cloud, item, due: false, old: false, seen }
+    };
+    // The keeper: made the vault, stays, and signs every new recovery key; its keychain is the first cloud's.
+    let mut keeper = phone(0, 0);
+    let mut c = register(keeper.line.clone(), &format!("MIX{seed:07}"), None, &zk);
+    c.persist_to(keeper.store.clone(), [9; 32]).unwrap();
+    let code = oy_client::backup::new_recovery_key();
+    let Migrated::Made { keychain } = c.migrate_to_vault(Some(&code.to_string())).unwrap() else { panic!("not made") };
+    c.keychain_door_saved().unwrap();
+    let recovery = DoorSecret::recovery_key(&code);
+    keeper.client = Some(c);
+    world.lock().unwrap().save(&mut keeper, keychain);
+    let mut phones = vec![Arc::new(std::sync::Mutex::new(keeper))];
+    // What the phones taken out ever saw; doors taken out by themselves; devices of a wiped app, still the account's.
+    let (mut out, mut revoked) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+    let mut spared = std::collections::BTreeSet::new();
+    let mut ghosts: Vec<(u8, std::collections::BTreeSet<[u8; 32]>)> = vec![];
+    let mut names = 1;
+    for _ in 0..30 {
+        let n = roll(phones.len() as u64) as usize;
+        let one = phones[n].clone();
+        match roll(12) {
+            0..=3 => {
+                let lost = [Lost::No, Lost::No, Lost::Request, Lost::Answer][roll(4) as usize];
+                // Another phone's start, just before this one's write.
+                if phones.len() > 1 && roll(2) == 0 {
+                    let other = phones[(n + 1) % phones.len()].clone();
+                    let far = Arc::downgrade(world);
+                    let moment = one.lock().unwrap().moment.clone();
+                    moment.then(move || {
+                        // The first phone's step holds the world: the other's is one of its own.
+                        let Some(world) = far.upgrade() else { return };
+                        let Ok(mut other) = other.try_lock() else { return };
+                        let held: Vec<_> = other.item.secret.into_iter().collect();
+                        let free = world.try_lock();
+                        if let (Ok(mut w), true, false) = (free, other.client.is_some(), other.old) {
+                            w.start(&mut other, Lost::No, false);
+                        } else if let Some(c) = other.client.as_mut().filter(|c| c.has_vault()) {
+                            if let Ok(secret) = c.keychain_door(&held) {
+                                other.seen.insert(secret);
+                            }
+                        };
+                    });
+                }
+                let ends = roll(4) == 0;
+                let mut p = one.lock().unwrap();
+                world.lock().unwrap().start(&mut p, lost, ends);
+                *p.moment.0.lock().unwrap() = None;
+            }
+            4..=6 => world.lock().unwrap().sync_keychain(&mut one.lock().unwrap()),
+            7 | 8 if phones.len() < 4 => {
+                let mut p = phone(names, roll(2) as usize);
+                names += 1;
+                let mut w = world.lock().unwrap();
+                if roll(2) == 0 {
+                    w.sync_keychain(&mut p);
+                }
+                w.sign_in(&mut p, &recovery);
+                p.old = with_old && !phones.iter().any(|p| p.lock().unwrap().old) && p.due;
+                if p.old {
+                    w.old_app(&mut p, "renew");
+                }
+                if p.client.is_some() {
+                    phones.push(Arc::new(std::sync::Mutex::new(p)));
+                }
+            }
+            // Wiped and signed in again: the device of before stays the account's until someone takes it out.
+            9 if n > 0 => {
+                let mut p = one.lock().unwrap();
+                let (number, seen) = (p.client.take().unwrap().device_number(), std::mem::take(&mut p.seen));
+                ghosts.push((number, seen));
+                (p.due, p.old, p.item) = (false, false, Item::default());
+                let mut w = world.lock().unwrap();
+                w.trace.push(format!("wiped {}", p.name));
+                if roll(3) > 0 {
+                    w.sync_keychain(&mut p);
+                }
+                w.sign_in(&mut p, &recovery);
+                drop((w, p));
+                if one.lock().unwrap().client.is_none() {
+                    phones.remove(n);
+                }
+            }
+            // A phone taken out, or the device of a wiped app: by any other of the phones.
+            10 if phones.len() > 1 => {
+                let (number, seen, who) = match ghosts.pop() {
+                    Some((number, seen)) => (number, seen, n),
+                    None if n > 0 => {
+                        let gone = phones.remove(n);
+                        let gone = gone.lock().unwrap();
+                        let who = roll(phones.len() as u64) as usize;
+                        (gone.client.as_ref().unwrap().device_number(), gone.seen.clone(), who)
+                    }
+                    None => continue,
+                };
+                let mut p = phones[who].lock().unwrap();
+                let mut w = world.lock().unwrap();
+                w.trace.push(format!("{} takes out device {number}", p.name));
+                if p.old {
+                    spared.extend(seen);
+                    w.old_app(&mut p, &format!("remove {number}"));
+                } else {
+                    let c = p.client.as_mut().unwrap();
+                    c.vault_sync().unwrap();
+                    c.remove_device(number).unwrap();
+                    out.extend(seen);
+                }
+            }
+            // A door taken out by itself.
+            11 if roll(2) == 0 => {
+                let mut p = one.lock().unwrap();
+                if let (false, Some(secret)) = (p.old, p.item.secret) {
+                    let c = p.client.as_mut().unwrap();
+                    if c.vault_sync().is_ok() && c.remove_keychain_door(&DoorSecret::keychain(&secret).id()).is_ok() {
+                        revoked.insert(secret);
+                        world.lock().unwrap().trace.push(format!("{} takes out its door", p.name));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for secret in &revoked {
+            assert!(!opens(&transport, &zk, secret), "a door taken out came back");
+        }
+    }
+    // Quiet: every keychain syncs, every app starts, a few times over.
+    let mut w = world.lock().unwrap();
+    w.trace.push("quiet".into());
+    let round = |w: &mut World| {
+        for p in &phones {
+            let mut p = p.lock().unwrap();
+            w.sync_keychain(&mut p);
+            w.start(&mut p, Lost::No, false);
+            w.sync_keychain(&mut p);
+        }
+    };
+    (0..3).for_each(|_| round(&mut w));
+    let look = |w: &World| {
+        let items: Vec<_> = phones.iter().map(|p| p.lock().unwrap().item.secret).collect();
+        let mut keeper = phones[0].lock().unwrap();
+        (vault_at_hub(keeper.client.as_mut().unwrap()).vault.serial, items, w.clock)
+    };
+    let before = look(&w);
+    round(&mut w);
+    assert_eq!(look(&w), before, "back and forth");
+    let mut kept = std::collections::BTreeSet::new();
+    for p in &phones {
+        let p = p.lock().unwrap();
+        let secret = p.item.secret;
+        kept.extend(secret);
+        // A v0.8.0 never makes a door anew.
+        if !p.old {
+            assert!(secret.is_some_and(|s| opens(&transport, &zk, &s)), "phone {} has no door that opens", p.name);
+        }
+    }
+    for (_, seen) in ghosts {
+        kept.extend(seen);
+    }
+    for secret in out.iter().filter(|s| !kept.contains(*s) && !spared.contains(*s)) {
+        assert!(!opens(&transport, &zk, secret), "a phone taken out comes back");
+    }
+    let mut keeper = phones[0].lock().unwrap();
+    let at_hub = vault_at_hub(keeper.client.as_mut().unwrap());
+    let doors = at_hub.mailboxes.iter().filter(|m| m.kind == wire::DOOR_KEYCHAIN).count();
+    assert!(doors <= oy_client::vault::MAX_KEYCHAIN_DOORS, "{doors}");
+    assert_eq!(doors, keychain_doors(keeper.client.as_ref().unwrap()), "each noted in the vault");
+}
+
+/// v0.8.0's doors: one it made goes with it also where a device that shared it is gone already, and a passkey more than
+/// this build makes does not take the recovery key's place while a keychain door is nobody's. By hand: `OLD_BIN` as in
+/// `an_old_client_in_between_costs_nobody_the_keychain_door_for_good`.
+#[test]
+#[ignore = "needs OLD_BIN"]
+fn the_doors_of_an_old_client_go_with_it_and_leave_the_recovery_key_its_place() {
+    use oy_client::vault::{MAX_KEYCHAIN_DOORS, MAX_PASSKEYS};
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let file = std::env::temp_dir().join(format!("oy-olddoors-{}.json", std::process::id()));
+    let old = |c: &Client, what: &str| -> (Client, Option<[u8; 32]>) {
+        std::fs::write(&file, serde_json::to_vec(&(&url, &zk, what, c.saved())).unwrap()).unwrap();
+        let mut app = std::process::Command::new(std::env::var("OLD_BIN").unwrap());
+        let ran = app.env("STATE", &file).env("APP", "dry/ios/100").arg("--nocapture").output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
+        let (saved, secret): (oy_client::Saved<Demo>, Option<[u8; 32]>) =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        (ready(Client::restore(transport.clone(), &saved).unwrap(), &zk), secret)
+    };
+    let (a, _, recovery) = with_doors(&transport, &zk, "OLDSDOORSS");
+    let (a, renewed) = old(&a, "renew");
+    let renewed = renewed.unwrap();
+    let mut b = through(transport.clone(), &recovery, &zk);
+    let own = b.keychain_door(&[]).unwrap();
+    // c has a's from one iCloud Keychain, and leaves by itself.
+    let mut c = through(transport.clone(), &DoorSecret::keychain(&renewed), &zk);
+    assert!(c.leave().unwrap());
+    b.vault_sync().unwrap();
+    assert!(opens(&transport, &zk, &renewed));
+    b.remove_device(a.device_number()).unwrap();
+    assert!(!opens(&transport, &zk, &renewed) && opens(&transport, &zk, &own));
+
+    // No recovery key: every place is a door's, one of them a phone's that left.
+    let mut a = register(transport.clone(), "OLDSPLACES", None, &zk);
+    let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("not made") };
+    let mut left = None;
+    for _ in 1..MAX_KEYCHAIN_DOORS {
+        let mut c = through(transport.clone(), &DoorSecret::keychain(&keychain), &zk);
+        c.keychain_door(&[]).unwrap();
+        c.keychain_door_saved().unwrap();
+        // Its own, not the one it came in through.
+        a.vault_sync().unwrap();
+        left = Some(c);
+    }
+    let made = keychain_doors(&a);
+    a.vault_sync().unwrap();
+    for n in 0..MAX_PASSKEYS {
+        a.add_passkey_door(&[n as u8 + 100; 32], &[], "").unwrap();
+    }
+    let mut passkeys = 0;
+    while a.vault_doors().len() < wire::MAX_DOORS {
+        a = old(&a, &format!("passkey {passkeys}")).0;
+        passkeys += 1;
+    }
+    assert!(passkeys > 0, "{made} keychain doors");
+    assert!(left.unwrap().leave().unwrap());
+    a.vault_sync().unwrap();
+    let code = a.new_recovery_key().expect("a door nobody has makes room");
+    let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&code).unwrap());
+    assert!(Client::open_door(transport.as_ref(), &scope(&zk), &door).is_ok());
+    let _ = std::fs::remove_file(file);
 }

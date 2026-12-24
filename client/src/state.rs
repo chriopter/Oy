@@ -1381,6 +1381,9 @@ pub struct State<C> {
     /// Registered through a door: this device still has to take its place in the vault (`vault_after_registration`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vault_join_due: bool,
+    /// The id of the door it came in through: noted as used, a keychain door as this device's, with that write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_join_door: Option<Vec<u8>>,
     /// Other accounts' identities as first seen (spec 2.6), by user id: the key, the highest roster serial seen and
     /// the devices it vouches for. A contact's devices outside it get nothing, and what they send is not taken.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1395,7 +1398,8 @@ pub struct State<C> {
     /// interrupted start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_migrating: Option<crate::migrations::backup_v3_to_vault::Migrating>,
-    /// The keychain door's secret from the migration, until the app says it saved it (`keychain_door_saved`).
+    /// The secret of the keychain door this device made (the migration's, or `keychain_door`'s, from before its vault
+    /// write on), until the app says it saved it (`keychain_door_saved`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keychain_door_due: Option<[u8; 32]>,
     /// The hub has the old path off for this app (`vault_enforce`, from `vault_mode`): until then a dry run, where

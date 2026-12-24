@@ -50,6 +50,7 @@ const OFFER_LABEL: &[u8] = b"yo vault mailbox offer v1";
 // ---- doors ----
 
 /// What a door's secret is (spec 2.6): its kind, and the bytes everything about it is derived from.
+#[derive(Clone)]
 pub struct DoorSecret {
     pub kind: u8,
     ikm: Zeroizing<Vec<u8>>,

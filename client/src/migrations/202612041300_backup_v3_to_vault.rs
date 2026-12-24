@@ -2,7 +2,7 @@
 //! of its backup v3 record afterwards. Kept permanently: migrates local data (the account secret, the recovery key
 //! this device holds) of an install from before the vault, whenever it updates.
 
-use crate::vault::{sign_roster, vault_error, Held, Identity};
+use crate::vault::{first_keychain_door, sign_roster, vault_error, Held, Identity};
 use crate::*;
 use oyip::net::vault::{self as wire, VaultState, VaultWrite};
 use oyip::seal::vault::{self as seal, Contents, DoorNote, DoorSecret, Roster, RosterDevice, RosterDoor};
@@ -94,16 +94,16 @@ impl<C: AppContent> Client<C> {
         let remaking = self.state.vault_migrating.as_ref().is_some_and(|m| !m.roster.is_empty());
         if self.state.vault.is_some() && !remaking {
             if let Some(keychain) = self.state.keychain_door_due {
-                // Only while its door is still the vault's at the hub: a newer keychain door (renewed here or by a
-                // sibling) replaced it, and the app would write a dead secret over the working one. Not known now: the
-                // next start asks again.
+                // Only while its door is the vault's at the hub: one whose write never got there (`keychain_door`), or
+                // a build of before took out as it made its own, opens nothing, and the app would write a dead secret
+                // over the working one. Not known now: the next start asks again.
                 self.follow_vault(false)?;
                 if self.keychain_door_current(&keychain) && self.keychain_door_at_hub(&keychain)? {
                     return Ok(Migrated::Made { keychain });
                 }
-                // Dead (renewed, or not in the vault a sibling made again): never handed out again.
-                if let Some(mut dead) = self.state.keychain_door_due.take() {
-                    dead.zeroize();
+                // Dead (or not in the vault a sibling made again): never handed out again.
+                if self.state.keychain_door_due.is_some() {
+                    self.set_keychain_door_due(None);
                     self.persist()?;
                 }
             }
@@ -237,6 +237,7 @@ impl<C: AppContent> Client<C> {
         for door in std::iter::once(&keychain_door).chain(recovery_door.as_ref()) {
             contents.doors.push(DoorNote { kind: door.kind, id: door.id.to_vec(), created_ms: now, confirmed: false });
         }
+        first_keychain_door(&mut contents, &keychain_door.id, &self.state.device_key);
         let held = Held { key: identity::random(), serial: 1, contents, admitting: Vec::new() };
         Ok(Migrating { held, keychain, roster: Vec::new(), recovery_door })
     }
@@ -287,6 +288,7 @@ impl<C: AppContent> Client<C> {
             created_ms: wall_ms(),
             confirmed: false,
         });
+        first_keychain_door(&mut contents, &door.id(), &self.state.device_key);
         let serial = self.state.roster_serial.max(held.serial).saturating_add(REMADE_SERIAL_GAP);
         let held = Held { key: identity::random(), serial, contents, admitting: Vec::new() };
         let roster = self.state.roster_devices.clone();
@@ -454,7 +456,7 @@ impl<C: AppContent> Client<C> {
         if self.state.storage_locked {
             self.state.storage_fetched = false;
         }
-        self.state.keychain_door_due = Some(migrating.keychain);
+        self.set_keychain_door_due(Some(migrating.keychain));
         // The backup of before goes once the keychain door is saved (`keychain_door_saved`), retried until done.
         self.state.backup_v3_due = true;
         // The storage goes under the vault's key with the next write, its pages too.
@@ -487,11 +489,12 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// The app saved the keychain door's secret in the synced keychain (a device without one: it keeps no copy):
+    /// The app saved the keychain door's secret (`Made`, `keychain_door`) in the synced keychain (a device without one:
+    /// it keeps no copy):
     /// it is not handed out again, and the backup v3 record goes once the hub has the old path off (spec 2.6).
     pub fn keychain_door_saved(&mut self) -> Result<()> {
-        if let Some(mut keychain) = self.state.keychain_door_due.take() {
-            keychain.zeroize();
+        if self.state.keychain_door_due.is_some() {
+            self.set_keychain_door_due(None);
             self.persist()?;
         }
         self.drop_backup_v3_quietly();

@@ -783,6 +783,8 @@ pub struct Client<C: AppContent> {
     probe_wake: Option<(String, [u8; 32], std::sync::mpsc::Sender<Option<Answer>>)>,
     /// The network and app an account identity is bound to (spec 2.6, `set_vault_scope`): none, no vault.
     vault_scope: Option<vault::VaultScope>,
+    /// The door this device is coming in through, while it registers (`register_through_door`): in memory only.
+    joining: Option<oyip::seal::vault::DoorSecret>,
     /// The most members a group may grow to (`set_group_size`). In memory.
     group_size: usize,
     /// When messages between two people, and those of groups, get a receipt (`set_receipts`). In memory.
@@ -1376,6 +1378,7 @@ impl<C: AppContent> Client<C> {
             removed_inactive: std::cell::Cell::new(false),
             probe_wake: None,
             vault_scope: None,
+            joining: None,
             group_size: oyip::seal::control::GROUP_SIZE,
             receipts: Default::default(),
             new_session: false,
