@@ -807,6 +807,30 @@ fn unread_at_counts_older_past_cap_so_a_read_lowers_unread_to_zero() {
     assert!(!b.state.unread_at.contains_key(&peer2_hex));
 }
 
+/// The badge is in step between two devices over several hundred chats: what one showed goes from the other's count.
+#[test]
+fn the_unread_count_follows_a_siblings_reads_over_many_chats() {
+    let mut c = phone(1, 1);
+    let id_of = |i: u16| {
+        let mut bytes = [0u8; 16];
+        bytes[..2].copy_from_slice(&i.to_be_bytes());
+        bytes
+    };
+    let chats = 600;
+    for i in 1..=chats {
+        c.push_event(Event::Message { user: hex(&id_of(i)), sent_at_ms: u64::from(i), content: Demo::Ping });
+    }
+    let reads: Vec<Read> =
+        (1..=chats).map(|i| Read { user: Some(id_of(i)), group: None, through_sent_at: u64::from(i) }).collect();
+    for (n, chunk) in reads.chunks(oyip::seal::control::MAX_READ).enumerate() {
+        assert_eq!(c.unread() as usize, usize::from(chats) - n * oyip::seal::control::MAX_READ);
+        let plain = Plain { to: None, content: Vec::new().into() };
+        let content = Demo::Control(Control::Sync(SyncMessage::Read(chunk.to_vec())));
+        c.receive_sibling(plain, Message { sent_at_ms: 1, group: None, content }).unwrap();
+    }
+    assert_eq!(c.unread(), 0);
+}
+
 /// `unread_at` stays bounded to `UNREAD_THREADS` while `last_in` and `seen_through` stay bounded to `KEPT_THREADS`,
 /// each dropping the thread with the oldest newest time while `unread` keeps the full count.
 #[test]
@@ -837,7 +861,7 @@ fn unread_at_and_seen_through_stay_within_their_thread_bounds() {
     }
     assert_eq!(c.unread(), unread_count as u32);
     assert_eq!(c.state.unread_at.len(), siblings::UNREAD_THREADS);
-    assert_eq!(c.state.last_in.len(), unread_count);
+    assert_eq!(c.state.last_in.len(), siblings::KEPT_THREADS);
     assert!(!c.state.unread_at.contains_key(&hex(&id_of(1))));
     assert!(!c.state.unread_at.contains_key(&hex(&id_of(2))));
     assert!(c.state.unread_at.contains_key(&hex(&id_of(3))));
@@ -847,7 +871,7 @@ fn unread_at_and_seen_through_stay_within_their_thread_bounds() {
     // Threads 1 and 2 were evicted from unread_at, so reading all threads left those 2 counted.
     assert_eq!(c.unread(), 2);
     assert!(c.state.unread_at.is_empty());
-    assert_eq!(c.state.seen_through.len(), unread_count);
+    assert_eq!(c.state.seen_through.len(), siblings::KEPT_THREADS);
 
     let kept_count = siblings::KEPT_THREADS + 2;
     for i in (unread_count + 1)..=kept_count {

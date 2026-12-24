@@ -15,7 +15,7 @@ pub(super) const KEPT_THREADS: usize = 1000;
 /// Unread Yo times kept per thread (`State::unread_at`), so a sibling's read takes its own off (spec 3.2).
 pub(super) const UNREAD_KEPT: usize = 32;
 /// The most threads kept in `State::unread_at`.
-pub(super) const UNREAD_THREADS: usize = 256;
+pub(super) const UNREAD_THREADS: usize = KEPT_THREADS;
 /// The most own devices kept as dropped from the roster (`siblings_retired`).
 const KEPT_RETIRED: usize = 64;
 /// The vault asked for a device its roster does not list: not again for this long at first.
@@ -341,8 +341,8 @@ impl<C: AppContent> Client<C> {
             entry.at.remove(oldest);
             entry.older = entry.older.saturating_add(1);
         }
-        // Known limit: a thread dropped past `UNREAD_THREADS` keeps its count in `unread` until `mark_read` (the app's
-        // open), as an older build's count does.
+        // As many as `last_in` keeps, without which no read of a thread is told. One dropped past them keeps its count in
+        // `unread` until `mark_read` (the app's open), as an older build's count does.
         while self.state.unread_at.len() > UNREAD_THREADS {
             let Some(oldest) = self
                 .state
