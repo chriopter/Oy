@@ -15,7 +15,7 @@
 use crate::net::{Response, Transport};
 use oyip::net::api;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// On a request to the platform's transport only, never sent: the host to send it to instead of the base URL's.
 pub const HEADER_HOST: &str = "oy-relay-host";
@@ -68,6 +68,18 @@ std::thread_local! {
     /// The wrapped request this thread sends got no answer from a relay that may have passed it on (`watched`): told to
     /// `Ohttp`, which alone knows the request inside and can wrap it anew.
     static UNANSWERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What this thread sends goes to the shared host, whatever relay is named (`shared`).
+    static SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `send` past every relay: a request asked again because its relay gave no answer goes to the shared host, never to
+/// a relay named meanwhile. A phone that had just learned a new one and went to the background lost its wait at the old
+/// one; asked again without a network, the new one, in order, rested for it.
+pub(crate) fn shared<T>(send: impl FnOnce() -> T) -> T {
+    let before = SHARED.with(|s| s.replace(true));
+    let out = send();
+    SHARED.with(|s| s.set(before));
+    out
 }
 
 /// Runs `send`; whether a relay left its wrapped request without an answer, a hub maybe having taken it.
@@ -120,13 +132,29 @@ pub fn acceptable(shared: &str, relay: &str) -> bool {
         && !label.ends_with('-')
 }
 
+/// When a relay failed, by both clocks: `Instant` stands still while a phone sleeps deeply (Android, iOS), so that the
+/// rest lasted much longer there than `RESTING`; the wall clock goes on, but may be set.
+struct Failed {
+    host: String,
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Failed {
+    /// Over once either clock says so; a wall clock set back since says nothing.
+    fn resting(&self, now: Instant, wall: SystemTime) -> bool {
+        now.saturating_duration_since(self.at) < RESTING
+            && wall.duration_since(self.wall).map_or(true, |past| past < RESTING)
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// The relay named last, if acceptable.
     host: Option<String>,
     /// When each relay last failed (`RESTING`), whether named now or not: one named again within its rest still
     /// rests. Only failures within `RESTING` are kept.
-    failed: Vec<(String, Instant)>,
+    failed: Vec<Failed>,
 }
 
 /// Each process's temporary files of a store (`Relay::keep`) apart from each other's.
@@ -161,9 +189,13 @@ impl Relay {
 
     /// The relay to send to now: the one named last, unless it failed within `RESTING`.
     pub fn current(&self, now: Instant) -> Option<String> {
+        self.current_at(now, SystemTime::now())
+    }
+
+    fn current_at(&self, now: Instant, wall: SystemTime) -> Option<String> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let host = state.host.as_ref()?;
-        let resting = state.failed.iter().any(|(h, at)| h == host && now.saturating_duration_since(*at) < RESTING);
+        let resting = state.failed.iter().any(|f| f.host == *host && f.resting(now, wall));
         (!resting).then(|| host.clone())
     }
 
@@ -193,8 +225,9 @@ impl Relay {
     /// `host` failed (no answer, a timeout, a `5xx`): left for `RESTING`, named now or later.
     pub fn failed(&self, host: &str, now: Instant) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.failed.retain(|(h, at)| h != host && now.saturating_duration_since(*at) < RESTING);
-        state.failed.push((host.to_owned(), now));
+        let wall = SystemTime::now();
+        state.failed.retain(|f| f.host != host && f.resting(now, wall));
+        state.failed.push(Failed { host: host.to_owned(), at: now, wall });
     }
 
     /// Into `store`, beside it first (a file of this process's and this write's own) and then renamed over it: a
@@ -240,7 +273,8 @@ impl Transport for Relayed {
         // Nobody else names the relay: a header of that name from a caller is dropped, never followed.
         let plain: Vec<(String, String)> =
             headers.iter().filter(|(name, _)| !name.eq_ignore_ascii_case(HEADER_HOST)).cloned().collect();
-        let relay = relayed_path(method, path).then(|| self.relay.current(Instant::now())).flatten();
+        let relay = relayed_path(method, path) && !SHARED.with(|s| s.get());
+        let relay = relay.then(|| self.relay.current(Instant::now())).flatten();
         if let Some(host) = relay {
             let mut via = plain.clone();
             via.push((HEADER_HOST.to_owned(), host.clone()));
@@ -510,6 +544,21 @@ mod tests {
         relay.failed("hub-4.example.org", now);
         relay.learn(&named("hub-4.example.org"));
         assert_eq!(relay.current(now), None);
+    }
+
+    #[test]
+    fn a_rest_ends_by_the_wall_clock_too() {
+        let relay = Relay::new(SHARED, None);
+        relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        relay.failed("hub-2.example.org", now);
+        // The phone slept: a second by its steady clock, ten minutes in truth.
+        let second = now + Duration::from_secs(1);
+        assert_eq!(relay.current_at(second, wall + RESTING / 2), None, "still resting");
+        assert_eq!(relay.current_at(second, wall + 2 * RESTING).as_deref(), Some("hub-2.example.org"));
+        // Its clock set back meanwhile: the steady one counts.
+        assert_eq!(relay.current_at(second, wall - 2 * RESTING), None);
+        assert_eq!(relay.current_at(now + RESTING, wall - 2 * RESTING).as_deref(), Some("hub-2.example.org"));
     }
 
     #[test]

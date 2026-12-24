@@ -233,7 +233,7 @@ impl Ohttp {
             // had is a `401` then, which the client signs anew.
             if unanswered && crate::relay::idempotent(method, path) {
                 (request, opener) = self.configs[i].encapsulate(&plain).map_err(|e| e.to_string())?;
-                answer = send(&request);
+                answer = crate::relay::shared(|| send(&request));
             }
             let (response, answer_headers) = answer?;
             let answered = started.elapsed();
@@ -500,6 +500,39 @@ mod tests {
         std::thread::sleep(Duration::from_millis(first + 20).saturating_sub(started.elapsed()));
         ask();
         assert_eq!(line.1.load(Ordering::SeqCst), 2, "sent again after it");
+    }
+
+    /// The inbox's wait at the relay of before, lost as another was just named (the phone moved, then went to the
+    /// background, where nothing gets through): asked again at the shared host, and the new relay, never asked, does not
+    /// rest for it.
+    #[test]
+    fn a_wait_lost_as_a_new_relay_is_named_goes_again_to_the_shared_host() {
+        struct Away(Arc<crate::relay::Relay>, std::sync::Mutex<Vec<Option<String>>>);
+        impl Transport for Away {
+            fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> Result<Response, String> {
+                unreachable!("asked for the headers")
+            }
+            fn request_headers(
+                &self,
+                _: &str,
+                _: &str,
+                headers: &[(String, String)],
+                _: &[u8],
+            ) -> Result<(Response, Vec<(String, String)>), String> {
+                let host = headers.iter().find(|(n, _)| n == crate::relay::HEADER_HOST).map(|(_, v)| v.clone());
+                self.1.lock().unwrap().push(host);
+                self.0.learn(&[("oy-relay".into(), "hub-fra.justyo.app".into())]);
+                Err("no network".into())
+            }
+        }
+        let relay = Arc::new(crate::relay::Relay::new("https://dev.justyo.app", None));
+        relay.learn(&[("oy-relay".into(), "hub-nrt.justyo.app".into())]);
+        let away = Arc::new(Away(relay.clone(), Default::default()));
+        let line = Arc::new(crate::relay::Relayed::new(away.clone(), relay.clone()));
+        let ohttp = super::Ohttp::new(line.clone(), line, super::pinned("dev.justyo.app"));
+        assert!(ohttp.request("GET", "/v1/inbox?wait=25", &[], &[]).is_err());
+        assert_eq!(*away.1.lock().unwrap(), [Some("hub-nrt.justyo.app".to_owned()), None]);
+        assert_eq!(relay.current(super::Instant::now()).as_deref(), Some("hub-fra.justyo.app"), "well, so used");
     }
 
     #[test]
