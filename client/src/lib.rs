@@ -739,6 +739,9 @@ pub struct Client<C: AppContent> {
     guest_more: bool,
     /// A guest's answer was not taken in to its end, or was a full one (`sync_end` makes `guest_more` of it).
     guest_left: bool,
+    /// The hub said that messages for this device were left out (`take_missed`), and when the app was told last.
+    missed: bool,
+    missed_told: Option<u64>,
     /// When a guest begins no more requests (`read_inbox_for`).
     guest_until: Option<std::time::Instant>,
     /// Payloads parked while an inbox answer is received, out of the state (`receive::inbox_batch`): in every save.
@@ -1344,6 +1347,8 @@ impl<C: AppContent> Client<C> {
             small_envelopes: false,
             guest_events: None,
             guest_more: false,
+            missed: false,
+            missed_told: None,
             guest_left: false,
             guest_until: None,
             parked: Default::default(),
@@ -3684,7 +3689,7 @@ mod handle_tests {
             transport.0.lock().unwrap().iter().filter(|(path, _)| path.starts_with(api::INBOX)).cloned().collect();
         assert_eq!(
             polls.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
-            [api::inbox_path(25), receive::inbox_path(0)]
+            [receive::inbox_path(25), receive::inbox_path(0)]
         );
         assert_ne!(polls[0].1, polls[1].1, "signed anew, never the cut-off request's signature again");
     }
@@ -3701,8 +3706,8 @@ mod handle_tests {
                 _: &[u8],
             ) -> std::result::Result<Response, String> {
                 let (status, id) = match path {
-                    "/v1/inbox?wait=0&split=1" => (206, 1),
-                    "/v1/inbox?wait=0&split=2" => (200, 2),
+                    "/v1/inbox?wait=0&split=1&missed=1" => (206, 1),
+                    "/v1/inbox?wait=0&split=2&missed=1" => (200, 2),
                     _ => return Err("offline".into()),
                 };
                 let items = vec![api::InboxItem { id, received_ms: 0, envelope: Vec::new().into() }];
@@ -3716,6 +3721,47 @@ mod handle_tests {
         assert_eq!(client.unacked, [1, 2]);
         client.receive_all(0).unwrap();
         assert_eq!(client.received_ids, [1, 2]);
+    }
+
+    /// The hub says that messages were left out: the app is told once, and the hub then that it was. Not reached, it is
+    /// told later; another node's word a moment after is the same.
+    #[test]
+    fn messages_left_out_are_told_once() {
+        struct Hub(std::sync::Mutex<Vec<String>>, std::sync::atomic::AtomicBool);
+        impl Transport for Hub {
+            fn request(
+                &self,
+                method: &str,
+                path: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                self.0.lock().unwrap().push(format!("{method} {path}"));
+                let inbox = || encode(&api::Inbox { items: Vec::new(), prekeys_left: 10 });
+                match (method, path) {
+                    ("GET", p) if p.starts_with("/v1/inbox?") => {
+                        assert!(p.ends_with("&missed=1"), "{p}");
+                        Ok(Response { status: status::MISSED, body: inbox() })
+                    }
+                    ("DELETE", api::INBOX_MISSED) if self.1.load(std::sync::atomic::Ordering::Relaxed) => {
+                        Ok(Response { status: status::NO_CONTENT, body: Vec::new() })
+                    }
+                    _ => Err("offline".into()),
+                }
+            }
+        }
+        let hub = Arc::new(Hub(Default::default(), Default::default()));
+        let mut client = Client::<C>::registering(hub.clone(), "MISSED", None, None, None, Push::none(), None).unwrap();
+        client.state.storage_fetched = true;
+        assert!(!client.take_missed().unwrap(), "nothing said yet");
+        client.sync(0).unwrap();
+        assert!(client.take_missed().is_err(), "the hub does not know yet");
+        hub.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(client.take_missed().unwrap());
+        client.sync(0).unwrap();
+        assert!(!client.take_missed().unwrap(), "once");
+        let told = |sent: &str| sent.starts_with("DELETE");
+        assert_eq!(hub.0.lock().unwrap().iter().filter(|s| told(s)).count(), 2);
     }
 
     #[test]

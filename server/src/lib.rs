@@ -503,7 +503,9 @@ impl Hub {
                 optional.route(api::HELP_CRASH, post(diag::post_crash)).route(api::HELP_ERROR, post(diag::post_error));
         }
         if self.config.mail_enabled {
-            optional = optional.route(api::INBOX_ACK, post(mail::post_ack));
+            optional = optional
+                .route(api::INBOX_ACK, post(mail::post_ack))
+                .route(api::INBOX_MISSED, delete(mail::delete_missed));
         }
         let synchronous = optional
             .route(api::REGISTER, post(account::post_register))

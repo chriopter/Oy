@@ -1375,6 +1375,70 @@ async fn a_devices_room_is_the_same_through_every_hub() {
     }
 }
 
+/// A device left out for want of room hears so with its next fetch, at every hub, if it asks (`missed=1`), until it
+/// says that it knows; one that got everything, and a client from before, hear nothing. A `507` is no message missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_left_out_hears_of_it_once() {
+    const MOST: u32 = 4;
+    let cluster = MurmCluster::start_pending(MOST).await;
+    let (phones, hash) = devices_of_one_account(&cluster, "leftout", &[0, 1]).await;
+    let (used, off, user) = (&phones[0], &phones[1], phones[0].user);
+    let ask = async |phone: &Phone, hub: usize, query: &str| {
+        let path = format!("{}{query}", api::inbox_path(0));
+        let mut request = reqwest::Client::new().get(format!("{}{path}", cluster.urls[hub]));
+        for (name, value) in phone.headers("GET", &path, &[]) {
+            request = request.header(name, value);
+        }
+        request.inside().await.unwrap().status().as_u16()
+    };
+    let told = async |phone: &Phone, want: u16| {
+        for hub in 0..3 {
+            let mut last = 0;
+            for _ in 0..100 {
+                last = ask(phone, hub, "&missed=1").await;
+                if last == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(last, want, "hub-{hub}");
+        }
+    };
+    for again in [false, true] {
+        for n in 0..MOST + 2 {
+            let status = definite(async || deliver_status(&cluster.urls[1], &user, &hash, 2).await).await;
+            assert_eq!(status, 202, "{n}");
+            for _ in 0..100 {
+                let ids: Vec<u64> = used.inbox(&cluster.urls[0], 1).await.items.iter().map(|i| i.id).collect();
+                if !ids.is_empty() {
+                    used.ack(&cluster.urls[0], ids).await;
+                    break;
+                }
+            }
+            if !again && n + 1 == MOST {
+                told(off, 200).await;
+            }
+        }
+        told(off, api::status::MISSED).await;
+        told(used, 200).await;
+        assert_eq!(ask(off, 1, "").await, 200, "a client from before");
+        let mut request = reqwest::Client::new().delete(format!("{}{}", cluster.urls[2], api::INBOX_MISSED));
+        for (name, value) in off.headers("DELETE", api::INBOX_MISSED, &[]) {
+            request = request.header(name, value);
+        }
+        assert_eq!(request.inside().await.unwrap().status(), 204);
+        told(off, 200).await;
+    }
+    // No device has room: the Yo stays with its sender, and nothing is missing.
+    let (alone, hash) = devices_of_one_account(&cluster, "alone507", &[1]).await;
+    for n in 0..MOST + 2 {
+        let status = definite(async || deliver_status(&cluster.urls[1], &alone[0].user, &hash, 1).await).await;
+        assert_eq!(status, if n < MOST { 202 } else { 507 });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ask(&alone[0], 1, "&missed=1").await, 200);
+}
+
 /// Dormant devices on a mesh (spec 2.1) through a rolling update: while a hub of a release before is in the mesh,
 /// nobody is dormant (an unused phone beside one in use gets every Yo); once every hub decides it, the unused phone is
 /// dormant after an idle week (here seconds), left out for a contact and given no copy, though an old sender names it;

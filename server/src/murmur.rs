@@ -256,6 +256,8 @@ pub(crate) struct Store {
     pub(crate) arrivals: std::sync::Arc<std::sync::Mutex<crate::db::Arrivals>>,
     /// What the nodes devices fetch at said of their room (`Db::ask_room`).
     pub(crate) rooms: std::sync::Mutex<crate::db::Rooms>,
+    /// Devices left out of a delivery just now, their inbox full, to be noted (`Db::note_left_out`).
+    pub(crate) left_out: std::sync::Mutex<std::collections::HashSet<oyip::DeviceId>>,
     /// Devices whose fetch this node noted lately (`Db::note_fetched`), not again before the mesh has it.
     pub(crate) fetch_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
     pub(crate) node_tag: u64,
@@ -444,6 +446,7 @@ impl Store {
                 read_point: std::sync::Mutex::new(None),
                 arrivals: Default::default(),
                 rooms: Default::default(),
+                left_out: Default::default(),
                 fetch_noted: Default::default(),
                 runtime: Some(rt),
             }),

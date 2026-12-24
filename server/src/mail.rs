@@ -404,6 +404,14 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
         let delivered = batch[0].runtime.block_on(db.deliver(&items, now, most));
         drop(items);
         queued.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        if db.to_note_left_out() {
+            let db = db.clone();
+            batch[0].runtime.spawn(async move {
+                if let Err(error) = db.note_left_out(now).await {
+                    eprintln!("oy: noting devices without room: {error}");
+                }
+            });
+        }
         match delivered {
             Ok(outcomes) => {
                 for (delivery, mut outcome) in batch.into_iter().zip(outcomes) {
@@ -1066,10 +1074,11 @@ impl Hub {
 pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, headers: HeaderMap) -> Res<Response> {
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let split = query::<u8>(&uri, "split");
+    let asks_missed = query::<u8>(&uri, "missed") == Some(1);
     // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
     // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
     // one answer, as before release-4), this node's part, and the prekeys left.
-    let (fetching, id, first, mut prekeys_left, mut came, waking) = hub
+    let (fetching, id, first, mut prekeys_left, mut came, waking, missed) = hub
         .blocking(move |hub| -> Res<_> {
             let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
@@ -1077,7 +1086,9 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             // With whether its Yos were going elsewhere until now (its fetch node another, or this one only just noted
             // and no ask of the others since).
             let (items, came) = hub.fetch_here(&id)?;
-            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, came, waking))
+            // Only for a client that asks: another would not know the answer's status.
+            let missed = asks_missed && hub.db.left_out(&id)?;
+            Ok((fetching, id, items, hub.db.prekeys_left(&id)?, came, waking, missed))
         })
         .await??;
     // A device that may be dormant (db/dormant.rs) is awake in the mesh before it is answered: no Yo sent after this
@@ -1201,8 +1212,18 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         }
     }
     let mut response = held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching);
+    // With `206` the rest is asked for at once, and says it.
+    if missed && status == StatusCode::OK {
+        status = StatusCode::from_u16(api::status::MISSED).expect("a status");
+    }
     *response.status_mut() = status;
     Ok(response)
+}
+
+/// `DELETE /v1/inbox/missed`: the device was told that messages are missing.
+pub(crate) async fn delete_missed(State(hub): Hubs, Auth(device, _): Auth) -> Res<StatusCode> {
+    hub.db.clear_left_out(&device.device_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `POST /v1/inbox/ack`: the envelopes the device has stored.

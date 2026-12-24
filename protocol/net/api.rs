@@ -11,6 +11,8 @@ pub const LOOKUP: &str = "/v1/lookup";
 pub const PUSH: &str = "/v1/push";
 pub const INBOX: &str = "/v1/inbox";
 pub const INBOX_ACK: &str = "/v1/inbox/ack";
+/// `DELETE`: the device was told that messages are missing (`status::MISSED`).
+pub const INBOX_MISSED: &str = "/v1/inbox/missed";
 pub const BACKUP: &str = "/v1/backup";
 /// `DELETE`: the signing device's account, with everything the hub holds about it.
 pub const ACCOUNT: &str = "/v1/account";
@@ -917,6 +919,9 @@ pub mod status {
     pub const CREATED: u16 = 201;
     pub const ACCEPTED: u16 = 202;
     pub const NO_CONTENT: u16 = 204;
+    /// An inbox answer as `200`, to a fetch that asked (`missed=1`): messages were left out for this device, its
+    /// inbox full. Until it says it knows (`DELETE` of `INBOX_MISSED`).
+    pub const MISSED: u16 = 209;
     pub const BAD_REQUEST: u16 = 400;
     pub const UNAUTHORIZED: u16 = 401;
     pub const FORBIDDEN: u16 = 403;

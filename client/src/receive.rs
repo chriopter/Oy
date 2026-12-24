@@ -3,12 +3,15 @@ use oyip::seal::control::Control;
 use std::collections::VecDeque;
 
 pub(super) fn inbox_path(wait: u64) -> String {
-    if wait == 0 {
-        format!("{}&split=1", api::inbox_path(0))
-    } else {
-        api::inbox_path(wait)
+    // `missed=1`: this client knows the answer `status::MISSED`; a hub from before takes no notice.
+    match wait {
+        0 => format!("{}&split=1&missed=1", api::inbox_path(0)),
+        _ => format!("{}&missed=1", api::inbox_path(wait)),
     }
 }
+
+/// Told that messages are missing, the hub's word for it counts again only after this.
+const MISSED_AGAIN_MS: u64 = 10 * 60_000;
 
 /// How often this account's key goes back at most to a contact who writes identified.
 const KEY_BACK_MS: u64 = 60_000;
@@ -83,7 +86,7 @@ impl<C: AppContent> Client<C> {
             return Ok((false, ids));
         }
         let followup = self
-            .fetch_inbox(&format!("{}&split=2", api::inbox_path(0)))
+            .fetch_inbox(&format!("{}&split=2&missed=1", api::inbox_path(0)))
             .and_then(|(answer, time)| self.inbox_batch(answer, time, later));
         let (peer_full, peer_ids) = match followup {
             Ok(batch) => batch,
@@ -128,9 +131,12 @@ impl<C: AppContent> Client<C> {
     }
 
     fn receive_batch(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
-        if !matches!(response.status, status::OK | 206) {
+        if !matches!(response.status, status::OK | status::MISSED | 206) {
             return Err(refused(&response));
         }
+        // Another node may say so a moment longer.
+        let told = self.missed_told.is_some_and(|at| !passed(self.monotonic(), at, MISSED_AGAIN_MS));
+        self.missed |= response.status == status::MISSED && !told;
         let inbox: api::Inbox = decode(&response.body)?;
         self.beside.refused_until_read.clear();
         if requested_at > self.prekeys_known_ms {
@@ -348,6 +354,26 @@ impl<C: AppContent> Client<C> {
             self.parked.remove(at);
             self.drop_one("a parked message, too many waiting for a lookup".into());
         }
+    }
+
+    /// Whether `take_missed` has something to say: asks nobody.
+    pub fn missed(&self) -> bool {
+        self.missed
+    }
+
+    /// Whether messages for this device were left out, its inbox full (it was off for a long time), since it was last
+    /// told: true once, for the app to say so. Nobody knows which or whose. The hub forgets it before this returns true;
+    /// not reached, the app is told with a later call.
+    pub fn take_missed(&mut self) -> Result<bool> {
+        if !self.missed {
+            return Ok(false);
+        }
+        let response = self.signed("DELETE", api::INBOX_MISSED, &[])?;
+        if response.status != status::NO_CONTENT {
+            return Err(refused(&response));
+        }
+        (self.missed, self.missed_told) = (false, Some(self.monotonic()));
+        Ok(true)
     }
 
     /// Acknowledges inbox ids saved as processed; `false` when the ack did not arrive (the hub repeats, they are seen).

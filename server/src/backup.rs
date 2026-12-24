@@ -216,7 +216,7 @@ pub(crate) const EXTRA_SYNCED: [&str; 22] = [
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 25] = [
+const NOT_RESTORED: [(&str, &str); 26] = [
     ("attest_challenge", "short-lived, expires"),
     ("device_link", "short-lived, expires"),
     ("account_admit", "short-lived, expires"),
@@ -228,6 +228,7 @@ const NOT_RESTORED: [(&str, &str); 25] = [
     ("node_number", "each node of the new mesh claims its own at start"),
     ("device_fetched", "fetches of the old mesh: the new one counts from its own start (an idle week from then)"),
     ("device_dormant", "the old mesh's sweep: the new one's counts from its own start"),
+    ("device_left_out", "a note to a device; the envelopes that wait are not restored whole either"),
     ("device_push_gone", "the old mesh's push answers: a deleted app's next push says so again"),
     ("account_ip_day", "a day's counts per address bucket"),
     ("name_short_day", "a day's short names per attested device"),

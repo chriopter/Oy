@@ -382,6 +382,10 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
     Ok(Targets::Devices(devices))
 }
 
+/// Notes that a device was left out of a delivery (`device_left_out`), once until it knows.
+const LEFT_OUT: &str = "INSERT OR IGNORE INTO device_left_out(device_id, at)
+    SELECT id, ?2 FROM account_device WHERE id = ?1";
+
 fn deliver_local(
     tx: &Connection,
     item: &Incoming<'_>,
@@ -399,15 +403,19 @@ fn deliver_local(
     if most == 0 {
         return Ok(Delivered::Full);
     }
-    let mut room = Vec::with_capacity(devices.len());
+    let (mut room, mut left_out) = (Vec::with_capacity(devices.len()), Vec::new());
     for (number, device) in devices {
-        if !slot.exists(params![device.device_id, most - 1])? {
-            room.push((number, device));
+        match slot.exists(params![device.device_id, most - 1])? {
+            false => room.push((number, device)),
+            true => left_out.push(device.device_id),
         }
     }
     let mut devices = room;
     if devices.is_empty() {
         return Ok(Delivered::Full);
+    }
+    for device in left_out {
+        tx.prepare_cached(LEFT_OUT)?.execute(params![device, now as i64])?;
     }
     let mut waiting = tx.prepare_cached("SELECT COUNT(*) FROM inbox_message WHERE device_id = ?1")?;
     // Each device only its own copy (Signal's per-device message): nothing stored N times.
@@ -3388,6 +3396,48 @@ impl Db {
         }
     }
 
+    /// Whether a device was left out of a delivery, its inbox full, and does not know yet.
+    pub(crate) fn left_out(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+        self.conn().prepare_cached("SELECT 1 FROM device_left_out WHERE device_id = ?1")?.exists([device])
+    }
+
+    /// Whether devices left out of a delivery just now are still to be noted in the mesh.
+    pub(crate) fn to_note_left_out(&self) -> bool {
+        self.murm.as_ref().is_some_and(|m| !m.left_out.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+    }
+
+    /// Notes them, beside the writer, which waits for nobody: a write only for a device not noted yet. Failed, the next
+    /// message it is left out of notes it.
+    pub(crate) async fn note_left_out(&self, now: u64) -> rusqlite::Result<()> {
+        let Some(murm) = &self.murm else { return Ok(()) };
+        let mut devices = std::mem::take(&mut *murm.left_out.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut known = Vec::new();
+        for device in &devices {
+            if self.left_out(device)? {
+                known.push(*device);
+            }
+        }
+        known.iter().for_each(|device| _ = devices.remove(device));
+        let notes: Vec<_> =
+            devices.iter().map(|device| statement(LEFT_OUT, params![device, now as i64])).collect::<Result<_, _>>()?;
+        if !notes.is_empty() {
+            murm.batch(notes).await?;
+        }
+        Ok(())
+    }
+
+    /// The device knows (`DELETE /v1/inbox/missed`).
+    pub(crate) async fn clear_left_out(&self, device: &DeviceId) -> rusqlite::Result<()> {
+        const SQL: &str = "DELETE FROM device_left_out WHERE device_id = ?1";
+        if let Some(murm) = &self.murm {
+            let clear = statement(SQL, params![device])?;
+            murm.execute(clear).await?;
+            return Ok(());
+        }
+        self.run(SQL, params![device])?;
+        Ok(())
+    }
+
     /// Returns one outcome per delivery, in input order. Standalone SQLite group-commits the batch.
     pub async fn deliver(&self, items: &[Incoming<'_>], now: u64, most: u32) -> rusqlite::Result<Vec<Delivered>> {
         if let Some(murm) = &self.murm {
@@ -3409,6 +3459,8 @@ impl Db {
             let mut to_put = Vec::new();
             let mut outcomes = Vec::with_capacity(items.len());
             let mut left_out_by_batch = Vec::with_capacity(items.len());
+            // The devices without room, by delivery.
+            let mut left_out = Vec::<(usize, DeviceId)>::new();
             {
                 let conn = self.conn();
                 // Two copies (where it is taken, where the device fetches) once every member fetches from all; a
@@ -3447,11 +3499,13 @@ impl Db {
                         let mut room = Vec::with_capacity(devices.len());
                         for (number, mut device) in devices {
                             if full_here.contains(&device.device_id) {
+                                left_out.push((index, device.device_id));
                                 continue;
                             }
                             let waiting = match counts.get(&device.device_id) {
                                 Some(&count) if count >= most => {
                                     by_batch = true;
+                                    left_out.push((index, device.device_id));
                                     continue;
                                 }
                                 Some(&count) => count,
@@ -3466,6 +3520,7 @@ impl Db {
                                 room.push((number, device));
                             } else {
                                 full_here.insert(device.device_id);
+                                left_out.push((index, device.device_id));
                             }
                         }
                         let mut devices = room;
@@ -3545,6 +3600,12 @@ impl Db {
                         }
                     }
                 }
+            }
+            // Only of what was taken: a `507` or "later" stays with its sender, and nothing is missing.
+            left_out.retain(|(index, _)| matches!(outcomes[*index], Delivered::Stored(_)));
+            if !left_out.is_empty() {
+                let mut noted = murm.left_out.lock().unwrap_or_else(PoisonError::into_inner);
+                noted.extend(left_out.into_iter().map(|(_, device)| device));
             }
             return Ok(outcomes);
         }
