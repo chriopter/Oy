@@ -162,7 +162,7 @@ const OUTDATED_RETRY_MS: u64 = 3600 * 1000;
 /// Errors that say "not now", not "never" (spec 3.2): no network, `429`, `426`, `507`, `5xx`.
 pub fn retryable(error: &Error) -> bool {
     match error {
-        Error::Network(_) | Error::Limited(_) | Error::Clock => true,
+        Error::Network(_) | Error::Limited(_) | Error::InboxBusy | Error::Clock => true,
         Error::Refused(status) => {
             matches!(*status, status::RATE_LIMITED | status::UPGRADE_REQUIRED | status::INSUFFICIENT_STORAGE | 500..)
         }
@@ -809,6 +809,10 @@ pub struct Client<C: AppContent> {
     delivers_here: bool,
     /// For tests (`answers_are_old_for_tests`).
     answers_for: u64,
+    /// Whoever asks for the inbox without the lock (`line`): the hub takes only so many of a device at once.
+    inbox_turn: Arc<Mutex<()>>,
+    /// Until when it is not asked again, for it had too many (`Error::InboxBusy`).
+    inbox_busy_until: u64,
     /// In how many steps in a row work was put off, and since when (`line`).
     put_off: Option<(u32, u64)>,
     /// Once a signed inbox response says this device is revoked, no further sends leave.
@@ -1431,6 +1435,8 @@ impl<C: AppContent> Client<C> {
             put_off: None,
             delivers_here: false,
             answers_for: 0,
+            inbox_turn: Default::default(),
+            inbox_busy_until: 0,
             leaves_outbox: None,
             replaced: std::cell::Cell::new(false),
             removed_inactive: std::cell::Cell::new(false),

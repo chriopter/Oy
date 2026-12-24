@@ -14,6 +14,10 @@ pub enum Error {
     /// lost. To an app what `Refused(429)` is.
     #[error("refused: 429")]
     Limited(u64),
+    /// The hub has as many inbox requests of this device under way as it takes at once (`429` that names no limit): only
+    /// the inbox waits a moment. To an app what `Refused(429)` is.
+    #[error("refused: 429")]
+    InboxBusy,
     /// No account of this app has this handle.
     #[error("no such account")]
     NoSuchAccount,

@@ -9,9 +9,9 @@ pub(crate) fn queued(result: Result<()>) -> Result<()> {
     }
 }
 
-/// Too many requests, as the hub said it or for the rest of the time it named (`Client::asking`).
+/// Too many requests, as the hub said it or for the rest of the time it named (`Client::asking`); of the inbox's too.
 pub(crate) fn is_limit(error: &Error) -> bool {
-    matches!(error, Error::Limited(_) | Error::Refused(status::RATE_LIMITED))
+    matches!(error, Error::Limited(_) | Error::InboxBusy | Error::Refused(status::RATE_LIMITED))
 }
 
 /// How long a message waits for a friend's new key after the hub refused the one held (spec 3.3): a rotation reaches

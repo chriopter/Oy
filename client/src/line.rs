@@ -62,6 +62,8 @@ struct Question {
     /// the answer to the same before: the inbox read twice is asked twice.
     key: ([u8; 32], u32),
     transport: Arc<dyn Transport>,
+    /// The inbox: who asks it waits for the others of this client that do (`Client::inbox_turn`).
+    turn: Option<Arc<Mutex<()>>>,
     method: String,
     path: String,
     headers: Vec<(String, String)>,
@@ -213,6 +215,7 @@ memory! {
     group_auth: Option<GroupAuth>,
     key_pause: (u64, u64),
     vault_pause: (u64, u64),
+    inbox_busy_until: u64,
     vault_step_at: u64,
     migration_ended: Option<(u8, String)>,
     endorsed_sent: u64,
@@ -261,7 +264,11 @@ impl Line {
         self.keep_pauses();
         let mut due: Vec<&mut Question> = self.questions.iter_mut().filter(|q| q.answer.is_none()).collect();
         let more = due.len() > TOGETHER;
-        let ask = |q: &mut Question| q.answer = Some(q.transport.request(&q.method, &q.path, &q.headers, &q.body));
+        let ask = |q: &mut Question| {
+            let turn = q.turn.clone();
+            let _turn = turn.as_ref().map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner));
+            q.answer = Some(q.transport.request(&q.method, &q.path, &q.headers, &q.body));
+        };
         due.truncate(TOGETHER);
         let mine = due.pop();
         std::thread::scope(|scope| {
@@ -785,6 +792,7 @@ impl<C: AppContent> Client<C> {
         }
         let time = (self.last_request_ms, (self.clock)());
         let transport = self.transport.clone();
+        let turn = path.starts_with(api::INBOX).then(|| self.inbox_turn.clone());
         let line = self.line.as_mut().expect("asked by `on_line`");
         let what = sha256(&[method.as_bytes(), b" ", path.as_bytes(), b"\n", body].concat());
         let key = (what, line.round.taken.get(&what).copied().unwrap_or(0));
@@ -834,6 +842,7 @@ impl<C: AppContent> Client<C> {
             line.questions.push(Question {
                 key,
                 transport,
+                turn,
                 method: method.to_owned(),
                 path: path.to_owned(),
                 headers: headers.to_vec(),
@@ -972,6 +981,81 @@ mod tests {
         while line.ask() {}
         assert_eq!(times(&hub, api::LOOKUP), TOGETHER);
         assert!(line.questions.len() == 3 * TOGETHER && line.questions.iter().all(pauses));
+    }
+
+    /// Too many inbox requests of this device at once: the inbox waits a moment, nobody else does. A limit the hub names
+    /// holds as ever.
+    #[test]
+    fn a_busy_inbox_holds_only_itself() {
+        struct Says(&'static [u8], AtomicUsize);
+        impl Transport for Says {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                self.1.fetch_add(1, SeqCst);
+                Ok(Response { status: status::RATE_LIMITED, body: self.0.to_vec() })
+            }
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        for (body, busy) in [(&b""[..], true), (b"device 30", false), (b"ip 30", false)] {
+            let hub = Arc::new(Says(body, AtomicUsize::new(0)));
+            let mut c = Client::<Demo>::registering(hub.clone(), "BUSY", None, None, None, Push::none(), None).unwrap();
+            c.state.storage_fetched = true;
+            let error = c.asking(|c| c.receive_all(0)).unwrap_err();
+            assert!(outbox::is_limit(&error), "a group's Yo is taken and waits");
+            assert!(retryable(&error) && (error == Error::InboxBusy) == busy, "{body:?}: {error:?}");
+            assert_eq!(c.lookups_held().is_ok(), busy, "{body:?}");
+            if busy {
+                assert!(!c.asks_held() && c.held_until.deliveries == 0);
+                assert_eq!(c.receive_all(0), Err(Error::InboxBusy));
+                assert_eq!(hub.1.load(SeqCst), 1, "not asked again at once");
+                c.pass_time_for_tests(receive::INBOX_BUSY_MS);
+                assert_eq!(c.receive_all(0), Err(Error::InboxBusy));
+                assert_eq!(hub.1.load(SeqCst), 2, "then it is");
+            }
+        }
+    }
+
+    /// Answers slowly and notes how many ask it at the same time.
+    #[derive(Default)]
+    struct Busy(Mutex<(usize, usize)>);
+
+    impl Transport for Busy {
+        fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
+            let mut now = self.0.lock().unwrap();
+            now.0 += 1;
+            now.1 = now.1.max(now.0);
+            drop(now);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.0.lock().unwrap().0 -= 1;
+            Ok(Response { status: status::OK, body: Vec::new() })
+        }
+    }
+
+    /// The hub answers so many inbox requests of a device at once and refuses the next: steps beside each other ask it
+    /// one after the other. Other questions wait for nobody.
+    #[test]
+    fn steps_beside_each_other_ask_the_inbox_one_by_one() {
+        for (path, alone) in [("/v1/inbox?wait=0", true), (api::GROUP_AUTH, false)] {
+            let hub = Arc::new(Busy::default());
+            let mut c = Client::<Demo>::registering(hub.clone(), "BUSY", None, None, None, Push::none(), None).unwrap();
+            let mut lines: Vec<Line> = (0..6).map(|_| Line::default()).collect();
+            for line in &mut lines {
+                let step = |c: &mut Client<Demo>| c.on_line(true, "GET", path, &[], &[]).map(drop);
+                assert!(c.round(line, step).unwrap().is_none());
+            }
+            std::thread::scope(|s| {
+                for line in &mut lines {
+                    s.spawn(|| line.ask());
+                }
+            });
+            assert_eq!(hub.0.lock().unwrap().1 == 1, alone, "{path}");
+            assert!(lines.iter().all(|line| line.questions.iter().all(|q| q.answer.is_some())));
+        }
     }
 
     /// What a round took and stands is taken by no later round again: not the inbox's answer after a write, nor

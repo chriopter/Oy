@@ -2,6 +2,9 @@ use super::*;
 use oyip::seal::control::Control;
 use std::collections::VecDeque;
 
+/// How long the inbox is not asked again after `Error::InboxBusy`.
+pub(crate) const INBOX_BUSY_MS: u64 = 2_000;
+
 /// `ask`: whether messages are missing (`missed=1`, answered `status::MISSED`); a hub from before takes no notice.
 pub(super) fn inbox_path(wait: u64, ask: bool) -> String {
     let split = if wait == 0 { "&split=1" } else { "" };
@@ -58,7 +61,19 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// The hub's "no" to an inbox request. One that names no limit is about the requests under way: nothing else waits.
+    fn inbox_refused(&mut self, response: &Response) -> Error {
+        if !matches!(limit_of(response), Some(Limit::All(_))) {
+            return refused(response);
+        }
+        self.inbox_busy_until = self.monotonic() + INBOX_BUSY_MS;
+        Error::InboxBusy
+    }
+
     fn fetch_inbox(&mut self, path: &str) -> Result<(Response, u64)> {
+        if self.inbox_busy_until > self.monotonic() {
+            return Err(Error::InboxBusy);
+        }
         self.tell_first()?;
         let (headers, mut time) = self.sign("GET", path, &[]);
         let mut response = self.unsigned("GET", path, &headers, &[])?;
@@ -149,7 +164,7 @@ impl<C: AppContent> Client<C> {
 
     fn receive_batch(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
         if !matches!(response.status, status::OK | status::MISSED | 206) {
-            return Err(refused(&response));
+            return Err(self.inbox_refused(&response));
         }
         self.missed |= response.status == status::MISSED && self.asks_missed();
         let inbox: api::Inbox = decode(&response.body)?;
