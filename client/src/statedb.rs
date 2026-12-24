@@ -299,6 +299,19 @@ impl StateDb {
         })
     }
 
+    /// Which file this is: another one for a copy (its inode, and when it was made), the same for every process, through
+    /// a checkpoint, `VACUUM` or a move, and after a restart. None: the platform does not say.
+    pub fn file(&self) -> Option<String> {
+        let file = std::fs::metadata(&self.path).ok()?;
+        #[cfg(unix)]
+        let inode = std::os::unix::fs::MetadataExt::ino(&file);
+        #[cfg(not(unix))]
+        let inode = 0;
+        let made = file.created().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+        let made = made.map_or(0, |at| at.as_nanos());
+        (inode != 0 || made != 0).then(|| format!("{inode}.{made}"))
+    }
+
     pub fn word(&self) -> Result<Option<String>> {
         self.on_cipher(|_, conn, _| cipher::Cipher::word(conn))
     }
@@ -576,6 +589,10 @@ impl<C: AppContent> Store<C> for DbStore {
 
     fn backing_id(&self) -> Option<usize> {
         Some(Arc::as_ptr(&self.db) as usize)
+    }
+
+    fn file(&self) -> Option<String> {
+        self.db.file()
     }
 
     fn backable(&self) -> Option<Arc<StateDb>> {
@@ -989,6 +1006,7 @@ mod tests {
         for i in 0..50u32 {
             mirror.insert(format!("s/{i:032x}.1"), vec![i as u8; 300]);
             mirror.insert(format!("i/{i:032x}"), vec![1; 33]);
+            mirror.insert(format!("g/{:064x}/u/d", i % 9), vec![2; 200]);
         }
         mirror.insert("sp/1".into(), vec![9; 40]);
         mirror.insert("seen".into(), Vec::new());
@@ -1007,8 +1025,9 @@ mod tests {
             (dice % n) as usize
         };
         for round in 0..300u32 {
-            let name = match roll(5) {
+            let name = match roll(6) {
                 0 => format!("i/{:032x}", roll(60)),
+                5 => format!("g/{:064x}/u/d", roll(9)),
                 1 => format!("sp/{}", 1 + roll(3)),
                 _ => format!("s/{:032x}.{}", roll(60), 1 + roll(2)),
             };

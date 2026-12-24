@@ -88,10 +88,18 @@ impl<C: AppContent> Client<C> {
 
     /// Those gone that `which` names are forgotten, their sessions with them.
     pub(crate) fn forget_gone(&mut self, which: impl Fn(&GoneDevice) -> bool) {
+        let mut forgotten = Vec::new();
         for gone in self.state.gone_devices.extract_if(.., |g| which(g)) {
             if let Ok(address) = user_bytes(&gone.user).and_then(|u| crate::signal::address(&u, gone.device.slot)) {
                 self.records.delete_aside(&address, &gone.device.key);
             }
+            if !self.state.contacts.get(&gone.user).is_some_and(|c| c.devices.iter().any(|d| d.key == gone.device.key))
+            {
+                forgotten.push(gone);
+            }
+        }
+        for gone in forgotten {
+            self.forget_chains(&gone.user, &gone.device.key);
         }
     }
 

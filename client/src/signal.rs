@@ -7,14 +7,15 @@ use crate::identity::Key;
 use libsignal_protocol::{
     kem, Aci, DeviceId, Direction, GenericSignedPreKey as _, IdentityChange, IdentityKey, IdentityKeyPair,
     IdentityKeyStore, KeyPair, KyberPreKeyId, KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore,
-    ProtocolAddress, PublicKey, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
-    SignedPreKeyStore, Timestamp,
+    ProtocolAddress, PublicKey, SenderKeyDistributionMessage, SenderKeyRecord, SenderKeyStore, SessionRecord,
+    SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore, Timestamp,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 /// The Kyber prekeys' kind (libsignal's for PQXDH).
@@ -366,6 +367,7 @@ pub fn address(user: &[u8; 16], slot: u8) -> Result<ProtocolAddress> {
 pub struct Records {
     pub sessions: Sessions,
     pub identities: Identities,
+    pub sender_keys: SenderKeys,
     pub prekeys: OneTime,
     pub signed: Signed,
     pub kyber: Kyber,
@@ -375,6 +377,8 @@ pub struct Records {
 }
 
 pub struct Sessions(Lazy);
+/// The sender keys of others' devices (`chain_name`). This device's own are the state's (`state::OwnChain`).
+pub struct SenderKeys(Lazy);
 pub struct OneTime(Journaled);
 
 impl OneTime {
@@ -429,7 +433,7 @@ fn aside_key(address: &ProtocolAddress, device: &[u8; 32]) -> String {
 }
 
 /// The parts of the entries, by the prefix of their names (`s/…`), in `Records::parts`' order.
-const PREFIXES: [&str; 5] = ["s", "i", "p", "sp", "k"];
+const PREFIXES: [&str; 6] = ["s", "i", "g", "p", "sp", "k"];
 /// The Kyber replay list's entry.
 const SEEN: &str = "seen";
 
@@ -465,7 +469,7 @@ impl Records {
                 parsed
             })
             .unwrap_or_default();
-        let mut parts: [Entries; 5] = Default::default();
+        let mut parts: [Entries; 6] = Default::default();
         for (name, mut value) in std::mem::take(&mut entries) {
             let part =
                 name.split_once('/').and_then(|(prefix, key)| Some((PREFIXES.iter().position(|p| *p == prefix)?, key)));
@@ -474,10 +478,11 @@ impl Records {
                 None => value.zeroize(),
             }
         }
-        let [sessions, identities, prekeys, signed, kyber] = parts;
+        let [sessions, identities, sender_keys, prekeys, signed, kyber] = parts;
         Ok(Records {
             sessions: Sessions(sessions.into()),
             identities: Identities { seen: identities.into(), pair, registration_id, trusted: None },
+            sender_keys: SenderKeys(sender_keys.into()),
             prekeys: OneTime(prekeys.into()),
             signed: Signed(signed.into()),
             kyber: Kyber { seen_before: Vec::new(), keys: kyber.into(), seen },
@@ -485,7 +490,7 @@ impl Records {
         })
     }
 
-    /// The records with the sessions and identities read from `backing` on demand (`LAZY`): `entries` has the rest
+    /// The records with the sessions, identities and sender keys read from `backing` on demand: `entries` has the rest
     /// (prekeys and the replay list), as `from_entries` takes them.
     pub fn backed(
         backing: std::sync::Arc<dyn Backing>,
@@ -496,7 +501,8 @@ impl Records {
         let mut records = Self::from_entries(entries, account_secret, registration_id)?;
         debug_assert!(records.sessions.0.entries.is_empty() && records.identities.seen.entries.is_empty());
         records.sessions = Sessions(Lazy::backed(backing.clone(), "s"));
-        records.identities.seen = Lazy::backed(backing, "i");
+        records.identities.seen = Lazy::backed(backing.clone(), "i");
+        records.sender_keys = SenderKeys(Lazy::backed(backing, "g"));
         Ok(records)
     }
 
@@ -507,14 +513,18 @@ impl Records {
 
     /// The eager parts with their prefixes (prekeys).
     fn eager(&self) -> [(&'static str, &Journaled); 3] {
-        let [_, _, p, sp, k] = PREFIXES;
+        let [_, _, _, p, sp, k] = PREFIXES;
         [(p, &self.prekeys.0), (sp, &self.signed.0), (k, &self.kyber.keys)]
     }
 
-    /// The parts read on demand (sessions, identities).
-    fn lazy(&self) -> [(&'static str, &Lazy); 2] {
-        let [s, i, ..] = PREFIXES;
-        [(s, &self.sessions.0), (i, &self.identities.seen)]
+    /// The parts read on demand (sessions, identities, sender keys).
+    fn lazy(&self) -> [(&'static str, &Lazy); 3] {
+        let [s, i, g, ..] = PREFIXES;
+        [(s, &self.sessions.0), (i, &self.identities.seen), (g, &self.sender_keys.0)]
+    }
+
+    fn lazy_mut(&mut self) -> [&mut Lazy; 3] {
+        [&mut self.sessions.0, &mut self.identities.seen, &mut self.sender_keys.0]
     }
 
     /// The entries to seal.
@@ -597,8 +607,7 @@ impl Records {
 
     /// Before a save: an operation open over it can still be rolled back to what the database has now.
     pub fn before_save(&mut self) -> Result<()> {
-        self.sessions.0.pin_undo()?;
-        self.identities.seen.pin_undo()
+        self.lazy_mut().into_iter().try_for_each(Lazy::pin_undo)
     }
 
     /// A store has them all as they are now: the next save writes what changes from here; the records read on demand
@@ -608,8 +617,7 @@ impl Records {
         for (_, journal) in self.eager() {
             journal.changed.borrow_mut().clear();
         }
-        self.sessions.0.saved();
-        self.identities.seen.saved();
+        self.lazy_mut().into_iter().for_each(Lazy::saved);
     }
 
     /// The next save compares every entry (a store it never saved to).
@@ -624,6 +632,7 @@ impl Records {
         let lazy = match prefix {
             "s" => Some(&mut self.sessions.0),
             "i" => Some(&mut self.identities.seen),
+            "g" => Some(&mut self.sender_keys.0),
             _ => None,
         };
         if let Some(lazy) = lazy {
@@ -633,7 +642,7 @@ impl Records {
             }
             return;
         }
-        let at = PREFIXES[2..].iter().position(|p| *p == prefix).expect("a known part");
+        let at = PREFIXES[3..].iter().position(|p| *p == prefix).expect("a known part");
         let journal = self.journals().into_iter().nth(at).expect("one per prefix");
         match value {
             Some(value) => drop(journal.insert(key.to_owned(), value)),
@@ -646,8 +655,7 @@ impl Records {
         for journaled in self.journals() {
             journaled.begin();
         }
-        self.sessions.0.begin();
-        self.identities.seen.begin();
+        self.lazy_mut().into_iter().for_each(Lazy::begin);
         self.kyber.seen_before.push(None);
     }
 
@@ -655,8 +663,7 @@ impl Records {
         for journaled in self.journals() {
             journaled.commit();
         }
-        self.sessions.0.commit();
-        self.identities.seen.commit();
+        self.lazy_mut().into_iter().for_each(Lazy::commit);
         if let Some(before) = self.kyber.seen_before.pop() {
             // The one around it keeps its own older copy, if it made one.
             if let (Some(seen), Some(outer @ None)) = (before, self.kyber.seen_before.last_mut()) {
@@ -670,8 +677,7 @@ impl Records {
         for journaled in self.journals() {
             journaled.rollback();
         }
-        self.sessions.0.rollback();
-        self.identities.seen.rollback();
+        self.lazy_mut().into_iter().for_each(Lazy::rollback);
         if let Some(Some(seen)) = self.kyber.seen_before.pop() {
             self.kyber.seen = seen;
         }
@@ -874,6 +880,146 @@ impl Records {
     }
 }
 
+/// The most messages a device encrypts with one sender key (`group_keys`), and the longest one takes it (ms).
+pub const CHAIN_LENGTH: u32 = 100;
+pub const CHAIN_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// The furthest place in a chain that is read. Past `CHAIN_LENGTH`, so a build may make longer ones; bounded, as each
+/// place left out is kept (libsignal alone would keep 2000 for whoever names a far one).
+const CHAIN_READ: u32 = 1000;
+
+/// The sender key of `device` of `user` in a group (its id, hex), in `SenderKeys`.
+pub fn chain_name(group: &str, user: &str, device: &Key) -> String {
+    format!("{group}/{user}/{}", oyip::b64(device))
+}
+
+/// The name libsignal gives the sender key of a device in a group: always the same, so the receiver keeps the last
+/// few (five) of its keys under it and none else.
+pub fn distribution(group: &str, device: &Key) -> Uuid {
+    let hash = oyip::sha256(&[b"oy sender key v1".as_slice(), group.as_bytes(), device].concat());
+    Uuid::from_bytes(hash[..16].try_into().expect("16 bytes"))
+}
+
+/// What a message encrypted with a sender key gave.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Opened {
+    Message(Vec<u8>),
+    /// Its key is not here (yet), or it is past.
+    NoKey,
+}
+
+/// One sender key for one of libsignal's operations. The caller names whose it is, so the address says nothing.
+struct OneChain(Option<SenderKeyRecord>);
+
+impl OneChain {
+    fn of(record: Option<&[u8]>) -> Result<Self> {
+        record.map(SenderKeyRecord::deserialize).transpose().map(OneChain).map_err(signal)
+    }
+
+    fn bytes(self) -> Result<Vec<u8>> {
+        self.0.ok_or(Error::Internal("a sender key"))?.serialize().map_err(signal)
+    }
+
+    /// Its distribution message as it stands, a new key made if there is none.
+    fn key(&mut self, name: Uuid) -> Result<Vec<u8>> {
+        let (address, rng) = (Self::address(), &mut rand::rng());
+        let made = libsignal_protocol::create_sender_key_distribution_message(&address, name, self, rng);
+        Ok(now(made).map_err(signal)?.serialized().to_vec())
+    }
+
+    fn address() -> ProtocolAddress {
+        ProtocolAddress::new(String::new(), DeviceId::new(1).expect("a number"))
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl SenderKeyStore for OneChain {
+    async fn store_sender_key(&mut self, _: &ProtocolAddress, _: Uuid, record: &SenderKeyRecord) -> R<()> {
+        self.0 = Some(record.clone());
+        Ok(())
+    }
+
+    async fn load_sender_key(&mut self, _: &ProtocolAddress, _: Uuid) -> R<Option<SenderKeyRecord>> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A sender key of this device: its record, and what others need to read what it encrypts from here on.
+pub fn new_chain(name: Uuid) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut chain = OneChain(None);
+    let key = chain.key(name)?;
+    Ok((chain.bytes()?, key))
+}
+
+/// The key of a chain made before, from its present place on: what came before stays unreadable with it.
+pub fn chain_key(record: &[u8], name: Uuid) -> Result<Vec<u8>> {
+    OneChain::of(Some(record))?.key(name)
+}
+
+/// Encrypts with this device's chain: the message, and the record one place further, to be saved before it leaves.
+pub fn chain_encrypt(record: &[u8], name: Uuid, plain: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut chain = OneChain::of(Some(record))?;
+    let (address, rng) = (OneChain::address(), &mut rand::rng());
+    let made = libsignal_protocol::group_encrypt(&mut chain, &address, name, plain, rng);
+    let message = now(made).map_err(signal)?.serialized().to_vec();
+    Ok((message, chain.bytes()?))
+}
+
+impl SenderKeys {
+    /// Another device's sender key taken in, beside those it gave before. One known already changes nothing: its chain
+    /// never goes back.
+    pub fn take(&mut self, chain: &str, name: Uuid, key: &[u8]) -> Result<()> {
+        let key = SenderKeyDistributionMessage::try_from(key).map_err(signal)?;
+        if key.distribution_id().map_err(signal)? != name || key.iteration().map_err(signal)? >= CHAIN_READ {
+            return Err(Error::Protocol("a sender key"));
+        }
+        let held = self.0.get(chain)?.map(|record| record.to_vec());
+        let mut one = OneChain::of(held.as_deref())?;
+        let address = OneChain::address();
+        now(libsignal_protocol::process_sender_key_distribution_message(&address, &key, &mut one)).map_err(signal)?;
+        let record = one.bytes()?;
+        if held.as_ref() != Some(&record) {
+            self.0.insert(chain.to_owned(), record);
+        }
+        Ok(())
+    }
+
+    /// Opens a message with the key another device gave.
+    pub fn open(&mut self, chain: &str, name: Uuid, message: &[u8]) -> Result<Opened> {
+        let parsed = libsignal_protocol::SenderKeyMessage::try_from(message).map_err(signal)?;
+        if parsed.distribution_id() != name || parsed.iteration() >= CHAIN_READ {
+            return Err(Error::Protocol("a sender key's message"));
+        }
+        let Some(record) = self.0.get(chain)?.map(|record| record.to_vec()) else { return Ok(Opened::NoKey) };
+        let mut one = OneChain::of(Some(&record))?;
+        match now(libsignal_protocol::group_decrypt(message, &mut one, &OneChain::address())) {
+            Ok(plain) => {
+                self.0.insert(chain.to_owned(), one.bytes()?);
+                Ok(Opened::Message(plain))
+            }
+            // Also one from before the key was given, which libsignal takes for one read already.
+            Err(SignalProtocolError::NoSenderKeyState { .. } | SignalProtocolError::DuplicatedMessage(..)) => {
+                Ok(Opened::NoKey)
+            }
+            Err(error) => Err(signal(error)),
+        }
+    }
+
+    pub fn forget(&mut self, chain: &str) {
+        self.0.remove(chain);
+    }
+
+    pub fn forget_all(&mut self) -> Result<()> {
+        let names: Vec<String> = self.0.each("g")?.into_iter().map(|(name, _)| name[2..].to_owned()).collect();
+        names.iter().for_each(|name| self.0.remove(name));
+        Ok(())
+    }
+
+    /// Whether anything is kept under this name.
+    pub fn has(&self, chain: &str) -> Result<bool> {
+        Ok(self.0.get(chain)?.is_some())
+    }
+}
+
 type R<T> = std::result::Result<T, SignalProtocolError>;
 
 /// A record that could not be read or kept (the database): the operation fails and is rolled back.
@@ -1067,6 +1213,59 @@ mod tests {
         assert_eq!(records.changed(None), Some(vec![]));
         records.all_changed();
         assert_eq!(records.changed(None), None);
+    }
+
+    /// A sender key opens what was encrypted from it on, in any order and once; one given again never sets it back; and
+    /// under another name, or too far ahead, nothing is taken.
+    #[test]
+    fn a_sender_key_reads_what_came_after_it_once() {
+        let name = distribution("aa", &[1; 32]);
+        assert_ne!(name, distribution("aa", &[2; 32]));
+        assert_ne!(name, distribution("ab", &[1; 32]));
+        let mut records = Records::new(&Entries::new(), &[7; 32], 1).unwrap();
+        let keys = &mut records.sender_keys;
+        let chain = chain_name("aa", "u", &[1; 32]);
+        let (record, first) = new_chain(name).unwrap();
+        let (before, record) = chain_encrypt(&record, name, b"before").unwrap();
+        assert_eq!(keys.open(&chain, name, &before).unwrap(), Opened::NoKey);
+        let later = chain_key(&record, name).unwrap();
+        keys.take(&chain, name, &later).unwrap();
+        assert_eq!(keys.open(&chain, name, &before).unwrap(), Opened::NoKey, "nothing before the key");
+        let (one, record) = chain_encrypt(&record, name, b"one").unwrap();
+        let (two, record) = chain_encrypt(&record, name, b"two").unwrap();
+        assert_eq!(keys.open(&chain, name, &two).unwrap(), Opened::Message(b"two".to_vec()));
+        for again in [&later, &first] {
+            keys.take(&chain, name, again).unwrap();
+            assert_eq!(keys.open(&chain, name, &two).unwrap(), Opened::NoKey, "read once");
+        }
+        assert_eq!(keys.open(&chain, name, &one).unwrap(), Opened::Message(b"one".to_vec()));
+        // Another chain beside it; five are kept.
+        let mut newer = Vec::new();
+        for n in 0..5 {
+            let (record, key) = new_chain(name).unwrap();
+            keys.take(&chain, name, &key).unwrap();
+            newer.push(chain_encrypt(&record, name, &[n]).unwrap().0);
+        }
+        let (three, _) = chain_encrypt(&record, name, b"three").unwrap();
+        assert_eq!(keys.open(&chain, name, &three).unwrap(), Opened::NoKey, "the sixth last");
+        for (n, message) in (0..).zip(&newer) {
+            assert_eq!(keys.open(&chain, name, message).unwrap(), Opened::Message(vec![n]));
+        }
+        // Another device's name, and a place no build reaches.
+        let other = distribution("aa", &[2; 32]);
+        assert!(keys.take(&chain, other, &later).is_err() && keys.open(&chain, other, &one).is_err());
+        let (mut record, key) = new_chain(name).unwrap();
+        keys.take(&chain, name, &key).unwrap();
+        for _ in 0..CHAIN_READ {
+            record = chain_encrypt(&record, name, b"x").unwrap().1;
+        }
+        let far = chain_encrypt(&record, name, b"far").unwrap().0;
+        assert!(keys.open(&chain, name, &far).is_err());
+        assert!(keys.take(&chain, name, &chain_key(&record, name).unwrap()).is_err());
+        // A message changed on its way.
+        let mut bad = newer[4].clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(keys.open(&chain, name, &bad).is_err());
     }
 
     #[test]

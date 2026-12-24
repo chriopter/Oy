@@ -63,6 +63,8 @@ const STATE: &[Part] = &[
     ("received", Whole),
     ("deferred", List),
     ("roster_asked", Map(&[])),
+    ("own_chains", Map(&[])),
+    ("chains_given", Map(&[])),
     ("commands", Map(&[])),
     ("unread_at", Map(&[])),
     ("contacts", Map(&[("handles", List), ("sent", List), ("decryption_errors", List)])),
@@ -258,9 +260,9 @@ fn signal_names(rows: &Rows) -> Vec<String> {
     under(rows, SIGNAL, "").map(|(name, _)| name.to_owned()).collect()
 }
 
-/// Whether a record is one read on demand (`signal::Records::backed`): sessions and identities.
+/// Whether a record is one read on demand (`signal::Records::backed`): sessions, identities and others' sender keys.
 pub(super) fn lazy_name(name: &str) -> bool {
-    name.starts_with("s/") || name.starts_with("i/")
+    ["s/", "i/", "g/"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// libsignal's records written where they differ from the rows: every one (`all`), or only those named changed.
@@ -382,7 +384,8 @@ fn load(db: &Connection, key: &[u8; 32], mut records: Option<&mut Entries>, lazy
         false => "SELECT kind, owner, entry, value FROM rows",
         true => {
             "SELECT kind, owner, entry, value FROM rows WHERE NOT (kind = 'signal' AND owner = '' AND \
-             ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0')))"
+             ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0') OR \
+             (entry >= 'g/' AND entry < 'g0')))"
         }
     };
     let mut stmt = db.prepare_cached(query).map_err(sql)?;
@@ -1074,7 +1077,8 @@ fn read_into<C: AppContent>(
         false => "SELECT kind, owner, entry, value FROM rows WHERE kind = 'signal' AND owner = ''",
         true => {
             "SELECT kind, owner, entry, value FROM rows WHERE kind = 'signal' AND owner = '' \
-             AND NOT ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0'))"
+             AND NOT ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0') OR \
+             (entry >= 'g/' AND entry < 'g0'))"
         }
     };
     let found = each_row(db, key, query, [], |row, value| {
@@ -1631,6 +1635,7 @@ mod tests {
         for round in 0..400u32 {
             let name = match dice.roll(4) {
                 0 => format!("s/{:032x}.2", dice.roll(60)),
+                1 => format!("g/{:064x}/u/d", dice.roll(9)),
                 _ => names[dice.roll(names.len())].clone(),
             };
             match dice.roll(6) {

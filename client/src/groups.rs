@@ -641,6 +641,8 @@ impl<C: AppContent> Client<C> {
             untold.sort();
             untold.dedup();
         }
+        let out: Vec<String> = old.members.iter().filter(|m| left || !members.contains(m)).cloned().collect();
+        self.members_out(id, &out, left);
         let now = (self.clock)();
         let change = change.filter(|c| !c.over(now)).map(|c| Asked { looked_at: now, ..c });
         let group = Group {
@@ -863,6 +865,8 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
         self.state.held_from.retain(|h| h.group != id);
+        let members = self.state.groups.get(id).map(|g| g.members.clone()).unwrap_or_default();
+        self.members_out(id, &members, true);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
@@ -1566,7 +1570,7 @@ impl<C: AppContent> Client<C> {
         let asked = !matches!(content.control(), Some(Control::ProfileKey(_) | Control::Group(_)));
         let message = Message { sent_at_ms, group, content }.encode_with_key(key)?;
         let message = match group {
-            Some(_) => self.saying_reads(message),
+            Some(_) => self.saying_reads(message)?,
             None => message,
         };
         if transcript {

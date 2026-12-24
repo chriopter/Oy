@@ -25,6 +25,8 @@ thiserror = { workspace = true }
 libsignal-protocol = { workspace = true }
 zkgroup = { workspace = true }
 async-trait = { workspace = true }
+# The name of a sender key, as libsignal takes it.
+uuid = "=1.30.0"
 rand = { workspace = true }
 uniffi = { workspace = true, optional = true }
 # Oblivious HTTP (spec 4.1): the client side, pure Rust (no NSS), and Binary HTTP.

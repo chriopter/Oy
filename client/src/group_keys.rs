@@ -1,34 +1,89 @@
-//! A group's messages encrypted once for all of its members (spec 3.4), with Signal's Sender Keys: who reads them. Each
-//! device says it of itself, over the sessions, so the hub neither sees nor forges it.
+//! A group's messages encrypted once for all of its members (spec 3.4), with Signal's Sender Keys: who reads them, and
+//! the keys. Each device says of itself that it reads them, over the sessions, so the hub neither sees nor forges it.
 
-use crate::state::Reads;
-use crate::{decode, encode, AppContent, Client, Key, Message};
+use crate::state::{OwnChain, Reads};
+use crate::{decode, encode, signal, AppContent, Client, Key, Message, Result};
 use oyip::seal::control::{self, Control, Epoch};
 use oyip::seal::envelope::Plain;
 
 impl<C: AppContent> Client<C> {
-    /// This device's epoch, made when first asked for: saved with what names it.
-    fn epoch(&mut self) -> Epoch {
-        *self.state.epoch.get_or_insert_with(crate::identity::random)
+    /// This device's epoch, made when first asked for: saved with what names it. A new one, and none of its own chains
+    /// any more, in a state copied or put back from one: that may have used them further since.
+    pub(crate) fn epoch(&mut self) -> Result<Epoch> {
+        let file = self.store.as_ref().and_then(|(store, _)| store.file());
+        if let (Some(file), Some(was)) = (&file, &self.state.chains_in) {
+            if file != was {
+                self.state.own_chains.clear();
+                self.state.chains_given.clear();
+                self.state.epoch = Some(crate::identity::random());
+            }
+        }
+        if file.is_some() && file != self.state.chains_in {
+            self.state.chains_in = file;
+        }
+        if let Some(epoch) = self.state.epoch {
+            return Ok(epoch);
+        }
+        // None yet, or a build of before dropped it: with what it left of others' keys.
+        self.records.sender_keys.forget_all()?;
+        Ok(*self.state.epoch.insert(crate::identity::random()))
+    }
+
+    /// This device's chain for a group, made if there is none.
+    #[cfg_attr(not(test), expect(dead_code, reason = "sending, next"))]
+    pub(crate) fn own_chain(&mut self, group: &str) -> Result<&mut OwnChain> {
+        // First, whether those here are still its own.
+        self.epoch()?;
+        if !self.state.own_chains.contains_key(group) {
+            let (record, _) = signal::new_chain(signal::distribution(group, &self.state.device_key))?;
+            let chain = OwnChain { record, since: (self.clock)(), used: 0 };
+            self.state.own_chains.insert(group.to_owned(), chain);
+            self.state.chains_given.remove(group);
+        }
+        Ok(self.state.own_chains.get_mut(group).expect("made"))
+    }
+
+    /// Members who are not in a group any more: the sender keys of their devices go, and this device's own once it is
+    /// out itself (`left`).
+    pub(crate) fn members_out(&mut self, group: &str, members: &[String], left: bool) {
+        for user in members {
+            let gone = self.state.gone_devices.iter().filter(|g| g.user == *user).map(|g| g.device.key);
+            let devices: Vec<Key> = self.devices_of(user).iter().map(|d| d.key).chain(gone).collect();
+            for device in devices {
+                self.records.sender_keys.forget(&signal::chain_name(group, user, &device));
+            }
+        }
+        if left && self.state.own_chains.contains_key(group) {
+            self.state.own_chains.remove(group);
+            self.state.chains_given.remove(group);
+        }
+    }
+
+    /// The sender keys of a device that is gone, in every group.
+    pub(crate) fn forget_chains(&mut self, user: &str, device: &Key) {
+        let groups = self.state.groups.iter().filter(|(_, g)| g.members.iter().any(|m| m == user));
+        for group in groups.map(|(id, _)| id) {
+            self.records.sender_keys.forget(&signal::chain_name(group, user, device));
+        }
     }
 
     /// A message to a group, saying that this device reads the ones encrypted once. An app's whose body carries no
     /// attachments goes as it is.
-    pub(crate) fn saying_reads(&mut self, message: Vec<u8>) -> Vec<u8> {
-        let epoch = self.epoch();
-        control::with_reads(&message, &epoch).unwrap_or(message)
+    pub(crate) fn saying_reads(&mut self, message: Vec<u8>) -> Result<Vec<u8>> {
+        let epoch = self.epoch()?;
+        Ok(control::with_reads(&message, &epoch).unwrap_or(message))
     }
 
     /// A receipt (`Plain`) as it goes to the devices that read them (`reads`), saying the same: a device that only
     /// reads says it so. None for anything else.
-    pub(crate) fn reads_told(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
-        let plain = decode::<Plain>(plain).ok()?;
-        let message = Message::<C>::decode(plain.content.as_slice()).ok()?;
+    pub(crate) fn reads_told(&mut self, plain: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Ok(plain) = decode::<Plain>(plain) else { return Ok(None) };
+        let Ok(message) = Message::<C>::decode(plain.content.as_slice()) else { return Ok(None) };
         if !matches!(message.content.control(), Some(Control::Receipt)) {
-            return None;
+            return Ok(None);
         }
-        let content = control::with_reads(plain.content.as_slice(), &self.epoch())?;
-        Some(encode(&Plain { content: content.into(), ..plain }))
+        let content = control::with_reads(plain.content.as_slice(), &self.epoch()?);
+        Ok(content.map(|content| encode(&Plain { content: content.into(), ..plain })))
     }
 
     /// The epoch of a device of `user` that reads a group's messages encrypted once.
@@ -55,5 +110,149 @@ impl<C: AppContent> Client<C> {
         let Some(contact) = self.state.contacts.get_mut(user) else { return };
         contact.reads.retain(|r| r.device != *device);
         contact.reads.push(Reads { device: *device, epoch: said, at });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::Demo;
+    use crate::device_tests::{phone, rostered};
+    use crate::state::{Given, Group};
+    use crate::statedb::{DbStore, Loaded, StateDb};
+    use std::sync::Arc;
+
+    const KEY: [u8; 32] = [4; 32];
+    type Client = crate::Client<Demo>;
+
+    struct Dir(std::path::PathBuf);
+
+    impl Dir {
+        fn new(name: &str) -> Dir {
+            let dir =
+                std::env::temp_dir().join(format!("oy-keys-{name}-{}", crate::hex(&crate::identity::random::<8>())));
+            std::fs::create_dir_all(&dir).unwrap();
+            Dir(dir)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn db(path: &std::path::Path) -> Arc<StateDb> {
+        Arc::new(StateDb::open_fresh(path, KEY, Arc::new(|_| {})).unwrap())
+    }
+
+    /// The state at `path` as a process opens it.
+    fn opened(path: &std::path::Path) -> Client {
+        let db = db(path);
+        let Loaded::Newer { word, state, records } = db.load::<Demo>(None, &KEY).unwrap() else { panic!("a state") };
+        let records = crate::signal::Records::from_entries(records, &state.account_secret, 100).unwrap();
+        let mut c = Client::with(Arc::new(crate::device_tests::NoNetwork), records, *state);
+        c.keep_in(Arc::new(DbStore::new(db, Some(word), None)), KEY);
+        c
+    }
+
+    fn chains(c: &mut Client) -> (Epoch, Vec<u8>) {
+        (c.epoch().unwrap(), c.own_chain("aa").unwrap().record.clone())
+    }
+
+    /// A state copied, or put back from a copy, begins its own chains anew and says so: the one it was copied from may
+    /// have used them further. The same file never does, whoever opens it and whatever SQLite does with it.
+    #[test]
+    fn a_copied_state_never_goes_on_with_the_chains_it_was_copied_with() {
+        let dir = Dir::new("copy");
+        let path = dir.0.join("state.sqlite");
+        let mut c = phone(1, 1);
+        c.persist_to(Arc::new(DbStore::new(db(&path), None, None)), KEY).unwrap();
+        let first = chains(&mut c);
+        c.state.chains_given.insert("aa".into(), Given([([1; 32], [2; 8])].into()));
+        c.persist().unwrap();
+        assert_eq!(chains(&mut c), first);
+        // Beside it, as an extension's process; and after a restart.
+        assert_eq!(chains(&mut opened(&path)), first);
+        drop(c);
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        sql.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); VACUUM; PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        drop(sql);
+        let mut again = opened(&path);
+        assert_eq!(chains(&mut again), first);
+        assert_eq!(again.state.chains_given["aa"].0.len(), 1);
+        drop(again);
+        let moved = dir.0.join("moved.sqlite");
+        std::fs::rename(&path, &moved).unwrap();
+        assert_eq!(chains(&mut opened(&moved)), first, "moved");
+        let copy = dir.0.join("copy.sqlite");
+        std::fs::copy(&moved, &copy).unwrap();
+        let mut copied = opened(&copy);
+        let anew = chains(&mut copied);
+        assert!(anew.0 != first.0 && anew.1 != first.1);
+        assert!(copied.state.chains_given.is_empty());
+        copied.persist().unwrap();
+        drop(copied);
+        assert_eq!(chains(&mut opened(&copy)), anew, "once");
+    }
+
+    /// A build that does not know them drops the epoch and the chains; one reading on demand leaves others' keys behind,
+    /// which then go: they are said to be lost.
+    #[test]
+    fn after_a_build_of_before_everything_begins_anew() {
+        let mut c = phone(1, 1);
+        let first = chains(&mut c);
+        let name = signal::distribution("aa", &[3; 32]);
+        let chain = signal::chain_name("aa", "u", &[3; 32]);
+        c.records.sender_keys.take(&chain, name, &signal::new_chain(name).unwrap().1).unwrap();
+        assert_eq!(chains(&mut c), first);
+        assert!(c.records.sender_keys.has(&chain).unwrap());
+        c.state.epoch = None;
+        c.state.chains_in = None;
+        c.state.own_chains = Default::default();
+        c.state.chains_given = Default::default();
+        let anew = chains(&mut c);
+        assert!(anew.0 != first.0 && anew.1 != first.1);
+        assert!(!c.records.sender_keys.has(&chain).unwrap());
+    }
+
+    /// The keys of who leaves a group go for that group, those of a device removed for all, once what it sent before is
+    /// no longer read; this device's own when it is out itself. A step that failed takes nothing away.
+    #[test]
+    fn the_keys_of_who_is_gone_go() {
+        let mut c = phone(1, 1);
+        let (them, other) = (phone(7, 17), phone(7, 18));
+        let (user, account) = (them.user_id().to_owned(), them.my_account_key());
+        c.take_devices(&user, account, &[rostered(&them), rostered(&other)], None).unwrap();
+        for group in ["aa", "bb"] {
+            let members = vec![c.user_id().to_owned(), user.clone()];
+            c.state.groups.insert(group.into(), Group { revision: 1, members, ..Default::default() });
+            c.own_chain(group).unwrap();
+            for device in [&them, &other] {
+                let device = device.state.device_key;
+                let name = signal::distribution(group, &device);
+                let key = signal::new_chain(name).unwrap().1;
+                c.records.sender_keys.take(&signal::chain_name(group, &user, &device), name, &key).unwrap();
+            }
+        }
+        let has = |c: &Client| {
+            let has =
+                |group, d: &Client| c.records.sender_keys.has(&signal::chain_name(group, &user, &d.state.device_key));
+            [("aa", &them), ("aa", &other), ("bb", &them), ("bb", &other)].map(|(g, d)| has(g, d).unwrap())
+        };
+        let failed: Result<()> = c.atomic(|c| {
+            c.members_out("aa", std::slice::from_ref(&user), true);
+            c.forget_chains(&user, &them.state.device_key);
+            Err(crate::Error::GroupEmpty)
+        });
+        assert!(failed.is_err());
+        assert_eq!((has(&c), c.state.own_chains.len()), ([true; 4], 2));
+        c.members_out("aa", std::slice::from_ref(&user), false);
+        assert_eq!((has(&c), c.state.own_chains.len()), ([false, false, true, true], 2));
+        // No session with it: nothing of it is still to be read.
+        c.take_devices(&user, account, &[rostered(&them)], None).unwrap();
+        assert_eq!(has(&c), [false, false, true, false]);
+        c.members_out("bb", std::slice::from_ref(&user), true);
+        assert_eq!((has(&c), c.state.own_chains.contains_key("bb")), ([false; 4], false));
     }
 }

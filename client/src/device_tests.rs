@@ -15,7 +15,7 @@ use crate::demo::Demo;
 use oyip::seal::control::Control;
 use oyip::seal::control::{Read, SyncMessage};
 
-struct NoNetwork;
+pub(super) struct NoNetwork;
 impl Transport for NoNetwork {
     fn request(&self, _: &str, _: &str, _: &[(String, String)], _: &[u8]) -> std::result::Result<Response, String> {
         Err("offline".into())

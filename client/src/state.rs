@@ -963,6 +963,40 @@ pub struct Reads {
     pub at: u64,
 }
 
+/// This device's sender key for a group (`signal::new_chain`). A place in it is used once: it is saved a place further
+/// before the message leaves.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnChain {
+    #[serde(with = "compact::bytes")]
+    pub record: Vec<u8>,
+    /// When it was made (ms, this device's clock), and how many messages it encrypted.
+    pub since: u64,
+    pub used: u32,
+}
+
+/// The devices that have a sender key of this device, each with the epoch it named: with another one it lost it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Given(pub BTreeMap<Key, Epoch>);
+
+impl Serialize for Given {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let bytes: Vec<u8> = self.0.iter().flat_map(|(key, epoch)| key.iter().chain(epoch).copied()).collect();
+        compact::bytes::serialize(&bytes, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Given {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let bytes = compact::bytes::deserialize(d)?;
+        let (each, rest) = bytes.as_chunks::<40>();
+        if !rest.is_empty() {
+            return Err(serde::de::Error::custom("devices"));
+        }
+        let split = |one: &[u8; 40]| (one[..32].try_into().expect("32"), one[32..].try_into().expect("8"));
+        Ok(Given(each.iter().map(split).collect()))
+    }
+}
+
 /// A contact's resend trail as the store has it (`Store::trail`).
 #[derive(Debug, Default, Deserialize)]
 pub struct Trail {
@@ -1378,6 +1412,15 @@ pub struct State<C> {
     /// the sender keys, so the next one is another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<Epoch>,
+    /// The file this state lay in when `epoch` or a chain was made (`Store::file`): in another one it is a copy, whose
+    /// chains the state it was copied from may have used further.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chains_in: Option<String>,
+    /// This device's sender keys, by group (its id), and beside each who has it: a message changes the first alone.
+    #[serde(default, skip_serializing_if = "chainless")]
+    pub own_chains: Shared<BTreeMap<String, OwnChain>>,
+    #[serde(default, skip_serializing_if = "chainless")]
+    pub chains_given: Shared<BTreeMap<String, Given>>,
     /// Payloads from an unknown device that could not be looked up now: received again later (at most `DEFERRED`).
     #[serde(with = "compact::list")]
     pub deferred: VecDeque<Vec<u8>>,
@@ -1479,6 +1522,10 @@ pub struct State<C> {
     /// the pages (`storage_moved`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub storage_vault_only: bool,
+}
+
+fn chainless<T>(chains: &Shared<BTreeMap<String, T>>) -> bool {
+    chains.is_empty()
 }
 
 fn is_zero<T: PartialEq + Default>(n: &T) -> bool {

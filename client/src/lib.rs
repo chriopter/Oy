@@ -304,6 +304,11 @@ pub trait Store<C>: Send + Sync {
         None
     }
 
+    /// Which file it writes (`statedb::StateDb::file`), if it is one: a state found in another is a copy.
+    fn file(&self) -> Option<String> {
+        None
+    }
+
     /// A contact's resend trail as saved, for a client that keeps it there (`Contact::trail_out`).
     fn trail(&self, _user: &str) -> std::result::Result<Option<crate::state::Trail>, String> {
         Ok(None)
@@ -2105,6 +2110,9 @@ impl<C: AppContent> Client<C> {
 
     fn forget_device(&mut self, user: &str) {
         self.forget_gone(|g| g.user == user);
+        for device in self.devices_of(user).to_vec() {
+            self.forget_chains(user, &device.key);
+        }
         if let Some(contact) = self.state.contacts.get_mut(user) {
             contact.reads.clear();
             for device in std::mem::take(&mut contact.devices) {
@@ -2158,6 +2166,10 @@ impl<C: AppContent> Client<C> {
                     match own || devices.iter().any(|d| d.key == old.key) {
                         true => self.records.delete_session(&self.address(user, old.slot)?),
                         false => self.device_gone(user, *old)?,
+                    }
+                    // Kept with its session for what it sent before (`gone`), unless that is gone too.
+                    if !devices.iter().any(|d| d.key == old.key) && !self.is_gone(user, old) {
+                        self.forget_chains(user, &old.key);
                     }
                 }
             }
@@ -2399,7 +2411,7 @@ impl<C: AppContent> Client<C> {
         };
         let told = match plaintext {
             true => None,
-            false => self.reads_told(plain),
+            false => self.reads_told(plain)?,
         };
         let mut payloads = Vec::new();
         let mut keys = Vec::new();
