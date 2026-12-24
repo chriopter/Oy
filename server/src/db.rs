@@ -256,6 +256,8 @@ pub enum Admission {
     Unknown,
 }
 
+/// Devices of a user by number, and whether each has room (`Db::takers`).
+pub(crate) type Takers = Vec<(u8, bool)>;
 /// How often what a device takes is written to the mesh at most (`Db::note_takes`).
 const TAKES_NOTED_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
 /// How many of the access keys a user had before are kept (`Admission::Retired`), and how long each is good.
@@ -998,9 +1000,9 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             startup_write(&mut db, |tx| tx.execute_batch(LOCAL)).map_err(std::io::Error::other)?;
             while !db
                 .query_row(
-                    "SELECT count(*)=6 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
+                    "SELECT count(*)=9 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
                      'account_device_removed','device_removed','account_numbers_gone','device_limit',
-                     'account_device_proof')",
+                     'account_device_proof','device_left_out','account_retired_key','device_takes_earlier')",
                     [],
                     |r| r.get::<_, bool>(0),
                 )
@@ -1972,7 +1974,7 @@ impl Db {
 
     /// The devices of `user`, by number, that know what comes with a key of before (`HEADER_TAKES`), and whether each
     /// has room for one more here (`EARLIER_WAITING`).
-    pub(crate) fn takers(&self, user: &UserId) -> rusqlite::Result<Vec<(u8, bool)>> {
+    pub(crate) fn takers(&self, user: &UserId) -> rusqlite::Result<Takers> {
         let conn = self.conn();
         let devices: Vec<(u8, DeviceId)> = conn
             .prepare_cached(

@@ -1393,7 +1393,7 @@ pub(crate) async fn post_envelope(
     let small = copies.iter().all(|(_, envelope)| envelope.len() <= EARLIER_BYTES);
     let listed: Vec<u8> = copies.iter().map(|(number, _)| *number).collect();
     // The sender of a request; and if it shows a key of before, the devices that take it.
-    let admit = async || -> Res<(Option<UserId>, Option<Vec<(u8, bool)>>)> {
+    let admit = async || -> Res<(Option<UserId>, Option<db::Takers>)> {
         // Another app's account is none to this one: `404`, as for an id nobody has.
         let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
         if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
