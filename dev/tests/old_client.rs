@@ -1,4 +1,4 @@
-//! A build of before, for the tests of `tests/vault.rs` that need one (`OLD_BIN`, `OLDER_BIN`, `RC1_BIN`): this file as
+//! A build of before, for the tests that need one (`OLD_BIN`, `OLDER_BIN`, `RC1_BIN`): this file as
 //! `dev/tests/tests/old_client.rs` of that version, built there (`cargo test --no-run -p oy-tests --test old_client`).
 //! In v0.4.0 without the lines marked 080, elsewhere without those marked 040; v0.4.0's tests need `serde_json` too.
 //! It opens the state in `STATE` (or the database `DB`), does what the file says, and saves it.
@@ -122,6 +122,8 @@ fn open_and_save() {
         "" => {}
         "name" => client.set_device_name("OLD").unwrap(),
         "sync" => client.vault_sync().unwrap(),
+        // What is read stays in the state, for the test to see.
+        "online" => client.sync(0).and_then(|_| client.after_sync()).map(drop).unwrap(),
         "passkey" => drop(client.add_passkey_door(&[200 + what[8..].parse::<u8>().unwrap(); 32], &[], "").unwrap()), // 080
         "passkey" => client.set_passkey_door(&[200 + what[8..].parse::<u8>().unwrap(); 32]).unwrap(), // 040
         "renew" => secret = Some(client.renew_keychain_door().unwrap()),

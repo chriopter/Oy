@@ -1555,11 +1555,16 @@ fn a_state_an_older_client_saved_in_between_is_whole() {
             assert!(four.wish(wish).is_err(), "{what}");
             four.back();
             let file = dir.join("state.json");
-            std::fs::write(&file, serde_json::to_vec(&(&url, &zk, online, four.ann.saved())).unwrap()).unwrap();
+            std::fs::write(
+                &file,
+                serde_json::to_vec(&(&url, &zk, if online { "online" } else { "" }, four.ann.saved())).unwrap(),
+            )
+            .unwrap();
             let ran = std::process::Command::new(&old).env("STATE", &file).arg("--nocapture").output().unwrap();
-            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stdout));
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stderr));
             let before = four.ann.saved().state;
-            let saved: oy_client::Saved<Demo> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let (saved, _): (oy_client::Saved<Demo>, Option<[u8; 32]>) =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             if !online {
                 assert_eq!(saved.state.contacts.len(), before.contacts.len(), "{what}");
                 let mut groups = before.groups.clone();

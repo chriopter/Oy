@@ -90,10 +90,12 @@ fn a_state_an_older_client_saved_in_between_loses_no_photo() {
 
         let file = dir.join("state.json");
         let saved = ann.0.lock().unwrap().saved();
-        std::fs::write(&file, serde_json::to_vec(&(&url, &zk, online, &saved)).unwrap()).unwrap();
+        std::fs::write(&file, serde_json::to_vec(&(&url, &zk, if online { "online" } else { "" }, &saved)).unwrap())
+            .unwrap();
         let ran = std::process::Command::new(&old).env("STATE", &file).arg("--nocapture").output().unwrap();
-        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stdout));
-        let after: oy_client::Saved<Demo> = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        let (after, _): (oy_client::Saved<Demo>, Option<[u8; 32]>) =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(after.state.contacts.len(), saved.state.contacts.len());
 
         // Back on this version: the third gets it, the upload shared still or one of its own, and all three have it.
