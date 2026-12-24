@@ -49,6 +49,21 @@ async fn inbox(phone: &Phone, url: &str, app: &str, wait: u64) -> Vec<api::Inbox
     oyip::decode::<api::Inbox>(&answer.bytes().await.unwrap()).unwrap().items
 }
 
+/// `inbox`, once all `n` are there: taken means stored at the hub that took it, and the copy where the device fetches
+/// follows on its own, as an ordinary envelope's does. Never more than `n`.
+async fn gets(phone: &Phone, url: &str, n: usize) -> Vec<api::InboxItem> {
+    let started = tokio::time::Instant::now();
+    loop {
+        let got = inbox(phone, url, NEW, 0).await;
+        if got.len() >= n || started.elapsed() > Duration::from_secs(20) {
+            assert_eq!(got.len(), n);
+            return got;
+        }
+        eprintln!("gets: {} of {n} so far", got.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 async fn member(cluster: &MurmCluster, name: &str, at: &[usize], app: &str) -> Member {
     let account = KeyPair::generate(&mut rand::rng());
     let mut phones = Vec::new();
@@ -317,8 +332,7 @@ async fn one_message_for_many_says_for_each_account_what_became_of_it() {
         }
     }
     for (whose, phone, at) in [(&ann, 0, 0), (&ann, 1, 1), (&ben, 0, 2)] {
-        let got = inbox(&whose.phones[phone], &cluster.urls[at], NEW, 0).await;
-        assert_eq!(got.len(), 1, "device {phone} at hub-{at}");
+        let got = gets(&whose.phones[phone], &cluster.urls[at], 1).await;
         assert_eq!(got[0].envelope.as_slice().len(), SIZE);
         assert_eq!(got[0].envelope.as_slice()[0], oyip::seal::envelope::KEPT_ONCE);
         assert_eq!(open(whose, got[0].envelope.as_slice()).await, b"to all of you");
@@ -326,7 +340,7 @@ async fn one_message_for_many_says_for_each_account_what_became_of_it() {
         assert_eq!(inbox(&whose.phones[phone], &cluster.urls[at], NEW, 0).await.len(), 0, "acknowledged");
     }
     // What is left is the full device's, whose oldest is still its first.
-    let got = inbox(&full.phones[0], &cluster.urls[0], NEW, 0).await;
+    let got = gets(&full.phones[0], &cluster.urls[0], 2).await;
     let mut texts = Vec::new();
     for one in &got {
         texts.push(open(&full, one.envelope.as_slice()).await);
@@ -447,8 +461,7 @@ async fn a_message_for_many_is_taken_only_by_a_whole_mesh_and_waits_for_a_build_
         assert_eq!(inbox(&ann.phones[0], &cluster.urls[i], OLD, 0).await.len(), 0, "an old build");
     }
     for (member, at) in [(&ann, 0), (&ben, 1)] {
-        let got = inbox(&member.phones[0], &cluster.urls[at], NEW, 0).await;
-        assert_eq!(got.len(), 1);
+        let got = gets(&member.phones[0], &cluster.urls[at], 1).await;
         assert_eq!(open(member, got[0].envelope.as_slice()).await, b"waits");
         member.phones[0].ack(&cluster.urls[at], vec![got[0].id]).await;
     }
@@ -475,7 +488,7 @@ async fn a_message_for_many_follows_its_device_and_finds_its_body() {
     assert_eq!((got.len(), back.len()), (1, 0));
     assert!(started.elapsed() < Duration::from_secs(10));
     ann.phones[0].ack(&cluster.urls[0], vec![got[0].id]).await;
-    let got = inbox(&ben.phones[0], &cluster.urls[0], NEW, 0).await;
+    let got = gets(&ben.phones[0], &cluster.urls[0], 1).await;
     ben.phones[0].ack(&cluster.urls[0], vec![got[0].id]).await;
     none_left(&cluster).await;
     // Taken at hub-0 for hub-0; she comes at hub-2 next.
@@ -537,14 +550,12 @@ async fn a_message_for_many_survives_the_way_back() {
         assert_eq!(sent(&cluster.urls[usize::from(n) % 3], &token(&users), body).await, []);
     }
     // Hers are half fetched already.
-    let first = inbox(&ann.phones[0], &cluster.urls[0], NEW, 0).await;
-    assert_eq!(first.len(), 5);
+    let first = gets(&ann.phones[0], &cluster.urls[0], 5).await;
     ann.phones[0].ack(&cluster.urls[0], first[..2].iter().map(|e| e.id).collect()).await;
     let before: Vec<_> = futures_util::future::join_all(
-        people.iter().enumerate().map(|(i, who)| inbox(&who.phones[0], &cluster.urls[i], NEW, 0)),
+        people.iter().enumerate().map(|(i, who)| gets(&who.phones[0], &cluster.urls[i], [3, 5, 5][i])),
     )
     .await;
-    assert_eq!(before.iter().map(Vec::len).collect::<Vec<_>>(), [3, 5, 5]);
     let status = cluster.status(1);
     assert_eq!(status["group_send"]["on"], true);
     assert!(status["group_send"]["rows"]["hub-0"].as_u64().unwrap() >= 3, "{}", status["group_send"]);
@@ -565,7 +576,7 @@ async fn a_message_for_many_survives_the_way_back() {
         cluster.three_voters().await;
     }
     for (i, who) in people.iter().enumerate() {
-        let after = inbox(&who.phones[0], &cluster.urls[i], NEW, 0).await;
+        let after = gets(&who.phones[0], &cluster.urls[i], before[i].len()).await;
         assert_eq!(after, before[i], "the same envelopes, ids and times, once each");
         if i != 1 {
             who.phones[0].ack(&cluster.urls[i], after.iter().map(|e| e.id).collect()).await;
@@ -578,8 +589,8 @@ async fn a_message_for_many_survives_the_way_back() {
         cluster.restart(i).await;
     }
     all_on(&cluster).await;
-    assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], NEW, 0).await, before[1]);
+    assert_eq!(gets(&ben.phones[0], &cluster.urls[1], 5).await, before[1]);
     let body = sender.seal(&all, b"again", SIZE).await;
     assert_eq!(sent(&cluster.urls[0], &token(&users), body).await, []);
-    assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], NEW, 0).await.len(), 6);
+    gets(&ben.phones[0], &cluster.urls[1], 6).await;
 }
