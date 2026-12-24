@@ -1652,3 +1652,133 @@ async fn a_late_push_token_brings_no_push_for_what_is_withheld() {
         assert_eq!(gets(phone, &url, got.len() + 1).await.len(), got.len() + 1, "{name}: and there");
     }
 }
+
+/// One answer of `oy status --json`: when it was asked, how long it took, and what it said or why not.
+struct Told {
+    at: Duration,
+    took: Duration,
+    said: Result<serde_json::Value, String>,
+}
+
+/// `oy status --json` over and over at each hub, from before `remove` is asked of `via` until `after` it is done: each
+/// hub's answers, and when the remove began and ended.
+fn asked_while_removed(
+    cluster: &MurmCluster,
+    via: usize,
+    name: &str,
+    after: Duration,
+) -> (Vec<Vec<Told>>, [Duration; 2]) {
+    let (started, done) = (std::time::Instant::now(), std::sync::atomic::AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let ask = |i: usize| {
+            let mut told = Vec::new();
+            while !done.load(Ordering::SeqCst) {
+                let at = started.elapsed();
+                let (code, out, error) = cluster.try_command(i, &["status", "--json"]);
+                let said = match code {
+                    Some(0) => Ok(serde_json::from_str(&out).unwrap()),
+                    _ => Err(format!("{code:?} {}", error.trim())),
+                };
+                told.push(Told { at, took: started.elapsed() - at, said });
+            }
+            told
+        };
+        let asking: Vec<_> = (0..3).map(|i| scope.spawn(move || ask(i))).collect();
+        std::thread::sleep(Duration::from_secs(2));
+        let began = started.elapsed();
+        while cluster.try_command(via, &["remove", name]).0 != Some(0) {
+            assert!(started.elapsed() < Duration::from_secs(90), "{name} is not removed");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let ended = started.elapsed();
+        std::thread::sleep(after);
+        done.store(true, Ordering::SeqCst);
+        (asking.into_iter().map(|asking| asking.join().unwrap()).collect(), [began, ended])
+    })
+}
+
+/// `oy status --json` while a hub is removed, asked over and over at it, at the leader and at the third: each answers, and
+/// soon; none says that group sending waits for the one that is removed once the mesh has retired it. Also where the mesh
+/// waits for just that one, up or down: then group sending comes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_answers_while_a_hub_is_removed() {
+    for case in ["on", "waited for", "waited for and down"] {
+        let mut cluster = cluster(|_| {}).await;
+        all_on(&cluster).await;
+        cluster.three_voters().await;
+        let leader = cluster.leader().await;
+        let (gone, third) = ((leader + 1) % 3, (leader + 2) % 3);
+        let name = format!("hub-{gone}");
+        let ann = member(&cluster, "removedann", &[gone], NEW).await;
+        let mut sender = Sender::new();
+        // What it has to hand over: rows, bodies and ordinary ones.
+        for n in 0..40u8 {
+            let body = sender.seal(&[to(&ann)], &[b'a', n], SIZE).await;
+            assert_eq!(sent(&cluster.urls[gone], &token(&[ann.user()]), body).await, []);
+            let phone = &ann.phones[0];
+            let status =
+                definite(async || deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1).await).await;
+            assert_eq!(status, 202);
+        }
+        if case != "on" {
+            put_back(&mut cluster, gone).await;
+            if case == "waited for and down" {
+                cluster.kill(gone);
+            }
+            let why = if case == "waited for" { "older release" } else { "away" };
+            wait_for("both wait for it", Duration::from_secs(40), || {
+                [leader, third].iter().all(|i| says(&cluster, *i).1 == [(name.clone(), why.to_owned())])
+            })
+            .await;
+        }
+        let (told, [began, ended]) =
+            tokio::task::block_in_place(|| asked_while_removed(&cluster, leader, &name, Duration::from_secs(6)));
+        let mut retired = 0;
+        for (i, told) in told.iter().enumerate() {
+            let longest = told.iter().map(|t| t.took).max().unwrap();
+            let failed: Vec<_> = told.iter().filter_map(|t| t.said.as_ref().err().map(|e| (t.at, e))).collect();
+            eprintln!(
+                "STATUS {case}: hub-{i}{}: {} asked, the longest {longest:?}, removed {began:?} to {ended:?}, failed {:?}",
+                if i == gone { " (removed)" } else { "" },
+                told.len(),
+                (failed.len(), failed.first(), failed.last())
+            );
+            assert!(longest < Duration::from_secs(30), "{case}: hub-{i} took {longest:?}");
+            for t in told {
+                match &t.said {
+                    Ok(said) => {
+                        let members = said["members"].as_array().unwrap();
+                        let listed = members.iter().find(|m| m["id"] == name);
+                        let waits = said["group_send"]["waits_for"].as_array().unwrap();
+                        if listed.is_none_or(|m| m["retired"] == true) {
+                            retired += usize::from(listed.is_some());
+                            assert!(
+                                waits.iter().all(|w| w["node"] != name),
+                                "{case}: hub-{i} at {:?}: {waits:?}",
+                                t.at
+                            );
+                        }
+                    }
+                    // Only the removed one has nobody to answer: down before, or gone once it is out.
+                    Err(why) => assert!(
+                        i == gone && (case == "waited for and down" || t.at + t.took >= began),
+                        "{case}: hub-{i} at {:?}: {why}",
+                        t.at
+                    ),
+                }
+            }
+        }
+        eprintln!("STATUS {case}: {retired} answers with it retired and still listed");
+        wait_for("on without it", Duration::from_secs(40), || {
+            [leader, third].iter().all(|i| says(&cluster, *i) == ("group sending is on".to_owned(), Vec::new()))
+        })
+        .await;
+        assert!(on(&cluster, leader).await && on(&cluster, third).await, "{case}");
+        // Nothing went with it.
+        let phone = &ann.phones[0];
+        wait_until_async(Duration::from_secs(20), async || {
+            inbox(phone, &cluster.urls[third], NEW, 0).await.len() == 80
+        })
+        .await;
+    }
+}
