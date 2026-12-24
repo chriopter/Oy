@@ -1001,6 +1001,49 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
     next_is_answered(&mut tcp).await;
 }
 
+/// An upload on a connection that went silent, and the same again on a new one: the second is taken beside it, not
+/// "later" until the first one's time is over. Kept once, counted once; the first, should it end after all, is 409.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t31_an_upload_goes_again_beside_one_that_hangs_and_counts_once() {
+    use tokio::io::AsyncWriteExt;
+    let mut alpha = alpha();
+    alpha.limits.blobs_per_user_day = 2;
+    let hub = serve(vec![alpha], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let size = 200_000;
+    let payload = vec![9u8; size];
+    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[5u8; 16]));
+    let hash: [u8; 32] = Sha256::digest(&payload).into();
+    let mut hanging = Vec::new();
+    for _ in 0..2 {
+        let mut headers = a.headers("PUT", &path, &hash);
+        headers.push((api::HEADER_BODY_HASH, oyip::b64(&hash)));
+        let ticket = upload_ticket(&hub.url, &path, &headers, size).await;
+        let mut tcp = tokio::net::TcpStream::connect(hub.url.trim_start_matches("http://")).await.unwrap();
+        tcp.write_all(format!("PUT {ticket} HTTP/1.1\r\nhost: hub\r\ncontent-length: {size}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        tcp.write_all(&payload[..size / 2]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        hanging.push(tcp);
+        if hanging.len() == 1 {
+            continue;
+        }
+        // Two under way are the most.
+        assert_eq!(upload(&hub.url, &a, [5; 16], size).await, 503);
+    }
+    let mut second = hanging.pop().unwrap();
+    second.write_all(&payload[size / 2..]).await.unwrap();
+    let answer = read_answer(&mut second).await;
+    assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+    let mut first = hanging.pop().unwrap();
+    first.write_all(&payload[size / 2..]).await.unwrap();
+    let answer = read_answer(&mut first).await;
+    assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+    assert_eq!(upload(&hub.url, &a, [6; 16], 64).await, 201, "the photo counted once");
+    assert_eq!(upload(&hub.url, &a, [8; 16], 64).await, 429, "the day's two are used");
+}
+
 /// A request refused before anything is signed, its body far past the sockets' buffers, and the next request on the
 /// same connection: the refusal comes after the whole body, on a connection that stays open.
 async fn refused_after_body(hub: &str, head: &str, size: usize, status: &str) {

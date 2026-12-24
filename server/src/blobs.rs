@@ -125,6 +125,8 @@ pub struct Blobs {
     uploads: Arc<Places>,
     /// Blob ids whose upload is under way, from its check until its row is written.
     claimed: Arc<Places>,
+    /// The uploads whose body is whole, one at a time for an id (`storing`).
+    storing: Arc<Places>,
     /// Refused uploads whose body is read before the answer (`drained`), by user: as many as uploads, no more.
     draining: Arc<Places>,
     /// Refused requests no signature names, read before their answer (`after_refusal`): places of their own.
@@ -201,14 +203,28 @@ impl Blobs {
             admission: Mutex::default(),
             uploads: Arc::default(),
             claimed: Arc::default(),
+            storing: Arc::default(),
             draining: Arc::default(),
             unsigned: Arc::default(),
         })
     }
 
-    /// Holds `id` for one upload: `None` while another upload of it is under way.
+    /// Holds `id` for an upload: `None` while two of it are under way. The second is the same sent again beside one
+    /// whose connection went silent, which else held the id for its whole time (`UPLOAD_TIME`).
     pub fn claim(&self, id: BlobId) -> Option<Place> {
-        take_place(&self.claimed, id, 1, None)
+        take_place(&self.claimed, id, 2, None)
+    }
+
+    /// The turn to store `id`, its body whole: the other upload of it finds it there after (409), so it is kept and
+    /// counted once. `None`: the other still stores after 10 s.
+    async fn storing(&self, id: BlobId) -> Option<Place> {
+        for _ in 0..500 {
+            if let Some(place) = take_place(&self.storing, id, 1, None) {
+                return Some(place);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        None
     }
 
     /// A place for one more upload of `user`, within `UPLOADS_PER_USER` and `UPLOADS`.
@@ -428,7 +444,7 @@ async fn admit_upload(
             if fetches > most && !is_open(fetches) {
                 return Err(bad());
             }
-            // Held before the body comes, so a second upload of the same id is "later" at once (spec 4.3).
+            // Held before the body comes, so a third upload of the same id is "later" at once (spec 4.3).
             let claim = hub.blobs.claim(id).ok_or_else(|| failed(StatusCode::SERVICE_UNAVAILABLE, "upload"))?;
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
             let quota = match hub.bot(&device.user_id) {
@@ -591,6 +607,11 @@ pub(crate) async fn put_blob(
     tokio::time::timeout(UPLOAD_TIME, taken).await.map_err(|_| refuse(StatusCode::REQUEST_TIMEOUT))??;
     drop(file);
 
+    let turn = hub.blobs.storing(id).await.ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE))?;
+    // The same upload on another connection was first. Not to be told now: the put below refuses one that is there.
+    if matches!(hub.db.blob_ready_state(&id).await, Ok(Some(true))) {
+        return Err(refuse(StatusCode::CONFLICT));
+    }
     // The room is held until the blob's row counts it.
     let stored_at = now_ms();
     if let Some(store) = &hub.db.murm {
@@ -633,7 +654,7 @@ pub(crate) async fn put_blob(
         return Ok(StatusCode::CREATED);
     }
     hub.blocking(move |hub| {
-        let _room = room;
+        let (_room, _turn) = (room, turn);
         let total = device.app.config.total_blob_bytes;
         let put = hub.db.put_blob_within(&device.device_id, &id, size, fetches, stored_at, &quota, total)?;
         if let Some(refusal) = refused(&put) {
@@ -1208,13 +1229,15 @@ mod tests {
     }
 
     #[test]
-    fn an_id_is_held_by_one_upload_at_a_time() {
+    fn an_id_is_held_by_two_uploads_at_most() {
         let blobs = Arc::new(Blobs::open(&crate::config::BlobConfig::for_tests()).unwrap());
         let claim = blobs.claim([7; 16]).expect("free");
-        assert!(blobs.claim([7; 16]).is_none(), "the same id while its upload is under way");
+        let beside = blobs.claim([7; 16]).expect("the same again beside it");
+        assert!(blobs.claim([7; 16]).is_none(), "a third");
         assert!(blobs.claim([8; 16]).is_some(), "another id");
         drop(claim);
         assert!(blobs.claim([7; 16]).is_some(), "let go");
+        drop(beside);
         assert!(blobs.claimed.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(blobs.dir());
     }

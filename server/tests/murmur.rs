@@ -4487,6 +4487,52 @@ async fn a_ticket_asked_at_one_hub_is_taken_at_every_hub() {
     assert_eq!(transfer_upload(url_c, &ticket, &payload).await, 201, "the real one still goes");
 }
 
+/// The same upload twice at the same moment (the first on a connection that seemed dead), at one hub and at two: the
+/// blob is there once and whole, both are told it is, and nothing is left over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_upload_sent_twice_at_the_same_moment_is_kept_once() {
+    let cluster = MurmCluster::start(false).await;
+    let [url_a, url_b, url_c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
+    let alice = Phone::register_with_prekeys(url_a, "alice", [1; 16], 1).await;
+    let client = reqwest::Client::new();
+    for n in 0..20u8 {
+        let (blob_id, payload) = ([n + 1; 16], vec![n; 400_000]);
+        let other = if n % 2 == 0 { url_a } else { url_b };
+        let first = alice.upload_ticket(url_a, blob_id, &payload).await;
+        let second = alice.upload_ticket(url_c, blob_id, &payload).await;
+        let (x, y) =
+            tokio::join!(transfer_upload(url_a, &first, &payload), transfer_upload(other, &second, &payload));
+        let mut got = [x, y];
+        got.sort();
+        println!("upload {n}, {}: {got:?}", if n % 2 == 0 { "one hub" } else { "two hubs" });
+        assert!(got.contains(&201) && got.iter().all(|s| [201, 409].contains(s)), "{got:?}");
+        assert!(n % 2 == 1 || got == [201, 409], "at one hub kept, and counted, once: {got:?}");
+        let fetched = client.get(format!("{url_b}{}", api::blob_path(&blob_id))).inside().await.unwrap();
+        assert_eq!((fetched.status().as_u16(), fetched.bytes().await.unwrap().to_vec()), (200, payload));
+    }
+    // The day's uploads and bytes, wherever they are counted (the account's home), once every copy is in place.
+    let counted = || -> Vec<(u32, u64)> {
+        (0..3)
+            .map(|i| {
+                cluster
+                    .db(i, "stray")
+                    .query_row(
+                        "SELECT coalesce(sum(count),0),coalesce(sum(bytes),0) FROM blob_day WHERE user_id=lower(hex(?))",
+                        [alice.user],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap()
+            })
+            .collect()
+    };
+    wait_until(Duration::from_secs(10), || counted().iter().map(|c| c.0).sum::<u32>() >= 20).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (count, size) = counted().into_iter().fold((0, 0), |sum, c| (sum.0 + c.0, sum.1 + c.1));
+    println!("upload counts {:?}", counted());
+    assert_eq!(size % count as u64, 0);
+    assert_eq!((count, size / count as u64), (20, size / 20), "each photo counted once");
+}
+
 /// Every answer through the proxy names the mesh's live node nearest the data centre the request came in through
 /// (`Oy-Relay`, spec 4.1 Relay), whichever node answers it; a node down is named no more, and again once back. Each
 /// hub's relay host is its own address here (`[relay] host`), checked by the hub itself before it is named.
