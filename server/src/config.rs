@@ -349,6 +349,10 @@ pub struct AppSection {
     /// A test network's app: `oy vault reset` may delete its vaults (for a new binding or roster format; each device
     /// makes its vault again with the same identity). Never on for an app of real people.
     pub vault_reset: bool,
+    /// Messages to several accounts taken at once (spec 3.4), and for each platform the first build that reads them
+    /// (`ios = 202612240000`): the devices of a platform not listed do not. Without the section (the default) none are
+    /// taken; what waits is still handed out.
+    pub group_send: Option<std::collections::BTreeMap<String, u64>>,
     pub names: NamesSection,
     pub limits: AppLimits,
     pub totals: TotalsSection,
@@ -498,6 +502,8 @@ pub struct AppConfig {
     pub vault_enforce: bool,
     /// `oy vault reset` may delete its vaults (`vault_reset`: a test network's app only).
     pub vault_reset: bool,
+    /// Messages to several accounts taken, and the first build per platform that reads them (`group_send`).
+    pub group_send: Option<Vec<(String, u64)>>,
     pub attest: bool,
     pub play_keys: Option<PlayKeys>,
     pub play_package: String,
@@ -579,6 +585,7 @@ impl AppConfig {
             vault_min_app: Vec::new(),
             vault_enforce: false,
             vault_reset: false,
+            group_send: None,
             attest: false,
             play_keys: None,
             play_package: "app.justyo.android".into(),
@@ -756,6 +763,17 @@ pub fn in_ranges(ranges: &[(std::net::IpAddr, u8)], ip: std::net::IpAddr) -> boo
         (V6(net), V6(ip)) => prefix(net.into(), ip.into(), bits, 128),
         _ => false,
     })
+}
+
+/// `[apps.NAME.group_send]`: a platform's name and a build each.
+pub fn group_send(section: &std::collections::BTreeMap<String, u64>) -> Result<Vec<(String, u64)>, String> {
+    let builds = section.iter().map(|(platform, first)| {
+        // The numbers past SQLite's are told apart by nobody (db/shared.rs).
+        app(&format!("{platform}/{first}"))
+            .filter(|(_, first)| (1..i64::MAX as u64 - 1).contains(first))
+            .ok_or_else(|| format!("group_send: {platform} = {first} is not a platform and a build"))
+    });
+    builds.collect()
 }
 
 /// `YO_MIN_APP`: comma separated `PLATFORM/BUILD`.

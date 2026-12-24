@@ -202,6 +202,9 @@ fn digest(configs: &[AppConfig]) -> String {
         if c.unifiedpush {
             text += "unifiedpush\n";
         }
+        if let Some(builds) = &c.group_send {
+            text += &format!("group_send {builds:?}\n");
+        }
     }
     oyip::b64(&oyip::sha256(text.as_bytes()))
 }

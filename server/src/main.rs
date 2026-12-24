@@ -439,6 +439,7 @@ fn load_apps(
             vault_min_app: parse_min_app(&section.vault_min_build.join(",")).map_err(what)?,
             vault_enforce: section.vault_enforce,
             vault_reset: section.vault_reset,
+            group_send: section.group_send.as_ref().map(oy_hub::config::group_send).transpose().map_err(what)?,
             attest: attestation.enabled,
             play_keys,
             play_package: attestation.play_package.clone().unwrap_or_default(),
@@ -579,6 +580,7 @@ fn legacy_app(
         vault_min_app: Vec::new(),
         vault_enforce: var("YO_VAULT").as_deref() == Some("1"),
         vault_reset: var("YO_VAULT_RESET").as_deref() == Some("1"),
+        group_send: None,
         attest,
         play_keys,
         play_package: attestation
