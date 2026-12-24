@@ -22,10 +22,14 @@ const KEPT_MS: u64 = 31 * 24 * 3_600_000;
 const KNOWS_MS: u64 = 7 * 24 * 3_600_000;
 const KNOWS_NOT_MS: u64 = 3_600_000;
 
+/// The key of an upload that began and nobody heard the end of: no chat finds it to share it. Its message may still name
+/// it, after another try or an upload beside it found it there, and then its number has to be named like any other's.
+const UNSURE: &str = "";
+
 /// An upload several chats share.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedMedia {
-    /// The app's name for what was picked, one per selection.
+    /// The app's name for what was picked, one per selection. `UNSURE` until this device knows the hub has it open.
     key: String,
     media: Media,
     made_at: u64,
@@ -73,9 +77,15 @@ impl<C: AppContent> Client<C> {
         }
         let now = self.wall();
         let open = (self.state.shared_media.iter_mut())
-            .find(|s| s.key == key && s.fetches.is_none() && now.abs_diff(s.made_at) < SHARED_MS);
+            .find(|s| key != UNSURE && s.key == key && s.fetches.is_none() && now.abs_diff(s.made_at) < SHARED_MS);
         let Some(shared) = open else {
-            return Ok(Share::Open(self.upload_at(media, api::blob_open_path(&media.id))?));
+            let upload = self.upload_at(media, api::blob_open_path(&media.id))?;
+            // Saved before it goes: its answer may be lost, and the app may end during it.
+            if !self.state.shared_media.iter().any(|s| s.media.id == media.id) {
+                self.add_shared(UNSURE, chat, media, Vec::new());
+                self.persist()?;
+            }
+            return Ok(Share::Open(upload));
         };
         if shared.given.iter().any(|given| given == chat) {
             return Ok(Share::Alone);
@@ -89,6 +99,14 @@ impl<C: AppContent> Client<C> {
 
     /// The hub has `media`, uploaded open for `chat`: further chats may share it.
     pub fn shared(&mut self, key: &str, chat: &str, media: &Media) -> Result<()> {
+        // Who was sent it meanwhile, by an upload beside this one, still counts.
+        let to = (self.state.shared_media.iter_mut().find(|s| s.media.id == media.id))
+            .map_or_else(Vec::new, |s| std::mem::take(&mut s.to));
+        self.add_shared(key, chat, media, to);
+        self.persist()
+    }
+
+    fn add_shared(&mut self, key: &str, chat: &str, media: &Media, to: Vec<Recipient>) {
         let now = self.wall();
         self.state.shared_media.retain(|s| now.abs_diff(s.made_at) < KEPT_MS && s.media.id != media.id);
         self.state.shared_media.push(SharedMedia {
@@ -97,11 +115,10 @@ impl<C: AppContent> Client<C> {
             made_at: now,
             used_at: now,
             given: vec![chat.to_owned()],
-            to: Vec::new(),
+            to,
             fetches: None,
             told: false,
         });
-        self.persist()
     }
 
     /// Whether the hub knows open blobs: one that does has none of this new id (`404`), one from before no such request
@@ -157,8 +174,10 @@ impl<C: AppContent> Client<C> {
         let due: Vec<usize> = (0..self.state.shared_media.len())
             .filter(|&at| {
                 let shared = &self.state.shared_media[at];
+                // One nobody heard of may still be on its way, or tried again, until a message names it.
+                let named = shared.key != UNSURE || !shared.to.is_empty();
                 // While one waits here, its receiver may get another device.
-                !shared.told && now.abs_diff(shared.used_at) >= QUIET_MS && !self.media_waits(&shared.media.id)
+                named && !shared.told && now.abs_diff(shared.used_at) >= QUIET_MS && !self.media_waits(&shared.media.id)
             })
             .collect();
         for at in due {
@@ -188,7 +207,7 @@ impl<C: AppContent> Client<C> {
         // More than a hub counts: it goes with its time.
         if fetches <= MAX_BLOB_FETCHES {
             match self.signed("POST", &api::blob_close_path(&shared.media.id, fetches), &[])?.status {
-                // `409`: named before, its answer lost. `404`: gone.
+                // `409`: named before, its answer lost, or never open: an upload beside it was there first. `404`: gone.
                 status::NO_CONTENT | status::CONFLICT | status::NOT_FOUND => {}
                 // A hub of before again.
                 METHOD_NOT_ALLOWED => self.state.hub_shares = Some((self.wall(), false)),
@@ -323,6 +342,34 @@ mod tests {
         c.age_shared_media_for_tests();
         c.close_shared_media();
         assert!(hub.asked().is_empty());
+    }
+
+    #[test]
+    fn an_upload_nobody_heard_the_end_of_is_shared_with_none_and_its_number_is_named() {
+        let (mut c, hub) = client(404);
+        assert!(matches!(c.share_media("pick", "one", &media(1)).unwrap(), Share::Open(_)));
+        hub.asked();
+        // Not until a message names it: it may be on its way, or tried again. Nor does another chat get it.
+        c.age_shared_media_for_tests();
+        c.close_shared_media();
+        assert!(hub.asked().is_empty());
+        assert!(matches!(c.share_media("pick", "two", &media(2)).unwrap(), Share::Open(_)));
+        c.shared("pick", "two", &media(2)).unwrap();
+        send(&mut c, 2, &media(2)).unwrap();
+        // An upload beside it was there: its message goes, and heard of late, it still counts who has it.
+        send(&mut c, 1, &media(1)).unwrap();
+        c.shared("pick", "one", &media(1)).unwrap();
+        send(&mut c, 3, &media(1)).unwrap();
+        c.state.outbox.clear();
+        c.age_shared_media_for_tests();
+        hub.now(409);
+        c.close_shared_media();
+        let mut asked = hub.asked();
+        asked.sort();
+        assert_eq!(asked, [closing(2), vec![format!("POST {}", api::blob_close_path(&[2; 16], 1))]].concat());
+        c.age_shared_media_for_tests();
+        c.close_shared_media();
+        assert!(hub.asked().is_empty(), "never open: nothing more to name");
     }
 
     #[test]
