@@ -18,6 +18,7 @@ pub mod config;
 pub mod db;
 mod diag;
 pub mod error;
+mod group_send;
 pub mod groups;
 pub mod killswitch;
 pub mod limiter;
@@ -596,6 +597,7 @@ impl Hub {
             .route_layer(from_fn_with_state(self.clone(), admit));
         let delivering = Router::new()
             .route("/v1/inbox/{user}", post(mail::post_envelope))
+            .route(api::GROUP_SEND, post(group_send::post_group_send))
             .route_layer(from_fn_with_state(self.clone(), admit))
             .layer(DefaultBodyLimit::max(limits::MAX_DELIVERY_BODY));
         let mut router = Router::new()
@@ -1317,6 +1319,9 @@ async fn features(State(hub): Hubs, headers: HeaderMap) -> error::Res<axum::Json
     // Named only where it is on and offered (spec 2.6), to a build it is shown to (`vault_min_build`); with
     // `vault_enforce` once the old path is off.
     // `vault_enforce` also while new migrations are paused: the devices that hold a vault go by it.
+    if hub.group_send(&app)?.is_some() {
+        features["group_send"] = true.into();
+    }
     if vault::seen(&app, &headers) {
         if app.config.vault_offer {
             features["vault"] = true.into();

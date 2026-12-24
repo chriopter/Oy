@@ -1,0 +1,520 @@
+//! `POST /v1/group-send` on a mesh of three hubs: one message to several accounts, made with libsignal's own
+//! `sealed_sender_multi_recipient_encrypt` and the token a group's endorsements give; what each account's answer is, what
+//! each device gets, and that nothing is lost, doubled or left whatever ends or changes in between.
+
+use super::*;
+use libsignal_protocol::{
+    kem, process_prekey_bundle, sealed_sender_decrypt_to_usmc, sealed_sender_multi_recipient_encrypt, Aci,
+    CiphertextMessageType, ContentHint, DeviceId, IdentityKey, IdentityKeyPair, IdentityKeyStore,
+    InMemSignalProtocolStore, PreKeyBundle, ProtocolAddress, SenderCertificate, ServerCertificate, ServiceId,
+    SessionStore, Timestamp, UnidentifiedSenderMessageContent,
+};
+use zkgroup::groups::{GroupMasterKey, GroupSecretParams, GroupSendDerivedKeyPair, GroupSendEndorsement};
+
+/// The first build that reads them, and one before.
+const NEW: &str = "ios/202612240000";
+const OLD: &str = "ios/202612010000";
+/// The smallest envelope, and a receipt's word for it.
+const SIZE: usize = 1024;
+
+/// An account with a device at each of some hubs, its app's build known to every hub.
+struct Member {
+    account: KeyPair,
+    phones: Vec<Phone>,
+}
+
+impl Member {
+    fn user(&self) -> oyip::UserId {
+        self.phones[0].user
+    }
+
+    /// The devices a sender knows: each with the registration id it signed up with.
+    fn named(&self) -> Vec<(u8, u32)> {
+        (1..=self.phones.len() as u8).map(|n| (n, 1)).collect()
+    }
+}
+
+/// `path` asked by `phone`'s app `app`.
+async fn ask(phone: &Phone, url: &str, app: &str, path: &str) -> reqwest::Response {
+    let mut req = reqwest::Client::new().get(format!("{url}{path}")).header(api::HEADER_APP, app);
+    for (k, v) in phone.headers("GET", path, &[]) {
+        req = req.header(k, v);
+    }
+    req.inside().await.unwrap()
+}
+
+async fn inbox(phone: &Phone, url: &str, app: &str, wait: u64) -> Vec<api::InboxItem> {
+    let answer = ask(phone, url, app, &api::inbox_path(wait)).await;
+    assert_eq!(answer.status(), 200);
+    oyip::decode::<api::Inbox>(&answer.bytes().await.unwrap()).unwrap().items
+}
+
+async fn member(cluster: &MurmCluster, name: &str, at: &[usize], app: &str) -> Member {
+    let account = KeyPair::generate(&mut rand::rng());
+    let mut phones = Vec::new();
+    for &i in at {
+        let auth = KeyPair::generate(&mut rand::rng());
+        let device_key = public(&KeyPair::generate(&mut rand::rng()));
+        let device: [u8; 16] = rand::random();
+        let body = build_register_body(&account, &auth, device, device_key, name, prekeys());
+        let url = &cluster.urls[i];
+        let client = reqwest::Client::new();
+        let answer =
+            client.post(format!("{url}{}", api::REGISTER)).header(api::HEADER_APP, app).body(body).inside().await;
+        let answer = answer.unwrap();
+        assert_eq!(answer.status(), 200, "{name} at hub-{i}");
+        let user = oyip::decode::<api::Registered>(&answer.bytes().await.unwrap()).unwrap().user_id;
+        phones.push(Phone { user, device, hash: [0; 32], auth, last_time: AtomicU64::new(0) });
+        // Its build, and where it fetches.
+        assert_eq!(inbox(phones.last().unwrap(), url, app, 0).await.len(), 0);
+    }
+    let build = app.rsplit_once('/').map(|(head, n)| format!("{}/{n}", head.rsplit('/').next().unwrap())).unwrap();
+    for (phone, &at) in phones.iter().zip(at) {
+        wait_for("the device, its build and its hub at every hub", Duration::from_secs(30), || {
+            (0..3).all(|i| {
+                let seen =
+                    cluster.db(i, "app").query_row("SELECT app FROM device_seen WHERE id=?1", [phone.device], |r| {
+                        r.get::<_, String>(0)
+                    });
+                fetches_at(cluster, i, phone) == format!("hub-{at}") && seen.is_ok_and(|seen| seen == build)
+            })
+        })
+        .await;
+    }
+    Member { account, phones }
+}
+
+/// Someone who writes to them all: their sessions with each device, and a certificate.
+struct Sender {
+    store: InMemSignalProtocolStore,
+    certificate: SenderCertificate,
+}
+
+/// Whom a message goes to: an account, its key, its devices with their registration ids.
+type To = (oyip::UserId, KeyPair, Vec<(u8, u32)>);
+
+fn to(member: &Member) -> To {
+    (member.user(), member.account, member.named())
+}
+
+fn aci(user: &oyip::UserId) -> Aci {
+    Aci::from_uuid_bytes(*user)
+}
+
+fn identity(pair: &KeyPair) -> IdentityKeyPair {
+    IdentityKeyPair::new(IdentityKey::new(pair.public_key), pair.private_key)
+}
+
+impl Sender {
+    fn new() -> Self {
+        let mut rng = rand::rng();
+        let [root, server, own] = [0; 3].map(|_| KeyPair::generate(&mut rand::rng()));
+        let signed = ServerCertificate::new(1, server.public_key, &root.private_key, &mut rng).unwrap();
+        let until = Timestamp::from_epoch_millis(now_ms() + 86_400_000);
+        let who = aci(&[7; 16]).service_id_string();
+        let device = DeviceId::new(1).unwrap();
+        let certificate =
+            SenderCertificate::new(who, None, own.public_key, device, until, signed, &server.private_key, &mut rng);
+        Self { store: InMemSignalProtocolStore::new(identity(&own), 5).unwrap(), certificate: certificate.unwrap() }
+    }
+
+    /// `text` for all of `to` at once, each device's envelope `size` bytes.
+    async fn seal(&mut self, to: &[To], text: &[u8], size: usize) -> Vec<u8> {
+        let mut rng = rand::rng();
+        let own = ProtocolAddress::new(aci(&[7; 16]).service_id_string(), DeviceId::new(1).unwrap());
+        let mut addresses = Vec::new();
+        for (user, account, devices) in to {
+            for (number, registration) in devices {
+                let at = ProtocolAddress::new(aci(user).service_id_string(), DeviceId::new(*number).unwrap());
+                let signed = KeyPair::generate(&mut rng);
+                let kyber = kem::KeyPair::generate(kem::KeyType::Kyber1024, &mut rng);
+                let sign =
+                    |key: &[u8]| account.private_key.calculate_signature(key, &mut rand::rng()).unwrap().to_vec();
+                let bundle = PreKeyBundle::new(
+                    *registration,
+                    DeviceId::new(*number).unwrap(),
+                    None,
+                    1.into(),
+                    signed.public_key,
+                    sign(&signed.public_key.serialize()),
+                    1.into(),
+                    kyber.public_key.clone(),
+                    sign(&kyber.public_key.serialize()),
+                    IdentityKey::new(account.public_key),
+                )
+                .unwrap();
+                let (sessions, identities) = (&mut self.store.session_store, &mut self.store.identity_store);
+                let now = std::time::SystemTime::now();
+                process_prekey_bundle(&at, &own, sessions, identities, &bundle, now, &mut rng).await.unwrap();
+                addresses.push(at);
+            }
+        }
+        let mut sessions = Vec::new();
+        for at in &addresses {
+            sessions.push(self.store.session_store.load_session(at).await.unwrap().unwrap());
+        }
+        let content = |len: usize| {
+            let mut padded = text.to_vec();
+            padded.resize(len, 0);
+            let (kind, hint) = (CiphertextMessageType::SenderKey, ContentHint::Resendable);
+            UnidentifiedSenderMessageContent::new(kind, self.certificate.clone(), padded, hint, None).unwrap()
+        };
+        // Beside the content: version, the account's part, the ephemeral key, the tag.
+        let want = size - (1 + 48 + 32 + 16);
+        let mut len = want - (content(want / 2).serialized().unwrap().len() - want / 2);
+        while content(len).serialized().unwrap().len() > want {
+            len -= 1;
+        }
+        let made = content(len);
+        assert_eq!(made.serialized().unwrap().len(), want);
+        sealed_sender_multi_recipient_encrypt(
+            &addresses.iter().collect::<Vec<_>>(),
+            &sessions.iter().collect::<Vec<_>>(),
+            [],
+            &made,
+            &self.store.identity_store,
+            &mut rng,
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// What a device reads of an envelope: only its own account's key opens it.
+async fn open(member: &Member, envelope: &[u8]) -> Vec<u8> {
+    let store = InMemSignalProtocolStore::new(identity(&member.account), 1).unwrap();
+    assert!(store.identity_store.get_identity_key_pair().await.is_ok());
+    let content = sealed_sender_decrypt_to_usmc(envelope, &store.identity_store).await.expect("opens");
+    let text = content.contents().unwrap();
+    text[..text.iter().rposition(|b| *b != 0).map_or(0, |at| at + 1)].to_vec()
+}
+
+/// The token a group of `users` gives for all of them together, as its members' endorsements make it.
+fn token(users: &[oyip::UserId]) -> String {
+    let server = zkgroup::ServerSecretParams::generate(api::TEST_ZK_SEED);
+    let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([3; 32]));
+    let now = zkgroup::Timestamp::from_epoch_seconds(now_ms() / 1000);
+    let until = zkgroup::groups::GroupSendEndorsementsResponse::default_expiration(now);
+    let key = GroupSendDerivedKeyPair::for_expiration(until, &server);
+    let ids: Vec<ServiceId> = users.iter().map(|user| aci(user).into()).collect();
+    let made = zkgroup::groups::GroupSendEndorsementsResponse::issue(
+        ids.iter().map(|id| secret.encrypt_service_id(*id)),
+        &key,
+        [9; 32],
+    );
+    let received = made.receive_with_service_ids_single_threaded(ids, now, &secret, server.get_public_params());
+    let each = received.unwrap().into_iter().map(|e| e.decompressed);
+    let token = GroupSendEndorsement::combine(each).to_token(secret).into_full_token(until);
+    oyip::b64(&zkgroup::serialize(&token))
+}
+
+async fn send(url: &str, token: &str, body: Vec<u8>) -> reqwest::Response {
+    let client = reqwest::Client::new();
+    let request = client.post(format!("{url}{}", api::GROUP_SEND)).header(api::HEADER_GROUP_SEND, token);
+    request.header(api::HEADER_URGENT, "true").body(body).inside().await.unwrap()
+}
+
+/// `send`, taken: whom it came back for, and why.
+async fn sent(url: &str, token: &str, body: Vec<u8>) -> Vec<api::GivenBack> {
+    let answer = send(url, token, body).await;
+    assert_eq!(answer.status(), 202);
+    oyip::decode::<api::GroupSent>(&answer.bytes().await.unwrap()).unwrap().back
+}
+
+/// A mesh that takes them from build `NEW` on, its minute half a second.
+async fn cluster(prepare: impl FnOnce(&mut MurmCluster)) -> MurmCluster {
+    MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+        cluster.group_send = Some("ios = 202612240000");
+        prepare(cluster);
+    })
+    .await
+}
+
+/// Whether hub `i` says it takes them.
+async fn on(cluster: &MurmCluster, i: usize) -> bool {
+    let answer = reqwest::get(format!("{}{}", cluster.urls[i], api::FEATURES_PATH)).await.unwrap();
+    let features: serde_json::Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    features["group_send"] == true
+}
+
+async fn all_on(cluster: &MurmCluster) {
+    for i in 0..3 {
+        wait_until_async(Duration::from_secs(30), async || on(cluster, i).await).await;
+    }
+}
+
+/// Rows of `table` at each hub that no delete holds for.
+fn rows(cluster: &MurmCluster, table: &str) -> Vec<i64> {
+    let sql = format!(
+        "SELECT count(*) FROM {table} WHERE NOT EXISTS
+         (SELECT 1 FROM records r WHERE r.id='{table}'||char(0)||{table}.id AND r.deleted IS NOT NULL)"
+    );
+    (0..3).map(|i| cluster.db(i, "stray").query_row(&sql, [], |r| r.get(0)).unwrap()).collect()
+}
+
+async fn none_left(cluster: &MurmCluster) {
+    for table in ["group_message", "group_body"] {
+        wait_for(&format!("{table} is empty everywhere"), Duration::from_secs(30), || {
+            rows(cluster, table).iter().all(|n| *n == 0)
+        })
+        .await;
+    }
+}
+
+fn reasons(back: &[api::GivenBack]) -> Vec<(oyip::UserId, u8)> {
+    back.iter().map(|given| (given.user, given.reason)).collect()
+}
+
+/// One request, every answer an account can get: two devices at two hubs and one at a third have it, each what its key
+/// opens; the others come back with why, and nothing of theirs is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_message_for_many_says_for_each_account_what_became_of_it() {
+    let cluster = cluster(|c| c.pending = Some(2)).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "groupann", &[0, 1], NEW).await;
+    let ben = member(&cluster, "groupben", &[2], NEW).await;
+    let old = member(&cluster, "groupold", &[1], OLD).await;
+    let web = member(&cluster, "groupweb", &[1], "web/999999999999").await;
+    let moved = member(&cluster, "groupmoved", &[0], NEW).await;
+    let full = member(&cluster, "groupfull", &[0], NEW).await;
+    let other = member(&cluster, "groupother", &[0], &format!("other/{NEW}")).await;
+    let nobody = ([0xee; 16], KeyPair::generate(&mut rand::rng()), vec![(1, 1)]);
+    let mut sender = Sender::new();
+    for n in 0..2 {
+        let one = sender.seal(&[to(&full)], &[b'f', n], SIZE).await;
+        assert_eq!(sent(&cluster.urls[n as usize], &token(&[full.user()]), one).await, []);
+    }
+    let everyone = [
+        to(&ann),
+        to(&ben),
+        to(&old),
+        to(&web),
+        (moved.user(), moved.account, vec![(1, 9)]),
+        to(&full),
+        to(&other),
+        nobody.clone(),
+    ];
+    let body = sender.seal(&everyone, b"to all of you", SIZE).await;
+    let users: Vec<_> = everyone.iter().map(|(user, ..)| *user).collect();
+    let back = sent(&cluster.urls[0], &token(&users), body).await;
+    let mut want = vec![
+        (old.user(), api::BACK_OLD),
+        (web.user(), api::BACK_OLD),
+        (moved.user(), api::BACK_DEVICES),
+        (full.user(), api::BACK_FULL),
+        (other.user(), api::BACK_UNKNOWN),
+        (nobody.0, api::BACK_UNKNOWN),
+    ];
+    want.sort_unstable();
+    assert_eq!(reasons(&back), want);
+    for given in &back {
+        match given.reason {
+            api::BACK_DEVICES => {
+                assert_eq!(given.devices[0].account_key, public(&moved.account));
+                assert_eq!(given.devices[0].devices.iter().map(|d| d.id).collect::<Vec<_>>(), [1]);
+            }
+            _ => assert_eq!(given.devices, []),
+        }
+    }
+    for (whose, phone, at) in [(&ann, 0, 0), (&ann, 1, 1), (&ben, 0, 2)] {
+        let got = inbox(&whose.phones[phone], &cluster.urls[at], NEW, 0).await;
+        assert_eq!(got.len(), 1, "device {phone} at hub-{at}");
+        assert_eq!(got[0].envelope.as_slice().len(), SIZE);
+        assert_eq!(got[0].envelope.as_slice()[0], oyip::seal::envelope::KEPT_ONCE);
+        assert_eq!(open(whose, got[0].envelope.as_slice()).await, b"to all of you");
+        whose.phones[phone].ack(&cluster.urls[at], vec![got[0].id]).await;
+        assert_eq!(inbox(&whose.phones[phone], &cluster.urls[at], NEW, 0).await.len(), 0, "acknowledged");
+    }
+    // What is left is the full device's, whose oldest is still its first.
+    let got = inbox(&full.phones[0], &cluster.urls[0], NEW, 0).await;
+    let mut texts = Vec::new();
+    for one in &got {
+        texts.push(open(&full, one.envelope.as_slice()).await);
+    }
+    assert_eq!(texts, [vec![b'f'], vec![b'f', 1]], "in the order they came");
+    full.phones[0].ack(&cluster.urls[0], got.iter().map(|e| e.id).collect()).await;
+    none_left(&cluster).await;
+    // Sums, no set of accounts: what the hub counted.
+    wait_for("the counts", Duration::from_secs(20), || {
+        let n = |kind: &str| -> i64 {
+            let sql = "SELECT coalesce(sum(value),0) FROM stat WHERE metric=?1 AND key=''";
+            (0..3).map(|i| cluster.db(i, "local").query_row(sql, [kind], |r| r.get::<_, i64>(0)).unwrap()).sum()
+        };
+        [
+            ("group-send", 3),
+            ("group-send-accounts", 10),
+            ("group-back-old", 2),
+            ("group-back-devices", 1),
+            ("group-back-full", 1),
+            ("group-back-unknown", 2),
+            ("group-back-later", 0),
+        ]
+        .iter()
+        .all(|(kind, want)| n(kind) == *want)
+    })
+    .await;
+}
+
+/// What is refused as a whole, before anything is looked up or stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_for_many_is_refused_whole_before_anything_is_stored() {
+    let cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "refuseann", &[0], NEW).await;
+    let ben = member(&cluster, "refuseben", &[1], NEW).await;
+    let (url, both) = (&cluster.urls[0], [ann.user(), ben.user()]);
+    let mut sender = Sender::new();
+    let good = sender.seal(&[to(&ann), to(&ben)], b"good", SIZE).await;
+    let status = async |token: &str, body: &[u8]| send(url, token, body.to_vec()).await.status().as_u16();
+    // The token: for exactly these accounts, no fewer and no more.
+    for users in [&both[..1], &both[1..], &[both[0], both[1], [5; 16]]] {
+        assert_eq!(status(&token(users), &good).await, 403);
+    }
+    assert_eq!(status("", &good).await, 403);
+    let ok = token(&both);
+    // One account twice, though its token would hold: as libsignal reads it one with both rows' devices.
+    let row = |user: &oyip::UserId, device: u8| {
+        [&[0][..], user, &[device, 0, 1], &[4; 48]].concat() // an account id, one device, C, AT
+    };
+    let whole =
+        |rows: &[Vec<u8>], said: u8, shared: usize| [&[0x23, said][..], &rows.concat(), &vec![5; shared]].concat();
+    let shared = SIZE - 49;
+    let twice = [row(&both[0], 1), row(&both[0], 2)];
+    assert_eq!(status(&token(&both[..1]), &whole(&twice, 2, shared)).await, 400);
+    let two = [row(&both[0], 1), row(&both[1], 1)];
+    // As good as the good one but for its size: no bucket's, then larger than any.
+    assert_eq!(status(&ok, &whole(&two, 2, shared + 1)).await, 400);
+    assert_eq!(status(&ok, &whole(&two, 2, limits_max() + 1)).await, 413);
+    // Another version, a device twice, an account without one, no account.
+    assert_eq!(status(&ok, &[&[0x22][..], &good[1..]].concat()).await, 400);
+    let same = [[&[0][..], &both[0], &[1, 0x80, 1, 1, 0, 1], &[4; 48]].concat()];
+    assert_eq!(status(&token(&both[..1]), &whole(&same, 1, shared)).await, 400);
+    assert_eq!(status(&token(&both[..1]), &whole(&[[&[0][..], &both[0], &[0]].concat()], 1, shared)).await, 400);
+    assert_eq!(status(&ok, &whole(&[], 0, shared)).await, 400);
+    // More accounts than a group has.
+    let many: Vec<_> = (0..21u8).map(|n| row(&[n; 16], 1)).collect();
+    assert_eq!(status(&ok, &whole(&many, 21, shared)).await, 413);
+    for table in ["group_message", "group_body", "message"] {
+        assert_eq!(rows(&cluster, table), [0, 0, 0], "{table}");
+    }
+    assert_eq!(status(&ok, &good).await, 202);
+    // The answer lost, the same sent again: taken again, as a delivery is; who has it knows the same envelope.
+    assert_eq!(status(&ok, &good).await, 202);
+    let got = inbox(&ann.phones[0], url, NEW, 0).await;
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[0].envelope, got[1].envelope);
+}
+
+/// The largest envelope there is.
+fn limits_max() -> usize {
+    *oyip::seal::envelope::SMALL_BUCKETS.iter().max().unwrap()
+}
+
+/// Off in the configuration, or with one node of before in the mesh: `404`, as a hub that has no such route, and
+/// `/.well-known/yo-hub` says nothing of it. What waits is handed out whatever is switched off meanwhile, and only to a
+/// build that reads it: another's row stays where it is and counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_for_many_is_taken_only_by_a_whole_mesh_and_waits_for_a_build_that_reads_it() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "offann", &[0], NEW).await;
+    let ben = member(&cluster, "offben", &[1], NEW).await;
+    let (users, mut sender) = ([ann.user(), ben.user()], Sender::new());
+    let body = sender.seal(&[to(&ann), to(&ben)], b"waits", SIZE).await;
+    assert_eq!(sent(&cluster.urls[2], &token(&users), body.clone()).await, []);
+    // A node of before joins in: nobody takes one.
+    cluster.restart_with(2, &[("YO_TEST_OLD_GROUP_SEND", "1")]).await;
+    for i in 0..3 {
+        wait_until_async(Duration::from_secs(20), async || !on(&cluster, i).await).await;
+        assert_eq!(send(&cluster.urls[i], &token(&users), body.clone()).await.status(), 404, "hub-{i}");
+    }
+    // An app gone back to a build that does not read it: not handed over, neither here nor from elsewhere, and there.
+    for (i, url) in cluster.urls.iter().enumerate() {
+        assert_eq!(inbox(&ann.phones[0], url, OLD, 0).await.len(), 0, "hub-{i}");
+    }
+    let started = tokio::time::Instant::now();
+    assert_eq!(inbox(&ann.phones[0], &cluster.urls[0], OLD, 2).await.len(), 0);
+    assert!(started.elapsed() >= Duration::from_millis(1500), "its long poll waits");
+    assert!(rows(&cluster, "group_message").iter().sum::<i64>() >= 4, "both rows, twice each");
+    // Every node up again, and switched off.
+    cluster.group_send = None;
+    for i in 0..3 {
+        cluster.restart(i).await;
+    }
+    for i in 0..3 {
+        assert!(!on(&cluster, i).await);
+        assert_eq!(send(&cluster.urls[i], &token(&users), body.clone()).await.status(), 404);
+        assert_eq!(inbox(&ann.phones[0], &cluster.urls[i], OLD, 0).await.len(), 0, "an old build");
+    }
+    for (member, at) in [(&ann, 0), (&ben, 1)] {
+        let got = inbox(&member.phones[0], &cluster.urls[at], NEW, 0).await;
+        assert_eq!(got.len(), 1);
+        assert_eq!(open(member, got[0].envelope.as_slice()).await, b"waits");
+        member.phones[0].ack(&cluster.urls[at], vec![got[0].id]).await;
+    }
+    none_left(&cluster).await;
+}
+
+/// The device fetches somewhere else than when the message was taken, or a hub lost the body: it comes once, from
+/// whichever hub has it. A long poll wakes for one. An account deleted in between leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_for_many_follows_its_device_and_finds_its_body() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "bodyann", &[0], NEW).await;
+    let ben = member(&cluster, "bodyben", &[0], NEW).await;
+    let (users, all, mut sender) = ([ann.user(), ben.user()], [to(&ann), to(&ben)], Sender::new());
+    // Waiting, she is woken.
+    let body = sender.seal(&all, b"wakes", SIZE).await;
+    let (url, token) = (cluster.urls[1].clone(), token(&users));
+    let started = tokio::time::Instant::now();
+    let (got, back) = tokio::join!(inbox(&ann.phones[0], &cluster.urls[0], NEW, 20), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        sent(&url, &token, body).await
+    });
+    assert_eq!((got.len(), back.len()), (1, 0));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    ann.phones[0].ack(&cluster.urls[0], vec![got[0].id]).await;
+    let got = inbox(&ben.phones[0], &cluster.urls[0], NEW, 0).await;
+    ben.phones[0].ack(&cluster.urls[0], vec![got[0].id]).await;
+    none_left(&cluster).await;
+    // Taken at hub-0 for hub-0; she comes at hub-2 next.
+    let body = sender.seal(&all, b"moved", SIZE).await;
+    assert_eq!(sent(&cluster.urls[0], &token, body).await, []);
+    let mut got = Vec::new();
+    for _ in 0..10 {
+        got = inbox(&ann.phones[0], &cluster.urls[2], NEW, 1).await;
+        if !got.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"moved");
+    ann.phones[0].ack(&cluster.urls[2], vec![got[0].id]).await;
+    for (i, url) in cluster.urls.iter().enumerate() {
+        assert_eq!(inbox(&ann.phones[0], url, NEW, 0).await.len(), 0, "once, also at hub-{i}");
+    }
+    // hub-0 lost the body, not Ben's row: from another node.
+    cluster.kill(0);
+    let lost = rusqlite::Connection::open(cluster.root.join("hub-0/stray.db")).unwrap();
+    assert_eq!(lost.execute("DELETE FROM group_body", []).unwrap(), 1);
+    lost.execute("DELETE FROM records WHERE id LIKE 'group_body%'", []).unwrap();
+    drop(lost);
+    cluster.restart(0).await;
+    let mut got = Vec::new();
+    for _ in 0..20 {
+        got = inbox(&ben.phones[0], &cluster.urls[0], NEW, 0).await;
+        if !got.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(open(&ben, got[0].envelope.as_slice()).await, b"moved");
+    // Not acknowledged: he deletes his account instead.
+    let gone = ben.phones[0].signed(&cluster.urls[0], reqwest::Method::DELETE, api::ACCOUNT, vec![]).await;
+    assert!(gone.status().is_success(), "{}", gone.status());
+    // Its body goes with the others' next hour: hub-0, which took it, has none to sweep.
+    wait_for("his row is gone everywhere", Duration::from_secs(30), || rows(&cluster, "group_message") == [0, 0, 0])
+        .await;
+}

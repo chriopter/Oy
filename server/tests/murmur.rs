@@ -3,6 +3,8 @@
 //! register, prekeys (take without duplicates), send at A / fetch at C / ack everywhere,
 //! blob upload at A / download & delete at C, concurrent username race, and device limits.
 
+#[path = "support/group_send.rs"]
+mod group_send;
 #[path = "support/inside.rs"]
 mod inside;
 #[path = "support/ports.rs"]
@@ -61,6 +63,10 @@ struct MurmCluster {
     /// (`YO_TEST_OLD_DORMANT`). Taken by the hubs started after it is set.
     dormant_hour: Option<&'static str>,
     old_dormant: Option<usize>,
+    /// `[apps.yo.group_send]` in every hub's config, beside a second app `other`: its app then has a section, where the
+    /// one of before has none.
+    group_send: Option<&'static str>,
+    apps: bool,
 }
 
 /// Where each hub of a relay cluster is: hub-0 in Europe, hub-1 in America, hub-2 in Asia.
@@ -218,8 +224,23 @@ impl MurmCluster {
             push_log: false,
             dormant_hour: None,
             old_dormant: None,
+            group_send: None,
+            apps: false,
         };
         prepare(&mut cluster);
+        cluster.apps = cluster.group_send.is_some();
+        if cluster.apps {
+            // Both apps' certificates by one trust root, as a network has; the other's own parameters.
+            for args in [
+                &["trust-root", "new", "root.key"][..],
+                &["trust-root", "server", "root.key", "1", "yo.cert"],
+                &["trust-root", "server", "root.key", "2", "other.cert"],
+                &["zk", "new", "other.params"],
+            ] {
+                let made = Command::new(bin).env_clear().current_dir(&keys).args(args).output().unwrap();
+                assert!(made.status.success(), "{args:?}: {}", String::from_utf8_lossy(&made.stderr));
+            }
+        }
         // The operator's key (on the operator's machine in a real mesh, never on a node); every config pins it.
         let pin = cluster.operator_key("operator.key");
         for (i, region) in REGIONS.iter().enumerate() {
@@ -326,6 +347,18 @@ impl MurmCluster {
         let config = format!(
             "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}{push}"
         );
+        let config = match self.apps {
+            true => {
+                let app = |name: &str, cert: &str, zk: &str| {
+                    let (cert, zk) = (keys.join(cert), keys.join(zk));
+                    format!("[apps.{name}]\nlink = true\nserver_certificate = {cert:?}\nzk_params = {zk:?}\n")
+                };
+                let on = self.group_send.map_or(String::new(), |builds| format!("[apps.yo.group_send]\n{builds}\n"));
+                let (yo, other) = (app("yo", "yo.cert", "zk.params"), app("other", "other.cert", "other.params"));
+                format!("{config}{yo}{on}{other}")
+            }
+            false => config,
+        };
         fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
             .env("LISTEN_PID", std::process::id().to_string())
