@@ -1727,6 +1727,78 @@ mod others_tests {
         assert!(node.others.devices.is_empty());
     }
 
+    /// A message made an ordinary envelope (`Store::unshare`) that comes while a device waits ends the fetch of an app
+    /// that reads it, and not that of one that does not: it would answer with nothing and be asked again at once. A Yo
+    /// ends that one as ever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_withheld_envelope_ends_no_long_poll() {
+        use axum::{body::Body, http::Request};
+        use oyip::seal::envelope::{KEPT_ONCE, SEALED};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::groups::tests::murmur_hub(dir.path());
+        let pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+        let device = db::NewDevice {
+            device_id: PHONE,
+            device_key: [1; 32],
+            auth_key: pair.public_key.public_key_bytes().try_into().unwrap(),
+            registration_id: 1,
+            push_platform: 0,
+            push_token: Vec::new(),
+            app: None,
+            version: None,
+        };
+        let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
+        hub.db.register("yo", b"ANN", "ANN", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).await.unwrap();
+        // Known from a section that is gone.
+        let first = vec![("yo".to_owned(), vec![("ios".to_owned(), 7)])];
+        tokio::task::block_in_place(|| hub.db.note_first_builds(&first)).unwrap();
+        // The first bytes and ids of what a fetch of `app` got, and how long it took.
+        let fetch = async |app: &str, wait: u64| {
+            let (path, time) = (api::inbox_path(wait), now_ms());
+            let message = oyip::net::request::to_be_signed("GET", &path, time, b"");
+            let signature = pair.private_key.calculate_signature(&message, &mut rand::rng()).unwrap();
+            let mut request = Request::get(&path)
+                .header(HEADER_DEVICE, oyip::b64(&PHONE))
+                .header(oyip::net::request::HEADER_TIME, time.to_string())
+                .header(oyip::net::request::HEADER_SIGNATURE, oyip::b64(&signature))
+                .header(api::HEADER_APP, app)
+                .body(Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 1], 1))));
+            let started = Instant::now();
+            let answer = hub.inside().oneshot(request).await.unwrap();
+            assert_eq!(answer.status(), 200);
+            let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+            let items = oyip::decode::<api::Inbox>(&body).unwrap().items;
+            let got: Vec<(u8, u64)> = items.iter().map(|i| (i.envelope.as_slice()[0], i.id)).collect();
+            (got, started.elapsed())
+        };
+        let store = hub.db.murm.as_ref().unwrap();
+        // One comes in the middle of a wait.
+        let comes = async |first: u8| {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(hub.waiting.lock().unwrap().len(), 1, "it waits");
+            let id = store.next_id(&store.read().unwrap()).unwrap();
+            let node = [store.node_id().to_owned()];
+            store.store_envelope(id, &PHONE, &node, now_ms(), &[first, 1, 2, 3]).await.unwrap();
+            id
+        };
+        let (old, new) = ("ios/6", "ios/7");
+        assert!(fetch(new, 0).await.0.is_empty());
+        let ((got, took), id) = tokio::join!(fetch(new, 20), comes(KEPT_ONCE));
+        assert_eq!(got, [(KEPT_ONCE, id)]);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        hub.db.ack(&PHONE, &[id]).await.unwrap();
+        let ((got, took), withheld) = tokio::join!(fetch(old, 4), comes(KEPT_ONCE));
+        assert_eq!(got, []);
+        assert!(took > Duration::from_millis(3900), "ended by what it is not handed: {took:?}");
+        let ((got, took), id) = tokio::join!(fetch(old, 20), comes(SEALED));
+        assert_eq!(got, [(SEALED, id)]);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_eq!(fetch(new, 20).await.0, [(KEPT_ONCE, withheld), (SEALED, id)]);
+    }
+
     /// More waiting phones than one round asks for, or looks at: each is asked for within as many rounds as they need,
     /// also with those between them left out whose Yos come here.
     #[test]

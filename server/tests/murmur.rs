@@ -347,9 +347,15 @@ impl MurmCluster {
             false => String::new(),
         };
         let collect = self.collect_deletes_s.map_or(String::new(), |s| format!("collect_deletes_s = {s}\n"));
-        let push = if self.push_log { "[push]\nenabled = true\nunifiedpush = true\n" } else { "" };
+        // With apps it is the app's.
+        let push = match (self.push_log, self.apps) {
+            (false, _) => String::new(),
+            (true, apps) => {
+                format!("[{}push]\nenabled = true\nunifiedpush = true\n", if apps { "apps.yo." } else { "" })
+            }
+        };
         let config = format!(
-            "listen = \"{addr}\"\n{collect}[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}{push}"
+            "listen = \"{addr}\"\n{collect}[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}"
         );
         let config = match self.apps {
             true => {
@@ -359,9 +365,9 @@ impl MurmCluster {
                 };
                 let on = self.group_send.map_or(String::new(), |builds| format!("[apps.yo.group_send]\n{builds}\n"));
                 let (yo, other) = (app("yo", "yo.cert", "zk.params"), app("other", "other.cert", "other.params"));
-                format!("{config}{yo}{on}{other}")
+                format!("{config}{yo}{on}{push}{other}")
             }
-            false => config,
+            false => config + &push,
         };
         fs::write(&hub_config, config).unwrap();
         cmd.env_clear()
@@ -4557,7 +4563,7 @@ fn unifiedpush(name: &str) -> api::Push {
 fn pushes(cluster: &MurmCluster, name: &str) -> usize {
     // The hubs note a push's URL by its SHA-256 only.
     let endpoint = hex(&sha2::Sha256::digest(format!("https://push.example/{name}").as_bytes()));
-    (0..3)
+    (0..cluster.hubs.len())
         .map(|i| fs::read_to_string(cluster.root.join(format!("push-{i}.log"))).unwrap_or_default())
         .map(|log| log.lines().filter(|l| *l == endpoint).count())
         .sum()

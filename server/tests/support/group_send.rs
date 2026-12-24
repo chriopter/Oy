@@ -968,8 +968,8 @@ async fn join_fourth(cluster: &mut MurmCluster, env: &[(&str, &str)]) {
 
 /// Messages made ordinary envelopes for a new app, then hubs of the release before, then this one without the section:
 /// the app, put back meanwhile, is handed none of them at any hub, also one that joined since; its other Yos come as
-/// ever, at once where it waits for one, and nothing answers its long poll in vain. New again it gets each once, but not
-/// while one hub is configured with a later build.
+/// ever, at once where it waits for one, and nothing answers its long poll in vain nor pushes again for what is withheld.
+/// New again it gets each once, but not while one hub is configured with a later build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
     let mut cluster = cluster(|_| {}).await;
@@ -990,11 +990,15 @@ async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
     }
     cluster.three_voters().await;
     cluster.group_send = None;
+    cluster.push_log = true;
     for i in 0..3 {
         cluster.restart(i).await;
     }
     cluster.three_voters().await;
     join_fourth(&mut cluster, &[]).await;
+    let push = oyip::encode(&unifiedpush("withheldann"));
+    assert_eq!(phone.signed(&cluster.urls[0], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    push_known(&cluster, phone.device).await;
     let mut yos = 0;
     for i in [0, 1, 3] {
         let status = definite(async || deliver_status(&cluster.urls[i], &phone.user, &phone.hash, 1).await).await;
@@ -1013,13 +1017,18 @@ async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
     let got = inbox(phone, &cluster.urls[0], OLD, 0).await;
     phone.ack(&cluster.urls[0], got.iter().map(|i| i.id).collect()).await;
     // A long poll lasts as long as it asks to, wherever: those withheld end none. (The first may still find the word of
-    // the deletes on its way.)
+    // the deletes on its way.) Nor is a push sent for them, over some fifty of the hubs' minutes (`YO_MINUTE_MS`).
+    wait_for("a push for her Yos", Duration::from_secs(10), || pushes(&cluster, "withheldann") > 0).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let pushed = pushes(&cluster, "withheldann");
+    assert!(pushed <= yos, "{pushed}");
     for url in &cluster.urls {
         inbox(phone, url, OLD, 1).await;
         let started = std::time::Instant::now();
         assert_eq!(inbox(phone, url, OLD, 5).await.len(), 0);
         assert!(started.elapsed() > Duration::from_millis(4500), "{:?} at {url}", started.elapsed());
     }
+    assert_eq!(pushes(&cluster, "withheldann"), pushed, "again for what is withheld");
     // And a Yo ends it.
     let started = std::time::Instant::now();
     let (got, status) = tokio::join!(inbox(phone, &cluster.urls[0], OLD, 20), async {
@@ -1029,6 +1038,9 @@ async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
     assert_eq!((status, got.len(), sealed(&got)), (202, 1, true));
     assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
     phone.ack(&cluster.urls[0], vec![got[0].id]).await;
+    wait_for("the push of that Yo", Duration::from_secs(10), || pushes(&cluster, "withheldann") > pushed).await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(pushes(&cluster, "withheldann"), pushed + 1, "one, though two are withheld still");
     // One hub with a later build: by the higher, everywhere.
     cluster.group_send = Some("ios = 202612250000");
     cluster.restart(1).await;
