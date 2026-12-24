@@ -892,6 +892,9 @@ impl Hub {
         }
         let Ok(place) = self.acks_behind.clone().try_acquire_owned() else { return Ok(false) };
         self.others().acks_begin(device, ids);
+        if let Some(store) = &self.db.murm {
+            store.acks_go_on(&device, ids, true);
+        }
         let (hub, ids, at) = (self.clone(), ids.to_vec(), self.clock_ms());
         tokio::spawn(async move {
             let _place = place;
@@ -911,6 +914,9 @@ impl Hub {
                 wait *= 2;
             };
             hub.others().acks_end(&device, &ids, gone);
+            if let Some(store) = &hub.db.murm {
+                store.acks_go_on(&device, &ids, false);
+            }
         });
         Ok(true)
     }

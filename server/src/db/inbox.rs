@@ -490,9 +490,38 @@ impl Store {
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
-        ro.prepare_cached("SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)")?
-            .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
+        // Read before the rows: one deleted in between is in neither.
+        let acking =
+            self.acking.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(d).cloned().unwrap_or_default();
+        let look = most.saturating_add(acking.len() as u32);
+        let count: u32 = ro
+            .prepare_cached("SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)")?
+            .query_row(rusqlite::params![hex(d), look], |r| r.get(0))?;
+        if count < most || acking.is_empty() {
+            return Ok(count.min(most));
+        }
+        // Full only with those acknowledged whose delete goes on: they take no room.
+        let mut lies = ro.prepare_cached("SELECT 1 FROM stray.message WHERE id=? AND device=?")?;
+        let mut going = 0;
+        for id in &acking {
+            going += u32::from(lies.exists(rusqlite::params![id.to_string(), hex(d)])?);
+        }
+        Ok((count - going).min(most))
     }
+
+    /// Envelopes acknowledged here whose delete goes on after the answer, and the delete's end (`message_count`).
+    pub(crate) fn acks_go_on(&self, d: &DeviceId, ids: &[u64], go_on: bool) {
+        let mut acking = self.acking.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if go_on {
+            acking.entry(*d).or_default().extend(ids);
+        } else if let Some(left) = acking.get_mut(d) {
+            ids.iter().for_each(|id| _ = left.remove(id));
+            if left.is_empty() {
+                acking.remove(d);
+            }
+        }
+    }
+
     /// Whether this node holds an envelope for the device beside those of `gone`.
     pub(crate) fn waits_but(
         &self,
@@ -927,6 +956,29 @@ mod tests {
         assert!(waits(&[]) && waits(&ids[..1]) && waits(&ids[1..]) && waits(&[1, 2, 3]));
         assert!(!waits(&ids));
         assert!(!store.waits_but(&[8; 16], &Default::default(), &conn).unwrap());
+    }
+
+    /// Nor does it take room: a device that made room is not left out of what comes while its delete goes on.
+    #[test]
+    fn an_acknowledged_envelope_still_lying_there_takes_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let device = [7u8; 16];
+        let mut ids = Vec::new();
+        for _ in 0..4 {
+            let id = store.next_id(&store.read().unwrap()).unwrap();
+            store.wait(store.store_envelope(id, &device, &["hub-0".to_owned()], 1_800_000_000_000, b"yo")).unwrap();
+            ids.push(id);
+        }
+        let conn = store.read().unwrap();
+        let count = |most| store.message_count(&device, most, &conn).unwrap();
+        assert_eq!((count(3), count(4), count(9)), (3, 4, 4));
+        store.acks_go_on(&device, &[ids[0], ids[1], 1], true);
+        assert_eq!((count(2), count(3), count(4)), (2, 2, 2), "two of the four go");
+        store.acks_go_on(&device, &[ids[0]], false);
+        assert_eq!(count(4), 3, "one that could not be deleted is handed out again");
+        store.acks_go_on(&device, &[ids[1], 1], false);
+        assert!(count(4) == 4 && store.acking.lock().unwrap().is_empty());
     }
 
     #[test]
