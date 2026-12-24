@@ -1236,6 +1236,53 @@ pub(crate) async fn post_ack(State(hub): Hubs, Auth(device, body): Auth) -> Res<
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Whether a delivery warrants a visible push (`HEADER_URGENT`).
+pub(crate) fn urgent(headers: &HeaderMap) -> Res<bool> {
+    match headers.get(api::HEADER_URGENT).map(|v| v.as_bytes()) {
+        None | Some(b"true") => Ok(true),
+        Some(b"false") => Ok(false),
+        _ => Err(bad()),
+    }
+}
+
+/// A recipient's bucket is empty for so many ms: `429` naming the recipient.
+pub(crate) fn limited(ms: u64) -> Refusal {
+    error::limited("recipient", Some(ms.div_ceil(60_000).clamp(1, 60) * 60_000))
+}
+
+/// What the writer made of a delivery.
+pub(crate) async fn written(outcome: tokio::sync::oneshot::Receiver<Result<Delivered, Refusal>>) -> Res<Delivered> {
+    outcome.await.unwrap_or_else(|_| Err(failed(StatusCode::INTERNAL_SERVER_ERROR, "writer")))
+}
+
+impl Hub {
+    /// `cost` bytes of a contact's or a group's delivery from the recipient's bucket, or the ms until it has them; a
+    /// bot's inbox passes.
+    pub(crate) fn inbound(&self, app: &crate::apps::App, user: &UserId, cost: usize) -> Result<(), u64> {
+        if self.bot(user).is_some() {
+            return Ok(());
+        }
+        let limits = &app.config.limits;
+        let (size, per) = (limits.recipient_bytes_burst, limits.recipient_bytes_per_hour);
+        let key = format!("inbound:{}", oyip::b64(user));
+        self.limiter.take_shaped(key, cost as u64, size, per, crate::request::HOUR)
+    }
+
+    /// To the writer; full (it is behind) or gone: "later", the envelope stays with its sender. Never waits here.
+    pub(crate) fn queue(&self, delivery: Delivery) -> Res<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (size, queued) = (delivery.size, &self.queued_bytes);
+        if queued.fetch_add(size, Relaxed) + size > QUEUED_BYTES {
+            queued.fetch_sub(size, Relaxed);
+            return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "writer"));
+        }
+        self.delivery_queue(&delivery.user.clone()).try_send(delivery).map_err(|_| {
+            queued.fetch_sub(size, Relaxed);
+            failed(StatusCode::SERVICE_UNAVAILABLE, "writer")
+        })
+    }
+}
+
 /// `POST /v1/inbox/{user}`: an envelope for every device of a user, if the sender's view of them is the hub's (3.2).
 /// Sealed: no identity, but for a request (spec 3.3).
 pub(crate) async fn post_envelope(
@@ -1248,11 +1295,7 @@ pub(crate) async fn post_envelope(
     body: Bytes,
 ) -> Res<(StatusCode, Vec<u8>)> {
     let user: UserId = path_id(&user)?;
-    let urgent = match headers.get(api::HEADER_URGENT).map(|v| v.as_bytes()) {
-        None | Some(b"true") => true,
-        Some(b"false") => false,
-        _ => return Err(bad()),
-    };
+    let urgent = urgent(&headers)?;
     // Whether the sender says so itself: without the header it is only taken for shown.
     let named = headers.contains_key(api::HEADER_URGENT);
     let devices_hash: [u8; 32] = header(&headers, HEADER_DEVICES).and_then(b64_array).ok_or_else(bad)?;
@@ -1353,7 +1396,6 @@ pub(crate) async fn post_envelope(
     // A contact's delivery: the envelope bytes into the recipient's inbox from everyone (4.1, Signal's inbound
     // message bytes), not what waits; a bot's inbox and the server's own services pass. `429` naming the recipient,
     // `Retry-After` in whole minutes: the answer of every limit, telling nothing of the inbox.
-    let limited = |ms: u64| error::limited("recipient", Some(ms.div_ceil(60_000).clamp(1, 60) * 60_000));
     // Those with a key of before, from everyone together: a few a day, and a few waiting. First, so what is refused takes
     // none of the bytes its friends have. Marked for the device, which takes nothing of them but a friend's new key.
     let quiet = takers.is_some();
@@ -1366,12 +1408,8 @@ pub(crate) async fn post_envelope(
         }
         copies.iter_mut().for_each(|(_, envelope)| envelope.insert(0, oyip::seal::envelope::EARLIER));
     }
-    if request.is_none() && !from_bot && hub.bot(&user).is_none() {
-        let limits = &app.config.limits;
-        let key = format!("inbound:{}", oyip::b64(&user));
-        let (size, per) = (limits.recipient_bytes_burst, limits.recipient_bytes_per_hour);
-        let cost = body.len() as u64;
-        hub.limiter.take_shaped(key, cost, size, per, crate::request::HOUR).map_err(limited)?;
+    if request.is_none() && !from_bot {
+        hub.inbound(&app, &user, body.len()).map_err(limited)?;
     }
     // Taken now, before the writer stores it (requests sent together must not pass one token), given back unless stored.
     let reserved = match request {
@@ -1386,41 +1424,23 @@ pub(crate) async fn post_envelope(
     // group (a stranger's request may be dropped unseen), not the account's own, nor with a key of before.
     let shown = (urgent && named && !signed && !quiet).then(|| app.config.limits.envelope_ttl_days * 24);
 
-    // To the writer; full (it is behind) or gone: "later", the envelope stays with its sender. Never waits here.
-    let size = body.len();
-    let queued = &hub.queued_bytes;
-    if queued.fetch_add(size, std::sync::atomic::Ordering::Relaxed) + size > QUEUED_BYTES {
-        queued.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
-        return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "writer"));
-    }
     let (stored, outcome) = tokio::sync::oneshot::channel();
-    let runtime = tokio::runtime::Handle::current();
-    hub.delivery_queue(&user)
-        .try_send(Delivery {
-            user,
-            devices_hash,
-            from: if hub.db.murm.is_some() { sending_device } else { from },
-            copies,
-            size,
-            most,
-            urgent,
-            shown,
-            quiet,
-            from_bot,
-            request: reserved,
-            stored,
-            runtime,
-        })
-        .map_err(|_| {
-            queued.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
-            failed(StatusCode::SERVICE_UNAVAILABLE, "writer")
-        })?;
-    let outcome = match outcome.await {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(refusal)) => return Err(refusal),
-        Err(_) => return Err(failed(StatusCode::INTERNAL_SERVER_ERROR, "writer")),
-    };
-    match outcome {
+    hub.queue(Delivery {
+        user,
+        devices_hash,
+        from: if hub.db.murm.is_some() { sending_device } else { from },
+        copies,
+        size: body.len(),
+        most,
+        urgent,
+        shown,
+        quiet,
+        from_bot,
+        request: reserved,
+        stored,
+        runtime: tokio::runtime::Handle::current(),
+    })?;
+    match written(outcome).await? {
         Delivered::Failed(error) => Err(error.into()),
         Delivered::Stored(_) => {
             if let Some(sender) = request {

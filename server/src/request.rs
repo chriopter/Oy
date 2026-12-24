@@ -418,6 +418,11 @@ impl Hub {
         self.limiter.allow(key, per, window)
     }
 
+    /// `limit` for what takes `cost` tokens at once.
+    fn limit_n(&self, key: String, cost: u32, per: u32, window: Duration) -> bool {
+        per == u32::MAX || self.limiter.allow_n(key, cost.into(), per.into(), window)
+    }
+
     /// A signed request's limit by `kind` and an id of `signed`'s; none for the operator's bot accounts.
     pub(crate) fn limit_signed(&self, signed: &Signed, kind: &str, id: &[u8], per: u32, window: Duration) -> Res<()> {
         if self.bot(&signed.user_id).is_some() || per == u32::MAX {
@@ -441,21 +446,38 @@ impl Hub {
         per: u32,
         window: Duration,
     ) -> bool {
+        self.limit_ip_n(app, kind, peer, headers, (1, per), window)
+    }
+
+    /// `limit_ip` for what counts `cost` times, all or nothing; never more than the bucket holds, or it would pass never.
+    fn limit_ip_n(
+        &self,
+        app: Option<&str>,
+        kind: &str,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+        (cost, per): (u32, u32),
+        window: Duration,
+    ) -> bool {
         let key = format!("{}:{kind}:ip:{}", app.unwrap_or(""), self.ip(peer, headers));
-        self.own_service(peer, headers) || self.limit(key, per, window)
+        self.own_service(peer, headers) || self.limit_n(key, cost.min(per).max(1), per, window)
     }
 
     /// An unsigned request, of every route, by address and the app it names: `429` `ip`. The app, for what follows.
     pub(crate) fn limit_anonymous(&self, peer: SocketAddr, headers: &HeaderMap) -> Res<Arc<crate::apps::App>> {
+        self.limit_anonymous_n(peer, headers, 1)
+    }
+
+    /// `limit_anonymous` for one that does what `cost` would (a message to so many accounts).
+    pub(crate) fn limit_anonymous_n(
+        &self,
+        peer: SocketAddr,
+        headers: &HeaderMap,
+        cost: u32,
+    ) -> Res<Arc<crate::apps::App>> {
         let app = self.request_app(headers)?;
-        match self.limit_ip(
-            Some(app.name()),
-            "anonymous",
-            peer,
-            headers,
-            app.config.limits.anonymous_per_ip_minute,
-            MINUTE,
-        ) {
+        let per = app.config.limits.anonymous_per_ip_minute;
+        match self.limit_ip_n(Some(app.name()), "anonymous", peer, headers, (cost, per), MINUTE) {
             true => Ok(app),
             false => Err(error::limited("ip", None)),
         }

@@ -346,6 +346,11 @@ impl Hub {
     /// Whether a delivery to `user` carries a good group send token for them (spec 3.4), by `app`'s params: a
     /// contact's then.
     pub(crate) fn endorsed(&self, app: &App, user: &UserId, token: &str) -> bool {
+        self.all_endorsed(app, std::slice::from_ref(user), token)
+    }
+
+    /// `endorsed` for a message to several accounts: the token is good for exactly these together, no fewer, no more.
+    pub(crate) fn all_endorsed(&self, app: &App, users: &[UserId], token: &str) -> bool {
         let Some(token) = oyip::unb64(token)
             .ok()
             .and_then(|bytes| zkgroup::deserialize::<zkgroup::groups::GroupSendFullToken>(&bytes).ok())
@@ -359,7 +364,7 @@ impl Hub {
             return false;
         }
         let key = GroupSendDerivedKeyPair::for_expiration(expiration, &app.zk.secret);
-        token.verify([ServiceId::from(aci(user))], now, &key).is_ok()
+        token.verify(users.iter().map(|user| ServiceId::from(aci(user))), now, &key).is_ok()
     }
 }
 
