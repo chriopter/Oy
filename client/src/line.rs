@@ -72,6 +72,8 @@ struct Question {
     time: (u64, u64),
     /// Signed anew after a `401`: once.
     resigned: bool,
+    /// Whom a lookup asks about (`Client::asks_about`).
+    whom: Option<String>,
     /// What it is about, as it was then (`Client::about`).
     about: Option<[u8; 32]>,
     /// One of the day's lookups for recovery (`Client::recovery_lookup`): asked anew, it is one more of them.
@@ -453,6 +455,16 @@ impl<C: AppContent> Client<C> {
             || self.only_an_id(&user)
     }
 
+    /// The account a lookup asks about, as far as it is known here.
+    fn asks_about(&self, path: &str, body: &[u8]) -> Option<String> {
+        let handle = (path == api::LOOKUP).then(|| decode::<api::Lookup>(body).ok())??.handle;
+        match handle.kind {
+            oyip::net::handle::KIND_USER => Some(hex(handle.value.as_slice())),
+            oyip::net::handle::KIND_ACCOUNT_KEY => self.user_with(&handle),
+            _ => None,
+        }
+    }
+
     /// Who is known here by the account key `handle` is.
     fn user_with(&self, handle: &Handle) -> Option<String> {
         let key: Key = handle.value.as_slice().try_into().ok()?;
@@ -792,6 +804,7 @@ impl<C: AppContent> Client<C> {
         }
         let time = (self.last_request_ms, (self.clock)());
         let transport = self.transport.clone();
+        let whom = self.asks_about(path, body);
         let turn = path.starts_with(api::INBOX).then(|| self.inbox_turn.clone());
         let line = self.line.as_mut().expect("asked by `on_line`");
         let what = sha256(&[method.as_bytes(), b" ", path.as_bytes(), b"\n", body].concat());
@@ -838,7 +851,13 @@ impl<C: AppContent> Client<C> {
         }
         let kind = [api::LOOKUP, api::GROUP_CREDENTIAL, api::GROUPS].into_iter().find(|kind| path.starts_with(kind));
         // Nothing older is taken after one of a later asking: noted with others only if none waits on what they say.
-        if !noted && (!line.round.open || (kind.is_some() && kind == line.round.kind)) {
+        // Two about the same account neither: which of them the hub answers first is not known.
+        let beside = !noted && whom.is_some() && line.questions.iter().any(|q| q.answer.is_none() && q.whom == whom);
+        if beside {
+            // Nor what comes after it: that answer would be older than this one's, and asked for again.
+            line.round.kind = None;
+        }
+        if !noted && !beside && (!line.round.open || (kind.is_some() && kind == line.round.kind)) {
             line.questions.push(Question {
                 key,
                 transport,
@@ -849,6 +868,7 @@ impl<C: AppContent> Client<C> {
                 body: body.to_vec(),
                 time,
                 resigned: false,
+                whom,
                 about: None,
                 recovery,
                 asked: line.asked + 1,
@@ -981,6 +1001,30 @@ mod tests {
         while line.ask() {}
         assert_eq!(times(&hub, api::LOOKUP), TOGETHER);
         assert!(line.questions.len() == 3 * TOGETHER && line.questions.iter().all(pauses));
+    }
+
+    /// Two questions about one account are never under way at once: the later answer could be the older one, and what it
+    /// says of the devices would be refused. Those about others go together.
+    #[test]
+    fn one_account_is_asked_about_one_by_one() {
+        let (hub, mut c) = client(status::NOT_FOUND);
+        let mut asked = Vec::new();
+        let mut line = Line::default();
+        for _ in 0..4 {
+            let step = |c: &mut Client<Demo>| {
+                for (user, flags) in [(1, 0), (2, 0), (1, api::LOOKUP_PREKEYS), (3, 0)] {
+                    _ = c.lookup(&Handle::user(&[user; 16]), flags, Vec::new());
+                }
+                Ok(())
+            };
+            if c.round(&mut line, step).unwrap().is_some() {
+                break;
+            }
+            while line.ask() {}
+            line.asked();
+            asked.push(times(&hub, api::LOOKUP));
+        }
+        assert_eq!(asked, [2, 4], "each once, the last two together");
     }
 
     /// Too many inbox requests of this device at once: the inbox waits a moment, nobody else does. A limit the hub names

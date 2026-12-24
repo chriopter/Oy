@@ -219,6 +219,9 @@ pub(crate) fn vault_error(_: oyip::Error) -> Error {
     Error::Protocol("vault")
 }
 
+/// Another account's roster older than the one known here.
+const ROSTER_OLDER: &str = "roster older";
+
 impl<C: AppContent> Client<C> {
     // ---- what the app asks ----
 
@@ -1225,7 +1228,8 @@ impl<C: AppContent> Client<C> {
                 return Err(Error::Protocol("identity changed"));
             }
             if roster.serial < pin.serial {
-                return Err(Error::Protocol("roster older"));
+                // From before what is known here (a node of the hub behind the others): not now, asked again.
+                return Err(Error::Network(ROSTER_OLDER.into()));
             }
             before = pin.devices.iter().chain(&pin.before).filter(|key| !devices.contains(key)).copied().collect();
             before.truncate(crate::gone::PER_CONTACT);
@@ -2122,7 +2126,8 @@ mod tests {
         c.check_identity(&found(them, &secret), Some(&proof(them, &secret, 5, 3, &[[7; 32], [9; 32]]))).unwrap();
         assert!(c.vouched(&user, &[9; 32]), "a newer roster");
         let older = proof(them, &secret, 5, 2, &[[7; 32]]);
-        assert!(matches!(c.check_identity(&found(them, &secret), Some(&older)), Err(Error::Protocol("roster older"))));
+        let error = c.check_identity(&found(them, &secret), Some(&older)).unwrap_err();
+        assert!(error == Error::Network(ROSTER_OLDER.into()) && retryable(&error), "asked again, nothing dropped");
         let changed = proof(them, &secret, 6, 4, &[[7; 32]]);
         assert!(matches!(
             c.check_identity(&found(them, &secret), Some(&changed)),
