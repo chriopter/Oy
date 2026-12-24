@@ -364,6 +364,13 @@ impl<C: AppContent> Client<C> {
         // Saved, or not made at all: a block only in memory would be lost on restart with what came meanwhile.
         self.atomic(|c| {
             let friend = c.state.contacts.get(&user).is_some_and(|c| c.blocked && c.accepted);
+            // Known here only as blocked, from the storage, which has them as a friend: one here too from now on. Not
+            // `said_yes`: their key goes sealed or waits, as for whom this device never wrote to.
+            let stored = !c.state.stateless
+                && c.state.lists.friend(&user).is_some_and(|f| !f.removed.value && !f.removed.unset());
+            if let (false, true, Some(contact)) = (blocked, stored, c.state.contacts.get_mut(&user)) {
+                contact.accepted |= contact.blocked;
+            }
             c.apply_block(&user, blocked);
             if friend && !blocked {
                 c.said_yes(&user);

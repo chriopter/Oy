@@ -943,6 +943,28 @@ fn an_unblocked_friend_who_made_a_new_key_meanwhile_needs_a_tap() {
     }
 }
 
+/// A device linked later knows the friend only from the storage: the key goes out from there at once, sealed, and what the
+/// friend wrote meanwhile comes without a word to them first.
+#[test]
+fn a_friend_known_from_the_storage_gets_the_key() {
+    let Pair { mut a, mut b, b_id, _world: w, .. } = pair("STORED");
+    a.set_blocked(&b_id, true).unwrap();
+    a.write_storage().unwrap();
+    let line2 = Watch::new(&w, 0);
+    let mut a2 = register(line2.clone(), "STOREDAAA", Some(a.account_secret()), &w.zk);
+    rounds(3, &mut [&mut a2, &mut a]);
+    assert!(a2.saved().state.contacts.get(&b_id).is_some_and(|c| c.blocked && !c.accepted), "known as blocked only");
+    b.send(a.user_id(), text("while blocked")).unwrap();
+    rounds(2, &mut [&mut b]);
+    assert!(kept(&b) > 0);
+    // The other device is off.
+    a2.set_blocked(&b_id, false).unwrap();
+    rounds(2, &mut [&mut b]);
+    assert_eq!((kept(&b), key_of(&b, a.user_id())), (0, a2.saved().state.profile_key));
+    assert_eq!(texts(&mut a2), ["while blocked"]);
+    assert!(!line2.to(&b_id).contains(&true), "never signed");
+}
+
 /// An app of before the walk (1.0.3) makes a key and is updated before the hub was told. The storage still says of the
 /// rotation before it that a new build began it; the updated app knows the key is its own and goes on at once, not after
 /// the ten minutes another device would wait (seen in the gate, chaos seed 72: a Yo 556 s late).
