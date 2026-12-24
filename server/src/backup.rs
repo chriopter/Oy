@@ -219,11 +219,16 @@ pub(crate) const EXTRA_SYNCED: [&str; 23] = [
     "push_banned",
     "ops_row",
 ];
+/// The first builds that read messages to several accounts, a row for each node of the old mesh: `oy migrate` writes the
+/// highest of each platform as the new node's own. An export makes ordinary envelopes of all that wait (`shared::each_in`),
+/// and a hub that knows no first build hands those to nobody: without them, and without the section in its file, not even
+/// an app that reads them would get its own before they expire.
+pub(crate) const FIRST_BUILDS: &str = "group_first_build";
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
 const NOT_RESTORED: [(&str, &str); 30] = [
     ("group_look", "each member writes its own once they are configured, by its member id"),
-    ("group_first_build", "each node writes its own again; none: not known, which withholds"),
+    (FIRST_BUILDS, "the highest of each platform goes along, as the new node's own"),
     ("device_build", "each device's next fetch gives it again; none: not known, which keeps"),
     ("device_takes_earlier", "each device says it again with its next fetch"),
     ("attest_challenge", "short-lived, expires"),
@@ -349,7 +354,7 @@ pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
     for table in LOCAL {
         copy("l", table)?;
     }
-    for table in EXTRA_SYNCED {
+    for table in EXTRA_SYNCED.into_iter().chain([FIRST_BUILDS]) {
         let Some(sql) = tx
             .query_row("SELECT sql FROM s.sqlite_schema WHERE type='table' AND name=?1", [table], |r| {
                 r.get::<_, String>(0)

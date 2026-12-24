@@ -1437,3 +1437,144 @@ async fn acknowledged_again_a_message_for_many_goes_where_it_still_lies() {
     assert_eq!(rows_at(&cluster, 1, hers), 0, "deleted at hub 1 with this acknowledgement");
     assert_eq!(gets(his, &cluster.urls[1], 1).await[0].id, theirs, "another's stays");
 }
+
+/// A new first hub `i` of a mesh of its own, made of a backup: `oy migrate` of `export`, then started.
+async fn restored(cluster: &mut MurmCluster, i: usize, export: &str) {
+    let config = fs::read_to_string(cluster.root.join("config-0/murmur.toml")).unwrap();
+    let config: toml::Table = toml::from_str(&config).unwrap();
+    cluster.configure(i, REGIONS[0], config["cluster"]["operator_keys"][0].as_str().unwrap());
+    oy(cluster, i, &["migrate", "--from", &format!("{export}/yo-hub.sqlite")]);
+    let (hub, url) = cluster.spawn(i, Launch::Again).await;
+    cluster.hubs.push(hub);
+    cluster.urls.push(url);
+    cluster.wait_serving(i).await;
+}
+
+/// `oy` with hub `i`'s murmur.toml, as the backup script calls it: what it printed.
+fn oy(cluster: &MurmCluster, i: usize, args: &[&str]) -> String {
+    let dir = cluster.root.join(format!("config-{i}"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_oy"));
+    command.env_clear().current_dir(&dir).env("MURMUR_CONFIG", dir.join("murmur.toml"));
+    let output = command.args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// A backup of one hub with messages to several accounts waiting, restored with the section and without: each comes once,
+/// beside the ordinary ones and as they do, also those acknowledged since the backup; to an app that cannot read them
+/// none, from the first fetch on, and to one that can its own. A row whose body the backup does not have, and a body
+/// without a row, are left out and hold up nothing. With the section group sending comes on by itself; without it the
+/// hub says that it is off, not that it never was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restored_backup_hands_out_once_what_waited() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "restoreann", &[0], NEW).await;
+    let ben = member(&cluster, "restoreben", &[0], NEW).await;
+    let (hers, his) = (&ann.phones[0], &ben.phones[0]);
+    let (users, all, mut sender) = ([ann.user(), ben.user()], [to(&ann), to(&ben)], Sender::new());
+    // For both: one that waits, one she acknowledges after the backup, one whose body goes, one whose rows go; an ordinary Yo
+    // after each of the first two.
+    let url = cluster.urls[0].clone();
+    for (n, text) in [&b"waits"[..], b"acknowledged", b"no body", b"no row"].into_iter().enumerate() {
+        let body = sender.seal(&all, text, SIZE).await;
+        assert_eq!(sent(&url, &token(&users), body).await, []);
+        if n > 1 {
+            continue;
+        }
+        for phone in [hers, his] {
+            assert_eq!(definite(async || deliver_status(&url, &phone.user, &phone.hash, 1).await).await, 202);
+        }
+    }
+    let before = [gets(hers, &url, 6).await, gets(his, &url, 6).await];
+    let mut kinds = Vec::new();
+    for (whose, got) in [(&ann, &before[0]), (&ben, &before[1])] {
+        let mut texts = Vec::new();
+        for one in got {
+            let envelope = one.envelope.as_slice();
+            texts.push(match envelope[0] {
+                oyip::seal::envelope::KEPT_ONCE => String::from_utf8(open(whose, envelope).await).unwrap(),
+                _ => "ordinary".into(),
+            });
+        }
+        kinds.push(texts);
+    }
+    assert_eq!(kinds[0], ["waits", "ordinary", "acknowledged", "ordinary", "no body", "no row"].map(String::from));
+    assert_eq!(kinds[0], kinds[1]);
+    // His app is put back to one that cannot read them: withheld from now on.
+    assert_eq!(inbox(his, &url, OLD, 0).await.len(), 2);
+    known_build(&cluster, his, OLD).await;
+
+    let at = |name: &str| cluster.root.join(name).to_str().unwrap().to_owned();
+    let (snapshot, export) = (at("snapshot"), at("export"));
+    oy(&cluster, 0, &["backup", "snapshot", &snapshot]);
+    // Between backup and restore she has one of each kind.
+    hers.ack(&url, vec![before[0][2].id, before[0][3].id]).await;
+    assert_eq!(gets(hers, &url, 4).await.len(), 4);
+    for i in 0..3 {
+        cluster.kill(i);
+    }
+    let stray = rusqlite::Connection::open(format!("{snapshot}/stray.db")).unwrap();
+    let count = |sql: &str| stray.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let held = ["message", "group_message", "group_body"].map(|t| count(&format!("SELECT count(*) FROM {t}")));
+    assert_eq!(held, [4, 8, 4], "what the backup holds: ordinary ones, rows, bodies");
+    let id = |n: usize| before[0][n].id.to_string();
+    let body = |n: usize| -> String {
+        stray.query_row("SELECT body FROM group_message WHERE id=?1", [id(n)], |r| r.get(0)).unwrap()
+    };
+    let (no_body, no_row) = (body(4), body(5));
+    let gone = |table: &str, column: &str, value: &str| {
+        let ids = format!("SELECT '{table}'||char(0)||id FROM {table} WHERE {column}=?1");
+        stray.execute(&format!("DELETE FROM records WHERE id IN ({ids})"), [value]).unwrap();
+        stray.execute(&format!("DELETE FROM {table} WHERE {column}=?1"), [value]).unwrap()
+    };
+    assert_eq!((gone("group_body", "id", &no_body), gone("group_message", "body", &no_row)), (1, 2));
+    let said: serde_json::Value =
+        serde_json::from_str(&oy(&cluster, 0, &["backup", "export", &snapshot, &export])).unwrap();
+    assert_eq!((&said["messages"], &said["skipped"]), (&8.into(), &2.into()), "{said}");
+
+    for (i, section) in [(3, Some("ios = 202612240000")), (4, None)] {
+        cluster.group_send = section;
+        restored(&mut cluster, i, &export).await;
+        let url = cluster.urls[i].clone();
+        let what = format!("section {section:?}");
+        let [ordinary, others] = [[1, 3], [0, 2]].map(|at| at.map(|n| before[1][n].clone()));
+        // His first fetch at the new hub, whose minutes have hardly begun, and later ones: the ordinary ones alone.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            let got = inbox(his, &url, OLD, 0).await;
+            assert_eq!(got, ordinary, "{what}: his app cannot read the others");
+        }
+        his.ack(&url, ordinary.iter().map(|i| i.id).collect()).await;
+        // Hers gets all that waited as the backup was made, each once, in order and as they were.
+        let got = inbox(hers, &url, NEW, 0).await;
+        assert_eq!(got, before[0][..4], "{what}: she reads them");
+        hers.ack(&url, got.iter().map(|i| i.id).collect()).await;
+        // Nothing is left that would hold up a fetch or end it: the wait lasts.
+        for (phone, app) in [(hers, NEW), (his, OLD)] {
+            let started = std::time::Instant::now();
+            assert_eq!(inbox(phone, &url, app, 3).await, [], "{what}");
+            assert!(started.elapsed() > Duration::from_millis(2500), "{what}: {:?}", started.elapsed());
+        }
+        // New again, he gets his.
+        let got = inbox(his, &url, NEW, 0).await;
+        assert_eq!(got, others, "{what}: and he, once his app does");
+        his.ack(&url, got.iter().map(|i| i.id).collect()).await;
+        assert_eq!(inbox(his, &url, NEW, 0).await, []);
+        let word =
+            if section.is_some() { "group sending is on" } else { "group sending is off: no app here has the section" };
+        wait_for(word, Duration::from_secs(20), || says(&cluster, i) == (word.to_owned(), Vec::new())).await;
+        assert_eq!(on(&cluster, i).await, section.is_some(), "{what}");
+        if section.is_some() {
+            wait_until_async(Duration::from_secs(20), async || {
+                let body = sender.seal(&[to(&ann)], b"after", SIZE).await;
+                sent(&url, &token(&[ann.user()]), body).await.is_empty()
+            })
+            .await;
+            let got = gets(hers, &url, 1).await;
+            assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"after");
+            hers.ack(&url, vec![got[0].id]).await;
+        }
+        cluster.kill(i);
+    }
+}

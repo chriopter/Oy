@@ -1237,9 +1237,26 @@ services' leases and write check (`service_claim`, `service_guard`) and the reti
 (`mesh_diag_backfill`), and the old mesh's checks (`ops_report`: the new one reports its own); plus the
 node's local counters and diagnostics (`local.db`), envelopes waiting (of devices still there) with their ids, and
 photos not yet fetched by all recipients (fetches left = recipients less fetches done), each checked against Murmur's
-SHA-256 (never `node.key` or the Raft state). From the off-site copy (`app.db` alone, no `stray.db` or `local.db`):
+SHA-256 (never `node.key` or the Raft state). Messages to several accounts (`group_send`) that wait are envelopes like the
+others there: see below. From the off-site copy (`app.db` alone, no `stray.db` or `local.db`):
 the same synced tables (without the one-time prekeys), no envelopes, photos or local counters (`oy backup export` says `"synced_only": true`); a
 snapshot with one of `stray.db` and `local.db` but not the other is refused.
+
+**Messages to several accounts in a restore.** The backup holds them as the node does (`group_message`, `group_body`); the
+export makes each an ordinary envelope of the same id and time, so a restored node starts with none in those two tables.
+- Each that waited in that backup comes once to its device, as the ordinary ones do and with the same limits: what the
+  device acknowledged between backup and restore comes **again**, of either kind (the app knows it and drops it), and what
+  only another node held is lost, of either kind (Several nodes, below).
+- Lost beyond that is only one whose body the backup does not have (a node may hold a row whose body is still on its way to
+  it, or was only at another node). It is left out and counted in `skipped`; no fetch waits for it. A body no row names is
+  left out as well.
+- An app that cannot read them is handed none, from the first fetch on, and one that can gets its own, with the section in
+  the new hub.toml or without: the first builds the old mesh was configured with go along (`group_first_build`, the highest
+  of each platform).
+- With the section, group sending comes on again by itself once every node of the new mesh is up. Without it `oy status`
+  says that it is off, not that it never was.
+- Restore with an `oy` of this release or later. One of a release before exports no messages to several accounts at all, and
+  runs a node that hands them to any app.
 
 **Several nodes.** Each node backs itself up. The synced tables are on every node, so any one node's backup has them
 complete. The stray rows (envelopes waiting, photos, reports) are only where Murmur put them (their home and parity
@@ -1254,7 +1271,8 @@ restore guarantees: the synced tables, complete and row for row.
 `dev/backup/roundtrip.py`: a node under load (two senders, Yos, photos, group Yos) backed up three times while
 writing and once after, by this script with real `age`, `zstd` and `rclone` (a local remote); retention over 20 days
 of earlier backups; decrypt, export, `oy migrate` into a new node; every synced table and every envelope and photo
-(file SHA-256 included) compared with the original as it stopped; the restored node used by Yo main's CLI (waiting
+(file SHA-256 included) compared with the original as it stopped; messages to several accounts among them, one without its
+body and one without a row, restored without the section and then with it; the restored node used by Yo main's CLI (waiting
 photos arrive, new Yos and photos both ways, a recovery-key sign-in); a node pointed at a snapshot refuses (exit 78);
 every backup taken under load restores too.
 
@@ -1265,7 +1283,7 @@ python3 -I dev/backup/roundtrip.py /tmp/oy-rt target/debug/oy ../yo-main/target/
 ```
 
 `dev/backup/restore-test.py`: restores a real backup of one node (run e.g. weekly on the newest pulled or fetched
-backup; the synced tables are compared, the stray share is not: see Several nodes above) into a
+backup; the synced tables are compared, and the envelopes with what that node held: see Several nodes above) into a
 fresh local mesh on `127.0.0.1` (`age` + `zstd` + `tar`, `oy backup export`, `oy migrate` into `hub-1`, then the
 other `--nodes` join through a throwaway operator key), waits until every node has caught up, checks that
 every table a restore carries is on every node with the snapshot's rows (row by row, every column; the joined nodes

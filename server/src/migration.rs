@@ -49,6 +49,19 @@ pub fn migrate(source: &Path, node_config: &Path, blob_dir: &Path) -> Result<()>
             copy(&source, &store, table, true)?;
         }
     }
+    // By which app may be handed what the export made ordinary envelopes (`backup::FIRST_BUILDS`). The highest: a node of
+    // the old mesh that was gone may have left a row too, and one too high withholds, one too low loses.
+    let builds = crate::backup::FIRST_BUILDS;
+    if source.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?.exists([builds])? {
+        let mut highest =
+            source.prepare(&format!("SELECT app,platform,max(build) FROM {builds} GROUP BY app,platform"))?;
+        let mut rows = highest.query([])?;
+        while let Some(row) = rows.next()? {
+            let args = vec![row.get(0)?, row.get(1)?, store.node_id().to_owned().into(), row.get(2)?];
+            let sql = format!("INSERT INTO {builds}(app,platform,node,build) VALUES(?,?,?,?)");
+            store.wait(store.batch(vec![(sql, args)]))?;
+        }
+    }
     for table in
         ["message_blob_quota", "stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"]
     {
