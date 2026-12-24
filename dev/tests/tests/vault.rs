@@ -7339,6 +7339,51 @@ fn a_device_without_the_vault_comes_in_after_the_old_path_goes_off() {
     }
 }
 
+/// What the apps say of a device that waits to be let in: from when the storage is shut to it until another device was
+/// there, with the friends that only it has (none: nothing would be lost); never of any other device.
+#[test]
+fn a_device_that_waits_to_be_let_in_says_so_and_what_only_it_has() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, _) = with_pals(&transport, &zk, "WAITSHERE", 5);
+    // It never asked for the vault: nobody can let it in before it finds the storage shut.
+    let mut late = register(transport.clone(), "WAITSHERE", Some(a.account_secret()), &zk);
+    stays_open(&mut late);
+    befriend(&mut late, 5..6);
+    // The dry run: no vault here either, but the storage goes up as ever.
+    assert_eq!((late.has_vault(), late.waits_for_vault()), (false, None));
+    stays_open(&mut late);
+    stays_open(&mut a);
+    a.set_vault_enforced(true).unwrap();
+    late.set_vault_enforced(true).unwrap();
+    assert_eq!(late.waits_for_vault(), None, "off, and the storage still open to it");
+    befriend(&mut a, 6..7);
+    for _ in 0..2 {
+        stays_open(&mut a);
+    }
+    minutes_later(&mut late, 61);
+    late.vault_steps_again_for_tests();
+    stays_open(&mut late);
+    assert_eq!((late.has_vault(), late.waits_for_vault()), (false, Some(0)), "shut, and nothing would be lost");
+    assert_eq!(a.waits_for_vault(), None);
+    befriend(&mut late, 7..9);
+    stays_open(&mut late);
+    assert_eq!(late.waits_for_vault(), Some(2), "two friends only here");
+    late.remove_friend(&pal(8)).unwrap();
+    assert_eq!(late.waits_for_vault(), Some(1));
+    // The other device was there.
+    for minutes in 2..5 {
+        for c in [&mut a, &mut late] {
+            minutes_later(c, minutes * 61);
+            c.vault_steps_again_for_tests();
+            stays_open(c);
+        }
+    }
+    assert_eq!((late.has_vault(), late.waits_for_vault(), a.waits_for_vault()), (true, None, None));
+    assert!(names(&a).contains_key(&pal(7)));
+}
+
 /// A friend added on a device that does not know yet of one that just came in: the new one had read before, and heard of
 /// it only as it read again an hour later (found 22 Dec 2026, with a vault and without one).
 #[test]

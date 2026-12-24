@@ -447,7 +447,7 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         let wanted = match &state.vault {
-            None => state.storage_locked || !state.storage_unread.is_empty(),
+            None => self.shut_out(),
             Some(held) => {
                 state.vault_siblings_due
                     || (state.storage_moved && !storage_moved(&held.contents))
@@ -474,6 +474,32 @@ impl<C: AppContent> Client<C> {
             }
             Ok(()) => Ok(()),
         }
+    }
+
+    /// No vault here, and the storage at the hub is under its key: until another device lets this one in, nothing of the
+    /// storage is read or written.
+    fn shut_out(&self) -> bool {
+        self.state.vault.is_none() && (self.state.storage_locked || !self.state.storage_unread.is_empty())
+    }
+
+    /// This device waits until another one of the account lets it into the vault (that one's next sync does): `Some`,
+    /// with how many friends added or changed here are on this device alone meanwhile, and lost if it is signed out or
+    /// taken out before. Asks nobody.
+    pub fn waits_for_vault(&self) -> Option<usize> {
+        let state = &self.state;
+        // The account has one as far as this device knows: else the storage is shut for another reason.
+        let known = state.vault_enforced || state.roster_serial > 0;
+        if !known || !self.shut_out() || state.vault_join_due || state.vault_migrating.is_some() {
+            return None;
+        }
+        // Not those of whom only the profile key is newer: that one they send again.
+        let saved = state.storage_saved_at;
+        let mine = |user: &&String| {
+            state.lists.friend(user).is_some_and(|f| {
+                !f.removed.value && [f.name.at, f.color.at, f.blocked.at, f.removed.at].iter().any(|at| *at > saved)
+            })
+        };
+        Some(state.storage_touched.iter().filter(mine).count())
     }
 
     /// The vault as the hub has it now, held here. A keychain door still to be saved that was in the one before and is
