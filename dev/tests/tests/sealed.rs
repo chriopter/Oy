@@ -30,7 +30,9 @@ struct World {
 
 fn world() -> World {
     if let Some(bin) = std::env::var_os("OY_SEALED_BIN") {
-        let mesh = Mesh::start(std::path::Path::new(&bin), 1, "", "", false);
+        // A month goes by in seconds here, not for its rates by the minute.
+        let limits = format!("signed_per_device_minute = {}", u32::MAX);
+        let mesh = Mesh::start(std::path::Path::new(&bin), 1, "", &limits, false);
         return World { url: mesh.urls()[0].clone(), zk: mesh.zk.clone(), _mesh: Some(mesh) };
     }
     let (tx, rx) = std::sync::mpsc::channel();
