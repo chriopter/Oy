@@ -612,11 +612,13 @@ impl<C: AppContent> Client<C> {
                 || self.held_until.deliveries > now
                 || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
-                || word
-                    && (self.word_waits(&item.user)
-                        || self.word_tried.get(&item.user).is_some_and(|(_, until)| *until > now))
             {
                 limited.insert(item.user.clone());
+                continue;
+            }
+            // That word alone waits: behind it their latest key is tried again, which the hub may know by now.
+            let tried = self.word_tried.get(&item.user);
+            if word && (self.word_waits(&item.user) || tried.is_some_and(|(_, until)| *until > now)) {
                 continue;
             }
             // An answer to a friend goes sealed only: it waits for their key. "Could not be read" stays for that long,

@@ -1368,7 +1368,7 @@ fn who_is_out_since_a_key_of_before_stays_out() {
 
 /// A friend who holds the key before and the next one, and missed the third: their word goes with the next step after
 /// their message was refused, not minutes later. While nobody is there to answer it goes only now and then: the hub takes
-/// 8 a day.
+/// so many a day.
 #[test]
 fn a_friend_with_two_keys_of_before_asks_at_once() {
     for (name, there) in [("TWOTHERE", true), ("TWOAWAY", false)] {
@@ -1469,6 +1469,98 @@ fn a_friend_who_is_away_is_asked_twice_a_day() {
     all.sort();
     let sent: Vec<String> = (0..48).map(|hour| format!("at {hour:02}")).collect();
     assert_eq!(all, sent, "each came once, or was told as not sent");
+}
+
+/// The hub knows a friend's new key a moment later than the person, and takes no word with the one before today: only that
+/// word waits. The Yo tries the new key again within minutes.
+#[test]
+fn a_word_that_waits_holds_nothing_else() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("BEHIND");
+    let rude = register(Watch::new(&w, 0), "BEHINDRUDE", None, &w.zk);
+    b.set_blocked(rude.user_id(), true).unwrap();
+    rounds(2, &mut [&mut b, &mut a]);
+    assert!(knows(&a, &b_id, b.saved().state.profile_key));
+    let posts = Arc::new(Mutex::new(0));
+    let of = posts.clone();
+    *line.instead.lock().unwrap() = Some(Box::new(move |asked| {
+        (asked.starts_with("/v1/inbox/") && asked != api::INBOX_ACK).then(|| {
+            let mut posts = of.lock().unwrap();
+            *posts += 1;
+            // The Yo and the word with the new key, then the word with the one before.
+            let (status, body) = if *posts <= 2 { (403, "") } else { (429, "recipient 3600") };
+            Ok(Response { status, body: body.as_bytes().to_vec() })
+        })
+    }));
+    a.send(&b_id, text("one")).unwrap();
+    let _ = a.maintenance();
+    assert!(*posts.lock().unwrap() == 3 && texts(&mut b).is_empty(), "{}", posts.lock().unwrap());
+    line.hub_itself();
+    clock.pass(&mut a, 2 * MINUTE);
+    a.sync(0).unwrap();
+    let _ = a.maintenance();
+    assert_eq!((texts(&mut b), unsent(&a)), (vec!["one".to_owned()], 0));
+}
+
+/// Twenty friends who all missed the new key and are back at the same time, each with something to say.
+#[test]
+fn twenty_friends_back_at_once_all_come_through() {
+    let w = world();
+    let mut b = register(Watch::new(&w, 0), "CROWD", None, &w.zk);
+    let clock = Moved::default();
+    clock.on(&mut b);
+    let befores: Vec<_> = (0..20).map(|i| befriend(&w, &mut b, &format!("CROWDFRIEND{i}"))).collect();
+    let befores: Vec<_> = befores
+        .into_iter()
+        .map(|mut friend| {
+            rounds(2, &mut [&mut b, &mut friend]);
+            friend.saved()
+        })
+        .collect();
+    let rude = register(Watch::new(&w, 0), "CROWDRUDE", None, &w.zk);
+    b.set_blocked(rude.user_id(), true).unwrap();
+    rounds(2, &mut [&mut b]);
+    let mut lines = Vec::new();
+    let mut friends: Vec<Client> = befores
+        .iter()
+        .map(|before| {
+            // The new key is read and lost, as if the phone had ended there.
+            let lost = Watch::new(&w, 0);
+            lost.no_deliveries();
+            let mut gone = Client::restore(lost, before).unwrap();
+            gone.set_zk_params(&w.zk).unwrap();
+            gone.sync(0).unwrap();
+            let _ = gone.after_sync();
+            let line = Watch::new(&w, 0);
+            lines.push(line.clone());
+            let mut friend = Client::restore(line, before).unwrap();
+            friend.set_zk_params(&w.zk).unwrap();
+            clock.on(&mut friend);
+            friend
+        })
+        .collect();
+    for (i, friend) in friends.iter_mut().enumerate() {
+        friend.send(b.user_id(), text(&format!("from {i:02}"))).unwrap();
+        let _ = friend.maintenance();
+    }
+    let answered = |status| lines.iter().flat_map(|l| l.words.lock().unwrap().clone()).filter(|s| *s == status).count();
+    let (taken, held) = (answered(202), answered(429));
+    let (mut got, mut minutes) = (Vec::new(), Vec::new());
+    for minute in 0..=10 {
+        got.extend(texts(&mut b));
+        minutes.push((minute, got.len()));
+        let _ = b.maintenance();
+        for friend in &mut friends {
+            let _ = friend.sync(0);
+            let _ = friend.maintenance();
+        }
+        got.extend(texts(&mut b));
+        clock.pass(&mut b, MINUTE);
+        friends.iter_mut().for_each(|f| f.pass_time_for_tests(MINUTE as u64));
+    }
+    println!("CROWD at once: {taken} words taken, {held} held; came by minute {minutes:?}");
+    got.sort();
+    assert_eq!(got, (0..20).map(|i| format!("from {i:02}")).collect::<Vec<_>>(), "each once");
+    assert!(held == 0 && minutes[2].1 == 20, "{held} held, {minutes:?}");
 }
 
 /// The account's second device says yes to someone and is gone before the storage has it. The one that stays knows of no
