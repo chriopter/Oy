@@ -379,7 +379,7 @@ impl<C: AppContent> Client<C> {
     /// Whether the hub now lists the payload's device of `user` at its number under its account key (one lookup), the
     /// device then taken in. `unpinned`: a sender pinned only then.
     pub(super) fn hub_lists(&mut self, user: &str, payload: &Payload, unpinned: Option<&Unpinned>) -> Result<bool> {
-        let (found, username) = match self.lookup(&Handle::user(&user_bytes(user)?), 0, Vec::new()) {
+        let (found, username) = match self.lookup(&Handle::user(&user_bytes(user)?), 0, vec![payload.device_key]) {
             Ok(found) => found,
             Err(Error::NoSuchAccount) => return Ok(false),
             Err(error) => return Err(error),

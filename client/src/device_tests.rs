@@ -1167,9 +1167,38 @@ fn the_device_that_wrote_is_asked_after_first() {
     let hub = Arc::new(Asked(Mutex::default()));
     to.transport = hub.clone();
     let _ = receive(&mut to, &made[0].payload);
-    let asked = hub.0.lock().unwrap();
-    assert_eq!(asked.len(), 1);
-    assert!(asked[0].except.contains(&from.state.device_key) && asked[0].except.len() == 16);
+    let key = from.state.device_key;
+    let asked_for_it = || {
+        let asked = std::mem::take(&mut *hub.0.lock().unwrap());
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].except.contains(&key) && asked[0].except.len() == 16);
+    };
+    asked_for_it();
+
+    // So also when what it sent does not open.
+    let payload: Payload = decode(&made[0].payload).unwrap();
+    assert!(!to.hub_lists(&user, &payload, None).unwrap());
+    asked_for_it();
+
+    // And when it is gone, among more that are than one lookup names.
+    let (mut from, mut to) = (phone(1, 1), phone(2, 2));
+    from.take_devices(&me, to.my_account_key(), &[rostered(&to)], None).unwrap();
+    to.take_devices(&user, from.my_account_key(), &[rostered(&from)], None).unwrap();
+    to.take_bundles(&user, from.my_account_key(), &[bundle(&mut from)]).unwrap();
+    let (made, _) = to.encrypt_for(&user, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+    receive(&mut from, &made[0].payload).unwrap();
+    let (made, _) = from.encrypt_for(&me, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+    to.take_devices(&user, from.my_account_key(), &[], None).unwrap();
+    let gone = to.state.gone_devices[0].clone();
+    for n in 1..=16 {
+        let mut other = gone.clone();
+        other.device = crate::state::Slot { key: [100 + n; 32], slot: 1 + n };
+        to.state.gone_devices.insert(0, other);
+    }
+    to.transport = hub.clone();
+    let opened = [&user_bytes(&user).unwrap()[..], &made[0].payload].concat();
+    let _ = to.receive(&opened, &mut Default::default(), &mut false);
+    asked_for_it();
 }
 
 /// What comes again while it waits has one time, the first.

@@ -143,7 +143,7 @@ impl<C: AppContent> Client<C> {
         if !self.recovery_lookup() {
             return Err(crate::Error::Refused(oyip::net::api::status::RATE_LIMITED));
         }
-        let (found, username) = self.lookup(&Handle::user(&user_bytes(user)?), 0, Vec::new())?;
+        let (found, username) = self.lookup(&Handle::user(&user_bytes(user)?), 0, vec![key])?;
         if found.account_key == payload.account_key
             && found.devices.iter().any(|d| d.key == key && d.id == payload.device_id)
         {
