@@ -831,7 +831,7 @@ impl<C: AppContent> Client<C> {
         if payload.device_key == mine || self.state.seen.contains(&sha256(copy.message.as_slice())) {
             return Ok(());
         }
-        let Some((user, unpinned)) = self.sender(payload.account_key)? else {
+        let Some((user, mut unpinned)) = self.sender(payload.account_key)? else {
             self.drop_one("a sender that is no user now".into());
             return Ok(());
         };
@@ -844,7 +844,13 @@ impl<C: AppContent> Client<C> {
         // device can still deliver). Nothing the payload claims is taken in before its message opens: anyone can seal
         // one. So it is opened first (and undone): only a message of that account's asks the hub, or waits for it; one
         // that does not open is no one's to ask about, and goes the way of any that does not (a decryption error).
-        let mut other = unpinned.is_none() && !self.knows_device(&user, &payload.device_key, payload.device_id);
+        // The same for an account not known here yet, once the hub named its devices and this is none of them: sealed only,
+        // so a request from one is dropped below without another question.
+        let named = |u: &Unpinned| u.roster.iter().any(|d| d.key == payload.device_key && d.id == payload.device_id);
+        let mut other = match &unpinned {
+            None => !self.knows_device(&user, &payload.device_key, payload.device_id),
+            Some(account) => certified.is_some() && !named(account),
+        };
         let address = self.address(&user, payload.device_id)?;
         let bytes = copy.message.as_slice();
         // Sealed by a device its account removed, whose session is still here: apart from whoever has its number now.
@@ -863,6 +869,11 @@ impl<C: AppContent> Client<C> {
             if !refreshed.contains(&payload.account_key) {
                 // A few at once, then one a minute a user: one claiming ever new devices costs no more.
                 if !self.may_ask_roster(&user, &payload.device_key, true) {
+                    // Of an account not known here nothing waits for the next day: each try would ask who it is.
+                    if unpinned.is_some() && self.day_of_lookups().1 >= self.recovery_lookups_per_day {
+                        self.drop_one("a message from a replaced device: not on the hub's roster".into());
+                        return Ok(());
+                    }
                     // As under a lookup limit: this envelope and the sender's next ones are deferred.
                     self.note("a device under another's number: later".into());
                     return Err(Error::Refused(status::RATE_LIMITED));
@@ -905,6 +916,8 @@ impl<C: AppContent> Client<C> {
                 self.drop_one("a message from a device the signed roster does not list".into());
                 return Ok(());
             }
+            // Known now, by the list just taken in.
+            unpinned = None;
         }
         if copy.kind == KIND_PLAINTEXT {
             // A contact's device at its number, as this device knows it: nothing else is answered (3.2).
@@ -916,10 +929,7 @@ impl<C: AppContent> Client<C> {
             self.remember(bytes);
             return self.decryption_error(&user, payload.device_key, &address, bytes);
         }
-        if unpinned
-            .as_ref()
-            .is_some_and(|u| !u.roster.iter().any(|d| d.key == payload.device_key && d.id == payload.device_id))
-        {
+        if unpinned.as_ref().is_some_and(|account| !named(account)) {
             self.drop_one("a message from a replaced device: not on the hub's roster".into());
             return Ok(());
         }
