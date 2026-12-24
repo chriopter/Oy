@@ -275,6 +275,14 @@ CREATE TABLE IF NOT EXISTS account_retired_key (
 CREATE TABLE IF NOT EXISTS device_takes_earlier (
     device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE
 ) WITHOUT ROWID;
+-- A build each device's app is known not to be below, by its last fetch: written once it reads messages to several
+-- accounts (`[apps.NAME.group_send]`), then only when a fetch names an older one, or one that reads them again
+-- (`Db::note_build`; not `device_seen`, which keeps the newer of a day). No row: not known. What `oy group-send-back`
+-- may make an ordinary envelope goes by it.
+CREATE TABLE IF NOT EXISTS device_build (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE,
+    build INTEGER NOT NULL
+) WITHOUT ROWID;
 -- Help threads: synced, so an install and the operator see the whole thread through whichever node they reach.
 CREATE TABLE IF NOT EXISTS support (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

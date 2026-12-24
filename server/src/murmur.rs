@@ -266,6 +266,8 @@ pub(crate) struct Store {
     pub(crate) fetch_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
     /// The same of what devices take (`Db::note_takes`).
     pub(crate) takes_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
+    /// Builds devices named here that the mesh may still have to be told of (db/device_build.rs).
+    pub(crate) builds_named: crate::db::device_build::Builds,
     pub(crate) node_tag: u64,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -462,6 +464,7 @@ impl Store {
                 left_out: Default::default(),
                 fetch_noted: Default::default(),
                 takes_noted: Default::default(),
+                builds_named: Default::default(),
                 runtime: Some(rt),
             }),
             Err(error) => {

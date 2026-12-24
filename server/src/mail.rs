@@ -1082,13 +1082,14 @@ impl Hub {
     }
 }
 
+/// The platform and build this request names.
+fn named_build(headers: &HeaderMap) -> Option<(String, u64)> {
+    crate::request::named_app(headers).and_then(|(_, named, _)| crate::config::app(named))
+}
+
 /// What the device of this request reads of messages to several accounts (`shared::Reads`), by the build it names.
 fn reads(app: &crate::apps::App, headers: &HeaderMap) -> Reads {
-    let Some((platform, build)) =
-        crate::request::named_app(headers).and_then(|(_, named, _)| crate::config::app(named))
-    else {
-        return shared::NONE;
-    };
+    let Some((platform, build)) = named_build(headers) else { return shared::NONE };
     match &app.config.group_send {
         Some(first) if first.iter().any(|(p, first)| *p == platform && build >= *first) => shared::ALL,
         Some(_) => shared::NONE,
@@ -1126,6 +1127,9 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
             let waking = hub.db.waking(&id, crate::now_ms())?;
             hub.db.note_takes(&id, takes)?;
+            let (platform, build) = named_build(&headers).unwrap_or_default();
+            let first = signed.app.config.group_send.iter().flatten().find(|(p, _)| *p == platform);
+            hub.db.note_build(&id, build, first.map(|(_, first)| *first));
             // With whether its Yos were going elsewhere until now (its fetch node another, or this one only just noted
             // and no ask of the others since).
             let (items, came) = hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH)?;

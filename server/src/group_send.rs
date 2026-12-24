@@ -118,8 +118,8 @@ impl Db {
         let conn = self.conn();
         let dormancy = self.dormancy(&conn, now)?;
         let mut builds = conn.prepare_cached(&format!(
-            "SELECT d.number, r.registration_id, d.app FROM {} d JOIN account_device r ON r.id = d.id
-             WHERE d.user_id = ?1",
+            "SELECT d.number, r.registration_id, d.app, b.build FROM {} d JOIN account_device r ON r.id = d.id
+             LEFT JOIN device_build b ON b.device_id = d.id WHERE d.user_id = ?1",
             db::MESH_DEVICES.replacen("SELECT d.id,", "SELECT d.id, d.number,", 1)
         ))?;
         let mut all = Vec::with_capacity(accounts.len());
@@ -133,8 +133,8 @@ impl Db {
                 all.push((*user, Err(given_back(*user, api::BACK_UNKNOWN))));
                 continue;
             };
-            let told: BTreeMap<u8, (u32, Option<String>)> = builds
-                .query_map([user], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            let told: BTreeMap<u8, (u32, Option<String>, Option<i64>)> = builds
+                .query_map([user], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
                 .collect::<rusqlite::Result<_>>()?;
             let active = dormancy.split(&devices).0;
             // As a delivery's: the devices as senders see them, or with the dormant ones.
@@ -142,7 +142,7 @@ impl Db {
             let same = |list: &[&db::dormant::DeviceState]| {
                 list.len() == named.devices.len()
                     && list.iter().all(|d| {
-                        let id = told.get(&d.number).map(|(id, _)| *id);
+                        let id = told.get(&d.number).map(|(id, _, _)| *id);
                         id.is_some() && named.devices.get(&d.number).map(|n| u32::from(*n)) == id
                     })
             };
@@ -153,11 +153,14 @@ impl Db {
                 all.push((*user, Err(back)));
                 continue;
             };
-            // Each device's build as the mesh last heard it, against the first of its platform that reads the form.
+            // Each device's build as the mesh last heard it, against the first of its platform that reads the form: the
+            // older of what it was seen with and what its last fetch left (`device_build`: put back on the day it was newer).
             let least = |number: u8| -> (i64, bool) {
-                let app = told.get(&number).and_then(|(_, app)| crate::config::app(app.as_deref()?));
-                let of = app.and_then(|(platform, build)| {
-                    first.iter().find(|(p, _)| *p == platform).map(|(_, first)| (*first as i64, build >= *first))
+                let (app, fetched) = told.get(&number).map_or((None, None), |(_, app, build)| (app.as_deref(), *build));
+                let of = app.and_then(crate::config::app).and_then(|(platform, build)| {
+                    let (_, first) = first.iter().find(|(p, _)| *p == platform)?;
+                    let first = *first as i64;
+                    Some((first, build as i64 >= first && fetched.is_none_or(|build| build >= first)))
                 });
                 of.unwrap_or((NEVER, false))
             };

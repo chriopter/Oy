@@ -358,6 +358,7 @@ impl Db {
         for (id, app, version, day, ohttp) in rows {
             out.statements.push(statement(DEVICE_UPSERT, params![id, app, version, day, ohttp])?);
         }
+        self.build_rows(&conn, &mut out.statements)?;
         // The reports taken since, into the mesh's groups.
         self.report_rows(&conn, &mut out)?;
         Ok(out)
@@ -620,12 +621,12 @@ impl Db {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::murmur::Store;
 
     /// A single-node mesh (its own leader), as `Db::configured` opens one.
-    fn mesh(dir: &std::path::Path) -> Db {
+    pub(in crate::db) fn mesh(dir: &std::path::Path) -> Db {
         let mut cfg: toml::Table = toml::from_str(include_str!("../../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());

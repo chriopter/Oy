@@ -2783,6 +2783,7 @@ if (document.body.classList.contains("login")) {
     account_contact_key: "Checks of users' access keys, never the keys",
     account_retired_key: "Checks of access keys users had before, never the keys",
     device_takes_earlier: "Devices that know what comes with a key of before",
+    device_build: "A build each device's app is known not to be below",
     account_profile: "Users' profile key commitments, for credentials",
     account_prekey: "Devices' prekeys, to start encrypted sessions",
     account_storage: "Each user's sealed storage, versioned writes",
