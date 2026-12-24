@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -59,6 +59,15 @@ impl Drop for Node {
 
 impl Node {
     fn start(&mut self, env: &[(&str, String)]) {
+        let file = self.dir.join("oy.toml");
+        let text = fs::read_to_string(&file).unwrap();
+        let mut lines: Vec<&str> = text.lines().filter(|l| !l.starts_with("collect_deletes_s")).collect();
+        let collect = COLLECT_DELETES_S.load(Ordering::Relaxed);
+        let line = format!("collect_deletes_s = {collect}");
+        if collect >= 0 && self.bin == binary() {
+            lines.insert(0, &line);
+        }
+        fs::write(&file, lines.join("\n") + "\n").unwrap();
         let mut command = match self.cpu {
             Some(cpu) => {
                 let mut command = Command::new("taskset");
@@ -90,6 +99,30 @@ impl Node {
         child.wait().unwrap();
     }
 
+    /// As a crash: SIGKILL.
+    pub fn kill(&mut self) {
+        let mut child = self.child.take().expect("running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    /// Starts it on its data; `ready` waits until it serves.
+    pub fn begin(&mut self) {
+        self.start(&[]);
+    }
+
+    /// The first row of `query` on its `stray.db`, two numbers.
+    pub fn stray(&self, query: &str) -> (u64, u64) {
+        let read = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let db = rusqlite::Connection::open_with_flags(self.dir.join("data/stray.db"), read).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.query_row(query, [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+    }
+
+    pub fn status(&self) -> Value {
+        serde_json::from_str(&self.command(&["status", "--json"])).unwrap()
+    }
+
     pub fn command(&self, args: &[&str]) -> String {
         run(&self.bin, &self.dir, &[args, &["--config", "oy.toml"]].concat())
     }
@@ -107,7 +140,7 @@ impl Node {
         (answer.status == 200).then(|| serde_json::from_slice(&answer.body).ok()).flatten()
     }
 
-    fn ready(&self) {
+    pub fn ready(&self) {
         let end = Instant::now() + Duration::from_secs(60);
         while self.features().is_none() {
             let log = || fs::read_to_string(self.dir.join("oy.log")).unwrap_or_default();
@@ -151,6 +184,15 @@ impl Drop for Mesh {
     }
 }
 
+/// The first node's CPU, the others' after it: `OY_HUB_CPU`.
+fn first_cpu() -> usize {
+    std::env::var("OY_HUB_CPU").map_or(0, |n| n.parse().unwrap())
+}
+
+/// `collect_deletes_s` of the nodes that run `OY_BIN` from their next start on (an older release refuses the key);
+/// below zero: not named.
+pub static COLLECT_DELETES_S: AtomicI64 = AtomicI64::new(-1);
+
 /// The hub's binary: `OY_BIN`.
 pub fn binary() -> PathBuf {
     std::env::var_os("OY_BIN").map(PathBuf::from).expect("OY_BIN: the `oy` to run")
@@ -184,7 +226,7 @@ impl Mesh {
             cluster.insert("operator_keys".into(), toml::Value::Array(vec![pin.clone().into()]));
             fs::write(dir.join("murmur.toml"), toml::to_string(&murmur).unwrap()).unwrap();
             let url = format!("http://127.0.0.1:{}", port());
-            let mut node = Node { dir, url, bin: bin.into(), cpu: pinned.then_some(i), child: None };
+            let mut node = Node { dir, url, bin: bin.into(), cpu: pinned.then_some(first_cpu() + i), child: None };
             node.configure(section, limits);
             if i == 0 {
                 node.start(&[("YO_MURMUR_NEW_MESH", "1".to_owned())]);
@@ -214,6 +256,12 @@ impl Mesh {
         self.nodes[i].stop();
         self.nodes[i].start(&[]);
         self.nodes[i].ready();
+    }
+
+    /// Every node again after `kill`: they need each other to serve.
+    pub fn start_all(&mut self) {
+        self.nodes.iter_mut().for_each(Node::begin);
+        self.nodes.iter().for_each(Node::ready);
     }
 
     /// All nodes together: CPU ms, bytes written.
