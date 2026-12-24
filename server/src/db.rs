@@ -3501,6 +3501,17 @@ impl Db {
         row(&self.conn(), "SELECT number FROM account_device WHERE id = ?1", [device], |row| row.get(0))
     }
 
+    /// Whether an acknowledgement here is answered before its envelopes are deleted (`Hub::ack_behind`): in a mesh every
+    /// envelope has a copy at a second node (`parity`), also one taken and fetched here. Only for a device that stays:
+    /// its Yos come here (`Store::inbox_node`) and it did not just move here. One going to and fro would be handed at the
+    /// next node what it acknowledged at this one.
+    pub(crate) fn acks_behind(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+        let Some(murm) = self.murm.as_ref().filter(|murm| !murm.others().is_empty()) else { return Ok(false) };
+        let arrivals = || murm.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(murm.inbox_node(device, &self.conn())? == murm.node_id()
+            && !arrivals().came_lately(device, std::time::Instant::now()))
+    }
+
     /// Deletes a device's envelopes by id (WAL NORMAL: one undone by a power loss comes again, spec 3.2).
     /// Returns how many there were.
     /// Deletes the device's envelopes of `ids`; when each one deleted was accepted (ms), for the latency counts.

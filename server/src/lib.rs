@@ -280,6 +280,8 @@ pub struct Hub {
     pushes: Mutex<mail::Pushes>,
     /// Pushes APNs refused for now that wait to go again (`mail::push`): past these a refused one is given up.
     pushes_again: Arc<Semaphore>,
+    /// Places for acknowledgements whose deletes go on after their answer (`mail::ACKS_BEHIND`).
+    acks_behind: Arc<Semaphore>,
     /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
     waiting: Mutex<std::collections::BTreeMap<DeviceId, Arc<Notify>>>,
     /// What the other members hold of devices' envelopes, per device, from the last ask (`mail::Others`).
@@ -417,6 +419,7 @@ impl Hub {
             halted: std::sync::OnceLock::new(),
             pushes: Mutex::default(),
             pushes_again: Arc::new(Semaphore::new(PUSHES_AGAIN)),
+            acks_behind: Arc::new(Semaphore::new(mail::ACKS_BEHIND)),
             waiting: Mutex::default(),
             others: Mutex::default(),
             handed: Mutex::default(),
@@ -705,6 +708,7 @@ impl Hub {
             // It stops the instances once the hub closes; it is given the time to.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), supervisor).await;
         }
+        self.acks_done().await;
         for task in [watcher, asker, keeper, relayer].into_iter().flatten() {
             task.abort();
         }

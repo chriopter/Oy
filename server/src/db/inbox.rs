@@ -89,6 +89,8 @@ struct Arrival {
     /// Its fetch node as last known here: at its last fetch, or this one once the note went through (`written`).
     /// Another one than that says that it was away.
     node: String,
+    /// When it came, as `number` was given.
+    came: Instant,
     /// The others were asked since it came, and all answered.
     caught_up: bool,
 }
@@ -107,7 +109,7 @@ impl Arrivals {
                     node.clone_into(&mut arrival.node);
                     if !here {
                         self.given += 1;
-                        (arrival.number, arrival.caught_up) = (self.given, false);
+                        (arrival.number, arrival.came, arrival.caught_up) = (self.given, now, false);
                     }
                 }
             }
@@ -115,7 +117,8 @@ impl Arrivals {
             _ => {
                 self.make_room(now);
                 self.given += 1;
-                let arrival = Arrival { number: self.given, noted: now, node: node.to_owned(), caught_up: false };
+                let arrival =
+                    Arrival { number: self.given, noted: now, node: node.to_owned(), came: now, caught_up: false };
                 self.devices.insert(device, arrival);
             }
         }
@@ -130,6 +133,11 @@ impl Arrivals {
         if let Some(arrival) = self.devices.get_mut(device).filter(|a| a.noted == noted) {
             me.clone_into(&mut arrival.node);
         }
+    }
+
+    /// Whether the device came here within `moved_window`, asked for or not: it may be gone again as soon.
+    pub(crate) fn came_lately(&self, device: &DeviceId, now: Instant) -> bool {
+        self.devices.get(device).is_some_and(|a| now.duration_since(a.came) < crate::db::moved_window())
     }
 
     /// Whether the device came here lately and the others were not all asked since (`Fetching::moved`).
