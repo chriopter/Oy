@@ -37,6 +37,7 @@ pub mod once;
 mod outbox;
 mod prekeys;
 mod probe;
+pub use probe::ProbeRequest;
 #[cfg(test)]
 mod receipt_tests;
 pub mod receipts;
@@ -799,8 +800,8 @@ struct Beside<C: AppContent> {
     key_unheard_next: u64,
     /// An envelope was made (and its ratchet moved) since the state was last saved: saved before anything leaves.
     envelopes_unsaved: std::cell::Cell<bool>,
-    /// Probes to echo, for the app to take (`take_probe_requests`).
-    probe_requests: Vec<(String, [u8; 32])>,
+    /// Probes to echo, for the app to take (`take_probes`).
+    probe_requests: Vec<ProbeRequest>,
     /// App content for the app to take (`take_app_requests`).
     app_requests: Vec<(String, C)>,
     /// The last storage read took the hub's storage in (it opened), or the hub has none (`404`): what a vault made
@@ -4575,7 +4576,7 @@ mod handle_tests {
             inbox_read_at: on.then_some(5),
             key_unheard_next: u64::from(on),
             envelopes_unsaved: std::cell::Cell::new(on),
-            probe_requests: vec![(name.into(), [1; 32])],
+            probe_requests: vec![ProbeRequest { user: name.into(), token: [1; 32], inbox: None }],
             app_requests: vec![(name.into(), Demo::Ping)],
             storage_read: on,
             trails: vec![name.into()],

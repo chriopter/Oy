@@ -812,7 +812,8 @@ impl<C: AppContent> Client<C> {
             if self.first_time(user, device, plaintext) && message.group.is_none() {
                 if matches!(control, Some(Control::Probe(_))) {
                     if self.beside.probe_requests.len() < 256 {
-                        self.beside.probe_requests.push((user.to_owned(), token));
+                        let inbox = self.receiving;
+                        self.beside.probe_requests.push(ProbeRequest { user: user.to_owned(), token, inbox });
                     }
                 } else if let Some(contact) = self.state.contacts.get_mut(user) {
                     if contact.probe_pending == Some(token) {

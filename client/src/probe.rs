@@ -1,8 +1,23 @@
 use super::*;
 
+/// A probe to echo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeRequest {
+    pub user: String,
+    pub token: [u8; 32],
+    /// The inbox id it came in with: which node took it and when (`Client::inbox_of`, Oy spec 4.5). None for one that
+    /// waited here for a lookup.
+    pub inbox: Option<u64>,
+}
+
 impl<C: AppContent> Client<C> {
     /// Silent probe requests for an echo service; never app events or synced content.
     pub fn take_probe_requests(&mut self) -> Vec<(String, [u8; 32])> {
+        self.take_probes().into_iter().map(|probe| (probe.user, probe.token)).collect()
+    }
+
+    /// `take_probe_requests`, each with where it came in: of a service's instances on a mesh only that node's answers.
+    pub fn take_probes(&mut self) -> Vec<ProbeRequest> {
         std::mem::take(&mut self.beside.probe_requests)
     }
 

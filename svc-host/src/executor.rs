@@ -253,8 +253,9 @@ impl Executor {
             }
             Verdict::Refused => {
                 count(&self.counts.limited);
-                // On a mesh, still mark the claim done so other nodes do not fall back 15 s later.
-                claim.as_ref()?;
+                // On a mesh, still mark the claim done so other nodes do not fall back 15 s later. A probe has no
+                // claim row to mark (`probe`).
+                claim.as_ref().filter(|_| !probe)?;
                 "drop"
             }
         };
@@ -446,7 +447,7 @@ impl Executor {
         // A rate-limited Yo on the mesh: claim once without polling followers on 202 and mark done right away.
         if job.is_drop() {
             if let (Some(id), Some(socket)) = (&job.claim, crate::mesh::socket()) {
-                match crate::mesh::try_claim_drop(&socket, id, job.inbox) {
+                match crate::mesh::try_claim(&socket, id, job.inbox) {
                     crate::mesh::First::Local(_) => {
                         let _ =
                             crate::mesh::done_local(&socket, id, job.inbox.unwrap_or_default(), Vec::new(), Vec::new());
@@ -458,6 +459,11 @@ impl Executor {
                 }
             }
             return;
+        }
+        if job.kind == "probe" && job.inbox.is_some() {
+            if let (Some(id), Some(socket)) = (&job.claim, crate::mesh::socket()) {
+                return self.probe(job, &socket, id);
+            }
         }
         // On an Oy mesh: claimed first; one another instance answers is left to it (no put_off, no answer). A Yo that
         // came in at this node is answered at once, its claim written with its done after (Oy spec 4.5, local first).
@@ -513,6 +519,24 @@ impl Executor {
             _ => self.put_off(job),
         }
         if let Err(failure) = done {
+            count(&self.counts.failed);
+            eprintln!("failed: {}", failure.code);
+        }
+    }
+
+    /// A probe on the mesh: answered by the instance at the node it came in at, at once and with nothing written; by
+    /// none of the others, which would only leave the prober answers to fetch and acknowledge after the first. One is
+    /// claimed, done and answered elsewhere only while the instance there is gone. Lost, it is not tried again.
+    fn probe(&self, job: &Job, socket: &std::path::Path, id: &str) {
+        let mine = match crate::mesh::try_claim(socket, id, job.inbox) {
+            crate::mesh::First::Local(_) => true,
+            crate::mesh::First::Round(round) => crate::mesh::done(socket, id, round),
+            crate::mesh::First::Not => false,
+        };
+        if !mine {
+            return;
+        }
+        if let Err(failure) = self.answer(job).and_then(|actions| self.act(job, None, &actions, true)) {
             count(&self.counts.failed);
             eprintln!("failed: {}", failure.code);
         }
@@ -1438,6 +1462,48 @@ mod tests {
         assert_eq!(executor.counts.taken.load(Ordering::Relaxed), 3);
         assert_eq!(executor.counts.limited.load(Ordering::Relaxed), 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A probe is answered by one instance: the one where it came in, with no claim written, or another once that one
+    /// is gone. Every other leaves it at its first ask, whatever Oy says of waiting.
+    #[test]
+    fn a_probe_is_answered_only_where_it_came_in() {
+        for (case, claim, echoes, dones) in [
+            ("here", http(200, r#"{"local":true,"by":9999999999999}"#), 1, 0),
+            ("elsewhere", http(202, r#"{"retry_ms":1000}"#), 0, 0),
+            ("instead", http(200, r#"{"round":1,"until":1}"#), 1, 1),
+            ("done", http(409, r#"{"done":true}"#), 0, 0),
+        ] {
+            let dir = std::env::temp_dir().join(format!("svc-probe-{case}-{}", std::process::id()));
+            let (mut executor, oy, yo) = on_mesh(
+                &dir,
+                move |asked| match asked.split(' ').nth(1).unwrap_or("") {
+                    "/claim" => claim.clone(),
+                    "/claim/done" => http(204, ""),
+                    _ => state_answer(asked).unwrap_or_else(|| http(200, "{}")),
+                },
+                |_| r#"[{"send": "probe"}]"#.into(),
+            );
+            executor.header =
+                Header::parse("names = [\"PING\"]\nabout = \"a\"\ntriggers = [\"yo\"]\n", "ping").unwrap();
+            assert!(executor.header.probed());
+            let _socket = Socket::set(&dir.join("oy.sock"));
+            let probe = json!({
+                "type": "probe",
+                "from": "ab".repeat(16),
+                "token": "AA",
+                "claim": "cd".repeat(16),
+                "inbox": 7,
+            });
+            let job = executor.take(&probe).expect("a job");
+            let began = Instant::now();
+            executor.run(&job);
+            assert!(began.elapsed() < Duration::from_millis(900), "{case}: waited for another");
+            assert_eq!(asked(&yo, "\"echo-probe\"").len(), echoes, "{case}");
+            assert_eq!(asked(&oy, "POST /claim HTTP").len(), 1, "{case}");
+            assert_eq!(asked(&oy, "POST /claim/done").len(), dones, "{case}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Non-local claim fallback for a rate-limited Yo also marks the claim done without running the script or sending.

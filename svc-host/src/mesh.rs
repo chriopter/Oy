@@ -76,8 +76,8 @@ pub enum First {
 }
 
 /// Like `claim_first`, but returns `First::Not` immediately on `202` (another live node owns priority) instead of
-/// polling: used for rate-limited drop claims so followers never tie up workers waiting on the origin.
-pub fn try_claim_drop(socket: &Path, id: &str, inbox: Option<u64>) -> First {
+/// polling: for a rate-limited drop and for a probe, so followers never tie up workers waiting on the origin.
+pub fn try_claim(socket: &Path, id: &str, inbox: Option<u64>) -> First {
     let body = match inbox {
         Some(inbox) => json!({ "id": id, "inbox": inbox, "local": true }),
         None => json!({ "id": id }),
