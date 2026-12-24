@@ -532,6 +532,37 @@ async fn a_message_for_many_follows_its_device_and_finds_its_body() {
         .await;
 }
 
+/// The hub that took one has its body and no row of it any more, another still has the row of a device: the body stays
+/// until that one is fetched, though the first sweeps every half second and its own table names it nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_stays_while_a_row_at_another_node_names_it() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "sweepann", &[1], NEW).await;
+    let mut sender = Sender::new();
+    let body = sender.seal(&[to(&ann)], b"named elsewhere", SIZE).await;
+    assert_eq!(sent(&cluster.urls[0], &token(&[ann.user()]), body).await, []);
+    wait_for("her row and the body where she fetches", Duration::from_secs(20), || {
+        rows(&cluster, "group_message")[1] == 1 && rows(&cluster, "group_body")[1] == 1
+    })
+    .await;
+    cluster.kill(0);
+    let lost = rusqlite::Connection::open(cluster.root.join("hub-0/stray.db")).unwrap();
+    assert_eq!(lost.execute("DELETE FROM group_message", []).unwrap(), 1);
+    lost.execute("DELETE FROM records WHERE id LIKE 'group_message%'", []).unwrap();
+    drop(lost);
+    cluster.restart(0).await;
+    assert_eq!(rows(&cluster, "group_message")[0], 0, "not back yet");
+    // Several rounds of the sweep, each with every member there to answer.
+    all_on(&cluster).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(rows(&cluster, "group_body")[..2], [1, 1], "a row names it");
+    let got = gets(&ann.phones[0], &cluster.urls[1], 1).await;
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"named elsewhere");
+    ann.phones[0].ack(&cluster.urls[1], vec![got[0].id]).await;
+    none_left(&cluster).await;
+}
+
 /// The way back: `oy group-send-back` on one node makes every row that waits, at any node, an ordinary envelope of the
 /// same id and time, and the mesh takes no more until it starts again. With `OY_OLD_BIN` (a release's `oy` from before)
 /// all three nodes then run that, which hands them out, and this build again after it.
