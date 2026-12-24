@@ -732,6 +732,7 @@ impl<C: AppContent> Client<C> {
                 {
                     // A contact's key that changed: forgotten, the new one may wait in the inbox; it goes again after
                     // the next receive. Only a request's `403` drops it: a forgotten key never loses a message.
+                    let awaited = self.key_awaited(&item.user);
                     if let Some(key) = item.access {
                         self.their_key_refused(&item.user, key);
                         if item.word {
@@ -743,11 +744,13 @@ impl<C: AppContent> Client<C> {
                     if item.endorsed {
                         self.endorsement_refused(item.seq, &item.user);
                     }
+                    // The last of their keys: only now does it wait for the new one.
+                    let last = !awaited && self.key_awaited(&item.user);
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
-                            // One refresh for this envelope; then it waits (`key_awaited`, `unendorsed`), or to
-                            // someone neither a friend nor in a group goes as a request.
-                            if !kept.refused {
+                            // One refresh for this envelope, and one with their last key; then it waits (`key_awaited`,
+                            // `unendorsed`), or to someone neither a friend nor in a group goes as a request.
+                            if !kept.refused || last {
                                 recover.insert(item.user.clone());
                             }
                             kept.refused = true;

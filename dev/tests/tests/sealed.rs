@@ -1297,6 +1297,67 @@ fn who_is_out_since_a_key_of_before_stays_out() {
     }
 }
 
+/// A friend who holds the key before and the next one, and missed the third: their word goes with the next step after
+/// their message was refused, not minutes later. While nobody is there to answer it goes only now and then: the hub takes
+/// 8 a day.
+#[test]
+fn a_friend_with_two_keys_of_before_asks_at_once() {
+    for (name, there) in [("TWOTHERE", true), ("TWOAWAY", false)] {
+        let Two { mut one, one_line, one_clock, mut two, two_line, id, world: w } = two(name);
+        let friend = befriend(&w, &mut one, &format!("{name}FRIEND"));
+        let mut friend = Client::restore(Watch::new(&w, 0), &friend.saved()).unwrap();
+        friend.set_zk_params(&w.zk).unwrap();
+        rounds(3, &mut [&mut one, &mut two, &mut friend]);
+        for line in [&one_line, &two_line] {
+            line.answer(api::ACCESS_KEY, Err("the line went down"));
+        }
+        let rude = |n: usize| register(Watch::new(&w, 0), &format!("{name}RUDE{n}"), None, &w.zk);
+        one.set_blocked(rude(0).user_id(), true).unwrap();
+        rounds(2, &mut [&mut one, &mut two, &mut friend]);
+        assert!(knows(&friend, &id, one.saved().state.profile_key));
+        texts(&mut friend);
+        let before = friend.saved();
+        one.set_blocked(rude(1).user_id(), true).unwrap();
+        one_line.hub_itself();
+        two_line.hub_itself();
+        rounds(2, &mut [&mut one, &mut two]);
+        // The third is read and lost, as if the phone had ended there.
+        let lost = Watch::new(&w, 0);
+        lost.no_deliveries();
+        let mut gone = Client::restore(lost, &before).unwrap();
+        gone.set_zk_params(&w.zk).unwrap();
+        gone.sync(0).unwrap();
+        let _ = gone.after_sync();
+        let line = Watch::new(&w, 0);
+        let mut friend = Client::restore(line.clone(), &before).unwrap();
+        friend.set_zk_params(&w.zk).unwrap();
+        assert!(!knows(&friend, &id, one.saved().state.profile_key), "missed");
+        let clock = Moved::default();
+        clock.on(&mut friend);
+        let _ = friend.send(&id, text("one"));
+        let _ = friend.maintenance();
+        let words = || line.words.lock().unwrap().iter().filter(|status| **status == 202).count();
+        assert_eq!(words(), 1, "{name}: at once");
+        if there {
+            // Not within the minute of the last one that went to them.
+            one_clock.pass(&mut one, 2 * MINUTE);
+            assert!(texts(&mut one).is_empty());
+            let _ = one.maintenance();
+            friend.sync(0).unwrap();
+            let _ = friend.maintenance();
+            assert_eq!((texts(&mut one), unsent(&friend)), (vec!["one".to_owned()], 0));
+            continue;
+        }
+        for _ in 0..24 * 60 {
+            let _ = friend.sync(0);
+            let _ = friend.maintenance();
+            clock.pass(&mut friend, MINUTE);
+        }
+        let all = line.words.lock().unwrap().len();
+        assert!(all < 8, "{name}: {all}");
+    }
+}
+
 /// The account's second device says yes to someone and is gone before the storage has it. The one that stays knows of no
 /// yes, so the other person was given nothing either: what they write comes as before, a request.
 #[test]
