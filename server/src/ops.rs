@@ -63,6 +63,22 @@ pub fn admin_request_to(
     }
 }
 
+/// `request` for a command that only asks (`oy status`, `oy service list`): no answer in 30 s is an error. Never for one
+/// that changes something: its outcome would be unknown.
+/// Not shorter: the hub answers one after the other, each `status` up to 8 s for a leader that is silent and some for
+/// its databases; and oy-deploy's own bound of 20 s (`probe`) comes first, as before.
+pub async fn ask(command: &[&str], config: &Path) -> io::Result<String> {
+    use std::time::Duration;
+    let answer = request(command, config);
+    tokio::pin!(answer);
+    if let Ok(answer) = tokio::time::timeout(Duration::from_secs(10), &mut answer).await {
+        return answer;
+    }
+    eprintln!("oy: no answer yet, waiting 20 s more");
+    let answer = tokio::time::timeout(Duration::from_secs(20), answer).await;
+    answer.unwrap_or_else(|_| Err(io::Error::new(ErrorKind::TimedOut, "this node does not answer (30 s)")))
+}
+
 pub async fn request(command: &[&str], config: &Path) -> io::Result<String> {
     let config = load_config(config)?;
     let dir = config.node.data_dir;

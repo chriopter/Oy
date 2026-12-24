@@ -1025,7 +1025,11 @@ async fn main() {
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
         let command: Vec<&str> = command.iter().map(String::as_str).collect();
-        println!("{}", or_exit(oy_hub::ops::request(&command, &path).await.map_err(|e| e.to_string())));
+        let answer = match command[1..] {
+            ["list"] | ["secret", "ls", _] => oy_hub::ops::ask(&command, &path).await,
+            _ => oy_hub::ops::request(&command, &path).await,
+        };
+        println!("{}", or_exit(answer.map_err(|e| e.to_string())));
         return;
     }
     // A test network's vaults deleted (`[apps.NAME] vault_reset`): each device makes its vault again.
@@ -1107,7 +1111,11 @@ async fn main() {
         let path = or_exit(
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
-        let reply = or_exit(oy_hub::ops::request(&sent, &path).await.map_err(|e| e.to_string()));
+        let reply = match sent[..] {
+            ["status"] => oy_hub::ops::ask(&sent, &path).await,
+            _ => oy_hub::ops::request(&sent, &path).await,
+        };
+        let reply = or_exit(reply.map_err(|e| e.to_string()));
         println!("{reply}");
         return;
     }

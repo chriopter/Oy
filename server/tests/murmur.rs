@@ -3331,6 +3331,31 @@ async fn operator_remove_names_the_member_id_and_a_repeat_by_id_is_safe() {
 /// `oy status --json` names this node's member id, whether it is leaving, and the rows it still has to hand
 /// over (null: no handover under way).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asking_a_stopped_node_ends_with_a_word_and_not_ok() {
+    let cluster = MurmCluster::start(false).await;
+    cluster.signal(1, "-STOP");
+    let config = cluster.root.join("config-1");
+    let asked: Vec<_> = [&["status", "--json"][..], &["service", "list"], &["service", "secret", "ls", "yo"]]
+        .into_iter()
+        .map(|args| {
+            // `timeout` only ends one that hangs (124).
+            let mut oy = Command::new("timeout");
+            oy.args(["50", env!("CARGO_BIN_EXE_oy")]).args(args).arg("--config").arg(&config);
+            oy.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            (args, oy.spawn().unwrap())
+        })
+        .collect();
+    let answers: Vec<_> = asked.into_iter().map(|(args, oy)| (args, oy.wait_with_output().unwrap())).collect();
+    cluster.signal(1, "-CONT");
+    for (args, answer) in answers {
+        let said = String::from_utf8_lossy(&answer.stderr);
+        assert_eq!(answer.status.code(), Some(2), "{args:?}: {said}");
+        assert!(said.contains("this node does not answer") && answer.stdout.is_empty(), "{args:?}: {said}");
+    }
+    assert!(cluster.status(1)["id"].is_string(), "asked again once it goes on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_names_the_member_id_and_the_handover_left() {
     let cluster = MurmCluster::start(false).await;
     let st = cluster.status(0);

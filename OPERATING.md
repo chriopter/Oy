@@ -900,6 +900,8 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 - `oy remove NAME` (on another node): removes the member of that name by its member id and generation and names
   both; after an unknown outcome check `oy status --json`, then repeat only with
   `oy remove --id ID --generation G`, never by name (the name may be another node's by then)
+- `oy status --json` (as `oy service list` and `oy service secret ls`) waits 30 s at most for the hub, then says "this node
+  does not answer" and exits with 2.
 - `oy status --json`: one line, e.g.
   `{"role":"leader","lag":0,"sync":{"done":120,"total":120},"media":{"starts_in":0,"done":7,"total":9}}`
   (also `member_id`, `generation`, `leaving`, `leader_heard_ms`, `leader_answers_ms` (the leader asked just now, on the
