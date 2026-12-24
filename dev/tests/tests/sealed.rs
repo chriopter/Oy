@@ -1715,7 +1715,7 @@ fn a_sender_the_account_does_not_accept_reaches_nothing() {
         *b_line.shows.lock().unwrap() = Some(before);
         // B has a new key too: its word to A, then Yos.
         b.set_blocked(third.user_id(), true).unwrap();
-        for n in 0..12 {
+        for n in 0..40 {
             let _ = b.send(&a_id, text(&format!("{n}")));
         }
         for _ in 0..3 {
@@ -1732,7 +1732,7 @@ fn a_sender_the_account_does_not_accept_reaches_nothing() {
         answers
     };
     let (friend, other) = (seen(true), seen(false));
-    assert_eq!(other.iter().filter(|(status, _)| *status == 202).count(), 8, "{other:?}");
+    assert_eq!(other.iter().filter(|(status, _)| *status == 202).count(), 32, "{other:?}");
     assert!(other.iter().any(|(status, _)| *status == 429), "{other:?}");
     assert_eq!(other, friend);
 }

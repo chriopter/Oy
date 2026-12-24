@@ -248,9 +248,45 @@ pub(crate) const QUEUED: usize = 2048;
 /// The most bytes waiting for the writer (a delivery of copies per device up to 257 KiB): beyond, `503` too.
 pub(crate) const QUEUED_BYTES: usize = 128 << 20;
 
-/// What may come with a key of before (spec 3.3): so many a day to an account, on each node, none larger.
-pub(crate) const EARLIER_A_DAY: u64 = 8;
+/// What may come with a key of before (spec 3.3), for each such key by itself, so that none takes the room of another:
+/// so many a day to an account, on each node, and none larger. With all of them together more than with one, so that one
+/// used up leaves room for the others. What waits is not limited beside that: an answer that depends on it would tell who
+/// shows such a key when the device fetched.
+pub(crate) const EARLIER_A_DAY: u64 = 32;
+pub(crate) const EARLIER_OF_ALL_A_DAY: u64 = 128;
+/// So many a day of those not taken (the sender's list of the devices is old) are not counted, for each such key.
+pub(crate) const EARLIER_BACK_A_DAY: u64 = 32;
 pub(crate) const EARLIER_BYTES: usize = 4096;
+
+/// The day's room of an account for what comes with one of its keys of before.
+struct Words {
+    all: String,
+    of: String,
+}
+
+impl Words {
+    fn key(&self) -> String {
+        format!("{}:{}", self.all, self.of)
+    }
+
+    /// Takes one, or the ms until there is one.
+    fn take(&self, limiter: &crate::Limiter) -> Result<(), u64> {
+        let day = 24 * crate::request::HOUR;
+        limiter.take_shaped(self.key(), 1, EARLIER_A_DAY, EARLIER_A_DAY, day)?;
+        limiter
+            .take_shaped(self.all.clone(), 1, EARLIER_OF_ALL_A_DAY, EARLIER_OF_ALL_A_DAY, day)
+            .inspect_err(|_| limiter.give_back(&self.key(), EARLIER_A_DAY))
+    }
+
+    /// It was not taken: not counted, so many times a day. The answer names the devices, so more than that count.
+    fn give_back(&self, limiter: &crate::Limiter) {
+        let back = format!("{}:back", self.key());
+        if limiter.take_shaped(back, 1, EARLIER_BACK_A_DAY, EARLIER_BACK_A_DAY, 24 * crate::request::HOUR).is_ok() {
+            limiter.give_back(&self.key(), EARLIER_A_DAY);
+            limiter.give_back(&self.all, EARLIER_OF_ALL_A_DAY);
+        }
+    }
+}
 
 /// A delivery on its way to the writer.
 pub(crate) struct Delivery {
@@ -1442,7 +1478,7 @@ pub(crate) async fn post_envelope(
     let small = copies.iter().all(|(_, envelope)| envelope.len() <= EARLIER_BYTES);
     let listed: Vec<u8> = copies.iter().map(|(number, _)| *number).collect();
     // The sender of a request; and if it shows a key of before, the devices that take it.
-    let admit = async || -> Res<(Option<UserId>, Option<db::Takers>)> {
+    let admit = async || -> Res<(Option<UserId>, Option<Vec<u8>>)> {
         // Another app's account is none to this one: `404`, as for an id nobody has.
         let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
         if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
@@ -1456,7 +1492,7 @@ pub(crate) async fn post_envelope(
             // Only for devices that know what comes so, and no larger than a key's word is: else as ever.
             db::Admission::Retired if may_be_old && small => {
                 let takers = hub.blocking(move |hub| hub.db.takers(&user)).await??;
-                match listed.iter().any(|n| takers.iter().any(|(t, _)| t == n)) {
+                match listed.iter().any(|n| takers.contains(n)) {
                     true => Ok((None, Some(takers))),
                     false => Err(refuse(StatusCode::FORBIDDEN)),
                 }
@@ -1479,20 +1515,24 @@ pub(crate) async fn post_envelope(
     // A contact's delivery: the envelope bytes into the recipient's inbox from everyone (4.1, Signal's inbound
     // message bytes), not what waits; a bot's inbox and the server's own services pass. `429` naming the recipient,
     // `Retry-After` in whole minutes: the answer of every limit, telling nothing of the inbox.
-    // Those with a key of before, from everyone together: a few a day, and a few waiting. First, so what is refused takes
-    // none of the bytes its friends have. Marked for the device, which takes nothing of them but a friend's new key.
+    // Those with a key of before, from everyone who shows this one: a few a day. First, so what is
+    // refused takes none of the bytes its friends have. Marked for the device, which takes nothing of them but a friend's
+    // new key.
     let quiet = takers.is_some();
-    if let Some(takers) = takers {
-        let key = format!("word:{}", oyip::b64(&user));
-        hub.limiter.take_shaped(key, 1, EARLIER_A_DAY, EARLIER_A_DAY, 24 * crate::request::HOUR).map_err(limited)?;
-        copies.retain(|(number, _)| takers.contains(&(*number, true)));
-        if copies.is_empty() {
-            return Err(limited(3_600_000));
-        }
+    let mut day = None;
+    if let (Some(takers), Some(check)) = (takers, shown) {
+        // The same answer whichever is used up.
+        let words = Words { all: format!("word:{}", oyip::b64(&user)), of: oyip::b64(&check) };
+        words.take(&hub.limiter).map_err(|_| limited(3_600_000))?;
+        copies.retain(|(number, _)| takers.contains(number));
         copies.iter_mut().for_each(|(_, envelope)| envelope.insert(0, oyip::seal::envelope::EARLIER));
+        day = Some(words);
     }
+    // What this node did not take is none of the day's: a sender whose list of devices is old comes again at once. Said
+    // only by an answer, never by a request that ends early, which may be stored all the same.
+    let not_taken = || day.iter().for_each(|words| words.give_back(&hub.limiter));
     if request.is_none() && !from_bot {
-        hub.inbound(&app, &user, body.len()).map_err(limited)?;
+        hub.inbound(&app, &user, body.len()).inspect_err(|_| not_taken()).map_err(limited)?;
     }
     // Taken now, before the writer stores it (requests sent together must not pass one token), given back unless stored.
     let reserved = match request {
@@ -1524,7 +1564,11 @@ pub(crate) async fn post_envelope(
         stored,
         runtime: tokio::runtime::Handle::current(),
     })?;
-    match written(outcome).await? {
+    let outcome = written(outcome).await?;
+    if matches!(outcome, Delivered::Mismatch(_) | Delivered::Unknown) {
+        not_taken();
+    }
+    match outcome {
         Delivered::Failed(error) => Err(error.into()),
         Delivered::Stored(_) => {
             if let Some(sender) = request {

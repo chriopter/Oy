@@ -5260,6 +5260,33 @@ async fn a_key_of_before_told_late_is_only_that_at_every_hub() {
     }
 }
 
+/// Beside a hub of the release before (`OY_OLD_BIN`, its `oy`): that one takes what it took, the new ones each key of
+/// before by itself, and what they took is read at any of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OY_OLD_BIN, the release before"]
+async fn keys_of_before_beside_a_hub_of_the_release_before() {
+    let old = std::env::var("OY_OLD_BIN").expect("OY_OLD_BIN");
+    let mut cluster = relay_mesh().await;
+    let phone = phone_with_a_key_of_before(&cluster, "besideold", 113).await;
+    cluster.kill(2);
+    cluster.restart_with(2, &[("YO_TEST_BIN", &old)]).await;
+    cluster.three_voters().await;
+    let check = api::access_check(&[4; 16]).to_vec();
+    let new = cluster.urls[0].clone();
+    assert_eq!(phone.signed(&new, reqwest::Method::PUT, api::ACCESS_KEY_EARLIER, check).await.status(), 204);
+    for n in 0..32 {
+        assert_eq!(definite(async || showing(&phone, &new, [4; 16], n, true).await).await, 202, "{n}");
+    }
+    assert_eq!(definite(async || showing(&phone, &new, [4; 16], 32, true).await).await, 429);
+    assert_eq!(definite(async || showing(&phone, &new, [5; 16], 33, true).await).await, 202, "another key's");
+    assert_eq!(definite(async || showing(&phone, &cluster.urls[2], [5; 16], 34, true).await).await, 403, "as ever");
+    assert_eq!(definite(async || showing(&phone, &cluster.urls[2], [6; 16], 35, false).await).await, 202);
+    wait_until_async(Duration::from_secs(20), async || {
+        inbox_with_earlier(&phone, &cluster.urls[1]).await.items.len() == 34
+    })
+    .await;
+}
+
 /// What shows a key of before never pushes, not later either: at a node without the device's push token, which looks for
 /// it again after a Yo, neither by itself nor as what still waits once the Yo it looked for was fetched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

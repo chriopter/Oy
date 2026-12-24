@@ -279,15 +279,11 @@ pub enum Admission {
     Unknown,
 }
 
-/// Devices of a user by number, and whether each has room (`Db::takers`).
-pub(crate) type Takers = Vec<(u8, bool)>;
 /// How often what a device takes is written to the mesh at most (`Db::note_takes`).
 const TAKES_NOTED_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
 /// How many of the access keys a user had before are kept (`Admission::Retired`), and how long each is good.
 pub(crate) const RETIRED_KEYS: usize = 8;
 pub(crate) const RETIRED_MS: u64 = 30 * DAY_MS;
-/// How many envelopes with a key of before a device may hold here at a time (`Db::takers`).
-pub(crate) const EARLIER_WAITING: i64 = 8;
 /// How such an envelope starts in the mesh, base64 there (`Store::store_envelope`): the mark and `SEALED` after it.
 pub(crate) const EARLIER_STARTS: &str = "Xh";
 
@@ -2044,35 +2040,14 @@ impl Db {
         })
     }
 
-    /// The devices of `user`, by number, that know what comes with a key of before (`HEADER_TAKES`), and whether each
-    /// has room for one more here (`EARLIER_WAITING`).
-    pub(crate) fn takers(&self, user: &UserId) -> rusqlite::Result<Takers> {
-        let conn = self.conn();
-        let devices: Vec<(u8, DeviceId)> = conn
+    /// The devices of `user`, by number, that know what comes with a key of before (`HEADER_TAKES`).
+    pub(crate) fn takers(&self, user: &UserId) -> rusqlite::Result<Vec<u8>> {
+        self.conn()
             .prepare_cached(
-                "SELECT d.number, d.id FROM account_device d JOIN device_takes_earlier t ON t.device_id = d.id
+                "SELECT d.number FROM account_device d JOIN device_takes_earlier t ON t.device_id = d.id
                  WHERE d.user_id = ?1",
             )?
-            .query_map([user], |row| Ok((row.get(0)?, array(row.get(1)?)?)))?
-            .collect::<Result<_, _>>()?;
-        devices
-            .into_iter()
-            .map(|(number, device)| {
-                let waiting: i64 = match &self.murm {
-                    Some(_) => conn
-                        .prepare_cached(concat!(
-                            "SELECT count(*) FROM stray.message WHERE device=?1 AND substr(envelope,1,2)=?2 AND ",
-                            inbox::undeleted!()
-                        ))?
-                        .query_row(params![crate::blobs::hex(&device), EARLIER_STARTS], |r| r.get(0))?,
-                    None => conn
-                        .prepare_cached(
-                            "SELECT count(*) FROM inbox_message WHERE device_id=?1 AND substr(envelope,1,1)=?2",
-                        )?
-                        .query_row(params![device, &[oyip::seal::envelope::EARLIER][..]], |r| r.get(0))?,
-                };
-                Ok((number, waiting < EARLIER_WAITING))
-            })
+            .query_map([user], |row| row.get(0))?
             .collect()
     }
 

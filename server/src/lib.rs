@@ -2955,8 +2955,6 @@ mod tests {
         assert_eq!(deliver(present, true, SEALED, 1024).await.0, 202);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!((pushes(), held().last()), (1, Some(&SEALED)));
-        // A few waiting at most, whatever the days.
-        assert_eq!(hub.db.takers(&[1; 16]).unwrap(), [(1, false)]);
         // The app put back to a version of before: as before.
         hub.db.note_takes(&[1; 16], false).unwrap();
         assert_eq!(deliver(before, true, SEALED, 1024).await, never);
@@ -2965,6 +2963,116 @@ mod tests {
             let count = format!("SELECT count(*) FROM {table}");
             assert_eq!(hub.db.conn().query_row(&count, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{table}");
         }
+    }
+
+    /// Spec 3.3, earlier keys: each has its own few a day and its own few waiting. Who uses up one of them hears the same as
+    /// ever and takes nothing from who shows another.
+    #[tokio::test]
+    async fn each_key_of_before_has_room_of_its_own() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt;
+        let (hub, _) = apns_hub(config::Limits::unlimited());
+        let hash = leo(&hub, None);
+        let (first, second, present) = ([1u8; 16], [2u8; 16], [3u8; 16]);
+        for key in [first, second, present] {
+            hub.db.set_access_key(&[1; 16], &api::access_check(&key), true, &[1]).wait().unwrap().done().unwrap();
+        }
+        hub.db.note_takes(&[1; 16], true).unwrap();
+        let deliver_to = |hash: [u8; 32], key: [u8; 16], n: u8| {
+            let mut sealed = vec![9; 1024];
+            (sealed[0], sealed[1], sealed[2]) = (oyip::seal::envelope::SEALED, key[0], n);
+            let copies = api::Copies { copies: vec![api::CopyFor { device: 1, envelope: sealed.into() }] };
+            let mut request = Request::post(api::deliver_path(&[1; 16]))
+                .header(api::HEADER_DEVICES, oyip::b64(&hash))
+                .header(api::HEADER_COPIES, "1")
+                .header(api::HEADER_ACCESS, oyip::b64(&key))
+                .header(api::HEADER_RETIRED, api::RETIRED_WORD)
+                .body(Body::from(oyip::encode(&copies)))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+            let answer = hub.inside().oneshot(request);
+            async move {
+                let (head, body) = answer.await.unwrap().into_parts();
+                (head.status.as_u16(), axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec())
+            }
+        };
+        let deliver = |key, n| deliver_to(hash, key, n);
+        let most = mail::EARLIER_A_DAY as u8;
+        let limited = (429, b"recipient 3600".to_vec());
+        // What was not taken, the sender's list of the devices being old, is none of the day's.
+        for n in 0..10 {
+            assert_eq!(deliver_to([0; 32], first, 100 + n).await.0, 409, "{n}");
+        }
+        for n in 0..most {
+            assert_eq!(deliver(first, n).await.0, 202, "{n}");
+        }
+        assert_eq!(deliver(first, most).await, limited);
+        assert_eq!(deliver_to([0; 32], first, most).await, limited, "nor is more said of the devices then");
+        for n in 0..most {
+            assert_eq!(deliver(second, n).await.0, 202, "another key's: {n}");
+        }
+        assert_eq!(deliver(second, most).await, limited, "the same answer, whoever else wrote");
+        assert_eq!(hub.db.fetch_here(&[1; 16], 100).unwrap().len(), 2 * most as usize);
+        // The answer never tells whether the device fetched: used up stays used up though all was read, and the next day
+        // there is room though nothing was.
+        let read: Vec<u64> = hub.db.fetch_here(&[1; 16], 200).unwrap().iter().map(|(id, _, _)| *id).collect();
+        hub.db.ack(&[1; 16], &read).await.unwrap();
+        assert_eq!(deliver(first, 90).await, limited, "all was read");
+        for day in 1..=2 {
+            hub.limiter.forget_idle(Duration::ZERO);
+            for n in 0..most {
+                assert_eq!(deliver(first, n + day * 40).await.0, 202, "{day} {n}: nothing was read");
+            }
+            assert_eq!(deliver(first, 91).await, limited);
+        }
+    }
+
+    /// Spec 3.3, earlier keys: who shows one hears of the account's devices only so often a day, and one account takes only
+    /// so many with all of them; what comes with its present key goes on.
+    #[tokio::test]
+    async fn keys_of_before_say_and_take_only_so_much_a_day() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt;
+        let (hub, _) = apns_hub(config::Limits::unlimited());
+        let hash = leo(&hub, None);
+        for key in 1..=6 {
+            hub.db.set_access_key(&[1; 16], &api::access_check(&[key; 16]), true, &[1]).wait().unwrap().done().unwrap();
+        }
+        hub.db.note_takes(&[1; 16], true).unwrap();
+        let deliver_to = |hash: [u8; 32], key: [u8; 16], n: u8| {
+            let mut sealed = vec![9; 1024];
+            (sealed[0], sealed[1], sealed[2]) = (oyip::seal::envelope::SEALED, key[0], n);
+            let copies = api::Copies { copies: vec![api::CopyFor { device: 1, envelope: sealed.into() }] };
+            let mut request = Request::post(api::deliver_path(&[1; 16]))
+                .header(api::HEADER_DEVICES, oyip::b64(&hash))
+                .header(api::HEADER_COPIES, "1")
+                .header(api::HEADER_ACCESS, oyip::b64(&key))
+                .header(api::HEADER_RETIRED, api::RETIRED_WORD)
+                .body(Body::from(oyip::encode(&copies)))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+            let answer = hub.inside().oneshot(request);
+            async move {
+                let (head, body) = answer.await.unwrap().into_parts();
+                (head.status.as_u16(), axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec())
+            }
+        };
+        let limited = (429, b"recipient 3600".to_vec());
+        let most = mail::EARLIER_A_DAY as u8;
+        for n in 0..mail::EARLIER_BACK_A_DAY as u8 + most {
+            assert_eq!(deliver_to([0; 32], [1; 16], n).await.0, 409, "{n}");
+        }
+        assert_eq!(deliver_to([0; 32], [1; 16], 200).await, limited, "no more of the devices");
+        assert_eq!(deliver_to(hash, [1; 16], 201).await, limited);
+        // One used up leaves the others theirs, until the account has had its day's.
+        for key in 2..=4 {
+            for n in 0..most {
+                assert_eq!(deliver_to(hash, [key; 16], n).await.0, 202, "{key} {n}");
+            }
+        }
+        assert_eq!(4 * mail::EARLIER_A_DAY, mail::EARLIER_OF_ALL_A_DAY);
+        assert_eq!(deliver_to(hash, [5; 16], 0).await, limited);
+        assert_eq!(deliver_to(hash, [6; 16], 0).await.0, 202, "the present one");
     }
 
     /// The operator's "Requests 24h": a signed request counted by its sender in its hour, kept 25 hours.

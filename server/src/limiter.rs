@@ -67,6 +67,14 @@ impl Limiter {
             Err((((cost - *tokens) / rate) * 1000.0).ceil() as u64)
         }
     }
+
+    /// One token of `take_shaped` back into the bucket `key`, which holds `size`.
+    pub fn give_back(&self, key: &str, size: u64) {
+        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((tokens, _)) = buckets.get_mut(key) {
+            *tokens = (*tokens + 1.0).min(size as f64);
+        }
+    }
 }
 
 /// Places under way by key: a device's inbox requests, a user's uploads, a blob id's upload.
