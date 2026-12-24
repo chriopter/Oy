@@ -393,6 +393,25 @@ fn a_wrong_clock_neither_waits_for_ever_nor_asks_for_ever() {
     assert_eq!((a.waiting(), texts(&mut b)), (0, vec!["late".to_owned()]));
 }
 
+/// The receiver's clock off instead: a certificate is checked at the time the hub took the Yo, not by this device's
+/// clock, so a sealed Yo is shown however wrong that is.
+#[test]
+fn a_receivers_wrong_clock_drops_nothing_sealed() {
+    let Pair { mut a, line, mut b, b_id, _world, .. } = pair("THEIRCLOCK");
+    let theirs = Moved::default();
+    theirs.on(&mut b);
+    for off in [3 * DAY, -3 * DAY, 400 * DAY, -400 * DAY, 0] {
+        theirs.0.store(off, Ordering::Relaxed);
+        b.set_clock_skew(off);
+        a.send(&b_id, text(&format!("{off}"))).unwrap();
+        assert_eq!(line.to(&b_id), [false], "{off}");
+        assert_eq!(texts(&mut b), [format!("{off}")], "{off}: {:?}", b.drop_reasons());
+        texts(&mut a);
+        line.to("");
+    }
+    assert_eq!((a.dropped(), b.dropped()), (0, 0), "{:?} {:?}", a.drop_reasons(), b.drop_reasons());
+}
+
 /// A Yo taken without a network while the certificate was good, the network back days later: sealed with a new one.
 #[test]
 fn a_certificate_that_runs_out_in_the_outbox_is_replaced_first() {
@@ -1747,6 +1766,7 @@ impl Transport for Slow {
 }
 
 /// How long a Yo takes at 80 ms a request, with a certificate in date and without: the median of 20 each.
+/// Measured with Oy 0.9.2: 82 ms and 163 ms, one more round trip.
 #[test]
 #[ignore = "measures"]
 fn what_a_certificate_out_of_date_costs() {
