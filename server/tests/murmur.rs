@@ -3897,6 +3897,103 @@ async fn away_and_back_brings_back_nothing_acknowledged() {
     }
 }
 
+/// The living copies of `phone`'s envelopes at hub `i`.
+fn copies_at(cluster: &MurmCluster, i: usize, phone: &Phone) -> i64 {
+    cluster.db(i, "stray").query_row(WAITING, [&hex(&phone.device)], |r| r.get(0)).unwrap()
+}
+
+/// A phone whose Yos (0 to 7, taken at `taken`) lie there and at hub-1, where it fetched; then hub-1 goes, and the phone
+/// takes and acknowledges them at hub-2. Hub-1 is back with its copies, which it knows no delete of. The ids.
+async fn acknowledged_while_hub_1_was_down(cluster: &mut MurmCluster, phone: &Phone, taken: usize) -> Vec<u64> {
+    for i in 0..3 {
+        known_at(cluster, i, phone).await;
+    }
+    phone.inbox(&cluster.urls[1], 0).await;
+    for i in [0, 2] {
+        wait_for("it fetches at hub-1", Duration::from_secs(5), || fetches_at(cluster, i, phone) == "hub-1").await;
+    }
+    for marker in 0..8 {
+        Phone::deliver_to(&cluster.urls[taken], phone, marker).await;
+    }
+    wait_for("at both", Duration::from_secs(10), || {
+        copies_at(cluster, taken, phone) == 8 && copies_at(cluster, 1, phone) == 8
+    })
+    .await;
+    cluster.kill(1);
+    let (mut had, until) = (std::collections::BTreeSet::new(), std::time::Instant::now() + Duration::from_secs(40));
+    while had.len() < 8 {
+        assert!(std::time::Instant::now() < until, "all of them at hub-2, acknowledged: {had:?}");
+        let ids: Vec<u64> = phone.inbox(&cluster.urls[2], 1).await.items.iter().map(|i| i.id).collect();
+        if !ids.is_empty() && ack_status(phone, &cluster.urls[2], ids.clone()).await == 204 {
+            had.extend(ids);
+        }
+    }
+    assert_eq!(copies_at(cluster, taken, phone), 0);
+    // Murmur brings the deletes to a member that is back, at once or minutes later (chaos, 24 Dec 2026): here not at all.
+    for i in [0, 2] {
+        let db = rusqlite::Connection::open(cluster.root.join(format!("hub-{i}/stray.db"))).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        // Those there, and any noted from now on.
+        db.execute_batch(
+            "CREATE TRIGGER owes_no_delete AFTER INSERT ON spread
+             WHEN (SELECT deleted FROM records WHERE slot=NEW.slot) IS NOT NULL
+             BEGIN DELETE FROM spread WHERE slot=NEW.slot; END;
+             DELETE FROM spread WHERE slot IN (SELECT slot FROM records WHERE deleted IS NOT NULL);",
+        )
+        .unwrap();
+    }
+    // One on its way already gives up on a member that is down.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    cluster.restart(1).await;
+    assert_eq!(copies_at(cluster, 1, phone), 8);
+    had.into_iter().collect()
+}
+
+/// A node back from being down has copies of what was acknowledged meanwhile. A node that knows they are deleted hands
+/// none of them out, though it asks the one that is back, and has them deleted there. What nobody acknowledged comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_that_was_down_brings_back_nothing_acknowledged() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "wasdown", [0xb1; 16], 1).await;
+    // Taken at hub-2, which so keeps the deletes itself.
+    let had = acknowledged_while_hub_1_was_down(&mut cluster, &phone, 2).await;
+    Phone::deliver_to(&cluster.urls[1], &phone, 0x77).await;
+    let (mut new, until) = (Vec::new(), std::time::Instant::now() + Duration::from_secs(20));
+    while std::time::Instant::now() < until && (new.is_empty() || copies_at(&cluster, 1, &phone) > 1) {
+        for item in phone.inbox(&cluster.urls[2], 1).await.items {
+            assert!(!had.contains(&item.id), "acknowledged, handed out again");
+            new.push(item.envelope.as_slice()[1]);
+        }
+    }
+    assert!(!new.is_empty() && new.iter().all(|m| *m == 0x77), "the one not acknowledged: {new:?}");
+    assert_eq!(copies_at(&cluster, 1, &phone), 1, "the others are deleted at hub-1 too");
+}
+
+/// The same with the phone at a node that knows of no delete: a copy may come once more, and its acknowledgement deletes
+/// it where it lies, though another node has it as deleted already. Only the phone's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn acknowledged_again_deletes_the_copy_of_a_node_that_was_down() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "ackagain", [0xb2; 16], 1).await;
+    let other = Phone::register_with_prekeys(&cluster.urls[0], "ackother", [0xb3; 16], 2).await;
+    let had = acknowledged_while_hub_1_was_down(&mut cluster, &phone, 0).await;
+    known_at(&cluster, 1, &other).await;
+    Phone::deliver_to(&cluster.urls[1], &other, 0x78).await;
+    let theirs = phone_ids(&other, &cluster.urls[1]).await;
+    assert_eq!(theirs.len(), 1);
+    // As a phone does that got them once more.
+    let ids = had.iter().chain(&theirs).copied().collect();
+    assert_eq!(ack_status(&phone, &cluster.urls[2], ids).await, 204);
+    assert_eq!(copies_at(&cluster, 1, &phone), 0, "deleted at hub-1 with this acknowledgement");
+    assert_eq!(phone_ids(&other, &cluster.urls[1]).await, theirs, "another phone's stays");
+}
+
+async fn phone_ids(phone: &Phone, url: &str) -> Vec<u64> {
+    phone.inbox(url, 0).await.items.iter().map(|i| i.id).collect()
+}
+
 /// Messages follow the reader: a Yo is kept where it was taken and where its device last fetched; a fetch answers
 /// with what its node holds at once and gathers the rest from the others in the background. A Yo held only by a far
 /// node (hub-2 keeps what it takes) comes with the next fetch, once, acknowledged there and gone everywhere; one held

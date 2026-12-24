@@ -477,6 +477,34 @@ impl Store {
         Ok((found.into_iter().take(most).map(|(id, (envelope, at))| (id, envelope, at)).collect(), whole && !full))
     }
 
+    /// Has another member's copies of envelopes deleted that this node knows to be deleted (`Db::deleted_here`): a
+    /// member that was down then came back with them. Beside whoever found them; failed, the next to find them does it.
+    pub(crate) fn delete_again(&self, ids: Vec<u64>) {
+        let handle = self.handle.clone();
+        self.spawn(async move {
+            let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let others: Vec<u64> = handle.members().into_iter().map(|m| m.id).collect();
+            handle.delete_stray_many("message", &ids, &others).await;
+        });
+    }
+
+    /// Those of the device's envelopes `ids` that a member, asked by itself, has a living copy of. Asked together, one
+    /// member's delete hides another's copy, as it should but to delete that copy.
+    async fn copies_left(&self, device: &str, ids: &[u64]) -> std::collections::BTreeSet<u64> {
+        let texts: Vec<String> = ids.iter().map(u64::to_string).collect();
+        let params = [device.to_owned().into(), murmur::Value::Text(serde_json::json!(texts).to_string())];
+        let params = &params;
+        let asks = self.others().into_iter().map(|name| async move {
+            let hint = [name.as_str()];
+            let wanted = "device=? AND id IN (SELECT value FROM json_each(?))";
+            let page = self.handle.query_stray("message", wanted, params, "id", ids.len(), &hint);
+            tokio::time::timeout(HELD_WAIT, page).await.ok().and_then(Result::ok).map_or(Vec::new(), |page| page.rows)
+        });
+        let rows = futures_util::future::join_all(asks).await.into_iter().flatten();
+        rows.filter_map(|row| row.id.parse().ok()).collect()
+    }
+
     /// Stores an envelope at `holders`: its first copy at the first, the hub that takes it (Murmur confirms once it
     /// has it), then where the device last fetched (`inbox_node`, the row's `to_node`), and, while a hub of a release
     /// before is in the mesh, its home (`Db::all_fetch_all`). A fetch elsewhere finds it by asking the others.
@@ -683,6 +711,8 @@ impl super::Db {
         let members = store.handle.members();
         let mut times = Vec::with_capacity(ids.len());
         let mut failure: Option<rusqlite::Error> = None;
+        // Deleted already, or nowhere.
+        let mut done: Vec<u64> = Vec::new();
         let mut missing: std::collections::BTreeSet<u64> = ids.iter().copied().collect();
         let filter = |ids: &[u64]| {
             let markers = vec!["?"; ids.len()].join(",");
@@ -733,6 +763,7 @@ impl super::Db {
                         failure.get_or_insert(sql_err(error));
                     }
                 }
+                done.extend(&still_missing);
                 if unsure && !still_missing.is_empty() {
                     // A query that left out a member cannot tell absent from out of reach. A point read can: it
                     // finds the row or its tombstone wherever one is held, and says so when it cannot.
@@ -778,6 +809,16 @@ impl super::Db {
                         failure.get_or_insert(sql_err(error));
                     }
                 }
+            }
+        }
+        // Handed out all the same: a member that was down when they were deleted has a copy still.
+        done.retain(|id| !rows.iter().any(|(row, _)| *row == id.to_string()));
+        for page in done.chunks(128) {
+            let left: Vec<String> = store.copies_left(&device_hex, page).await.iter().map(u64::to_string).collect();
+            if !left.is_empty() {
+                let left: Vec<&str> = left.iter().map(String::as_str).collect();
+                let everyone: Vec<u64> = members.iter().map(|m| m.id).collect();
+                store.handle.delete_stray_many("message", &left, &everyone).await;
             }
         }
         match failure {

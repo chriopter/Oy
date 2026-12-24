@@ -3916,9 +3916,37 @@ impl Db {
         here: &std::collections::HashSet<u64>,
     ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, bool)> {
         match &self.murm {
-            Some(murm) => murm.fetch_elsewhere(device, most, here).await,
+            Some(murm) => {
+                let (mut found, whole) = murm.fetch_elsewhere(device, most, here).await?;
+                let gone = self.deleted_here(found.iter().map(|(id, _, _)| *id))?;
+                if gone.is_empty() {
+                    return Ok((found, whole));
+                }
+                found.retain(|(id, _, _)| !gone.contains(id));
+                murm.delete_again(gone);
+                // They may have taken the place of others in a full answer.
+                Ok((found, false))
+            }
             None => Ok((Vec::new(), true)),
         }
+    }
+
+    /// Those of `ids` this node knows to be deleted: acknowledged, or past their time. Another member may have a copy
+    /// still, from before it was down. Read here only, and nothing where another node found nothing.
+    pub(crate) fn deleted_here(&self, ids: impl Iterator<Item = u64>) -> rusqlite::Result<Vec<u64>> {
+        let mut ids = ids.peekable();
+        if self.murm.is_none() || ids.peek().is_none() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut deleted =
+            conn.prepare_cached("SELECT 1 FROM stray.records WHERE id='message'||char(0)||?1 AND deleted IS NOT NULL")?;
+        ids.filter_map(|id| match deleted.exists([id.to_string()]) {
+            Ok(true) => Some(Ok(id)),
+            Ok(false) => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect()
     }
 
     pub(crate) fn fetch_local(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {

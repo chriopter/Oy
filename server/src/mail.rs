@@ -952,11 +952,17 @@ impl Hub {
             });
             let (mut answers, mut whole) = (asks.collect::<futures_util::stream::FuturesUnordered<_>>(), 0);
             while let Some((node, held)) = futures_util::StreamExt::next(&mut answers).await {
-                let Some((held, all_of_it)) = held else {
+                let Some((mut held, all_of_it)) = held else {
                     resting.insert(node, Instant::now() + ASK_REST);
                     continue;
                 };
-                whole += usize::from(all_of_it);
+                // Its copy of one deleted here meanwhile (it was down) wakes nobody; another may lie behind it.
+                let gone = self.db.deleted_here(held.iter().map(|(_, (id, _, _))| *id)).unwrap_or_default();
+                held.retain(|(_, (id, _, _))| !gone.contains(id));
+                whole += usize::from(all_of_it && gone.is_empty());
+                if !gone.is_empty() {
+                    store.delete_again(gone);
+                }
                 // The first to have one wakes the device: not held up by a slower node.
                 for (device, envelope) in held {
                     if let Some(arrival) = open.remove(&device) {
