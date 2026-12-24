@@ -34,6 +34,22 @@ CREATE INDEX IF NOT EXISTS group_message_idx2 ON group_message(received_at);
 CREATE INDEX IF NOT EXISTS group_message_idx3 ON group_message(body);
 ";
 
+/// What the other members are asked (`Node::query_stray`). Where one names its table a second time it leaves deleted rows
+/// out itself: a member whose Murmur does not would answer with one.
+const BY_ID: &str = "id IN (SELECT value FROM json_each(?))";
+const OF_DEVICE: &str = "device=?";
+const READ_BY_DEVICE: &str = "device=? AND least<=?";
+/// The oldest of each device, with what it reads.
+const OLDEST: &str = "id IN (SELECT (SELECT min(m.id) FROM group_message m WHERE m.device=json_extract(w.value,'$[0]')
+     AND m.least<=json_extract(w.value,'$[1]') AND NOT EXISTS
+     (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL))
+     FROM json_each(?) w)";
+/// One row of each body.
+const NAMING: &str = "id IN (SELECT (SELECT m.id FROM group_message m WHERE m.body=w.value AND NOT EXISTS
+     (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL)
+     LIMIT 1) FROM json_each(?) w)";
+const PAST: &str = "id>?";
+
 /// The tables a device's envelopes are in: every place that counts, deletes or looks for them goes by this list.
 pub(crate) const INBOX_TABLES: [&str; 2] = ["message", "group_message"];
 
@@ -302,8 +318,7 @@ impl Store {
             let params = &params;
             async move {
                 let hint = [node.as_str()];
-                let which = "id IN (SELECT value FROM json_each(?))";
-                let page = self.handle.query_stray("group_body", which, params, "id", most, &hint);
+                let page = self.handle.query_stray("group_body", BY_ID, params, "id", most, &hint);
                 match tokio::time::timeout(BODY_WAIT, page).await {
                     Ok(Ok(page)) => page.rows,
                     _ => Vec::new(),
@@ -338,8 +353,8 @@ impl Store {
             let params = &params;
             async move {
                 let hint = [name.as_str()];
-                let (which, order) = ("device=? AND least<=?", "CAST(id AS INTEGER)");
-                let page = self.handle.query_stray("group_message", which, params, order, most + here.len(), &hint);
+                let (order, most) = ("CAST(id AS INTEGER)", most + here.len());
+                let page = self.handle.query_stray("group_message", READ_BY_DEVICE, params, order, most, &hint);
                 match tokio::time::timeout(wait, page).await {
                     Ok(Ok(page)) => (page.rows, page.complete),
                     _ => (Vec::new(), false),
@@ -375,12 +390,8 @@ impl Store {
         if devices.is_empty() || !self.group_nodes().iter().any(|n| n == node) {
             return Some((Vec::new(), true));
         }
-        let oldest = "id IN (SELECT (SELECT min(m.id) FROM group_message m WHERE m.device=json_extract(w.value,'$[0]')
-             AND m.least<=json_extract(w.value,'$[1]') AND NOT EXISTS
-             (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL))
-             FROM json_each(?) w)";
         let (params, hint) = ([Value::Text(serde_json::json!(devices).to_string())], [node]);
-        let page = self.handle.query_stray("group_message", oldest, &params, "id", most, &hint).await.ok()?;
+        let page = self.handle.query_stray("group_message", OLDEST, &params, "id", most, &hint).await.ok()?;
         let whole = page.complete && page.rows.len() < most;
         if page.rows.is_empty() && !page.complete {
             return None;
@@ -397,7 +408,7 @@ impl Store {
             return Some(0);
         }
         let (device, hint) = ([Value::Text(crate::blobs::hex(device))], [node]);
-        let page = self.handle.query_stray("group_message", "device=?", &device, "id", most as usize, &hint);
+        let page = self.handle.query_stray("group_message", OF_DEVICE, &device, "id", most as usize, &hint);
         page.await.ok().filter(|page| page.complete || !page.rows.is_empty()).map(|page| page.rows.len() as u32)
     }
 
@@ -467,16 +478,13 @@ impl Store {
                 ids.into_iter().filter(|id| id.parse().is_ok_and(|id| !placing.contains(&id))).collect();
             if !free.is_empty() {
                 let named = [Value::Text(serde_json::json!(free).to_string())];
-                let which = "id IN (SELECT (SELECT m.id FROM group_message m WHERE m.body=w.value AND NOT EXISTS
-                     (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL)
-                     LIMIT 1) FROM json_each(?) w)";
                 // Asked one by one: each member's own first row, whatever the others have. One of a release before may
                 // hold rows from when it was newer, and cannot say: then none goes.
                 let asks = nodes.iter().map(|node| {
                     let named = &named;
                     async move {
                         let hint = [node.as_str()];
-                        self.handle.query_stray("group_message", which, named, "id", BATCH + 1, &hint).await
+                        self.handle.query_stray("group_message", NAMING, named, "id", BATCH + 1, &hint).await
                     }
                 });
                 let mut held = HashSet::new();
@@ -535,7 +543,7 @@ impl Store {
             let nodes = self.group_nodes();
             let hints: Vec<&str> = nodes.iter().map(String::as_str).collect();
             let from = [Value::Text(after.clone())];
-            let page = self.handle.query_stray("group_message", "id>?", &from, "id", PAGE, &hints).await;
+            let page = self.handle.query_stray("group_message", PAST, &from, "id", PAGE, &hints).await;
             let page = page.map_err(sql_err)?;
             super::cleared(page.complete)?;
             let Some(last) = page.rows.last().map(|row| row.id.clone()) else { return Ok((seen, stay)) };
@@ -799,6 +807,67 @@ mod tests {
         plain(&store, &ANN);
         store.wait(store.clear_device_rows(&[ANN])).unwrap();
         assert_eq!((count(&store, &ANN), handed(&store, &BEN, ALL)), (0, (vec![kept], 0)));
+    }
+
+    /// What the members are asked goes by the tables' indexes, also as Murmur asks it of a table whose deletes are
+    /// collected: with a view of the table's name without deleted rows, which a second look at the table reads.
+    #[test]
+    fn what_the_members_are_asked_goes_by_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        for _ in 0..3 {
+            row(&store, &ANN, &shared, 1);
+        }
+        let conn = Connection::open(dir.path().join("data/stray.db")).unwrap();
+        let device = crate::blobs::hex(&ANN);
+        let each = serde_json::json!([[device, 1]]).to_string();
+        let ids = serde_json::json!([shared.id.to_string()]).to_string();
+        type Asked<'a> = (&'a str, &'a str, &'a str, Vec<Value>, &'a [&'a str]);
+        let asked: [Asked; 6] = [
+            ("group_body", BY_ID, "id", vec![Value::Text(ids.clone())], &["(id=?)"]),
+            ("group_message", OF_DEVICE, "id", vec![Value::Text(device.clone())], &["group_message_idx1 (device=?)"]),
+            (
+                "group_message",
+                READ_BY_DEVICE,
+                "CAST(id AS INTEGER)",
+                vec![Value::Text(device), Value::Integer(1)],
+                &["group_message_idx1 (device=?)"],
+            ),
+            ("group_message", OLDEST, "id", vec![Value::Text(each)], &["(id=?)", "group_message_idx1 (device=?)"]),
+            ("group_message", NAMING, "id", vec![Value::Text(ids)], &["(id=?)", "group_message_idx3 (body=?)"]),
+            ("group_message", PAST, "id", vec![Value::Text("0".into())], &["(id>?)"]),
+        ];
+        for (table, which, order, args, by) in asked {
+            let live = format!(
+                "NOT EXISTS(SELECT 1 FROM records WHERE records.id='{table}'||char(0)||{table}.id AND records.deleted IS NOT NULL)"
+            );
+            let again = format!("WITH {table} AS NOT MATERIALIZED (SELECT * FROM main.{table} WHERE {live}) ");
+            for (again, and) in [(again, format!(" AND {live}")), Default::default()] {
+                let sql =
+                    format!("{again}SELECT id FROM main.{table} WHERE ({which}){and} ORDER BY {order}, id LIMIT 9");
+                let args = || {
+                    rusqlite::params_from_iter(args.iter().map(|arg| match arg {
+                        Value::Integer(n) => rusqlite::types::Value::Integer(*n),
+                        Value::Text(text) => rusqlite::types::Value::Text(text.clone()),
+                        _ => unreachable!(),
+                    }))
+                };
+                let found = conn.prepare(&sql).unwrap().query(args()).unwrap().next().unwrap().is_some();
+                assert!(found, "{sql}");
+                let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let plan = plan.query_map(args(), |r| r.get::<_, String>(3)).unwrap();
+                let plan: Vec<String> = plan.collect::<rusqlite::Result<_>>().unwrap();
+                for by in by {
+                    assert!(plan.iter().any(|step| step.contains(by)), "{which}: {by} is not in {plan:?}");
+                }
+                let whole = |step: &String| {
+                    step.contains("MATERIALIZE")
+                        || (step.starts_with("SCAN") && !step.starts_with("SCAN w") && !step.contains("json_each"))
+                };
+                assert!(!plan.iter().any(whole), "{which}: {plan:?}");
+            }
+        }
     }
 
     /// Deleted rows and bodies that still lie in their tables (`collect_deletes`) are gone for every read.
