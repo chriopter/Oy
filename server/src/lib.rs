@@ -327,6 +327,11 @@ const LIVE_QUEUE: usize = 256;
 /// Blocking work at once (`Hub::blocking`): the database is one connection, more would only wait for it.
 const BLOCKING_AT_ONCE: usize = 32;
 
+std::thread_local! {
+    /// This thread runs what `Hub::blocking` was given, on one of its places.
+    static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// How many refused pushes wait at once to go again (`Hub::pushes_again`).
 const PUSHES_AGAIN: usize = 4096;
 
@@ -1172,16 +1177,37 @@ impl Hub {
     }
 
     /// Runs `f` on a blocking thread, `BLOCKING_AT_ONCE` at most; it runs to its end even if the request is cut off.
+    /// Asked for by what has a place already (a handler under `off_workers`), it runs without a second one: with every
+    /// place held so, all would wait for each other for good.
     async fn blocking<T: Send + 'static>(
         self: &Arc<Self>,
         f: impl FnOnce(&Hub) -> T + Send + 'static,
     ) -> error::Res<T> {
         use axum::http::StatusCode;
-        let place = self.blocking.clone().acquire_owned().await;
-        let place = place.map_err(|_| error::failed(StatusCode::SERVICE_UNAVAILABLE, "leaving"))?;
+        let place = match PLACED.get() {
+            true => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    eprintln!("oy: a handler on a blocking place asked for another (a bug, no harm done)")
+                });
+                None
+            }
+            false => {
+                let place = self.blocking.clone().acquire_owned().await;
+                Some(place.map_err(|_| error::failed(StatusCode::SERVICE_UNAVAILABLE, "leaving"))?)
+            }
+        };
         let hub = self.clone();
         let done = tokio::task::spawn_blocking(move || {
-            let _place = place;
+            // The thread serves others after this, also if `f` panics.
+            struct Placed;
+            impl Drop for Placed {
+                fn drop(&mut self) {
+                    PLACED.set(false);
+                }
+            }
+            let _place = (place, Placed);
+            PLACED.set(true);
             f(&hub)
         });
         done.await.map_err(|_| error::failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
@@ -1875,6 +1901,21 @@ mod tests {
         assert_eq!(Event::http(429).map(|e| Event::KINDS[e as usize]), Some("http-429"));
         assert_eq!(Event::http(503).map(|e| Event::KINDS[e as usize]), Some("http-5xx"));
         assert!(Event::http(204).is_none() && Event::http(304).is_none());
+    }
+
+    /// What runs on one of the places for blocking work and asks for another goes on without one: with all of them held
+    /// so, each would wait for the others for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn work_on_a_blocking_place_waits_for_no_second_one() {
+        let hub = Hub::new(Config::for_tests(), Arc::new(push::Recorder::default())).unwrap();
+        let _held = hub.blocking.clone().acquire_many_owned(BLOCKING_AT_ONCE as u32 - 1).await.unwrap();
+        let (inner, runtime) = (hub.clone(), tokio::runtime::Handle::current());
+        let nested = async move { inner.blocking(|_| 7).await };
+        let asked = hub.blocking(move |_| {
+            runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(5), nested).await })
+        });
+        assert_eq!(asked.await.expect("it runs").expect("it waits for a second place").ok(), Some(7));
+        assert!(!PLACED.with(std::cell::Cell::get), "only while it runs");
     }
 
     /// A `5xx` is counted by why beside its class, the reason in no answer.
