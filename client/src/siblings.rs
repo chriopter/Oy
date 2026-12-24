@@ -27,6 +27,26 @@ impl<C: AppContent> Client<C> {
         self.queue_own(C::from_control(oyip::seal::control::Control::Sync(sync)))
     }
 
+    /// Own devices known only now. What they changed until then may have been said to this one in vain, so it reads the
+    /// storage again; and what this one changed was not said to them: they are told, if they may have read it before
+    /// (within the time after which they do so anyway).
+    pub(super) fn catch_up_with(&mut self, added: Vec<Key>) -> Result<()> {
+        // One dropped before and listed again is nobody new (and an audience of nobody would be every device).
+        let retired = &self.state.siblings_retired;
+        let to: Vec<Key> = added.into_iter().filter(|key| !retired.contains(key)).collect();
+        if to.is_empty() {
+            return Ok(());
+        }
+        self.state.storage_fetched = false;
+        self.after_due = true;
+        let saved_at = self.state.storage_saved_at;
+        let told = saved_at > 0 && !crate::passed(crate::wall_ms(), saved_at, crate::storage::REREAD_MS);
+        if told && self.queue_sync(SyncMessage::StorageChanged)? {
+            self.state.outbox.back_mut().expect("enqueued").audience = to;
+        }
+        Ok(())
+    }
+
     /// Content for this account's other devices (a sync, or a receipt that starts a new session).
     pub(super) fn queue_own(&mut self, content: C) -> Result<bool> {
         let audience = self.own_audience();

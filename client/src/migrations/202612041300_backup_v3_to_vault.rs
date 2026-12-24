@@ -226,7 +226,7 @@ impl<C: AppContent> Client<C> {
         contents.profile_key_gen = self.state.profile_key_gen;
         // Migrated after day X with the storage under a vault's key already (a vault made again): said from the
         // first write (spec 2.6).
-        contents.enforced = self.state.vault_enforced && self.state.storage_vault_only;
+        contents.enforced = self.state.vault_enforced && self.state.storage_moved;
         let now = wall_ms();
         // Each door bound to the new identity by its own secret in the roster (issue #20, K3a); of the recovery key's
         // only its public parts are kept (K1).
@@ -266,7 +266,7 @@ impl<C: AppContent> Client<C> {
         }
         let keychain: [u8; 32] = identity::random();
         let mut contents = held.contents.clone();
-        contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;
+        contents.enforced |= self.state.vault_enforced && self.state.storage_moved;
         contents.passkeys.clear();
         // The recovery key's door comes again only where a vault of before still kept the key (issue #20, K1: no
         // longer); else it goes with the passkeys', and a new recovery key is made.
@@ -443,24 +443,22 @@ impl<C: AppContent> Client<C> {
         self.latch_enforced(&held.contents);
         // A vault held before under another key (one made again, taken up after an interruption too): its storage key
         // stays until the storage is written under the new one (a sibling may have written it under the old key).
-        if let Some(before) = self.state.vault.as_ref().filter(|before| before.key != held.key) {
-            self.state.storage_key_before = Some(seal::storage_key(&before.key));
+        let before = self.state.vault.as_ref().map(|before| before.key).filter(|before| *before != held.key);
+        if let Some(before) = before {
+            self.remember_storage_key(seal::storage_key(&before));
         }
         self.set_hub_password()?;
         held.serial = opened.serial;
         self.state.roster_serial = self.state.roster_serial.max(held.serial);
         self.state.vault = Some(held);
         self.state.vault_migrating = None;
-        // A storage this device could not open before (a sibling or a phone in through the keychain door sealed it under
-        // this vault's key while the migration waited) is read again now, under it.
-        if self.state.storage_locked {
-            self.state.storage_fetched = false;
-        }
         self.set_keychain_door_due(Some(migrating.keychain));
         // The backup of before goes once the keychain door is saved (`keychain_door_saved`), retried until done.
         self.state.backup_v3_due = true;
-        // The storage goes under the vault's key with the next write, its pages too.
-        self.storage_resealed();
+        // Read again: once the old path is off it goes under the vault's key with the next write, its pages too; and one
+        // this device could not open before (a sibling or a phone in through the keychain door sealed it under this
+        // vault's key while the migration waited) opens now.
+        self.storage_rekeyed();
         self.persist()?;
         let _ = self.sync_storage_quietly();
         self.report_quietly(wire::REPORT_MIGRATED, "");

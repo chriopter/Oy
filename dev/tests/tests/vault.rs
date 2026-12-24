@@ -2433,14 +2433,27 @@ fn a_device_taken_out_and_listed_again_gets_nothing() {
         let to = a.own_audience_for_tests();
         assert_eq!(to, [c.device_key()], "{what}: no copy for it");
         let saved = store.last().unwrap().state.clone();
-        let made: Vec<u8> = saved.outbox.iter().flat_map(|i| i.payloads.iter().map(|p| p.device)).collect();
-        assert_eq!(made, [c.device_number(); 2], "{what}: encrypted for the other one alone");
+        let made = |text: &str| -> Vec<u8> {
+            let with = saved.outbox.iter().filter(|i| i.plain.ends_with(text.as_bytes()));
+            with.flat_map(|i| i.payloads.iter().map(|p| p.device)).collect()
+        };
+        assert_eq!(
+            (made("both"), made("late")),
+            (vec![c.device_number()], vec![c.device_number()]),
+            "{what}: one each"
+        );
+        // Word of the storage too, which it wrote as it learned of the other one.
+        assert!(made("").iter().all(|to| *to == c.device_number()), "{what}: encrypted for the other one alone");
         post.1.store(false, std::sync::atomic::Ordering::SeqCst);
-        for _ in 0..3 {
+        // The account's first profile key and the note that it is given out: two writes, each told once, then rest.
+        let mut written = vec![];
+        for _ in 0..8 {
             minutes_later(&mut a, 60);
             a.after_sync().unwrap();
             a.sync(0).unwrap();
+            written.push(saved_field(&a, "storage_version").as_u64().unwrap());
         }
+        assert_eq!(written, [2; 8], "{what}: the storage comes to rest");
         assert_eq!(store.last().unwrap().state.outbox.len(), 0, "{what}: {:?}", a.outbox_view());
         assert_eq!(a.dropped(), 0, "{what}: {:?}", a.drop_reasons());
     }
@@ -5797,6 +5810,8 @@ fn a_keychain_door_that_broke_off_is_gone_on_with() {
                 Push::none(),
             );
             let mut b = ready(b.unwrap(), &zk);
+            // What it writes anyway as it is in (the storage keys of before out) first: the door's write is the lost one.
+            b.vault_sync().unwrap();
             *line.1.lock().unwrap() = lost;
             let tried = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.keychain_door(&[])));
             let heard = tried.ok().and_then(|made| made.ok());
@@ -6507,6 +6522,920 @@ fn mix(world: &Arc<std::sync::Mutex<World>>, seed: u64, with_old: bool) {
     assert_eq!(doors, keychain_doors(keeper.client.as_ref().unwrap()), "each noted in the vault");
 }
 
+// ---- the storage as the old path goes off, and under each new vault key (spec 4.3 under 2.6) ----
+
+/// A line that breaks off: after so many requests every one fails, the first of them before it reached the hub or
+/// (`true`) with only its answer lost.
+#[derive(Clone)]
+struct Cut(Arc<dyn Transport>, Arc<std::sync::Mutex<Option<(usize, bool)>>>);
+
+impl Cut {
+    fn new(line: &Arc<dyn Transport>) -> Self {
+        Cut(line.clone(), Default::default())
+    }
+
+    fn after(&self, requests: Option<(usize, bool)>) {
+        *self.1.lock().unwrap() = requests;
+    }
+
+    fn off(&self) -> bool {
+        self.1.lock().unwrap().is_some_and(|(left, _)| left == 0)
+    }
+}
+
+impl Transport for Cut {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let now = {
+            let mut left = self.1.lock().unwrap();
+            let now = *left;
+            *left = now.map(|(n, answer)| (n.saturating_sub(1), answer));
+            now
+        };
+        match now {
+            Some((0, _)) => Err("cut off".into()),
+            Some((1, true)) => self.0.request(method, path, headers, body).and_then(|_| Err("answer lost".into())),
+            _ => self.0.request(method, path, headers, body),
+        }
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// Counts the writes of the storage, record and pages.
+struct StorageWrites(Arc<dyn Transport>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl Transport for StorageWrites {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if method == "PUT" && path.starts_with(oyip::net::api::STORAGE) {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+type Names = std::collections::BTreeMap<String, String>;
+
+/// A user that is only in the storage.
+fn pal(n: u64) -> String {
+    format!("{:032x}", 0xa000 + n)
+}
+
+/// The friends as a device shows them.
+fn names(c: &Client) -> Names {
+    c.friends().into_iter().map(|f| (f.user, f.name.unwrap_or_default())).collect()
+}
+
+fn befriend(c: &mut Client, pals: std::ops::Range<u64>) {
+    for n in pals {
+        c.set_friend(&pal(n), Some(format!("Pal {n}")), None).unwrap();
+    }
+}
+
+/// A field of the state a device saved (null: not there, as in a build that does not know it).
+fn saved_field(c: &Client, name: &str) -> serde_json::Value {
+    serde_json::to_value(c.saved()).unwrap()["state"][name].take()
+}
+
+/// The storage page a friend is on.
+fn page_of_pal(c: &Client, n: u64) -> u16 {
+    oyip::seal::storage::page_of(&oyip::seal::storage::page_key(&c.account_secret()), &pal(n))
+}
+
+/// What an app does at a start and while it is open.
+fn go_on(c: &mut Client) -> Result<(), Error> {
+    c.vault_sync()?;
+    c.sync(0)?;
+    c.acknowledge_only(|_| true);
+    c.write_storage()?;
+    c.vault_sync()
+}
+
+/// The storage's pages at the hub.
+fn pages_at_hub(c: &mut Client) -> Vec<oyip::net::api::StoragePage> {
+    let (mut all, mut since) = (vec![], 0);
+    loop {
+        let path = oyip::net::api::storage_pages_path(since);
+        let answer = c.signed_for_tests("GET", &path, &[]).unwrap();
+        let answer: oyip::net::api::StoragePages = oyip::decode(&answer.body).unwrap();
+        since = answer.pages.iter().map(|page| page.change).max().unwrap_or(since);
+        all.extend(answer.pages);
+        if answer.more == 0 {
+            return all;
+        }
+    }
+}
+
+/// A page over the one at the hub, sealed under `key`, as a device that has that key writes it.
+fn put_page(c: &mut Client, page: &oyip::net::api::StoragePage, key: &[u8; 32], content: oyip::seal::storage::Storage) {
+    let content = oyip::seal::storage::Storage { version: page.version + 1, ..content };
+    let data = oyip::seal::storage::seal_page_under(key, &hex_user(c.user_id()), page.page, &content, || [3; 12]);
+    let page =
+        oyip::net::api::StoragePage { page: page.page, version: page.version, change: 0, data: data.unwrap().into() };
+    let put = oyip::encode(&oyip::net::api::StoragePages { pages: vec![page], more: 0 });
+    let answer = c.signed_for_tests("PUT", oyip::net::api::STORAGE_PAGES, &put).unwrap();
+    let refused: oyip::net::api::StoragePages = oyip::decode(&answer.body).unwrap();
+    assert_eq!((answer.status, refused.pages.len()), (200, 0));
+}
+
+/// The record at the hub, under the vault's key, without the friends it holds too: only the pages have them.
+fn record_without_friends(c: &mut Client) {
+    let (key, user) = (seal::storage_key(&c.vault_key_for_tests().unwrap()), hex_user(c.user_id()));
+    let answer = c.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
+    let there: oyip::net::api::Storage = oyip::decode(&answer.body).unwrap();
+    let mut record = oyip::seal::storage::open_under(&key, &user, there.data.as_slice()).unwrap();
+    record.version = there.version + 1;
+    record.friends.clear();
+    record.keys.clear();
+    let data = oyip::seal::storage::seal_under(&key, &user, &record, || [4; 12]).unwrap();
+    let put = oyip::encode(&oyip::net::api::Storage { version: there.version, data: data.into() });
+    let answer = c.signed_for_tests("PUT", oyip::net::api::STORAGE, &put).unwrap();
+    assert!((200..300).contains(&answer.status), "{}", answer.status);
+}
+
+/// The pages at the hub that are not under the storage key of the vault `c` holds.
+fn pages_elsewhere(c: &mut Client) -> Vec<u16> {
+    let (key, user) = (seal::storage_key(&c.vault_key_for_tests().unwrap()), hex_user(c.user_id()));
+    let opens = |p: &oyip::net::api::StoragePage| {
+        oyip::seal::storage::open_page_under(&key, &user, p.page, p.data.as_slice()).is_ok()
+    };
+    pages_at_hub(c).iter().filter(|p| !opens(p)).map(|p| p.page).collect()
+}
+
+/// An account of the dry run with a recovery key and `pals` friends, its storage at the hub.
+fn with_pals(transport: &Arc<dyn Transport>, zk: &[u8], name: &str, pals: u64) -> (Client, DoorSecret) {
+    let (mut a, _, recovery) = with_doors(transport, zk, name);
+    befriend(&mut a, 0..pals);
+    go_on(&mut a).unwrap();
+    (a, recovery)
+}
+
+/// The old path goes off for an account that has a storage (found on Dev, 22 Dec 2026): the first change after it put
+/// one page and the record under the vault's key, every other page stayed under the account key, which no device took
+/// any more. All of it goes over, whoever hears of it first; a new device has every friend.
+#[test]
+fn every_friend_stays_as_the_old_path_goes_off() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, recovery) = with_pals(&transport, &zk, "MOVESOVER", 6);
+    let mut b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut b).unwrap();
+    a.vault_sync().unwrap();
+    a.set_vault_enforced(true).unwrap();
+    befriend(&mut a, 6..7);
+    go_on(&mut a).unwrap();
+    // b has not heard of it from the hub: it does from what a wrote.
+    befriend(&mut b, 7..8);
+    go_on(&mut b).unwrap();
+    go_on(&mut a).unwrap();
+    assert_eq!(names(&a).len(), 8);
+    let mut c = through(transport.clone(), &recovery, &zk);
+    go_on(&mut c).unwrap();
+    assert_eq!(names(&c), names(&a), "a new device");
+    for device in [&mut a, &mut b] {
+        go_on(device).unwrap();
+        assert_eq!(names(device), names(&c));
+        assert!(!device.saved().state.storage_locked);
+    }
+    assert_eq!(pages_elsewhere(&mut a), [0; 0], "every page under the vault's key of now");
+}
+
+/// The state a build of before left such an account in: the record under the vault's key and said so in the vault,
+/// pages under the account's, one under a key no device has any more, every device locked. It heals by itself.
+#[test]
+fn an_account_locked_by_a_build_of_before_heals() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, recovery) = with_pals(&transport, &zk, "LOCKEDOUT", 5);
+    let under_account = oyip::seal::storage::key(&a.account_secret());
+    let user = hex_user(a.user_id());
+    let before = pages_at_hub(&mut a);
+    a.set_vault_enforced(true).unwrap();
+    go_on(&mut a).unwrap();
+    for (n, page) in pages_at_hub(&mut a).into_iter().enumerate() {
+        let of_before = before.iter().find(|p| p.page == page.page).unwrap();
+        let data = of_before.data.as_slice();
+        let content = oyip::seal::storage::open_page_under(&under_account, &user, page.page, data).unwrap();
+        put_page(&mut a, &page, if n == 0 { &[77; 32] } else { &under_account }, content);
+    }
+    // As 14daa64 saved it, and wrote it into the vault: nothing said of the pages.
+    let mut saved = serde_json::to_value(a.saved()).unwrap();
+    let state = saved["state"].as_object_mut().unwrap();
+    state.insert("storage_locked".into(), true.into());
+    for field in ["storage_moved", "storage_scanned"] {
+        state.remove(field);
+    }
+    let contents = state["vault"]["contents"].as_object_mut().unwrap();
+    contents.remove("storage_moved");
+    assert_eq!(contents["enforced"], true);
+    let saved: oy_client::Saved<Demo> = serde_json::from_value(saved).unwrap();
+    let mut a = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    a.rekey_vault().unwrap();
+    record_without_friends(&mut a);
+    // A new device meanwhile: what opens is there, and it leaves the page nobody opens as it is.
+    let mut c = through(transport.clone(), &recovery, &zk);
+    go_on(&mut c).unwrap();
+    minutes_later(&mut c, 2);
+    go_on(&mut c).unwrap();
+    assert_eq!(names(&c).len(), 4, "but for the one on the page no key opens");
+    go_on(&mut a).unwrap();
+    minutes_later(&mut a, 2);
+    go_on(&mut a).unwrap();
+    assert_eq!(names(&a).len(), 5);
+    go_on(&mut c).unwrap();
+    assert_eq!(names(&c), names(&a), "written anew by the device that has it");
+    assert_eq!(pages_elsewhere(&mut a), [0; 0]);
+}
+
+/// Once all of the storage was under the vault's key, a page put under the account key is not taken (the hub with a
+/// removed device), by no device and none that comes later; what the devices have of it goes up over it.
+#[test]
+fn no_page_under_the_account_key_is_taken_once_all_were_moved() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, recovery) = with_pals(&transport, &zk, "FORGEDPAGE", 1);
+    a.set_vault_enforced(true).unwrap();
+    go_on(&mut a).unwrap();
+    let page = pages_at_hub(&mut a).remove(0);
+    let mut forged = oyip::seal::storage::Storage::default();
+    forged.friends.entry(pal(0)).or_default().name.set(Some("Forged".into()), u64::MAX / 2);
+    let under_account = oyip::seal::storage::key(&a.account_secret());
+    put_page(&mut a, &page, &under_account, forged);
+    let mut b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut b).unwrap();
+    assert_eq!(names(&b)[&pal(0)], "Pal 0", "not taken by a new device: as the record has it");
+    a.read_storage_for_tests().unwrap();
+    minutes_later(&mut a, 2);
+    go_on(&mut a).unwrap();
+    go_on(&mut b).unwrap();
+    assert_eq!(names(&b)[&pal(0)], "Pal 0");
+    assert_eq!(names(&a), names(&b));
+}
+
+/// A device that has not heard of a new vault key writes pages under the one before, once all of the storage was under
+/// the new one: it puts that right itself.
+#[test]
+fn a_page_written_late_under_the_vault_key_of_before_is_not_lost() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (mut a, recovery) = with_pals(&transport, &zk, "LATEPAGE", 3);
+    let mut b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut b).unwrap();
+    for _ in 0..2 {
+        a.rekey_vault().unwrap();
+        go_on(&mut a).unwrap();
+    }
+    befriend(&mut b, 3..9);
+    b.write_storage().unwrap();
+    go_on(&mut a).unwrap();
+    go_on(&mut b).unwrap();
+    go_on(&mut a).unwrap();
+    assert_eq!(names(&a).len(), 9);
+    let mut c = through(transport.clone(), &recovery, &zk);
+    go_on(&mut c).unwrap();
+    assert_eq!(names(&c), names(&a));
+    go_on(&mut a).unwrap();
+    assert_eq!(pages_elsewhere(&mut a), [0; 0]);
+}
+
+/// A page no device's key opens: a device with nothing of it leaves it as it is, however long; one that has some of it
+/// writes that, and one that has more adds the rest.
+#[test]
+fn a_page_nobody_opens_is_written_anew_from_what_the_devices_have() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (mut a, recovery) = with_pals(&transport, &zk, "LOSTPAGE", 1);
+    // Two on one page, b knows of the first.
+    let lost = page_of_pal(&a, 0);
+    let second = (1..100_000).find(|n| page_of_pal(&a, *n) == lost).unwrap();
+    let mut b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut b).unwrap();
+    befriend(&mut a, second..second + 1);
+    go_on(&mut a).unwrap();
+    let at_hub = |c: &mut Client| pages_at_hub(c).into_iter().find(|p| p.page == lost).unwrap();
+    let page = at_hub(&mut a);
+    put_page(&mut a, &page, &[77; 32], Default::default());
+    record_without_friends(&mut a);
+    let left = page.version + 1;
+    let mut c = through(transport.clone(), &recovery, &zk);
+    for minutes in [0, 2, 4] {
+        minutes_later(&mut c, minutes);
+        go_on(&mut c).unwrap();
+    }
+    assert_eq!((names(&c).len(), at_hub(&mut c).version), (0, left), "nothing of it here: left alone");
+    // Its other friends go up all the same.
+    let other = (1..100_000).find(|n| page_of_pal(&a, *n) != lost).unwrap();
+    befriend(&mut c, other..other + 1);
+    go_on(&mut c).unwrap();
+    b.vault_sync().unwrap();
+    b.read_storage_for_tests().unwrap();
+    b.write_storage().unwrap();
+    assert_eq!(at_hub(&mut b).version, left, "not at once");
+    minutes_later(&mut b, 2);
+    b.write_storage().unwrap();
+    assert!(at_hub(&mut b).version > left);
+    // Each reads again within the hour, also what no hint told it of (b does not know c yet).
+    for minutes in [70, 140] {
+        for device in [&mut a, &mut b, &mut c] {
+            minutes_later(device, minutes);
+            go_on(device).unwrap();
+        }
+    }
+    for device in [&a, &b, &c] {
+        assert_eq!(names(device).len(), 3, "device {}", device.device_number());
+    }
+}
+
+/// A new device whose state is read on demand, as the CLI's: it keeps the storage's pages as they came.
+fn through_on_demand(transport: &Arc<dyn Transport>, door: &DoorSecret, zk: &[u8], file: &std::path::Path) -> Client {
+    let _ = std::fs::remove_file(file);
+    let opened = Client::open_door(transport.as_ref(), &scope(zk), door).unwrap();
+    let kept = Arc::new(oy_client::statedb::DbStore::new(database(file), None, None).read_on_demand());
+    let new = Client::register_through_door(transport.clone(), kept, [9; 32], opened, door, None, Push::none());
+    ready(new.unwrap(), zk)
+}
+
+/// A CLI linked before the storage moved, and one linked just after, keep pages under the account key and under a vault
+/// key they never had (found on Dev, 22 Dec 2026: "storage page not open yet" at every sync and send, for good). Once
+/// the others have moved all of it, they have every friend, and what those send comes in.
+#[test]
+fn a_cli_that_kept_pages_under_a_key_of_before_goes_on() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let dir = std::env::temp_dir().join(format!("oy-kept-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut a, recovery) = with_pals(&transport, &zk, "KEPTPAGES", 4);
+    let mut friend = register(transport.clone(), "KEPTFRIEND", None, &zk);
+    a.set_friend(friend.user_id(), Some("Friend".into()), None).unwrap();
+    go_on(&mut a).unwrap();
+    let before = through_on_demand(&transport, &recovery, &zk, &dir.join("before.sqlite"));
+    a.set_vault_enforced(true).unwrap();
+    go_on(&mut a).unwrap();
+    // The friend's page under a key of a device long gone, as the second one links.
+    let theirs = a.saved().state.page_of(friend.user_id());
+    let page = pages_at_hub(&mut a).into_iter().find(|p| p.page == theirs).unwrap();
+    put_page(&mut a, &page, &[78; 32], Default::default());
+    let after = through_on_demand(&transport, &recovery, &zk, &dir.join("after.sqlite"));
+    for _ in 0..2 {
+        a.rekey_vault().unwrap();
+        go_on(&mut a).unwrap();
+    }
+    minutes_later(&mut a, 2);
+    go_on(&mut a).unwrap();
+    friend.send(a.user_id(), Demo::Text("are you there".into())).unwrap();
+    for (what, mut c) in [("before", before), ("after", after)] {
+        // The first may still say "not now", as it finds that what it kept opens no more.
+        let first = go_on(&mut c);
+        go_on(&mut c).unwrap_or_else(|error| panic!("linked {what}: {first:?}, then {error}"));
+        assert_eq!(names(&c), names(&a), "linked {what}");
+        assert!(c.saved().state.contacts.get(friend.user_id()).is_some_and(|c| c.accepted), "linked {what}");
+        c.set_friend(friend.user_id(), Some(format!("Friend {what}")), None).unwrap();
+        c.write_storage().unwrap();
+        assert!(c.storage_saved_at().is_some(), "linked {what}: its changes go up");
+        go_on(&mut a).unwrap();
+        assert_eq!(names(&a)[friend.user_id()], format!("Friend {what}"));
+        c.send(friend.user_id(), Demo::Text(format!("from {what}"))).unwrap();
+        text(&mut friend, &format!("from {what}"));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Friends as a build of before shows them: user and name.
+type Shown = Vec<(String, String)>;
+
+/// What this build saves loads in the builds of before (Yo 1.0.3 is on Oy 0.4.0, 1.1.0-RC1 on 0.8.0's line): their app
+/// opens the database, shows every friend, reads the storage at the hub and saves; this build then goes on from what
+/// they saved, with every friend, its keychain door and nothing sealed that it cannot open. In the dry run, as every
+/// account is today, and with the storage's move broken off in the middle, with pages unread and keys of before kept.
+#[test]
+#[ignore = "needs OLD_BIN and OLDER_BIN"]
+fn what_this_build_saves_loads_in_the_builds_of_before() {
+    for bin in ["OLDER_BIN", "OLD_BIN"] {
+        for moving in [false, true] {
+            let what = format!("{bin}, moving {moving}");
+            let (url, zk) = hub();
+            let zk = zk.of("dry").to_vec();
+            let transport = ohttp_as(&url, "dry", "ios/100");
+            let dir = std::env::temp_dir().join(format!("oy-loads-{}-{bin}-{moving}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, state) = (dir.join("0.sqlite"), dir.join("state.json"));
+            let (mut a, recovery) = with_pals(&transport, &zk, &format!("LOADS{moving}{}", bin.len()), 12);
+            let mut b = through_on_demand(&transport, &recovery, &zk, &file);
+            let door = b.keychain_door(&[]).unwrap();
+            for _ in 0..2 {
+                go_on(&mut a).unwrap();
+                go_on(&mut b).unwrap();
+            }
+            if moving {
+                // b has the switch and some of the pages moved, then nothing goes any more; a's new key is unknown to it.
+                b.set_vault_enforced(true).unwrap();
+                a.set_vault_enforced(true).unwrap();
+                go_on(&mut a).unwrap();
+                a.rekey_vault().unwrap();
+                let _ = b.read_storage_for_tests();
+                let kept = |field: &str| !saved_field(&b, field).is_null();
+                assert!(
+                    kept("storage_unread") || kept("storage_keys_before") || kept("storage_scanned"),
+                    "{what}: nothing of the move in what it saved: the test proves nothing"
+                );
+            }
+            let mut there = names(&b);
+            assert_eq!(there.len(), 12, "{what}");
+            assert_eq!(
+                saved_field(&b, "keychain_door_due"),
+                serde_json::json!(door),
+                "{what}: the door still to be saved"
+            );
+            drop(b);
+            let new = pal(77);
+            std::fs::write(&state, serde_json::to_vec(&(&url, &zk)).unwrap()).unwrap();
+            let mut app = std::process::Command::new(std::env::var(bin).expect(bin));
+            app.env("STATE", &state).env("READ", &file).env("APP", "dry/ios/100").arg("--nocapture");
+            // One without the old path does not come to the old builds (`min_build`): there they only open and save.
+            if !moving {
+                app.env("WRITES", &new);
+                there.insert(new, "Of before".into());
+            }
+            let ran = app.output().unwrap();
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stderr));
+            let (first, read): (Shown, Shown) = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+            assert_eq!(first.len(), 12, "{what}: shown at its start");
+            assert_eq!(read.into_iter().collect::<Names>(), there, "{what}: shown with the storage read");
+            // Back in this build: nothing is lost, here or on the other device.
+            let mut b = ready(Client::open_backed(transport.clone(), database(&file), [9; 32]).unwrap(), &zk);
+            for _ in 0..4 {
+                go_on(&mut a).unwrap();
+                go_on(&mut b).unwrap();
+            }
+            assert_eq!((names(&b), names(&a)), (there.clone(), there), "{what}");
+            assert!(pages_elsewhere(&mut a).is_empty() || !moving, "{what}: all moved in the end");
+            let again = b.keychain_door(&[door]).unwrap();
+            b.keychain_door_saved().unwrap();
+            assert!(opens(&transport, &zk, &again), "{what}: its keychain door opens");
+            assert_eq!(names(&through(transport.clone(), &recovery, &zk)), names(&a), "{what}: a new device");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+type OnPages = Box<dyn FnOnce() + Send>;
+
+/// Does something as this device's read of the storage's pages is answered: what it got is older than the vault then.
+struct AsPagesCome(Arc<dyn Transport>, Arc<std::sync::Mutex<Vec<OnPages>>>);
+
+impl Transport for AsPagesCome {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let answer = self.0.request(method, path, headers, body);
+        if method == "GET" && path.starts_with("/v1/storage/pages") {
+            let what = self.1.lock().unwrap().pop();
+            if let Some(what) = what {
+                what();
+            }
+        }
+        answer
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// A phone signed in again, three devices taken out by the CLI as it reads, its recovery key turned off (a new one
+/// nobody sees): four new vault keys. What it changes still goes up and comes to the others, and theirs to it.
+fn devices_out_and_the_key_off(name: &str, enforced: bool) {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, recovery) = with_pals(&transport, &zk, name, 5);
+    let off = |c: &mut Client| c.set_vault_enforced(enforced).unwrap();
+    off(&mut a);
+    go_on(&mut a).unwrap();
+    let mut gone = vec![a.device_number()];
+    for _ in 0..2 {
+        let mut other = through(transport.clone(), &recovery, &zk);
+        off(&mut other);
+        go_on(&mut other).unwrap();
+        gone.push(other.device_number());
+    }
+    let mut cli = through(transport.clone(), &recovery, &zk);
+    off(&mut cli);
+    go_on(&mut cli).unwrap();
+    let steps = Arc::new(std::sync::Mutex::new(Vec::<OnPages>::new()));
+    let line: Arc<dyn Transport> = Arc::new(AsPagesCome(transport.clone(), steps.clone()));
+    let mut phone = through(line, &recovery, &zk);
+    off(&mut phone);
+    go_on(&mut phone).unwrap();
+    let cli = Arc::new(std::sync::Mutex::new(cli));
+    for number in gone {
+        let cli = cli.clone();
+        steps.lock().unwrap().push(Box::new(move || {
+            let mut cli = cli.lock().unwrap();
+            cli.vault_sync().unwrap();
+            cli.remove_device(number).unwrap();
+        }));
+    }
+    for _ in 0..3 {
+        phone.read_storage_for_tests().unwrap();
+        phone.write_storage().unwrap();
+    }
+    assert!(steps.lock().unwrap().is_empty(), "each taken out as the phone read");
+    let mut cli = cli.lock().unwrap();
+    let code = phone.new_recovery_key().unwrap();
+    phone.remove_friend(&pal(0)).unwrap();
+    phone.write_storage().unwrap();
+    assert!(phone.storage_saved_at().is_some(), "what the phone changed went up");
+    go_on(&mut cli).unwrap();
+    assert!(!names(&cli).contains_key(&pal(0)), "and came to the CLI");
+    befriend(&mut cli, 5..6);
+    go_on(&mut cli).unwrap();
+    go_on(&mut phone).unwrap();
+    assert_eq!((names(&phone).len(), names(&phone)), (5, names(&cli)));
+    let pool = oyip::seal::backup::parse_recovery_key(&code).unwrap();
+    let mut new = through(transport.clone(), &DoorSecret::recovery_key(&pool), &zk);
+    off(&mut new);
+    go_on(&mut new).unwrap();
+    assert_eq!(names(&new), names(&cli));
+    if enforced {
+        go_on(&mut cli).unwrap();
+        assert_eq!(pages_elsewhere(&mut cli), [0; 0]);
+        return;
+    }
+    // Offered only: all of it under the account key, which no new vault key changes, and nobody has the old path off.
+    let (key, user) = (oyip::seal::storage::key(&cli.account_secret()), hex_user(cli.user_id()));
+    for page in pages_at_hub(&mut cli) {
+        assert!(oyip::seal::storage::open_page_under(&key, &user, page.page, page.data.as_slice()).is_ok());
+    }
+    for c in [&*cli, &phone, &new] {
+        let state = c.saved().state;
+        assert!(!state.vault_enforced && !state.storage_vault_only && !state.storage_locked);
+        assert!(!state.vault.as_ref().unwrap().contents.enforced);
+    }
+}
+
+/// What an app does while it is open, without a start (`go_on`): it never asks for the vault itself.
+fn stays_open(c: &mut Client) {
+    c.sync(0).unwrap();
+    c.acknowledge_only(|_| true);
+    c.write_storage().unwrap();
+}
+
+/// A device linked by a code in the dry run has no vault yet and is in no roster as the old path goes off; no app is
+/// started after that (found with a hub of its own, 22 Dec 2026: it stayed "pending" for good, a friend added there
+/// came to nobody and was gone with it). It comes in, what it had goes up, and stays as it is taken out.
+#[test]
+fn a_device_without_the_vault_comes_in_after_the_old_path_goes_off() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    for by_new_phone in [false, true] {
+        let name = if by_new_phone { "NOVAULTPHONE" } else { "NOVAULTYET" };
+        let (mut a, recovery) = with_pals(&transport, &zk, name, 5);
+        let mut b = through(transport.clone(), &recovery, &zk);
+        go_on(&mut b).unwrap();
+        go_on(&mut a).unwrap();
+        let mut late = register(transport.clone(), name, Some(a.account_secret()), &zk);
+        assert_eq!(late.migrate_to_vault(None).unwrap(), Migrated::Waiting);
+        stays_open(&mut late);
+        assert_eq!((late.has_vault(), names(&late).len()), (false, 5));
+        a.set_vault_enforced(true).unwrap();
+        late.set_vault_enforced(true).unwrap();
+        // A new phone is the first to write, which knows of no dry run.
+        let mut phone = by_new_phone.then(|| {
+            let mut phone = through(transport.clone(), &recovery, &zk);
+            phone.set_vault_enforced(true).unwrap();
+            befriend(&mut phone, 5..6);
+            phone.write_storage().unwrap();
+            phone
+        });
+        b.set_vault_enforced(true).unwrap();
+        befriend(&mut a, 6..7);
+        stays_open(&mut a);
+        // A new vault key, and a friend added where the vault is still missing.
+        a.rekey_vault().unwrap();
+        befriend(&mut late, 7..8);
+        for minutes in 1..5 {
+            // Each looks again: the hour between two looks at the vault, by its clock.
+            for c in [&mut late, &mut b, &mut a].into_iter().chain(&mut phone) {
+                minutes_later(c, minutes * 61);
+                c.vault_steps_again_for_tests();
+                stays_open(c);
+            }
+        }
+        assert!(late.has_vault() && late.storage_saved_at().is_some(), "{name}: let in");
+        let pals = if by_new_phone { 8 } else { 7 };
+        for c in [&late, &b, &a].into_iter().chain(&phone) {
+            assert_eq!(names(c).len(), pals, "{name}: device {}", c.device_number());
+            assert!(names(c).contains_key(&pal(7)));
+        }
+        b.remove_device(late.device_number()).unwrap();
+        let mut new = through(transport.clone(), &recovery, &zk);
+        go_on(&mut new).unwrap();
+        assert_eq!(names(&new), names(&b), "{name}: also with it gone");
+        assert_eq!(pages_elsewhere(&mut new), [0; 0]);
+    }
+}
+
+/// A friend added on a device that does not know yet of one that just came in: the new one had read before, and heard of
+/// it only as it read again an hour later (found 22 Dec 2026, with a vault and without one).
+#[test]
+fn a_new_device_hears_of_a_change_by_one_that_did_not_know_it() {
+    let (url, zk) = hub();
+    let transport = ohttp(&url, "demo");
+    let (mut a, recovery) = with_pals(&transport, zk.of("demo"), "NEWCOMER", 2);
+    let mut b = through(transport.clone(), &recovery, zk.of("demo"));
+    for _ in 0..3 {
+        stays_open(&mut b);
+    }
+    befriend(&mut a, 2..3);
+    a.write_storage().unwrap();
+    for _ in 0..3 {
+        stays_open(&mut b);
+        stays_open(&mut a);
+    }
+    stays_open(&mut b);
+    assert_eq!(names(&b), names(&a), "of the one before");
+    // The other way round: c is known to nobody as it writes, and a asked for the devices just now.
+    let mut c = through(transport.clone(), &recovery, zk.of("demo"));
+    befriend(&mut c, 3..4);
+    c.write_storage().unwrap();
+    for minutes in [0, 0, 2, 2] {
+        for device in [&mut c, &mut a, &mut b] {
+            minutes_later(device, minutes);
+            stays_open(device);
+        }
+    }
+    for device in [&a, &b] {
+        assert_eq!(names(device), names(&c), "of the new one: device {}", device.device_number());
+    }
+}
+
+/// Refuses every write of the storage while told to: a device that is lost right after a new vault key.
+struct NoStorageWrites(Arc<dyn Transport>, std::sync::atomic::AtomicBool);
+
+impl Transport for NoStorageWrites {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let storage = method == "PUT" && path.starts_with(oyip::net::api::STORAGE);
+        if storage && self.1.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("cut off".into());
+        }
+        self.0.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// A device two vault keys behind writes the vault (a name): the storage keys in between, noted there by one that is
+/// gone, stay until all of the storage is under the key of now, and are out of the vault then.
+#[test]
+fn a_device_behind_keeps_the_storage_keys_noted_in_the_vault() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let line = Arc::new(NoStorageWrites(transport.clone(), Default::default()));
+    let (mut a, recovery) = with_pals(&(line.clone() as Arc<dyn Transport>), &zk, "BEHINDKEYS", 3);
+    let mut b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut b).unwrap();
+    go_on(&mut a).unwrap();
+    // All under the second key, with a friend b has not heard of; then a third, and a is gone.
+    a.rekey_vault().unwrap();
+    befriend(&mut a, 3..4);
+    go_on(&mut a).unwrap();
+    record_without_friends(&mut a);
+    line.1.store(true, std::sync::atomic::Ordering::Relaxed);
+    a.rekey_vault().unwrap();
+    let all = names(&a);
+    drop(a);
+    b.set_device_name("Behind").unwrap();
+    let mut c = through(transport.clone(), &recovery, &zk);
+    for device in [&mut c, &mut b] {
+        go_on(device).unwrap();
+        assert_eq!(names(device), all, "device {}", device.device_number());
+    }
+    for _ in 0..2 {
+        go_on(&mut c).unwrap();
+        go_on(&mut b).unwrap();
+    }
+    assert_eq!(noted_keys(&transport, &recovery, &zk), 1, "nothing more to open with them");
+}
+
+/// A device that missed a new vault key puts a page the hub did not have under the one before, is cut off there, and
+/// then writes the vault (a name) and is gone: the key it notes stays until that page is under the key of now, however
+/// sure the others were before that nothing is under it.
+#[test]
+fn a_page_of_a_device_behind_opens_with_the_vaults_keys_until_it_is_moved() {
+    for answer_lost in [false, true] {
+        let (url, zk) = hub();
+        let zk = zk.of("demo").to_vec();
+        let transport = ohttp(&url, "demo");
+        let (mut a, recovery) = with_pals(&transport, &zk, &format!("PAGEBEHIND{answer_lost}"), 3);
+        let line = Cut::new(&transport);
+        let mut c = through(Arc::new(line.clone()), &recovery, &zk);
+        for _ in 0..2 {
+            go_on(&mut a).unwrap();
+            go_on(&mut c).unwrap();
+        }
+        a.rekey_vault().unwrap();
+        go_on(&mut a).unwrap();
+        go_on(&mut a).unwrap();
+        assert_eq!(noted_keys(&transport, &recovery, &zk), 1, "all of it under the key of now");
+        let new = (3..).find(|n| pages_at_hub(&mut a).iter().all(|p| p.page != page_of_pal(&a, *n))).unwrap();
+        befriend(&mut c, new..new + 1);
+        line.after(Some((1, answer_lost)));
+        let _ = c.write_storage();
+        line.after(None);
+        assert_eq!(pages_elsewhere(&mut a), [page_of_pal(&a, new)], "under the key of before");
+        c.set_device_name("Behind").unwrap();
+        drop(c);
+        // Whatever a writes, before it has read the storage again.
+        a.set_device_name("Ahead").unwrap();
+        a.vault_sync().unwrap();
+        assert!(noted_keys(&transport, &recovery, &zk) > 1, "the key of before is out, a page under it");
+        for _ in 0..2 {
+            go_on(&mut a).unwrap();
+        }
+        assert!(names(&a).contains_key(&pal(new)));
+        assert_eq!((pages_elsewhere(&mut a).len(), noted_keys(&transport, &recovery, &zk)), (0, 1));
+        assert_eq!(names(&through(transport.clone(), &recovery, &zk)), names(&a));
+        go_on(&mut a).unwrap();
+        let serial = vault_at_hub(&mut a).vault.serial;
+        go_on(&mut a).unwrap();
+        assert_eq!(vault_at_hub(&mut a).vault.serial, serial, "and nothing more to write");
+    }
+}
+
+/// The storage keys a device in through the door now would take.
+fn noted_keys(transport: &Arc<dyn Transport>, door: &DoorSecret, zk: &[u8]) -> usize {
+    Client::open_door(transport.as_ref(), &scope(zk), door).unwrap().storage_keys_for_tests().len()
+}
+
+/// A device taken out had the storage key of before: with all of the storage under the new one, the vault names it no
+/// more, else a device that comes in later would take what the removed one and the hub put under it.
+#[test]
+fn the_storage_key_of_a_device_taken_out_goes_from_the_vault_too() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    let transport = ohttp(&url, "demo");
+    let (mut a, recovery) = with_pals(&transport, &zk, "KEYSOUTTOO", 3);
+    let b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut a).unwrap();
+    a.remove_device(b.device_number()).unwrap();
+    go_on(&mut a).unwrap();
+    go_on(&mut a).unwrap();
+    assert_eq!(noted_keys(&transport, &recovery, &zk), 1);
+    // And no write for nothing after it.
+    let serial = vault_at_hub(&mut a).vault.serial;
+    go_on(&mut a).unwrap();
+    assert_eq!(vault_at_hub(&mut a).vault.serial, serial);
+}
+
+/// What a link v2 hands over (the hub of the dry run makes codes of v1 only).
+fn bundle(a: &mut Client, name: &str) -> oy_client::link::Linked {
+    oy_client::link::Linked {
+        username: name.into(),
+        account_secret: a.account_secret(),
+        legacy_storage_key: None,
+        user_id: Some(hex_user(a.user_id())),
+        vault_key: a.vault_key_for_tests(),
+        admit: Some(a.admit_device().unwrap()),
+        mailbox_seed: Some([5; 64]),
+    }
+}
+
+/// Linked by a code long after the old path went off: not a device of the dry run, so it lets nobody in for being on
+/// the hub's list, and takes nothing under the account key.
+#[test]
+fn a_device_linked_after_the_old_path_went_off_lets_nobody_in() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, _) = with_pals(&transport, &zk, "LINKEDLATE", 3);
+    a.set_vault_enforced(true).unwrap();
+    for _ in 0..3 {
+        go_on(&mut a).unwrap();
+    }
+    let mut out = register(transport.clone(), "LINKEDLATE", Some(a.account_secret()), &zk);
+    out.vault_sync().unwrap();
+    // The hub and the one that is out: a page of their own under the account key.
+    let page = pages_at_hub(&mut a).remove(0);
+    let key = oyip::seal::storage::key(&a.account_secret());
+    let theirs = (1000..100_000).find(|n| page_of_pal(&a, *n) == page.page).unwrap();
+    let mut forged = oyip::seal::storage::Storage::default();
+    forged.friends.insert(pal(theirs), a.saved().state.storage_friends().into_iter().next().unwrap().1);
+    put_page(&mut a, &page, &key, forged);
+    let linked = bundle(&mut a, "LINKEDLATE");
+    let store = Arc::new(Memory::<Demo>::default());
+    let b = Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none(), Some(scope(&zk)));
+    let mut b = ready(b.unwrap(), &zk);
+    assert!(b.has_vault());
+    out.vault_sync().unwrap();
+    go_on(&mut b).unwrap();
+    out.vault_sync().unwrap();
+    let state = vault_at_hub(&mut a);
+    let roster: seal::Roster = oyip::decode(state.roster.roster.as_slice()).unwrap();
+    assert!(roster.devices.iter().all(|d| d.device_key != out.device_key()), "in no roster");
+    assert!(!out.has_vault());
+    assert!(!names(&b).contains_key(&pal(theirs)), "nothing under the account key");
+}
+
+/// Through a door while the vault does not say yet that the old path is off, broken off anywhere and started again, the
+/// app then hearing it from the hub: no device of the dry run either, it lets in nobody for being on the hub's list.
+#[test]
+fn a_device_whose_coming_in_broke_off_lets_nobody_in() {
+    let mut broken = 0;
+    for after in 0..12 {
+        let (url, zk) = hub();
+        let zk = zk.of("dry").to_vec();
+        let transport = ohttp_as(&url, "dry", "ios/100");
+        let name = format!("COMINGIN{after}");
+        let (mut a, recovery) = with_pals(&transport, &zk, &name, 1);
+        a.set_vault_enforced(true).unwrap();
+        let mut out = register(transport.clone(), &name, Some(a.account_secret()), &zk);
+        out.vault_sync().unwrap();
+        let opened = Client::open_door(transport.as_ref(), &scope(&zk), &recovery).unwrap();
+        let line = Cut::new(&transport);
+        line.after(Some((after, false)));
+        let store = Arc::new(Memory::<Demo>::default());
+        let own = Arc::new(line.clone());
+        let b = Client::register_through_door(own, store.clone(), [9; 32], opened, &recovery, None, Push::none());
+        drop(b);
+        line.after(None);
+        let Some(saved) = store.last().filter(|s| serde_json::to_value(s).unwrap()["state"]["vault_join_due"] == true)
+        else {
+            continue;
+        };
+        broken += 1;
+        let mut b = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+        b.set_vault_enforced(true).unwrap();
+        for _ in 0..2 {
+            let _ = go_on(&mut b);
+            out.vault_sync().unwrap();
+        }
+        let roster: seal::Roster = oyip::decode(vault_at_hub(&mut a).roster.roster.as_slice()).unwrap();
+        assert!(roster.devices.iter().all(|d| d.device_key != out.device_key()), "cut after {after}: in the roster");
+        assert!(!out.has_vault(), "cut after {after}");
+    }
+    assert!(broken > 1, "{broken}");
+}
+
+/// A CLI linked by the old path keeps the pages as they came, one of them under a key no device it knows has: with
+/// nothing of that page it leaves it, however long, and never writes it empty.
+#[test]
+fn a_page_kept_unopened_is_never_written_empty() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, recovery) = with_pals(&transport, &zk, "NEVEREMPTY", 1);
+    a.set_vault_enforced(true).unwrap();
+    go_on(&mut a).unwrap();
+    go_on(&mut a).unwrap();
+    let lost = page_of_pal(&a, 0);
+    let page = pages_at_hub(&mut a).into_iter().find(|p| p.page == lost).unwrap();
+    put_page(&mut a, &page, &[79; 32], Default::default());
+    record_without_friends(&mut a);
+    let mut linked = bundle(&mut a, "NEVEREMPTY");
+    // A key of before: it reads the storage first and gets the vault later.
+    linked.vault_key = Some([7; 32]);
+    let dir = std::env::temp_dir().join(format!("oy-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("cli.sqlite");
+    let kept = Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None).read_on_demand());
+    let cli = Client::register_linked(transport.clone(), kept, [9; 32], &linked, None, Push::none(), Some(scope(&zk)));
+    let mut cli = ready(cli.unwrap(), &zk);
+    stays_open(&mut cli);
+    a.vault_sync().unwrap();
+    let version = |c: &mut Client| pages_at_hub(c).into_iter().find(|p| p.page == lost).unwrap().version;
+    for minutes in [0, 2, 4, 70, 140] {
+        minutes_later(&mut cli, minutes);
+        let _ = go_on(&mut cli);
+        assert!(cli.has_vault());
+        assert_eq!(version(&mut a), page.version + 1, "after {minutes} minutes");
+    }
+    // The one that has it does.
+    for minutes in [0, 2, 70] {
+        minutes_later(&mut a, minutes);
+        go_on(&mut a).unwrap();
+    }
+    assert!(version(&mut a) > page.version + 1);
+    let mut new = through(transport.clone(), &recovery, &zk);
+    go_on(&mut new).unwrap();
+    assert_eq!(names(&new).len(), 1);
+    drop(cli);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// v0.8.0's doors: one it made goes with it also where a device that shared it is gone already, and a passkey more than
 /// this build makes does not take the recovery key's place while a keychain door is nobody's. By hand: `OLD_BIN` as in
 /// `an_old_client_in_between_costs_nobody_the_keychain_door_for_good`.
@@ -6569,4 +7498,601 @@ fn the_doors_of_an_old_client_go_with_it_and_leave_the_recovery_key_its_place() 
     let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&code).unwrap());
     assert!(Client::open_door(transport.as_ref(), &scope(&zk), &door).is_ok());
     let _ = std::fs::remove_file(file);
+}
+
+/// Only those linked before: with the old path off, a device registered with the account key alone (a hub that lets it)
+/// gets into no roster and no vault, however often it offers its mailbox.
+#[test]
+fn a_device_by_the_account_key_after_the_old_path_went_off_stays_out() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let (mut a, recovery) = with_pals(&transport, &zk, "TOOLATE", 3);
+    let mut b = through(transport.clone(), &recovery, &zk);
+    go_on(&mut b).unwrap();
+    for c in [&mut a, &mut b] {
+        c.set_vault_enforced(true).unwrap();
+        go_on(c).unwrap();
+    }
+    let mut late = register(transport.clone(), "TOOLATE", Some(a.account_secret()), &zk);
+    for _ in 0..3 {
+        late.vault_sync().unwrap();
+        a.rekey_vault().unwrap();
+        late.vault_sync().unwrap();
+        for c in [&mut a, &mut b] {
+            go_on(c).unwrap();
+        }
+    }
+    assert!(!late.has_vault());
+    let state = vault_at_hub(&mut a);
+    let roster: seal::Roster = oyip::decode(state.roster.roster.as_slice()).unwrap();
+    assert!(roster.devices.iter().all(|d| d.device_key != late.device_key()));
+}
+
+#[test]
+fn a_phone_still_writes_after_devices_went_and_its_key_was_turned_off() {
+    devices_out_and_the_key_off("KEYSGONE", true);
+}
+
+/// The vault offered only (RC1 on live): the same steps never leave anything under another key.
+#[test]
+fn an_offered_vault_never_changes_the_key_of_the_storage() {
+    devices_out_and_the_key_off("KEYSGONEDRY", false);
+}
+
+/// The move to the vault's key, and one to a new vault key, broken off at every request there is, the app started again
+/// from what it saved: every friend is there, for a new device too.
+#[test]
+fn a_move_broken_off_anywhere_is_gone_on_with() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    for by_new_key in [false, true] {
+        for n in 0.. {
+            let answer = n % 2 == 1;
+            let line = Cut::new(&transport);
+            let own: Arc<dyn Transport> = Arc::new(line.clone());
+            let (mut a, recovery) = with_pals(&own, &zk, &format!("BROKEN{n}{by_new_key}"), 4);
+            let store = Arc::new(Memory::<Demo>::default());
+            a.persist_to(store.clone(), [9; 32]).unwrap();
+            if by_new_key {
+                a.set_vault_enforced(true).unwrap();
+                go_on(&mut a).unwrap();
+            }
+            line.after(Some((n / 2 + usize::from(answer), answer)));
+            let went = match by_new_key {
+                true => a.rekey_vault().and_then(|()| go_on(&mut a)),
+                false => a.set_vault_enforced(true).and_then(|()| go_on(&mut a)),
+            };
+            let cut = line.off();
+            line.after(None);
+            let mut a = ready(Client::restore(own.clone(), &store.last().unwrap()).unwrap(), &zk);
+            // A new device, before the first one goes on and after it.
+            let mut b = through(transport.clone(), &recovery, &zk);
+            go_on(&mut b).unwrap();
+            assert_eq!(names(&b).len(), 4, "{by_new_key} {n} {went:?}: while it is broken off");
+            go_on(&mut a).unwrap();
+            go_on(&mut b).unwrap();
+            let mut c = through(transport.clone(), &recovery, &zk);
+            for device in [&mut c, &mut a] {
+                go_on(device).unwrap();
+            }
+            for device in [&a, &b, &c] {
+                assert_eq!(names(device).len(), 4, "{by_new_key} {n}");
+            }
+            assert_eq!(pages_elsewhere(&mut a), [0; 0], "{by_new_key} {n}");
+            if !cut {
+                assert!(n > 6, "{n} requests only");
+                break;
+            }
+        }
+    }
+}
+
+/// One device in `any_mix_of_devices_keeps_every_friend`.
+struct Holder {
+    client: Option<Client>,
+    line: Cut,
+    /// Its state in memory, or in a database read on demand (as the CLI's).
+    store: Arc<Memory<Demo>>,
+    file: Option<std::path::PathBuf>,
+    /// The app is 0.9.0 (`RC1_BIN`; its client is 14daa64's).
+    old: bool,
+}
+
+fn database(file: &std::path::Path) -> Arc<oy_client::statedb::StateDb> {
+    Arc::new(oy_client::statedb::StateDb::open_fresh(file, [9; 32], Arc::new(|_| {})).unwrap())
+}
+
+impl Holder {
+    fn client(&mut self) -> &mut Client {
+        self.client.as_mut().unwrap()
+    }
+
+    fn restart(&mut self, zk: &[u8]) {
+        drop(self.client.take());
+        self.line.after(None);
+        let line = Arc::new(self.line.clone());
+        let client = match &self.file {
+            Some(file) => Client::open_backed(line, database(file), [9; 32]).unwrap(),
+            None => {
+                let mut client = Client::restore(line, &self.store.last().unwrap()).unwrap();
+                client.keep_in(self.store.clone(), [9; 32]);
+                client
+            }
+        };
+        self.client = Some(ready(client, zk));
+    }
+
+    /// 0.9.0 opens the database, does `what` and saves there as it goes, its line cut after so many requests.
+    fn old_app(&mut self, url: &str, zk: &[u8], what: &str, cut: Option<usize>) -> bool {
+        let db = self.file.clone().expect("in a database");
+        drop(self.client.take());
+        let file = db.with_extension("json");
+        std::fs::write(&file, serde_json::to_vec(&(url, zk, what, ())).unwrap()).unwrap();
+        let mut app = std::process::Command::new(std::env::var("RC1_BIN").unwrap());
+        app.env("STATE", &file).env("DB", &db).env("APP", "dry/ios/100");
+        let ran = app.env("CUT", cut.map_or(String::new(), |n| n.to_string())).output().unwrap();
+        let _ = std::fs::remove_file(file);
+        self.restart(zk);
+        ran.status.success()
+    }
+}
+
+/// The storage at the hub as `any_mix_of_devices_keeps_every_friend` follows it, with every key that was ever in use.
+struct Watch {
+    recovery: DoorSecret,
+    zk: Vec<u8>,
+    keys: Vec<[u8; 32]>,
+    /// The keys of before the vault named at the last look.
+    noted: Vec<[u8; 32]>,
+    /// By page: its version, whether it was under the key of its time as it was first seen, whether under one that is
+    /// lost, and what is on it.
+    pages: std::collections::BTreeMap<u16, (u64, bool, bool, oyip::seal::storage::Storage)>,
+}
+
+/// The key of a device that is gone and told nobody.
+const LOST_KEY: [u8; 32] = [81; 32];
+
+impl Watch {
+    /// After a step. A page written under the vault's key of its time opens with what the vault names until it is
+    /// written anew (`named`: not with 0.9.0 among them, which notes no key it replaces). One written anew lacks no
+    /// user it had, but one under a lost key: that is never written with nothing on it.
+    fn look(&mut self, transport: &Arc<dyn Transport>, c: &mut Client, switched: bool, named: bool) {
+        let vault = Client::open_door(transport.as_ref(), &scope(&self.zk), &self.recovery).unwrap();
+        let (now, user) = (vault.storage_keys_for_tests(), hex_user(c.user_id()));
+        let account = oyip::seal::storage::key(&c.account_secret());
+        for key in now.iter().chain([&account, &LOST_KEY]) {
+            if !self.keys.contains(key) {
+                self.keys.push(*key);
+            }
+        }
+        // A key taken out of the vault, whoever noted it and whoever is among them: nothing is under it (but the oldest
+        // of a full list).
+        let noted: Vec<[u8; 32]> = now[1..].iter().filter(|key| **key != account).copied().collect();
+        let mut out = std::mem::replace(&mut self.noted, noted);
+        out.retain(|key| !now.contains(key));
+        let full = self.noted.len() >= 15;
+        for page in pages_at_hub(c) {
+            let sealed = page.data.as_slice();
+            let open = |key: &[u8; 32]| oyip::seal::storage::open_page_under(key, &user, page.page, sealed).ok();
+            assert!(full || !out.iter().any(|key| open(key).is_some()), "page {}: its key was taken out", page.page);
+            let before = self.pages.get(&page.page);
+            if let Some((version, true, ..)) = before {
+                let reachable = *version != page.version || !named || now.iter().any(|key| open(key).is_some());
+                assert!(reachable, "page {}: its key is in the vault no more", page.page);
+            }
+            if before.is_some_and(|(version, ..)| *version == page.version) {
+                continue;
+            }
+            let Some((key, content)) = self.keys.iter().find_map(|key| Some((*key, open(key)?))) else {
+                self.pages.remove(&page.page);
+                continue;
+            };
+            if let Some((_, _, lost, was)) = before {
+                let users = |s: &oyip::seal::storage::Storage| -> std::collections::BTreeSet<String> {
+                    s.friends.keys().chain(s.keys.keys()).cloned().collect()
+                };
+                let (had, has) = (users(was), users(&content));
+                let fine = if *lost { had.is_empty() || !has.is_empty() } else { had.is_subset(&has) };
+                assert!(fine, "page {} written with {has:?} over {had:?}, lost key {lost}", page.page);
+            }
+            let timely = if key == account { !switched } else { key == now[0] };
+            self.pages.insert(page.page, (page.version, timely, key == LOST_KEY, content));
+        }
+    }
+
+    /// The page of `friend`, whom only `c` has, under a key that is lost: nobody else heard of them, and the record
+    /// names no friend either.
+    fn lose_page_of(&mut self, c: &mut Client, friend: &str) -> Option<u16> {
+        c.set_vault_enforced(true).unwrap();
+        if (0..3).any(|_| go_on(c).is_err())
+            || saved_field(c, "storage_moved") != true
+            || !pages_elsewhere(c).is_empty()
+        {
+            return None;
+        }
+        let state = c.saved().state;
+        if state.storage_locked || !state.storage_pages_due.is_empty() || state.storage_dirty {
+            return None;
+        }
+        let (key, user) = (seal::storage_key(&c.vault_key_for_tests()?), hex_user(c.user_id()));
+        let theirs = state.page_of(friend);
+        let page = pages_at_hub(c).into_iter().find(|page| page.page == theirs).unwrap();
+        let on = oyip::seal::storage::open_page_under(&key, &user, page.page, page.data.as_slice()).unwrap();
+        put_page(c, &page, &LOST_KEY, on);
+        record_without_friends(c);
+        Some(page.page)
+    }
+}
+
+/// Two to four devices of an account, in memory and read on demand, with `RC1_BIN` some of them 0.9.0: friends added,
+/// renamed and taken off, devices linked and taken out, new vault keys, the old path going off on each at any moment,
+/// and any of it broken off at any request. Once all is quiet every device, and one just linked, has every friend and
+/// none taken off; all of the storage is under the vault's key of now, and nothing is written any more. On the way no
+/// page loses what it had, nor the vault a key one is still under (`Watch`): not where one is broken off between a page
+/// and the record, nor where one that has read none of the storage yet writes the vault.
+/// `MOVE_SEEDS=FROM..TO` for others than the usual, `MOVE_DRY=1` with the vault offered only: then all of it stays under
+/// the account key.
+#[test]
+fn any_mix_of_devices_keeps_every_friend() {
+    let seeds = std::env::var("MOVE_SEEDS").unwrap_or("0..13".into());
+    let (from, to) = seeds.split_once("..").expect("FROM..TO");
+    let with_old = std::env::var("RC1_BIN").is_ok();
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
+        let with_old = with_old && seed % 3 > 0;
+        let trace = std::sync::Mutex::new(vec![]);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            keeps_every_friend(&url, &zk, seed, with_old, &trace)
+        }));
+        if let Err(why) = ran {
+            let trace = trace.lock().unwrap_or_else(|t| t.into_inner()).join("\n");
+            println!("seed {seed}, 0.9.0 {with_old}:\n{trace}");
+            std::panic::resume_unwind(why);
+        }
+    }
+}
+
+fn keeps_every_friend(url: &str, zk: &[u8], seed: u64, with_old: bool, trace: &std::sync::Mutex<Vec<String>>) {
+    let enforced = std::env::var("MOVE_DRY").is_err();
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x5704;
+    let mut roll = move |n: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % n
+    };
+    let say = |what: String| trace.lock().unwrap().push(what);
+    let dir = std::env::temp_dir().join(format!("oy-move-{}-{seed}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let puts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transport: Arc<dyn Transport> = Arc::new(StorageWrites(ohttp_as(url, "dry", "ios/100"), puts.clone()));
+    let line = Cut::new(&transport);
+    let own: Arc<dyn Transport> = Arc::new(line.clone());
+    let (mut a, recovery) = with_pals(&own, zk, &format!("KEEPS{seed:06}"), 3);
+    let mut there = names(&a);
+    let store = Arc::new(Memory::<Demo>::default());
+    // One of 0.9.0 is in a database, as every app keeps it: that is what one build hands to the other.
+    let old = with_old && roll(2) == 0;
+    let file = old.then(|| dir.join("0.sqlite"));
+    match &file {
+        Some(file) => a.persist_to(Arc::new(oy_client::statedb::DbStore::new(database(file), None, None)), [9; 32]),
+        None => a.persist_to(store.clone(), [9; 32]),
+    }
+    .unwrap();
+    let mut first = Holder { client: Some(a), line, store, file, old };
+    first.restart(zk);
+    let mut devices = vec![first];
+    let (mut linked, mut pals, mut switched, mut clock) = (0, 3, false, 0);
+    let mut watch =
+        Watch { recovery: recovery.clone(), zk: zk.to_vec(), keys: vec![], noted: vec![], pages: Default::default() };
+    let link = |cut: Option<(usize, bool)>, on_demand: Option<u64>, old: bool| -> Option<Holder> {
+        let opened = Client::open_door(transport.as_ref(), &scope(zk), &recovery).ok()?;
+        let line = Cut::new(&transport);
+        line.after(cut);
+        let store = Arc::new(Memory::<Demo>::default());
+        let file = on_demand.map(|n| dir.join(format!("{n}.sqlite")));
+        let kept: Arc<dyn oy_client::Store<Demo>> = match &file {
+            Some(file) => Arc::new(oy_client::statedb::DbStore::new(database(file), None, None).read_on_demand()),
+            None => store.clone(),
+        };
+        let own = Arc::new(line.clone());
+        let client = Client::register_through_door(own, kept, [9; 32], opened, &recovery, None, Push::none());
+        line.after(None);
+        Some(Holder { client: Some(ready(client.ok()?, zk)), line, store, file, old })
+    };
+    // One that is off for a while, by its number, and the step it is back at: the others go on, with new keys often; back
+    // it does one thing, and then the others the vault alone, as often as not.
+    let mut asleep: Option<(u8, usize)> = None;
+    let mut back = usize::MAX;
+    for step in 0..40 {
+        watch.look(&transport, devices[0].client(), switched, !with_old);
+        if asleep.is_none() && devices.len() > 1 && roll(3) == 0 {
+            let n = roll(devices.len() as u64) as usize;
+            asleep = Some((devices[n].client().device_number(), step + 3 + roll(6) as usize));
+        }
+        let mut n = roll(devices.len() as u64) as usize;
+        let mut what = roll(31);
+        if let Some((number, until)) = asleep {
+            let it = devices.iter_mut().position(|d| d.client().device_number() == number).unwrap();
+            if step >= until {
+                (n, asleep, back) = (it, None, step);
+                what = if roll(2) == 0 { 25 } else { what };
+            } else {
+                n = if n == it { (n + 1) % devices.len() } else { n };
+                what = [what, what, 14, 6, 6][roll(5) as usize];
+            }
+        } else if step == back.saturating_add(1) && roll(2) == 0 {
+            what = [18, 28][roll(2) as usize];
+        }
+        let cut = (roll(3) == 0).then(|| (roll(14) as usize, roll(2) == 0));
+        let count = devices.len();
+        let d = &mut devices[n];
+        let number = d.client().device_number();
+        let who = format!("{step}: device {number}{}", if d.old { " (0.9.0)" } else { "" });
+        // Each change later than the last by the clock too.
+        std::thread::sleep(Duration::from_millis(3));
+        let went: Result<(), Error> = match what {
+            // A friend added or renamed; it goes up now or later.
+            0..=4 => {
+                let which = if roll(3) == 0 { roll(pals) } else { pals };
+                let user = pal(which);
+                // Taken off elsewhere, not known here yet: a new name does not bring them back.
+                if which < pals && !(names(d.client()).contains_key(&user) && there.contains_key(&user)) {
+                    continue;
+                }
+                pals = pals.max(which + 1);
+                let name = format!("Pal_{which}_{step}");
+                say(format!("{who} names {user} {name}, cut {cut:?}"));
+                there.insert(user.clone(), name.clone());
+                if d.old {
+                    assert!(d.old_app(url, zk, &format!("friend {user} {name}"), cut.map(|c| c.0)));
+                    Ok(())
+                } else {
+                    d.client().set_friend(&user, Some(name), None).unwrap();
+                    d.line.after(cut);
+                    match roll(3) {
+                        0 => Ok(()),
+                        _ => d.client().write_storage(),
+                    }
+                }
+            }
+            5 => {
+                let Some(user) = names(d.client()).into_keys().next().filter(|_| !d.old) else { continue };
+                say(format!("{who} takes off {user}, cut {cut:?}"));
+                d.client().remove_friend(&user).unwrap();
+                there.remove(&user);
+                d.line.after(cut);
+                d.client().write_storage()
+            }
+            6..=8 => {
+                say(format!("{who} goes on, cut {cut:?}"));
+                if d.old {
+                    let went = d.old_app(url, zk, "storage", cut.map(|c| c.0));
+                    say(format!("  went: {went}"));
+                    Ok(())
+                } else {
+                    d.line.after(cut);
+                    go_on(d.client())
+                }
+            }
+            9 | 10 if enforced => {
+                switched = true;
+                say(format!("{who}: the old path off, cut {cut:?}"));
+                if d.old {
+                    d.old_app(url, zk, "enforce", cut.map(|c| c.0));
+                    Ok(())
+                } else {
+                    d.client().set_vault_enforced(true).unwrap();
+                    d.line.after(cut);
+                    match roll(2) {
+                        0 => Ok(()),
+                        _ => go_on(d.client()),
+                    }
+                }
+            }
+            // By a code of the dry run: no vault until another device lets it in. Not with 0.9.0 among them: where that
+            // is the one to turn the old path off, it never takes in who is not in the roster yet.
+            11 if count < 4 && !switched && !with_old => {
+                let secret = d.client().account_secret();
+                let line = Cut::new(&transport);
+                let own = Arc::new(line.clone());
+                let store = Arc::new(Memory::<Demo>::default());
+                // Read on demand it keeps the pages as they come, whatever they are sealed under.
+                let file = (roll(2) == 0).then(|| dir.join(format!("old-path-{step}.sqlite")));
+                let kept: Arc<dyn oy_client::Store<Demo>> = match &file {
+                    Some(file) => {
+                        Arc::new(oy_client::statedb::DbStore::new(database(file), None, None).read_on_demand())
+                    }
+                    None => store.clone(),
+                };
+                let name = format!("KEEPS{seed:06}");
+                let secret = Some(secret);
+                let new =
+                    Client::register_username_saved(own, kept, [9; 32], &name, secret, None, None, Push::none(), None);
+                let client = ready(new.unwrap(), zk);
+                let on_demand = file.is_some();
+                say(format!("{step}: linked {} by the old path, on demand {on_demand}", client.device_number()));
+                devices.push(Holder { client: Some(client), line, store, file, old: false });
+                continue;
+            }
+            11 | 12 if count < 4 => {
+                linked += 1;
+                let on_demand = (roll(2) == 0).then_some(linked);
+                let old = with_old && on_demand.is_some() && roll(2) == 0;
+                let mut new = link(cut, on_demand, old);
+                let number = new.as_mut().map(|d| d.client().device_number());
+                say(format!("{step}: linked {number:?}, on demand {on_demand:?}, 0.9.0 {old}, cut {cut:?}"));
+                devices.extend(new);
+                continue;
+            }
+            // Taken out by another one, all of its own at the hub (else what only it has is gone with it).
+            13 if n > 0 && !d.old => {
+                let done = (0..3).all(|_| go_on(d.client()).is_ok());
+                let state = d.client().saved().state;
+                let user = hex_user(d.client().user_id());
+                // A page under the lost key: this one may be the last that has what is on it.
+                let lost = pages_at_hub(d.client()).iter().any(|page| {
+                    oyip::seal::storage::open_page_under(&LOST_KEY, &user, page.page, page.data.as_slice()).is_ok()
+                });
+                if !done
+                    || lost
+                    || !state.storage_pages_due.is_empty()
+                    || state.storage_locked
+                    || saved_field(d.client(), "storage_unread").as_object().is_some_and(|pages| !pages.is_empty())
+                {
+                    continue;
+                }
+                drop(devices.remove(n));
+                let by = roll(devices.len() as u64) as usize;
+                let d = &mut devices[by];
+                let by = d.client().device_number();
+                if d.old || d.client().vault_sync().is_err() {
+                    say(format!("{step}: device {number} is lost, nobody takes it out"));
+                    continue;
+                }
+                say(format!("{step}: device {number} taken out by {by}, cut {cut:?}"));
+                d.line.after(cut);
+                let went = d.client().remove_device(number);
+                say(format!("  {went:?}"));
+                if went.is_err() || d.line.off() {
+                    d.restart(zk);
+                }
+                d.line.after(None);
+                continue;
+            }
+            14 | 20 | 21 if !d.old => {
+                say(format!("{who}: a new vault key, cut {cut:?}"));
+                d.line.after(cut);
+                d.client().rekey_vault()
+            }
+            14 | 20 | 21 => {
+                say(format!("{who}: a new vault key, cut {cut:?}"));
+                d.old_app(url, zk, "rekey", cut.map(|c| c.0));
+                Ok(())
+            }
+            15 if !d.old => Err(Error::State),
+            // A friend on a page of its own, maybe the first there, broken off between that and the record; then the vault
+            // written, and nothing more of the storage.
+            25..=27 if !d.old => {
+                let (user, name) = (pal(pals), format!("Pal_{pals}_{step}"));
+                pals += 1;
+                there.insert(user.clone(), name.clone());
+                d.client().set_friend(&user, Some(name), None).unwrap();
+                let cut = (1 + roll(3) as usize, roll(2) == 0);
+                d.line.after(Some(cut));
+                let _ = d.client().write_storage();
+                d.restart(zk);
+                let went = d.client().set_device_name(&format!("Name {step}"));
+                say(format!("{who} names {user}, cut {cut:?}, then itself: {went:?}"));
+                Ok(())
+            }
+            // The vault alone, also by one that has not read the storage yet.
+            28..=30 if !d.old => {
+                say(format!("{who} looks at the vault, cut {cut:?}"));
+                d.line.after(cut);
+                d.client().vault_sync()
+            }
+            // Two minutes later by its clock than any before it: what does not open then may be written anew.
+            22..=24 if !d.old => {
+                clock += 2;
+                say(format!("{who} goes on at minute {clock}, cut {cut:?}"));
+                minutes_later(d.client(), clock);
+                d.line.after(cut);
+                go_on(d.client())
+            }
+            // The vault written as this device finds it, however far behind it is.
+            18 | 19 if !d.old => {
+                say(format!("{who} names itself, cut {cut:?}"));
+                d.line.after(cut);
+                d.client().set_device_name(&format!("Name {step}"))
+            }
+            // The others keep the page as it comes, or never opened it.
+            16 | 17 if enforced && !with_old => {
+                switched = true;
+                let (user, name) = (pal(pals), format!("Pal_{pals}_{step}"));
+                pals += 1;
+                there.insert(user.clone(), name.clone());
+                d.client().set_friend(&user, Some(name), None).unwrap();
+                let lost = watch.lose_page_of(d.client(), &user);
+                say(format!("{who} alone has {user}, on the lost page {lost:?}"));
+                continue;
+            }
+            _ => continue,
+        };
+        // Broken off: the app starts again from what it saved.
+        if went.is_err() || (d.line.off() && !d.old) {
+            say(format!("{who} starts again: {went:?}"));
+            d.restart(zk);
+        }
+        d.line.after(None);
+    }
+    // Quiet: every app is the new one, the old path off for all, a few starts each, later each time.
+    say("quiet".into());
+    for d in &mut devices {
+        d.old = false;
+        d.restart(zk);
+        d.client().set_vault_enforced(enforced).unwrap();
+    }
+    let mut round = |devices: &mut Vec<Holder>, minutes: u64| {
+        for d in devices {
+            let c = d.client();
+            minutes_later(c, minutes);
+            let went = go_on(c);
+            watch.look(&transport, c, true, !with_old);
+            say(format!(
+                "  after {minutes} min, device {} {went:?}: {} friends, all right {}, unread {}, locked {}, moved {}",
+                c.device_number(),
+                names(c).len(),
+                names(c) == there,
+                saved_field(c, "storage_unread"),
+                saved_field(c, "storage_locked"),
+                saved_field(c, "storage_moved"),
+            ));
+            went.unwrap();
+        }
+    };
+    // The last ones over an hour on: a change whose hint did not come (a device its writer did not know yet) is read
+    // then at the latest (`REREAD_MS`).
+    for minutes in [0, 0, 2, 2, 2, 4, 4, 70, 70, 140, 140] {
+        round(&mut devices, minutes);
+    }
+    let written = puts.load(std::sync::atomic::Ordering::Relaxed);
+    round(&mut devices, 144);
+    assert_eq!(puts.load(std::sync::atomic::Ordering::Relaxed), written, "back and forth");
+    for d in &mut devices {
+        let c = d.client();
+        if names(c) != there {
+            let state = serde_json::to_value(c.saved()).unwrap()["state"].take();
+            let kept = c.saved().state.storage_friends();
+            for (user, friend) in kept {
+                let friend = serde_json::to_string(&friend).unwrap();
+                say(format!("    {user} on {}: {friend}", c.saved().state.page_of(&user)));
+            }
+            for (field, value) in state.as_object().unwrap() {
+                if field.starts_with("storage") || ["vault_enforced", "device_number", "contacts"].contains(&&**field) {
+                    say(format!("    {field}: {}", value.to_string().chars().take(300).collect::<String>()));
+                }
+            }
+        }
+        assert_eq!(names(c), there, "device {}", c.device_number());
+        if !enforced {
+            let state = c.saved().state;
+            assert!(!state.vault_enforced && !state.storage_vault_only && !state.storage_locked);
+            continue;
+        }
+        assert_eq!(pages_elsewhere(c), [0; 0], "device {}", c.device_number());
+        assert_eq!(saved_field(c, "storage_moved"), true, "device {}", c.device_number());
+        assert!(saved_field(c, "storage_keys_before").is_null(), "device {}: keys kept", c.device_number());
+    }
+    for on_demand in [None, Some(1000)] {
+        let mut new = link(None, on_demand, false).expect("linked");
+        go_on(new.client()).unwrap();
+        assert_eq!(names(new.client()), there, "a new device, on demand {on_demand:?}");
+    }
+    drop(devices);
+    let _ = std::fs::remove_dir_all(dir);
 }

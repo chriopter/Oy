@@ -1240,13 +1240,31 @@ pub struct State<C> {
     pub storage_fetched: bool,
     /// The storage key from a migrated Ed25519 seed (spec 4.3): opens the old storage until it is written anew.
     pub legacy_storage_key: Option<[u8; 32]>,
-    /// The storage key of the vault before one made again (`remake_vault`): opens a storage a sibling wrote under it
-    /// meanwhile, until this device has written it under the new key.
+    /// As `storage_keys_before`, the one a build of before kept: read, not written any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_key_before: Option<[u8; 32]>,
-    /// The hub's storage did not open here: kept as it is at the hub, never written over.
+    /// The storage keys of the vault keys this device held before the one of now, the latest last: each may still be what
+    /// a page is sealed under. Gone once all of the storage is seen under the key of now (`storage_settled`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub storage_keys_before: Vec<[u8; 32]>,
+    /// The hub's record did not open here: kept as it is at the hub, not written over (but see `heal_storage`).
     #[serde(default)]
     pub storage_locked: bool,
+    /// Since when (wall clock, ms).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_locked_at: u64,
+    /// The pages that did not open here: the version, and since when (wall clock, ms). Each is not written over (but
+    /// see `heal_storage`); the others are as ever.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub storage_unread: BTreeMap<u16, (u64, u64)>,
+    /// Every page was read since the storage goes under a vault's key: one not under the key of now is due, or in
+    /// `storage_unread`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub storage_scanned: bool,
+    /// All of the storage was seen under the vault's key (here, or by the device that says so in the vault): from then
+    /// on no page under the account key is taken (spec 2.6). `storage_vault_only` says it of the record alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub storage_moved: bool,
     /// The storage's pages (spec 4.3) as the hub has them: each one's version, by page.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub storage_pages: BTreeMap<u16, u64>,
@@ -1406,8 +1424,13 @@ pub struct State<C> {
     /// the account key and the backup of before stay the account's way back and nothing of them is deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vault_enforced: bool,
-    /// The storage was under the vault's key with the old path off (read or written so): from then on no other key
-    /// opens it (spec 2.6; one under the account key would be the hub's or a removed device's).
+    /// The old path went off while this device held the vault, and it has not yet put into the roster the devices that
+    /// came by it: it takes them once more as in the dry run (`Client::members`), then never again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vault_siblings_due: bool,
+    /// The storage's record was under the vault's key with the old path off (read or written so): from then on no other
+    /// key opens it (spec 2.6; one under the account key would be the hub's or a removed device's). It says nothing of
+    /// the pages (`storage_moved`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub storage_vault_only: bool,
 }
@@ -1479,6 +1502,7 @@ impl<C> Drop for State<C> {
         self.auth_secret.zeroize();
         self.legacy_storage_key.zeroize();
         self.storage_key_before.zeroize();
+        self.storage_keys_before.zeroize();
         self.mailbox_seed.zeroize();
         self.hub_password.zeroize();
         self.keychain_door_due.zeroize();

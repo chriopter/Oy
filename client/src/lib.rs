@@ -785,6 +785,9 @@ pub struct Client<C: AppContent> {
     vault_scope: Option<vault::VaultScope>,
     /// The door this device is coming in through, while it registers (`register_through_door`): in memory only.
     joining: Option<oyip::seal::vault::DoorSecret>,
+    /// This device is just coming into a vault (by a door or a link): it held none in the dry run (`enforce_vault`), and
+    /// reads no storage before the vault is open (`finish_registration`). In memory only.
+    coming_in: bool,
     /// The most members a group may grow to (`set_group_size`). In memory.
     group_size: usize,
     /// When messages between two people, and those of groups, get a receipt (`set_receipts`). In memory.
@@ -823,6 +826,8 @@ pub struct Client<C: AppContent> {
     /// The vault is not asked until then (`monotonic`) for own devices the signed roster does not list, and the pause
     /// it waited (`ask_vault_for_unlisted`); in memory, a restart asks at once.
     vault_pause: (u64, u64),
+    /// No vault step within a sync until then (`monotonic`, `vault_step_quietly`).
+    vault_step_at: u64,
     /// Deliveries the hub took on a group send endorsement alone (`endorsed_deliveries`).
     endorsed_sent: u64,
     /// Transactions open (`atomic`), and a save asked for inside one, made once the outermost stands (records read on
@@ -1139,7 +1144,10 @@ impl<C: AppContent> Client<C> {
         self.vault_after_registration()?;
         let restored = !self.state.storage_fetched;
         if restored {
-            let _ = self.sync_storage_quietly();
+            // Linked with the vault's key: read once that is open, which says what the storage may be sealed under.
+            if !self.coming_in {
+                let _ = self.sync_storage_quietly();
+            }
             // Registered without the hub's answer (it was lost): the name the user has now is asked for.
             if !answered {
                 let me = Handle::user(&user_bytes(&self.state.user_id)?);
@@ -1379,6 +1387,7 @@ impl<C: AppContent> Client<C> {
             probe_wake: None,
             vault_scope: None,
             joining: None,
+            coming_in: false,
             group_size: oyip::seal::control::GROUP_SIZE,
             receipts: Default::default(),
             new_session: false,
@@ -1396,6 +1405,7 @@ impl<C: AppContent> Client<C> {
             group_auth: None,
             key_pause: (0, 0),
             vault_pause: (0, 0),
+            vault_step_at: 0,
             endorsed_sent: 0,
             atomic_depth: 0,
         }
@@ -2072,6 +2082,9 @@ impl<C: AppContent> Client<C> {
                     self.vault_pause = (0, 0);
                 }
                 self.state.siblings = devices;
+                if self.state.own_roster_known && !added.is_empty() {
+                    self.catch_up_with(added)?;
+                }
             } else {
                 self.take_trail(user)?;
                 let contact = self.state.contacts.get_mut(user).expect("pinned");
@@ -3049,6 +3062,7 @@ impl<C: AppContent> Client<C> {
             self.deliver()?;
             self.refresh_certificate()?;
         }
+        self.vault_step_quietly()?;
         self.sync_storage_quietly()?;
         self.after_due = false;
         Ok(())
@@ -3056,7 +3070,7 @@ impl<C: AppContent> Client<C> {
 
     /// Writes a storage change (friends, blocks, the icon) to the hub now. Quietly: "not now" leaves it for later.
     pub fn write_storage(&mut self) -> Result<()> {
-        let result = self.sync_storage_quietly().and_then(|()| {
+        let result = self.vault_step_quietly().and_then(|()| self.sync_storage_quietly()).and_then(|()| {
             if self.state.outbox.iter().any(|item| item.user == self.state.user_id) {
                 self.deliver_now()?;
             }
@@ -3101,6 +3115,7 @@ impl<C: AppContent> Client<C> {
                 self.deliver()?;
             }
             self.close_shared_media();
+            self.vault_step_quietly()?;
             self.sync_storage_quietly()
         })();
         self.finish_receiving(result)
@@ -3237,7 +3252,10 @@ impl<C: AppContent> Client<C> {
     /// Whether this device knows if another one of the account blocked `user`: the storage read, and their page of it open.
     /// A device just linked does not yet, and gives this account's key to nobody before.
     pub(crate) fn blocks_known(&mut self, user: &str) -> bool {
-        self.state.storage_fetched && !self.state.storage_locked && self.open_page_of(user)
+        self.state.storage_fetched
+            && !self.state.storage_locked
+            && self.open_page_of(user)
+            && !self.state.storage_unread.contains_key(&self.state.page_of(user))
     }
 
     /// Queues this account's key for the contacts it is due to (the index names them, never every contact); whether any.

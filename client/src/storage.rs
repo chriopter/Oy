@@ -48,6 +48,16 @@ pub(crate) const REREAD_MS: u64 = 3_600_000;
 /// How often a write that lost to another writer is merged and tried again.
 const WRITE_TRIES: usize = 4;
 
+/// How long a page (or the record) that no key here opens is left to who may have its key, before a device that has
+/// what was on it writes it anew (`heal_storage`).
+const LOST_AFTER_MS: u64 = 60_000;
+
+/// How often a device looks whether all of the storage is under the key of now, while it is not known to be.
+const PROOF_MS: u64 = 10 * 60 * 1000;
+
+/// How many storage keys of before are kept (`storage_keys_before`): each device in or out draws one.
+pub(crate) const MAX_KEYS_BEFORE: usize = 16;
+
 /// The record's JSON takes users it does not hold yet only up to this many bytes (spec 4.3): a device of before the
 /// pages, which writes only the record (60 KiB at most), still has room for what it adds.
 const RECORD_ROOM: usize = 48 * 1024;
@@ -64,8 +74,12 @@ pub(crate) struct Cache {
     no_pages: bool,
     /// The vault was asked for once in this read, for a version that did not open (`open_storage`).
     vault_synced: bool,
-    /// A page did not open in this read: the storage stays locked whatever the record does.
-    page_locked: bool,
+    /// How often the key the storage goes under changed (`storage_rekeyed`): a read it changed in is not whole.
+    epoch: u32,
+    /// When this process last looked whether all of the storage is under the key of now.
+    proof_at: Option<u64>,
+    /// Pages in `storage_unread` this device may write anew now (`heal_storage`).
+    heal: BTreeSet<u16>,
     /// What the hub's record holds (`record_digest`), as last read or written: the same again is not written. None:
     /// not known, or to be sealed anew.
     held: Option<Held>,
@@ -187,14 +201,159 @@ impl<C: AppContent> Client<C> {
         self.state.storage_touched.insert(user.to_owned());
     }
 
-    /// The storage goes up anew under another key: the record and every page the hub has.
-    pub(crate) fn storage_resealed(&mut self) {
-        // Read first: a page a sibling wrote since the last read is sealed anew too (`take_page`).
-        self.state.storage_fetched = false;
+    /// The key the storage goes under is another from now on (the vault's, as the old path went off, or a new vault key),
+    /// whichever way this device learned of it: all of it is read again. What is not under that key then goes up again:
+    /// the pages it had seen under the one before, unless another device was first, or any it finds (`read_pages`).
+    pub(crate) fn storage_rekeyed(&mut self) {
+        self.storage_read_again();
+        // The dry run: under the account key as before, whatever the vault's.
+        if self.sealing_storage_key().is_none() {
+            return;
+        }
         self.state.storage_dirty = true;
+        if self.state.storage_scanned && self.state.storage_unread.is_empty() {
+            let pages: Vec<u16> = self.state.storage_pages.keys().copied().collect();
+            self.state.storage_pages_due.extend(pages);
+        } else {
+            self.state.storage_scanned = false;
+        }
+    }
+
+    /// The storage read again, with the keys this device has now, before anything is said of it.
+    pub(crate) fn storage_read_again(&mut self) {
+        self.state.storage_fetched = false;
         self.storage_cache.held = None;
-        let pages: Vec<u16> = self.state.storage_pages.keys().copied().collect();
-        self.state.storage_pages_due.extend(pages);
+        self.storage_cache.proof_at = None;
+        self.storage_cache.epoch += 1;
+        // A page that did not open may now: all of them are read again.
+        if !self.state.storage_unread.is_empty() {
+            self.state.storage_change = 0;
+        }
+    }
+
+    /// The old path is off for this account: the one place that says so. For good (day X is one way). A device that
+    /// held the vault until now takes in the siblings of the dry run once more (`State::vault_siblings_due`); one just
+    /// coming in held none, also where that broke off and goes on after a start (`vault_join_due`).
+    pub(crate) fn enforce_vault(&mut self) {
+        if !self.state.vault_enforced {
+            self.state.vault_enforced = true;
+            self.state.vault_siblings_due = self.state.vault.is_some() && !self.coming_in && !self.state.vault_join_due;
+            self.storage_rekeyed();
+        }
+    }
+
+    /// A vault key this device held is replaced: what it sealed may be at the hub still.
+    pub(crate) fn remember_storage_key(&mut self, key: [u8; 32]) {
+        let keys = &mut self.state.storage_keys_before;
+        keys.retain(|k| *k != key);
+        keys.push(key);
+        while keys.len() > MAX_KEYS_BEFORE {
+            keys.remove(0);
+        }
+    }
+
+    /// Whether the storage goes under a vault's key, and not all of it was seen there yet since that key is the one.
+    fn storage_unproven(&self) -> bool {
+        self.sealing_storage_key().is_some()
+            && (!self.state.storage_moved
+                || !self.state.storage_keys_before.is_empty()
+                || self.state.storage_key_before.is_some()
+                || self.state.legacy_storage_key.is_some())
+    }
+
+    /// All of the storage was read, all of it under the vault's key held here, and nothing waits to go up. That the vault
+    /// says so (`storage_moved`) is not enough: a device that has read none of it yet knows nothing.
+    pub(crate) fn storage_proven(&self) -> bool {
+        let state = &self.state;
+        self.sealing_storage_key().is_some()
+            && !self.storage_unproven()
+            && (state.storage_scanned && state.storage_fetched)
+            && !self.storage_pending()
+            && !state.storage_locked
+            && state.storage_unread.is_empty()
+    }
+
+    /// All of the storage just read is under the key of now, the record too: no other opens any of it from now on, and
+    /// those of before go. Said in the vault with the next `vault_sync`. Whether it is so since now.
+    fn storage_settled(&mut self) -> bool {
+        let sealing = self.sealing_storage_key();
+        let state = &self.state;
+        if !self.storage_unproven()
+            || !(state.storage_scanned && state.storage_fetched && state.storage_unread.is_empty())
+            || state.storage_locked
+            || self.storage_pending()
+            || self.storage_cache.held.is_none_or(|(_, under)| under != sealing)
+        {
+            return false;
+        }
+        self.forget_storage_keys();
+        (self.state.storage_moved, self.state.storage_vault_only) = (true, true);
+        true
+    }
+
+    fn forget_storage_keys(&mut self) {
+        use zeroize::Zeroize;
+        self.state.legacy_storage_key.zeroize();
+        self.state.storage_key_before.zeroize();
+        self.state.storage_keys_before.zeroize();
+    }
+
+    /// The pages due that may be written: one that does not open here only once `heal_storage` says so.
+    fn pages_to_write(&self) -> Vec<u16> {
+        let (unread, heal) = (&self.state.storage_unread, &self.storage_cache.heal);
+        let due = self.state.storage_pages_due.iter().copied();
+        due.filter(|page| !unread.contains_key(page) || heal.contains(page)).collect()
+    }
+
+    /// A page (or the record) no device can open any more (its key gone with a device, say): written anew by one that
+    /// has what was on it, merged by the others with what they have of it (`page_behind`). Only when it is that: the
+    /// vault read just now, its key the one held, and the page left alone for `LOST_AFTER_MS`; and only over the very
+    /// version that did not open. A device with nothing of the page leaves it: never emptied.
+    fn heal_storage(&mut self) -> Result<()> {
+        self.storage_cache.heal.clear();
+        let now = (self.clock)();
+        let lost = |since: u64| since > 0 && crate::passed(now, since, LOST_AFTER_MS);
+        let state = &self.state;
+        let pages: BTreeSet<u16> = (state.storage_unread.iter())
+            .filter(|(page, (_, since))| {
+                // One kept as it came counts with what is on it, if it opens: nothing is known of it otherwise.
+                let any = |kept: Storage| !(kept.friends.is_empty() && kept.keys.is_empty());
+                let kept = || self.open_kept(**page).is_some_and(|(kept, _)| any(kept));
+                lost(*since) && (!self.page_users(**page).is_empty() || kept())
+            })
+            .map(|(page, _)| *page)
+            .collect();
+        let record = state.storage_locked && state.storage_saved_at > 0 && lost(state.storage_locked_at);
+        if state.vault.is_none() || (pages.is_empty() && !record) {
+            return Ok(());
+        }
+        let epoch = self.storage_cache.epoch;
+        match self.follow_vault(false) {
+            Err(Error::Replaced) => return Err(Error::Replaced),
+            Err(error) => {
+                self.note(format!("vault: {error}"));
+                return Ok(());
+            }
+            Ok(()) => {}
+        }
+        // Another vault key: read again under it first. A vault newer than the one held: this device is out of it.
+        let current = self.state.vault.as_ref().is_some_and(|held| held.serial == self.state.roster_serial);
+        if epoch != self.storage_cache.epoch || !current || self.state.vault_migrating.is_some() {
+            return Ok(());
+        }
+        if record {
+            self.note("storage: written anew".to_owned());
+            (self.state.storage_locked, self.state.storage_locked_at) = (false, 0);
+            self.state.storage_dirty = true;
+            self.storage_cache.record = Some(Default::default());
+            self.storage_cache.held = None;
+        }
+        if !pages.is_empty() {
+            self.note(format!("storage: {} pages written anew", pages.len()));
+        }
+        self.state.storage_pages_due.extend(&pages);
+        self.storage_cache.heal = pages;
+        Ok(())
     }
 
     /// Whether anything of the storage waits to go up.
@@ -320,17 +479,20 @@ impl<C: AppContent> Client<C> {
 
     /// A page kept unopened, opened for a view: under the keys this device has now (no vault asked for).
     fn unopened_view(&self, page: u16) -> Option<Storage> {
+        self.open_kept(page).map(|(theirs, _)| theirs)
+    }
+
+    /// A page kept unopened and the key it is under: any this device has, it was the account's as it came.
+    fn open_kept(&self, page: u16) -> Option<(Storage, [u8; 32])> {
         let kept = self.state.lists.unopened(page)?;
         let stored: api::StoragePage = decode(&kept).ok()?;
         let user = self.user_id_bytes();
-        let keys = [self.vault_storage_key(), Some(storage::key(&self.state.account_secret))];
-        let before = [self.state.legacy_storage_key, self.state.storage_key_before];
-        let opened = keys
-            .iter()
-            .chain(&before)
-            .flatten()
-            .find_map(|key| storage::open_page_under(key, &user, page, stored.data.as_slice()).ok())?;
-        (opened.version == stored.version).then_some(opened)
+        let account = storage::key(&self.state.account_secret);
+        let keys = [self.vault_storage_key(), Some(account), self.state.legacy_storage_key];
+        let before = self.state.storage_key_before.iter().chain(&self.state.storage_keys_before);
+        let (key, opened) = (keys.iter().flatten().chain(before))
+            .find_map(|key| Some((*key, storage::open_page_under(key, &user, page, stored.data.as_slice()).ok()?)))?;
+        (opened.version == stored.version).then_some((opened, key))
     }
 
     /// The friends kept in the storage (not those taken off the list), by user id. Read on demand, a page at a time:
@@ -998,54 +1160,41 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Opens a version of the storage (the record, or a page: `open` under a key) with the keys this device has, as
-    /// spec 2.6 says which: the vault's (a sibling's newer one after `vault_sync`), else the account key's, or one of
-    /// before. Also whether it goes up again sealed under the current key.
-    /// Only the record says the storage is under the vault's key for good (`storage_vault_only`): its writer seals every
-    /// page anew before it, but one write of pages may be cut off halfway.
+    /// spec 2.6 says which: the vault's (a sibling's newer one after `vault_sync`) and those of before it, else the
+    /// account key's. Also whether it goes up again sealed under the current key.
+    /// The account key's until the record (`storage_vault_only`) or every page (`storage_moved`) was seen under the
+    /// vault's: then one under it is the hub's or a removed device's.
     fn open_storage(&mut self, record: bool, open: &dyn Fn(&[u8; 32]) -> Option<Storage>) -> Result<(Storage, bool)> {
-        // With a vault (spec 2.6) under its key; one a sibling sealed under a newer vault key opens once this device
-        // has that key (`vault_sync`); one still under the account key is taken in and sealed anew.
-        let mut again = false;
-        if let Some(key) = self.vault_storage_key() {
-            // Once per read: a page each would ask the hub for the vault as often.
-            let opened = open(&key).or_else(|| {
-                if std::mem::replace(&mut self.storage_cache.vault_synced, true) {
-                    return None;
-                }
-                self.vault_sync_quietly();
-                open(&self.vault_storage_key().unwrap_or(key))
-            });
-            if let (Some(theirs), false) = (&opened, record) {
-                return Ok((theirs.clone(), false));
-            }
-            if let Some(theirs) = opened {
-                // Sealed under the vault's key: a device with the old path off wrote it (none does in the dry run),
-                // so it is off here too, and this device never writes it under the account key again, nor takes
-                // one in under it (`storage_vault_only`).
-                if !self.state.vault_enforced {
-                    self.state.vault_enforced = true;
-                }
-                self.state.storage_vault_only = true;
-                return Ok((theirs, false));
-            }
-            // Once the storage was under the vault's key with the old path off, no other key opens it (spec 2.6):
-            // one under the account key now is the hub's or a removed device's. The vault's key of before (a vault
-            // made again) still does, until written anew.
-            if self.state.storage_vault_only {
-                let before = self.state.storage_key_before.and_then(|key| open(&key));
-                return before.map(|theirs| (theirs, true)).ok_or(Error::Protocol("storage not under the vault's key"));
-            }
-            // Under the account key (the dry run's, read once on day X): sealed anew under the vault's once this
-            // device writes it so.
-            again = self.sealing_storage_key().is_some();
+        let by_vault = |c: &Self| {
+            let now = c.vault_storage_key().and_then(|key| open(&key)).map(|theirs| (theirs, false));
+            let before = || c.state.storage_key_before.iter().chain(&c.state.storage_keys_before).find_map(open);
+            now.or_else(|| before().map(|theirs| (theirs, true)))
+        };
+        let mut opened = by_vault(self);
+        // Once per read: a page each would ask the hub for the vault as often.
+        if opened.is_none()
+            && self.state.vault.is_some()
+            && !std::mem::replace(&mut self.storage_cache.vault_synced, true)
+        {
+            self.vault_sync_quietly();
+            opened = by_vault(self);
+        }
+        if let Some(opened) = opened {
+            // Under a key of the vault: a device with the old path off wrote it (none does in the dry run), so it is
+            // off here too, and this device never writes any of it under the account key again.
+            self.enforce_vault();
+            self.state.storage_vault_only |= record;
+            return Ok(opened);
+        }
+        let moved = if record { self.state.storage_vault_only } else { self.state.storage_moved };
+        if self.state.vault.is_some() && moved {
+            return Err(Error::Protocol("storage not under the vault's key"));
         }
         if let Some(theirs) = open(&storage::key(&self.state.account_secret)) {
-            return Ok((theirs, again));
+            return Ok((theirs, self.sealing_storage_key().is_some()));
         }
-        // Sealed under a key of before (the migrated Ed25519 seed's, the vault's before one made again): taken in,
-        // and written under the current key next time.
-        let before = [self.state.legacy_storage_key, self.state.storage_key_before];
-        let theirs = before.iter().flatten().find_map(open).ok_or(Error::Protocol("storage"))?;
+        // Sealed under the migrated Ed25519 seed's key: taken in, and written under the current one next time.
+        let theirs = self.state.legacy_storage_key.as_ref().and_then(open).ok_or(Error::Protocol("storage"))?;
         Ok((theirs, true))
     }
 
@@ -1169,15 +1318,21 @@ impl<C: AppContent> Client<C> {
         self.storage_cache.held = None;
         self.storage_cache.theirs_since |= stored.version != self.state.storage_version;
         match self.take_storage(stored.version, stored.data.as_slice(), changed) {
-            // Read: a storage this device could not open before (sealed under a vault key it holds now) no longer
+            // Read: a record this device could not open before (sealed under a vault key it holds now) no longer
             // holds its writes back.
-            Ok(()) => self.state.storage_locked = self.storage_cache.page_locked,
+            Ok(()) => (self.state.storage_locked, self.state.storage_locked_at) = (false, 0),
             Err(error) => {
                 self.drop_one(format!("storage: {error}"));
+                let same = self.state.storage_locked && self.state.storage_version == stored.version;
                 self.state.storage_version = stored.version;
                 match error {
                     Error::Protocol("storage version") => self.state.storage_dirty = true,
-                    _ => self.state.storage_locked = true,
+                    _ => {
+                        self.state.storage_locked = true;
+                        if !same || self.state.storage_locked_at == 0 {
+                            self.state.storage_locked_at = (self.clock)();
+                        }
+                    }
                 }
             }
         }
@@ -1194,7 +1349,12 @@ impl<C: AppContent> Client<C> {
 
     /// The pages written since the last read, merged in. None at a hub of before the pages (a rolling update).
     fn read_pages(&mut self, changed: &mut BTreeSet<String>) -> Result<()> {
-        self.storage_cache.page_locked = false;
+        // Under a vault's key now, and not every page looked at since: all of them, once.
+        let sealing = self.sealing_storage_key().is_some();
+        if sealing && !self.state.storage_scanned {
+            self.state.storage_change = 0;
+        }
+        let (whole, epoch) = (sealing && self.state.storage_change == 0, self.storage_cache.epoch);
         loop {
             let response = self.signed("GET", &api::storage_pages_path(self.state.storage_change), &[])?;
             match response.status {
@@ -1212,18 +1372,10 @@ impl<C: AppContent> Client<C> {
             let more = api::StoragePages::each(&response.body, |page| {
                 count += 1;
                 last = last.max(page.change);
-                // A page that does not open here holds every write back, and is read again with all others once it
-                // may (`storage_locked`).
-                if !self.state.storage_locked {
-                    self.take_page(&page, changed);
-                }
+                self.take_page(&page, changed);
             })
             .map_err(|_| Error::Protocol("storage pages"))?;
             drop(response);
-            if self.state.storage_locked {
-                self.state.storage_change = 0;
-                return Ok(());
-            }
             self.state.storage_change = last;
             // Read on demand: what this answer kept goes to the database now, not held until the last one; what it
             // changed applied first, so a restart after the save misses none of it (the cursor is past it then).
@@ -1233,13 +1385,16 @@ impl<C: AppContent> Client<C> {
                 self.persist()?;
             }
             if !more || count == 0 {
+                // The key another one since the first of them: read again (`storage_rekeyed`).
+                self.state.storage_scanned |= whole && epoch == self.storage_cache.epoch;
                 return Ok(());
             }
         }
     }
 
     /// A page from the hub: its version noted (the next write replaces it), its users merged in. Replayed (an older
-    /// one under a newer number) or under a key of before: written anew. Not openable here: the storage is locked.
+    /// one under a newer number) or not under the key of now: written anew. Not openable here: noted, and left as it is
+    /// (`storage_unread`).
     fn take_page(&mut self, page: &api::StoragePage, changed: &mut BTreeSet<String>) {
         if page.page >= oyip::net::limits::STORAGE_PAGES {
             return;
@@ -1247,6 +1402,7 @@ impl<C: AppContent> Client<C> {
         if page.data.as_slice().is_empty() {
             // None at the hub: written with the next write as a first one.
             self.state.storage_pages.remove(&page.page);
+            self.state.storage_unread.remove(&page.page);
             self.state.storage_pages_due.insert(page.page);
             return;
         }
@@ -1256,82 +1412,114 @@ impl<C: AppContent> Client<C> {
         }
         self.state.storage_pages.insert(page.page, page.version);
         // Read on demand (the CLI's, the bots'): a page with none of its users here yet (a link) is kept as it came,
-        // opened when one of them is used (`open_page`); a link opens none of them.
-        // One kept already: this one newer replaces it; not newer (the hub went back), the kept one is merged first,
-        // never dropped (kept if it does not open: locked). One kept that is not there any more or not readable is
-        // replaced by this one.
-        if self.state.storage_unopened.contains(&page.page) {
-            match self.unopened_version(page.page) {
-                Some(kept) if kept >= page.version => {
-                    if !self.open_page(page.page) {
-                        return;
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    self.state.storage_unopened.remove(&page.page);
-                    self.state.lists.put_unopened(page.page, None);
-                }
-            }
-        }
-        let lazy = self.state.lists.sourced()
-            && (self.state.storage_unopened.contains(&page.page) || self.page_users(page.page).is_empty());
-        if lazy {
-            self.state.lists.put_unopened(page.page, Some(encode(page)));
-            self.state.storage_unopened.insert(page.page);
+        // opened when one of them is used (`open_page`); a link opens none of them, unless the storage goes under a
+        // vault's key: then each is looked at, for the key it is under.
+        let sourced = self.state.lists.sourced();
+        let kept = sourced && self.state.storage_unopened.contains(&page.page);
+        let lazy = kept || (sourced && self.page_users(page.page).is_empty());
+        if lazy && !kept && self.sealing_storage_key().is_none() {
+            self.keep_unopened(page);
             return;
         }
-        self.open_taken(page, changed);
-    }
-
-    /// A page from the hub opened and merged in.
-    fn open_taken(&mut self, page: &api::StoragePage, changed: &mut BTreeSet<String>) {
         let user = self.user_id_bytes();
         let sealed = page.data.as_slice();
-        match self.open_storage(false, &|key| storage::open_page_under(key, &user, page.page, sealed).ok()) {
-            Ok((theirs, _)) if theirs.version != page.version => {
-                self.drop_one("storage page version".into());
-                self.state.storage_pages_due.insert(page.page);
-            }
-            Ok((theirs, again)) => {
-                if again {
-                    self.state.storage_pages_due.insert(page.page);
-                }
-                self.merge_lists(&theirs.friends, &theirs.keys, From::Page(page.page), changed);
-            }
+        let opened = self.open_storage(false, &|key| storage::open_page_under(key, &user, page.page, sealed).ok());
+        let (theirs, again) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
-                self.drop_one(format!("storage page: {error}"));
-                self.storage_cache.page_locked = true;
-                self.state.storage_locked = true;
+                self.page_unread(page.page, page.version, &error);
+                return;
             }
+        };
+        if theirs.version != page.version {
+            self.drop_one("storage page version".into());
+            self.state.storage_unread.remove(&page.page);
+            self.state.storage_pages_due.insert(page.page);
+            return;
         }
+        // One kept is replaced by one that has all of it (it may have been written anew by a device with less). One kept
+        // that is not there any more, or not readable, is replaced by this one.
+        if lazy && !again && self.open_kept(page.page).is_none_or(|(kept, _)| holds_all(&theirs, &kept)) {
+            self.state.storage_pages_due.remove(&page.page);
+            self.keep_unopened(page);
+            return;
+        }
+        if kept {
+            self.open_page(page.page);
+        }
+        self.merge_page(page.page, &theirs, again, changed);
+    }
+
+    /// A page kept as it came, to be opened when one of its users is used.
+    fn keep_unopened(&mut self, page: &api::StoragePage) {
+        self.state.storage_unread.remove(&page.page);
+        self.state.lists.put_unopened(page.page, Some(encode(page)));
+        self.state.storage_unopened.insert(page.page);
+    }
+
+    /// A page that does not open here, at this version: since now, or as noted before.
+    fn page_unread(&mut self, page: u16, version: u64, error: &Error) {
+        if self.state.storage_unread.get(&page).is_none_or(|(before, _)| *before != version) {
+            self.drop_one(format!("storage page: {error}"));
+            self.state.storage_unread.insert(page, (version, (self.clock)()));
+        }
+    }
+
+    /// The hub's page of now, opened, merged in. It goes up again if it is under a key of before (`again`) or lacks
+    /// something this device has of its users, also one it does not name at all (written anew by a device with less);
+    /// else it needs no write, whatever was due (another device was first).
+    fn merge_page(&mut self, page: u16, theirs: &Storage, again: bool, changed: &mut BTreeSet<String>) {
+        self.state.storage_unread.remove(&page);
+        self.merge_lists(&theirs.friends, &theirs.keys, From::Page(page), changed);
+        if again || self.page_behind(page, theirs) {
+            self.state.storage_pages_due.insert(page);
+        } else {
+            self.state.storage_pages_due.remove(&page);
+        }
+    }
+
+    /// Whether this device, a version of the page merged in, has something of its users that version lacks.
+    fn page_behind(&self, page: u16, theirs: &Storage) -> bool {
+        self.page_users(page).iter().filter_map(|user| Some((user, self.state.lists.get(user)?))).any(|(user, mine)| {
+            (mine.friend.is_some() && mine.friend.as_ref() != theirs.friends.get(user))
+                || (mine.key.is_some() && mine.key.as_ref() != theirs.keys.get(user))
+        })
     }
 
     /// A page kept as it came (`take_page`) opened now and merged in, what it changed applied: before one of its users
-    /// is used or it is written. One no longer there (a build that writes the state whole drops it) is read again.
-    /// Whether it is open now: one that could not be (not there any more, not readable, under a key not here) stays
-    /// kept, so nothing writes over it, and the storage is read again, or locked.
+    /// is used or it is written. Whether it is open now: one that could not be (not there any more: a build that writes
+    /// the state whole drops it; not readable; under a key not here) is read again, and not written over before.
     pub(crate) fn open_page(&mut self, page: u16) -> bool {
         if !self.state.storage_unopened.contains(&page) {
             return true;
         }
-        let kept = self.state.lists.unopened(page);
-        let Some(stored) = kept.and_then(|kept| decode::<api::StoragePage>(&kept).ok()) else {
-            // Not there (a build that writes the state whole drops it) or unreadable now: every page read again.
+        let mut opened = self.open_kept(page);
+        if opened.is_none() && self.state.vault.is_some() {
+            self.vault_sync_quietly();
+            opened = self.open_kept(page);
+        }
+        self.state.storage_unopened.remove(&page);
+        self.state.lists.put_unopened(page, None);
+        let version = self.state.storage_pages.get(&page).copied().unwrap_or(0);
+        let Some((theirs, key)) = opened else {
+            self.page_unread(page, version, &Error::Protocol("storage page kept"));
             self.state.storage_change = 0;
             self.state.storage_fetched = false;
             return false;
         };
-        let mut changed = BTreeSet::new();
-        let locked_before = std::mem::replace(&mut self.storage_cache.page_locked, false);
-        self.open_taken(&stored, &mut changed);
-        let failed = self.storage_cache.page_locked;
-        self.storage_cache.page_locked |= locked_before;
-        if failed {
-            return false;
+        // Under a key of the vault's: as `open_storage` has it.
+        let account = storage::key(&self.state.account_secret);
+        if self.state.vault.is_some() && key != account && self.state.legacy_storage_key != Some(key) {
+            self.enforce_vault();
         }
-        self.state.storage_unopened.remove(&page);
-        self.state.lists.put_unopened(page, None);
+        let mut changed = BTreeSet::new();
+        if theirs.version == version && !self.state.storage_unread.contains_key(&page) {
+            let again = key != self.sealing_storage_key().unwrap_or(account);
+            self.merge_page(page, &theirs, again, &mut changed);
+        } else {
+            // One of before what the hub has now: what it brings goes up with that.
+            self.merge_lists(&theirs.friends, &theirs.keys, From::Page(page), &mut changed);
+        }
         self.apply_storage_to(&changed);
         true
     }
@@ -1352,12 +1540,6 @@ impl<C: AppContent> Client<C> {
             true => Ok(()),
             false => Err(Error::Network("storage page not open yet".into())),
         }
-    }
-
-    /// The version of a page kept as it came, if one is.
-    fn unopened_version(&self, page: u16) -> Option<u64> {
-        let kept = self.state.lists.unopened(page)?;
-        decode::<api::StoragePage>(&kept).ok().map(|stored| stored.version)
     }
 
     /// Every page kept as it came opened (a stateless drop, the hub's storage lost), saved every few pages so that a
@@ -1407,6 +1589,7 @@ impl<C: AppContent> Client<C> {
     /// The caller saves the merged state.
     pub(super) fn read_storage(&mut self) -> Result<()> {
         self.storage_cache.vault_synced = false;
+        let epoch = self.storage_cache.epoch;
         let mut changed = BTreeSet::new();
         // The pages first: what the record brings that they lack (a device of before wrote it) is all that goes onto
         // them again.
@@ -1427,8 +1610,10 @@ impl<C: AppContent> Client<C> {
             }
         }
         self.store_bindings();
-        self.state.storage_fetched = true;
+        // Under another key since it began: what came first was looked at with the one before.
+        self.state.storage_fetched = epoch == self.storage_cache.epoch;
         self.state.storage_read_at = (self.clock)();
+        self.storage_cache.proof_at = Some(self.state.storage_read_at);
         Ok(())
     }
 
@@ -1441,16 +1626,30 @@ impl<C: AppContent> Client<C> {
         Ok(())
     }
 
+    /// `read_storage`, again if the key the storage goes under changed in it, and saved.
+    fn read_storage_whole(&mut self) -> Result<()> {
+        for _ in 0..3 {
+            self.read_storage()?;
+            if self.state.storage_fetched {
+                break;
+            }
+        }
+        self.persist()
+    }
+
     /// Brings the storage in line with the hub's: fetched once before anything is received, then written on change,
     /// the pages that changed first, then the record (spec 4.3).
     pub(crate) fn sync_storage(&mut self) -> Result<()> {
         (self.storage_cache.vault_synced, self.storage_cache.told) = (false, false);
         // A hub without pages may have them now (a rolling update done): tried again with each sync.
         self.storage_cache.no_pages = false;
-        let stale = crate::passed((self.clock)(), self.state.storage_read_at, REREAD_MS);
-        if !self.state.storage_fetched || stale {
-            self.read_storage()?;
-            self.persist()?;
+        let now = (self.clock)();
+        let stale = crate::passed(now, self.state.storage_read_at, REREAD_MS);
+        let unproven =
+            self.storage_unproven() && self.storage_cache.proof_at.is_none_or(|at| crate::passed(now, at, PROOF_MS));
+        let mut read = !self.state.storage_fetched || stale || unproven;
+        if read {
+            self.read_storage_whole()?;
         }
         // The groups this device knows and the storage has nothing of. One it has is left as it is: that this device
         // sees it otherwise may only be old here, and two devices that each set their own view at every sync never
@@ -1460,7 +1659,15 @@ impl<C: AppContent> Client<C> {
         for id in groups {
             self.store_group(&id, None);
         }
-        if self.state.storage_locked {
+        self.heal_storage()?;
+        if !self.state.storage_fetched {
+            self.read_storage_whole()?;
+            read = true;
+        }
+        // The record not open, or pages not and no vault here yet to open them with (the storage is under its key).
+        let waiting =
+            |c: &Self| c.state.storage_locked || (c.state.vault.is_none() && !c.state.storage_unread.is_empty());
+        if waiting(self) {
             return Ok(());
         }
         // A state of before the pages: the pages there are read, then every user this device has goes onto its own
@@ -1469,7 +1676,7 @@ impl<C: AppContent> Client<C> {
             let mut changed = BTreeSet::new();
             self.read_pages(&mut changed)?;
             self.storage_taken(&changed);
-            if self.state.storage_locked {
+            if waiting(self) {
                 return Ok(());
             }
             self.storage_touch_all();
@@ -1479,18 +1686,29 @@ impl<C: AppContent> Client<C> {
         // Whether this sync had anything to write (pages, the record): only then is the state saved again below. A
         // sync with nothing to write saves nothing, as before the pages (every sync of an app, a bot's every poll).
         let (mut wrote, mut tried, mut later) = (false, false, false);
-        for _ in 0..WRITE_TRIES {
-            if !self.storage_pending() {
+        for round in 0..WRITE_TRIES + 2 {
+            // The key another one meanwhile (a page or the record under it): all of it looked at again first.
+            if !self.state.storage_fetched {
+                self.read_storage_whole()?;
+                read = true;
+            }
+            if waiting(self) {
                 break;
             }
-            tried = true;
-            if !self.state.storage_pages_due.is_empty() && !self.storage_cache.no_pages {
-                wrote |= self.write_pages()?;
-                if self.state.storage_locked {
-                    return Ok(());
+            // Pages a hub of before them does not take (a rolling update) wait for a later sync.
+            let pages_left = |c: &Self| !c.storage_cache.no_pages && !c.pages_to_write().is_empty();
+            if pages_left(self) {
+                tried = true;
+                if self.write_pages()? {
+                    (wrote, read) = (true, false);
+                }
+                // The record last, so that who reads it finds the pages under its key: unless they do not go.
+                if round + 1 < WRITE_TRIES && (pages_left(self) || !self.state.storage_fetched) {
+                    continue;
                 }
             }
             if self.state.storage_dirty || !self.state.storage_touched.is_empty() {
+                tried = true;
                 match self.write_record()? {
                     Record::Written => wrote = true,
                     Record::Unchanged | Record::Again => {}
@@ -1498,21 +1716,32 @@ impl<C: AppContent> Client<C> {
                         later = true;
                         break;
                     }
-                    Record::Locked => return Ok(()),
+                    Record::Locked => break,
                 }
+                continue;
             }
-            // Pages a hub of before them does not take (a rolling update) wait for a later sync.
-            let pages_left = !self.state.storage_pages_due.is_empty() && !self.storage_cache.no_pages;
-            if !pages_left && !self.state.storage_dirty && self.state.storage_touched.is_empty() {
+            if pages_left(self) {
+                continue;
+            }
+            // Nothing left to write. Moved to another key, what another device wrote meanwhile is looked at too.
+            if read || !wrote || !self.storage_unproven() {
                 break;
             }
+            let mut changed = BTreeSet::new();
+            let looked = self.read_pages(&mut changed);
+            self.storage_taken(&changed);
+            if looked.is_err() {
+                break;
+            }
+            read = true;
         }
+        let settled = read && self.storage_settled();
         // Nothing (more) to write: the hub holds it all (a new account's empty storage too).
         let first = self.state.storage_saved_at == 0;
-        if !self.storage_pending() && (wrote || first) {
+        if !self.storage_pending() && !self.state.storage_locked && (wrote || first) {
             self.state.storage_saved_at = crate::wall_ms();
         }
-        if wrote || (tried && !later) || first {
+        if wrote || (tried && !later) || first || settled {
             self.persist()?;
         }
         Ok(())
@@ -1539,6 +1768,11 @@ impl<C: AppContent> Client<C> {
         if self.state.lists.unreadable() {
             return Err(Error::Protocol("storage page not read"));
         }
+        // Over one that does not open here never nothing: whoever has what was on it writes it.
+        if content.friends.is_empty() && content.keys.is_empty() && self.state.storage_unread.contains_key(&page) {
+            self.storage_cache.heal.remove(&page);
+            return Err(Error::Protocol("storage page not open"));
+        }
         let key = self.sealing_storage_key().unwrap_or_else(|| storage::key(&self.state.account_secret));
         let data = storage::seal_page_under(&key, &self.user_id_bytes(), page, &content, crate::identity::random)
             .map_err(|_| Error::Protocol("storage page full"))?;
@@ -1548,7 +1782,7 @@ impl<C: AppContent> Client<C> {
     /// Writes the pages due, as many to a request as fit. Those another device wrote meanwhile are merged and stay
     /// due. Whether one went up.
     fn write_pages(&mut self) -> Result<bool> {
-        let due: Vec<u16> = self.state.storage_pages_due.iter().copied().collect();
+        let due = self.pages_to_write();
         let (mut batch, mut bytes, mut wrote) = (Vec::new(), 0, false);
         let mut changed = BTreeSet::new();
         for page in due {
@@ -1612,6 +1846,8 @@ impl<C: AppContent> Client<C> {
             if !refused.pages.iter().any(|p| p.page == page) {
                 self.state.storage_pages.insert(page, replaced + 1);
                 self.state.storage_pages_due.remove(&page);
+                self.state.storage_unread.remove(&page);
+                self.storage_cache.heal.remove(&page);
                 *wrote = true;
             }
         }
@@ -1630,14 +1866,13 @@ impl<C: AppContent> Client<C> {
                 self.state.storage_pages.remove(&page.page);
             }
         }
+        let epoch = self.storage_cache.epoch;
         if refused.pages.iter().any(|page| page.version > 0) {
             self.read_pages(changed)?;
-            if self.state.storage_locked {
-                return Ok(false);
-            }
         }
         self.persist()?;
-        Ok(true)
+        // Sealed under the key of before: no more of them.
+        Ok(epoch == self.storage_cache.epoch)
     }
 
     /// The record as it goes up (spec 4.3): every field but the friends and profile keys, those of the users the
@@ -1750,14 +1985,15 @@ impl<C: AppContent> Client<C> {
                     self.storage_cache.turns = (if quiet { 1 } else { turns + 1 }, now);
                 }
                 self.storage_cache.record = Some((next.friends.into_keys().collect(), next.keys.into_keys().collect()));
-                // Under this key now: the ones of before open nothing more, once the pages are under it too.
-                if self.state.storage_pages_due.is_empty() {
-                    self.state.legacy_storage_key = None;
-                    self.state.storage_key_before = None;
-                }
-                // Written under the vault's key with the old path off: from now on only that key opens it.
-                if self.sealing_storage_key().is_some() {
-                    self.state.storage_vault_only = true;
+                match self.sealing_storage_key() {
+                    // Written under the vault's key with the old path off: from now on only that key opens the record.
+                    // The pages' keys of before stay until each page is seen under this one (`storage_settled`).
+                    Some(_) => self.state.storage_vault_only = true,
+                    // Under the account key: the ones of before open nothing more, once the pages are under it too.
+                    None if self.state.storage_pages_due.is_empty() && self.state.storage_unread.is_empty() => {
+                        self.forget_storage_keys();
+                    }
+                    None => {}
                 }
                 self.storage_told()?;
                 self.persist()?;
@@ -1791,6 +2027,25 @@ impl<C: AppContent> Client<C> {
         self.state.storage.groups.clone_from(&next.groups);
         Ok(data)
     }
+}
+
+/// Whether `new` has all of what `old` has of friends and profile keys, or later.
+fn holds_all(new: &Storage, old: &Storage) -> bool {
+    let friend = |(user, old): (&String, &Friend)| {
+        new.friends.get(user).is_some_and(|new| {
+            let mut merged = new.clone();
+            merged.merge(old);
+            merged == *new
+        })
+    };
+    let key = |(user, old): (&String, &Field<Option<String>>)| {
+        new.keys.get(user).is_some_and(|new| {
+            let mut merged = new.clone();
+            merged.merge(old);
+            merged == *new
+        })
+    };
+    old.friends.iter().all(friend) && old.keys.iter().all(key)
 }
 
 /// What became of a write of the record.

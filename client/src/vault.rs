@@ -154,6 +154,19 @@ impl Opened {
         self.key
     }
 
+    /// For tests: the keys a device that comes in now opens the storage with, the account's last, unless the vault says
+    /// that nothing is under it any more.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn storage_keys_for_tests(&self) -> Vec<[u8; 32]> {
+        let noted = self.contents.other.get(STORAGE_KEYS_BEFORE).cloned().unwrap_or_default();
+        let mut keys = vec![seal::storage_key(&self.key)];
+        keys.extend(serde_json::from_value::<Vec<[u8; 32]>>(noted).unwrap_or_default());
+        if !storage_moved(&self.contents) {
+            keys.push(oyip::seal::storage::key(&self.account_secret()));
+        }
+        keys
+    }
+
     /// The libsignal account key's secret from the vault.
     pub fn account_secret(&self) -> [u8; 32] {
         self.contents.account_secret.as_slice().try_into().expect("checked when opened")
@@ -275,7 +288,8 @@ impl<C: AppContent> Client<C> {
     /// so the storage is never sealed under the account key again.
     pub fn set_vault_enforced(&mut self, enforced: bool) -> Result<()> {
         if enforced && !self.state.vault_enforced {
-            self.state.vault_enforced = enforced;
+            // The storage goes under the vault's key with the next sync, page by page.
+            self.enforce_vault();
             self.persist()?;
         }
         Ok(())
@@ -388,29 +402,147 @@ impl<C: AppContent> Client<C> {
         // Once the old path is off a device comes only through a door or an admit token, which writes it in: one the
         // hub lists unasked is not added here.
         let (unlisted, gone) = self.roster_drift(&roster)?;
-        let unlisted = unlisted && !self.state.vault_enforced;
+        // But those that came by it before it went off, once (asked of the hub: a sibling may not be known here yet).
+        let due = self.state.vault_siblings_due;
+        let unlisted = match due {
+            true => self.account_devices()?.iter().any(|key| !roster.devices.iter().any(|d| d.device_key == *key)),
+            false => unlisted && !self.state.vault_enforced,
+        };
         // A device gone takes the vault key with it: `write_vault` sees that itself.
-        // The old path off here, the storage under the vault's key, and neither yet in the vault: written in once, so
+        // The old path off here, all of the storage under the vault's key, and neither yet in the vault: written in once, so
         // no hub can take it back from a device that opens the vault later (a new phone, a linked one).
         let unsealed_enforce = self.state.vault_enforced
-            && self.state.storage_vault_only
-            && self.state.vault.as_ref().is_some_and(|h| !h.contents.enforced);
+            && self.state.storage_moved
+            && self.state.vault.as_ref().is_some_and(|h| !h.contents.enforced || !storage_moved(&h.contents));
+        // The keys of before it: out of the vault with the last of the storage under them, so that no device that comes in
+        // later takes what a removed one could have sealed.
+        let keys_done = self.storage_keys_done();
         // A held copy from before this check too (a state an older build saved).
         let stored_recovery_key =
             legacy_recovery_key || self.state.vault.as_ref().is_some_and(|h| h.contents.recovery_key.is_some());
-        if welcome || unlisted || gone || self.state.vault_profile_due || unsealed_enforce || stored_recovery_key {
+        if welcome
+            || unlisted
+            || gone
+            || self.state.vault_profile_due
+            || unsealed_enforce
+            || keys_done
+            || stored_recovery_key
+        {
             self.write_vault(Change::default())?;
+        }
+        if due && self.state.vault_siblings_due {
+            self.state.vault_siblings_due = false;
+            self.persist()?;
         }
         Ok(())
     }
 
+    /// With the old path off, the vault step within an app's own syncs, so that nobody waits for another device's next
+    /// start: a device with no vault that finds the storage under its key offers its mailbox (for the vault of now: each
+    /// write makes the offer of before too old), at most once a minute; one that holds it looks once an hour, and as long
+    /// as it has the siblings of the dry run to take in or the storage's move to note. A failure is for later.
+    pub(crate) fn vault_step_quietly(&mut self) -> Result<()> {
+        let state = &self.state;
+        if !state.vault_enforced && state.vault.is_some() || state.vault_join_due || state.vault_migrating.is_some() {
+            return Ok(());
+        }
+        let wanted = match &state.vault {
+            None => state.storage_locked || !state.storage_unread.is_empty(),
+            Some(held) => {
+                state.vault_siblings_due
+                    || (state.storage_moved && !storage_moved(&held.contents))
+                    || self.storage_keys_done()
+                    || crate::passed((self.clock)(), state.storage_read_at, crate::storage::REREAD_MS)
+            }
+        };
+        if !wanted || self.monotonic() < self.vault_step_at {
+            return Ok(());
+        }
+        self.vault_step_at = self.monotonic() + VAULT_STEP_MS;
+        match self.follow_vault(true) {
+            Err(
+                error @ (Error::Refused(status::RATE_LIMITED) | Error::Limited(_) | Error::Save(_) | Error::Replaced),
+            ) => Err(error),
+            Err(error) => {
+                self.note(format!("vault: {error}"));
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
     /// The vault as the hub has it now, held here. A keychain door still to be saved that was in the one before and is
-    /// not in this one was taken out: its secret is not handed out again, nor its door made again.
+    /// not in this one was taken out: its secret is not handed out again, nor its door made again. A new vault key: the
+    /// storage goes under it, and the one before still opens what is not yet.
     fn hold_vault(&mut self, held: Held) {
         let had = self.state.keychain_door_due.filter(|due| self.keychain_door_current(due));
+        let newer = self.state.vault.as_ref().is_none_or(|before| before.serial != held.serial);
+        let before = self.state.vault.as_ref().map(|before| before.key);
+        let new = before != Some(held.key);
         self.state.vault = Some(held);
+        if new {
+            self.take_storage_keys();
+            if let Some(before) = before {
+                self.remember_storage_key(seal::storage_key(&before));
+            }
+            self.storage_rekeyed();
+        } else if newer && self.state.vault.as_ref().is_some_and(|h| h.contents.other.contains_key(STORAGE_KEYS_BEFORE))
+        {
+            // Another device may have put something under one of them since this one read the storage: whatever it was
+            // sure of (`storage_proven`) holds no more, and what did not open here may now.
+            self.take_storage_keys();
+            // In the dry run nothing goes under them.
+            if self.sealing_storage_key().is_some() {
+                self.storage_read_again();
+            }
+        }
         if had.is_some_and(|due| !self.keychain_door_current(&due)) {
             self.set_keychain_door_due(None);
+        }
+    }
+
+    /// The vault still names storage keys of before (`STORAGE_KEYS_BEFORE`), and nothing is under them any more.
+    fn storage_keys_done(&self) -> bool {
+        self.storage_proven()
+            && self.state.vault.as_ref().is_some_and(|held| held.contents.other.contains_key(STORAGE_KEYS_BEFORE))
+    }
+
+    /// The storage keys of before that the vault just held keeps (`STORAGE_KEYS_BEFORE`): the storage may still be under
+    /// one this device never had.
+    fn take_storage_keys(&mut self) {
+        let noted = self.state.vault.as_ref().and_then(|held| held.contents.other.get(STORAGE_KEYS_BEFORE).cloned());
+        let keys: Vec<[u8; 32]> = noted.and_then(|keys| serde_json::from_value(keys).ok()).unwrap_or_default();
+        for key in keys {
+            self.remember_storage_key(key);
+        }
+    }
+
+    /// Notes in the vault about to be written the storage keys that may still be in use, `key` and `serial` those of the
+    /// vault at the hub now and `replaced` whether this write replaces the key: the writer may be gone before it has
+    /// written the storage under the new one, and who comes in through a door has none of before. Those another device
+    /// noted stay, this one's own come before them, whether or not it knows yet that the old path is off; none of them
+    /// once it has seen all of the storage under `key` with this very vault held: a newer one may name a key it did not
+    /// look for.
+    fn note_storage_keys(&self, contents: &mut Contents, key: &[u8; 32], serial: u64, replaced: bool) {
+        let noted = contents.other.remove(STORAGE_KEYS_BEFORE);
+        let mut keys: Vec<[u8; 32]> = Vec::new();
+        let held = self.state.vault.as_ref().map(|held| held.key);
+        let this = self.state.vault.as_ref().is_some_and(|held| held.key == *key && held.serial == serial);
+        if !this || !self.storage_proven() {
+            keys.extend(self.state.storage_key_before.iter().chain(&self.state.storage_keys_before));
+            keys.extend(held.as_ref().map(seal::storage_key));
+            let noted: Vec<[u8; 32]> = noted.and_then(|keys| serde_json::from_value(keys).ok()).unwrap_or_default();
+            keys.retain(|key| !noted.contains(key));
+            keys.extend(noted);
+        }
+        let now = seal::storage_key(key);
+        keys.retain(|key| *key != now);
+        if replaced {
+            keys.push(now);
+        }
+        keys.drain(..keys.len().saturating_sub(crate::storage::MAX_KEYS_BEFORE));
+        if !keys.is_empty() {
+            contents.other.insert(STORAGE_KEYS_BEFORE.to_owned(), serde_json::json!(keys));
         }
     }
 
@@ -422,12 +554,13 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The vault says the old path is off (`Contents::enforced`, sealed by a device that knew it and had the storage
-    /// under the vault's key): latched here, for good, whatever the hub's well-known says; and no storage under
-    /// another key is taken in (spec 2.6).
+    /// under the vault's key): latched here, for good, whatever the hub's well-known says; and no record under another
+    /// key is taken in, nor a page once the vault says that of them too (spec 2.6).
     pub(crate) fn latch_enforced(&mut self, contents: &Contents) {
         if contents.enforced {
-            self.state.vault_enforced = true;
+            self.enforce_vault();
             self.state.storage_vault_only = true;
+            self.state.storage_moved |= storage_moved(contents);
         }
     }
 
@@ -435,7 +568,8 @@ impl<C: AppContent> Client<C> {
     /// signed for that device and for the vault of now (`roster`'s serial; one the hub kept from before, a removed
     /// device's, is for a vault gone by), from a device the roster lists without a mailbox (a sibling from before the
     /// vault), or one it does not list yet: in the dry run any (the account key lets devices in), once enforced only
-    /// one this device let in, whose offer names the hash of a token it handed out and still keeps.
+    /// one this device let in, whose offer names the hash of a token it handed out and still keeps (or, once, one from
+    /// before the old path went off: `State::vault_siblings_due`).
     fn welcome(&self, roster: &Roster, user: &oyip::UserId, pending: &wire::PendingMailbox) -> Option<Vec<u8>> {
         let account_key = self.my_account_key();
         let offer =
@@ -448,7 +582,7 @@ impl<C: AppContent> Client<C> {
         };
         let fits = match roster.devices.iter().find(|d| d.device_key == pending.device_key) {
             Some(listed) => listed.mailbox == [0; 32],
-            None => !self.state.vault_enforced || invited(&offer.admit),
+            None => !self.state.vault_enforced || self.state.vault_siblings_due || invited(&offer.admit),
         };
         (fits && offer.serial == roster.serial).then_some(offer.public_key)
     }
@@ -513,6 +647,12 @@ impl<C: AppContent> Client<C> {
         if let Err(error) = self.follow_vault(false) {
             self.note(format!("vault: {error}"));
         }
+    }
+
+    /// For tests: the minute between two vault steps is over.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn vault_steps_again_for_tests(&mut self) {
+        self.vault_step_at = 0;
     }
 
     /// For tests: the vault key this device holds.
@@ -813,14 +953,15 @@ impl<C: AppContent> Client<C> {
         // A recovery key kept in the vault by an older build: not kept here; the write after the registration drops it.
         drop_legacy_recovery_key(&mut contents);
         client.state.vault = Some(Held { key: opened.key, serial: opened.serial, contents, admitting: Vec::new() });
+        client.take_storage_keys();
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
         client.state.vault_join_door = Some(door.id().to_vec());
         client.persist_to(store, key)?;
         let mut client = client.backed()?;
-        client.joining = Some(door.clone());
+        (client.joining, client.coming_in) = (Some(door.clone()), true);
         let joined = client.finish_registration();
-        client.joining = None;
+        (client.joining, client.coming_in) = (None, false);
         joined?;
         Ok(client)
     }
@@ -892,7 +1033,16 @@ impl<C: AppContent> Client<C> {
         }
         client.persist_to(store, key)?;
         let mut client = client.backed()?;
-        client.finish_registration()?;
+        client.coming_in = linked.vault_key.is_some();
+        let joined = client.finish_registration().and_then(|()| client.open_linked_vault(linked));
+        client.coming_in = false;
+        joined?;
+        Ok(client)
+    }
+
+    /// The vault of a link's bundle opened, and this device's place in it taken (`register_linked`).
+    fn open_linked_vault(&mut self, linked: &crate::link::Linked) -> Result<()> {
+        let client = self;
         if let Some(vault_key) = linked.vault_key {
             let user = user_bytes(&client.state.user_id)?;
             if linked.user_id.is_some_and(|id| id != user) {
@@ -906,23 +1056,23 @@ impl<C: AppContent> Client<C> {
             let committed = seal::vault_commit(&vault_key) == roster.vault_commit;
             let opened = seal::open_vault(&vault_key, &user, &state.vault).ok().filter(|_| committed);
             let Some(contents) = opened else {
-                client.offer_mailbox()?;
-                return Ok(client);
+                return client.offer_mailbox();
             };
             client.check_contents(&state, &contents)?;
+            client.take_vault_profile_key(&contents);
+            // Before anything of the storage is read: what the vault says of it holds from the start.
+            client.latch_enforced(&contents);
             client.state.vault =
                 Some(Held { key: vault_key, serial: state.vault.serial, contents, admitting: Vec::new() });
+            client.take_storage_keys();
             // Checked again with the vault held: its identity is the one bound to this account key.
             client.check_state(&state)?;
-            // The registration read the storage before the vault key was here: under the vault's key (the old path
-            // off) it stayed locked. Read again now, under this key, before the write draws a new one (which reads the
-            // storage first): else the account's friends, blocks and settings never came to this device.
-            if client.state.storage_locked {
-                client.state.storage_fetched = false;
-            }
+            // Read under this key, before the write draws a new one (which reads the storage first).
+            client.state.storage_fetched = false;
+            client.state.storage_change = 0;
             client.write_vault(Change { new_key: true, ..Change::default() })?;
         }
-        Ok(client)
+        Ok(())
     }
 
     /// After a registration through a door: this device in the roster with its mailbox, under a new vault key.
@@ -1273,9 +1423,12 @@ impl<C: AppContent> Client<C> {
             // The recovery key older builds kept (kept to show it again) goes, its door bound first: the door's public
             // half is all a new vault key needs (issue #20, K1).
             drop_legacy_recovery_key(&mut contents);
-            // The old path off, sealed into the vault for good once the storage is under the vault's key too (spec
+            // The old path off, sealed into the vault for good once all of the storage is under the vault's key too (spec
             // 2.6): every device that opens it takes both over, and no storage under the account key is the account's.
-            contents.enforced |= self.state.vault_enforced && self.state.storage_vault_only;
+            if self.state.vault_enforced && self.state.storage_moved {
+                contents.enforced = true;
+                contents.other.insert(STORAGE_MOVED.to_owned(), true.into());
+            }
             // The profile key: this device's when not older than the vault's (a block rotated it here).
             if self.state.profile_key.is_some() && self.state.profile_key_gen >= contents.profile_key_gen {
                 contents.profile_key = self.state.profile_key.map(|key| key.to_vec());
@@ -1329,6 +1482,7 @@ impl<C: AppContent> Client<C> {
             }
             let replaced = key;
             let key = if change.new_key || dropped { identity::random() } else { key };
+            self.note_storage_keys(&mut contents, &replaced, state.vault.serial, replaced != key);
             let mut mailboxes = Vec::new();
             let mut roster_devices = Vec::new();
             for (device, slot) in devices {
@@ -1386,31 +1540,23 @@ impl<C: AppContent> Client<C> {
                 status::NO_CONTENT => {
                     let admitting = self.state.vault.as_ref().map(|held| held.admitting.clone()).unwrap_or_default();
                     let rekeyed = self.state.vault.as_ref().is_none_or(|held| held.key != key);
-                    // The key before opens what a sibling wrote under it since the last read (a page, say), read and
-                    // sealed anew with the next write (`storage_resealed`); forgotten once written.
-                    // That is the key replaced, which a sibling may have made since this device's.
-                    if let Some(held) = self.state.vault.as_ref().filter(|_| rekeyed) {
-                        let before = if key != replaced { replaced } else { held.key };
-                        self.state.storage_key_before = Some(seal::storage_key(&before));
+                    // The key replaced, which a sibling may have made since this device's, still opens what is under it
+                    // (as this device's own of before: `hold_vault`).
+                    if replaced != key {
+                        self.remember_storage_key(seal::storage_key(&replaced));
                     }
                     self.state.vault_profile_due = false;
                     self.hold_vault(Held { key, serial, contents, admitting });
                     self.state.vault_join_due = false;
                     self.state.vault_join_door = None;
+                    self.state.vault_siblings_due = false;
                     self.state.roster_serial = serial;
                     self.state.roster_devices = roster.devices.iter().map(|d| (d.device_key, d.slot)).collect();
                     // Noted with the vault that has them no more: listed again (by an older answer, say) they get
                     // nothing.
                     self.forget_siblings(&out)?;
-                    // The storage under the new vault key at once: the old key opens nothing new. One this device could
-                    // not open before is read again first (it stays locked unless it opens now).
-                    if rekeyed {
-                        self.storage_resealed();
-                        if self.state.storage_locked {
-                            self.state.storage_fetched = false;
-                        }
-                    }
                     self.persist()?;
+                    // The storage under the new vault key at once: the old key opens nothing new.
                     if rekeyed {
                         let _ = self.sync_storage_quietly();
                     }
@@ -1492,10 +1638,11 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The devices a vault write lists (spec 2.6), each with its number, without `gone`. In the dry run the account's
-    /// as the hub lists them (`listed`): they come and go by the old path too. Once enforced: the signed roster's (those
-    /// the hub still has: one it no longer lists is out, and takes the vault key with it), this device, and a device
-    /// this one lets in now (`welcome`); a device the hub lists beyond those is not taken in, and the hub's lookup names
-    /// none.
+    /// as the hub lists them (`listed`): they come and go by the old path too. Once enforced: the signed roster's (those the hub
+    /// still has: one it no longer lists is out, and takes the vault key with it), this device, and a device this one
+    /// lets in now (`welcome`); a device the hub lists beyond those is not taken in, and the hub's lookup names none. The
+    /// first write after it went off is still one of the dry run: a device linked by the old path until then, which no
+    /// write has listed yet, would never come in (`State::vault_siblings_due`).
     fn members(
         &mut self,
         roster: &Roster,
@@ -1505,7 +1652,7 @@ impl<C: AppContent> Client<C> {
         gone: Option<Key>,
     ) -> Vec<(Key, u8)> {
         let kept = |key: &Key| Some(*key) != gone;
-        if !self.state.vault_enforced {
+        if !self.state.vault_enforced || self.state.vault_siblings_due {
             return listed.into_iter().filter(|(key, _)| kept(key)).collect();
         }
         let has = |key: &Key| listed.iter().any(|(k, _)| k == key);
@@ -1582,6 +1729,20 @@ pub(crate) fn sign_roster(identity: &Identity, roster: &Roster) -> wire::SignedR
     let bytes = encode(roster);
     let signature = identity.sign(&seal::roster_to_be_signed(&bytes));
     wire::SignedRoster { roster: bytes.into(), signature: signature.into() }
+}
+
+/// In the vault's contents once `enforced` holds for every page of the storage too (`State::storage_moved`): a build
+/// of before said `enforced` as soon as the record was under the vault's key, its pages still under the account's.
+const STORAGE_MOVED: &str = "storage_moved";
+
+/// The least between two vault steps within syncs (`vault_step_quietly`).
+const VAULT_STEP_MS: u64 = 60_000;
+
+/// In the vault's contents while the storage may not all be under this vault key: the storage keys of those before.
+const STORAGE_KEYS_BEFORE: &str = "storage_keys_before";
+
+fn storage_moved(contents: &Contents) -> bool {
+    contents.other.get(STORAGE_MOVED).is_some_and(|moved| *moved == true)
 }
 
 /// Which devices have each keychain door's secret (`KEYCHAIN_DEVICES`): device keys by door id, all hex. A door a build
@@ -1705,6 +1866,62 @@ mod tests {
         assert_eq!(settle_keychain_doors(&mut contents, &[old, b], None, None, None).unwrap(), Vec::<Vec<u8>>::new());
         let closed = settle_keychain_doors(&mut contents, &[b], None, Some(&old), None).unwrap();
         assert_eq!(closed, [vec![1; 16]]);
+    }
+
+    /// The vault with storage keys of before in it, as another device wrote it.
+    fn noting(serial: u64, keys: &[[u8; 32]]) -> Held {
+        let mut contents = Contents::default();
+        contents.enforced = true;
+        contents.other.insert(STORAGE_MOVED.to_owned(), true.into());
+        if !keys.is_empty() {
+            contents.other.insert(STORAGE_KEYS_BEFORE.to_owned(), serde_json::json!(keys));
+        }
+        Held { key: [7; 32], serial, contents, admitting: vec![] }
+    }
+
+    /// A device that is given the vault and has read none of the storage takes no key out of it, whatever the vault says
+    /// of the storage; nor one that has read all of it before the vault named the key.
+    #[test]
+    fn a_storage_key_of_before_goes_only_after_the_storage_was_read_with_it() {
+        let mut c = phone();
+        (c.state.vault_enforced, c.state.storage_moved) = (true, true);
+        c.state.vault = Some(noting(1, &[[1; 32]]));
+        assert!(!c.storage_keys_done(), "nothing read yet");
+        (c.state.storage_fetched, c.state.storage_scanned) = (true, true);
+        assert!(c.storage_keys_done());
+        // Named at the hub since the vault held here was written.
+        let mut contents = noting(2, &[[2; 32]]).contents.clone();
+        c.note_storage_keys(&mut contents, &[7; 32], 2, false);
+        assert!(contents.other.contains_key(STORAGE_KEYS_BEFORE), "not looked for yet");
+        c.hold_vault(noting(2, &[[2; 32]]));
+        assert!(!c.storage_keys_done() && !c.state.storage_fetched, "read again first");
+    }
+
+    /// The list of keys of before full, and one more named: a page that does not open is read again all the same.
+    #[test]
+    fn a_storage_key_named_to_a_full_list_is_tried_too() {
+        let mut c = phone();
+        (c.state.vault_enforced, c.state.storage_moved) = (true, true);
+        (c.state.storage_fetched, c.state.storage_scanned) = (true, true);
+        c.state.storage_keys_before = (10..10 + crate::storage::MAX_KEYS_BEFORE as u8).map(|n| [n; 32]).collect();
+        c.state.storage_unread.insert(3, (1, 1));
+        c.state.vault = Some(noting(1, &[]));
+        c.hold_vault(noting(2, &[[2; 32]]));
+        assert!(c.state.storage_keys_before.contains(&[2; 32]) && !c.state.storage_fetched);
+    }
+
+    /// A device the account dropped, listed again by the hub: nothing is queued for it (nobody named would be all).
+    #[test]
+    fn a_device_dropped_before_is_told_nothing_as_it_is_listed_again() {
+        let mut c = phone();
+        let device = |n: u8| crate::state::Slot { key: [n; 32], slot: n };
+        c.state.siblings = vec![device(2), device(3)];
+        c.state.siblings_retired = vec![[3; 32]];
+        c.state.storage_saved_at = wall_ms();
+        c.catch_up_with(vec![[3; 32]]).unwrap();
+        assert!(c.state.outbox.is_empty());
+        c.catch_up_with(vec![[2; 32], [3; 32]]).unwrap();
+        assert_eq!(c.state.outbox.back().unwrap().audience, [[2; 32]]);
     }
 
     /// A waiting mailbox gets the vault key only as this account's key offered it for the vault of now: a sibling the
