@@ -874,7 +874,9 @@ impl Hub {
     /// crash before the delete hands them out again, as a lost acknowledgement does: a client knows what it had.
     /// Whether it does so; else the caller deletes them and waits.
     async fn ack_behind(self: &Arc<Self>, device: DeviceId, ids: &[u64]) -> Res<bool> {
-        if ids.is_empty() || ids.len() >= MAX_INBOX_FETCH {
+        // Standalone there is no other node, and the handler has one of the places of `blocking` already (`off_workers`):
+        // with all of them asking for a second none would ever go on.
+        if self.db.murm.is_none() || ids.is_empty() || ids.len() >= MAX_INBOX_FETCH {
             return Ok(false);
         }
         if !self.blocking(move |hub| hub.db.acks_behind(&device)).await?? {

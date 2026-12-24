@@ -200,6 +200,38 @@ async fn deliver(url: &str, app: &str, to: &Phone) -> u16 {
         .as_u16()
 }
 
+/// More acknowledgements at once than a standalone hub has places for its handlers, each of which runs on one: none takes
+/// a second, or all would wait for each other for good.
+#[test]
+fn many_acknowledgements_at_once_do_not_wait_for_each_other() {
+    const AT_ONCE: usize = 400;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(16).enable_all().build().unwrap();
+    let answers = runtime.block_on(async {
+        let hub = serve(vec![alpha()], |_| {}).await;
+        let phone = Arc::new(Phone::new(&hub.url, "alpha", "Robin").await);
+        let (client, start) = (reqwest::Client::new(), Arc::new(tokio::sync::Barrier::new(AT_ONCE)));
+        let body = oyip::encode(&api::Ack { ids: vec![1] });
+        let hash: [u8; 32] = Sha256::digest(&body).into();
+        let acks: Vec<_> = (0..AT_ONCE)
+            .map(|_| {
+                let mut ack = client.post(format!("{}{}", hub.url, api::INBOX_ACK)).body(body.clone());
+                for (name, value) in phone.headers("POST", api::INBOX_ACK, &hash) {
+                    ack = ack.header(name, value);
+                }
+                let start = start.clone();
+                tokio::spawn(async move {
+                    start.wait().await;
+                    ack.inside().await.unwrap().status().as_u16()
+                })
+            })
+            .collect();
+        tokio::time::timeout(std::time::Duration::from_secs(30), futures_util::future::join_all(acks)).await
+    });
+    // Handlers that wait for good would hold up the runtime's end, and so this test's word.
+    runtime.shutdown_background();
+    assert!(answers.expect("the hub hangs").into_iter().all(|status| status.unwrap() == 204));
+}
+
 /// An anonymous GET as a client of `app` (`Yo-App` exactly `header`): the status.
 async fn get(url: &str, path: &str, header: &str) -> u16 {
     let req = reqwest::Client::new().get(format!("{url}{path}")).header(api::HEADER_APP, header);
