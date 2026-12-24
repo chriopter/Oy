@@ -344,8 +344,12 @@ pub(crate) fn load_config(path: &std::path::Path) -> std::io::Result<murmur::Con
 impl Store {
     pub(crate) fn open(options: &MurmurConfig) -> rusqlite::Result<Self> {
         let mut cfg = load_config(&options.config).map_err(sql_err)?;
-        for table in ["message", "group_message", "group_body"] {
-            cfg.collect_deletes(table, options.collect_deletes).map_err(sql_err)?;
+        cfg.collect_deletes("message", options.collect_deletes).map_err(sql_err)?;
+        // Always, a second at least: a release before does not know these two and leaves a deleted row where it lies. What
+        // takes it out there with its tombstone, a day later, comes with this (else it would be there again after it).
+        for table in ["group_message", "group_body"] {
+            let wait = options.collect_deletes.max(std::time::Duration::from_secs(1));
+            cfg.collect_deletes(table, wait).map_err(sql_err)?;
         }
         // A text that is no authorization (an invite token of before) is refused for good: no restart reads it better.
         let join = match options.join.as_deref().map(authorization).transpose() {
