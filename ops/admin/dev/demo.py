@@ -44,7 +44,7 @@ CREATE TABLE name_reserved (skeleton TEXT PRIMARY KEY, spelling TEXT NOT NULL, n
 CREATE TABLE account_device (id BLOB PRIMARY KEY, user_id BLOB NOT NULL, device_key BLOB NOT NULL UNIQUE, auth_key BLOB NOT NULL,
     push_platform INTEGER NOT NULL, push_token BLOB NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
     app TEXT, registration_id INTEGER NOT NULL DEFAULT 0, number INTEGER NOT NULL DEFAULT 1,
-    prekey_max INTEGER NOT NULL DEFAULT 0, ohttp_at INTEGER) WITHOUT ROWID;
+    prekey_max INTEGER NOT NULL DEFAULT 0, ohttp_at INTEGER, version TEXT) WITHOUT ROWID;
 CREATE TABLE account_device_gone (id BLOB PRIMARY KEY, gone_at INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE account_prekey (device_id BLOB NOT NULL, kind INTEGER NOT NULL, id INTEGER NOT NULL, key BLOB NOT NULL,
     signature BLOB NOT NULL, PRIMARY KEY (device_id, kind, id)) WITHOUT ROWID;
@@ -239,6 +239,9 @@ def make_hub(path: str, rng: random.Random, now: int, n_users: int, live: bool) 
                         watch, w_rng.randint(1, 16000), number, 100))
     # OHTTP (#8): about a third of the devices came via /v1/ohttp lately (the hub's ohttp_at).
     db.execute("UPDATE account_device SET ohttp_at = last_seen_at WHERE abs(random()) % 3 = 0")
+    # The new ways (#29): the versions the phones name, a few none.
+    db.execute("UPDATE account_device SET version = CASE abs(random()) % 6 WHEN 0 THEN '1.1.0-RC2' WHEN 1 THEN '1.0.3'"
+               " WHEN 2 THEN NULL ELSE '1.0.0-RC46' END WHERE app LIKE 'ios/%' OR app LIKE 'android/%'")
     # Attestation verdicts (spec 4.2), measured since three days ago, from a generator of their own so the rest of
     # the made-up world stays as it was.
     at_rng, since = random.Random(611), now - 3 * DAY

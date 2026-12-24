@@ -4069,6 +4069,16 @@ if (document.body.classList.contains("login")) {
         { label: "All", value: `${num(all[0])} of ${num(all[1])}` }],
         note: "Devices seen in 30 days whose requests came via /v1/ohttp, recorded by the hub at most once a day." }));
     }
+    if (h.new_ways) {
+      // The new ways (#29): phones seen in 30 days on a version that knows each; the chip says the newest one's.
+      const rows = Object.entries(h.new_ways), newest = rows.map(([, r]) => share(r.ways.at(-1)[2], r.seen));
+      chips.push(chip("New ways " + newest.map((p) => (p == null ? "–" : pctText(p))).join(" / "),
+        newest.includes(null) ? null : Math.min(...newest), { head: "Phones that know the new ways (30 days)", rows: rows.flatMap(([p, r]) => [
+          { section: PLATFORM[p] },
+          ...r.ways.map(([since, what, n]) => ({ label: `${since}: ${what}`, value: `${num(n)} of ${num(r.seen)} · ${r.seen ? pctText(share(n, r.seen)) : "–"}` })),
+          { label: "Named no version", value: num(r.unnamed) }]),
+          note: "By the version the app names. Yos to groups: every version still sends them the old way, so there is nothing to count yet." }));
+    }
     if (h.attestation) {
       // Attestation (spec 4.2), measured only: accounts attested, of those with a verdict or seen without one.
       const rows = Object.entries(h.attestation), sum = (k) => rows.reduce((a, [, r]) => a + r[k], 0);

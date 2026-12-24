@@ -331,6 +331,34 @@ def multi_device(db, now, threshold):
     return out
 
 
+# Issue #29: what each release's phones first know, so an old way can go once enough phones know the new one. By the
+# version the app names itself (Yo-App, spec 4.1), which the hub keeps anyway: nothing more is collected.
+NEW_WAYS = (("1.0.3", "OHTTP with the ML-KEM key"),
+            ("1.1.0", "Vault, link codes v2, sealed profile names, support and reports inside OHTTP, no yo-hub-key"))
+
+
+def version_parts(version) -> tuple | None:
+    """"1.1.0-RC2+fdroid" as (1, 1, 0): a release candidate knows what its release does. None for none."""
+    found = re.match(r"(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    return tuple(int(n) for n in found.groups()) if found else None
+
+
+def new_ways(db, now):
+    """Issue #29: per platform, the phones seen within 30 days and of them those on a version that knows each of NEW_WAYS;
+    one that named no version knows none. Counts only; None before the hub keeps versions."""
+    if not db.execute("SELECT count(*) FROM pragma_table_info('account_device') WHERE name = 'version'").fetchone()[0]:
+        return None
+    out = {}
+    for platform in ("ios", "android"):
+        versions = [(version_parts(v), n) for v, n in db.execute(
+            "SELECT version, count(*) FROM account_device WHERE last_seen_at > ? AND app LIKE ? GROUP BY 1",
+            (now - 30 * DAY_MS, platform + "/%"))]
+        out[platform] = {"seen": sum(n for _, n in versions), "unnamed": sum(n for v, n in versions if v is None),
+                         "ways": [[since, what, sum(n for v, n in versions if v and v >= version_parts(since))]
+                                  for since, what in NEW_WAYS]}
+    return out
+
+
 def ohttp_share(db, now):
     """Issue #8: per platform, the phones seen within 30 days and of them those that came inside OHTTP in that time
     (account_device.ohttp_at, written by the hub at most once a day); counts only, None before the hub has the column."""
@@ -1844,6 +1872,8 @@ def hub(name: str, path: str, fast: bool = False) -> dict:
                 db, now, env_value(name, "YO_MULTI_DEVICE_APP")) if has_app else None),
             # OHTTP's share (#8): devices seen in 30 days that came inside OHTTP in that time, per platform.
             "ohttp": part("ohttp", lambda: ohttp_share(db, now) if has_app else None),
+            # The new ways (#29): devices seen in 30 days whose version knows each, per platform.
+            "new_ways": part("new_ways", lambda: new_ways(db, now) if has_app else None),
             "bot_min": bot_min(name),
             "apps": part("apps", lambda: db.execute(
                 "SELECT coalesce(app, 'unknown'), count(*) FROM account_device GROUP BY 1 ORDER BY 2 DESC").fetchall()
