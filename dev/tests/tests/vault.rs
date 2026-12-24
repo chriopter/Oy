@@ -6645,7 +6645,12 @@ fn put_page(c: &mut Client, page: &oyip::net::api::StoragePage, key: &[u8; 32], 
 
 /// The record at the hub, under the vault's key, without the friends it holds too: only the pages have them.
 fn record_without_friends(c: &mut Client) {
-    let (key, user) = (seal::storage_key(&c.vault_key_for_tests().unwrap()), hex_user(c.user_id()));
+    let key = seal::storage_key(&c.vault_key_for_tests().unwrap());
+    record_without_friends_under(c, key);
+}
+
+fn record_without_friends_under(c: &mut Client, key: [u8; 32]) {
+    let user = hex_user(c.user_id());
     let answer = c.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
     let there: oyip::net::api::Storage = oyip::decode(&answer.body).unwrap();
     let mut record = oyip::seal::storage::open_under(&key, &user, there.data.as_slice()).unwrap();
@@ -6908,6 +6913,45 @@ fn a_cli_that_kept_pages_under_a_key_of_before_goes_on() {
         c.send(friend.user_id(), Demo::Text(format!("from {what}"))).unwrap();
         text(&mut friend, &format!("from {what}"));
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A page under a key this device cannot have, kept as it came by a CLI just linked while the storage is still under the
+/// account key, with a friend only that page has (a list past what the record holds): their message comes in, with one
+/// "not now" at most, and what goes to them goes at once, not refused anew after every read of the storage.
+#[test]
+fn a_page_kept_that_opens_with_no_key_holds_up_nothing() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let dir = std::env::temp_dir().join(format!("oy-foreign-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut a, recovery) = with_pals(&transport, &zk, "FOREIGNPAGE", 4);
+    let mut friend = register(transport.clone(), "FOREIGNPAL", None, &zk);
+    a.set_friend(friend.user_id(), Some("Friend".into()), None).unwrap();
+    go_on(&mut a).unwrap();
+    let theirs = a.saved().state.page_of(friend.user_id());
+    let page = pages_at_hub(&mut a).into_iter().find(|p| p.page == theirs).unwrap();
+    put_page(&mut a, &page, &[78; 32], Default::default());
+    let account = oyip::seal::storage::key(&a.account_secret());
+    record_without_friends_under(&mut a, account);
+    let mut c = through_on_demand(&transport, &recovery, &zk, &dir.join("c.sqlite"));
+    friend.send(a.user_id(), Demo::Text("are you there".into())).unwrap();
+    let mut came = false;
+    let passes: Vec<_> = (0..4)
+        .map(|_| {
+            let events = c.sync(0);
+            came |= events
+                .iter()
+                .flatten()
+                .any(|e| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "are you there"));
+            c.acknowledge_only(|_| true);
+            events.map(drop)
+        })
+        .collect();
+    assert!(came && passes[1..].iter().all(Result::is_ok), "came {came}: {passes:?}");
+    c.send(friend.user_id(), Demo::Text("yes".into())).unwrap();
+    text(&mut friend, "yes");
     let _ = std::fs::remove_dir_all(dir);
 }
 

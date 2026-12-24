@@ -1417,7 +1417,10 @@ impl<C: AppContent> Client<C> {
         let sourced = self.state.lists.sourced();
         let kept = sourced && self.state.storage_unopened.contains(&page.page);
         let lazy = kept || (sourced && self.page_users(page.page).is_empty());
-        if lazy && !kept && self.sealing_storage_key().is_none() {
+        // One kept before that opened with no key is looked at too: kept again, it would hold up what its users send
+        // at every sync.
+        let unread = self.state.storage_unread.get(&page.page).is_some_and(|(version, _)| *version == page.version);
+        if lazy && !kept && !unread && self.sealing_storage_key().is_none() {
             self.keep_unopened(page);
             return;
         }
