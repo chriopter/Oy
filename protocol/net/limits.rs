@@ -32,6 +32,9 @@ pub const NEW_RECIPIENTS: usize = 20;
 pub const MAX_BODY: usize = 64 * 1024 + 1024;
 /// The largest delivery (spec 3.2): one envelope per device of the user, together at most this.
 pub const MAX_DELIVERY_BODY: usize = 256 * 1024 + 1024;
+/// The largest message to several accounts (`api::GROUP_SEND`): the largest envelope once, and for each account of the
+/// largest group its id, what it alone has, and its devices.
+pub const MAX_GROUP_SEND_BODY: usize = MAX_BODY + crate::seal::control::MAX_GROUP * (17 + 48 + 3 * MAX_DEVICES);
 /// A signed request's time may differ from the hub's clock by this much.
 pub const MAX_SKEW_MS: u64 = 5 * 60 * 1000;
 /// The longest a push token may be.

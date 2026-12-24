@@ -184,7 +184,7 @@ pub fn anonymous(method: &str, path: &str) -> bool {
         || path.starts_with(&format!("{BLOBS}/"))
         || path.starts_with("/v1/help/")
         || path.starts_with(&format!("{GROUPS}/"))
-        || (method == "POST" && path == GROUP_CREDENTIAL)
+        || (method == "POST" && (path == GROUP_CREDENTIAL || path == GROUP_SEND))
 }
 
 /// `POST /v1/inbox/{user_id}`: to every device of a user.
@@ -816,6 +816,39 @@ impl Devices {
         self.devices.iter().map(|d| d.key).collect()
     }
 }
+
+/// `POST`, anonymous: one message to several accounts at once (spec 3.4), libsignal's `SentMessage` as the body, with
+/// `HEADER_GROUP_SEND` for exactly the accounts it names, and `HEADER_URGENT`. `202` with a `GroupSent`; `404`: the hub
+/// does not take them (now), each account gets its own delivery.
+pub const GROUP_SEND: &str = "/v1/group-send";
+
+/// What a message to several accounts was not stored for: every account it named and `back` does not has it.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct GroupSent {
+    /// By user id.
+    pub back: Vec<GivenBack>,
+}
+
+/// An account that did not get it, and why: a delivery of its own says the rest.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct GivenBack {
+    pub user: UserId,
+    /// `BACK_DEVICES`, …; one not known here is as `BACK_LATER`.
+    pub reason: u8,
+    /// With `BACK_DEVICES`, the account's key and devices now, as a delivery's `409` names them; else none.
+    pub devices: Vec<Devices>,
+}
+
+/// Its devices are not those the message names.
+pub const BACK_DEVICES: u8 = 1;
+/// A device of it runs a build that does not read the form.
+pub const BACK_OLD: u8 = 2;
+/// It has no room now (a delivery's `507`), or got too much lately (its `429`).
+pub const BACK_FULL: u8 = 3;
+/// No such account (any more).
+pub const BACK_UNKNOWN: u8 = 4;
+/// Not stored this time: send again.
+pub const BACK_LATER: u8 = 5;
 
 // ---- groups (spec 3.4): Signal's Groups v2, zkgroup ----
 

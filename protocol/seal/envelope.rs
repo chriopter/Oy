@@ -16,6 +16,12 @@ pub const SMALL_BUCKETS: [usize; 5] = [SMALL, 1024, 4096, 16 * 1024, 64 * 1024];
 pub const HEADER: usize = 1 + 4;
 /// The first byte of a sealed envelope: libsignal's sealed sender v1 (`SEALED_SENDER_V1_FULL_VERSION`).
 pub const SEALED: u8 = 0x11;
+/// The first byte of an envelope the hub kept once for several accounts (`net::api::GROUP_SEND`): libsignal's sealed
+/// sender v2 as each device receives it (`SEALED_SENDER_V2_UUID_FULL_VERSION`). Handed only to builds that read it.
+pub const KEPT_ONCE: u8 = 0x22;
+/// The first byte of what a sender gives the hub for them: libsignal's `SentMessage`
+/// (`SEALED_SENDER_V2_SERVICE_ID_FULL_VERSION`).
+pub const SENT_ONCE: u8 = 0x23;
 /// What the hub puts before a sealed envelope that showed a key its recipient had before (spec 3.3), so the device takes
 /// nothing of it but a friend's new key. Never a sender's: `check` refuses it.
 pub const EARLIER: u8 = 0x5e;
