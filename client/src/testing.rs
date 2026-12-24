@@ -145,6 +145,12 @@ impl<C: AppContent> Client<C> {
         self.persist()
     }
 
+    /// Content for `user` as only a broken or a lying client would send it: `send` takes no control content.
+    pub fn send_as_it_is_for_tests(&mut self, user: &str, content: C) -> Result<Vec<Event<C>>> {
+        let result = self.send_message(user, content).and_then(|()| self.persist()).and_then(|()| self.deliver_now());
+        self.finish_sent(result)
+    }
+
     /// The own devices a copy queued now goes to.
     pub fn own_audience_for_tests(&self) -> Vec<Key> {
         self.own_audience()

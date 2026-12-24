@@ -4989,6 +4989,52 @@ fn a_group_fetched_again_waits_no_pause_of_before() {
     assert_eq!(a.saved().state.groups[&id].name, "Three", "fetched at once");
 }
 
+/// A word that a group is at a revision it is not at, from a member and from a contact in no group: the group is looked
+/// up once for each (a fetch, and once more at the newest, as the copy may be the one behind), and not again.
+#[test]
+fn a_word_of_a_revision_that_is_not_there_costs_one_look() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let transport: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    let mut a = register(transport, "LIEDTO", None, &zk);
+    let mut member = register(ohttp(&url, "duo"), "LIAR", None, &zk);
+    let mut contact = register(ohttp(&url, "duo"), "LIARTOO", None, &zk);
+    let me = a.user_id().to_owned();
+    a.set_friend(contact.user_id(), None, None).unwrap();
+    contact.set_friend(&me, None, None).unwrap();
+    let (id, _) = a.create_group("CREW", &[member.user_id().to_owned()]).unwrap();
+    for _ in 0..2 {
+        for c in [&mut a, &mut member, &mut contact] {
+            told(c, &id);
+        }
+    }
+    member.accept_group(&id).unwrap();
+    told(&mut a, &id);
+    let group = a.saved().state.groups[&id].clone();
+    let key: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&group.key[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    for (who, liar) in [("a member", &mut member), ("a contact", &mut contact)] {
+        let lie = Demo::Control(oyip::seal::control::Control::Group(oyip::seal::control::GroupTag {
+            key,
+            revision: u32::MAX,
+        }));
+        let before = answers.lock().unwrap().asked;
+        liar.send_as_it_is_for_tests(&me, lie).unwrap();
+        told(&mut a, &id);
+        assert_eq!(answers.lock().unwrap().asked, before + 2, "{who}: one look");
+        for _ in 0..3 {
+            told(&mut a, &id);
+        }
+        assert_eq!(answers.lock().unwrap().asked, before + 2, "{who}: and no other");
+        let now = &a.saved().state.groups[&id];
+        assert_eq!((now.revision, now.named, now.left), (group.revision, group.revision, false), "{who}");
+    }
+}
+
 /// The device as its next process has it: what was saved, read again.
 fn again(c: Client, transport: &Arc<dyn Transport>, zk: &[u8], minute: u64) -> Client {
     let mut c = ready(Client::restore(transport.clone(), &c.saved()).unwrap(), zk);
