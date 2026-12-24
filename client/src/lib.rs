@@ -131,8 +131,10 @@ fn test_trust_roots() -> Vec<Key> {
     #[cfg(not(feature = "test-support"))]
     Vec::new()
 }
-/// How often a payload may make this device ask the hub for a user's device (spec 3.2).
+/// How often payloads may make this device ask the hub for a user's devices (spec 3.2): so many at once, as when someone
+/// signs in on two phones, then one more each time this has passed.
 const ROSTER_ASK_EVERY_MS: u64 = 60 * 1000;
+const ROSTER_ASKS: u64 = 3;
 /// Lookups a day that unopened payloads may cause, by default: the rest of the hub's allowance (4.1) stays for the
 /// app. A bot the hub does not limit raises it (`set_recovery_lookups_per_day`).
 pub const RECOVERY_LOOKUPS_PER_DAY: u32 = 10;
@@ -2889,6 +2891,8 @@ impl<C: AppContent> Client<C> {
         }
         // The inbox's answer is processed in `sync_end`, without `receive_all`: the storage first.
         self.storage_fetched()?;
+        // No longer than until what is parked is worth another try.
+        let wait_s = self.deferred_due().map_or(wait_s, |ms| wait_s.min(ms.div_ceil(1000)));
         let path = receive::inbox_path(wait_s);
         let (headers, time) = self.sign("GET", &path, &[]);
         // Idempotent GET: a signature collision after a crash is retried by sync_end.
@@ -4087,6 +4091,39 @@ mod handle_tests {
     fn yo() -> Vec<u8> {
         let message = Message { sent_at_ms: 1, group: None, content: Demo::Ping }.encode().unwrap();
         encode(&oyip::seal::envelope::Plain { to: None, content: message.into() })
+    }
+
+    /// Who claims ever new devices makes this one ask the hub a few times, then once a minute, ten times a day in all;
+    /// messages that do not open, which anyone can send in a friend's name, leave the friend's own what they need.
+    #[test]
+    fn a_flood_of_unknown_devices_costs_few_lookups_and_nobody_elses() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "FLOODED", None, None, None, Push::none(), None).unwrap();
+        let now = Arc::new(std::sync::atomic::AtomicU64::new(100 * 24 * HOUR_MS));
+        let at = now.clone();
+        client.set_clock(Arc::new(move || at.load(std::sync::atomic::Ordering::Relaxed)));
+        let pass = |ms: u64| now.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+        let (friend, other) = (hex(&[2; 16]), hex(&[3; 16]));
+        let asked = |c: &mut Client<C>, user: &str, opened| (0..100).filter(|_| c.may_ask_roster(user, opened)).count();
+        assert_eq!(asked(&mut client, &friend, false), 3, "at once");
+        assert_eq!(asked(&mut client, &friend, true), 3, "the friend's own beside them");
+        assert_eq!(asked(&mut client, &friend, true), 0);
+        client.state.deferred.push_back(vec![1]);
+        assert_eq!(client.deferred_due(), Some(ROSTER_ASK_EVERY_MS));
+        pass(ROSTER_ASK_EVERY_MS);
+        assert_eq!(asked(&mut client, &friend, true), 1, "one a minute");
+        assert_eq!(asked(&mut client, &other, false), 0, "half of the day's are only for what opened");
+        assert_eq!(asked(&mut client, &other, true), 3, "another user's own");
+        pass(HOUR_MS);
+        assert_eq!(asked(&mut client, &friend, true), 0, "ten in a day");
+        assert_eq!(client.deferred_due(), Some(23 * HOUR_MS - ROSTER_ASK_EVERY_MS), "with the next day");
+        pass(23 * HOUR_MS);
+        assert_eq!(asked(&mut client, &friend, true), 3);
+        // A build of before saved when it asked last, and a clock set back holds up nothing.
+        client.state.roster_asked =
+            BTreeMap::from([(friend.clone(), 100 * 24 * HOUR_MS), (other.clone(), u64::MAX / 2)]);
+        client.state.recovery_lookups = (0, 0);
+        assert!(client.may_ask_roster(&friend, false) && client.may_ask_roster(&other, false));
     }
 
     /// What waits for a friend's new key ends only once the inbox was read to its end, on every node and with nothing

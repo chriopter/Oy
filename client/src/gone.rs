@@ -140,7 +140,7 @@ impl<C: AppContent> Client<C> {
             return Ok(true);
         }
         *verified = true;
-        if !self.recovery_lookup() {
+        if !self.recovery_lookup(true) {
             return Err(crate::Error::Refused(oyip::net::api::status::RATE_LIMITED));
         }
         let (found, username) = self.lookup(&Handle::user(&user_bytes(user)?), 0, vec![key])?;

@@ -2223,10 +2223,6 @@ fn another_key_than_the_one_checked_elsewhere_is_held() {
         assert_eq!((checked(&a2, &b_id), checked(&a3, &b_id)), ((false, false, false), (false, false, false)));
         a3.send(&b_id, text("on")).unwrap();
         rounds(2, &mut [&mut a3]);
-        // b asks the hub for the account's devices once a minute, and did for a2.
-        let clock = Moved::default();
-        clock.on(&mut b);
-        clock.pass(&mut b, 61_000);
         let got = texts(&mut b);
         assert!(got.contains(&"on".to_owned()), "{name}: {got:?} {:?} {:?}", a3.outbox_view(), b.drop_reasons());
     }
@@ -2245,4 +2241,32 @@ fn a_contact_verified_before_reaches_the_other_devices() {
     let mut a2 = register(Watch::new(&w, 0), "EARLIERAAA", Some(a.account_secret()), &w.zk);
     rounds(1, &mut [&mut a2]);
     assert_eq!(checked(&a2, &b_id), (true, false, false));
+}
+
+/// A friend signs in on new phones one after the other: the Yo of each comes with the push it came with, none waits for a
+/// minute to pass. A fourth within the minute is kept, says when to try again, and comes by itself then.
+#[test]
+fn a_yo_from_a_friends_newest_phone_waits_for_no_minute() {
+    let Pair { a, mut b, _world: w, .. } = pair("NEWPHONES");
+    let clock = Moved::default();
+    clock.on(&mut b);
+    let mut phones = vec![];
+    for n in 1..=4 {
+        let mut phone = register(Watch::new(&w, 0), "NEWPHONESAAA", Some(a.account_secret()), &w.zk);
+        rounds(1, &mut [&mut phone]);
+        phone.send(b.user_id(), text(&format!("from phone {n}"))).unwrap();
+        phones.push(phone);
+        let got = texts(&mut b);
+        if n < 4 {
+            assert_eq!(got, [format!("from phone {n}")], "{:?}", b.drop_reasons());
+            assert_eq!(b.deferred_due(), None);
+        } else {
+            assert!(got.is_empty() && b.deferred() == 1, "{got:?}");
+        }
+    }
+    let due = b.deferred_due().expect("a time for it");
+    assert!((1000..=60_000).contains(&due), "{due}");
+    clock.pass(&mut b, due as i64);
+    assert_eq!(texts(&mut b), ["from phone 4"], "{:?}", b.drop_reasons());
+    assert_eq!((b.deferred(), b.deferred_due(), b.dropped()), (0, None, 0));
 }

@@ -7373,6 +7373,54 @@ fn a_new_device_hears_of_a_change_by_one_that_did_not_know_it() {
     }
 }
 
+/// Two devices just come in, one by the key, one by a link, change something at once: the ones there before show it with
+/// their next syncs, no minute later (found with a hub of its own, 22 Dec 2026: they lacked it for longer than 28 s).
+#[test]
+fn a_change_on_a_device_just_come_in_shows_on_the_others_at_once() {
+    let (url, zk) = hub();
+    for app in ["demo", "dry"] {
+        let key = zk.of(app).to_vec();
+        let transport = if app == "dry" { ohttp_as(&url, "dry", "ios/100") } else { ohttp(&url, "demo") };
+        let name = format!("JUSTIN{app}").to_uppercase();
+        let (mut a, recovery) = with_pals(&transport, &key, &name, 5);
+        let mut there = vec![through(transport.clone(), &recovery, &key), through(transport.clone(), &recovery, &key)];
+        for _ in 0..3 {
+            there.iter_mut().for_each(stays_open);
+            stays_open(&mut a);
+        }
+        let mut by_key = through(transport.clone(), &recovery, &key);
+        for _ in 0..2 {
+            stays_open(&mut a);
+            there.iter_mut().for_each(stays_open);
+            stays_open(&mut by_key);
+        }
+        let linked = bundle(&mut a, &name);
+        let store = Arc::new(Memory::<Demo>::default());
+        let vault = Some(scope(&key));
+        let c = Client::register_linked(transport.clone(), store, [6; 32], &linked, None, Push::none(), vault);
+        let mut by_link = ready(c.unwrap(), &key);
+        stays_open(&mut by_link);
+        befriend(&mut by_key, 5..6);
+        stays_open(&mut by_key);
+        by_link.remove_friend(&pal(0)).unwrap();
+        stays_open(&mut by_link);
+        let mut rounds = 0;
+        loop {
+            rounds += 1;
+            stays_open(&mut a);
+            there.iter_mut().for_each(stays_open);
+            stays_open(&mut by_key);
+            stays_open(&mut by_link);
+            let all: Vec<Names> = [&a, &by_key, &by_link].into_iter().chain(&there).map(names).collect();
+            if all.iter().all(|n| n.len() == 5 && n == &all[0]) {
+                break;
+            }
+            let who: Vec<_> = all.iter().map(|n| (n.contains_key(&pal(5)), !n.contains_key(&pal(0)))).collect();
+            assert!(rounds < 4, "{app}: a, by the key, by a link, two there before (added, removed): {who:?}");
+        }
+    }
+}
+
 /// Refuses every write of the storage while told to: a device that is lost right after a new vault key.
 struct NoStorageWrites(Arc<dyn Transport>, std::sync::atomic::AtomicBool);
 

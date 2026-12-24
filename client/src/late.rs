@@ -80,9 +80,9 @@ impl<C: AppContent> Client<C> {
     ) -> Result<std::result::Result<(), &'static str>> {
         let told = |c: &Self| c.late_told.iter().find(|t| t.user == user && t.key == from.key).map(|t| t.proven);
         if told(self).is_none() {
-            // The lookup of this inbox answer asked after another device of theirs. Once a minute a number: that is what
-            // a certificate names, so a removed device making up keys costs one more, not one each.
-            if !self.may_ask_roster(&format!("{user}/{}", from.slot)) {
+            // The lookup of this inbox answer asked after another device of theirs. Counted by number, which is what a
+            // certificate names, not by key.
+            if !self.may_ask_roster(&format!("{user}/{}", from.slot), true) {
                 return Ok(Err("not asked after"));
             }
             let handle = Handle::user(&user_bytes(user)?);

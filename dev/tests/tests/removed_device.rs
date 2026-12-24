@@ -185,6 +185,15 @@ fn friends_of(url: &str, zk: &[u8], mine: Arc<Line>, enforce: bool) -> (Client, 
     (me, first)
 }
 
+/// Three new devices of the friend, one after the other, each asked for at once: all the lookups `me` may make now.
+fn asked_all(url: &str, zk: &[u8], first: &mut Client, me: &mut Client) {
+    for text in ["one", "one 2", "one 3"] {
+        let mut one = second(Line::new(url), zk, "REPLACEDFRIEND", first);
+        say(&mut one, me, text);
+        assert_eq!(reads(me), [text], "{:?}", me.drop_reasons());
+    }
+}
+
 fn say(from: &mut Client, to: &Client, text: &str) {
     from.send(to.user_id(), Demo::Text(text.into())).unwrap();
 }
@@ -287,10 +296,8 @@ fn it_is_kept_for_an_hour() {
 #[test]
 fn a_parked_yo_keeps_its_time() {
     let mut g = Gone::new();
-    let mut one = second(Line::new(&g.url), &g.zk, "REPLACEDFRIEND", &mut g.first);
-    say(&mut one, &g.me, "one");
-    assert_eq!(reads(&mut g.me), ["one"], "{:?}", g.me.drop_reasons());
-    // Asked for the list just now: the next new device waits, and the old one's Yo behind it.
+    asked_all(&g.url, &g.zk, &mut g.first, &mut g.me);
+    // Asked for the list as often as it may just now: the next new device waits, and the old one's Yo behind it.
     let mut two = second(Line::new(&g.url), &g.zk, "REPLACEDFRIEND", &mut g.first);
     say(&mut two, &g.me, "two");
     say(&mut g.old, &g.me, "before");
