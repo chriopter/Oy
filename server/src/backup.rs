@@ -221,7 +221,8 @@ pub(crate) const EXTRA_SYNCED: [&str; 23] = [
 ];
 /// Synced tables of `db/synced.sql` left out of a restore, with why (a test holds every synced table to one list).
 #[cfg(test)]
-const NOT_RESTORED: [(&str, &str); 28] = [
+const NOT_RESTORED: [(&str, &str); 29] = [
+    ("group_first_build", "each node writes its own again; none: not known, which withholds"),
     ("device_build", "each device's next fetch gives it again; none: not known, which keeps"),
     ("device_takes_earlier", "each device says it again with its next fetch"),
     ("attest_challenge", "short-lived, expires"),

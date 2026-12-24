@@ -123,7 +123,7 @@ impl Db {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const FIRST: u64 = 7;
@@ -172,7 +172,7 @@ mod tests {
 
     /// The mesh's log so far, as it is on the disk (what Raft says of itself comes a moment late): what one more synced
     /// commit moves on by one.
-    fn commits(db: &Db) -> u64 {
+    pub(in crate::db) fn commits(db: &Db) -> u64 {
         let sql = "SELECT file FROM pragma_database_list WHERE name='synchronized'";
         let app: String = db.conn().query_row(sql, [], |r| r.get(0)).unwrap();
         let log = Connection::open(std::path::Path::new(&app).with_file_name("synchronized.db")).unwrap();

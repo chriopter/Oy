@@ -204,7 +204,7 @@ impl OthersCache {
         if found.at.is_none_or(|at| at.elapsed() >= OTHERS_KEEP) {
             return Vec::new();
         }
-        let known = found.reads <= reads;
+        let known = reads.covers(&found.reads);
         let new =
             |id: &u64, e: &[u8]| !here.contains(id) && (known || e.first() != Some(&oyip::seal::envelope::KEPT_ONCE));
         items.into_iter().filter(|(id, (e, _))| new(id, e)).map(|(id, (e, at))| (id, e, at)).collect()
@@ -466,7 +466,7 @@ pub(crate) struct Waiter<'a> {
 #[derive(Default)]
 pub(crate) struct Poll {
     notify: Notify,
-    reads: std::sync::atomic::AtomicI64,
+    reads: std::sync::Mutex<Reads>,
 }
 
 impl std::ops::Deref for Poll {
@@ -479,7 +479,7 @@ impl std::ops::Deref for Poll {
 
 impl Poll {
     pub(crate) fn reads(&self) -> Reads {
-        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+        *self.reads.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -526,7 +526,7 @@ impl Hub {
     /// A long poll's wait for mail to `device`; the entry goes with its last waiter, also when cut off.
     pub(crate) fn waiter(&self, device: DeviceId, reads: Reads) -> Waiter<'_> {
         let notify = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).entry(device).or_default().clone();
-        notify.reads.store(reads, std::sync::atomic::Ordering::Relaxed);
+        *notify.reads.lock().unwrap_or_else(PoisonError::into_inner) = reads;
         Waiter { hub: self, device, notify }
     }
 
@@ -1087,14 +1087,12 @@ fn named_build(headers: &HeaderMap) -> Option<(String, u64)> {
     crate::request::named_app(headers).and_then(|(_, named, _)| crate::config::app(named))
 }
 
-/// What the device of this request reads of messages to several accounts (`shared::Reads`), by the build it names.
-fn reads(app: &crate::apps::App, headers: &HeaderMap) -> Reads {
-    let Some((platform, build)) = named_build(headers) else { return shared::NONE };
-    match &app.config.group_send {
-        Some(first) if first.iter().any(|(p, first)| *p == platform && build >= *first) => shared::ALL,
-        Some(_) => shared::NONE,
-        None => i64::try_from(build).unwrap_or(shared::NEVER).min(shared::NEVER - 1),
-    }
+/// What the device of this request reads of messages to several accounts (`Reads::of`), by the build it names.
+fn reads(db: &Db, app: &crate::apps::App, headers: &HeaderMap) -> Reads {
+    let named = named_build(headers);
+    let named = named.as_ref().map(|(platform, build)| (platform.as_str(), *build));
+    let known = named.and_then(|(platform, _)| db.first_build(app.name(), platform));
+    Reads::of(app.config.group_send.as_deref(), named, known)
 }
 
 pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, headers: HeaderMap) -> Res<Response> {
@@ -1123,7 +1121,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     let (fetching, (id, reads), first, mut prekeys_left, mut came, waking, missed) = hub
         .blocking(move |hub| -> Res<_> {
             let signed = hub.authenticate(&method, &uri, &headers, &[])?;
-            let (id, reads) = (signed.device_id, reads(&signed.app, &headers));
+            let (id, reads) = (signed.device_id, reads(&hub.db, &signed.app, &headers));
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
             let waking = hub.db.waking(&id, crate::now_ms())?;
             hub.db.note_takes(&id, takes)?;

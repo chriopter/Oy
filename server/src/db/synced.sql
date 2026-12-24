@@ -275,6 +275,16 @@ CREATE TABLE IF NOT EXISTS account_retired_key (
 CREATE TABLE IF NOT EXISTS device_takes_earlier (
     device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE
 ) WITHOUT ROWID;
+-- The first build of a platform that reads messages to several accounts, as each node's file last said it for an app
+-- (`[apps.NAME.group_send]`): written only when that differs, and left when the section goes, for what was made an
+-- ordinary envelope of them outlives it (`Db::note_first_builds`). Several nodes: the highest counts.
+CREATE TABLE IF NOT EXISTS group_first_build (
+    app TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    node TEXT NOT NULL,
+    build INTEGER NOT NULL,
+    PRIMARY KEY (app, platform, node)
+) WITHOUT ROWID;
 -- A build each device's app is known not to be below, by its last fetch: written once it reads messages to several
 -- accounts (`[apps.NAME.group_send]`), then only when a fetch names an older one, or one that reads them again
 -- (`Db::note_build`; not `device_seen`, which keeps the newer of a day). No row: not known. What `oy group-send-back`

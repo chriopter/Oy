@@ -53,12 +53,52 @@ const PAST: &str = "id>?";
 /// The tables a device's envelopes are in: every place that counts, deletes or looks for them goes by this list.
 pub(crate) const INBOX_TABLES: [&str; 2] = ["message", "group_message"];
 
-/// Which rows of `group_message` a device is handed: those whose `least` is no higher. `NONE` for a build that does not
-/// read the form, `ALL` where the configuration says that it does; without a configuration (switched off since) the
-/// device's build, against what held when each row was taken.
-pub type Reads = i64;
-pub(crate) const NONE: Reads = 0;
-pub(crate) const ALL: Reads = i64::MAX;
+/// What a device is handed of messages to several accounts, by the build its fetch names (`Reads::of`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Reads {
+    /// The rows of `group_message` whose `least` is no higher.
+    pub(crate) rows: i64,
+    /// Those that were made ordinary envelopes (`Store::unshare`), which carry no `least`.
+    pub(crate) made: bool,
+}
+pub(crate) const NONE: Reads = Reads { rows: 0, made: false };
+pub(crate) const ALL: Reads = Reads { rows: i64::MAX, made: true };
+
+impl Reads {
+    /// `named`: the platform and build of the fetch. `section`: the app's (`[apps.NAME.group_send]`), if it has one here:
+    /// it says which rows; without it the build is held against what was configured when each was taken. `known`: the
+    /// highest first build of the platform any node was configured with (`Db::first_build`). It counts beside the
+    /// section and without it; neither known, those made ordinary ones are withheld: late, not lost.
+    pub(crate) fn of(section: Option<&[(String, u64)]>, named: Option<(&str, u64)>, known: Option<u64>) -> Reads {
+        let Some((platform, build)) = named else { return NONE };
+        let here = section.map(|first| first.iter().find(|(p, _)| p == platform).map(|(_, first)| *first));
+        let rows = match here {
+            Some(Some(first)) if build >= first => ALL.rows,
+            Some(_) => NONE.rows,
+            None => i64::try_from(build).unwrap_or(NEVER).min(NEVER - 1),
+        };
+        let first = match here {
+            Some(None) => None,
+            Some(Some(here)) => Some(known.map_or(here, |known| known.max(here))),
+            None => known,
+        };
+        Reads { rows, made: first.is_some_and(|first| build >= first) }
+    }
+
+    /// Whether this reads all that `other` does.
+    pub(crate) fn covers(&self, other: &Reads) -> bool {
+        self.rows >= other.rows && (self.made || !other.made)
+    }
+}
+
+/// SQL over `message`: no envelope made of a message to several accounts, by its first byte (0x22), which in base64 is
+/// `I` and one of `g` to `v`.
+macro_rules! not_made {
+    ($envelope:literal) => {
+        concat!("substr(", $envelope, ",1,2) NOT BETWEEN 'Ig' AND 'Iv'")
+    };
+}
+pub(crate) use not_made;
 /// `least` of a device no build of whose platform reads the form.
 pub(crate) const NEVER: i64 = i64::MAX - 1;
 
@@ -88,6 +128,8 @@ pub(crate) struct Sharing {
     /// Bodies asked for and found nowhere, and when.
     missed: Mutex<HashMap<u64, Instant>>,
     nodes: Mutex<Option<(Instant, Vec<String>)>>,
+    /// By app and platform the first build that reads them (db/first_build.rs).
+    pub(super) first: std::sync::RwLock<HashMap<(String, String), u64>>,
     /// This node is on its way back to a release before (`Hub::go_back`): until its next start it says so.
     back: std::sync::atomic::AtomicBool,
 }
@@ -268,7 +310,7 @@ impl Store {
         ro: &Connection,
     ) -> rusqlite::Result<(Vec<Envelope>, Vec<Lacking>)> {
         let (mut whole, mut lacking) = (Vec::new(), Vec::new());
-        if reads == NONE {
+        if reads.rows == NONE.rows {
             return Ok((whole, lacking));
         }
         let mut rows = ro.prepare_cached(&format!(
@@ -276,7 +318,7 @@ impl Store {
              ORDER BY CAST(id AS INTEGER)",
             undeleted_in("group_message")
         ))?;
-        let mut rows = rows.query(params![crate::blobs::hex(device), reads])?;
+        let mut rows = rows.query(params![crate::blobs::hex(device), reads.rows])?;
         while let Some(row) = rows.next()? {
             if whole.len() >= most {
                 break;
@@ -362,10 +404,10 @@ impl Store {
         here: &HashSet<u64>,
         wait: Duration,
     ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
-        if reads == NONE {
+        if reads.rows == NONE.rows {
             return Ok((Vec::new(), true));
         }
-        let params = [Value::Text(crate::blobs::hex(device)), Value::Integer(reads)];
+        let params = [Value::Text(crate::blobs::hex(device)), Value::Integer(reads.rows)];
         let others: Vec<String> = self.group_nodes().into_iter().filter(|n| n != self.node_id()).collect();
         let asks = others.iter().map(|name| {
             let params = &params;
@@ -402,8 +444,8 @@ impl Store {
     ) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
         let devices: Vec<_> = devices
             .iter()
-            .filter(|(_, reads)| *reads != NONE)
-            .map(|(d, reads)| (crate::blobs::hex(d), reads))
+            .filter(|(_, reads)| reads.rows != NONE.rows)
+            .map(|(d, reads)| (crate::blobs::hex(d), reads.rows))
             .collect();
         if devices.is_empty() || !self.group_nodes().iter().any(|n| n == node) {
             return Some((Vec::new(), true));
@@ -547,7 +589,7 @@ impl Store {
             }
             let device = crate::blobs::unhex(&row.device).ok_or(rusqlite::Error::InvalidQuery)?;
             let told = stmt.query_row([device], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))).optional()?;
-            let build = told.map_or(NONE, |(build, seen)| {
+            let build = told.map_or(NONE.rows, |(build, seen)| {
                 let seen = seen.as_deref().and_then(crate::config::app).and_then(|(_, seen)| i64::try_from(seen).ok());
                 seen.map_or(build, |seen| seen.min(build))
             });
@@ -839,6 +881,132 @@ mod tests {
         assert!(done.starts_with("ok: 0 waiting") && done.contains(" 1 kept "), "{done}");
     }
 
+    /// How many statements SQLite runs on `conn` during `f`.
+    fn statements(conn: &Connection, f: impl FnOnce()) -> usize {
+        use rusqlite::ffi;
+        unsafe extern "C" fn one(
+            _: std::ffi::c_uint,
+            n: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            // SAFETY: `n` is `ran` below, there until the trace ends.
+            unsafe { &*n.cast::<std::sync::atomic::AtomicUsize>() }.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+        let ran = std::sync::atomic::AtomicUsize::new(0);
+        // SAFETY: the connection is open, and the trace ends before `ran` does.
+        unsafe {
+            let at = std::ptr::from_ref(&ran).cast_mut().cast();
+            ffi::sqlite3_trace_v2(conn.handle(), ffi::SQLITE_TRACE_STMT as _, Some(one), at);
+        }
+        f();
+        // SAFETY: as above.
+        unsafe { ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()) };
+        ran.into_inner()
+    }
+
+    /// What a fetch runs of an inbox with ordinary envelopes only, for an app that reads messages to several accounts and
+    /// for one that does not: as many statements as before those made ordinary ones were withheld without a section.
+    #[test]
+    fn a_fetch_runs_no_statement_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::mesh_stat::tests::mesh(dir.path());
+        let store = db.murm.as_ref().unwrap();
+        for _ in 0..3 {
+            plain(store, &ANN);
+        }
+        let mut ran = Vec::new();
+        for reads in [ALL, NONE] {
+            let conn = store.read().unwrap();
+            ran.push(statements(&conn, || {
+                assert_eq!(store.fetch_here(&ANN, reads, 100, &conn).unwrap().0.len(), 3);
+            }));
+        }
+        assert_eq!(ran, [2, 1], "`message`, and `group_message` where it is read");
+    }
+
+    /// What a fetch is handed goes by the build it names, the section and what the mesh remembers of one.
+    #[test]
+    fn what_was_made_an_ordinary_envelope_is_withheld_with_a_section_and_without() {
+        let ios = [("ios".to_owned(), 7)];
+        let (here, none) = (Some(&ios[..]), None);
+        let made = |section, named, known| Reads::of(section, named, known).made;
+        for (section, named, known, reads) in [
+            // Without the section: by what is remembered, and withheld where nothing is.
+            (none, Some(("ios", 6)), Some(7), false),
+            (none, Some(("ios", 7)), Some(7), true),
+            (none, Some(("ios", 9)), None, false),
+            (none, Some(("android", 9)), None, false),
+            (none, None, Some(7), false),
+            // With it: by the higher of the two.
+            (here, Some(("ios", 6)), Some(5), false),
+            (here, Some(("ios", 7)), Some(5), true),
+            (here, Some(("ios", 7)), None, true),
+            (here, Some(("ios", 8)), Some(9), false),
+            (here, Some(("ios", 9)), Some(9), true),
+            (here, None, Some(7), false),
+            // A platform the section does not name reads none, whatever another node says.
+            (here, Some(("android", 9)), Some(5), false),
+        ] {
+            assert_eq!(made(section, named, known), reads, "{section:?} {named:?} {known:?}");
+        }
+        // The rows go as before: by the section, else by the build against what each was taken with.
+        assert_eq!(Reads::of(here, Some(("ios", 7)), Some(9)), Reads { rows: ALL.rows, made: false });
+        assert_eq!(Reads::of(here, Some(("ios", 6)), None), NONE);
+        assert_eq!(Reads::of(none, Some(("ios", 6)), None), Reads { rows: 6, made: false });
+        assert_eq!(Reads::of(none, Some(("ios", u64::MAX)), None).rows, NEVER - 1);
+    }
+
+    /// Those withheld take no place on a page and hide nothing behind them, here and where another node is asked; the
+    /// query goes by the same index with them and without.
+    #[test]
+    fn withheld_envelopes_are_in_nobodys_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut made = Vec::new();
+        for _ in 0..5 {
+            let id = next(&store);
+            let envelope = envelope(&oyip::b64(&PART), b"made").unwrap();
+            store.wait(store.store_envelope(id, &ANN, &["hub-0".to_owned()], NOW, &envelope)).unwrap();
+            made.push(id);
+        }
+        let (old, new) = (Reads { rows: 6, made: false }, Reads { rows: 7, made: true });
+        let held = |reads| {
+            let (held, whole) = store.wait(store.plain_held_at("hub-0", &[(ANN, reads), (BEN, reads)])).unwrap();
+            assert!(whole);
+            held.iter().map(|(_, (id, ..))| *id).collect::<Vec<_>>()
+        };
+        assert_eq!((handed(&store, &ANN, old), held(old)), ((Vec::new(), 0), Vec::new()));
+        let yos = [plain(&store, &ANN), plain(&store, &ANN)];
+        let conn = store.read().unwrap();
+        let page = |reads| -> Vec<u64> {
+            store.fetch_here(&ANN, reads, 2, &conn).unwrap().0.iter().map(|(id, ..)| *id).collect()
+        };
+        assert_eq!((page(old), held(old)), (yos.to_vec(), vec![yos[0]]));
+        assert_eq!((page(new), held(new)), (made[..2].to_vec(), vec![made[0]]));
+        assert_eq!(handed(&store, &ANN, new).0, [&made[..], &yos[..]].concat());
+        // Every first byte there is: only the one is withheld.
+        for first in 0..=u8::MAX {
+            let id = next(&store);
+            store.wait(store.store_envelope(id, &BEN, &["hub-0".to_owned()], NOW, &[first, 0xff, 7])).unwrap();
+        }
+        let kinds = |reads| store.fetch_here(&BEN, reads, 300, &store.read().unwrap()).unwrap().0;
+        assert_eq!((kinds(new).len(), kinds(old).len()), (256, 255));
+        assert!(kinds(old).iter().all(|(_, e, _)| e[0] != oyip::seal::envelope::KEPT_ONCE));
+        let plan = |sql: &str| -> Vec<String> {
+            let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let n = plan.parameter_count();
+            let args = vec![rusqlite::types::Value::Integer(1); n];
+            plan.query_map(rusqlite::params_from_iter(args), |r| r.get(3)).unwrap().map(Result::unwrap).collect()
+        };
+        let sql = crate::db::inbox::PLAIN_HERE;
+        let without = sql.replacen(concat!(" AND (?3 OR ", not_made!("envelope"), ")"), "", 1);
+        assert_ne!(sql, without);
+        assert_eq!(plan(sql), plan(&without));
+        assert!(plan(sql)[0].contains("message_idx1"), "{:?}", plan(sql));
+    }
+
     /// Both kinds come in the order of their ids; a build that does not read the one gets the other, and what it is not
     /// handed counts against its room.
     #[test]
@@ -850,7 +1018,7 @@ mod tests {
             [plain(&store, &ANN), row(&store, &ANN, &shared, 5), plain(&store, &ANN), row(&store, &ANN, &shared, 9)];
         assert_eq!(handed(&store, &ANN, ALL), (ids.to_vec(), 0));
         assert_eq!(handed(&store, &ANN, NONE), (vec![ids[0], ids[2]], 0));
-        assert_eq!(handed(&store, &ANN, 5), (vec![ids[0], ids[1], ids[2]], 0));
+        assert_eq!(handed(&store, &ANN, Reads { rows: 5, made: true }), (vec![ids[0], ids[1], ids[2]], 0));
         assert_eq!((count(&store, &ANN), count(&store, &BEN)), (4, 0));
         let conn = store.read().unwrap();
         let (items, _) = store.fetch_here(&ANN, ALL, 2, &conn).unwrap();
@@ -864,7 +1032,7 @@ mod tests {
         assert!(waits(&ANN) && !waits(&BEN));
         // One never handed to any build, not even to one that reads everything a configuration could name.
         row(&store, &BEN, &shared, NEVER);
-        assert_eq!(handed(&store, &BEN, NEVER - 1).0.len(), 0);
+        assert_eq!(handed(&store, &BEN, Reads { rows: NEVER - 1, made: true }).0.len(), 0);
         assert!(waits(&BEN), "a push for it still says something");
     }
 

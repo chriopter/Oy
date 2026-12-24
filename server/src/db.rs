@@ -8,6 +8,7 @@ mod inbox;
 pub(crate) use inbox::{Arrivals, Fetching, Rooms, MESSAGE_SCHEMA};
 pub mod admin_rows;
 pub(crate) mod device_build;
+mod first_build;
 mod leader;
 mod link;
 mod mesh_stat;
@@ -1034,10 +1035,10 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             startup_write(&mut db, |tx| tx.execute_batch(LOCAL)).map_err(std::io::Error::other)?;
             while !db
                 .query_row(
-                    "SELECT count(*)=10 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
+                    "SELECT count(*)=11 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
                      'account_device_removed','device_removed','account_numbers_gone','device_limit',
                      'account_device_proof','device_left_out','account_retired_key','device_takes_earlier',
-                     'device_build')",
+                     'device_build','group_first_build')",
                     [],
                     |r| r.get::<_, bool>(0),
                 )

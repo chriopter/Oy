@@ -1,4 +1,4 @@
-use super::shared::{undeleted_in, Lacking, Reads, INBOX_TABLES, NONE};
+use super::shared::{not_made, undeleted_in, Lacking, Reads, INBOX_TABLES};
 use crate::{
     blobs::hex,
     murmur::{sql_err, Store},
@@ -224,6 +224,15 @@ impl Rooms {
     }
 }
 
+/// `Store::plain_here`: ?3 whether those made of messages to several accounts are among them.
+pub(super) const PLAIN_HERE: &str = concat!(
+    "SELECT id, envelope, received_at FROM stray.message WHERE device=?1 AND (?3 OR ",
+    not_made!("envelope"),
+    ") AND ",
+    undeleted!(),
+    " ORDER BY CAST(id AS INTEGER) LIMIT ?2"
+);
+
 const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
 const SEQ_BITS: u32 = 4;
 const NODE_BITS: u32 = 10;
@@ -328,13 +337,8 @@ impl Store {
     ) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
         note_asked(node, devices.len());
         let shared = tokio::time::timeout(HELD_WAIT, self.shared_held_at(node, devices, HELD_ROWS));
-        let plain: Vec<DeviceId> = devices.iter().map(|(device, _)| *device).collect();
-        let (plain, shared) = tokio::join!(self.plain_held_at(node, &plain), shared);
+        let (plain, shared) = tokio::join!(self.plain_held_at(node, devices), shared);
         let ((mut held, whole), (shared, all)) = (plain?, shared.ok()??);
-        // As in `plain_here`: its poll would answer with nothing.
-        let kept: std::collections::HashSet<DeviceId> =
-            devices.iter().filter(|(_, reads)| *reads == NONE).map(|(device, _)| *device).collect();
-        held.retain(|(d, e)| !kept.contains(d) || e.1.first() != Some(&oyip::seal::envelope::KEPT_ONCE));
         // The older of the two, if a device has both.
         let mut oldest: std::collections::HashMap<DeviceId, u64> = held.iter().map(|(d, e)| (*d, e.0)).collect();
         for (device, envelope) in shared {
@@ -348,12 +352,22 @@ impl Store {
     }
 
     /// `held_at` of `message` alone.
-    async fn plain_held_at(&self, node: &str, devices: &[DeviceId]) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
+    pub(super) async fn plain_held_at(
+        &self,
+        node: &str,
+        devices: &[(DeviceId, Reads)],
+    ) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
         // One seek in `message_idx1` a device, however many envelopes one has, past those deleted that still lie there
-        // (`undeleted`): the oldest of them would hide the one that waits.
-        let oldest = "id IN (SELECT (SELECT min(m.id) FROM message m WHERE m.device=w.value AND NOT EXISTS
-             (SELECT 1 FROM records r WHERE r.id='message'||char(0)||m.id AND r.deleted IS NOT NULL)) FROM json_each(?) w)";
-        let params = [murmur::Value::Text(hex_list(devices))];
+        // (`undeleted`) and those withheld from it (`plain_here`): the oldest of them would hide the one that waits.
+        let oldest = concat!(
+            "id IN (SELECT (SELECT min(m.id) FROM message m WHERE m.device=json_extract(w.value,'$[0]')
+             AND (json_extract(w.value,'$[1]') OR ",
+            not_made!("m.envelope"),
+            ") AND NOT EXISTS
+             (SELECT 1 FROM records r WHERE r.id='message'||char(0)||m.id AND r.deleted IS NOT NULL)) FROM json_each(?) w)"
+        );
+        let devices: Vec<(String, bool)> = devices.iter().map(|(device, reads)| (hex(device), reads.made)).collect();
+        let params = [murmur::Value::Text(serde_json::json!(devices).to_string())];
         let hint = [node];
         let page = self.handle.query_stray("message", oldest, &params, "id", HELD_ROWS, &hint);
         let page = tokio::time::timeout(HELD_WAIT, page).await.ok()?.ok()?;
@@ -451,8 +465,9 @@ impl Store {
         Ok((items, lacking))
     }
 
-    /// `fetch_here` of `message` alone. An envelope of the way back (`Store::unshare`) not to a build that is known not to
-    /// read it: one put back since would acknowledge it unread. 0x22 in base64: `I`, then one of `g` to `v`.
+    /// `fetch_here` of `message` alone. One made of a message to several accounts (`Store::unshare`) only to a build that is
+    /// known to read it (`Reads::of`): another would acknowledge it unread. In the query, so that those withheld take no
+    /// place on the page.
     pub(crate) fn plain_here(
         &self,
         device: &DeviceId,
@@ -460,14 +475,9 @@ impl Store {
         most: usize,
         ro: &Connection,
     ) -> rusqlite::Result<Vec<Envelope>> {
-        let mut stmt = ro.prepare_cached(concat!(
-            "SELECT id, envelope, received_at FROM stray.message WHERE device=?1
-             AND (?3 OR NOT (substr(envelope,1,1)='I' AND substr(envelope,2,1) BETWEEN 'g' AND 'v')) AND ",
-            undeleted!(),
-            " ORDER BY CAST(id AS INTEGER) LIMIT ?2"
-        ))?;
+        let mut stmt = ro.prepare_cached(PLAIN_HERE)?;
         let rows = stmt
-            .query_map(rusqlite::params![hex(device), most as i64, reads != NONE], |r| {
+            .query_map(rusqlite::params![hex(device), most as i64, reads.made], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -523,20 +533,16 @@ impl Store {
         here: &std::collections::HashSet<u64>,
     ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
         let params = [hex(device).into()];
+        // As in `plain_here`.
+        let theirs = if reads.made { "device=?" } else { concat!("device=? AND ", not_made!("envelope")) };
         let me = self.node_id().to_owned();
         let others: Vec<String> = self.handle.members().into_iter().map(|m| m.name).filter(|n| *n != me).collect();
         let asks = others.iter().map(|name| {
             let params = &params;
             async move {
                 let hint = [name.as_str()];
-                let page = self.handle.query_stray(
-                    "message",
-                    "device=?",
-                    params,
-                    "CAST(id AS INTEGER)",
-                    most + here.len(),
-                    &hint,
-                );
+                let page =
+                    self.handle.query_stray("message", theirs, params, "CAST(id AS INTEGER)", most + here.len(), &hint);
                 match tokio::time::timeout(ELSEWHERE_WAIT, page).await {
                     Ok(Ok(page)) => (page.rows, page.complete),
                     _ => (Vec::new(), false),
@@ -552,11 +558,7 @@ impl Store {
                 continue;
             }
             let meta: Message = serde_json::from_str(&row.value).map_err(sql_err)?;
-            let envelope = oyip::unb64(&meta.envelope).map_err(sql_err)?;
-            // As in `plain_here`.
-            if reads != NONE || envelope.first() != Some(&oyip::seal::envelope::KEPT_ONCE) {
-                found.insert(id, (envelope, meta.received_at));
-            }
+            found.insert(id, (oyip::unb64(&meta.envelope).map_err(sql_err)?, meta.received_at));
         }
         let full = found.len() >= most;
         Ok((found.into_iter().take(most).map(|(id, (envelope, at))| (id, envelope, at)).collect(), whole && !full))

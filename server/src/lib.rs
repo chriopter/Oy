@@ -526,8 +526,9 @@ impl Hub {
         const PASSES: usize = 60;
         let store = self.db.murm.as_ref().ok_or_else(|| std::io::Error::other("no mesh: nothing waits"))?;
         store.sharing.go_back();
-        let noted = self.blocking(|hub| hub.db.note_features()).await.map_err(|_| std::io::Error::other("stopping"))?;
-        noted.map_err(std::io::Error::other)?;
+        // With the first builds: who may be handed what is made here goes by them, whatever the file says later.
+        let noted = self.blocking(|hub| hub.note_first_builds().and_then(|()| hub.db.note_features())).await;
+        noted.map_err(|_| std::io::Error::other("stopping"))?.map_err(std::io::Error::other)?;
         tokio::time::sleep(told).await;
         let (mut made, mut kept, mut none, mut last) = (0, 0, 0, String::new());
         for _ in 0..PASSES {
@@ -572,19 +573,27 @@ impl Hub {
                 Err(error) => return eprintln!("oy: whom a message to several accounts came for: {error}"),
             }
         } else {
-            let (mut device, mut least) = (None, 0);
+            let (mut device, mut least, mut made) = (None, 0, false);
             for (name, value) in event.columns {
                 match (name.as_str(), value) {
                     ("device", ::murmur::Value::Text(d)) => device = blobs::unhex(&d),
                     ("least", ::murmur::Value::Integer(n)) => least = n,
+                    ("envelope", ::murmur::Value::Text(e)) => made = matches!(e.as_bytes(), [b'I', b'g'..=b'v', ..]),
                     _ => {}
                 }
+            }
+            if made {
+                let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(poll) = device.and_then(|device| waiting.get(&device)).filter(|poll| poll.reads().made) {
+                    poll.notify_waiters();
+                }
+                return;
             }
             device.map(|device| (device, least)).into_iter().collect()
         };
         let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         for (device, least) in devices {
-            if let Some(poll) = waiting.get(&device).filter(|poll| least <= poll.reads()) {
+            if let Some(poll) = waiting.get(&device).filter(|poll| least <= poll.reads().rows) {
                 poll.notify_waiters();
             }
         }
@@ -1004,6 +1013,9 @@ impl Hub {
                     }
                 });
             }
+            if let Ok(Err(error)) = self.blocking(|hub| hub.note_first_builds()).await {
+                eprintln!("oy: the first builds that read messages to several accounts: {error}");
+            }
             // The bodies of messages to several accounts that everyone has (db/shared.rs), beside the minute's work.
             {
                 let (hub, every) = (self.clone(), minutes.is_multiple_of(60));
@@ -1166,7 +1178,7 @@ impl Hub {
         *self.apps.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(apps);
         self.db.set_linking(configs.iter().filter(|app| app.add_devices).map(|app| app.name.clone()));
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.db.note_apps(&names, &digest).map_err(|error| {
+        self.note_first_builds().and_then(|()| self.db.note_apps(&names, &digest)).map_err(|error| {
             format!("apps {digest} served here, but not noted in the mesh ({error}): run `oy reload` again")
         })?;
         Ok(digest)
@@ -1175,7 +1187,14 @@ impl Hub {
     /// Notes the apps this node serves in the mesh (`Db::note_apps`): at start, and by every reload.
     pub fn note_apps(&self) -> rusqlite::Result<()> {
         let apps = self.apps();
+        self.note_first_builds()?;
         self.db.note_apps(&apps.names(), apps.digest())
+    }
+
+    /// The first builds of each app's section into the mesh, where they differ, and the mesh's into memory.
+    fn note_first_builds(&self) -> rusqlite::Result<()> {
+        let section = |app: &Arc<apps::App>| Some((app.name().to_owned(), app.config.group_send.clone()?));
+        self.db.note_first_builds(&self.apps().iter().filter_map(section).collect())
     }
 
     /// Claims this node's number in the mesh (`Db::claim_number`): `Some(why)` when another member holds it.
