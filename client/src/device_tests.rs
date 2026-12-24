@@ -116,7 +116,7 @@ fn only_an_unanswered_request_is_open() {
     client.state.contacts.get_mut(blocked).unwrap().blocked = true;
     client.state.contacts.get_mut(gone).unwrap().gone = true;
     client.set_friend(accepted, None, None).unwrap();
-    assert_eq!(client.open_request_users(), [open.clone()]);
+    assert_eq!(client.open_request_users(), std::slice::from_ref(open));
     let listed: Vec<String> = users.iter().filter(|user| *user != accepted).cloned().collect();
     assert_eq!(client.request_users(), listed, "as before");
     // They write again after the no: a request again.

@@ -118,6 +118,9 @@ pub fn upload<L: Locked>(
     }
 }
 
+/// The media a Yo is to name, and what opening its chat received.
+pub type Uploaded<C> = (Media, Vec<Event<C>>);
+
 /// `upload` for media sent to several chats (`shared_media`), `key` naming what was picked: the first uploads, the others
 /// share that. The media the Yo is to name, this one's own or the shared, and what opening received. A Yo refused later
 /// with `Error::MediaClosed` names it too late: `media::again`, then `upload`.
@@ -128,7 +131,7 @@ pub fn upload_shared<L: Locked>(
     key: &str,
     media: &Media,
     ciphertext: &[u8],
-) -> Result<(Media, Vec<Event<L::Content>>), L::Error> {
+) -> Result<Uploaded<L::Content>, L::Error> {
     let (fetches, received) = opened(locked, target)?;
     let uploaded = turns.with(key, || {
         let chat = match target {
