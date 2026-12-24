@@ -1145,6 +1145,48 @@ fn a_friend_who_missed_two_keys_in_a_minute_has_the_second_too() {
     }
 }
 
+/// The account's second device says yes to someone and is gone before the storage has it. The one that stays knows of no
+/// yes, so the other person was given nothing either: what they write comes as before, a request.
+#[test]
+fn a_yes_the_account_does_not_know_was_not_given() {
+    yes_and_gone("YES", false);
+}
+
+/// The same where the device that said it has the key from the other one, and neither told the hub of it yet.
+#[test]
+fn a_yes_the_account_does_not_know_was_not_given_with_a_key_just_taken() {
+    yes_and_gone("YESTAKEN", true);
+}
+
+fn yes_and_gone(name: &str, taken: bool) {
+    let Two { mut one, one_line, one_clock, mut two, two_line, id, world: w } = two(name);
+    let friend_line = Watch::new(&w, 0);
+    let mut friend = register(friend_line.clone(), &format!("{name}FRIEND"), None, &w.zk);
+    friend.send(&id, text("may I")).unwrap();
+    rounds(2, &mut [&mut one, &mut two]);
+    if taken {
+        let rude = register(Watch::new(&w, 0), &format!("{name}RUDE"), None, &w.zk);
+        one_line.answer(api::ACCESS_KEY, Err("the line went down"));
+        two_line.answer(api::ACCESS_KEY, Err("the line went down"));
+        one.set_blocked(rude.user_id(), true).unwrap();
+        rounds(2, &mut [&mut one, &mut two]);
+        assert_eq!(two.saved().state.profile_key, one.saved().state.profile_key);
+    }
+    assert_eq!(two.saved().state.access_key_told, !taken);
+    two_line.answer("/v1/storage", Err("the line went down"));
+    let _ = two.accept(friend.user_id());
+    let _ = two.maintenance();
+    friend.sync(0).unwrap();
+    one_line.hub_itself();
+    assert!(one.remove_device_by_key(&two.device_key()).unwrap());
+    let other = register(Watch::new(&w, 0), &format!("{name}OTHER"), None, &w.zk);
+    one.set_blocked(other.user_id(), true).unwrap();
+    rounds(2, &mut [&mut one]);
+    let _ = friend.send(&id, text("one"));
+    let came = comes(&mut one, &one_clock, &mut friend, 30);
+    assert!(came.is_some_and(|m| m <= 3), "{came:?}");
+}
+
 /// One device missed a friend's new key, its sibling has it: refused, it takes the sibling's from the storage and does
 /// not wipe it there.
 #[test]

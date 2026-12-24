@@ -3175,8 +3175,13 @@ impl<C: AppContent> Client<C> {
         // The account's other devices first: one key of two made at once stays (`record_met`), and after a block whichever
         // runs next goes on should this one be gone (`take_over_rotation`). Then every contact; then the hub (spec 3.3):
         // whoever is refused with the old key has the new one in the inbox, also two who make a new one at the same time.
-        if !self.state.access_key_told && self.state.storage_dirty && !self.state.storage_locked {
+        // Also before someone new is given the key: a device taken out right after leaves the others knowing of them.
+        let (told, promised) = (self.state.access_key_told, self.storage_pending() && self.promises_unsaved());
+        let first = promised || !told && self.state.storage_dirty;
+        if first && !self.state.storage_locked {
             match self.sync_storage() {
+                // A limit of the hub's keeps nobody waiting for the key.
+                Err(error) if told && self.limited(&error) => {}
                 Err(error) if retryable(&error) => return Ok(()),
                 Err(Error::Replaced) => return Err(Error::Replaced),
                 // Never written (a storage full): the block holds all the same, only without that safety.
@@ -3271,6 +3276,16 @@ impl<C: AppContent> Client<C> {
             commitment: zkgroup::serialize(&commitment).into(),
         });
         self.signed("PUT", api::ACCESS_KEY, &body)
+    }
+
+    /// Whether someone is given this account's key for the first time while other devices of the account may not know them.
+    fn promises_unsaved(&self) -> bool {
+        !self.state.stateless
+            && !self.own_audience().is_empty()
+            && self.state.contacts.indexed(&Ix::KeyDue).iter().any(|user| {
+                *user != self.state.user_id
+                    && self.state.contacts.get(user).is_some_and(|c| c.accepted && c.key_given_gen == 0 && !c.blocked)
+            })
     }
 
     /// Whether the hub is told of the present key now, though not every contact could be told yet.

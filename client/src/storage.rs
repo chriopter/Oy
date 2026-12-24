@@ -357,7 +357,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether anything of the storage waits to go up.
-    fn storage_pending(&self) -> bool {
+    pub(crate) fn storage_pending(&self) -> bool {
         self.state.storage_dirty || !self.state.storage_touched.is_empty() || !self.state.storage_pages_due.is_empty()
     }
 
