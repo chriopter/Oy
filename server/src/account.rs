@@ -606,6 +606,13 @@ pub(crate) async fn put_access_key(State(hub): Hubs, Auth(device, body): Auth) -
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PUT /v1/access-key/earlier` (spec 3.3): the check of a key the account had before and never told of.
+pub(crate) async fn put_earlier_key(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
+    let check: [u8; 32] = body.as_ref().try_into().map_err(|_| bad())?;
+    hub.db.note_retired_key(&device.device_id, &check).await?.done()?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// `DELETE /v1/account` (spec 4.2): everything the hub holds about the account; its other devices answer `410`.
 pub(crate) async fn delete_account(State(hub): Hubs, Auth(device, _): Auth) -> Res<StatusCode> {
     let blobs = hub.db.blobs_of(&device.device_id)?;

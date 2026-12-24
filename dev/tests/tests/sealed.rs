@@ -808,6 +808,13 @@ fn key_of(c: &Client, user: &str) -> Option<[u8; 32]> {
     c.saved().state.contacts.get(user).and_then(|c| c.profile_key)
 }
 
+/// Whether `c` was given `key` by `user`: used, or kept beside until the hub takes it.
+fn knows(c: &Client, user: &str, key: Option<[u8; 32]>) -> bool {
+    let state = c.saved().state;
+    let contact = state.contacts.get(user).unwrap();
+    contact.profile_key == key || contact.keys_aside.iter().any(|k| Some(k.key) == key)
+}
+
 /// Reads and does what an app does after it, `rounds` times each.
 fn rounds(rounds: usize, clients: &mut [&mut Client]) {
     for _ in 0..rounds {
@@ -1143,6 +1150,90 @@ fn a_friend_who_missed_two_keys_in_a_minute_has_the_second_too() {
         assert_eq!((came, kept(&a)), (vec!["one".to_owned()], 0), "{name}");
         assert!(!line.to(&b_id).contains(&true));
     }
+}
+
+/// A device with a key of before the hub never heard of tells the hub of the present one, and the line breaks after its
+/// first request about them. The account's other device had told the present one already: that one stays.
+#[test]
+fn a_key_of_before_never_takes_the_place_of_the_present_one() {
+    let Two { mut one, one_line, mut two, two_line, id, world: w, .. } = two("BACK");
+    let friend_line = Watch::new(&w, 0);
+    let friend = befriend(&w, &mut one, "BACKFRIEND");
+    let mut friend = Client::restore(friend_line.clone(), &friend.saved()).unwrap();
+    friend.set_zk_params(&w.zk).unwrap();
+    // Out with the second new key, and given the first.
+    let mut out = befriend(&w, &mut one, "BACKOUT");
+    rounds(2, &mut [&mut one, &mut two, &mut friend, &mut out]);
+    for line in [&one_line, &two_line] {
+        line.answer(api::ACCESS_KEY, Err("the line went down"));
+    }
+    for n in 0..2 {
+        let first = one.saved().state.profile_key;
+        let rude = register(Watch::new(&w, 0), &format!("BACKRUDE{n}"), None, &w.zk);
+        one.set_blocked([rude.user_id(), out.user_id()][n], true).unwrap();
+        rounds(2, &mut [&mut one, &mut two, &mut friend, &mut out]);
+        assert!(n == 0 || knows(&out, &id, first) && !knows(&out, &id, one.saved().state.profile_key));
+    }
+    let new = one.saved().state.profile_key;
+    assert_eq!(two.saved().state.profile_key, new);
+    assert!(knows(&friend, &id, new) && !one.saved().state.access_keys_untold.is_empty());
+    two_line.hub_itself();
+    let clock = Moved::default();
+    clock.on(&mut two);
+    clock.pass(&mut two, 3 * MINUTE);
+    two.maintenance().unwrap();
+    assert!(two.saved().state.access_key_told && !one.saved().state.access_key_told);
+    let mut left = 1;
+    *one_line.instead.lock().unwrap() = Some(Box::new(move |asked| {
+        let about = asked.starts_with(api::ACCESS_KEY);
+        let gone = about && left == 0;
+        left -= (about && left > 0) as u32;
+        gone.then(|| Err("the line went down".into()))
+    }));
+    let _ = one.maintenance();
+    let _ = out.send(&id, text("out"));
+    assert_eq!(kept(&out), 1, "no contact again");
+    friend.send(&id, text("one")).unwrap();
+    assert_eq!(kept(&friend), 0, "taken with the present key");
+    one_line.hub_itself();
+    assert_eq!(texts(&mut one), ["one"]);
+    one.maintenance().unwrap();
+    let state = one.saved().state;
+    assert!(state.access_key_told && state.access_keys_untold.is_empty());
+    friend.send(&id, text("two")).unwrap();
+    assert_eq!(kept(&friend), 0);
+    assert_eq!(texts(&mut one), ["two"]);
+}
+
+/// Who was given a key the hub heard of only as one of before, and is out since: neither their message nor the word of
+/// their own key gets anywhere, and nothing comes back.
+#[test]
+fn who_is_out_since_a_key_of_before_stays_out() {
+    let Two { mut one, one_line, one_clock, mut two, id, world: w, .. } = two("OUT");
+    let rude = register(Watch::new(&w, 0), "OUTRUDE", None, &w.zk);
+    let out_line = Watch::new(&w, 0);
+    let out = befriend(&w, &mut one, "OUTFRIEND");
+    let mut out = Client::restore(out_line.clone(), &out.saved()).unwrap();
+    out.set_zk_params(&w.zk).unwrap();
+    rounds(2, &mut [&mut one, &mut two, &mut out]);
+    one_line.answer(api::ACCESS_KEY, Err("the line went down"));
+    one.set_blocked(rude.user_id(), true).unwrap();
+    rounds(2, &mut [&mut one, &mut out]);
+    let given = one.saved().state.profile_key;
+    assert!(knows(&out, &id, given));
+    texts(&mut out);
+    one.set_blocked(out.user_id(), true).unwrap();
+    one_line.hub_itself();
+    rounds(2, &mut [&mut one]);
+    let state = one.saved().state;
+    assert!(state.access_key_told && state.access_keys_untold.is_empty() && state.profile_key != given);
+    one_line.to("");
+    let _ = out.send(&id, text("one"));
+    assert_eq!(comes(&mut one, &one_clock, &mut out, 10), None);
+    let state = one.saved().state;
+    assert!(out.waiting() > 0 && state.events.is_empty() && state.outbox.is_empty());
+    assert!(!knows(&out, &id, state.profile_key), "no newer key");
+    assert_eq!(one_line.to(out.user_id()), Vec::<bool>::new(), "nothing to them");
 }
 
 /// The account's second device says yes to someone and is gone before the storage has it. The one that stays knows of no

@@ -520,6 +520,7 @@ impl Hub {
             .route(api::DEVICE_SELF, delete(account::delete_own_device))
             .route("/v1/devices/{n}", delete(account::delete_device))
             .route(api::ACCESS_KEY, put(account::put_access_key))
+            .route(api::ACCESS_KEY_EARLIER, put(account::put_earlier_key))
             .route(api::ACCOUNT, delete(account::delete_account))
             .route(api::STORAGE, get(account::get_storage).put(account::put_storage))
             .route(api::STORAGE_PAGES, put(account::put_storage_pages))

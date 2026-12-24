@@ -273,6 +273,12 @@ pub(crate) const EARLIER_STARTS: &str = "Xh";
 const RETIRE_KEY: &str = "INSERT INTO account_retired_key (user_id, n, key, at)
      SELECT k.user_id, 1 + coalesce((SELECT max(r.n) FROM account_retired_key r WHERE r.user_id = k.user_id), 0), k.current, ?3
      FROM account_contact_key k JOIN account_device d ON d.user_id = k.user_id WHERE d.id = ?1 AND k.current <> ?2";
+/// The key of before ?2 at ?3, told by the device ?1: not the present one, nor one there already, which would last longer.
+const NOTE_RETIRED: &str = "INSERT INTO account_retired_key (user_id, n, key, at)
+     SELECT k.user_id, 1 + coalesce((SELECT max(r.n) FROM account_retired_key r WHERE r.user_id = k.user_id), 0), ?2, ?3
+     FROM account_contact_key k JOIN account_device d ON d.user_id = k.user_id
+     WHERE d.id = ?1 AND k.current <> ?2
+       AND NOT EXISTS (SELECT 1 FROM account_retired_key r WHERE r.user_id = k.user_id AND r.key = ?2)";
 /// The present one is none of before (two devices may tell theirs in turn), and only the latest ?3 since ?4 stay.
 const RETIRED_LEFT: &str = "DELETE FROM account_retired_key
      WHERE user_id = (SELECT user_id FROM account_device WHERE id = ?1)
@@ -1895,6 +1901,27 @@ impl Db {
                  ON CONFLICT(user_id) DO UPDATE SET commitment = ?2",
             )?
             .execute(params![user, commitment])?;
+            Ok(Write::Done(()))
+        })
+    }
+
+    /// A key the account of `device` had before and did not tell (spec 3.3): one of before now; the present one stays.
+    pub async fn note_retired_key(&self, device: &DeviceId, check: &[u8; 32]) -> rusqlite::Result<Write<()>> {
+        let now = crate::now_ms();
+        let (at, since, kept) = (now as i64, now.saturating_sub(RETIRED_MS) as i64, RETIRED_KEYS as i64);
+        // The present key is not among them: nothing but the oldest go.
+        let none: &[u8] = &[];
+        if let Some(m) = &self.murm {
+            let batch = vec![
+                statement(NOTE_RETIRED, params![device, check, at])?,
+                statement(RETIRED_LEFT, params![device, none, kept, since])?,
+            ];
+            m.batch(batch).await?;
+            return Ok(Write::Done(()));
+        }
+        self.as_device(device, |tx, _| {
+            tx.prepare_cached(NOTE_RETIRED)?.execute(params![device, check.as_slice(), at])?;
+            tx.prepare_cached(RETIRED_LEFT)?.execute(params![device, none, kept, since])?;
             Ok(Write::Done(()))
         })
     }
@@ -6639,6 +6666,37 @@ mod tests {
         tell(61);
         let there = db.conn().prepare("SELECT 1 FROM account_retired_key WHERE key = ?1").unwrap().exists([[58u8; 32]]);
         assert!(!there.unwrap());
+    }
+
+    /// A key of before told late is one of before, never the present one; told again it lasts no longer, and there are
+    /// never more than `RETIRED_KEYS`. Only the account's own device names it.
+    #[test]
+    fn a_key_of_before_told_late_is_only_that() {
+        let db = Db::open(":memory:").unwrap();
+        let device = register(&db, b"LEO", 1, 1, 0);
+        let leo = user(device);
+        let admit = |n: u8| db.admit(&leo, Some([n; 32]), None).unwrap();
+        let kept = || -> usize {
+            let sql = "SELECT count(*) FROM account_retired_key WHERE user_id = ?1";
+            db.conn().query_row(sql, [leo], |r| r.get(0)).unwrap()
+        };
+        let note = |n: u8| assert!(matches!(db.note_retired_key(&[1; 16], &[n; 32]).wait().unwrap(), Write::Done(())));
+        assert!(matches!(db.set_access_key(&[1; 16], &[9; 32], false, &[1]).wait().unwrap(), Write::Done(())));
+        assert_eq!(admit(5), Admission::Closed);
+        note(5);
+        note(9);
+        assert_eq!((admit(5), admit(9), kept()), (Admission::Retired, Admission::Contact, 1));
+        let old = (crate::now_ms() - RETIRED_MS + 60_000) as i64;
+        db.run("UPDATE account_retired_key SET at = ?1", params![old]).unwrap();
+        note(5);
+        let at: i64 = db.conn().query_row("SELECT at FROM account_retired_key", [], |r| r.get(0)).unwrap();
+        assert_eq!((at, kept()), (old, 1), "no longer than before");
+        (20..60).for_each(note);
+        assert_eq!((kept(), admit(9), admit(5)), (RETIRED_KEYS, Admission::Contact, Admission::Closed));
+        assert!(matches!(
+            db.note_retired_key(&[0xEE; 16], &[7; 32]).wait().unwrap(),
+            Write::Refused(Conflict::DeviceGone)
+        ));
     }
 
     /// A delivery to a user that does not exist is answered before anything is counted for it.

@@ -4801,6 +4801,32 @@ async fn phone_with_a_key_of_before(cluster: &MurmCluster, name: &str, seed: u8)
     phone
 }
 
+/// A key of before told late, twice, is one of before at every hub, once; the present one stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_of_before_told_late_is_only_that_at_every_hub() {
+    let cluster = relay_mesh().await;
+    let phone = phone_with_a_key_of_before(&cluster, "toldlate", 112).await;
+    for url in &cluster.urls[..2] {
+        let check = api::access_check(&[4; 16]).to_vec();
+        assert_eq!(phone.signed(url, reqwest::Method::PUT, api::ACCESS_KEY_EARLIER, check).await.status(), 204);
+        let known = |i: usize| {
+            let read = "SELECT count(*) FROM account_retired_key WHERE user_id=?1";
+            cluster.db(i, "app").query_row(read, [&phone.user[..]], |r| r.get::<_, i64>(0)).is_ok_and(|n| n == 2)
+        };
+        wait_for("both keys of before on every hub", Duration::from_secs(10), || (0..3).all(known)).await;
+    }
+    for (marker, url) in cluster.urls.iter().enumerate() {
+        let marker = marker as u8;
+        assert_eq!(definite(async || showing(&phone, url, [6; 16], marker, false).await).await, 202, "the present one");
+        assert_eq!(definite(async || showing(&phone, url, [4; 16], 10 + marker, false).await).await, 403);
+        assert_eq!(
+            definite(async || showing(&phone, url, [4; 16], 20 + marker, true).await).await,
+            202,
+            "one of before"
+        );
+    }
+}
+
 /// What shows a key of before never pushes, not later either: at a node without the device's push token, which looks for
 /// it again after a Yo, neither by itself nor as what still waits once the Yo it looked for was fetched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

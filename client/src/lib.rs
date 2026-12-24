@@ -3242,14 +3242,6 @@ impl<C: AppContent> Client<C> {
                 }
             }
             let key = self.state.profile_key.expect("made above");
-            while let Some(before) = self.state.access_keys_untold.first().copied() {
-                match self.tell_access_key(&before) {
-                    Err(error) if retryable(&error) => return Ok(()),
-                    Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
-                    // One the hub does not take keeps the present one back in no case.
-                    _ => drop(self.state.access_keys_untold.remove(0)),
-                }
-            }
             match self.tell_access_key(&key) {
                 Ok(response) if response.status == status::NO_CONTENT => {
                     self.state.access_key_told = true;
@@ -3262,9 +3254,26 @@ impl<C: AppContent> Client<C> {
                 Err(error) => return Err(error),
             }
         }
+        self.tell_keys_of_before()?;
         let open = self.state.storage.profile_key_delivered.value.clone();
         self.finish_rotation();
         if self.state.storage.profile_key_delivered.value != open {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// The present key told, the hub hears of those of before it never did, as such: whoever has only one of them gets
+    /// the word of their own through (`word_key`).
+    fn tell_keys_of_before(&mut self) -> Result<()> {
+        while let Some(before) = self.state.access_keys_untold.first().copied().filter(|_| self.state.access_key_told) {
+            match self.signed("PUT", api::ACCESS_KEY_EARLIER, &api::access_check(&access_key(&before))) {
+                Err(error) if retryable(&error) => return Ok(()),
+                Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
+                // Not now: with the next sync. A hub of before this does not know it: let go.
+                Ok(response) if response.status == status::RATE_LIMITED || response.status >= 500 => return Ok(()),
+                _ => drop(self.state.access_keys_untold.remove(0)),
+            }
             self.persist()?;
         }
         Ok(())

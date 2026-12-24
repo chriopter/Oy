@@ -49,6 +49,9 @@ pub fn storage_pages_path(since: u64) -> String {
 pub const BLOBS: &str = "/v1/blobs";
 /// `PUT`, signed: the check of the account's access key and whether strangers may send requests (spec 3.3).
 pub const ACCESS_KEY: &str = "/v1/access-key";
+/// `PUT`, signed: the check (32 bytes) of an access key the account had before and the hub was never told of (spec 3.3).
+/// The present one stays.
+pub const ACCESS_KEY_EARLIER: &str = "/v1/access-key/earlier";
 /// `PUT`, signed, one byte: whether the account is a bot (1) or not (0), for everyone who looks it up.
 pub const BOT: &str = "/v1/bot";
 /// Linking a device (spec 2.5). `POST`, anonymous: a link id (16 random bytes, base64url, the body), one use, open
