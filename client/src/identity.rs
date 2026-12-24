@@ -90,6 +90,12 @@ pub fn safety_code_matches(version: u32, me: (&[u8], &Key), them: (&[u8], &Key),
     Ok(fingerprint(version, me, them)?.scannable.compare(scanned).unwrap_or(false))
 }
 
+/// What an account's own code says of its key (spec 2.3): base64url of the first 16 bytes of
+/// SHA-256("oy code v1" || user id || account key).
+pub fn code_mark(user_id: &[u8], account_key: &Key) -> String {
+    oyip::b64(&oyip::sha256(&[&b"oy code v1"[..], user_id, account_key].concat())[..16])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

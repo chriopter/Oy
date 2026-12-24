@@ -9,7 +9,7 @@ use crate::AppContent;
 use crate::Client;
 use oyip::net::api::{self, status};
 use oyip::seal::storage::{self, decode_key};
-pub use oyip::seal::storage::{hkdf, key, open_padded, Field, Friend, GroupEntry, Storage, MAX_FRIEND_NAME};
+pub use oyip::seal::storage::{hkdf, key, open_padded, Binding, Field, Friend, GroupEntry, Storage, MAX_FRIEND_NAME};
 use oyip::{decode, encode};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -530,6 +530,101 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// How a contact's account key was checked here (spec 2.3), kept in the storage too: the key itself, so another
+    /// device holds the hub to it. One never checked leaves nothing there.
+    pub(crate) fn store_binding(&mut self, user: &str) {
+        let Some(contact) = self.state.contacts.get(user) else { return };
+        let (key, verified, code) = (contact.account_key, contact.verified, contact.code);
+        if self.state.stateless || key == [0; 32] || !self.open_page_of(user) {
+            return;
+        }
+        let how = match (verified, code) {
+            (true, _) => storage::BOUND_PERSON,
+            (false, true) => storage::BOUND_CODE,
+            _ => storage::BOUND_NOT,
+        };
+        let binding = Some(Binding { how, key: oyip::b64(&key) });
+        let held = self.state.lists.friend(user).unwrap_or_default().binding;
+        if held.value == binding || held.unset() && how == storage::BOUND_NOT {
+            return;
+        }
+        let stranger = !self.state.lists.has_friend(user);
+        let page = self.page_of(user);
+        let friend = self.state.lists.friend_mut(user, page);
+        if stranger {
+            // No friend: the entry is marked removed, the earliest there is, as a stranger's block (`storage_block`).
+            friend.removed.set(true, 1);
+        }
+        friend.binding.set(binding, crate::wall_ms().max(held.at + 1));
+        self.storage_touch(user);
+    }
+
+    /// The account key checked for a user, as the storage has it, and how.
+    fn binding_of(&self, user: &str) -> Option<([u8; 32], u8)> {
+        let binding = self.state.lists.friend(user)?.binding.value.clone()?;
+        Some((decode_key(&binding.key)?, binding.how))
+    }
+
+    /// A user pinned here for the first time: to the key checked on another device, so another one the hub names is
+    /// a change (`pin`).
+    pub(crate) fn first_binding(&mut self, user: &str) {
+        self.open_page_of(user);
+        let Some((key, how)) = self.binding_of(user) else { return };
+        if self.state.stateless || how == storage::BOUND_NOT {
+            return;
+        }
+        let contact = self.state.contacts.entry(user.to_owned()).or_default();
+        contact.account_key = key;
+        (contact.verified, contact.code) = (how == storage::BOUND_PERSON, how == storage::BOUND_CODE);
+    }
+
+    /// A binding another device stored, applied to the contact here. The same key: checked as it says there, and a
+    /// hold on that very key is over, the person settled it there. Another key checked there than the one pinned
+    /// here: the hub named two, so it is held here until confirmed.
+    fn apply_binding(&mut self, user: &str) {
+        let Some((key, how)) = self.binding_of(user) else { return };
+        let Some(contact) = self.state.contacts.get(user) else { return };
+        if self.state.stateless {
+            return;
+        }
+        let (verified, code) = (how == storage::BOUND_PERSON, how == storage::BOUND_CODE);
+        if contact.account_key == [0; 32] {
+            self.first_binding(user);
+        } else if contact.account_key == key {
+            // Looked at first: one that stays as it is is not noted changed.
+            if (contact.verified, contact.code, contact.unconfirmed) != (verified, code, false) {
+                let Some(contact) = self.state.contacts.get_mut(user) else { return };
+                (contact.verified, contact.code, contact.unconfirmed) = (verified, code, false);
+            }
+        } else if how != storage::BOUND_NOT && !contact.unconfirmed {
+            let Some(contact) = self.state.contacts.get_mut(user) else { return };
+            (contact.verified, contact.code, contact.unconfirmed) = (false, false, true);
+            self.push_event(crate::Event::IdentityChanged { user: user.to_owned() });
+        }
+    }
+
+    /// The contacts verified before the storage kept bindings go into it, once.
+    fn store_bindings(&mut self) {
+        if self.state.bindings_stored || self.state.storage_locked {
+            return;
+        }
+        let mut verified = Vec::new();
+        self.state.contacts.each(|user, contact| {
+            if contact.verified {
+                verified.push(user.to_owned());
+            }
+            true
+        });
+        for user in verified {
+            self.open_page_of(&user);
+            // One the storage has a say of is applied already (`apply_binding`).
+            if self.binding_of(&user).is_none() {
+                self.store_binding(&user);
+            }
+        }
+        self.state.bindings_stored = true;
+    }
+
     /// The person made a group here or said yes to one, kept in the storage too.
     pub(crate) fn storage_joined(&mut self, id: &str) {
         // The person's word is later than a leave of another device, and waits for nothing: what waits is the hub's word
@@ -884,6 +979,9 @@ impl<C: AppContent> Client<C> {
                 }
                 self.named_from_sibling(&user);
             }
+        }
+        for user in users.iter().filter(|user| **user != me) {
+            self.apply_binding(user);
         }
         self.apply_keys(users);
         if out && self.state.profile_key == own {
@@ -1328,6 +1426,7 @@ impl<C: AppContent> Client<C> {
                 self.storage_block(&user, true);
             }
         }
+        self.store_bindings();
         self.state.storage_fetched = true;
         self.state.storage_read_at = (self.clock)();
         Ok(())

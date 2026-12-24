@@ -253,6 +253,8 @@ pub struct ContactInfo {
     pub handles: Vec<String>,
     pub name: Option<String>,
     pub verified: bool,
+    /// Its account key matches the contact's own code (`Client::match_code`); not said once `verified`.
+    pub code: bool,
     /// The key changed after verification: `confirm_identity` before sending.
     pub unconfirmed: bool,
     pub blocked: bool,
@@ -384,9 +386,33 @@ pub struct Whois {
     me: String,
 }
 
+/// Who a name is, as the hub says (`Whois::ask`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// The user id (hex).
+    pub user: String,
+    /// The username as its owner writes it.
+    pub username: Option<String>,
+    pub bot: bool,
+    /// The account key the hub names, for `code_matches`.
+    pub account_key: identity::Key,
+}
+
+impl Found {
+    /// Whether the account key the hub names is the one a scanned code says (`Client::code_mark`, spec 2.3).
+    pub fn code_matches(&self, mark: &str) -> bool {
+        unhex(&self.user).is_some_and(|user| identity::code_mark(&user, &self.account_key) == mark)
+    }
+}
+
 impl Whois {
     /// The user id, the username as its owner writes it and whether it is a bot; `NotOnYo`: nobody by that name.
     pub fn send(&self) -> Result<(String, Option<String>, bool)> {
+        self.ask().map(|found| (found.user, found.username, found.bot))
+    }
+
+    /// `send` with the account key too.
+    pub fn ask(&self) -> Result<Found> {
         let response =
             self.transport.request("POST", api::LOOKUP, &self.headers, &self.body).map_err(Error::Network)?;
         match response.status {
@@ -399,7 +425,8 @@ impl Whois {
         if user == self.me {
             return Err(Error::Protocol("oneself"));
         }
-        Ok((user, spelled(named.username), bot == 1))
+        let account_key = named.found.account_key;
+        Ok(Found { user, username: spelled(named.username), bot: bot == 1, account_key })
     }
 }
 
@@ -2309,15 +2336,19 @@ impl<C: AppContent> Client<C> {
         // Stateless (a service's, spec 4.3): the hub's key is taken as it comes (server trust), with no hold and no
         // warning; the session goes as for anyone, since it was with the key of before.
         let stateless = self.state.stateless;
+        // First seen here: against the key the person checked on another device of the account, if any (spec 2.3).
+        if self.state.contacts.get(user).is_none_or(|c| c.account_key == [0; 32]) {
+            self.first_binding(user);
+        }
         let contact =
             self.state.contacts.entry(user.to_owned()).or_insert_with(|| Contact { account_key, ..Contact::default() });
         if contact.account_key != account_key {
             let known = contact.account_key != [0; 32] && !stateless;
             contact.account_key = account_key;
-            // A verified contact's new key is held until confirmed: the warning before the message (spec 2.3).
+            // A checked contact's new key is held until confirmed: the warning before the message (spec 2.3).
             // Stateless: a hold from before the flag goes too.
-            contact.unconfirmed = !stateless && (contact.unconfirmed || contact.verified);
-            contact.verified = false;
+            contact.unconfirmed = !stateless && (contact.unconfirmed || contact.verified || contact.code);
+            (contact.verified, contact.code) = (false, false);
             self.forget_device(user);
             if known {
                 self.push_event(Event::IdentityChanged { user: user.to_owned() });

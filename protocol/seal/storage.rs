@@ -73,10 +73,32 @@ pub struct Friend {
     /// Taken off the list (kept, so the removal reaches the other side of a merge).
     #[serde(default, rename = "r", skip_serializing_if = "Field::unset")]
     pub removed: Field<bool>,
+    /// The account key the person checked for the friend, and how (spec 2.3).
+    #[serde(default, rename = "v", skip_serializing_if = "Field::unset")]
+    pub binding: Field<Option<Binding>>,
     /// What a later version keeps here, carried along unread.
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
+
+/// A checked binding: this account key is the friend's. Its fields in the order of their JSON names, as a client of
+/// before them writes and compares it (`merge_extra`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    /// How: `BOUND_*`.
+    #[serde(rename = "h")]
+    pub how: u8,
+    /// The account key (base64url).
+    #[serde(rename = "k")]
+    pub key: String,
+}
+
+/// Not checked, or not any more: the key is only the one the person goes on with.
+pub const BOUND_NOT: u8 = 0;
+/// It matches the friend's code.
+pub const BOUND_CODE: u8 = 1;
+/// Verified with the person: the safety number compared or scanned.
+pub const BOUND_PERSON: u8 = 2;
 
 impl Friend {
     /// Field by field, the later winning (`Field::merge`).
@@ -85,6 +107,7 @@ impl Friend {
         self.color.merge(&other.color);
         self.blocked.merge(&other.blocked);
         self.removed.merge(&other.removed);
+        self.binding.merge(&other.binding);
         merge_extra(&mut self.extra, &other.extra);
     }
 }
@@ -396,6 +419,46 @@ mod tests {
             let sealed = seal(&key, b"user", &storage, rand::random).unwrap();
             assert_eq!(open(&key, b"user", &sealed).unwrap(), storage);
         }
+    }
+
+    /// A client of before the bindings (Oy 0.4.0, 0.8.0) has them among the unknown fields: carried along as they are,
+    /// and merged to the same, also at equal times.
+    #[test]
+    fn a_binding_goes_through_a_client_that_does_not_know_it() {
+        /// `Friend` as in 0.4.0 and 0.8.0.
+        #[derive(Clone, Default, Serialize, Deserialize)]
+        struct Before {
+            #[serde(default, rename = "n", skip_serializing_if = "Field::unset")]
+            name: Field<Option<String>>,
+            #[serde(default, rename = "c", skip_serializing_if = "Field::unset")]
+            color: Field<Option<u8>>,
+            #[serde(default, rename = "b", skip_serializing_if = "Field::unset")]
+            blocked: Field<bool>,
+            #[serde(default, rename = "r", skip_serializing_if = "Field::unset")]
+            removed: Field<bool>,
+            #[serde(flatten)]
+            extra: BTreeMap<String, serde_json::Value>,
+        }
+        let bound = |how, key: &str, at| Friend {
+            binding: Field { value: Some(Binding { how, key: key.into() }), at },
+            ..friend("Leo", 5)
+        };
+        let before = |f: &Friend| -> Before { serde_json::from_str(&serde_json::to_string(f).unwrap()).unwrap() };
+        let again = |f: &Before| -> Friend { serde_json::from_str(&serde_json::to_string(f).unwrap()).unwrap() };
+        for (a, b) in [
+            (bound(BOUND_CODE, "a", 7), bound(BOUND_PERSON, "a", 9)),
+            (bound(BOUND_PERSON, "a", 9), bound(BOUND_NOT, "b", 12)),
+            (bound(BOUND_CODE, "z", 9), bound(BOUND_PERSON, "a", 9)),
+            (friend("Leo", 5), bound(BOUND_PERSON, "a", 9)),
+        ] {
+            assert_eq!(again(&before(&a)), a, "carried as it is");
+            let mut new = a.clone();
+            new.merge(&b);
+            let (mut old, theirs) = (before(&a), before(&b));
+            merge_extra(&mut old.extra, &theirs.extra);
+            assert_eq!(again(&old), new, "merged to the same");
+        }
+        assert!(!serde_json::to_string(&friend("Leo", 5)).unwrap().contains("\"v\""), "none: nothing written");
     }
 
     /// Unknown fields merge as the known ones do, by time, on every level.

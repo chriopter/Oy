@@ -123,7 +123,11 @@ Skeleton:   uppercase, NFKD, drop nonspacing marks, U+FE0E/F, skin tones, U+200D
 ```
 New names below the minimum get `400`: 8 clusters, or 4 with a valid attestation in `Register` (§4.2); the hub may set both (`YO_NAME_MIN_UNATTESTED`, `YO_NAME_MIN_ATTESTED`). A device takes at most 3 new names shorter than 12 per UTC day; after that its minimum is 12 until the day ends. The hub knows the device by the push token in `Register`, by the App Attest key of a valid attestation (Play Integrity names no device) and, where attestation decides the minimum, by the client's address (its bucket of the day, as for new accounts per address); any one of them past 3 is enough. It keeps only a hash of each, salted with the app and the day, for today and yesterday. Name checks from an address past its short names answer `Yo-Name-Min` 12. The operator may ban push tokens by their SHA-256: a new account carrying a banned token gets `403`. Until the hub turns this on, the minimum is `YO_NAME_MIN` (default 3) for everyone. Name checks answer with `Yo-Name-Min`, the minimum for this caller. Existing shorter names still work. Reserved skeletons count as taken (`409`), and so does a new name a name rule of its app refuses (a word no name may hold, in any spelling: `p0rn`, `PornAnime`); the answer is the same, never naming the rule. Names held from before a rule stay their holders'.
 ### 2.3 Verification
-Users compare the safety number as 60 digits (`display_string`) or QR (`compare`). libsignal Fingerprint v2 covers both user ids and `🔐 account keys`, 5200 iterations. Where both accounts have an identity (§2.6): version 3, each stable id being the user id followed by SHA-256 of its identity key, so a match also says both see the same identities; a v2 code does not match a v3 one. Verification survives a new device. A changed verified key warns; clients block sends until `confirm_identity`. Not on a stateless account (§3.3), which takes identity keys from the hub.
+Users compare the safety number as 60 digits (`display_string`) or QR (`compare`). libsignal Fingerprint v2 covers both user ids and `🔐 account keys`, 5200 iterations. Where both accounts have an identity (§2.6): version 3, each stable id being the user id followed by SHA-256 of its identity key, so a match also says both see the same identities; a v2 code does not match a v3 one. Verification survives a new device. A changed checked key warns; clients block sends until `confirm_identity`. Not on a stateless account (§3.3), which takes identity keys from the hub.
+
+**An account's own code** (a QR code with its name) carries a mark of its key: base64url of the first 16 bytes of SHA-256("oy code v1" || user id || `🔐 account key`). Who scans it compares the mark with the key the hub names: another one MUST NOT be added by that code; the same one is pinned. A code may be a picture passed on, so this is the lesser of two states: *matches the code*, and *verified with the person* (the safety number compared or scanned). A code never lowers the second to the first.
+
+The checked binding, the key itself and how it was checked, is kept in the storage (`v`, §4.3), so every device of the account holds the hub to it: a device new to the contact pins that key before the hub names one, and one that has another key pinned holds its sends and warns. Confirming a new key stores it as not checked (`h` 0), which ends the hold on the other devices for that key only.
 ### 2.4 Recovery
 A recovered phone keeps the account and its verification. It gets a new device identity and starts fresh sessions. Without recovery it starts a new account. The `🔑 recovery key` and optional `🔐 passkey` each open `K`. It opens the sealed `🔐 account key`.
 ```mermaid
@@ -776,7 +780,9 @@ key  = HKDF(private part of the 🔐 account key, "yo storage v1")
 data = nonce[12] || ChaCha20-Poly1305(key, nonce, pad(JSON), aad = "yo storage v1" || user id)
        // pad to 1, 4, 16 or 60 KiB minus 28 bytes so encrypted data fills the bucket
 JSON = { "version": n,
-         "friends": { "<user id>": { "n": name, "c": colour, "b": blocked, "r": removed } },
+         "friends": { "<user id>": { "n": name, "c": colour, "b": blocked, "r": removed,
+                                         "v": { "h": 0 not checked | 1 matches the code | 2 verified with the person,
+                                                "k": the 🔐 account key it is about (base64url) } } },   // §2.3
          "ro": requests from strangers,
          "pk": own 🔑 profile key, "pg": its generation,
          "pd": [generation, tag] of the own key every contact was given,   // tag: the first 6 bytes of its SHA-256

@@ -186,6 +186,7 @@ impl<C: AppContent> Client<C> {
             handles: c.handles.clone(),
             name: c.name.clone(),
             verified: c.verified,
+            code: c.code && !c.verified,
             unconfirmed: c.unconfirmed,
             blocked: c.blocked,
             gone: c.gone,
@@ -210,6 +211,7 @@ impl<C: AppContent> Client<C> {
                 handles: c.handles.clone(),
                 name: c.name.clone(),
                 verified: c.verified,
+                code: c.code && !c.verified,
                 unconfirmed: c.unconfirmed,
                 blocked: c.blocked,
                 gone: c.gone,
@@ -353,15 +355,47 @@ impl<C: AppContent> Client<C> {
         self.atomic(|c| {
             let contact = c.state.contacts.get_mut(&user).ok_or(Error::NoSuchAccount)?;
             contact.verified = verified;
+            contact.code &= verified;
+            c.store_binding(&user);
             c.persist()
         })
     }
 
-    /// Accepts a verified contact's new account key: sending to it goes on (unverified until compared again).
+    /// Accepts a checked contact's new account key: sending to it goes on (unverified until compared again).
     pub fn confirm_identity(&mut self, who: &str) -> Result<()> {
         let user = self.contact_user(who)?;
         self.atomic(|c| {
             c.state.contacts.get_mut(&user).ok_or(Error::NoSuchAccount)?.unconfirmed = false;
+            c.store_binding(&user);
+            c.persist()
+        })
+    }
+
+    /// What this account's own code says of its key (spec 2.3), beside the name.
+    pub fn code_mark(&self) -> String {
+        let user = unhex(&self.state.user_id).unwrap_or_default();
+        identity::code_mark(&user, &self.my_account_key())
+    }
+
+    /// A contact whose own code was scanned and matched the account key the hub named (`Found::code_matches`): pinned to
+    /// that key, and noted as matching. It says less than a verification, which stays, and ends no hold: a code may be
+    /// a picture or a link from anyone. Nothing for one who is no contact (a request is not one yet).
+    pub fn match_code(&mut self, user: &str, account_key: &Key) -> Result<()> {
+        if self.state.stateless || user == self.state.user_id {
+            return Ok(());
+        }
+        self.page_of_opened(user)?;
+        self.atomic(|c| {
+            if c.state.contacts.get(user).is_none_or(|contact| !contact.accepted) {
+                return Err(Error::NoSuchAccount);
+            }
+            c.pin(user, *account_key, None);
+            let contact = c.state.contacts.get_mut(user).ok_or(Error::NoSuchAccount)?;
+            if contact.verified || contact.code || contact.unconfirmed {
+                return c.persist();
+            }
+            contact.code = true;
+            c.store_binding(user);
             c.persist()
         })
     }

@@ -1794,3 +1794,128 @@ fn what_a_certificate_out_of_date_costs() {
     }
     println!("asked {} times", line.certificates());
 }
+
+/// How a contact stands with a client: verified, matching the code, held.
+fn checked(c: &Client, user: &str) -> (bool, bool, bool) {
+    let contact = c.contact_info(user).expect("a contact");
+    (contact.verified, contact.code, contact.unconfirmed)
+}
+
+fn warned(c: &mut Client) -> usize {
+    let events = c.sync(0).unwrap();
+    c.acknowledge_only(|_| true);
+    events.iter().filter(|e| matches!(e, Event::IdentityChanged { .. })).count()
+}
+
+/// A friend by their code (spec 2.3): the mark fits the key the hub names, or the code is not theirs. It says less than
+/// a verification, never replaces one, and makes no contact.
+#[test]
+fn a_scanned_code_says_whether_the_hub_names_the_same_key() {
+    let Pair { mut a, mut b, b_id, _world: w, .. } = pair("CODE");
+    let found = a.whois_begin(&b_id).unwrap().ask().unwrap();
+    assert!(found.code_matches(&b.code_mark()));
+    assert!(!found.code_matches(&a.code_mark()) && !found.code_matches("") && !found.code_matches("other"));
+    a.match_code(&b_id, &found.account_key).unwrap();
+    assert_eq!(checked(&a, &b_id), (false, true, false));
+    a.set_verified(&b_id, true).unwrap();
+    a.match_code(&b_id, &found.account_key).unwrap();
+    assert_eq!(checked(&a, &b_id), (true, false, false), "not lowered");
+    a.set_verified(&b_id, false).unwrap();
+    assert_eq!(checked(&a, &b_id), (false, false, false), "cleared: neither");
+    let stranger = register(Watch::new(&w, 0), "CODESTRANGER", None, &w.zk);
+    assert!(a.match_code(stranger.user_id(), &[1; 32]).is_err(), "no contact by a code alone");
+    a.send(&b_id, text("goes")).unwrap();
+    assert_eq!(texts(&mut b), ["goes"]);
+}
+
+/// What was checked on one device holds on the others, one there already and one new, and so does clearing it.
+#[test]
+fn a_checked_key_reaches_the_other_devices() {
+    let Pair { mut a, mut b, b_id, _world: w, .. } = pair("BOUND");
+    let mut a2 = register(Watch::new(&w, 0), "BOUNDAAA", Some(a.account_secret()), &w.zk);
+    rounds(2, &mut [&mut a, &mut a2, &mut b]);
+    let key = a.whois_begin(&b_id).unwrap().ask().unwrap().account_key;
+    a.match_code(&b_id, &key).unwrap();
+    rounds(2, &mut [&mut a, &mut a2]);
+    assert_eq!(checked(&a2, &b_id), (false, true, false));
+    a2.set_verified(&b_id, true).unwrap();
+    rounds(2, &mut [&mut a2, &mut a]);
+    assert_eq!(checked(&a, &b_id), (true, false, false));
+    let mut a3 = register(Watch::new(&w, 0), "BOUNDAAA", Some(a.account_secret()), &w.zk);
+    rounds(1, &mut [&mut a3]);
+    assert_eq!(checked(&a3, &b_id), (true, false, false), "a new device, before it asked the hub for them");
+    a3.send(&b_id, text("from the new one")).unwrap();
+    assert_eq!(texts(&mut b), ["from the new one"]);
+    a.set_verified(&b_id, false).unwrap();
+    rounds(2, &mut [&mut a, &mut a2]);
+    // The newest is not told yet by one that asked for its devices a moment ago: it reads the storage by itself.
+    a3.read_storage_for_tests().unwrap();
+    for c in [&a2, &a3] {
+        assert_eq!(checked(c, &b_id), (false, false, false));
+    }
+}
+
+/// The hub names one device another key than the one checked elsewhere: held and told there, once, on a device that
+/// has a key pinned as on one new to the contact. Confirmed on one, the others go on for that key.
+#[test]
+fn another_key_than_the_one_checked_elsewhere_is_held() {
+    for by_code in [false, true] {
+        let name = if by_code { "OTHERCODE" } else { "OTHERKEY" };
+        let Pair { a, line, mut b, b_id, _world: w, .. } = pair(name);
+        let full = format!("{name}AAA");
+        let mut a2 = register(Watch::new(&w, 0), &full, Some(a.account_secret()), &w.zk);
+        // The first device was told another key, and the person checked that one.
+        let mut saved = a.saved();
+        saved.state.contacts.get_mut(&b_id).unwrap().account_key = [9; 32];
+        let mut a = Client::restore(line.clone(), &saved).unwrap();
+        a2.send(&b_id, text("before")).unwrap();
+        rounds(2, &mut [&mut a2, &mut b]);
+        if by_code {
+            a.match_code(&b_id, &[9; 32]).unwrap();
+        } else {
+            a.set_verified(&b_id, true).unwrap();
+        }
+        a.read_storage_for_tests().unwrap();
+        a.maintenance().unwrap();
+        a2.read_storage_for_tests().unwrap();
+        assert_eq!((checked(&a2, &b_id), warned(&mut a2)), ((false, false, true), 1), "{name}: held and told");
+        a2.read_storage_for_tests().unwrap();
+        assert_eq!(warned(&mut a2), 0, "{name}: told once");
+        texts(&mut b);
+        let _ = a2.send(&b_id, text("held"));
+        assert!(texts(&mut b).is_empty(), "{name}: nothing goes");
+        // One new to them: the checked key first, so the hub is a change.
+        let mut a3 = register(Watch::new(&w, 0), &full, Some(a2.account_secret()), &w.zk);
+        rounds(1, &mut [&mut a3]);
+        let _ = a3.send(&b_id, text("held too"));
+        assert!(texts(&mut b).is_empty(), "{name}: nor from a new device");
+        assert_eq!(checked(&a3, &b_id), (false, false, true));
+        a2.confirm_identity(&b_id).unwrap();
+        rounds(2, &mut [&mut a2]);
+        a3.read_storage_for_tests().unwrap();
+        assert_eq!((checked(&a2, &b_id), checked(&a3, &b_id)), ((false, false, false), (false, false, false)));
+        a3.send(&b_id, text("on")).unwrap();
+        rounds(2, &mut [&mut a3]);
+        // b asks the hub for the account's devices once a minute, and did for a2.
+        let clock = Moved::default();
+        clock.on(&mut b);
+        clock.pass(&mut b, 61_000);
+        let got = texts(&mut b);
+        assert!(got.contains(&"on".to_owned()), "{name}: {got:?} {:?} {:?}", a3.outbox_view(), b.drop_reasons());
+    }
+}
+
+/// Contacts verified by a build of before go into the storage once.
+#[test]
+fn a_contact_verified_before_reaches_the_other_devices() {
+    let Pair { a, line, b_id, _world: w, .. } = pair("EARLIER");
+    let mut saved = a.saved();
+    saved.state.contacts.get_mut(&b_id).unwrap().verified = true;
+    saved.state.bindings_stored = false;
+    saved.state.storage_fetched = false;
+    let mut a = Client::restore(line, &saved).unwrap();
+    rounds(2, &mut [&mut a]);
+    let mut a2 = register(Watch::new(&w, 0), "EARLIERAAA", Some(a.account_secret()), &w.zk);
+    rounds(1, &mut [&mut a2]);
+    assert_eq!(checked(&a2, &b_id), (true, false, false));
+}

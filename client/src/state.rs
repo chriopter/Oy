@@ -820,6 +820,9 @@ pub struct Contact {
     pub account_key: Key,
     pub name: Option<String>,
     pub verified: bool,
+    /// The account key matches the contact's own code (spec 2.3); `verified` says more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code: bool,
     /// The key changed after the contact was verified: nothing is sent until the person confirms it (spec 2.3).
     pub unconfirmed: bool,
     pub blocked: bool,
@@ -1265,6 +1268,9 @@ pub struct State<C> {
     /// what the record held never reached the hub).
     #[serde(default)]
     pub storage_paged: bool,
+    /// The contacts verified before the storage kept bindings (spec 2.3) went into it once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bindings_stored: bool,
     /// Each message sent is strictly later than this.
     pub last_sent_ms: u64,
     /// Hashes of the last messages received (sender and plaintext): a copy sent again (3.2) is skipped.
