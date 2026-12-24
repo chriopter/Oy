@@ -44,10 +44,18 @@ impl<C: AppContent> Store<C> for Memory<C> {
     }
 }
 
+/// A key of a chain (its name and number) and a place in it.
+type Place = ([u8; 16], u32, u32);
+static LEFT: Mutex<BTreeMap<Place, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+/// What left this process encrypted once so far (`left_once`), by its place.
+pub fn places_left() -> Vec<(Place, Vec<u8>)> {
+    let left = LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    left.iter().map(|(place, message)| (*place, message.clone())).collect()
+}
+
 /// Every message encrypted once that left this process, by its place in its chain: again only as it was.
 pub(crate) fn left_once(message: &[u8]) {
-    type Place = ([u8; 16], u32, u32);
-    static LEFT: Mutex<BTreeMap<Place, Vec<u8>>> = Mutex::new(BTreeMap::new());
     let made = libsignal_protocol::SenderKeyMessage::try_from(message).expect("a message encrypted once");
     let place = (*made.distribution_id().as_bytes(), made.chain_id(), made.iteration());
     let mut left = LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

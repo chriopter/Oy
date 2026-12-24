@@ -233,10 +233,10 @@ impl Lazy {
     }
 
     /// `prefix`: this part's (`PREFIXES`).
-    fn remove_all(&mut self, prefix: &str) -> Result<()> {
+    fn remove_unless(&mut self, prefix: &str, stays: impl Fn(&str) -> bool) -> Result<()> {
         let from = prefix.len() + 1;
         let names: Vec<String> = self.each(prefix)?.into_iter().map(|(name, _)| name[from..].to_owned()).collect();
-        names.iter().for_each(|name| self.remove(name));
+        names.iter().filter(|name| !stays(name)).for_each(|name| self.remove(name));
         Ok(())
     }
 
@@ -1027,8 +1027,9 @@ impl SenderKeys {
         self.0.remove(chain);
     }
 
-    pub fn forget_all(&mut self) -> Result<()> {
-        self.0.remove_all("g")
+    /// Only those `which` names stay.
+    pub fn keep(&mut self, which: impl Fn(&str) -> bool) -> Result<()> {
+        self.0.remove_unless("g", which)
     }
 
     /// The keys under this name as they stand, to know whether they changed; none: none is kept.
@@ -1051,7 +1052,7 @@ impl Waiting {
     }
 
     pub fn forget_all(&mut self) -> Result<()> {
-        self.0.remove_all("w")
+        self.0.remove_unless("w", |_| false)
     }
 }
 

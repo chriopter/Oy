@@ -5,6 +5,7 @@ use crate::state::{hex, OwnChain, Reads};
 use crate::{decode, encode, signal, AppContent, Client, Key, Message, Result};
 use oyip::seal::control::{self, Control, Epoch, GroupTag};
 use oyip::seal::envelope::Plain;
+use std::collections::BTreeSet;
 
 /// In place of its epoch: a device that may have a sender key, but is not known to.
 pub(crate) const MAY_HAVE: Epoch = [0; 8];
@@ -28,11 +29,29 @@ impl<C: AppContent> Client<C> {
         if let Some(epoch) = self.state.epoch {
             return Ok(epoch);
         }
-        // None yet, or a build of before dropped it: with what it left of others' keys.
-        self.records.sender_keys.forget_all()?;
+        // None yet, or a build of before dropped it: whatever that left of this device's own chains, a copy may have it.
+        self.state.own_chains.clear();
+        self.state.chains_given.clear();
+        self.state.sent_once.clear();
         self.records.waiting.forget_all()?;
         self.state.waiting.clear();
+        // Others' only read: what waits at the hub since. Of who may still write now, whatever changed under that build.
+        let theirs = self.chains_now();
+        self.records.sender_keys.keep(|chain| theirs.contains(chain))?;
         Ok(*self.state.epoch.insert(crate::identity::random()))
+    }
+
+    /// The names of the chains others may have: a group's members' who are not blocked, of each device listed.
+    fn chains_now(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        for (id, group) in self.state.groups.iter().filter(|(_, group)| !group.left) {
+            for user in group.members.iter().filter(|user| !self.blocked(user)) {
+                let devices = self.devices_of(user);
+                let listed = devices.iter().filter(|device| self.vouched(user, &device.key));
+                names.extend(listed.map(|device| signal::chain_name(id, user, &device.key)));
+            }
+        }
+        names
     }
 
     /// This device's chain for a group, made if there is none.
@@ -77,6 +96,10 @@ impl<C: AppContent> Client<C> {
     /// The sender key a group's message carries is kept, once the group is known here: its device's next messages may
     /// come encrypted with it. Also from someone blocked: their sessions go on too.
     pub(crate) fn take_sender_key(&mut self, user: &str, device: &Key, plaintext: &[u8], group: Option<GroupTag>) {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.says_no_reads {
+            return;
+        }
         let Some((tag, key)) = group.zip(control::sender_key_in(plaintext)) else { return };
         let id = crate::groups::group_id_of(&tag.key);
         let theirs = |g: &crate::state::Group| {
@@ -164,7 +187,7 @@ mod tests {
     use super::*;
     use crate::demo::Demo;
     use crate::device_tests::{phone, rostered};
-    use crate::state::{Given, Group};
+    use crate::state::{Given, Group, SendOnce};
     use crate::statedb::{DbStore, Loaded, StateDb};
     use std::sync::Arc;
 
@@ -242,24 +265,18 @@ mod tests {
         assert_eq!(chains(&mut opened(&copy)), anew, "once");
     }
 
-    /// A build that does not know them drops the epoch and the chains; one reading on demand leaves others' keys behind,
-    /// which then go: they are said to be lost.
+    /// Without an epoch this device's own chains begin anew, whatever else a build of before left of them: a copy made
+    /// meanwhile has them too, and nothing here would tell.
     #[test]
-    fn after_a_build_of_before_everything_begins_anew() {
+    fn without_an_epoch_no_own_chain_goes_on() {
         let mut c = phone(1, 1);
         let first = chains(&mut c);
-        let name = signal::distribution("aa", &[3; 32]);
-        let chain = signal::chain_name("aa", "u", &[3; 32]);
-        c.records.sender_keys.take(&chain, name, &signal::new_chain(name).unwrap().1).unwrap();
-        assert_eq!(chains(&mut c), first);
-        assert!(c.records.sender_keys.stand(&chain).unwrap().is_some());
-        c.state.epoch = None;
-        c.state.chains_in = None;
-        c.state.own_chains = Default::default();
-        c.state.chains_given = Default::default();
-        let anew = chains(&mut c);
-        assert!(anew.0 != first.0 && anew.1 != first.1);
-        assert!(c.records.sender_keys.stand(&chain).unwrap().is_none());
+        c.state.chains_given.entry("aa".into()).or_default().0.insert([3; 32], [2; 8]);
+        c.state.sent_once.push(SendOnce { group: "aa".into(), sent_at: 1, message: vec![1], entries: vec![1] });
+        (c.state.epoch, c.state.chains_in) = (None, None);
+        let epoch = c.epoch().unwrap();
+        assert!(c.state.own_chains.is_empty() && c.state.chains_given.is_empty() && c.state.sent_once.is_empty());
+        assert!(epoch != first.0 && chains(&mut c).1 != first.1);
     }
 
     /// The keys of who leaves a group go for that group, those of a device removed for all, once what it sent before is

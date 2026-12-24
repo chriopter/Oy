@@ -484,6 +484,114 @@ fn what_a_removed_device_sent_before_is_read() {
     }
 }
 
+/// A build of before had this state and left others' keys: they still open what waits at the hub, once, from whom may
+/// write now. The keys of who was taken out, blocked or replaced under that build go.
+#[test]
+fn a_build_of_before_leaves_what_others_gave() {
+    type Change = fn(&mut World, &str);
+    let cases: [(&str, Change, bool); 6] = [
+        ("nothing", |_, _| {}, true),
+        ("taken out", |w, user| w.me.state.groups.get_mut(&group_id()).unwrap().members.retain(|m| m != user), false),
+        ("blocked", |w, user| w.me.state.contacts.get_mut(user).unwrap().blocked = true, false),
+        (
+            "replaced",
+            |w, user| {
+                let roster = [rostered(&phone(7, 18))];
+                w.me.take_devices(user, phone(7, 18).my_account_key(), &roster, None).unwrap();
+            },
+            false,
+        ),
+        ("left", |w, _| w.me.state.groups.get_mut(&group_id()).unwrap().left = true, false),
+        ("the group gone", |w, _| drop(w.me.state.groups.remove(&group_id())), false),
+    ];
+    for (what, change, stays) in cases {
+        let mut w = world(&[(7, 17), (8, 18)]);
+        let (key, other) = (w.key(0), w.key(1));
+        let first = [w.alone(0, "first", Some(key)), w.alone(1, "other", Some(other))];
+        w.gets(&first).unwrap();
+        let read = w.once(0, "read");
+        w.gets(std::slice::from_ref(&read)).unwrap();
+        w.shown();
+        let waits = w.once(0, "waits");
+        let user = w.them[0].user_id().to_owned();
+        let chain = signal::chain_name(&group_id(), &user, &w.them[0].state.device_key);
+        change(&mut w, &user);
+        (w.me.state.epoch, w.me.state.chains_in) = (None, None);
+        w.gets(&[read.clone(), waits.clone(), waits, read]).unwrap();
+        assert_eq!(w.shown(), if stays { vec!["waits"] } else { vec![] }, "{what}");
+        assert_eq!(w.me.records.sender_keys.stand(&chain).unwrap().is_some(), stays, "{what}");
+        let other = signal::chain_name(&group_id(), w.them[1].user_id(), &w.them[1].state.device_key);
+        let in_group = !matches!(what, "left" | "the group gone");
+        assert_eq!(w.me.records.sender_keys.stand(&other).unwrap().is_some(), in_group, "{what}: another's");
+    }
+}
+
+/// A build of before notes a message as it came, with the key beside it: read there, or here first, it is one message.
+#[test]
+fn a_message_with_a_key_is_one_for_a_build_of_before_too() {
+    let mut w = world(&[(7, 17)]);
+    let (user, device) = (w.them[0].user_id().to_owned(), w.them[0].state.device_key);
+    let as_before = |message: &[u8]| sha256(&[user.as_bytes(), &device, message].concat());
+    let key = w.key(0);
+    let first = w.alone(0, "first", Some(key.clone()));
+    w.gets(&[first]).unwrap();
+    for there_first in [true, false] {
+        w.pass(1);
+        let message = control::with_sender_key(&w.text("one").encode().unwrap(), &key).unwrap();
+        let once = w.encrypted(0, &message);
+        let once = w.sealed(0, &once, w.now());
+        w.shown();
+        if there_first {
+            w.me.state.received.push_back(as_before(&message));
+        }
+        w.gets(&[once]).unwrap();
+        assert_eq!(w.shown().len(), usize::from(!there_first));
+        assert!(w.me.state.received.contains(&as_before(&message)));
+    }
+}
+
+/// Who asks for a message again and may not have it, or not now: nothing leaves, and no key waits to.
+#[test]
+fn who_may_not_have_it_is_sent_no_key_again() {
+    type Change = fn(&mut Client, &str);
+    let cases: [(&str, Change, bool); 4] = [
+        ("a member", |_, _| {}, true),
+        ("blocked", |c, me| c.state.contacts.get_mut(me).unwrap().blocked = true, false),
+        ("unconfirmed", |c, me| c.state.contacts.get_mut(me).unwrap().unconfirmed = true, false),
+        ("taken out", |c, me| c.state.groups.get_mut(&group_id()).unwrap().members.retain(|m| m != me), false),
+    ];
+    for (what, change, gets) in cases {
+        let mut w = world(&[(7, 17)]);
+        w.them[0].state.group_send = true;
+        let one = w.once(0, "one");
+        let message = w.text("one").encode().unwrap();
+        w.keeps(0, message);
+        w.gets(&[one]).unwrap();
+        w.pass(60_000);
+        w.me.answer_due().unwrap();
+        let (their_id, my_id) = (w.them[0].user_id().to_owned(), w.me.user_id().to_owned());
+        let device = w.them[0].state.device_key;
+        let ask = |o: &&state::Outgoing| o.user == their_id && o.device == Some(device);
+        let ask = w.me.state.outbox.iter().find(ask).expect("asked").plain.clone();
+        let (my_device, them) = (w.me.state.device_key, &mut w.them[0]);
+        change(them, &my_id);
+        let address = them.address(&my_id, 1).unwrap();
+        them.decryption_error(&my_id, my_device, &address, &ask).unwrap();
+        let has_key = |o: &state::Outgoing| {
+            let plain = decode::<oyip::seal::envelope::Plain>(&o.plain).unwrap();
+            control::sender_key_in(plain.content.as_slice()).is_some()
+        };
+        assert_eq!(them.state.outbox.iter().any(has_key), gets, "{what}");
+        assert_eq!(them.state.chains_given.values().any(|given| given.0.contains_key(&my_device)), gets, "{what}");
+        let _ = them.deliveries();
+        assert_eq!(
+            them.state.outbox.iter().any(|o| !o.payloads.is_empty()),
+            gets,
+            "{what}: nothing encrypted for them"
+        );
+    }
+}
+
 /// One that floods a group with what nobody can open, from several devices, neither holds up the inbox nor costs an
 /// honest one a message: all of its chain wait beside that and are read once the key comes.
 #[test]

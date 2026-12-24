@@ -360,9 +360,18 @@ impl<C: AppContent> Client<C> {
     }
 
     /// A message to be sent again as it goes to one device: a group's with this device's sender key as it is now, for
-    /// that device asked for it.
-    pub(crate) fn again_with_chain(&mut self, message: Vec<u8>, tag: Option<&GroupTag>, device: Key) -> Vec<u8> {
-        let Some(group) = tag.map(|tag| crate::groups::group_id_of(&tag.key)).filter(|_| self.state.group_send) else {
+    /// that device asked for it. Without it to who may not have it now: what is held back goes once that ends.
+    pub(crate) fn again_with_chain(
+        &mut self,
+        user: &str,
+        message: Vec<u8>,
+        tag: Option<&GroupTag>,
+        device: Key,
+    ) -> Vec<u8> {
+        let Some(group) = tag
+            .map(|tag| crate::groups::group_id_of(&tag.key))
+            .filter(|_| self.state.group_send && self.may_have_chain(user))
+        else {
             return message;
         };
         let name = signal::distribution(&group, &self.state.device_key);

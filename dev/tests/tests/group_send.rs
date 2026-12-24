@@ -39,6 +39,14 @@ fn takes_them(url: &str) -> bool {
     Client::hub_group_send(&mesh_harness::Line::new(url, 0)).unwrap()
 }
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+}
+
 /// What becomes of a request.
 enum Fate {
     /// Never seen by the hub.
@@ -188,11 +196,14 @@ impl Phone {
         self.client.set_clock(Arc::new(move || oy_client::wall_ms() + ahead.load(Relaxed)));
     }
 
-    /// A release before opens the state, and saves it without what it does not know.
-    fn goes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>) {
+    /// A release before opens the state, and saves it without what it does not know; one that reads the sessions on
+    /// demand `leaves` the keys beside them.
+    fn goes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>, leaves: bool) {
         self.build(w, 0);
         let mut saved = self.client.saved();
-        saved.records.retain(|name, _| !name.starts_with("g/") && !name.starts_with("w/"));
+        saved
+            .records
+            .retain(|name, _| leaves && name.starts_with("g/") || !name.starts_with("g/") && !name.starts_with("w/"));
         let state = &mut saved.state;
         (state.epoch, state.chains_in, state.group_send) = (None, None, false);
         state.own_chains.clear();
@@ -205,8 +216,8 @@ impl Phone {
         self.client.say_no_reads_for_tests();
     }
 
-    fn comes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>) {
-        self.goes_back(w, ahead);
+    fn comes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>, leaves: bool) {
+        self.goes_back(w, ahead, leaves);
         self.build(w, 1);
         self.clock(ahead);
     }
@@ -383,19 +394,25 @@ fn who_never_says_it_costs_only_their_own_delivery() {
     }
 }
 
-/// A phone goes back to a release before, which drops its keys, with messages waiting that release cannot read, and
-/// comes back: each is shown once, whether the writer wrote meanwhile (over the session then) or not (asked for).
+/// A phone goes back to a release before with messages waiting that release cannot read, and comes back: each is shown
+/// once, whether the writer wrote meanwhile (over the session then) or not. With the keys from before, if that release
+/// left them, they are read from the hub, whatever else was written; else they are asked for.
 #[test]
 fn a_phone_that_goes_back_and_comes_again_loses_nothing() {
     let w = world();
-    for wrote in [true, false] {
-        let (mut phones, id) = group(&w, if wrote { "BACKW" } else { "BACKS" }, 3, 1);
+    for (name, waits, wrote, leaves) in
+        [("BACKW", 15, true, false), ("BACKS", 15, false, false), ("BACKL", 15, true, true), ("BACKM", 95, false, true)]
+    {
+        let (mut phones, id) = group(&w, name, 3, 1);
         let ahead = ahead(&mut phones);
         phones[0].say(&id, "key");
-        let mut texts: Vec<String> = (0..15).map(|n| format!("waits {n}")).collect();
+        if leaves {
+            phones[1].round();
+        }
+        let mut texts: Vec<String> = (0..waits).map(|n| format!("waits {n}")).collect();
         texts.iter().for_each(|text| phones[0].say(&id, text));
         assert_eq!(phones[0].wire.went().0, texts.len());
-        phones[1].goes_back(&w, &ahead);
+        phones[1].goes_back(&w, &ahead, leaves);
         phones[1].round();
         assert_eq!(phones[1].shown.len(), 1, "the key's message: {:?}", phones[1].shown);
         if wrote {
@@ -405,7 +422,14 @@ fn a_phone_that_goes_back_and_comes_again_loses_nothing() {
             phones[1].round();
             assert_eq!(phones[1].shown.len(), 1 + texts.len(), "{:?}", phones[1].shown);
         }
-        phones[1].comes_back(&w, &ahead);
+        if leaves {
+            // More than the writer keeps to send again.
+            let to = phones[1].client.user_id().to_owned();
+            for n in 0..100 {
+                phones[0].client.send(&to, Demo::Text(format!("alone {n}"))).unwrap();
+            }
+        }
+        phones[1].comes_back(&w, &ahead, leaves);
         hours(&mut phones, &ahead, 4);
         all_have(&mut phones, 0, |_| true, &texts.iter().map(String::as_str).collect::<Vec<_>>());
     }
@@ -696,33 +720,14 @@ fn two_processes_on_one_state_share_its_chain() {
     assert_eq!(phones[0].wire.went(), (1, 0));
     let dir = Folder::new("both");
     let path = dir.0.join("state.sqlite");
-    let db = || Arc::new(StateDb::open_fresh(&path, KEY, Arc::new(|_| {})).unwrap());
-    phones[0].client.persist_to(Arc::new(DbStore::new(db(), None, None)), KEY).unwrap();
-    let open = || {
-        let db = db();
-        let Loaded::Newer { word, state, records } = db.load::<Demo>(None, &KEY).unwrap() else { panic!("a state") };
-        let (mut client, _) = Client::from_snapshot(inside(&w.url, 1), *state, records, false).unwrap();
-        client.set_zk_params(&w.zk).unwrap();
-        client.keep_in(Arc::new(DbStore::new(db, Some(word), None)), KEY);
-        client
-    };
-    const EACH: usize = 12;
+    let db = Arc::new(StateDb::open_fresh(&path, KEY, Arc::new(|_| {})).unwrap());
+    phones[0].client.persist_to(Arc::new(DbStore::new(db, None, None)), KEY).unwrap();
+    let open = || open_beside(&path, &w);
     let again = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for who in ["app", "extension"] {
             let (open, id, again) = (&open, &id, &again);
-            scope.spawn(move || {
-                let mut client = open();
-                for n in 0..EACH {
-                    let text = format!("{who} {n}");
-                    while !wrote(&client, &text) {
-                        if client.send_group(id, Demo::Text(text.clone())).is_err() {
-                            again.fetch_add(1, Relaxed);
-                            client = open();
-                        }
-                    }
-                }
-            });
+            scope.spawn(move || again.fetch_add(says_each(who, id, open), Relaxed));
         }
     });
     assert!(again.into_inner() > 0, "never at once");
@@ -737,6 +742,95 @@ fn two_processes_on_one_state_share_its_chain() {
     let texts: Vec<String> =
         ["app", "extension"].iter().flat_map(|w| (0..EACH).map(move |n| format!("{w} {n}"))).collect();
     all_have(&mut phones, 0, |_| true, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// The same with two processes, as an app and its extension are: this program started twice more. Each says what left it.
+#[test]
+fn two_real_processes_on_one_state_share_its_chain() {
+    let w = world();
+    let (mut phones, id) = group(&w, "PROC", 3, 1);
+    phones[0].say(&id, "key");
+    phones[0].say(&id, "once");
+    let dir = Folder::new("both");
+    let path = dir.0.join("state.sqlite");
+    let db = Arc::new(StateDb::open_fresh(&path, KEY, Arc::new(|_| {})).unwrap());
+    phones[0].client.persist_to(Arc::new(DbStore::new(db, None, None)), KEY).unwrap();
+    let start = |who: &str| {
+        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        run.args(["one_of_two_processes", "--exact", "--ignored", "--nocapture"]);
+        run.env("STATE", &path).env("HUB", &w.url).env("ZK", hex(&w.zk)).env("GROUP", &id).env("WHO", who);
+        run.stdout(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    let both = ["app", "extension"].map(start);
+    let mut places: BTreeMap<String, String> = BTreeMap::new();
+    let (mut again, mut lines) = (0, 0);
+    for one in both {
+        let out = one.wait_with_output().unwrap();
+        assert!(out.status.success());
+        for line in String::from_utf8(out.stdout).unwrap().lines() {
+            if let Some((place, message)) = line.strip_prefix("LEFT ").and_then(|line| line.split_once(' ')) {
+                lines += 1;
+                let first = places.entry(place.into()).or_insert_with(|| message.into());
+                assert_eq!(first, message, "a place twice: {place}");
+            }
+            again += line.strip_prefix("AGAIN ").map_or(0, |n| n.parse::<usize>().unwrap());
+        }
+    }
+    assert!(again > 0, "never at once");
+    assert!(lines >= 2 * EACH, "{lines}");
+    phones[0].client = open_beside(&path, &w);
+    let texts: Vec<String> =
+        ["app", "extension"].iter().flat_map(|w| (0..EACH).map(move |n| format!("{w} {n}"))).collect();
+    all_have(&mut phones, 0, |_| true, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+#[test]
+#[ignore = "a process of `two_real_processes_on_one_state_share_its_chain`"]
+fn one_of_two_processes() {
+    if std::env::var_os("STATE").is_none() {
+        return;
+    }
+    let var = |name: &str| std::env::var(name).unwrap();
+    // Both begin at once.
+    let there = |who: &str| std::path::PathBuf::from(format!("{}.{who}", var("STATE")));
+    std::fs::write(there(&var("WHO")), []).unwrap();
+    while !["app", "extension"].iter().all(|who| there(who).exists()) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let w = World { url: var("HUB"), zk: unhex(&var("ZK")), _node: None };
+    let again = says_each(&var("WHO"), &var("GROUP"), || open_beside(var("STATE").as_ref(), &w));
+    println!("AGAIN {again}");
+    for ((name, chain, place), message) in oy_client::places_left() {
+        println!("LEFT {}/{chain}/{place} {}", hex(&name), hex(&message));
+    }
+}
+
+/// How many each of two says at once.
+const EACH: usize = 12;
+
+/// The state in this file, opened beside whoever has it open.
+fn open_beside(path: &std::path::Path, w: &World) -> Client {
+    let db = Arc::new(StateDb::open_fresh(path, KEY, Arc::new(|_| {})).unwrap());
+    let Loaded::Newer { word, state, records } = db.load::<Demo>(None, &KEY).unwrap() else { panic!("a state") };
+    let (mut client, _) = Client::from_snapshot(inside(&w.url, 1), *state, records, false).unwrap();
+    client.set_zk_params(&w.zk).unwrap();
+    client.keep_in(Arc::new(DbStore::new(db, Some(word), None)), KEY);
+    client
+}
+
+/// Says its texts one after the other, the state read again whenever another wrote it; how often that was.
+fn says_each(who: &str, group: &str, open: impl Fn() -> Client) -> usize {
+    let (mut client, mut again) = (open(), 0);
+    for n in 0..EACH {
+        let text = format!("{who} {n}");
+        while !wrote(&client, &text) {
+            if client.send_group(group, Demo::Text(text.clone())).is_err() {
+                again += 1;
+                client = open();
+            }
+        }
+    }
+    again
 }
 
 /// Whether a text is among what this state sent.

@@ -1133,18 +1133,18 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether this plaintext from `user` comes for the first time (the last `SEEN` kept), noting it.
-    /// One with a sender key beside it is the same as without.
+    /// One with a sender key beside it is the same as without; noted as it came too, as a build of before knows it.
     pub(super) fn first_time(&mut self, user: &str, device: &Key, plaintext: &[u8]) -> bool {
         let without = control::without_sender_key(plaintext);
-        let plaintext = without.as_deref().unwrap_or(plaintext);
-        let id = sha256(&[user.as_bytes(), device, plaintext].concat());
+        let id = |plaintext: &[u8]| sha256(&[user.as_bytes(), device, plaintext].concat());
+        let ids = [Some(id(plaintext)), without.as_deref().map(id)];
         // Kept permanently (a migration of local data): ids saved before multi-device name no device.
         let legacy = sha256(&[user.as_bytes(), plaintext].concat());
-        if self.state.received.contains(&id) || self.state.received.contains(&legacy) {
+        if ids.iter().flatten().chain([&legacy]).any(|id| self.state.received.contains(id)) {
             return false;
         }
-        self.state.received.push_back(id);
-        if self.state.received.len() > SEEN {
+        self.state.received.extend(ids.into_iter().flatten());
+        while self.state.received.len() > SEEN {
             self.state.received.pop_front();
         }
         true
@@ -1367,7 +1367,7 @@ impl<C: AppContent> Client<C> {
                 if in_group {
                     let message = match error.ratchet_key() {
                         Some(_) => message,
-                        None => self.again_with_chain(message, tag.as_ref(), device),
+                        None => self.again_with_chain(user, message, tag.as_ref(), device),
                     };
                     self.enqueue_with_urgency(user, encode(&Plain { to: None, content: message.into() }), true);
                     self.state.outbox.back_mut().expect("enqueued").audience = vec![device];

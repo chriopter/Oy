@@ -63,6 +63,8 @@ pub mod statedb;
 pub mod storage;
 #[cfg(any(test, feature = "test-support"))]
 mod testing;
+#[cfg(any(test, feature = "test-support"))]
+pub use testing::places_left;
 mod their_key;
 use their_key::key_word;
 pub mod timing;
@@ -881,7 +883,7 @@ pub struct Client<C: AppContent> {
     /// How many receives fail once done, taken back whole (`fail_receives_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     failing_receives: usize,
-    /// As a build that does not read a group's messages encrypted once: it never says so.
+    /// As a build that does not read a group's messages encrypted once: it never says so, and keeps no key.
     #[cfg(any(test, feature = "test-support"))]
     says_no_reads: bool,
     /// The hub's zkgroup public params the app pins (spec 3.4, `set_zk_params`): none, no groups.

@@ -78,6 +78,8 @@ impl<C: AppContent> Client<C> {
     /// Reads one, in this order: whether it was read before, whether its sender may write to the group, whether its
     /// device is the account's, then the message. False: not yet, its key (or its sender) is not known here.
     fn read_once(&mut self, once: &Once) -> Result<bool> {
+        // First, whether the keys here are still to be used.
+        self.epoch()?;
         let (about, user, group) = (&once.about, once.user(), hex(&once.about.group));
         // The same envelope again (an answer lost, or made another of on the hub), whatever was read meanwhile.
         if about.device == self.state.device_key || self.state.seen.contains(&about.hash) {
