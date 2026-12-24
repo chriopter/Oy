@@ -282,8 +282,6 @@ pub struct Hub {
     pushes: Mutex<mail::Pushes>,
     /// Pushes APNs refused for now that wait to go again (`mail::push`): past these a refused one is given up.
     pushes_again: Arc<Semaphore>,
-    /// Places for acknowledgements whose deletes go on after their answer (`mail::ACKS_BEHIND`).
-    acks_behind: Arc<Semaphore>,
     /// Devices whose push token is looked for again after a Yo (`mail::Hub::push_late`).
     late_tokens: Mutex<mail::LateTokens>,
     /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
@@ -429,7 +427,6 @@ impl Hub {
             halted: std::sync::OnceLock::new(),
             pushes: Mutex::default(),
             pushes_again: Arc::new(Semaphore::new(PUSHES_AGAIN)),
-            acks_behind: Arc::new(Semaphore::new(mail::ACKS_BEHIND)),
             late_tokens: Mutex::default(),
             waiting: Mutex::default(),
             others: Mutex::default(),
@@ -724,7 +721,6 @@ impl Hub {
             // It stops the instances once the hub closes; it is given the time to.
             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), supervisor).await;
         }
-        self.acks_done().await;
         for task in [watcher, asker, keeper, relayer].into_iter().flatten() {
             task.abort();
         }
@@ -2788,7 +2784,7 @@ mod tests {
         assert_eq!((limited.0, &limited.2[..]), (429, &b"recipient 3600"[..]), "as any limit of this inbox");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(pushes(), 0, "never a push");
-        assert!(!hub.db.still_waits(&[1; 16], &Default::default()).unwrap(), "nor does one wait for them");
+        assert!(!hub.db.still_waits(&[1; 16]).unwrap(), "nor does one wait for them");
         let starts = oyip::b64(&[EARLIER, SEALED, 0]);
         assert_eq!(&starts[..2], db::EARLIER_STARTS, "as the mesh has them");
         // Its friends' go on, with a push; what showed the present key is not marked.

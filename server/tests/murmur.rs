@@ -4525,52 +4525,6 @@ async fn a_readers_home_and_fetch_node_with_the_relay_every_yo_once_one_push_eac
     assert_eq!(homes(&cluster, reader.device).await.0, "hub-2");
 }
 
-/// An acknowledgement is answered before its envelope is deleted at the other nodes. With those out of reach: answered
-/// all the same, and the envelope not handed out meanwhile. The node killed then: handed out once more by the next start,
-/// under the same id, acknowledged, gone at every node. Stopped in order instead: nothing left. One push a Yo, never two.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_node_killed_after_an_acknowledgement_leaves_nothing_and_pushes_nothing_again() {
-    let mut cluster = relay_mesh().await;
-    let url = cluster.urls[0].clone();
-    let reader = Phone::register_with_prekeys(&url, "ackcrash", [83; 16], 1).await;
-    let push = oyip::encode(&unifiedpush("ackcrash"));
-    assert_eq!(reader.signed(&url, reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
-    push_known(&cluster, reader.device).await;
-    let hex = hex(&reader.device);
-
-    Phone::deliver_to(&url, &reader, 1).await;
-    wait_for("its push", Duration::from_secs(10), || pushes(&cluster, "ackcrash") == 1).await;
-    let ids: Vec<u64> = reader.inbox(&url, 0).await.items.iter().map(|i| i.id).collect();
-    assert_eq!(ids.len(), 1);
-    cluster.signal(1, "-STOP");
-    cluster.signal(2, "-STOP");
-    let started = std::time::Instant::now();
-    reader.ack(&url, ids.clone()).await;
-    assert!(started.elapsed() < Duration::from_secs(1), "waited for the others: {:?}", started.elapsed());
-    assert!(reader.inbox(&url, 0).await.items.is_empty(), "handed out again");
-    cluster.kill(0);
-    cluster.signal(1, "-CONT");
-    cluster.signal(2, "-CONT");
-    cluster.restart(0).await;
-    let url = cluster.urls[0].clone();
-    let again: Vec<u64> = reader.inbox(&url, 0).await.items.iter().map(|i| i.id).collect();
-    assert_eq!(again, ids, "the next start has it again, as the client knows it");
-    reader.ack(&url, again).await;
-    wait_for("nothing left anywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &hex) == 0).await;
-
-    Phone::deliver_to(&url, &reader, 2).await;
-    let ids: Vec<u64> = reader.inbox(&url, 0).await.items.iter().map(|i| i.id).collect();
-    assert_eq!(ids.len(), 1);
-    reader.ack(&url, ids).await;
-    cluster.signal(0, "-TERM");
-    cluster.hubs[0].wait().unwrap();
-    assert_eq!(cluster.stray_rows(WAITING, &hex), 0, "left after a stop in order");
-    cluster.restart(0).await;
-    assert!(reader.inbox(&cluster.urls[0], 0).await.items.is_empty());
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(pushes(&cluster, "ackcrash"), 2, "one push a Yo");
-}
-
 /// `held` acknowledged at `url` all at once, each again while told "later" (`503`): the slowest answer, the most under way
 /// at once, and how many were told "later". An answer that does not come is a hub that hangs.
 async fn ack_storm(url: String, held: Vec<(Arc<Phone>, u64)>) -> (Duration, usize, usize) {
@@ -4608,7 +4562,7 @@ async fn ack_storm(url: String, held: Vec<(Arc<Phone>, u64)>) -> (Duration, usiz
     (slowest, most.load(Ordering::Relaxed) as usize, later)
 }
 
-/// Far more acknowledgements at once than a hub has places for its database (32) and for deletes after the answer (256):
+/// Far more acknowledgements at once than a hub has places for its database (32):
 /// all answered, and a Yo, a fetch and `oy status` go on beside them. With all nodes there, with one cut off, and while
 /// the leader is lost and another elected. Nothing is left at any node after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

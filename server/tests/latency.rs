@@ -1328,45 +1328,6 @@ async fn a_yo_right_after_a_move() {
     }
 }
 
-/// A Yo taken in Asia or in Europe for a phone in Europe: its acknowledgement there is answered at Europe's own pace, not
-/// after the round trips that delete the other copy (a client asks for its next Yo only then). It does not come
-/// again meanwhile, and is gone everywhere after.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn an_acknowledgement_waits_for_no_other_node() {
-    if !netem() {
-        return;
-    }
-    let mesh = Mesh::start(3).await;
-    let (eu, asia) = (&mesh.urls[0], &mesh.urls[1]);
-    let phone = Phone::register(eu, &format!("ack{}", std::process::id() % 10000)).await.0;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    phone.inbox(eu, 0).await.unwrap();
-    let mut acks = vec![];
-    for from in [asia, eu, asia, eu, asia, eu, asia, eu] {
-        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
-        assert_eq!(send(from, &phone, marker).await.0, 202);
-        let got = phone.inbox(eu, 10).await.unwrap();
-        assert!(got.iter().any(|(_, m)| *m == marker), "{got:?}");
-        let ids: Vec<u64> = got.iter().map(|(id, _)| *id).collect();
-        let started = Instant::now();
-        assert_eq!(phone.ack(eu, ids.clone()).await, 204);
-        acks.push(started.elapsed());
-        // Nothing of it again, whatever Asia still holds: neither in a long poll nor in a fetch of both parts.
-        let again = phone.inbox(eu, 1).await.unwrap();
-        assert!(again.is_empty(), "handed out again: {again:?}");
-        let (_, _, first, rest) = phone.fetch_split(eu).await.unwrap();
-        assert!(first.is_empty() && rest.is_empty(), "handed out again: {first:?} {rest:?}");
-    }
-    eprintln!("acknowledged in Europe, taken in Asia and Europe by turns: {}", row(&acks));
-    let of = |first: usize| median(acks.iter().skip(first).step_by(2).copied().collect());
-    assert!(of(0) < Duration::from_millis(60) && of(1) < Duration::from_millis(60), "{acks:?}");
-    // Every copy is gone, not only left out: another node has none either.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    for url in &mesh.urls {
-        assert_eq!(phone.inbox(url, 0).await.unwrap(), [], "left at {url}");
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn lookup_and_fetch_three_voters() {
     if netem() {

@@ -256,8 +256,6 @@ pub(crate) struct Store {
     pub(crate) arrivals: std::sync::Arc<std::sync::Mutex<crate::db::Arrivals>>,
     /// What the nodes devices fetch at said of their room (`Db::ask_room`).
     pub(crate) rooms: std::sync::Mutex<crate::db::Rooms>,
-    /// Envelopes acknowledged here whose delete goes on (`Hub::ack_behind`): they take no room.
-    pub(crate) acking: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::collections::HashSet<u64>>>,
     /// Devices a delivery just now did not reach, and from when on, to be noted (`Db::note_left_out`).
     pub(crate) left_out: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, u64>>,
     /// Devices whose fetch this node noted lately (`Db::note_fetched`), not again before the mesh has it.
@@ -450,7 +448,6 @@ impl Store {
                 read_point: std::sync::Mutex::new(None),
                 arrivals: Default::default(),
                 rooms: Default::default(),
-                acking: Default::default(),
                 left_out: Default::default(),
                 fetch_noted: Default::default(),
                 takes_noted: Default::default(),
