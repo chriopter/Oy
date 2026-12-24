@@ -468,6 +468,48 @@ they do, with each sync). With every node back, such a group can be read and wri
 release runs again.
 `group_size` can stay in `oy.toml`: v0.8.0 reads it as 20. Nothing in the database has to change either way.
 
+### Messages to several accounts (`group_send`)
+
+`[apps.NAME.group_send]` switches on that a sender hands the hub one message for a whole group (Oy spec 3.4), and says
+which builds read it, one line a platform:
+
+```toml
+[apps.yo.group_send]
+ios = 202612240000
+android = 202612240000
+```
+
+Without the section (the default) none is taken, and every sender delivers to each account, as before. A platform not
+listed does not read them: an account with such a device, or with one of an older build, comes back to the sender, who
+gives it a delivery of its own. It holds once **every** member runs a release that has it (`node_feature` level 5; a
+member not seen for 3 hours counts as one that does not); until then every node answers `404` and
+`/.well-known/yo-hub` does not name it, whatever the configuration says.
+
+1. `oy-deploy update` node by node, as any update.
+2. The section into each node's hub.toml, then a reload (SIGHUP) or restart, node by node.
+
+**Off again:** the section out, and a reload. What waits is still handed out, to builds at least as new as the
+configuration asked for when it was taken.
+
+**Back to a release that does not have it** (v0.9.2 and before), which would hand out nothing of what waits in
+`group_message`:
+
+1. `oy group-send-back` on the node that goes back first. The mesh takes no more of them until that node starts again,
+   and all that wait, at every node, become ordinary envelopes of the same id and time. It ends with `ok: …, none is
+   left`; on an error (a node that does not answer, say) run it again: whatever it ended in, nothing is lost or handed
+   out twice.
+2. `oy status --json` names in `group_send` whether they are taken (`on`), the `rows` that wait at each node, and the
+   `bodies` here. `oy-deploy update` refuses a binary that does not know the table while any node has rows, does not say,
+   or takes more.
+3. The section out of hub.toml (a release before refuses to start with it), then the binary, node by node. The
+   envelopes stay as they were sealed, and a release before hands them to any build: a device whose app went back to an
+   older build in the meantime (`group-held-back` counts its rows) cannot open them.
+
+Counted, sums only (`stat`): `group-send`, `group-send-accounts`, `group-back-devices`, `-old`, `-full`, `-unknown`,
+`-later` (accounts given back, by why), `expired` and `group-expired` (envelopes nobody fetched in time); by the hour
+`group-messages`, `group-bodies`, `group-held-back` (rows that wait because the device's build does not read them) and
+`message-oldest-s`, `group-message-oldest-s`, `group-body-oldest-s`. Who was in a request is in no table and no log.
+
 ### Release-9 from release-8
 
 Node by node: `oy-deploy update NODE --binary OY` (Murmur 0.6.0, wire 2 as release-8's de294fe: `update` takes it node
