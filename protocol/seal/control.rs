@@ -17,8 +17,8 @@ pub type KeyedBy = ([u8; 32], u32);
 
 /// Attachment kinds OyIP reads on any app message: the group it goes to (spec 3.4: its master key and the revision
 /// the sender has), and the sender's profile key with its generation (spec 3.3: `opaque key[32]; uint32 generation`),
-/// as Signal's `DataMessage.profileKey`: a key missed or forgotten comes back with the next one. Kinds 1–5 and 9 and
-/// up are the app's.
+/// as Signal's `DataMessage.profileKey`: a key missed or forgotten comes back with the next one. Kinds 1–5 and 9–255
+/// are the app's, 256 and up OyIP's.
 pub const WITH_GROUP: u16 = 6;
 pub const WITH_PROFILE_KEY: u16 = 7;
 /// On a sent transcript to own devices only (spec 3.2): the recipient's username as the sending device knows it, so
@@ -26,6 +26,14 @@ pub const WITH_PROFILE_KEY: u16 = 7;
 pub const WITH_NAME: u16 = 8;
 /// The longest name `WITH_NAME` carries, in bytes (a username's most, spec 2.2).
 pub const MAX_WITH_NAME_LEN: usize = 64;
+/// On a group's message (spec 3.4): the sending device's sender key for it (libsignal's
+/// `SenderKeyDistributionMessage`), with which the receiver reads its messages encrypted once for the group.
+pub const WITH_SENDER_KEY: u16 = 256;
+/// On a group's message, and in a receipt to a device that said the same (spec 3.4): the sending device reads such
+/// messages. Its `Epoch`.
+pub const WITH_READS: u16 = 257;
+/// Random, new whenever the device lost the sender keys it held: whoever sees another one than before gives theirs again.
+pub type Epoch = [u8; 8];
 
 /// Control types (spec 3.2). Types 1, 3–5, 7, 9 and 14 and up are the apps' (Yo's: 1 a Yo, 14 a service's
 /// connection).
@@ -214,6 +222,18 @@ pub fn group_in(with: &[With]) -> Result<Option<GroupTag>, Error> {
     with.iter().find(|w| w.kind == WITH_GROUP).map(|w| crate::decode::<GroupTag>(w.data.as_slice())).transpose()
 }
 
+/// `frame` with one thing more in its `With` list; none for a body that is no such list, or has that kind.
+fn with(frame: Frame, kind: u16, data: Vec<u8>) -> Option<Vec<u8>> {
+    let with = attachments(frame.body.as_slice()).ok()?;
+    if with.iter().any(|w| w.kind == kind) {
+        return None;
+    }
+    let mut items: Vec<(u16, Vec<u8>)> = with.into_iter().map(|w| (w.kind, w.data.as_slice().to_vec())).collect();
+    items.push((kind, data));
+    items.sort_by_key(|(kind, _)| *kind);
+    Some(Frame::new(frame.sent_at, frame.kind, attach(items)).encode())
+}
+
 /// A message frame with `name` added as `WITH_NAME` (spec 3.2), for a sent transcript; none for a frame that is not
 /// an app message whose body is a `With` list (empty or not) without one, or for a name it cannot carry.
 pub fn with_name(message: &[u8], name: &str) -> Option<Vec<u8>> {
@@ -221,14 +241,38 @@ pub fn with_name(message: &[u8], name: &str) -> Option<Vec<u8>> {
     if is_control(frame.kind) || !carried_name(name) {
         return None;
     }
+    with(frame, WITH_NAME, name.as_bytes().to_vec())
+}
+
+/// Whether a frame is an app's message to a group.
+fn to_group(frame: &Frame) -> bool {
+    !is_control(frame.kind) && attachments(frame.body.as_slice()).is_ok_and(|w| w.iter().any(|w| w.kind == WITH_GROUP))
+}
+
+/// A group's message with the sending device's sender key added (`WITH_SENDER_KEY`); none for any other frame.
+pub fn with_sender_key(message: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+    let frame = Frame::decode(message).ok().filter(to_group)?;
+    with(frame, WITH_SENDER_KEY, key.to_vec())
+}
+
+/// A group's message or a receipt with `WITH_READS` added; none for any other frame.
+pub fn with_reads(message: &[u8], epoch: &Epoch) -> Option<Vec<u8>> {
+    let frame = Frame::decode(message).ok().filter(|f| f.kind == TYPE_RECEIPT || to_group(f))?;
+    with(frame, WITH_READS, epoch.to_vec())
+}
+
+/// The sender key a group's message carries.
+pub fn sender_key_in(message: &[u8]) -> Option<Vec<u8>> {
+    let frame = Frame::decode(message).ok().filter(to_group)?;
     let with = attachments(frame.body.as_slice()).ok()?;
-    if with.iter().any(|w| w.kind == WITH_NAME) {
-        return None;
-    }
-    let mut items: Vec<(u16, Vec<u8>)> = with.into_iter().map(|w| (w.kind, w.data.as_slice().to_vec())).collect();
-    items.push((WITH_NAME, name.as_bytes().to_vec()));
-    items.sort_by_key(|(kind, _)| *kind);
-    Some(Frame::new(frame.sent_at, frame.kind, attach(items)).encode())
+    Some(with.iter().find(|w| w.kind == WITH_SENDER_KEY)?.data.as_slice().to_vec())
+}
+
+/// The epoch a group's message or a receipt names, if its device reads messages encrypted once for the group.
+pub fn reads_in(message: &[u8]) -> Option<Epoch> {
+    let frame = Frame::decode(message).ok().filter(|f| f.kind == TYPE_RECEIPT || to_group(f))?;
+    let with = attachments(frame.body.as_slice()).ok()?;
+    with.iter().find(|w| w.kind == WITH_READS)?.data.as_slice().try_into().ok()
 }
 
 /// The name a message frame carries (`WITH_NAME`), if it is an app message with a well-formed one.
@@ -312,8 +356,8 @@ impl Control {
         Ok(Some(match kind {
             TYPE_PROFILE => Control::Profile { name: read_text(body, MAX_NAME_LEN)? },
             TYPE_SYNC => Control::Sync(SyncMessage::decode(body)?),
-            TYPE_RECEIPT if !body.is_empty() => return Err(Error::Format),
-            TYPE_RECEIPT => Control::Receipt,
+            // What it carries, if anything, is read apart (`reads_in`).
+            TYPE_RECEIPT => attachments(body).map(|_| Control::Receipt)?,
             TYPE_PROBE => Control::Probe(body.try_into().map_err(|_| Error::Format)?),
             TYPE_PROBE_REPLY => Control::ProbeReply(body.try_into().map_err(|_| Error::Format)?),
             TYPE_GROUP => Control::Group(crate::decode::<GroupTag>(body)?),
@@ -406,6 +450,42 @@ mod tests {
         // A name that is not text is none.
         let raw = Frame::new(5, 1, attach(vec![(WITH_NAME, vec![0xff])])).encode();
         assert_eq!(name_in(&raw), None);
+    }
+
+    #[test]
+    fn a_groups_message_and_a_receipt_say_who_reads_and_nothing_else_does() {
+        let tag = GroupTag { key: [3; 32], revision: 2 };
+        let key = (WITH_PROFILE_KEY, profile_key_data(([7; 32], 3)));
+        let group = |more: Vec<_>| Frame::new(5, 1, attach([vec![(WITH_GROUP, crate::encode(&tag))], more].concat()));
+        let plain = group(vec![key.clone(), (16, vec![1])]).encode();
+        assert_eq!((reads_in(&plain), sender_key_in(&plain)), (None, None));
+        let reads = with_reads(&plain, &[9; 8]).unwrap();
+        assert_eq!(reads.len(), plain.len() + 11, "11 bytes on every message of a group");
+        let both = with_sender_key(&reads, &[4; 100]).unwrap();
+        assert_eq!((reads_in(&both), sender_key_in(&both)), (Some([9; 8]), Some(vec![4; 100])));
+        let with = attachments(Frame::decode(&both).unwrap().body.as_slice()).unwrap();
+        assert_eq!(with.iter().map(|w| w.kind).collect::<Vec<_>>(), [6, 7, 16, 256, 257]);
+        assert_eq!((group_in(&with).unwrap(), profile_key_in(&with)), (Some(tag), Some(([7; 32], 3))));
+        assert_eq!((with_reads(&both, &[1; 8]), with_sender_key(&both, &[1])), (None, None), "each once");
+        // A receipt: only who reads.
+        let (kind, body) = Control::Receipt.encode().unwrap();
+        let receipt = Frame::new(5, kind, body).encode();
+        assert_eq!((receipt.len(), reads_in(&receipt)), (13, None), "an empty one is as ever");
+        let told = with_reads(&receipt, &[9; 8]).unwrap();
+        assert_eq!(reads_in(&told), Some([9; 8]));
+        assert_eq!(with_sender_key(&receipt, &[4; 100]), None);
+        let frame = Frame::decode(&told).unwrap();
+        assert_eq!(Control::decode(frame.kind, frame.body.as_slice()), Ok(Some(Control::Receipt)));
+        // Between two people, and in any other control message: neither added nor read.
+        let (kind, body) = Control::Group(tag).encode().unwrap();
+        for other in [Frame::new(5, 1, attach(vec![key])), Frame::new(5, 1, Vec::new()), Frame::new(5, kind, body)] {
+            let other = other.encode();
+            assert_eq!((with_reads(&other, &[9; 8]), with_sender_key(&other, &[4; 100])), (None, None));
+        }
+        let direct = Frame::new(5, 1, attach(vec![(WITH_SENDER_KEY, vec![4]), (WITH_READS, vec![9; 8])])).encode();
+        assert_eq!((reads_in(&direct), sender_key_in(&direct)), (None, None));
+        // An epoch of another length is none.
+        assert_eq!(reads_in(&group(vec![(WITH_READS, vec![9; 7])]).encode()), None);
     }
 
     #[test]

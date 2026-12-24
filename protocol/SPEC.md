@@ -367,7 +367,7 @@ Media { opaque id[16], key[32], sha256[32]; uint32 size; uint16 width, height; }
 GroupTag { opaque key[32]; uint32 revision; }
 Read { optional<UserId> user; optional<GroupIdentifier> group; uint64 through_sent_at; }
 ```
-A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and three attachment kinds every client reads on an app message. Every other type, and every other attachment kind, is the app's (§4.4): Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection). A type the app takes itself (one-to-one, once; Yo's 14) never shows as a message: the client hands it to the app with the app's storage fields (§4.3), and keeps nothing of it.
+A message is a `Frame`. OyIP defines the control types below, which every client handles alike, and five attachment kinds every client reads on an app message. Every other type, and the attachment kinds 1–5 and 9–255, are the app's (§4.4); 256 and up are OyIP's: Yo's are YoIP's, in the Yo repository (type 1 a Yo, with a photo or a video; type 14 a service's connection). A type the app takes itself (one-to-one, once; Yo's 14) never shows as a message: the client hands it to the app with the app's storage fields (§4.3), and keeps nothing of it.
 
 | Type / kind | Body | Shown | Rule |
 |---|---|---|---|
@@ -375,8 +375,10 @@ A message is a `Frame`. OyIP defines the control types below, which every client
 | ↳ `With` 6 group | `GroupTag` | | §3.4 |
 | ↳ `With` 7 `🔑 profile key` | `opaque key[32]; uint32 generation` | | §3.3 |
 | ↳ `With` 8 name | `opaque name<1..64>` (UTF-8) | | sent transcripts only (above) |
+| ↳ `With` 256 sender key | libsignal `SenderKeyDistributionMessage` | | a group's messages only |
+| ↳ `With` 257 reads | `opaque epoch[8]` | | a group's messages and receipts only (Capability, below) |
 | 2 Profile | `opaque name<1..32>` | no | the sender's display name |
-| 6 Receipt | empty | no | answers a session (Receipts, below) |
+| 6 Receipt | empty or `With with<V>` | no | answers a session (Receipts, below) |
 | 8 Group | `GroupTag` | no | change notice (§3.4) |
 | 10 ProfileKey | `opaque key[32]` | no | §3.3 |
 | 11 Probe, 12 ProbeReply | `opaque token[32]` | no | round trip; no events or state |
@@ -387,6 +389,8 @@ A message is a `Frame`. OyIP defines the control types below, which every client
 - Receivers MUST reject an unknown version; unknown types and kinds follow §4.1.
 - A **shown** message is an app message a person sent (the app says which of its types, `AppContent::shown`); control messages are never shown. Shown messages are what carries the profile key (§3.3), is urgent (§4.2; not their own-account copies) and counts as unread. An app MAY reserve app types it does not use.
 - Media a message names uses a fresh ChaCha20-Poly1305 key, zero nonce and empty AAD (§4.3); the blob holds only ciphertext. Receivers MUST check sizes against the decoded bytes.
+
+**Capability.** A device that reads a group's messages encrypted once for the whole group says so with `With` 257, on every message it sends to a group. Its epoch is random and MUST be a new one once the device lost the sender keys it held. A device that only reads says it with its receipts, but only to a device that said it too: others refuse a receipt that is not empty. A message to a group without it, newer than the last one with it, takes it back. A message between two people never carries it.
 
 **Receipts.** A receipt lets a session move on when its device has nothing else to say: it ends the sender's prekey messages (each about 1.7 KB larger, and a session never answered ends after 30 days) and carries this side's part of the healing. Everything but a receipt is answered, within §3.3; a group's Yo only when it is shown, so one held (§3.4) not before, and one dropped never. When is the app's fixed choice, for messages between two people and for groups apart (`Client::set_receipts`), never the hub's:
 - `Every`: one per contact per sync that brought something. The client library's default.
