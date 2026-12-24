@@ -596,6 +596,7 @@ async fn a_message_for_many_survives_the_way_back() {
         wait_until_async(Duration::from_secs(20), async || !on(&cluster, i).await).await;
         let left = cluster.status(i)["group_send"].clone();
         assert!(left["rows"].as_object().unwrap().values().all(|n| n == 0), "{left}");
+        assert_eq!(left["kept"], serde_json::json!({}));
     }
     assert_eq!(cluster.status(1)["group_send"]["on"], false);
     none_left(&cluster).await;
@@ -624,4 +625,339 @@ async fn a_message_for_many_survives_the_way_back() {
     let body = sender.seal(&all, b"again", SIZE).await;
     assert_eq!(sent(&cluster.urls[0], &token(&users), body).await, []);
     gets(&ben.phones[0], &cluster.urls[1], 6).await;
+}
+
+/// Hub `i` again as one of the release before: `OY_OLD_BIN`, else this build that says it is one and has no section.
+async fn put_back(cluster: &mut MurmCluster, i: usize) {
+    let (section, collect) = (cluster.group_send.take(), cluster.collect_deletes_s.take());
+    match std::env::var("OY_OLD_BIN") {
+        Ok(old) => cluster.restart_with(i, &[("YO_TEST_BIN", &old)]).await,
+        Err(_) => cluster.restart_with(i, &[("YO_TEST_OLD_GROUP_SEND", "1")]).await,
+    }
+    (cluster.group_send, cluster.collect_deletes_s) = (section, collect);
+}
+
+/// Every hub knows that the device's app is not below `app` (`device_build`).
+async fn known_build(cluster: &MurmCluster, phone: &Phone, app: &str) {
+    let build: i64 = app.rsplit_once('/').unwrap().1.parse().unwrap();
+    wait_for("its build at every hub", Duration::from_secs(20), || {
+        (0..3).all(|i| {
+            let sql = "SELECT build FROM device_build WHERE device_id=?1";
+            cluster
+                .db(i, "app")
+                .query_row(sql, [phone.device], |r| r.get::<_, i64>(0))
+                .is_ok_and(|known| known == build)
+        })
+    })
+    .await;
+}
+
+/// A hub's stray.db while the hub is stopped, to write to.
+fn stopped(cluster: &MurmCluster, i: usize) -> rusqlite::Connection {
+    rusqlite::Connection::open(cluster.root.join(format!("hub-{i}/stray.db"))).unwrap()
+}
+
+/// An app put back to a build that cannot open one drops and acknowledges it: what waits for it is made no ordinary
+/// envelope on the way back, lies at the hubs of the release before untouched, longer than a body without rows would,
+/// and comes once each when hub and app are new again. The app went back on the day it was new, so only its last fetch
+/// tells.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_old_app_cannot_read_outlasts_the_way_back() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "keptann", &[0], NEW).await;
+    let ben = member(&cluster, "keptben", &[1], NEW).await;
+    let (users, all, mut sender) = ([ann.user(), ben.user()], [to(&ann), to(&ben)], Sender::new());
+    for (i, text) in [(2, &b"one"[..]), (0, b"two")] {
+        let body = sender.seal(&all, text, SIZE).await;
+        assert_eq!(sent(&cluster.urls[i], &token(&users), body).await, []);
+    }
+    let hers = gets(&ann.phones[0], &cluster.urls[0], 2).await;
+    let his = gets(&ben.phones[0], &cluster.urls[1], 2).await;
+    known_build(&cluster, &ann.phones[0], NEW).await;
+    known_build(&cluster, &ben.phones[0], NEW).await;
+    assert_eq!(inbox(&ann.phones[0], &cluster.urls[0], OLD, 0).await.len(), 0);
+    known_build(&cluster, &ann.phones[0], OLD).await;
+    // Nor does she get one more so: it goes to her as a delivery of its own.
+    let body = sender.seal(&all, b"three", SIZE).await;
+    let back = sent(&cluster.urls[1], &token(&users), body).await;
+    assert_eq!(reasons(&back), [(ann.user(), api::BACK_OLD)]);
+    let his = [his, gets(&ben.phones[0], &cluster.urls[1], 3).await.split_off(2)].concat();
+
+    let done = cluster.command(1, &["group-send-back"]);
+    assert!(done.contains("ok: 3 waiting") && done.contains("2 kept for devices"), "{done}");
+    let left = cluster.status(1)["group_send"].clone();
+    assert!(left["rows"].as_object().unwrap().values().all(|n| n == 0), "{left}");
+    assert_eq!(left["kept"]["hub-0"], 2, "{left}");
+    let lying = (rows(&cluster, "group_message"), rows(&cluster, "group_body"));
+    for i in [1, 0, 2] {
+        put_back(&mut cluster, i).await;
+    }
+    cluster.three_voters().await;
+    let got = gets(&ben.phones[0], &cluster.urls[1], 3).await;
+    assert_eq!(got, his);
+    ben.phones[0].ack(&cluster.urls[1], got.iter().map(|e| e.id).collect()).await;
+    // What she is handed she would acknowledge unread.
+    for url in &cluster.urls {
+        assert_eq!(inbox(&ann.phones[0], url, OLD, 1).await.len(), 0, "an envelope her app cannot open");
+    }
+    assert_eq!((rows(&cluster, "group_message"), rows(&cluster, "group_body")), lying, "nobody touched them");
+    // This build again, two hours later by their time: the sweep of old bodies goes with each start.
+    for i in 0..3 {
+        cluster.kill(i);
+        for table in ["group_message", "group_body"] {
+            stopped(&cluster, i).execute(&format!("UPDATE {table} SET received_at=received_at-7200000"), []).unwrap();
+        }
+        cluster.restart(i).await;
+    }
+    all_on(&cluster).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(inbox(&ann.phones[0], &cluster.urls[0], OLD, 0).await.len(), 0);
+    let got = gets(&ann.phones[0], &cluster.urls[0], 2).await;
+    for (now, before) in got.iter().zip(&hers) {
+        assert_eq!((now.id, &now.envelope), (before.id, &before.envelope));
+    }
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"one");
+    assert_eq!(open(&ann, got[1].envelope.as_slice()).await, b"two");
+    ann.phones[0].ack(&cluster.urls[0], got.iter().map(|e| e.id).collect()).await;
+    for url in &cluster.urls {
+        assert_eq!(inbox(&ann.phones[0], url, NEW, 0).await.len(), 0, "once");
+        assert_eq!(inbox(&ben.phones[0], url, NEW, 0).await.len(), 0, "once");
+    }
+    none_left(&cluster).await;
+}
+
+/// One hub of the release before beside two of this one, with rows that were kept: a device whose app is new again gets
+/// its own at once from those that know them, and never a second time from the old one's copy, not even once the word of
+/// its delete is gone there too; the other's waits on. A copy lost while only hubs of before could mend it is no loss.
+/// Where deletes are not collected (`collect_deletes_s = 0`), those of these tables are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_rows_beside_a_hub_of_the_release_before() {
+    let mut cluster = cluster(|c| c.collect_deletes_s = Some(0)).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "besideann", &[0], NEW).await;
+    let ben = member(&cluster, "besideben", &[0], NEW).await;
+    let (users, all, mut sender) = ([ann.user(), ben.user()], [to(&ann), to(&ben)], Sender::new());
+    let body = sender.seal(&all, b"beside", SIZE).await;
+    assert_eq!(sent(&cluster.urls[2], &token(&users), body).await, []);
+    for who in [&ann, &ben] {
+        gets(&who.phones[0], &cluster.urls[0], 1).await;
+        known_build(&cluster, &who.phones[0], NEW).await;
+    }
+    for who in [&ann, &ben] {
+        assert_eq!(inbox(&who.phones[0], &cluster.urls[0], OLD, 0).await.len(), 0);
+        known_build(&cluster, &who.phones[0], OLD).await;
+    }
+    let done = cluster.command(2, &["group-send-back"]);
+    assert!(done.contains("ok: 0 waiting") && done.contains("2 kept for devices"), "{done}");
+    put_back(&mut cluster, 2).await;
+    cluster.three_voters().await;
+    assert_eq!(rows(&cluster, "group_message"), [2, 0, 2]);
+    // Her app is new again, the hubs are not all yet.
+    let got = gets(&ann.phones[0], &cluster.urls[0], 1).await;
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"beside");
+    ann.phones[0].ack(&cluster.urls[0], vec![got[0].id]).await;
+    for url in &cluster.urls {
+        assert_eq!(inbox(&ann.phones[0], url, NEW, 0).await.len(), 0, "once");
+    }
+    assert_eq!(rows(&cluster, "group_message"), [1, 0, 1], "deleted there as well");
+    assert_eq!(rows(&cluster, "group_body")[0], 1, "his row names it");
+    cluster.kill(2);
+    let lies = |db: &rusqlite::Connection| -> i64 {
+        db.query_row("SELECT count(*) FROM group_message", [], |r| r.get(0)).unwrap()
+    };
+    let db = stopped(&cluster, 2);
+    if std::env::var("OY_OLD_BIN").is_ok() {
+        assert_eq!(lies(&db), 2, "the release before leaves the deleted row where it lies");
+    }
+    // As a day later, when Murmur drops the word of a delete: the row goes with it.
+    db.execute("DELETE FROM records WHERE deleted IS NOT NULL AND id LIKE 'group_message%'", []).unwrap();
+    assert_eq!(lies(&db), 1);
+    drop(db);
+    // All of before, and one of the two that hold his loses its copies.
+    put_back(&mut cluster, 2).await;
+    put_back(&mut cluster, 1).await;
+    cluster.kill(0);
+    let db = stopped(&cluster, 0);
+    for table in ["group_message", "group_body"] {
+        db.execute(&format!("DELETE FROM {table}"), []).unwrap();
+        db.execute(&format!("DELETE FROM records WHERE id LIKE '{table}%'"), []).unwrap();
+    }
+    drop(db);
+    put_back(&mut cluster, 0).await;
+    cluster.three_voters().await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let empty: i64 = cluster
+        .db(0, "stray")
+        .query_row("SELECT count(*) FROM records WHERE id LIKE 'group_%'", [], |r| r.get(0))
+        .unwrap();
+    eprintln!("kept: {empty} records mended by the release before");
+    for i in 0..3 {
+        cluster.restart(i).await;
+    }
+    all_on(&cluster).await;
+    for url in &cluster.urls {
+        assert_eq!(inbox(&ann.phones[0], url, NEW, 0).await.len(), 0, "never again");
+    }
+    let got = gets(&ben.phones[0], &cluster.urls[0], 1).await;
+    assert_eq!(open(&ben, got[0].envelope.as_slice()).await, b"beside");
+    ben.phones[0].ack(&cluster.urls[0], vec![got[0].id]).await;
+    for url in &cluster.urls {
+        assert_eq!(inbox(&ben.phones[0], url, NEW, 0).await.len(), 0, "once");
+    }
+    none_left(&cluster).await;
+}
+
+/// What each hub knows of the device's build.
+fn builds(cluster: &MurmCluster, hubs: usize, phone: &Phone) -> Vec<Option<i64>> {
+    let sql = "SELECT max(build) FROM device_build WHERE device_id=?1";
+    (0..hubs).map(|i| cluster.db(i, "app").query_row(sql, [phone.device], |r| r.get(0)).unwrap()).collect()
+}
+
+/// A fetch neither waits for the word of its device's older build nor fails by it, though no majority is there to take
+/// it: the hub tells it once there is one, without another fetch, and the way back begun at once waits for that: what
+/// waits for the device is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_is_answered_whatever_becomes_of_its_group_send_build() {
+    let cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "buildann", &[0], NEW).await;
+    known_build(&cluster, &ann.phones[0], NEW).await;
+    let body = Sender::new().seal(&[to(&ann)], b"waits", SIZE).await;
+    assert_eq!(sent(&cluster.urls[1], &token(&[ann.user()]), body).await, []);
+    gets(&ann.phones[0], &cluster.urls[0], 1).await;
+    for i in [1, 2] {
+        cluster.signal(i, "-STOP");
+    }
+    let mut took = Vec::new();
+    for app in [NEW, OLD, OLD] {
+        let started = std::time::Instant::now();
+        let status = ask(&ann.phones[0], &cluster.urls[0], app, &api::inbox_path(0)).await.status();
+        took.push((status.as_u16(), started.elapsed()));
+    }
+    let before = builds(&cluster, 1, &ann.phones[0]);
+    for i in [1, 2] {
+        cluster.signal(i, "-CONT");
+    }
+    eprintln!("a build without a majority: {took:?}");
+    assert_eq!(before, [Some(202612240000)], "nobody took it yet");
+    assert!(took.iter().all(|(status, _)| *status == took[0].0), "{took:?}");
+    assert!(took[1..].iter().all(|(_, time)| *time < took[0].1 + Duration::from_secs(1)), "{took:?}");
+    let mut done = String::new();
+    wait_until(Duration::from_secs(60), || {
+        done = cluster.try_command(1, &["group-send-back"]).1;
+        done.contains("ok:")
+    })
+    .await;
+    assert!(done.contains("ok: 0 waiting") && done.contains("1 kept for devices"), "{done}");
+    known_build(&cluster, &ann.phones[0], OLD).await;
+}
+
+/// The table of builds, filled, beside hubs of the release before and under them alone: they start and serve, carry it
+/// on, take a deleted account's row out, bring it to a hub that joins, and their backup goes back into a mesh without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn group_send_builds_beside_a_release_before() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "tableann", &[0], NEW).await;
+    let ben = member(&cluster, "tableben", &[1], NEW).await;
+    let cat = member(&cluster, "tablecat", &[2], NEW).await;
+    for who in [&ann, &ben, &cat] {
+        known_build(&cluster, &who.phones[0], NEW).await;
+    }
+    // One of before among them: what the others write comes there too, and what goes there goes everywhere.
+    put_back(&mut cluster, 2).await;
+    cluster.three_voters().await;
+    assert_eq!(inbox(&ann.phones[0], &cluster.urls[0], OLD, 0).await.len(), 0);
+    known_build(&cluster, &ann.phones[0], OLD).await;
+    let gone = |who: &Member| {
+        let device = who.phones[0].device;
+        let sql = "SELECT count(*) FROM device_build WHERE device_id=?1";
+        (0..3).all(|i| cluster.db(i, "app").query_row(sql, [device], |r| r.get::<_, i64>(0)).unwrap() == 0)
+    };
+    let delete = async |who: &Member| {
+        let answer = who.phones[0].signed(&cluster.urls[2], reqwest::Method::DELETE, api::ACCOUNT, vec![]).await;
+        assert_eq!(answer.status(), 204);
+    };
+    delete(&cat).await;
+    wait_for("cat's build is gone", Duration::from_secs(10), || gone(&cat)).await;
+    // All of before.
+    put_back(&mut cluster, 0).await;
+    put_back(&mut cluster, 1).await;
+    cluster.three_voters().await;
+    for (i, who) in [(0, &ann), (1, &ben)] {
+        assert_eq!(inbox(&who.phones[0], &cluster.urls[i], OLD, 0).await.len(), 0);
+    }
+    // One of before knows nothing of it, whatever ben's app names there (this build in its place does).
+    let real = std::env::var("OY_OLD_BIN").is_ok();
+    let left = [Some(202612010000), Some(if real { 202612240000 } else { 202612010000 })];
+    for (who, build) in [&ann, &ben].into_iter().zip(left) {
+        wait_for("the build at every hub", Duration::from_secs(10), || {
+            builds(&cluster, 3, &who.phones[0]) == [build; 3]
+        })
+        .await;
+    }
+    // A backup of theirs, and back into a new mesh with either release.
+    let old = std::env::var("OY_OLD_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_oy").into());
+    let run = |bin: &str, dir: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(bin);
+        command.env_clear().current_dir(dir).env("MURMUR_CONFIG", dir.join("murmur.toml"));
+        let output = command.args(args).output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    };
+    let config = cluster.root.join("config-1");
+    let (snapshot, export) = (cluster.root.join("snapshot"), cluster.root.join("export"));
+    let (snapshot, export) = (snapshot.to_str().unwrap(), export.to_str().unwrap());
+    run(&old, &config, &["backup", "snapshot", snapshot]);
+    let copy = rusqlite::Connection::open(format!("{snapshot}/app.db")).unwrap();
+    let count = |db: &rusqlite::Connection, table: &str| {
+        db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))
+    };
+    assert_eq!((count(&copy, "account").unwrap(), count(&copy, "device_build").unwrap()), (2, 2));
+    run(&old, &config, &["backup", "synced", snapshot, &format!("{snapshot}-synced")]);
+    run(&old, &config, &["backup", "export", snapshot, export]);
+    for (n, bin) in [&old[..], env!("CARGO_BIN_EXE_oy")].into_iter().enumerate() {
+        let dir = cluster.root.join(format!("restored-{n}"));
+        fs::create_dir(&dir).unwrap();
+        let mut node: toml::Table = toml::from_str(include_str!("../fixtures/node.toml")).unwrap();
+        node["node"]["data_dir"] = "new".into();
+        node["node"]["listen"] = format!("127.0.0.1:{}", ports::free_port()).into();
+        fs::write(dir.join("murmur.toml"), toml::to_string(&node).unwrap()).unwrap();
+        run(bin, &dir, &["migrate", "--from", &format!("{export}/yo-hub.sqlite")]);
+        let db = rusqlite::Connection::open(dir.join("new/app.db")).unwrap();
+        assert_eq!(count(&db, "account_device").unwrap(), 2);
+        assert_eq!(count(&db, "device_build").unwrap_or(0), 0, "not known there: what waits is kept");
+    }
+    // A hub that joins them has it as well.
+    let pin = {
+        let config = fs::read_to_string(cluster.root.join("config-0/murmur.toml")).unwrap();
+        let config: toml::Table = toml::from_str(&config).unwrap();
+        config["cluster"]["operator_keys"][0].as_str().unwrap().to_owned()
+    };
+    cluster.configure(3, "z4", &pin);
+    let join = Launch::Join(cluster.authorize(3, 0, &[]));
+    let section = cluster.group_send.take();
+    let env = match std::env::var("OY_OLD_BIN") {
+        Ok(_) => [("YO_TEST_BIN", &old[..])],
+        Err(_) => [("YO_TEST_OLD_GROUP_SEND", "1")],
+    };
+    let (hub, url) = cluster.spawn_with(3, join, &env).await;
+    cluster.hubs.push(hub);
+    cluster.urls.push(url);
+    cluster.wait_serving(3).await;
+    cluster.group_send = section;
+    wait_for("the new hub has them", Duration::from_secs(20), || {
+        builds(&cluster, 4, &ann.phones[0]) == [left[0]; 4] && builds(&cluster, 4, &ben.phones[0]) == [left[1]; 4]
+    })
+    .await;
+    // This release again: as it was left, and ben's step back told with his next fetch.
+    for i in 0..4 {
+        cluster.restart(i).await;
+    }
+    all_on(&cluster).await;
+    assert_eq!(builds(&cluster, 4, &ben.phones[0]), [left[1]; 4]);
+    assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], OLD, 0).await.len(), 0);
+    known_build(&cluster, &ben.phones[0], OLD).await;
+    assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], NEW, 0).await.len(), 0);
+    known_build(&cluster, &ben.phones[0], NEW).await;
 }

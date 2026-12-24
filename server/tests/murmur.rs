@@ -66,6 +66,8 @@ struct MurmCluster {
     /// `[apps.yo.group_send]` in every hub's config, beside a second app `other`: its app then has a section, where the
     /// one of before has none.
     group_send: Option<&'static str>,
+    /// `collect_deletes_s` of each hub's file; none: as a hub has it.
+    collect_deletes_s: Option<u64>,
     apps: bool,
 }
 
@@ -225,6 +227,7 @@ impl MurmCluster {
             dormant_hour: None,
             old_dormant: None,
             group_send: None,
+            collect_deletes_s: None,
             apps: false,
         };
         prepare(&mut cluster);
@@ -343,9 +346,10 @@ impl MurmCluster {
             true => format!("[relay]\nhost = \"{addr}\"\ncolo = \"{}\"\n", RELAY_COLOS[i]),
             false => String::new(),
         };
+        let collect = self.collect_deletes_s.map_or(String::new(), |s| format!("collect_deletes_s = {s}\n"));
         let push = if self.push_log { "[push]\nenabled = true\nunifiedpush = true\n" } else { "" };
         let config = format!(
-            "listen = \"{addr}\"\n[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}{push}"
+            "listen = \"{addr}\"\n{collect}[mail]\nenabled = true\n[support]\nenabled = true\n{attestation}{diag}{limits}{relay}{push}"
         );
         let config = match self.apps {
             true => {
