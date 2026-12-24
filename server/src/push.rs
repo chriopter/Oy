@@ -124,13 +124,14 @@ impl FileLog {
         use sha2::Digest;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let line = crate::blobs::hex(&sha2::Sha256::digest(request.url.as_bytes()));
+        // In one write with its end: two pushes at once would share a line, and neither be counted.
+        let line = crate::blobs::hex(&sha2::Sha256::digest(request.url.as_bytes())) + "\n";
         let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .open(&self.0)
-            .and_then(|mut f| writeln!(f, "{line}"));
+            .and_then(|mut f| f.write_all(line.as_bytes()));
         // An endpoint of the tests that is gone (its app removed, or its token replaced).
         let status = if request.url.contains("/gone-") { 410 } else { 200 };
         let answer = written.map(|()| (status, Vec::new())).map_err(|e| e.to_string());
@@ -162,6 +163,29 @@ fn the_test_push_log_holds_no_url_and_is_its_users_only() {
     assert!(!log.contains("secret-endpoint"), "{log}");
     assert_eq!(log.trim().len(), 64, "a SHA-256 in hex: {log}");
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[cfg(test)]
+#[test]
+fn pushes_at_once_are_each_a_line_of_the_test_push_log() {
+    let path = std::env::temp_dir().join(format!("oy-push-log-once-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let log = FileLog(path.clone());
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let log = &log;
+            scope.spawn(move || {
+                for _ in 0..500 {
+                    let url = format!("https://push.example/{n}");
+                    let request = Request { url, headers: Vec::new(), body: Vec::new() };
+                    futures_executor::block_on(log.send(request)).unwrap();
+                }
+            });
+        }
+    });
+    let lines = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(lines.lines().filter(|line| line.len() == 64).count(), 4000);
 }
 
 /// Records every request and answers like the services would: tests, and a hub without push services.
