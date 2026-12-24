@@ -115,6 +115,7 @@ pub(crate) async fn put_vault(
     // The chain of rosters (issue #20; what a transparency log takes, #9): a first one (or one made again) follows
     // none; every later one the roster it replaces. One that names another is refused; a vault moved on meanwhile is
     // the `409` below.
+    let mut left = Vec::new();
     match write.replaces {
         0 if roster.previous != [0; 32] => return Err(bad()),
         0 => {}
@@ -123,6 +124,11 @@ pub(crate) async fn put_vault(
                 if current.vault.serial == replaces && roster.previous != oyip::sha256(current.roster.roster.as_slice())
                 {
                     return Err(bad());
+                }
+                // Whom this one leaves out: the roster before says they were the account's (`LOOKUP_LATE`).
+                if let Ok(before) = seal::verify_roster(&identity_key, &current.roster) {
+                    let listed = |key: &[u8; 32]| roster.devices.iter().any(|d| d.device_key == *key);
+                    left = before.devices.iter().map(|d| d.device_key).filter(|key| !listed(key)).collect();
                 }
             }
         }
@@ -155,6 +161,7 @@ pub(crate) async fn put_vault(
         mailboxes: &write.mailboxes,
         now: now_ms(),
         remove: write.remove,
+        left,
     };
     match hub.db.put_vault(&new).await? {
         Put::Done => {}

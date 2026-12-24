@@ -5,19 +5,25 @@ use oy_client::vault::{Migrated, VaultScope};
 use oy_client::{Event, Push, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
+use oyip::net::api::{LookupLate, HEADER_ACCESS, HEADER_GROUP_SEND, LOOKUP};
 use std::io::Read;
 use std::sync::{Arc, Mutex};
 
 type Client = oy_client::Client<Demo>;
 
 fn hub() -> (String, Vec<u8>, Arc<Hub>) {
+    hub_with(true)
+}
+
+/// `enforce`: the old path off; else the dry run.
+fn hub_with(enforce: bool) -> (String, Vec<u8>, Arc<Hub>) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async move {
             let mut demo = AppConfig::for_tests("demo");
             demo.add_devices = true;
             demo.vault = true;
-            demo.vault_enforce = true;
+            demo.vault_enforce = enforce;
             let zk = demo.zk_params.clone();
             let config = Config { apps: vec![demo], ..Config::for_tests() };
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
@@ -36,7 +42,10 @@ type Kept = Vec<(String, Vec<(String, String)>, Vec<u8>)>;
 /// The line to a hub. While `hold` is there, what goes to an inbox is taken and kept in it, as by a node whose Yos the
 /// others do not have yet.
 /// `hidden`: a device the lookups leave out, as a dormant one.
-struct Line(Arc<dyn Transport>, Mutex<Option<Kept>>, Mutex<Option<[u8; 32]>>);
+/// `bent`: what becomes of an answer about a device never seen listed.
+struct Line(Arc<dyn Transport>, Mutex<Option<Kept>>, Mutex<Option<[u8; 32]>>, Mutex<Option<Bend>>);
+
+type Bend = fn(LookupLate) -> Vec<u8>;
 
 impl Line {
     fn new(url: &str) -> Arc<Line> {
@@ -44,6 +53,7 @@ impl Line {
         let http = || Arc::new(Http(url.to_owned(), reqwest::blocking::Client::new()));
         Arc::new(Line(
             Arc::new(oy_client::ohttp::Ohttp::new(http(), http(), vec![pq])),
+            Mutex::new(None),
             Mutex::new(None),
             Mutex::new(None),
         ))
@@ -63,17 +73,24 @@ impl Transport for Line {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         if let (Some(kept), "POST", true) = (&mut *self.1.lock().unwrap(), method, path.starts_with("/v1/inbox/")) {
             if path != "/v1/inbox/ack"
-                && headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(oyip::net::api::HEADER_ACCESS))
+                && headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case(HEADER_ACCESS) || n.eq_ignore_ascii_case(HEADER_GROUP_SEND))
             {
                 kept.push((path.to_owned(), headers.to_vec(), body.to_vec()));
                 return Ok(Response { status: 202, body: Vec::new() });
             }
         }
         let mut response = self.0.request(method, path, headers, body)?;
-        if let (Some(hidden), oyip::net::api::LOOKUP, 200) = (*self.2.lock().unwrap(), path, response.status) {
-            let mut found = oyip::net::api::LookupRemoved::read(&response.body).unwrap();
-            found.identity.bot.named.found.devices.retain(|d| d.key != hidden);
+        if let (Some(hidden), LOOKUP, 200) = (*self.2.lock().unwrap(), path, response.status) {
+            let mut found = LookupLate::read(&response.body).unwrap();
+            found.told.identity.bot.named.found.devices.retain(|d| d.key != hidden);
             response.body = oyip::encode(&found);
+        }
+        if let (Some(bend), LOOKUP, 200) = (*self.3.lock().unwrap(), path, response.status) {
+            if let Ok(found) = oyip::decode::<LookupLate>(&response.body) {
+                response.body = bend(found);
+            }
         }
         Ok(response)
     }
@@ -107,9 +124,13 @@ fn ready(mut client: Client, zk: &[u8]) -> Client {
 }
 
 fn client(line: Arc<dyn Transport>, zk: &[u8], name: &str) -> Client {
+    client_of(line, zk, name, true)
+}
+
+fn client_of(line: Arc<dyn Transport>, zk: &[u8], name: &str, enforce: bool) -> Client {
     let mut client = ready(Client::register_username(line, name, None, None, Push::none()).unwrap(), zk);
     assert!(matches!(client.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
-    client.set_vault_enforced(true).unwrap();
+    client.set_vault_enforced(enforce).unwrap();
     client
 }
 
@@ -118,7 +139,7 @@ fn second(line: Arc<dyn Transport>, zk: &[u8], name: &str, first: &mut Client) -
     let store = Arc::new(oy_client::Memory::<Demo>::default());
     let added = Client::register_admitted(line, store, [8; 32], name, secret, admit, None, Push::none(), scope());
     let mut added = ready(added.unwrap(), zk);
-    added.set_vault_enforced(true).unwrap();
+    added.set_vault_enforced(first.vault_enforced()).unwrap();
     first.vault_sync().unwrap();
     added.vault_sync().unwrap();
     settle(&mut [first, &mut added]);
@@ -127,7 +148,9 @@ fn second(line: Arc<dyn Transport>, zk: &[u8], name: &str, first: &mut Client) -
 
 fn reads(me: &mut Client) -> Vec<String> {
     let text = |e| match e {
-        Event::Message { content: Demo::Text(text), .. } => Some(text),
+        Event::Message { content: Demo::Text(text), .. } | Event::GroupMessage { content: Demo::Text(text), .. } => {
+            Some(text)
+        }
         _ => None,
     };
     let texts = me.sync(0).unwrap().into_iter().filter_map(text).collect();
@@ -149,8 +172,12 @@ fn settle(clients: &mut [&mut Client]) {
 
 /// Two friends, each with the other's key.
 fn friends(url: &str, zk: &[u8]) -> (Client, Client) {
-    let mut me = client(Line::new(url), zk, "REPLACEDME");
-    let mut first = client(Line::new(url), zk, "REPLACEDFRIEND");
+    friends_of(url, zk, Line::new(url), true)
+}
+
+fn friends_of(url: &str, zk: &[u8], mine: Arc<Line>, enforce: bool) -> (Client, Client) {
+    let mut me = client_of(mine, zk, "REPLACEDME", enforce);
+    let mut first = client_of(Line::new(url), zk, "REPLACEDFRIEND", enforce);
     say(&mut me, &first, "hi");
     first.sync(0).unwrap();
     say(&mut first, &me, "hi");
@@ -274,21 +301,205 @@ fn a_parked_yo_keeps_its_time() {
     assert_eq!(reads(&mut g.me), ["two", "before"], "{:?}", g.me.drop_reasons());
 }
 
-/// Added and removed again before it could be asked for: not shown, as no list checked here had it, but counted.
+/// A friend's device linked, writing and removed while `me` was away: what it said is held back (`Line`).
+struct Late {
+    url: String,
+    zk: Vec<u8>,
+    hub: Arc<Hub>,
+    mine: Arc<Line>,
+    me: Client,
+    first: Client,
+    line: Arc<Line>,
+    late: Client,
+}
+
+impl Late {
+    fn new(enforce: bool) -> Late {
+        let (url, zk, hub) = hub_with(enforce);
+        let (mine, line) = (Line::new(&url), Line::new(&url));
+        let (me, mut first) = friends_of(&url, &zk, mine.clone(), enforce);
+        let late = second(line.clone(), &zk, "REPLACEDFRIEND", &mut first);
+        *line.1.lock().unwrap() = Some(Vec::new());
+        Late { url, zk, hub, mine, me, first, line, late }
+    }
+
+    fn removed(&mut self) {
+        self.first.remove_device(self.late.device_number()).unwrap();
+    }
+
+    /// What was held back reaches the hub now, `ms` from now by its clock.
+    fn deliver(&mut self, ms: i64) {
+        self.hub.shift_clock(ms);
+        assert!(self.line.deliver_kept() > 0);
+        self.hub.shift_clock(0);
+    }
+
+    /// Dropped, one more, and why.
+    fn dropped(&mut self, why: &str) {
+        let dropped = self.me.dropped();
+        assert_eq!(reads(&mut self.me), [""; 0], "{why}");
+        assert_eq!((self.me.dropped(), self.me.deferred()), (dropped + 1, 0), "{why}: {:?}", self.me.drop_reasons());
+        let said = format!("{:?}", self.me.drop_reasons().iter().last());
+        assert!(said.contains(why), "{why}: {said}");
+    }
+}
+
+/// Never in a list checked here, it is shown on the roster its account signed with it in: once, with the old path off
+/// and in the dry run (no identity held here), and the friend's chat goes on.
 #[test]
-fn a_device_never_listed_here_is_not_shown() {
-    let (url, zk, _hub) = hub();
-    let (mut me, mut first) = friends(&url, &zk);
-    let mut one = second(Line::new(&url), &zk, "REPLACEDFRIEND", &mut first);
-    say(&mut one, &me, "one");
-    assert_eq!(reads(&mut me), ["one"], "{:?}", me.drop_reasons());
-    let mut two = second(Line::new(&url), &zk, "REPLACEDFRIEND", &mut first);
-    say(&mut two, &me, "two");
-    assert_eq!((reads(&mut me).len(), me.deferred()), (0, 1), "{:?}", me.drop_reasons());
-    first.remove_device(two.device_number()).unwrap();
-    me.set_clock(Arc::new(|| oy_client::wall_ms() + 61_000));
-    let dropped = me.dropped();
-    assert_eq!((reads(&mut me).len(), me.deferred(), me.dropped()), (0, 0, dropped + 1), "{:?}", me.drop_reasons());
+fn a_device_never_listed_here_is_shown_by_its_accounts_roster() {
+    for enforce in [true, false] {
+        let mut l = Late::new(enforce);
+        say(&mut l.late, &l.me, "late");
+        say(&mut l.late, &l.me, "late 2");
+        l.removed();
+        let again = l.line.1.lock().unwrap().clone();
+        let dropped = l.me.dropped();
+        l.deliver(-10_000);
+        assert_eq!(reads(&mut l.me), ["late", "late 2"], "{enforce} {:?}", l.me.drop_reasons());
+        assert_eq!(l.me.dropped(), dropped);
+        *l.line.1.lock().unwrap() = again;
+        l.deliver(-10_000);
+        assert_eq!(reads(&mut l.me), [""; 0], "once");
+        // It is a removed one from here on: what it sends now is not shown.
+        *l.line.1.lock().unwrap() = Some(Vec::new());
+        say(&mut l.late, &l.me, "after it");
+        l.deliver(0);
+        l.dropped("not from before its removal");
+        say(&mut l.first, &l.me, "still");
+        assert_eq!(reads(&mut l.me), ["still"], "{:?}", l.me.drop_reasons());
+        say(&mut l.me, &l.first, "back");
+        assert_eq!(reads(&mut l.first), ["back"], "{:?}", l.first.drop_reasons());
+    }
+}
+
+/// Two of them in one answer of the inbox, the hub asked after each; and one beside a newer device.
+#[test]
+fn late_devices_beside_others_are_shown() {
+    let mut l = Late::new(true);
+    let line = Line::new(&l.url);
+    let mut other = second(line.clone(), &l.zk, "REPLACEDFRIEND", &mut l.first);
+    *line.1.lock().unwrap() = Some(Vec::new());
+    say(&mut other, &l.me, "other");
+    say(&mut l.late, &l.me, "late");
+    l.first.remove_device(other.device_number()).unwrap();
+    l.removed();
+    l.hub.shift_clock(-10_000);
+    assert!(line.deliver_kept() > 0);
+    l.deliver(-10_000);
+    assert_eq!(reads(&mut l.me), ["other", "late"], "{:?}", l.me.drop_reasons());
+
+    let mut l = Late::new(true);
+    say(&mut l.late, &l.me, "late");
+    l.removed();
+    l.hub.numbers_rested();
+    let mut new = second(Line::new(&l.url), &l.zk, "REPLACEDFRIEND", &mut l.first);
+    assert_eq!(new.device_number(), l.late.device_number());
+    say(&mut new, &l.me, "after");
+    assert_eq!(reads(&mut l.me), ["after"], "{:?}", l.me.drop_reasons());
+    l.me.set_clock(Arc::new(|| oy_client::wall_ms() + 61_000));
+    l.deliver(-10_000);
+    assert_eq!(reads(&mut l.me), ["late"], "{:?}", l.me.drop_reasons());
+    say(&mut new, &l.me, "after 2");
+    assert_eq!(reads(&mut l.me), ["after 2"], "{:?}", l.me.drop_reasons());
+}
+
+/// Taken after the removal, or too close to it: not shown, but counted, whatever the sender's own clock says.
+#[test]
+fn a_late_device_says_nothing_after_its_removal() {
+    for (ms, hours) in [(0, 0), (-3_000, 0), (0, -2), (60_000, 0)] {
+        let mut l = Late::new(true);
+        l.late.set_clock(Arc::new(move || oy_client::wall_ms().saturating_add_signed(hours * 3_600_000)));
+        say(&mut l.late, &l.me, "late");
+        l.removed();
+        l.deliver(ms);
+        l.dropped("not from before its removal");
+    }
+}
+
+fn flipped(bytes: &[u8]) -> Vec<u8> {
+    let mut bytes = bytes.to_vec();
+    *bytes.last_mut().unwrap() ^= 1;
+    bytes
+}
+
+/// Any proof missing or not agreeing: dropped, and counted, as before there was any.
+#[test]
+fn a_late_device_without_proof_is_not_shown() {
+    let bends: [(&str, Bend); 8] = [
+        // A hub from before.
+        ("no roster to prove it", |l| oyip::encode(&l.told)),
+        // An account with no vault.
+        ("no roster to prove it", |mut l| {
+            l.proof = None;
+            oyip::encode(&l)
+        }),
+        ("no roster to prove it", |mut l| {
+            l.proof.as_mut().unwrap().rosters[0].key = [9; 32];
+            oyip::encode(&l)
+        }),
+        ("the hub says no time", |mut l| {
+            l.told.removed.clear();
+            oyip::encode(&l)
+        }),
+        ("not from before its removal", |mut l| {
+            l.proof.as_mut().unwrap().rosters[0].until_ms = 1;
+            oyip::encode(&l)
+        }),
+        // The present roster, signed, but without it.
+        ("not in their roster", |mut l| {
+            l.proof.as_mut().unwrap().rosters[0].roster = l.told.identity.identity.as_ref().unwrap().roster.clone();
+            oyip::encode(&l)
+        }),
+        ("a roster not signed", |mut l| {
+            let roster = &mut l.proof.as_mut().unwrap().rosters[0].roster;
+            roster.signature = flipped(roster.signature.as_slice()).into();
+            oyip::encode(&l)
+        }),
+        ("an identity not bound", |mut l| {
+            let identity = &mut l.proof.as_mut().unwrap().identity;
+            identity.by_account_key = flipped(identity.by_account_key.as_slice()).into();
+            oyip::encode(&l)
+        }),
+    ];
+    for (why, bend) in bends {
+        let mut l = Late::new(true);
+        say(&mut l.late, &l.me, "late");
+        l.removed();
+        l.deliver(-10_000);
+        *l.mine.3.lock().unwrap() = Some(bend);
+        l.dropped(why);
+    }
+}
+
+/// Shown from a friend, and from nobody else.
+#[test]
+fn a_late_device_is_shown_only_from_a_friend() {
+    let mut l = Late::new(true);
+    say(&mut l.late, &l.me, "late");
+    l.removed();
+    l.deliver(-10_000);
+    l.me.set_blocked("REPLACEDFRIEND", true).unwrap();
+    assert_eq!(reads(&mut l.me), [""; 0]);
+}
+
+/// The same in a group.
+#[test]
+fn a_late_device_is_shown_in_a_group() {
+    let (url, zk, hub) = hub();
+    let (mine, line) = (Line::new(&url), Line::new(&url));
+    let (mut me, mut first) = friends_of(&url, &zk, mine.clone(), true);
+    let id = first.create_group("LATE", &[me.user_id().to_owned()]).unwrap().0;
+    me.sync(0).unwrap();
+    me.accept_group(&id).unwrap();
+    settle(&mut [&mut me, &mut first]);
+    let late = second(line.clone(), &zk, "REPLACEDFRIEND", &mut first);
+    *line.1.lock().unwrap() = Some(Vec::new());
+    let mut l = Late { url, zk, hub, mine, me, first, line, late };
+    l.late.send_group(&id, Demo::Text("late".into())).unwrap();
+    l.removed();
+    l.deliver(-10_000);
+    assert_eq!(reads(&mut l.me), ["late"], "{:?}", l.me.drop_reasons());
 }
 
 /// A device the hub left out for a while (dormant) and names again is no removed one: its session goes on.

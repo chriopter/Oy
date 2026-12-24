@@ -26,6 +26,7 @@ pub mod help;
 mod hub;
 pub mod identity;
 pub mod keychain;
+mod late;
 pub mod link;
 pub mod lists;
 pub mod media;
@@ -709,6 +710,8 @@ pub struct Client<C: AppContent> {
     parked: std::collections::VecDeque<Vec<u8>>,
     /// The devices the last lookup said were removed, and when: taken in with their list (`gone`).
     removed_told: Vec<(String, api::RemovedDevice)>,
+    /// What was told of devices never seen listed here, asked after since this process began (`late`).
+    late_told: Vec<late::Told>,
     /// Inbox ids saved and handed out, not yet acknowledged at the hub. Lost with the process, they come again.
     unacked: Vec<u64>,
     /// Users this process asked the hub the name of (a contact known without one: a group's member), once each.
@@ -1310,6 +1313,7 @@ impl<C: AppContent> Client<C> {
             guest_until: None,
             parked: Default::default(),
             removed_told: Vec::new(),
+            late_told: Vec::new(),
             unacked: Vec::new(),
             names_asked: BTreeSet::new(),
             received_ids: Vec::new(),
@@ -1498,6 +1502,7 @@ impl<C: AppContent> Client<C> {
 
     fn drop_one(&mut self, reason: String) {
         self.dropped += 1;
+        timing::dropped(&reason);
         self.note(reason);
     }
 

@@ -294,6 +294,16 @@ CREATE TABLE IF NOT EXISTS account_vault (
     identity_key BLOB NOT NULL,
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- The last roster an account signed with a device in it that a later one leaves out, and when that one came
+-- (`LOOKUP_LATE`, spec 3.2): written with the later one (`put_vault`), the first time counts. A hub from before writes
+-- none: what the device sent is dropped then by who never saw it listed. 30 days, 16 an account, gone with it.
+CREATE TABLE IF NOT EXISTS account_device_proof (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    device_key BLOB NOT NULL,
+    roster BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_mailbox (
     user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
     app TEXT NOT NULL,

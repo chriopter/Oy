@@ -768,6 +768,8 @@ fn blob_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(BlobId, u64)> {
 /// How long a device number its account removed stays unused (`Db::remove_own_device`): far longer than an app
 /// takes to send a removal again.
 pub(crate) const SLOT_KEPT_MS: u64 = 10 * 60 * 1000;
+/// How long what a removed device sent before may still be read by its account's contacts.
+pub(crate) const LATE_MS: u64 = 30 * DAY_MS;
 /// And how long any device's number rests, whichever way it went, while there are others.
 pub(crate) const SLOT_REST_MS: u64 = 25 * 3600 * 1000;
 
@@ -892,8 +894,9 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             startup_write(&mut db, |tx| tx.execute_batch(LOCAL)).map_err(std::io::Error::other)?;
             while !db
                 .query_row(
-                    "SELECT count(*)=5 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
-                     'account_device_removed','device_removed','account_numbers_gone','device_limit')",
+                    "SELECT count(*)=6 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
+                     'account_device_removed','device_removed','account_numbers_gone','device_limit',
+                     'account_device_proof')",
                     [],
                     |r| r.get::<_, bool>(0),
                 )

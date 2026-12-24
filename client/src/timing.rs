@@ -22,6 +22,24 @@ pub fn note(what: &str) {
     }
 }
 
+/// Why something received was dropped, on stderr only with `YO_DROPS` set (the release gate's), with what is read now
+/// (`reading`): the time its sender gave it and the first bytes of its device's key.
+pub fn dropped(reason: &str) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("YO_DROPS").is_some()) {
+        let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let (sent, device) = READING.get();
+        eprintln!("yo-dropped {ms} sent {sent} by {device:08x} {reason}");
+    }
+}
+
+thread_local!(static READING: std::cell::Cell<(u64, u32)> = const { std::cell::Cell::new((0, 0)) });
+
+/// What this thread reads now, for `dropped`.
+pub fn reading(sent_at: u64, device: &[u8; 32]) {
+    READING.set((sent_at, u32::from_be_bytes([device[0], device[1], device[2], device[3]])));
+}
+
 /// A path's route only (`/v1/inbox`): never an inbox id or a blob's path, which is its capability (spec 4.3).
 pub fn route(path: &str) -> &str {
     let path = path.split('?').next().unwrap_or("");

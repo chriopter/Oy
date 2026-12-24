@@ -730,11 +730,14 @@ impl Records {
         first: bool,
     ) -> Result<Option<Vec<u8>>> {
         let key = aside_key(address, device);
-        let Some(session) = self.sessions.0.get(&key)?.and_then(|b| SessionRecord::deserialize(&b).ok()) else {
-            return Ok(None);
-        };
+        let session = self.sessions.0.get(&key)?.and_then(|b| SessionRecord::deserialize(&b).ok());
         let mut sessions = libsignal_protocol::InMemSessionStore::new();
-        now(sessions.store_session(address, &session)).map_err(signal)?;
+        match session {
+            Some(session) => now(sessions.store_session(address, &session)).map_err(signal)?,
+            // A device never listed here (`late`): its first message makes the first one.
+            None if first => {}
+            None => return Ok(None),
+        }
         self.trust(address, identity);
         let opened = match first {
             true => now(libsignal_protocol::message_decrypt(

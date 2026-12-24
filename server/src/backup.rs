@@ -190,9 +190,10 @@ pub(crate) const SYNCED: [&str; 15] = [
 ];
 const LOCAL: [&str; 7] = ["stat_request", "stat", "stat_minute", "diag", "diag_build", "diag_seen", "diag_install"];
 /// Oy's own synced tables, restored where present in the snapshot (foreign-key-safe order after `SYNCED`).
-pub(crate) const EXTRA_SYNCED: [&str; 21] = [
+pub(crate) const EXTRA_SYNCED: [&str; 22] = [
     "account_slot_gone",
     "account_device_removed",
+    "account_device_proof",
     "account_storage_page",
     "device_gone_reason",
     "grp_change",

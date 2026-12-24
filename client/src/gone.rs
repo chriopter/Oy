@@ -17,7 +17,7 @@ pub(crate) const PER_CONTACT: usize = 2;
 /// How many of all contacts.
 const KEPT: usize = 64;
 /// How long before the removal the hub must have taken it: its nodes' clocks may be 2 s off each way.
-const MARGIN_MS: u64 = 5000;
+pub(crate) const MARGIN_MS: u64 = 5000;
 
 impl GoneDevice {
     /// Whether it is this one of `user`: another account may name the same key.
@@ -68,7 +68,14 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         let removed = self.removed_told.iter().find(|(of, r)| of == user && r.key == device.key).map(|(_, r)| r.at_ms);
-        self.state.gone_devices.push(GoneDevice { user: user.to_owned(), device, learned: now, removed });
+        self.keep_gone(GoneDevice { user: user.to_owned(), device, learned: now, removed });
+        Ok(())
+    }
+
+    /// Kept from now on, within the bounds.
+    pub(crate) fn keep_gone(&mut self, gone: GoneDevice) {
+        let user: &str = &gone.user.clone();
+        self.state.gone_devices.push(gone);
         let of_theirs = self.state.gone_devices.iter().filter(|g| g.user == user).count();
         if of_theirs > PER_CONTACT {
             let oldest = self.state.gone_devices.iter().find(|g| g.user == user).map(|g| g.device.key);
@@ -77,7 +84,6 @@ impl<C: AppContent> Client<C> {
             let oldest = self.state.gone_devices[0].clone();
             self.forget_gone(|g| g.is(&oldest.user, &oldest.device.key));
         }
-        Ok(())
     }
 
     /// Those gone that `which` names are forgotten, their sessions with them.

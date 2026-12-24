@@ -463,9 +463,20 @@ pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(devic
             match asked(api::LOOKUP_REMOVED) {
                 true => {
                     let there: Vec<_> = identity.bot.named.found.devices.iter().map(|d| d.key).collect();
-                    let asked: Vec<_> = request.except.iter().filter(|key| !there.contains(key)).copied().collect();
-                    let removed = hub.db.removed_devices(&found.user_id, &asked).await?;
-                    encode(&api::LookupRemoved { identity, removed })
+                    let gone: Vec<_> = request.except.iter().filter(|key| !there.contains(key)).copied().collect();
+                    let removed = hub.db.removed_devices(&found.user_id, &gone).await?;
+                    let told = api::LookupRemoved { identity, removed };
+                    match asked(api::LOOKUP_LATE) {
+                        true => {
+                            // In the dry run too, to a build the vault is shown to.
+                            let proof = match crate::vault::seen(&device.app, &headers) {
+                                true => hub.db.late_proof(&found.user_id, &told.removed)?,
+                                false => None,
+                            };
+                            encode(&api::LookupLate { told, proof })
+                        }
+                        false => encode(&told),
+                    }
                 }
                 false => encode(&identity),
             }

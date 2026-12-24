@@ -159,6 +159,7 @@ impl<C: AppContent> Client<C> {
         if handle.kind == oyip::net::handle::KIND_USER {
             self.ask_after(&hex(handle.value.as_slice()), flags & api::LOOKUP_PREKEYS != 0, &mut except);
         }
+        let late = except.first().copied().filter(|_| flags & api::LOOKUP_LATE != 0);
         let body = encode(&api::Lookup {
             handle: handle.clone(),
             flags: flags
@@ -182,10 +183,11 @@ impl<C: AppContent> Client<C> {
             status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => return Err(refused(&response)),
         }
+        let api::LookupLate { told, proof } = api::LookupLate::read(&response.body)?;
         let api::LookupRemoved {
             identity: api::LookupIdentity { bot: api::LookupBot { named, bot }, identity },
             removed,
-        } = api::LookupRemoved::read(&response.body)?;
+        } = told;
         crate::validate_roster(&named.found.devices)?;
         self.check_identity(&named.found, identity.as_ref())?;
         if handle.kind == oyip::net::handle::KIND_USER && handle.value.as_slice() != named.found.user_id {
@@ -193,6 +195,9 @@ impl<C: AppContent> Client<C> {
         }
         let user = hex(&named.found.user_id);
         self.told_removed(&user, &removed);
+        if let Some(key) = late {
+            self.told_late(&named.found, key, &removed, proof.as_ref());
+        }
         match bot == 1 {
             true => self.state.bots.insert(user),
             false => self.state.bots.remove(&user),

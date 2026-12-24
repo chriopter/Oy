@@ -582,6 +582,7 @@ impl<C: AppContent> Client<C> {
         let (certified, payload) = opened.split_at_checked(16).ok_or(Error::Protocol("opened"))?;
         let certified = (certified != [0; 16]).then(|| hex(certified));
         let mut payload: Payload = decode(payload)?;
+        crate::timing::reading(payload.sent_at, &payload.device_key);
         let mine = self.state.device_key;
         // Made before the sender knew this device (it was added since): not for it.
         let Some(copy) = std::mem::take(&mut payload.copies).into_iter().find(|c| c.device_key == mine) else {
@@ -626,7 +627,8 @@ impl<C: AppContent> Client<C> {
                     self.note("a device under another's number: later".into());
                     return Err(Error::Refused(status::RATE_LIMITED));
                 }
-                let (found, username) = self.lookup(&Handle::user(&user_bytes(&user)?), 0, vec![payload.device_key])?;
+                let handle = Handle::user(&user_bytes(&user)?);
+                let (found, username) = self.lookup(&handle, api::LOOKUP_LATE, vec![payload.device_key])?;
                 theirs = found.account_key == payload.account_key;
                 if theirs {
                     self.take_devices(&user, found.account_key, &found.devices, username)?;
@@ -638,7 +640,15 @@ impl<C: AppContent> Client<C> {
                 if theirs && certified.is_some() && self.is_gone(&user, &from) {
                     return self.receive_gone(&user, &payload, &copy, verified);
                 }
-                self.drop_one("a message from a replaced device".into());
+                // Never listed here: the account's own signed roster says it was theirs then (`late`).
+                if theirs && certified.is_some() {
+                    match self.late_device(&user, from, payload.account_key)? {
+                        Ok(()) => return self.receive_gone(&user, &payload, &copy, verified),
+                        Err(why) => self.drop_one(format!("a message from a replaced device: {why}")),
+                    }
+                } else {
+                    self.drop_one("a message from a replaced device".into());
+                }
                 return Ok(());
             }
             // Listed by the hub, but content only from a device the account's signed roster lists (spec 2.6).

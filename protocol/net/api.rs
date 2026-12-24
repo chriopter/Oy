@@ -518,6 +518,42 @@ impl LookupRemoved {
     }
 }
 
+/// `Lookup::flags`, bit 5, with the four before: answer `LookupLate` (spec 3.2), asked after a device the asker never saw
+/// listed (the first of `except`). A hub before it answers without.
+pub const LOOKUP_LATE: u8 = 32;
+/// The most rosters a `LookupLate` carries: those of the first removed ones of `except`.
+pub const MAX_LATE_ROSTERS: usize = 2;
+
+/// The last roster the account signed with a device it removed since in it.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct LateRoster {
+    pub key: [u8; KEY_LEN],
+    /// Until when that roster was the account's, by the hub's clock (as `RemovedDevice::at_ms`).
+    pub until_ms: u64,
+    pub roster: crate::net::vault::SignedRoster,
+}
+
+/// The identity those rosters are signed by, with its binding to the account key.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct LateProof {
+    pub identity: crate::net::vault::BoundIdentity,
+    pub rosters: Vec<LateRoster>,
+}
+
+/// The answer to a lookup with `LOOKUP_LATE` too. No proof: none of those asked after went, or the hub has none.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct LookupLate {
+    pub told: LookupRemoved,
+    pub proof: Option<LateProof>,
+}
+
+impl LookupLate {
+    /// Also of a hub that has no such proofs (a `LookupRemoved`, or older).
+    pub fn read(answer: &[u8]) -> Result<LookupLate, crate::Error> {
+        crate::decode(answer).or_else(|_| Ok(LookupLate { told: LookupRemoved::read(answer)?, proof: None }))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
 pub struct InboxItem {
     pub id: u64,

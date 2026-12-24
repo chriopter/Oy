@@ -38,6 +38,16 @@ CREATE TABLE IF NOT EXISTS account_vault (
     identity_key BLOB NOT NULL,
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
+-- The last roster an account signed with a device in it that a later one leaves out, and when that one came
+-- (`LOOKUP_LATE`, spec 3.2): written with the later one (`put_vault`), the first time counts. A hub from before writes
+-- none: what the device sent is dropped then by who never saw it listed. 30 days, 16 an account, gone with it.
+CREATE TABLE IF NOT EXISTS account_device_proof (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    device_key BLOB NOT NULL,
+    roster BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, device_key)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS account_mailbox (
     user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
     app TEXT NOT NULL,
@@ -99,6 +109,8 @@ pub struct NewVault<'a> {
     pub now: u64,
     /// The number of the device this write takes out.
     pub remove: Option<u8>,
+    /// The devices the roster it replaces lists and this one does not (`account_device_proof`).
+    pub left: Vec<[u8; 32]>,
 }
 
 fn blob(bytes: &[u8]) -> Value {
@@ -188,6 +200,35 @@ impl Db {
             .transpose()
     }
 
+    /// For those of `removed`, the first few: the last roster of `user` that lists each (`LOOKUP_LATE`). One gone from
+    /// the hub alone (it left by itself, or was dormant) may be in the present one still.
+    pub fn late_proof(
+        &self,
+        user: &UserId,
+        removed: &[oyip::net::api::RemovedDevice],
+    ) -> rusqlite::Result<Option<oyip::net::api::LateProof>> {
+        let Some(present) = self.identity_proof(user)?.filter(|_| !removed.is_empty()) else { return Ok(None) };
+        let since = crate::now_ms().saturating_sub(super::LATE_MS);
+        let conn = self.conn();
+        let mut rosters = Vec::new();
+        for gone in removed.iter().take(oyip::net::api::MAX_LATE_ROSTERS) {
+            let kept: Option<(Vec<u8>, i64)> = row(
+                &conn,
+                "SELECT roster, at FROM account_device_proof WHERE user_id = ?1 AND device_key = ?2 AND at >= ?3",
+                params![user, gone.key, since],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (roster, until_ms) = match kept {
+                Some((roster, at)) => {
+                    (decode(&roster).map_err(|_| rusqlite::Error::InvalidQuery)?, gone.at_ms.min(at as u64))
+                }
+                None => (present.roster.clone(), gone.at_ms),
+            };
+            rosters.push(oyip::net::api::LateRoster { key: gone.key, until_ms, roster });
+        }
+        Ok(Some(oyip::net::api::LateProof { identity: present.identity, rosters }))
+    }
+
     /// The identity key (ML-DSA-87) of an account with a vault.
     pub fn identity_key(&self, user: &UserId) -> rusqlite::Result<Option<Vec<u8>>> {
         row(&self.conn(), "SELECT identity_key FROM account_vault WHERE user_id = ?1", [user], |r| r.get(0))
@@ -214,6 +255,19 @@ impl Db {
         // The handler checked it: the next after `replaces`, or the first write's own.
         let serial = new.vault.serial;
         let mut statements: Vec<(&str, Vec<Value>)> = vec![(GUARD, vec![user.clone(), int(new.replaces)])];
+        // The roster still there is the last one with them in it.
+        for key in &new.left {
+            statements.push((
+                "INSERT OR IGNORE INTO account_device_proof(user_id,device_key,roster,at)
+                 SELECT user_id,?2,roster,?3 FROM account_vault WHERE user_id=?1",
+                vec![user.clone(), blob(key), int(new.now)],
+            ));
+        }
+        statements.push((
+            "DELETE FROM account_device_proof WHERE user_id=?1 AND (at<?2 OR device_key NOT IN
+             (SELECT device_key FROM account_device_proof WHERE user_id=?1 ORDER BY at DESC,device_key LIMIT ?3))",
+            vec![user.clone(), int(new.now.saturating_sub(super::LATE_MS)), int(oyip::net::limits::MAX_DEVICES as u64)],
+        ));
         let roster = blob(&encode(new.roster));
         let data = blob(new.vault.data.as_slice());
         match new.identity {
@@ -279,6 +333,7 @@ impl Db {
                 (&format!("DELETE FROM account_mailbox_pending WHERE {ITS}"), app()),
                 (&format!("DELETE FROM account_admit WHERE {ITS}"), app()),
                 ("DELETE FROM account_mailbox WHERE app=?1", app()),
+                (&format!("DELETE FROM account_device_proof WHERE {ITS}"), app()),
                 (&format!("DELETE FROM account_vault WHERE {ITS}"), app()),
             ])
             .await?;
@@ -435,8 +490,12 @@ mod tests {
     }
 
     fn put(db: &Db, user: UserId, replaces: u64, mailboxes: &[Mailbox]) -> Put {
+        put_without(db, user, replaces, mailboxes, &[], NOW)
+    }
+
+    fn put_without(db: &Db, user: UserId, replaces: u64, mailboxes: &[Mailbox], left: &[[u8; 32]], now: u64) -> Put {
         let vault = wire::Vault { serial: replaces + 1, data: vec![replaces as u8; 8].into() };
-        let roster = wire::SignedRoster { roster: vec![1].into(), signature: vec![2].into() };
+        let roster = wire::SignedRoster { roster: vec![replaces as u8 + 1].into(), signature: vec![2].into() };
         let bound =
             wire::BoundIdentity { binding: vec![].into(), by_account_key: vec![].into(), by_identity: vec![].into() };
         let new = NewVault {
@@ -447,8 +506,9 @@ mod tests {
             roster: &roster,
             identity: (replaces == 0).then_some((&bound, &[7u8; 4][..])),
             mailboxes,
-            now: NOW,
+            now,
             remove: None,
+            left: left.to_vec(),
         };
         run(db, db.put_vault(&new)).unwrap()
     }
@@ -457,6 +517,45 @@ mod tests {
         if let Some(store) = &db.murm {
             store.wait(store.fresh()).unwrap();
         }
+    }
+
+    /// The last roster with a device in it stays when a later one leaves it out, from the first time that happens; a
+    /// write that is stale leaves none, 16 stay an account, for 30 days.
+    fn the_last_roster_with_a_device_stays(db: &Db) {
+        let now = crate::now_ms();
+        let user = account(db, 7);
+        let told = |key: u8, at_ms: u64| {
+            fresh(db);
+            let gone = [oyip::net::api::RemovedDevice { key: [key; 32], at_ms }];
+            let proof = db.late_proof(&user, &gone).unwrap().unwrap();
+            (proof.rosters[0].roster.roster.as_slice().to_vec(), proof.rosters[0].until_ms)
+        };
+        assert_eq!(put_without(db, user, 0, &[], &[], now), Put::Done);
+        assert_eq!(told(1, now + 9), (vec![1], now + 9), "none kept: the present one");
+        assert_eq!(put_without(db, user, 1, &[], &[[1; 32]], now + 1), Put::Done);
+        assert_eq!(put_without(db, user, 1, &[], &[[2; 32]], now + 1), Put::Stale);
+        assert_eq!(told(1, now + 9), (vec![1], now + 1), "left out before it went");
+        assert_eq!(told(1, now), (vec![1], now), "gone before it was left out");
+        assert_eq!(told(2, now + 9), (vec![2], now + 9), "a stale write keeps none");
+        assert_eq!(put_without(db, user, 2, &[], &[[1; 32]], now + 5), Put::Done);
+        assert_eq!(told(1, now + 9), (vec![1], now + 1), "the first time counts");
+        let many: Vec<[u8; 32]> = (10..26).map(|n| [n; 32]).collect();
+        assert_eq!(put_without(db, user, 3, &[], &many, now + 6), Put::Done);
+        assert_eq!(told(1, now + 9), (vec![4], now + 9), "past 16 the oldest go");
+        assert_eq!(told(25, now + 9), (vec![3], now + 6));
+        assert_eq!(put_without(db, user, 4, &[], &[], now + 7 + super::super::LATE_MS), Put::Done);
+        assert_eq!(told(25, now + 9), (vec![5], now + 9), "30 days");
+    }
+
+    #[test]
+    fn the_last_roster_with_a_device_stays_standalone() {
+        the_last_roster_with_a_device_stays(&Db::open(":memory:").unwrap());
+    }
+
+    #[test]
+    fn the_last_roster_with_a_device_stays_through_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        the_last_roster_with_a_device_stays(&mesh(dir.path()));
     }
 
     /// One vault per account: a write at a serial not stored is stale and writes nothing; a door id belongs to one
