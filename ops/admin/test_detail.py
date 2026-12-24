@@ -135,7 +135,8 @@ class NodeSideTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             oy_node(d)
             held = ns.holding(d)
-        self.assertEqual(held["rows"], {"message": 1, "message_blob": 1, "support_report": 2, "blob_done": 0})
+        rows = {"message": 1, "message_blob": 1, "support_report": 2, "blob_done": 0, "group_message": 0, "group_body": 0}
+        self.assertEqual(held["rows"], rows)
         self.assertEqual(held["blob_bytes"], 500)
         self.assertGreater(held["synced_bytes"], 0)
 
