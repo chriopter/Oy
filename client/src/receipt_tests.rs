@@ -3,7 +3,7 @@ use super::device_tests::{bundle, for_device, phone, plaintext, receive, rostere
 use super::*;
 use crate::demo::Demo;
 use crate::receipts::Receipts;
-use oyip::seal::control::GroupTag;
+use oyip::seal::control::{self, Epoch, GroupTag};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -29,6 +29,8 @@ struct Chat {
     readers: [Client; 2],
     clock: Time,
     said: u64,
+    /// What the writer's messages to the group say it reads (none: a build of before).
+    epoch: Option<Epoch>,
 }
 
 fn chat(people: Receipts, groups: Receipts) -> Chat {
@@ -57,7 +59,7 @@ fn chat(people: Receipts, groups: Receipts) -> Chat {
         r.state.contacts.get_mut(&them).unwrap().accepted = true;
         r.set_receipts(people, groups).unwrap();
     }
-    Chat { writer, readers, clock, said: 0 }
+    Chat { writer, readers, clock, said: 0, epoch: None }
 }
 
 impl Chat {
@@ -84,7 +86,9 @@ impl Chat {
         self.said += 1;
         let group = revision.map(|revision| GroupTag { key: GROUP, revision });
         let message = Message { sent_at_ms: 100 + self.said, group, content: Demo::Ping };
-        let plain = encode(&Plain { to: None, content: message.encode().unwrap().into() });
+        let content = message.encode().unwrap();
+        let content = self.epoch.and_then(|epoch| control::with_reads(&content, &epoch)).unwrap_or(content);
+        let plain = encode(&Plain { to: None, content: content.into() });
         let me = self.readers[0].user_id().to_owned();
         let (copies, _) = self.writer.encrypt_for(&me, &plain, false, &[]).unwrap();
         for i in to {
@@ -464,4 +468,112 @@ fn a_clock_set_back_stops_nothing() {
     c.clock.fetch_sub(300 * DAY, Ordering::SeqCst);
     c.say(true);
     assert_eq!(c.answers(), [1, 1], "sent `after` it");
+}
+
+/// The epochs `of` told `to`, by its devices' numbers.
+fn told(to: &Client, of: &Client) -> Vec<(u8, Epoch)> {
+    let contact = to.state.contacts.get(of.user_id()).unwrap();
+    let number = |key| contact.devices.iter().find(|d| d.key == key).unwrap().slot;
+    let mut told: Vec<_> = contact.reads.iter().filter_map(|r| Some((number(r.device), r.epoch?))).collect();
+    told.sort();
+    told
+}
+
+/// Who only reads a group says that it reads messages encrypted once with the receipt it sends anyway, each device for
+/// itself, and only to a device that said the same: one of before refuses a receipt that is not empty.
+#[test]
+fn a_receipt_says_who_reads_only_to_whom_said_the_same() {
+    let mut c = chat(Receipts::Every, rare(DAY));
+    c.say(true);
+    assert_eq!(c.answers(), [1, 1]);
+    assert_eq!((told(&c.writer, &c.readers[0]), told(&c.readers[0], &c.writer)), (vec![], vec![]), "a build of before");
+    c.epoch = Some([5; 8]);
+    c.say(true);
+    assert_eq!(c.answers(), [0, 0], "no receipt for it alone");
+    assert_eq!(told(&c.readers[1], &c.writer), [(17, [5; 8])]);
+    c.pass(DAY);
+    c.say(true);
+    assert_eq!(c.answers(), [1, 1], "the one of every day");
+    let own = c.readers.each_ref().map(|r| r.state.epoch.unwrap());
+    assert_ne!(own[0], own[1]);
+    assert_eq!(told(&c.writer, &c.readers[0]), [(1, own[0]), (2, own[1])]);
+}
+
+/// One delivery to an account of which one device said it: that one is told, the other gets the empty receipt.
+#[test]
+fn a_receipt_to_two_devices_tells_the_one_that_reads() {
+    let mut c = chat(Receipts::Every, Receipts::Every);
+    c.say(true);
+    let (me, reader) = (c.readers[0].user_id().to_owned(), c.readers[0].state.device_key);
+    let message = Message { sent_at_ms: 7, group: Some(GroupTag { key: GROUP, revision: 1 }), content: Demo::Ping };
+    let said = control::with_reads(&message.encode().unwrap(), &[3; 8]).unwrap();
+    c.writer.note_reads(&me, &reader, &said, &message);
+    let receipt = Message { sent_at_ms: 900, group: None, content: Demo::Control(Control::Receipt) }.encode().unwrap();
+    let receipt = encode(&Plain { to: None, content: receipt.into() });
+    let (copies, _) = c.writer.encrypt_for(&me, &receipt, false, &[]).unwrap();
+    for r in &mut c.readers {
+        receive(r, for_device(&copies, r.state.device_number)).unwrap();
+    }
+    let own = c.writer.state.epoch.unwrap();
+    assert_eq!((told(&c.readers[0], &c.writer), told(&c.readers[1], &c.writer)), (vec![(17, own)], vec![]));
+}
+
+/// The latest word of a device counts: another epoch, or a message to a group that says nothing (its app went back).
+/// Never one made before it, one between two people, or one of a device that is not listed; gone, it is forgotten.
+#[test]
+fn what_a_device_reads_is_what_it_said_last() {
+    let mut c = chat(Receipts::Every, Receipts::Every);
+    let user = c.readers[0].user_id().to_owned();
+    let key = c.readers[0].state.device_key;
+    let now = (c.writer.clock)();
+    let mut hears = |device: &Key, at: u64, in_group: bool, epoch: Option<Epoch>| {
+        let group = in_group.then_some(GroupTag { key: GROUP, revision: 1 });
+        let message = Message { sent_at_ms: at, group, content: Demo::Ping };
+        let bytes = message.encode().unwrap();
+        let bytes = epoch.and_then(|epoch| control::with_reads(&bytes, &epoch)).unwrap_or(bytes);
+        c.writer.note_reads(&user, device, &bytes, &message);
+        c.writer.reads(&user, &key)
+    };
+    assert_eq!(hears(&key, 10, true, None), None);
+    assert_eq!(hears(&key, 20, true, Some([1; 8])), Some([1; 8]));
+    assert_eq!(hears(&key, 15, true, None), Some([1; 8]), "made before it");
+    assert_eq!(hears(&key, 15, true, Some([2; 8])), Some([1; 8]), "made before it");
+    assert_eq!(hears(&key, 30, false, None), Some([1; 8]), "between two people it says nothing");
+    assert_eq!(hears(&key, 30, true, Some([2; 8])), Some([2; 8]));
+    assert_eq!(hears(&key, 50, true, None), None, "a build of before");
+    assert_eq!(hears(&key, 40, true, Some([2; 8])), None, "made before it, come late");
+    assert_eq!(hears(&key, 55, true, None), None);
+    assert_eq!(hears(&key, 52, true, Some([2; 8])), None, "the last without it counts");
+    assert_eq!(hears(&[77; 32], 50, true, Some([4; 8])), None);
+    assert_eq!(hears(&key, 60, true, Some([3; 8])), Some([3; 8]));
+    // One whose clock was ahead: what it says once that is set right still counts.
+    assert_eq!(hears(&key, u64::MAX, true, Some([4; 8])), Some([4; 8]));
+    assert_eq!(hears(&key, now + 1, true, None), None);
+    assert_eq!(c.writer.state.contacts[&user].reads.len(), 1, "no device that is not listed");
+    let (account, other) = (c.readers[0].my_account_key(), rostered(&c.readers[1]));
+    c.writer.take_devices(&user, account, &[other], None).unwrap();
+    assert!(c.writer.state.contacts[&user].reads.is_empty());
+}
+
+/// Every message to a group says it, one between two people stays as it was to the byte.
+#[test]
+fn a_groups_message_says_who_reads_and_a_direct_one_nothing() {
+    let mut c = chat(Receipts::Every, Receipts::Every);
+    let to = [c.readers[0].user_id().to_owned()];
+    let tag = GroupTag { key: GROUP, revision: 1 };
+    c.writer.state.contacts.get_mut(&to[0]).unwrap().accepted = true;
+    for (group, content) in
+        [(Some(tag), Demo::Text("a".into())), (None, Demo::Text("b".into())), (Some(tag), Demo::Ping)]
+    {
+        c.writer.queue(&to, group, content.clone()).unwrap();
+        let item = c.writer.state.outbox.back().unwrap();
+        let bytes = decode::<Plain>(&item.plain).unwrap().content.as_slice().to_vec();
+        let sent_at_ms = c.writer.state.last_sent_ms;
+        let key = c.writer.state.profile_key.map(|key| (key, c.writer.state.profile_key_gen.max(1)));
+        let as_ever = Message { sent_at_ms, group, content }.encode_with_key(key).unwrap();
+        match group {
+            Some(_) => assert_eq!(Some(bytes), control::with_reads(&as_ever, &c.writer.state.epoch.unwrap())),
+            None => assert_eq!(bytes, as_ever),
+        }
+    }
 }

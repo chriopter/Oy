@@ -20,6 +20,7 @@ pub mod demo;
 mod device_tests;
 pub mod error;
 mod gone;
+mod group_keys;
 pub mod group_size;
 pub mod groups;
 pub mod help;
@@ -2105,6 +2106,7 @@ impl<C: AppContent> Client<C> {
     fn forget_device(&mut self, user: &str) {
         self.forget_gone(|g| g.user == user);
         if let Some(contact) = self.state.contacts.get_mut(user) {
+            contact.reads.clear();
             for device in std::mem::take(&mut contact.devices) {
                 if let Ok(address) = self.address(user, device.slot) {
                     self.records.delete_session(&address);
@@ -2202,6 +2204,7 @@ impl<C: AppContent> Client<C> {
                 // A contact's added device is no event (Signal tells of none): only this account's own are.
                 // A session deleted above, or one with a device new here, starts anew: nothing is known of it.
                 contact.turns.retain(|t| devices.iter().any(|d| d.key == t.device && known.contains(d)));
+                contact.reads.retain(|r| devices.iter().any(|d| d.key == r.device));
                 contact.devices = devices;
             }
         }
@@ -2394,6 +2397,10 @@ impl<C: AppContent> Client<C> {
                 .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
                 .map_or(0, |m| m.sent_at_ms),
         };
+        let told = match plaintext {
+            true => None,
+            false => self.reads_told(plain),
+        };
         let mut payloads = Vec::new();
         let mut keys = Vec::new();
         for device in self.devices_of(user).to_vec() {
@@ -2411,6 +2418,7 @@ impl<C: AppContent> Client<C> {
                 let address = self.address(user, device.slot)?;
                 self.records.trust(&address, signal::identity_of(&account_key)?);
                 let local = self.local_address()?;
+                let plain = told.as_deref().filter(|_| self.reads(user, &device.key).is_some()).unwrap_or(plain);
                 let records = &mut self.records;
                 let message = signal::now(message_encrypt(
                     plain,

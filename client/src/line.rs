@@ -584,9 +584,9 @@ impl<C: AppContent> Client<C> {
     /// All that is known of `user` but what a Yo to them or from them changes.
     fn known_of(&self, user: &str) -> Option<Vec<u8>> {
         let contact = self.state.contacts.get(user).map(|c| {
-            let changing = (state::SentCache::default(), BTreeMap::new(), Vec::new(), false);
-            let (sent, sent_devices, turns, receipt_due) = changing;
-            Contact { sent, sent_devices, turns, receipt_due, ..Contact::clone(&c) }
+            let changing = (state::SentCache::default(), BTreeMap::new(), Vec::new(), Vec::new(), false);
+            let (sent, sent_devices, turns, reads, receipt_due) = changing;
+            Contact { sent, sent_devices, turns, reads, receipt_due, ..Contact::clone(&c) }
         });
         let entry = self.state.lists.get(user);
         // What this account calls them says nothing about who they are.

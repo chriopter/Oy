@@ -1218,6 +1218,7 @@ impl<C: AppContent> Client<C> {
         if !self.first_time(user, device, plaintext) {
             return Ok(());
         }
+        self.note_reads(user, device, plaintext, &message);
         // A Yo to a group: `group_yo` decides alone, its receipt too.
         if let Some(tag) = message.group.filter(|_| control.is_none()) {
             return self.group_yo(user, device, tag, message.sent_at_ms, message.content);

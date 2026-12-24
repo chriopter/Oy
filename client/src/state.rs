@@ -3,6 +3,7 @@
 use crate::error::{Error, Result};
 use crate::identity::Key;
 use crate::AppContent;
+use oyip::seal::control::Epoch;
 use serde::{Deserialize, Serialize};
 
 /// Bytes in the stored JSON as base64url text, not as an array of numbers (a third of the size).
@@ -847,6 +848,9 @@ pub struct Contact {
     /// Whose turn it is on the sessions with their devices (`Receipts::Rare`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<Turn>,
+    /// Which of their devices read a group's messages encrypted once for it (spec 3.2, Capability).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<Reads>,
     /// `DecryptionErrorMessage`s due to its device (spec 3.2).
     pub decryption_errors: Vec<DecryptionError>,
     /// When the hub last named its device without prekeys (ms; 0: not): an app too old for sessions (spec 3.1).
@@ -946,6 +950,17 @@ pub struct Turn {
     pub early: u8,
     /// From when on the answer owed may go (ms; 0: none is owed).
     pub due: u64,
+}
+
+/// Whether a device reads a group's messages encrypted once for it, as it said itself last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reads {
+    pub device: Key,
+    /// Another one than before: it lost the sender keys it held. None: its last message to a group named none.
+    pub epoch: Option<Epoch>,
+    /// When the message that said so was made (its clock, ms, never ahead of ours): one made before it says nothing any
+    /// more, however late it comes.
+    pub at: u64,
 }
 
 /// A contact's resend trail as the store has it (`Store::trail`).
@@ -1359,6 +1374,10 @@ pub struct State<C> {
     /// `group_held` as it is; what one of those held has none here and is owed none (it noted its own).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_from: Vec<HeldFrom>,
+    /// This device's epoch (`control::WITH_READS`), made when first told. A build that does not know it drops it with
+    /// the sender keys, so the next one is another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Epoch>,
     /// Payloads from an unknown device that could not be looked up now: received again later (at most `DEFERRED`).
     #[serde(with = "compact::list")]
     pub deferred: VecDeque<Vec<u8>>,

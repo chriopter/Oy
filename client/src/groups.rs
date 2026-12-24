@@ -1565,6 +1565,10 @@ impl<C: AppContent> Client<C> {
         // Not what goes along with it by itself: this account's key, a group's change.
         let asked = !matches!(content.control(), Some(Control::ProfileKey(_) | Control::Group(_)));
         let message = Message { sent_at_ms, group, content }.encode_with_key(key)?;
+        let message = match group {
+            Some(_) => self.saying_reads(message),
+            None => message,
+        };
         if transcript {
             self.queue_transcript(&users[0], message.clone())?;
         }
