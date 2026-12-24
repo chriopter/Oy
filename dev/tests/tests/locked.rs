@@ -1,0 +1,1655 @@
+//! A client behind a lock (`oy_client::shared`), as the apps have it: what a sync asks of the hub is asked without the
+//! lock, and it ends as the same sync of a client nobody shares, whatever fails and whoever writes in between.
+
+mod mesh_harness;
+
+use mesh_harness::{register, Client, Inside};
+use oy_client::demo::Demo;
+use oy_client::shared::{self, Locked};
+use oy_client::{Error, Event, Memory, Response, Transport};
+use oy_hub::config::{AppConfig, Config};
+use oy_hub::{push, Hub};
+use oyip::net::api;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::ThreadId;
+
+struct World {
+    url: String,
+    zk: Vec<u8>,
+}
+
+fn world() -> World {
+    world_with(false)
+}
+
+fn world_with(vault: bool) -> World {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let app =
+                AppConfig { add_devices: true, vault, vault_enforce: vault, ..AppConfig::for_tests(mesh_harness::APP) };
+            let zk = app.zk_params.clone();
+            let config = Config { apps: vec![app], ..Config::for_tests() };
+            let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send((format!("http://{}", listener.local_addr().unwrap()), zk)).unwrap();
+            hub.serve(listener, std::future::pending::<()>()).await
+        })
+    });
+    let (url, zk) = rx.recv().unwrap();
+    let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(&zk).expect("the app's zk params");
+    World { url, zk: zkgroup::serialize(&secret.get_public_params()) }
+}
+
+/// Runs once the hub answered, without the lock: what others do meanwhile.
+type Meanwhile = Box<dyn FnMut(&str, &str) + Send>;
+
+type Hook = Box<dyn FnMut(&str, &str) -> Option<Result<Response, String>> + Send>;
+
+/// What a client asked: under its lock or not, and what. `hook` answers instead of the hub.
+struct Wire {
+    inner: Arc<Inside>,
+    holder: Mutex<Option<ThreadId>>,
+    asked: Mutex<Vec<(bool, String)>>,
+    hook: Mutex<Option<Hook>>,
+    meanwhile: Mutex<Option<Meanwhile>>,
+    /// Asked by another thread while the lock is held: neither the turn's time nor its end hold for that.
+    strays: Mutex<Vec<String>>,
+    /// The inbox's answers.
+    inbox: Mutex<Vec<Vec<u8>>>,
+    /// The hub takes the next request that begins so ("PUT /v1/vault"), and its answer is lost.
+    lost: Mutex<Option<&'static str>>,
+}
+
+impl Wire {
+    fn new(w: &World) -> Arc<Wire> {
+        let inner = Inside::new(&w.url, 0);
+        Arc::new(Wire {
+            inner,
+            holder: Default::default(),
+            asked: Default::default(),
+            hook: Default::default(),
+            meanwhile: Default::default(),
+            strays: Default::default(),
+            inbox: Default::default(),
+            lost: Default::default(),
+        })
+    }
+
+    fn hook(&self, hook: impl FnMut(&str, &str) -> Option<Result<Response, String>> + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn meanwhile(&self, does: impl FnMut(&str, &str) + Send + 'static) {
+        *self.meanwhile.lock().unwrap() = Some(Box::new(does));
+    }
+
+    fn itself(&self) {
+        *self.meanwhile.lock().unwrap() = None;
+        *self.hook.lock().unwrap() = None;
+    }
+
+    fn take(&self) -> Vec<(bool, String)> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+}
+
+/// Whether a request changes something at the hub under the state's lock, as only these may.
+fn writes(request: &str) -> bool {
+    let closes = request.starts_with("POST /v1/blobs/") && !request.ends_with("=0") && !request.ends_with("/0");
+    request.starts_with("PUT ") || request.starts_with("DELETE ") || closes
+}
+
+impl Transport for Wire {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let holder = *self.holder.lock().unwrap();
+        let locked = holder == Some(std::thread::current().id());
+        if holder.is_some() && !locked {
+            self.strays.lock().unwrap().push(format!("{method} {path}"));
+        }
+        self.asked.lock().unwrap().push((locked, format!("{method} {path}")));
+        let instead = self.hook.lock().unwrap().as_mut().and_then(|hook| hook(method, path));
+        let answer = match instead {
+            Some(answer) => answer,
+            None => {
+                let answer = self.inner.request(method, path, headers, body);
+                if let (true, Ok(answer)) = (method == "GET" && path.starts_with("/v1/inbox"), &answer) {
+                    self.inbox.lock().unwrap().push(answer.body.clone());
+                }
+                let asked = format!("{method} {path}");
+                match self.lost.lock().unwrap().take_if(|lost| asked.starts_with(*lost)) {
+                    Some(_) => Err("its answer lost".into()),
+                    None => answer,
+                }
+            }
+        };
+        if !locked {
+            // Out of its place while it runs: it may ask itself.
+            let does = self.meanwhile.lock().unwrap().take();
+            if let Some(mut does) = does {
+                does(method, path);
+                self.meanwhile.lock().unwrap().get_or_insert(does);
+            }
+        }
+        answer
+    }
+
+    fn authenticated(&self) -> bool {
+        true
+    }
+}
+
+/// The client behind its lock, saved to `store`.
+struct Held {
+    client: Mutex<Client>,
+    wire: Arc<Wire>,
+    store: Arc<Memory<Demo>>,
+    /// Whether it may ask while it holds the lock.
+    front: AtomicBool,
+    /// How many of the next steps get no turn.
+    refused: AtomicUsize,
+    /// How many steps go before those.
+    until_refused: AtomicUsize,
+}
+
+impl Drop for Held {
+    /// However a test's steps ended, none is under way any more.
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let left = self.client.get_mut().unwrap_or_else(PoisonError::into_inner).under_way();
+            assert!(left.is_empty(), "left behind: {left:?}");
+        }
+    }
+}
+
+impl Held {
+    fn new(mut client: Client, wire: &Arc<Wire>) -> Held {
+        let store = Arc::new(Memory::default());
+        client.persist_to(store.clone(), [42; 32]).unwrap();
+        wire.take();
+        Held {
+            client: Mutex::new(client),
+            wire: wire.clone(),
+            store,
+            front: AtomicBool::new(true),
+            refused: AtomicUsize::new(0),
+            until_refused: AtomicUsize::new(0),
+        }
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Client) -> T) -> T {
+        self.step(f).unwrap()
+    }
+
+    /// The rule: under the lock nothing is asked that only asks, and no hold makes more than one request.
+    fn check(&self, what: &str) {
+        let wrong: Vec<String> =
+            self.wire.take().into_iter().filter(|(l, r)| *l && !writes(r)).map(|(_, r)| r).collect();
+        assert!(wrong.is_empty(), "{what}: asked under the lock: {wrong:?}");
+    }
+
+    /// What is in memory is what a restart finds.
+    fn saved(&self, what: &str) {
+        let (now, saved) = (self.with(|c| c.saved()), self.store.last().unwrap());
+        let json = |s: &oy_client::Saved<Demo>| serde_json::to_value(&s.state).unwrap();
+        let (now, saved) = (json(&now), json(&saved));
+        for part in ["outbox", "contacts", "groups", "events", "handed", "identities"] {
+            assert_eq!(saved[part], now[part], "{what}: {part} only in memory");
+        }
+    }
+}
+
+impl Locked for Held {
+    type Error = Error;
+    type Content = Demo;
+    fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, Error> {
+        if self.refused.load(SeqCst) > 0 && self.until_refused.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_err()
+        {
+            self.refused.fetch_sub(1, SeqCst);
+            return Err(Error::Save("no turn".into()));
+        }
+        let mut client = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        *self.wire.holder.lock().unwrap() = Some(std::thread::current().id());
+        let made = step(&mut client);
+        *self.wire.holder.lock().unwrap() = None;
+        let strays = std::mem::take(&mut *self.wire.strays.lock().unwrap());
+        assert!(strays.is_empty(), "asked under the lock by a thread that has no turn: {strays:?}");
+        Ok(made)
+    }
+
+    fn front(&self) -> bool {
+        self.front.load(SeqCst)
+    }
+
+    fn in_memory(&self, change: impl FnOnce(&mut Client)) {
+        change(&mut self.client.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    fn forget(&self, deliveries: &oy_client::Deliveries) {
+        self.client.lock().unwrap_or_else(PoisonError::into_inner).forget_deliveries(deliveries);
+    }
+}
+
+/// One look at the inbox as the apps make it.
+fn sync(held: &Held) -> (Vec<Event<Demo>>, Result<(), Error>) {
+    let (wait, deliveries) = match shared::sync_begin(held, 0) {
+        Ok(begun) => begun,
+        Err(error) => return (Vec::new(), Err(error)),
+    };
+    let mut events = deliveries.map_or(Vec::new(), |d| shared::deliver(held, d).unwrap_or_default());
+    match shared::sync_end(held, &wait, wait.send(), false, false) {
+        Ok(came) => {
+            events.extend(came);
+            (events, Ok(()))
+        }
+        Err(error) => (events, Err(error)),
+    }
+}
+
+fn text(t: impl ToString) -> Demo {
+    Demo::Text(t.to_string())
+}
+
+fn texts(events: &[Event<Demo>]) -> Vec<String> {
+    let text = |event: &Event<Demo>| match event {
+        Event::Message { content: Demo::Text(t), .. } | Event::GroupMessage { content: Demo::Text(t), .. } => {
+            Some(t.clone())
+        }
+        _ => None,
+    };
+    events.iter().filter_map(text).collect()
+}
+
+/// Reads until nothing more comes.
+fn drain(c: &mut Client) -> Vec<String> {
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        all.extend(texts(&c.maintenance().unwrap()));
+        c.acknowledge_only(|_| true);
+    }
+    all
+}
+
+/// The client of `saved`, as after a restart.
+fn again(w: &World, wire: &Arc<Wire>, saved: &oy_client::Saved<Demo>) -> Client {
+    let mut client = Client::restore(wire.clone(), saved).unwrap();
+    client.set_zk_params(&w.zk).unwrap();
+    client
+}
+
+/// A and B, friends of each other; all of it settled.
+fn friends(w: &World, name: &str) -> (Held, Client) {
+    let wire = Wire::new(w);
+    let mut a = register(wire.clone(), &format!("{name}AAA"), None, &w.zk);
+    let mut b = register(Inside::new(&w.url, 0), &format!("{name}BBB"), None, &w.zk);
+    befriend(&mut a, &mut b);
+    (Held::new(a, &wire), b)
+}
+
+fn befriend(a: &mut Client, b: &mut Client) {
+    a.send(b.user_id(), text("hello")).unwrap();
+    assert_eq!(drain(b), ["hello"]);
+    b.send(a.user_id(), text("hello back")).unwrap();
+    assert_eq!(drain(a), ["hello back"]);
+    drain(b);
+    drain(a);
+}
+
+/// An inbox of several pages: each page asked for once, in order, none of it twice, and the hub told between them.
+#[test]
+fn a_full_inbox_is_asked_for_a_page_at_a_time() {
+    const WAITING: usize = 430;
+    let w = world();
+    let (a, mut b) = friends(&w, "PAGES");
+    let to = a.with(|c| c.user_id().to_owned());
+    (0..WAITING).for_each(|i| drop(b.send(&to, text(i)).unwrap()));
+    a.wire.take();
+    a.wire.inbox.lock().unwrap().clear();
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        let (events, ended) = sync(&a);
+        ended.unwrap();
+        all.extend(texts(&events));
+        if all.len() == WAITING {
+            break;
+        }
+    }
+    assert_eq!(all, (0..WAITING).map(|i| i.to_string()).collect::<Vec<_>>());
+    let mut answers = std::mem::take(&mut *a.wire.inbox.lock().unwrap());
+    answers.retain(|answer| answer.len() > 1000);
+    let pages = answers.len();
+    answers.sort();
+    answers.dedup();
+    assert_eq!(answers.len(), pages, "a page asked for twice");
+    a.check("a full inbox");
+}
+
+/// The phone's clock is off beyond repair: every signed request comes back so. Asked twice (signed anew once), then
+/// told; no write goes again and again.
+#[test]
+fn a_clock_off_for_good_is_told_at_once() {
+    let w = world();
+    let (a, _) = friends(&w, "CLOCK");
+    let clock = || Some(Ok(Response { status: 401, body: oyip::net::request::clock_body(1_000_000) }));
+    a.wire.hook(move |_, path| if path.starts_with("/v1/inbox") { clock() } else { None });
+    let (_, ended) = sync(&a);
+    let asked = a.wire.take();
+    assert_eq!(ended, Err(Error::Clock), "{asked:?}");
+    assert!(asked.len() <= 4, "{} requests: {asked:?}", asked.len());
+}
+
+/// A delivery the hub does not take time after time ends some time, and goes with a later step: whom it is for does not
+/// count as one it is on its way to for good.
+#[test]
+fn a_delivery_refused_time_after_time_goes_later() {
+    let w = world();
+    let (a, _b) = friends(&w, "OVER");
+    let mut d = register(Inside::new(&w.url, 0), "OVERDDD", None, &w.zk);
+    let to = api::deliver_path(&user_bytes_of(d.user_id()));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    // Signed, for D does not know A: told another time each time, it is signed anew.
+    let mut posts = 0;
+    a.wire.hook(move |_, path| {
+        (path == to).then(|| {
+            posts += 1;
+            assert!(posts < 60, "posted without end");
+            let told = now + posts % 2 * 3_600_000;
+            Ok(Response { status: 401, body: oyip::net::request::clock_body(told) })
+        })
+    });
+    let user = d.user_id().to_owned();
+    _ = shared::send(&a, &shared::Target::User(user), text("to D"));
+    let asked = a.wire.take().len();
+    a.wire.itself();
+    a.with(|c| assert!(c.waiting() > 0, "{asked} requests"));
+    _ = sync(&a);
+    _ = shared::after_sync(&a);
+    let left: Vec<_> = a.with(|c| c.outbox_view().into_iter().map(|e| e.reason).collect());
+    assert!(left.is_empty(), "after {asked} requests: {left:?}");
+    let events = d.sync(0).unwrap();
+    assert!(format!("{events:?}").contains("to D"), "{events:?}");
+}
+
+fn user_bytes_of(user: &str) -> [u8; 16] {
+    let bytes: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&user[2 * i..2 * i + 2], 16).unwrap()).collect();
+    bytes.try_into().unwrap()
+}
+
+/// Deliveries that are let go, however: whom they were for counts as nobody's any more, and theirs goes with a later step.
+#[test]
+fn deliveries_let_go_leave_nobody_on_their_way() {
+    let w = world();
+    let (a, mut b) = friends(&w, "GONE");
+    let friend = b.user_id().to_owned();
+    let gone = a.with(|c| c.send_begin(&friend, text("to B"))).unwrap();
+    assert!(!gone.is_empty());
+    drop(gone);
+    assert_eq!(a.with(|c| c.under_way()), Vec::<String>::new());
+    _ = sync(&a);
+    _ = shared::after_sync(&a);
+    assert_eq!(drain(&mut b), ["to B"]);
+}
+
+/// The hub asks for a pause and the step's end finds no turn, or cannot be saved: the pause holds all the same.
+#[test]
+fn a_pause_holds_though_the_step_could_not_end() {
+    let w = world();
+    for (n, before) in [0usize, 1, 2, 3].into_iter().enumerate() {
+        let (a, _b, mut more, group) = asks_due(&w, &format!("KEPT{n}"));
+        a.wire.hook(|_, path| (path == api::LOOKUP).then(|| Ok(Response { status: 429, body: b"device 60".to_vec() })));
+        a.wire.take();
+        a.until_refused.store(before, SeqCst);
+        a.refused.store(1, SeqCst);
+        _ = sync(&a);
+        a.refused.store(0, SeqCst);
+        let first = a.wire.take().iter().filter(|(_, r)| r.ends_with(api::LOOKUP)).count();
+        for step in 0..3 {
+            _ = sync(&a);
+            _ = shared::after_sync(&*a);
+            let lookups = a.wire.take().iter().filter(|(_, r)| r.ends_with(api::LOOKUP)).count();
+            // The step before the turn was lost may not have asked yet.
+            let most = if step == 0 && first == 0 { more.len() } else { 0 };
+            assert!(lookups <= most, "no turn after {before} steps, {first} asked, step {step}: {lookups} again");
+        }
+        a.wire.itself();
+        for _ in 0..3 {
+            a.with(|c| c.pass_time_for_tests(61_000));
+            _ = sync(&a);
+            _ = shared::after_sync(&*a);
+        }
+        reaches_all(&a, &group, &mut more);
+    }
+}
+
+/// The same for a delivery's pause.
+#[test]
+fn a_delivery_s_pause_holds_though_the_step_could_not_end() {
+    let w = world();
+    let (a, mut b) = friends(&w, "WAY");
+    let friend = b.user_id().to_owned();
+    let to = api::deliver_path(&user_bytes_of(&friend));
+    let path = to.clone();
+    a.wire.hook(move |_, asked| (asked == path).then(|| Ok(Response { status: 429, body: b"ip 60".to_vec() })));
+    let sent = a.with(|c| c.send_begin(&friend, text("to B"))).unwrap();
+    a.wire.take();
+    a.refused.store(1, SeqCst);
+    _ = shared::deliver(&a, sent);
+    a.refused.store(0, SeqCst);
+    let times = |a: &Held| a.wire.take().iter().filter(|(_, r)| r.ends_with(&to)).count();
+    assert_eq!(times(&a), 1);
+    _ = sync(&a);
+    _ = shared::after_sync(&a);
+    assert_eq!(times(&a), 0, "posted again before its time");
+    a.wire.itself();
+    a.with(|c| c.pass_time_for_tests(80_000));
+    _ = sync(&a);
+    _ = shared::after_sync(&a);
+    assert_eq!(drain(&mut b), ["to B"]);
+}
+
+/// The same for what is written: refused for its time twice, it goes no third time.
+#[test]
+fn a_clock_off_for_good_writes_no_more_than_twice() {
+    let w = world();
+    let (a, mut b) = friends(&w, "WCLOCK");
+    let clock = || Some(Ok(Response { status: 401, body: oyip::net::request::clock_body(1_000_000) }));
+    sync(&a).1.unwrap();
+    b.send(&a.with(|c| c.user_id().to_owned()), text("one")).unwrap();
+    a.with(|c| c.set_friend(b.user_id(), Some("B".into()), None)).unwrap();
+    a.wire.take();
+    a.wire.hook(move |method, path| if method == "PUT" && path.starts_with("/v1/") { clock() } else { None });
+    assert_eq!(texts(&sync(&a).0), ["one"]);
+    _ = shared::after_sync(&a);
+    let asked = a.wire.take();
+    let mut puts: std::collections::BTreeMap<&str, usize> = Default::default();
+    for (_, request) in asked.iter().filter(|(_, r)| r.starts_with("PUT ")) {
+        *puts.entry(request).or_default() += 1;
+    }
+    assert!(!puts.is_empty(), "{asked:?}");
+    // At the sync's beginning, and after it: each signed anew once.
+    assert!(puts.values().all(|n| *n <= 4), "{puts:?}");
+}
+
+/// Whatever a sync leaves in memory is saved: what it queued, whose name it learned.
+#[test]
+fn what_a_sync_leaves_is_saved() {
+    let w = world();
+    let (a, mut b) = friends(&w, "SAVED");
+    let me = a.with(|c| c.user_id().to_owned());
+    for round in 0..3 {
+        b.send(&me, text(round)).unwrap();
+        assert_eq!(texts(&sync(&a).0), [round.to_string()]);
+        a.saved("a message");
+        shared::after_sync(&a).unwrap();
+        a.saved("the work after it");
+    }
+}
+
+/// The name of a group's member, learned as they write, is saved with it.
+#[test]
+fn a_name_a_sync_learns_is_saved() {
+    let w = world();
+    let (a, mut b) = friends(&w, "NAMED");
+    let me = a.with(|c| c.user_id().to_owned());
+    // A group with somebody A knows nothing of, who writes there.
+    let mut d = register(Inside::new(&w.url, 0), "NAMEDDDD", None, &w.zk);
+    befriend(&mut b, &mut d);
+    let (group, _) = b.create_group("G", &[me, d.user_id().to_owned()]).unwrap();
+    drain(&mut b);
+    drain(&mut d);
+    d.accept_group(&group).unwrap();
+    d.send_group(&group, text("from D")).unwrap();
+    let mut came = Vec::new();
+    for _ in 0..3 {
+        let (events, ended) = sync(&a);
+        ended.unwrap();
+        came.extend(texts(&events));
+        a.saved("a group's message");
+        shared::after_sync(&a).unwrap();
+        a.saved("the work after it");
+    }
+    assert_eq!(came, ["from D"]);
+    a.check("a group");
+    // One known already, but not by name.
+    let known = d.user_id().to_owned();
+    let mut saved = a.with(|c| c.saved());
+    saved.state.contacts.get_mut(&known).unwrap().handles.clear();
+    let a = Held::new(again(&w, &a.wire, &saved), &a.wire);
+    _ = sync(&a);
+    a.with(|c| c.acknowledge_only(|_| true));
+    _ = shared::after_sync(&a);
+    d.send_group(&group, text("again")).unwrap();
+    let (events, ended) = sync(&a);
+    ended.unwrap();
+    assert_eq!(texts(&events), ["again"]);
+    let now = a.with(|c| c.saved());
+    assert!(!now.state.contacts.get(&known).unwrap().handles.is_empty(), "asked for and learned");
+    a.saved("a name learned");
+    a.check("a name learned");
+}
+
+/// An extension that left something at the hub says so, whatever else it had to ask for.
+#[test]
+fn an_extension_says_that_more_waits() {
+    const WAITING: usize = 130;
+    let w = world();
+    let (a, mut b) = friends(&w, "MORE");
+    let me = a.with(|c| c.user_id().to_owned());
+    let mut d = register(Inside::new(&w.url, 0), "MOREDDDD", None, &w.zk);
+    befriend(&mut b, &mut d);
+    let (group, _) = b.create_group("G", &[me, d.user_id().to_owned()]).unwrap();
+    drain(&mut d);
+    d.accept_group(&group).unwrap();
+    for i in 0..WAITING {
+        if i % 2 == 0 { &mut b } else { &mut d }.send_group(&group, text(i)).unwrap();
+    }
+    let wire = Wire::new(&w);
+    let mut guest = Client::restore_guest(wire.clone(), &a.with(|c| c.saved())).unwrap();
+    guest.set_zk_params(&w.zk).unwrap();
+    let guest = Held::new(guest, &wire);
+    let mut came = Vec::new();
+    for call in 0..10 {
+        let (events, ended) = sync(&guest);
+        ended.unwrap();
+        came.extend(texts(&events));
+        if came.len() == WAITING {
+            break;
+        }
+        assert!(guest.with(|c| c.inbox_more()), "call {call}: {} of {WAITING}, and no more it says", came.len());
+    }
+    came.sort_by_key(|t| t.parse::<usize>().unwrap());
+    assert_eq!(came, (0..WAITING).map(|i| i.to_string()).collect::<Vec<_>>());
+    guest.check("an extension");
+}
+
+/// What waited goes to everyone, once, though one request of the sync that takes it fails: who was ready and who had
+/// to be asked about.
+#[test]
+fn nothing_that_waits_is_left_on_its_way() {
+    let w = world();
+    let failing =
+        ["", "/v1/prekeys", "/v1/certificate", "/v1/lookup", "/v1/storage", "/v1/groups", "/v1/group", "/v1/vault"];
+    let cases = failing.into_iter().flat_map(|path| [(path, false, 1), (path, true, 1), (path, true, usize::MAX)]);
+    for (n, (path, due, times)) in cases.enumerate() {
+        let (a, mut b) = friends(&w, &format!("WAIT{n}"));
+        let me = a.with(|c| c.user_id().to_owned());
+        let mut d = register(Inside::new(&w.url, 0), &format!("WAIT{n}DDD"), None, &w.zk);
+        befriend(&mut b, &mut d);
+        let (group, _) = b.create_group("G", &[me.clone(), d.user_id().to_owned()]).unwrap();
+        b.send(&me, text("due")).unwrap();
+        a.with(|c| c.sync(0)).unwrap();
+        a.with(|c| c.accept_group(&group)).unwrap();
+        a.with(|c| c.acknowledge_only(|_| true));
+        // A rotation of its prekeys is due, its storage unread, as after a long while away: with the work after a sync.
+        let a = match due {
+            false => a,
+            true => {
+                let mut saved = a.with(|c| c.saved());
+                saved.state.prekeys.signed_at = 0;
+                let a = Held::new(again(&w, &a.wire, &saved), &a.wire);
+                b.send(&me, text("more")).unwrap();
+                assert_eq!(texts(&sync(&a).0), ["more"]);
+                a
+            }
+        };
+        // Away from the network: it waits, for B, who is known, and for D, who is not.
+        a.wire.hook(|_, _| Some(Err("offline".into())));
+        // Within the hold, so on its thread.
+        a.with(|c| c.deliver_here(true));
+        _ = a.with(|c| c.send_group(&group, text("to all")));
+        let friend = b.user_id().to_owned();
+        _ = a.with(|c| c.send(&friend, text("to B")));
+        a.with(|c| c.deliver_here(false));
+        // What paused for want of the network is due again.
+        a.with(|c| c.pass_time_for_tests(61_000));
+        let mut left = times;
+        a.wire.hook(move |_, asked| {
+            let hit = !path.is_empty() && left > 0 && asked.starts_with(path);
+            left -= usize::from(hit);
+            hit.then(|| Ok(Response { status: 503, body: Vec::new() }))
+        });
+        a.wire.take();
+        for _ in 0..3 {
+            _ = sync(&a);
+            _ = shared::after_sync(&a);
+            if times > 1 {
+                a.wire.itself();
+            }
+            // A minute between them, as what failed may ask for.
+            a.with(|c| c.pass_time_for_tests(61_000));
+        }
+        a.check(&format!("{path:?} failing, due {due}"));
+        a.with(|c| c.send(&friend, text("after"))).unwrap();
+        drain(&mut d);
+        let mut got = drain(&mut b);
+        got.sort();
+        assert_eq!(got, ["after", "to B", "to all"], "{path:?} failing, due {due}: B");
+        a.with(|c| assert_eq!(c.waiting(), 0, "{path:?} failing, due {due}"));
+    }
+}
+
+/// The word of a group's change goes with a sync while somebody the outbox waits for is still to be asked about: that
+/// is not asked under the lock either.
+#[test]
+fn what_a_sync_queues_asks_nothing_under_the_lock() {
+    let w = world();
+    let (a, mut b) = friends(&w, "QUEUE");
+    let me = a.with(|c| c.user_id().to_owned());
+    let mut d = register(Inside::new(&w.url, 0), "QUEUEDDD", None, &w.zk);
+    befriend(&mut b, &mut d);
+    let (group, _) = b.create_group("G", &[me.clone(), d.user_id().to_owned()]).unwrap();
+    b.send(&me, text("due")).unwrap();
+    // Until then nobody can be asked about: D is not known.
+    a.wire.hook(|_, path| (path == api::LOOKUP).then(|| Ok(Response { status: 503, body: Vec::new() })));
+    a.with(|c| c.sync(0)).unwrap();
+    a.with(|c| c.accept_group(&group)).unwrap();
+    _ = sync(&a);
+    b.send(&me, text("now")).unwrap();
+    let (wait, _) = shared::sync_begin(&a, 0).unwrap();
+    let response = wait.send();
+    // While the inbox was waited for: a Yo for D too, whom A has to ask about, and a change to tell B of.
+    a.wire.hook(|_, _| Some(Err("offline".into())));
+    _ = a.with(|c| c.send_group(&group, text("to all")));
+    a.wire.itself();
+    let mut saved = a.with(|c| c.saved());
+    saved.state.groups.get_mut(&group).unwrap().untold = vec![b.user_id().to_owned()];
+    a.with(|c| c.reload(&saved)).unwrap();
+    a.with(|c| c.pass_time_for_tests(61_000));
+    a.wire.take();
+    _ = shared::sync_end(&a, &wait, response, false, false);
+    _ = shared::after_sync(&a);
+    let asked = a.wire.asked.lock().unwrap().clone();
+    assert!(asked.iter().any(|(_, r)| r.ends_with(api::LOOKUP)), "D was asked about: {asked:?}");
+    a.check("the word of a change");
+}
+
+/// Somebody else saves `friend`'s name with every answer the hub gives without the lock, as an app that sends Yo after
+/// Yo on a slow line. `old`: and changes what was asked about each time.
+fn crowd(a: &Arc<Held>, friend: &str, old: bool) {
+    let (other, friend, mut n) = (Arc::downgrade(a), friend.to_owned(), 0);
+    a.wire.meanwhile(move |_, _| {
+        // Not while the step holds the client: nobody else could save then.
+        let Some(other) = other.upgrade() else { return };
+        if let Ok(mut c) = other.client.try_lock() {
+            n += 1;
+            c.set_friend(&friend, Some(format!("B{n}")), None).unwrap();
+            if old {
+                c.answers_are_old_for_tests();
+            }
+        };
+    });
+}
+
+/// What only asks, asked while the lock was held.
+fn held_asks(asked: &[(bool, String)]) -> Vec<&String> {
+    asked.iter().filter(|(locked, r)| *locked && !writes(r)).map(|(_, r)| r).collect()
+}
+
+/// A with word for MORE others waiting whom it has to ask about, in a group of B's.
+fn asks_due(w: &World, name: &str) -> (Arc<Held>, Client, Vec<Client>, String) {
+    const MORE: usize = 5;
+    let (a, mut b) = friends(w, name);
+    let me = a.with(|c| c.user_id().to_owned());
+    let mut more: Vec<Client> =
+        (0..MORE).map(|n| register(Inside::new(&w.url, 0), &format!("{name}{n}"), None, &w.zk)).collect();
+    more.iter_mut().for_each(|d| befriend(&mut b, d));
+    let mut members = vec![me.clone()];
+    members.extend(more.iter().map(|d| d.user_id().to_owned()));
+    let (group, _) = b.create_group("G", &members).unwrap();
+    b.send(&me, text("due")).unwrap();
+    // Until then nobody can be asked about: only B is known.
+    a.wire.hook(|_, path| (path == api::LOOKUP).then(|| Ok(Response { status: 503, body: Vec::new() })));
+    a.with(|c| c.sync(0)).unwrap();
+    a.with(|c| c.accept_group(&group)).unwrap();
+    _ = sync(&a);
+    // Who has not accepted a group is shown nothing of it.
+    for d in &mut more {
+        drain(d);
+        d.accept_group(&group).unwrap();
+        drain(d);
+    }
+    assert!(a.with(|c| c.waiting()) >= MORE);
+    a.wire.itself();
+    a.with(|c| c.pass_time_for_tests(61_000));
+    b.send(&me, text("now")).unwrap();
+    (Arc::new(a), b, more, group)
+}
+
+fn reaches_all(a: &Held, group: &str, more: &mut [Client]) {
+    a.with(|c| assert_eq!(c.waiting(), 0));
+    shared::send(a, &shared::Target::Group(group.to_owned()), text("to all")).unwrap();
+    for d in more {
+        let got = drain(d);
+        assert_eq!(got.iter().filter(|t| *t == "to all").count(), 1, "{got:?}");
+    }
+}
+
+/// What another process does to the state it shares with the client under test, `(user, group)` those asked about.
+type Does = fn(&mut Client, &str, &str);
+
+fn edit(c: &mut Client, change: impl FnOnce(&mut oy_client::state::State<Demo>)) {
+    let mut saved = c.saved();
+    change(&mut saved.state);
+    c.reload(&saved).unwrap();
+}
+
+fn contact(c: &mut Client, user: &str, change: impl FnOnce(&mut oy_client::state::Contact)) {
+    edit(c, |s| change(s.contacts.entry(user.to_owned()).or_default()));
+}
+
+const PINNED: [u8; 32] = [9; 32];
+/// Somebody on the account's own list from the beginning.
+const BLOCKED: &str = "e";
+
+/// This account, whatever is asked.
+const OWN: [(&str, Does); 7] = [
+    ("own: a new profile key", |c, _, _| {
+        edit(c, |s| (s.profile_key, s.profile_key_gen) = (Some(PINNED), s.profile_key_gen + 1));
+    }),
+    ("own: somebody let in again", |c, _, _| contact(c, &BLOCKED.repeat(32), |c| c.blocked = false)),
+    ("own: a storage key of before", |c, _, _| edit(c, |s| s.storage_keys_before.push(PINNED))),
+    ("own: another device", |c, _, _| {
+        edit(c, |s| s.siblings.push(oy_client::state::Slot { key: PINNED, slot: 7 }));
+    }),
+    ("own: a device out", |c, _, _| edit(c, |s| s.siblings_retired.push(PINNED))),
+    ("own: a vault", |c, _, _| {
+        let contents = Default::default();
+        edit(c, |s| s.vault = Some(oy_client::vault::Held { key: PINNED, serial: 1, contents, admitting: Vec::new() }));
+    }),
+    ("own: the storage under a key not here", |c, _, _| edit(c, |s| s.storage_locked = true)),
+];
+
+/// D's name is B's by now.
+fn name_taken(c: &mut Client, user: &str, _: &str) {
+    let name = c.username().unwrap().replace("AAA", "DDD");
+    let other = c.contacts().into_iter().map(|c| c.user).find(|u| u != user && !u.starts_with("eee")).unwrap();
+    contact(c, &other, |c| c.handles.push(name));
+}
+
+/// After these nothing is left to ask: the step, run anew, does not take the answer at all.
+const SETTLED: [&str; 6] = [
+    "person: blocked",
+    "person: blocked, no new key yet",
+    "person: gone",
+    "person: a session made",
+    "named: the same process looked them up",
+    "group: newer",
+];
+
+/// Whom a question by id names.
+const PERSON: [(&str, Does); 14] = [
+    ("person: blocked", |c, user, _| c.set_blocked(user, true).unwrap()),
+    ("person: blocked, no new key yet", |c, user, _| contact(c, user, |c| c.blocked = !c.blocked)),
+    ("person: accepted", |c, user, _| contact(c, user, |c| c.accepted = !c.accepted)),
+    ("person: off the list", |c, user, _| {
+        c.set_friend(user, Some("D".into()), None).unwrap();
+        c.remove_friend(user).unwrap();
+    }),
+    ("person: on the list", |c, user, _| c.set_friend(user, Some("D".into()), None).unwrap()),
+    ("person: another key", |c, user, _| contact(c, user, |c| c.account_key = PINNED)),
+    ("person: another device", |c, user, _| {
+        contact(c, user, |c| c.devices.push(oy_client::state::Slot { key: PINNED, slot: 9 }));
+    }),
+    ("person: another roster", |c, user, _| {
+        let pin = oy_client::vault::IdentityPin { key: vec![1], serial: 5, devices: vec![PINNED], before: Vec::new() };
+        edit(c, |s| _ = s.identities.insert(user.to_owned(), pin));
+    }),
+    ("person: another profile key", |c, user, _| contact(c, user, |c| c.profile_key = Some(PINNED))),
+    ("person: verified", |c, user, _| contact(c, user, |c| c.verified = !c.verified)),
+    ("person: gone", |c, user, _| contact(c, user, |c| c.gone = !c.gone)),
+    ("person: a bot", |c, user, _| edit(c, |s| _ = s.bots.insert(user.to_owned()))),
+    ("person: their name somebody else's", name_taken),
+    ("person: a session made", |c, user, _| _ = c.send(user, text("of the other process"))),
+];
+
+/// Whom the answer to a question by key names, unknown by that key when it was asked.
+const NAMED: [(&str, Does); 9] = [
+    ("named: known by another key", |c, user, _| contact(c, user, |c| c.account_key = PINNED)),
+    ("named: blocked", |c, user, _| contact(c, user, |c| c.blocked = true)),
+    ("named: accepted", |c, user, _| contact(c, user, |c| c.accepted = true)),
+    ("named: another roster", PERSON[7].1),
+    ("named: the same process looked them up", |c, user, _| {
+        c.send(user, text("of the other process")).unwrap();
+    }),
+    ("named: their name somebody else's", name_taken),
+    ("named: a bot", |c, user, _| edit(c, |s| _ = s.bots.insert(user.to_owned()))),
+    ("named: another name", |c, user, _| contact(c, user, |c| c.handles.push("Newer".into()))),
+    ("named: off the list", |c, user, _| {
+        c.set_friend(user, Some("D".into()), None).unwrap();
+        c.remove_friend(user).unwrap();
+        edit(c, |s| _ = s.contacts.remove(user));
+    }),
+];
+
+const GROUP: [(&str, Does); 6] = [
+    ("group: somebody left", |c, user, group| {
+        edit(c, |s| s.groups.get_mut(group).unwrap().members.retain(|m| m != user));
+    }),
+    ("group: somebody came", |c, _, group| {
+        edit(c, |s| s.groups.get_mut(group).unwrap().members.push("f".repeat(32)));
+    }),
+    ("group: newer", |c, _, group| edit(c, |s| s.groups.get_mut(group).unwrap().revision += 1)),
+    ("group: a newer one named", |c, _, group| edit(c, |s| s.groups.get_mut(group).unwrap().named += 7)),
+    ("group: this account left", |c, _, group| edit(c, |s| s.groups.get_mut(group).unwrap().left = true)),
+    ("group: other endorsements", |c, _, group| {
+        edit(c, |s| s.groups.get_mut(group).unwrap().endorsements.clear());
+    }),
+];
+
+/// How a question comes up, and which request it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ask {
+    Person,
+    Named,
+    Group,
+    Credential,
+}
+
+/// How often it was asked while another process, once, does `does` as the first answer is on its way.
+fn asked_with(w: &World, n: usize, ask: Ask, does: Option<Does>) -> (usize, Vec<String>) {
+    let name = format!("FITS{n:03}");
+    let (a, mut b) = friends(w, &name);
+    let mut d = register(Inside::new(&w.url, 0), &format!("{name}DDD"), None, &w.zk);
+    befriend(&mut b, &mut d);
+    let (me, user) = (a.with(|c| c.user_id().to_owned()), d.user_id().to_owned());
+    let (group, _) = b.create_group("G", &[me.clone(), user.clone()]).unwrap();
+    b.send_group(&group, text("hello")).unwrap();
+    for _ in 0..2 {
+        sync(&a).1.unwrap();
+        _ = a.with(|c| c.accept_group(&group));
+        _ = shared::after_sync(&a);
+    }
+    drain(&mut d);
+    d.accept_group(&group).unwrap();
+    drain(&mut b);
+    match ask {
+        Ask::Named => d.send_group(&group, text("from D")).map(drop).unwrap(),
+        Ask::Group | Ask::Credential => {
+            b.rename_group(&group, "H").unwrap();
+            b.send_group(&group, text("renamed")).unwrap();
+        }
+        Ask::Person => {}
+    }
+    // As after a start: who this account is to the groups is asked too.
+    let mut saved = a.with(|c| c.saved());
+    let them = saved.state.contacts.get_mut(&user).unwrap();
+    match ask {
+        Ask::Person => them.devices.clear(),
+        Ask::Named => *them = Default::default(),
+        _ => {}
+    }
+    saved.state.contacts.entry(BLOCKED.repeat(32)).or_default().blocked = true;
+    if ask == Ask::Named {
+        saved.state.identities.remove(&user);
+    }
+    let a = Arc::new(Held::new(again(w, &a.wire, &saved), &a.wire));
+    let is = move |method: &str, path: &str| match ask {
+        Ask::Person | Ask::Named => path == api::LOOKUP,
+        Ask::Group => method == "POST" && path.starts_with(api::GROUPS),
+        Ask::Credential => path.starts_with(api::GROUP_AUTH),
+    };
+    let (other, url, zk) = (Arc::downgrade(&a), w.url.clone(), w.zk.clone());
+    let (them, there, mut does) = (user.clone(), group.clone(), Some(does));
+    let done = Arc::new(AtomicBool::new(false));
+    let did = done.clone();
+    a.wire.meanwhile(move |method, path| {
+        if !is(method, path) {
+            return;
+        }
+        let (Some(does), Some(other)) = (does.take(), other.upgrade()) else { return };
+        // Another process: its own client of the same state, which this one reads again.
+        let mut client = Client::restore(Inside::new(&url, 0), &other.with(|c| c.saved())).unwrap();
+        client.set_zk_params(&zk).unwrap();
+        match does {
+            Some(does) => does(&mut client, &them, &there),
+            // Something else: the name of a friend.
+            None => {
+                let friend = client
+                    .contacts()
+                    .into_iter()
+                    .map(|c| c.user)
+                    .find(|u| *u != them && !u.starts_with("eee"))
+                    .unwrap();
+                client.set_friend(&friend, Some("else".into()), None).unwrap();
+            }
+        }
+        other.with(|c| c.reload(&client.saved())).unwrap();
+        did.store(true, SeqCst);
+    });
+    a.wire.take();
+    match ask {
+        Ask::Person => _ = shared::send(&*a, &shared::Target::User(user), text("to D")),
+        _ => _ = sync(&a),
+    }
+    assert!(done.load(SeqCst), "{ask:?} was not asked: {:?}", a.wire.take());
+    let asked = a.wire.take();
+    a.wire.itself();
+    let of = |(_, r): &&(bool, String)| r.split_once(' ').is_some_and(|(method, path)| is(method, path));
+    (asked.iter().filter(of).count(), drain(&mut d))
+}
+
+/// What is asked of no person or group is asked anew whatever was saved meanwhile, and whoever changes the state without a
+/// save counts as one who saved.
+#[test]
+fn every_other_answer_is_for_the_very_state() {
+    let w = world();
+    for (n, unsaved) in [false, true].into_iter().enumerate() {
+        let (a, mut b) = friends(&w, &format!("OTHER{n}"));
+        let a = Arc::new(a);
+        let saved = a.with(|c| c.saved());
+        a.with(|c| c.reload(&saved)).unwrap();
+        b.send(&a.with(|c| c.user_id().to_owned()), text("meanwhile")).unwrap();
+        let (wait, _) = shared::sync_begin(&*a, 0).unwrap();
+        let mut answer = Some(wait.send());
+        a.with(|c| c.pass_time_for_tests(61_000));
+        let (other, wait) = (Arc::downgrade(&a), Arc::new(wait));
+        let friend = b.user_id().to_owned();
+        a.wire.meanwhile(move |method, path| {
+            if method != "GET" || !path.starts_with(api::INBOX) {
+                return;
+            }
+            let (Some(other), Some(answer)) = (other.upgrade(), answer.take()) else { return };
+            match unsaved {
+                true => _ = other.with(|c| c.sync_end_unsaved(&wait, answer)).unwrap(),
+                false => other.with(|c| c.set_friend(&friend, Some("else".into()), None)).unwrap(),
+            }
+        });
+        a.wire.take();
+        _ = shared::maintenance(&*a, false);
+        let asked = a.wire.take();
+        a.wire.itself();
+        let times = asked.iter().filter(|(_, r)| r.starts_with(&format!("GET {}", api::INBOX))).count();
+        assert!(times >= 2, "unsaved {unsaved}: {asked:?}");
+    }
+}
+
+/// The table in `line.rs`: an answer is not taken once another process changed, while it was on its way, what it is
+/// about; it is when that process changed something else.
+#[test]
+fn an_answer_is_asked_anew_once_what_it_is_about_changed() {
+    let w = world();
+    let (mut n, mut wrong) = (0, Vec::new());
+    for (ask, about) in [(Ask::Person, &PERSON[..]), (Ask::Named, &NAMED), (Ask::Group, &GROUP), (Ask::Credential, &[])]
+    {
+        let mut times = |does| {
+            n += 1;
+            asked_with(&w, n, ask, does)
+        };
+        let once = times(None).0;
+        println!("{ask:?}: {once} with something else saved");
+        if once != 1 {
+            wrong.push(format!("{ask:?}: asked {once} times though something else was saved"));
+        }
+        for (what, does) in about.iter().chain(&OWN) {
+            let (asked, came) = times(Some(*does));
+            println!("{ask:?}, {what}: {asked}, {came:?}");
+            let to_d = came.iter().filter(|t| *t == "to D").count();
+            let goes = ask == Ask::Person && !["blocked", "gone", "roster"].iter().any(|no| what.contains(no));
+            if to_d != usize::from(goes) {
+                wrong.push(format!("{ask:?}, {what}: D has {came:?}"));
+            }
+            if SETTLED.contains(what) != (asked <= once) {
+                wrong.push(format!("OLD {ask:?}, {what}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A friend gets another device while others save all the time and this account sends without a pause: the new device has
+/// what is sent after so many steps, what it writes is shown, and nothing sent stays behind.
+#[test]
+fn a_friends_new_device_is_heard_and_written_to_all_the_same() {
+    const MOST: usize = 10;
+    let w = world();
+    let (a, mut b) = friends(&w, "PHONE");
+    let (a, friend) = (Arc::new(a), b.user_id().to_owned());
+    let me = a.with(|c| c.user_id().to_owned());
+    let mut second = register(Inside::new(&w.url, 0), "PHONEBBB", Some(b.account_secret()), &w.zk);
+    drain(&mut b);
+    drain(&mut second);
+    crowd(&a, &friend, true);
+    let (mut sent, mut had, mut there, mut wrote) = (0, Vec::new(), Vec::new(), 0);
+    let mut came = Vec::new();
+    while there.is_empty() || wrote == 0 || came.len() < wrote {
+        sent += 1;
+        assert!(sent <= MOST, "the new device has {there:?}, {came:?} of its {wrote} came");
+        came.extend(texts(&shared::send(&*a, &shared::Target::User(friend.clone()), text(sent)).unwrap()));
+        had.extend(drain(&mut b));
+        there.extend(drain(&mut second));
+        if !there.is_empty() && wrote == 0 {
+            second.send(&me, text("from the new one")).unwrap();
+            wrote += 1;
+        }
+        came.extend(texts(&sync(&a).0));
+    }
+    a.wire.itself();
+    a.with(|c| c.pass_time_for_tests(61_000));
+    _ = sync(&a);
+    _ = shared::after_sync(&*a);
+    a.with(|c| assert_eq!(c.waiting(), 0));
+    had.extend(drain(&mut b));
+    println!("the new device had its first after {sent} sent: {there:?}");
+    assert_eq!(had, (1..=sent).map(|n| n.to_string()).collect::<Vec<_>>());
+    assert_eq!(came, ["from the new one"]);
+}
+
+/// The hub asks for a pause: whatever others save meanwhile, and however the step ends, nobody is asked about again
+/// before it is over; then all of it goes on.
+#[test]
+fn a_pause_the_hub_asks_for_is_kept_whoever_saves_meanwhile() {
+    for (n, front) in [true, false].into_iter().enumerate() {
+        let w = world();
+        let (a, b, mut more, group) = asks_due(&w, &format!("PAUSE{n}"));
+        a.front.store(front, SeqCst);
+        crowd(&a, b.user_id(), true);
+        a.wire.hook(|_, path| (path == api::LOOKUP).then(|| Ok(Response { status: 429, body: b"ip 30".to_vec() })));
+        a.wire.take();
+        for step in 0..4 {
+            _ = sync(&a);
+            _ = shared::after_sync(&*a);
+            _ = shared::maintenance(&*a, false);
+            let asked = a.wire.take();
+            let lookups = asked.iter().filter(|(_, r)| r.ends_with(api::LOOKUP)).count();
+            // Those asked together with the first one, before its answer was here.
+            let most = if step == 0 { more.len() } else { 0 };
+            assert!(lookups <= most, "front {front}, step {step}: {lookups} lookups: {asked:?}");
+        }
+        a.wire.itself();
+        a.front.store(true, SeqCst);
+        a.with(|c| c.pass_time_for_tests(61_000));
+        for _ in 0..3 {
+            _ = sync(&a);
+            _ = shared::after_sync(&*a);
+            a.with(|c| c.pass_time_for_tests(61_000));
+        }
+        reaches_all(&a, &group, &mut more);
+    }
+}
+
+/// What a new device of a friend's wrote makes this one look them up, so many times a day: asked anew for others saved
+/// meanwhile, it is one more of them.
+#[test]
+fn a_lookup_asked_anew_is_one_more_of_the_day() {
+    const DAY: u32 = 2;
+    let w = world();
+    let (a, mut b) = friends(&w, "DAY");
+    let (a, friend) = (Arc::new(a), b.user_id().to_owned());
+    let me = a.with(|c| c.user_id().to_owned());
+    let mut second = register(Inside::new(&w.url, 0), "DAYBBB", Some(b.account_secret()), &w.zk);
+    drain(&mut b);
+    drain(&mut second);
+    _ = second.send(&me, text("from the new one"));
+    a.with(|c| c.set_recovery_lookups_per_day(DAY));
+    crowd(&a, &friend, true);
+    a.wire.take();
+    let mut came = Vec::new();
+    for _ in 0..6 {
+        came.extend(texts(&sync(&a).0));
+    }
+    let asked = a.wire.take();
+    let lookups = asked.iter().filter(|(_, r)| r.ends_with(api::LOOKUP)).count();
+    println!("{lookups} lookups of {DAY}, came {came:?}");
+    assert!((1..=DAY as usize).contains(&lookups), "{lookups}: {asked:?}");
+    a.wire.itself();
+    // The next day.
+    a.with(|c| c.set_recovery_lookups_per_day(10));
+    for _ in 0..3 {
+        came.extend(texts(&sync(&a).0));
+        _ = shared::after_sync(&*a);
+        a.with(|c| c.pass_time_for_tests(61_000));
+    }
+    assert_eq!(came, ["from the new one"]);
+}
+
+/// Others save all the time, but nothing about whom is asked: each is asked about once, never in a hold.
+#[test]
+fn what_others_save_leaves_the_answers_about_somebody_else() {
+    let w = world();
+    let (a, b, mut more, group) = asks_due(&w, "ABOUT");
+    crowd(&a, b.user_id(), false);
+    a.wire.take();
+    let mut came = Vec::new();
+    for _ in 0..3 {
+        came.extend(texts(&sync(&a).0));
+        _ = shared::after_sync(&*a);
+        a.with(|c| c.pass_time_for_tests(61_000));
+    }
+    let asked = a.wire.take();
+    a.wire.itself();
+    assert!(held_asks(&asked).is_empty(), "{asked:?}");
+    let lookups = asked.iter().filter(|(_, r)| r.ends_with(api::LOOKUP)).count();
+    // One for a session with each, and one for each to know their first message by.
+    assert!(lookups <= 2 * more.len(), "asked again and again: {asked:?}");
+    assert_eq!(came, ["now"]);
+    reaches_all(&a, &group, &mut more);
+}
+
+/// The app is in front and others save all the time: what a Yo waits for is asked in the hold, one by one on the thread
+/// that has the turn (`Held::step` sees to that), and all of it arrives.
+#[test]
+fn others_who_save_all_the_time_hold_nobody_up() {
+    let w = world();
+    let (a, b, mut more, group) = asks_due(&w, "BUSY");
+    crowd(&a, b.user_id(), true);
+    a.wire.take();
+    let mut came = Vec::new();
+    for _ in 0..3 {
+        came.extend(texts(&sync(&a).0));
+        _ = shared::after_sync(&*a);
+        a.with(|c| c.pass_time_for_tests(61_000));
+    }
+    let asked = a.wire.take();
+    a.wire.itself();
+    assert!(!held_asks(&asked).is_empty(), "nobody was fast enough: {asked:?}");
+    assert_eq!(came, ["now"]);
+    reaches_all(&a, &group, &mut more);
+}
+
+/// The same on the way to the background: nothing is asked in a hold, a step that gets nowhere ends as not now, and what
+/// waits goes once the others are quiet, or the app is in front.
+#[test]
+fn an_app_in_the_background_asks_nothing_in_a_hold() {
+    for front_again in [false, true] {
+        let w = world();
+        let (a, b, mut more, group) = asks_due(&w, if front_again { "BACKF" } else { "BACKQ" });
+        crowd(&a, b.user_id(), true);
+        a.front.store(false, SeqCst);
+        a.wire.take();
+        let mut came = Vec::new();
+        for _ in 0..12 {
+            came.extend(texts(&sync(&a).0));
+            _ = shared::after_sync(&*a);
+            a.with(|c| c.pass_time_for_tests(61_000));
+        }
+        let asked = a.wire.take();
+        let held = held_asks(&asked);
+        assert!(held.is_empty(), "asked in a hold: {held:?}");
+        assert!(a.with(|c| c.waiting()) > 0, "nobody was fast enough");
+        match front_again {
+            true => a.front.store(true, SeqCst),
+            false => a.wire.itself(),
+        }
+        for _ in 0..3 {
+            came.extend(texts(&sync(&a).0));
+            _ = shared::after_sync(&*a);
+            a.with(|c| c.pass_time_for_tests(61_000));
+        }
+        a.wire.itself();
+        assert_eq!(came, ["now"], "front again: {front_again}");
+        reaches_all(&a, &group, &mut more);
+    }
+}
+
+/// The app leaves the front while it asks in a hold: the next question is not asked there any more.
+#[test]
+fn a_hold_ends_as_the_app_leaves_the_front() {
+    let w = world();
+    let (a, b, mut more, group) = asks_due(&w, "LEAVE");
+    crowd(&a, b.user_id(), true);
+    a.wire.take();
+    let app = Arc::downgrade(&a);
+    a.wire.hook(move |_, _| {
+        let app = app.upgrade()?;
+        // The first one asked by the thread that has the lock.
+        if *app.wire.holder.lock().unwrap() == Some(std::thread::current().id()) {
+            app.front.store(false, SeqCst);
+        }
+        None
+    });
+    _ = sync(&a);
+    let asked = a.wire.take();
+    // What writes is one a hold, as ever.
+    let held = held_asks(&asked);
+    assert!(held.len() <= 1, "went on in the hold: {held:?}");
+    assert!(!a.front(), "nothing was asked in a hold: {asked:?}");
+    a.wire.itself();
+    a.front.store(true, SeqCst);
+    for _ in 0..3 {
+        _ = sync(&a);
+        _ = shared::after_sync(&*a);
+        a.with(|c| c.pass_time_for_tests(61_000));
+    }
+    reaches_all(&a, &group, &mut more);
+}
+
+/// Work no Yo waits for is put off while others save all the time, but not for ever: a group's new member is known
+/// after so many steps, and Yos come at once all the while.
+#[test]
+fn what_is_put_off_is_done_in_the_end() {
+    const MOST: usize = 10;
+    let w = world();
+    let (a, mut b, mut more, group) = asks_due(&w, "LATER");
+    for _ in 0..3 {
+        _ = sync(&a);
+        _ = shared::after_sync(&*a);
+        a.with(|c| c.pass_time_for_tests(61_000));
+    }
+    drain(&mut b);
+    let mut late = register(Inside::new(&w.url, 0), "LATERNEW", None, &w.zk);
+    befriend(&mut b, &mut late);
+    b.add_to_group(&group, &[late.user_id().to_owned()]).unwrap();
+    crowd(&a, b.user_id(), true);
+    let me = a.with(|c| c.user_id().to_owned());
+    let known = |a: &Held| {
+        let of = a.with(|c| c.groups()).into_iter().find(|g| g.id == group).unwrap();
+        of.members.join(" ")
+    };
+    let (mut steps, mut early) = (0, 0);
+    while !known(&a).contains(late.user_id()) {
+        steps += 1;
+        assert!(steps <= MOST, "put off for ever");
+        a.wire.take();
+        b.send(&me, text(steps)).unwrap();
+        assert_eq!(texts(&sync(&a).0), [steps.to_string()], "a Yo waits for what can wait");
+        early += usize::from(held_asks(&a.wire.take()).is_empty());
+    }
+    println!("known after {steps} steps, {early} of them without asking in a hold");
+    assert!(early >= 1, "asked in a hold at once");
+    // An hour without a pause would do it too.
+    a.wire.itself();
+    _ = sync(&a);
+    drain(&mut late);
+    late.accept_group(&group).unwrap();
+    drain(&mut late);
+    more.push(late);
+    a.with(|c| c.pass_time_for_tests(61_000));
+    _ = sync(&a);
+    _ = sync(&a);
+    reaches_all(&a, &group, &mut more);
+}
+
+/// An extension beside an app that saves all the time: it shows what came with its sender, and asks nothing in a hold.
+#[test]
+fn an_extension_asks_nothing_in_a_hold() {
+    let w = world();
+    let (a, mut b, _more, group) = asks_due(&w, "GUEST");
+    let wire = Wire::new(&w);
+    let mut late = register(Inside::new(&w.url, 0), "GUESTNEW", None, &w.zk);
+    befriend(&mut b, &mut late);
+    b.add_to_group(&group, &[late.user_id().to_owned()]).unwrap();
+    b.send_group(&group, text("in the group")).unwrap();
+    let mut guest = Client::restore_guest(wire.clone(), &a.with(|c| c.saved())).unwrap();
+    guest.set_zk_params(&w.zk).unwrap();
+    guest.read_inbox_for(std::time::Duration::from_secs(15));
+    let guest = Arc::new(Held::new(guest, &wire));
+    guest.front.store(false, SeqCst);
+    crowd(&guest, b.user_id(), true);
+    let began = std::time::Instant::now();
+    let (events, ended) = sync(&guest);
+    ended.unwrap();
+    // The group's Yo names a revision it cannot ask for now: it waits in the state, and the app shows it.
+    assert_eq!(texts(&events), ["now"]);
+    assert!(began.elapsed() < std::time::Duration::from_secs(5), "{:?}", began.elapsed());
+    let asked = guest.wire.take();
+    assert!(held_asks(&asked).is_empty(), "{asked:?}");
+    guest.wire.itself();
+    guest.with(|c| c.pass_time_for_tests(61_000));
+    assert_eq!(texts(&sync(&guest).0), ["in the group"]);
+}
+
+/// Two of an account's devices write the same page of the storage: refused, it is read before it is written again.
+#[test]
+fn a_page_refused_is_read_before_it_is_written_again() {
+    let w = world();
+    let (a, b) = friends(&w, "PAGE");
+    let secret = a.with(|c| c.account_secret());
+    let mut sibling = register(Inside::new(&w.url, 0), "PAGEAAA", Some(secret), &w.zk);
+    for _ in 0..3 {
+        sibling.maintenance().unwrap();
+        a.with(|c| c.maintenance()).unwrap();
+    }
+    let friend = b.user_id().to_owned();
+    // Something came: the work after it is due.
+    let mut b = b;
+    b.send(&a.with(|c| c.user_id().to_owned()), text("due")).unwrap();
+    sync(&a).1.unwrap();
+    sibling.set_friend(&friend, Some("the sibling's".into()), None).unwrap();
+    sibling.write_storage().unwrap();
+    a.with(|c| c.set_friend(&friend, None, Some(3))).unwrap();
+    a.wire.take();
+    shared::after_sync(&a).unwrap();
+    let asked = a.wire.take();
+    let puts = asked.iter().filter(|(_, r)| r.starts_with("PUT /v1/storage/pages")).count();
+    assert_eq!(puts, 2, "refused, then taken: {asked:?}");
+}
+
+/// While a page of the storage is on its way another process of this device writes it: the one asked for is an old one.
+#[test]
+fn a_page_written_meanwhile_is_not_taken_back() {
+    let w = world();
+    let (a, mut b) = friends(&w, "OLDPAGE");
+    let friend = b.user_id().to_owned();
+    b.send(&a.with(|c| c.user_id().to_owned()), text("due")).unwrap();
+    sync(&a).1.unwrap();
+    // Written here, not read since: the next read brings it.
+    a.with(|c| c.set_friend(&friend, Some("first".into()), None)).unwrap();
+    a.with(|c| c.write_storage()).unwrap();
+    let mut saved = a.with(|c| c.saved());
+    let now = saved.state.storage_read_at;
+    saved.state.storage_read_at = 1;
+    a.with(|c| c.reload(&saved)).unwrap();
+    let a = Arc::new(a);
+    let (other, url, zk) = (Arc::downgrade(&a), w.url.clone(), w.zk.clone());
+    let written = Arc::new(Mutex::new(None));
+    let wrote = written.clone();
+    a.wire.meanwhile(move |method, path| {
+        if method != "GET" || !path.starts_with("/v1/storage/pages") || wrote.lock().unwrap().is_some() {
+            return;
+        }
+        let a = other.upgrade().unwrap();
+        let mut saved = a.with(|c| c.saved());
+        saved.state.storage_read_at = now;
+        // At its page, the record not written yet.
+        let line = Wire::new(&World { url: url.clone(), zk: zk.clone() });
+        line.hook(|method, path| (method == "PUT" && path == "/v1/storage").then(|| Err("not yet".into())));
+        let mut process = Client::restore(line, &saved).unwrap();
+        process.set_zk_params(&zk).unwrap();
+        process.set_friend(&friend, Some("second".into()), None).unwrap();
+        _ = process.write_storage();
+        let mut saved = process.saved();
+        *wrote.lock().unwrap() = Some(saved.state.storage_pages.clone());
+        saved.state.storage_read_at = 1;
+        a.with(|c| c.reload(&saved)).unwrap();
+    });
+    a.wire.take();
+    shared::after_sync(&*a).unwrap();
+    let asked = a.wire.take();
+    let written = written.lock().unwrap().clone().expect("a page was asked for");
+    let puts = asked.iter().filter(|(_, r)| r.starts_with("PUT /v1/storage/pages")).count();
+    let pages = a.with(|c| c.saved()).state.storage_pages.clone();
+    assert!(written.iter().all(|(page, version)| pages.get(page) >= Some(version)), "{written:?}, then {pages:?}");
+    assert_eq!(puts, 0, "written again though nothing changed: {asked:?}");
+}
+
+/// A sibling takes a device out (a new vault key) and writes a page under the new key: read in the same sync that
+/// brings the key.
+#[test]
+fn a_page_under_a_new_vault_key_is_read() {
+    let w = world_with(true);
+    let ready = |mut client: Client| {
+        client.set_vault_scope(oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap());
+        client.set_vault_enforced(true).unwrap();
+        client
+    };
+    let wire = Wire::new(&w);
+    let mut a = ready(register(wire.clone(), "VAULTAAA", None, &w.zk));
+    let mut sibling = ready(register(Inside::new(&w.url, 0), "VAULTAAA", Some(a.account_secret()), &w.zk));
+    let mut third = ready(register(Inside::new(&w.url, 0), "VAULTAAA", Some(a.account_secret()), &w.zk));
+    let mut all = [&mut a, &mut sibling, &mut third].map(|c| {
+        c.sync(0).unwrap();
+        c
+    });
+    for c in &mut all {
+        c.migrate_to_vault(None).unwrap();
+    }
+    for _ in 0..3 {
+        for c in &mut all {
+            c.vault_sync().unwrap();
+            c.maintenance().unwrap();
+        }
+    }
+    let number = all[2].device_number();
+    assert!(all.iter().all(|c| c.has_vault()));
+    let mut saved = a.saved();
+    drop(a);
+    let friend = register(Inside::new(&w.url, 0), "VAULTBBB", None, &w.zk);
+    sibling.remove_device(number).unwrap();
+    sibling.set_friend(friend.user_id(), Some("under the new key".into()), None).unwrap();
+    sibling.write_storage().unwrap();
+    saved.state.storage_fetched = false;
+    let a = Held::new(ready(again(&w, &wire, &saved)), &wire);
+    sync(&a).1.unwrap();
+    let friends = a.with(|c| c.friends());
+    let named = friends.iter().any(|f| f.name.as_deref() == Some("under the new key"));
+    let locked = a.with(|c| c.saved()).state.storage_locked;
+    assert!(named && !locked, "locked {locked}: {:?}", friends.iter().map(|f| &f.name).collect::<Vec<_>>());
+    a.check("a new vault key");
+}
+
+/// Two devices taken out in one sync, the account's own first: the inbox is read before each goes, for what it sent
+/// last.
+#[test]
+fn a_device_taken_out_late_loses_no_message() {
+    let w = world();
+    let (a, old) = friends(&w, "LATE");
+    let new = register(Inside::new(&w.url, 0), "LATEBBB", Some(old.account_secret()), &w.zk);
+    let (me, user) = (a.with(|c| c.user_id().to_owned()), old.user_id().to_owned());
+    let secret = a.with(|c| c.account_secret());
+    let mut own = register(Inside::new(&w.url, 0), "LATEAAA", Some(secret), &w.zk);
+    let mut third = register(Inside::new(&w.url, 0), "LATEAAA", Some(secret), &w.zk);
+    own.maintenance().unwrap();
+    a.with(|c| c.maintenance()).unwrap();
+    third.remove_device(own.device_number()).unwrap();
+    // B's new phone is known here, no session with it yet, and a message for B waits.
+    a.wire.hook(|_, _| Some(Err("offline".into())));
+    // Within the hold, so on its thread.
+    a.with(|c| c.deliver_here(true));
+    _ = a.with(|c| c.send(&user, text("to B")));
+    a.with(|c| c.deliver_here(false));
+    a.wire.itself();
+    let mut saved = a.with(|c| c.saved());
+    saved.state.own_roster_at = 1;
+    let slot = new.device_number();
+    let key = new.device_key();
+    let contact = saved.state.contacts.get_mut(&user).unwrap();
+    if !contact.devices.iter().any(|d| d.key == key) {
+        contact.devices.push(oy_client::state::Slot { key, slot });
+    }
+    saved.state.outbox.iter_mut().for_each(|item| item.payloads.clear());
+    assert!(!saved.state.siblings.is_empty(), "the own device going is known");
+    let a = Held::new(again(&w, &a.wire, &saved), &a.wire);
+    // Right after the inbox was read for the own one, B's old phone sends its last, and the new one takes it out.
+    let (mut phones, sent) = (Some((old, new)), Arc::new(Mutex::new(false)));
+    let went = sent.clone();
+    a.wire.meanwhile(move |method, path| {
+        if method == "GET" && path.starts_with("/v1/inbox") {
+            if let Some((mut old, mut new)) = phones.take() {
+                old.send(&me, text("the last")).unwrap();
+                new.remove_device(old.device_number()).unwrap();
+                *went.lock().unwrap() = true;
+            }
+        }
+    });
+    let mut came = Vec::new();
+    for _ in 0..4 {
+        let (events, ended) = sync(&a);
+        ended.unwrap();
+        came.extend(texts(&events));
+        _ = shared::after_sync(&a);
+    }
+    assert!(*sent.lock().unwrap());
+    assert_eq!(came, ["the last"]);
+}
+
+/// One photo for two chats, while others save: asked is without the lock, one upload serves both, and its number is
+/// named in a hold of its own, once.
+#[test]
+fn a_photo_for_several_chats_asks_nothing_under_the_lock() {
+    let w = world();
+    let (a, b) = friends(&w, "PHOTO");
+    let c = register(Inside::new(&w.url, 0), "PHOTOCCC", None, &w.zk);
+    let turns = shared::Turns::default();
+    a.wire.take();
+    let mut sent = Vec::new();
+    for to in [b.user_id(), c.user_id()] {
+        let target = shared::Target::User(to.to_owned());
+        let (media, ciphertext) = oy_client::media::seal(b"a dog", 1, 1).unwrap();
+        let (media, _) = shared::upload_shared(&a, &turns, &target, "pick", &media, &ciphertext).unwrap();
+        shared::send(&a, &target, Demo::Media(media.clone())).unwrap();
+        sent.push(media);
+    }
+    assert_eq!(sent[0], sent[1], "one upload");
+    let asked = a.wire.take();
+    let of = |asked: &[(bool, String)], what: &str| {
+        asked.iter().filter(|(_, r)| r.starts_with(what)).cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(of(&asked, "PUT /v1/blobs/").len(), 1, "{asked:?}");
+    assert_eq!(of(&asked, "POST /v1/blobs/").len(), 1, "whether the hub knows it, once: {asked:?}");
+    let held: Vec<_> = asked.iter().filter(|(locked, r)| *locked && !writes(r)).collect();
+    assert!(held.is_empty(), "{held:?}");
+    a.with(|c| c.age_shared_media_for_tests());
+    a.wire.take();
+    for _ in 0..3 {
+        shared::maintenance(&a, false).unwrap();
+        shared::after_sync(&a).unwrap();
+    }
+    let asked = a.wire.take();
+    let named = of(&asked, "POST /v1/blobs/");
+    assert!(named.len() == 1 && writes(&named[0].1), "{asked:?}");
+}
+
+/// An own device known only now writes while the hub cannot give the vault: its message waits here, saved before the hub
+/// is told it is taken, what others wrote after it comes, nobody else is asked less for it, and it comes later, once.
+#[test]
+fn an_own_new_device_s_message_waits_for_the_vault() {
+    let w = world_with(true);
+    let ready = |mut client: Client| {
+        client.set_vault_scope(oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap());
+        client.set_vault_enforced(true).unwrap();
+        client
+    };
+    let around = |clients: &mut [&mut Client]| {
+        for _ in 0..3 {
+            for c in clients.iter_mut() {
+                c.vault_sync().unwrap();
+                c.maintenance().unwrap();
+                c.acknowledge_only(|_| true);
+            }
+        }
+    };
+    let wire = Wire::new(&w);
+    let mut a = ready(register(wire.clone(), "OWNNEW", None, &w.zk));
+    let mut friend = register(Inside::new(&w.url, 0), "OWNNEWFRIEND", None, &w.zk);
+    friend.set_vault_scope(oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap());
+    befriend(&mut a, &mut friend);
+    let mut by = ready(register(Inside::new(&w.url, 0), "OWNNEW", Some(a.account_secret()), &w.zk));
+    for c in [&mut a, &mut by] {
+        c.sync(0).unwrap();
+        c.migrate_to_vault(None).unwrap();
+    }
+    around(&mut [&mut a, &mut by]);
+    // Let in by the other one: A does not hear of it.
+    let (secret, admit) = (by.account_secret(), by.admit_device().unwrap());
+    let scope = oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap();
+    let (line, store) = (Inside::new(&w.url, 0), Arc::new(Memory::<Demo>::default()));
+    let push = oy_client::Push::none();
+    let new = Client::register_admitted(line, store, [8; 32], "OWNNEW", secret, admit, None, push, scope).unwrap();
+    let mut new = ready(new);
+    new.set_zk_params(&w.zk).unwrap();
+    around(&mut [&mut new, &mut by]);
+    assert!(a.has_vault() && by.has_vault() && new.has_vault());
+    let (me, them) = (a.user_id().to_owned(), friend.user_id().to_owned());
+    let by_new = new.device_key();
+    new.send(&them, text("from the new one")).unwrap();
+    friend.send(&me, text("behind it")).unwrap();
+    for _ in 0..3 {
+        friend.maintenance().unwrap();
+    }
+    assert_eq!(friend.waiting(), 0, "{:?}", friend.drop_reasons());
+
+    let a = Held::new(a, &wire);
+    let all = |events: Vec<Event<Demo>>| -> Vec<String> {
+        let said = |event: &Event<Demo>| match event {
+            Event::Message { content: Demo::Text(t), .. } | Event::Sent { content: Demo::Text(t), .. } => {
+                Some(t.clone())
+            }
+            _ => None,
+        };
+        events.iter().filter_map(said).collect()
+    };
+    a.wire.hook(|_, path| path.starts_with("/v1/vault").then(|| Ok(Response { status: 503, body: Vec::new() })));
+    a.wire.take();
+    let mut came = Vec::new();
+    for _ in 0..3 {
+        let (events, ended) = sync(&a);
+        ended.unwrap();
+        came.extend(all(events));
+        a.with(|c| c.acknowledge_only(|_| true));
+    }
+    assert_eq!(came, ["behind it"], "{:?}", a.with(|c| c.drop_reasons().to_vec()));
+    let asked = a.wire.take();
+    let vault = asked.iter().filter(|(_, r)| r.contains("/v1/vault")).count();
+    assert!((1..=3).contains(&vault), "{asked:?}");
+    // It waits in what is saved, with what else that device wrote and nobody else's, and nothing is held for it that
+    // others need.
+    let parked = a.store.last().unwrap().state.deferred.clone();
+    let its = |payload: &Vec<u8>| payload.windows(32).any(|part| part == by_new);
+    assert!(!parked.is_empty() && parked.iter().all(its), "{} wait", parked.len());
+    assert_eq!(a.with(|c| c.dropped()), 0, "{:?}", a.with(|c| c.drop_reasons().to_vec()));
+    assert_eq!(a.with(|c| c.under_way()), Vec::<String>::new());
+    shared::send(&a, &shared::Target::User(them), text("goes at once")).unwrap();
+    assert!(drain(&mut friend).contains(&"goes at once".to_owned()));
+
+    a.wire.itself();
+    for _ in 0..3 {
+        a.with(|c| c.pass_time_for_tests(61_000));
+        a.with(|c| c.reset_recovery_limits_for_tests());
+        came.extend(all(sync(&a).0));
+        came.extend(all(shared::after_sync(&a).unwrap()));
+        a.with(|c| c.acknowledge_only(|_| true));
+    }
+    assert_eq!(came, ["behind it", "from the new one"], "{:?}", a.with(|c| c.drop_reasons().to_vec()));
+    assert_eq!(a.with(|c| (c.deferred(), c.dropped())), (0, 0), "{:?}", a.with(|c| c.drop_reasons().to_vec()));
+}
+
+/// The keychain door asks nothing under the lock but its one write, before which its secret is saved: with the answer
+/// lost and the app started again it is the same door, never a second.
+#[test]
+fn a_keychain_door_is_made_once_and_asked_for_without_the_lock() {
+    let w = world_with(true);
+    for (n, lost) in [false, true].into_iter().enumerate() {
+        let ready = |mut client: Client| {
+            client.set_vault_scope(oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap());
+            client.set_vault_enforced(true).unwrap();
+            client
+        };
+        let name = format!("DOOR{n}");
+        let mut first = ready(register(Inside::new(&w.url, 0), &name, None, &w.zk));
+        let wire = Wire::new(&w);
+        let mut second = ready(register(wire.clone(), &name, Some(first.account_secret()), &w.zk));
+        second.sync(0).unwrap();
+        first.sync(0).unwrap();
+        first.migrate_to_vault(None).unwrap();
+        first.keychain_door_saved().unwrap();
+        for _ in 0..3 {
+            second.sync(0).unwrap();
+            second.vault_sync().unwrap();
+            first.vault_sync().unwrap();
+        }
+        assert!(second.has_vault());
+        let doors = |c: &Client| c.vault_doors().iter().filter(|d| d.kind == oyip::net::vault::DOOR_KEYCHAIN).count();
+        let before = doors(&second);
+        let mut a = Held::new(second, &wire);
+        let (store, saved) = (a.store.clone(), Arc::new(Mutex::new(Vec::new())));
+        let noted = saved.clone();
+        wire.hook(move |method, path| {
+            if method == "PUT" && path.starts_with("/v1/vault") {
+                noted.lock().unwrap().push(store.last().and_then(|s| s.state.keychain_door_due));
+            }
+            None
+        });
+        if lost {
+            *wire.lost.lock().unwrap() = Some("PUT /v1/vault");
+            _ = shared::keychain_door(&a, &[]);
+            assert!(wire.lost.lock().unwrap().is_none(), "written, and the answer lost");
+            a.check("the door, its answer lost");
+            let left = a.store.last().unwrap();
+            wire.itself();
+            a = Held::new(ready(again(&w, &wire, &left)), &wire);
+        }
+        let secret = shared::keychain_door(&a, &[]).unwrap();
+        a.check("the door");
+        let saved = saved.lock().unwrap().clone();
+        assert!(
+            !saved.is_empty() && saved.iter().all(|due| *due == Some(secret)),
+            "saved before the write, the same one"
+        );
+        assert_eq!(shared::keychain_door(&a, &[]).unwrap(), secret, "until the app has it");
+        a.with(|c| c.keychain_door_saved()).unwrap();
+        assert_eq!(shared::keychain_door(&a, &[secret]).unwrap(), secret);
+        first.vault_sync().unwrap();
+        assert_eq!((a.with(|c| doors(c)), doors(&first)), (before + 1, before + 1), "one door more");
+    }
+}
