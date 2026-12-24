@@ -6861,6 +6861,46 @@ fn a_page_nobody_opens_is_written_anew_from_what_the_devices_have() {
     }
 }
 
+/// In through a door, and the answer to its write into the vault lost as its app ends. Started again it is the same
+/// device: the vault opens from its own mailbox.
+#[test]
+fn a_device_in_the_vault_whose_answer_was_lost_opens_it() {
+    struct Ends(Arc<dyn Transport>, std::sync::atomic::AtomicBool);
+    impl Transport for Ends {
+        fn request(&self, m: &str, path: &str, h: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.1.load(SeqCst) {
+                return Err("ended".into());
+            }
+            let answer = self.0.request(m, path, h, body);
+            if vault_write(m, path) {
+                self.1.store(true, SeqCst);
+                return Err("ended".into());
+            }
+            answer
+        }
+    }
+    let (url, zk) = hub();
+    for app in ["demo", "dry"] {
+        let zk = zk.of(app).to_vec();
+        let direct = ohttp_as(&url, app, "ios/100");
+        let mut a = register(direct.clone(), "LOSTANSWER", None, &zk);
+        let Migrated::Made { .. } = a.migrate_to_vault(None).unwrap() else { panic!("no vault") };
+        let words = a.new_recovery_key().unwrap();
+        let door = DoorSecret::recovery_key(&oyip::seal::backup::parse_recovery_key(&words).unwrap());
+        let kept = Arc::new(Memory::<Demo>::default());
+        let opened = Client::open_door(direct.as_ref(), &scope(&zk), &door).unwrap();
+        let line = Arc::new(Ends(direct.clone(), false.into()));
+        let ended = Client::register_through_door(line, kept.clone(), [9; 32], opened, &door, None, Push::none());
+        assert!(ended.is_err());
+        let mut new = ready(Client::restore(direct, &kept.last().unwrap()).unwrap(), &zk);
+        new.vault_sync().unwrap();
+        a.vault_sync().unwrap();
+        assert!(new.vault_key_for_tests().is_some() && new.vault_key_for_tests() == a.vault_key_for_tests(), "{app}");
+        assert_eq!(a.own_devices().unwrap().len(), 2, "{app}");
+    }
+}
+
 /// A new device whose state is read on demand, as the CLI's: it keeps the storage's pages as they came.
 fn through_on_demand(transport: &Arc<dyn Transport>, door: &DoorSecret, zk: &[u8], file: &std::path::Path) -> Client {
     let _ = std::fs::remove_file(file);

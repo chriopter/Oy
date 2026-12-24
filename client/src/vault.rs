@@ -988,6 +988,8 @@ impl<C: AppContent> Client<C> {
         client.state.roster_serial = opened.serial;
         client.state.vault_join_due = true;
         client.state.vault_join_door = Some(door.id().to_vec());
+        // Saved before it is written into the vault: with that answer lost, only it opens this device's mailbox.
+        client.mailbox_key();
         client.persist_to(store, key)?;
         let mut client = client.backed()?;
         (client.joining, client.coming_in) = (Some(door.clone()), true);
@@ -1021,6 +1023,7 @@ impl<C: AppContent> Client<C> {
         ];
         client.state.hub_password = Some(password);
         client.state.admit_hash = Some(sha256(&admit));
+        client.mailbox_key(); // saved before it is offered, as above
         client.persist_to(store, key)?;
         let mut client = client.backed()?;
         client.finish_registration()?;
