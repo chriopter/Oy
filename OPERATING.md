@@ -495,15 +495,30 @@ configuration asked for when it was taken.
 `group_message`:
 
 1. `oy group-send-back` on the node that goes back first. The mesh takes no more of them until that node starts again,
-   and all that wait, at every node, become ordinary envelopes of the same id and time. It ends with `ok: …, none is
-   left`; on an error (a node that does not answer, say) run it again: whatever it ended in, nothing is lost or handed
-   out twice.
-2. `oy status --json` names in `group_send` whether they are taken (`on`), the `rows` that wait at each node, and the
-   `bodies` here. `oy-deploy update` refuses a binary that does not know the table while any node has rows, does not say,
-   or takes more.
+   and all that wait, at every node, become ordinary envelopes of the same id and time, but for those *kept for devices
+   on an app that cannot read them*: such an app would drop and acknowledge one. It ends with `ok:` and both numbers; on
+   an error (a node that does not answer, say) run it again: whatever it ended in, nothing is lost or handed out twice.
+   What is kept stays in its two tables, which a release before leaves alone, and is handed out once the hubs run a
+   release that has them again and the device's app reads them, within the usual time envelopes are kept. The hub goes by
+   what the device's last fetch named (`device_build`: a build its app is not below; written once the app reads them,
+   then only when it is put back, or new again). A device that has not fetched since they are taken is not known, and what
+   waits for it is kept as well: late, not lost. The command takes a minute: so long a node may need to tell of an app
+   that was put back.
+2. `oy status --json` names in `group_send` whether they are taken (`on`), the `rows` that wait at each node, those
+   `kept` there, and the `bodies` here. `oy-deploy update` refuses a binary that does not know the table while any node
+   has `rows`, does not say, or takes more. It does not wait for the `kept` ones.
 3. The section out of hub.toml (a release before refuses to start with it), then the binary, node by node. The
-   envelopes stay as they were sealed, and a release before hands them to any build: a device whose app went back to an
-   older build in the meantime (`group-held-back` counts its rows) cannot open them.
+   envelopes stay as they were sealed, and a release before hands them to any build.
+
+**What is left, and is lost:** a device whose app goes back to a build that cannot read them only *after* the hubs went
+back, while such an envelope still waits for it, drops it unread. The same where only a hub of the release before heard of
+the older build, on a day the device was seen with the newer one (`device_seen` keeps the newer of a day), and this
+release makes the envelope before the device's next fetch. So put no app back while the hubs run a release before,
+or wait until its devices have fetched.
+
+**Forward again:** the section into hub.toml with the update, before the new release starts (the running one reads the
+file only at its start or a reload). Without the section a hub cannot tell which builds read the envelopes made ordinary
+ones, and hands them to any.
 
 Counted, sums only (`stat`): `group-send`, `group-send-accounts`, `group-back-devices`, `-old`, `-full`, `-unknown`,
 `-later` (accounts given back, by why), `expired` and `group-expired` (envelopes nobody fetched in time); by the hour
