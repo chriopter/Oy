@@ -403,6 +403,24 @@ impl<C: AppContent> Client<C> {
 
     /// Blocks or unblocks a user by user id or any handle: nothing from them is shown or sent to them (spec 3.3).
     pub fn set_blocked(&mut self, who: &str, blocked: bool) -> Result<()> {
+        self.block(who, blocked)?;
+        // The new key out now, so the blocked one's next delivery is a request (spec 3.3).
+        match self.profile_keys() {
+            Err(error) if retryable(&error) => {}
+            other => other?,
+        }
+        self.persist()?;
+        // Unblocked: the hub has the key already, so nothing above sent the word of it. Now, not with the next round: what
+        // they wrote meanwhile waits for it.
+        let delivered = if blocked { Ok(()) } else { self.deliver_now() };
+        // What it changed, and what it read if the hub refused a key, whether it went or not; saved, it is acknowledged.
+        self.persist()?;
+        self.unacked.extend(std::mem::take(&mut self.received_ids));
+        delivered
+    }
+
+    /// The change itself, saved. What it leaves for the hub is known by the state (`profile_keys`).
+    pub(crate) fn block(&mut self, who: &str, blocked: bool) -> Result<()> {
         let (user, shown) = self.user_named(&Handle::parse(who)?)?;
         // Their page of the storage first, if kept unopened: what it holds is applied before this block, not after it.
         self.page_of_opened(&user)?;
@@ -432,20 +450,7 @@ impl<C: AppContent> Client<C> {
             // Kept in the storage too, so a new phone has it (spec 4.3).
             c.storage_block(&user, blocked);
             c.persist()
-        })?;
-        // The new key out now, so the blocked one's next delivery is a request (spec 3.3).
-        match self.profile_keys() {
-            Err(error) if retryable(&error) => {}
-            other => other?,
-        }
-        self.persist()?;
-        // Unblocked: the hub has the key already, so nothing above sent the word of it. Now, not with the next round: what
-        // they wrote meanwhile waits for it.
-        let delivered = if blocked { Ok(()) } else { self.deliver_now() };
-        // What it changed, and what it read if the hub refused a key, whether it went or not; saved, it is acknowledged.
-        self.persist()?;
-        self.unacked.extend(std::mem::take(&mut self.received_ids));
-        delivered
+        })
     }
 
     /// Blocks or unblocks a user on this device, also hiding what of theirs waits to be handed out.

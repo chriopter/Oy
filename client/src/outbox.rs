@@ -27,13 +27,25 @@ impl<C: AppContent> Client<C> {
         queued(self.deliver())
     }
 
+    /// For a client behind a lock: what a step would deliver itself only waits, for envelopes go on several threads, and
+    /// the lock's turn is one thread's. The caller sends it once the lock is free (`shared::deliver_left`).
+    pub fn leave_outbox(&mut self) {
+        self.leaves_outbox = Some(false);
+    }
+
+    /// For a step behind a lock whose end says what became of its delivery: it goes in it, on the turn's own thread.
+    pub fn deliver_here(&mut self, here: bool) {
+        self.delivers_here = here;
+    }
+
+    /// Whether the step since `leave_outbox` left something to go.
+    pub fn outbox_left(&mut self) -> bool {
+        self.leaves_outbox.take().unwrap_or(false)
+    }
+
     /// Makes the envelopes of what waits for `user` where its session is there (local work; the rest at send).
     pub(super) fn encrypt_waiting(&mut self, user: &str) {
-        if self.delivering.contains(user)
-            || self.devices_of(user).is_empty()
-            || self.no_session(user)
-            || self.blocked(user)
-        {
+        if self.on_its_way(user) || self.devices_of(user).is_empty() || self.no_session(user) || self.blocked(user) {
             return;
         }
         self.split_for_roster();
@@ -77,7 +89,7 @@ impl<C: AppContent> Client<C> {
         for item in self.state.outbox.iter().rev() {
             let count = counts.entry((item.user.as_str(), self.waits_for_roster(item))).or_insert(0usize);
             let age = now.saturating_sub(item.queued_at);
-            if self.delivering.contains(&item.user) {
+            if self.on_its_way(&item.user) {
                 *count += 1;
             } else if age > OUTBOX_KEPT_MS || *count >= OUTBOX_PER_RECIPIENT {
                 kept.push(item.seq);
@@ -250,13 +262,22 @@ impl<C: AppContent> Client<C> {
 
     /// Sends the outbox in order per user, taking in any device the hub names (3.2), until the outbox moves.
     pub(super) fn deliver(&mut self) -> Result<()> {
+        // In rounds its way is the caller's, once they are done (`shared::rounds`).
+        if let Some(line) = self.line.as_mut() {
+            line.delivers = true;
+            return Ok(());
+        }
+        if let Some(left) = self.leaves_outbox.as_mut() {
+            *left = true;
+            return Ok(());
+        }
         // One that fetches the certificate others wait for is a round more; it may be signed anew once.
         let (mut rounds, mut fetches) = (DEVICE_ROUNDS, 2);
         while rounds > 0 {
             rounds -= 1;
             self.prepare()?;
             let deliveries = self.deliveries()?;
-            let answers = deliveries.send();
+            let answers = if self.delivers_here { deliveries.send_on(1) } else { deliveries.send() };
             let certified = self.certified(&deliveries, &answers);
             let again = self.delivered(&deliveries, answers)?;
             let certified = certified? && deliveries.awaited;
@@ -278,6 +299,13 @@ impl<C: AppContent> Client<C> {
         let unanswered = Err("no answer".to_owned());
         let answer = answers.get(deliveries.items.len()).and_then(Option::as_ref);
         self.certificate_answered(answer.unwrap_or(&unanswered))
+    }
+
+    /// Answers no step took in, for it got no turn or was not saved: the pauses they name hold all the same.
+    pub(crate) fn hold_for_answers(&mut self, answers: &[Option<Answer>]) {
+        for answer in answers.iter().flatten().flatten() {
+            self.limit_holds(answer);
+        }
     }
 
     /// Holds what shares the limit a `429` named for its time (spec 4.1): every delivery, or what goes signed.
@@ -326,7 +354,7 @@ impl<C: AppContent> Client<C> {
             .state
             .outbox
             .iter()
-            .filter(|item| item.device.is_none() && !self.blocked(&item.user) && !self.delivering.contains(&item.user))
+            .filter(|item| item.device.is_none() && !self.blocked(&item.user) && !self.on_its_way(&item.user))
             .filter(|item| !self.waits_for_roster(item))
             .filter(|item| self.roster_unknown(&item.user) || self.missing_session(&item.user, &item.audience))
             .filter(|item| !self.state.contacts.get(&item.user).is_some_and(|c| c.unconfirmed))
@@ -344,6 +372,7 @@ impl<C: AppContent> Client<C> {
                 Ok(()) => {}
                 Err(error) if self.limited(&error) => return Ok(()),
                 Err(error @ (Error::Save(_) | Error::Replaced)) => return Err(error),
+                Err(error) if line::is_closed(&error) => {}
                 // Not now: what needs them waits on (`deliveries`). No answer at all: none for the others either.
                 Err(Error::Refused(_)) => {}
                 Err(_) => break,
@@ -416,6 +445,9 @@ impl<C: AppContent> Client<C> {
     /// What of the outbox can go now, in order per user, encrypted for the user's device with its device check (3.2);
     /// its users are marked as on their way. Local work: `Deliveries::send` posts, `delivered` takes the answers.
     pub(super) fn deliveries(&mut self) -> Result<Deliveries> {
+        if self.line_open() {
+            return Err(line::closed());
+        }
         if self.replaced.get() {
             return Err(Error::Replaced);
         }
@@ -425,7 +457,7 @@ impl<C: AppContent> Client<C> {
         let unread: BTreeSet<String> = unkeyed.into_iter().filter(|user| !self.open_page_of(user)).collect();
         self.split_for_roster();
         // Users whose envelopes another flush is sending, or that cannot be written to now: theirs wait, in order.
-        let mut waiting = self.delivering.clone();
+        let mut waiting = self.on_their_way();
         let now = self.monotonic();
         // A request's hold ends at its time or with their key, however it came (an extension may have taken it in).
         let contacts = &self.state.contacts;
@@ -656,10 +688,23 @@ impl<C: AppContent> Client<C> {
             let (signed, _) = self.sign("POST", &delivery.path, &delivery.envelope);
             delivery.headers.extend(signed);
         }
-        self.delivering.extend(items.iter().map(|d| d.user.clone()));
+        if items.iter().any(|d| d.user == self.state.user_id) {
+            self.storage_cache.told = None;
+        }
+        let going = Arc::new(());
+        self.delivering.retain(|_, going| going.strong_count() > 0);
+        self.delivering.extend(items.iter().map(|d| (d.user.clone(), Arc::downgrade(&going))));
         let certificate = if awaited { self.certificate_ask(true) } else { None };
         let awaited = certificate.is_some();
-        Ok(Deliveries { transport: self.transport.clone(), items, to: None, certificate, awaited })
+        Ok(Deliveries {
+            transport: self.transport.clone(),
+            items,
+            to: None,
+            certificate,
+            awaited,
+            again: 0,
+            _going: going,
+        })
     }
 
     /// Takes the hub's answers: what it took leaves the outbox, what it refused for good is dropped, the rest waits.

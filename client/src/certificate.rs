@@ -15,7 +15,7 @@ const ASK_EVERY_MS: u64 = 60 * 1000;
 const BESIDE: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// What is known of asking for one, in memory: each process learns it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Asked {
     /// When (this clock) last asked; 0: may be asked now.
     at: u64,
@@ -49,8 +49,8 @@ impl Beside {
         response
     }
 
-    pub(crate) fn take(&self) -> Option<Answer> {
-        self.answer.lock().unwrap_or_else(PoisonError::into_inner).take()
+    pub(crate) fn answer(&self) -> Option<Answer> {
+        self.answer.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -100,6 +100,16 @@ impl<C: AppContent> Client<C> {
     /// Asked for and nobody will hand in the answer (`forget_deliveries`): asked again.
     pub(crate) fn certificate_unasked(&mut self) {
         self.asked.at = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn certificate_asked_for_tests(&mut self) {
+        self.asked.at = (self.clock)();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn certificate_unasked_for_tests(&self) -> bool {
+        self.asked.at == 0
     }
 
     /// Takes the hub's answer to `certificate_ask`, a new certificate saved before anything goes with it. True: it is
@@ -153,7 +163,12 @@ impl<C: AppContent> Client<C> {
     /// Fetches a certificate if one is due. Quietly: "not now" leaves it for the next occasion.
     pub(crate) fn refresh_certificate(&mut self) -> Result<()> {
         while let Some(ask) = self.certificate_ask(false) {
-            if !self.certificate_answered(&ask.answer())? {
+            let answer = match self.on_line(true, ask.method, ask.path, &ask.headers, &ask.body) {
+                Err(error) if line::is_closed(&error) => return Err(error),
+                Err(Error::Network(why)) => Err(why),
+                answer => Ok(answer?),
+            };
+            if !self.certificate_answered(&answer)? {
                 break;
             }
         }

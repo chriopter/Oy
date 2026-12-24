@@ -27,6 +27,7 @@ mod hub;
 pub mod identity;
 pub mod keychain;
 mod late;
+pub(crate) mod line;
 pub mod link;
 pub mod lists;
 pub mod media;
@@ -516,6 +517,10 @@ pub struct Deliveries {
     certificate: Option<Request>,
     /// Envelopes wait for that certificate: they go as soon as it is here.
     awaited: bool,
+    /// How often in a row a device the hub named was taken in for them (`send_end`).
+    again: usize,
+    /// Its users are on their way as long as this is there (`Client::delivering`).
+    _going: Arc<()>,
 }
 
 struct Delivery {
@@ -632,6 +637,11 @@ impl Deliveries {
     /// held (`None`) to keep their order; after a `429`, what shares its limit is held (4.1). The certificate asked for
     /// with them (`certificate`) is one answer more, the last.
     pub fn send(&self) -> Vec<Option<Answer>> {
+        self.send_on(DELIVERY_THREADS)
+    }
+
+    /// `send` on at most so many threads, this one among them.
+    pub(crate) fn send_on(&self, threads: usize) -> Vec<Option<Answer>> {
         let mut users: Vec<&str> = Vec::new();
         for item in &self.items {
             if !users.contains(&item.user.as_str()) {
@@ -682,9 +692,9 @@ impl Deliveries {
                 kept.lock().unwrap_or_else(PoisonError::into_inner).push(answers);
             }
         };
-        if jobs > 1 {
+        if jobs > 1 && threads > 1 {
             std::thread::scope(|scope| {
-                let helpers: Vec<_> = (1..jobs.min(DELIVERY_THREADS))
+                let helpers: Vec<_> = (1..jobs.min(threads))
                     .map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok())
                     .collect();
                 work();
@@ -727,8 +737,9 @@ pub struct Client<C: AppContent> {
     drop_reasons: Vec<String>,
     /// The caller's command whose step runs (`for_command`).
     command: Option<String>,
-    /// Users whose envelopes are on their way to the hub (`deliveries`): nothing else to them goes meanwhile.
-    delivering: BTreeSet<String>,
+    /// Users whose envelopes are on their way to the hub (`deliveries`): nothing else to them goes meanwhile. Only as
+    /// long as those deliveries are there (`Deliveries::going`): let go without an answer, however, they hold nobody.
+    delivering: BTreeMap<String, std::sync::Weak<()>>,
     /// The hub's last answer to a delivery to each user (0: none came, no network): why theirs wait (`outbox_view`).
     last_answer: BTreeMap<String, u16>,
     /// What the hub refused for good (`400`, `413`) and was dropped, by user, until the send it was for answers it
@@ -768,6 +779,8 @@ pub struct Client<C: AppContent> {
     guest_until: Option<std::time::Instant>,
     /// Payloads parked while an inbox answer is received, out of the state (`receive::inbox_batch`): in every save.
     parked: std::collections::VecDeque<Vec<u8>>,
+    /// Account keys the hub was asked about for an inbox answer (its hash), what it told taken in.
+    refreshed: (Key, BTreeSet<Key>),
     /// The devices the last lookup said were removed, and when: taken in with their list (`gone`).
     removed_told: Vec<(String, api::RemovedDevice)>,
     /// What was told of devices never seen listed here, asked after since this process began (`late`).
@@ -790,6 +803,14 @@ pub struct Client<C: AppContent> {
     handed_pending: bool,
     /// `sync_end` received: the work after it waits for `after_sync` or the next `sync_begin`.
     after_due: bool,
+    /// The outbox is the caller's in every step (`leave_outbox`), and whether something is to go.
+    leaves_outbox: Option<bool>,
+    /// Deliveries of this step go one by one on its thread (`deliver_here`).
+    delivers_here: bool,
+    /// For tests (`answers_are_old_for_tests`).
+    answers_for: u64,
+    /// In how many steps in a row work was put off, and since when (`line`).
+    put_off: Option<(u32, u64)>,
     /// Once a signed inbox response says this device is revoked, no further sends leave.
     replaced: std::cell::Cell<bool>,
     /// The hub said why with its 410: removed as dormant beside a device in use (`inactive`, Oy spec 2.1).
@@ -800,6 +821,8 @@ pub struct Client<C: AppContent> {
     vault_scope: Option<vault::VaultScope>,
     /// The door this device is coming in through, while it registers (`register_through_door`): in memory only.
     joining: Option<oyip::seal::vault::DoorSecret>,
+    /// How a migration to the vault ended, until the operator is told (`report_migration`).
+    migration_ended: Option<(u8, String)>,
     /// This device is just coming into a vault (by a door or a link): it held none in the dry run (`enforce_vault`), and
     /// reads no storage before the vault is open (`finish_registration`). In memory only.
     coming_in: bool,
@@ -848,6 +871,12 @@ pub struct Client<C: AppContent> {
     /// Transactions open (`atomic`), and a save asked for inside one, made once the outermost stands (records read on
     /// demand: a rollback never goes back over a save, which would have to take back what stayed in the database).
     atomic_depth: usize,
+    /// A step runs in rounds behind a lock, its questions to the hub noted, not asked (`line`), and the client as it is
+    /// put back when one lacks an answer.
+    line: Option<Box<line::Line>>,
+    before: Option<Box<line::Before<C>>>,
+    /// Counts the saves, and the states read from the database: whether somebody changed it between two rounds.
+    saves: u64,
 }
 
 /// What the client holds in memory only that says something of `state`: what is waited for, taken in, handed over or
@@ -904,6 +933,7 @@ const ROTATION_TAKEOVER_MS: u64 = 10 * 60_000;
 const KEY_WORDS_FIRST_MS: u64 = 60_000;
 
 /// Today's auth credential for group requests (spec 3.4): the day it is for (s), and when it was taken (`monotonic`).
+#[derive(Clone)]
 struct GroupAuth {
     day: u64,
     at: u64,
@@ -1368,7 +1398,7 @@ impl<C: AppContent> Client<C> {
             dropped: 0,
             drop_reasons: Vec::new(),
             command: None,
-            delivering: BTreeSet::new(),
+            delivering: BTreeMap::new(),
             last_answer: BTreeMap::new(),
             refused_for_good: BTreeMap::new(),
             contact_wait: BTreeMap::new(),
@@ -1386,6 +1416,7 @@ impl<C: AppContent> Client<C> {
             guest_left: false,
             guest_until: None,
             parked: Default::default(),
+            refreshed: Default::default(),
             removed_told: Vec::new(),
             late_told: Vec::new(),
             unacked: Vec::new(),
@@ -1397,11 +1428,16 @@ impl<C: AppContent> Client<C> {
             inbox_ids: std::collections::VecDeque::new(),
             handed_pending: false,
             after_due: false,
+            put_off: None,
+            delivers_here: false,
+            answers_for: 0,
+            leaves_outbox: None,
             replaced: std::cell::Cell::new(false),
             removed_inactive: std::cell::Cell::new(false),
             probe_wake: None,
             vault_scope: None,
             joining: None,
+            migration_ended: None,
             coming_in: false,
             group_size: oyip::seal::control::GROUP_SIZE,
             receipts: Default::default(),
@@ -1423,6 +1459,9 @@ impl<C: AppContent> Client<C> {
             vault_step_at: 0,
             endorsed_sent: 0,
             atomic_depth: 0,
+            line: None,
+            before: None,
+            saves: 0,
         }
     }
 
@@ -1444,6 +1483,7 @@ impl<C: AppContent> Client<C> {
             return Err(Error::State);
         }
         self.records = Records::from_entries(entries, &state.account_secret, state.registration_id)?;
+        self.saves += 1;
         self.state = state;
         self.storage_cache = Default::default();
         self.state.discard_profiles();
@@ -1470,6 +1510,7 @@ impl<C: AppContent> Client<C> {
         let records = Records::backed(backing, entries, &state.account_secret, state.registration_id)?;
         let guest = self.guest_events.is_some();
         self.records = records;
+        self.saves += 1;
         self.state = state;
         self.storage_cache = Default::default();
         self.state.discard_profiles();
@@ -1636,7 +1677,7 @@ impl<C: AppContent> Client<C> {
         let uncertified = self.waits_for_certificate(user, now);
         let unendorsed = self.unendorsed_until(user).map(|until| now + until.saturating_sub(mono));
         let reason = match self.last_answer.get(user).copied() {
-            _ if self.delivering.contains(user) => OutboxReason::Sending,
+            _ if self.on_its_way(user) => OutboxReason::Sending,
             _ if wait.is_some() => return (OutboxReason::RateLimited, wait),
             _ if contact(|c| c.blocked) => OutboxReason::Blocked,
             _ if contact(|c| c.unconfirmed) => OutboxReason::Unconfirmed,
@@ -1698,7 +1739,7 @@ impl<C: AppContent> Client<C> {
             .outbox
             .iter()
             .filter(|item| urgent::<C>(&item.plain, item.non_urgent || item.device.is_some()))
-            .filter(|item| !self.delivering.contains(&item.user))
+            .filter(|item| !self.on_its_way(&item.user))
             .filter(|item| !contact_holds(&item.user) && !self.recipient_holds(&item.user, now))
             .count()
     }
@@ -1768,10 +1809,20 @@ impl<C: AppContent> Client<C> {
     }
 
     fn persist(&mut self) -> Result<()> {
-        if self.atomic_depth > 0 && self.records.backing().is_some() {
+        if self.atomic_depth > 0 && (self.records.backing().is_some() || self.before.is_some()) {
             self.beside.save_due = true;
             return Ok(());
         }
+        // A round that failed to save once saves no more (`line`).
+        self.round_failed()?;
+        let saved = self.save();
+        if let Err(error) = &saved {
+            self.fail_round(error);
+        }
+        saved
+    }
+
+    fn save(&mut self) -> Result<()> {
         if let Some((store, _)) = self.store.clone() {
             let started = std::time::Instant::now();
             // Read on demand from one database, the records and trails are saved only there: what another store
@@ -1790,6 +1841,7 @@ impl<C: AppContent> Client<C> {
                 self.state.deferred.clear();
             }
             saved.map_err(Error::Save)?;
+            self.saves += 1;
             self.records.saved();
             self.state.contacts.saved();
             self.state.lists.saved();
@@ -1864,6 +1916,7 @@ impl<C: AppContent> Client<C> {
     /// Runs `f` as one transaction: on an error, state and sessions are as before. Nothing the hub remembers may run
     /// inside: what it accepted cannot be rolled back.
     fn atomic<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.stands_again();
         let (state, beside) = (self.state.clone(), self.beside.clone());
         // The records keep aside only what the operation changes (they nest as these transactions do).
         self.records.begin();
@@ -1894,17 +1947,21 @@ impl<C: AppContent> Client<C> {
         result
     }
 
-    /// The app has shown or stored the handed-out events `acked` names: they will not come again after a crash.
-    pub fn acknowledge_only(&mut self, mut acked: impl FnMut(&Event<C>) -> bool) {
+    /// Whether this is an extension's client beside the app: what it receives stays in the state for the app.
+    pub fn is_guest(&self) -> bool {
+        self.guest_events.is_some()
+    }
+
+    /// The app has shown or stored the handed-out events `acked` names: they will not come again after a crash. Whether
+    /// that is saved.
+    pub fn acknowledge_only(&mut self, mut acked: impl FnMut(&Event<C>) -> bool) -> bool {
         if self.guest_events.is_some() {
-            return;
+            return true;
         }
         let before = self.state.handed.len();
         self.state.handed.retain(|event| !acked(event));
-        if self.state.handed.len() != before {
-            // Not saved: they come again after a crash, as without the acknowledgement.
-            let _ = self.persist();
-        }
+        // Not saved: they come again after a crash, as without the acknowledgement.
+        self.state.handed.len() == before || self.persist().is_ok()
     }
 
     /// Events a step handed out whose caller failed after it (an upload that did not go): they wait for the next call
@@ -1928,6 +1985,10 @@ impl<C: AppContent> Client<C> {
 
     /// Ends a public operation: saves and hands out the events. After an error they wait for the next call.
     fn finish<T>(&mut self, result: Result<T>) -> Result<Vec<Event<C>>> {
+        // Taken back, or gone on with from here: nothing is handed out twice.
+        if self.line_open() {
+            return Err(line::closed());
+        }
         if let Some(returned) = self.guest_events {
             // A guest: the events stay for the app; only those new since the last call are returned.
             let total = self.state.events.len();
@@ -1953,6 +2014,7 @@ impl<C: AppContent> Client<C> {
         // Handed out before the save (`sync_end_unsaved`): their ids wait in `received_ids` for `save_handed`.
         if self.hand_unsaved {
             self.handed_pending = true;
+            self.saves += 1;
             return result;
         }
         match self.persist() {
@@ -2143,7 +2205,8 @@ impl<C: AppContent> Client<C> {
     }
 
     fn refresh_own_roster(&mut self) -> Result<()> {
-        if !self.own_roster_due() {
+        // An extension with too little time leaves it to the app.
+        if !self.own_roster_due() || self.guest_events.is_some() && self.puts_off() {
             return Ok(());
         }
         let user = self.state.user_id.clone();
@@ -2750,7 +2813,25 @@ impl<C: AppContent> Client<C> {
     }
 
     fn no_deliveries(&self) -> Deliveries {
-        Deliveries { transport: self.transport.clone(), items: Vec::new(), to: None, certificate: None, awaited: false }
+        Deliveries {
+            transport: self.transport.clone(),
+            items: Vec::new(),
+            to: None,
+            certificate: None,
+            awaited: false,
+            again: 0,
+            _going: Default::default(),
+        }
+    }
+
+    /// Users whose envelopes are on their way to the hub.
+    pub(crate) fn on_their_way(&self) -> BTreeSet<String> {
+        self.delivering.iter().filter(|(_, going)| going.strong_count() > 0).map(|(user, _)| user.clone()).collect()
+    }
+
+    /// Whether envelopes to `user` are on their way to the hub.
+    pub(crate) fn on_its_way(&self, user: &str) -> bool {
+        self.delivering.get(user).is_some_and(|going| going.strong_count() > 0)
     }
 
     /// The outbox without the client, like `send_begin` without a message. Ended with `send_end`.
@@ -2758,6 +2839,8 @@ impl<C: AppContent> Client<C> {
         if self.replaced.get() {
             return Err(Error::Replaced);
         }
+        // Whatever it changes, saved or not: answers to questions under way are for the state before.
+        self.saves += 1;
         self.prepare()?;
         let mut deliveries = self.deliveries()?;
         // The hub is asked anyway: a certificate due soon is renewed beside it.
@@ -2789,6 +2872,16 @@ impl<C: AppContent> Client<C> {
         // What waited for the certificate goes with it; a renewal that failed holds nothing back.
         let more = if deliveries.awaited { matches!(certified, Ok(true)) } else { all_taken };
         let result = match self.delivered(deliveries, answers) {
+            // In rounds the way of what goes again is the caller's too.
+            // So often only, as `deliver`: then it waits. Made and not sent, its users would stay marked as on their way.
+            Ok(true) if self.line.is_some() && deliveries.again >= DEVICE_ROUNDS => Ok(()),
+            Ok(true) if self.line.is_some() => match self.prepare().and_then(|()| self.deliveries()) {
+                Ok(mut again) if !again.is_empty() => {
+                    (again.to, again.again) = (deliveries.to.clone(), deliveries.again + 1);
+                    return Sent::More(again);
+                }
+                again => again.map(drop),
+            },
             Ok(true) => self.deliver(),
             Ok(false) if more && self.check_sendable(deliveries.to.as_deref()).is_ok() => match self.deliveries() {
                 Ok(mut more) if !more.is_empty() => {
@@ -2939,7 +3032,7 @@ impl<C: AppContent> Client<C> {
         let mut saved_later = Vec::new();
         (self.guest_more, self.guest_left) = (false, false);
         let mut left = false;
-        if let Some(answer) = wait.certificate.as_ref().and_then(certificate::Beside::take) {
+        if let Some(answer) = wait.certificate.as_ref().and_then(certificate::Beside::answer) {
             // Not taken in: asked for again with the next request (a `410` the inbox says as well).
             let _ = self.certificate_answered(&answer);
         }
@@ -3060,6 +3153,27 @@ impl<C: AppContent> Client<C> {
         result.and(saved)
     }
 
+    /// `profile_keys`, the outbox left to the caller (`shared::keys_out`): "not now" leaves it for later.
+    pub(crate) fn profile_keys_shared(&mut self) -> Result<()> {
+        match self.profile_keys_with(false) {
+            Err(error) if !retryable(&error) => Err(error),
+            _ => self.persist(),
+        }
+    }
+
+    /// Whether the hub has this account's key; how far the contacts were given it (none: all of them), and whether it is
+    /// on its way to some.
+    pub(crate) fn keys_told(&self) -> (bool, Option<String>, bool) {
+        (self.state.access_key_told, self.state.key_walk.clone(), self.key_words_leaving())
+    }
+
+    /// `after_sync`, the outbox left to the caller (`shared::after_sync`).
+    pub(crate) fn after_sync_shared(&mut self) -> Result<()> {
+        let result = self.after_sync_inner(false, true);
+        let saved = self.persist();
+        result.and(saved)
+    }
+
     /// `deliver` false: the outbox is left to the caller (`sync_begin_shared`).
     /// `ack` false: inbox acks are also left to the caller (`sync_begin_shared_no_ack` + `ack_begin`/`ack_end`).
     fn after_sync_inner(&mut self, deliver: bool, ack: bool) -> Result<()> {
@@ -3079,6 +3193,9 @@ impl<C: AppContent> Client<C> {
             self.deliver()?;
             self.refresh_certificate()?;
         }
+        if self.puts_off() {
+            return Ok(());
+        }
         self.vault_step_quietly()?;
         self.sync_storage_quietly()?;
         self.after_due = false;
@@ -3087,6 +3204,9 @@ impl<C: AppContent> Client<C> {
 
     /// Writes a storage change (friends, blocks, the icon) to the hub now. Quietly: "not now" leaves it for later.
     pub fn write_storage(&mut self) -> Result<()> {
+        if self.puts_off() {
+            return self.persist();
+        }
         let result = self.vault_step_quietly().and_then(|()| self.sync_storage_quietly()).and_then(|()| {
             if self.state.outbox.iter().any(|item| item.user == self.state.user_id) {
                 self.deliver_now()?;
@@ -3125,11 +3245,17 @@ impl<C: AppContent> Client<C> {
             }
             self.answer_due()?;
             self.refresh_groups_quietly();
-            self.refresh_certificate()?;
+            // Without a new one it is asked for beside the next delivery.
+            if !self.puts_off() {
+                self.refresh_certificate()?;
+            }
             self.refill()?;
             self.profile_keys_with(deliver)?;
             if deliver {
                 self.deliver()?;
+            }
+            if self.puts_off() {
+                return Ok(());
             }
             self.close_shared_media();
             self.vault_step_quietly()?;
@@ -4024,13 +4150,29 @@ mod handle_tests {
         // A Yo that waited to its end is told, whatever it waited for.
         client.enqueue("friend", yo());
         client.set_clock(Arc::new(|| 102 + 2 * OUTBOX_KEPT_MS));
-        client.delivering.insert("friend".into());
+        let way = Arc::new(());
+        client.delivering.insert("friend".into(), Arc::downgrade(&way));
         client.settle();
         assert!(client.state.outbox.iter().any(|i| i.user == "friend"), "on its way: it may be there already");
         client.delivering.clear();
         assert!(client.settle());
         let told = |e: &Event<C>| matches!(e, Event::NotSent { user, group: None, .. } if user == "friend");
         assert!(client.state.events.len() == 1 && told(&client.state.events[0]), "{:?}", client.state.events);
+    }
+
+    /// A round that wrote to the hub and could not be saved after is not taken back: what it asked for goes with it all
+    /// the same, and nobody hands in the answer.
+    #[test]
+    fn a_certificate_asked_for_in_a_round_that_failed_is_asked_for_again() {
+        let mut client =
+            Client::<C>::registering(Arc::new(Offline), "UNASKED", None, None, None, Push::none(), None).unwrap();
+        let ended = client.round(&mut line::Line::default(), |c| {
+            _ = c.on_line(false, "POST", "/v1/any", &[], &[]);
+            c.certificate_asked_for_tests();
+            c.fail_round(&Error::Save("no turn".into()));
+            Ok(())
+        });
+        assert!(ended.is_err() && client.certificate_unasked_for_tests());
     }
 
     #[test]
@@ -4045,6 +4187,7 @@ mod handle_tests {
                 to: None,
                 certificate: None,
                 awaited: false,
+                again: 0,
                 items: vec![Delivery {
                     word: false,
                     access: None,
@@ -4056,6 +4199,7 @@ mod handle_tests {
                     headers: vec![],
                     envelope: vec![],
                 }],
+                _going: Default::default(),
             };
             client.delivered(&deliveries, vec![Some(Ok(Response { status, body: vec![] }))]).unwrap();
             assert_eq!(client.state.outbox.is_empty(), matches!(status, 202 | 400 | 403 | 404 | 413), "{status}");
@@ -4108,7 +4252,15 @@ mod handle_tests {
         };
         let items: Vec<Delivery> = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
         let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
-        let deliveries = Deliveries { transport: slow.clone(), to: None, items, certificate: None, awaited: false };
+        let deliveries = Deliveries {
+            transport: slow.clone(),
+            to: None,
+            items,
+            certificate: None,
+            awaited: false,
+            again: 0,
+            _going: Default::default(),
+        };
         let answers = deliveries.send();
         assert_eq!(answers.len(), 800);
         for (answer, path) in answers.iter().zip(&paths) {
@@ -4134,6 +4286,7 @@ mod handle_tests {
             to: None,
             certificate: None,
             awaited: false,
+            again: 0,
             items: vec![Delivery {
                 word: false,
                 access,
@@ -4145,6 +4298,7 @@ mod handle_tests {
                 headers: vec![],
                 envelope: vec![],
             }],
+            _going: Default::default(),
         }
     }
 
@@ -4411,7 +4565,8 @@ mod handle_tests {
         client.enqueue("bot", encode(&oyip::seal::envelope::Plain { to: None, content: receipt.into() }));
         assert_eq!((client.waiting(), client.waiting_unheld()), (1, 0), "a receipt is nothing the user sent");
         client.enqueue("friend", yo());
-        client.delivering.insert("friend".into());
+        let way = Arc::new(());
+        client.delivering.insert("friend".into(), Arc::downgrade(&way));
         assert_eq!((client.waiting(), client.waiting_unheld()), (2, 0), "on its way");
         client.delivering.clear();
         assert_eq!(client.waiting_unheld(), 1, "not taken: the banner");

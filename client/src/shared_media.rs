@@ -134,8 +134,9 @@ impl<C: AppContent> Client<C> {
                 return Ok(knows);
             }
         }
-        let path = api::blob_close_path(&crate::identity::random(), 0);
-        let knows = match self.signed("POST", &path, &[])?.status {
+        let id: BlobId = self.random_for(&[b"open blobs"])[..16].try_into().expect("16 of 32");
+        // Of no blob there is: it changes nothing.
+        let knows = match self.signed_as(true, "POST", &api::blob_close_path(&id, 0), &[])?.status {
             status::NOT_FOUND => true,
             METHOD_NOT_ALLOWED => false,
             status::GONE => return Err(Error::Replaced),
@@ -186,6 +187,9 @@ impl<C: AppContent> Client<C> {
             .collect();
         for at in due {
             if let Err(error) = self.close_shared(at) {
+                if crate::line::is_closed(&error) {
+                    return;
+                }
                 self.note(format!("a shared upload stays open: {error}"));
                 self.state.shared_media[at].used_at = now;
             }

@@ -88,7 +88,7 @@ impl<C: AppContent> Client<C> {
         // A probe never becomes a deferred send; the ratchet state stays saved. But for one behind an envelope of
         // another flush on its way to the service (`deliveries` passed it over): that flush sends it next (`send_end`).
         // Dropped, the service never had it and the probe waited out its time for nothing.
-        if !self.delivering.contains(&user) {
+        if !self.on_its_way(&user) {
             self.drop_probes(&user);
         }
         self.persist()?;

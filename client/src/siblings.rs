@@ -402,6 +402,27 @@ impl<C: AppContent> Client<C> {
     /// and tells this account's other devices to let their notifications and badge go, through the newest message
     /// received here (Signal's `SyncMessage.Read`).
     pub fn mark_seen(&mut self, threads: &[String]) -> Result<()> {
+        if self.note_seen(threads)? {
+            self.deliver_now()?;
+        }
+        Ok(())
+    }
+
+    /// `mark_seen` for a client shared behind a lock: noted and saved, and what tells the other devices is only taken, as
+    /// `deliver_begin`; its way to the hub is the caller's, without the lock (`shared::deliver`). What does not go waits
+    /// in the saved outbox. `None`: nothing to tell now.
+    pub fn mark_seen_begin(&mut self, threads: &[String]) -> Result<Option<crate::Deliveries>> {
+        if !self.note_seen(threads)? {
+            return Ok(None);
+        }
+        match self.deliver_begin() {
+            Ok(deliveries) => Ok(Some(deliveries).filter(|d| !d.is_empty())),
+            Err(error) => crate::outbox::queued(Err(error)).map(|()| None),
+        }
+    }
+
+    /// Notes `threads` as shown here and queues what tells the other devices, saved: whether there is any.
+    fn note_seen(&mut self, threads: &[String]) -> Result<bool> {
         self.refresh_own_roster()?;
         let mut changed = false;
         let mut reads = Vec::new();
@@ -424,19 +445,25 @@ impl<C: AppContent> Client<C> {
             }
         }
         if reads.is_empty() {
-            return if changed { self.persist() } else { Ok(()) };
+            if changed {
+                self.persist()?;
+            }
+            return Ok(false);
         }
         for reads in reads.chunks(MAX_READ) {
             // Noted as told only once it goes (none goes while every other device is held).
             if !self.queue_sync(SyncMessage::Read(reads.iter().map(|(_, r)| r.clone()).collect()))? {
-                return if changed { self.persist() } else { Ok(()) };
+                if changed {
+                    self.persist()?;
+                }
+                return Ok(false);
             }
             for (thread, read) in reads {
                 note_thread(&mut self.state.seen_through, thread, read.through_sent_at);
             }
         }
         self.persist()?;
-        self.deliver_now()
+        Ok(true)
     }
 
     /// Threads another device of this account showed since the last call, with the message (sent at, ms) shown

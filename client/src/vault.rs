@@ -895,9 +895,19 @@ impl<C: AppContent> Client<C> {
     /// identity (for `scope`, the app's network and app) and its roster. `NoSuchAccount`: no such door, or the token
     /// does not open it.
     pub fn open_door(transport: &dyn Transport, scope: &VaultScope, door: &DoorSecret) -> Result<Opened> {
-        let token = door.token();
-        let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*token))];
+        let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*door.token()))];
         let response = transport.request("GET", &wire::door_path(&door.id()), &headers, &[]).map_err(Error::Network)?;
+        Self::door_opened(scope, door, response)
+    }
+
+    /// `open_door` by this client: in rounds a question like any other (`line`).
+    pub(crate) fn look_through_door(&mut self, door: &DoorSecret) -> Result<Opened> {
+        let headers = [(wire::HEADER_DOOR_TOKEN.to_owned(), oyip::b64(&*door.token()))];
+        let response = self.on_line(true, "GET", &wire::door_path(&door.id()), &headers, &[])?;
+        Self::door_opened(self.scope()?, door, response)
+    }
+
+    fn door_opened(scope: &VaultScope, door: &DoorSecret, response: Response) -> Result<Opened> {
         let response = match response.status {
             status::NOT_FOUND => return Err(Error::NoSuchAccount),
             _ => expect(response, status::OK)?,
@@ -1128,7 +1138,7 @@ impl<C: AppContent> Client<C> {
                 self.offer_mailbox()?;
                 return Err(Error::Protocol("vault: this device is out"));
             };
-            key = Self::open_door(self.transport.as_ref(), self.scope()?, &door)?.key;
+            key = self.look_through_door(&door)?.key;
             if seal::vault_commit(&key) != roster.vault_commit {
                 return Err(Error::Refused(status::CONFLICT)); // written once more just now
             }

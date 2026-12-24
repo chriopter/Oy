@@ -90,6 +90,14 @@ impl<C: AppContent> Client<C> {
     /// after it opens the vault the hub took. The keychain door's secret is handed out (`Made`) at every start until
     /// the app says it is in the synced keychain (`keychain_door_saved`); only then does the backup v3 record go.
     pub fn migrate_to_vault(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
+        let made = self.migration_step(recovery_key);
+        self.report_migration();
+        made
+    }
+
+    /// `migrate_to_vault` without its word to the operator (`report_migration`). It may run again from its beginning
+    /// after each of its requests, as at a next start (`shared::migrate_to_vault`).
+    pub(crate) fn migration_step(&mut self, recovery_key: Option<&str>) -> Result<Migrated> {
         // A vault made again (`remake_vault`) goes the migration's way while the one before is still held.
         let remaking = self.state.vault_migrating.as_ref().is_some_and(|m| !m.roster.is_empty());
         if self.state.vault.is_some() && !remaking {
@@ -112,12 +120,20 @@ impl<C: AppContent> Client<C> {
         }
         let Some(found) = self.vault_get()? else { return Ok(Migrated::NotOffered) };
         let made = self.migrate_offered(found, recovery_key);
-        // Measured, never acted on (spec 2.6): how it went, for the operator.
         match &made {
-            Ok(_) => {}
-            Err(error) => self.report_quietly(wire::REPORT_FAILED, &reason(error)),
+            Err(error) if !crate::line::is_closed(error) => {
+                self.migration_ended = Some((wire::REPORT_FAILED, reason(error)));
+            }
+            _ => {}
         }
         made
+    }
+
+    /// Measured, never acted on (spec 2.6): how a migration that ended went, for the operator. Whether it made a vault.
+    pub(crate) fn report_migration(&mut self) -> bool {
+        let Some((outcome, reason)) = self.migration_ended.take() else { return false };
+        self.report_quietly(outcome, &reason);
+        outcome == wire::REPORT_MIGRATED
     }
 
     /// `migrate_to_vault` once the hub offered the vault: `found` its vault, `None` none yet.
@@ -175,7 +191,7 @@ impl<C: AppContent> Client<C> {
             // heard the answer): still this device's where the keychain door made here opens it to the identity made
             // here. Taken as it is now.
             let door = DoorSecret::keychain(&migrating.keychain);
-            match Self::open_door(self.transport.as_ref(), self.scope()?, &door) {
+            match self.look_through_door(&door) {
                 Ok(opened)
                     if opened.user_id == user
                         && opened.contents.identity_seed == migrating.held.contents.identity_seed =>
@@ -206,7 +222,7 @@ impl<C: AppContent> Client<C> {
         // at any start (its keychain door handed out while due); a sibling's lists this device without a mailbox, and
         // its next `vault_sync` offers one.
         if self.state.vault.is_some() {
-            return self.migrate_to_vault(None);
+            return self.migration_step(None);
         }
         self.offer_mailbox()?;
         Ok(Migrated::Waiting)
@@ -427,7 +443,7 @@ impl<C: AppContent> Client<C> {
     fn finish_migration(&mut self, migrating: Migrating) -> Result<Migrated> {
         let user = user_bytes(&self.state.user_id)?;
         let door = DoorSecret::keychain(&migrating.keychain);
-        let opened = Self::open_door(self.transport.as_ref(), self.scope()?, &door)?;
+        let opened = self.look_through_door(&door)?;
         let mut held = migrating.held.clone();
         // As written: no recovery key (a migration an older build saved kept it in the contents).
         held.contents = self.migration_written(&migrating)?.0;
@@ -460,8 +476,11 @@ impl<C: AppContent> Client<C> {
         // vault's key while the migration waited) opens now.
         self.storage_rekeyed();
         self.persist()?;
-        let _ = self.sync_storage_quietly();
-        self.report_quietly(wire::REPORT_MIGRATED, "");
+        self.migration_ended = Some((wire::REPORT_MIGRATED, String::new()));
+        // In rounds after them (`shared::migrate_to_vault`): this one stands as it is.
+        if self.line.is_none() {
+            let _ = self.sync_storage_quietly();
+        }
         Ok(Migrated::Made { keychain: migrating.keychain })
     }
 

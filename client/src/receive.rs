@@ -36,7 +36,9 @@ impl<C: AppContent> Client<C> {
     pub(super) fn receive_pages(&mut self, wait_s: u64, one: bool) -> Result<bool> {
         self.storage_fetched()?;
         // What the hub would send again otherwise.
-        self.acknowledge_inbox()?;
+        if self.line.is_none() {
+            self.acknowledge_inbox()?;
+        }
         let mut wait = wait_s;
         loop {
             let (response, time) = self.fetch_inbox(&inbox_path(wait, self.asks_missed()))?;
@@ -57,14 +59,16 @@ impl<C: AppContent> Client<C> {
     }
 
     fn fetch_inbox(&mut self, path: &str) -> Result<(Response, u64)> {
+        self.tell_first()?;
         let (headers, mut time) = self.sign("GET", path, &[]);
         let mut response = self.unsigned("GET", path, &headers, &[])?;
         if response.status == status::UNAUTHORIZED {
             // As `signed`: once more, signed anew.
             let (headers, again) = self.sign("GET", path, &[]);
-            (response, time) = (self.signed_again(self.unsigned("GET", path, &headers, &[])?)?, again);
+            response = self.unsigned("GET", path, &headers, &[])?;
+            (response, time) = (self.signed_again(response)?, again);
         }
-        Ok((response, time))
+        Ok((response, self.asked_at((time, 0)).0))
     }
 
     /// The storage, fetched once before anything is received, so its blocks hold from the first message on.
@@ -167,7 +171,12 @@ impl<C: AppContent> Client<C> {
         // whose first message waits for its lookup): a payload names any account it likes, and a forgery naming a
         // contact must never hold back the contact's own messages (spec 3.2).
         let mut kept: BTreeSet<Key> = BTreeSet::new();
-        let mut refreshed = BTreeSet::new();
+        // Known on from an earlier round on this very answer, as far as that one stands.
+        let answer = sha256(&response.body);
+        if self.line.is_none() || self.refreshed.0 != answer {
+            self.refreshed = (answer, BTreeSet::new());
+        }
+        let mut refreshed = self.refreshed.1.clone();
         let mut parked = VecDeque::new();
         // All of them until each is tried: a save on the way has those tried too, seen before if they come again.
         self.parked = self.state.deferred.clone();
@@ -196,7 +205,11 @@ impl<C: AppContent> Client<C> {
             self.bound_guest_events();
         }
         self.parked = parked;
-        for item in inbox.items {
+        let mut items = inbox.items.into_iter();
+        for item in items.by_ref() {
+            if self.told_already(item.id) {
+                continue;
+            }
             if guest && done.len() >= GUEST_BATCH {
                 if self.guest_late() {
                     // Saved by the caller, acknowledged with the next sync, if there is one: else they come again.
@@ -270,6 +283,10 @@ impl<C: AppContent> Client<C> {
         }
         self.state.deferred = std::mem::take(&mut self.parked);
         self.note_parked();
+        // What those after it need is asked with what one stopped at.
+        if stopped.as_ref().is_some_and(line::is_closed) {
+            self.ask_senders(items);
+        }
         if later && !full && stopped.is_none() {
             return Ok((false, done));
         }
@@ -286,6 +303,17 @@ impl<C: AppContent> Client<C> {
         match stopped {
             Some(error) => Err(error),
             None => Ok((full && !guest, Vec::new())),
+        }
+    }
+
+    /// Notes the lookups the strangers among `items` need: the round is taken back, nothing of this stays.
+    fn ask_senders(&mut self, items: impl Iterator<Item = api::InboxItem>) {
+        for item in items {
+            let Ok(payload) = self.open(item.envelope.as_slice(), item.received_ms) else { continue };
+            let Some(key) = sender_of(&payload).filter(|key| self.parks_by(key, false)) else { continue };
+            if self.lookups_held().is_ok() {
+                let _ = self.lookup(&Handle::account_key(&key), 0, Vec::new());
+            }
         }
     }
 
@@ -443,6 +471,9 @@ impl<C: AppContent> Client<C> {
 
     /// Acknowledges inbox ids saved as processed; `false` when the ack did not arrive (the hub repeats, they are seen).
     pub(super) fn ack(&mut self, ids: Vec<u64>) -> Result<bool> {
+        if self.line.is_some() {
+            return self.tell_later(ids).map(|()| true);
+        }
         match self.signed("POST", api::INBOX_ACK, &encode(&api::Ack { ids })) {
             Ok(response) if response.status == status::NO_CONTENT => Ok(true),
             Ok(response) if response.status == status::GONE => Err(Error::Replaced),
@@ -575,17 +606,24 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Takes one of the day's lookups for recovery, if one is left: half of them are only for messages that `opened`.
-    pub(super) fn recovery_lookup(&mut self, opened: bool) -> bool {
+    /// Today's lookups for recovery: a new day begins with none.
+    pub(crate) fn day_of_lookups(&mut self) -> &mut (u64, u32) {
         let day = (self.clock)() / (24 * 3600 * 1000);
         if self.state.recovery_lookups.0 != day {
             self.state.recovery_lookups = (day, 0);
         }
+        &mut self.state.recovery_lookups
+    }
+
+    /// Takes one of the day's lookups for recovery, if one is left: half of them are only for messages that `opened`.
+    pub(super) fn recovery_lookup(&mut self, opened: bool) -> bool {
+        self.day_of_lookups();
         let most = self.recovery_lookups_per_day;
         if self.state.recovery_lookups.1 >= if opened { most } else { most.div_ceil(2) } {
             return false;
         }
         self.state.recovery_lookups.1 += 1;
+        self.recovers();
         true
     }
 
@@ -647,7 +685,10 @@ impl<C: AppContent> Client<C> {
         // A roster asked is shared, but only with what it told taken in: an envelope that did not commit took that back,
         // and the sender's next ones ask again (`may_ask_roster`, committed or not).
         if result.is_ok() {
-            refreshed.extend(checked);
+            if let Some(key) = checked {
+                refreshed.insert(key);
+                self.refreshed.1.insert(key);
+            }
             if *verified {
                 self.learn_name(opened);
             }

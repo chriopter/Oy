@@ -142,7 +142,15 @@ mod tests {
             .collect();
         let answers = statuses.iter().map(|&status| Some(Ok(Response { status, body: vec![] }))).collect();
         c.delivered(
-            &Deliveries { transport: Arc::new(Offline), to: None, items, certificate: None, awaited: false },
+            &Deliveries {
+                transport: Arc::new(Offline),
+                to: None,
+                items,
+                certificate: None,
+                awaited: false,
+                again: 0,
+                _going: Default::default(),
+            },
             answers,
         )
         .unwrap();

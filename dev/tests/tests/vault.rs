@@ -143,8 +143,13 @@ fn scope(zk: &[u8]) -> VaultScope {
     VaultScope::new("test.example", &app).unwrap()
 }
 
-fn ready(mut client: Client, zk: &[u8]) -> Client {
-    client.set_zk_params(zk).unwrap();
+fn ready(client: Client, zk: &[u8]) -> Client {
+    started(client, zk).unwrap()
+}
+
+/// `ready`, or why not: the disk is full.
+fn started(mut client: Client, zk: &[u8]) -> Result<Client, Error> {
+    client.set_zk_params(zk)?;
     client.set_vault_scope(scope(zk));
     // The hub's mode, as an app takes it at each start (`/.well-known/yo-hub` direct, with its `Yo-App`): the old
     // path off for `demo` and `solo`, a dry run for `dry`.
@@ -152,9 +157,9 @@ fn ready(mut client: Client, zk: &[u8]) -> Client {
     let app = apps.iter().find(|(_, params)| params.as_slice() == zk).map(|(name, _)| name.clone()).expect("its app");
     let app: &'static str = Box::leak(app.into_boxed_str());
     if let Some(enforce) = Client::vault_mode(http(&url, app).as_ref()).unwrap() {
-        client.set_vault_enforced(enforce).unwrap();
+        client.set_vault_enforced(enforce)?;
     }
-    client
+    Ok(client)
 }
 
 fn register(transport: Arc<dyn Transport>, name: &str, secret: Option<[u8; 32]>, zk: &[u8]) -> Client {
@@ -7219,6 +7224,241 @@ fn a_full_disk_at_any_save_of_the_move_loses_nothing() {
                 break;
             }
         }
+    }
+}
+
+/// A client behind a lock, as the apps hold it: a process of its own on a database, on its state of now at each step
+/// where another may have saved.
+struct Behind {
+    client: std::sync::Mutex<Client>,
+    store: Arc<oy_client::statedb::DbStore>,
+    turn: Arc<std::sync::Mutex<()>>,
+}
+
+impl Behind {
+    fn open(line: Arc<dyn Transport>, zk: &[u8], file: &std::path::Path, turn: &Arc<std::sync::Mutex<()>>) -> Behind {
+        Behind::on(line, zk, database(file), turn).unwrap()
+    }
+
+    fn on(
+        line: Arc<dyn Transport>,
+        zk: &[u8],
+        db: Arc<oy_client::statedb::StateDb>,
+        turn: &Arc<std::sync::Mutex<()>>,
+    ) -> Result<Behind, Error> {
+        use oy_client::statedb::{DbStore, Loaded};
+        let _turn = turn.lock().unwrap();
+        let Loaded::Newer { word, state, records } = db.load::<Demo>(None, &[9; 32])? else { panic!("no state") };
+        let (mut client, _) = Client::from_snapshot(line, *state, records, false)?;
+        let store = Arc::new(DbStore::new(db, Some(word), None));
+        client.keep_in(store.clone(), [9; 32]);
+        Ok(Behind { client: started(client, zk)?.into(), store, turn: turn.clone() })
+    }
+}
+
+impl oy_client::shared::Locked for Behind {
+    type Error = Error;
+    type Content = Demo;
+
+    fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> Result<T, Error> {
+        let _turn = self.turn.lock().unwrap();
+        let mut client = self.client.lock().unwrap();
+        assert!(client.catch_up(&self.store)?);
+        Ok(step(&mut client))
+    }
+}
+
+/// An account from before the vault, last used by the builds of before, makes its vault without holding the lock, the
+/// disk full at any save of it. The builds of before open what is on the disk; with room again the next start ends it:
+/// every friend, the Yo that waited once, and a keychain door that opens on a new phone.
+#[test]
+#[ignore = "needs OLD_BIN and OLDER_BIN"]
+fn a_full_disk_as_the_vault_is_made_loses_nothing() {
+    for app in ["dry", "demo"] {
+        for n in 0.. {
+            let bin = ["OLDER_BIN", "OLD_BIN"][n % 2];
+            let what = format!("{app}, full after {n} saves, {bin}");
+            let (url, zk) = hub();
+            let zk = zk.of(app).to_vec();
+            let transport = ohttp_as(&url, app, "ios/100");
+            let dir = std::env::temp_dir().join(format!("oy-made-{}-{app}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("a.sqlite");
+            let kept = Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None).read_on_demand());
+            let name = format!("MADE{app}{n}");
+            let push = Push::none();
+            let a =
+                Client::register_username_saved(transport.clone(), kept, [9; 32], &name, None, None, None, push, None);
+            let mut a = ready(a.unwrap(), &zk);
+            befriend(&mut a, 0..5);
+            let mut friend = register(transport.clone(), &format!("PAL{app}{n}"), None, &zk);
+            a.set_friend(friend.user_id(), Some("Friend".into()), None).unwrap();
+            a.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+            friend.sync(0).unwrap();
+            friend.send(a.user_id(), Demo::Text("hi".into())).unwrap();
+            for _ in 0..2 {
+                a.sync(0).unwrap();
+                a.acknowledge_only(|_| true);
+                a.write_storage().unwrap();
+            }
+            let (me, all) = (a.user_id().to_owned(), names(&a));
+            assert!(!a.has_vault() && all.len() == 6, "{what}: {all:?}");
+            drop(a);
+            let state = dir.join("state.json");
+            std::fs::write(&state, serde_json::to_vec(&(&url, &zk)).unwrap()).unwrap();
+            let mut old = std::process::Command::new(std::env::var(bin).expect(bin));
+            let ran =
+                old.env("STATE", &state).env("READ", &file).env("APP", format!("{app}/ios/100")).output().unwrap();
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stderr));
+            friend.send(&me, Demo::Text("waiting".into())).unwrap();
+
+            let start = |db: &Arc<oy_client::statedb::StateDb>| -> Result<Migrated, Error> {
+                let a = Behind::on(transport.clone(), &zk, db.clone(), &Default::default())?;
+                oy_client::shared::migrate_to_vault(&a, None)
+            };
+            let db = database(&file);
+            db.full_after_for_tests(Some(n));
+            let went = start(&db).map(|made| matches!(made, Migrated::Made { .. }));
+            let full = db.full_for_tests() > 0;
+            drop(db);
+            for old in ["OLDER_BIN", "OLD_BIN"] {
+                let shown = seen_by_a_build_of_before(old, &file, &url, &zk);
+                assert_eq!(shown, all, "{what} {went:?}: opened by {old} as it broke off");
+            }
+
+            // Room again, the app started anew.
+            let Migrated::Made { keychain } = start(&database(&file)).unwrap() else { panic!("{what} {went:?}: none") };
+            let mut a = ready(Client::open_backed(transport.clone(), database(&file), [9; 32]).unwrap(), &zk);
+            a.keychain_door_saved().unwrap();
+            let mut came = 0;
+            for _ in 0..3 {
+                a.vault_sync().unwrap();
+                let is =
+                    |e: &&Event<Demo>| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "waiting");
+                came += a.sync(0).unwrap().iter().filter(is).count();
+                a.acknowledge_only(|_| true);
+                a.write_storage().unwrap();
+            }
+            assert_eq!((came, names(&a)), (1, all.clone()), "{what} {went:?}");
+            let door = DoorSecret::keychain(&keychain);
+            assert_eq!(names(&through(transport.clone(), &door, &zk)), all, "{what} {went:?}: a new phone");
+            let _ = std::fs::remove_dir_all(dir);
+            if !full {
+                println!("{app}: {n} saves");
+                assert!(n > 1, "{what}: {n} saves only");
+                break;
+            }
+        }
+    }
+}
+
+type Then = Box<dyn FnOnce() + Send>;
+
+/// Before its `n`th request asked without the turn, the other process does something.
+struct Beside {
+    line: Arc<dyn Transport>,
+    turn: Arc<std::sync::Mutex<()>>,
+    then: std::sync::Mutex<Option<(usize, Then)>>,
+}
+
+impl Transport for Beside {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let free = self.turn.try_lock().is_ok();
+        let then = match &mut *self.then.lock().unwrap() {
+            due @ Some((0, _)) if free => due.take(),
+            Some((left, _)) if free => {
+                *left -= 1;
+                None
+            }
+            _ => None,
+        };
+        if let Some((_, then)) = then {
+            then();
+        }
+        self.line.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.line.authenticated()
+    }
+}
+
+/// Two processes of one device make the vault: at each place where the first holds no turn the second does all of it, or
+/// breaks off after any number of its requests. One vault and one keychain door, and the hub password the state holds is
+/// the hub's.
+#[test]
+fn two_processes_that_make_the_vault_at_once_agree() {
+    for app in ["dry", "demo"] {
+        let (url, zk) = hub();
+        let zk = zk.of(app).to_vec();
+        let transport = ohttp_as(&url, app, "ios/100");
+        let dir = std::env::temp_dir().join(format!("oy-both-{}-{app}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut places, mut cases) = (0, 0);
+        for place in 0.. {
+            let mut reached = false;
+            for after in 0..14 {
+                let what = format!("{app}, before the {place}th, off after {after}");
+                let file = dir.join(format!("{place}-{after}.sqlite"));
+                let kept = Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None));
+                let name = format!("BOTH{app}{place}X{after}");
+                let push = Push::none();
+                let new = Client::register_username_saved(
+                    transport.clone(),
+                    kept,
+                    [9; 32],
+                    &name,
+                    None,
+                    None,
+                    None,
+                    push,
+                    None,
+                );
+                let mut new = ready(new.unwrap(), &zk);
+                befriend(&mut new, 0..3);
+                new.write_storage().unwrap();
+                let all = names(&new);
+                drop(new);
+                let turn = Arc::new(std::sync::Mutex::new(()));
+                let cut = Cut::new(&transport);
+                let other = Behind::open(Arc::new(cut.clone()), &zk, &file, &turn);
+                cut.after((after < 13).then_some((after, after % 2 == 1)));
+                let line = Arc::new(Beside { line: transport.clone(), turn: turn.clone(), then: Default::default() });
+                let first = Behind::open(line.clone(), &zk, &file, &turn);
+                let then = move || drop(oy_client::shared::migrate_to_vault(&other, None));
+                *line.then.lock().unwrap() = Some((place, Box::new(then)));
+                let made = oy_client::shared::migrate_to_vault(&first, None);
+                let ran = line.then.lock().unwrap().take().is_none();
+                reached |= ran;
+                cases += 1;
+                // The next start, whatever came of it.
+                let next = Behind::open(transport.clone(), &zk, &file, &turn);
+                let Migrated::Made { keychain } = oy_client::shared::migrate_to_vault(&next, None).unwrap() else {
+                    panic!("{what}: {made:?}, then no vault")
+                };
+                assert!(
+                    matches!(&made, Ok(Migrated::Made { keychain: first }) if *first == keychain),
+                    "{what}: {made:?}"
+                );
+                let mut next = next.client.into_inner().unwrap();
+                let headers = [
+                    (oyip::net::request::HEADER_DEVICE.to_owned(), oyip::b64(&next.device_id())),
+                    (wire::HEADER_PASSWORD.to_owned(), oyip::b64(&next.hub_password_for_tests().unwrap())),
+                ];
+                let answer = transport.request("GET", wire::VAULT, &headers, &[]).unwrap();
+                assert_eq!(answer.status, 200, "{what}: the hub has another password than the state");
+                assert!(opens(&transport, &zk, &keychain), "{what}: the door");
+                go_on(&mut next).unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(names(&next), all, "{what}");
+            }
+            if !reached {
+                break;
+            }
+            places += 1;
+        }
+        println!("{app}: {places} places, {cases} cases");
+        assert!(places > 3, "{app}: {places} places only");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

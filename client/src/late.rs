@@ -14,11 +14,19 @@ use oyip::seal::vault as seal;
 const KEPT: usize = 64;
 
 /// What the hub said of a device asked after.
+#[derive(Clone)]
 pub(crate) struct Told {
     user: String,
     key: Key,
     /// Its number and until when it was the account's, as its signed roster proves; else why not.
     proven: std::result::Result<(u8, u64), &'static str>,
+}
+
+#[cfg(test)]
+impl Told {
+    pub(crate) fn for_tests() -> Told {
+        Told { user: String::new(), key: [0; 32], proven: Err("for tests") }
+    }
 }
 
 impl<C: AppContent> Client<C> {

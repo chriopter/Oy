@@ -1,9 +1,11 @@
 //! Steps on a client that others share behind a lock (the bindings' turn, the CLI's mutex): what travels to the hub goes
 //! without holding it, so receiving goes on meanwhile. The same for every app and the CLI.
 
+use crate::line::Line;
 use crate::media::Media;
 use crate::shared_media::Share;
-use crate::{AppContent, Client, Error, Event, Sent};
+use crate::vault::Migrated;
+use crate::{AppContent, Client, Deliveries, Error, Event, InboxWait, Response, Sent};
 use oyip::net::api::status;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,6 +39,301 @@ pub trait Locked {
     /// Deliveries whose answers no step took (the lock refused): their users may go again, else nothing more to them
     /// would leave in this process. Without the lock: what is on its way is the process's own, not the state's.
     fn forget(&self, _deliveries: &crate::Deliveries) {}
+
+    /// Changes only what the client holds in memory, whatever became of the lock: what the hub said (its pauses) holds
+    /// though the step that asked got no turn any more. The lock may be what failed: a client shared with another process
+    /// does it without.
+    fn in_memory(&self, change: impl FnOnce(&mut Client<Self::Content>)) {
+        _ = self.step(change);
+    }
+
+    /// Events a step handed out whose caller gets an error, or nothing: they are to come with a later call. The lock
+    /// may be what failed: a caller that keeps them without it loses none (else they come after a restart only).
+    fn keep(&self, events: Vec<Event<Self::Content>>) {
+        _ = self.step(|c| c.hand_back(&events));
+    }
+
+    /// Whether the client's account is still the one on its state, without the lock: asked between what goes to the hub
+    /// beside it, so nothing goes for an account another process signed out. Its error ends the step.
+    fn current(&self) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    /// Whether a step may wait for the hub while it holds the lock, where nothing else is left: an app in front. Never a
+    /// process that may be suspended, an extension or an app on its way to the background.
+    fn front(&self) -> bool {
+        true
+    }
+}
+
+/// Runs `step` until it has every answer it needs, each round under the lock, what it wants to know asked between them
+/// without it (`line`): a hold makes no request but one that changes something at the hub. Another process may have
+/// the state between two rounds, each begins from the state as it is then. Others who save faster than the hub answers:
+/// what can wait is put off, the rest asked in the hold if the app is in front, one by one; else it ends as not now. Too
+/// many rounds, or a step that cannot be taken back: once as without rounds, all of it under the lock. The step's own
+/// end, and whether something it queued goes now.
+fn rounds<L: Locked, T>(
+    locked: &L,
+    mut line: Line,
+    step: impl FnMut(&mut Client<L::Content>) -> crate::Result<T>,
+) -> Result<(crate::Result<T>, bool), L::Error> {
+    let ended = rounds_of(locked, &mut line, step);
+    // However it ended without a round that stands (no turn, not saved, others too fast): a pause the hub asked for holds.
+    if !line.stood && line.paused() {
+        locked.in_memory(|c| c.hold_for(&line));
+    }
+    ended
+}
+
+fn rounds_of<L: Locked, T>(
+    locked: &L,
+    line: &mut Line,
+    mut step: impl FnMut(&mut Client<L::Content>) -> crate::Result<T>,
+) -> Result<(crate::Result<T>, bool), L::Error> {
+    let mut rounds = 0;
+    loop {
+        line.front = locked.front();
+        let held = |c: &mut Client<L::Content>| loop {
+            let ended = c.round(line, &mut step);
+            if !matches!(ended, Ok(None)) || !line.asks_held(rounds) || !line.ask_here(|| locked.front()) {
+                return ended;
+            }
+            rounds += 1;
+        };
+        match locked.step(held)? {
+            Ok(Some(ended)) => {
+                line.stood = true;
+                if line.received {
+                    // Not told now, the hub sends it again: it is known.
+                    _ = tell(locked, line);
+                }
+                if matches!(ended, Err(Error::Save(_))) {
+                    locked.current()?;
+                }
+                return Ok((ended, line.delivers));
+            }
+            Ok(None) => rounds += 1,
+            // Not saved: taken back, as if nothing came. For an account that went away meanwhile that is the reason.
+            Err(error) => {
+                locked.current()?;
+                return Ok((Err(error), false));
+            }
+        }
+        if line.paused() && line.gives_up(rounds) {
+            locked.step(|c| c.hold_for(line))?;
+        }
+        if line.ends(rounds) {
+            return Ok((Err(Error::Network("others save faster than the hub answers".into())), false));
+        }
+        if line.gives_up(rounds) {
+            return Ok((locked.step(&mut step)?, line.delivers));
+        }
+        if std::mem::take(&mut line.tells) {
+            locked.current()?;
+            match tell(locked, line)? {
+                true => rounds = 0,
+                false => line.untold = true,
+            }
+        }
+        while line.ask() {
+            locked.current()?;
+        }
+        line.asked();
+    }
+}
+
+/// Tells the hub what was received and saved, without the lock; whether it took all of it.
+fn tell<L: Locked>(locked: &L, line: &mut Line) -> Result<bool, L::Error> {
+    let mut signed_again = false;
+    while let Some(ack) = locked.step(|c| c.ack_begin())? {
+        let answer = ack.send();
+        // As the client's other signed requests: signed anew once.
+        let refused = matches!(&answer, Ok(r) if r.status == crate::status::UNAUTHORIZED);
+        if locked.step(|c| c.ack_end(&ack, answer))?? {
+            line.told(ack.ids());
+        } else if !refused || std::mem::replace(&mut signed_again, true) {
+            return Ok(false);
+        }
+    }
+    line.received = false;
+    Ok(true)
+}
+
+/// `Client::sync_begin_shared_no_ack`, what it needs from the hub asked without the lock.
+#[allow(clippy::type_complexity)]
+pub fn sync_begin<L: Locked>(locked: &L, wait_s: u64) -> Result<(InboxWait, Option<Deliveries>), L::Error> {
+    Ok(rounds(locked, Line::can_wait(), |c| c.sync_begin_shared_no_ack(wait_s))?.0?)
+}
+
+/// `Client::sync_end` (`unsaved`: `sync_end_unsaved`), what it needs from the hub asked without the lock: strangers who
+/// wrote, new groups, the inbox's next page.
+/// `parts`: one full answer of the inbox, the next with the next sync.
+pub fn sync_end<L: Locked>(
+    locked: &L,
+    wait: &InboxWait,
+    response: Result<Response, String>,
+    unsaved: bool,
+    parts: bool,
+) -> Result<Vec<Event<L::Content>>, L::Error> {
+    let (ended, delivers) = rounds(locked, Line::can_wait(), |c| {
+        in_parts(c, parts, |c| match unsaved {
+            true => c.sync_end_unsaved(wait, response.clone()),
+            false => c.sync_end(wait, response.clone()),
+        })
+    })?;
+    let mut events = ended?;
+    events.extend(deliver_waiting(locked, delivers));
+    Ok(events)
+}
+
+/// One round of a client that hands out a long inbox in parts for this caller (`Client::receive_in_parts`), if not for
+/// all.
+fn in_parts<C: AppContent, T>(client: &mut Client<C>, parts: bool, round: impl FnOnce(&mut Client<C>) -> T) -> T {
+    let always = client.in_parts;
+    client.in_parts |= parts;
+    let done = round(client);
+    client.in_parts = always;
+    done
+}
+
+/// `Client::maintenance_shared`, what it needs from the hub asked without the lock.
+/// `parts`: as `sync_end`.
+pub fn maintenance<L: Locked>(locked: &L, parts: bool) -> Result<Vec<Event<L::Content>>, L::Error> {
+    let (ended, delivers) = rounds(locked, Line::can_wait(), |c| in_parts(c, parts, |c| c.maintenance_shared()))?;
+    let mut events = ended?;
+    events.extend(deliver_waiting(locked, delivers));
+    Ok(events)
+}
+
+/// What is due after a sync (`Client::after_sync`), without waiting for the next one.
+pub fn after_sync<L: Locked>(locked: &L) -> Result<Vec<Event<L::Content>>, L::Error> {
+    let (ended, delivers) = rounds(locked, Line::can_wait(), |c| c.after_sync_shared())?;
+    ended?;
+    Ok(deliver_waiting(locked, delivers))
+}
+
+/// `Client::write_storage`, without the lock while the hub is asked.
+pub fn write_storage<L: Locked>(locked: &L) -> Result<Vec<Event<L::Content>>, L::Error> {
+    let (ended, delivers) = rounds(locked, Line::can_wait(), |c| c.write_storage())?;
+    ended?;
+    Ok(deliver_waiting(locked, delivers))
+}
+
+/// `Client::migrate_to_vault`, without the lock while the hub is asked: about ten requests, once per account.
+pub fn migrate_to_vault<L: Locked>(locked: &L, recovery_key: Option<&str>) -> Result<Migrated, L::Error> {
+    let (made, _) = rounds(locked, Line::default(), |c| c.migration_step(recovery_key))?;
+    // Not saved: it goes on at the next start, and is told then.
+    if !matches!(made, Err(Error::Save(_))) && locked.step(|c| c.report_migration()).unwrap_or(false) {
+        // Under the vault's key now, where the old path is off; else with the next sync.
+        _ = rounds(locked, Line::default(), |c| c.sync_storage_quietly());
+    }
+    Ok(made?)
+}
+
+/// `Client::vault_sync`, without the lock while the hub is asked.
+pub fn vault_sync<L: Locked>(locked: &L) -> Result<(), L::Error> {
+    Ok(rounds(locked, Line::default(), |c| c.vault_sync())?.0?)
+}
+
+/// `Client::keychain_door`, without the lock while the hub is asked. A new door's secret is saved before the write that
+/// makes it, so one whose answer never came is the same door the next time.
+pub fn keychain_door<L: Locked>(locked: &L, held: &[[u8; 32]]) -> Result<[u8; 32], L::Error> {
+    Ok(rounds(locked, Line::default(), |c| c.keychain_door(held))?.0?)
+}
+
+/// This account's key out: to its storage, page by page to the contacts, then to the hub, as `Client::set_blocked` and
+/// `create_group` need it. What does not go now goes with the next sync. The events in between.
+fn keys_out<L: Locked>(locked: &L) -> Result<Vec<Event<L::Content>>, L::Error> {
+    let mut events = Vec::new();
+    let (mut last, mut walked) = (false, None);
+    loop {
+        let went = rounds(locked, Line::default(), |c| c.profile_keys_shared());
+        if let Err(error) = went.and_then(|(ended, _)| Ok(ended?)) {
+            return Err(handed_back(locked, events, error));
+        }
+        match locked.step(|c| c.keys_told().0) {
+            Ok(false) => {}
+            Ok(true) => return Ok(events),
+            Err(error) => return Err(handed_back(locked, events, error)),
+        }
+        events.extend(deliver_waiting(locked, true));
+        // In the order of `profile_keys`: some of it may have to go with a later step.
+        let (_, walk, leaving) = match locked.step(|c| c.keys_told()) {
+            Ok(told) => told,
+            Err(error) => return Err(handed_back(locked, events, error)),
+        };
+        // Nor when a pass got no further (offline, the storage not to be had): "not now" is no error, and asked again at
+        // once it would never end.
+        if leaving || (walk.is_none() && last) || (walk.is_some() && walk == walked) {
+            return Ok(events);
+        }
+        last = walk.is_none();
+        walked = walk;
+    }
+}
+
+/// Events of a step that failed after them: a later call hands them out.
+fn handed_back<L: Locked>(locked: &L, events: Vec<Event<L::Content>>, error: L::Error) -> L::Error {
+    if !events.is_empty() {
+        locked.keep(events);
+    }
+    error
+}
+
+/// `Client::set_blocked`, without the lock while the hub is asked. The change is made in one step, and once.
+pub fn set_blocked<L: Locked>(locked: &L, who: &str, blocked: bool) -> Result<(), L::Error> {
+    rounds(locked, Line::waited(), |c| c.block(who, blocked))?.0?;
+    let mut events = keys_out(locked)?;
+    // What waits for them goes now, as `Client::set_blocked` has it.
+    events.extend(deliver_waiting(locked, !blocked));
+    if !events.is_empty() {
+        locked.keep(events);
+    }
+    Ok(())
+}
+
+/// `Client::create_group`, without the lock while the hub is asked: who comes in first, then the group in one request,
+/// then the word to its members.
+#[allow(clippy::type_complexity)]
+pub fn create_group<L: Locked>(
+    locked: &L,
+    name: &str,
+    members: &[String],
+) -> Result<(String, Vec<Event<L::Content>>), L::Error> {
+    let mut events = keys_out(locked)?;
+    let made = rounds(locked, Line::waited(), |c| c.create_group(name, members));
+    let (id, received) = match made.and_then(|(ended, _)| Ok(ended?)) {
+        Ok(made) => made,
+        Err(error) => return Err(handed_back(locked, events, error)),
+    };
+    events.extend(received);
+    // Made is made: who is not told now is told with a later sync.
+    if let Ok((Ok(()), delivers)) = rounds(locked, Line::default(), |c| c.tell_new(&id)) {
+        events.extend(deliver_waiting(locked, delivers));
+    }
+    Ok((id, events))
+}
+
+/// `Client::deliver_begin`, whom it has to ask about asked without the lock.
+pub fn deliver_begin<L: Locked>(locked: &L) -> Result<Deliveries, L::Error> {
+    Ok(rounds(locked, Line::default(), |c| c.deliver_begin())?.0?)
+}
+
+/// Sends what a step left (`Client::leave_outbox`); what does not go waits. What came with it is in the state: the next
+/// call hands it out.
+pub fn deliver_left<L: Locked>(locked: &L) {
+    let events = deliver_waiting(locked, true);
+    if !events.is_empty() {
+        locked.keep(events);
+    }
+}
+
+/// What a step queued that would have gone at once (the word of a group's change): what does not go waits.
+fn deliver_waiting<L: Locked>(locked: &L, due: bool) -> Vec<Event<L::Content>> {
+    match due.then(|| deliver_begin(locked)) {
+        Some(Ok(deliveries)) if !deliveries.is_empty() => deliver(locked, deliveries).unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 /// The user a name is: a user id as it is, a pinned contact's name locally (spec 3.1), any other name asked without
@@ -64,9 +361,22 @@ pub fn user_for<L: Locked>(locked: &L, to: &str) -> Result<String, L::Error> {
 pub fn deliver<L: Locked>(locked: &L, mut deliveries: crate::Deliveries) -> Result<Vec<Event<L::Content>>, L::Error> {
     loop {
         let answers = deliveries.send();
-        match locked.step(|c| c.send_end(&deliveries, answers)) {
-            Ok(Sent::More(more)) => deliveries = more,
-            Ok(Sent::Done(result)) => return Ok(result?),
+        // The answers are taken in once: whole.
+        let ended = rounds(locked, Line::whole(), |c| Ok(c.send_end(&deliveries, answers.clone())));
+        if !matches!(ended, Ok((Ok(_), _))) {
+            locked.in_memory(|c| c.hold_for_answers(&answers));
+        }
+        match ended {
+            Ok((Ok(Sent::More(more)), _)) => deliveries = more,
+            Ok((Ok(Sent::Done(result)), _)) => return Ok(result?),
+            Ok((Err(error), _)) => {
+                locked.forget(&deliveries);
+                // Queued and saved before it went (`finish_sent`): not told as unsent.
+                return match error {
+                    Error::Save(_) => Ok(Vec::new()),
+                    error => Err(error.into()),
+                };
+            }
             Err(error) => {
                 // They wait in the saved outbox and go again; a copy the hub took already is known by its plaintext.
                 locked.forget(&deliveries);
@@ -90,7 +400,7 @@ pub fn send<L: Locked>(locked: &L, target: &Target, content: L::Content) -> Resu
         }
         Target::Group(id) => match locked.step(|c| c.send_group_begin(id, content.clone()))? {
             Some(deliveries) => deliver(locked, deliveries),
-            None => Ok(locked.step(|c| c.send_group(id, content))??),
+            None => send_asking(locked, None, |c| c.send_group(id, content.clone())),
         },
     }
 }
@@ -99,8 +409,58 @@ pub fn send<L: Locked>(locked: &L, target: &Target, content: L::Content) -> Resu
 fn send_to<L: Locked>(locked: &L, to: &str, content: L::Content) -> Result<Vec<Event<L::Content>>, L::Error> {
     match locked.step(|c| c.send_begin(to, content.clone()))? {
         Some(deliveries) => deliver(locked, deliveries),
-        None => Ok(locked.step(|c| c.send(to, content))??),
+        None => send_asking(locked, Some(to), |c| c.send(to, content.clone())),
     }
+}
+
+/// A send that has to ask the hub first (who they are, a group's endorsements): that without the lock, then its Yo
+/// queued and saved in one step, then its way to the hub.
+fn send_asking<L: Locked>(
+    locked: &L,
+    to: Option<&str>,
+    send: impl FnMut(&mut Client<L::Content>) -> crate::Result<Vec<Event<L::Content>>>,
+) -> Result<Vec<Event<L::Content>>, L::Error> {
+    let (sent, delivers) = rounds(locked, Line::waited(), send)?;
+    let mut events = sent?;
+    if !delivers {
+        return Ok(events);
+    }
+    let begin = |c: &mut Client<L::Content>| {
+        let mut deliveries = c.deliver_begin()?;
+        deliveries.to = to.map(str::to_owned);
+        Ok(deliveries)
+    };
+    // It is saved: whatever becomes of its way, it waits and is not told as unsent.
+    let went = match rounds(locked, Line::default(), begin) {
+        Ok((Ok(deliveries), _)) => deliver(locked, deliveries),
+        Ok((Err(error), _)) => crate::outbox::queued(Err(error)).map(|()| Vec::new()).map_err(Into::into),
+        Err(_) => Ok(Vec::new()),
+    };
+    match went {
+        Ok(more) => {
+            events.extend(more);
+            Ok(events)
+        }
+        // What came with it stays: it is saved as handed out.
+        Err(error) => Err(handed_back(locked, events, error)),
+    }
+}
+
+/// `Client::open_chat` or `open_group`, without the lock while the hub is asked: how many fetches a photo to them is
+/// for, and what came meanwhile.
+#[allow(clippy::type_complexity)]
+pub fn open<L: Locked>(locked: &L, target: &Target) -> Result<(u32, Vec<Event<L::Content>>), L::Error> {
+    let opening = |c: &mut Client<L::Content>| match target {
+        Target::User(to) => match c.media_fetches(to) {
+            Some(fetches) => Ok((fetches, Vec::new())),
+            None => c.open_chat(to),
+        },
+        Target::Group(id) => c.open_group(id),
+    };
+    let (opened, delivers) = rounds(locked, Line::waited(), opening)?;
+    let (fetches, mut received) = opened?;
+    received.extend(deliver_waiting(locked, delivers));
+    Ok((fetches, received))
 }
 
 /// Uploads a sealed photo or video for the target before its Yo: the chat (or the group's sessions) opened first if
@@ -111,10 +471,10 @@ pub fn upload<L: Locked>(
     media: &Media,
     ciphertext: &[u8],
 ) -> Result<Vec<Event<L::Content>>, L::Error> {
-    let (fetches, received) = opened(locked, target)?;
+    let (fetches, received) = open(locked, target)?;
     match upload_alone(locked, media, fetches, ciphertext) {
         Ok(()) => Ok(received),
-        Err(error) => Err(handed_back(locked, &received, error)),
+        Err(error) => Err(handed_back(locked, received, error)),
     }
 }
 
@@ -132,13 +492,13 @@ pub fn upload_shared<L: Locked>(
     media: &Media,
     ciphertext: &[u8],
 ) -> Result<Uploaded<L::Content>, L::Error> {
-    let (fetches, received) = opened(locked, target)?;
+    let (fetches, received) = open(locked, target)?;
     let uploaded = turns.with(key, || {
         let chat = match target {
             Target::User(to) => user_for(locked, to)?,
             Target::Group(id) => format!("{GROUP_PREFIX}{id}"),
         };
-        match locked.step(|c| c.share_media(key, &chat, media))?? {
+        match rounds(locked, Line::waited(), |c| c.share_media(key, &chat, media))?.0? {
             Share::Uploaded(shared) => return Ok(shared),
             // There from a try before: maybe for this chat's fetches only, so no other chat gets it.
             Share::Open(upload) => match upload.send_new(ciphertext) {
@@ -154,32 +514,13 @@ pub fn upload_shared<L: Locked>(
     });
     match uploaded {
         Ok(media) => Ok((media, received)),
-        Err(error) => Err(handed_back(locked, &received, error)),
+        // What opening received is not lost with the upload: a later call hands it out.
+        Err(error) => Err(handed_back(locked, received, error)),
     }
-}
-
-/// How many fetches media to the target is for, its chat or sessions opened first if needed, and what that received.
-#[allow(clippy::type_complexity)]
-fn opened<L: Locked>(locked: &L, target: &Target) -> Result<(u32, Vec<Event<L::Content>>), L::Error> {
-    Ok(locked.step(|c| match target {
-        Target::User(to) => match c.media_fetches(to) {
-            Some(fetches) => Ok((fetches, Vec::new())),
-            None => c.open_chat(to),
-        },
-        Target::Group(id) => c.open_group(id),
-    })??)
 }
 
 fn upload_alone<L: Locked>(locked: &L, media: &Media, fetches: u32, ciphertext: &[u8]) -> Result<(), L::Error> {
     Ok(locked.step(|c| c.upload(media, fetches))??.send(ciphertext)?)
-}
-
-/// What opening received is not lost with the upload: the next call hands it out again.
-fn handed_back<L: Locked>(locked: &L, received: &[Event<L::Content>], error: L::Error) -> L::Error {
-    if !received.is_empty() {
-        _ = locked.step(|c| c.hand_back(received));
-    }
-    error
 }
 
 /// One at a time per key: of the chats one thing is sent to at once, the first uploads and the others wait for it.

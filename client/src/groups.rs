@@ -3,6 +3,7 @@
 //! one revision on (of two at once, the loser is made again on the winner). A Yo goes to each member over the
 //! sessions, endorsed where the sender lacks a member's profile key, and names the revision so a member behind fetches.
 
+use crate::line::is_closed;
 use crate::state::{hex, unhex, Asked, Group, GroupCheck, HeldFrom};
 use crate::AppContent;
 use crate::{expect, refused, retryable, shown, user_bytes, Client, Error, Event, Message, Result};
@@ -179,18 +180,38 @@ impl<C: AppContent> Client<C> {
             return Err(Error::Protocol("too many groups"));
         }
         // The hub has this account's commitment (with its access key): its own entry goes in with its key.
-        match self.profile_keys() {
-            Err(error) if !retryable(&error) => return Err(error),
-            _ => {}
+        // In rounds that is done before (`shared::create_group`).
+        if self.line.is_none() {
+            match self.profile_keys() {
+                Err(error) if !retryable(&error) => return Err(error),
+                _ => {}
+            }
+        } else if let Some(key) = &before {
+            // Asked for by an earlier round of this very step perhaps: looked for first, not made over and over.
+            let id = hex(&secret(key).get_group_identifier());
+            match self.fetch_group(&id) {
+                Err(error) if not_now(&error) => return Err(error),
+                _ if self.group(&id).is_ok() => {
+                    self.storage_joined(&id);
+                    return Ok(id);
+                }
+                _ => {}
+            }
         }
         let key: GroupKey = before.unwrap_or_else(crate::identity::random);
         let secret = secret(&key);
         let id = secret.get_group_identifier();
         let auth = self.auth_presentation(&zk, &secret)?;
-        let mut new = vec![self.new_member(&zk, &secret, &me)?];
-        for user in &others {
-            new.push(self.new_member(&zk, &secret, user)?);
+        let (mut new, mut waits) = (Vec::new(), Ok(()));
+        for user in std::iter::once(&me).chain(&others) {
+            match self.new_member(&zk, &secret, user) {
+                Ok(member) => new.push(member),
+                // Asked with the next.
+                Err(error) if is_closed(&error) => waits = Err(error),
+                Err(error) => return Err(error),
+            }
         }
+        waits?;
         let asked = (self.clock)();
         let body = encode(&api::NewGroup {
             public_params: zkgroup::serialize(&secret.get_public_params()).into(),
@@ -244,8 +265,16 @@ impl<C: AppContent> Client<C> {
         }
         // The account's other devices know it from the storage alone.
         self.storage_joined(&id);
-        self.tell_due(&id, None)?;
+        // In rounds one of its own (`shared::create_group`): made is made.
+        if self.line.is_none() {
+            self.tell_due(&id, None)?;
+        }
         Ok(id)
+    }
+
+    /// The members of a group just made told of it.
+    pub(crate) fn tell_new(&mut self, id: &str) -> Result<()> {
+        self.tell_due(id, None)
     }
 
     pub fn rename_group(&mut self, id: &str, name: &str) -> Result<Vec<Event<C>>> {
@@ -424,7 +453,7 @@ impl<C: AppContent> Client<C> {
 
     /// A group request (spec 3.4): unsigned, on the connection that names no account (`api::anonymous`); its zkgroup
     /// proof is all that authorises it, so the hub never learns which account is in which group.
-    fn zk_request(&self, method: &str, path: &str, body: &[u8]) -> Result<crate::Response> {
+    fn zk_request(&mut self, method: &str, path: &str, body: &[u8]) -> Result<crate::Response> {
         debug_assert!(api::anonymous(method, path));
         self.unsigned(method, path, &[], body)
     }
@@ -448,7 +477,8 @@ impl<C: AppContent> Client<C> {
             self.group_auth = Some(crate::GroupAuth { day: answer.redemption_s, at: self.monotonic(), credential });
         }
         let credential = self.group_auth.as_ref().expect("fetched above").credential.clone();
-        Ok(zkgroup::serialize(&AuthCredentialWithPni::Zkc(credential).present(zk, secret, crate::identity::random())))
+        let random = self.random_for(&[&zkgroup::serialize(&credential), &secret.get_group_identifier()]);
+        Ok(zkgroup::serialize(&AuthCredentialWithPni::Zkc(credential).present(zk, secret, random)))
     }
 
     /// A member to add: with a profile key credential presentation if their key is held here, else invited by id.
@@ -481,7 +511,7 @@ impl<C: AppContent> Client<C> {
         key: [u8; 32],
     ) -> Result<Option<Vec<u8>>> {
         let context = zk.create_profile_key_credential_request_context(
-            crate::identity::random(),
+            self.random_for(&[b"profile", user.as_bytes(), &key]),
             aci(user)?,
             ProfileKey::create(key),
         );
@@ -710,6 +740,7 @@ impl<C: AppContent> Client<C> {
         // After a change whose answer is missing, never from a copy that may be behind it.
         let fresh = group.asked.is_some();
         let mut response = self.ask_group(&zk, &secret, fresh)?;
+        let mut asked = self.asked_at((0, asked)).1;
         // A copy from before the change a member told of (a change is told at once): asked of the newest, or that change
         // would not be looked for again (`Group::named`).
         let behind = |r: &crate::Response| {
@@ -718,6 +749,7 @@ impl<C: AppContent> Client<C> {
         };
         if !fresh && behind(&response) {
             response = self.ask_group(&zk, &secret, true)?;
+            asked = self.asked_at((0, asked)).1;
         }
         match response.status {
             status::OK | status::CONFLICT => {
@@ -766,7 +798,9 @@ impl<C: AppContent> Client<C> {
             let none = GroupAction { kind: api::ACTION_TITLE, data: Vec::new().into() };
             let actions = if fresh { vec![none] } else { Vec::new() };
             let body = encode(&api::GroupRequest { auth: auth.into(), revision: 0, actions });
-            let response = self.zk_request("POST", &api::group_path(&secret.get_group_identifier()), &body)?;
+            // Changes nothing, so it is a question (`line`).
+            let path = api::group_path(&secret.get_group_identifier());
+            let response = self.on_line(true, "POST", &path, &[], &body)?;
             let taken = self.group_auth.as_ref().map_or(0, |auth| auth.at);
             let old = response.status == status::FORBIDDEN && self.monotonic() >= taken + GROUP_AUTH_NEW_MS;
             if old {
@@ -876,8 +910,8 @@ impl<C: AppContent> Client<C> {
             match self.fetch_group(&id) {
                 Ok(()) => {}
                 Err(error) if not_now(&error) => {
-                    let others =
-                        matches!(error, Error::Refused(s) if s != status::RATE_LIMITED && s != status::UNAUTHORIZED);
+                    let others = is_closed(&error)
+                        || matches!(error, Error::Refused(s) if s != status::RATE_LIMITED && s != status::UNAUTHORIZED);
                     later = Err(error);
                     if !others {
                         break;
@@ -931,6 +965,8 @@ impl<C: AppContent> Client<C> {
         for id in due {
             match self.fetch_group(&id) {
                 Ok(()) => {}
+                // Asked with the next.
+                Err(error) if is_closed(&error) => {}
                 Err(error) if not_now(&error) => return Err(error),
                 Err(error) => {
                     self.note(format!("group: {error}"));
@@ -966,6 +1002,7 @@ impl<C: AppContent> Client<C> {
         for id in &due {
             match self.fetch_group(id) {
                 Ok(()) => {}
+                Err(error) if is_closed(&error) => {}
                 // The hub's failure on one group (`5xx`) says nothing of the next.
                 Err(error) if not_now(&error) && !matches!(error, Error::Refused(500..)) => return Err(error),
                 Err(error) => self.note(format!("group: {error}")),
@@ -1036,8 +1073,20 @@ impl<C: AppContent> Client<C> {
         Ok(())
     }
 
+    /// The group whose place at the hub `path` is.
+    pub(crate) fn group_at(&self, path: &str) -> Option<&Group> {
+        let id = oyip::unb64(path.strip_prefix(api::GROUPS)?.strip_prefix("/")?).ok()?;
+        self.state.groups.get(&hex(&id))
+    }
+
     /// `refresh_groups`, whatever comes of it: noted, tried again after the next read.
     pub(crate) fn refresh_groups_quietly(&mut self) {
+        // Never while a Yo waits for its group here, or members for the word of a change; but an extension that gets
+        // nowhere shows the other Yos.
+        let wanted = !self.state.group_held.is_empty() || self.state.groups.values().any(|g| !g.untold.is_empty());
+        if (!wanted || self.line_out()) && self.puts_off() {
+            return;
+        }
         if let Err(error) = self.refresh_groups() {
             self.note(format!("groups later: {error}"));
         }
@@ -1459,7 +1508,7 @@ impl<C: AppContent> Client<C> {
                 let chat = self.state.contacts.get(member).is_some_and(|c| c.chat);
                 match self.start_chat(&oyip::net::handle::Handle::user(&user_bytes(member)?)) {
                     Ok(_) => {}
-                    Err(error) if crate::outbox::is_limit(&error) => {}
+                    Err(error) if crate::outbox::is_limit(&error) || is_closed(&error) => {}
                     Err(error) if not_now(&error) => return Err(error),
                     // A verified member's new key, not confirmed yet: theirs waits in the outbox until it is.
                     Err(Error::Unconfirmed) => {}

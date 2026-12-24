@@ -45,6 +45,49 @@ impl<C: AppContent> Store<C> for Memory<C> {
 }
 
 impl<C: AppContent> Client<C> {
+    /// What a step left in memory that says something is under way, though none is: nothing may be there between two
+    /// steps while nothing is on its way.
+    pub fn under_way(&self) -> Vec<String> {
+        let on_way = self.on_their_way();
+        [
+            (!on_way.is_empty()).then(|| format!("on their way: {on_way:?}")),
+            (self.line.is_some() || self.before.is_some()).then(|| "in a round".into()),
+            (self.atomic_depth > 0).then(|| format!("in {} transactions", self.atomic_depth)),
+            self.beside.save_due.then(|| "a save due".into()),
+            self.beside.envelopes_unsaved.get().then(|| "envelopes unsaved".into()),
+            (self.leaves_outbox == Some(true)).then(|| "the outbox left".into()),
+            self.delivers_here.then(|| "delivers in its turn".into()),
+            self.hand_unsaved.then(|| "hands out unsaved".into()),
+            self.command.is_some().then(|| "a command".into()),
+            self.receiving.is_some().then(|| "receiving".into()),
+            (!self.parked.is_empty()).then(|| "parked beside the state".into()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// Pauses that end later than `ms` from now, and work still put off: for a client that had its time to do it all.
+    pub fn still_waits(&self, ms: u64) -> Vec<String> {
+        let (mono, now) = (self.monotonic() + ms, (self.clock)());
+        let held = &self.held_until;
+        let users = |waits: &BTreeMap<String, u64>| waits.values().any(|until| *until > mono);
+        [
+            (held.deliveries.max(held.signed).max(held.lookups) > mono).then(|| "a limit".into()),
+            (users(&self.contact_wait) || users(&self.lookup_wait)).then(|| "a person's limit".into()),
+            (self.key_pause.0 > mono || self.vault_pause.0 > mono || self.vault_step_at > mono)
+                .then(|| "a pause of the vault or the key".into()),
+            self.state.roster_asked.values().any(|at| *at > now + 60 * 60_000).then(|| "a roster asked".into()),
+            self.put_off.map(|put_off| format!("put off {put_off:?}")),
+            self.after_due.then(|| "work after a sync".into()),
+            (!self.unacked.is_empty()).then(|| format!("{} not told to the hub", self.unacked.len())),
+            (!self.received_ids.is_empty()).then(|| format!("{} received, not handed out", self.received_ids.len())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
     /// The state as saved now.
     pub fn saved(&self) -> Saved<C> {
         Saved::of(&self.state, &self.records.export().expect("the records read"))

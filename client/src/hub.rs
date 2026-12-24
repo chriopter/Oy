@@ -2,6 +2,11 @@ use super::*;
 /// The 410 body of a device the hub removed as dormant (Oy spec 2.1).
 pub(crate) const REMOVED_INACTIVE: &[u8] = b"inactive";
 
+/// Whether a request changes nothing at the hub.
+fn only_reads(method: &str, path: &str) -> bool {
+    method == "GET" || matches!(path, api::LOOKUP | api::GROUP_CREDENTIAL)
+}
+
 impl<C: AppContent> Client<C> {
     /// The headers that sign a request, and its time.
     pub(super) fn sign(&mut self, method: &str, path: &str, body: &[u8]) -> (Vec<(String, String)>, u64) {
@@ -36,13 +41,19 @@ impl<C: AppContent> Client<C> {
     /// A signed request; a `401` is retried once, signed anew (the same millisecond from another process makes the same
     /// signature, which the hub takes once; a refused request was not processed), by the hub's time if it told it.
     pub(super) fn signed(&mut self, method: &str, path: &str, body: &[u8]) -> Result<Response> {
+        self.signed_as(only_reads(method, path), method, path, body)
+    }
+
+    /// `signed`, told whether it changes nothing at the hub (`reads`).
+    pub(super) fn signed_as(&mut self, reads: bool, method: &str, path: &str, body: &[u8]) -> Result<Response> {
         let (headers, _) = self.sign(method, path, body);
-        let response = self.unsigned(method, path, &headers, body)?;
+        let response = self.unsigned_as(reads, method, path, &headers, body)?;
         if response.status != status::UNAUTHORIZED {
             return Ok(response);
         }
         let (headers, _) = self.sign(method, path, body);
-        self.signed_again(self.unsigned(method, path, &headers, body)?)
+        let again = self.unsigned_as(reads, method, path, &headers, body)?;
+        self.signed_again(again)
     }
 
     /// Whether this device is gone (`Error::Replaced`) because the hub removed it as unused for long beside another
@@ -61,13 +72,24 @@ impl<C: AppContent> Client<C> {
     }
 
     pub(super) fn unsigned(
-        &self,
+        &mut self,
         method: &str,
         path: &str,
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<Response> {
-        let response = self.transport.request(method, path, headers, body).map_err(Error::Network)?;
+        self.unsigned_as(only_reads(method, path), method, path, headers, body)
+    }
+
+    fn unsigned_as(
+        &mut self,
+        reads: bool,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> Result<Response> {
+        let response = self.on_line(reads, method, path, headers, body)?;
         if headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(HEADER_DEVICE)) {
             self.signed_answer(&response);
         }
@@ -178,7 +200,8 @@ impl<C: AppContent> Client<C> {
         let response = match response.status {
             status::UNAUTHORIZED => {
                 let (headers, _) = self.sign("POST", api::LOOKUP, &body);
-                self.signed_again(self.unsigned("POST", api::LOOKUP, &headers, &body)?)?
+                let again = self.unsigned("POST", api::LOOKUP, &headers, &body)?;
+                self.signed_again(again)?
             }
             _ => response,
         };

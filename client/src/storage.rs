@@ -66,7 +66,7 @@ const PAGES_BODY: usize = oyip::net::limits::MAX_BODY - 4 * 1024;
 
 /// What the storage keeps in memory beside the state, never saved: made again when needed (after a start, a state
 /// read again).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Cache {
     /// The users whose friend entry, and whose profile key, the hub's record holds: as last read or written there.
     record: Option<(BTreeSet<String>, BTreeSet<String>)>,
@@ -91,8 +91,9 @@ pub(crate) struct Cache {
     /// on) and the record does not say so yet: it waits for no turn. A device of before the pages reads the record alone, and drops
     /// their Yos unseen until then. After a restart no turn is waited for either.
     pub(crate) let_in: bool,
-    /// This sync's word to the other devices is queued (`storage_told`).
-    told: bool,
+    /// The word to the other devices that waits here (`Outgoing::seq`): it did not leave since, so it is of all written
+    /// until now (`storage_told`).
+    pub(crate) told: Option<u64>,
 }
 
 /// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
@@ -1630,11 +1631,13 @@ impl<C: AppContent> Client<C> {
         Ok(())
     }
 
-    /// The account's other devices are told the storage changed: queued in the very save that has the write as done, once
-    /// a sync. Told after all of it, an app closed in between never said so, and they read it an hour later.
+    /// The account's other devices are told the storage changed: queued in the very save that has the write as done. Told
+    /// after all of it, an app closed in between never said so, and they read it an hour later. Once for all writes until
+    /// it leaves; one that left while more was written (without the lock) may have been read before that: another.
     fn storage_told(&mut self) -> Result<()> {
-        if !std::mem::replace(&mut self.storage_cache.told, true) {
-            self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
+        let waits = self.storage_cache.told.is_some_and(|seq| self.state.outbox.iter().any(|item| item.seq == seq));
+        if !waits && self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)? {
+            self.storage_cache.told = self.state.outbox.back().map(|item| item.seq);
         }
         Ok(())
     }
@@ -1653,7 +1656,7 @@ impl<C: AppContent> Client<C> {
     /// Brings the storage in line with the hub's: fetched once before anything is received, then written on change,
     /// the pages that changed first, then the record (spec 4.3).
     pub(crate) fn sync_storage(&mut self) -> Result<()> {
-        (self.storage_cache.vault_synced, self.storage_cache.told) = (false, false);
+        self.storage_cache.vault_synced = false;
         // A hub without pages may have them now (a rolling update done): tried again with each sync.
         self.storage_cache.no_pages = false;
         let now = (self.clock)();
@@ -1881,6 +1884,10 @@ impl<C: AppContent> Client<C> {
         }
         let epoch = self.storage_cache.epoch;
         if refused.pages.iter().any(|page| page.version > 0) {
+            // The next round of this step reads them before it writes (`sync_storage`).
+            if self.line.is_some() {
+                self.state.storage_read_at = 0;
+            }
             self.read_pages(changed)?;
         }
         self.persist()?;
@@ -2666,6 +2673,33 @@ mod limit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One word for all that is written until it leaves; what is written after that has another: who read the storage on
+    /// the first may have been before it. One dropped from the outbox tells nobody.
+    #[test]
+    fn the_other_devices_are_told_of_what_was_written_after_the_word_left() {
+        use crate::device_tests::{phone, rostered};
+        let (mut a, b) = (phone(1, 1), phone(1, 2));
+        let user = a.user_id().to_owned();
+        let bundle = crate::device_tests::bundle(&mut phone(1, 2));
+        a.take_devices(&user, a.my_account_key(), &[rostered(&a), rostered(&b)], None).unwrap();
+        a.take_bundles(&user, a.my_account_key(), &[bundle]).unwrap();
+        a.state.outbox.clear();
+        for _ in 0..3 {
+            a.storage_told().unwrap();
+        }
+        assert_eq!(a.state.outbox.len(), 1);
+        let going = a.deliveries().unwrap();
+        assert_eq!(going.items.len(), 1);
+        a.storage_told().unwrap();
+        assert_eq!(a.state.outbox.len(), 2, "written while the word was on its way");
+        a.forget_deliveries(&going);
+        a.storage_told().unwrap();
+        assert_eq!(a.state.outbox.len(), 2);
+        a.state.outbox.clear();
+        a.storage_told().unwrap();
+        assert_eq!(a.state.outbox.len(), 1);
+    }
 
     /// What was verified before the storage kept it goes into it, but says nothing over what another device said since, also
     /// where that is read only later.
