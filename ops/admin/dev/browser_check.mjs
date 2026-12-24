@@ -33,7 +33,18 @@ for (const name of engines.split(",")) {
       const t = (id) => document.getElementById(id)?.textContent?.trim();
       return t("cpu-n") && t("cpu-n") !== "–" && t("yc-t") && t("yc-t") !== "–" && t("mesh-n") && t("mesh-n") !== "–";
     }, null, { timeout: 15000 }).catch(() => errors.push("timeout: the header's numbers stayed empty"));
-    await page.waitForTimeout(1500);
+    // The cards follow in answers of their own: until every one has its rows and nothing moved for half a second. What is
+    // still missing after that, the test names.
+    await page.waitForFunction(() => {
+      const rows = (id) => [...document.querySelectorAll(`#${id} .srow .sl`)].map((e) => e.textContent), has = (id, ...all) => all.every((r) => rows(id).includes(r));
+      const cards = ["t-mesh", "grp-vr", "grp-pr", "delivery-rows", "uc-rows", "acc-rows"];
+      const full = has("grp-pr", "Problems", "Support", "Reports", "Services", "Incidents") && has("delivery-rows", "Ping p90", "Delivered < 1 s", "Queue", "Media queue")
+        && has("uc-rows", "Daily active", "Bots") && has("acc-rows", "Devices", "Secured", "Attested")
+        && document.querySelector("#mesh-globe .hc") && document.querySelector("#delivery-rows .srow .spark .b[class*=lat-]") && document.querySelector("#yc-svg .cb.yos");
+      const at = JSON.stringify(cards.map((id) => { const r = document.getElementById(id)?.getBoundingClientRect(); return r && [r.left, r.top, r.right, r.bottom].map(Math.round); }));
+      const still = window.__still?.at === at ? window.__still : (window.__still = { at, since: performance.now() });
+      return full && performance.now() - still.since > 500;
+    }, null, { timeout: 15000, polling: 100 }).catch(() => {});
     const seen = await page.evaluate(() => ({
       env: document.querySelector("[role=tab][aria-selected=true]")?.textContent?.trim(),
       cpu: document.getElementById("cpu-n")?.textContent?.trim(), yos: document.getElementById("yc-t")?.textContent?.trim(),
