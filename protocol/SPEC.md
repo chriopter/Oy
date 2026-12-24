@@ -570,7 +570,7 @@ Clients MUST send each header once and MUST persist strictly increasing request 
 - Apps MUST send `Yo-App: APP/PLATFORM/BUILD[ VERSION]` (app §4.4, platform 1–16 of a–z, build digits, version ≤ 32 of 0-9A-Za-z.+-); the form of before apps, `PLATFORM/BUILD[ VERSION]`, names `yo` and stays accepted until the minimum builds exclude it (§4.4, Kept). The hub keeps `PLATFORM/BUILD` and the version per device and answers `426` below the app's minimum build. The version MAY carry build metadata after `+` (such as an app's install source), kept as sent.
 - Receivers MUST drop unknown types: acknowledge the envelope, show nothing, answer nothing (no receipt, no error) and count it among the dropped messages with the reason `Unsupported` (diagnostics). They MUST skip unknown `With` kinds, keep unknown storage fields, treat unknown inbox status as "later".
 
-Calls inside OHTTP (prefix `/v1`; direct `426`):
+**Calls inside OHTTP** (prefix `/v1`; asked directly each is `426`):
 
 | Endpoint | Auth | Body | Answer | § |
 |---|---|---|---|---|
@@ -579,6 +579,7 @@ Calls inside OHTTP (prefix `/v1`; direct `426`):
 | `POST /attest` | signed | `Attest { platform, payload }` | `AttestResult { verdict }` | §4.2 |
 | `GET /attest/challenge` | – or signed | – | `AttestChallenge { challenge }`, or empty `204` when off | §4.2 |
 | `PUT /backup` | signed | `Backup` | `204` | §2.4 |
+| `POST /backup` | signed | `Backup` | `204` stored, or the same one again; `409` another backup or a vault is there; `405` a hub from before | §2.4 |
 | `DELETE /backup` | signed | – | `204`; `409` no vault; `404` off | §2.6 |
 | `GET /backup/{user id or locator}` | `🔐 door key` | – | record, else `404` | §2.4 |
 | `PUT /blobs/{id}?fetches=n` | signed by body hash | ciphertext | `201` | §4.3 |
@@ -605,6 +606,8 @@ Calls inside OHTTP (prefix `/v1`; direct `426`):
 | `POST /register` | proof | `Register` | `Registered { user_id, optional<username>, uint8 device_id }` | §4.2 |
 | `GET /storage` | signed | – | `Storage { version, data }`; `404` before the first write | §4.3 |
 | `PUT /storage` | signed | `Storage` | `204`; `409` + current `Storage` | §4.3 |
+| `GET /storage/pages/{since}` | signed | – | `StoragePages`: the pages written after change number `since`; `404` a hub without pages | §4.3 |
+| `PUT /storage/pages` | signed | `StoragePages` | `StoragePages`: the pages not written; `404` as above; `507` | §4.3 |
 | `GET /username/{name}` | – | – | `204` free, `409` taken, reserved or refused by a name rule, `400` no username | §2.2 |
 | `GET /vault` | signed | – | `VaultState`; `204` none yet; `404` off | §2.6 |
 | `PUT /vault` | signed (≤ 256 KiB) | `VaultWrite` | `204`; `409` + `VaultState`, `409 devices`, `400`; `remove` of a number nobody has `404`. `?key=` (the device key `remove` means, base64url): only that device, else `404` and nothing is written | §2.6 |
@@ -615,7 +618,7 @@ Calls inside OHTTP (prefix `/v1`; direct `426`):
 | `GET /door/{id}` | `Yo-Door-Token` | – | `DoorOpen`, else `404` | §2.6 |
 | `GET /link/{id}/key` | – | – | the v2 link's ML-KEM-1024 key, else `404` | §2.5 |
 
-Direct calls:
+**Direct calls** (the paths a hub answers of "Outside OHTTP" above):
 
 | Endpoint | Auth | Body | Answer | § |
 |---|---|---|---|---|
@@ -626,6 +629,10 @@ Direct calls:
 | `GET /.well-known/yo-ohttp` | – | – | the OHTTP key configs | §4.1 |
 | `GET /.well-known/yo-trust-root` | – | – | `🔐 trust root` public key, 32 bytes | §4.1 |
 | `GET /.well-known/yo-zk-params` | – | – | hub `ServerPublicParams` | §3.4 |
+| `GET /.well-known/yo-hub-key` | – | – | an empty `200`, for apps from before | §4.4 (Kept) |
+| `GET /.well-known/apple-app-site-association` | – | – | the iOS apps that may make passkeys for this domain | §2.4 |
+| `GET /.well-known/assetlinks.json` | – | – | the same for Android; `404` where the hub was given none | §2.4 |
+| any method `/v1/svc/{name}/hook/…` | the service's | the service's | the service's | §4.5 |
 
 ```
 LookupResult  { user_id, account_key, Device devices<V>, bundles }
@@ -635,7 +642,7 @@ opaque UserId[16]; opaque DeviceId[16];                  // hub ids, random
 struct { uint8 kind; opaque value<V>; } Handle;          // 0 user id, 2 username (UTF-8), 3 account key
 struct { uint8 platform; opaque token<V>; } Push;        // 0 none, 1 APNs, 2 APNs sandbox, 3 FCM, 4 UnifiedPush
 ```
-- Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of OyIP. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`, 2+4+8 `LookupIdentity` (§2.6).
+- Other bodies: `net/api.rs`. The `/v1/help/*` support and crash endpoints are not part of OyIP; they are answered both ways, inside OHTTP and, for apps from before, directly. Lookup flags: 1 bundles, 2 `LookupNamed`, 2+4 `LookupBot`, 2+4+8 `LookupIdentity` (§2.6).
 - Inbox delivery: unsigned, or signed (request, identified, own user); headers `Yo-Copies`, `Yo-Devices`, `Yo-Access` or `Yo-Group-Send`.
 
 Status: `404` unknown · `409` devices changed or name/locator/blob id taken · `410` device replaced or account gone · `429` limit named in the body · `507` no room.
