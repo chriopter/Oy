@@ -4104,7 +4104,10 @@ mod handle_tests {
         client.set_clock(Arc::new(move || at.load(std::sync::atomic::Ordering::Relaxed)));
         let pass = |ms: u64| now.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
         let (friend, other) = (hex(&[2; 16]), hex(&[3; 16]));
-        let asked = |c: &mut Client<C>, user: &str, opened| (0..100).filter(|_| c.may_ask_roster(user, opened)).count();
+        // Each claims another device.
+        let asked = |c: &mut Client<C>, user: &str, opened| {
+            (0..100).filter(|_| c.may_ask_roster(user, &identity::random(), opened)).count()
+        };
         assert_eq!(asked(&mut client, &friend, false), 3, "at once");
         assert_eq!(asked(&mut client, &friend, true), 3, "the friend's own beside them");
         assert_eq!(asked(&mut client, &friend, true), 0);
@@ -4119,11 +4122,19 @@ mod handle_tests {
         assert_eq!(client.deferred_due(), Some(23 * HOUR_MS - ROSTER_ASK_EVERY_MS), "with the next day");
         pass(23 * HOUR_MS);
         assert_eq!(asked(&mut client, &friend, true), 3);
+        // One device, read again and again: asked after once a minute, and the others may still be.
+        client.state.recovery_lookups = (0, 0);
+        let (third, one) = (hex(&[4; 16]), [7; 32]);
+        let again = |c: &mut Client<C>| (0..100).filter(|_| c.may_ask_roster(&third, &one, true)).count();
+        assert_eq!((again(&mut client), again(&mut client)), (1, 0));
+        assert_eq!(asked(&mut client, &third, true), 2);
+        pass(ROSTER_ASK_EVERY_MS);
+        assert_eq!(again(&mut client), 1);
         // A build of before saved when it asked last, and a clock set back holds up nothing.
         client.state.roster_asked =
             BTreeMap::from([(friend.clone(), 100 * 24 * HOUR_MS), (other.clone(), u64::MAX / 2)]);
         client.state.recovery_lookups = (0, 0);
-        assert!(client.may_ask_roster(&friend, false) && client.may_ask_roster(&other, false));
+        assert!(client.may_ask_roster(&friend, &one, false) && client.may_ask_roster(&other, &one, false));
     }
 
     /// What waits for a friend's new key ends only once the inbox was read to its end, on every node and with nothing

@@ -460,12 +460,19 @@ impl<C: AppContent> Client<C> {
         Ok(self.vouched(user, key))
     }
 
-    /// Whether a payload may make this device look `user` up now: `ROSTER_ASKS` at once a user, then one a minute, within
-    /// the day's limit. `opened`: the message opened, so a device of that account made it; one that did not is anyone's,
+    /// Whether a payload of `device` may make this device look `user` up now: `ROSTER_ASKS` at once a user, then one a
+    /// minute, within the day's limit. The same device again only a minute later: what the hub said of it holds that long,
+    /// also where its message could not be taken in and is read again with each sync. `opened`: the message opened, so a device of that account made it; one that did not is anyone's,
     /// and spends nothing of what those have.
-    pub(super) fn may_ask_roster(&mut self, user: &str, opened: bool) -> bool {
+    pub(super) fn may_ask_roster(&mut self, user: &str, device: &Key, opened: bool) -> bool {
         let now = (self.clock)();
         let asked = if opened { format!("{user}/opened") } else { user.to_owned() };
+        let this = format!("{asked}/{}", hex(device));
+        // Until when; one further off than a minute is of a clock set back.
+        let until = self.state.roster_asked.get(&this).copied().unwrap_or(0);
+        if until > now && until <= now + ROSTER_ASK_EVERY_MS {
+            return false;
+        }
         // When all of them are there again; what a build of before saved (when it asked) is over.
         let whole = self.state.roster_asked.get(&asked).copied().unwrap_or(0).max(now);
         // The clock was set back: nothing waits until it catches up.
@@ -475,6 +482,7 @@ impl<C: AppContent> Client<C> {
         }
         self.state.roster_asked.retain(|_, at| *at > now);
         self.state.roster_asked.insert(asked, whole + ROSTER_ASK_EVERY_MS);
+        self.state.roster_asked.insert(this, now + ROSTER_ASK_EVERY_MS);
         true
     }
 
@@ -733,7 +741,7 @@ impl<C: AppContent> Client<C> {
             let mut theirs = true;
             if !refreshed.contains(&payload.account_key) {
                 // A few at once, then one a minute a user: one claiming ever new devices costs no more.
-                if !self.may_ask_roster(&user, true) {
+                if !self.may_ask_roster(&user, &payload.device_key, true) {
                     // As under a lookup limit: this envelope and the sender's next ones are deferred.
                     self.note("a device under another's number: later".into());
                     return Err(Error::Refused(status::RATE_LIMITED));
@@ -799,7 +807,7 @@ impl<C: AppContent> Client<C> {
                 // A lookup limit at the hub drops only the answer: the message did not open, so its sender is not who
                 // it says and nothing is parked by it.
                 let rostered = known
-                    || (self.may_ask_roster(&user, false)
+                    || (self.may_ask_roster(&user, &payload.device_key, false)
                         && match self.hub_lists(&user, &payload, unpinned.as_ref()) {
                             Err(Error::Refused(status::RATE_LIMITED)) => false,
                             listed => listed?,

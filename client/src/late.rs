@@ -82,7 +82,7 @@ impl<C: AppContent> Client<C> {
         if told(self).is_none() {
             // The lookup of this inbox answer asked after another device of theirs. Counted by number, which is what a
             // certificate names, not by key.
-            if !self.may_ask_roster(&format!("{user}/{}", from.slot), true) {
+            if !self.may_ask_roster(&format!("{user}/{}", from.slot), &[0; 32], true) {
                 return Ok(Err("not asked after"));
             }
             let handle = Handle::user(&user_bytes(user)?);
