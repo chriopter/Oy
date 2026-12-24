@@ -359,6 +359,9 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
         return Ok(Targets::Skip(Delivered::Mismatch(current)));
     }
     devices.retain(|(number, _)| listed.contains(number) && awake.contains(number));
+    if let Some(token) = stale_push() {
+        devices.iter_mut().for_each(|(_, wake)| wake.push_token = token.into());
+    }
     if devices.is_empty() {
         // Copies for dormant devices only: dropped, the delivery done (nothing waits for them).
         return Ok(Targets::Skip(Delivered::Stored(Vec::new())));
@@ -977,6 +980,13 @@ fn moved_window() -> std::time::Duration {
 fn stale_inbox() -> bool {
     static STALE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *STALE.get_or_init(|| std::env::var("YO_TEST_STALE_INBOX").is_ok_and(|v| v == "1"))
+}
+
+/// `YO_TEST_STALE_PUSH=TOKEN` (empty: none): deliveries read this as every device's push token, as at a node whose copy
+/// does not have a token set at another yet (tests only); never set on a hub.
+fn stale_push() -> Option<&'static str> {
+    static STALE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    STALE.get_or_init(|| std::env::var("YO_TEST_STALE_PUSH").ok()).as_deref()
 }
 
 impl Db {
@@ -3229,6 +3239,21 @@ impl Db {
     }
 
     // ---- delivery ----
+
+    /// Whether this hub's copy of the directory may lag behind another's (a mesh).
+    pub(crate) fn may_lag(&self) -> bool {
+        self.murm.is_some()
+    }
+
+    /// A device's push platform and token as this hub has them now; none: no such device, or no token.
+    pub(crate) fn push_token(&self, device: &DeviceId) -> rusqlite::Result<Option<(u8, Vec<u8>)>> {
+        row(
+            &self.conn(),
+            "SELECT push_platform, push_token FROM account_device WHERE id = ?1 AND length(push_token) > 0",
+            [device],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
 
     /// Whether an envelope for the device still waits at this hub, which keeps a copy of each it took until the device
     /// has it.

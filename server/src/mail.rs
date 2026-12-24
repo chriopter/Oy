@@ -346,6 +346,25 @@ impl Pushed {
 
 pub(crate) type Pushes = HashMap<DeviceId, Pushed>;
 
+/// A stored Yo for a device without a push token in this node's copy: one set at another node a moment before may not
+/// be here yet (`Hub::push_late`).
+pub(crate) struct Late {
+    wake: db::Wake,
+    urgent: bool,
+    request: bool,
+    /// When it was stored, and the device's last push then (`Pushed::last`).
+    at: Instant,
+    pushed: u64,
+}
+
+/// The devices with a look for their token under way, and what came for them since it began.
+pub(crate) type LateTokens = HashMap<DeviceId, Option<Late>>;
+
+/// How long a device has to fetch a Yo before its token is looked for (one waiting in a long poll does at once), and the
+/// pause before the next look for the same device: most without a token have none (the CLI, bots).
+const LATE_AFTER: Duration = Duration::from_millis(250);
+const LATE_PAUSE: Duration = Duration::from_secs(2);
+
 /// Store queued deliveries in FIFO batches, then wake the devices and answer each.
 pub(crate) fn writer(
     db: Arc<Db>,
@@ -480,17 +499,96 @@ impl Hub {
     /// What follows a stored delivery: its devices' long polls answer, and each is pushed (spec 4.2), paced.
     fn woken(self: &Arc<Self>, devices: Vec<db::Wake>, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
         for wake in devices {
-            let window = self.push_window(&wake.app, request, wake.waiting);
             if let Some(notify) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(&wake.device_id) {
                 notify.notify_waiters();
             }
             if !wake.push_token.is_empty() {
-                let backlog =
-                    self.apps().get(&wake.app).is_some_and(|app| wake.waiting > app.config.limits.push_backlog);
-                if self.push_paced(wake, urgent, window, runtime) {
-                    self.count(if backlog { crate::Event::PushPaced } else { crate::Event::PushFolded }, 1);
+                self.push_stored(wake, urgent, request, runtime);
+            } else if self.config.push_enabled && self.db.may_lag() {
+                self.push_late(wake, urgent, request, runtime);
+            }
+        }
+    }
+
+    /// The push for a stored Yo, paced and counted.
+    fn push_stored(self: &Arc<Self>, wake: db::Wake, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
+        let window = self.push_window(&wake.app, request, wake.waiting);
+        let backlog = self.apps().get(&wake.app).is_some_and(|app| wake.waiting > app.config.limits.push_backlog);
+        if self.push_paced(wake, urgent, window, runtime) {
+            self.count(if backlog { crate::Event::PushPaced } else { crate::Event::PushFolded }, 1);
+        }
+    }
+
+    /// A Yo for a device without a token here: after a read barrier the token set at another node before the Yo came is
+    /// in this copy, and its push goes then, unless the device has the Yo already or was pushed since. Beside the
+    /// delivery, which waits for none of it. One look at a time per device: what comes meanwhile gets one more after it
+    /// (one push says "there is mail" for all). No barrier to be had (the node cut off): no push, as before.
+    fn push_late(self: &Arc<Self>, wake: db::Wake, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
+        let device = wake.device_id;
+        let pushed = self.pushes.lock().unwrap_or_else(PoisonError::into_inner).get(&device).map_or(0, |p| p.last);
+        let mut late = Late { wake, urgent, request, at: Instant::now(), pushed };
+        {
+            let mut looks = self.late_tokens.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(next) = looks.get_mut(&device) {
+                // One look for those waiting together, by the newest of them.
+                if let Some(before) = next {
+                    late.urgent |= before.urgent;
+                    late.request &= before.request;
+                }
+                *next = Some(late);
+                return;
+            }
+            looks.insert(device, None);
+        }
+        let (hub, here) = (self.clone(), runtime.clone());
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(LATE_AFTER).await;
+                hub.look_late(late, &here).await;
+                tokio::time::sleep(LATE_PAUSE).await;
+                let mut looks = hub.late_tokens.lock().unwrap_or_else(PoisonError::into_inner);
+                match looks.get_mut(&device).and_then(Option::take) {
+                    Some(next) => late = next,
+                    None => {
+                        looks.remove(&device);
+                        return;
+                    }
                 }
             }
+        });
+    }
+
+    async fn look_late(self: &Arc<Self>, late: Late, runtime: &tokio::runtime::Handle) {
+        let device = late.wake.device_id;
+        let waits = self.blocking(move |hub| hub.db.still_waits(&device)).await;
+        // `fresh_within`: a barrier asked for after the Yo was stored, this look's own or another's.
+        if !matches!(waits, Ok(Ok(true))) || self.db.fresh_within(late.at.elapsed()).await.is_err() {
+            return;
+        }
+        let found = self
+            .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.db.still_waits(&device)?)));
+        let Ok(Ok((Some((platform, token)), true))) = found.await else { return };
+        let went = {
+            let pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
+            pushes.get(&device).is_some_and(|p| p.went_after(late.pushed, late.urgent))
+        };
+        if !went {
+            let wake = db::Wake { push_platform: platform, push_token: token, ..late.wake };
+            self.push_stored(wake, late.urgent, late.request, runtime);
+        }
+    }
+
+    /// The device's token if it is another than `refused`, which its push service just did: replaced at another node a
+    /// moment before, the push went to the old one and nobody heard it. None once the device has its Yos.
+    async fn replaced_token(self: &Arc<Self>, device: DeviceId, refused: &[u8]) -> Option<(u8, Vec<u8>)> {
+        if !self.db.may_lag() || self.db.fresh().await.is_err() {
+            return None;
+        }
+        let found = self
+            .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.db.still_waits(&device)?)));
+        match found.await {
+            Ok(Ok((Some(current), true))) if current.1 != refused => Some(current),
+            _ => None,
         }
     }
 
@@ -605,6 +703,11 @@ impl Hub {
         self.send_push(wake, urgent, n).await;
     }
 
+    /// `send_push`, from within it (its type boxed).
+    fn send_to_new_token(self: Arc<Self>, wake: db::Wake, urgent: bool, n: u64) -> push::Fut<()> {
+        Box::pin(self.send_push(wake, urgent, n))
+    }
+
     /// Sends the device's push `n` (`Pushed::next`), again if APNs refuses it as too many.
     async fn send_push(self: Arc<Self>, wake: db::Wake, urgent: bool, n: u64) {
         if !self.config.push_enabled {
@@ -680,6 +783,19 @@ impl Hub {
                     "details": detail, "severity": "expected",
                 }))
                 .await;
+                // Another token by now: the same push to that one, unless one went meanwhile.
+                if let Some((push_platform, push_token)) = self.replaced_token(device, &wake.push_token).await {
+                    let n = {
+                        let mut pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
+                        let pushed = pushes.entry(device).or_insert(Pushed::new(started));
+                        if pushed.went_after(n, urgent) {
+                            return;
+                        }
+                        pushed.next(urgent)
+                    };
+                    let again = db::Wake { push_platform, push_token, ..wake };
+                    self.clone().send_to_new_token(again, urgent, n).await;
+                }
             }
             push::Outcome::Failed(failure) => {
                 eprintln!("oy: push: {}", failure.detail);

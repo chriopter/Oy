@@ -116,7 +116,7 @@ impl Transport for Https {
 
 /// Tests of hub processes (`YO_TEST_PUSH_LOG=PATH`, never set on a hub): every push a line in that file, the SHA-256
 /// of its URL in hex (never the URL: an APNs token or a UnifiedPush endpoint is in it), the file this user's only
-/// (0600); answered `200`, nothing sent. A mesh's tests count each device's pushes over its nodes' files.
+/// (0600); answered `200` (`410` for a path `/gone-…`), nothing sent. A mesh's tests count each device's pushes over its nodes' files.
 pub struct FileLog(pub std::path::PathBuf);
 
 impl FileLog {
@@ -131,7 +131,9 @@ impl FileLog {
             .mode(0o600)
             .open(&self.0)
             .and_then(|mut f| writeln!(f, "{line}"));
-        let answer = written.map(|()| (200, Vec::new())).map_err(|e| e.to_string());
+        // An endpoint of the tests that is gone (its app removed, or its token replaced).
+        let status = if request.url.contains("/gone-") { 410 } else { 200 };
+        let answer = written.map(|()| (status, Vec::new())).map_err(|e| e.to_string());
         Box::pin(async move { answer })
     }
 }

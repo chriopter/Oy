@@ -282,6 +282,8 @@ pub struct Hub {
     pushes_again: Arc<Semaphore>,
     /// Places for acknowledgements whose deletes go on after their answer (`mail::ACKS_BEHIND`).
     acks_behind: Arc<Semaphore>,
+    /// Devices whose push token is looked for again after a Yo (`mail::Hub::push_late`).
+    late_tokens: Mutex<mail::LateTokens>,
     /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
     waiting: Mutex<std::collections::BTreeMap<DeviceId, Arc<Notify>>>,
     /// What the other members hold of devices' envelopes, per device, from the last ask (`mail::Others`).
@@ -420,6 +422,7 @@ impl Hub {
             pushes: Mutex::default(),
             pushes_again: Arc::new(Semaphore::new(PUSHES_AGAIN)),
             acks_behind: Arc::new(Semaphore::new(mail::ACKS_BEHIND)),
+            late_tokens: Mutex::default(),
             waiting: Mutex::default(),
             others: Mutex::default(),
             handed: Mutex::default(),

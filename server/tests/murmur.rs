@@ -4090,6 +4090,49 @@ async fn a_node_killed_after_an_acknowledgement_leaves_nothing_and_pushes_nothin
     assert_eq!(pushes(&cluster, "ackcrash"), 2, "one push a Yo");
 }
 
+/// A Yo taken by a node that does not have the reader's push token yet, set at another a moment before (a new phone, a
+/// token replaced): pushed all the same, once per Yo; none for one fetched meanwhile, and none to a device without a token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_yo_at_a_node_without_the_new_push_token_still_pushes_once() {
+    let mut cluster = relay_mesh().await;
+    let gone = String::from_utf8(unifiedpush("gone-old").token.as_slice().to_vec()).unwrap();
+    for (n, stale) in [(1u8, ""), (2, gone.as_str())] {
+        cluster.restart_with(2, &[("YO_TEST_STALE_PUSH", stale)]).await;
+        cluster.three_voters().await;
+        let (name, late) = (format!("latetoken{n}"), cluster.urls[2].clone());
+        let reader = Phone::register_with_prekeys(&cluster.urls[0], &name, [100 + n; 16], 1).await;
+        homes(&cluster, reader.device).await;
+        let push = oyip::encode(&unifiedpush(&name));
+        assert_eq!(reader.signed(&cluster.urls[0], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+        for m in 1..=3 {
+            Phone::deliver_to(&late, &reader, m).await;
+            wait_for("the push of each Yo", Duration::from_secs(10), || pushes(&cluster, &name) >= usize::from(m))
+                .await;
+            // Longer than the node waits before it looks for the next one's.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(pushes(&cluster, &name), usize::from(m), "one push per Yo ({stale:?})");
+        }
+        drain(&reader, &late, &[1, 2, 3], &mut Vec::new()).await;
+        if stale.is_empty() {
+            // Several at once: a push says "there is mail", never more of them than Yos.
+            for m in 4..=8 {
+                Phone::deliver_to(&late, &reader, m).await;
+            }
+            wait_for("a push for those at once", Duration::from_secs(10), || pushes(&cluster, &name) > 3).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            assert!((4..=8).contains(&pushes(&cluster, &name)), "{}", pushes(&cluster, &name));
+            drain(&reader, &late, &[4, 5, 6, 7, 8], &mut Vec::new()).await;
+            // Fetched at once, as an app in front does: nothing is left to push for.
+            let before = pushes(&cluster, &name);
+            Phone::deliver_to(&late, &reader, 9).await;
+            let inbox = reader.inbox(&late, 0).await;
+            reader.ack(&late, inbox.items.iter().map(|i| i.id).collect()).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert_eq!(pushes(&cluster, &name), before, "fetched already");
+        }
+    }
+}
+
 /// A mixed mesh: one node with the relay off (as a node before `[relay]`, or one taken out): it is never named, the
 /// others still are, and Yos through every kind of node, read through every kind, come exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
