@@ -943,6 +943,47 @@ fn an_unblocked_friend_who_made_a_new_key_meanwhile_needs_a_tap() {
     }
 }
 
+/// An app of before the walk (1.0.3) makes a key and is updated before the hub was told. The storage still says of the
+/// rotation before it that a new build began it; the updated app knows the key is its own and goes on at once, not after
+/// the ten minutes another device would wait (seen in the gate, chaos seed 72: a Yo 556 s late).
+#[test]
+fn a_key_an_app_of_before_made_is_finished_at_once_after_its_update() {
+    let Pair { mut a, line, mut b, b_id, _world: w, .. } = pair("UPDATED");
+    let mut b2 = register(Watch::new(&w, 0), "UPDATEDBBB", Some(b.account_secret()), &w.zk);
+    rounds(2, &mut [&mut a, &mut b, &mut b2]);
+    let rude = register(Watch::new(&w, 0), "UPDATEDRUDE", None, &w.zk);
+    b2.set_blocked(rude.user_id(), true).unwrap();
+    rounds(3, &mut [&mut b2, &mut a, &mut b]);
+    // As 1.0.3 leaves its state: the key made, owed to every contact, none of what the walk notes.
+    let mut saved = b.saved();
+    let (key, generation) = ([7; 32], saved.state.profile_key_gen + 1);
+    (saved.state.profile_key, saved.state.profile_key_gen) = (Some(key), generation);
+    (saved.state.key_walk, saved.state.key_walk_gen, saved.state.profile_key_taken) = (None, 0, false);
+    (saved.state.access_key_told, saved.state.storage_dirty) = (false, true);
+    let at = wall_ms();
+    saved.state.storage.profile_key.set(Some(oyip::b64(&key)), at);
+    saved.state.storage.profile_key_gen.set(generation, at);
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(a.user_id()).unwrap());
+    contact.key_due = true;
+    saved.state.contacts.insert(a.user_id().to_owned(), contact);
+    let b_line = Watch::new(&w, 0);
+    let mut b = Client::restore(b_line.clone(), &saved).unwrap();
+    rounds(2, &mut [&mut b, &mut a, &mut b2]);
+    assert_eq!((key_of(&a, &b_id), b2.saved().state.profile_key), (Some(key), Some(key)));
+    line.to("");
+    a.send(&b_id, text("one")).unwrap();
+    assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false]), "the hub knows the key: taken at once");
+    assert!(texts(&mut b).contains(&"one".to_owned()));
+    assert!(!b_line.to(a.user_id()).contains(&true), "never signed");
+    // Given out by one device: its sibling has nothing to finish.
+    rounds(2, &mut [&mut b, &mut b2]);
+    let clock = Moved::default();
+    clock.on(&mut b2);
+    clock.pass(&mut b2, 11 * MINUTE);
+    rounds(2, &mut [&mut b2, &mut a]);
+    assert_ne!(b2.saved().state.key_walk_gen, generation, "not given out a second time");
+}
+
 /// What A sends to `user` in 30 days, its app open all the time: signed, sealed.
 fn a_month(a: &mut Client, line: &Watch, clock: &Moved, user: &str) -> (usize, usize) {
     line.to("");

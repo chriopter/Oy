@@ -3280,11 +3280,15 @@ impl<C: AppContent> Client<C> {
     /// A rotation another device of the account began and has not finished (`Storage::profile_key_delivered` not the
     /// storage's key) a while on: that device may be gone, so this one walks it. Only a rotation a device of this
     /// build began says so (one of before sets no `pd`).
+    ///
+    /// A build before the walk leaves its own key looking like another device's, and does not say either that it took one
+    /// from elsewhere. So one not known as taken is given out from here at once: else all the account's devices would
+    /// wait for each other. At worst a contact hears of it twice.
     pub(crate) fn take_over_rotation(&mut self) {
         let made_at = self.state.storage.profile_key_gen.at;
-        let due = (self.clock)() >= made_at.saturating_add(ROTATION_TAKEOVER_MS);
+        let due = !self.state.profile_key_taken || (self.clock)() >= made_at.saturating_add(ROTATION_TAKEOVER_MS);
         if due && self.state.key_walk.is_none() && self.rotation_elsewhere() {
-            self.note("profile key: a rotation another device began, delivered from here".into());
+            self.note("profile key: a rotation another device or a build of before began, delivered from here".into());
             self.key_due_to_all();
         }
     }
