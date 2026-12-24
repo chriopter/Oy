@@ -15,6 +15,7 @@ fn writes() -> World {
     let (me, device) = (w.me.user_id().to_owned(), w.me.state.device_key);
     let them = &mut w.them[0];
     them.state.group_send = true;
+    them.least_at_once = 1;
     them.state.contacts.get_mut(&me).unwrap().reads = vec![Reads { device, epoch: Some(EPOCH), at: 1 }];
     them.own_chain(&group_id()).unwrap();
     them.state.chains_given.entry(group_id()).or_default().0.insert(device, EPOCH);

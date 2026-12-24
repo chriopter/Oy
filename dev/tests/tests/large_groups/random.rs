@@ -62,12 +62,13 @@ struct Fault {
 }
 
 const STORED: &str = "stored";
-/// Messages the hub took for several accounts at once.
-static ONCE: AtomicUsize = AtomicUsize::new(0);
+/// Messages the hub took for several accounts at once: from as many on as apps need, and from however few.
+static ONCE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 #[derive(Default)]
 struct Net {
     faults: Vec<Fault>,
+    few: bool,
     /// A fault met since the start of the process: what it holds in memory may keep things waiting.
     hurt: bool,
     /// The paths of those this device shares a group with, joined and known to it, and of its friends whose key it has
@@ -131,7 +132,7 @@ impl Transport for Line {
             None => {
                 let answer = self.0.request(method, path, headers, body);
                 let once = routes == [Route::Once] && answer.as_ref().is_ok_and(|a| a.status == 202);
-                ONCE.fetch_add(once.into(), Ordering::Relaxed);
+                ONCE[usize::from(self.1.lock().unwrap().few)].fetch_add(once.into(), Ordering::Relaxed);
                 answer
             }
         }
@@ -181,6 +182,8 @@ struct World<'a> {
     zk: &'a [u8],
     seed: u64,
     random: Random,
+    /// Messages go once to however few accounts.
+    few: bool,
     names: Vec<String>,
     ids: Vec<String>,
     devices: Vec<Device>,
@@ -222,13 +225,16 @@ type Checked = Result<(), String>;
 impl World<'_> {
     fn new<'a>(url: &'a str, zk: &'a [u8], seed: u64) -> World<'a> {
         let mut random = Random(seed);
-        let people = 3 + random.below(2);
+        // In two of three worlds as many at once as apps need, with groups about that size; else however few.
+        let few = seed.is_multiple_of(3);
+        let people = if few { 3 + random.below(2) } else { 6 };
         let names: Vec<String> = (0..people).map(|p| format!("RND{seed}P{p}")).collect();
         let mut world = World {
             url,
             zk,
             seed,
             random,
+            few,
             names,
             ids: Vec::new(),
             devices: Vec::new(),
@@ -308,7 +314,7 @@ impl World<'_> {
             }
         }
         for device in &mut world.devices {
-            *device.net.lock().unwrap() = Net::default();
+            *device.net.lock().unwrap() = Net { few, ..Default::default() };
             device.shown.clear();
         }
         world.log.clear();
@@ -316,7 +322,7 @@ impl World<'_> {
     }
 
     fn line(&self) -> (Arc<Mutex<Net>>, Arc<dyn Transport>) {
-        let net = Arc::new(Mutex::new(Net::default()));
+        let net = Arc::new(Mutex::new(Net { few: self.few, ..Default::default() }));
         (net.clone(), Arc::new(Line(line(self.url), net)))
     }
 
@@ -324,6 +330,9 @@ impl World<'_> {
         let mut client = client;
         clock(&self.ahead, &mut client);
         client.set_group_send(!self.seed.is_multiple_of(4));
+        if self.few {
+            client.set_least_at_once_for_tests(1);
+        }
         let (client, born) = (Mutex::new(client), self.step);
         self.devices.push(Device { person, client, net, line, born, gone: false, away: 0, shown: BTreeMap::new() });
         self.devices.len() - 1
@@ -405,6 +414,9 @@ impl World<'_> {
         let line = self.devices[d].line.clone();
         let mut client = ready(Client::restore(line, &saved).unwrap(), self.zk);
         clock(&self.ahead, &mut client);
+        if self.few {
+            client.set_least_at_once_for_tests(1);
+        }
         *self.client(d) = client;
         self.devices[d].net.lock().unwrap().hurt = false;
     }
@@ -1171,7 +1183,7 @@ fn a_few_random_orders_lose_nothing() {
         Ok(seed) => _ = seeds(seed.parse().unwrap(), 1, setting("STEPS", 60) as usize, 1),
         Err(_) => {
             seeds(1, 12, 60, 6);
-            assert!(ONCE.load(Ordering::Relaxed) > 0, "none went to several at once");
+            assert!(ONCE.iter().all(|n| n.load(Ordering::Relaxed) > 0), "none went to several at once: {ONCE:?}");
         }
     }
 }
@@ -1182,6 +1194,5 @@ fn a_few_random_orders_lose_nothing() {
 fn many_random_orders_lose_nothing() {
     let (from, count) = (setting("SEED_FROM", 1000), setting("SEEDS", 300));
     let sent = seeds(from, count, setting("STEPS", 60) as usize, 8);
-    let once = ONCE.load(Ordering::Relaxed);
-    println!("{count} seeds from {from}, {sent} Yos, {once} requests to several accounts at once");
+    println!("{count} seeds from {from}, {sent} Yos; requests to several accounts at once, as apps and however few: {ONCE:?}");
 }

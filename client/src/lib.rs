@@ -886,6 +886,9 @@ pub struct Client<C: AppContent> {
     /// As a build that does not read a group's messages encrypted once: it never says so, and keeps no key.
     #[cfg(any(test, feature = "test-support"))]
     says_no_reads: bool,
+    /// `send_once::LEAST`, or what a test with a small group says.
+    #[cfg(any(test, feature = "test-support"))]
+    least_at_once: usize,
     /// The hub's zkgroup public params the app pins (spec 3.4, `set_zk_params`): none, no groups.
     zk: Option<zkgroup::ServerPublicParams>,
     /// Today's group auth credential, for the day it is (seconds), fetched once a day.
@@ -1492,6 +1495,8 @@ impl<C: AppContent> Client<C> {
             failing_receives: 0,
             #[cfg(any(test, feature = "test-support"))]
             says_no_reads: false,
+            #[cfg(any(test, feature = "test-support"))]
+            least_at_once: send_once::LEAST,
             zk: groups::test_zk(),
             group_auth: None,
             key_pause: (0, 0),

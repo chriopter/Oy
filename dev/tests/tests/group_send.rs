@@ -25,13 +25,20 @@ const KEY: [u8; 32] = [42; 32];
 struct World {
     url: String,
     zk: Vec<u8>,
+    /// From how many accounts on at once; none: as apps do.
+    least: Option<usize>,
     _node: Option<OneNode>,
 }
 
+/// One of small groups: to however few at once.
 fn world() -> World {
+    World { least: Some(1), ..as_apps() }
+}
+
+fn as_apps() -> World {
     let app = AppConfig { add_devices: true, ..AppConfig::for_tests(mesh_harness::APP) };
     let node = one_node::serve(app);
-    World { url: node.url.clone(), zk: node.zk.clone(), _node: Some(node) }
+    World { url: node.url.clone(), zk: node.zk.clone(), least: None, _node: Some(node) }
 }
 
 /// As an app asks: directly, like all it discovers.
@@ -175,12 +182,14 @@ impl Phone {
         let mut client = register(wire.clone(), name, of.map(|p| p.client.account_secret()), &w.zk);
         client.persist_to(wire.store.clone(), KEY).unwrap();
         client.set_group_send(takes_them(&w.url));
+        w.least.iter().for_each(|least| client.set_least_at_once_for_tests(*least));
         Phone { client, wire, shown: BTreeMap::new() }
     }
 
     fn restart(&mut self, w: &World, saved: &Saved<Demo>) {
         self.client = Client::restore(self.wire.clone(), saved).unwrap();
         self.client.set_zk_params(&w.zk).unwrap();
+        w.least.iter().for_each(|least| self.client.set_least_at_once_for_tests(*least));
         self.client.persist_to(self.wire.store.clone(), KEY).unwrap();
     }
 
@@ -471,6 +480,82 @@ fn switched_off_nothing_changes() {
     all_have(&mut phones, 0, |_| true, &["one", "two", "three", "four", "five", "six"]);
     let went = phones[0].wire.went();
     assert_eq!(went.0, 0, "{went:?}");
+}
+
+/// Which form goes by how many accounts can read it, not by their devices: from the fourth on at once, below it as ever
+/// and without a key in it. Over that line and back, no place in the chain is used twice, and whoever had the key and is
+/// out reads nothing once there are enough again.
+#[test]
+fn the_form_goes_by_how_many_accounts_read_it() {
+    let w = as_apps();
+    let (mut phones, id) = group(&w, "TWODEV", 4, 2);
+    for text in ["one", "two", "three"] {
+        phones[0].say(&id, text);
+        assert_eq!(phones[0].wire.went(), (0, 3), "three accounts, six devices: {text}");
+    }
+    assert!(phones[0].client.saved().state.own_chains.is_empty());
+
+    let (mut phones, id) = group(&w, "LINE", 4, 1);
+    let chain = |p: &Phone| p.client.saved().state.own_chains.get(&id).map(|chain| (chain.since, chain.used));
+    // What went, and whether a key was in it.
+    let says = |phones: &mut Vec<Phone>, text: &str| {
+        phones[0].wire.went();
+        phones[0].say(&id, text);
+        let went = phones[0].wire.went();
+        let state = phones[0].client.saved().state;
+        let sent = state.contacts.get(phones[1].client.user_id()).unwrap().sent.iter().last().unwrap().clone();
+        all_have(phones, 0, |_| true, &[text]);
+        (went, control::sender_key_in(&sent).is_some())
+    };
+    let comes = |phones: &mut Vec<Phone>, name: &str| {
+        let next = Phone::new(&w, name, None);
+        let user = next.client.user_id().to_owned();
+        let events = phones[0].client.add_to_group(&id, &[user]).unwrap();
+        phones[0].take(events);
+        phones.push(next);
+        settle(phones);
+        phones.last_mut().unwrap().client.accept_group(&id).unwrap();
+        settle(phones);
+        phones.last_mut().unwrap().say(&id, &format!("{name} is here"));
+        settle(phones);
+    };
+    assert_eq!(says(&mut phones, "three read it"), ((0, 3), false));
+    assert_eq!(chain(&phones[0]), None);
+    comes(&mut phones, "LINE4");
+    assert_eq!(says(&mut phones, "the fourth"), ((0, 4), true));
+    assert_eq!(says(&mut phones, "at once"), ((1, 0), false));
+    let first = chain(&phones[0]).unwrap();
+    // One steps back to a build that does not read it, and says so.
+    phones[4].build(&w, 0);
+    phones[4].client.say_no_reads_for_tests();
+    phones[4].say(&id, "back");
+    settle(&mut phones);
+    assert_eq!(says(&mut phones, "three again"), ((0, 4), false));
+    assert_eq!(chain(&phones[0]), Some(first), "kept, and not used");
+    let mut saved = phones[4].client.saved();
+    saved.state.epoch = None;
+    phones[4].wire = Wire::new(&w, 1);
+    phones[4].restart(&w, &saved);
+    phones[4].say(&id, "forward");
+    settle(&mut phones);
+    assert_eq!(says(&mut phones, "its key again"), ((0, 4), true));
+    assert_eq!(says(&mut phones, "at once again"), ((1, 0), false));
+    assert_eq!(chain(&phones[0]), Some((first.0, first.1 + 1)), "the same goes on");
+    // One who has the key is out: below the line it stays as it is, over it there is a new one.
+    let user = phones[4].client.user_id().to_owned();
+    let events = phones[0].client.remove_from_group(&id, &[user]).unwrap();
+    phones[0].take(events);
+    settle(&mut phones);
+    let mut out = [phones.pop().unwrap()];
+    assert_eq!(says(&mut phones, "without them"), ((0, 3), false));
+    let key = phones[0].client.saved().state.own_chains[&id].record.clone();
+    comes(&mut phones, "LINE5");
+    assert_eq!(says(&mut phones, "a new key"), ((0, 4), true));
+    assert_ne!(phones[0].client.saved().state.own_chains[&id].record, key);
+    assert_eq!(chain(&phones[0]).unwrap().1, 0, "from its first place");
+    assert_eq!(says(&mut phones, "at once with it"), ((1, 0), false));
+    settle(&mut out);
+    assert!(["without them", "a new key", "at once with it"].iter().all(|text| !out[0].shown.contains_key(*text)));
 }
 
 /// Accounts of two devices: one request for all of them.
@@ -804,7 +889,7 @@ fn one_of_two_processes() {
     while !["app", "extension"].iter().all(|who| there(who).exists()) {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let w = World { url: var("HUB"), zk: unhex(&var("ZK")), _node: None };
+    let w = World { url: var("HUB"), zk: unhex(&var("ZK")), least: Some(1), _node: None };
     let again = says_each(&var("WHO"), &var("GROUP"), || open_beside(var("STATE").as_ref(), &w));
     println!("AGAIN {again}");
     for ((name, chain, place), message) in oy_client::places_left() {
@@ -821,6 +906,7 @@ fn open_beside(path: &std::path::Path, w: &World) -> Client {
     let Loaded::Newer { word, state, records } = db.load::<Demo>(None, &KEY).unwrap() else { panic!("a state") };
     let (mut client, _) = Client::from_snapshot(inside(&w.url, 1), *state, records, false).unwrap();
     client.set_zk_params(&w.zk).unwrap();
+    w.least.iter().for_each(|least| client.set_least_at_once_for_tests(*least));
     client.keep_in(Arc::new(DbStore::new(db, Some(word), None)), KEY);
     client
 }
@@ -893,7 +979,7 @@ fn a_mesh_that_changes_loses_and_doubles_nothing() {
         }
     };
     takes(&mesh, true);
-    let w = World { url: urls[0].clone(), zk: mesh.zk.clone(), _node: None };
+    let w = World { url: urls[0].clone(), zk: mesh.zk.clone(), least: Some(1), _node: None };
     let (mut phones, id) = group(&w, "MESH", 4, 1);
     let mut sent = Vec::new();
     let mut say = |phones: &mut [Phone], text: &str| {

@@ -12,8 +12,8 @@ use oyip::seal::control::{self, GroupTag};
 use oyip::seal::envelope::{GroupPayload, Plain, GROUP_PAYLOAD};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// From how many accounts on a message goes to them at once.
-const LEAST: usize = 1;
+/// From how many accounts on a message goes to them at once: for fewer the hubs write more than for one delivery each.
+pub(crate) const LEAST: usize = 4;
 
 /// What became of a message to several accounts at once: the entries it is through with, and whether something can go now
 /// that could not before.
@@ -49,15 +49,15 @@ impl<C: AppContent> Client<C> {
     /// is a new one first if it was used for long enough, or a device has it that is not in the group any more.
     pub(crate) fn with_chain(&mut self, tag: &GroupTag, message: Vec<u8>) -> Result<Vec<u8>> {
         let id = crate::groups::group_id_of(&tag.key);
-        let Some(group) = self.state.groups.get(&id).filter(|_| self.state.group_send) else { return Ok(message) };
+        if !self.enough_read(&id) {
+            return Ok(message);
+        }
+        let Some(group) = self.state.groups.get(&id) else { return Ok(message) };
         let mut devices = BTreeMap::new();
         for user in group.members.iter().filter(|user| **user != self.state.user_id && self.may_have_chain(user)) {
             for device in self.devices_of(user) {
                 devices.insert(device.key, self.reads(user, &device.key).filter(|_| self.vouched(user, &device.key)));
             }
-        }
-        if !devices.values().any(Option::is_some) {
-            return Ok(message);
         }
         // First, whether those here are still its own.
         self.epoch()?;
@@ -88,6 +88,26 @@ impl<C: AppContent> Client<C> {
         Ok(message)
     }
 
+    /// Whether a group's messages can go once at all, and so are worth a key: enough accounts read them, at each device.
+    fn enough_read(&self, group: &str) -> bool {
+        let Some(of) = self.state.groups.get(group).filter(|_| self.state.group_send) else { return false };
+        let read = of.members.iter().filter(|user| {
+            let devices = self.devices_of(user);
+            **user != self.state.user_id
+                && self.may_have_chain(user)
+                && !devices.is_empty()
+                && devices.iter().all(|d| self.vouched(user, &d.key) && self.reads(user, &d.key).is_some())
+        });
+        read.count() >= self.least()
+    }
+
+    fn least(&self) -> usize {
+        #[cfg(any(test, feature = "test-support"))]
+        return self.least_at_once;
+        #[cfg(not(any(test, feature = "test-support")))]
+        LEAST
+    }
+
     /// Whether a member's devices may have this account's sender keys: as they get its messages.
     fn may_have_chain(&self, user: &str) -> bool {
         self.state.contacts.get(user).is_some_and(|c| !c.blocked && !c.gone && !c.unconfirmed)
@@ -111,7 +131,7 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         let has: Vec<(String, u64)> = queued.iter().filter(|(user, _)| self.has_chain(&group, user)).cloned().collect();
-        if has.len() < LEAST {
+        if has.len() < self.least() {
             return Ok(());
         }
         let sent_at = Message::<C>::decode(message)?.sent_at_ms;
@@ -374,7 +394,7 @@ impl<C: AppContent> Client<C> {
     ) -> Vec<u8> {
         let Some(group) = tag
             .map(|tag| crate::groups::group_id_of(&tag.key))
-            .filter(|_| self.state.group_send && self.may_have_chain(user))
+            .filter(|group| self.enough_read(group) && self.may_have_chain(user))
         else {
             return message;
         };

@@ -175,6 +175,11 @@ impl<C: AppContent> Client<C> {
         self.says_no_reads = true;
     }
 
+    /// A group's messages go once from this many accounts on: for a test whose group is smaller.
+    pub fn set_least_at_once_for_tests(&mut self, accounts: usize) {
+        self.least_at_once = accounts;
+    }
+
     pub(crate) fn received_for_tests(&mut self) -> Result<()> {
         if self.failing_receives == 0 {
             return Ok(());

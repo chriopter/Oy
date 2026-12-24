@@ -563,6 +563,9 @@ fn who_may_not_have_it_is_sent_no_key_again() {
     for (what, change, gets) in cases {
         let mut w = world(&[(7, 17)]);
         w.them[0].state.group_send = true;
+        w.them[0].least_at_once = 1;
+        let reads = state::Reads { device: w.me.state.device_key, epoch: Some([7; 8]), at: 1 };
+        w.them[0].state.contacts.get_mut(w.me.user_id()).unwrap().reads = vec![reads];
         let one = w.once(0, "one");
         let message = w.text("one").encode().unwrap();
         w.keeps(0, message);
