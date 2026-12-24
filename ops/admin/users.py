@@ -524,6 +524,11 @@ MESH_ACCOUNT_DEVICE = """SELECT d.id, d.user_id, d.home_node, d.device_key, d.au
     OR a.last_seen_at IS NULL OR m.seen_day > a.last_seen_at / 86400000
     OR (m.seen_day = a.last_seen_at / 86400000 AND m.app >= a.app))""")
 
+# The same with the rows of messages to several accounts, on a node that has them: a small row per device each.
+WAITING_MESSAGE = """SELECT id, unhex(device) AS device_id, received_at FROM stray.message
+    UNION ALL SELECT id, unhex(device), received_at FROM stray.group_message WHERE NOT EXISTS (SELECT 1 FROM
+    stray.records r WHERE r.id = 'group_message' || char(0) || group_message.id AND r.deleted IS NOT NULL)"""
+
 
 def murmur_db(path: str):
     """A read-only connection to an Oy node's data dir, its three files attached by Murmur's names."""
@@ -539,6 +544,8 @@ def murmur_db(path: str):
     for view, ((schema, table), sql) in MURMUR_VIEWS.items():
         if view == "account_device" and has("synchronized", "device_seen") and has(schema, table):
             sql = MESH_ACCOUNT_DEVICE
+        if view == "message" and has("stray", "group_message"):
+            sql = WAITING_MESSAGE
         if has(schema, table):
             db.execute(f"CREATE TEMP VIEW {view} AS {sql}")
     return db

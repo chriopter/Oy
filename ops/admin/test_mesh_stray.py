@@ -67,6 +67,24 @@ class StrayTests(unittest.TestCase):
         self.assertEqual(orphan, self.parts[2]["orphans"]["messages"][0], "the same hash at every node")
         self.assertEqual([len(orphan[0]), len(orphan[1])], [12, 12])  # hashes: neither the id nor the device
 
+    def test_messages_to_several_accounts_count_as_any(self):
+        """Their rows (`group_message`) are a device's as an envelope is, but for one deleted that still lies there; the
+        node's own index of the rows follows as they come and go."""
+        path, index = os.path.join(self.dir, "hub-1"), os.path.join(self.dir, "index.db")
+        count = lambda: ns.stray(NOW, "hub-1", MEMBERS, path, index)["messages"]  # noqa: E731
+        self.assertEqual(count()["n"], 1)
+        db = sqlite3.connect(os.path.join(path, "stray.db"))
+        for i in ("7", "8", "9"):
+            db.execute("INSERT INTO group_message VALUES (?, 'hub-1', 'hub-14', 'aa', ?, 1, '5', 'p')", (i, NOW - HOUR))
+        db.execute("INSERT INTO records VALUES ('group_message' || char(0) || '9', 5)")
+        db.commit()
+        got = count()
+        self.assertEqual((got["n"], list(got["devices"].values())), (3, [3]))
+        db.execute("DELETE FROM group_message WHERE id = '7'")
+        db.commit()
+        db.close()
+        self.assertEqual(count()["n"], 2)
+
     def test_the_admin_counts_each_row_once(self):
         admin = load_admin(self.dir)
         m = admin.merge_stray(self.parts + [{"id": "hub-6", "error": "timed out"}], NOW)

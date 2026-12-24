@@ -167,7 +167,7 @@ def holding(data: str = DATA) -> dict:
     out = {"synced_bytes": size("app.db"), "stray_bytes": size("stray.db"), "local_bytes": size("local.db"), "rows": {}}
     db = sqlite3.connect(f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro", uri=True, timeout=5)
     try:
-        for table in ("message", "message_blob", "support_report", "blob_done"):
+        for table in ("message", "group_message", "group_body", "message_blob", "support_report", "blob_done"):
             try:
                 out["rows"][table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             except sqlite3.Error:
@@ -452,8 +452,14 @@ def stray_index(data: str, path: str | None):
         db.create_function("short", 1, short, deterministic=True)
         db.execute("CREATE TEMP TABLE now (n INTEGER PRIMARY KEY, received_at INTEGER)")
         db.execute("INSERT INTO now SELECT rowid, received_at FROM s.message")
+        # The rows of messages to several accounts beside them, their numbers below zero (a node of before has none).
+        grouped = db.execute("SELECT count(*) FROM s.sqlite_master WHERE name = 'group_message'").fetchone()[0]
+        if grouped:
+            db.execute("INSERT INTO now SELECT -rowid, received_at FROM s.group_message WHERE NOT EXISTS (SELECT 1 FROM"
+                       " s.records r WHERE r.id = 'group_message' || char(0) || group_message.id AND r.deleted IS NOT NULL)")
         # The newest are read again each time: only there SQLite gives a number again (the last row's, once that is gone).
-        db.execute("DELETE FROM seen WHERE n > (SELECT max(n) FROM seen) - ?", (INDEX_AGAIN,))
+        db.execute("DELETE FROM seen WHERE n > (SELECT max(n) FROM seen) - :again AND n > 0"
+                   " OR n < (SELECT min(n) FROM seen) + :again AND n < 0", {"again": INDEX_AGAIN})
         # Gone, or its number given to another.
         db.execute("DELETE FROM seen WHERE NOT EXISTS (SELECT 1 FROM now WHERE now.n = seen.n"
                    " AND now.received_at IS seen.received_at)")
@@ -461,8 +467,10 @@ def stray_index(data: str, path: str | None):
         first = -1 << 62
         while (last := db.execute("SELECT max(n) FROM (SELECT n FROM now WHERE n > ? ORDER BY n LIMIT ?)",
                                   (first, INDEX_BATCH)).fetchone()[0]) is not None:
-            db.execute("INSERT INTO seen SELECT m.rowid, m.received_at, m.from_node, m.to_node, short(m.device), short(m.id)"
-                       " FROM now CROSS JOIN s.message m ON m.rowid = now.n WHERE now.n > ? AND now.n <= ?", (first, last))
+            for table, sign in (("message", ""), ("group_message", "-"))[:1 + bool(grouped)]:
+                db.execute(f"INSERT INTO seen SELECT now.n, m.received_at, m.from_node, m.to_node, short(m.device), short(m.id)"
+                           f" FROM now CROSS JOIN s.{table} m ON m.rowid = {sign}now.n WHERE now.n > ? AND now.n <= ?",
+                           (first, last))
             first = last
         return db
     except BaseException:
