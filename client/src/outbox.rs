@@ -612,7 +612,9 @@ impl<C: AppContent> Client<C> {
                 || self.held_until.deliveries > now
                 || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
-                || word && self.word_tried.get(&item.user).is_some_and(|(_, until)| *until > now)
+                || word
+                    && (self.word_waits(&item.user)
+                        || self.word_tried.get(&item.user).is_some_and(|(_, until)| *until > now))
             {
                 limited.insert(item.user.clone());
                 continue;
@@ -738,7 +740,7 @@ impl<C: AppContent> Client<C> {
                     }
                     match item.access {
                         // Taken: their key comes back, or the next Yo finds out.
-                        Some(_) if item.word => drop(self.word_tried.remove(&item.user)),
+                        Some(_) if item.word => self.word_asked(&item.user),
                         Some(key) => self.their_key_worked(&item.user, key),
                         None => {}
                     }

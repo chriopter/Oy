@@ -19,6 +19,10 @@ const TRY_AGAIN_MS: u64 = 60_000;
 const KEY_AGAIN_MS: [u64; 5] = [5 * 60_000, HOUR_MS, 24 * HOUR_MS, 7 * 24 * HOUR_MS, 14 * 24 * HOUR_MS];
 /// Told the hub, the new key is the only one taken on every node after this.
 const TOLD_EVERYWHERE_MS: u64 = 60_000;
+/// Of this account's key with a friend's key of before (`word_key`): so many a day while no new key of theirs comes, and
+/// none sooner after the last than they answer again (`identified_from`).
+const WORDS_A_DAY: usize = 2;
+const WORD_AGAIN_MS: u64 = 60_000;
 /// How often those are looked for.
 const UNHEARD_EVERY_MS: u64 = 60_000;
 
@@ -177,6 +181,10 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn take_key(&mut self, user: &str, key: [u8; 32], generation: u32, at: u64) {
         let Some(contact) = self.state.contacts.get_mut(user) else { return };
         let before = contact.profile_key;
+        // One not seen before answers what asked for it; one the hub refused already does not.
+        if before != Some(key) && !contact.keys_aside.iter().any(|k| k.key == key) {
+            contact.words_unanswered.clear();
+        }
         let named = contact.key_named(key, generation, at);
         match contact.profile_key {
             Some(used) if named || before != Some(used) => self.key_used(user, used),
@@ -204,6 +212,25 @@ impl<C: AppContent> Client<C> {
     /// Whether this account's key can go to `user` so, now or later.
     pub(crate) fn word_way(&self, user: &str) -> bool {
         self.key_awaited(user) && self.state.contacts.get(user).is_some_and(|c| !c.keys_aside.is_empty())
+    }
+
+    /// The hub took this account's key for `user`, shown with one of theirs of before.
+    pub(crate) fn word_asked(&mut self, user: &str) {
+        let now = (self.clock)();
+        self.word_tried.remove(user);
+        if let Some(contact) = self.state.contacts.get_mut(user) {
+            contact.words_unanswered.retain(|at| !passed(now, *at, 24 * HOUR_MS));
+            contact.words_unanswered.push(now);
+        }
+    }
+
+    /// Whether the next such word to `user` waits: they have been asked, and it is their turn.
+    pub(crate) fn word_waits(&self, user: &str) -> bool {
+        let now = (self.clock)();
+        self.state.contacts.get(user).is_some_and(|contact| {
+            let today = contact.words_unanswered.iter().filter(|at| !passed(now, **at, 24 * HOUR_MS)).count();
+            today >= WORDS_A_DAY || contact.words_unanswered.iter().any(|at| !passed(now, *at, WORD_AGAIN_MS))
+        })
     }
 
     /// Not with `key`: with the next one; all tried, with the latest when that is tried again, then all once more.

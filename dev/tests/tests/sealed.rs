@@ -1427,6 +1427,50 @@ fn a_friend_with_two_keys_of_before_asks_at_once() {
     }
 }
 
+/// A friend whose key is awaited and who is away: however often the person writes, and with the app started anew each time,
+/// they are asked for it twice a day and no more. Back again, they have all that waits; what waited a day was told.
+#[test]
+fn a_friend_who_is_away_is_asked_twice_a_day() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("ASKED");
+    let rude = register(Watch::new(&w, 0), "ASKEDRUDE", None, &w.zk);
+    let before = a.saved();
+    b.set_blocked(rude.user_id(), true).unwrap();
+    rounds(1, &mut [&mut b]);
+    // The new key is read and lost, as if the phone had ended there.
+    line.no_deliveries();
+    a.sync(0).unwrap();
+    let _ = a.after_sync();
+    line.hub_itself();
+    let mut a = Client::restore(line.clone(), &before).unwrap();
+    clock.on(&mut a);
+    let words = || line.words.lock().unwrap().iter().filter(|status| **status == 202).count();
+    let mut ended = std::collections::BTreeSet::new();
+    for hour in 0..48 {
+        let told = a.send(&b_id, text(&format!("at {hour:02}"))).unwrap();
+        let told = told.into_iter().chain(a.sync(0).unwrap()).chain(a.maintenance().unwrap());
+        ended.extend(told.filter_map(|event| match event {
+            Event::NotSent { content: Demo::Text(t), .. } => Some(t),
+            _ => None,
+        }));
+        clock.pass(&mut a, HOUR);
+        a = Client::restore(line.clone(), &a.saved()).unwrap();
+        clock.on(&mut a);
+        assert!(words() <= 2 * (hour / 24 + 1), "hour {hour}: {}", words());
+    }
+    assert!(words() >= 3, "{}", words());
+    let mut got = texts(&mut b);
+    for _ in 0..3 {
+        rounds(1, &mut [&mut a]);
+        got.extend(texts(&mut b));
+        b.maintenance().unwrap();
+    }
+    assert!(unsent(&a) == 0 && got.len() >= 20, "{} {got:?}", unsent(&a));
+    let mut all: Vec<String> = ended.into_iter().chain(got).collect();
+    all.sort();
+    let sent: Vec<String> = (0..48).map(|hour| format!("at {hour:02}")).collect();
+    assert_eq!(all, sent, "each came once, or was told as not sent");
+}
+
 /// The account's second device says yes to someone and is gone before the storage has it. The one that stays knows of no
 /// yes, so the other person was given nothing either: what they write comes as before, a request.
 #[test]

@@ -892,6 +892,10 @@ pub struct Contact {
     pub key_sent_at: u64,
     #[serde(default, skip_serializing_if = "is_zero32")]
     pub key_tries: u32,
+    /// When this account's key went to them with one of theirs of before, no new one of theirs here since
+    /// (`Client::word_asked`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words_unanswered: Vec<u64>,
     /// Its resend trail (`sent`, `sent_devices`) is in the store, not here (records read on demand, `statedb`):
     /// taken in when used (`Client::take_trail`), let go once saved.
     #[serde(skip)]

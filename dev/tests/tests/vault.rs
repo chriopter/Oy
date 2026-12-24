@@ -7098,6 +7098,44 @@ fn seen_by_a_build_of_before(bin: &str, file: &std::path::Path, url: &str, zk: &
     there.into_iter().collect()
 }
 
+/// What this build notes of a friend whose key is awaited, in the database: the builds of before open it and show every
+/// friend, and this one has it still.
+#[test]
+#[ignore = "needs OLD_BIN and OLDER_BIN"]
+fn builds_of_before_open_what_is_noted_of_an_awaited_key() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let dir = std::env::temp_dir().join(format!("oy-awaited-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut a, _) = with_pals(&transport, &zk, "AWAITED", 4);
+    let mut friend = register(transport.clone(), "AWAITEDFRIEND", None, &zk);
+    a.set_friend(friend.user_id(), Some("Friend".into()), None).unwrap();
+    a.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+    go_on(&mut friend).unwrap();
+    friend.send(a.user_id(), Demo::Text("hi".into())).unwrap();
+    go_on(&mut a).unwrap();
+    let noted = |c: &Client| {
+        let contact = c.saved().state.contacts.get(friend.user_id()).unwrap();
+        contact.words_unanswered.clone()
+    };
+    let mut saved = a.saved();
+    let contact = saved.state.contacts.get_mut(friend.user_id()).unwrap();
+    contact.words_unanswered = vec![1_798_000_000_000, 1_798_000_060_000];
+    let mut b = ready(Client::restore(transport.clone(), &saved).unwrap(), &zk);
+    let file = dir.join("b.sqlite");
+    b.persist_to(Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None)), [9; 32]).unwrap();
+    let there = names(&b);
+    assert_eq!((noted(&b).len(), there.len()), (2, 5));
+    drop(b);
+    for bin in ["OLDER_BIN", "OLD_BIN"] {
+        assert_eq!(seen_by_a_build_of_before(bin, &file, &url, &zk), there, "{bin}");
+    }
+    let b = Client::open_backed(transport.clone(), database(&file), [9; 32]).unwrap();
+    assert_eq!(noted(&b).len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// The disk full at any save of an update from a build of before, of the storage's move and of a new key in it, and the
 /// app ended right there; every other time it starts once more with the disk still full. With room again it is the same
 /// device with every friend, what waited to go out and to come in is there once, the move is gone on with by itself, and
