@@ -137,8 +137,8 @@ const ROSTER_ASK_EVERY_MS: u64 = 60 * 1000;
 pub const RECOVERY_LOOKUPS_PER_DAY: u32 = 10;
 /// Payloads parked for a lookup or a roster that could not be had yet (`State::deferred`), and their bytes. The hub was
 /// told they are taken, so past it one is lost (`park`). Every open and save holds them all, at seven times their bytes at
-/// its peak: what the iOS notification service has room for.
-const DEFERRED: usize = 256;
+/// its peak: what the iOS notification service has room for. As many as the bytes hold of a first message (about 2 KB).
+const DEFERRED: usize = 512;
 const DEFERRED_BYTES: usize = 1 << 20;
 /// Names a contact is remembered by at most: the newest.
 const HANDLES_KEPT: usize = 4;

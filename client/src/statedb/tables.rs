@@ -90,6 +90,8 @@ fn is_later(field: &str, item: &Value) -> bool {
 }
 
 const ROOT: &str = "state";
+/// What is parked (`State::deferred`).
+const DEFERRED: &str = "deferred";
 /// libsignal's records, one row each; the Kyber replay list in 37-byte entries, as it only grows.
 const SIGNAL: &str = "signal";
 const REPLAYS: &str = "signal.seen";
@@ -212,6 +214,11 @@ fn encode_state<C: AppContent>(state: &State<C>) -> Rows {
             true => {
                 let items: Vec<&RawValue> = serde_json::from_str(field.get()).expect("a list");
                 for (index, item) in items.into_iter().enumerate() {
+                    // Bytes, up to a megabyte of them with each save: their text is the row as it is, never taken apart.
+                    if name == DEFERRED {
+                        put(&mut rows, DEFERRED, "", &ordinal(index), item.get().as_bytes().to_vec());
+                        continue;
+                    }
                     let item: Value = serde_json::from_str(item.get()).expect("an item");
                     let kind = if is_later(&name, &item) { later(&name) } else { name.clone() };
                     put(&mut rows, &kind, "", &ordinal(index), json(&item));
@@ -1716,6 +1723,25 @@ mod tests {
         // The contact's new `sent` row.
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(stored(&db), encode(&state, &records));
+    }
+
+    /// What is parked has the rows it had when each was taken apart and put together again; both times are printed.
+    #[test]
+    fn what_is_parked_is_saved_as_it_was() {
+        let mut state = State::<C>::default();
+        state.deferred = (0..crate::DEFERRED).map(|n| (0..2000).map(|i| (n * 31 + i * 7) as u8).collect()).collect();
+        let started = std::time::Instant::now();
+        let rows = encode_state(&state);
+        let now = started.elapsed();
+        let text = wiped_json(&state);
+        let fields: std::collections::BTreeMap<String, &RawValue> = serde_json::from_slice(&text).unwrap();
+        let started = std::time::Instant::now();
+        let items: Vec<&RawValue> = serde_json::from_str(fields["deferred"].get()).unwrap();
+        let apart: Vec<Vec<u8>> =
+            items.iter().map(|item| json(&serde_json::from_str::<Value>(item.get()).unwrap())).collect();
+        println!("the whole state now {now:?}, what is parked alone as before {:?}", started.elapsed());
+        let saved: Vec<Vec<u8>> = under(&rows, "deferred", "").map(|(_, value)| value.to_vec()).collect();
+        assert!(saved == apart, "the rows of before");
     }
 
     /// `unread_at` splits into one row per thread: it round-trips through the rows, changing one thread writes only
