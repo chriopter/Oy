@@ -202,7 +202,10 @@ impl Mesh {
     /// `n` nodes of `bin` in one mesh, their app with `section` and `limits`; `pinned`: each on a CPU of its own.
     pub fn start(bin: &Path, n: usize, section: &str, limits: &str, pinned: bool) -> Mesh {
         let base = std::env::var_os("OY_GATE_TMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        let root = base.join(format!("oy-mesh-{}-{}", std::process::id(), oy_client::wall_ms()));
+        // Tests side by side start meshes in the same millisecond.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n_th = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = base.join(format!("oy-mesh-{}-{}-{n_th}", std::process::id(), oy_client::wall_ms()));
         fs::create_dir_all(&root).unwrap();
         let operator = root.join("operator.key");
         let pin = run(bin, &root, &["operator-key", "new", operator.to_str().unwrap()]).trim().to_owned();

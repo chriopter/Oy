@@ -416,7 +416,9 @@ fn a_long_inbox_is_handed_out_in_parts() {
                 break;
             }
         }
-        assert_eq!(calls, if parts { vec![100, 100, 50] } else { vec![MANY] });
+        // A node of a mesh answers in two halves, each a full answer: what it holds itself, then the rest.
+        let each = if _world._mesh.is_some() { vec![200, 50] } else { vec![100, 100, 50] };
+        assert_eq!(calls, if parts { each } else { vec![MANY] });
         assert_eq!(got, (0..MANY).map(|n| n.to_string()).collect::<Vec<_>>());
         assert!(texts(&mut b).is_empty() && !b.inbox_more(), "each once");
     }
