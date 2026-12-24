@@ -1,7 +1,7 @@
 //! Random orders of events against a real hub, by seed: people with a vault, two devices each and one that comes and
 //! goes, sharing three groups, friends or not. They send, read, change groups, restart, block and unblock each other (a
 //! new key each time, on two devices of an account at once too); devices are offline for a while, receipts get lost, the
-//! hub fails here and there. Then it answers again, everyone reads, and writes to each other once more: each Yo is shown
+//! hub fails here and there, and a device goes to an app of before and comes back. Then it answers again, everyone reads, and writes to each other once more: each Yo is shown
 //! once at each device that should have it or told as not sent (never both), and what is then sent as a request arrives
 //! and brings both keys; nothing waits, nothing went signed to a friend or a fellow member but that, a blocked one's Yos
 //! show nowhere and they do not have the blocker's key. Every device has each group as the others have it, and one made
@@ -79,7 +79,7 @@ struct Net {
     step: usize,
 }
 
-struct Line(Arc<dyn Transport>, Arc<Mutex<Net>>);
+struct Line(Mutex<Arc<dyn Transport>>, Arc<Mutex<Net>>);
 
 impl Line {
     fn route(method: &str, path: &str, endorsed: bool, keyed: bool) -> Vec<Route> {
@@ -104,6 +104,7 @@ impl Line {
 
 impl Transport for Line {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let hub = self.0.lock().unwrap().clone();
         let has = |wanted: &str| headers.iter().any(|(name, _)| name == wanted);
         let endorsed = has(api::HEADER_GROUP_SEND);
         let routes = Line::route(method, path, endorsed, has(api::HEADER_ACCESS));
@@ -122,15 +123,15 @@ impl Transport for Line {
         };
         match fault {
             Some(f) if f.status == 0 => {
-                let _ = self.0.request(method, path, headers, body);
+                let _ = hub.request(method, path, headers, body);
                 Err("the answer is lost".into())
             }
             Some(f) if f.body == STORED => {
-                self.0.request(method, path, headers, body).map(|_| Response { status: f.status, body: Vec::new() })
+                hub.request(method, path, headers, body).map(|_| Response { status: f.status, body: Vec::new() })
             }
             Some(f) => Ok(Response { status: f.status, body: f.body.as_bytes().to_vec() }),
             None => {
-                let answer = self.0.request(method, path, headers, body);
+                let answer = hub.request(method, path, headers, body);
                 let once = routes == [Route::Once] && answer.as_ref().is_ok_and(|a| a.status == 202);
                 ONCE[usize::from(self.1.lock().unwrap().few)].fetch_add(once.into(), Ordering::Relaxed);
                 answer
@@ -143,7 +144,9 @@ struct Device {
     person: usize,
     client: Mutex<Client>,
     net: Arc<Mutex<Net>>,
-    line: Arc<dyn Transport>,
+    line: Arc<Line>,
+    /// On a release before that does not read what is encrypted once for a group.
+    old: bool,
     /// The step it came in.
     born: usize,
     gone: bool,
@@ -321,12 +324,12 @@ impl World<'_> {
         world
     }
 
-    fn line(&self) -> (Arc<Mutex<Net>>, Arc<dyn Transport>) {
+    fn line(&self) -> (Arc<Mutex<Net>>, Arc<Line>) {
         let net = Arc::new(Mutex::new(Net { few: self.few, ..Default::default() }));
-        (net.clone(), Arc::new(Line(line(self.url), net)))
+        (net.clone(), Arc::new(Line(Mutex::new(line(self.url)), net)))
     }
 
-    fn add(&mut self, person: usize, client: Client, net: Arc<Mutex<Net>>, line: Arc<dyn Transport>) -> usize {
+    fn add(&mut self, person: usize, client: Client, net: Arc<Mutex<Net>>, line: Arc<Line>) -> usize {
         let mut client = client;
         clock(&self.ahead, &mut client);
         client.set_group_send(!self.seed.is_multiple_of(4));
@@ -334,7 +337,17 @@ impl World<'_> {
             client.set_least_at_once_for_tests(1);
         }
         let (client, born) = (Mutex::new(client), self.step);
-        self.devices.push(Device { person, client, net, line, born, gone: false, away: 0, shown: BTreeMap::new() });
+        self.devices.push(Device {
+            person,
+            client,
+            net,
+            line,
+            old: false,
+            born,
+            gone: false,
+            away: 0,
+            shown: BTreeMap::new(),
+        });
         self.devices.len() - 1
     }
 
@@ -409,16 +422,34 @@ impl World<'_> {
 
     /// The process ends and starts again, as `change` finds its state.
     fn restart(&mut self, d: usize, change: impl FnOnce(&mut oy_client::state::State<Demo>)) {
+        self.restart_as(d, |saved| change(&mut saved.state));
+    }
+
+    fn restart_as(&mut self, d: usize, change: impl FnOnce(&mut oy_client::Saved<Demo>)) {
         let mut saved = self.client(d).saved();
-        change(&mut saved.state);
+        change(&mut saved);
         let line = self.devices[d].line.clone();
         let mut client = ready(Client::restore(line, &saved).unwrap(), self.zk);
         clock(&self.ahead, &mut client);
         if self.few {
             client.set_least_at_once_for_tests(1);
         }
+        if self.devices[d].old {
+            client.say_no_reads_for_tests();
+        }
         *self.client(d) = client;
         self.devices[d].net.lock().unwrap().hurt = false;
+    }
+
+    /// The device goes to a release before, or to this one again.
+    fn turn(&mut self, d: usize) {
+        let (old, leaves) = (!self.devices[d].old, self.random.below(2) == 0);
+        self.devices[d].old = old;
+        *self.devices[d].line.0.lock().unwrap() = if old { line_of(self.url, "demo/cli/0") } else { line(self.url) };
+        self.restart_as(d, |saved| one_node::left_by_a_release_before(saved, leaves));
+        let on = !old && !self.seed.is_multiple_of(4);
+        self.client(d).set_group_send(on);
+        self.say(format!("device {d} is on a release before: {old}, which leaves others' keys: {leaves}"));
     }
 
     /// Whether something this device did (a block, say) has not reached the storage yet.
@@ -827,7 +858,8 @@ impl World<'_> {
                     self.say(format!("device {d} after it: {after:?}"));
                 }
             }
-            62..67 => {
+            62..64 => self.turn(d),
+            64..67 => {
                 self.restart(d, |_| {});
                 self.say(format!("device {d} restarts"));
             }
@@ -872,7 +904,7 @@ impl World<'_> {
                 let first = alive.iter().copied().find(|o| self.devices[*o].person == person).unwrap();
                 self.swap(first)?;
             }
-            88 => {
+            88 if !self.devices[d].old => {
                 let on = self.random.below(3) > 0;
                 self.client(d).set_group_send(on);
                 self.say(format!("device {d} sends to several at once: {on}"));
@@ -983,6 +1015,9 @@ impl World<'_> {
 
     /// Everything settles, and everyone writes to everyone once more: everything is where it should be.
     fn end(&mut self) -> Checked {
+        // What a hub keeps from a release before comes once the device has this one again.
+        let old: Vec<usize> = self.alive().into_iter().filter(|d| self.devices[*d].old).collect();
+        old.into_iter().for_each(|d| self.turn(d));
         let mut last = self.settle(16 * MINUTE);
         self.say("everyone writes to everyone".into());
         for from in 0..self.ids.len() {

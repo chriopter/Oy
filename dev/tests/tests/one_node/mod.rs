@@ -1,6 +1,8 @@
 //! A hub in this process, the one node of a mesh of its own: only a node of a mesh takes a message to several accounts.
 #![allow(dead_code)]
 
+use oy_client::demo::Demo;
+use oy_client::Saved;
 use oy_hub::config::{AppConfig, Config, MurmurConfig};
 use oy_hub::{push, Hub};
 use oyip::net::api;
@@ -12,6 +14,25 @@ use tokio::sync::oneshot;
 
 /// The platform of the tests' clients, and the first build of it that reads such messages.
 pub const READS_FROM: (&str, u64) = ("cli", 1);
+
+/// A state as a release leaves it that does not know of messages encrypted once for a group: without all it holds of them.
+/// One that reads the sessions on demand `leaves` others' keys beside them.
+pub fn left_by_a_release_before(saved: &mut Saved<Demo>, leaves: bool) {
+    let (key, waits) = (|name: &str| name.starts_with("g/"), |name: &str| name.starts_with("w/"));
+    saved.records.retain(|name, _| leaves && key(name) || !key(name) && !waits(name));
+    let state = &mut saved.state;
+    (state.epoch, state.chains_in, state.group_send) = (None, None, false);
+    state.own_chains.clear();
+    state.chains_given.clear();
+    state.sent_once.clear();
+    state.waiting.clear();
+    state.asked_again.clear();
+    for (user, contact) in state.contacts.iter().map(|(u, c)| (u.clone(), c.clone())).collect::<Vec<_>>() {
+        let mut contact = oy_client::state::Contact::clone(&contact);
+        contact.reads.clear();
+        state.contacts.insert(user, contact);
+    }
+}
 
 /// A folder of a test's own, deleted with this, however the test ends.
 pub struct Folder(pub PathBuf);

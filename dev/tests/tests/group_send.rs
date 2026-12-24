@@ -210,16 +210,7 @@ impl Phone {
     fn goes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>, leaves: bool) {
         self.build(w, 0);
         let mut saved = self.client.saved();
-        saved
-            .records
-            .retain(|name, _| leaves && name.starts_with("g/") || !name.starts_with("g/") && !name.starts_with("w/"));
-        let state = &mut saved.state;
-        (state.epoch, state.chains_in, state.group_send) = (None, None, false);
-        state.own_chains.clear();
-        state.chains_given.clear();
-        state.sent_once.clear();
-        state.waiting.clear();
-        state.asked_again.clear();
+        one_node::left_by_a_release_before(&mut saved, leaves);
         self.restart(w, &saved);
         self.clock(ahead);
         self.client.say_no_reads_for_tests();
@@ -234,8 +225,12 @@ impl Phone {
     fn take(&mut self, events: Vec<Event<Demo>>) {
         self.client.acknowledge_only(|_| true);
         for event in events {
-            if let Event::GroupMessage { content: Demo::Text(text), .. } = event {
-                *self.shown.entry(text).or_default() += 1;
+            match event {
+                Event::GroupMessage { content: Demo::Text(text), .. } => *self.shown.entry(text).or_default() += 1,
+                Event::GroupMessage { content: Demo::Media(media), .. } => {
+                    *self.shown.entry(format!("photo {:?}", media.id)).or_default() += 1;
+                }
+                _ => {}
             }
         }
     }
@@ -243,6 +238,17 @@ impl Phone {
     fn say(&mut self, group: &str, text: &str) {
         let events = self.client.send_group(group, Demo::Text(text.into())).unwrap_or_default();
         self.take(events);
+    }
+
+    /// A photo to the group; as what it is counted.
+    fn shows(&mut self, group: &str) -> String {
+        let (fetches, _) = self.client.open_group(group).unwrap();
+        let (media, sealed) = oy_client::media::seal(b"a dog", 1, 1).unwrap();
+        self.client.upload(&media, fetches).unwrap().send(&sealed).unwrap();
+        let name = format!("photo {:?}", media.id);
+        let events = self.client.send_group(group, Demo::Media(media)).unwrap();
+        self.take(events);
+        name
     }
 
     fn round(&mut self) {
@@ -480,6 +486,88 @@ fn switched_off_nothing_changes() {
     all_have(&mut phones, 0, |_| true, &["one", "two", "three", "four", "five", "six"]);
     let went = phones[0].wire.went();
     assert_eq!(went.0, 0, "{went:?}");
+}
+
+/// A group made and used with a release before, whose people update one after the other, in some order, while it is used
+/// and changed: nobody does anything for it, no update sends or shows anything or changes the group, no message costs
+/// more requests than before, each is shown once, and in the end one request reaches everyone, with a photo too.
+#[test]
+fn an_existing_group_moves_over_by_itself() {
+    let w = as_apps();
+    for (n, order) in [[0, 1, 2, 3, 4, 5], [5, 2, 0, 4, 1, 3]].into_iter().enumerate() {
+        let (mut phones, id) = silent_group(&w, &format!("MOVES{n}X"), 6, 1);
+        let ahead = ahead(&mut phones);
+        phones.iter_mut().for_each(|phone| phone.goes_back(&w, &ahead, false));
+        let mut members = 6;
+        // One after the other says something, or shows it.
+        let used = |phones: &mut [Phone], members: usize, at: &str| {
+            for from in 0..phones.len() {
+                phones[from].wire.went();
+                let what = match from % 3 {
+                    0 => phones[from].shows(&id),
+                    _ => {
+                        let text = format!("{at} by {from}");
+                        phones[from].say(&id, &text);
+                        text
+                    }
+                };
+                let (once, alone) = phones[from].wire.went();
+                assert!(once + alone < members, "{what}: {once} and {alone} for {members}");
+                all_have(phones, from, |_| true, &[&what]);
+            }
+        };
+        used(&mut phones, members, "before");
+        for (step, who) in order.into_iter().enumerate() {
+            let view =
+                |p: &Phone| p.client.groups().into_iter().map(|g| (g.id, g.revision, g.name)).collect::<Vec<_>>();
+            settle(&mut phones);
+            let (before, shown) = (view(&phones[who]), phones[who].shown.clone());
+            phones[who].comes_back(&w, &ahead, false);
+            phones[who].client.set_group_send(takes_them(&w.url));
+            phones[who].round();
+            assert_eq!(phones[who].wire.went(), (0, 0), "an update sends nothing");
+            assert_eq!((view(&phones[who]), &phones[who].shown), (before, &shown), "nor shows any");
+            let events = match step {
+                1 => phones[who].client.rename_group(&id, "NAMED").unwrap(),
+                2 => {
+                    let mut next = Phone::new(&w, &format!("MOVES{n}NEXT"), None);
+                    next.clock(&ahead);
+                    next.goes_back(&w, &ahead, false);
+                    let user = next.client.user_id().to_owned();
+                    phones.push(next);
+                    members += 1;
+                    phones[who].client.add_to_group(&id, &[user]).unwrap()
+                }
+                _ => Vec::new(),
+            };
+            phones[who].take(events);
+            settle(&mut phones);
+            if step == 2 {
+                phones[6].client.accept_group(&id).unwrap();
+                settle(&mut phones);
+            }
+            used(&mut phones, members, &format!("step {step}"));
+        }
+        // The one added still has the release before: all others at once, that one alone.
+        used(&mut phones, members, "nearly");
+        phones[0].say(&id, "but one");
+        phones[0].wire.went();
+        phones[0].say(&id, "but one again");
+        assert_eq!(phones[0].wire.went(), (1, 1));
+        phones[6].comes_back(&w, &ahead, false);
+        phones[6].client.set_group_send(takes_them(&w.url));
+        used(&mut phones, members, "all");
+        used(&mut phones, members, "all again");
+        for phone in &mut phones {
+            phone.wire.went();
+            phone.say(&id, "at once");
+            assert_eq!(phone.wire.went(), (1, 0));
+            phone.shows(&id);
+            assert_eq!(phone.wire.went(), (1, 0), "a photo");
+            let groups = phone.client.groups();
+            assert_eq!((groups.len(), &groups[0].id, groups[0].name.as_str()), (1, &id, "NAMED"));
+        }
+    }
 }
 
 /// Which form goes by how many accounts can read it, not by their devices: from the fourth on at once, below it as ever

@@ -103,8 +103,13 @@ fn ready(mut client: Client, zk: &[u8]) -> Client {
 }
 
 fn line(url: &str) -> Arc<dyn Transport> {
+    line_of(url, "demo/cli/1")
+}
+
+/// As the app and build named (`Yo-App`).
+fn line_of(url: &str, app: &str) -> Arc<dyn Transport> {
     let pq = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
-    Arc::new(oy_client::ohttp::Ohttp::new(http(url), http(url), vec![pq]))
+    Arc::new(oy_client::ohttp::Ohttp::new(http(url), http(url), vec![pq]).with_app(app))
 }
 
 /// What a hub answers instead of itself: to a path, with the names of its headers.
