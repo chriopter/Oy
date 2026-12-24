@@ -397,6 +397,23 @@ impl Store {
         ro.prepare_cached("SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)")?
             .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
+    /// Whether this node holds an envelope for the device beside those of `gone`.
+    pub(crate) fn waits_but(
+        &self,
+        d: &DeviceId,
+        gone: &std::collections::HashSet<u64>,
+        ro: &Connection,
+    ) -> rusqlite::Result<bool> {
+        let mut stmt = ro.prepare_cached("SELECT id FROM stray.message WHERE device=? LIMIT ?")?;
+        let mut rows = stmt.query(rusqlite::params![hex(d), gone.len() as i64 + 1])?;
+        while let Some(row) = rows.next()? {
+            if !gone.contains(&row.get::<_, String>(0)?.parse().map_err(sql_err)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Deletes this holder's envelopes that came before `cutoff`, and those of devices that are gone (retired,
     /// replaced, account deleted), so that a clear that could not reach a holder, or a delivery a lagging hub took
     /// after the device went, ends here on every holder. A row whose delete fails (a holder out of reach) stays
@@ -794,6 +811,26 @@ mod tests {
         let conn = store.read().unwrap();
         let mut stmt = conn.prepare("SELECT device FROM stray.message ORDER BY device").unwrap();
         stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// An acknowledged envelope whose delete goes on waits for nobody: no push for it.
+    #[test]
+    fn an_acknowledged_envelope_still_lying_there_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let device = [7u8; 16];
+        let ids: Vec<u64> = (0..2)
+            .map(|_| {
+                let id = store.next_id(&store.read().unwrap()).unwrap();
+                store.wait(store.store_envelope(id, &device, &["hub-0".to_owned()], 1_800_000_000_000, b"yo")).unwrap();
+                id
+            })
+            .collect();
+        let conn = store.read().unwrap();
+        let waits = |gone: &[u64]| store.waits_but(&device, &gone.iter().copied().collect(), &conn).unwrap();
+        assert!(waits(&[]) && waits(&ids[..1]) && waits(&ids[1..]) && waits(&[1, 2, 3]));
+        assert!(!waits(&ids));
+        assert!(!store.waits_but(&[8; 16], &Default::default(), &conn).unwrap());
     }
 
     #[test]

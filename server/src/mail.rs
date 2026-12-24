@@ -560,13 +560,13 @@ impl Hub {
 
     async fn look_late(self: &Arc<Self>, late: Late, runtime: &tokio::runtime::Handle) {
         let device = late.wake.device_id;
-        let waits = self.blocking(move |hub| hub.db.still_waits(&device)).await;
+        let waits = self.blocking(move |hub| hub.still_waits(&device)).await;
         // `fresh_within`: a barrier asked for after the Yo was stored, this look's own or another's.
         if !matches!(waits, Ok(Ok(true))) || self.db.fresh_within(late.at.elapsed()).await.is_err() {
             return;
         }
         let found = self
-            .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.db.still_waits(&device)?)));
+            .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.still_waits(&device)?)));
         let Ok(Ok((Some((platform, token)), true))) = found.await else { return };
         let went = {
             let pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -585,7 +585,7 @@ impl Hub {
             return None;
         }
         let found = self
-            .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.db.still_waits(&device)?)));
+            .blocking(move |hub| Ok::<_, rusqlite::Error>((hub.db.push_token(&device)?, hub.still_waits(&device)?)));
         match found.await {
             Ok(Ok((Some(current), true))) if current.1 != refused => Some(current),
             _ => None,
@@ -752,7 +752,7 @@ impl Hub {
                 }
             }
             // Not once the device has its Yos, nor beside one that went meanwhile.
-            let waits = self.blocking(move |hub| hub.db.still_waits(&device)).await;
+            let waits = self.blocking(move |hub| hub.still_waits(&device)).await;
             let pushes = self.pushes.lock().unwrap_or_else(PoisonError::into_inner);
             let went = pushes.get(&device).is_some_and(|pushed| pushed.went_after(n, urgent));
             drop(pushes);
@@ -850,6 +850,13 @@ impl Hub {
         items.retain(|(id, _, _)| !acking.contains(id));
         items.truncate(MAX_INBOX_FETCH);
         Ok((items, came))
+    }
+
+    /// Whether the device has a Yo here it did not acknowledge: a push for it still says something.
+    fn still_waits(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+        // Before the rows are read, as in `fetch_here`.
+        let acking = self.others().acking(device);
+        self.db.still_waits(device, &acking)
     }
 
     /// On a stop, nothing served any more: the deletes that go on after their answer end first, `ACKS_ON_STOP` at most.

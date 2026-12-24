@@ -3345,10 +3345,15 @@ impl Db {
 
     /// Whether an envelope for the device still waits at this hub, which keeps a copy of each it took until the device
     /// has it.
-    pub(crate) fn still_waits(&self, device: &DeviceId) -> rusqlite::Result<bool> {
+    /// `acking`: those it acknowledged whose delete still goes on.
+    pub(crate) fn still_waits(
+        &self,
+        device: &DeviceId,
+        acking: &std::collections::HashSet<u64>,
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn();
         if let Some(murm) = &self.murm {
-            return Ok(murm.message_count(device, 1, &conn)? > 0);
+            return murm.waits_but(device, acking, &conn);
         }
         conn.query_row("SELECT EXISTS(SELECT 1 FROM inbox_message WHERE device_id = ?1)", [device], |r| r.get(0))
     }
