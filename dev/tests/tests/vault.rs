@@ -5450,6 +5450,49 @@ fn a_friend_added_as_the_app_closes_is_on_the_other_device() {
     assert!(b.friends().iter().any(|f| f.user == friend), "told, and read");
 }
 
+/// A change whose maker told nobody: one device of the account finds it as it renews the group's endorsements, and the
+/// account's other device then has it too. Told once, not back and forth.
+#[test]
+fn a_change_one_device_finds_is_on_the_other() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut pal = register(Arc::new(LosesGroups(ohttp(&url, "duo"), lost.clone())), "FOUNDPAL", None, &zk);
+    let answers = Arc::new(std::sync::Mutex::new(Answers::default()));
+    let second: Arc<dyn Transport> = Arc::new(GroupAnswers(ohttp(&url, "duo"), answers.clone()));
+    let (mut a, mut b, id) = two_in_a_group(ohttp(&url, "duo"), second, &mut pal, "FOUND", &zk);
+    pal.accept_group(&id).unwrap();
+    for _ in 0..2 {
+        told(&mut pal, &id);
+        told(&mut a, &id);
+        told(&mut b, &id);
+    }
+    lost.store(2, std::sync::atomic::Ordering::Relaxed);
+    let _ = pal.rename_group(&id, "NEWER");
+    told(&mut a, &id);
+    told(&mut b, &id);
+    let name = |c: &Client| c.saved().state.groups[&id].name.clone();
+    assert_ne!((name(&a).as_str(), name(&b).as_str()), ("NEWER", "NEWER"), "nobody was told");
+    // Started again after days, without the pal's key: the group is fetched for the next Yo's endorsement.
+    let mut saved = a.saved();
+    saved.state.groups.get_mut(&id).unwrap().endorsed_until = 0;
+    let mut known = oy_client::state::Contact::clone(&saved.state.contacts.get(pal.user_id()).unwrap());
+    known.profile_key = None;
+    saved.state.contacts.insert(pal.user_id().to_owned(), known);
+    a = ready(Client::restore(ohttp(&url, "duo"), &saved).unwrap(), &zk);
+    a.send_group(&id, Demo::Ping).unwrap();
+    told(&mut a, &id);
+    assert_eq!(name(&a), "NEWER", "found");
+    told(&mut b, &id);
+    assert_eq!(name(&b), "NEWER", "and told to the other device");
+    let asked = answers.lock().unwrap().asked;
+    for _ in 0..2 {
+        told(&mut a, &id);
+        told(&mut b, &id);
+    }
+    assert_eq!(answers.lock().unwrap().asked, asked, "and that is that");
+}
+
 /// A device of before the storage's pages: it reads and writes the record alone.
 struct NoPages(Arc<dyn Transport>);
 

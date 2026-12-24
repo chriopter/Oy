@@ -598,6 +598,10 @@ impl<C: AppContent> Client<C> {
         let revision = answer.state.revision;
         let changed = old.revision != revision || old.members != members || old.name != name || old.left != left;
         let joined = accepted && !left;
+        // A change nobody told this device of (whoever made it could not, or not yet), found as the group was asked for
+        // something else: the account's other devices may not know of it either. Told once: they find what was named.
+        let found = old.revision > 0 && revision > old.named.max(old.revision) && old.asked.is_none() && !left;
+        let found = found.then(|| key_of(&old)).transpose()?;
         // At the revision asked for, or past it: whoever was in the group before or is now is to be told. Not made so
         // far: looked at again later.
         let (mut untold, mut change) = (old.untold, old.asked);
@@ -632,6 +636,9 @@ impl<C: AppContent> Client<C> {
             self.beside.endorse_none.remove(id);
         }
         self.state.groups.insert(id.to_owned(), group);
+        if let Some(key) = found {
+            self.queue_own(C::from_control(Control::Group(GroupTag { key, revision })))?;
+        }
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
         // One the person made here or is in already, found at the hub only now (the answer was lost): as said now.
         let stored = self.store_group(id, Some(asked));
