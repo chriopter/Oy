@@ -358,6 +358,36 @@ fn many_waiting_yos_take_one_certificate() {
     }
 }
 
+/// A device off for long: in parts, a sync hands out one full answer at a time, in order, each once, the first long
+/// before the last; without, all of them only at the end, as before.
+#[test]
+fn a_long_inbox_is_handed_out_in_parts() {
+    const MANY: usize = 250;
+    for parts in [false, true] {
+        let Pair { mut a, mut b, b_id, _world, .. } = pair(if parts { "PARTS" } else { "WHOLE" });
+        for n in 0..MANY {
+            a.send(&b_id, text(&format!("{n}"))).unwrap();
+        }
+        b.receive_in_parts(parts);
+        let (mut got, mut calls) = (Vec::new(), Vec::new());
+        loop {
+            // The app opens with `maintenance`, its listener goes on.
+            let events = if calls.is_empty() { b.maintenance().unwrap() } else { b.sync(0).unwrap() };
+            calls.push(events.len());
+            got.extend(events.into_iter().filter_map(|event| match event {
+                Event::Message { content: Demo::Text(t), .. } => Some(t),
+                _ => None,
+            }));
+            if !b.inbox_more() {
+                break;
+            }
+        }
+        assert_eq!(calls, if parts { vec![100, 100, 50] } else { vec![MANY] });
+        assert_eq!(got, (0..MANY).map(|n| n.to_string()).collect::<Vec<_>>());
+        assert!(texts(&mut b).is_empty() && !b.inbox_more(), "each once");
+    }
+}
+
 /// A clock days off, ahead or behind, or set forth and back: a certificate counts from when it came, so none looks out
 /// of date for ever and none is asked for again and again. A hub that never takes the signing time: the Yo waits.
 #[test]

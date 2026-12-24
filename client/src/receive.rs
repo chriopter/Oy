@@ -24,6 +24,11 @@ fn sender_of(opened: &[u8]) -> Option<Key> {
 impl<C: AppContent> Client<C> {
     /// Fetches and processes the inbox until it is empty. Transport failures stop it with nothing lost.
     pub(super) fn receive_all(&mut self, wait_s: u64) -> Result<()> {
+        self.receive_pages(wait_s, false).map(|_| ())
+    }
+
+    /// `receive_all`, or with `one` a single full answer: whether there is more.
+    pub(super) fn receive_pages(&mut self, wait_s: u64, one: bool) -> Result<bool> {
         self.storage_fetched()?;
         // What the hub would send again otherwise.
         self.acknowledge_inbox()?;
@@ -37,7 +42,10 @@ impl<C: AppContent> Client<C> {
                 if !self.guest_late() {
                     self.refresh_groups_quietly();
                 }
-                return Ok(());
+                return Ok(false);
+            }
+            if one {
+                return Ok(true);
             }
             wait = 0;
         }

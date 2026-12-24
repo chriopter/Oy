@@ -737,6 +737,8 @@ pub struct Client<C: AppContent> {
     guest_events: Option<usize>,
     /// The last sync of a guest left envelopes at the hub (`inbox_more`).
     guest_more: bool,
+    /// Every sync hands out one full answer at a time (`receive_in_parts`).
+    in_parts: bool,
     /// A guest's answer was not taken in to its end, or was a full one (`sync_end` makes `guest_more` of it).
     guest_left: bool,
     /// The hub said that messages for this device were left out (`take_missed`), and when the app was told last.
@@ -1347,6 +1349,7 @@ impl<C: AppContent> Client<C> {
             small_envelopes: false,
             guest_events: None,
             guest_more: false,
+            in_parts: false,
             missed: false,
             missed_told: None,
             guest_left: false,
@@ -2896,6 +2899,7 @@ impl<C: AppContent> Client<C> {
     ) -> Result<Vec<Event<C>>> {
         let mut saved_later = Vec::new();
         (self.guest_more, self.guest_left) = (false, false);
+        let mut left = false;
         if let Some(answer) = wait.certificate.as_ref().and_then(certificate::Beside::take) {
             // Not taken in: asked for again with the next request (a `410` the inbox says as well).
             let _ = self.certificate_answered(&answer);
@@ -2914,16 +2918,24 @@ impl<C: AppContent> Client<C> {
                     more
                 }),
             })
-            .and_then(|more| if more { self.receive_all(0) } else { Ok(()) });
-        self.guest_more = self.guest_events.is_some() && (self.guest_left || received.is_err());
+            .and_then(|more| match more {
+                // Handed out now, the rest with the next sync.
+                true if self.in_parts => {
+                    left = true;
+                    Ok(())
+                }
+                true => self.receive_all(0),
+                false => Ok(()),
+            });
+        self.guest_more = left || self.guest_events.is_some() && (self.guest_left || received.is_err());
         if matches!(received, Err(Error::Replaced)) {
             self.replaced.set(true);
         }
-        if received.is_ok() && !self.guest_late() {
+        if received.is_ok() && !left && !self.guest_late() {
             self.refresh_groups_quietly();
         }
-        // A guest does none of the work after (the app does): it only acknowledges.
-        if received.is_ok() && self.guest_events.is_none() {
+        // A guest does none of the work after (the app does): it only acknowledges. Nor is it due between two parts.
+        if received.is_ok() && !left && self.guest_events.is_none() {
             self.after_due = true;
         }
         if received.is_ok()
@@ -2946,10 +2958,19 @@ impl<C: AppContent> Client<C> {
         events
     }
 
-    /// Whether a guest's last `sync` left envelopes at the hub (it takes in one answer a call, `GUEST_BATCH` at a
-    /// time): it syncs again for the rest, as long as it has time. The turn is free between, and nothing piles up.
+    /// Whether the last `sync` or `maintenance` left envelopes at the hub: in parts (`receive_in_parts`), or a guest its rest (it takes in
+    /// one answer a call, `GUEST_BATCH` at a time). It syncs again for them, a guest as long as it has time. The turn is
+    /// free between, and nothing piles up.
     pub fn inbox_more(&self) -> bool {
         self.guest_more
+    }
+
+    /// From now on a sync (and `maintenance`) hands out one full answer of the inbox (100 envelopes) at a time, for a listener that shows
+    /// what it has and syncs again: a device off for long shows its first Yos at once, not all after minutes.
+    /// `inbox_more` says whether there is more; receipts and the like go after the last part. Off, a sync reads to
+    /// the inbox's end, as one that has a single call to show all (a push's pass) needs.
+    pub fn receive_in_parts(&mut self, on: bool) {
+        self.in_parts = on;
     }
 
     /// A guest begins no more requests of an inbox answer after `time` from now (an extension's time is short): what
@@ -3052,11 +3073,16 @@ impl<C: AppContent> Client<C> {
         self.refresh_own_roster()?;
         // All of the work after a sync is done here.
         self.after_due = false;
+        self.guest_more = false;
         let result = (|| {
             if deliver {
                 self.deliver()?;
             }
-            self.receive_all(0)?;
+            if self.receive_pages(0, self.in_parts)? {
+                // Shown first: the rest comes with the next sync, and the work here after it.
+                (self.guest_more, self.after_due) = (true, true);
+                return Ok(());
+            }
             self.answer_due()?;
             self.refresh_groups_quietly();
             self.refresh_certificate()?;
