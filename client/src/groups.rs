@@ -1382,14 +1382,25 @@ impl<C: AppContent> Client<C> {
 
     /// `group_send_token` of one group, as it is or was before a change.
     fn token_of(&self, group: &Group, user: &str) -> Option<String> {
+        full_token(group, self.endorsement_of(group, user)?)
+    }
+
+    fn endorsement_of(&self, group: &Group, user: &str) -> Option<GroupSendEndorsement> {
         if group.endorsed_until <= self.now_s() + 60 {
             return None;
         }
-        let compressed = unhex(group.endorsements.get(user)?)?;
-        let endorsement: GroupSendEndorsement = zkgroup::deserialize(&compressed).ok()?;
-        let token = endorsement.to_token(secret(&key_of(group).ok()?));
-        let full = token.into_full_token(Timestamp::from_epoch_seconds(group.endorsed_until));
-        Some(oyip::b64(&zkgroup::serialize(&full)))
+        zkgroup::deserialize(&unhex(group.endorsements.get(user)?)?).ok()
+    }
+
+    /// A group's endorsement of a member, if it is in date.
+    pub(crate) fn endorsement(&self, id: &str, user: &str) -> Option<GroupSendEndorsement> {
+        self.endorsement_of(self.state.groups.get(id).filter(|g| !g.left)?, user)
+    }
+
+    /// One group send token for exactly these members of a group (spec 3.4).
+    pub(crate) fn token_for(&self, id: &str, users: &[&String]) -> Option<String> {
+        let endorsements: Option<Vec<_>> = users.iter().map(|user| self.endorsement(id, user)).collect();
+        full_token(self.state.groups.get(id)?, GroupSendEndorsement::combine(endorsements?))
     }
 
     /// The hub refused the group send token of the message `seq` to `user`: the endorsements are fetched anew before it
@@ -1440,7 +1451,9 @@ impl<C: AppContent> Client<C> {
     /// A group to ask the hub for now, but for those `tried` already: something waits for its endorsements.
     pub(crate) fn endorsements_to_ask(&self, tried: &std::collections::BTreeSet<String>) -> Option<String> {
         let waits = self.state.outbox.iter().filter(|item| !self.unendorsed(item.seq));
-        let mut groups = waits.flat_map(|item| self.groups_due(item));
+        let once = self.state.sent_once.iter().map(|once| &once.group);
+        let once = once.filter(|id| self.stale_groups().any(|(stale, _)| stale == *id));
+        let mut groups = waits.flat_map(|item| self.groups_due(item)).chain(once);
         groups.find(|id| self.may_ask_endorsements(id) && !tried.contains(*id)).cloned()
     }
 
@@ -1570,15 +1583,22 @@ impl<C: AppContent> Client<C> {
         // Not what goes along with it by itself: this account's key, a group's change.
         let asked = !matches!(content.control(), Some(Control::ProfileKey(_) | Control::Group(_)));
         let message = Message { sent_at_ms, group, content }.encode_with_key(key)?;
-        let message = match group {
+        let mut message = match group {
             Some(_) => self.saying_reads(message)?,
             None => message,
         };
+        // Only what is written to it, not its changes.
+        let written = group.filter(|_| asked && keep);
+        if let Some(tag) = &written {
+            message = self.with_chain(tag, message)?;
+        }
         if transcript {
             self.queue_transcript(&users[0], message.clone())?;
         }
+        let mut queued = Vec::new();
         for user in &users {
             self.enqueue(user, encode(&oyip::seal::envelope::Plain { to: None, content: message.clone().into() }));
+            queued.push((user.clone(), self.state.next_seq));
             if asked {
                 self.command_queued();
             }
@@ -1595,7 +1615,10 @@ impl<C: AppContent> Client<C> {
                 }
             }
         }
-        Ok(())
+        match &written {
+            Some(tag) => self.encrypt_once(tag, &message, &queued),
+            None => Ok(()),
+        }
     }
 
     /// Whether this is the word of a group's change to who is not in it with this account any more: never signed, that
@@ -1618,6 +1641,12 @@ impl<C: AppContent> Client<C> {
                 .is_some_and(|g| !g.left && (user == self.state.user_id || g.members.iter().any(|m| m == user)))
         })
     }
+}
+
+fn full_token(group: &Group, endorsement: GroupSendEndorsement) -> Option<String> {
+    let token = endorsement.to_token(secret(&key_of(group).ok()?));
+    let full = token.into_full_token(Timestamp::from_epoch_seconds(group.endorsed_until));
+    Some(oyip::b64(&zkgroup::serialize(&full)))
 }
 
 /// A group's name, encrypted under its key, padded to the longest a name may be.

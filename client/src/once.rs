@@ -138,6 +138,7 @@ mod tests {
                 path: String::new(),
                 headers: vec![],
                 envelope: vec![],
+                once: Vec::new(),
             })
             .collect();
         let answers = statuses.iter().map(|&status| Some(Ok(Response { status, body: vec![] }))).collect();

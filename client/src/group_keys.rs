@@ -18,6 +18,7 @@ impl<C: AppContent> Client<C> {
             if file != was {
                 self.state.own_chains.clear();
                 self.state.chains_given.clear();
+                self.state.sent_once.clear();
                 self.state.epoch = Some(crate::identity::random());
             }
         }
@@ -35,7 +36,6 @@ impl<C: AppContent> Client<C> {
     }
 
     /// This device's chain for a group, made if there is none.
-    #[cfg_attr(not(test), expect(dead_code, reason = "sending, next"))]
     pub(crate) fn own_chain(&mut self, group: &str) -> Result<&mut OwnChain> {
         // First, whether those here are still its own.
         self.epoch()?;
@@ -108,6 +108,10 @@ impl<C: AppContent> Client<C> {
     /// A message to a group, saying that this device reads the ones encrypted once. An app's whose body carries no
     /// attachments goes as it is.
     pub(crate) fn saying_reads(&mut self, message: Vec<u8>) -> Result<Vec<u8>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.says_no_reads {
+            return Ok(message);
+        }
         let epoch = self.epoch()?;
         Ok(control::with_reads(&message, &epoch).unwrap_or(message))
     }
@@ -115,6 +119,10 @@ impl<C: AppContent> Client<C> {
     /// A receipt (`Plain`) as it goes to the devices that read them (`reads`), saying the same: a device that only
     /// reads says it so. None for anything else.
     pub(crate) fn reads_told(&mut self, plain: &[u8]) -> Result<Option<Vec<u8>>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.says_no_reads {
+            return Ok(None);
+        }
         let Ok(plain) = decode::<Plain>(plain) else { return Ok(None) };
         let Ok(message) = Message::<C>::decode(plain.content.as_slice()) else { return Ok(None) };
         if !matches!(message.content.control(), Some(Control::Receipt)) {

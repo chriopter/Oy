@@ -63,6 +63,7 @@ const STATE: &[Part] = &[
     ("received", Whole),
     ("deferred", List),
     ("waiting", Whole),
+    ("sent_once", Whole),
     ("roster_asked", Map(&[])),
     ("own_chains", Map(&[])),
     ("chains_given", Map(&[])),

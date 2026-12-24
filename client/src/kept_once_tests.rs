@@ -14,18 +14,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const GROUP: [u8; 32] = [9; 32];
 const START: u64 = 1_800_000_000_000;
 
-fn group_id() -> String {
+pub(super) fn group_id() -> String {
     groups::group_id_of(&GROUP)
 }
 
-fn tag(revision: u32) -> GroupTag {
+pub(super) fn tag(revision: u32) -> GroupTag {
     GroupTag { key: GROUP, revision }
 }
 
 /// One that receives, and those who write to the same group, each with a session with it.
-struct World {
-    me: Client,
-    them: Vec<Client>,
+pub(super) struct World {
+    pub(super) me: Client,
+    pub(super) them: Vec<Client>,
     clock: Arc<AtomicU64>,
     inbox: u64,
 }
@@ -43,7 +43,7 @@ fn certificate(of: &Client) -> SenderCertificate {
 }
 
 /// `them`: account and device number of each writer.
-fn world(them: &[(u8, u8)]) -> World {
+pub(super) fn world(them: &[(u8, u8)]) -> World {
     let clock = Arc::new(AtomicU64::new(START));
     let timed = |mut c: Client| {
         let clock = clock.clone();
@@ -99,7 +99,7 @@ impl World {
     }
 
     /// The writer's sender key as it stands.
-    fn key(&mut self, who: usize) -> Vec<u8> {
+    pub(super) fn key(&mut self, who: usize) -> Vec<u8> {
         let them = &mut self.them[who];
         let name = signal::distribution(&group_id(), &them.state.device_key);
         signal::chain_key(&them.own_chain(&group_id()).unwrap().record, name).unwrap()
@@ -140,7 +140,7 @@ impl World {
     }
 
     /// A text encrypted once; the envelope, its time.
-    fn once(&mut self, who: usize, text: &str) -> Vec<u8> {
+    pub(super) fn once(&mut self, who: usize, text: &str) -> Vec<u8> {
         self.pass(1);
         let (plain, at) = (self.text(text).encode().unwrap(), self.now());
         let message = self.encrypted(who, &plain);
@@ -148,7 +148,7 @@ impl World {
     }
 
     /// The same over the session; with the writer's sender key, or without.
-    fn alone(&mut self, who: usize, text: &str, key: Option<Vec<u8>>) -> Vec<u8> {
+    pub(super) fn alone(&mut self, who: usize, text: &str, key: Option<Vec<u8>>) -> Vec<u8> {
         self.pass(1);
         let message = self.text(text).encode().unwrap();
         let message = match key {
@@ -173,7 +173,7 @@ impl World {
     }
 
     /// The hub's answer with these, taken in; whether all of them were saved for the acknowledgement.
-    fn gets(&mut self, envelopes: &[Vec<u8>]) -> Result<()> {
+    pub(super) fn gets(&mut self, envelopes: &[Vec<u8>]) -> Result<()> {
         let received_ms = self.now();
         let items = envelopes.iter().map(|envelope| {
             self.inbox += 1;
@@ -185,7 +185,7 @@ impl World {
     }
 
     /// The texts shown since the last look.
-    fn shown(&mut self) -> Vec<String> {
+    pub(super) fn shown(&mut self) -> Vec<String> {
         let texts = std::mem::take(&mut self.me.state.events).into_iter().filter_map(|event| match event {
             Event::GroupMessage { content: Demo::Text(text), .. } => Some(text),
             _ => None,

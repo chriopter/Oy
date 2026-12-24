@@ -54,6 +54,9 @@ impl<C: AppContent> Client<C> {
             if item.user != user || !item.payloads.is_empty() || item.device.is_some() || !self.still_in_group(item) {
                 continue;
             }
+            if self.goes_once(item.seq) {
+                continue;
+            }
             let plain = item.plain.clone();
             let audience = item.audience.clone();
             if let Ok((payloads, made_for)) = self.atomic(|c| c.encrypt_for(user, &plain, false, &audience)) {
@@ -456,6 +459,7 @@ impl<C: AppContent> Client<C> {
             (self.state.outbox.iter()).filter(|i| !self.has_key(&i.user)).map(|i| i.user.clone()).collect();
         let unread: BTreeSet<String> = unkeyed.into_iter().filter(|user| !self.open_page_of(user)).collect();
         self.split_for_roster();
+        self.settle_once()?;
         // Users whose envelopes another flush is sending, or that cannot be written to now: theirs wait, in order.
         let mut waiting = self.on_their_way();
         let now = self.monotonic();
@@ -492,7 +496,7 @@ impl<C: AppContent> Client<C> {
                 continue;
             }
             let item = &self.state.outbox[i];
-            if self.waits_for_roster(item) {
+            if self.waits_for_roster(item) || self.goes_once(item.seq) {
                 i += 1;
                 continue;
             }
@@ -542,8 +546,30 @@ impl<C: AppContent> Client<C> {
         let mut first = BTreeSet::new();
         // Users one of whose envelopes a `429` holds (4.1): their next ones wait behind it, in order.
         let mut limited = BTreeSet::new();
+        let mut alone = Vec::new();
         let unendorsed = self.endorsements_due();
+        // Messages encrypted once, each with the accounts it goes to now.
+        let mut went_once = BTreeMap::new();
+        let mut once: Vec<Vec<(String, u64)>> = vec![Vec::new(); self.state.sent_once.len()];
         for item in &self.state.outbox {
+            if let Some(at) = self.state.sent_once.iter().position(|once| once.entries.contains(&item.seq)) {
+                // The first of theirs, and what comes after it waits for it.
+                let held = waiting.contains(&item.user)
+                    || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
+                    || self.held_until.deliveries > now;
+                // Several to one group go one after the other, as those to one account.
+                let group = &self.state.sent_once[at].group;
+                let next = went_once.get(&item.user) == Some(group);
+                let leads = first.insert(item.user.clone()) && !limited.contains(&item.user);
+                limited.insert(item.user.clone());
+                if !held && (leads || next) {
+                    went_once.insert(item.user.clone(), group.clone());
+                    once[at].push((item.user.clone(), item.seq));
+                } else {
+                    went_once.remove(&item.user);
+                }
+                continue;
+            }
             // Made before the roster dropped its device, or before the vault was enforced: not sent all the same.
             if item.payloads.is_empty() || self.waits_for_roster(item) {
                 continue;
@@ -675,7 +701,24 @@ impl<C: AppContent> Client<C> {
                 path: api::deliver_path(&user),
                 headers,
                 envelope: body,
+                once: Vec::new(),
             });
+        }
+        for (at, to) in once.into_iter().enumerate().filter(|(_, to)| !to.is_empty()) {
+            let Some(certificate) = &certificate else {
+                awaited = true;
+                continue;
+            };
+            match self.delivery_once(&self.state.sent_once[at], to, certificate) {
+                Ok(delivery) => items.push(delivery),
+                Err(error) => {
+                    self.note(format!("a message for several at once: {error}"));
+                    alone.push(at);
+                }
+            }
+        }
+        for at in alone.into_iter().rev() {
+            self.state.sent_once.remove(at);
         }
         if !too_large.is_empty() {
             self.state.outbox.retain(|item| !too_large.contains(&item.seq));
@@ -697,7 +740,8 @@ impl<C: AppContent> Client<C> {
         }
         let going = Arc::new(());
         self.delivering.retain(|_, going| going.strong_count() > 0);
-        self.delivering.extend(items.iter().map(|d| (d.user.clone(), Arc::downgrade(&going))));
+        let users = items.iter().flat_map(|d| d.once.iter().map(|(user, _)| user).chain([&d.user]));
+        self.delivering.extend(users.map(|user| (user.clone(), Arc::downgrade(&going))));
         let certificate = if awaited { self.certificate_ask(true) } else { None };
         let awaited = certificate.is_some();
         Ok(Deliveries {
@@ -723,6 +767,18 @@ impl<C: AppContent> Client<C> {
         let mut result = Ok(());
         for (item, answer) in deliveries.items.iter().zip(answers) {
             self.delivering.remove(&item.user);
+            if !item.once.is_empty() {
+                item.once.iter().for_each(|(user, _)| drop(self.delivering.remove(user)));
+                match self.delivered_once(item, answer) {
+                    Ok(sent) => {
+                        done.extend(&sent.taken);
+                        taken.extend(&sent.taken);
+                        changed |= sent.changed;
+                    }
+                    Err(error) => result = Err(error),
+                }
+                continue;
+            }
             // Signed with a time the hub's window missed: its clock kept, the envelope goes again, signed anew.
             if let Some(Ok(response)) = &answer {
                 if !item.sealed && self.hub_told_time(response) {
@@ -747,6 +803,9 @@ impl<C: AppContent> Client<C> {
                         None => {}
                     }
                     self.key_word_taken(item.seq);
+                    if let Some(sent) = self.state.outbox.iter().find(|o| o.seq == item.seq).cloned() {
+                        self.chain_given(&sent);
+                    }
                 }
                 Some(Ok(response)) if response.status == status::CONFLICT => {
                     let roster = decode::<api::Devices>(&response.body).map_err(Error::from);
@@ -838,6 +897,10 @@ impl<C: AppContent> Client<C> {
                 _ => {}
             }
         }
+        // What is encrypted once waits for a delivery of an account's own before it.
+        let outbox = &self.state.outbox;
+        let reached: BTreeSet<&String> = outbox.iter().filter(|o| taken.contains(&o.seq)).map(|o| &o.user).collect();
+        changed |= outbox.iter().any(|o| !taken.contains(&o.seq) && reached.contains(&o.user) && self.goes_once(o.seq));
         self.commands_taken(&taken);
         self.state.outbox.retain(|item| !done.contains(&item.seq));
         let outbox = &self.state.outbox;

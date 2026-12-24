@@ -969,6 +969,11 @@ pub fn chain_key(record: &[u8], name: Uuid) -> Result<Vec<u8>> {
     OneChain::of(Some(record))?.key(name)
 }
 
+/// Which chain a sender key is of.
+pub fn chain_id(key: &[u8]) -> Option<u32> {
+    SenderKeyDistributionMessage::try_from(key).ok()?.chain_id().ok()
+}
+
 /// Encrypts with this device's chain: the message, and the record one place further, to be saved before it leaves.
 pub fn chain_encrypt(record: &[u8], name: Uuid, plain: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut chain = OneChain::of(Some(record))?;

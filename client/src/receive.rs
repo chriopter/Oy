@@ -1365,6 +1365,10 @@ impl<C: AppContent> Client<C> {
                 let tag = Message::<C>::decode(&message).ok().and_then(|m| m.group);
                 let in_group = self.both_in(tag.as_ref(), user);
                 if in_group {
+                    let message = match error.ratchet_key() {
+                        Some(_) => message,
+                        None => self.again_with_chain(message, tag.as_ref(), device),
+                    };
                     self.enqueue_with_urgency(user, encode(&Plain { to: None, content: message.into() }), true);
                     self.state.outbox.back_mut().expect("enqueued").audience = vec![device];
                 }

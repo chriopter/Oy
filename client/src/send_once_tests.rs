@@ -1,0 +1,154 @@
+//! Which key a group's message goes with, and to whom it goes once (spec 3.4), without a network.
+use super::device_tests::{phone, rostered, Client};
+use super::group_keys::MAY_HAVE;
+use super::kept_once_tests::{group_id, tag, world, World};
+use super::state::Reads;
+use super::*;
+use crate::demo::Demo;
+use oyip::seal::control;
+
+const EPOCH: [u8; 8] = [7; 8];
+
+/// One who writes to a group and one who reads it, and has the writer's key.
+fn writes() -> World {
+    let mut w = world(&[(7, 17)]);
+    let (me, device) = (w.me.user_id().to_owned(), w.me.state.device_key);
+    let them = &mut w.them[0];
+    them.state.group_send = true;
+    them.state.contacts.get_mut(&me).unwrap().reads = vec![Reads { device, epoch: Some(EPOCH), at: 1 }];
+    them.own_chain(&group_id()).unwrap();
+    them.state.chains_given.entry(group_id()).or_default().0.insert(device, EPOCH);
+    w
+}
+
+fn chain(c: &mut Client) -> u32 {
+    let name = signal::distribution(&group_id(), &c.state.device_key);
+    signal::chain_id(&signal::chain_key(&c.own_chain(&group_id()).unwrap().record, name).unwrap()).unwrap()
+}
+
+/// Queues a text for `to`; whether it brings a key, and whether it goes once.
+fn says(c: &mut Client, to: &str) -> (bool, bool) {
+    c.queue(&[to.to_owned()], Some(tag(1)), Demo::Text("one".into())).unwrap();
+    let item = c.state.outbox.back().unwrap();
+    let plain = decode::<oyip::seal::envelope::Plain>(&item.plain).unwrap();
+    (control::sender_key_in(plain.content.as_slice()).is_some(), c.goes_once(item.seq))
+}
+
+/// A key ends after 100 messages, after 7 days, and once a device that has it, or may, is none of the group's any more.
+#[test]
+fn a_key_ends_in_time_and_with_who_has_it() {
+    type Change = fn(&mut Client, &str, &Key);
+    fn chain_of(c: &mut Client) -> &mut state::OwnChain {
+        c.state.own_chains.get_mut(&group_id()).unwrap()
+    }
+    fn given(c: &mut Client) -> &mut std::collections::BTreeMap<Key, [u8; 8]> {
+        &mut c.state.chains_given.get_mut(&group_id()).unwrap().0
+    }
+    // What changed; whether the key is a new one; whether the message brings a key; whether it goes once.
+    let cases: [(&str, Change, [bool; 3]); 13] = [
+        ("nothing", |_, _, _| {}, [false, false, true]),
+        ("99 used", |c, _, _| chain_of(c).used = 99, [false, false, true]),
+        ("100 used", |c, _, _| chain_of(c).used = 100, [true, true, false]),
+        ("not 7 days", |c, _, _| chain_of(c).since -= signal::CHAIN_MS - 60_000, [false, false, true]),
+        ("7 days", |c, _, _| chain_of(c).since -= signal::CHAIN_MS + 60_000, [true, true, false]),
+        ("one gone that had it", |c, _, _| given(c).extend([([5; 32], EPOCH)]), [true, true, false]),
+        ("one gone that may", |c, _, _| given(c).extend([([5; 32], MAY_HAVE)]), [true, true, false]),
+        (
+            "one gone that lost it",
+            |c, _, _| {
+                given(c).extend([([5; 32], EPOCH)]);
+                c.lost_chains(&[5; 32]);
+            },
+            [true, true, false],
+        ),
+        (
+            "one gone that came on the way",
+            |c, me, _| {
+                let (first, next) = (rostered(&phone(1, 1)), rostered(&phone(1, 2)));
+                let account = phone(1, 1).my_account_key();
+                c.take_devices(me, account, &[first, next], None).unwrap();
+                c.take_devices(me, account, &[first], None).unwrap();
+            },
+            [true, true, false],
+        ),
+        ("lost, and still there", |c, _, device| c.lost_chains(device), [false, true, false]),
+        (
+            "begun anew",
+            |c, me, _| {
+                c.state.contacts.get_mut(me).unwrap().reads[0].epoch = Some([8; 8]);
+            },
+            [false, true, false],
+        ),
+        (
+            "a build that does not read them",
+            |c, me, _| {
+                c.state.contacts.get_mut(me).unwrap().reads[0].epoch = None;
+            },
+            [false, false, false],
+        ),
+        ("switched off", |c, _, _| c.set_group_send(false), [false, false, false]),
+    ];
+    for (what, change, [anew, key, once]) in cases {
+        let mut w = writes();
+        let (me, device) = (w.me.user_id().to_owned(), w.me.state.device_key);
+        let them = &mut w.them[0];
+        let before = chain(them);
+        change(them, &me, &device);
+        assert_eq!(says(them, &me), (key, once), "{what}");
+        assert_eq!(chain(them) != before, anew, "{what}");
+    }
+}
+
+/// Who is blocked, or whose new key is not confirmed, gets neither a key nor anything encrypted once.
+#[test]
+fn who_is_held_back_is_no_part_of_it() {
+    let changes: [fn(&mut state::Contact); 3] = [|c| c.blocked = true, |c| c.unconfirmed = true, |c| c.gone = true];
+    for change in changes {
+        let mut w = writes();
+        let me = w.me.user_id().to_owned();
+        let them = &mut w.them[0];
+        // One on its way when it happens gets a delivery of its own, which today's rules hold.
+        assert_eq!(says(them, &me), (false, true));
+        change(them.state.contacts.get_mut(&me).unwrap());
+        them.settle_once().unwrap();
+        assert!(them.state.sent_once.is_empty());
+        assert_eq!(says(them, &me), (false, false));
+    }
+}
+
+/// A key counts as given once the hub took the message that brought it, to the devices that message was made for: never
+/// from the message alone, nor for a key that ended meanwhile.
+#[test]
+fn a_key_counts_once_the_hub_has_it() {
+    for ended in [false, true] {
+        let mut w = writes();
+        let (me, device) = (w.me.user_id().to_owned(), w.me.state.device_key);
+        let them = &mut w.them[0];
+        them.state.chains_given.clear();
+        assert_eq!(says(them, &me), (true, false));
+        assert_eq!(them.state.chains_given[&group_id()].0[&device], MAY_HAVE);
+        assert_eq!(says(them, &me), (true, false), "nothing taken yet");
+        let mut item = them.state.outbox[0].clone();
+        item.made_for = vec![device];
+        if ended {
+            them.state.own_chains.clear();
+            them.own_chain(&group_id()).unwrap();
+        }
+        them.chain_given(&item);
+        them.beside.envelopes_unsaved.set(false);
+        assert_eq!(says(them, &me), (ended, !ended));
+        assert_eq!(them.beside.envelopes_unsaved.get(), !ended, "saved before it goes, whoever queued it");
+    }
+}
+
+/// A key reads what is encrypted from then on, nothing of before.
+#[test]
+fn who_comes_later_reads_nothing_of_before() {
+    let mut w = world(&[(7, 17)]);
+    let before = w.once(0, "before");
+    let key = w.key(0);
+    let brings = w.alone(0, "brings the key", Some(key));
+    let after = w.once(0, "after");
+    w.gets(&[brings, before, after]).unwrap();
+    assert_eq!(w.shown(), ["brings the key", "after"]);
+}

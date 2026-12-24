@@ -43,6 +43,8 @@ pub mod once;
 mod outbox;
 mod prekeys;
 mod probe;
+#[cfg(test)]
+mod send_once_tests;
 pub use probe::ProbeRequest;
 #[cfg(test)]
 mod receipt_tests;
@@ -51,6 +53,7 @@ mod receive;
 pub mod relay;
 pub mod sealed;
 pub mod security;
+mod send_once;
 pub mod shared;
 pub mod shared_media;
 mod siblings;
@@ -551,6 +554,8 @@ struct Delivery {
     path: String,
     headers: Vec<(String, String)>,
     envelope: Vec<u8>,
+    /// One message for several accounts at once (`send_once`): each with its entry in the outbox, `user` the group.
+    once: Vec<(String, u64)>,
 }
 
 /// Whether a queued message is this account's profile key (type 10).
@@ -876,6 +881,9 @@ pub struct Client<C: AppContent> {
     /// How many receives fail once done, taken back whole (`fail_receives_for_tests`).
     #[cfg(any(test, feature = "test-support"))]
     failing_receives: usize,
+    /// As a build that does not read a group's messages encrypted once: it never says so.
+    #[cfg(any(test, feature = "test-support"))]
+    says_no_reads: bool,
     /// The hub's zkgroup public params the app pins (spec 3.4, `set_zk_params`): none, no groups.
     zk: Option<zkgroup::ServerPublicParams>,
     /// Today's group auth credential, for the day it is (seconds), fetched once a day.
@@ -1480,6 +1488,8 @@ impl<C: AppContent> Client<C> {
             passed_ms: 0,
             #[cfg(any(test, feature = "test-support"))]
             failing_receives: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            says_no_reads: false,
             zk: groups::test_zk(),
             group_auth: None,
             key_pause: (0, 0),
@@ -2174,6 +2184,9 @@ impl<C: AppContent> Client<C> {
                     match own || devices.iter().any(|d| d.key == old.key) {
                         true => self.records.delete_session(&self.address(user, old.slot)?),
                         false => self.device_gone(user, *old)?,
+                    }
+                    if !devices.iter().any(|d| d.key == old.key) {
+                        self.device_out(user, old.key);
                     }
                     // Kept with its session for what it sent before (`gone`), unless that is gone too.
                     if !devices.iter().any(|d| d.key == old.key) && !self.is_gone(user, old) {
@@ -2902,6 +2915,7 @@ impl<C: AppContent> Client<C> {
     pub fn forget_deliveries(&mut self, deliveries: &Deliveries) {
         for item in &deliveries.items {
             self.delivering.remove(&item.user);
+            item.once.iter().for_each(|(user, _)| drop(self.delivering.remove(user)));
         }
         if deliveries.certificate.is_some() {
             self.certificate_unasked();
@@ -4332,6 +4346,7 @@ mod handle_tests {
                     path: String::new(),
                     headers: vec![],
                     envelope: vec![],
+                    once: Vec::new(),
                 }],
                 _going: Default::default(),
             };
@@ -4383,6 +4398,7 @@ mod handle_tests {
             path: format!("/{}/{user}/{seq}", if user == 7 { "panic" } else { "u" }),
             headers: vec![],
             envelope: vec![],
+            once: Vec::new(),
         };
         let items: Vec<Delivery> = (0..400).flat_map(|u| [item(u, 2 * u as u64), item(u, 2 * u as u64 + 1)]).collect();
         let paths: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
@@ -4431,6 +4447,7 @@ mod handle_tests {
                 path: String::new(),
                 headers: vec![],
                 envelope: vec![],
+                once: Vec::new(),
             }],
             _going: Default::default(),
         }

@@ -1039,6 +1039,19 @@ pub struct AskedAgain {
     pub times: u32,
 }
 
+/// A group's message encrypted once (`signal::chain_encrypt`), as it goes until the hub took it for each account it is
+/// for: again only as it is, so a place in the chain never carries two.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOnce {
+    /// The group's id (hex).
+    pub group: String,
+    pub sent_at: u64,
+    #[serde(with = "compact::bytes")]
+    pub message: Vec<u8>,
+    /// The outbox's entries (`Outgoing::seq`) it goes for. Without it, or with a build of before, each goes alone.
+    pub entries: Vec<u64>,
+}
+
 /// A contact's resend trail as the store has it (`Store::trail`).
 #[derive(Debug, Default, Deserialize)]
 pub struct Trail {
@@ -1463,6 +1476,11 @@ pub struct State<C> {
     pub own_chains: Shared<BTreeMap<String, OwnChain>>,
     #[serde(default, skip_serializing_if = "chainless")]
     pub chains_given: Shared<BTreeMap<String, Given>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent_once: Vec<SendOnce>,
+    /// The hub takes a message for several accounts at once, as last known (`Client::set_group_send`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub group_send: bool,
     /// A group's messages encrypted once whose sender key is not here (yet), the oldest first (`kept_once`); each itself is
     /// beside the sessions (`signal::Waiting`).
     #[serde(default, skip_serializing_if = "nothing_waits")]

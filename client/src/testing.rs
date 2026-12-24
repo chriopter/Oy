@@ -44,6 +44,17 @@ impl<C: AppContent> Store<C> for Memory<C> {
     }
 }
 
+/// Every message encrypted once that left this process, by its place in its chain: again only as it was.
+pub(crate) fn left_once(message: &[u8]) {
+    type Place = ([u8; 16], u32, u32);
+    static LEFT: Mutex<BTreeMap<Place, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    let made = libsignal_protocol::SenderKeyMessage::try_from(message).expect("a message encrypted once");
+    let place = (*made.distribution_id().as_bytes(), made.chain_id(), made.iteration());
+    let mut left = LEFT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = left.entry(place).or_insert_with(|| message.to_vec());
+    assert!(first.as_slice() == message, "a place in a chain twice, with other content: {place:?}");
+}
+
 impl<C: AppContent> Client<C> {
     /// What a step left in memory that says something is under way, though none is: nothing may be there between two
     /// steps while nothing is on its way.
@@ -149,6 +160,11 @@ impl<C: AppContent> Client<C> {
     /// taken back and they come again.
     pub fn fail_receives_for_tests(&mut self, times: usize) {
         self.failing_receives = times;
+    }
+
+    /// Says from now on what a build says that does not read a group's messages encrypted once.
+    pub fn say_no_reads_for_tests(&mut self) {
+        self.says_no_reads = true;
     }
 
     pub(crate) fn received_for_tests(&mut self) -> Result<()> {
