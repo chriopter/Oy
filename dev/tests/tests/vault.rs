@@ -5606,3 +5606,71 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
     a.write_storage().unwrap();
     assert_eq!(count(), before, "a yes said before lets nothing else past");
 }
+
+/// A checked key on an account that has a device of a build of before too (`OLDER_BIN`: Oy 0.4.0, `OLD_BIN`: 0.8.0,
+/// built with `old_client.rs`): that one reads the storage, names the friend anew and writes it again. The binding goes
+/// through it as it is, to a device there and to one new, and nobody is held.
+#[test]
+#[ignore = "needs OLD_BIN and OLDER_BIN"]
+fn a_checked_key_goes_through_a_device_of_before() {
+    for bin in ["OLDER_BIN", "OLD_BIN"] {
+        for by_code in [false, true] {
+            let what = format!("{bin}, by code {by_code}");
+            let (url, zk) = hub();
+            let zk = zk.of("duo").to_vec();
+            let line = ohttp(&url, "duo");
+            let dir = std::env::temp_dir().join(format!("oy-bound-{}-{bin}-{by_code}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (file, state) = (dir.join("0.sqlite"), dir.join("state.json"));
+            let name = format!("BOUND{by_code}{}", bin.len());
+            let friend = register(line.clone(), &format!("{name}F"), None, &zk);
+            let mut a = register(line.clone(), &name, None, &zk);
+            let secret = Some(a.account_secret());
+            // The device of before: signed in here, from then on only that build opens it.
+            let db = Arc::new(oy_client::statedb::StateDb::open_fresh(&file, [9; 32], Arc::new(|_| {})).unwrap());
+            let store = Arc::new(oy_client::statedb::DbStore::new(db, None, None));
+            let old = Client::register_username_saved(
+                line.clone(),
+                store,
+                [9; 32],
+                &name,
+                secret,
+                None,
+                None,
+                Push::none(),
+                None,
+            );
+            drop(ready(old.unwrap(), &zk));
+            let who = friend.user_id().to_owned();
+            let found = a.whois_begin(&who).unwrap().ask().unwrap();
+            a.set_friend(&who, Some("Mia".into()), None).unwrap();
+            a.match_code(&who, &found.account_key).unwrap();
+            if !by_code {
+                a.set_verified(&who, true).unwrap();
+            }
+            a.write_storage().unwrap();
+            std::fs::write(&state, serde_json::to_vec(&(&url, &zk)).unwrap()).unwrap();
+            let mut app = std::process::Command::new(std::env::var(bin).expect(bin));
+            app.env("STATE", &state).env("READ", &file).env("APP", "duo/cli/1").env("WRITES", &who).arg("--nocapture");
+            let ran = app.output().unwrap();
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stderr));
+            a.read_storage_for_tests().unwrap();
+            let mut new = register(line.clone(), &name, secret, &zk);
+            for c in [&mut a, &mut new] {
+                c.sync(0).unwrap();
+                c.acknowledge_only(|_| true);
+                let named = c.friends().into_iter().find(|f| f.user == who).and_then(|f| f.name);
+                assert_eq!(named.as_deref(), Some("Of before"), "{what}: written by the build of before");
+            }
+            new.set_friend(&who, Some("Mia".into()), None).unwrap();
+            new.whois_begin(&who).unwrap().ask().unwrap();
+            new.send(&who, Demo::Text("on".into())).unwrap();
+            for c in [&a, &new] {
+                let c = c.contact_info(&who).expect("a contact");
+                assert_eq!((c.verified, c.code, c.unconfirmed), (!by_code, by_code, false), "{what}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
