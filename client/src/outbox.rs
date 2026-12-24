@@ -497,7 +497,7 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         let mut items = Vec::new();
-        let (mut too_large, mut unsealed) = (Vec::new(), Vec::new());
+        let (mut too_large, mut unsealed, mut receipts) = (Vec::new(), Vec::new(), Vec::new());
         // What goes sealed waits for a certificate in date: never identified instead, that names its sender (4.1).
         let certificate = self.certificate();
         let mut awaited = false;
@@ -582,7 +582,7 @@ impl<C: AppContent> Client<C> {
                     continue;
                 }
                 if is_receipt::<C>(item) {
-                    unsealed.push(item.seq);
+                    receipts.push(item.seq);
                     continue;
                 }
             }
@@ -635,6 +635,8 @@ impl<C: AppContent> Client<C> {
                 self.drop_one("too large for an envelope".into());
             }
         }
+        // No message is lost with a receipt: not counted among the dropped.
+        self.state.outbox.retain(|item| !receipts.contains(&item.seq));
         for seq in unsealed {
             self.forget_waiting(seq, "a word to who cannot be told sealed");
         }
