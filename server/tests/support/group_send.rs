@@ -79,7 +79,9 @@ async fn member(cluster: &MurmCluster, name: &str, at: &[usize], app: &str) -> M
         let answer = answer.unwrap();
         assert_eq!(answer.status(), 200, "{name} at hub-{i}");
         let user = oyip::decode::<api::Registered>(&answer.bytes().await.unwrap()).unwrap().user_id;
-        phones.push(Phone { user, device, hash: [0; 32], auth, last_time: AtomicU64::new(0) });
+        // Its own key's list: right for an account of one device.
+        let hash = devices::hash(&public(&account), &[device_key]);
+        phones.push(Phone { user, device, hash, auth, last_time: AtomicU64::new(0) });
         // Its build, and where it fetches.
         assert_eq!(inbox(phones.last().unwrap(), url, app, 0).await.len(), 0);
     }
@@ -929,22 +931,12 @@ async fn group_send_builds_beside_a_release_before() {
         assert_eq!(count(&db, "device_build").unwrap_or(0), 0, "not known there: what waits is kept");
     }
     // A hub that joins them has it as well.
-    let pin = {
-        let config = fs::read_to_string(cluster.root.join("config-0/murmur.toml")).unwrap();
-        let config: toml::Table = toml::from_str(&config).unwrap();
-        config["cluster"]["operator_keys"][0].as_str().unwrap().to_owned()
-    };
-    cluster.configure(3, "z4", &pin);
-    let join = Launch::Join(cluster.authorize(3, 0, &[]));
     let section = cluster.group_send.take();
     let env = match std::env::var("OY_OLD_BIN") {
         Ok(_) => [("YO_TEST_BIN", &old[..])],
         Err(_) => [("YO_TEST_OLD_GROUP_SEND", "1")],
     };
-    let (hub, url) = cluster.spawn_with(3, join, &env).await;
-    cluster.hubs.push(hub);
-    cluster.urls.push(url);
-    cluster.wait_serving(3).await;
+    join_fourth(&mut cluster, &env).await;
     cluster.group_send = section;
     wait_for("the new hub has them", Duration::from_secs(20), || {
         builds(&cluster, 4, &ann.phones[0]) == [left[0]; 4] && builds(&cluster, 4, &ben.phones[0]) == [left[1]; 4]
@@ -960,4 +952,98 @@ async fn group_send_builds_beside_a_release_before() {
     known_build(&cluster, &ben.phones[0], OLD).await;
     assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], NEW, 0).await.len(), 0);
     known_build(&cluster, &ben.phones[0], NEW).await;
+}
+
+/// A fourth hub joins, started with `env`.
+async fn join_fourth(cluster: &mut MurmCluster, env: &[(&str, &str)]) {
+    let config = fs::read_to_string(cluster.root.join("config-0/murmur.toml")).unwrap();
+    let config: toml::Table = toml::from_str(&config).unwrap();
+    cluster.configure(3, "z4", config["cluster"]["operator_keys"][0].as_str().unwrap());
+    let join = Launch::Join(cluster.authorize(3, 0, &[]));
+    let (hub, url) = cluster.spawn_with(3, join, env).await;
+    cluster.hubs.push(hub);
+    cluster.urls.push(url);
+    cluster.wait_serving(3).await;
+}
+
+/// Messages made ordinary envelopes for a new app, then hubs of the release before, then this one without the section:
+/// the app, put back meanwhile, is handed none of them at any hub, also one that joined since; its other Yos come as
+/// ever, at once where it waits for one, and nothing answers its long poll in vain. New again it gets each once, but not
+/// while one hub is configured with a later build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "withheldann", &[0], NEW).await;
+    let phone = &ann.phones[0];
+    let mut sender = Sender::new();
+    for (i, text) in [(2, &b"one"[..]), (0, b"two")] {
+        let body = sender.seal(&[to(&ann)], text, SIZE).await;
+        assert_eq!(sent(&cluster.urls[i], &token(&[ann.user()]), body).await, []);
+    }
+    let hers = gets(phone, &cluster.urls[0], 2).await;
+    known_build(&cluster, phone, NEW).await;
+    let done = cluster.command(1, &["group-send-back"]);
+    assert!(done.contains("ok: 2 waiting") && done.contains(" 0 kept "), "{done}");
+    for i in 0..3 {
+        put_back(&mut cluster, i).await;
+    }
+    cluster.three_voters().await;
+    cluster.group_send = None;
+    for i in 0..3 {
+        cluster.restart(i).await;
+    }
+    cluster.three_voters().await;
+    join_fourth(&mut cluster, &[]).await;
+    let mut yos = 0;
+    for i in [0, 1, 3] {
+        let status = definite(async || deliver_status(&cluster.urls[i], &phone.user, &phone.hash, 1).await).await;
+        assert_eq!(status, 202);
+        yos += 1;
+    }
+    let sealed = |got: &[api::InboxItem]| got.iter().all(|i| i.envelope.as_slice()[0] == oyip::seal::envelope::SEALED);
+    for url in cluster.urls.iter().chain(&cluster.urls) {
+        wait_until_async(Duration::from_secs(20), async || {
+            let got = inbox(phone, url, OLD, 0).await;
+            assert!(sealed(&got), "one her app cannot open, at {url}");
+            got.len() == yos
+        })
+        .await;
+    }
+    let got = inbox(phone, &cluster.urls[0], OLD, 0).await;
+    phone.ack(&cluster.urls[0], got.iter().map(|i| i.id).collect()).await;
+    // A long poll lasts as long as it asks to, wherever: those withheld end none. (The first may still find the word of
+    // the deletes on its way.)
+    for url in &cluster.urls {
+        inbox(phone, url, OLD, 1).await;
+        let started = std::time::Instant::now();
+        assert_eq!(inbox(phone, url, OLD, 5).await.len(), 0);
+        assert!(started.elapsed() > Duration::from_millis(4500), "{:?} at {url}", started.elapsed());
+    }
+    // And a Yo ends it.
+    let started = std::time::Instant::now();
+    let (got, status) = tokio::join!(inbox(phone, &cluster.urls[0], OLD, 20), async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        deliver_status(&cluster.urls[1], &phone.user, &phone.hash, 1).await
+    });
+    assert_eq!((status, got.len(), sealed(&got)), (202, 1, true));
+    assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    phone.ack(&cluster.urls[0], vec![got[0].id]).await;
+    // One hub with a later build: by the higher, everywhere.
+    cluster.group_send = Some("ios = 202612250000");
+    cluster.restart(1).await;
+    for url in &cluster.urls {
+        wait_until_async(Duration::from_secs(20), async || inbox(phone, url, NEW, 0).await.is_empty()).await;
+    }
+    cluster.group_send = Some("ios = 202612240000");
+    cluster.restart(1).await;
+    wait_until_async(Duration::from_secs(20), async || !inbox(phone, &cluster.urls[0], NEW, 0).await.is_empty()).await;
+    let got = gets(phone, &cluster.urls[0], 2).await;
+    assert_eq!(got, hers, "the same, with their ids and times");
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"one");
+    assert_eq!(open(&ann, got[1].envelope.as_slice()).await, b"two");
+    phone.ack(&cluster.urls[0], got.iter().map(|e| e.id).collect()).await;
+    for url in &cluster.urls {
+        assert_eq!(inbox(phone, url, NEW, 0).await.len(), 0, "once");
+    }
 }
