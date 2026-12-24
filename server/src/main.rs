@@ -1091,12 +1091,11 @@ async fn main() {
         }
         return;
     }
-    if let Some((command, args)) = args
-        .split_first()
-        .filter(|(cmd, _)| matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload" | "leader-handoff"))
-    {
+    if let Some((command, args)) = args.split_first().filter(|(cmd, _)| {
+        matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload" | "leader-handoff" | "group-send-back")
+    }) {
         const USAGE: &str = "usage: oy {leave|remove NODE|remove --id ID --generation G|status --json|reload|\
-                             leader-handoff} [--config DIR]";
+                             leader-handoff|group-send-back} [--config DIR]";
         // The command as the running hub takes it, and what is left for `--config`.
         let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),

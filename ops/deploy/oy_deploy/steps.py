@@ -1576,6 +1576,24 @@ exit 1
 """
 
 
+GROUP_BACK = "no waiting group message a release before would not hand out"
+
+
+def group_back(n: Node, new: str) -> str:
+    """Refuses `new` (quoted) where it does not know the table `group_message` (a release before Oy 0.10) and the running
+    one does, while rows of it wait at any node or may still come: a node of before hands out none of them. `oy
+    group-send-back` makes them ordinary envelopes. Refused when a node does not say how many it has."""
+    word = json_field('"" if "group_send" not in s else "still taken" if s["group_send"]["on"] else ", ".join('
+                      '"%s %s" % (k, "does not say" if v is None else v) for k, v in s["group_send"]["rows"].items() if v != 0)')
+    return f"""if grep -aq group_message {new} || ! grep -aq group_message {q(n.bin)}; then exit 0; fi
+w=$({mesh_cmd(n, "status", "--json")} | {word}) || w="no status"
+[ -z "$w" ] && exit 0
+rm -f {new}
+echo "refused: {n.id} would go back to an oy that hands out no waiting group message ($w): run oy group-send-back there first (OPERATING.md)" >&2
+exit 1
+"""
+
+
 CONFIG_CHECK = "the new binary reads this node's configuration (else nothing is swapped or restarted)"
 
 
@@ -1628,6 +1646,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
                       stdin=("file", binary)))
     if not alone:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
+    steps.append(Step("update", GROUP_BACK, n, group_back(n, new)))
     steps.append(Step("update", CONFIG_CHECK, n, config_check(n, new)))
     steps.append(service_units_check(n, new) if services else no_services_check(n, new))
     steps += [

@@ -89,7 +89,7 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     out = dry(tmp_path, capsys, "update", "hub-6", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
-                      steps.SAME_WIRE, steps.CONFIG_CHECK, steps.NO_SERVICES_CHECK, steps.UNIT_SETTINGS,
+                      steps.SAME_WIRE, steps.GROUP_BACK, steps.CONFIG_CHECK, steps.NO_SERVICES_CHECK, steps.UNIT_SETTINGS,
                       "hand leadership over (if it leads)",
                       "swap binary (the one before kept as .prev)", "restart", "wait healthy", "catch up",
                       "the leader answers this node", "the leader answers this node"]
@@ -167,6 +167,29 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     assert seen.read_text().split() == ["check-config", "--config", f"{tmp_path}/hub.toml"]
     plan = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=False)]
     assert plan.index(steps.CONFIG_CHECK) < plan.index("swap binary (the one before kept as .prev)") < plan.index("restart")
+
+
+@pytest.mark.parametrize("knows, new_knows, said, allowed", [
+    (True, True, {"on": True, "rows": {"hub-1": 5}}, True),  # another release that has them
+    (False, False, {}, True),
+    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 0}}, True),
+    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}, False),
+    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": None}}, False),  # hub-2 does not say
+    (True, False, {"on": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),
+    (True, False, None, False),  # the hub does not answer
+])
+def test_a_way_back_waits_for_the_group_messages(tmp_path, knows, new_knows, said, allowed):
+    """A release that does not know `group_message` hands out none of its rows: refused while any node has some."""
+    n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
+    new = tmp_path / "oy.new"
+    answer = "exit 1" if said is None else "echo '" + json.dumps({"id": "hub-1", **({"group_send": said} if said else {})}) + "'"
+    for path, table in ((tmp_path / "oy", knows), (new, new_knows)):
+        path.write_text(f"#!/bin/sh\n# {'group_message' if table else 'message'}\n{answer}\n")
+        path.chmod(0o755)
+    run = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + steps.group_back(n, str(new))], capture_output=True, text=True)
+    assert (run.returncode == 0) == allowed, run.stderr
+    assert new.exists() == allowed
+    assert allowed or "oy group-send-back" in run.stderr
 
 
 def test_no_secret_on_any_command_line():

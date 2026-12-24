@@ -626,6 +626,9 @@ impl Admin {
                 ["report", name, result, node, reason] => report(hub, store, name, result, node, reason).await,
                 // Every vault of a test network's app deleted (`oy vault reset`).
                 ["vault-reset", app] => hub.reset_vaults(app).await,
+                // Before a release that does not know them: what waits of messages to several accounts made ordinary
+                // envelopes (`oy group-send-back`).
+                ["group-send-back"] => hub.go_back().await,
                 // An operator's role change (`oy grant --apply`), checked here and at the leader.
                 ["grant", text] => apply_grant(store, text).await,
                 // The services of the mesh (`oy service …`, spec 4.5).
@@ -708,6 +711,11 @@ impl Admin {
         // `--via` pins) and the address the others dial; the mesh it belongs to and the operator keys it trusts.
         let contact = node.contact();
         let trust = json!({"mesh": store.mesh, "operator_keys": store.operator_keys});
+        // Messages to several accounts (spec 3.4): whether an app's are taken, the rows each node holds that wait (null:
+        // it does not say) and the bodies here. A node goes back to a release before only once none wait anywhere.
+        let (rows, bodies) = store.shared_left().await;
+        let configured = hub.apps().iter().any(|app| app.config.group_send.is_some());
+        let group_send = json!({"on": configured && !store.sharing.going_back(), "rows": rows, "bodies": bodies});
         // Every table as murmur.toml makes it and where it lives here, one line each; what does not fit says so.
         let tables: Vec<String> = node.tables().map(|t| t.iter().map(|t| t.line()).collect()).unwrap_or_default();
         Ok(json!({
@@ -723,6 +731,7 @@ impl Admin {
             "verify_warnings": node.verify_warnings(),
             "verify": if node.verify_enforced() { "enforce" } else { "warn" },
             "pending_parity_copies": here.pending,
+            "group_send": group_send,
             "media": {"starts_in": 0, "done": here.media - here.distributing, "total": here.media},
             "apps": here.apps,
             // This node's number (the lowest ten bits of its inbox ids) and every number the mesh gave out, for good.

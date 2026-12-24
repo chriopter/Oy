@@ -503,6 +503,37 @@ impl Hub {
         Ok(hub)
     }
 
+    /// `oy group-send-back`, before this node goes back to a release that does not know messages to several accounts: the
+    /// mesh takes none until its next start (`node_feature`), and all that wait, at whichever node, become ordinary
+    /// envelopes. Safe to repeat; done once two passes in a row, further apart than the others need to hear of it, find
+    /// none.
+    pub(crate) async fn go_back(self: &Arc<Self>) -> std::io::Result<String> {
+        const PASSES: usize = 60;
+        let store = self.db.murm.as_ref().ok_or_else(|| std::io::Error::other("no mesh: nothing waits"))?;
+        store.sharing.go_back();
+        let noted = self.blocking(|hub| hub.db.note_features()).await.map_err(|_| std::io::Error::other("stopping"))?;
+        noted.map_err(std::io::Error::other)?;
+        let (mut made, mut none, mut last) = (0, 0, String::new());
+        for _ in 0..PASSES {
+            match store.unshare().await {
+                Ok((0, _)) => none += 1,
+                Ok((seen, stay)) => {
+                    (none, made) = (0, made + seen - stay);
+                    last = format!("{stay} stay: their body is at no node that answers");
+                }
+                Err(error) => (none, last) = (0, error.to_string()),
+            }
+            if none == 2 {
+                store.sweep_bodies(self.clock_ms(), false).await.map_err(std::io::Error::other)?;
+                return Ok(format!(
+                    "ok: {made} waiting messages are ordinary ones now, none is left; none taken until oy starts again"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+        Err(std::io::Error::other(format!("{made} made ordinary ones, but not all: {last}; run it again")))
+    }
+
     /// An envelope came to this node: the long polls of its device answer. For a body of several accounts' message, those
     /// of the devices whose rows were here before it. Not one that is not handed it (`shared::Reads`): it would answer
     /// with nothing and ask again at once.

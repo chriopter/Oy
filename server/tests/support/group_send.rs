@@ -518,3 +518,68 @@ async fn a_message_for_many_follows_its_device_and_finds_its_body() {
     wait_for("his row is gone everywhere", Duration::from_secs(30), || rows(&cluster, "group_message") == [0, 0, 0])
         .await;
 }
+
+/// The way back: `oy group-send-back` on one node makes every row that waits, at any node, an ordinary envelope of the
+/// same id and time, and the mesh takes no more until it starts again. With `OY_OLD_BIN` (a release's `oy` from before)
+/// all three nodes then run that, which hands them out, and this build again after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_for_many_survives_the_way_back() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    let ann = member(&cluster, "backann", &[0], NEW).await;
+    let ben = member(&cluster, "backben", &[1], NEW).await;
+    let cleo = member(&cluster, "backcleo", &[2], NEW).await;
+    let people = [&ann, &ben, &cleo];
+    let (users, all) = (people.map(Member::user), people.map(to));
+    let mut sender = Sender::new();
+    for n in 0..5u8 {
+        let body = sender.seal(&all, &[b'n', n + 1], SIZE).await;
+        assert_eq!(sent(&cluster.urls[usize::from(n) % 3], &token(&users), body).await, []);
+    }
+    // Hers are half fetched already.
+    let first = inbox(&ann.phones[0], &cluster.urls[0], NEW, 0).await;
+    assert_eq!(first.len(), 5);
+    ann.phones[0].ack(&cluster.urls[0], first[..2].iter().map(|e| e.id).collect()).await;
+    let before: Vec<_> = futures_util::future::join_all(
+        people.iter().enumerate().map(|(i, who)| inbox(&who.phones[0], &cluster.urls[i], NEW, 0)),
+    )
+    .await;
+    assert_eq!(before.iter().map(Vec::len).collect::<Vec<_>>(), [3, 5, 5]);
+    let status = cluster.status(1);
+    assert_eq!(status["group_send"]["on"], true);
+    assert!(status["group_send"]["rows"]["hub-0"].as_u64().unwrap() >= 3, "{}", status["group_send"]);
+    let done = cluster.command(1, &["group-send-back"]);
+    assert!(done.contains("ok: 13 waiting"), "{done}");
+    for i in 0..3 {
+        wait_until_async(Duration::from_secs(20), async || !on(&cluster, i).await).await;
+        let left = cluster.status(i)["group_send"].clone();
+        assert!(left["rows"].as_object().unwrap().values().all(|n| n == 0), "{left}");
+    }
+    assert_eq!(cluster.status(1)["group_send"]["on"], false);
+    none_left(&cluster).await;
+    if let Ok(old) = std::env::var("OY_OLD_BIN") {
+        cluster.group_send = None;
+        for i in 0..3 {
+            cluster.restart_with(i, &[("YO_TEST_BIN", &old)]).await;
+        }
+        cluster.three_voters().await;
+    }
+    for (i, who) in people.iter().enumerate() {
+        let after = inbox(&who.phones[0], &cluster.urls[i], NEW, 0).await;
+        assert_eq!(after, before[i], "the same envelopes, ids and times, once each");
+        if i != 1 {
+            who.phones[0].ack(&cluster.urls[i], after.iter().map(|e| e.id).collect()).await;
+            assert_eq!(inbox(&who.phones[0], &cluster.urls[i], NEW, 0).await.len(), 0);
+        }
+    }
+    // This build again: what an old one did not hand out yet comes, and they are taken anew.
+    cluster.group_send = Some("ios = 202612240000");
+    for i in 0..3 {
+        cluster.restart(i).await;
+    }
+    all_on(&cluster).await;
+    assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], NEW, 0).await, before[1]);
+    let body = sender.seal(&all, b"again", SIZE).await;
+    assert_eq!(sent(&cluster.urls[0], &token(&users), body).await, []);
+    assert_eq!(inbox(&ben.phones[0], &cluster.urls[1], NEW, 0).await.len(), 6);
+}
