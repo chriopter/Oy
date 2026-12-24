@@ -2784,6 +2784,7 @@ if (document.body.classList.contains("login")) {
     account_retired_key: "Checks of access keys users had before, never the keys",
     device_takes_earlier: "Devices that know what comes with a key of before",
     group_first_build: "First build per app and platform that reads messages to several accounts",
+    group_look: "Nodes that look for messages to several accounts",
     device_build: "A build each device's app is known not to be below",
     account_profile: "Users' profile key commitments, for credentials",
     account_prekey: "Devices' prekeys, to start encrypted sessions",

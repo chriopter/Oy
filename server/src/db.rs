@@ -1035,10 +1035,10 @@ pub(crate) fn initialize(store: &crate::murmur::Store) -> rusqlite::Result<()> {
             startup_write(&mut db, |tx| tx.execute_batch(LOCAL)).map_err(std::io::Error::other)?;
             while !db
                 .query_row(
-                    "SELECT count(*)=11 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
+                    "SELECT count(*)=12 FROM synchronized.sqlite_schema WHERE name IN ('account_prekey',
                      'account_device_removed','device_removed','account_numbers_gone','device_limit',
                      'account_device_proof','device_left_out','account_retired_key','device_takes_earlier',
-                     'device_build','group_first_build')",
+                     'device_build','group_first_build','group_look')",
                     [],
                     |r| r.get::<_, bool>(0),
                 )
@@ -2685,7 +2685,8 @@ impl Db {
                 let tables = ["message", "group_message", "group_body"];
                 tables.iter().fold(sql, |sql, t| sql.replace(&format!("{{{t}}}"), &shared::undeleted_in(t)))
             };
-            OTHERS_MURM.iter().chain(&SHARED).map(|(k, q)| (*k, filled(q))).collect()
+            let shared = SHARED.iter().filter(|(k, _)| !k.starts_with("group-") || self.looks());
+            OTHERS_MURM.iter().chain(shared).map(|(k, q)| (*k, filled(q))).collect()
         } else {
             OTHERS.iter().map(|(k, q)| (*k, q.to_string())).collect()
         };
@@ -4416,8 +4417,9 @@ impl Db {
         self.all_at_level(&conn, LEVEL_FIRST_BACKUPS)
     }
 
-    /// Whether every member has the tables of messages to several accounts (db/shared.rs) and hands them out; never
-    /// without a mesh, nor once this node is on its way back (`Hub::go_back`).
+    /// Whether every member has the tables of messages to several accounts (db/shared.rs) and looks into them
+    /// (`group_look`), so that none taken comes late; never without a mesh, nor once this node is on its way back
+    /// (`Hub::go_back`).
     pub fn group_send_on(&self) -> rusqlite::Result<bool> {
         self.group_send_on_at(&self.conn())
     }
@@ -4427,7 +4429,7 @@ impl Db {
         if self.murm.as_ref().is_none_or(|m| m.sharing.going_back()) {
             return Ok(false);
         }
-        self.all_at_level(conn, LEVEL_GROUP_SEND)
+        Ok(self.all_at_level(conn, LEVEL_GROUP_SEND)? && self.all_look(conn)?)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).

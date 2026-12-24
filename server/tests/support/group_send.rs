@@ -1059,3 +1059,126 @@ async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
         assert_eq!(inbox(phone, url, NEW, 0).await.len(), 0, "once");
     }
 }
+
+/// The first switching on, with one hub that hears of it late: nothing before it asks another hub for these messages or
+/// writes a word of them. None is taken until every hub looks for them, so the first is there at once, for a phone that
+/// waits at the late hub since before, wherever its Yos go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_ever_comes_at_once_to_a_phone_that_waits() {
+    let mut cluster =
+        MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+            cluster.apps = true;
+        })
+        .await;
+    let logs: Vec<String> = (0..3).map(|i| cluster.root.join(format!("asked-{i}")).display().to_string()).collect();
+    let (late, taking) = (2, 0);
+    for (i, log) in logs.iter().enumerate() {
+        let minute = if i == late { "9000" } else { "500" };
+        cluster.restart_with(i, &[("YO_TEST_ASK_LOG", log.as_str()), ("YO_MINUTE_MS", minute)]).await;
+    }
+    cluster.three_voters().await;
+    let mut anns = Vec::new();
+    for n in 0..4 {
+        // Two fetch at the late hub, two waited elsewhere before.
+        let at = if n < 2 { late } else { 1 };
+        anns.push(member(&cluster, &format!("firstann{n}"), &[at], NEW).await);
+    }
+    let asked = || {
+        logs.iter().map(|l| fs::read_to_string(l).unwrap_or_default().matches("group_message").count()).sum::<usize>()
+    };
+    let words = |table: &str, i: usize| -> i64 {
+        cluster.db(i, "app").query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap()
+    };
+    // The first two only ever at the late hub, where their Yos go. The others at each, hub 1 the last: there theirs go,
+    // also while they wait at the late one, which does not write again that they came.
+    for app in [OLD, NEW] {
+        for at in [late, taking, 1] {
+            for ann in &anns[2..] {
+                assert_eq!(inbox(&ann.phones[0], &cluster.urls[at], app, 0).await.len(), 0);
+                if app == OLD {
+                    let there = format!("hub-{at}");
+                    wait_for("it fetches there", Duration::from_secs(20), || {
+                        (0..3).all(|i| fetches_at(&cluster, i, &ann.phones[0]) == there)
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+    // One that came back may be answered with nothing, once.
+    let waits = async |phone: &Phone| {
+        let got = inbox(phone, &cluster.urls[late], NEW, 25).await;
+        if got.is_empty() {
+            inbox(phone, &cluster.urls[late], NEW, 25).await
+        } else {
+            got
+        }
+    };
+    // Long polls too, whose hub asks the others every two seconds, and an acknowledged Yo.
+    let polls = anns.iter().map(|ann| inbox(&ann.phones[0], &cluster.urls[late], NEW, 6));
+    assert!(futures_util::future::join_all(polls).await.iter().all(Vec::is_empty));
+    let phone = &anns[0].phones[0];
+    let url = &cluster.urls[taking];
+    assert_eq!(definite(async || deliver_status(url, &phone.user, &phone.hash, 1).await).await, 202);
+    let got = gets(phone, &cluster.urls[late], 1).await;
+    phone.ack(&cluster.urls[late], vec![got[0].id]).await;
+    // What an ordinary Yo takes from its sending to the end of each one's wait, one after the other.
+    let mut pairwise = Vec::new();
+    for ann in &anns {
+        let phone = &ann.phones[0];
+        let (got, sent) = tokio::join!(waits(phone), async {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let started = tokio::time::Instant::now();
+            assert_eq!(definite(async || deliver_status(url, &phone.user, &phone.hash, 1).await).await, 202);
+            started
+        });
+        pairwise.push(sent.elapsed());
+        assert_eq!(got.len(), 1);
+        phone.ack(&cluster.urls[late], vec![got[0].id]).await;
+    }
+    assert_eq!(asked(), 0, "nobody is asked for what was never there");
+    assert!(anns[2..].iter().all(|ann| fetches_at(&cluster, late, &ann.phones[0]) == "hub-1"), "still");
+    for i in 0..3 {
+        assert_eq!((words("group_look", i), words("group_first_build", i)), (0, 0), "nothing written");
+    }
+    // Their waits begin, then the section comes to the taking hub alone, right after a minute of the late one.
+    let polls = futures_util::future::join_all(anns.iter().map(|ann| async {
+        let got = waits(&ann.phones[0]).await;
+        (got, tokio::time::Instant::now())
+    }));
+    let sends = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let file = cluster.root.join(format!("config-{taking}/hub.toml"));
+        let config = fs::read_to_string(&file).unwrap();
+        fs::write(&file, format!("{config}[apps.yo.group_send]\nios = 202612240000\n")).unwrap();
+        cluster.signal(taking, "-HUP");
+        wait_until_async(Duration::from_secs(20), async || {
+            let on = on(&cluster, taking).await;
+            assert!(!on || words("group_look", taking) == 3, "taken before every hub looks");
+            on
+        })
+        .await;
+        let mut sender = Sender::new();
+        let mut at = Vec::new();
+        for ann in &anns {
+            let body = sender.seal(&[to(ann)], b"first", SIZE).await;
+            let started = tokio::time::Instant::now();
+            assert_eq!(sent(&cluster.urls[taking], &token(&[ann.user()]), body).await, []);
+            at.push(started);
+        }
+        at
+    };
+    let (got, sent) = tokio::join!(polls, sends);
+    let took: Vec<Duration> = got.iter().zip(&sent).map(|((_, came), sent)| came.duration_since(*sent)).collect();
+    eprintln!("TOOK an ordinary Yo {pairwise:?}, the first of these {took:?}");
+    for (n, (got, _)) in got.iter().enumerate() {
+        assert_eq!(got.len(), 1, "phone {n}");
+        // Where its Yos go to another hub, either is found by the hub's question to the others, every two seconds or so.
+        let most = if n < 2 { pairwise[n] + Duration::from_millis(500) } else { Duration::from_secs(4) };
+        assert!(pairwise[n] < Duration::from_secs(4), "phone {n}: an ordinary Yo {:?}", pairwise[n]);
+        assert!(took[n] < most, "phone {n}: {:?}, an ordinary Yo {:?}", took[n], pairwise[n]);
+        assert_eq!(open(&anns[n], got[0].envelope.as_slice()).await, b"first");
+    }
+    inbox(phone, &cluster.urls[1], NEW, 0).await;
+    wait_for("from now on the others are asked", Duration::from_secs(10), || asked() > 0).await;
+}

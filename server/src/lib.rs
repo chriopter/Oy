@@ -562,6 +562,9 @@ impl Hub {
     /// of the devices whose rows were here before it. Not one that is not handed it (`shared::Reads`): it would answer
     /// with nothing and ask again at once.
     fn wake_inserted(&self, event: ::murmur::RowEvent) {
+        if let Some(store) = self.db.murm.as_ref().filter(|_| event.table != "message") {
+            store.sharing.look.start();
+        }
         let devices: Vec<(DeviceId, i64)> = if event.table == "group_body" {
             // Most come before any row: nothing waits for them.
             if self.waiting.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {

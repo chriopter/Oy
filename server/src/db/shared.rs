@@ -130,6 +130,8 @@ pub(crate) struct Sharing {
     nodes: Mutex<Option<(Instant, Vec<String>)>>,
     /// By app and platform the first build that reads them (db/first_build.rs).
     pub(super) first: std::sync::RwLock<HashMap<(String, String), u64>>,
+    /// Whether there can be any at all (db/first_build.rs).
+    pub(crate) look: super::first_build::Look,
     /// This node is on its way back to a release before (`Hub::go_back`): until its next start it says so.
     back: std::sync::atomic::AtomicBool,
 }
@@ -310,7 +312,7 @@ impl Store {
         ro: &Connection,
     ) -> rusqlite::Result<(Vec<Envelope>, Vec<Lacking>)> {
         let (mut whole, mut lacking) = (Vec::new(), Vec::new());
-        if reads.rows == NONE.rows {
+        if reads.rows == NONE.rows || !self.looks() {
             return Ok((whole, lacking));
         }
         let mut rows = ro.prepare_cached(&format!(
@@ -404,7 +406,7 @@ impl Store {
         here: &HashSet<u64>,
         wait: Duration,
     ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
-        if reads.rows == NONE.rows {
+        if reads.rows == NONE.rows || !self.looks() {
             return Ok((Vec::new(), true));
         }
         let params = [Value::Text(crate::blobs::hex(device)), Value::Integer(reads.rows)];
@@ -447,7 +449,7 @@ impl Store {
             .filter(|(_, reads)| reads.rows != NONE.rows)
             .map(|(d, reads)| (crate::blobs::hex(d), reads.rows))
             .collect();
-        if devices.is_empty() || !self.group_nodes().iter().any(|n| n == node) {
+        if devices.is_empty() || !self.looks() || !self.group_nodes().iter().any(|n| n == node) {
             return Some((Vec::new(), true));
         }
         let (params, hint) = ([Value::Text(serde_json::json!(devices).to_string())], [node]);
@@ -464,7 +466,7 @@ impl Store {
 
     /// How many rows `node` holds for the device, up to `most`; none if it does not say.
     pub(crate) async fn shared_count_at(&self, device: &DeviceId, node: &str, most: u32) -> Option<u32> {
-        if !self.group_nodes().iter().any(|n| n == node) {
+        if !self.looks() || !self.group_nodes().iter().any(|n| n == node) {
             return Some(0);
         }
         let (device, hint) = ([Value::Text(crate::blobs::hex(device))], [node]);
@@ -481,9 +483,25 @@ impl Store {
         Ok(rows.into_iter().filter_map(|(device, least)| Some((crate::blobs::unhex(&device)?, least))).collect())
     }
 
+    /// Whether there can be a message to several accounts anywhere, as far as this node knows (`Look`): else nothing looks
+    /// for one, here or at another node.
+    pub(crate) fn looks(&self) -> bool {
+        self.sharing.look.looks()
+    }
+
+    /// `INBOX_TABLES`, but for that of these messages where there never were any.
+    pub(crate) fn inbox_tables(&self) -> &'static [&'static str] {
+        if self.looks() {
+            &INBOX_TABLES
+        } else {
+            &INBOX_TABLES[..1]
+        }
+    }
+
     /// The members that have these tables: all but those that say a level of before (`node_feature`). A query to one of
-    /// them would fail as a whole; none was ever given a row.
+    /// them would fail as a whole; none was ever given a row. Whoever asks others for these messages goes by it.
     pub(crate) fn group_nodes(&self) -> Vec<String> {
+        super::inbox::note_asked("group_message", 1);
         let mut known = self.sharing.nodes.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, nodes)) = &*known {
             if at.elapsed() < NODES_FOR {
@@ -512,6 +530,9 @@ impl Store {
     /// of reach keeps them for the next round, which costs disk and no message. Returns how many went.
     pub(crate) async fn sweep_bodies(&self, now: u64, every: bool) -> rusqlite::Result<usize> {
         const BATCH: usize = 256;
+        if !self.looks() {
+            return Ok(0);
+        }
         let nodes: Vec<String> = self.handle.members().into_iter().filter(|m| !m.retired).map(|m| m.name).collect();
         let mut swept = 0;
         let mut after = String::new();

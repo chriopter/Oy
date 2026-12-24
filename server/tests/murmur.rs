@@ -231,7 +231,7 @@ impl MurmCluster {
             apps: false,
         };
         prepare(&mut cluster);
-        cluster.apps = cluster.group_send.is_some();
+        cluster.apps |= cluster.group_send.is_some();
         if cluster.apps {
             // Both apps' certificates by one trust root, as a network has; the other's own parameters.
             for args in [

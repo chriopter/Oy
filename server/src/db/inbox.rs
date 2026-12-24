@@ -612,13 +612,21 @@ impl Store {
             .map_err(sql_err)
     }
 
+    /// SQL behind a SELECT of `message` for the device ?1: the rows of messages to several accounts too, where there can be
+    /// any.
+    fn or_shared(&self) -> String {
+        if !self.looks() {
+            return String::new();
+        }
+        format!("UNION ALL SELECT 1 FROM stray.group_message WHERE device=?1 AND {}", undeleted_in("group_message"))
+    }
+
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
         ro.prepare_cached(&format!(
-            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=?1 AND {}
-             UNION ALL SELECT 1 FROM stray.group_message WHERE device=?1 AND {} LIMIT ?2)",
+            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=?1 AND {} {} LIMIT ?2)",
             undeleted!(),
-            undeleted_in("group_message")
+            self.or_shared()
         ))?
         .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
@@ -626,10 +634,9 @@ impl Store {
     /// Whether this node holds an envelope for the device beside those with a key of before.
     pub(crate) fn waits(&self, d: &DeviceId, ro: &Connection) -> rusqlite::Result<bool> {
         ro.prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND {}
-             UNION ALL SELECT 1 FROM stray.group_message WHERE device=?1 AND {})",
+            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND {} {})",
             undeleted!(),
-            undeleted_in("group_message")
+            self.or_shared()
         ))?
         .query_row(rusqlite::params![hex(d), crate::db::EARLIER_STARTS], |r| r.get(0))
     }
@@ -640,7 +647,7 @@ impl Store {
     /// for the next round and holds up no other. Returns how many were deleted.
     pub(crate) async fn prune_local_messages(&self, cutoffs: &[(&str, u64)], earliest: u64) -> rusqlite::Result<usize> {
         let mut deleted = 0;
-        for (table, expired) in INBOX_TABLES.into_iter().zip(&self.expired) {
+        for (table, expired) in self.inbox_tables().iter().zip(&self.expired) {
             let past = self.prune_table(table, cutoffs, earliest).await?;
             expired.fetch_add(past as u64, std::sync::atomic::Ordering::Relaxed);
             deleted += past + self.prune_gone(table).await?;
@@ -767,8 +774,9 @@ fn hex_list(devices: &[DeviceId]) -> String {
 }
 
 /// `YO_TEST_ASK_LOG=PATH` (tests of hub processes only, never set on a hub): each question of `held_at` a line there,
-/// the node asked and for how many devices.
-fn note_asked(node: &str, devices: usize) {
+/// the node asked and for how many devices. And `group_message` for each time others are asked for messages to several
+/// accounts (`Store::group_nodes`).
+pub(super) fn note_asked(node: &str, devices: usize) {
     static LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(path) = LOG.get_or_init(|| std::env::var_os("YO_TEST_ASK_LOG").map(Into::into)) else { return };
     if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -824,7 +832,7 @@ impl super::Db {
             (store.home(device, &conn)?, store.inbox_node(device, &conn)?)
         };
         let device_hex = hex(device);
-        let members = store.handle.members();
+        let (members, tables) = (store.handle.members(), store.inbox_tables());
         let mut times = Vec::with_capacity(ids.len());
         let mut failure: Option<rusqlite::Error> = None;
         // Deleted already, or nowhere.
@@ -842,7 +850,7 @@ impl super::Db {
         {
             let (predicate, args) = filter(ids);
             let conn = self.conn();
-            for table in INBOX_TABLES {
+            for table in tables {
                 let sql = format!(
                     "SELECT id,to_node,from_node,device,received_at FROM stray.{table} WHERE {predicate} AND {}",
                     undeleted_in(table)
@@ -851,7 +859,7 @@ impl super::Db {
                 let found = stmt.query_map(rusqlite::params_from_iter(&args), |r| {
                     let row =
                         AckRow { to_node: r.get(1)?, from_node: r.get(2)?, device: r.get(3)?, received_at: r.get(4)? };
-                    Ok((table, r.get(0)?, row))
+                    Ok((*table, r.get(0)?, row))
                 })?;
                 rows.extend(found.collect::<rusqlite::Result<Vec<_>>>()?);
             }
@@ -866,11 +874,11 @@ impl super::Db {
                 let mut still_missing: std::collections::BTreeSet<u64> = page.iter().copied().collect();
                 let (predicate, args) = filter(page);
                 let mut unsure = false;
-                let nodes = store.group_nodes();
-                for table in INBOX_TABLES {
+                let nodes = if tables.len() > 1 { store.group_nodes() } else { Vec::new() };
+                for table in tables {
                     // Of messages to several accounts only the members that have the table are asked: no other was
                     // ever given one.
-                    let hints: Vec<&str> = match table {
+                    let hints: Vec<&str> = match *table {
                         "message" => Vec::new(),
                         _ => nodes.iter().map(String::as_str).collect(),
                     };
@@ -894,8 +902,11 @@ impl super::Db {
                     // finds the row or its tombstone wherever one is held, and says so when it cannot.
                     let hints = [inbox.as_str(), home.as_str()];
                     let hints = &hints;
-                    let each = still_missing.iter().flat_map(|id| INBOX_TABLES.map(|table| (table, id)));
-                    let reads = each.map(|(table, id)| async move {
+                    let mut each: Vec<(&'static str, &u64)> = Vec::new();
+                    for id in &still_missing {
+                        each.extend(tables.iter().map(|table| (*table, id)));
+                    }
+                    let reads = each.into_iter().map(|(table, id)| async move {
                         (table, id, store.handle.get_stray_from(table, &id.to_string(), hints).await)
                     });
                     // An id is of one table only: a word on it from either is the word on it, though the other's
@@ -976,8 +987,13 @@ impl Store {
     pub(crate) async fn clear_device_rows(&self, devices: &[DeviceId]) -> rusqlite::Result<()> {
         let mut left = 0usize;
         let mut first_error = None;
-        let nodes = self.group_nodes();
-        for (device, table) in devices.iter().flat_map(|device| INBOX_TABLES.map(|table| (device, table))) {
+        let tables = self.inbox_tables();
+        let nodes = if tables.len() > 1 { self.group_nodes() } else { Vec::new() };
+        let mut each: Vec<(&DeviceId, &'static str)> = Vec::new();
+        for device in devices {
+            each.extend(tables.iter().map(|table| (device, *table)));
+        }
+        for (device, table) in each {
             let hints: Vec<&str> = match table {
                 "message" => Vec::new(),
                 _ => nodes.iter().map(String::as_str).collect(),

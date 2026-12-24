@@ -1799,6 +1799,107 @@ mod others_tests {
         assert_eq!(fetch(new, 20).await.0, [(KEPT_ONCE, withheld), (SEALED, id)]);
     }
 
+    /// What the hub's shared connection runs between `traced(hub, Some(into))` and `traced(hub, None)`.
+    fn traced(hub: &Hub, into: Option<&std::sync::Mutex<Vec<String>>>) {
+        use rusqlite::ffi;
+        unsafe extern "C" fn one(
+            _: std::ffi::c_uint,
+            into: *mut std::ffi::c_void,
+            stmt: *mut std::ffi::c_void,
+            _: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            // SAFETY: `into` lives until the trace ends, and SQLite gives the running statement, whose text is its own.
+            unsafe {
+                let sql = std::ffi::CStr::from_ptr(ffi::sqlite3_sql(stmt.cast())).to_string_lossy().into_owned();
+                (*into.cast::<std::sync::Mutex<Vec<String>>>()).lock().unwrap().push(sql);
+            }
+            0
+        }
+        let conn = hub.db.conn();
+        // SAFETY: the connection is open; `into` as above.
+        unsafe {
+            match into {
+                Some(into) => {
+                    let at = std::ptr::from_ref(into).cast_mut().cast();
+                    ffi::sqlite3_trace_v2(conn.handle(), ffi::SQLITE_TRACE_STMT as _, Some(one), at)
+                }
+                None => ffi::sqlite3_trace_v2(conn.handle(), 0, None, std::ptr::null_mut()),
+            };
+        }
+    }
+
+    /// In a mesh that never had messages to several accounts, a fetch and an acknowledgement run as many statements as
+    /// before there were any (counted there by this same test), whatever app asks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mesh_that_never_had_them_runs_no_statement_for_them() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::groups::tests::murmur_hub(dir.path());
+        let pair = libsignal_protocol::KeyPair::generate(&mut rand::rng());
+        let device = db::NewDevice {
+            device_id: PHONE,
+            device_key: [1; 32],
+            auth_key: pair.public_key.public_key_bytes().try_into().unwrap(),
+            registration_id: 1,
+            push_platform: 0,
+            push_token: Vec::new(),
+            app: None,
+            version: None,
+        };
+        let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
+        hub.db.register("yo", b"ANN", "ANN", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).await.unwrap();
+        // As at a start.
+        tokio::task::block_in_place(|| hub.note_apps()).unwrap();
+        let ask = async |method: &str, path: String, body: Vec<u8>, app: Option<&str>| {
+            let time = now_ms();
+            let message = oyip::net::request::to_be_signed(method, &path, time, &body);
+            let signature = pair.private_key.calculate_signature(&message, &mut rand::rng()).unwrap();
+            let mut request = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header(HEADER_DEVICE, oyip::b64(&PHONE))
+                .header(oyip::net::request::HEADER_TIME, time.to_string())
+                .header(oyip::net::request::HEADER_SIGNATURE, oyip::b64(&signature));
+            if let Some(app) = app {
+                request = request.header(api::HEADER_APP, app);
+            }
+            let mut request = request.body(Body::from(body)).unwrap();
+            request.extensions_mut().insert(ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 1], 1))));
+            let answer = hub.inside().oneshot(request).await.unwrap();
+            assert!(answer.status().is_success(), "{}", answer.status());
+            axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap()
+        };
+        let mut ran = Vec::new();
+        for (app, _) in [(Some("ios/202612010000"), 0), (Some("ios/202612240000"), 1), (None, 2)] {
+            // What only a build's first fetch does is done.
+            for _ in 0..2 {
+                ask("GET", api::inbox_path(0), Vec::new(), app).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let store = hub.db.murm.as_ref().unwrap();
+            let id = store.next_id(&store.read().unwrap()).unwrap();
+            let node = [store.node_id().to_owned()];
+            store.store_envelope(id, &PHONE, &node, now_ms(), b"yo").await.unwrap();
+            let sql = std::sync::Mutex::new(Vec::new());
+            let mut count = async |method: &str, path: String, body: Vec<u8>| {
+                traced(&hub, Some(&sql));
+                let answer = ask(method, path, body, app).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                traced(&hub, None);
+                let sql = std::mem::take(&mut *sql.lock().unwrap());
+                assert!(!sql.iter().any(|sql| sql.contains("group_message")), "{app:?} {method}: {sql:#?}");
+                ran.push(sql.len());
+                answer
+            };
+            let got = count("GET", api::inbox_path(0), Vec::new()).await;
+            assert_eq!(oyip::decode::<api::Inbox>(&got).unwrap().items.len(), 1);
+            count("POST", api::INBOX_ACK.to_owned(), encode(&api::Ack { ids: vec![id] })).await;
+        }
+        eprintln!("STATEMENTS {ran:?}");
+        assert_eq!(ran, [9, 5, 9, 5, 9, 5]);
+    }
+
     /// More waiting phones than one round asks for, or looks at: each is asked for within as many rounds as they need,
     /// also with those between them left out whose Yos come here.
     #[test]

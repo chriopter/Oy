@@ -285,6 +285,13 @@ CREATE TABLE IF NOT EXISTS group_first_build (
     build INTEGER NOT NULL,
     PRIMARY KEY (app, platform, node)
 ) WITHOUT ROWID;
+-- The members that look for messages to several accounts (`Db::note_first_builds`): each writes its own once it heard that
+-- they are configured anywhere, and is not asked before; none is taken until every member's is here. Empty in a mesh that
+-- never had them, whose fetches do not look.
+CREATE TABLE IF NOT EXISTS group_look (
+    node TEXT PRIMARY KEY,
+    member TEXT NOT NULL
+) WITHOUT ROWID;
 -- A build each device's app is known not to be below, by its last fetch: written once it reads messages to several
 -- accounts (`[apps.NAME.group_send]`), then only when a fetch names an older one, or one that reads them again
 -- (`Db::note_build`; not `device_seen`, which keeps the newer of a day). No row: not known. What `oy group-send-back`

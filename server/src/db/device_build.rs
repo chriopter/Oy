@@ -68,7 +68,8 @@ impl Db {
     /// The build a device names with a fetch (0: none), `first` the first of its platform that reads messages to several
     /// accounts, if its app is configured for them (see the module).
     pub(crate) fn note_build(&self, device: &DeviceId, build: u64, first: Option<u64>) {
-        let Some(m) = &self.murm else { return };
+        // Where there never were any nothing goes by it.
+        let Some(m) = self.murm.as_ref().filter(|m| m.looks()) else { return };
         let number = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         let (build, first) = (number(build), first.map(number));
         // Not readable (a schema of before, a moment ago): as if not said, the next fetch says it again.
@@ -139,6 +140,7 @@ pub(super) mod tests {
         let db = mesh_stat::tests::mesh(dir);
         let store = db.murm.as_ref().unwrap();
         db.note_features().unwrap();
+        db.note_first_builds(&vec![("yo".into(), vec![("ios".into(), FIRST)])]).unwrap();
         wait(|| db.group_send_on().unwrap());
         for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
             let mut rows = Vec::new();
