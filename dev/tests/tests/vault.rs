@@ -5348,6 +5348,21 @@ impl Transport for Keeps {
     }
 }
 
+/// The answers to the next so many group requests are lost, though the hub has done what they ask.
+struct LosesGroups(Arc<dyn Transport>, Arc<std::sync::atomic::AtomicUsize>);
+
+impl Transport for LosesGroups {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let answer = self.0.request(method, path, headers, body);
+        let group = path.starts_with(&format!("{}/", oyip::net::api::GROUPS));
+        match group && self.1.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok() {
+            true => Err("lost".into()),
+            false => answer,
+        }
+    }
+}
+
 /// A device of before the storage's pages: it reads and writes the record alone.
 struct NoPages(Arc<dyn Transport>);
 
@@ -5369,7 +5384,9 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
     let zk = zk.of("duo").to_vec();
     let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let transport: Arc<dyn Transport> = Arc::new(RecordWrites(ohttp(&url, "duo"), writes.clone()));
-    let mut a = register(transport.clone(), "LETSIN", None, &zk);
+    let lost = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let loses: Arc<dyn Transport> = Arc::new(LosesGroups(transport.clone(), lost.clone()));
+    let mut a = register(loses, "LETSIN", None, &zk);
     let mut pal = register(ohttp(&url, "duo"), "LETPAL", None, &zk);
     let mut asks = register(ohttp(&url, "duo"), "LETASKS", None, &zk);
     let added = register(ohttp(&url, "duo"), "LETADD", None, &zk).user_id().to_owned();
@@ -5411,12 +5428,21 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
     };
     type Step = (&'static str, Box<dyn Fn(&mut Client)>);
     let (f, s, g, n, m) = (friend.clone(), asking.clone(), group.clone(), added.clone(), friend.clone());
-    let steps: [Step; 6] = [
+    let l = friend.clone();
+    let steps: [Step; 7] = [
         ("an unblock", Box::new(move |a| a.set_blocked(&f, false).unwrap())),
         ("a yes to a person", Box::new(move |a| drop(a.accept(&s).unwrap()))),
         ("a yes to a group", Box::new(move |a| drop(a.accept_group(&g).unwrap()))),
         ("a friend added", Box::new(move |a| a.set_friend(&n, None, None).unwrap())),
         ("a group made", Box::new(move |a| drop(a.create_group("MADE", std::slice::from_ref(&m)).unwrap()))),
+        (
+            "a group found made later",
+            Box::new(move |a| {
+                lost.store(2, std::sync::atomic::Ordering::Relaxed);
+                assert!(a.create_group("LATER", std::slice::from_ref(&l)).is_err(), "no answer");
+                a.sync(0).unwrap();
+            }),
+        ),
         ("requests on", Box::new(|a| a.set_requests_open(true).unwrap())),
     ];
     for (what, step) in steps {
@@ -5435,11 +5461,18 @@ fn who_is_let_in_waits_for_no_turn_of_the_record() {
                 a.saved().state.groups.iter().filter(|(id, g)| **id != group && g.accepted).count() == 1
                     && record.storage.groups.iter().filter(|(id, g)| **id != group && g.accepted.value).count() == 1
             }
+            "a group found made later" => {
+                record.storage.groups.iter().filter(|(id, g)| **id != group && g.accepted.value).count() == 2
+            }
             "a yes to a group" => record.storage.groups.get(&group).is_some_and(|g| g.accepted.value),
             _ => record.storage.requests_open.value == Some(true),
         };
         assert!(held, "{what}: not on the other device");
     }
-    // The last one is told: what comes after waits again.
+    // The last one is told: what comes after waits again, also with a yes that changes nothing.
     slow_down(&mut a, &mut b);
+    let before = count();
+    a.accept_group(&group).unwrap();
+    a.write_storage().unwrap();
+    assert_eq!(count(), before, "a yes said before lets nothing else past");
 }

@@ -76,7 +76,7 @@ pub(crate) struct Cache {
     /// The person let someone in here (an unblock, a yes to a person or a group, a group made, requests from strangers
     /// on) and the record does not say so yet: it waits for no turn. A device of before the pages reads the record alone, and drops
     /// their Yos unseen until then. After a restart no turn is waited for either.
-    let_in: bool,
+    pub(crate) let_in: bool,
 }
 
 /// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
@@ -535,11 +535,10 @@ impl<C: AppContent> Client<C> {
         let said = self.state.groups.get(id).is_some_and(|g| g.revision > 0 && g.accepted && !g.left);
         if let Some(entry) = self.state.storage.groups.get_mut(id).filter(|g| said && g.removed.value) {
             entry.removed.set(false, crate::wall_ms().max(entry.removed.at + 1));
-            self.state.storage_dirty = true;
+            (self.state.storage_dirty, self.storage_cache.let_in) = (true, true);
             self.learned_leave(id, false);
         }
-        self.store_group(id, None);
-        self.storage_cache.let_in |= self.state.storage_dirty;
+        self.storage_cache.let_in |= self.store_group(id, None);
     }
 
     /// The profile key into the storage, timed after the one there whatever the clock says, so a later key wins.
@@ -703,19 +702,20 @@ impl<C: AppContent> Client<C> {
     }
     /// A fetched group into the storage: its key while in it, and when it left. A group never kept and left stays out
     /// (a stranger's made-up key never goes up).
-    /// `asked`: when the hub was asked for what is stored now; none if it is not the hub's word.
-    pub(crate) fn store_group(&mut self, id: &str, asked: Option<u64>) {
+    /// `asked`: when the hub was asked for what is stored now; none if it is not the hub's word. Whether it changed
+    /// anything there.
+    pub(crate) fn store_group(&mut self, id: &str, asked: Option<u64>) -> bool {
         let Some(group) = self.state.groups.get(id).filter(|g| g.revision > 0 && (g.accepted || g.left)) else {
-            return;
+            return false;
         };
-        let Some(key) = crate::state::unhex(&group.key) else { return };
+        let Some(key) = crate::state::unhex(&group.key) else { return false };
         let (left, accepted) = (group.left, group.accepted);
         if !left && self.leave_stands(id, asked) {
-            return;
+            return false;
         }
         let storage = &mut self.state.storage;
         if left && storage.groups.get(id).is_none_or(|g| g.removed.value) {
-            return;
+            return false;
         }
         let entry = storage.groups.entry(id.to_owned()).or_default();
         let mut changed = false;
@@ -733,9 +733,8 @@ impl<C: AppContent> Client<C> {
             entry.accepted.set(accepted, crate::wall_ms().max(entry.accepted.at + 1));
             changed = true;
         }
-        if changed {
-            self.state.storage_dirty = true;
-        }
+        self.state.storage_dirty |= changed;
+        changed
     }
 
     /// The hub says this account is in the group no more: so in the storage too, if it is there.

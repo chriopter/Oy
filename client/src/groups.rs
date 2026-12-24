@@ -633,7 +633,9 @@ impl<C: AppContent> Client<C> {
         }
         self.state.groups.insert(id.to_owned(), group);
         // Its key into the account's storage, as Signal's: a new phone of this account fetches it at once.
-        self.store_group(id, Some(asked));
+        // One the person made here or is in already, found at the hub only now (the answer was lost): as said now.
+        let stored = self.store_group(id, Some(asked));
+        self.storage_cache.let_in |= stored && joined && (old.accepted || added_by == me);
         // Its members get this account's profile key, so their Yos to the group come as a contact's (spec 3.3). Not for
         // one from the storage when the key came from there too: the device that joined it gave it them.
         if joined && !(old.restored && self.state.profile_key_taken) {
