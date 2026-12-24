@@ -38,7 +38,7 @@ tokio-util = { version = "=0.7.20", features = ["io"] }
 futures-executor = "=0.3.34"
 futures-core = "=0.3.34"
 futures-util = { version = "=0.3.34", default-features = false }
-rustix = { version = "=1.1.6", features = ["fs"] }
+rustix = { version = "=1.1.7", features = ["fs"] }
 axum = { workspace = true }
 bytes = "=1.12.2"
 rusqlite.workspace = true
