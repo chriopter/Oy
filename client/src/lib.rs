@@ -26,6 +26,9 @@ pub mod groups;
 pub mod help;
 mod hub;
 pub mod identity;
+mod kept_once;
+#[cfg(test)]
+mod kept_once_tests;
 pub mod keychain;
 mod late;
 pub(crate) mod line;
@@ -109,7 +112,7 @@ const SIGN_AHEAD_MS: u64 = 60 * 1000;
 /// Session message hashes remembered against redelivery.
 const SEEN: usize = 2000;
 /// Messages kept per contact to resend when a decryption error names one, and decryption errors due at most (3.2).
-const KEPT_FOR_RESEND: usize = 64;
+const KEPT_FOR_RESEND: usize = signal::CHAIN_LENGTH as usize;
 
 /// A new profile key (Signal's, zkgroup): 32 bytes, sent to contacts (spec 3.3).
 fn new_profile_key() -> [u8; 32] {
@@ -849,6 +852,8 @@ pub struct Client<C: AppContent> {
     receipts: (receipts::Receipts, receipts::Receipts),
     /// The message being taken in started its session anew (`KIND_PREKEY`).
     new_session: bool,
+    /// What is read now came encrypted once for its group: over no session, so none is answered for it.
+    came_once: bool,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
     vault_remake: bool,
     /// What the storage keeps in memory beside the state (`storage::Cache`).
@@ -925,6 +930,8 @@ struct Beside<C: AppContent> {
     storage_read: bool,
     /// Contacts whose resend trail was taken in from the store since the last save (`take_trail`).
     trails: Vec<String>,
+    /// The sender keys as they stood when what waits for them was last tried (`Client::retry_waiting`).
+    keys_tried: BTreeMap<String, Key>,
     /// A save asked for inside a transaction, made once the outermost stands (`atomic`).
     save_due: bool,
 }
@@ -1462,6 +1469,7 @@ impl<C: AppContent> Client<C> {
             group_size: oyip::seal::control::GROUP_SIZE,
             receipts: Default::default(),
             new_session: false,
+            came_once: false,
             vault_remake: false,
             storage_cache: Default::default(),
             trust_roots: test_trust_roots(),
@@ -5121,6 +5129,7 @@ mod handle_tests {
             app_requests: vec![(name.into(), Demo::Ping)],
             storage_read: on,
             trails: vec![name.into()],
+            keys_tried: BTreeMap::from([(name.to_owned(), [u8::from(on); 32])]),
             save_due: on,
         };
         for before in [Beside::default(), full("before", true), full("before", false)] {

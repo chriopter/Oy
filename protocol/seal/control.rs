@@ -255,6 +255,18 @@ pub fn with_sender_key(message: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     with(frame, WITH_SENDER_KEY, key.to_vec())
 }
 
+/// A group's message as it was before `with_sender_key`; none for one that carries no key.
+pub fn without_sender_key(message: &[u8]) -> Option<Vec<u8>> {
+    let frame = Frame::decode(message).ok().filter(to_group)?;
+    let with = attachments(frame.body.as_slice()).ok()?;
+    if !with.iter().any(|w| w.kind == WITH_SENDER_KEY) {
+        return None;
+    }
+    let rest = with.into_iter().filter(|w| w.kind != WITH_SENDER_KEY);
+    let body = attach(rest.map(|w| (w.kind, w.data.as_slice().to_vec())).collect());
+    Some(Frame::new(frame.sent_at, frame.kind, body).encode())
+}
+
 /// A group's message or a receipt with `WITH_READS` added; none for any other frame.
 pub fn with_reads(message: &[u8], epoch: &Epoch) -> Option<Vec<u8>> {
     let frame = Frame::decode(message).ok().filter(|f| f.kind == TYPE_RECEIPT || to_group(f))?;

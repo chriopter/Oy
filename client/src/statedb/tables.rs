@@ -62,6 +62,7 @@ const STATE: &[Part] = &[
     ("seen", Whole),
     ("received", Whole),
     ("deferred", List),
+    ("waiting", Whole),
     ("roster_asked", Map(&[])),
     ("own_chains", Map(&[])),
     ("chains_given", Map(&[])),
@@ -260,9 +261,10 @@ fn signal_names(rows: &Rows) -> Vec<String> {
     under(rows, SIGNAL, "").map(|(name, _)| name.to_owned()).collect()
 }
 
-/// Whether a record is one read on demand (`signal::Records::backed`): sessions, identities and others' sender keys.
+/// Whether a record is one read on demand (`signal::Records::backed`): sessions, identities, others' sender keys and what waits
+/// for one.
 pub(super) fn lazy_name(name: &str) -> bool {
-    ["s/", "i/", "g/"].iter().any(|prefix| name.starts_with(prefix))
+    ["s/", "i/", "g/", "w/"].iter().any(|prefix| name.starts_with(prefix))
 }
 
 /// libsignal's records written where they differ from the rows: every one (`all`), or only those named changed.
@@ -385,7 +387,7 @@ fn load(db: &Connection, key: &[u8; 32], mut records: Option<&mut Entries>, lazy
         true => {
             "SELECT kind, owner, entry, value FROM rows WHERE NOT (kind = 'signal' AND owner = '' AND \
              ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0') OR \
-             (entry >= 'g/' AND entry < 'g0')))"
+             (entry >= 'g/' AND entry < 'g0') OR (entry >= 'w/' AND entry < 'w0')))"
         }
     };
     let mut stmt = db.prepare_cached(query).map_err(sql)?;
@@ -1078,7 +1080,7 @@ fn read_into<C: AppContent>(
         true => {
             "SELECT kind, owner, entry, value FROM rows WHERE kind = 'signal' AND owner = '' \
              AND NOT ((entry >= 's/' AND entry < 's0') OR (entry >= 'i/' AND entry < 'i0') OR \
-             (entry >= 'g/' AND entry < 'g0'))"
+             (entry >= 'g/' AND entry < 'g0') OR (entry >= 'w/' AND entry < 'w0'))"
         }
     };
     let found = each_row(db, key, query, [], |row, value| {

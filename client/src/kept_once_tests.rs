@@ -1,0 +1,602 @@
+//! A group's messages encrypted once (spec 3.4) as they are received, without a network: made as a sender makes them.
+use super::device_tests::{bundle, for_device, phone, rostered, Client};
+use super::*;
+use crate::demo::Demo;
+use crate::receipts::Receipts;
+use crate::state::Waiting;
+use libsignal_protocol::{
+    KeyPair, PrivateKey, SealedSenderV2SentMessage, SenderCertificate, ServerCertificate, SessionStore,
+};
+use oyip::seal::control::{self, GroupTag};
+use oyip::seal::envelope::{GroupPayload, GROUP_PAYLOAD};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const GROUP: [u8; 32] = [9; 32];
+const START: u64 = 1_800_000_000_000;
+
+fn group_id() -> String {
+    groups::group_id_of(&GROUP)
+}
+
+fn tag(revision: u32) -> GroupTag {
+    GroupTag { key: GROUP, revision }
+}
+
+/// One that receives, and those who write to the same group, each with a session with it.
+struct World {
+    me: Client,
+    them: Vec<Client>,
+    clock: Arc<AtomicU64>,
+    inbox: u64,
+}
+
+fn certificate(of: &Client) -> SenderCertificate {
+    let rng = &mut rand::rng();
+    let root = PrivateKey::deserialize(&oyip::seal::envelope::TEST_TRUST_ROOT).unwrap();
+    let server = KeyPair::generate(rng);
+    let signer = ServerCertificate::new(1, server.public_key, &root, rng).unwrap();
+    let own = identity::account_pair(&of.state.account_secret).unwrap();
+    let address = of.local_address().unwrap();
+    let until = libsignal_protocol::Timestamp::from_epoch_millis(START * 2);
+    let (name, device) = (address.name().to_owned(), address.device_id());
+    SenderCertificate::new(name, None, *own.public_key(), device, until, signer, &server.private_key, rng).unwrap()
+}
+
+/// `them`: account and device number of each writer.
+fn world(them: &[(u8, u8)]) -> World {
+    let clock = Arc::new(AtomicU64::new(START));
+    let timed = |mut c: Client| {
+        let clock = clock.clone();
+        c.clock = Arc::new(move || clock.load(Ordering::SeqCst));
+        let root = PrivateKey::deserialize(&oyip::seal::envelope::TEST_TRUST_ROOT).unwrap();
+        c.trust_roots = vec![root.public_key().unwrap().public_key_bytes().try_into().unwrap()];
+        c.state.storage_fetched = true;
+        c
+    };
+    let mut me = timed(phone(1, 1));
+    let mut them: Vec<Client> = them.iter().map(|(account, number)| timed(phone(*account, *number))).collect();
+    let my_id = me.user_id().to_owned();
+    let mut members: Vec<String> = them.iter().map(|t| t.user_id().to_owned()).chain([my_id.clone()]).collect();
+    members.sort();
+    members.dedup();
+    let group = state::Group {
+        key: hex(&GROUP),
+        revision: 1,
+        named: 1,
+        name: "G".into(),
+        members: members.clone(),
+        accepted: true,
+        ..Default::default()
+    };
+    me.state.groups.insert(group_id(), group.clone());
+    for user in members.iter().filter(|m| **m != my_id) {
+        let theirs: Vec<&Client> = them.iter().filter(|t| t.user_id() == user).collect();
+        let roster: Vec<_> = theirs.iter().map(|t| rostered(t)).collect();
+        me.take_devices(user, theirs[0].my_account_key(), &roster, None).unwrap();
+        me.state.contacts.get_mut(user).unwrap().accepted = true;
+    }
+    for t in &mut them {
+        t.take_devices(&my_id, me.my_account_key(), &[rostered(&me)], None).unwrap();
+        let bundle = bundle(&mut me);
+        t.take_bundles(&my_id, me.my_account_key(), &[bundle]).unwrap();
+        t.state.contacts.get_mut(&my_id).unwrap().accepted = true;
+        t.state.groups.insert(group_id(), group.clone());
+    }
+    World { me, them, clock, inbox: 0 }
+}
+
+impl World {
+    fn now(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
+    }
+
+    fn pass(&self, ms: u64) {
+        self.clock.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    fn text(&self, text: &str) -> Message<Demo> {
+        Message { sent_at_ms: self.now(), group: Some(tag(1)), content: Demo::Text(text.into()) }
+    }
+
+    /// The writer's sender key as it stands.
+    fn key(&mut self, who: usize) -> Vec<u8> {
+        let them = &mut self.them[who];
+        let name = signal::distribution(&group_id(), &them.state.device_key);
+        signal::chain_key(&them.own_chain(&group_id()).unwrap().record, name).unwrap()
+    }
+
+    /// A message encrypted with the writer's chain, one place on.
+    fn encrypted(&mut self, who: usize, plain: &[u8]) -> Vec<u8> {
+        let them = &mut self.them[who];
+        let name = signal::distribution(&group_id(), &them.state.device_key);
+        let chain = them.own_chain(&group_id()).unwrap();
+        let (message, record) = signal::chain_encrypt(&chain.record, name, plain).unwrap();
+        chain.record = record;
+        message
+    }
+
+    /// The envelope of a `SenderKeyMessage` as this device receives it.
+    fn sealed(&self, who: usize, message: &[u8], sent_at: u64) -> Vec<u8> {
+        self.sealed_as(who, message, sent_at, |_| {})
+    }
+
+    fn sealed_as(&self, who: usize, message: &[u8], sent_at: u64, change: impl Fn(&mut GroupPayload)) -> Vec<u8> {
+        let them = &self.them[who];
+        let device_key = them.state.device_key;
+        let mut payload =
+            GroupPayload { version: GROUP_PAYLOAD, device_key, sent_at, message: message.to_vec().into() };
+        change(&mut payload);
+        let to = them.address(self.me.user_id(), 1).unwrap();
+        let session = signal::now(them.records.sessions.load_session(&to)).unwrap().unwrap();
+        let identity = signal::identity_of(&self.me.my_account_key()).unwrap();
+        let own = identity::account_pair(&them.state.account_secret).unwrap();
+        let group = unhex(&group_id()).unwrap();
+        let sent = sealed::seal_once(&certificate(them), &own, &group, &[(to, identity, session)], &encode(&payload));
+        let sent = sent.unwrap();
+        let parsed = SealedSenderV2SentMessage::parse(&sent).unwrap();
+        let one = parsed.recipients.values().next().unwrap();
+        let received = parsed.received_message_parts_for_recipient(one).as_ref().concat();
+        received
+    }
+
+    /// A text encrypted once; the envelope, its time.
+    fn once(&mut self, who: usize, text: &str) -> Vec<u8> {
+        self.pass(1);
+        let (plain, at) = (self.text(text).encode().unwrap(), self.now());
+        let message = self.encrypted(who, &plain);
+        self.sealed(who, &message, at)
+    }
+
+    /// The same over the session; with the writer's sender key, or without.
+    fn alone(&mut self, who: usize, text: &str, key: Option<Vec<u8>>) -> Vec<u8> {
+        self.pass(1);
+        let message = self.text(text).encode().unwrap();
+        let message = match key {
+            Some(key) => control::with_sender_key(&message, &key).unwrap(),
+            None => message,
+        };
+        self.over_session(who, &message)
+    }
+
+    fn over_session(&mut self, who: usize, message: &[u8]) -> Vec<u8> {
+        let plain = encode(&oyip::seal::envelope::Plain { to: None, content: message.to_vec().into() });
+        let my_id = self.me.user_id().to_owned();
+        let (copies, _) = self.them[who].encrypt_for(&my_id, &plain, false, &[]).unwrap();
+        self.enveloped(who, for_device(&copies, 1))
+    }
+
+    fn enveloped(&self, who: usize, payload: &[u8]) -> Vec<u8> {
+        let them = &self.them[who];
+        let own = identity::account_pair(&them.state.account_secret).unwrap();
+        let to = signal::identity_of(&self.me.my_account_key()).unwrap();
+        sealed::seal(&certificate(them), &own, &to, payload, false).unwrap()
+    }
+
+    /// The hub's answer with these, taken in; whether all of them were saved for the acknowledgement.
+    fn gets(&mut self, envelopes: &[Vec<u8>]) -> Result<()> {
+        let received_ms = self.now();
+        let items = envelopes.iter().map(|envelope| {
+            self.inbox += 1;
+            api::InboxItem { id: self.inbox, received_ms, envelope: envelope.clone().into() }
+        });
+        let inbox = api::Inbox { prekeys_left: 100, items: items.collect() };
+        let answer = Response { status: status::OK, body: encode(&inbox) };
+        self.me.inbox(answer, 1, false).map(drop)
+    }
+
+    /// The texts shown since the last look.
+    fn shown(&mut self) -> Vec<String> {
+        let texts = std::mem::take(&mut self.me.state.events).into_iter().filter_map(|event| match event {
+            Event::GroupMessage { content: Demo::Text(text), .. } => Some(text),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    /// Everything but what is saved is gone.
+    fn restarts(&mut self) {
+        let saved = Saved::of(&self.me.state, &self.me.records.export().unwrap());
+        let mut again = Client::restore(self.me.transport.clone(), &saved).unwrap();
+        (again.clock, again.trust_roots) = (self.me.clock.clone(), self.me.trust_roots.clone());
+        self.me = again;
+    }
+
+    /// What this device has due for the writer, given to it; what the writer then sends again.
+    fn asks(&mut self, who: usize) -> Vec<Vec<u8>> {
+        self.me.answer_due().unwrap();
+        let (their_id, my_id) = (self.them[who].user_id().to_owned(), self.me.user_id().to_owned());
+        let device = self.them[who].state.device_key;
+        let asks: Vec<Vec<u8>> = (self.me.state.outbox.iter())
+            .filter(|o| o.user == their_id && o.device == Some(device))
+            .map(|o| o.plain.clone())
+            .collect();
+        self.me.state.outbox.clear();
+        let address = self.them[who].address(&my_id, 1).unwrap();
+        let my_device = self.me.state.device_key;
+        for ask in &asks {
+            self.them[who].decryption_error(&my_id, my_device, &address, ask).unwrap();
+        }
+        let again: Vec<Vec<u8>> =
+            std::mem::take(&mut self.them[who].state.outbox).into_iter().map(|o| o.plain).collect();
+        let each = again.iter().map(|plain| {
+            let (copies, _) = self.them[who].encrypt_for(&my_id, plain, false, &[]).unwrap();
+            for_device(&copies, 1).to_vec()
+        });
+        let each: Vec<Vec<u8>> = each.collect();
+        each.iter().map(|payload| self.enveloped(who, payload)).collect()
+    }
+
+    /// The writer keeps a message to send it again, as any it sent.
+    fn keeps(&mut self, who: usize, message: Vec<u8>) {
+        let (my_id, at) = (self.me.user_id().to_owned(), self.now());
+        let contact = self.them[who].state.contacts.get_mut(&my_id).unwrap();
+        contact.sent.push_back(message);
+        contact.sent_devices.insert(at, vec![self.me.state.device_key]);
+    }
+}
+
+/// With its key, a message encrypted once is shown once: also when its envelope comes again, in the same answer, a later
+/// one, after a restart, or its bytes over the session, before or after it. No receipt is owed for it, as no session
+/// carried it, and nothing is sent back.
+#[test]
+fn a_message_encrypted_once_is_read_once() {
+    let mut w = world(&[(7, 17)]);
+    w.me.set_receipts(Receipts::Every, Receipts::Every).unwrap();
+    let key = w.key(0);
+    let first = w.alone(0, "first", Some(key));
+    let one = w.once(0, "one");
+    w.gets(&[first, one.clone(), one.clone()]).unwrap();
+    assert_eq!(w.shown(), ["first", "one"]);
+    let user = w.them[0].user_id().to_owned();
+    w.me.state.contacts.get_mut(&user).unwrap().receipt_due = false;
+    let two = w.once(0, "two");
+    w.gets(&[one.clone(), two.clone()]).unwrap();
+    assert_eq!(w.shown(), ["two"]);
+    assert!(!w.me.state.contacts[&user].receipt_due);
+    w.restarts();
+    w.gets(&[two, one]).unwrap();
+    assert_eq!(w.shown(), [""; 0]);
+    // Sent again over the session all the same, with a key beside it: it is the one read.
+    let message = w.text("two").encode().unwrap();
+    let key = w.key(0);
+    let again = w.over_session(0, &control::with_sender_key(&message, &key).unwrap());
+    w.gets(&[again]).unwrap();
+    assert_eq!(w.shown(), [""; 0]);
+    // The hub made some accounts' of it ordinary: the same bytes both ways.
+    let message = w.text("three").encode().unwrap();
+    let (once, alone) = (w.encrypted(0, &message), w.over_session(0, &message));
+    let once = w.sealed(0, &once, w.now());
+    w.gets(&[alone, once]).unwrap();
+    w.pass(1);
+    let message = w.text("four").encode().unwrap();
+    let (once, alone) = (w.encrypted(0, &message), w.over_session(0, &message));
+    let once = w.sealed(0, &once, w.now());
+    w.gets(&[once, alone]).unwrap();
+    assert_eq!(w.shown(), ["three", "four"]);
+    assert_eq!((w.me.dropped(), w.me.state.waiting.len()), (0, 0));
+    assert!(w.me.state.contacts[&user].decryption_errors.is_empty());
+}
+
+/// The chain's place, the message and the mark that it was read stand together or not at all.
+#[test]
+fn a_step_taken_back_reads_it_the_next_time() {
+    let mut w = world(&[(7, 17)]);
+    let key = w.key(0);
+    let first = w.alone(0, "first", Some(key));
+    w.gets(&[first]).unwrap();
+    let (one, two) = (w.once(0, "one"), w.once(0, "two"));
+    let chain = signal::chain_name(&group_id(), w.them[0].user_id(), &w.them[0].state.device_key);
+    let before = (w.me.state.seen.len(), w.me.records.sender_keys.stand(&chain).unwrap());
+    w.shown();
+    w.me.failing_receives = 1;
+    assert!(w.gets(&[one.clone(), two.clone()]).is_err(), "it stays at the hub");
+    assert_eq!((w.me.state.seen.len(), w.me.records.sender_keys.stand(&chain).unwrap()), before);
+    assert_eq!(w.shown(), [""; 0]);
+    w.gets(&[one, two]).unwrap();
+    assert_eq!(w.shown(), ["one", "two"]);
+}
+
+/// One whose key is not here yet waits for it, saved, and holds up nothing: the key behind it in the same answer, in a
+/// later one, or after a restart opens it, and nobody is asked for anything.
+#[test]
+fn what_comes_before_its_key_waits_for_it() {
+    for restarts in [false, true] {
+        let mut w = world(&[(7, 17), (8, 18)]);
+        let key = w.key(0);
+        let (one, two) = (w.once(0, "one"), w.once(0, "two"));
+        let behind = w.alone(0, "key", Some(key));
+        w.gets(&[one.clone(), two, behind]).unwrap();
+        assert_eq!(w.shown(), ["key", "one", "two"]);
+        let key = w.key(1);
+        let (three, other) = (w.once(1, "three"), w.once(0, "other"));
+        w.gets(&[three.clone(), other]).unwrap();
+        assert_eq!(w.shown(), ["other"]);
+        assert_eq!(w.me.state.waiting.len(), 1);
+        w.gets(&[three]).unwrap();
+        assert_eq!(w.me.state.waiting.len(), 1, "the same again");
+        if restarts {
+            w.restarts();
+        }
+        let behind = w.alone(1, "key", Some(key));
+        w.gets(&[behind]).unwrap();
+        assert_eq!(w.shown(), ["key", "three"]);
+        assert!(w.me.state.waiting.is_empty() && w.me.records.export().unwrap().keys().all(|k| !k.starts_with("w/")));
+        w.me.answer_due().unwrap();
+        assert!(w.me.state.outbox.iter().all(|o| o.device.is_none()), "nobody asked");
+        assert_eq!(w.me.dropped(), 0);
+    }
+}
+
+/// Without its key, its device is asked to send it again, once: not before the inbox was read once more or a minute
+/// passed, though it is noted with it (a build of before asks at once). It comes over the session and is shown once; the
+/// key it carries opens the next.
+#[test]
+fn what_no_key_comes_for_is_sent_again() {
+    for minute in [false, true] {
+        let mut w = world(&[(7, 17)]);
+        let device = w.me.state.device_key;
+        w.them[0].own_chain(&group_id()).unwrap();
+        w.them[0].state.chains_given.entry(group_id()).or_default().0.insert(device, [1; 8]);
+        let one = w.once(0, "one");
+        let message = w.text("one").encode().unwrap();
+        let key = w.key(0);
+        w.keeps(0, control::with_sender_key(&message, &key).unwrap());
+        w.gets(std::slice::from_ref(&one)).unwrap();
+        assert_eq!(w.asks(0).len(), 0, "its key may lie right behind it");
+        assert!(w.me.deferred_due().is_some_and(|ms| ms <= 60_000));
+        match minute {
+            true => w.pass(60_000),
+            false => w.gets(&[]).unwrap(),
+        }
+        w.restarts();
+        let again = w.asks(0);
+        assert_eq!(again.len(), 1);
+        assert_eq!(w.them[0].state.chains_given[&group_id()].0[&device], group_keys::MAY_HAVE, "it needs it anew");
+        assert_eq!(w.asks(0).len(), 0, "once");
+        w.gets(&again).unwrap();
+        assert_eq!(w.shown(), ["one"]);
+        assert!(w.me.state.waiting.is_empty());
+        let two = w.once(0, "two");
+        w.gets(&[two, one]).unwrap();
+        assert_eq!(w.shown(), ["two"]);
+        assert_eq!((w.me.dropped(), w.me.state.waiting.len()), (0, 0));
+    }
+    // One step alone, as a save may come right after it.
+    let mut w = world(&[(7, 17)]);
+    let (one, now) = (w.once(0, "one"), w.now());
+    w.me.receive_once(&one, now).unwrap();
+    assert_eq!(w.me.state.contacts[&w.them[0].state.user_id].decryption_errors.len(), 1, "in the save with it");
+}
+
+/// Of who may not write here nothing is shown, kept or answered; what says something else than its envelope is dropped.
+#[test]
+fn only_a_members_listed_device_is_read() {
+    let fresh = || {
+        let mut w = world(&[(7, 17)]);
+        let key = w.key(0);
+        let first = w.alone(0, "first", Some(key));
+        w.gets(&[first]).unwrap();
+        w.shown();
+        w
+    };
+    let silent = |w: &mut World, dropped: u64, waits: usize, what: &str| {
+        assert_eq!(w.shown(), [""; 0], "{what}");
+        assert_eq!((w.me.dropped(), w.me.state.waiting.len()), (dropped, waits), "{what}");
+        let user = w.them[0].user_id().to_owned();
+        assert!(w.me.state.contacts[&user].decryption_errors.is_empty(), "{what}");
+    };
+    // Not even opened: what they encrypted moves nothing here.
+    let stands = |w: &World| {
+        let them = &w.them[0];
+        w.me.records
+            .sender_keys
+            .stand(&signal::chain_name(&group_id(), them.user_id(), &them.state.device_key))
+            .unwrap()
+    };
+    type Change = fn(&mut state::Group, &str);
+    let out: [(&str, Change); 2] =
+        [("no member", |g, user| g.members.retain(|m| m != user)), ("left", |g, _| g.left = true)];
+    for (what, change) in out {
+        let mut w = fresh();
+        let user = w.them[0].user_id().to_owned();
+        change(w.me.state.groups.get_mut(&group_id()).unwrap(), &user);
+        let (one, before) = (w.once(0, "one"), stands(&w));
+        w.gets(&[one]).unwrap();
+        silent(&mut w, 0, 0, what);
+        assert_eq!(stands(&w), before, "{what}");
+    }
+    let mut w = fresh();
+    let user = w.them[0].user_id().to_owned();
+    w.me.state.contacts.get_mut(&user).unwrap().blocked = true;
+    let (one, before) = (w.once(0, "one"), stands(&w));
+    w.gets(&[one]).unwrap();
+    silent(&mut w, 0, 0, "blocked");
+    assert_eq!(stands(&w), before, "blocked");
+    // Another device under its number and one not listed: they wait unanswered, as the device may be new and its first
+    // message on its way. Another account under its name does not.
+    type Other = fn(&mut World);
+    let others: [(Other, u64, usize); 3] = [
+        (|w| w.them[0].state.device_key = [77; 32], 0, 1),
+        (|w| w.them[0].state.device_number = 18, 0, 1),
+        (|w| w.them[0].state.account_secret = [78; 32], 1, 0),
+    ];
+    for (change, dropped, waits) in others {
+        let mut w = fresh();
+        let (plain, at) = (w.text("one").encode().unwrap(), w.now());
+        let message = w.encrypted(0, &plain);
+        change(&mut w);
+        let one = w.sealed(0, &message, at);
+        w.gets(&[one]).unwrap();
+        silent(&mut w, dropped, waits, "not listed");
+    }
+    // What it holds is not what it says.
+    type Says = fn(&World) -> Vec<u8>;
+    let bad: [(&str, Says); 4] = [
+        ("another time", |w| Message { sent_at_ms: 5, ..w.text("one") }.encode().unwrap()),
+        ("another group", |w| {
+            Message { group: Some(GroupTag { key: [8; 32], revision: 1 }), ..w.text("one") }.encode().unwrap()
+        }),
+        ("no group", |w| Message { group: None, ..w.text("one") }.encode().unwrap()),
+        ("a control message", |w| {
+            let content = Demo::Control(oyip::seal::control::Control::Group(tag(9)));
+            Message { group: None, content, ..w.text("") }.encode().unwrap()
+        }),
+    ];
+    for (what, plain) in bad {
+        let mut w = fresh();
+        let (plain, at) = (plain(&w), w.now());
+        let message = w.encrypted(0, &plain);
+        let one = w.sealed(0, &message, at);
+        w.gets(&[one]).unwrap();
+        silent(&mut w, 1, 0, what);
+    }
+    let mut w = fresh();
+    let plain = w.text("one").encode().unwrap();
+    let message = w.encrypted(0, &plain);
+    let one = w.sealed_as(0, &message, w.now(), |payload| payload.version = 2);
+    w.gets(&[one]).unwrap();
+    silent(&mut w, 1, 0, "another version");
+}
+
+/// A device removed since: what the hub took from it before is read as ever, nothing it took later.
+#[test]
+fn what_a_removed_device_sent_before_is_read() {
+    for before in [true, false] {
+        let mut w = world(&[(7, 17), (7, 18)]);
+        let key = w.key(1);
+        let first = w.alone(1, "first", Some(key));
+        w.gets(&[first]).unwrap();
+        w.shown();
+        let (user, account, stays) = (w.them[0].user_id().to_owned(), w.them[0].my_account_key(), rostered(&w.them[0]));
+        let device = w.them[1].state.device_key;
+        let at_ms = if before { w.now() + 10_000 } else { w.now() };
+        w.me.told_removed(&user, &[api::RemovedDevice { key: device, at_ms }]);
+        w.me.take_devices(&user, account, &[stays], None).unwrap();
+        let one = w.once(1, "one");
+        w.gets(std::slice::from_ref(&one)).unwrap();
+        assert_eq!(w.shown(), if before { vec!["one"] } else { vec![] });
+        assert_eq!(w.me.dropped(), u64::from(!before));
+        // An hour later its key is gone too.
+        w.pass(HOUR_MS);
+        w.me.forget_gone_in_time();
+        let chain = signal::chain_name(&group_id(), &user, &device);
+        assert_eq!(w.me.records.sender_keys.stand(&chain).unwrap(), None);
+    }
+}
+
+/// One that floods a group with what nobody can open, from several devices, neither holds up the inbox nor costs an
+/// honest one a message: all of its chain wait beside that and are read once the key comes.
+#[test]
+fn a_flood_costs_nobody_else_a_message() {
+    let mut w = world(&[(7, 17), (8, 18), (8, 19), (9, 20)]);
+    let key = w.key(0);
+    let mut honest: Vec<Vec<u8>> = (0..signal::CHAIN_LENGTH).map(|n| w.once(0, &n.to_string())).collect();
+    let live = w.key(3);
+    let live = w.alone(3, "key", Some(live));
+    w.gets(&[live]).unwrap();
+    w.shown();
+    for round in 0..10 {
+        let mut answer = honest.split_off(honest.len() - 10);
+        for n in 0..100 {
+            let bad = w.once(1 + n % 2, "x");
+            answer.push(bad);
+        }
+        let other = w.once(3, "goes on");
+        answer.push(other);
+        w.gets(&answer).unwrap();
+        assert_eq!(w.shown(), ["goes on"], "round {round}");
+    }
+    let of = |w: &World, number| w.me.state.waiting.iter().filter(|x| x.number == number).count();
+    assert_eq!([17, 18, 19].map(|number| of(&w, number)), [100; 3]);
+    assert_eq!(w.me.dropped(), 800);
+    w.restarts();
+    let behind = w.alone(0, "key", Some(key));
+    w.gets(&[behind]).unwrap();
+    let mut shown = w.shown();
+    shown.sort();
+    let mut all: Vec<String> = (0..signal::CHAIN_LENGTH).map(|n| n.to_string()).chain(["key".to_owned()]).collect();
+    all.sort();
+    assert_eq!(shown, all);
+    assert_eq!(of(&w, 17), 0);
+}
+
+fn about(n: u32, user: u8, number: u8, size: u32) -> Waiting {
+    Waiting {
+        hash: sha256(&n.to_be_bytes()),
+        user: [user; 16],
+        number,
+        device: [number; 32],
+        group: [n as u8 % 3; 32],
+        sent_at: n.into(),
+        size,
+        received_ms: START,
+        since: START,
+        read_on: 0,
+        asked: 0,
+    }
+}
+
+/// Past all there is room for, the device with the most gives up its newest: never one with few.
+#[test]
+fn no_room_costs_who_has_the_most() {
+    let identity = signal::identity_of(&phone(7, 17).my_account_key()).unwrap();
+    for (size, most) in [(200u32, 1024usize), (40_000, (4 << 20) / 40_000)] {
+        let mut c = phone(1, 1);
+        c.atomic(|c| {
+            for n in 0..3 {
+                c.let_wait(kept_once::Once {
+                    about: about(n, 7, 17, size),
+                    identity,
+                    message: vec![1; size as usize],
+                })?;
+            }
+            for n in 3..1500 {
+                let (user, number) = (20 + (n % 6) as u8, 1 + (n % 5) as u8);
+                let message = vec![2; size as usize];
+                c.let_wait(kept_once::Once { about: about(n, user, number, size), identity, message })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c.state.waiting.len(), most, "{size}");
+        assert_eq!(c.state.waiting.iter().filter(|w| w.user == [7; 16]).count(), 3, "{size}");
+        assert_eq!(c.dropped(), 1500 - most as u64);
+        let kept = c.records.export().unwrap().keys().filter(|k| k.starts_with("w/")).count();
+        assert_eq!(kept, most);
+    }
+}
+
+/// A device is asked ten times an hour, the rest as the hours pass; what comes again waits no more, and what never does
+/// goes with the day the hub would have dropped it.
+#[test]
+fn a_device_is_asked_a_few_times_an_hour() {
+    let mut w = world(&[(7, 17)]);
+    let mut envelopes = Vec::new();
+    for n in 0..25 {
+        envelopes.push(w.once(0, &n.to_string()));
+        let message = w.text(&n.to_string()).encode().unwrap();
+        w.keeps(0, message);
+    }
+    w.gets(&envelopes).unwrap();
+    w.gets(&[]).unwrap();
+    let mut shown = 0;
+    for asked in [10, 10, 5, 0] {
+        let again = w.asks(0);
+        assert_eq!(again.len(), asked);
+        w.gets(&again).unwrap();
+        shown += w.shown().len();
+        assert_eq!(w.me.state.waiting.len(), 25 - shown);
+        assert_eq!(w.asks(0).len(), 0, "within the hour");
+        w.pass(HOUR_MS);
+        w.gets(&[]).unwrap();
+    }
+    assert_eq!(shown, 25);
+    let late = w.once(0, "late");
+    w.gets(&[late]).unwrap();
+    w.pass(30 * 24 * HOUR_MS - 1);
+    w.gets(&[]).unwrap();
+    assert_eq!((w.me.state.waiting.len(), w.me.dropped()), (1, 0));
+    w.pass(1);
+    w.gets(&[]).unwrap();
+    assert_eq!((w.me.state.waiting.len(), w.me.dropped()), (0, 1));
+}

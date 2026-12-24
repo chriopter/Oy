@@ -1,5 +1,5 @@
 use super::*;
-use oyip::seal::control::Control;
+use oyip::seal::control::{self, Control};
 use std::collections::VecDeque;
 
 /// How long the inbox is not asked again after `Error::InboxBusy`.
@@ -194,6 +194,7 @@ impl<C: AppContent> Client<C> {
         // whose first message waits for its lookup): a payload names any account it likes, and a forgery naming a
         // contact must never hold back the contact's own messages (spec 3.2).
         let mut kept: BTreeSet<Key> = BTreeSet::new();
+        let waited = self.state.waiting.clone();
         // Known on from an earlier round on this very answer, as far as that one stands.
         let answer = sha256(&response.body);
         if self.line.is_none() || self.refreshed.0 != answer {
@@ -255,6 +256,26 @@ impl<C: AppContent> Client<C> {
                 }
                 continue;
             }
+            if item.envelope.as_slice().first() == Some(&oyip::seal::envelope::KEPT_ONCE) {
+                if room.is_ok() && self.hold_full() && !self.guest_late() {
+                    room = self.fetch_held().or_else(|error| if self.hold_full() { Err(error) } else { Ok(()) });
+                }
+                match self.receive_once(item.envelope.as_slice(), item.received_ms) {
+                    Err(error) if Self::no_room(&error) => {
+                        stopped = Some(std::mem::replace(&mut room, Ok(())).err().unwrap_or(error));
+                        break;
+                    }
+                    Err(error) if crate::groups::not_now(&error) => {
+                        stopped = Some(error);
+                        break;
+                    }
+                    Err(error) => self.drop_one(error.to_string()),
+                    Ok(()) => {}
+                }
+                self.bound_guest_events();
+                done.push(item.id);
+                continue;
+            }
             // Not sealed to this account, or its sender certificate was not good when the hub took it (spec 4.1).
             let payload = match self.open(item.envelope.as_slice(), item.received_ms) {
                 Ok(payload) => payload,
@@ -306,9 +327,14 @@ impl<C: AppContent> Client<C> {
         }
         self.state.deferred = std::mem::take(&mut self.parked);
         self.note_parked();
+        // The sender key some wait for may have come with this answer, behind them.
+        let changed = self.retry_waiting(waited, !full && stopped.is_none());
         // What those after it need is asked with what one stopped at.
         if stopped.as_ref().is_some_and(line::is_closed) {
             self.ask_senders(items);
+        }
+        if changed && done.is_empty() {
+            self.persist()?;
         }
         if later && !full && stopped.is_none() {
             return Ok((false, done));
@@ -515,7 +541,11 @@ impl<C: AppContent> Client<C> {
 
     /// Marks a session message as processed: its hash, whatever envelope it came in.
     pub(super) fn remember(&mut self, message: &[u8]) {
-        self.state.seen.push_back(sha256(message));
+        self.remember_hash(sha256(message));
+    }
+
+    pub(crate) fn remember_hash(&mut self, hash: Key) {
+        self.state.seen.push_back(hash);
         if self.state.seen.len() > SEEN {
             self.state.seen.pop_front();
         }
@@ -641,17 +671,23 @@ impl<C: AppContent> Client<C> {
     /// In how many ms what is parked for a lookup (`State::deferred`) is worth another try: no sync waits longer, and an
     /// app that sleeps wakes for it. None: nothing is parked.
     pub fn deferred_due(&self) -> Option<u64> {
+        let waiting = self.waiting_due();
         if self.state.deferred.is_empty() {
-            return None;
+            return waiting;
         }
+        let parked = self.parked_due();
+        Some(waiting.map_or(parked, |ms| ms.min(parked)))
+    }
+
+    fn parked_due(&self) -> u64 {
         let (now, day) = ((self.clock)(), 24 * crate::HOUR_MS);
         let (spent_on, spent) = self.state.recovery_lookups;
         if spent_on == now / day && spent >= self.recovery_lookups_per_day {
-            return Some(day - now % day);
+            return day - now % day;
         }
         // The time the hub named itself.
         if let Err(Error::Limited(wait)) = self.lookups_held() {
-            return Some(wait.max(1000));
+            return wait.max(1000);
         }
         // The hub gave no answer: again after its pause.
         let unanswered = self.state.roster_asked.iter().filter(|(asked, _)| asked.contains(UNANSWERED));
@@ -663,7 +699,7 @@ impl<C: AppContent> Client<C> {
         let users = self.state.roster_asked.iter().filter(|(asked, _)| asked.ends_with("/opened"));
         let next = users.map(|(_, whole)| whole.saturating_sub(now + (ROSTER_ASKS - 1) * ROSTER_ASK_EVERY_MS));
         // None: the network, most likely.
-        Some(next.filter(|ms| *ms > 0).min().unwrap_or(ROSTER_ASK_EVERY_MS).clamp(1000, ROSTER_ASK_EVERY_MS))
+        next.filter(|ms| *ms > 0).min().unwrap_or(ROSTER_ASK_EVERY_MS).clamp(1000, ROSTER_ASK_EVERY_MS)
     }
 
     /// The sender of an envelope that opened and was taken in, if known without a name (a group's member): the hub is
@@ -1097,7 +1133,10 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Whether this plaintext from `user` comes for the first time (the last `SEEN` kept), noting it.
+    /// One with a sender key beside it is the same as without.
     pub(super) fn first_time(&mut self, user: &str, device: &Key, plaintext: &[u8]) -> bool {
+        let without = control::without_sender_key(plaintext);
+        let plaintext = without.as_deref().unwrap_or(plaintext);
         let id = sha256(&[user.as_bytes(), device, plaintext].concat());
         // Kept permanently (a migration of local data): ids saved before multi-device name no device.
         let legacy = sha256(&[user.as_bytes(), plaintext].concat());
@@ -1191,6 +1230,7 @@ impl<C: AppContent> Client<C> {
         if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
             self.take_key(user, key, generation, message.sent_at_ms);
         }
+        self.take_sender_key(user, device, plaintext, message.group);
         // A blocked user's messages are opened (sessions go on) and dropped unseen (3.3); group changes still count.
         if self.blocked(user) && !matches!(control, Some(Control::Group(_) | Control::ProfileKey(_))) {
             return Ok(());
@@ -1214,6 +1254,9 @@ impl<C: AppContent> Client<C> {
                 return Ok(());
             }
         }
+        if message.group.is_some() {
+            self.came_again(user, device, message.sent_at_ms);
+        }
         // A copy resent for a decryption error and seen already (3.2): messages differ at least in their time.
         if !self.first_time(user, device, plaintext) {
             return Ok(());
@@ -1221,7 +1264,10 @@ impl<C: AppContent> Client<C> {
         self.note_reads(user, device, plaintext, &message);
         // A Yo to a group: `group_yo` decides alone, its receipt too.
         if let Some(tag) = message.group.filter(|_| control.is_none()) {
-            return self.group_yo(user, device, tag, message.sent_at_ms, message.content);
+            self.group_yo(user, device, tag, message.sent_at_ms, message.content)?;
+            // Its group known by it.
+            self.take_sender_key(user, device, plaintext, Some(tag));
+            return Ok(());
         }
         // Everything but a receipt may get a receipt so the ratchet moves on (spec 3.2, `Receipts`); not a request yet
         // (3.3), and not on a stateless account (4.3: a service's devices answer on their own without extra receipts).
@@ -1290,7 +1336,11 @@ impl<C: AppContent> Client<C> {
         }
         let archived = match error.ratchet_key() {
             Some(key) => self.records.archive_if_current(address, key)?,
-            None => false,
+            // Of a message encrypted once for a group.
+            None => {
+                self.lost_chains(&device);
+                false
+            }
         };
         let sent_at = error.timestamp().epoch_millis();
         // A sibling's: syncs are not kept to resend; a receipt starts the new session, as for a contact.
@@ -1341,7 +1391,8 @@ impl<C: AppContent> Client<C> {
                     // Not to a request not said yes to (3.3); one whose first message never opened gets one so its session
                     // heals.
                     let answers = c.accepted || !c.chat || self.in_joined_group(user);
-                    let errors = if answers { c.decryption_errors.clone() } else { Vec::new() };
+                    let ready = c.decryption_errors.iter().filter(|e| !self.key_may_come(user, e)).cloned();
+                    let errors = if answers { ready.collect() } else { Vec::new() };
                     (user.clone(), c.receipt_due && !c.devices.is_empty(), self.receipts_owed(user), errors)
                 })
                 .filter(|(_, receipt, owed, errors)| *receipt || !owed.is_empty() || !errors.is_empty())

@@ -1,10 +1,13 @@
 //! A group's messages encrypted once for all of its members (spec 3.4), with Signal's Sender Keys: who reads them, and
 //! the keys. Each device says of itself that it reads them, over the sessions, so the hub neither sees nor forges it.
 
-use crate::state::{OwnChain, Reads};
+use crate::state::{hex, OwnChain, Reads};
 use crate::{decode, encode, signal, AppContent, Client, Key, Message, Result};
-use oyip::seal::control::{self, Control, Epoch};
+use oyip::seal::control::{self, Control, Epoch, GroupTag};
 use oyip::seal::envelope::Plain;
+
+/// In place of its epoch: a device that may have a sender key, but is not known to.
+pub(crate) const MAY_HAVE: Epoch = [0; 8];
 
 impl<C: AppContent> Client<C> {
     /// This device's epoch, made when first asked for: saved with what names it. A new one, and none of its own chains
@@ -26,6 +29,8 @@ impl<C: AppContent> Client<C> {
         }
         // None yet, or a build of before dropped it: with what it left of others' keys.
         self.records.sender_keys.forget_all()?;
+        self.records.waiting.forget_all()?;
+        self.state.waiting.clear();
         Ok(*self.state.epoch.insert(crate::identity::random()))
     }
 
@@ -52,6 +57,7 @@ impl<C: AppContent> Client<C> {
             for device in devices {
                 self.records.sender_keys.forget(&signal::chain_name(group, user, &device));
             }
+            self.waits_no_more(|w| hex(&w.group) == group && hex(&w.user) == *user);
         }
         if left && self.state.own_chains.contains_key(group) {
             self.state.own_chains.remove(group);
@@ -64,6 +70,38 @@ impl<C: AppContent> Client<C> {
         let groups = self.state.groups.iter().filter(|(_, g)| g.members.iter().any(|m| m == user));
         for group in groups.map(|(id, _)| id) {
             self.records.sender_keys.forget(&signal::chain_name(group, user, device));
+        }
+        self.waits_no_more(|w| w.device == *device && hex(&w.user) == user);
+    }
+
+    /// The sender key a group's message carries is kept, once the group is known here: its device's next messages may
+    /// come encrypted with it. Also from someone blocked: their sessions go on too.
+    pub(crate) fn take_sender_key(&mut self, user: &str, device: &Key, plaintext: &[u8], group: Option<GroupTag>) {
+        let Some((tag, key)) = group.zip(control::sender_key_in(plaintext)) else { return };
+        let id = crate::groups::group_id_of(&tag.key);
+        let theirs = |g: &crate::state::Group| {
+            // One added since may write first.
+            !g.left && (g.revision < tag.revision || g.members.iter().any(|m| m == user))
+        };
+        if !self.state.groups.get(&id).is_some_and(theirs) {
+            return;
+        }
+        let name = signal::distribution(&id, device);
+        // First, whether this device says it holds any.
+        let taken = self
+            .epoch()
+            .and_then(|_| self.records.sender_keys.take(&signal::chain_name(&id, user, device), name, &key));
+        if let Err(error) = taken {
+            self.note(format!("a sender key: {error}"));
+        }
+    }
+
+    /// A device says it cannot open what was encrypted with this device's sender keys: it needs each anew. It may have
+    /// them all the same, so once it is gone there are new ones.
+    pub(crate) fn lost_chains(&mut self, device: &Key) {
+        if self.state.chains_given.values().any(|given| given.0.contains_key(device)) {
+            let given = self.state.chains_given.values_mut().filter_map(|given| given.0.get_mut(device));
+            given.for_each(|epoch| *epoch = MAY_HAVE);
         }
     }
 
@@ -206,14 +244,14 @@ mod tests {
         let chain = signal::chain_name("aa", "u", &[3; 32]);
         c.records.sender_keys.take(&chain, name, &signal::new_chain(name).unwrap().1).unwrap();
         assert_eq!(chains(&mut c), first);
-        assert!(c.records.sender_keys.has(&chain).unwrap());
+        assert!(c.records.sender_keys.stand(&chain).unwrap().is_some());
         c.state.epoch = None;
         c.state.chains_in = None;
         c.state.own_chains = Default::default();
         c.state.chains_given = Default::default();
         let anew = chains(&mut c);
         assert!(anew.0 != first.0 && anew.1 != first.1);
-        assert!(!c.records.sender_keys.has(&chain).unwrap());
+        assert!(c.records.sender_keys.stand(&chain).unwrap().is_none());
     }
 
     /// The keys of who leaves a group go for that group, those of a device removed for all, once what it sent before is
@@ -236,8 +274,12 @@ mod tests {
             }
         }
         let has = |c: &Client| {
-            let has =
-                |group, d: &Client| c.records.sender_keys.has(&signal::chain_name(group, &user, &d.state.device_key));
+            let has = |group, d: &Client| {
+                c.records
+                    .sender_keys
+                    .stand(&signal::chain_name(group, &user, &d.state.device_key))
+                    .map(|key| key.is_some())
+            };
             [("aa", &them), ("aa", &other), ("bb", &them), ("bb", &other)].map(|(g, d)| has(g, d).unwrap())
         };
         let failed: Result<()> = c.atomic(|c| {

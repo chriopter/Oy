@@ -997,6 +997,48 @@ impl<'de> Deserialize<'de> for Given {
     }
 }
 
+/// One of a group's messages encrypted once that does not open yet. In the store one text each: a full list is a
+/// thousand of them, written with every save that changes it.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct Waiting {
+    /// The hash of the `SenderKeyMessage`.
+    pub hash: Key,
+    pub user: oyip::UserId,
+    /// Its device by the certificate, and the key it says it has.
+    pub number: u8,
+    pub device: Key,
+    /// The group's id.
+    pub group: [u8; 32],
+    pub sent_at: u64,
+    pub size: u32,
+    /// When the hub took it, and when it was put here (this device's clock), ms.
+    pub received_ms: u64,
+    pub since: u64,
+    /// The inbox was read once more since: its key did not come right behind it.
+    pub read_on: u8,
+    /// Its device was asked to send it again.
+    pub asked: u8,
+}
+
+impl Serialize for Waiting {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        compact::bytes::serialize(&oyip::encode(self), s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Waiting {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        oyip::decode(&compact::bytes::deserialize(d)?).map_err(|_| serde::de::Error::custom("what waits"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedAgain {
+    pub device: Key,
+    pub since: u64,
+    pub times: u32,
+}
+
 /// A contact's resend trail as the store has it (`Store::trail`).
 #[derive(Debug, Default, Deserialize)]
 pub struct Trail {
@@ -1421,6 +1463,13 @@ pub struct State<C> {
     pub own_chains: Shared<BTreeMap<String, OwnChain>>,
     #[serde(default, skip_serializing_if = "chainless")]
     pub chains_given: Shared<BTreeMap<String, Given>>,
+    /// A group's messages encrypted once whose sender key is not here (yet), the oldest first (`kept_once`); each itself is
+    /// beside the sessions (`signal::Waiting`).
+    #[serde(default, skip_serializing_if = "nothing_waits")]
+    pub waiting: Shared<Vec<Waiting>>,
+    /// The devices asked lately to send something again that waits (or found no room): since when, and how often.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked_again: Vec<AskedAgain>,
     /// Payloads from an unknown device that could not be looked up now: received again later (at most `DEFERRED`).
     #[serde(with = "compact::list")]
     pub deferred: VecDeque<Vec<u8>>,
@@ -1522,6 +1571,10 @@ pub struct State<C> {
     /// the pages (`storage_moved`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub storage_vault_only: bool,
+}
+
+fn nothing_waits(waiting: &Shared<Vec<Waiting>>) -> bool {
+    waiting.is_empty()
 }
 
 fn chainless<T>(chains: &Shared<BTreeMap<String, T>>) -> bool {

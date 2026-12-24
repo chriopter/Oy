@@ -1159,12 +1159,13 @@ impl<C: AppContent> Client<C> {
         let event = Event::GroupMessage { group: id.clone(), user: from.to_owned(), sent_at_ms, content };
         let from =
             HeldFrom { group: id.clone(), user: from.to_owned(), device: *device, new_session: self.new_session };
+        let answered = !self.came_once;
         if !current {
             self.state.group_held.push((id, event));
-            if !self.state.held_from.contains(&from) {
+            if answered && !self.state.held_from.contains(&from) {
                 self.state.held_from.push(from);
             }
-        } else if !self.show_group_yo(&group, event, &[from]) {
+        } else if !self.show_group_yo(&group, event, if answered { std::slice::from_ref(&from) } else { &[] }) {
             self.note("a Yo to a group from no member".into());
         }
         Ok(())

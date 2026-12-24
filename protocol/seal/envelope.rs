@@ -42,6 +42,21 @@ pub struct Payload {
     pub copies: Vec<ForDevice>,
 }
 
+/// What an envelope kept once for several accounts holds (`KEPT_ONCE`, spec 3.4), padded as a `Payload`: the message,
+/// encrypted with the sending device's sender key, and what names it to a device that does not have that key. The
+/// certificate beside it says the account and the device's number, the seal the group.
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct GroupPayload {
+    /// `GROUP_PAYLOAD`: any other is refused.
+    pub version: u8,
+    pub device_key: [u8; KEY_LEN],
+    /// The content's `sent_at` (ms), which it must equal: what a `DecryptionErrorMessage` names (spec 3.2).
+    pub sent_at: u64,
+    /// libsignal's `SenderKeyMessage` over the message's frame.
+    pub message: VLBytes,
+}
+pub const GROUP_PAYLOAD: u8 = 1;
+
 /// A copy's `kind`: a `SignalMessage`.
 pub const KIND_MESSAGE: u8 = 0;
 /// A copy's `kind`: a `PreKeySignalMessage`, which starts a session.

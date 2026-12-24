@@ -232,6 +232,14 @@ impl Lazy {
         }
     }
 
+    /// `prefix`: this part's (`PREFIXES`).
+    fn remove_all(&mut self, prefix: &str) -> Result<()> {
+        let from = prefix.len() + 1;
+        let names: Vec<String> = self.each(prefix)?.into_iter().map(|(name, _)| name[from..].to_owned()).collect();
+        names.iter().for_each(|name| self.remove(name));
+        Ok(())
+    }
+
     fn put_back(&mut self, key: String, old: Old) {
         if !self.changed.contains(&key) {
             self.changed.insert(key.clone());
@@ -368,6 +376,7 @@ pub struct Records {
     pub sessions: Sessions,
     pub identities: Identities,
     pub sender_keys: SenderKeys,
+    pub waiting: Waiting,
     pub prekeys: OneTime,
     pub signed: Signed,
     pub kyber: Kyber,
@@ -379,6 +388,8 @@ pub struct Records {
 pub struct Sessions(Lazy);
 /// The sender keys of others' devices (`chain_name`). This device's own are the state's (`state::OwnChain`).
 pub struct SenderKeys(Lazy);
+/// A group's messages that wait for their sender key (`state::Waiting`), by their hash.
+pub struct Waiting(Lazy);
 pub struct OneTime(Journaled);
 
 impl OneTime {
@@ -433,7 +444,7 @@ fn aside_key(address: &ProtocolAddress, device: &[u8; 32]) -> String {
 }
 
 /// The parts of the entries, by the prefix of their names (`s/…`), in `Records::parts`' order.
-const PREFIXES: [&str; 6] = ["s", "i", "g", "p", "sp", "k"];
+const PREFIXES: [&str; 7] = ["s", "i", "g", "w", "p", "sp", "k"];
 /// The Kyber replay list's entry.
 const SEEN: &str = "seen";
 
@@ -469,7 +480,7 @@ impl Records {
                 parsed
             })
             .unwrap_or_default();
-        let mut parts: [Entries; 6] = Default::default();
+        let mut parts: [Entries; 7] = Default::default();
         for (name, mut value) in std::mem::take(&mut entries) {
             let part =
                 name.split_once('/').and_then(|(prefix, key)| Some((PREFIXES.iter().position(|p| *p == prefix)?, key)));
@@ -478,11 +489,12 @@ impl Records {
                 None => value.zeroize(),
             }
         }
-        let [sessions, identities, sender_keys, prekeys, signed, kyber] = parts;
+        let [sessions, identities, sender_keys, waiting, prekeys, signed, kyber] = parts;
         Ok(Records {
             sessions: Sessions(sessions.into()),
             identities: Identities { seen: identities.into(), pair, registration_id, trusted: None },
             sender_keys: SenderKeys(sender_keys.into()),
+            waiting: Waiting(waiting.into()),
             prekeys: OneTime(prekeys.into()),
             signed: Signed(signed.into()),
             kyber: Kyber { seen_before: Vec::new(), keys: kyber.into(), seen },
@@ -502,7 +514,8 @@ impl Records {
         debug_assert!(records.sessions.0.entries.is_empty() && records.identities.seen.entries.is_empty());
         records.sessions = Sessions(Lazy::backed(backing.clone(), "s"));
         records.identities.seen = Lazy::backed(backing.clone(), "i");
-        records.sender_keys = SenderKeys(Lazy::backed(backing, "g"));
+        records.sender_keys = SenderKeys(Lazy::backed(backing.clone(), "g"));
+        records.waiting = Waiting(Lazy::backed(backing, "w"));
         Ok(records)
     }
 
@@ -513,18 +526,18 @@ impl Records {
 
     /// The eager parts with their prefixes (prekeys).
     fn eager(&self) -> [(&'static str, &Journaled); 3] {
-        let [_, _, _, p, sp, k] = PREFIXES;
+        let [_, _, _, _, p, sp, k] = PREFIXES;
         [(p, &self.prekeys.0), (sp, &self.signed.0), (k, &self.kyber.keys)]
     }
 
-    /// The parts read on demand (sessions, identities, sender keys).
-    fn lazy(&self) -> [(&'static str, &Lazy); 3] {
-        let [s, i, g, ..] = PREFIXES;
-        [(s, &self.sessions.0), (i, &self.identities.seen), (g, &self.sender_keys.0)]
+    /// The parts read on demand (sessions, identities, sender keys, what waits for them).
+    fn lazy(&self) -> [(&'static str, &Lazy); 4] {
+        let [s, i, g, w, ..] = PREFIXES;
+        [(s, &self.sessions.0), (i, &self.identities.seen), (g, &self.sender_keys.0), (w, &self.waiting.0)]
     }
 
-    fn lazy_mut(&mut self) -> [&mut Lazy; 3] {
-        [&mut self.sessions.0, &mut self.identities.seen, &mut self.sender_keys.0]
+    fn lazy_mut(&mut self) -> [&mut Lazy; 4] {
+        [&mut self.sessions.0, &mut self.identities.seen, &mut self.sender_keys.0, &mut self.waiting.0]
     }
 
     /// The entries to seal.
@@ -633,6 +646,7 @@ impl Records {
             "s" => Some(&mut self.sessions.0),
             "i" => Some(&mut self.identities.seen),
             "g" => Some(&mut self.sender_keys.0),
+            "w" => Some(&mut self.waiting.0),
             _ => None,
         };
         if let Some(lazy) = lazy {
@@ -642,7 +656,7 @@ impl Records {
             }
             return;
         }
-        let at = PREFIXES[3..].iter().position(|p| *p == prefix).expect("a known part");
+        let at = PREFIXES[4..].iter().position(|p| *p == prefix).expect("a known part");
         let journal = self.journals().into_iter().nth(at).expect("one per prefix");
         match value {
             Some(value) => drop(journal.insert(key.to_owned(), value)),
@@ -1009,14 +1023,30 @@ impl SenderKeys {
     }
 
     pub fn forget_all(&mut self) -> Result<()> {
-        let names: Vec<String> = self.0.each("g")?.into_iter().map(|(name, _)| name[2..].to_owned()).collect();
-        names.iter().for_each(|name| self.0.remove(name));
-        Ok(())
+        self.0.remove_all("g")
     }
 
-    /// Whether anything is kept under this name.
-    pub fn has(&self, chain: &str) -> Result<bool> {
-        Ok(self.0.get(chain)?.is_some())
+    /// The keys under this name as they stand, to know whether they changed; none: none is kept.
+    pub fn stand(&self, chain: &str) -> Result<Option<Key>> {
+        Ok(self.0.get(chain)?.map(|record| oyip::sha256(&record)))
+    }
+}
+
+impl Waiting {
+    pub fn put(&mut self, hash: &Key, message: Vec<u8>) {
+        self.0.insert(oyip::b64(hash), message);
+    }
+
+    pub fn get(&self, hash: &Key) -> Result<Option<Vec<u8>>> {
+        Ok(self.0.get(&oyip::b64(hash))?.map(|message| message.to_vec()))
+    }
+
+    pub fn forget(&mut self, hash: &Key) {
+        self.0.remove(&oyip::b64(hash));
+    }
+
+    pub fn forget_all(&mut self) -> Result<()> {
+        self.0.remove_all("w")
     }
 }
 

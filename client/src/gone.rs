@@ -116,6 +116,13 @@ impl<C: AppContent> Client<C> {
         self.state.gone_devices.iter().any(|g| kept(&g))
     }
 
+    /// Whether the hub took something at `at` before `device`, gone since, was removed; none: that is not known, or it is
+    /// no device of `user` that is gone.
+    pub(crate) fn gone_before(&self, user: &str, device: &Slot, at: u64) -> Option<bool> {
+        let gone = self.state.gone_devices.iter().find(|g| g.user == user && g.device == *device)?;
+        gone.removed.filter(|_| self.is_gone(user, device)).map(|removed| at < removed.saturating_sub(MARGIN_MS))
+    }
+
     /// `user`'s list names this device: if it was gone, it was only left out (dormant), and goes on in its session.
     pub(crate) fn device_back(&mut self, user: &str, device: Slot) -> Result<()> {
         if self.state.gone_devices.iter().any(|g| g.user == user && g.device == device) {

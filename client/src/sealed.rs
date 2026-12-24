@@ -9,9 +9,10 @@ use crate::error::{Error, Result};
 use crate::identity::Key;
 use crate::signal;
 use libsignal_protocol::{
-    sealed_sender_decrypt_to_usmc, sealed_sender_encrypt_from_usmc, Aci, CiphertextMessageType, ContentHint, DeviceId,
-    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, ProtocolAddress, PublicKey,
-    SenderCertificate, SignalProtocolError, Timestamp, UnidentifiedSenderMessageContent,
+    sealed_sender_decrypt_to_usmc, sealed_sender_encrypt_from_usmc, sealed_sender_multi_recipient_encrypt, Aci,
+    CiphertextMessageType, ContentHint, DeviceId, Direction, IdentityChange, IdentityKey, IdentityKeyPair,
+    IdentityKeyStore, ProtocolAddress, PublicKey, SenderCertificate, SessionRecord, SignalProtocolError, Timestamp,
+    UnidentifiedSenderMessageContent,
 };
 use oyip::seal::envelope;
 #[cfg(feature = "test-support")]
@@ -19,6 +20,7 @@ use oyip::seal::envelope::BUCKETS;
 use oyip::seal::sealed;
 pub use oyip::seal::sealed::roots;
 use oyip::UserId;
+use std::collections::BTreeMap;
 
 /// The two identities a sealed sender message is between, and nothing else: libsignal asks its store for them.
 struct Between {
@@ -79,6 +81,110 @@ pub fn seal(
     sealed::seal(sizes, payload.len(), make, Error::Protocol("too large"))
 }
 
+/// Seals `payload` (a `GroupPayload`) once for the devices of several accounts, in the group with this id: what the hub
+/// is sent (libsignal's `SentMessage`). As each device receives it, it is an envelope of exactly one bucket.
+pub fn seal_once(
+    certificate: &SenderCertificate,
+    own: &IdentityKeyPair,
+    group: &[u8],
+    to: &[(ProtocolAddress, IdentityKey, SessionRecord)],
+    payload: &[u8],
+) -> Result<Vec<u8>> {
+    let usmc = |size: usize| {
+        let contents = envelope::pad(payload, &[size]).map_err(|_| Error::Protocol("too large"))?;
+        let (kind, hint) = (CiphertextMessageType::SenderKey, ContentHint::Resendable);
+        UnidentifiedSenderMessageContent::new(kind, certificate.clone(), contents, hint, Some(group.to_vec()))
+            .map_err(signal::signal)
+    };
+    let make = |size| usmc(size)?.serialized().map(<[u8]>::to_vec).map_err(signal::signal);
+    let sizes = envelope::SMALL_BUCKETS.map(|size| size - BESIDE_ONCE);
+    let fitted = sealed::seal(&sizes, payload.len(), make, Error::Protocol("too large"))?;
+    let content = UnidentifiedSenderMessageContent::deserialize(&fitted).map_err(signal::signal)?;
+    let among = Among { own: *own, them: to.iter().map(|(a, identity, _)| (a.name().to_owned(), *identity)).collect() };
+    let addresses: Vec<&ProtocolAddress> = to.iter().map(|(address, ..)| address).collect();
+    let sessions: Vec<&SessionRecord> = to.iter().map(|(.., session)| session).collect();
+    let rng = &mut rand::rng();
+    signal::now(sealed_sender_multi_recipient_encrypt(&addresses, &sessions, [], &content, &among, rng))
+        .map_err(signal::signal)
+}
+
+/// What an envelope as a device receives it has beside its content: the version, its account's key and tag, the sender's
+/// ephemeral key, and the content's own tag.
+const BESIDE_ONCE: usize = 1 + 32 + 16 + 32 + 16;
+
+/// `Between` for several recipients, by name.
+struct Among {
+    own: IdentityKeyPair,
+    them: BTreeMap<String, IdentityKey>,
+}
+
+#[async_trait::async_trait(?Send)]
+impl IdentityKeyStore for Among {
+    async fn get_identity_key_pair(&self) -> R<IdentityKeyPair> {
+        Ok(self.own)
+    }
+
+    async fn get_local_registration_id(&self) -> R<u32> {
+        Ok(0)
+    }
+
+    async fn save_identity(&mut self, _: &ProtocolAddress, _: &IdentityKey) -> R<IdentityChange> {
+        Ok(IdentityChange::NewOrUnchanged)
+    }
+
+    async fn is_trusted_identity(&self, to: &ProtocolAddress, identity: &IdentityKey, _: Direction) -> R<bool> {
+        Ok(self.them.get(to.name()) == Some(identity))
+    }
+
+    async fn get_identity(&self, to: &ProtocolAddress) -> R<Option<IdentityKey>> {
+        Ok(self.them.get(to.name()).copied())
+    }
+}
+
+/// An envelope kept once for several accounts, opened: who the certificate names, the group's id and the payload.
+#[derive(Debug)]
+pub struct OpenedOnce {
+    pub user: UserId,
+    pub device: u8,
+    pub identity: IdentityKey,
+    pub group: Vec<u8>,
+    pub payload: envelope::GroupPayload,
+}
+
+/// `open` for an envelope kept once (`envelope::KEPT_ONCE`).
+pub fn open_once(own: &IdentityKeyPair, sealed: &[u8], roots: &[PublicKey], received_ms: u64) -> Result<OpenedOnce> {
+    if !envelope::SMALL_BUCKETS.contains(&sealed.len()) || sealed[0] != envelope::KEPT_ONCE {
+        return Err(Error::Protocol("not a bucket"));
+    }
+    let ((user, device), identity, usmc) = certified(own, sealed, roots, received_ms)?;
+    if usmc.msg_type().map_err(signal::signal)? != CiphertextMessageType::SenderKey {
+        return Err(Error::Protocol("sealed message type"));
+    }
+    let contents = usmc.contents().map_err(signal::signal)?;
+    let payload: envelope::GroupPayload = oyip::decode(envelope::unpad(contents, &[contents.len()])?)?;
+    let group = usmc.group_id().map_err(signal::signal)?.unwrap_or_default().to_vec();
+    if payload.version != envelope::GROUP_PAYLOAD || group.is_empty() {
+        return Err(Error::Protocol("a group's payload"));
+    }
+    Ok(OpenedOnce { user, device, identity, group, payload })
+}
+
+/// Whom the certificate of a sealed message names, checked, with their identity; and the message.
+fn certified(
+    own: &IdentityKeyPair,
+    sealed: &[u8],
+    roots: &[PublicKey],
+    received_ms: u64,
+) -> Result<((UserId, u8), IdentityKey, UnidentifiedSenderMessageContent)> {
+    let store = Between { own: *own, them: *own.identity_key() };
+    let usmc = signal::now(sealed_sender_decrypt_to_usmc(sealed, &store))
+        .map_err(|_| Error::Protocol("not sealed to this account"))?;
+    let certificate = usmc.sender().map_err(signal::signal)?;
+    let named = check(certificate, roots, received_ms)?;
+    let identity = IdentityKey::new(certificate.key().map_err(signal::signal)?);
+    Ok((named, identity, usmc))
+}
+
 /// An opened envelope: the payload and who the certificate names (`None`: identified, the session says who).
 #[derive(Debug)]
 pub struct Opened {
@@ -92,17 +198,12 @@ pub fn open(own: &IdentityKeyPair, sealed: &[u8], roots: &[PublicKey], received_
     if let Some(payload) = sealed::identified(sealed).map_err(Error::Protocol)? {
         return Ok(Opened { sender: None, payload });
     }
-    let store = Between { own: *own, them: *own.identity_key() };
-    let usmc = signal::now(sealed_sender_decrypt_to_usmc(sealed, &store))
-        .map_err(|_| Error::Protocol("not sealed to this account"))?;
-    let certificate = usmc.sender().map_err(signal::signal)?;
-    let (user, device) = check(certificate, roots, received_ms)?;
+    let ((user, device), identity, usmc) = certified(own, sealed, roots, received_ms)?;
     if usmc.msg_type().map_err(signal::signal)? != CiphertextMessageType::Plaintext {
         return Err(Error::Protocol("sealed message type"));
     }
     let contents = usmc.contents().map_err(signal::signal)?;
     let payload = envelope::unpad(contents, &[contents.len()])?.to_vec();
-    let identity = IdentityKey::new(certificate.key().map_err(signal::signal)?);
     Ok(Opened { sender: Some((user, device, identity)), payload })
 }
 
