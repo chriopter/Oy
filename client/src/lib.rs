@@ -3376,9 +3376,17 @@ impl<C: AppContent> Client<C> {
             let key = self.state.profile_key.expect("made above");
             match self.tell_access_key(&key) {
                 Ok(response) if response.status == status::NO_CONTENT => {
-                    self.state.access_key_told = true;
-                    self.state.access_key_told_ms = self.wall();
+                    let (at, open) = (self.wall(), self.state.requests_open);
                     self.state.block_access_due = false;
+                    if !self.told_last()? {
+                        self.persist()?;
+                        return Ok(());
+                    }
+                    if self.state.profile_key != Some(key) || self.state.requests_open != open {
+                        return self.profile_keys_with(deliver);
+                    }
+                    self.state.access_key_told = true;
+                    self.state.access_key_told_ms = at;
                     self.persist()?;
                 }
                 Ok(response) => self.note(format!("profile key: {}", response.status)),
@@ -3393,6 +3401,24 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         Ok(())
+    }
+
+    /// The hub was just told of a key. Another device of the account may have told it of a later one before that: such a
+    /// one is in the storage before the hub hears of it, so the storage is read once more, and what is there holds.
+    /// `false`: not read now, so the hub is told again.
+    fn told_last(&mut self) -> Result<bool> {
+        if self.own_audience().is_empty() || self.state.storage_locked {
+            return Ok(true);
+        }
+        match self.read_storage_whole() {
+            Err(error) if retryable(&error) => Ok(false),
+            Err(Error::Replaced) => Err(Error::Replaced),
+            Err(error) => {
+                self.drop_one(format!("storage: {error}"));
+                Ok(true)
+            }
+            Ok(()) => Ok(true),
+        }
     }
 
     /// The present key told, the hub hears of those of before it never did, as such: whoever has only one of them gets

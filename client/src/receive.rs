@@ -762,8 +762,11 @@ impl<C: AppContent> Client<C> {
             c.take_key(&user, key, generation.map_or(0, |(_, generation)| generation), message.sent_at_ms);
             // They hold a key of before. Answered this minute with another one than now, that is no answer.
             let generation = c.state.profile_key_gen;
-            if let Some(contact) = c.state.contacts.get_mut(&user).filter(|k| k.key_given_gen != generation) {
-                contact.key_resent_at = 0;
+            match c.state.contacts.get_mut(&user) {
+                Some(contact) if contact.key_given_gen != generation => contact.key_resent_at = 0,
+                // They were given the present one: the hub may have been told of one of before since, by another device
+                // that did not know of it. Told again.
+                _ => c.state.access_key_told = false,
             }
             c.identified_from(&user)
         })

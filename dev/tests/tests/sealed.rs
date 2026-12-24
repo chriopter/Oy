@@ -1127,6 +1127,71 @@ fn added_and_left(name: &str, unheard: bool) {
     }
 }
 
+/// The account's second device tells the hub of a key of before, right after the first one made a new one, told the hub and
+/// gave it to a new friend, who never had another. `ends`: and hears nothing more from then on.
+fn told_late(name: &str, ends: bool) {
+    let Two { mut one, one_clock, mut two, two_line, id, world: w, .. } = two(name);
+    let others: Vec<Client> =
+        (0..2).map(|i| register(Watch::new(&w, 0), &format!("{name}OTHER{i}"), None, &w.zk)).collect();
+    one.set_blocked(others[0].user_id(), true).unwrap();
+    rounds(1, &mut [&mut one]);
+    let before = one.saved().state.profile_key;
+    let (one, friend) = (Arc::new(Mutex::new(one)), Arc::new(Mutex::new(None)));
+    let (first, new_friend, whom) = (one.clone(), friend.clone(), others[1].user_id().to_owned());
+    let (hub, called) = (World { url: w.url.clone(), zk: w.zk.clone(), _mesh: None }, format!("{name}FRIEND"));
+    *two_line.instead.lock().unwrap() = Some(Box::new(move |asked| {
+        let mut friend = new_friend.lock().unwrap();
+        if friend.is_some() {
+            return ends.then(|| Err("the app ended".into()));
+        }
+        if asked == api::ACCESS_KEY {
+            let mut one = first.lock().unwrap();
+            one.set_blocked(&whom, true).unwrap();
+            rounds(1, &mut [&mut one]);
+            assert!(one.saved().state.access_key_told, "told before the other one's");
+            *friend = Some(befriend(&hub, &mut one, &called));
+        }
+        None
+    }));
+    // No further than the call that tells it.
+    for turn in 0..6 {
+        if friend.lock().unwrap().is_some() {
+            break;
+        }
+        let _ = if turn % 2 == 0 { two.maintenance().map(drop) } else { two.sync(0).map(drop) };
+    }
+    let mut friend = friend.lock().unwrap().take().expect("the second device told the hub of the key of before");
+    let mut one = one.lock().unwrap();
+    let new = one.saved().state.profile_key;
+    assert!(new != before && key_of(&friend, &id) == new && !knows(&friend, &id, before));
+    texts(&mut one);
+    if !ends {
+        let state = two.saved().state;
+        assert_eq!((state.profile_key, state.access_key_told), (new, true), "{:?}", two.drop_reasons());
+        let line = Watch::new(&w, 0);
+        let mut friend = Client::restore(line.clone(), &friend.saved()).unwrap();
+        friend.send(&id, text("one")).unwrap();
+        assert_eq!((kept(&friend), line.to(&id)), (0, vec![false]), "the new one taken at once");
+        return;
+    }
+    let _ = friend.send(&id, text("one"));
+    assert_eq!(kept(&friend), 1, "the hub has the key of before");
+    let came = comes(&mut one, &one_clock, &mut friend, 30);
+    assert!(came.is_some_and(|m| m <= 3), "{name}: {came:?}");
+}
+
+/// The second device reads that there is a new one and tells the hub of that.
+#[test]
+fn a_key_of_before_told_late_does_not_stay() {
+    told_late("TOLDLATE", false);
+}
+
+/// The second device is off right after: the friend's word that the new key is refused has the first one tell it again.
+#[test]
+fn a_key_of_before_told_late_by_a_device_now_off_does_not_stay() {
+    told_late("TOLDOFF", true);
+}
+
 /// A friend asks for the key and has it back, and in the same minute the account's other device makes a new one, whose word
 /// the friend misses too: asked again, it is another key, so the minute does not hold it back.
 #[test]

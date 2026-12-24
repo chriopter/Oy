@@ -1643,7 +1643,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// `read_storage`, again if the key the storage goes under changed in it, and saved.
-    fn read_storage_whole(&mut self) -> Result<()> {
+    pub(crate) fn read_storage_whole(&mut self) -> Result<()> {
         for _ in 0..3 {
             self.read_storage()?;
             if self.state.storage_fetched {
