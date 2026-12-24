@@ -494,6 +494,13 @@ fn is_key<C: AppContent>(item: &state::Outgoing) -> bool {
     key_word::<C>(item).is_some()
 }
 
+/// Whether a queued message is a receipt.
+fn is_receipt<C: AppContent>(item: &state::Outgoing) -> bool {
+    let plain = decode::<oyip::seal::envelope::Plain>(&item.plain).ok().filter(|_| item.device.is_none());
+    let message = plain.and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok());
+    message.is_some_and(|m| matches!(m.content.control(), Some(Control::Receipt)))
+}
+
 /// Sync copies and protocol traffic must never trigger a visible push.
 fn urgent<C: AppContent>(plain: &[u8], control_or_own: bool) -> bool {
     !control_or_own

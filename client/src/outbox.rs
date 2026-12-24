@@ -574,6 +574,18 @@ impl<C: AppContent> Client<C> {
                 limited.insert(item.user.clone());
                 continue;
             }
+            // An answer to a friend goes sealed only: it waits for their key. "Could not be read" stays for that long,
+            // as their session heals by it, and holds nothing else back; a receipt is owed again with their next word.
+            if !seals && !sibling && !item.as_request && self.befriended(&item.user) {
+                let written = self.state.contacts.get(&item.user).is_some_and(|c| c.written_to);
+                if item.device.is_some() && !written {
+                    continue;
+                }
+                if is_receipt::<C>(item) {
+                    unsealed.push(item.seq);
+                    continue;
+                }
+            }
             if !seals && (self.is_parting(item) || self.stray_key(item)) {
                 unsealed.push(item.seq);
                 continue;

@@ -965,6 +965,64 @@ fn a_friend_known_from_the_storage_gets_the_key() {
     assert!(!line2.to(&b_id).contains(&true), "never signed");
 }
 
+/// Two friends who link a second device each at about the same time, nobody blocked: from every device a Yo to the other
+/// goes sealed, comes on both of theirs, and the keys stay as they were.
+#[test]
+fn two_friends_who_both_link_a_device_write_sealed_from_each() {
+    let Pair { mut a, line, mut b, b_id, _world: w, .. } = pair("BOTHLINK");
+    let a_id = a.user_id().to_owned();
+    rounds(2, &mut [&mut a, &mut b]);
+    let keys = (a.saved().state.profile_key, b.saved().state.profile_key);
+    line.to("");
+    let (a2_line, b2_line) = (Watch::new(&w, 0), Watch::new(&w, 0));
+    let mut a2 = register(a2_line.clone(), "BOTHLINKAAA", Some(a.account_secret()), &w.zk);
+    let mut b2 = register(b2_line.clone(), "BOTHLINKBBB", Some(b.account_secret()), &w.zk);
+    a2.send(&b_id, text("from a2")).unwrap();
+    b2.send(&a_id, text("from b2")).unwrap();
+    a.send(&b_id, text("from a")).unwrap();
+    b.send(&a_id, text("from b")).unwrap();
+    let mut got: Vec<Vec<String>> = vec![vec![]; 4];
+    for _ in 0..4 {
+        for (c, got) in [&mut a, &mut a2, &mut b, &mut b2].into_iter().zip(&mut got) {
+            got.extend(texts(c));
+        }
+    }
+    got.iter_mut().for_each(|g| g.sort());
+    assert_eq!((&got[0], &got[1]), (&vec!["from b".to_owned(), "from b2".into()], &got[0]));
+    assert_eq!((&got[2], &got[3]), (&vec!["from a".to_owned(), "from a2".into()], &got[2]));
+    assert_eq!([&a, &a2, &b, &b2].map(kept), [0; 4]);
+    assert!(![line.to(&b_id), a2_line.to(&b_id), b2_line.to(&a_id)].concat().contains(&true), "never signed");
+    assert_eq!((a2.saved().state.profile_key, b2.saved().state.profile_key), keys);
+}
+
+/// A friend known from the storage whose key is not here yet: a receipt is let go, and "could not be read" waits and goes
+/// sealed once their key is here, so their session heals.
+#[test]
+fn an_answer_to_a_friend_waits_for_their_key() {
+    let Pair { a, line, clock, mut b, b_id, _world } = pair("ANSWERS");
+    let mut saved = a.saved();
+    let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&b_id).unwrap());
+    (contact.profile_key, contact.written_to, contact.receipt_due) = (None, false, true);
+    let device = contact.devices[0].key;
+    contact.decryption_errors.push(oy_client::state::DecryptionError { device, content: vec![1; 40] });
+    saved.state.contacts.insert(b_id.clone(), contact);
+    saved.state.insert_key_for_tests(&b_id, Field { value: None, at: 0 });
+    let mut a = Client::restore(line.clone(), &saved).unwrap();
+    clock.on(&mut a);
+    line.to("");
+    a.sync(0).unwrap();
+    a.after_sync().unwrap();
+    a.sync(0).unwrap();
+    assert_eq!((line.to(&b_id), kept(&a)), (vec![], 1), "the error waits, the receipt goes no more");
+    // Their next word brings the key.
+    b.send(a.user_id(), text("hi")).unwrap();
+    assert_eq!(texts(&mut a), ["hi"]);
+    a.after_sync().unwrap();
+    a.sync(0).unwrap();
+    let sent = line.to(&b_id);
+    assert!(kept(&a) == 0 && !sent.is_empty() && !sent.contains(&true), "{sent:?}");
+}
+
 /// An app of before the walk (1.0.3) makes a key and is updated before the hub was told. The storage still says of the
 /// rotation before it that a new build began it; the updated app knows the key is its own and goes on at once, not after
 /// the ten minutes another device would wait (seen in the gate, chaos seed 72: a Yo 556 s late).
