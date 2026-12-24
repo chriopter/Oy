@@ -308,9 +308,8 @@ impl<C: AppContent> Client<C> {
 
     /// The sessions the outbox needs, from the hub. A user it cannot get them for now waits.
     pub(super) fn prepare(&mut self) -> Result<()> {
-        // A `429` to a lookup (or to what goes signed) holds them all for its time: never asked again at once.
         let mono = self.monotonic();
-        if self.held_until.lookups > mono || self.held_until.signed > mono {
+        if self.asks_held() {
             return Ok(());
         }
         // First, so a device listed by now gets its session below.
@@ -387,6 +386,12 @@ impl<C: AppContent> Client<C> {
             _ => return false,
         }
         true
+    }
+
+    /// Whether a `429` to a lookup (or to what goes signed) holds them all for its time: never asked again at once.
+    pub(crate) fn asks_held(&self) -> bool {
+        let now = self.monotonic();
+        self.held_until.lookups > now || self.held_until.signed > now
     }
 
     /// `Limited` for the rest of the time a `429` holds lookups: nobody asks the hub meanwhile.

@@ -1370,7 +1370,7 @@ impl<C: AppContent> Client<C> {
                     return Ok(());
                 }
                 status::GONE => return Err(Error::Replaced),
-                other => return Err(Error::Refused(other)),
+                _ => return Err(crate::refused(&response)),
             }
             // Its pages taken one at a time, never all of them decoded at once beside the answer.
             let (mut count, mut last) = (0, self.state.storage_change);
@@ -1577,8 +1577,12 @@ impl<C: AppContent> Client<C> {
                 self.storage_cache.held = None;
             }
             status::GONE => return Err(Error::Replaced),
-            other if crate::retryable(&Error::Refused(other)) => return Err(Error::Refused(other)),
-            _ => {}
+            _ => {
+                let error = crate::refused(&response);
+                if crate::retryable(&error) {
+                    return Err(error);
+                }
+            }
         }
         Ok(())
     }
@@ -1847,7 +1851,7 @@ impl<C: AppContent> Client<C> {
                 return Ok(false);
             }
             status::GONE => return Err(Error::Replaced),
-            other => return Err(Error::Refused(other)),
+            _ => return Err(crate::refused(&response)),
         }
         let refused: api::StoragePages = decode(&response.body)?;
         for (page, replaced) in sent {
@@ -2018,7 +2022,7 @@ impl<C: AppContent> Client<C> {
                 Ok(if self.state.storage_locked { Record::Locked } else { Record::Again })
             }
             status::GONE => Err(Error::Replaced),
-            other => Err(Error::Refused(other)),
+            _ => Err(crate::refused(&response)),
         }
     }
 

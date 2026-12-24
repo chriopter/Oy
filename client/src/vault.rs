@@ -455,14 +455,19 @@ impl<C: AppContent> Client<C> {
                     || crate::passed((self.clock)(), state.storage_read_at, crate::storage::REREAD_MS)
             }
         };
-        if !wanted || self.monotonic() < self.vault_step_at {
+        // It may ask for the account's devices, a lookup: not while a `429` holds those (`prepare`).
+        if !wanted || self.monotonic() < self.vault_step_at || self.asks_held() {
             return Ok(());
         }
         self.vault_step_at = self.monotonic() + VAULT_STEP_MS;
         match self.follow_vault(true) {
             Err(
                 error @ (Error::Refused(status::RATE_LIMITED) | Error::Limited(_) | Error::Save(_) | Error::Replaced),
-            ) => Err(error),
+            ) => {
+                // One it meets holds the next, whoever asks.
+                self.limited(&error);
+                Err(error)
+            }
             Err(error) => {
                 self.note(format!("vault: {error}"));
                 Ok(())

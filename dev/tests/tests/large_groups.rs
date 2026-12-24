@@ -843,6 +843,10 @@ fn a_new_device_with_a_removed_ones_number_opens_what_it_gets() {
     }
 }
 
+/// An own device known only now is told that the storage changed (`catch_up_with`): it may have read it before this one's
+/// last change, of which it was not told, and would else look an hour later. That word waits for the vault as the copies.
+const TOLD: usize = 1;
+
 /// An account whose first device does not know of its newest yet, let in by another; what the hub says to the first is
 /// `instead`. (Oy#17)
 struct NewDevice {
@@ -888,7 +892,8 @@ impl NewDevice {
         self.first.send(&self.friend, Demo::Text(text.into())).unwrap();
     }
 
-    /// What waits at the first device, copies for unlisted devices too.
+    /// What waits at the first device, copies for unlisted devices too: with the first of them the word that the storage
+    /// changed (`TOLD`).
     fn waits(&self) -> usize {
         self.first.saved().state.outbox.len()
     }
@@ -929,7 +934,7 @@ fn a_copy_for_a_new_device_waits_for_the_vault() {
         assert!(theirs.ends_with(&["one".into(), "two".into()]), "{status}: the others do not wait: {theirs:?}");
         assert!(sent_copies(&mut a.new).is_empty(), "{status}: nothing to a device no roster lists");
         a.first = ready(Client::restore(a.line.clone(), &a.first.saved()).unwrap(), &a.zk);
-        assert_eq!(a.waits(), 2, "{status}: {:?}", a.first.outbox_view());
+        assert_eq!(a.waits(), 2 + TOLD, "{status}: {:?}", a.first.outbox_view());
         assert_eq!(a.first.waiting(), 0, "{status}: no work left for the app: {:?}", a.first.outbox_view());
         a.vault_back();
         assert_eq!(sent_copies(&mut a.new), ["one", "two"], "{status}: {:?}", a.first.drop_reasons());
@@ -946,7 +951,7 @@ fn a_copy_for_the_only_other_device_waits_for_the_vault() {
     a.new.remove_device(number).unwrap();
     a.hears(503, "");
     a.says("one");
-    assert_eq!((a.waits(), a.first.dropped()), (1, 0), "{:?}", a.first.drop_reasons());
+    assert_eq!((a.waits(), a.first.dropped()), (1 + TOLD, 0), "{:?}", a.first.drop_reasons());
     a.vault_back();
     assert_eq!(sent_copies(&mut a.new), ["one"]);
 }
@@ -957,7 +962,7 @@ fn a_copy_for_a_device_gone_again_does_not_stay() {
     let mut a = NewDevice::new("VAULTGONE");
     a.hears(503, "");
     a.says("one");
-    assert_eq!(a.waits(), 1);
+    assert_eq!(a.waits(), 1 + TOLD);
     let number = a.new.device_number();
     a.by.remove_device(number).unwrap();
     a.says("two");
@@ -993,7 +998,7 @@ fn a_vault_that_stays_away_is_not_hammered() {
         a.says(&format!("{n}"));
     }
     assert_eq!(asked.load(Ordering::Relaxed), 1, "a 429 holds the next");
-    assert_eq!(a.waits(), 39, "{:?}", a.first.outbox_view());
+    assert_eq!(a.waits(), 39 + TOLD, "{:?}", a.first.outbox_view());
     a.first.set_clock(Arc::new(|| oy_client::wall_ms() + 31 * 24 * 3_600_000));
     let _ = a.first.sync(0);
     let _ = a.first.after_sync();
