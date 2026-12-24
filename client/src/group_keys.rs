@@ -161,24 +161,35 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Notes what a message of `user`'s `device` says of it. One to a group that names no epoch is from a build that
-    /// does not read them (any more).
-    pub(crate) fn note_reads(&mut self, user: &str, device: &Key, plaintext: &[u8], message: &Message<C>) {
+    /// does not read them (any more): what the hub may keep from it since goes to it again.
+    pub(crate) fn note_reads(
+        &mut self,
+        user: &str,
+        device: &Key,
+        plaintext: &[u8],
+        message: &Message<C>,
+    ) -> Result<()> {
         let said = control::reads_in(plaintext);
         if said.is_none() && message.group.is_none() {
-            return;
+            return Ok(());
         }
-        let Some(contact) = self.state.contacts.get(user) else { return };
+        let Some(contact) = self.state.contacts.get(user) else { return Ok(()) };
         let noted = contact.reads.iter().find(|r| r.device == *device);
         // The same epoch again is not written: a build of before between the two would have lost it.
         if noted.is_some_and(|r| message.sent_at_ms <= r.at || (said.is_some() && said == r.epoch))
             || !contact.devices.iter().any(|d| d.key == *device)
         {
-            return;
+            return Ok(());
         }
+        let read = noted.filter(|r| r.epoch.is_some()).map(|r| r.at);
         let at = message.sent_at_ms.min((self.clock)());
-        let Some(contact) = self.state.contacts.get_mut(user) else { return };
+        let Some(contact) = self.state.contacts.get_mut(user) else { return Ok(()) };
         contact.reads.retain(|r| r.device != *device);
         contact.reads.push(Reads { device: *device, epoch: said, at });
+        match read.filter(|_| said.is_none()) {
+            Some(since) => self.again_since(user, since, Some(*device)),
+            None => Ok(()),
+        }
     }
 }
 

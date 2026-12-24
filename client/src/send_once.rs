@@ -306,15 +306,18 @@ impl<C: AppContent> Client<C> {
         Ok(())
     }
 
-    /// A device of `user` runs a build that does not read what is encrypted once: the hub keeps that back from it. So
-    /// each group's message since one of its devices last said it reads them goes again, over the session: what it has
-    /// already it knows.
+    /// The hub says a device of `user` is on a build that does not read them (any more): nobody here says so until heard.
     fn reads_no_more(&mut self, user: &str) -> Result<()> {
-        self.take_trail(user)?;
         let Some(contact) = self.state.contacts.get_mut(user) else { return Ok(()) };
         let since = contact.reads.iter().filter(|r| r.epoch.is_some()).map(|r| r.at).min();
         contact.reads.clear();
-        let Some(since) = since else { return Ok(()) };
+        since.map_or(Ok(()), |since| self.again_since(user, since, None))
+    }
+
+    /// What was written to a group since then goes to `user` once more, over the session (to one `device`): the hub may
+    /// keep it from a build that does not read it. The same bytes, so who read it shows nothing.
+    pub(crate) fn again_since(&mut self, user: &str, since: u64, device: Option<Key>) -> Result<()> {
+        self.take_trail(user)?;
         let waiting: BTreeSet<Vec<u8>> =
             self.state.outbox.iter().filter(|item| item.user == user).map(|item| item.plain.clone()).collect();
         let sent = self.state.contacts.get(user).map(|c| c.sent.clone()).unwrap_or_default();
@@ -324,6 +327,7 @@ impl<C: AppContent> Client<C> {
             let plain = encode(&Plain { to: None, content: message.clone().into() });
             if decoded.group.is_some() && again && !waiting.contains(&plain) {
                 self.enqueue_with_urgency(user, plain, true);
+                self.state.outbox.back_mut().expect("enqueued").audience = device.into_iter().collect();
             }
         }
         Ok(())

@@ -601,21 +601,28 @@ fn a_new_device_of_a_member_gets_it_too() {
 }
 
 /// A phone put back to a build that does not read them: the hub keeps from it what it cannot, and it gets that again
-/// over its session.
+/// over its session, once the hub told the writer or it wrote itself, whichever is first.
 #[test]
 fn an_older_build_loses_nothing() {
     let w = world();
-    let (mut phones, id) = group(&w, "OLDER", 3, 1);
-    phones[0].say(&id, "one");
-    phones[0].say(&id, "two");
-    // Not fetched yet.
-    phones[1].build(&w, 0);
-    phones[1].round();
-    phones[0].wire.went();
-    phones[0].say(&id, "three");
-    let went = phones[0].wire.went();
-    assert!(went.0 == 1 && went.1 >= 1, "{went:?}");
-    all_have(&mut phones, 0, |_| true, &["one", "two", "three"]);
+    for writes in [false, true] {
+        let (mut phones, id) = group(&w, if writes { "OLDERW" } else { "OLDER" }, 3, 1);
+        phones[0].say(&id, "one");
+        phones[0].say(&id, "two");
+        // Not fetched yet.
+        phones[1].build(&w, 0);
+        phones[1].client.say_no_reads_for_tests();
+        phones[1].round();
+        if writes {
+            phones[1].say(&id, "back");
+            phones[0].round();
+        }
+        phones[0].wire.went();
+        phones[0].say(&id, "three");
+        let went = phones[0].wire.went();
+        assert!(went.0 == 1 && went.1 >= 1, "{went:?}");
+        all_have(&mut phones, 0, |_| true, &["one", "two", "three"]);
+    }
 }
 
 /// Whoever is out of it, or blocked, has no key to what is written next; whoever comes has none to what was before.

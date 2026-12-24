@@ -507,7 +507,7 @@ fn a_receipt_to_two_devices_tells_the_one_that_reads() {
     let (me, reader) = (c.readers[0].user_id().to_owned(), c.readers[0].state.device_key);
     let message = Message { sent_at_ms: 7, group: Some(GroupTag { key: GROUP, revision: 1 }), content: Demo::Ping };
     let said = control::with_reads(&message.encode().unwrap(), &[3; 8]).unwrap();
-    c.writer.note_reads(&me, &reader, &said, &message);
+    c.writer.note_reads(&me, &reader, &said, &message).unwrap();
     let receipt = Message { sent_at_ms: 900, group: None, content: Demo::Control(Control::Receipt) }.encode().unwrap();
     let receipt = encode(&Plain { to: None, content: receipt.into() });
     let (copies, _) = c.writer.encrypt_for(&me, &receipt, false, &[]).unwrap();
@@ -531,7 +531,7 @@ fn what_a_device_reads_is_what_it_said_last() {
         let message = Message { sent_at_ms: at, group, content: Demo::Ping };
         let bytes = message.encode().unwrap();
         let bytes = epoch.and_then(|epoch| control::with_reads(&bytes, &epoch)).unwrap_or(bytes);
-        c.writer.note_reads(&user, device, &bytes, &message);
+        c.writer.note_reads(&user, device, &bytes, &message).unwrap();
         c.writer.reads(&user, &key)
     };
     assert_eq!(hears(&key, 10, true, None), None);
