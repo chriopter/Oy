@@ -1060,6 +1060,74 @@ async fn without_the_section_an_old_app_is_handed_nothing_it_cannot_read() {
     }
 }
 
+/// What hub `i` says of group sending, and whom it waits for.
+fn says(cluster: &MurmCluster, i: usize) -> (String, Vec<(String, String)>) {
+    let status = cluster.status(i);
+    let said = &status["group_send"];
+    let word = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+    let waits = said["waits_for"].as_array().into_iter().flatten().map(|w| (word(&w["node"]), word(&w["why"])));
+    (word(&said["says"]), waits.collect())
+}
+
+/// The first switching on with a hub that is down: `oy status` names it and no other, and none is taken; back, one that
+/// joined beside it down too and then removed: each time it says so, and takes them. Before, it has not a word of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_names_whom_the_first_switching_on_waits_for() {
+    let mut cluster =
+        MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+            cluster.apps = true;
+        })
+        .await;
+    cluster.three_voters().await;
+    for i in 0..3 {
+        assert!(cluster.status(i).get("group_send").is_none(), "never configured");
+    }
+    let leader = cluster.leader().await;
+    let down = (leader + 1) % 3;
+    let up: Vec<usize> = (0..3).filter(|i| *i != down).collect();
+    let name = format!("hub-{down}");
+    cluster.kill(down);
+    cluster.group_send = Some("ios = 202612240000");
+    for &i in &up {
+        cluster.restart(i).await;
+    }
+    let waits = |cluster: &MurmCluster, name: &str, why: &str| {
+        up.iter().all(|i| {
+            let (said, waits) = says(cluster, *i);
+            waits == [(name.to_owned(), why.to_owned())] && said == format!("group sending waits for {name} ({why})")
+        })
+    };
+    wait_for("both name the one that is down", Duration::from_secs(40), || waits(&cluster, &name, "away")).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(waits(&cluster, &name, "away"));
+    for &i in &up {
+        assert!(!on(&cluster, i).await);
+        assert_eq!(cluster.status(i)["group_send"]["on"], false);
+    }
+    // Back, as a release before: still waited for, by another name of why. Then as this one.
+    put_back(&mut cluster, down).await;
+    cluster.group_send = None;
+    wait_for("on an older release", Duration::from_secs(40), || waits(&cluster, &name, "older release")).await;
+    cluster.restart(down).await;
+    let is_on = |cluster: &MurmCluster, i: usize| says(cluster, i) == ("group sending is on".to_owned(), Vec::new());
+    wait_for("both say that it is on", Duration::from_secs(40), || up.iter().all(|i| is_on(&cluster, *i))).await;
+    assert_eq!(says(&cluster, down).0, "group sending is off: no app here has the section");
+    // One that joins and is not of this release is waited for; removed, it is not.
+    join_fourth(&mut cluster, &[("YO_TEST_OLD_GROUP_SEND", "1")]).await;
+    wait_for("the new one named", Duration::from_secs(40), || waits(&cluster, "hub-3", "older release")).await;
+    assert!(!on(&cluster, up[0]).await);
+    cluster.kill(3);
+    wait_for("the new one away", Duration::from_secs(40), || waits(&cluster, "hub-3", "away")).await;
+    let leader = up[0];
+    wait_until(Duration::from_secs(40), || cluster.try_command(leader, &["remove", "hub-3"]).0 == Some(0)).await;
+    wait_for("on without it", Duration::from_secs(40), || up.iter().all(|i| is_on(&cluster, *i))).await;
+    let ann = member(&cluster, "waitedann", &[up[1]], NEW).await;
+    let mut sender = Sender::new();
+    let body = sender.seal(&[to(&ann)], b"first", SIZE).await;
+    assert_eq!(sent(&cluster.urls[up[0]], &token(&[ann.user()]), body).await, []);
+    assert_eq!(open(&ann, gets(&ann.phones[0], &cluster.urls[up[1]], 1).await[0].envelope.as_slice()).await, b"first");
+}
+
 /// The first switching on, with one hub that hears of it late: nothing before it asks another hub for these messages or
 /// writes a word of them. None is taken until every hub looks for them, so the first is there at once, for a phone that
 /// waits at the late hub since before, wherever its Yos go.

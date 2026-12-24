@@ -487,7 +487,9 @@ member not seen for 3 hours counts as one that does not); until then every node 
 
 A mesh that never had the section does not look for such messages at all. With the first section every node hears of it
 within a minute, looks from then on and says so (`group_look`, a row a member); the first is taken once all did. So a member
-that is down at the first switching on holds it up until it is back or removed.
+that is down at the first switching on holds it up until it is back or removed. `oy status --json` names in
+`group_send.says` whom it waits for (`waits_for`: `away`, on an `older release`, or `not heard yet`), then that group sending
+is on; a mesh that never had the section has no `group_send` there.
 
 1. `oy-deploy update` node by node, as any update.
 2. The section into each node's hub.toml, then a reload (SIGHUP) or restart, node by node.
@@ -508,9 +510,9 @@ configuration asked for when it was taken.
    then only when it is put back, or new again). A device that has not fetched since they are taken is not known, and what
    waits for it is kept as well: late, not lost. The command takes a minute: so long a node may need to tell of an app
    that was put back.
-2. `oy status --json` names in `group_send` whether they are taken (`on`), the `rows` that wait at each node, those
+2. `oy status --json` names in `group_send` whether they are taken (`on`) or `configured`, the `rows` that wait at each node, those
    `kept` there, and the `bodies` here. `oy-deploy update` refuses a binary that does not know the table while any node
-   has `rows`, does not say, or takes more. It does not wait for the `kept` ones.
+   has `rows`, does not say, or this one has the section. It does not wait for the `kept` ones.
 3. The section out of hub.toml (a release before refuses to start with it), then the binary, node by node. The
    envelopes stay as they were sealed, and a release before hands them to any build.
 

@@ -177,6 +177,7 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}, False),
     (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": None}}, False),  # hub-2 does not say
     (True, False, {"on": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),
+    (True, False, {"on": False, "configured": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),  # on any moment
     (True, False, None, False),  # the hub does not answer
 ])
 def test_a_way_back_waits_for_the_group_messages(tmp_path, knows, new_knows, said, allowed):

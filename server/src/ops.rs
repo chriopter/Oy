@@ -711,15 +711,10 @@ impl Admin {
         // `--via` pins) and the address the others dial; the mesh it belongs to and the operator keys it trusts.
         let contact = node.contact();
         let trust = json!({"mesh": store.mesh, "operator_keys": store.operator_keys});
-        // Messages to several accounts (spec 3.4): whether an app's are taken, the rows each node holds that wait (null:
-        // it does not say), those kept for devices on an app that cannot read them, and the bodies here. A node goes back
-        // to a release before only once none of the first wait anywhere; it leaves the kept ones where they are.
-        let left = store.shared_left().await;
-        let configured = hub.apps().iter().any(|app| app.config.group_send.is_some());
-        let group_send = json!({"on": configured && !store.sharing.going_back(), "rows": left.rows, "kept": left.kept, "bodies": left.bodies});
+        let group_send = group_send_status(hub, store).await?;
         // Every table as murmur.toml makes it and where it lives here, one line each; what does not fit says so.
         let tables: Vec<String> = node.tables().map(|t| t.iter().map(|t| t.line()).collect()).unwrap_or_default();
-        Ok(json!({
+        let mut status = json!({
             "id": my_name, "member_id": node.id().to_string(), "generation": my_generation, "zone": my_zone, "role": role, "members": members,
             "key_id": murmur::key_id_hex(&contact.key), "addr": contact.addr, "trust": trust,
             "leaving": node.leaving(), "handover_pending": handover_pending,
@@ -732,15 +727,49 @@ impl Admin {
             "verify_warnings": node.verify_warnings(),
             "verify": if node.verify_enforced() { "enforce" } else { "warn" },
             "pending_parity_copies": here.pending,
-            "group_send": group_send,
             "media": {"starts_in": 0, "done": here.media - here.distributing, "total": here.media},
             "apps": here.apps,
             // This node's number (the lowest ten bits of its inbox ids) and every number the mesh gave out, for good.
             "number": store.node_tag,
             // None when it cannot be read: `oy-deploy add` then refuses a node of a free name.
             "numbers": here.numbers
-        }))
+        });
+        if let Some(group_send) = group_send {
+            status["group_send"] = group_send;
+        }
+        Ok(status)
     }
+}
+
+/// Messages to several accounts (spec 3.4), once they are configured or were at any node; none in a mesh that never had
+/// them, which is asked nothing. Whether an app's are taken (`on`; `configured`: they are or may be any moment), whom that
+/// waits for (`waits_for`) and the same in words (`says`); the rows each node holds that wait (null: it does not say),
+/// those kept for devices on an app that cannot read them, and the bodies here. A node goes back to a release before only
+/// once none of the first wait anywhere; it leaves the kept ones where they are.
+async fn group_send_status(hub: &Arc<Hub>, store: &crate::murmur::Store) -> io::Result<Option<Value>> {
+    if !store.looks() {
+        return Ok(None);
+    }
+    let read = hub.blocking(|hub| Ok::<_, rusqlite::Error>((hub.db.group_send_on()?, hub.db.group_send_waits()?)));
+    let read = read.await.map_err(|_| io::Error::other("this node's databases could not be read"))?;
+    let (all, waits) = read.map_err(io::Error::other)?;
+    let back = store.sharing.going_back();
+    let configured = !back && hub.apps().iter().any(|app| app.config.group_send.is_some());
+    let on = configured && all;
+    let says = if back {
+        "group sending is off until this node starts again (oy group-send-back)".to_owned()
+    } else if !waits.is_empty() {
+        let names: Vec<String> = waits.iter().map(|(node, why)| format!("{node} ({why})")).collect();
+        format!("group sending waits for {}", names.join(", "))
+    } else if on {
+        "group sending is on".to_owned()
+    } else {
+        "group sending is off: no app here has the section".to_owned()
+    };
+    let waits: Vec<Value> = waits.iter().map(|(node, why)| json!({"node": node, "why": why})).collect();
+    let left = store.shared_left().await;
+    Ok(Some(json!({"says": says, "on": on, "configured": configured, "waits_for": waits,
+        "rows": left.rows, "kept": left.kept, "bodies": left.bodies})))
 }
 
 /// What `oy status` reads from this node's databases.

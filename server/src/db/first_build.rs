@@ -98,6 +98,33 @@ impl Db {
         Ok(true)
     }
 
+    /// Whom the mesh waits for before it takes any, by name, and why (`oy status`): the members `group_send_on` does not
+    /// find.
+    pub(crate) fn group_send_waits(&self) -> rusqlite::Result<Vec<(String, &'static str)>> {
+        let Some(m) = &self.murm else { return Ok(Vec::new()) };
+        let conn = self.conn();
+        let mut looks = conn.prepare_cached("SELECT 1 FROM group_look WHERE node=?1 AND member=?2")?;
+        let mut level = conn.prepare_cached("SELECT fetch_all,at FROM node_feature WHERE node=?1 AND member=?2")?;
+        let since = crate::now_ms().saturating_sub(3 * 3_600_000) as i64;
+        let mut waits = Vec::new();
+        for member in m.handle.members().into_iter().filter(|m| !m.retired) {
+            let id = member.id.to_string();
+            let said = level.query_row(params![member.name, id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
+            let said = said.optional()?;
+            let has = said.is_some_and(|(level, at)| level >= LEVEL_GROUP_SEND && at >= since);
+            if has && looks.exists(params![member.name, id])? {
+                continue;
+            }
+            let why = match said {
+                _ if !member.live => "away",
+                Some((level, _)) if level < LEVEL_GROUP_SEND => "older release",
+                _ => "not heard yet",
+            };
+            waits.push((member.name, why));
+        }
+        Ok(waits)
+    }
+
     /// The first build of the app's `platform` that reads them, as far as the mesh knows.
     pub(crate) fn first_build(&self, app: &str, platform: &str) -> Option<u64> {
         let first = self.murm.as_ref()?.sharing.first.read().unwrap_or_else(PoisonError::into_inner);

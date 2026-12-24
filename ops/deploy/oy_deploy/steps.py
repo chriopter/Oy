@@ -1583,7 +1583,7 @@ def group_back(n: Node, new: str) -> str:
     """Refuses `new` (quoted) where it does not know the table `group_message` (a release before Oy 0.10) and the running
     one does, while rows of it wait at any node or may still come: a node of before hands out none of them. `oy
     group-send-back` makes them ordinary envelopes. Refused when a node does not say how many it has."""
-    word = json_field('"" if "group_send" not in s else "still taken" if s["group_send"]["on"] else ", ".join('
+    word = json_field('"" if "group_send" not in s else "still taken" if s["group_send"]["on"] or s["group_send"].get("configured") else ", ".join('
                       '"%s %s" % (k, "does not say" if v is None else v) for k, v in s["group_send"]["rows"].items() if v != 0)')
     return f"""if grep -aq group_message {new} || ! grep -aq group_message {q(n.bin)}; then exit 0; fi
 w=$({mesh_cmd(n, "status", "--json")} | {word}) || w="no status"
