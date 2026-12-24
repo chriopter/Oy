@@ -1578,3 +1578,77 @@ async fn a_restored_backup_hands_out_once_what_waited() {
         cluster.kill(i);
     }
 }
+
+/// No leader answers as a hub looks for a push token it lacks, so it looks up to four times, while a message to several
+/// accounts is withheld from the device: no push for that one, however often it looks. For an ordinary one that waits too
+/// exactly one, also when it comes between two looks; none once the device has the ordinary one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_push_token_brings_no_push_for_what_is_withheld() {
+    let mut cluster = cluster(|c| c.push_log = true).await;
+    all_on(&cluster).await;
+    let log = cluster.root.join("asked-2").to_str().unwrap().to_owned();
+    let looks = || fs::read_to_string(&log).unwrap_or_default().lines().filter(|l| *l == "push_token 1").count();
+    // How many looks fail, when the ordinary ones come (seconds), whether the device fetches meanwhile; the pushes and
+    // the looks it takes. The first: its app is put back between the second look and the third, which
+    // ends it. The fourth: comes as the first look has ended that of the withheld one.
+    for (n, fails, yos, fetched, want, looked) in [
+        (0, 3, &[][..], false, 0, 3),
+        (1, 3, &[0.0], false, 1, 4),
+        (2, 2, &[0.0, 3.0], false, 1, 3),
+        (3, 2, &[0.7], false, 1, 4),
+        (4, 2, &[0.0], true, 0, 3),
+    ] {
+        let _ = fs::remove_file(&log);
+        let fails = fails.to_string();
+        let env = [("YO_TEST_STALE_PUSH", ""), ("YO_TEST_LATE_LOOKS", &fails[..]), ("YO_TEST_ASK_LOG", &log[..])];
+        cluster.restart_with(2, &env).await;
+        cluster.three_voters().await;
+        all_on(&cluster).await;
+        let name = format!("withheldlook{n}");
+        let ann = member(&cluster, &name, &[0], NEW).await;
+        let (phone, url) = (&ann.phones[0], cluster.urls[2].clone());
+        let push = oyip::encode(&unifiedpush(&name));
+        assert_eq!(phone.signed(&cluster.urls[0], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+        push_known(&cluster, phone.device).await;
+        known_build(&cluster, phone, NEW).await;
+        // Taken at the hub without the token; the app is put back before the first look or right after it.
+        let mut sender = Sender::new();
+        let body = sender.seal(&[to(&ann)], b"withheld", SIZE).await;
+        let started = tokio::time::Instant::now();
+        assert_eq!(sent(&url, &token(&[ann.user()]), body).await, []);
+        if n == 0 {
+            tokio::time::sleep_until(started + Duration::from_secs(3)).await;
+            assert_eq!(looks(), 2);
+        }
+        assert_eq!(inbox(phone, &cluster.urls[0], OLD, 0).await, []);
+        known_build(&cluster, phone, OLD).await;
+        eprintln!("LOOK {n}: put back known after {:?}, {} looks", started.elapsed(), looks());
+        if !yos.is_empty() && yos != [0.7] {
+            // Withheld since long: the hub starts anew, and the looks count from here.
+            cluster.restart_with(2, &env).await;
+            cluster.three_voters().await;
+            let _ = fs::remove_file(&log);
+        }
+        let url = cluster.urls[2].clone();
+        let from = if yos.is_empty() || yos == [0.7] { started } else { tokio::time::Instant::now() };
+        for at in yos {
+            tokio::time::sleep_until(from + Duration::from_secs_f64(*at)).await;
+            let status = definite(async || deliver_status(&url, &phone.user, &phone.hash, 1).await).await;
+            assert_eq!(status, 202);
+        }
+        if fetched {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let got = inbox(phone, &url, OLD, 0).await;
+            assert_eq!(got.len(), 1);
+            phone.ack(&url, vec![got[0].id]).await;
+        }
+        // Past every look, and the pause after them.
+        tokio::time::sleep_until(from + Duration::from_secs(if fails == "2" { 11 } else { 32 })).await;
+        eprintln!("LOOK {n}: {} pushes, {} looks", pushes(&cluster, &name), looks());
+        assert_eq!(pushes(&cluster, &name), want, "{name}");
+        assert_eq!(looks(), looked, "{name}: looks");
+        let got = inbox(phone, &url, OLD, 0).await;
+        assert_eq!(got.len(), if fetched { 0 } else { yos.len() }, "{name}: withheld still");
+        assert_eq!(gets(phone, &url, got.len() + 1).await.len(), got.len() + 1, "{name}: and there");
+    }
+}

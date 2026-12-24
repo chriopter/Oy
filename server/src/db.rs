@@ -1127,6 +1127,11 @@ fn stale_inbox() -> bool {
     *STALE.get_or_init(|| std::env::var("YO_TEST_STALE_INBOX").is_ok_and(|v| v == "1"))
 }
 
+/// A look for a token that came late begins (`inbox::note_asked`: tests only).
+pub(crate) fn note_late_look() {
+    inbox::note_asked("push_token", 1);
+}
+
 /// `YO_TEST_LATE_LOOKS=N`: the first N looks for a token that came late find neither a leader nor the token (tests only,
 /// never on a hub).
 pub(crate) fn late_look_fails() -> bool {
@@ -3618,7 +3623,7 @@ impl Db {
     }
 
     /// Whether an envelope for the device still waits at this hub, which keeps a copy of each it took until the device
-    /// has it. Not one with a key of before (spec 3.3): it never gets a push.
+    /// has it. Not one with a key of before (spec 3.3): it never gets a push. Nor one its app is not handed (`Store::waits`).
     pub(crate) fn still_waits(&self, device: &DeviceId) -> rusqlite::Result<bool> {
         let conn = self.conn();
         if let Some(murm) = &self.murm {

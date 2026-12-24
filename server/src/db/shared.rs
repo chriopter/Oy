@@ -625,26 +625,42 @@ impl Store {
         Ok(swept)
     }
 
-    /// Whether each of `rows` is one its device reads, by what the mesh last heard of its build; else it is kept on the
-    /// way back. A device's build is no older than its last fetch left (`device_build`), unless it was seen with one
-    /// since, at a node of a release before (`device_seen`). Not known: not read, for that loses nothing.
-    fn read_by_device<'a>(&self, rows: impl Iterator<Item = &'a RowOf>) -> rusqlite::Result<Vec<bool>> {
+    /// Whether a message to several accounts waits here that a device reading `reads` is handed.
+    pub(super) fn shared_waits(&self, device: &DeviceId, reads: Reads, ro: &Connection) -> rusqlite::Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM stray.group_message WHERE device=?1 AND least<=?2 AND";
+        ro.prepare_cached(&format!("{sql} {})", undeleted_in("group_message")))?
+            .query_row(params![crate::blobs::hex(device), reads.rows], |r| r.get(0))
+    }
+
+    /// What the device's app reads where no request is there to name its build (a push): by what the mesh last heard of
+    /// it. Not known: all, for a push too many loses nothing.
+    pub(super) fn reads_known(&self, device: &DeviceId, conn: &Connection) -> rusqlite::Result<Reads> {
         use rusqlite::OptionalExtension;
+        let sql = "SELECT s.app,a.app FROM account_device d JOIN account a ON a.id=d.user_id
+                   LEFT JOIN device_seen s ON s.id=d.id WHERE d.id=?1";
+        let Some(rows) = build_known(device, conn)? else { return Ok(ALL) };
+        let told = conn.prepare_cached(sql)?.query_row([device], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let (seen, app): (Option<String>, String) = told.unwrap_or_default();
+        let Some((platform, _)) = seen.as_deref().and_then(crate::config::app) else {
+            return Ok(Reads { rows, made: true });
+        };
+        let first = self.sharing.first.read().unwrap_or_else(PoisonError::into_inner);
+        let made =
+            first.get(&(app, platform)).is_some_and(|first| i64::try_from(*first).is_ok_and(|first| rows >= first));
+        Ok(Reads { rows, made })
+    }
+
+    /// Whether each of `rows` is one its device reads, by what the mesh last heard of its build; else it is kept on the
+    /// way back (`build_known`). Not known: not read, for that loses nothing.
+    fn read_by_device<'a>(&self, rows: impl Iterator<Item = &'a RowOf>) -> rusqlite::Result<Vec<bool>> {
         let conn = self.read()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT b.build,s.app FROM device_build b LEFT JOIN device_seen s ON s.id=b.device_id WHERE b.device_id=?1",
-        )?;
         let mut known: HashMap<&str, i64> = HashMap::new();
         rows.map(|row| {
             if let Some(build) = known.get(row.device.as_str()) {
                 return Ok(row.least <= *build);
             }
             let device = crate::blobs::unhex(&row.device).ok_or(rusqlite::Error::InvalidQuery)?;
-            let told = stmt.query_row([device], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?))).optional()?;
-            let build = told.map_or(NONE.rows, |(build, seen)| {
-                let seen = seen.as_deref().and_then(crate::config::app).and_then(|(_, seen)| i64::try_from(seen).ok());
-                seen.map_or(build, |seen| seen.min(build))
-            });
+            let build = build_known(&device, &conn)?.unwrap_or(NONE.rows);
             known.insert(&row.device, build);
             Ok(row.least <= build)
         })
@@ -765,6 +781,19 @@ fn body_here(id: u64, ro: &Connection) -> rusqlite::Result<Option<Vec<u8>>> {
     let sql = format!("SELECT body FROM stray.group_body WHERE id=?1 AND {}", undeleted_in("group_body"));
     let body = ro.prepare_cached(&sql)?.query_row([id.to_string()], |r| r.get::<_, String>(0)).optional()?;
     body.map(|body| oyip::unb64(&body).map_err(sql_err)).transpose()
+}
+
+/// A build the device's app is not below: its last fetch left it (`device_build`), unless it was seen with one before
+/// since, at a node of a release before (`device_seen`). None: not known.
+fn build_known(device: &DeviceId, conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    let sql =
+        "SELECT b.build,s.app FROM device_build b LEFT JOIN device_seen s ON s.id=b.device_id WHERE b.device_id=?1";
+    let told = conn.prepare_cached(sql)?.query_row([device], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)));
+    Ok(told.optional()?.map(|(build, seen): (i64, _)| {
+        let seen = seen.as_deref().and_then(crate::config::app).and_then(|(_, seen)| i64::try_from(seen).ok());
+        seen.map_or(build, |seen| seen.min(build))
+    }))
 }
 
 /// Each row of a snapshot's `schema` (a node's `stray.db`), in order: its id, device, whole envelope (none if its body is
@@ -1086,6 +1115,35 @@ mod tests {
         row(&store, &BEN, &shared, NEVER);
         assert_eq!(handed(&store, &BEN, Reads { rows: NEVER - 1, made: true }).0.len(), 0);
         assert!(waits(&BEN), "a push for it still says something");
+    }
+
+    /// A push is for what the device's app is handed: by the build the mesh last heard of it, for a row and for one made an
+    /// ordinary envelope. Not known: for any.
+    #[test]
+    fn no_push_is_for_what_is_withheld() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.sharing.first.write().unwrap().insert(("yo".into(), "ios".into()), 7);
+        let shared = body(&store, b"shared");
+        row(&store, &ANN, &shared, 7);
+        let made = envelope(&oyip::b64(&PART), b"made").unwrap();
+        store.wait(store.store_envelope(next(&store), &BEN, &["hub-0".to_owned()], NOW, &made)).unwrap();
+        let waits = |device| store.waits(device, &store.read().unwrap()).unwrap();
+        for device in [&ANN, &BEN] {
+            assert!(waits(device), "no build known");
+            for (fetched, seen, want) in [
+                (None, Some("ios/6"), true),
+                (Some(6), Some("ios/9"), false),
+                (Some(9), Some("ios/6"), false),
+                (Some(7), Some("ios/7"), true),
+            ] {
+                builds(&store, device, fetched, seen);
+                assert_eq!(waits(device), want, "{fetched:?} {seen:?}");
+            }
+            builds(&store, device, Some(6), Some("ios/9"));
+            plain(&store, device);
+            assert!(waits(device), "an ordinary one beside it");
+        }
     }
 
     /// A row before its body: it waits, handed out by nobody and counted, and holds up none of the others; with its body

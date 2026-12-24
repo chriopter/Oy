@@ -609,6 +609,7 @@ impl Hub {
 
     /// Whether that settles it: pushed, or nothing to push for. Else no leader answered and this copy has no token.
     async fn look_late(self: &Arc<Self>, late: &Late, runtime: &tokio::runtime::Handle) -> bool {
+        db::note_late_look();
         let device = late.wake.device_id;
         let waits = self.blocking(move |hub| hub.db.still_waits(&device)).await;
         if !matches!(waits, Ok(Ok(true))) {

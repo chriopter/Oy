@@ -642,14 +642,25 @@ impl Store {
         .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
 
-    /// Whether this node holds an envelope for the device beside those with a key of before.
+    /// Whether this node holds an envelope for the device that a push would be for: none with a key of before, nor one of
+    /// a message to several accounts that is withheld from the device's app (`Store::reads_known`).
     pub(crate) fn waits(&self, d: &DeviceId, ro: &Connection) -> rusqlite::Result<bool> {
-        ro.prepare_cached(&format!(
-            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND {} {})",
+        let plain = concat!(
+            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND (?3 OR ",
+            not_made!("envelope"),
+            ") AND ",
             undeleted!(),
-            self.or_shared()
-        ))?
-        .query_row(rusqlite::params![hex(d), crate::db::EARLIER_STARTS], |r| r.get(0))
+            ")"
+        );
+        let waits = |made: bool| -> rusqlite::Result<bool> {
+            let params = rusqlite::params![hex(d), crate::db::EARLIER_STARTS, made];
+            ro.prepare_cached(plain)?.query_row(params, |r| r.get(0))
+        };
+        if !self.looks() {
+            return waits(true);
+        }
+        let reads = self.reads_known(d, ro)?;
+        Ok(waits(reads.made)? || self.shared_waits(d, reads, ro)?)
     }
 
     /// Deletes this holder's envelopes that came before `cutoff`, and those of devices that are gone (retired,
@@ -786,7 +797,7 @@ fn hex_list(devices: &[DeviceId]) -> String {
 
 /// `YO_TEST_ASK_LOG=PATH` (tests of hub processes only, never set on a hub): each question of `held_at` a line there,
 /// the node asked and for how many devices. And `group_message` for each time others are asked for messages to several
-/// accounts (`Store::group_nodes`).
+/// accounts (`Store::group_nodes`), `push_token` for each look for one that came late (`Hub::push_late`).
 pub(super) fn note_asked(node: &str, devices: usize) {
     static LOG: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
     let Some(path) = LOG.get_or_init(|| std::env::var_os("YO_TEST_ASK_LOG").map(Into::into)) else { return };
