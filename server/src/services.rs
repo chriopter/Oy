@@ -2449,7 +2449,7 @@ impl Services {
         let (hub, instance) = (self.hub.clone(), instance.clone());
         tokio::spawn(async move {
             if let Some(hub) = hub.upgrade() {
-                let waiter = hub.waiter(device);
+                let waiter = hub.waiter(device, crate::db::shared::ALL);
                 let came = waiter.notify.notified();
                 tokio::pin!(came);
                 came.as_mut().enable();

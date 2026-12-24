@@ -16,11 +16,12 @@ def stray_schemas() -> str:
     """The stray tables' SQL as Oy registers it with Murmur (`crate::murmur::STRAY_SCHEMAS`: constants beside their
     code)."""
     found = []
-    for name in ("support.rs", "db/inbox.rs", "blobs.rs"):
+    for name in ("support.rs", "db/inbox.rs", "db/shared.rs", "blobs.rs"):
         text = open(os.path.join(SERVER, name)).read()
         found += re.findall(r'_SCHEMA: &str = "\\\n(.*?)";', text, re.S)
-    assert len(found) == 4, found
-    return "\n".join(found)
+    assert len(found) == 6, found
+    # Beside them Murmur's own table of which rows are deleted, as far as it is read here.
+    return "\n".join(found) + "\nCREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, deleted INTEGER);"
 
 
 def oy_node(path):

@@ -1,0 +1,885 @@
+//! A message to several accounts, stored once (spec 3.4 "One message for several accounts"): its body in `group_body`,
+//! and for each device a small row in `group_message` that names it. Only this module knows how the two lie there; the
+//! rest of the hub hands in a body and rows, and gets back whole envelopes.
+//!
+//! What holds whatever ends in between:
+//! - The body is there before its first row, and every node a row is put at was given the body (`Store::body_nodes`,
+//!   `Store::row_nodes`). A row whose body is not here (it comes a moment later, Murmur put the row elsewhere, a node was
+//!   lost) asks the other nodes; found nowhere, it stays, and nothing is counted as delivered.
+//! - A body goes once no row names it (`Store::sweep_bodies`): never while its rows are still to come (`Placing`), and
+//!   only on the word of every member.
+//! - A row's id comes from the counter of `message`, so a device's envelopes of both kinds are in one order.
+
+use super::inbox::Envelope;
+use crate::murmur::{sql_err, Store};
+use murmur::{Row, Value};
+use oyip::DeviceId;
+use rusqlite::{params, Connection};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// The stray table `group_body`: what a message to several accounts has once, whoever gets it.
+pub(crate) const GROUP_BODY_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS group_body(id TEXT PRIMARY KEY, from_node TEXT, received_at INTEGER, body TEXT);
+CREATE INDEX IF NOT EXISTS group_body_idx1 ON group_body(received_at);
+";
+/// The stray table `group_message`: that a device gets the message of `body`. `part` is what its account alone has of
+/// it, `least` the first build of the device's platform that reads the form, as configured when it was taken.
+pub(crate) const GROUP_MESSAGE_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS group_message(id TEXT PRIMARY KEY, from_node TEXT, to_node TEXT, device TEXT, received_at INTEGER, least INTEGER, body TEXT, part TEXT);
+CREATE INDEX IF NOT EXISTS group_message_idx1 ON group_message(device,id);
+CREATE INDEX IF NOT EXISTS group_message_idx2 ON group_message(received_at);
+CREATE INDEX IF NOT EXISTS group_message_idx3 ON group_message(body);
+";
+
+/// The tables a device's envelopes are in: every place that counts, deletes or looks for them goes by this list.
+pub(crate) const INBOX_TABLES: [&str; 2] = ["message", "group_message"];
+
+/// Which rows of `group_message` a device is handed: those whose `least` is no higher. `NONE` for a build that does not
+/// read the form, `ALL` where the configuration says that it does; without a configuration (switched off since) the
+/// device's build, against what held when each row was taken.
+pub type Reads = i64;
+pub(crate) const NONE: Reads = 0;
+pub(crate) const ALL: Reads = i64::MAX;
+/// `least` of a device no build of whose platform reads the form.
+pub(crate) const NEVER: i64 = i64::MAX - 1;
+
+/// How long another node has to answer with bodies, and how long one found nowhere is not asked for again.
+const BODY_WAIT: Duration = Duration::from_secs(1);
+const BODY_REST: Duration = Duration::from_secs(5);
+/// The most rows without their body one fetch looks for: they never fill its page.
+const LACKING: usize = 64;
+/// How long the list of members that have these tables counts (`Store::group_nodes`).
+const NODES_FOR: Duration = Duration::from_secs(2);
+/// A body is any holder's to sweep once it is so old: nothing of it is under way at the node that took it, which may be
+/// gone, or have lost its copy.
+const ORPHANED_MS: u64 = 3_600_000;
+
+/// SQL: no delete holds for this row of `table` (`inbox::undeleted!`, for a table named at run time).
+pub(crate) fn undeleted_in(table: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM stray.records r WHERE r.id='{table}'||char(0)||{table}.id AND r.deleted IS NOT NULL)"
+    )
+}
+
+/// What this module keeps in memory.
+#[derive(Default)]
+pub(crate) struct Sharing {
+    /// Bodies whose rows are still being put.
+    placing: Arc<Mutex<HashSet<u64>>>,
+    /// Bodies asked for and found nowhere, and when.
+    missed: Mutex<HashMap<u64, Instant>>,
+    nodes: Mutex<Option<(Instant, Vec<String>)>>,
+    /// This node is on its way back to a release before (`Hub::go_back`): until its next start it says so.
+    back: std::sync::atomic::AtomicBool,
+}
+
+impl Sharing {
+    pub(crate) fn go_back(&self) {
+        self.back.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn going_back(&self) -> bool {
+        self.back.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// While it lives, the rows of a body are being put: nobody sweeps it.
+pub(crate) struct Placing(Arc<Mutex<HashSet<u64>>>, u64);
+
+impl Drop for Placing {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.1);
+    }
+}
+
+/// A body as stored (`Store::put_body`): what its rows are put with.
+pub(crate) struct Body {
+    id: u64,
+    nodes: Vec<String>,
+    _placing: Placing,
+}
+
+/// A row whose body is not here.
+#[derive(Clone, Debug)]
+pub(crate) struct Lacking {
+    pub id: u64,
+    body: u64,
+    part: String,
+    at: u64,
+}
+
+#[derive(Deserialize)]
+struct RowOf {
+    from_node: String,
+    to_node: String,
+    device: String,
+    received_at: u64,
+    body: String,
+    part: String,
+}
+
+#[derive(Deserialize)]
+struct BodyOf {
+    body: String,
+}
+
+/// The envelope a device gets: libsignal's received message (`KEPT_ONCE`, its account's part, the body all share).
+fn envelope(part: &str, body: &[u8]) -> rusqlite::Result<Vec<u8>> {
+    let part = oyip::unb64(part).map_err(sql_err)?;
+    let mut whole = Vec::with_capacity(1 + part.len() + body.len());
+    whole.push(oyip::seal::envelope::KEPT_ONCE);
+    whole.extend_from_slice(&part);
+    whole.extend_from_slice(body);
+    Ok(whole)
+}
+
+fn number(id: &str) -> rusqlite::Result<u64> {
+    id.parse().map_err(sql_err)
+}
+
+impl Store {
+    // ---- taking one ----
+
+    /// The nodes a body goes to: this one, where the devices fetch, and one in another zone if those are all in one
+    /// (the redundancy of a stray table: two nodes in two zones). Named, so that its rows can be put at the same ones.
+    fn body_nodes(&self, id: u64, inboxes: &BTreeSet<String>) -> Vec<String> {
+        use sha2::{Digest, Sha256};
+        let members: Vec<_> = self.handle.members().into_iter().filter(|m| !m.retired).collect();
+        let me = self.node_id();
+        let zone = |name: &str| members.iter().find(|m| m.name == name).map(|m| m.zone.clone());
+        let mut nodes = vec![me.to_owned()];
+        nodes.extend(inboxes.iter().filter(|n| *n != me && members.iter().any(|m| m.name == **n)).cloned());
+        if nodes.iter().all(|n| zone(n) == zone(me)) {
+            let rank = |name: &str| Sha256::new().chain_update(id.to_be_bytes()).chain_update(name).finalize();
+            let spare = members
+                .iter()
+                .filter(|m| {
+                    m.live && !nodes.contains(&m.name) && (Some(&m.zone) != zone(me).as_ref() || nodes.len() < 2)
+                })
+                .max_by_key(|m| (Some(&m.zone) != zone(me).as_ref(), rank(&m.name)));
+            nodes.extend(spare.map(|m| m.name.clone()));
+        }
+        nodes
+    }
+
+    /// The nodes a row goes to, all among its body's: this one, where the device fetches (`inbox`; not one it only just
+    /// moved to: a fetch there asks the others), and one in another zone if the two are in one.
+    fn row_nodes(&self, body: &Body, inbox: &str) -> Vec<String> {
+        let members = self.handle.members();
+        let zone = |name: &str| members.iter().find(|m| m.name == name).map(|m| m.zone.clone());
+        let me = self.node_id();
+        let mut nodes = vec![me.to_owned()];
+        nodes.extend(body.nodes.iter().find(|n| *n == inbox && *n != me).cloned());
+        if nodes.iter().all(|n| zone(n) == zone(me)) {
+            let far = body.nodes.iter().find(|n| zone(n) != zone(me));
+            let spare = far.or_else(|| body.nodes.get(1).filter(|_| nodes.len() < 2));
+            nodes.extend(spare.cloned());
+        }
+        nodes
+    }
+
+    /// Stores what a message has once, before any of its rows; `inboxes` are the nodes its devices fetch at. Once this
+    /// returns it stands here, as an envelope of `message` does.
+    pub(crate) async fn put_body(
+        &self,
+        id: u64,
+        inboxes: &BTreeSet<String>,
+        received_at: u64,
+        body: &[u8],
+    ) -> rusqlite::Result<Body> {
+        self.sharing.placing.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
+        let placing = Placing(self.sharing.placing.clone(), id);
+        let nodes = self.body_nodes(id, inboxes);
+        let value = serde_json::json!({"from_node":nodes[0],"received_at":received_at,"body":oyip::b64(body)});
+        let at: Vec<&str> = nodes.iter().map(String::as_str).collect();
+        let row = Row { id: id.to_string(), value: value.to_string(), blob: None };
+        self.handle.put_stray("group_body", row, &at).await.map_err(sql_err)?;
+        Ok(Body { id, nodes, _placing: placing })
+    }
+
+    /// Stores that `device`, which fetches at `inbox`, gets `body`, with what its account alone has of it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn put_shared(
+        &self,
+        id: u64,
+        device: &DeviceId,
+        inbox: &str,
+        received_at: u64,
+        least: i64,
+        body: &Body,
+        part: &[u8],
+    ) -> rusqlite::Result<()> {
+        let nodes = self.row_nodes(body, inbox);
+        let value = serde_json::json!({
+            "from_node": nodes[0], "to_node": nodes.get(1).unwrap_or(&nodes[0]), "device": crate::blobs::hex(device),
+            "received_at": received_at, "least": least, "body": body.id.to_string(), "part": oyip::b64(part),
+        });
+        let at: Vec<&str> = nodes.iter().map(String::as_str).collect();
+        let row = Row { id: id.to_string(), value: value.to_string(), blob: None };
+        self.handle.put_stray("group_message", row, &at).await.map_err(sql_err)
+    }
+
+    // ---- handing it out ----
+
+    /// The device's envelopes of this kind held here, oldest first, at most `most`; and the rows whose body is not here,
+    /// for `with_bodies`.
+    pub(crate) fn shared_here(
+        &self,
+        device: &DeviceId,
+        reads: Reads,
+        most: usize,
+        ro: &Connection,
+    ) -> rusqlite::Result<(Vec<Envelope>, Vec<Lacking>)> {
+        let (mut whole, mut lacking) = (Vec::new(), Vec::new());
+        if reads == NONE {
+            return Ok((whole, lacking));
+        }
+        let mut rows = ro.prepare_cached(&format!(
+            "SELECT id,body,part,received_at FROM stray.group_message WHERE device=?1 AND least<=?2 AND {}
+             ORDER BY CAST(id AS INTEGER)",
+            undeleted_in("group_message")
+        ))?;
+        let mut rows = rows.query(params![crate::blobs::hex(device), reads])?;
+        while let Some(row) = rows.next()? {
+            if whole.len() >= most {
+                break;
+            }
+            let (id, body) = (number(&row.get::<_, String>(0)?)?, number(&row.get::<_, String>(1)?)?);
+            let (part, at) = (row.get::<_, String>(2)?, row.get::<_, i64>(3)?.max(0) as u64);
+            match body_here(body, ro)? {
+                Some(body) => whole.push((id, envelope(&part, &body)?, at)),
+                None if lacking.len() < LACKING => lacking.push(Lacking { id, body, part, at }),
+                None => {}
+            }
+        }
+        Ok((whole, lacking))
+    }
+
+    /// `rows` with their bodies, from whichever node has them; and whether that is all of them.
+    pub(crate) async fn with_bodies(&self, rows: Vec<Lacking>) -> rusqlite::Result<(Vec<Envelope>, bool)> {
+        if rows.is_empty() {
+            return Ok((Vec::new(), true));
+        }
+        let bodies = self.bodies(rows.iter().map(|row| row.body).collect()).await;
+        let (mut whole, all) = (Vec::with_capacity(rows.len()), rows.len());
+        for row in rows {
+            if let Some(body) = bodies.get(&row.body) {
+                whole.push((row.id, envelope(&row.part, body)?, row.at));
+            }
+        }
+        let complete = whole.len() == all;
+        Ok((whole, complete))
+    }
+
+    /// Those of the bodies any node has: this one's, else the others', all asked at once. One found nowhere is not asked
+    /// for again for a moment (`BODY_REST`): its row may be fetched many times until it comes.
+    async fn bodies(&self, mut wanted: BTreeSet<u64>) -> HashMap<u64, Vec<u8>> {
+        let mut found = HashMap::new();
+        let me = [self.node_id().to_owned()];
+        self.ask_bodies(&me, &mut wanted, &mut found).await;
+        {
+            let missed = self.sharing.missed.lock().unwrap_or_else(PoisonError::into_inner);
+            wanted.retain(|id| missed.get(id).is_none_or(|at| at.elapsed() >= BODY_REST));
+        }
+        if !wanted.is_empty() {
+            let others: Vec<String> = self.group_nodes().into_iter().filter(|n| *n != me[0]).collect();
+            self.ask_bodies(&others, &mut wanted, &mut found).await;
+            let mut missed = self.sharing.missed.lock().unwrap_or_else(PoisonError::into_inner);
+            missed.retain(|_, at| at.elapsed() < BODY_REST);
+            missed.extend(wanted.iter().map(|id| (*id, Instant::now())));
+        }
+        found
+    }
+
+    /// Asks `nodes` for the bodies of `wanted`: what one has moves to `found`.
+    async fn ask_bodies(&self, nodes: &[String], wanted: &mut BTreeSet<u64>, found: &mut HashMap<u64, Vec<u8>>) {
+        let ids = serde_json::json!(wanted.iter().map(u64::to_string).collect::<Vec<_>>()).to_string();
+        let (params, most) = ([Value::Text(ids)], wanted.len());
+        let asks = nodes.iter().map(|node| {
+            let params = &params;
+            async move {
+                let hint = [node.as_str()];
+                let which = "id IN (SELECT value FROM json_each(?))";
+                let page = self.handle.query_stray("group_body", which, params, "id", most, &hint);
+                match tokio::time::timeout(BODY_WAIT, page).await {
+                    Ok(Ok(page)) => page.rows,
+                    _ => Vec::new(),
+                }
+            }
+        });
+        for row in futures_util::future::join_all(asks).await.into_iter().flatten() {
+            let Ok(id) = row.id.parse::<u64>() else { continue };
+            let body = serde_json::from_str::<BodyOf>(&row.value).ok().and_then(|b| oyip::unb64(&b.body).ok());
+            if let Some(body) = body.filter(|_| wanted.remove(&id)) {
+                found.insert(id, body);
+            }
+        }
+    }
+
+    /// The device's envelopes of this kind the other members hold and `here` does not have, oldest first; and whether
+    /// that is all of them: every member answered, each row with its body.
+    pub(crate) async fn shared_elsewhere(
+        &self,
+        device: &DeviceId,
+        reads: Reads,
+        most: usize,
+        here: &HashSet<u64>,
+        wait: Duration,
+    ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
+        if reads == NONE {
+            return Ok((Vec::new(), true));
+        }
+        let params = [Value::Text(crate::blobs::hex(device)), Value::Integer(reads)];
+        let others: Vec<String> = self.group_nodes().into_iter().filter(|n| n != self.node_id()).collect();
+        let asks = others.iter().map(|name| {
+            let params = &params;
+            async move {
+                let hint = [name.as_str()];
+                let (which, order) = ("device=? AND least<=?", "CAST(id AS INTEGER)");
+                let page = self.handle.query_stray("group_message", which, params, order, most + here.len(), &hint);
+                match tokio::time::timeout(wait, page).await {
+                    Ok(Ok(page)) => (page.rows, page.complete),
+                    _ => (Vec::new(), false),
+                }
+            }
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        let whole = answers.iter().all(|(_, complete)| *complete);
+        let mut rows = BTreeMap::new();
+        for row in answers.into_iter().flat_map(|(rows, _)| rows) {
+            let row = lacking(&row)?.1;
+            if !here.contains(&row.id) {
+                rows.insert(row.id, row);
+            }
+        }
+        let full = rows.len() > most;
+        let (found, complete) = self.with_bodies(rows.into_values().take(most).collect()).await?;
+        Ok((found, whole && complete && !full))
+    }
+
+    /// The oldest envelope of this kind `node` holds for each of `devices`, with what each reads (`Store::held_at`).
+    pub(crate) async fn shared_held_at(
+        &self,
+        node: &str,
+        devices: &[(DeviceId, Reads)],
+        most: usize,
+    ) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
+        let devices: Vec<_> = devices
+            .iter()
+            .filter(|(_, reads)| *reads != NONE)
+            .map(|(d, reads)| (crate::blobs::hex(d), reads))
+            .collect();
+        if devices.is_empty() || !self.group_nodes().iter().any(|n| n == node) {
+            return Some((Vec::new(), true));
+        }
+        let oldest = "id IN (SELECT (SELECT min(m.id) FROM group_message m WHERE m.device=json_extract(w.value,'$[0]')
+             AND m.least<=json_extract(w.value,'$[1]') AND NOT EXISTS
+             (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL))
+             FROM json_each(?) w)";
+        let (params, hint) = ([Value::Text(serde_json::json!(devices).to_string())], [node]);
+        let page = self.handle.query_stray("group_message", oldest, &params, "id", most, &hint).await.ok()?;
+        let whole = page.complete && page.rows.len() < most;
+        if page.rows.is_empty() && !page.complete {
+            return None;
+        }
+        let rows: Vec<(DeviceId, Lacking)> = page.rows.iter().filter_map(|row| lacking(row).ok()).collect();
+        let whose: HashMap<u64, DeviceId> = rows.iter().map(|(device, row)| (row.id, *device)).collect();
+        let (found, complete) = self.with_bodies(rows.into_iter().map(|(_, row)| row).collect()).await.ok()?;
+        Some((found.into_iter().map(|e| (whose[&e.0], e)).collect(), whole && complete))
+    }
+
+    /// How many rows `node` holds for the device, up to `most`; none if it does not say.
+    pub(crate) async fn shared_count_at(&self, device: &DeviceId, node: &str, most: u32) -> Option<u32> {
+        if !self.group_nodes().iter().any(|n| n == node) {
+            return Some(0);
+        }
+        let (device, hint) = ([Value::Text(crate::blobs::hex(device))], [node]);
+        let page = self.handle.query_stray("group_message", "device=?", &device, "id", most as usize, &hint);
+        page.await.ok().filter(|page| page.complete || !page.rows.is_empty()).map(|page| page.rows.len() as u32)
+    }
+
+    /// The devices with a row here that names the body `id`, and what each has to read for it: it just came
+    /// (`Hub::wake_inserted`).
+    pub(crate) fn waiting_for_body(&self, id: &str, ro: &Connection) -> rusqlite::Result<Vec<(DeviceId, i64)>> {
+        let mut stmt = ro.prepare_cached("SELECT device,least FROM stray.group_message WHERE body=?1")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().filter_map(|(device, least)| Some((crate::blobs::unhex(&device)?, least))).collect())
+    }
+
+    /// The members that have these tables: all but those that say a level of before (`node_feature`). A query to one of
+    /// them would fail as a whole; none was ever given a row.
+    pub(crate) fn group_nodes(&self) -> Vec<String> {
+        let mut known = self.sharing.nodes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, nodes)) = &*known {
+            if at.elapsed() < NODES_FOR {
+                return nodes.clone();
+            }
+        }
+        let members = self.handle.members();
+        let before = || -> rusqlite::Result<HashSet<(String, String)>> {
+            let conn = self.read()?;
+            let mut stmt = conn.prepare("SELECT node,member FROM node_feature WHERE fetch_all<?1")?;
+            let rows = stmt.query_map([super::LEVEL_GROUP_SEND], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+            rows
+        };
+        let before = before().unwrap_or_default();
+        let has =
+            |m: &murmur::Member| m.name == self.node_id() || !before.contains(&(m.name.clone(), m.id.to_string()));
+        let nodes: Vec<String> = members.into_iter().filter(|m| !m.retired && has(m)).map(|m| m.name).collect();
+        *known = Some((Instant::now(), nodes.clone()));
+        nodes
+    }
+
+    // ---- taking it away ----
+
+    /// Deletes the bodies no row names any more: those this node took and, with `every`, old ones of others that it
+    /// holds. Not one whose rows are being put, and only if every member answers that it has no row of it: a member out
+    /// of reach keeps them for the next round, which costs disk and no message. Returns how many went.
+    pub(crate) async fn sweep_bodies(&self, now: u64, every: bool) -> rusqlite::Result<usize> {
+        const BATCH: usize = 256;
+        let nodes: Vec<String> = self.handle.members().into_iter().filter(|m| !m.retired).map(|m| m.name).collect();
+        let mut swept = 0;
+        let mut after = String::new();
+        loop {
+            let ids: Vec<String> = {
+                let conn = self.read()?;
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT id FROM stray.group_body WHERE id>?1 AND (from_node=?2 OR received_at<?3) AND {} AND NOT EXISTS
+                     (SELECT 1 FROM stray.group_message WHERE body=group_body.id AND {}) ORDER BY id LIMIT ?4",
+                    undeleted_in("group_body"),
+                    undeleted_in("group_message")
+                ))?;
+                let old = if every { now.saturating_sub(ORPHANED_MS) as i64 } else { 0 };
+                let args = params![after, self.node_id(), old, BATCH as i64];
+                let ids = stmt.query_map(args, |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+                ids
+            };
+            let Some(last) = ids.last().cloned() else { break };
+            let full = ids.len() == BATCH;
+            // Read after the bodies are: one whose rows were all put since is not in it, but then the members see them.
+            let placing: HashSet<u64> =
+                self.sharing.placing.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+            let mut free: Vec<String> =
+                ids.into_iter().filter(|id| id.parse().is_ok_and(|id| !placing.contains(&id))).collect();
+            if !free.is_empty() {
+                let named = [Value::Text(serde_json::json!(free).to_string())];
+                let which = "id IN (SELECT (SELECT m.id FROM group_message m WHERE m.body=w.value AND NOT EXISTS
+                     (SELECT 1 FROM records r WHERE r.id='group_message'||char(0)||m.id AND r.deleted IS NOT NULL)
+                     LIMIT 1) FROM json_each(?) w)";
+                // Asked one by one: each member's own first row, whatever the others have. One of a release before may
+                // hold rows from when it was newer, and cannot say: then none goes.
+                let asks = nodes.iter().map(|node| {
+                    let named = &named;
+                    async move {
+                        let hint = [node.as_str()];
+                        self.handle.query_stray("group_message", which, named, "id", BATCH + 1, &hint).await
+                    }
+                });
+                let mut held = HashSet::new();
+                for page in futures_util::future::join_all(asks).await {
+                    let Ok(page) = page else { return Ok(swept) };
+                    super::cleared(page.complete)?;
+                    for row in page.rows {
+                        held.insert(serde_json::from_str::<RowOf>(&row.value).map_err(sql_err)?.body);
+                    }
+                }
+                free.retain(|id| !held.contains(id));
+                let ids: Vec<&str> = free.iter().map(String::as_str).collect();
+                for deleted in self.handle.delete_stray_many("group_body", &ids, &[]).await {
+                    match deleted {
+                        Ok(()) => swept += 1,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(sql_err(error)),
+                    }
+                }
+            }
+            if !full {
+                break;
+            }
+            after = last;
+        }
+        Ok(swept)
+    }
+
+    /// How many rows each member that has these tables holds (at most `COUNTED`, or nothing if it does not say), and how
+    /// many bodies lie here: for `oy status` and the way back.
+    pub(crate) async fn shared_left(&self) -> (BTreeMap<String, Option<usize>>, Option<u64>) {
+        const COUNTED: usize = 10_000;
+        let asks = self.group_nodes().into_iter().map(|node| async move {
+            let hint = [node.as_str()];
+            let page = self.handle.query_stray("group_message", "1", &[], "id", COUNTED, &hint);
+            let page = tokio::time::timeout(Duration::from_secs(5), page).await;
+            let rows = page.ok().and_then(Result::ok).filter(|p| p.complete || !p.rows.is_empty());
+            (node, rows.map(|p| p.rows.len()))
+        });
+        let rows = futures_util::future::join_all(asks).await.into_iter().collect();
+        let sql = format!("SELECT count(*) FROM stray.group_body WHERE {}", undeleted_in("group_body"));
+        let bodies = self.read().and_then(|conn| conn.query_row(&sql, [], |r| r.get::<_, i64>(0)));
+        (rows, bodies.ok().map(|n| n.max(0) as u64))
+    }
+
+    /// One pass of the way back: every row the members hold becomes an ordinary one of `message` with the whole
+    /// envelope, the same id and the same time, which a release before hands out. The envelope is there before its row
+    /// goes: what ends in between leaves both, one to whoever fetches since their id is one (`Store::fetch_here`), and
+    /// the next pass ends it. Returns how many rows it saw and how many of them it could not make anew; an error if not
+    /// every member answered.
+    pub(crate) async fn unshare(&self) -> rusqlite::Result<(usize, usize)> {
+        const PAGE: usize = 128;
+        let (mut seen, mut stay) = (0, 0);
+        let mut after = String::new();
+        loop {
+            let nodes = self.group_nodes();
+            let hints: Vec<&str> = nodes.iter().map(String::as_str).collect();
+            let from = [Value::Text(after.clone())];
+            let page = self.handle.query_stray("group_message", "id>?", &from, "id", PAGE, &hints).await;
+            let page = page.map_err(sql_err)?;
+            super::cleared(page.complete)?;
+            let Some(last) = page.rows.last().map(|row| row.id.clone()) else { return Ok((seen, stay)) };
+            let read = |row: &Row| serde_json::from_str::<RowOf>(&row.value).map_err(sql_err);
+            let rows =
+                page.rows.iter().map(|row| Ok((row.id.as_str(), read(row)?))).collect::<rusqlite::Result<Vec<_>>>()?;
+            let bodies =
+                self.bodies(rows.iter().map(|(_, row)| number(&row.body)).collect::<rusqlite::Result<_>>()?).await;
+            seen += rows.len();
+            for (id, row) in rows {
+                // Without its body it stays, and with it the way back is not free: asked again with the next pass.
+                let Some(body) = bodies.get(&number(&row.body)?) else {
+                    stay += 1;
+                    continue;
+                };
+                if let Err(error) = self.unshare_one(id, &row, &envelope(&row.part, body)?).await {
+                    stay += 1;
+                    eprintln!("oy: a waiting message to several accounts stays for the next pass: {error}");
+                }
+            }
+            after = last;
+        }
+    }
+
+    async fn unshare_one(&self, id: &str, of: &RowOf, envelope: &[u8]) -> rusqlite::Result<()> {
+        // The same bytes and nodes from whichever node does it: two at once put one row.
+        let value = serde_json::json!({
+            "from_node": of.from_node, "to_node": of.to_node, "device": of.device, "received_at": of.received_at,
+            "envelope": oyip::b64(envelope),
+        });
+        let members = self.handle.members();
+        let mut at: Vec<&str> = [of.from_node.as_str(), of.to_node.as_str()]
+            .into_iter()
+            .filter(|n| members.iter().any(|m| m.name == **n && !m.retired))
+            .collect();
+        at.dedup();
+        if at.is_empty() {
+            at.push(self.node_id());
+        }
+        let row = Row { id: id.to_owned(), value: value.to_string(), blob: None };
+        if let Err(error) = self.handle.put_stray("message", row, &at).await {
+            // Put before by another node, with other nodes named or not: there; else its device had it (its delete
+            // holds for the id); else it stays as it is.
+            let there = self.handle.get_stray_from("message", id, &at).await.map_err(sql_err)?;
+            if there.is_none() && !error.to_string().contains("row ID already deleted") {
+                return Err(sql_err(error));
+            }
+            self.delete_found("group_message", id).await?;
+            return Ok(());
+        }
+        // Acknowledged since it was read: what was just put goes too.
+        let gone = self.handle.get_stray_from("group_message", id, &at).await.map_err(sql_err)?.is_none();
+        self.delete_found(if gone { "message" } else { "group_message" }, id).await?;
+        Ok(())
+    }
+}
+
+/// The body `id` if it is here and no delete holds for it.
+fn body_here(id: u64, ro: &Connection) -> rusqlite::Result<Option<Vec<u8>>> {
+    use rusqlite::OptionalExtension;
+    let sql = format!("SELECT body FROM stray.group_body WHERE id=?1 AND {}", undeleted_in("group_body"));
+    let body = ro.prepare_cached(&sql)?.query_row([id.to_string()], |r| r.get::<_, String>(0)).optional()?;
+    body.map(|body| oyip::unb64(&body).map_err(sql_err)).transpose()
+}
+
+/// Each row of a snapshot's `schema` (a node's `stray.db`), in order: its id, device, whole envelope (none if its body is
+/// not in the snapshot) and time. Nothing from a node that had no such tables.
+pub(crate) fn each_in(
+    schema: &str,
+    db: &Connection,
+    mut each: impl FnMut(i64, DeviceId, Option<Vec<u8>>, i64) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let has = format!("SELECT count(*) FROM {schema}.sqlite_schema WHERE name IN ('group_message','group_body')");
+    if db.query_row(&has, [], |r| r.get::<_, i64>(0))? < 2 {
+        return Ok(());
+    }
+    let kept = |table: &str, id: &str| {
+        format!("EXISTS (SELECT 1 FROM {schema}.records r WHERE r.id='{table}'||char(0)||{id} AND r.deleted IS NULL)")
+    };
+    let mut rows = db.prepare(&format!(
+        "SELECT m.id,m.device,m.part,b.body,m.received_at FROM {schema}.group_message m
+         LEFT JOIN {schema}.group_body b ON b.id=m.body AND {} WHERE {} ORDER BY CAST(m.id AS INTEGER)",
+        kept("group_body", "b.id"),
+        kept("group_message", "m.id")
+    ))?;
+    let mut rows = rows.query([])?;
+    while let Some(row) = rows.next()? {
+        let device = crate::blobs::unhex(&row.get::<_, String>(1)?).ok_or(rusqlite::Error::InvalidQuery)?;
+        let body = row.get::<_, Option<String>>(3)?.map(|body| oyip::unb64(&body).map_err(sql_err)).transpose()?;
+        let whole = body.map(|body| envelope(&row.get::<_, String>(2)?, &body)).transpose()?;
+        each(number(&row.get::<_, String>(0)?)? as i64, device, whole, row.get(4)?)?;
+    }
+    Ok(())
+}
+
+/// A row as another node hands it over, and whose it is.
+fn lacking(row: &Row) -> rusqlite::Result<(DeviceId, Lacking)> {
+    let of: RowOf = serde_json::from_str(&row.value).map_err(sql_err)?;
+    let device = crate::blobs::unhex(&of.device).ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok((device, Lacking { id: number(&row.id)?, body: number(&of.body)?, part: of.part, at: of.received_at }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::inbox::tests::{config, store};
+
+    const ANN: DeviceId = [7; 16];
+    const BEN: DeviceId = [8; 16];
+    const NOW: u64 = 1_800_000_000_000;
+    const PART: [u8; 48] = [4; 48];
+
+    fn next(store: &Store) -> u64 {
+        store.next_id(&store.read().unwrap()).unwrap()
+    }
+
+    fn nodes() -> BTreeSet<String> {
+        ["hub-0".to_owned()].into()
+    }
+
+    fn body(store: &Store, text: &[u8]) -> Body {
+        store.wait(store.put_body(next(store), &nodes(), NOW, text)).unwrap()
+    }
+
+    fn row(store: &Store, device: &DeviceId, body: &Body, least: i64) -> u64 {
+        let id = next(store);
+        store.wait(store.put_shared(id, device, "hub-0", NOW, least, body, &PART)).unwrap();
+        id
+    }
+
+    fn plain(store: &Store, device: &DeviceId) -> u64 {
+        let id = next(store);
+        store.wait(store.store_envelope(id, device, &["hub-0".to_owned()], NOW, b"yo")).unwrap();
+        id
+    }
+
+    /// What a device of build `reads` is handed, by id, and how many rows wait for their body.
+    fn handed(store: &Store, device: &DeviceId, reads: Reads) -> (Vec<u64>, usize) {
+        let conn = store.read().unwrap();
+        let (items, lacking) = store.fetch_here(device, reads, 100, &conn).unwrap();
+        (items.iter().map(|(id, ..)| *id).collect(), lacking.len())
+    }
+
+    fn count(store: &Store, device: &DeviceId) -> u32 {
+        store.message_count(device, 100, &store.read().unwrap()).unwrap()
+    }
+
+    /// The bodies here that no delete holds for.
+    fn bodies(store: &Store) -> u64 {
+        store.wait(store.shared_left()).1.unwrap()
+    }
+
+    fn sweep(store: &Store, now: u64) -> usize {
+        store.wait(store.sweep_bodies(now, true)).unwrap()
+    }
+
+    fn delete(store: &Store, table: &str, id: u64) {
+        store.wait(store.delete_found(table, &id.to_string())).unwrap();
+    }
+
+    /// Both kinds come in the order of their ids; a build that does not read the one gets the other, and what it is not
+    /// handed counts against its room.
+    #[test]
+    fn both_kinds_come_in_one_order_and_only_to_a_build_that_reads_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        let ids =
+            [plain(&store, &ANN), row(&store, &ANN, &shared, 5), plain(&store, &ANN), row(&store, &ANN, &shared, 9)];
+        assert_eq!(handed(&store, &ANN, ALL), (ids.to_vec(), 0));
+        assert_eq!(handed(&store, &ANN, NONE), (vec![ids[0], ids[2]], 0));
+        assert_eq!(handed(&store, &ANN, 5), (vec![ids[0], ids[1], ids[2]], 0));
+        assert_eq!((count(&store, &ANN), count(&store, &BEN)), (4, 0));
+        let conn = store.read().unwrap();
+        let (items, _) = store.fetch_here(&ANN, ALL, 2, &conn).unwrap();
+        assert_eq!(
+            items[1],
+            (ids[1], [&[0x22][..], &PART, b"shared"].concat(), NOW),
+            "whole, and no more than asked for"
+        );
+        assert_eq!(items.len(), 2);
+        let waits = |device| store.waits(device, &store.read().unwrap()).unwrap();
+        assert!(waits(&ANN) && !waits(&BEN));
+        // One never handed to any build, not even to one that reads everything a configuration could name.
+        row(&store, &BEN, &shared, NEVER);
+        assert_eq!(handed(&store, &BEN, NEVER - 1).0.len(), 0);
+        assert!(waits(&BEN), "a push for it still says something");
+    }
+
+    /// A row before its body: it waits, handed out by nobody and counted, and holds up none of the others; with its body
+    /// it comes, though it was asked for in vain a moment ago.
+    #[test]
+    fn a_row_waits_for_its_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = next(&store);
+        let late = Body { id, nodes: vec!["hub-0".into()], _placing: Placing(store.sharing.placing.clone(), id) };
+        let waits = row(&store, &ANN, &late, 1);
+        let other = plain(&store, &ANN);
+        assert_eq!(handed(&store, &ANN, ALL), (vec![other], 1));
+        assert_eq!(count(&store, &ANN), 2);
+        let lacking = store.fetch_here(&ANN, ALL, 10, &store.read().unwrap()).unwrap().1;
+        assert_eq!(store.wait(store.with_bodies(lacking.clone())).unwrap(), (vec![], false), "not all of it");
+        store.wait(store.put_body(id, &nodes(), NOW, b"late")).unwrap();
+        let (found, whole) = store.wait(store.with_bodies(lacking)).unwrap();
+        assert!(whole && found.len() == 1 && found[0].0 == waits && found[0].1.ends_with(b"late"));
+        assert_eq!(handed(&store, &ANN, ALL), (vec![waits, other], 0));
+        assert_eq!(store.waiting_for_body(&id.to_string(), &store.read().unwrap()).unwrap(), [(ANN, 1)]);
+    }
+
+    /// A body goes with its last row, not before, and not while its rows are still to come.
+    #[test]
+    fn a_body_goes_after_its_last_row_and_never_before_its_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        assert_eq!((sweep(&store, NOW), bodies(&store)), (0, 1), "its rows are still to come");
+        let (ann, ben) = (row(&store, &ANN, &shared, 1), row(&store, &BEN, &shared, 1));
+        assert_eq!(sweep(&store, NOW), 0);
+        drop(shared);
+        assert_eq!(sweep(&store, NOW), 0, "two name it");
+        delete(&store, "group_message", ann);
+        assert_eq!((sweep(&store, NOW), handed(&store, &BEN, ALL)), (0, (vec![ben], 0)), "one still does");
+        delete(&store, "group_message", ben);
+        assert_eq!((sweep(&store, NOW), bodies(&store)), (1, 0));
+        // One whose rows never came: with the next round.
+        drop(body(&store, b"alone"));
+        assert_eq!((sweep(&store, NOW), bodies(&store)), (1, 0));
+        // One another node took, gone or without its copy: after an hour, in which its rows may still be on their way.
+        let value = serde_json::json!({"from_node":"hub-9","received_at":NOW,"body":oyip::b64(b"gone")}).to_string();
+        let gone = Row { id: next(&store).to_string(), value, blob: None };
+        store.wait(store.handle.put_stray("group_body", gone, &["hub-0"])).unwrap();
+        assert_eq!(sweep(&store, NOW + ORPHANED_MS), 0);
+        assert_eq!(store.wait(store.sweep_bodies(NOW + ORPHANED_MS + 1, false)).unwrap(), 0);
+        assert_eq!(sweep(&store, NOW + ORPHANED_MS + 1), 1);
+    }
+
+    /// Past its time, or with its device gone, a row goes as an envelope does, counted by its own table; its body then.
+    #[test]
+    fn rows_expire_and_go_with_their_device() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        row(&store, &ANN, &shared, 1);
+        row(&store, &BEN, &shared, 1);
+        plain(&store, &BEN);
+        drop(shared);
+        let gone = crate::murmur::statement("INSERT INTO account_device_gone VALUES(?1,?2)", &[&&ANN[..], &NOW]);
+        store.wait(store.execute(gone.unwrap())).unwrap();
+        store.wait(store.fresh()).unwrap();
+        assert_eq!(store.wait(store.prune_local_messages(&[], NOW)).unwrap(), 1, "of the device that is gone");
+        assert_eq!((count(&store, &ANN), count(&store, &BEN), sweep(&store, NOW)), (0, 2, 0));
+        assert_eq!(store.wait(store.prune_local_messages(&[], NOW + 1)).unwrap(), 2);
+        assert_eq!(store.expired.each_ref().map(|n| n.load(Relaxed)), [1, 1], "past their time, by table");
+        assert_eq!((count(&store, &BEN), sweep(&store, NOW), bodies(&store)), (0, 1, 0));
+        // An account deleted: every row of its devices, of both kinds, at once.
+        let shared = body(&store, b"shared");
+        let kept = row(&store, &BEN, &shared, 1);
+        row(&store, &ANN, &shared, 1);
+        plain(&store, &ANN);
+        store.wait(store.clear_device_rows(&[ANN])).unwrap();
+        assert_eq!((count(&store, &ANN), handed(&store, &BEN, ALL)), (0, (vec![kept], 0)));
+    }
+
+    /// Deleted rows and bodies that still lie in their tables (`collect_deletes`) are gone for every read.
+    #[test]
+    fn collected_rows_and_bodies_are_gone_for_every_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        for table in ["message", "group_message", "group_body"] {
+            config.collect_deletes(table, Duration::from_secs(60)).unwrap();
+        }
+        let store = Store::start(config, None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let lie = |table: &str| -> i64 {
+            let conn = store.read().unwrap();
+            conn.query_row(&format!("SELECT count(*) FROM stray.{table}"), [], |r| r.get(0)).unwrap()
+        };
+        let bodies_of: Vec<Body> = (0..8).map(|_| body(&store, b"shared")).collect();
+        let ids: Vec<u64> = bodies_of.iter().map(|body| row(&store, &ANN, body, 1)).collect();
+        for id in &ids[..7] {
+            delete(&store, "group_message", *id);
+        }
+        assert!(lie("group_message") > 1, "the first few leave at once, the others lie there");
+        assert_eq!(handed(&store, &ANN, ALL), (vec![ids[7]], 0));
+        assert_eq!(count(&store, &ANN), 1);
+        assert!(store.waits(&ANN, &store.read().unwrap()).unwrap());
+        assert_eq!(store.wait(store.shared_left()).0["hub-0"], Some(1));
+        let held = store.wait(store.shared_held_at("hub-0", &[(ANN, ALL)], 10)).unwrap();
+        assert!(held.1 && held.0.len() == 1 && held.0[0].1 .0 == ids[7]);
+        assert_eq!(store.wait(store.shared_count_at(&ANN, "hub-0", 100)), Some(1));
+        drop(bodies_of);
+        assert_eq!(sweep(&store, NOW), 7, "those no row names");
+        assert!(lie("group_body") > 1);
+        assert_eq!((bodies(&store), sweep(&store, NOW)), (1, 0));
+        assert_eq!(store.wait(store.prune_local_messages(&[], NOW + 1)).unwrap(), 1, "only what waits expires");
+        assert!(!store.waits(&ANN, &store.read().unwrap()).unwrap(), "no push for what only lies there");
+    }
+
+    /// The way back, ended at any step and begun again: each row is one envelope with its id and time throughout; one
+    /// its device has meanwhile does not come again; one without its body stays.
+    #[test]
+    fn a_way_back_makes_each_row_one_ordinary_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        let ids: Vec<u64> = (0..4).map(|_| row(&store, &ANN, &shared, 1)).collect();
+        let before = store.fetch_here(&ANN, ALL, 10, &store.read().unwrap()).unwrap().0;
+        // As an export of the node's data has them, whole.
+        let mut kept = Vec::new();
+        let one = |id: i64, device: DeviceId, envelope: Option<Vec<u8>>, at: i64| {
+            assert_eq!(device, ANN);
+            kept.push((id as u64, envelope.unwrap(), at as u64));
+            Ok(())
+        };
+        each_in("stray", &store.read().unwrap(), one).unwrap();
+        assert_eq!(kept, before);
+        // Ended between the two steps for the first: the envelope is there, its row too.
+        let whole = [&[0x22][..], &PART, b"shared"].concat();
+        let value = serde_json::json!({"from_node":"hub-0","to_node":"hub-0","device":crate::blobs::hex(&ANN),
+            "received_at":NOW,"envelope":oyip::b64(&whole)});
+        let twin = Row { id: ids[0].to_string(), value: value.to_string(), blob: None };
+        store.wait(store.handle.put_stray("message", twin, &["hub-0"])).unwrap();
+        assert_eq!(handed(&store, &ANN, ALL), (ids.clone(), 0), "one of the two");
+        // The second had been made one and acknowledged as such, before its row went.
+        let value = value.to_string();
+        store
+            .wait(store.handle.put_stray("message", Row { id: ids[1].to_string(), value, blob: None }, &["hub-0"]))
+            .unwrap();
+        delete(&store, "message", ids[1]);
+        // And one whose body is nowhere.
+        let id = next(&store);
+        let nowhere = Body { id, nodes: vec!["hub-0".into()], _placing: Placing(store.sharing.placing.clone(), id) };
+        let lost = row(&store, &BEN, &nowhere, 1);
+        assert_eq!(store.wait(store.unshare()).unwrap(), (5, 1));
+        assert_eq!(store.wait(store.unshare()).unwrap(), (1, 1), "only the one without its body");
+        delete(&store, "group_message", lost);
+        assert_eq!(store.wait(store.unshare()).unwrap(), (0, 0));
+        // To a build that reads no rows of the other table: a release before hands out just these.
+        let after = store.plain_here(&ANN, 10, &store.read().unwrap()).unwrap();
+        assert_eq!(after, [before[0].clone(), before[2].clone(), before[3].clone()]);
+        assert_eq!(handed(&store, &ANN, ALL), (vec![ids[0], ids[2], ids[3]], 0));
+        drop((shared, nowhere));
+        assert_eq!((sweep(&store, NOW), bodies(&store)), (1, 0));
+    }
+}

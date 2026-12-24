@@ -406,6 +406,21 @@ pub fn export(snapshot: &Path, out: &Path) -> Result<Exported> {
             }
         }
     }
+    // Those of messages to several accounts, each as the envelope its device gets; one whose body only another node had
+    // is left out.
+    {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO main.message(id,device_id,envelope,received_at)
+             SELECT ?1,?2,?3,?4 WHERE ?2 IN (SELECT id FROM s.account_device)",
+        )?;
+        crate::db::shared::each_in("t", &tx, |id, device, envelope, at| {
+            match envelope.map(|e| insert.execute(params![id, device, e, at])).transpose()? {
+                Some(1) => messages += 1,
+                _ => skipped += 1,
+            }
+            Ok(())
+        })?;
+    }
     // Photos: the row, and the file where `oy migrate` looks for it (`blobs/<first byte>/<id>.<created_at>`),
     // checked against the digest Murmur kept. Fetches left: its recipients less the fetches done.
     let mut blobs = 0;

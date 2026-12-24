@@ -235,12 +235,14 @@ def test_a_node_s_murmur_toml_is_release_8s_in_effect():
     """Rendered for the same mesh, today's murmur.toml (Oy's lean table list, redundancy) and release-8's (voters,
     every table listed, parity written out) are one config to Murmur: the same voters, every table of release-8 the
     same kind, each stray table the same parity. A table listed now and not then is local, as release-8 made a
-    table it did not list. Also with the operator's `[murmur] redundancy = 3` (oy-hub's yo.toml)."""
+    table it did not list, but for the two stray ones of messages to several accounts, which it does not have. Also with the operator's `[murmur] redundancy = 3` (oy-hub's yo.toml)."""
     old_voters, old_default, old_kinds, old_parity = effective((FIXTURES / "murmur-release-8-rendered.toml").read_text())
     for raw in (NEUTRAL, {**NEUTRAL, "murmur": {"redundancy": 3}}):
         text = rendered(raw)
         assert text == (FIXTURES / "murmur-rendered.toml").read_text()  # what server/src/murmur.rs checks with Murmur
         voters, default, kinds, parity = effective(text, config.TABLES.read_text())
+        for name in ("group_message", "group_body"):
+            assert (kinds.pop(name), parity.pop(name)) == ("stray", {"nodes": 2, "zones": 2})
         assert (voters, parity) == (old_voters, old_parity) == (3, {t: {"nodes": 2, "zones": 2} for t in old_parity})
         for name, kind in old_kinds.items():
             assert kinds.get(name, default) == kind, name

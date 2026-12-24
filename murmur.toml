@@ -9,6 +9,8 @@ redundancy = 3                         # Oy's recommendation: 3 voters, each str
 default        = "synced"
 support_report = { type = "stray" }
 message        = { type = "stray" }
+group_message  = { type = "stray" }
+group_body     = { type = "stray" }
 message_blob   = { type = "stray" }
 blob_done      = { type = "stray" }
 # Local: this hub's own (db/local.sql).

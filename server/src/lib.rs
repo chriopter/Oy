@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Semaphore;
 
 pub use mail::INBOX_AT_ONCE;
 pub use request::READING_AT_ONCE;
@@ -167,11 +167,24 @@ pub(crate) enum Event {
     /// A request through the proxy whose data centre (`CF-Ray`) is missing or not in `colo`'s list: no `Oy-Relay`, no
     /// distance (spec 4.1 Relay). Its code is in the `colo` counts; `dev/colos.py` adds it.
     RelayColoUnknown,
+    /// A message to several accounts taken (`POST /v1/group-send`), and the accounts it named.
+    GroupSend,
+    GroupSendAccounts,
+    /// Accounts of one given back, by why: other devices, a build that does not read the form, no room or too much
+    /// lately, no such account, not stored this time.
+    GroupBackDevices,
+    GroupBackOld,
+    GroupBackFull,
+    GroupBackUnknown,
+    GroupBackLater,
+    /// Envelopes nobody fetched in time, deleted: those of `message`, and rows of `group_message`.
+    Expired,
+    GroupExpired,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 35] = [
+    const KINDS: [&str; 44] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -207,6 +220,15 @@ impl Event {
         "vault-failed",
         "push-token-rejected",
         "relay-colo-unknown",
+        "group-send",
+        "group-send-accounts",
+        "group-back-devices",
+        "group-back-old",
+        "group-back-full",
+        "group-back-unknown",
+        "group-back-later",
+        "expired",
+        "group-expired",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.
@@ -285,7 +307,7 @@ pub struct Hub {
     /// Devices whose push token is looked for again after a Yo (`mail::Hub::push_late`).
     late_tokens: Mutex<mail::LateTokens>,
     /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
-    waiting: Mutex<std::collections::BTreeMap<DeviceId, Arc<Notify>>>,
+    waiting: Mutex<std::collections::BTreeMap<DeviceId, Arc<mail::Poll>>>,
     /// What the other members hold of devices' envelopes, per device, from the last ask (`mail::Others`).
     others: Mutex<mail::OthersCache>,
     /// What each device's last `split=1` fetch handed out, and when: its `split=2` leaves those out (`mail::Handed`).
@@ -446,33 +468,27 @@ impl Hub {
         });
         if let Some(store) = &hub.db.murm {
             store.watch_blob_acks().map_err(|e| format!("blob acknowledgements: {e}"))?;
-            let mut messages = store.handle.subscribe("message");
-            let weak = Arc::downgrade(&hub);
-            store.spawn(async move {
-                loop {
-                    let event = messages.recv().await;
-                    let Some(hub) = weak.upgrade() else { break };
-                    let waiting = hub.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-                    match event {
-                        Ok(event) if event.kind == ::murmur::RowEventKind::Inserted => {
-                            for (name, value) in event.columns {
-                                if let ("device", ::murmur::Value::Text(d)) = (name.as_str(), value) {
-                                    if let Some(notify) = blobs::unhex(&d).and_then(|id| waiting.get(&id)) {
-                                        notify.notify_waiters();
-                                    }
+            for table in ["message", "group_message", "group_body"] {
+                let mut rows = store.handle.subscribe(table);
+                let weak = Arc::downgrade(&hub);
+                store.spawn(async move {
+                    loop {
+                        let event = rows.recv().await;
+                        let Some(hub) = weak.upgrade() else { break };
+                        match event {
+                            Ok(event) if event.kind == ::murmur::RowEventKind::Inserted => hub.wake_inserted(event),
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                let waiting = hub.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                                for notify in waiting.values() {
+                                    notify.notify_waiters();
                                 }
                             }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            _ => {}
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            for notify in waiting.values() {
-                                notify.notify_waiters();
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        _ => {}
                     }
-                }
-            });
+                });
+            }
         }
         // The writer ends with the hub: when the last sender of its queue goes.
         for queue in queues.into_iter().filter(|_| hub.config.mail_enabled) {
@@ -484,6 +500,39 @@ impl Hub {
                 .map_err(|e| format!("writer: {e}"))?;
         }
         Ok(hub)
+    }
+
+    /// An envelope came to this node: the long polls of its device answer. For a body of several accounts' message, those
+    /// of the devices whose rows were here before it. Not one that is not handed it (`shared::Reads`): it would answer
+    /// with nothing and ask again at once.
+    fn wake_inserted(&self, event: ::murmur::RowEvent) {
+        let devices: Vec<(DeviceId, i64)> = if event.table == "group_body" {
+            // Most come before any row: nothing waits for them.
+            if self.waiting.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+                return;
+            }
+            let Some(store) = &self.db.murm else { return };
+            match store.waiting_for_body(&event.id, &self.db.conn()) {
+                Ok(devices) => devices,
+                Err(error) => return eprintln!("oy: whom a message to several accounts came for: {error}"),
+            }
+        } else {
+            let (mut device, mut least) = (None, 0);
+            for (name, value) in event.columns {
+                match (name.as_str(), value) {
+                    ("device", ::murmur::Value::Text(d)) => device = blobs::unhex(&d),
+                    ("least", ::murmur::Value::Integer(n)) => least = n,
+                    _ => {}
+                }
+            }
+            device.map(|device| (device, least)).into_iter().collect()
+        };
+        let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        for (device, least) in devices {
+            if let Some(poll) = waiting.get(&device).filter(|poll| least <= poll.reads()) {
+                poll.notify_waiters();
+            }
+        }
     }
 
     /// Every route (spec 4.1). Standalone database routes use blocking workers. Cluster routes await mesh I/O.
@@ -903,6 +952,17 @@ impl Hub {
                     }
                 });
             }
+            // The bodies of messages to several accounts that everyone has (db/shared.rs), beside the minute's work.
+            {
+                let (hub, every) = (self.clone(), minutes.is_multiple_of(60));
+                tokio::spawn(async move {
+                    if let Some(store) = &hub.db.murm {
+                        if let Err(error) = store.sweep_bodies(hub.clock_ms(), every).await {
+                            eprintln!("oy: bodies of messages to several accounts stay for the next round: {error}");
+                        }
+                    }
+                });
+            }
             if minutes.is_multiple_of(60) {
                 // This release's features, again every hour (`node_feature`: one that stops writing stops counting).
                 if minutes > 0 {
@@ -1135,7 +1195,13 @@ impl Hub {
         let blob_days = |app: &apps::App| app.config.limits.blob_ttl_days * DAY_MS;
         let envelopes: Vec<(&str, u64)> = apps.iter().map(|app| (app.name(), envelope_days(app))).collect();
         let blobs: Vec<(&str, u64)> = apps.iter().map(|app| (app.name(), blob_days(app))).collect();
-        self.db.prune(now, &envelopes)?;
+        let pruned = self.db.prune(now, &envelopes);
+        if let Some(store) = &self.db.murm {
+            for (event, expired) in [Event::Expired, Event::GroupExpired].into_iter().zip(&store.expired) {
+                self.count(event, expired.swap(0, Ordering::Relaxed));
+            }
+        }
+        pruned?;
         for blob in self.db.prune_blobs(now, &blobs)? {
             self.blobs.remove(&blob);
         }
@@ -2116,6 +2182,7 @@ mod tests {
                 from: None,
                 copies: vec![(1, &[7; 40])],
                 shown: None,
+                shared: None,
             };
             assert!(matches!(hub.db.deliver(&[yo], 10, 5000).wait().unwrap()[0], db::Delivered::Stored(_)));
             (hub, service)
@@ -2396,7 +2463,7 @@ mod tests {
         };
         let prekeys = api::Prekeys { signed: None, last_resort: None, one_time: Vec::new(), kyber: Vec::new() };
         hub.db.register("yo", b"LEO", "LEO", &[1; 16], &[1; 32], &device, &prekeys, 10, None, 0).wait().unwrap();
-        let waiter = hub.waiter([1; 16]);
+        let waiter = hub.waiter([1; 16], crate::db::shared::ALL);
         let notified = waiter.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -2421,6 +2488,7 @@ mod tests {
                 stored,
                 runtime,
                 shown: None,
+                shared: None,
             })
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), notified).await.expect("its long poll answers");
@@ -2452,6 +2520,7 @@ mod tests {
                 stored,
                 runtime,
                 shown: None,
+                shared: None,
             })
             .unwrap();
         assert!(matches!(outcome.await.unwrap(), Ok(Delivered::Stored(_))));
@@ -2631,6 +2700,7 @@ mod tests {
             from: None,
             copies: vec![(1, &[7; 40])],
             shown: None,
+            shared: None,
         };
         for waiting in 1..=3u32 {
             let out = hub.db.deliver(&[item(&hash)], 10, 5000).wait().unwrap();

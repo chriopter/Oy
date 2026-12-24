@@ -256,6 +256,10 @@ pub(crate) struct Store {
     pub(crate) arrivals: std::sync::Arc<std::sync::Mutex<crate::db::Arrivals>>,
     /// What the nodes devices fetch at said of their room (`Db::ask_room`).
     pub(crate) rooms: std::sync::Mutex<crate::db::Rooms>,
+    /// Messages to several accounts, stored once (db/shared.rs).
+    pub(crate) sharing: crate::db::shared::Sharing,
+    /// Envelopes the prune took past their time, by table (`INBOX_TABLES`), until counted.
+    pub(crate) expired: [std::sync::atomic::AtomicU64; 2],
     /// Devices a delivery just now did not reach, and from when on, to be noted (`Db::note_left_out`).
     pub(crate) left_out: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, u64>>,
     /// Devices whose fetch this node noted lately (`Db::note_fetched`), not again before the mesh has it.
@@ -289,9 +293,11 @@ impl Drop for Store {
 /// what they look like is Oy's, registered on every node before it starts, so that every holder of a copy has the
 /// table, its indexes and triggers. Exactly the statements of the releases that kept them in murmur.toml: the
 /// databases they made stay as they are.
-pub(crate) const STRAY_SCHEMAS: [(&str, &str); 4] = [
+pub(crate) const STRAY_SCHEMAS: [(&str, &str); 6] = [
     ("support_report", crate::support::SUPPORT_REPORT_SCHEMA),
     ("message", crate::db::MESSAGE_SCHEMA),
+    ("group_message", crate::db::shared::GROUP_MESSAGE_SCHEMA),
+    ("group_body", crate::db::shared::GROUP_BODY_SCHEMA),
     ("message_blob", crate::blobs::MESSAGE_BLOB_SCHEMA),
     ("blob_done", crate::blobs::BLOB_DONE_SCHEMA),
 ];
@@ -336,7 +342,9 @@ pub(crate) fn load_config(path: &std::path::Path) -> std::io::Result<murmur::Con
 impl Store {
     pub(crate) fn open(options: &MurmurConfig) -> rusqlite::Result<Self> {
         let mut cfg = load_config(&options.config).map_err(sql_err)?;
-        cfg.collect_deletes("message", options.collect_deletes).map_err(sql_err)?;
+        for table in ["message", "group_message", "group_body"] {
+            cfg.collect_deletes(table, options.collect_deletes).map_err(sql_err)?;
+        }
         // A text that is no authorization (an invite token of before) is refused for good: no restart reads it better.
         let join = match options.join.as_deref().map(authorization).transpose() {
             Ok(join) => join,
@@ -449,6 +457,8 @@ impl Store {
                 read_point: std::sync::Mutex::new(None),
                 arrivals: Default::default(),
                 rooms: Default::default(),
+                sharing: Default::default(),
+                expired: Default::default(),
                 left_out: Default::default(),
                 fetch_noted: Default::default(),
                 takes_noted: Default::default(),
@@ -727,7 +737,7 @@ mod table_tests {
     }
 
     /// Oy's tables and the code agree: every table the hub makes lives where murmur.toml says (Murmur's report has
-    /// nothing to say): the synced ones by default, the fourteen local ones listed, the four stray ones with Oy's schemas
+    /// nothing to say): the synced ones by default, the fourteen local ones listed, the six stray ones with Oy's schemas
     /// and two copies in two zones; and every table murmur.toml lists, the hub makes.
     #[test]
     fn every_table_the_hub_makes_is_where_murmur_toml_says() {
@@ -814,8 +824,11 @@ mod table_tests {
                 assert_eq!(new.schema_source(name), Some(murmur::SchemaSource::Application));
             }
         }
-        // Listed now and not then: local tables, which release-8 made local too (a table it did not list).
-        for name in new.tables.keys().filter(|name| !old.tables.contains_key(*name)) {
+        // Listed now and not then: local tables, which release-8 made local too (a table it did not list), and the two
+        // stray ones of messages to several accounts, which it does not have.
+        let since = ["group_message", "group_body"];
+        assert!(since.iter().all(|name| kind(new.table(name)) == "stray"));
+        for name in new.tables.keys().filter(|n| !old.tables.contains_key(*n) && !since.contains(&n.as_str())) {
             assert_eq!((kind(new.table(name)), kind(old.table(name))), ("local", "local"), "{name}");
         }
         assert_eq!(new.table_default, Some(murmur::TableDefault::Synced));

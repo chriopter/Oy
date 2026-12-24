@@ -1,3 +1,4 @@
+use super::shared::{undeleted_in, Lacking, Reads, INBOX_TABLES};
 use crate::{
     blobs::hex,
     murmur::{sql_err, Store},
@@ -319,8 +320,31 @@ impl Store {
 
     /// The oldest envelope `node` holds for each of `devices`, one question for all of them, and whether that is its
     /// whole answer. None if it did not answer within `HELD_WAIT`. A stray query as any other: every release answers it.
-    pub(crate) async fn held_at(&self, node: &str, devices: &[DeviceId]) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
+    /// With each device what it reads (`Reads`): of a message to several accounts only what its build knows.
+    pub(crate) async fn held_at(
+        &self,
+        node: &str,
+        devices: &[(DeviceId, Reads)],
+    ) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
         note_asked(node, devices.len());
+        let shared = tokio::time::timeout(HELD_WAIT, self.shared_held_at(node, devices, HELD_ROWS));
+        let plain: Vec<DeviceId> = devices.iter().map(|(device, _)| *device).collect();
+        let (plain, shared) = tokio::join!(self.plain_held_at(node, &plain), shared);
+        let ((mut held, whole), (shared, all)) = (plain?, shared.ok()??);
+        // The older of the two, if a device has both.
+        let mut oldest: std::collections::HashMap<DeviceId, u64> = held.iter().map(|(d, e)| (*d, e.0)).collect();
+        for (device, envelope) in shared {
+            if oldest.get(&device).is_none_or(|id| envelope.0 < *id) {
+                oldest.insert(device, envelope.0);
+                held.push((device, envelope));
+            }
+        }
+        held.retain(|(device, envelope)| oldest[device] == envelope.0);
+        Some((held, whole && all))
+    }
+
+    /// `held_at` of `message` alone.
+    async fn plain_held_at(&self, node: &str, devices: &[DeviceId]) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
         // One seek in `message_idx1` a device, however many envelopes one has, past those deleted that still lie there
         // (`undeleted`): the oldest of them would hide the one that waits.
         let oldest = "id IN (SELECT (SELECT min(m.id) FROM message m WHERE m.device=w.value AND NOT EXISTS
@@ -356,6 +380,12 @@ impl Store {
     /// other: every release answers them. Murmur runs a query's condition once more over the rows it got, so each has to
     /// hold among those alone: "the row in the last slot" never would.
     async fn full_at(&self, device: &DeviceId, node: &str, most: u32) -> bool {
+        // The small rows of messages to several accounts count first: what they leave is the envelopes' room.
+        let Some(shared) = self.shared_count_at(device, node, most).await else { return false };
+        let most = most - shared.min(most);
+        if most == 0 {
+            return true;
+        }
         let (device, hint) = (hex(device), [node]);
         // The oldest, if the last allowed slot is free: an index probe there.
         // Those deleted that still lie there (`undeleted`) are neither the oldest nor in a slot.
@@ -395,13 +425,35 @@ impl Store {
         Ok(ask.then_some((node, held)))
     }
 
-    /// The device's envelopes this node holds, oldest first: no other node asked.
+    /// The device's envelopes this node holds, oldest first: no other node asked. Beside them the rows of messages to
+    /// several accounts whose body is not here (`Store::with_bodies`).
     pub(crate) fn fetch_here(
+        &self,
+        device: &DeviceId,
+        reads: Reads,
+        most: usize,
+        ro: &Connection,
+    ) -> rusqlite::Result<(Vec<Envelope>, Vec<Lacking>)> {
+        let mut items = self.plain_here(device, most, ro)?;
+        let (shared, mut lacking) = self.shared_here(device, reads, most, ro)?;
+        if !shared.is_empty() || !lacking.is_empty() {
+            // One id is one envelope, though it lies in both tables for a moment (`Store::unshare`).
+            let known: std::collections::HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
+            items.extend(shared.into_iter().filter(|(id, _, _)| !known.contains(id)));
+            items.sort_by_key(|(id, _, _)| *id);
+            items.truncate(most);
+            lacking.retain(|row| !known.contains(&row.id));
+        }
+        Ok((items, lacking))
+    }
+
+    /// `fetch_here` of `message` alone.
+    pub(crate) fn plain_here(
         &self,
         device: &DeviceId,
         most: usize,
         ro: &Connection,
-    ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
+    ) -> rusqlite::Result<Vec<Envelope>> {
         let mut stmt = ro.prepare_cached(concat!(
             "SELECT id, envelope, received_at FROM stray.message WHERE device=? AND ",
             undeleted!(),
@@ -438,9 +490,30 @@ impl Store {
     pub(crate) async fn fetch_elsewhere(
         &self,
         device: &DeviceId,
+        reads: Reads,
         most: usize,
         here: &std::collections::HashSet<u64>,
-    ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, bool)> {
+    ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
+        let shared = self.shared_elsewhere(device, reads, most, here, ELSEWHERE_WAIT);
+        let (plain, shared) = tokio::join!(self.plain_elsewhere(device, most, here), shared);
+        let ((mut items, whole), (shared, all)) = (plain?, shared?);
+        if !shared.is_empty() {
+            let known: std::collections::HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
+            items.extend(shared.into_iter().filter(|(id, _, _)| !known.contains(id)));
+            items.sort_by_key(|(id, _, _)| *id);
+        }
+        let full = items.len() >= most;
+        items.truncate(most);
+        Ok((items, whole && all && !full))
+    }
+
+    /// `fetch_elsewhere` of `message` alone.
+    async fn plain_elsewhere(
+        &self,
+        device: &DeviceId,
+        most: usize,
+        here: &std::collections::HashSet<u64>,
+    ) -> rusqlite::Result<(Vec<Envelope>, bool)> {
         let params = [hex(device).into()];
         let me = self.node_id().to_owned();
         let others: Vec<String> = self.handle.members().into_iter().map(|m| m.name).filter(|n| *n != me).collect();
@@ -527,20 +600,22 @@ impl Store {
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
-        ro.prepare_cached(concat!(
-            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? AND ",
+        ro.prepare_cached(&format!(
+            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=?1 AND {}
+             UNION ALL SELECT 1 FROM stray.group_message WHERE device=?1 AND {} LIMIT ?2)",
             undeleted!(),
-            " LIMIT ?)"
+            undeleted_in("group_message")
         ))?
         .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
 
     /// Whether this node holds an envelope for the device beside those with a key of before.
     pub(crate) fn waits(&self, d: &DeviceId, ro: &Connection) -> rusqlite::Result<bool> {
-        ro.prepare_cached(concat!(
-            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=? AND substr(envelope,1,2)<>? AND ",
+        ro.prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND {}
+             UNION ALL SELECT 1 FROM stray.group_message WHERE device=?1 AND {})",
             undeleted!(),
-            ")"
+            undeleted_in("group_message")
         ))?
         .query_row(rusqlite::params![hex(d), crate::db::EARLIER_STARTS], |r| r.get(0))
     }
@@ -550,23 +625,36 @@ impl Store {
     /// after the device went, ends here on every holder. A row whose delete fails (a holder out of reach) stays
     /// for the next round and holds up no other. Returns how many were deleted.
     pub(crate) async fn prune_local_messages(&self, cutoffs: &[(&str, u64)], earliest: u64) -> rusqlite::Result<usize> {
-        const BATCH: usize = 1024;
         let mut deleted = 0;
-        let mut failed = 0;
-        let mut first_error = None;
-        let mut sweep = async |ids: Vec<String>| {
-            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-            for result in self.handle.delete_stray_many("message", &ids, &[]).await {
-                match result {
-                    Ok(()) => deleted += 1,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        failed += 1;
-                        first_error.get_or_insert(error);
-                    }
+        for (table, expired) in INBOX_TABLES.into_iter().zip(&self.expired) {
+            let past = self.prune_table(table, cutoffs, earliest).await?;
+            expired.fetch_add(past as u64, std::sync::atomic::Ordering::Relaxed);
+            deleted += past + self.prune_gone(table).await?;
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes `ids` of `table`: how many went, how many stay for the next round, and why the first of those does.
+    async fn sweep(&self, table: &str, ids: Vec<String>) -> (usize, usize, Option<std::io::Error>) {
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (mut deleted, mut failed, mut why) = (0, 0, None);
+        for result in self.handle.delete_stray_many(table, &ids, &[]).await {
+            match result {
+                Ok(()) => deleted += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    failed += 1;
+                    why.get_or_insert(error);
                 }
             }
-        };
+        }
+        (deleted, failed, why)
+    }
+
+    /// The envelopes of `table` past their time.
+    async fn prune_table(&self, table: &str, cutoffs: &[(&str, u64)], earliest: u64) -> rusqlite::Result<usize> {
+        const BATCH: usize = 1024;
+        let (mut deleted, mut failed, mut first_error) = (0, 0, None);
         // Each envelope by its device's app's time; one whose device or app is gone by the longest (`earliest`).
         let cutoff = cutoffs.iter().map(|(_, at)| *at).max().unwrap_or(earliest);
         let cutoff_of = |app: Option<&str>| {
@@ -576,12 +664,12 @@ impl Store {
         loop {
             let page = self
                 .read()?
-                .prepare(concat!(
-                    "SELECT message.received_at,message.id,a.app FROM stray.message
-                     LEFT JOIN account_device d ON d.id = unhex(message.device) LEFT JOIN account a ON a.id = d.user_id
-                     WHERE message.received_at<?1 AND (message.received_at,message.id)>(?2,?3) AND ",
-                    undeleted!(),
-                    " ORDER BY message.received_at,message.id LIMIT ?4"
+                .prepare(&format!(
+                    "SELECT {table}.received_at,{table}.id,a.app FROM stray.{table}
+                     LEFT JOIN account_device d ON d.id = unhex({table}.device) LEFT JOIN account a ON a.id = d.user_id
+                     WHERE {table}.received_at<?1 AND ({table}.received_at,{table}.id)>(?2,?3) AND {}
+                     ORDER BY {table}.received_at,{table}.id LIMIT ?4",
+                    undeleted_in(table)
                 ))?
                 .query_map(rusqlite::params![cutoff, after.0, after.1, BATCH], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?))
@@ -590,21 +678,12 @@ impl Store {
             let Some(last) = page.last().map(|(at, id, _)| (*at, id.clone())) else { break };
             let full = page.len() == BATCH;
             let expired = page.into_iter().filter(|(at, _, app)| *at < cutoff_of(app.as_deref()));
-            sweep(expired.map(|(_, id, _)| id).collect()).await;
+            let (gone, stay, why) = self.sweep(table, expired.map(|(_, id, _)| id).collect()).await;
+            (deleted, failed, first_error) = (deleted + gone, failed + stay, first_error.or(why));
             if !full {
                 break;
             }
             after = last;
-        }
-        for device in self.gone_devices_with_messages()? {
-            let ids = self
-                .read()?
-                .prepare(concat!("SELECT id FROM stray.message WHERE device=? AND ", undeleted!(), " ORDER BY id"))?
-                .query_map([&device], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            for batch in ids.chunks(BATCH) {
-                sweep(batch.to_vec()).await;
-            }
         }
         if let Some(error) = first_error {
             eprintln!("oy: prune: {failed} envelopes stay for the next round: {error}");
@@ -612,11 +691,34 @@ impl Store {
         Ok(deleted)
     }
 
-    /// The devices this holder has envelopes for that are retired, replaced or deleted (hex, as in `stray.message`).
-    fn gone_devices_with_messages(&self) -> rusqlite::Result<Vec<String>> {
+    /// The envelopes of `table` for devices that are gone.
+    async fn prune_gone(&self, table: &str) -> rusqlite::Result<usize> {
+        let (mut deleted, mut failed, mut first_error) = (0, 0, None);
+        for device in self.gone_devices_in(table)? {
+            let ids = self
+                .read()?
+                .prepare(&format!(
+                    "SELECT id FROM stray.{table} WHERE device=? AND {} ORDER BY id",
+                    undeleted_in(table)
+                ))?
+                .query_map([&device], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            for batch in ids.chunks(1024) {
+                let (gone, stay, why) = self.sweep(table, batch.to_vec()).await;
+                (deleted, failed, first_error) = (deleted + gone, failed + stay, first_error.or(why));
+            }
+        }
+        if let Some(error) = first_error {
+            eprintln!("oy: prune: {failed} envelopes of devices gone stay for the next round: {error}");
+        }
+        Ok(deleted)
+    }
+
+    /// The devices this holder has envelopes for that are retired, replaced or deleted (hex, as in the stray tables).
+    fn gone_devices_in(&self, table: &str) -> rusqlite::Result<Vec<String>> {
         let conn = self.read()?;
         let devices = conn
-            .prepare("SELECT DISTINCT device FROM stray.message")?
+            .prepare(&format!("SELECT DISTINCT device FROM stray.{table}"))?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut gone = conn.prepare("SELECT 1 FROM account_device_gone WHERE id=?")?;
@@ -721,26 +823,26 @@ impl super::Db {
             (format!("device=? AND id IN ({markers})"), args)
         };
         // The usual ACK is where the device fetches, which holds the rows: read only the routing columns there in one
-        // query so the whole ACK lands in a single delete_stray_many call.
-        let mut rows: Vec<(String, AckRow)> = {
+        // query a table so the whole ACK lands in a single delete_stray_many call for each.
+        let mut rows: Vec<(&str, String, AckRow)> = Vec::new();
+        {
             let (predicate, args) = filter(ids);
             let conn = self.conn();
-            let undeleted = undeleted!();
-            let sql = format!(
-                "SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate} AND {undeleted}"
-            );
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(&args), |r| {
-                    Ok((
-                        r.get(0)?,
-                        AckRow { to_node: r.get(1)?, from_node: r.get(2)?, device: r.get(3)?, received_at: r.get(4)? },
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        for (id, _) in &rows {
+            for table in INBOX_TABLES {
+                let sql = format!(
+                    "SELECT id,to_node,from_node,device,received_at FROM stray.{table} WHERE {predicate} AND {}",
+                    undeleted_in(table)
+                );
+                let mut stmt = conn.prepare_cached(&sql)?;
+                let found = stmt.query_map(rusqlite::params_from_iter(&args), |r| {
+                    let row =
+                        AckRow { to_node: r.get(1)?, from_node: r.get(2)?, device: r.get(3)?, received_at: r.get(4)? };
+                    Ok((table, r.get(0)?, row))
+                })?;
+                rows.extend(found.collect::<rusqlite::Result<Vec<_>>>()?);
+            }
+        }
+        for (_, id, _) in &rows {
             missing.remove(&id.parse().map_err(sql_err)?);
         }
         if !missing.is_empty() {
@@ -749,18 +851,27 @@ impl super::Db {
             for page in missing_all.chunks(32) {
                 let mut still_missing: std::collections::BTreeSet<u64> = page.iter().copied().collect();
                 let (predicate, args) = filter(page);
-                let mut unsure = true;
-                match store.handle.query_stray("message", &predicate, &args, "id", page.len(), &[]).await {
-                    Ok(found) => {
-                        for row in found.rows {
-                            if still_missing.remove(&row.id.parse().map_err(sql_err)?) {
-                                rows.push((row.id, serde_json::from_str(&row.value).map_err(sql_err)?));
+                let mut unsure = false;
+                let nodes = store.group_nodes();
+                for table in INBOX_TABLES {
+                    // Of messages to several accounts only the members that have the table are asked: no other was
+                    // ever given one.
+                    let hints: Vec<&str> = match table {
+                        "message" => Vec::new(),
+                        _ => nodes.iter().map(String::as_str).collect(),
+                    };
+                    match store.handle.query_stray(table, &predicate, &args, "id", page.len(), &hints).await {
+                        Ok(found) => {
+                            for row in found.rows {
+                                still_missing.remove(&row.id.parse().map_err(sql_err)?);
+                                rows.push((table, row.id, serde_json::from_str(&row.value).map_err(sql_err)?));
                             }
+                            unsure |= !found.complete;
                         }
-                        unsure = !found.complete;
-                    }
-                    Err(error) => {
-                        failure.get_or_insert(sql_err(error));
+                        Err(error) => {
+                            unsure = true;
+                            failure.get_or_insert(sql_err(error));
+                        }
                     }
                 }
                 done.extend(&still_missing);
@@ -769,20 +880,27 @@ impl super::Db {
                     // finds the row or its tombstone wherever one is held, and says so when it cannot.
                     let hints = [inbox.as_str(), home.as_str()];
                     let hints = &hints;
-                    let reads = still_missing.iter().map(|id| async move {
-                        (id, store.handle.get_stray_from("message", &id.to_string(), hints).await)
+                    let each = still_missing.iter().flat_map(|id| INBOX_TABLES.map(|table| (table, id)));
+                    let reads = each.map(|(table, id)| async move {
+                        (table, id, store.handle.get_stray_from(table, &id.to_string(), hints).await)
                     });
-                    for (id, read) in futures_util::future::join_all(reads).await {
+                    // An id is of one table only: a word on it from either is the word on it, though the other's
+                    // lookup, which never held it, cannot say so while a member is out of reach.
+                    let reads = futures_util::future::join_all(reads).await;
+                    let said: std::collections::HashSet<u64> =
+                        reads.iter().filter(|(_, _, read)| read.is_ok()).map(|(_, id, _)| **id).collect();
+                    for (table, id, read) in reads {
                         match read {
                             Ok(Some(row)) => {
                                 let meta: AckRow = serde_json::from_str(&row.value).map_err(sql_err)?;
                                 // Another device's envelope is not this device's to delete: done here.
                                 if meta.device == device_hex {
-                                    rows.push((id.to_string(), meta));
+                                    rows.push((table, id.to_string(), meta));
                                 }
                             }
                             Ok(None) => {}
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(_) if said.contains(id) => {}
                             Err(error) => {
                                 failure.get_or_insert(sql_err(error));
                             }
@@ -791,19 +909,27 @@ impl super::Db {
                 }
             }
         }
-        if !rows.is_empty() {
+        // One that lies in both tables for a moment (`Store::unshare`) goes from both and counts once.
+        let mut counted = std::collections::HashSet::new();
+        for table in INBOX_TABLES {
+            let rows: Vec<_> = rows.iter().filter(|(t, _, _)| *t == table).collect();
+            if rows.is_empty() {
+                continue;
+            }
             let holders: Vec<_> = members
                 .iter()
                 .filter(|m| {
-                    m.name == inbox || rows.iter().any(|(_, meta)| m.name == meta.to_node || m.name == meta.from_node)
+                    m.name == inbox
+                        || rows.iter().any(|(_, _, meta)| m.name == meta.to_node || m.name == meta.from_node)
                 })
                 .map(|m| m.id)
                 .collect();
-            let ids: Vec<_> = rows.iter().map(|(id, _)| id.as_str()).collect();
-            let deleted = store.handle.delete_stray_many("message", &ids, &holders).await;
-            for ((_, meta), result) in rows.iter().zip(deleted) {
+            let ids: Vec<_> = rows.iter().map(|(_, id, _)| id.as_str()).collect();
+            let deleted = store.handle.delete_stray_many(table, &ids, &holders).await;
+            for ((_, id, meta), result) in rows.iter().zip(deleted) {
                 match result {
-                    Ok(()) => times.push(meta.received_at),
+                    Ok(()) if counted.insert(id) => times.push(meta.received_at),
+                    Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         failure.get_or_insert(sql_err(error));
@@ -812,7 +938,7 @@ impl super::Db {
             }
         }
         // Handed out all the same: a member that was down when they were deleted has a copy still.
-        done.retain(|id| !rows.iter().any(|(row, _)| *row == id.to_string()));
+        done.retain(|id| !rows.iter().any(|(_, row, _)| *row == id.to_string()));
         for page in done.chunks(128) {
             let left: Vec<String> = store.copies_left(&device_hex, page).await.iter().map(u64::to_string).collect();
             if !left.is_empty() {
@@ -836,18 +962,23 @@ impl Store {
     pub(crate) async fn clear_device_rows(&self, devices: &[DeviceId]) -> rusqlite::Result<()> {
         let mut left = 0usize;
         let mut first_error = None;
-        for device in devices {
+        let nodes = self.group_nodes();
+        for (device, table) in devices.iter().flat_map(|device| INBOX_TABLES.map(|table| (device, table))) {
+            let hints: Vec<&str> = match table {
+                "message" => Vec::new(),
+                _ => nodes.iter().map(String::as_str).collect(),
+            };
             let mut after = String::new();
             loop {
                 let page = match self
                     .handle
                     .query_stray(
-                        "message",
+                        table,
                         "device=? AND id>?",
                         &[hex(device).into(), after.clone().into()],
                         "id",
                         128,
-                        &[],
+                        &hints,
                     )
                     .await
                 {
@@ -865,7 +996,7 @@ impl Store {
                 let Some(last) = page.rows.last().map(|row| row.id.clone()) else { break };
                 let full = page.rows.len() == 128;
                 let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
-                for result in self.handle.delete_stray_many("message", &ids, &[]).await {
+                for result in self.handle.delete_stray_many(table, &ids, &[]).await {
                     match result {
                         Ok(()) => {}
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -889,7 +1020,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Many devices moving at once: never more than `ARRIVALS`, the latest kept, and no number twice.
@@ -920,7 +1051,7 @@ mod tests {
         assert_eq!(arrivals.devices.len(), 1);
     }
 
-    fn config(dir: &std::path::Path) -> murmur::Config {
+    pub(crate) fn config(dir: &std::path::Path) -> murmur::Config {
         let mut cfg: toml::Table = toml::from_str(include_str!("../../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
@@ -929,7 +1060,7 @@ mod tests {
         murmur::Config::from_parts(crate::murmur::TABLES, &toml::to_string(&cfg).unwrap()).unwrap()
     }
 
-    fn store(dir: &std::path::Path) -> Store {
+    pub(crate) fn store(dir: &std::path::Path) -> Store {
         let store = Store::start(config(dir), None, true).unwrap();
         crate::db::initialize(&store).unwrap();
         store
@@ -1000,10 +1131,10 @@ mod tests {
         }
         assert_eq!(devices_left(&store).len(), 5, "they still lie there");
         let conn = store.read().unwrap();
-        let here: Vec<u64> = store.fetch_here(&device, 10, &conn).unwrap().iter().map(|(id, ..)| *id).collect();
+        let here: Vec<u64> = store.plain_here(&device, 10, &conn).unwrap().iter().map(|(id, ..)| *id).collect();
         assert_eq!(here, ids[3..]);
         // The most asked for is of those that wait, not of those that lie there.
-        assert_eq!(store.fetch_here(&device, 1, &conn).unwrap()[0].0, ids[3]);
+        assert_eq!(store.plain_here(&device, 1, &conn).unwrap()[0].0, ids[3]);
         assert_eq!(store.message_count(&device, 10, &conn).unwrap(), 2);
         assert_eq!(store.message_count(&device, 1, &conn).unwrap(), 1);
         assert!(store.waits(&device, &conn).unwrap());

@@ -16,11 +16,13 @@ pub use link::LinkPut;
 #[path = "migrations/mod.rs"]
 pub(crate) mod migrations;
 mod schema;
+pub(crate) mod shared;
 pub(crate) mod short_names;
 pub(crate) mod storage_pages;
 pub(crate) use short_names::{Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
 pub(crate) mod vault;
 use crate::murmur::{field, statement};
+pub(crate) use mesh_stat::MESH_DEVICES;
 
 use crate::murmur::params;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -45,14 +47,16 @@ const HOUR_MS: u64 = 3600 * 1000;
 /// (local first, `services::Tables::claim`), and it keeps the storage's pages (`account_storage_page`, spec 4.3).
 /// 3: it takes changes of groups past `GROUP_SIZE` (spec 3.4). Each is asked for by its own number: a new level turns
 /// off nothing the release before has too. 4: it says whether an account has a backup and stores a first one only as one
-/// (`HEADER_BACKUP`, spec 2.4).
-pub const LEVEL: i64 = 4;
+/// (`HEADER_BACKUP`, spec 2.4). 5: it has the tables of messages to several accounts and hands them out (db/shared.rs).
+pub const LEVEL: i64 = 5;
 /// Local first and the storage's pages.
 pub const LEVEL_PAGES: i64 = 2;
 /// Groups past `GROUP_SIZE`.
 const LEVEL_LARGER_GROUPS: i64 = 3;
 /// First backups (`put_first_backup`).
 const LEVEL_FIRST_BACKUPS: i64 = 4;
+/// Messages to several accounts, stored once (db/shared.rs).
+pub(crate) const LEVEL_GROUP_SEND: i64 = 5;
 /// A standalone hub's own row of `node_dormant` (its node and member).
 const STANDALONE: &str = "standalone";
 /// A device's fetch noted again from this node at most this often while the mesh has not taken the last one yet.
@@ -184,6 +188,22 @@ pub struct Incoming<'a> {
     /// Its receiver is shown it, for certain: how long the hub keeps it, in hours. A device it does not reach hears that
     /// messages are missing (`device_left_out`). None for what nobody would see, or the hub cannot tell.
     pub shown: Option<u64>,
+    /// Of a message to several accounts, stored once: `copies` hold only what this account alone has of it.
+    pub(crate) shared: Option<SharedWith<'a>>,
+}
+
+/// What the rows of a message to several accounts name (`Store::put_shared`).
+#[derive(Clone, Copy)]
+pub(crate) struct SharedWith<'a> {
+    pub body: &'a shared::Body,
+    /// The first build that reads the form, for each device by its number.
+    pub least: &'a [(u8, i64)],
+}
+
+impl SharedWith<'_> {
+    fn least(&self, device: u8) -> i64 {
+        self.least.iter().find(|(n, _)| *n == device).map_or(shared::NEVER, |(_, least)| *least)
+    }
 }
 
 impl<'a> Incoming<'a> {
@@ -338,6 +358,12 @@ fn immediate<T>(conn: &mut Connection, f: impl FnOnce(&Transaction<'_>) -> rusql
     let done = f(&tx)?;
     tx.commit()?;
     Ok(done)
+}
+
+/// An account's key and its app, if there is one.
+pub(crate) fn account(conn: &Connection, user: &UserId) -> rusqlite::Result<Option<(Key, String)>> {
+    let sql = "SELECT account_key, coalesce(app, 'yo') FROM account WHERE id = ?1";
+    row(conn, sql, [user], |row| Ok((array(row.get(0)?)?, row.get(1)?)))
 }
 
 fn array<const N: usize>(bytes: Vec<u8>) -> rusqlite::Result<[u8; N]> {
@@ -2610,11 +2636,39 @@ impl Db {
             ),
         ];
         const OTHERS_MURM: [(&str, &str); 5] = [
-            ("queue-envelopes", concat!("SELECT count(*) FROM stray.message WHERE ", inbox::undeleted!())),
+            (
+                "queue-envelopes",
+                "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE {message} UNION ALL
+                 SELECT 1 FROM stray.group_message WHERE {group_message})",
+            ),
             ("queue-media-bytes", "SELECT bytes FROM stray.blob_disk WHERE id=1"),
             OTHERS[2],
             OTHERS[3],
             OTHERS[4],
+        ];
+        // Messages to several accounts (db/shared.rs): the rows that wait, the bodies, the age of the oldest of each in
+        // seconds, and the rows held back because the device's build does not read them. Of `message` its age too.
+        const SHARED: [(&str, &str); 6] = [
+            ("group-messages", "SELECT count(*) FROM stray.group_message WHERE {group_message}"),
+            ("group-bodies", "SELECT count(*) FROM stray.group_body WHERE {group_body}"),
+            (
+                "message-oldest-s",
+                "SELECT coalesce(max(0, (?1 - min(received_at)) / 1000), 0) FROM stray.message WHERE {message}",
+            ),
+            (
+                "group-message-oldest-s",
+                "SELECT coalesce(max(0, (?1 - min(received_at)) / 1000), 0) FROM stray.group_message WHERE {group_message}",
+            ),
+            (
+                "group-body-oldest-s",
+                "SELECT coalesce(max(0, (?1 - min(received_at)) / 1000), 0) FROM stray.group_body WHERE {group_body}",
+            ),
+            (
+                "group-held-back",
+                "SELECT count(*) FROM stray.group_message JOIN (SELECT id AS whose, app FROM account_device) d
+                 ON d.whose = unhex(group_message.device) WHERE {group_message}
+                 AND least > CAST(substr(coalesce(d.app, '/0'), instr(coalesce(d.app, '/0'), '/') + 1) AS INTEGER)",
+            ),
         ];
         let is_murm = self.murm.is_some();
         // The devices as the whole mesh saw them where it has them (`device_seen`), else as this hub did.
@@ -2623,7 +2677,12 @@ impl Db {
         let others: Vec<(&str, String)> = if problems_only {
             vec![]
         } else if is_murm {
-            OTHERS_MURM.iter().map(|(k, q)| (*k, on_devices(q))).collect()
+            let filled = |sql: &str| {
+                let sql = on_devices(sql);
+                let tables = ["message", "group_message", "group_body"];
+                tables.iter().fold(sql, |sql, t| sql.replace(&format!("{{{t}}}"), &shared::undeleted_in(t)))
+            };
+            OTHERS_MURM.iter().chain(&SHARED).map(|(k, q)| (*k, filled(q))).collect()
         } else {
             OTHERS.iter().map(|(k, q)| (*k, q.to_string())).collect()
         };
@@ -2705,15 +2764,16 @@ impl Db {
                 // Count this holder's waiting envelopes by age.
                 let mut ages = [0i64; QUEUE_AGES.len()];
                 if is_murm {
-                    let sql = concat!(
+                    let sql = format!(
                         "SELECT coalesce(sum(age < 3600000), 0), coalesce(sum(age >= 3600000 AND age < 21600000), 0),
                          coalesce(sum(age >= 21600000 AND age < 86400000), 0),
                          coalesce(sum(age >= 86400000 AND age < 604800000), 0), coalesce(sum(age >= 604800000), 0)
-                         FROM (SELECT ?1 - received_at AS age FROM stray.message WHERE ",
+                         FROM (SELECT ?1 - received_at AS age FROM stray.message WHERE {}
+                         UNION ALL SELECT ?1 - received_at FROM stray.group_message WHERE {})",
                         inbox::undeleted!(),
-                        ")"
+                        shared::undeleted_in("group_message")
                     );
-                    let row = tx.prepare_cached(sql)?.query_row([now as i64], |r| {
+                    let row = tx.prepare_cached(&sql)?.query_row([now as i64], |r| {
                         Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?])
                     })?;
                     ages.iter_mut().zip(row).for_each(|(n, add)| *n += add);
@@ -3755,7 +3815,7 @@ impl Db {
                         for (number, device) in &mut devices {
                             let row = (
                                 index,
-                                device.device_id,
+                                (device.device_id, *number),
                                 murm.next_id(&conn)?,
                                 {
                                     // YO_TEST_STALE_INBOX=1 (tests only, never on a hub): as a delivery reading where
@@ -3784,8 +3844,15 @@ impl Db {
                     left_out_by_batch.push(by_batch);
                 }
             }
-            let writes = to_put.into_iter().map(|(index, device, id, holders, envelope)| async move {
-                (index, id, murm.store_envelope(id, &device, &holders, now, envelope).await)
+            let writes = to_put.into_iter().map(|(index, (device, number), id, holders, envelope)| async move {
+                let put = match items[index].shared {
+                    None => murm.store_envelope(id, &device, &holders, now, envelope).await,
+                    Some(shared) => {
+                        let least = shared.least(number);
+                        murm.put_shared(id, &device, &holders[1], now, least, shared.body, envelope).await
+                    }
+                };
+                (index, id, put)
             });
             let mut stored = Vec::new();
             let mut failed = false;
@@ -3814,7 +3881,8 @@ impl Db {
                 // duplicate, not a loss).
                 for (index, id) in &stored {
                     if matches!(outcomes[*index], Delivered::Failed(_)) {
-                        if let Err(error) = murm.delete_found("message", &id.to_string()).await {
+                        let table = if items[*index].shared.is_some() { "group_message" } else { "message" };
+                        if let Err(error) = murm.delete_found(table, &id.to_string()).await {
                             eprintln!("oy: taking back a partly stored delivery: {error}");
                         }
                     }
@@ -3859,7 +3927,7 @@ impl Db {
     pub async fn fetch(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
         let mut items = self.fetch_here(device, most)?;
         let here = items.iter().map(|(id, _, _)| *id).collect();
-        items.extend(self.fetch_elsewhere(device, most, &here).await?.0);
+        items.extend(self.fetch_elsewhere(device, shared::ALL, most, &here).await?.0);
         items.sort_by_key(|(id, _, _)| *id);
         items.truncate(most);
         Ok(items)
@@ -3886,24 +3954,29 @@ impl Db {
     /// The device's envelopes this hub holds itself, oldest first (`Store::fetch_here`); the standalone hub's all.
     /// Notes that the device fetches here: its next envelopes get a copy here too (`Store::note_inbox`).
     pub fn fetch_here(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
-        Ok(self.fetch_noted(device, most)?.0)
+        Ok(self.fetch_noted(device, shared::ALL, most)?.0 .0)
     }
 
-    /// `fetch_here`, and how the device came to fetch here, noted in the same step.
+    /// `fetch_here` of what the device reads (`shared::Reads`), with the rows whose body is not here, and how the device
+    /// came to fetch here, noted in the same step.
     #[allow(clippy::type_complexity)]
     pub(crate) fn fetch_noted(
         &self,
         device: &DeviceId,
+        reads: shared::Reads,
         most: usize,
-    ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, Fetching)> {
+    ) -> rusqlite::Result<((Vec<(u64, Vec<u8>, u64)>, Vec<shared::Lacking>), Fetching)> {
         self.note_fetched(device, crate::now_ms());
         match &self.murm {
             Some(murm) => {
                 let conn = self.conn();
                 let fetching = murm.note_inbox(*device, &conn)?;
-                Ok((murm.fetch_here(device, most, &conn)?, fetching))
+                Ok((murm.fetch_here(device, reads, most, &conn)?, fetching))
             }
-            None => Ok((self.fetch_local(device, most)?, Fetching { here: true, moved: false, arrival: 0 })),
+            None => {
+                let came = Fetching { here: true, moved: false, arrival: 0 };
+                Ok(((self.fetch_local(device, most)?, Vec::new()), came))
+            }
         }
     }
 
@@ -3912,12 +3985,13 @@ impl Db {
     pub async fn fetch_elsewhere(
         &self,
         device: &DeviceId,
+        reads: shared::Reads,
         most: usize,
         here: &std::collections::HashSet<u64>,
     ) -> rusqlite::Result<(Vec<(u64, Vec<u8>, u64)>, bool)> {
         match &self.murm {
             Some(murm) => {
-                let (mut found, whole) = murm.fetch_elsewhere(device, most, here).await?;
+                let (mut found, whole) = murm.fetch_elsewhere(device, reads, most, here).await?;
                 let gone = self.deleted_here(found.iter().map(|(id, _, _)| *id))?;
                 if gone.is_empty() {
                     return Ok((found, whole));
@@ -4178,7 +4252,13 @@ impl Db {
             return Ok(());
         }
         // YO_TEST_OLD_SERVICES=1 (tests only): as a node of the release before local first (0.6.x).
-        let level = if std::env::var("YO_TEST_OLD_SERVICES").is_ok_and(|v| v == "1") { 1 } else { LEVEL };
+        // YO_TEST_OLD_GROUP_SEND=1 (tests only): as one of the release before messages to several accounts.
+        let is = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        let level = match (is("YO_TEST_OLD_SERVICES"), is("YO_TEST_OLD_GROUP_SEND") || m.sharing.going_back()) {
+            (true, _) => 1,
+            (_, true) => LEVEL_GROUP_SEND - 1,
+            _ => LEVEL,
+        };
         let feature = statement(
             "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES (?1, ?2, ?3, ?4)",
             params![m.node_id(), member, level, now as i64],
@@ -4331,6 +4411,16 @@ impl Db {
     pub fn first_backups_on(&self) -> rusqlite::Result<bool> {
         let conn = self.conn();
         self.all_at_level(&conn, LEVEL_FIRST_BACKUPS)
+    }
+
+    /// Whether every member has the tables of messages to several accounts (db/shared.rs) and hands them out; never
+    /// without a mesh, nor once this node is on its way back (`Hub::go_back`).
+    pub fn group_send_on(&self) -> rusqlite::Result<bool> {
+        if self.murm.as_ref().is_none_or(|m| m.sharing.going_back()) {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        self.all_at_level(&conn, LEVEL_GROUP_SEND)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).
@@ -5710,7 +5800,14 @@ mod tests {
         let keys = (1..=16).map(|n| device(n).device_key).collect::<Vec<_>>();
         let devices_hash = oyip::net::devices::hash(&[2; 32], &keys);
         db.deliver(
-            &[Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=16, b"queued"), shown: None }],
+            &[Incoming {
+                user: [1; 16],
+                devices_hash,
+                from: None,
+                copies: copies(1..=16, b"queued"),
+                shown: None,
+                shared: None,
+            }],
             0,
             100,
         )
@@ -5762,7 +5859,14 @@ mod tests {
         let keys = (1..=3).map(|n| device(n).device_key).collect::<Vec<_>>();
         let devices_hash = oyip::net::devices::hash(&[2; 32], &keys);
         let deliver = || {
-            let item = Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=3, b"yo"), shown: None };
+            let item = Incoming {
+                user: [1; 16],
+                devices_hash,
+                from: None,
+                copies: copies(1..=3, b"yo"),
+                shown: None,
+                shared: None,
+            };
             db.deliver(&[item], 0, 2).wait().unwrap().remove(0)
         };
         let stored = |outcome: Delivered| match outcome {
@@ -5784,10 +5888,18 @@ mod tests {
             assert_eq!(db.fetch(&device(n).device_id, 10).wait().unwrap().len(), 2, "no more than its room");
         }
         // A copy for a full device alone is `Full`, whoever else has room.
-        let to_two = Incoming { user: [1; 16], devices_hash, from: None, copies: vec![(2, b"yo")], shown: None };
+        let to_two =
+            Incoming { user: [1; 16], devices_hash, from: None, copies: vec![(2, b"yo")], shown: None, shared: None };
         assert!(matches!(db.deliver(&[to_two], 0, 2).wait().unwrap()[0], Delivered::Full));
         // Device 1 stops fetching too: of two sent together one has room, the other none, and the sender hears it.
-        let item = || Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=3, b"yo"), shown: None };
+        let item = || Incoming {
+            user: [1; 16],
+            devices_hash,
+            from: None,
+            copies: copies(1..=3, b"yo"),
+            shown: None,
+            shared: None,
+        };
         let both = db.deliver(&[item(), item()], 0, 2).wait().unwrap();
         assert!(matches!(&both[..], [Delivered::Stored(woken), Delivered::Full] if woken.len() == 1));
         assert!(matches!(deliver(), Delivered::Full));
@@ -5813,6 +5925,7 @@ mod tests {
                 from: None,
                 copies: vec![(1, envelope)],
                 shown: None,
+                shared: None,
             })
             .collect::<Vec<_>>();
         let outcomes = db.deliver(&items, 0, 100).wait().unwrap();
@@ -5836,10 +5949,14 @@ mod tests {
         let hash = |ns: &[u8]| oyip::net::devices::hash(&[2; 32], &keys(ns));
         let each = |ns: &[u8]| ns.iter().map(|n| (*n, &b"for each"[..*n as usize])).collect::<Vec<_>>();
         let deliver = |hash, from, copies| {
-            db.deliver(&[Incoming { user: [1; 16], devices_hash: hash, from, copies, shown: None }], 0, 100)
-                .wait()
-                .unwrap()
-                .remove(0)
+            db.deliver(
+                &[Incoming { user: [1; 16], devices_hash: hash, from, copies, shown: None, shared: None }],
+                0,
+                100,
+            )
+            .wait()
+            .unwrap()
+            .remove(0)
         };
         assert!(matches!(deliver(hash(&[1, 2, 3]), None, each(&[1, 2, 3])), Delivered::Stored(d) if d.len() == 3));
         for n in 1..=3u8 {
@@ -6211,7 +6328,14 @@ mod tests {
         let leo = user(register(&db, b"LEO", 1, 1, 0));
         let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         db.deliver(
-            &[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"envelope"), shown: None }],
+            &[Incoming {
+                user: leo,
+                devices_hash,
+                from: None,
+                copies: copies([1], b"envelope"),
+                shown: None,
+                shared: None,
+            }],
             0,
             10,
         )
@@ -6248,7 +6372,14 @@ mod tests {
         let committer = commit_later(other);
         let delivered = db
             .deliver(
-                &[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"envelope"), shown: None }],
+                &[Incoming {
+                    user: leo,
+                    devices_hash,
+                    from: None,
+                    copies: copies([1], b"envelope"),
+                    shown: None,
+                    shared: None,
+                }],
                 0,
                 10,
             )
@@ -6275,7 +6406,14 @@ mod tests {
         db.touch(&[1; 16], 0, Some(("cli/7", Some("1.0.4"))), false).unwrap();
         let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let deliver = || {
-            let item = Incoming { user: cli, devices_hash, from: None, copies: copies([1], b"envelope"), shown: None };
+            let item = Incoming {
+                user: cli,
+                devices_hash,
+                from: None,
+                copies: copies([1], b"envelope"),
+                shown: None,
+                shared: None,
+            };
             db.deliver(&[item], 0, 10).wait().unwrap()
         };
         assert!(matches!(&deliver()[..], [Delivered::Stored(devices)] if devices.iter().all(|w| !w.bot)));
@@ -6320,7 +6458,14 @@ mod tests {
             let leo = user(register(&db, b"LEO", 1, 1, 0));
             let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
             db.deliver(
-                &[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"committed"), shown: None }],
+                &[Incoming {
+                    user: leo,
+                    devices_hash,
+                    from: None,
+                    copies: copies([1], b"committed"),
+                    shown: None,
+                    shared: None,
+                }],
                 0,
                 10,
             )
@@ -6366,6 +6511,7 @@ mod tests {
                 from: None,
                 copies: copies([1], b"envelope"),
                 shown: None,
+                shared: None,
             };
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             db.report(&[5; 16], &leo, 1, 0).wait().unwrap();
@@ -6483,6 +6629,7 @@ mod tests {
                 from: None,
                 copies: copies([1], b"envelope"),
                 shown: None,
+                shared: None,
             };
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             let reported = |install: &Install, whom: &UserId| db.report(install, whom, 1, 0).wait().unwrap();
@@ -6846,6 +6993,7 @@ mod tests {
             from: None,
             copies: copies(ns.iter().copied(), b"yo"),
             shown: None,
+            shared: None,
         };
         match db.deliver(&[item], now, 100).wait().unwrap().remove(0) {
             Delivered::Stored(wakes) => Ok(wakes.into_iter().map(|w| w.device_id).collect()),
@@ -6862,7 +7010,7 @@ mod tests {
     fn shown_to(db: &Db, ns: &[u8], of: &[u8], shown: bool, now: u64, most: u32) {
         let shown = shown.then_some(14 * 24);
         let copies = copies(ns.iter().copied(), b"yo");
-        let item = Incoming { user: [1; 16], devices_hash: hash_of(of), from: None, copies, shown };
+        let item = Incoming { user: [1; 16], devices_hash: hash_of(of), from: None, copies, shown, shared: None };
         assert!(matches!(db.deliver(&[item], now, most).wait().unwrap()[0], Delivered::Stored(_)));
     }
 
@@ -7084,6 +7232,7 @@ mod tests {
             from: None,
             copies: vec![(2, b"old")],
             shown: None,
+            shared: None,
         };
         for _ in 0..3 {
             db.deliver(&[full_clone(&full)], 0, 3).wait().unwrap();
@@ -7096,6 +7245,7 @@ mod tests {
             from: None,
             copies: copies([1, 2], b"yo"),
             shown: None,
+            shared: None,
         };
         assert!(matches!(db.deliver(&[item], now, 3).wait().unwrap().remove(0), Delivered::Stored(w) if w.len() == 1));
         // A copy for the dormant one alone: done, nothing stored, no 507.
@@ -7105,6 +7255,7 @@ mod tests {
             from: None,
             copies: vec![(2, b"x")],
             shown: None,
+            shared: None,
         };
         assert!(matches!(db.deliver(&[only], now, 3).wait().unwrap().remove(0), Delivered::Stored(w) if w.is_empty()));
     }
@@ -7116,6 +7267,7 @@ mod tests {
             from: item.from,
             copies: item.copies.clone(),
             shown: None,
+            shared: None,
         }
     }
 
