@@ -530,6 +530,14 @@ impl<C: AppContent> Client<C> {
 
     /// The person made a group here or said yes to one, kept in the storage too.
     pub(crate) fn storage_joined(&mut self, id: &str) {
+        // The person's word is later than a leave of another device, and waits for nothing: what waits is the hub's word
+        // alone (`leave_stands`). Out of the group after all, the hub says so as the own key goes in (`key_groups`).
+        let said = self.state.groups.get(id).is_some_and(|g| g.revision > 0 && g.accepted && !g.left);
+        if let Some(entry) = self.state.storage.groups.get_mut(id).filter(|g| said && g.removed.value) {
+            entry.removed.set(false, crate::wall_ms().max(entry.removed.at + 1));
+            self.state.storage_dirty = true;
+            self.learned_leave(id, false);
+        }
         self.store_group(id, None);
         self.storage_cache.let_in |= self.state.storage_dirty;
     }

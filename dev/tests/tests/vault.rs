@@ -5061,6 +5061,49 @@ fn a_leave_stands_against_an_answer_of_before_however_it_was_asked() {
     }
 }
 
+/// Left on one device, added again and said yes to on the other, all within seconds: the yes is the person's own, so it
+/// is in the storage at once and the first device is in the group again. A yes to a group the account is out of
+/// meanwhile does not stay: the hub says so in the same call.
+#[test]
+fn a_yes_right_after_a_leave_on_the_other_device_counts_at_once() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let mut pal = register(ohttp(&url, "duo"), "YESSOONPAL", None, &zk);
+    let second: Arc<dyn Transport> = ohttp(&url, "duo");
+    let (mut a, mut b, id) = two_in_a_group(ohttp(&url, "duo"), second.clone(), &mut pal, "YESSOON", &zk);
+    a.leave_group(&id).unwrap();
+    a.write_storage().unwrap();
+    pal.sync(0).unwrap();
+    pal.acknowledge_only(|_| true);
+    pal.add_to_group(&id, &[a.user_id().to_owned()]).unwrap();
+    b.read_storage_for_tests().unwrap();
+    told(&mut b, &id);
+    // As a member who never had this account's key adds it: a request.
+    let request = |b: Client| {
+        let mut saved = b.saved();
+        let group = saved.state.groups.get_mut(&id).unwrap();
+        (group.left, group.accepted, group.keyed) = (false, false, false);
+        ready(Client::restore(second.clone(), &saved).unwrap(), &zk)
+    };
+    b = request(b);
+    assert!(leave_in_storage(&b, &id), "the leave of a moment ago");
+    b.accept_group(&id).unwrap();
+    b.write_storage().unwrap();
+    assert!(in_it(&b, &id), "joined, in the storage too");
+    a.read_storage_for_tests().unwrap();
+    assert!(!leave_in_storage(&a, &id), "and there for the other device");
+    told(&mut a, &id);
+    assert!(in_it(&a, &id));
+
+    a.leave_group(&id).unwrap();
+    a.write_storage().unwrap();
+    b.read_storage_for_tests().unwrap();
+    b = request(b);
+    b.accept_group(&id).unwrap();
+    b.write_storage().unwrap();
+    assert!(b.saved().state.groups[&id].left && leave_in_storage(&b, &id), "out of it: the hub's word");
+}
+
 /// So also when the clock is set back while the hub is asked, by less than the leave takes to settle or by more; and
 /// the hub is asked again a minute later, not at once.
 #[test]
