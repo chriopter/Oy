@@ -275,6 +275,10 @@ pub(crate) const QUEUED: usize = 2048;
 /// The most bytes waiting for the writer (a delivery of copies per device up to 257 KiB): beyond, `503` too.
 pub(crate) const QUEUED_BYTES: usize = 128 << 20;
 
+/// What may come with a key of before (spec 3.3): so many a day to an account, on each node, none larger.
+pub(crate) const EARLIER_A_DAY: u64 = 8;
+pub(crate) const EARLIER_BYTES: usize = 4096;
+
 /// A delivery on its way to the writer.
 pub(crate) struct Delivery {
     pub user: UserId,
@@ -290,6 +294,8 @@ pub(crate) struct Delivery {
     pub urgent: bool,
     /// Its receiver is shown it, for certain (`Incoming::shown`).
     pub shown: Option<u64>,
+    /// Never a push: it showed a key of before (spec 3.3).
+    pub quiet: bool,
     /// From the operator's bots (the server's own services, or a bot account's request): `bot-yo`, not `yo-in`.
     pub from_bot: bool,
     /// A request (signed, 3.3): its pushes are paced by the requests' window, a contact's by the contacts'.
@@ -436,7 +442,12 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
                             },
                             1,
                         );
-                        hub.woken(std::mem::take(devices), delivery.urgent, request, &delivery.runtime);
+                        let devices = std::mem::take(devices);
+                        match delivery.quiet {
+                            // Only a fetch that waits is told, no push now or later.
+                            true => devices.iter().for_each(|wake| hub.end_poll(&wake.device_id)),
+                            false => hub.woken(devices, delivery.urgent, request, &delivery.runtime),
+                        }
                     }
                     let _ = delivery.stored.send(Ok(outcome));
                 }
@@ -507,12 +518,17 @@ impl Hub {
         Waiter { hub: self, device, notify }
     }
 
+    /// Something came for a device: its fetch that waits answers.
+    fn end_poll(&self, device: &DeviceId) {
+        if let Some(notify) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(device) {
+            notify.notify_waiters();
+        }
+    }
+
     /// What follows a stored delivery: its devices' long polls answer, and each is pushed (spec 4.2), paced.
     fn woken(self: &Arc<Self>, devices: Vec<db::Wake>, urgent: bool, request: bool, runtime: &tokio::runtime::Handle) {
         for wake in devices {
-            if let Some(notify) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(&wake.device_id) {
-                notify.notify_waiters();
-            }
+            self.end_poll(&wake.device_id);
             if !wake.push_token.is_empty() {
                 self.push_stored(wake, urgent, request, runtime);
             } else if self.config.push_enabled && self.db.may_lag() {
@@ -1084,6 +1100,22 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     let wait_s = query::<u64>(&uri, "wait").unwrap_or(0).min(limits::MAX_WAIT_S);
     let split = query::<u8>(&uri, "split");
     let asks_missed = query::<u8>(&uri, "missed") == Some(1);
+    // What comes with a key of before goes only to a device that says it knows it (spec 3.3); one that says so no more
+    // (an app put back to a version of before) never sees it, and what waits of it is dropped.
+    let takes = headers.get(api::HEADER_TAKES).is_some_and(|v| v == api::TAKES_EARLIER);
+    let unseen = std::sync::Mutex::new(HashSet::new());
+    let seen = |mut items: Vec<(u64, Vec<u8>, u64)>| {
+        if !takes {
+            items.retain(|(id, envelope, _)| {
+                let shown = envelope.first() != Some(&oyip::seal::envelope::EARLIER);
+                if !shown {
+                    unseen.lock().unwrap_or_else(PoisonError::into_inner).insert(*id);
+                }
+                shown
+            });
+        }
+        items
+    };
     // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
     // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
     // one answer, as before release-4), this node's part, and the prekeys left.
@@ -1092,6 +1124,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             let id = hub.authenticate(&method, &uri, &headers, &[])?.device_id;
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
             let waking = hub.db.waking(&id, crate::now_ms())?;
+            hub.db.note_takes(&id, takes)?;
             // With whether its Yos were going elsewhere until now (its fetch node another, or this one only just noted
             // and no ask of the others since).
             let (items, came) = hub.fetch_here(&id)?;
@@ -1124,13 +1157,16 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     // what the others held at their last ask (`Hub::ask_others`), and the next ask goes in the background.
     let mesh = !hub.db.holds_all();
     let moved_here = came.moved;
-    let here = async || hub.blocking(move |hub| hub.fetch_here(&id)).await?.map_err(Refusal::from);
+    let here = async || -> Res<_> {
+        let (items, came) = hub.blocking(move |hub| hub.fetch_here(&id)).await??;
+        Ok((seen(items), came))
+    };
     let with_found = |mut items: Vec<(u64, Vec<u8>, u64)>, arrival: u64| {
         let known: HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
         items.extend(hub.others().found(&id, arrival, &known));
         items.sort_by_key(|(id, _, _)| *id);
         items.truncate(MAX_INBOX_FETCH);
-        items
+        seen(items)
     };
     // The others' part asked and waited for, but for `known` (`split=2`: the client asks for the rest); and whether
     // that was all of it (every member answered, not a full page).
@@ -1139,14 +1175,14 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         let mut whole = true;
         if mesh {
             let (others, all) = hub.db.fetch_elsewhere(&id, MAX_INBOX_FETCH, &known).await?;
-            items.extend(others);
+            items.extend(seen(others));
             items.sort_by_key(|(id, _, _)| *id);
             whole = all && items.len() < MAX_INBOX_FETCH;
             items.truncate(MAX_INBOX_FETCH);
         }
         Ok((items, whole))
     };
-    let mut items = first;
+    let mut items = seen(first);
     let held_here = |items: &[(u64, Vec<u8>, u64)]| items.iter().map(|(id, _, _)| *id).collect::<HashSet<u64>>();
     let mut own = held_here(&items);
     let mut status = StatusCode::OK;
@@ -1176,7 +1212,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                     let mut known = handed;
                     known.extend(items.iter().map(|(id, _, _)| *id));
                     // Kept from a long poll's ask since it moved: handed out with this one's.
-                    items.extend(hub.others().found(&id, came.arrival, &known));
+                    items.extend(seen(hub.others().found(&id, came.arrival, &known)));
                     known.extend(items.iter().map(|(id, _, _)| *id));
                     let whole;
                     (items, whole) = with_elsewhere(items, known).await?;
@@ -1187,7 +1223,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                 } else {
                     let mut known = handed;
                     known.extend(items.iter().map(|(id, _, _)| *id));
-                    items.extend(hub.others().found(&id, came.arrival, &known));
+                    items.extend(seen(hub.others().found(&id, came.arrival, &known)));
                     items.sort_by_key(|(id, _, _)| *id);
                     items.truncate(MAX_INBOX_FETCH);
                     hub.ask_others(id, came.arrival, own);
@@ -1230,6 +1266,16 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
                 .await??;
             (items, prekeys_left) = (with_found(got, came.arrival), left);
         }
+    }
+    let unseen: Vec<u64> = unseen.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().collect();
+    if !unseen.is_empty() {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            if let Err(error) = hub.db.ack(&id, &unseen).await {
+                eprintln!("oy: dropping what a device does not know: {error}");
+            }
+            hub.others().acked(&id, &unseen);
+        });
     }
     let mut response = held(encode(&api::Inbox { prekeys_left, items: inbox_items(items) }), fetching);
     // With `206` the rest is asked for at once, and says it.
@@ -1300,7 +1346,8 @@ pub(crate) async fn post_envelope(
     for copy in &copies {
         oyip::seal::envelope::check(copy.envelope.as_slice(), signed)?;
     }
-    let copies: Vec<(u8, Vec<u8>)> = copies.into_iter().map(|c| (c.device, c.envelope.as_slice().to_vec())).collect();
+    let mut copies: Vec<(u8, Vec<u8>)> =
+        copies.into_iter().map(|c| (c.device, c.envelope.as_slice().to_vec())).collect();
     // Limited by its address only (4.1), and by its recipient's inbox below. An `Authorization` header is ignored.
     // The app it names is its recipient's, or there is no such recipient (`404` below).
     let app = hub.limit_anonymous(peer, &headers)?;
@@ -1329,6 +1376,8 @@ pub(crate) async fn post_envelope(
     }
     let shown = header(&headers, api::HEADER_ACCESS).and_then(b64_array).map(|key| api::access_check(&key));
     let endorsed = header(&headers, api::HEADER_GROUP_SEND).is_some_and(|token| hub.endorsed(&app, &user, token));
+    // It may show a key of before (spec 3.3).
+    let may_be_old = headers.get(api::HEADER_RETIRED).is_some_and(|v| v == api::RETIRED_WORD);
     // What follows reads this hub's copy of the directory: whether the recipient exists, its contact key, the roster
     // its devices hash is checked against (`Db::deliver`). A copy behind the others (a follower lagging, a leader cut
     // off, a hub back from a split) would answer "not on Yo" for a new account, or store an envelope for a device
@@ -1336,24 +1385,39 @@ pub(crate) async fn post_envelope(
     // envelope stays with its sender), one at most READ_POINT_AGE old, which this hub keeps without a request waiting
     // for it: the same as if the request had reached the hub that much sooner, no round trip to the leader in a send.
     // A "no" is never said from that: no such recipient, or not its contact key, waits for a read barrier now.
-    hub.db.fresh_within(READ_POINT_AGE).await?;
-    let admit = async || -> Res<Option<UserId>> {
+    // One that may show a key of before reads behind a barrier of its own (spec 3.3).
+    match may_be_old {
+        true => hub.db.fresh().await?,
+        false => hub.db.fresh_within(READ_POINT_AGE).await?,
+    }
+    let small = copies.iter().all(|(_, envelope)| envelope.len() <= EARLIER_BYTES);
+    let listed: Vec<u8> = copies.iter().map(|(number, _)| *number).collect();
+    // The sender of a request; and if it shows a key of before, the devices that take it.
+    let admit = async || -> Res<(Option<UserId>, Option<Vec<(u8, bool)>>)> {
         // Another app's account is none to this one: `404`, as for an id nobody has.
         let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
         if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
             return Err(refuse(StatusCode::NOT_FOUND));
         }
         if endorsed || from.is_some() {
-            return Ok(None);
+            return Ok((None, None));
         }
         match hub.blocking(move |hub| hub.db.admit(&user, shown, sender.as_ref())).await?? {
-            db::Admission::Contact => Ok(None),
-            db::Admission::Request => Ok(sender),
-            db::Admission::Closed => Err(refuse(StatusCode::FORBIDDEN)),
+            db::Admission::Contact => Ok((None, None)),
+            // Only for devices that know what comes so, and no larger than a key's word is: else as ever.
+            db::Admission::Retired if may_be_old && small => {
+                let takers = hub.blocking(move |hub| hub.db.takers(&user)).await??;
+                match listed.iter().any(|n| takers.iter().any(|(t, _)| t == n)) {
+                    true => Ok((None, Some(takers))),
+                    false => Err(refuse(StatusCode::FORBIDDEN)),
+                }
+            }
+            db::Admission::Request => Ok((sender, None)),
+            db::Admission::Retired | db::Admission::Closed => Err(refuse(StatusCode::FORBIDDEN)),
             db::Admission::Unknown => Err(refuse(StatusCode::NOT_FOUND)),
         }
     };
-    let request = match admit().await {
+    let (request, takers) = match admit().await {
         Err(Refusal(StatusCode::NOT_FOUND | StatusCode::FORBIDDEN, _)) => {
             hub.db.fresh().await?;
             admit().await?
@@ -1366,12 +1430,24 @@ pub(crate) async fn post_envelope(
     // A contact's delivery: the envelope bytes into the recipient's inbox from everyone (4.1, Signal's inbound
     // message bytes), not what waits; a bot's inbox and the server's own services pass. `429` naming the recipient,
     // `Retry-After` in whole minutes: the answer of every limit, telling nothing of the inbox.
+    let limited = |ms: u64| error::limited("recipient", Some(ms.div_ceil(60_000).clamp(1, 60) * 60_000));
+    // Those with a key of before, from everyone together: a few a day, and a few waiting. First, so what is refused takes
+    // none of the bytes its friends have. Marked for the device, which takes nothing of them but a friend's new key.
+    let quiet = takers.is_some();
+    if let Some(takers) = takers {
+        let key = format!("word:{}", oyip::b64(&user));
+        hub.limiter.take_shaped(key, 1, EARLIER_A_DAY, EARLIER_A_DAY, 24 * crate::request::HOUR).map_err(limited)?;
+        copies.retain(|(number, _)| takers.contains(&(*number, true)));
+        if copies.is_empty() {
+            return Err(limited(3_600_000));
+        }
+        copies.iter_mut().for_each(|(_, envelope)| envelope.insert(0, oyip::seal::envelope::EARLIER));
+    }
     if request.is_none() && !from_bot && hub.bot(&user).is_none() {
         let limits = &app.config.limits;
         let key = format!("inbound:{}", oyip::b64(&user));
         let (size, per) = (limits.recipient_bytes_burst, limits.recipient_bytes_per_hour);
         let cost = body.len() as u64;
-        let limited = |ms: u64| error::limited("recipient", Some(ms.div_ceil(60_000).clamp(1, 60) * 60_000));
         hub.limiter.take_shaped(key, cost, size, per, crate::request::HOUR).map_err(limited)?;
     }
     // Taken now, before the writer stores it (requests sent together must not pass one token), given back unless stored.
@@ -1384,8 +1460,8 @@ pub(crate) async fn post_envelope(
     hub.db.ask_room(user, numbers, most, hub.clock_ms()).await;
 
     // What a device misses is told it only where its receiver surely sees it: said to be shown, from a contact or a
-    // group (a stranger's request may be dropped unseen), not the account's own.
-    let shown = (urgent && named && !signed).then(|| app.config.limits.envelope_ttl_days * 24);
+    // group (a stranger's request may be dropped unseen), not the account's own, nor with a key of before.
+    let shown = (urgent && named && !signed && !quiet).then(|| app.config.limits.envelope_ttl_days * 24);
 
     // To the writer; full (it is behind) or gone: "later", the envelope stays with its sender. Never waits here.
     let size = body.len();
@@ -1406,6 +1482,7 @@ pub(crate) async fn post_envelope(
             most,
             urgent,
             shown,
+            quiet,
             from_bot,
             request: reserved,
             stored,

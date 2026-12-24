@@ -261,6 +261,20 @@ CREATE TABLE IF NOT EXISTS account_contact_key (
     current BLOB NOT NULL,
     requests_open INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
+-- The checks of the access keys a user had before, never the keys (spec 3.3), `at` when each was replaced (ms): only a
+-- friend's new key is taken so. `n` counts up per user; the latest `RETIRED_KEYS` stay, all go with the account.
+CREATE TABLE IF NOT EXISTS account_retired_key (
+    user_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+    n INTEGER NOT NULL,
+    key BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, n)
+) WITHOUT ROWID;
+-- The devices that said with their last fetch that they know what comes with a key of before (`HEADER_TAKES`): only
+-- these ever get it, whichever node takes it.
+CREATE TABLE IF NOT EXISTS device_takes_earlier (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE
+) WITHOUT ROWID;
 -- Help threads: synced, so an install and the operator see the whole thread through whichever node they reach.
 CREATE TABLE IF NOT EXISTS support (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

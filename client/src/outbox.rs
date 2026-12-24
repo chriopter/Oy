@@ -522,14 +522,16 @@ impl<C: AppContent> Client<C> {
             }
             // To this account's other devices: identified and signed, so the hub leaves out this one (Signal's sync).
             let sibling = item.user == self.state.user_id;
-            let (account_key, access) = if sibling {
-                (self.my_account_key(), None)
+            let (account_key, access, word) = if sibling {
+                (self.my_account_key(), None, false)
             } else if let Some(contact) = self.state.contacts.get(&item.user) {
                 let again = contact.key_again((self.clock)()).filter(|_| !item.as_request);
-                (
-                    contact.account_key,
-                    contact.profile_key.or(again.filter(|_| self.group_send_token(&item.user).is_none())),
-                )
+                let again = again.filter(|_| self.group_send_token(&item.user).is_none());
+                // This account's key goes with a key of theirs of before: only it brings two together who both have a
+                // new one the other does not know (spec 3.3).
+                let word = contact.profile_key.is_none() && !item.as_request && is_key::<C>(item);
+                let before = if word { self.word_key(&item.user) } else { None };
+                (contact.account_key, contact.profile_key.or(before).or(again), word)
             } else {
                 continue;
             };
@@ -545,6 +547,9 @@ impl<C: AppContent> Client<C> {
             ];
             if let Some(key) = access {
                 headers.push((api::HEADER_ACCESS.to_owned(), oyip::b64(&access_key(&key))));
+                if word {
+                    headers.push((api::HEADER_RETIRED.to_owned(), api::RETIRED_WORD.to_owned()));
+                }
             }
             // Without their key, a fellow member's group send token (spec 3.4): sealed all the same.
             let endorsement = match access {
@@ -570,6 +575,7 @@ impl<C: AppContent> Client<C> {
                 || self.held_until.deliveries > now
                 || (!seals && self.held_until.signed > now)
                 || self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
+                || word && self.word_tried.get(&item.user).is_some_and(|(_, until)| *until > now)
             {
                 limited.insert(item.user.clone());
                 continue;
@@ -620,6 +626,7 @@ impl<C: AppContent> Client<C> {
             };
             items.push(Delivery {
                 access,
+                word: word && access.is_some(),
                 endorsed,
                 sealed: sealed.is_some(),
                 seq: item.seq,
@@ -679,8 +686,11 @@ impl<C: AppContent> Client<C> {
                     if item.endorsed {
                         self.endorsed_sent += 1;
                     }
-                    if let Some(key) = item.access {
-                        self.their_key_worked(&item.user, key);
+                    match item.access {
+                        // Taken: their key comes back, or the next Yo finds out.
+                        Some(_) if item.word => drop(self.word_tried.remove(&item.user)),
+                        Some(key) => self.their_key_worked(&item.user, key),
+                        None => {}
                     }
                     self.key_word_taken(item.seq);
                 }
@@ -719,6 +729,9 @@ impl<C: AppContent> Client<C> {
                     // the next receive. Only a request's `403` drops it: a forgotten key never loses a message.
                     if let Some(key) = item.access {
                         self.their_key_refused(&item.user, key);
+                        if item.word {
+                            self.word_refused(&item.user, key);
+                        }
                     }
                     // A group send token refused (expired): the endorsements are fetched anew, it goes again after the
                     // next read.
@@ -742,6 +755,10 @@ impl<C: AppContent> Client<C> {
                 Some(Ok(response)) if limit_of(&response).is_some() => {
                     let now = self.monotonic();
                     match limit_of(&response) {
+                        // Too many with keys of before: that word alone waits, never what goes with their new key.
+                        Some(Limit::Recipient(wait)) if item.word => {
+                            self.word_tried.entry(item.user.clone()).or_default().1 = now + wait;
+                        }
                         // A contact's delivery past the recipient's inbound bytes: theirs wait, key or not.
                         Some(Limit::Recipient(wait)) if item.access.is_some() || item.endorsed => {
                             self.contact_wait.insert(item.user.clone(), now + wait);

@@ -14,7 +14,7 @@ use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
 use oyip::net::api;
 use oyip::seal::storage::Field;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,11 @@ struct Watch {
     instead: Mutex<Option<Instead>>,
     /// Run at a delivery, whose answer never comes; whether the hub gets it.
     ends: Mutex<Option<(bool, Ends)>>,
+    /// The hub is one of before, which takes no notice of `api::HEADER_RETIRED`.
+    before: AtomicBool,
+    /// Every delivery shows this access key, as one its recipient had before; and the hub's answers to them.
+    shows: Mutex<Option<String>>,
+    answers: Mutex<Vec<(u16, Vec<u8>)>>,
 }
 
 impl Watch {
@@ -73,7 +78,14 @@ impl Watch {
             delivered: Default::default(),
             instead: Default::default(),
             ends: Default::default(),
+            before: Default::default(),
+            shows: Default::default(),
+            answers: Default::default(),
         })
+    }
+
+    fn hub_of_before(&self) {
+        self.before.store(true, Ordering::Relaxed);
     }
 
     fn answer(&self, path: &'static str, answer: Result<(u16, &'static str), &'static str>) {
@@ -111,6 +123,18 @@ impl Watch {
 impl Transport for Watch {
     fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
         self.asked.lock().unwrap().push(path.to_owned());
+        let mut headers = headers.to_vec();
+        headers.retain(|(name, _)| name != api::HEADER_RETIRED || !self.before.load(Ordering::Relaxed));
+        let delivery = method == "POST" && path.starts_with("/v1/inbox/") && path != api::INBOX_ACK;
+        let shows = self.shows.lock().unwrap().clone().filter(|_| delivery);
+        if let Some(key) = &shows {
+            headers.retain(|(name, _)| {
+                ![api::HEADER_ACCESS, api::HEADER_GROUP_SEND, api::HEADER_RETIRED].contains(&&name[..])
+            });
+            headers.push((api::HEADER_ACCESS.into(), key.clone()));
+            headers.push((api::HEADER_RETIRED.into(), api::RETIRED_WORD.into()));
+        }
+        let headers = &headers[..];
         let instead = self.instead.lock().unwrap().as_mut().and_then(|f| f(path));
         if let Some(instead) = instead {
             return instead;
@@ -130,7 +154,11 @@ impl Transport for Watch {
                 return Err("the app ended".into());
             }
         }
-        self.inner.request(method, path, headers, body)
+        let answer = self.inner.request(method, path, headers, body);
+        if let (Some(_), Ok(answer)) = (&shows, &answer) {
+            self.answers.lock().unwrap().push((answer.status, answer.body.clone()));
+        }
+        answer
     }
 
     fn authenticated(&self) -> bool {
@@ -948,18 +976,287 @@ fn a_new_key_goes_again_until_the_friends_phone_is_heard_of() {
     assert!(b_line.to(&a_id).is_empty(), "heard of: not again");
 }
 
-/// Known limit (spec 3.3): a friend is blocked, makes a new key meanwhile (they block someone too, or this account), and
-/// is unblocked: each holds an old key of the other. Nothing is signed by itself; each Yo ends told, and one tap brings
-/// both together.
+/// Friends whose keys both changed: each holds an old key of the other (seen in the gate, chaos seed 71). The word of each
+/// one's key goes all the same, shown with the key of before, so both are mended by themselves: each Yo comes once, nothing
+/// is ever signed.
 #[test]
-fn an_unblocked_friend_who_made_a_new_key_meanwhile_needs_a_tap() {
+fn friends_whose_keys_both_changed_find_each_other() {
     for (name, each_other) in [("APART", false), ("EACH", true)] {
-        let Pair { mut a, line, clock, b, b_id, _world: w } = pair(name);
+        let Pair { mut a, line, b, b_id, _world: w, .. } = pair(name);
+        let (b_line, a_id) = (Watch::new(&w, 0), a.user_id().to_owned());
+        let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();
+        let third = register(Watch::new(&w, 0), &format!("{name}THIRD"), None, &w.zk);
+        let whom = if each_other { a_id.clone() } else { third.user_id().to_owned() };
+        a.set_blocked(&b_id, true).unwrap();
+        b.set_blocked(&whom, true).unwrap();
+        if !each_other {
+            b.send(&a_id, text("early")).unwrap();
+            rounds(3, &mut [&mut b]);
+            assert_eq!(texts(&mut a), Vec::<String>::new());
+            let reasons: Vec<_> = b.outbox_view().iter().map(|o| o.reason).collect();
+            assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == OutboxReason::TheirKey), "{reasons:?}");
+        }
+        rounds(2, &mut [&mut a, &mut b]);
+        a.set_blocked(&b_id, false).unwrap();
+        if each_other {
+            b.set_blocked(&whom, false).unwrap();
+        }
+        a.send(&b_id, text("from a")).unwrap();
+        b.send(&a_id, text("from b")).unwrap();
+        let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            to_b.extend(texts(&mut b));
+            b.maintenance().unwrap();
+            to_a.extend(texts(&mut a));
+            a.maintenance().unwrap();
+        }
+        let all: &[&str] = if each_other { &["from b"] } else { &["early", "from b"] };
+        assert_eq!((to_a, to_b), (all.iter().map(|t| t.to_string()).collect(), vec!["from a".to_owned()]), "{name}");
+        let own = |c: &Client| c.saved().state.profile_key;
+        assert_eq!((key_of(&a, &b_id), key_of(&b, &a_id)), (own(&b), own(&a)), "{name}");
+        assert_eq!((kept(&a), kept(&b)), (0, 0), "{name}");
+        assert!(!line.to(&b_id).contains(&true) && !b_line.to(&a_id).contains(&true), "{name}: never signed");
+    }
+}
+
+/// What a friend sends that shows a key A had before (spec 3.3, earlier keys): the hub takes it for A, and A takes
+/// nothing of it, tells nobody and answers nothing. The next one with the right key comes as ever.
+fn nothing_comes_with_a_key_of_before(name: &str, sends: impl FnOnce(&mut Client, &str)) {
+    let Pair { mut a, line, b, b_id, _world: w, .. } = pair(name);
+    let (b_line, a_id) = (Watch::new(&w, 0), a.user_id().to_owned());
+    let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();
+    b.set_zk_params(&w.zk).unwrap();
+    let (group, _) = b.create_group("BEFORE", std::slice::from_ref(&a_id)).unwrap();
+    rounds(2, &mut [&mut a, &mut b]);
+    assert!(a.saved().state.groups.contains_key(&group));
+    let before = a.access_key_for_tests().unwrap();
+    let third = register(Watch::new(&w, 0), &format!("{name}THIRD"), None, &w.zk);
+    a.set_blocked(third.user_id(), true).unwrap();
+    rounds(2, &mut [&mut a, &mut b]);
+    texts(&mut a);
+    line.to("");
+    let kept_before = a.saved().state.contacts.get(&b_id);
+    *b_line.shows.lock().unwrap() = Some(before);
+    sends(&mut b, &group);
+    let answers = std::mem::take(&mut *b_line.answers.lock().unwrap());
+    assert!(!answers.is_empty() && answers.iter().all(|(status, _)| *status == 202), "{name}: it came: {answers:?}");
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(a.sync(0).unwrap());
+        a.acknowledge_only(|_| true);
+        a.maintenance().unwrap();
+    }
+    assert!(events.is_empty(), "{name}: {events:?}");
+    assert_eq!((line.to(&b_id), kept(&a)), (vec![], 0), "{name}: nothing answered");
+    assert_eq!(a.saved().state.contacts.get(&b_id), kept_before, "{name}: nothing kept");
+    *b_line.shows.lock().unwrap() = None;
+    b.send(&a_id, text("with the right key")).unwrap();
+    assert_eq!(texts(&mut a), ["with the right key"], "{name}");
+}
+
+#[test]
+fn a_yo_with_a_key_of_before_is_dropped() {
+    nothing_comes_with_a_key_of_before("OLDYO", |b, _| {
+        let a = b.saved().state.contacts.iter().find(|(_, c)| c.accepted).map(|(user, _)| user.to_owned()).unwrap();
+        b.send(&a, text("a Yo")).unwrap();
+    });
+}
+
+#[test]
+fn a_photo_with_a_key_of_before_is_dropped() {
+    nothing_comes_with_a_key_of_before("OLDPHOTO", |b, _| {
+        let a = b.saved().state.contacts.iter().find(|(_, c)| c.accepted).map(|(user, _)| user.to_owned()).unwrap();
+        let photo = oy_client::Media { id: [1; 16], key: [2; 32], sha256: [3; 32], size: 10, width: 1, height: 1 };
+        b.send(&a, Demo::Media(photo)).unwrap();
+    });
+}
+
+#[test]
+fn a_group_yo_with_a_key_of_before_is_dropped() {
+    nothing_comes_with_a_key_of_before("OLDGROUP", |b, group| drop(b.send_group(group, text("to all")).unwrap()));
+}
+
+#[test]
+fn a_new_name_with_a_key_of_before_is_dropped() {
+    nothing_comes_with_a_key_of_before("OLDNAME", |b, _| {
+        let a = b.saved().state.contacts.iter().find(|(_, c)| c.accepted).map(|(user, _)| user.to_owned()).unwrap();
+        let name = Demo::Control(oyip::seal::control::Control::Profile { name: "NOT B".into() });
+        b.send_as_it_is_for_tests(&a, name).unwrap();
+    });
+}
+
+/// A sender the account does not accept, with a key of before: of their new key, a Yo and more the phone keeps nothing,
+/// sends nothing and says nothing. The hub answers every sender alike.
+#[test]
+fn a_sender_the_account_does_not_accept_reaches_nothing() {
+    let seen = |accepted: bool| {
+        let name = if accepted { "FRIEND" } else { "OTHER" };
+        let Pair { mut a, line, b, b_id, _world: w, .. } = pair(name);
+        let (b_line, a_id) = (Watch::new(&w, 0), a.user_id().to_owned());
+        let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();
+        let before = a.access_key_for_tests().unwrap();
+        let third = register(Watch::new(&w, 0), &format!("{name}THIRD"), None, &w.zk);
+        a.set_blocked(if accepted { third.user_id() } else { &b_id }, true).unwrap();
+        rounds(2, &mut [&mut a]);
+        line.to("");
+        let kept_before = a.saved().state.contacts.get(&b_id);
+        *b_line.shows.lock().unwrap() = Some(before);
+        // B has a new key too: its word to A, then Yos.
+        b.set_blocked(third.user_id(), true).unwrap();
+        for n in 0..12 {
+            let _ = b.send(&a_id, text(&format!("{n}")));
+        }
+        for _ in 0..3 {
+            assert!(a.sync(0).unwrap().is_empty(), "{name}: nothing shown");
+            a.maintenance().unwrap();
+        }
+        if accepted {
+            assert_eq!(key_of(&a, &b_id), b.saved().state.profile_key, "a friend's new key is taken");
+        } else {
+            assert_eq!((line.to(&b_id), kept(&a)), (vec![], 0), "nothing goes to them");
+            assert_eq!(a.saved().state.contacts.get(&b_id), kept_before, "nothing of theirs is kept");
+        }
+        let answers = std::mem::take(&mut *b_line.answers.lock().unwrap());
+        answers
+    };
+    let (friend, other) = (seen(true), seen(false));
+    assert_eq!(other.iter().filter(|(status, _)| *status == 202).count(), 8, "{other:?}");
+    assert!(other.iter().any(|(status, _)| *status == 429), "{other:?}");
+    assert_eq!(other, friend);
+}
+
+/// Released apps (`OY_OLD_CLIENTS`: their CLIs, by `:`) on this hub, which says of itself nothing new to them: what shows
+/// a key of theirs of before is refused as with every hub until now and never handed out; also after an app that knew
+/// it was put back to theirs. Yos between them come as ever.
+#[test]
+#[ignore = "needs OY_OLD_CLIENTS, the CLIs of released apps"]
+fn released_apps_get_nothing_with_a_key_of_before() {
+    let dir = std::env::temp_dir().join(format!("oy-old-clients-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("oy.db");
+    let config = Config { db_path: db_path.to_str().unwrap().into(), ..Config::for_tests() };
+    let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(&config.apps[0].zk_params).unwrap();
+    let zk = oyip::b64(&zkgroup::serialize(&secret.get_public_params()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new().unwrap().block_on(async move {
+            let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tx.send(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            hub.serve(listener, std::future::pending::<()>()).await
+        })
+    });
+    let url = rx.recv().unwrap();
+    let ohttp = oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
+    let root = libsignal_protocol::PrivateKey::deserialize(&oyip::seal::envelope::TEST_TRUST_ROOT).unwrap();
+    let trust = oyip::b64(root.public_key().unwrap().public_key_bytes());
+    let line = mesh_harness::Inside::new(&url, 0);
+    for (n, bin) in std::env::var("OY_OLD_CLIENTS").expect("OY_OLD_CLIENTS").split(':').enumerate() {
+        let yo = |who: &str, args: &[&str]| {
+            let done = std::process::Command::new(bin)
+                .args(args)
+                .env_clear()
+                .envs([("YO_HUB", &url[..]), ("YO_TRUST_ROOTS", &trust), ("YO_ZK_PARAMS", &zk), ("YO_JSON", "1")])
+                .envs([("YO_OHTTP_KEYS", &oyip::b64(&ohttp)[..]), ("HOME", dir.to_str().unwrap()), ("NO_COLOR", "1")])
+                .env("YO_STATE", dir.join(format!("{who}{n}")))
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&done.stdout).into_owned();
+            assert!(done.status.success(), "{bin} {args:?}: {out} {}", String::from_utf8_lossy(&done.stderr));
+            out
+        };
+        let (leo, kim) = (format!("LEOOLDCLIENT{n}"), format!("KIMOLDCLIENT{n}"));
+        yo("leo", &["signup", &leo, "--human"]);
+        yo("kim", &["signup", &kim, "--human"]);
+        yo("kim", &["friends", "add", &leo]);
+        yo("leo", &["friends", "add", &kim]);
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let (user, account_key, device, number, key): (Vec<u8>, Vec<u8>, Vec<u8>, u8, Vec<u8>) = db
+            .query_row(
+                "SELECT a.id, a.account_key, d.id, d.number, d.device_key FROM account a
+                 JOIN account_device d ON d.user_id = a.id JOIN account_name m ON m.user_id = a.id
+                 WHERE m.spelling = ?1 COLLATE NOCASE",
+                [&leo],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        // Until its app told the hub a key, an account takes every delivery.
+        let told = || -> bool {
+            let sql = "SELECT EXISTS(SELECT 1 FROM account_contact_key WHERE user_id = ?1)";
+            db.query_row(sql, [&user], |r| r.get(0)).unwrap()
+        };
+        let (at_once, began) = (told(), Instant::now());
+        while !told() && began.elapsed() < Duration::from_secs(100) {
+            yo("kim", &["sync"]);
+            yo("leo", &["sync"]);
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        assert!(told(), "{bin}: its key is at the hub");
+        eprintln!("{bin}: heard of its key at once: {at_once}, after {:?}", began.elapsed());
+        let (before, never) = ([n as u8 + 1; 16], [99; 16]);
+        db.execute(
+            "INSERT INTO account_retired_key (user_id, n, key, at) VALUES (?1, 1, ?2, ?3)",
+            rusqlite::params![user, api::access_check(&before), wall_ms() as i64],
+        )
+        .unwrap();
+        let hash = oyip::net::devices::hash(&account_key.try_into().unwrap(), &[key.try_into().unwrap()]);
+        let app: String = db.query_row("SELECT app FROM account WHERE id = ?1", [&user], |r| r.get(0)).unwrap();
+        let word = |shows: [u8; 16]| {
+            let envelope = vec![oyip::seal::envelope::SEALED; 1024].into();
+            let headers = [
+                (api::HEADER_DEVICES, oyip::b64(&hash)),
+                (api::HEADER_COPIES, "1".to_owned()),
+                (api::HEADER_APP, app.clone()),
+                (api::HEADER_ACCESS, oyip::b64(&shows)),
+                (api::HEADER_RETIRED, api::RETIRED_WORD.to_owned()),
+            ];
+            let headers = headers.map(|(name, value)| (name.to_owned(), value));
+            let body = oyip::encode(&api::Copies { copies: vec![api::CopyFor { device: number, envelope }] });
+            let answer = line.request("POST", &api::deliver_path(&user.clone().try_into().unwrap()), &headers, &body);
+            answer.map(|a| (a.status, a.body)).unwrap()
+        };
+        let marked = || -> i64 {
+            let sql = "SELECT count(*) FROM message WHERE device_id = ?1 AND substr(envelope, 1, 1) = x'5e'";
+            db.query_row(sql, [&device], |r| r.get(0)).unwrap()
+        };
+        let takes = || -> i64 {
+            let sql = "SELECT count(*) FROM device_takes_earlier WHERE device_id = ?1";
+            db.query_row(sql, [&device], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((word(before), marked(), takes()), (word(never), 0, 0), "{bin}");
+        assert_eq!(word(before).0, 403, "{bin}");
+        // The account's app knew it, one waits, and then it is this release again.
+        db.execute("INSERT INTO device_takes_earlier VALUES (?1)", [&device]).unwrap();
+        assert_eq!((word(before).0, marked()), (202, 1), "{bin}");
+        yo("kim", &[&leo]);
+        let heard = yo("leo", &["sync"]);
+        std::thread::sleep(Duration::from_millis(500));
+        eprintln!("{bin}: heard {heard:?}, marked left {}, takes {}", marked(), takes());
+        let from: Vec<u8> = db
+            .query_row("SELECT user_id FROM account_name WHERE spelling = ?1 COLLATE NOCASE", [&kim], |r| r.get(0))
+            .unwrap();
+        let from: String = from.iter().map(|b| format!("{b:02x}")).collect();
+        let yos = heard.matches(&format!("\"from\":\"{from}\"")).count();
+        assert_eq!((yos, heard.matches("\"from\":").count()), (1, 1), "{bin}: Kim's Yo and nothing else: {heard}");
+        assert_eq!((marked(), takes(), word(before)), (0, 0, word(never)), "{bin}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a hub of before (0.9.2), which refuses every key of before, friends whose keys both changed: nothing is signed by
+/// itself; each Yo ends told, and one tap brings both together.
+#[test]
+fn with_a_hub_of_before_friends_whose_keys_both_changed_need_a_tap() {
+    for (name, each_other) in [("APART", false), ("EACH", true)] {
+        let Pair { mut a, line, clock, b, b_id, _world: w } = pair(&format!("{name}OLD"));
         let (b_line, a_id, b_clock) = (Watch::new(&w, 0), a.user_id().to_owned(), Moved::default());
+        line.hub_of_before();
+        b_line.hub_of_before();
         let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();
         b_clock.on(&mut b);
-        let rude = register(Watch::new(&w, 0), &format!("{name}RUDE"), None, &w.zk);
-        let whom = if each_other { a_id.clone() } else { rude.user_id().to_owned() };
+        let third = register(Watch::new(&w, 0), &format!("{name}OLDTHIRD"), None, &w.zk);
+        let whom = if each_other { a_id.clone() } else { third.user_id().to_owned() };
         a.set_blocked(&b_id, true).unwrap();
         b.set_blocked(&whom, true).unwrap();
         rounds(2, &mut [&mut a, &mut b]);

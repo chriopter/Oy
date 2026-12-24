@@ -506,6 +506,8 @@ pub struct Deliveries {
 struct Delivery {
     /// The recipient's profile key whose access key it shows; none: a request (spec 3.3).
     access: Option<[u8; 32]>,
+    /// This account's key, shown with one the friend may have had before: that key stays as it was.
+    word: bool,
     /// Without the profile key, a group send token for the recipient instead (spec 3.4): a contact's as well.
     endorsed: bool,
     /// Sealed with this device's sender certificate; else identified and signed: a request, or an own device (spec 4.1).
@@ -719,6 +721,9 @@ pub struct Client<C: AppContent> {
     refused_for_good: BTreeMap<String, u16>,
     /// A contact's deliveries the hub limits (`429 recipient`, their inbound bytes, 4.1), until when. Not saved.
     contact_wait: BTreeMap<String, u64>,
+    /// The keys of before of a friend's this account's key was shown with (`word_key`), not taken: each once, then with
+    /// the next try of the latest (`Contact::key_again`). And until when (`monotonic`) a `429` holds that word.
+    word_tried: BTreeMap<String, (BTreeSet<[u8; 32]>, u64)>,
     /// Users whose session the hub had no answer for that will do, until when they are not looked up again: a lookup
     /// with every send and sync would spend the day's. Not saved.
     lookup_wait: BTreeMap<String, u64>,
@@ -1342,6 +1347,7 @@ impl<C: AppContent> Client<C> {
             last_answer: BTreeMap::new(),
             refused_for_good: BTreeMap::new(),
             contact_wait: BTreeMap::new(),
+            word_tried: BTreeMap::new(),
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
             endorse_refused: BTreeMap::new(),
@@ -3381,7 +3387,7 @@ impl<C: AppContent> Client<C> {
         // stays due until it can go sealed: signed, it would name the two for nothing, perhaps to a friend by now. A
         // fellow member's waits in the outbox for the group's endorsement.
         let written = self.state.contacts.get(user).is_some_and(|c| c.written_to);
-        if !written && !self.in_joined_group(user) && !self.sealable(user) {
+        if !written && !self.in_joined_group(user) && !self.sealable(user) && !self.word_way(user) {
             return Ok(false);
         }
         // One word of it waits for them, never two.
@@ -3955,6 +3961,7 @@ mod handle_tests {
                 certificate: None,
                 awaited: false,
                 items: vec![Delivery {
+                    word: false,
                     access: None,
                     endorsed: false,
                     sealed: false,
@@ -4004,6 +4011,7 @@ mod handle_tests {
         let slow = Arc::new(Slow { now: Default::default(), most: Default::default(), paths: Default::default() });
         // User 7's chain fails (a panic): only theirs stay unanswered.
         let item = |user: usize, seq: u64| Delivery {
+            word: false,
             access: None,
             endorsed: false,
             sealed: true,
@@ -4042,6 +4050,7 @@ mod handle_tests {
             certificate: None,
             awaited: false,
             items: vec![Delivery {
+                word: false,
                 access,
                 endorsed: false,
                 sealed: access.is_some(),

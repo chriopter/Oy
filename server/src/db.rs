@@ -245,6 +245,9 @@ impl<T> Write<T> {
 pub enum Admission {
     /// It shows the recipient's profile key, or the recipient has none.
     Contact,
+    /// It shows a key the recipient had before, unsigned: with `HEADER_RETIRED` for the devices that know what comes so
+    /// (`Db::takers`), else as `Closed`.
+    Retired,
     /// A request of this sender, taken.
     Request,
     /// No contact's (no key, or not the current one) and unsigned.
@@ -252,6 +255,25 @@ pub enum Admission {
     /// No such user: `404` before anything is counted for it.
     Unknown,
 }
+
+/// How often what a device takes is written to the mesh at most (`Db::note_takes`).
+const TAKES_NOTED_AT_MOST: std::time::Duration = std::time::Duration::from_secs(10);
+/// How many of the access keys a user had before are kept (`Admission::Retired`), and how long each is good.
+pub(crate) const RETIRED_KEYS: usize = 8;
+pub(crate) const RETIRED_MS: u64 = 30 * DAY_MS;
+/// How many envelopes with a key of before a device may hold here at a time (`Db::takers`).
+pub(crate) const EARLIER_WAITING: i64 = 8;
+/// How such an envelope starts in the mesh, base64 there (`Store::store_envelope`): the mark and `SEALED` after it.
+pub(crate) const EARLIER_STARTS: &str = "Xh";
+
+/// The key present until now becomes one of before at ?3; ?1 the device that tells ?2, the new one.
+const RETIRE_KEY: &str = "INSERT INTO account_retired_key (user_id, n, key, at)
+     SELECT k.user_id, 1 + coalesce((SELECT max(r.n) FROM account_retired_key r WHERE r.user_id = k.user_id), 0), k.current, ?3
+     FROM account_contact_key k JOIN account_device d ON d.user_id = k.user_id WHERE d.id = ?1 AND k.current <> ?2";
+/// The present one is none of before (two devices may tell theirs in turn), and only the latest ?3 since ?4 stay.
+const RETIRED_LEFT: &str = "DELETE FROM account_retired_key
+     WHERE user_id = (SELECT user_id FROM account_device WHERE id = ?1)
+       AND (key = ?2 OR at <= ?4 OR n <= (SELECT max(r.n) FROM account_retired_key r WHERE r.user_id = account_retired_key.user_id) - ?3)";
 
 /// What one user may store in blobs (spec 4.1).
 #[derive(Debug, Clone, Copy)]
@@ -629,6 +651,7 @@ fn remove_user(tx: &Transaction<'_>, user: &UserId, now: u64) -> rusqlite::Resul
         "account_storage",
         "account_storage_page",
         "account_contact_key",
+        "account_retired_key",
         "account_profile",
         "message_blob",
         "message_blob_quota",
@@ -1828,8 +1851,11 @@ impl Db {
         requests_open: bool,
         commitment: &[u8],
     ) -> rusqlite::Result<Write<()>> {
+        let now = crate::now_ms();
+        let (at, since, kept) = (now as i64, now.saturating_sub(RETIRED_MS) as i64, RETIRED_KEYS as i64);
         if let Some(m) = &self.murm {
             let batch = vec![
+                statement(RETIRE_KEY, params![device, check, at])?,
                 statement(
                     "INSERT OR REPLACE INTO account_contact_key SELECT user_id,?2,?3 FROM account_device WHERE id=?1",
                     params![device, check, requests_open],
@@ -1838,11 +1864,14 @@ impl Db {
                     "INSERT OR REPLACE INTO account_profile SELECT user_id,?2 FROM account_device WHERE id=?1",
                     params![device, commitment],
                 )?,
+                statement(RETIRED_LEFT, params![device, check, kept, since])?,
             ];
             let r = m.batch(batch).await?;
-            return Ok(if r[0].changes > 0 { Write::Done(()) } else { Write::Refused(Conflict::DeviceGone) });
+            return Ok(if r[1].changes > 0 { Write::Done(()) } else { Write::Refused(Conflict::DeviceGone) });
         }
         self.as_device(device, |tx, user| {
+            tx.prepare_cached(RETIRE_KEY)?.execute(params![device, check.as_slice(), at])?;
+            tx.prepare_cached(RETIRED_LEFT)?.execute(params![device, check.as_slice(), kept, since])?;
             tx.prepare_cached(
                 "INSERT INTO account_contact_key (user_id, current, requests_open) VALUES (?1, ?2, ?3)
                  ON CONFLICT(user_id) DO UPDATE SET current = ?2, requests_open = ?3",
@@ -1855,6 +1884,16 @@ impl Db {
             .execute(params![user, commitment])?;
             Ok(Write::Done(()))
         })
+    }
+
+    /// Beside the one device there is: number 2 of the same account, its id and keys all twos, without a push token.
+    #[cfg(test)]
+    pub(crate) fn second_device_for_tests(&self) {
+        let sql =
+            "INSERT INTO account_device (id, user_id, device_key, auth_key, push_platform, push_token, created_at,
+                                               last_seen_at, registration_id, number)
+                   SELECT ?1, user_id, ?2, ?2, 0, x'', created_at, last_seen_at, 2, 2 FROM account_device";
+        self.run(sql, params![[2u8; 16], [2u8; 32]]).unwrap();
     }
 
     /// For tests: a commitment without an account.
@@ -1898,7 +1937,8 @@ impl Db {
         row(&self.conn(), "SELECT commitment FROM account_profile WHERE user_id = ?1", [user], |row| row.get(0))
     }
 
-    /// What a delivery to `user` is (spec 3.3): a contact's (its key shown, or none set), a signed request, or closed.
+    /// What a delivery to `user` is (spec 3.3): a contact's (its key shown, or none set), one with a key of before, a
+    /// signed request, or closed.
     pub fn admit(
         &self,
         user: &UserId,
@@ -1912,12 +1952,85 @@ impl Db {
             let known = self.conn().prepare_cached("SELECT 1 FROM account WHERE id = ?1")?.exists([user])?;
             return Ok(if known { Admission::Contact } else { Admission::Unknown });
         };
-        // In constant time, as Signal compares an access key.
-        if shown.is_some_and(|shown| bool::from(subtle::ConstantTimeEq::ct_eq(&current[..], &shown[..]))) {
-            return Ok(Admission::Contact);
+        // In constant time, as Signal compares an access key; those of before are read and compared whichever is shown.
+        let is = |key: &[u8]| shown.is_some_and(|shown| bool::from(subtle::ConstantTimeEq::ct_eq(key, &shown[..])));
+        let conn = self.conn();
+        let mut before = conn.prepare_cached("SELECT key FROM account_retired_key WHERE user_id = ?1 AND at > ?2")?;
+        let since = crate::now_ms().saturating_sub(RETIRED_MS) as i64;
+        let mut retired = false;
+        for key in before.query_map(params![user, since], |row| row.get::<_, Vec<u8>>(0))? {
+            retired |= is(&key?);
         }
         // Signed: a request, never refused for being one; the device drops strangers' itself (as Signal's).
-        Ok(if sender.is_some() { Admission::Request } else { Admission::Closed })
+        Ok(match (is(&current), sender) {
+            (true, _) => Admission::Contact,
+            (_, Some(_)) => Admission::Request,
+            _ if retired => Admission::Retired,
+            _ => Admission::Closed,
+        })
+    }
+
+    /// The devices of `user`, by number, that know what comes with a key of before (`HEADER_TAKES`), and whether each
+    /// has room for one more here (`EARLIER_WAITING`).
+    pub(crate) fn takers(&self, user: &UserId) -> rusqlite::Result<Vec<(u8, bool)>> {
+        let conn = self.conn();
+        let devices: Vec<(u8, DeviceId)> = conn
+            .prepare_cached(
+                "SELECT d.number, d.id FROM account_device d JOIN device_takes_earlier t ON t.device_id = d.id
+                 WHERE d.user_id = ?1",
+            )?
+            .query_map([user], |row| Ok((row.get(0)?, array(row.get(1)?)?)))?
+            .collect::<Result<_, _>>()?;
+        devices
+            .into_iter()
+            .map(|(number, device)| {
+                let waiting: i64 = match &self.murm {
+                    Some(_) => conn
+                        .prepare_cached(
+                            "SELECT count(*) FROM stray.message WHERE device=?1 AND substr(envelope,1,2)=?2",
+                        )?
+                        .query_row(params![crate::blobs::hex(&device), EARLIER_STARTS], |r| r.get(0))?,
+                    None => conn
+                        .prepare_cached(
+                            "SELECT count(*) FROM inbox_message WHERE device_id=?1 AND substr(envelope,1,1)=?2",
+                        )?
+                        .query_row(params![device, &[oyip::seal::envelope::EARLIER][..]], |r| r.get(0))?,
+                };
+                Ok((number, waiting < EARLIER_WAITING))
+            })
+            .collect()
+    }
+
+    /// What a device says with a fetch, whether it knows what comes with a key of before: written only when it changes
+    /// (an app put back to a version of before says nothing, so it gets none from then on).
+    pub(crate) fn note_takes(&self, device: &DeviceId, takes: bool) -> rusqlite::Result<()> {
+        let noted =
+            self.conn().prepare_cached("SELECT 1 FROM device_takes_earlier WHERE device_id=?1")?.exists([device])?;
+        if noted == takes {
+            return Ok(());
+        }
+        let sql = match takes {
+            true => "INSERT OR IGNORE INTO device_takes_earlier SELECT id FROM account_device WHERE id=?1",
+            false => "DELETE FROM device_takes_earlier WHERE device_id=?1",
+        };
+        let Some(m) = &self.murm else { return self.run(sql, params![device]).map(drop) };
+        // As `note_fetched`: not again before the mesh has the last one.
+        let now = std::time::Instant::now();
+        {
+            let mut noted = m.takes_noted.lock().unwrap_or_else(PoisonError::into_inner);
+            noted.retain(|_, at| now.duration_since(*at) < TAKES_NOTED_AT_MOST);
+            if noted.contains_key(device) {
+                return Ok(());
+            }
+            noted.insert(*device, now);
+        }
+        let (node, args) = (m.handle.clone(), [murmur::Value::Blob(device.to_vec())]);
+        m.spawn(async move {
+            if let Err(error) = node.execute_synced(sql, &args).await {
+                eprintln!("oy: noting what a device takes: {error}");
+            }
+        });
+        Ok(())
     }
 
     /// A read barrier (`Store::fresh`): what this hub reads next is no older than what the mesh had committed when
@@ -3396,7 +3509,7 @@ impl Db {
     }
 
     /// Whether an envelope for the device still waits at this hub, which keeps a copy of each it took until the device
-    /// has it.
+    /// has it. Not one with a key of before (spec 3.3): it never gets a push.
     /// `acking`: those it acknowledged whose delete still goes on.
     pub(crate) fn still_waits(
         &self,
@@ -3407,7 +3520,11 @@ impl Db {
         if let Some(murm) = &self.murm {
             return murm.waits_but(device, acking, &conn);
         }
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM inbox_message WHERE device_id = ?1)", [device], |r| r.get(0))
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM inbox_message WHERE device_id = ?1 AND substr(envelope, 1, 1) <> ?2)",
+            params![device, &[oyip::seal::envelope::EARLIER][..]],
+            |r| r.get(0),
+        )
     }
 
     /// Before a delivery to `user`'s devices `numbers` goes to the writer: asks where each fetches whether it has room,
@@ -6480,6 +6597,46 @@ mod tests {
         assert_eq!(db.admit(leo, None, None).unwrap(), Admission::Closed, "unsigned");
         db.set_access_key(&[2; 16], &[9; 32], false, &[1]).wait().unwrap().done().unwrap();
         assert_eq!(db.admit(leo, None, Some(spam)).unwrap(), Admission::Request, "the switch is the device's");
+    }
+
+    /// The keys a user had before (spec 3.3): only their checks, the latest `RETIRED_KEYS`, never the present one, none
+    /// twice, also when a key is told again.
+    #[test]
+    fn the_keys_of_before_are_kept_as_checks_and_bounded() {
+        let db = Db::open(":memory:").unwrap();
+        let leo = user(register(&db, b"LEO", 1, 1, 0));
+        let tell = |n: u8| db.set_access_key(&[1; 16], &[n; 32], true, &[1]).wait().unwrap().done().unwrap();
+        let admit = |n: u8| db.admit(&leo, Some([n; 32]), None).unwrap();
+        let kept = || -> usize {
+            let conn = db.conn();
+            conn.query_row("SELECT count(*) FROM account_retired_key WHERE user_id = ?1", [leo], |r| r.get(0)).unwrap()
+        };
+        tell(1);
+        tell(1);
+        assert_eq!((admit(1), kept()), (Admission::Contact, 0), "told again: nothing left");
+        tell(2);
+        assert_eq!(
+            (admit(1), admit(2), admit(3), kept()),
+            (Admission::Retired, Admission::Contact, Admission::Closed, 1)
+        );
+        // Theirs again (two devices, each with a key of its own).
+        tell(1);
+        assert_eq!((admit(1), admit(2), kept()), (Admission::Contact, Admission::Retired, 1));
+        for n in 3..=60 {
+            tell(n);
+        }
+        assert_eq!(kept(), RETIRED_KEYS);
+        let oldest = 60 - RETIRED_KEYS as u8;
+        assert_eq!((admit(oldest), admit(oldest - 1)), (Admission::Retired, Admission::Closed));
+        // Each is good for `RETIRED_MS` only, and gone with the next change after that.
+        let old = (crate::now_ms() - RETIRED_MS) as i64;
+        db.run("UPDATE account_retired_key SET at = ?1 WHERE key = ?2", params![old, [58u8; 32]]).unwrap();
+        assert_eq!((admit(58), admit(59), admit(57)), (Admission::Closed, Admission::Retired, Admission::Retired));
+        // Signed, it is a request whatever it shows.
+        assert_eq!(db.admit(&leo, Some([59; 32]), Some(&[7; 16])).unwrap(), Admission::Request);
+        tell(61);
+        let there = db.conn().prepare("SELECT 1 FROM account_retired_key WHERE key = ?1").unwrap().exists([[58u8; 32]]);
+        assert!(!there.unwrap());
     }
 
     /// A delivery to a user that does not exist is answered before anything is counted for it.

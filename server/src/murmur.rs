@@ -262,6 +262,8 @@ pub(crate) struct Store {
     pub(crate) left_out: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, u64>>,
     /// Devices whose fetch this node noted lately (`Db::note_fetched`), not again before the mesh has it.
     pub(crate) fetch_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
+    /// The same of what devices take (`Db::note_takes`).
+    pub(crate) takes_noted: std::sync::Mutex<std::collections::HashMap<oyip::DeviceId, std::time::Instant>>,
     pub(crate) node_tag: u64,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -451,6 +453,7 @@ impl Store {
                 acking: Default::default(),
                 left_out: Default::default(),
                 fetch_noted: Default::default(),
+                takes_noted: Default::default(),
                 runtime: Some(rt),
             }),
             Err(error) => {

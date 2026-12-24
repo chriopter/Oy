@@ -2661,6 +2661,95 @@ async fn a_yo_through_a_follower_does_not_wait_for_the_leader() {
     assert!(phone.inbox(&url, 0).await.items.is_empty(), "once");
 }
 
+/// Tells the hub at `url` the check of `phone`'s access key, as a client does: the status.
+async fn tell_access_key(phone: &Phone, url: &str, key: [u8; 16]) -> u16 {
+    let user = libsignal_protocol::Aci::from_uuid_bytes(phone.user);
+    let commitment = zkgroup::serialize(&zkgroup::profiles::ProfileKey::create([key[0]; 32]).get_commitment(user));
+    let body = api::AccessKey { check: api::access_check(&key), requests_open: 1, commitment: commitment.into() };
+    phone.signed(url, reqwest::Method::PUT, api::ACCESS_KEY, oyip::encode(&body)).await.status().as_u16()
+}
+
+/// Spec 3.3, earlier keys, over the mesh: what shows one is taken at any hub as what it is, marked, with no push. The
+/// device's word that it knows this holds at every hub, whichever it fetched from; and so does an app of before again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_shows_a_key_of_before_is_the_same_at_every_node() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.push_log = true;
+    for i in 0..3 {
+        cluster.kill(i);
+        cluster.restart(i).await;
+    }
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let (follower, other) = ((leader + 1) % 3, (leader + 2) % 3);
+    let (told, elsewhere) = (cluster.urls[leader].clone(), cluster.urls[follower].clone());
+    let phone = Phone::register_with_prekeys(&told, "changer", [79; 16], 1).await;
+    let push = oyip::encode(&unifiedpush("changer"));
+    assert!(phone.signed(&told, reqwest::Method::PUT, api::PUSH, push).await.status().is_success());
+    push_known(&cluster, phone.device).await;
+    let fetch = async |url: &str, takes: bool| -> Vec<u8> {
+        let path = api::inbox_path(0);
+        let mut ask = reqwest::Client::new().get(format!("{url}{path}"));
+        for (name, value) in phone.headers("GET", &path, &[]) {
+            ask = ask.header(name, value);
+        }
+        if takes {
+            ask = ask.header(api::HEADER_TAKES, api::TAKES_EARLIER);
+        }
+        let answer = ask.inside().await.unwrap();
+        let inbox: api::Inbox = oyip::decode(&answer.bytes().await.unwrap()).unwrap();
+        inbox.items.iter().map(|item| item.envelope.as_slice()[0]).collect()
+    };
+    let word = async |url: &str, key: [u8; 16]| {
+        let answer = reqwest::Client::new()
+            .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
+            .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
+            .header(api::HEADER_COPIES, "1")
+            .header(api::HEADER_ACCESS, oyip::b64(&key))
+            .header(api::HEADER_RETIRED, api::RETIRED_WORD)
+            .body(inside::copies(1, vec![oyip::seal::envelope::SEALED; 1024]))
+            .inside()
+            .await;
+        answer.unwrap().status().as_u16()
+    };
+    let (before, now) = ([5; 16], [6; 16]);
+    assert_eq!(tell_access_key(&phone, &told, before).await, 204);
+    let has = |i: usize, key: [u8; 16]| {
+        let read = "SELECT current FROM account_contact_key WHERE user_id=?1";
+        let current = cluster.db(i, "app").query_row(read, [&phone.user[..]], |r| r.get::<_, Vec<u8>>(0));
+        current.is_ok_and(|c| c == api::access_check(&key))
+    };
+    let takes = |i: usize| {
+        let read = "SELECT count(*) FROM device_takes_earlier";
+        cluster.db(i, "app").query_row(read, [], |r| r.get::<_, i64>(0)).is_ok_and(|n| n == 1)
+    };
+    fetch(&told, true).await;
+    let known = || (0..3).all(|i| has(i, before) && takes(i));
+    wait_for("the first key and what the phone takes on every hub", Duration::from_secs(10), known).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(tell_access_key(&phone, &told, now).await, 204);
+    let taken = definite(async || word(&elsewhere, before).await).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((taken, pushes(&cluster, "changer")), (202, 0), "taken as what it is, no push");
+    // At a third hub it comes marked to a device that knows it.
+    let got = std::cell::RefCell::new(Vec::new());
+    wait_until_async(Duration::from_secs(20), async || {
+        *got.borrow_mut() = fetch(&cluster.urls[other], true).await;
+        !got.borrow().is_empty()
+    })
+    .await;
+    assert_eq!(*got.borrow(), [oyip::seal::envelope::EARLIER]);
+    // An app of before again: nothing, and what waited goes; then refused at every hub.
+    wait_until_async(Duration::from_secs(20), async || {
+        assert!(fetch(&told, false).await.is_empty());
+        !(0..3).any(takes)
+    })
+    .await;
+    for url in &cluster.urls {
+        assert_eq!(definite(async || word(url, before).await).await, 403);
+    }
+}
+
 /// The sender certificate and a lookup with prekeys read the hub's read point, not a read barrier of their own
 /// (release-5): with the leader and the other follower frozen, a follower issues a certificate at once while its read
 /// point is fresh (≤ 2 s), "later" once it is older; a lookup with prekeys of an account nobody has is "later", never
@@ -4634,6 +4723,117 @@ async fn a_yo_at_a_node_without_the_new_push_token_still_pushes_once() {
             assert_eq!(pushes(&cluster, &name), before, "fetched already");
         }
     }
+}
+
+/// Delivers a kilobyte of `marker` that shows `key`, as what may be a key of before (`Yo-Retired`) if `word`.
+async fn showing(phone: &Phone, url: &str, key: [u8; 16], marker: u8, word: bool) -> u16 {
+    let mut body = vec![oyip::seal::envelope::SEALED; 1024];
+    body[1] = marker;
+    let mut ask = reqwest::Client::new()
+        .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&phone.user)))
+        .header(api::HEADER_DEVICES, oyip::b64(&phone.hash))
+        .header(api::HEADER_COPIES, "1")
+        .header(api::HEADER_ACCESS, oyip::b64(&key));
+    if word {
+        ask = ask.header(api::HEADER_RETIRED, api::RETIRED_WORD);
+    }
+    ask.body(inside::copies(1, body)).inside().await.unwrap().status().as_u16()
+}
+
+/// The inbox of a device that knows what comes with a key of before.
+async fn inbox_with_earlier(phone: &Phone, url: &str) -> api::Inbox {
+    let path = api::inbox_path(0);
+    let mut ask = reqwest::Client::new().get(format!("{url}{path}")).header(api::HEADER_TAKES, api::TAKES_EARLIER);
+    for (name, value) in phone.headers("GET", &path, &[]) {
+        ask = ask.header(name, value);
+    }
+    oyip::decode(&ask.inside().await.unwrap().bytes().await.unwrap()).unwrap()
+}
+
+/// A phone at hub 0 whose key was `[5; 16]` and is `[6; 16]`, and that takes what comes with the one before; every hub
+/// knows it, and its push token.
+async fn phone_with_a_key_of_before(cluster: &MurmCluster, name: &str, seed: u8) -> Phone {
+    let url = &cluster.urls[0];
+    let phone = Phone::register_with_prekeys(url, name, [seed; 16], 1).await;
+    homes(cluster, phone.device).await;
+    let push = oyip::encode(&unifiedpush(name));
+    assert_eq!(phone.signed(url, reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    push_known(cluster, phone.device).await;
+    for key in [[5; 16], [6; 16]] {
+        assert_eq!(tell_access_key(&phone, url, key).await, 204);
+    }
+    assert!(inbox_with_earlier(&phone, url).await.items.is_empty());
+    let known = |i: usize| {
+        let read = "SELECT (SELECT count(*) FROM account_retired_key WHERE user_id=?1)
+                         + (SELECT count(*) FROM device_takes_earlier WHERE device_id=?2)";
+        let args = rusqlite::params![&phone.user[..], &phone.device[..]];
+        cluster.db(i, "app").query_row(read, args, |r| r.get::<_, i64>(0)).is_ok_and(|n| n == 2)
+    };
+    wait_for("both keys on every hub", Duration::from_secs(10), || (0..3).all(known)).await;
+    phone
+}
+
+/// What shows a key of before never pushes, not later either: at a node without the device's push token, which looks for
+/// it again after a Yo, neither by itself nor as what still waits once the Yo it looked for was fetched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_shows_a_key_of_before_gets_no_late_push() {
+    let mut cluster = relay_mesh().await;
+    cluster.restart_with(2, &[("YO_TEST_STALE_PUSH", "")]).await;
+    cluster.three_voters().await;
+    let phone = phone_with_a_key_of_before(&cluster, "latebefore", 111).await;
+    let (late, hex) = (cluster.urls[2].clone(), hex(&phone.device));
+    assert_eq!(definite(async || showing(&phone, &late, [5; 16], 1, true).await).await, 202);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(pushes(&cluster, "latebefore"), 0, "by itself");
+    // A friend's Yo, fetched before the node looks for the token (250 ms): only the other one waits then. On a slow run it
+    // still waits itself, and its push is right: the next one is looked at.
+    let mut looked = false;
+    for marker in 2..12 {
+        let before = pushes(&cluster, "latebefore");
+        let began = std::time::Instant::now();
+        assert_eq!(showing(&phone, &late, [6; 16], marker, false).await, 202);
+        let inbox = inbox_with_earlier(&phone, &late).await;
+        let yo = |i: &&api::InboxItem| i.envelope.as_slice()[0] == oyip::seal::envelope::SEALED;
+        let ids: Vec<u64> = inbox.items.iter().filter(yo).map(|i| i.id).collect();
+        assert_eq!((ids.len(), inbox.items.len()), (1, 2));
+        phone.ack(&late, ids).await;
+        let in_time = began.elapsed() < Duration::from_millis(200);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(cluster.stray_rows(WAITING, &hex) > 0, "the other one still waits");
+        if in_time {
+            assert_eq!(pushes(&cluster, "latebefore"), before, "as what still waits");
+            looked = true;
+            break;
+        }
+    }
+    assert!(looked, "never fetched in time");
+    // A friend's Yo that waits has its push.
+    let before = pushes(&cluster, "latebefore");
+    assert_eq!(showing(&phone, &late, [6; 16], 12, false).await, 202);
+    wait_for("the push of a friend's Yo", Duration::from_secs(10), || pushes(&cluster, "latebefore") == before + 1)
+        .await;
+}
+
+/// Nor after a restart of the node that holds it, killed: not at its start, and not for the next one it takes then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_shows_a_key_of_before_gets_no_push_after_a_restart() {
+    let mut cluster = relay_mesh().await;
+    let phone = phone_with_a_key_of_before(&cluster, "againbefore", 112).await;
+    let hex = hex(&phone.device);
+    let url = cluster.urls[2].clone();
+    assert_eq!(definite(async || showing(&phone, &url, [5; 16], 1, true).await).await, 202);
+    cluster.kill(2);
+    cluster.restart(2).await;
+    cluster.three_voters().await;
+    let url = cluster.urls[2].clone();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(cluster.stray_rows(WAITING, &hex) > 0, "it still waits");
+    assert_eq!(pushes(&cluster, "againbefore"), 0, "at the start");
+    assert_eq!(definite(async || showing(&phone, &url, [5; 16], 2, true).await).await, 202);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(pushes(&cluster, "againbefore"), 0, "for the next one");
+    assert_eq!(definite(async || showing(&phone, &url, [6; 16], 3, false).await).await, 202);
+    wait_for("the push of a friend's Yo", Duration::from_secs(10), || pushes(&cluster, "againbefore") == 1).await;
 }
 
 /// A mixed mesh: one node with the relay off (as a node before `[relay]`, or one taken out): it is never named, the

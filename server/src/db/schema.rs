@@ -225,6 +225,18 @@ CREATE TABLE IF NOT EXISTS account_contact_key (
     current BLOB NOT NULL,
     requests_open INTEGER NOT NULL DEFAULT 1
 ) WITHOUT ROWID;
+-- The checks of the access keys a user had before (spec 3.3), since when (ms): only a friend's new key is taken so.
+CREATE TABLE IF NOT EXISTS account_retired_key (
+    user_id BLOB NOT NULL REFERENCES account(id),
+    n INTEGER NOT NULL,
+    key BLOB NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, n)
+) WITHOUT ROWID;
+-- The devices that said with their last fetch that they know what comes with a key of before (`HEADER_TAKES`).
+CREATE TABLE IF NOT EXISTS device_takes_earlier (
+    device_id BLOB PRIMARY KEY REFERENCES account_device(id) ON DELETE CASCADE
+) WITHOUT ROWID;
 -- Each user's storage (spec 4.3), sealed by its devices under a key the hub never has; `version` counts its writes,
 -- so one writer never overwrites another's unseen. Gone with the account.
 CREATE TABLE IF NOT EXISTS account_storage (

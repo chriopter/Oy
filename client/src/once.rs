@@ -129,6 +129,7 @@ mod tests {
     fn answered(c: &mut Client<Demo>, statuses: &[u16]) {
         let items = (c.state.outbox.iter().zip(statuses))
             .map(|(item, _)| Delivery {
+                word: false,
                 access: None,
                 endorsed: false,
                 sealed: false,

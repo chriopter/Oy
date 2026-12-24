@@ -522,15 +522,16 @@ impl Store {
         }
     }
 
-    /// Whether this node holds an envelope for the device beside those of `gone`.
+    /// Whether this node holds an envelope for the device beside those of `gone` and those with a key of before.
     pub(crate) fn waits_but(
         &self,
         d: &DeviceId,
         gone: &std::collections::HashSet<u64>,
         ro: &Connection,
     ) -> rusqlite::Result<bool> {
-        let mut stmt = ro.prepare_cached("SELECT id FROM stray.message WHERE device=? LIMIT ?")?;
-        let mut rows = stmt.query(rusqlite::params![hex(d), gone.len() as i64 + 1])?;
+        let mut stmt =
+            ro.prepare_cached("SELECT id FROM stray.message WHERE device=? AND substr(envelope,1,2)<>? LIMIT ?")?;
+        let mut rows = stmt.query(rusqlite::params![hex(d), crate::db::EARLIER_STARTS, gone.len() as i64 + 1])?;
         while let Some(row) = rows.next()? {
             if !gone.contains(&row.get::<_, String>(0)?.parse().map_err(sql_err)?) {
                 return Ok(true);

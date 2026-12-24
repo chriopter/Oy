@@ -19,6 +19,10 @@ impl<C: AppContent> Client<C> {
         self.last_request_ms = time;
         self.state.signed_until = time;
         let mut headers = vec![(HEADER_DEVICE.to_owned(), oyip::b64(&self.state.device_id))];
+        if method == "GET" && path.strip_prefix(api::INBOX).is_some_and(|rest| rest.starts_with('?')) {
+            // What comes with a key of before is known here (`receive_earlier`).
+            headers.push((api::HEADER_TAKES.to_owned(), api::TAKES_EARLIER.to_owned()));
+        }
         // The hub password inside OHTTP, where nobody between sees it (spec 2.6); signed everywhere else.
         if let Some(password) = self.state.hub_password.filter(|_| self.transport.authenticated()) {
             headers.push((oyip::net::vault::HEADER_PASSWORD.to_owned(), oyip::b64(&password)));

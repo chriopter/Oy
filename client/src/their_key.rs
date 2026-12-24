@@ -164,6 +164,11 @@ impl Contact {
         let wait = if passed(now, latest.refused_at, 10 * TRY_AGAIN_MS) { HOUR_MS } else { TRY_AGAIN_MS };
         passed(now, latest.tried_at, wait).then_some(latest.key)
     }
+
+    /// Of the keys left or refused the latest one `but` does not have.
+    fn key_of_before(&self, but: &std::collections::BTreeSet<[u8; 32]>) -> Option<[u8; 32]> {
+        self.keys_aside.iter().filter(|k| !but.contains(&k.key)).max_by(|a, b| made(a, b)).map(|k| k.key)
+    }
 }
 
 impl<C: AppContent> Client<C> {
@@ -183,6 +188,30 @@ impl<C: AppContent> Client<C> {
         self.store_key(user, Some(key));
         self.state.request_wait.remove(user);
         self.beside.refused_until_read.remove(user);
+        self.word_tried.remove(user);
+    }
+
+    /// The key of theirs this account's key is shown with while a friend's new one is awaited: the hub takes one they had
+    /// before for it (`api::HEADER_RETIRED`). One it was never told of it refuses, so each is tried, the latest first.
+    pub(crate) fn word_key(&self, user: &str) -> Option<[u8; 32]> {
+        if !self.key_awaited(user) || self.group_send_token(user).is_some() {
+            return None;
+        }
+        let none = std::collections::BTreeSet::new();
+        self.state.contacts.get(user)?.key_of_before(self.word_tried.get(user).map_or(&none, |(tried, _)| tried))
+    }
+
+    /// Whether this account's key can go to `user` so, now or later.
+    pub(crate) fn word_way(&self, user: &str) -> bool {
+        self.key_awaited(user) && self.state.contacts.get(user).is_some_and(|c| !c.keys_aside.is_empty())
+    }
+
+    /// Not with `key`: with the next one; all tried, with the latest when that is tried again, then all once more.
+    pub(crate) fn word_refused(&mut self, user: &str, key: [u8; 32]) {
+        let (tried, _) = self.word_tried.entry(user.to_owned()).or_default();
+        if !tried.insert(key) {
+            *tried = std::collections::BTreeSet::from([key]);
+        }
     }
 
     /// The hub refused the key shown for `user` (spec 3.3).
@@ -542,6 +571,29 @@ mod tests {
         // Kept in the storage by a sibling whose clock is ahead: their next word is later all the same.
         let mut c = Contact::default();
         assert!(c.key_stored(A) && c.key_named(B, 0, 1));
+    }
+
+    /// A friend's new key awaited: this account's word goes with each of theirs of before, the latest first, once; then
+    /// again with the next try of the latest. Never for one whose key is here, nor for one with no key at all.
+    #[test]
+    fn the_word_of_a_key_is_tried_with_each_key_of_before() {
+        let user = "ab".repeat(16);
+        let mut c = client(&user, B);
+        assert_eq!((c.word_key(&user), c.word_way(&user)), (None, false), "their key is here");
+        c.state.contacts.get_mut(&user).unwrap().put_aside(KeyAside { key: A, at: 1, ..Default::default() });
+        c.state.contacts.get_mut(&user).unwrap().key_at = 2;
+        c.their_key_refused(&user, B);
+        c.their_key_refused(&user, A);
+        assert!(c.word_way(&user));
+        for key in [B, A] {
+            assert_eq!(c.word_key(&user), Some(key));
+            c.word_refused(&user, key);
+        }
+        assert_eq!(c.word_key(&user), None, "each once");
+        c.word_refused(&user, B);
+        assert_eq!(c.word_key(&user), Some(A), "the latest tried again: the others too");
+        c.take_key(&user, C, 0, 9);
+        assert_eq!((c.word_key(&user), c.word_way(&user), c.word_tried.len()), (None, false, 0));
     }
 
     struct Offline;

@@ -2403,6 +2403,7 @@ mod tests {
                 copies: vec![(1, sealed)],
                 size: 0,
                 urgent: true,
+                quiet: false,
                 from_bot: false,
                 request: None,
                 stored,
@@ -2433,6 +2434,7 @@ mod tests {
                 copies: vec![(1, sealed)],
                 size: 0,
                 urgent: true,
+                quiet: false,
                 from_bot: true,
                 request: None,
                 stored,
@@ -2678,6 +2680,130 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1100)).await;
             assert_eq!(deliver(10, 1024).await.unwrap().status(), 429, "a second gives 17 bytes back");
             assert_eq!(hub.db.fetch(&[1; 16], 100).wait().unwrap().len(), 3, "all taken are kept, fetching is free");
+        }
+    }
+
+    /// What shows a key of before leaves no word that messages are missing at a device it does not reach, whatever it says
+    /// of itself; a contact's does.
+    #[tokio::test]
+    async fn what_shows_a_key_of_before_is_never_missing() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt;
+        let (hub, _) = apns_hub(config::Limits { max_pending_per_device: 2, ..config::Limits::unlimited() });
+        leo(&hub, None);
+        hub.db.second_device_for_tests();
+        let hash = oyip::net::devices::hash(&[1; 32], &[[1; 32], [2; 32]]);
+        let (before, present) = ([1u8; 16], [3u8; 16]);
+        for key in [before, present] {
+            hub.db.set_access_key(&[1; 16], &api::access_check(&key), true, &[1]).wait().unwrap().done().unwrap();
+        }
+        for device in [[1; 16], [2; 16]] {
+            hub.db.note_takes(&device, true).unwrap();
+        }
+        let deliver = async |key: [u8; 16], to: &[u8]| {
+            let envelope = || vec![oyip::seal::envelope::SEALED; 1024].into();
+            let copies = to.iter().map(|n| api::CopyFor { device: *n, envelope: envelope() }).collect();
+            let mut request = Request::post(api::deliver_path(&[1; 16]))
+                .header(api::HEADER_DEVICES, oyip::b64(&hash))
+                .header(api::HEADER_COPIES, "1")
+                .header(api::HEADER_URGENT, "true")
+                .header(api::HEADER_RETIRED, api::RETIRED_WORD)
+                .header(api::HEADER_ACCESS, oyip::b64(&key))
+                .body(Body::from(oyip::encode(&api::Copies { copies })))
+                .unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+            hub.inside().oneshot(request).await.unwrap().status().as_u16()
+        };
+        for _ in 0..2 {
+            assert_eq!(deliver(present, &[2]).await, 202);
+        }
+        assert_eq!(deliver(before, &[1, 2]).await, 202);
+        assert_eq!(hub.db.left_out(&[2; 16]).unwrap(), None, "no room there, and nothing said of it");
+        assert_eq!(deliver(present, &[1, 2]).await, 202);
+        assert!(hub.db.left_out(&[2; 16]).unwrap().is_some(), "a contact's is missing there");
+    }
+
+    /// Spec 3.3, earlier keys: what shows one is taken for a device that said it knows what comes so, marked, a few a day,
+    /// small, and never with a push. For any other device it is refused, as before.
+    #[tokio::test]
+    async fn a_key_of_before_is_taken_only_for_a_device_that_knows_it() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use oyip::seal::envelope::{EARLIER, SEALED};
+        use tower::ServiceExt;
+        let limits = config::Limits { push_window_contact_ms: 0, ..config::Limits::unlimited() };
+        let (hub, recorder) = apns_hub(limits);
+        let hash = leo(&hub, None);
+        let (before, present) = ([1u8; 16], [3u8; 16]);
+        for key in [before, present] {
+            hub.db.set_access_key(&[1; 16], &api::access_check(&key), true, &[1]).wait().unwrap().done().unwrap();
+        }
+        let deliver = |key: [u8; 16], says: bool, first: u8, size: usize| {
+            let mut sealed = vec![9; size];
+            sealed[0] = first;
+            let copies = api::Copies { copies: vec![api::CopyFor { device: 1, envelope: sealed.into() }] };
+            let mut request = Request::post(api::deliver_path(&[1; 16]))
+                .header(api::HEADER_DEVICES, oyip::b64(&hash))
+                .header(api::HEADER_COPIES, "1")
+                .header(api::HEADER_ACCESS, oyip::b64(&key));
+            if says {
+                request = request.header(api::HEADER_RETIRED, api::RETIRED_WORD);
+            }
+            let mut request = request.body(Body::from(oyip::encode(&copies))).unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+            let answer = hub.inside().oneshot(request);
+            async move {
+                let (head, body) = answer.await.unwrap().into_parts();
+                let mut headers: Vec<_> =
+                    head.headers.iter().map(|(k, v)| (k.to_string(), v.to_str().unwrap().to_owned())).collect();
+                headers.sort();
+                headers.retain(|(name, _)| name != "date");
+                (head.status.as_u16(), headers, axum::body::to_bytes(body, usize::MAX).await.unwrap().to_vec())
+            }
+        };
+        let pushes = || {
+            let sent = std::mem::take(&mut *recorder.sent.lock().unwrap());
+            sent.iter().filter(|r| r.url.contains("/3/device/")).count()
+        };
+        let held = || -> Vec<u8> {
+            let items = hub.db.fetch_here(&[1; 16], 100).unwrap();
+            items.iter().map(|(_, envelope, _)| envelope[0]).collect()
+        };
+        // An app of before: refused, as ever.
+        let never = deliver([4; 16], true, SEALED, 1024).await;
+        assert_eq!(never.0, 403);
+        assert_eq!(deliver(before, true, SEALED, 1024).await, never);
+        assert_eq!(deliver(before, false, SEALED, 1024).await, never);
+        // One that knows it.
+        hub.db.note_takes(&[1; 16], true).unwrap();
+        assert_eq!(deliver(before, false, SEALED, 1024).await, never, "it does not say so");
+        assert_eq!(deliver([4; 16], true, SEALED, 1024).await, never, "a key nobody had");
+        assert_eq!(deliver(before, true, SEALED, 16 * 1024).await, never, "larger than a key's word");
+        assert_eq!(deliver(before, true, EARLIER, 1024).await.0, 400, "the mark is the hub's alone");
+        assert!(held().is_empty());
+        for n in 1..=mail::EARLIER_A_DAY {
+            assert_eq!(deliver(before, true, SEALED, 4096).await.0, 202, "{n}");
+        }
+        assert_eq!(held(), [EARLIER; mail::EARLIER_A_DAY as usize]);
+        let limited = deliver(before, true, SEALED, 1024).await;
+        assert_eq!((limited.0, &limited.2[..]), (429, &b"recipient 3600"[..]), "as any limit of this inbox");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(pushes(), 0, "never a push");
+        assert!(!hub.db.still_waits(&[1; 16], &Default::default()).unwrap(), "nor does one wait for them");
+        let starts = oyip::b64(&[EARLIER, SEALED, 0]);
+        assert_eq!(&starts[..2], db::EARLIER_STARTS, "as the mesh has them");
+        // Its friends' go on, with a push; what showed the present key is not marked.
+        assert_eq!(deliver(present, true, SEALED, 1024).await.0, 202);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!((pushes(), held().last()), (1, Some(&SEALED)));
+        // A few waiting at most, whatever the days.
+        assert_eq!(hub.db.takers(&[1; 16]).unwrap(), [(1, false)]);
+        // The app put back to a version of before: as before.
+        hub.db.note_takes(&[1; 16], false).unwrap();
+        assert_eq!(deliver(before, true, SEALED, 1024).await, never);
+        hub.db.delete_account(&[1; 16], now_ms()).wait().unwrap().done().unwrap();
+        for table in ["account_retired_key", "device_takes_earlier"] {
+            let count = format!("SELECT count(*) FROM {table}");
+            assert_eq!(hub.db.conn().query_row(&count, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{table}");
         }
     }
 

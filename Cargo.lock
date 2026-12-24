@@ -2822,10 +2822,12 @@ name = "oy-tests"
 version = "0.9.2"
 dependencies = [
  "aws-lc-rs",
+ "libsignal-protocol",
  "oy-client",
  "oy-hub",
  "oyip",
  "reqwest",
+ "rusqlite",
  "serde_json",
  "tokio",
  "toml",

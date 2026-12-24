@@ -13,6 +13,8 @@ oyip = { path = "../../protocol" }
 tokio = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 zkgroup = { workspace = true }
+libsignal-protocol = { workspace = true }
+rusqlite = { workspace = true }
 # A device's whole state as text: the recovery key in it nowhere (issue #20, K1).
 serde_json = { workspace = true }
 # The nodes of group_size.rs: their murmur.toml.

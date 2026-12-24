@@ -16,6 +16,9 @@ pub const SMALL_BUCKETS: [usize; 5] = [SMALL, 1024, 4096, 16 * 1024, 64 * 1024];
 pub const HEADER: usize = 1 + 4;
 /// The first byte of a sealed envelope: libsignal's sealed sender v1 (`SEALED_SENDER_V1_FULL_VERSION`).
 pub const SEALED: u8 = 0x11;
+/// What the hub puts before a sealed envelope that showed a key its recipient had before (spec 3.3), so the device takes
+/// nothing of it but a friend's new key. Never a sender's: `check` refuses it.
+pub const EARLIER: u8 = 0x5e;
 /// The private key of the test hubs' sender-certificate trust root (Curve25519): public, never a real hub's.
 pub const TEST_TRUST_ROOT: [u8; 32] = [0x40; 32];
 

@@ -199,6 +199,15 @@ pub const HEADER_COPIES: &str = "yo-copies";
 /// profile key), as its contacts have it; without it, or with another, the delivery is a request (spec 3.3). It
 /// names no sender: every contact has the same key.
 pub const HEADER_ACCESS: &str = "yo-access";
+/// On a sealed delivery of the sender's own key (`RETIRED_WORD`): the access key shown may be one the recipient had
+/// before; it is taken all the same for the devices that know what comes so (`HEADER_TAKES`), with no push (spec 3.3).
+/// It names nobody. Without it a key of before is `403`; a hub that does not know it takes no notice.
+pub const HEADER_RETIRED: &str = "yo-retired";
+pub const RETIRED_WORD: &str = "word";
+/// On a fetch of the inbox: this device takes nothing but a friend's new key from an envelope marked
+/// `envelope::EARLIER`. Only a device that says so with its fetches ever gets one.
+pub const HEADER_TAKES: &str = "yo-takes";
+pub const TAKES_EARLIER: &str = "earlier";
 
 /// `GET /v1/backup/{id}`: by the user id or by the recovery code's locator (spec 2.4).
 pub fn backup_path(id: &[u8]) -> String {

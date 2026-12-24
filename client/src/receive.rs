@@ -205,6 +205,17 @@ impl<C: AppContent> Client<C> {
                     return Err(Error::Network("not acknowledged".into()));
                 }
             }
+            // It showed a key this account had before (spec 3.3): only a friend's new key is taken of it.
+            if let Some(envelope) = item.envelope.as_slice().strip_prefix(&[oyip::seal::envelope::EARLIER]) {
+                match self.receive_earlier(envelope, item.received_ms) {
+                    Err(error) if crate::groups::not_now(&error) => {
+                        stopped = Some(error);
+                        break;
+                    }
+                    _ => done.push(item.id),
+                }
+                continue;
+            }
             // Not sealed to this account, or its sender certificate was not good when the hub took it (spec 4.1).
             let payload = match self.open(item.envelope.as_slice(), item.received_ms) {
                 Ok(payload) => payload,
@@ -564,6 +575,48 @@ impl<C: AppContent> Client<C> {
             }
         }
         result
+    }
+
+    /// An envelope that showed a key this account had before (`envelope::EARLIER`): only type 10, sealed, from a friend's
+    /// known device, if the account accepts them. Their key is taken and this account's goes back with it, as to any
+    /// contact who missed it (`identified_from`). Else an error, and nothing of it stays or is answered.
+    fn receive_earlier(&mut self, envelope: &[u8], received_ms: u64) -> Result<()> {
+        const NO: Error = Error::Protocol("not a friend's new key, with a key of before");
+        let opened = self.open(envelope, received_ms)?;
+        let (certified, payload) = opened.split_at_checked(16).ok_or(NO)?;
+        let (user, payload) = (hex(certified), decode::<Payload>(payload)?);
+        self.atomic(|c| {
+            // The contact as the storage has it, or it waits for that.
+            if c.state.contacts.get(&user).is_none() || user == c.state.user_id {
+                return Err(NO);
+            }
+            c.page_of_opened(&user)?;
+            let friend = c.state.contacts.get(&user).is_some_and(|contact| {
+                contact.accepted && !contact.blocked && !contact.gone && contact.account_key == payload.account_key
+            });
+            if !friend || !c.knows_device(&user, &payload.device_key, payload.device_id) {
+                return Err(NO);
+            }
+            let mine = c.state.device_key;
+            let copy = payload.copies.iter().find(|copy| copy.device_key == mine).ok_or(NO)?;
+            let bytes = copy.message.as_slice();
+            if copy.kind == KIND_PLAINTEXT || c.state.seen.contains(&sha256(bytes)) {
+                return Err(NO);
+            }
+            let address = c.address(&user, payload.device_id)?;
+            let message = session_message(copy.kind, bytes)?;
+            let plaintext = c.decrypt(&address, &payload.account_key, &message)?.map_err(|_| NO)?;
+            let plain: Plain = decode(&plaintext)?;
+            let message = Message::<C>::decode(plain.content.as_slice())?;
+            let Some(Control::ProfileKey(key)) = message.content.control() else { return Err(NO) };
+            if plain.to.is_some() || message.group.is_some() {
+                return Err(NO);
+            }
+            c.remember(bytes);
+            let generation = Message::<C>::profile_key_of(plain.content.as_slice()).filter(|(named, _)| *named == key);
+            c.take_key(&user, key, generation.map_or(0, |(_, generation)| generation), message.sent_at_ms);
+            c.identified_from(&user)
+        })
     }
 
     /// Whether a copy opens in the session at `address` with the account key it names, tried and undone: a message
