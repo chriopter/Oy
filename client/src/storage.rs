@@ -77,6 +77,8 @@ pub(crate) struct Cache {
     /// on) and the record does not say so yet: it waits for no turn. A device of before the pages reads the record alone, and drops
     /// their Yos unseen until then. After a restart no turn is waited for either.
     pub(crate) let_in: bool,
+    /// This sync's word to the other devices is queued (`storage_told`).
+    told: bool,
 }
 
 /// What the hub's record says (`record_digest`) and the vault's storage key it is sealed under (none: the account's).
@@ -1330,10 +1332,20 @@ impl<C: AppContent> Client<C> {
         self.state.storage_read_at = (self.clock)();
         Ok(())
     }
+
+    /// The account's other devices are told the storage changed: queued in the very save that has the write as done, once
+    /// a sync. Told after all of it, an app closed in between never said so, and they read it an hour later.
+    fn storage_told(&mut self) -> Result<()> {
+        if !std::mem::replace(&mut self.storage_cache.told, true) {
+            self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
+        }
+        Ok(())
+    }
+
     /// Brings the storage in line with the hub's: fetched once before anything is received, then written on change,
     /// the pages that changed first, then the record (spec 4.3).
     pub(crate) fn sync_storage(&mut self) -> Result<()> {
-        self.storage_cache.vault_synced = false;
+        (self.storage_cache.vault_synced, self.storage_cache.told) = (false, false);
         // A hub without pages may have them now (a rolling update done): tried again with each sync.
         self.storage_cache.no_pages = false;
         let stale = crate::passed((self.clock)(), self.state.storage_read_at, REREAD_MS);
@@ -1395,9 +1407,6 @@ impl<C: AppContent> Client<C> {
             if !pages_left && !self.state.storage_dirty && self.state.storage_touched.is_empty() {
                 break;
             }
-        }
-        if wrote {
-            self.queue_sync(oyip::seal::control::SyncMessage::StorageChanged)?;
         }
         // Nothing (more) to write: the hub holds it all (a new account's empty storage too).
         let first = self.state.storage_saved_at == 0;
@@ -1506,6 +1515,9 @@ impl<C: AppContent> Client<C> {
                 self.state.storage_pages_due.remove(&page);
                 *wrote = true;
             }
+        }
+        if *wrote {
+            self.storage_told()?;
         }
         // Those another device wrote first are named, not sent: read (as many to an answer as fit), merged, written
         // again with the next round.
@@ -1648,6 +1660,7 @@ impl<C: AppContent> Client<C> {
                 if self.sealing_storage_key().is_some() {
                     self.state.storage_vault_only = true;
                 }
+                self.storage_told()?;
                 self.persist()?;
                 Ok(Record::Written)
             }

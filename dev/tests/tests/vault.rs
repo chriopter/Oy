@@ -5363,6 +5363,47 @@ impl Transport for LosesGroups {
     }
 }
 
+/// No answer to a write of the storage's record, as for an app closed or cut off right after it wrote the pages.
+struct NoRecord(Arc<dyn Transport>, Arc<std::sync::atomic::AtomicBool>);
+
+impl Transport for NoRecord {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let cut = self.1.load(std::sync::atomic::Ordering::Relaxed);
+        if cut && method == "PUT" && path == oyip::net::api::STORAGE {
+            return Err("cut off".into());
+        }
+        self.0.request(method, path, headers, body)
+    }
+}
+
+/// A friend added right before the app goes: once their page is at the hub, the other devices are told, whatever
+/// becomes of the rest of the write. Before, they heard of it when that app ran again, or read it within the hour.
+#[test]
+fn a_friend_added_as_the_app_closes_is_on_the_other_device() {
+    let (url, zk) = hub();
+    let zk = zk.of("duo").to_vec();
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first: Arc<dyn Transport> = Arc::new(NoRecord(ohttp(&url, "duo"), cut.clone()));
+    let mut a = register(first, "CLOSES", None, &zk);
+    let friend = register(ohttp(&url, "duo"), "CLOSESPAL", None, &zk).user_id().to_owned();
+    a.maintenance().unwrap();
+    a.write_storage().unwrap();
+    let mut b = register(ohttp(&url, "duo"), "CLOSES", Some(a.account_secret()), &zk);
+    for _ in 0..2 {
+        for device in [&mut a, &mut b] {
+            device.sync(0).unwrap();
+            device.maintenance().unwrap();
+        }
+    }
+    cut.store(true, std::sync::atomic::Ordering::Relaxed);
+    a.set_friend(&friend, Some("Pal".into()), None).unwrap();
+    a.write_storage().unwrap();
+    drop(a);
+    b.sync(1).unwrap();
+    b.after_sync().unwrap();
+    assert!(b.friends().iter().any(|f| f.user == friend), "told, and read");
+}
+
 /// A device of before the storage's pages: it reads and writes the record alone.
 struct NoPages(Arc<dyn Transport>);
 
