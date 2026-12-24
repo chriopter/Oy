@@ -11,6 +11,8 @@
 //! - A higher one goes with the batch the node commits every minute anyway (`flush_mesh`), so ten thousand devices that
 //!   are new to it are a few commits, not one each. Not later than `RAISED_WITHIN`: by then the device may have named a
 //!   lower one elsewhere.
+//! - A device without a row that names an older build than the mesh saw it with that day (`device_seen`; put back before
+//!   they were switched on, say) gets its row then, in the same way: else it would be sent more of them until the day ends.
 //! - A device that names a build which does not read them is remembered for `WATCHED`: a higher one another node still
 //!   had to write in that time is lowered again.
 //!
@@ -22,6 +24,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const LOWER: &str = "UPDATE device_build SET build=?2 WHERE device_id=?1 AND build>?2";
+/// `LOWER`, also for a device without a row.
+const TELL: &str = "INSERT INTO device_build(device_id,build) SELECT id,?2 FROM account_device WHERE id=?1
+    ON CONFLICT(device_id) DO UPDATE SET build=excluded.build WHERE excluded.build<build";
 const RAISE: &str = "INSERT INTO device_build(device_id,build) SELECT id,?2 FROM account_device WHERE id=?1
     ON CONFLICT(device_id) DO UPDATE SET build=excluded.build WHERE excluded.build>build";
 /// How long after a fetch its higher build may still be written: this node's next minute, no more.
@@ -64,6 +69,15 @@ fn noted(conn: &Connection, device: &DeviceId) -> rusqlite::Result<Option<i64>> 
         .optional()
 }
 
+/// Whether the mesh saw the device with a build of `first` or later, which its last fetch did not name.
+fn seen_newer(conn: &Connection, device: &DeviceId, first: Option<i64>) -> rusqlite::Result<bool> {
+    let Some(first) = first else { return Ok(false) };
+    let seen: Option<Option<String>> =
+        conn.prepare_cached("SELECT app FROM device_seen WHERE id=?1")?.query_row([device], |r| r.get(0)).optional()?;
+    let seen = seen.flatten().and_then(|app| crate::config::app(&app));
+    Ok(seen.is_some_and(|(_, build)| i64::try_from(build).is_ok_and(|build| build >= first)))
+}
+
 impl Db {
     /// The build a device names with a fetch (0: none), `first` the first of its platform that reads messages to several
     /// accounts, if its app is configured for them (see the module).
@@ -82,12 +96,15 @@ impl Db {
             return;
         }
         let before = named.insert(*device, Named { build, first, at: Instant::now() });
+        drop(named);
         // Once at once; the same again is on its way, or goes with the minute.
-        if due == Due::Lower && before.is_none_or(|before| before.build != build) {
+        let once = before.is_none_or(|before| before.build != build);
+        let tell = || due == Due::Watch && noted.is_none() && seen_newer(&self.conn(), device, first).unwrap_or(false);
+        if once && (due == Due::Lower || tell()) {
             let (node, args) =
                 (m.handle.clone(), [murmur::Value::Blob(device.to_vec()), murmur::Value::Integer(build)]);
             m.spawn(async move {
-                if let Err(error) = node.execute_synced(LOWER, &args).await {
+                if let Err(error) = node.execute_synced(TELL, &args).await {
                     eprintln!("oy: a device's older build goes with the next minute: {error}");
                 }
             });
@@ -104,8 +121,10 @@ impl Db {
         let on = self.group_send_on_at(conn)?;
         let mut left = HashSet::new();
         for (device, one) in named.iter() {
-            let (due, age) = (due(noted(conn, device)?, one.build, one.first), one.at.elapsed());
+            let noted = noted(conn, device)?;
+            let (due, age) = (due(noted, one.build, one.first), one.at.elapsed());
             let sql = match due {
+                Due::Watch if age < WATCHED && noted.is_none() && seen_newer(conn, device, one.first)? => TELL,
                 Due::Lower => LOWER,
                 Due::Raise if on && age < RAISED_WITHIN => RAISE,
                 Due::Watch if age < WATCHED => {
@@ -160,6 +179,38 @@ pub(super) mod tests {
             store.wait(store.batch(rows)).unwrap();
         }
         db
+    }
+
+    /// Put back on the day the mesh saw it new, before its first row: its next fetch tells, once.
+    #[test]
+    fn a_device_put_back_before_it_had_a_row_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = mesh(dir.path(), 4);
+        let store = db.murm.as_ref().unwrap();
+        let seen = |n: u32, app: &str| {
+            let sql = "INSERT OR REPLACE INTO device_seen(id,app,seen_day) VALUES(?1,?2,1)";
+            store.wait(store.execute(statement(sql, params![device(n), app]).unwrap())).unwrap();
+        };
+        seen(0, "ios/7");
+        seen(1, "ios/6");
+        let before = commits(&db);
+        for n in 0..3 {
+            for _ in 0..50 {
+                db.note_build(&device(n), 6, Some(FIRST));
+            }
+        }
+        wait(|| known(&db, 0) == Some(6));
+        minute(&db);
+        assert_eq!((known(&db, 1), known(&db, 2)), (None, None), "known to be old as it is, or not known at all");
+        assert!(commits(&db) <= before + 2, "once, and a minute's");
+        // The word that it was new comes a minute later than its fetch.
+        seen(2, "ios/9");
+        minute(&db);
+        assert_eq!(known(&db, 2), Some(6));
+        // New again.
+        db.note_build(&device(0), 8, Some(FIRST));
+        minute(&db);
+        assert_eq!(known(&db, 0), Some(8));
     }
 
     fn wait(mut done: impl FnMut() -> bool) {

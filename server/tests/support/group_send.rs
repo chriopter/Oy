@@ -1182,3 +1182,85 @@ async fn the_first_ever_comes_at_once_to_a_phone_that_waits() {
     inbox(phone, &cluster.urls[1], NEW, 0).await;
     wait_for("from now on the others are asked", Duration::from_secs(10), || asked() > 0).await;
 }
+
+/// At the first switching on the mesh knows builds by `device_seen` alone. A device it never heard a build of gets its
+/// messages one by one, until its next fetch names one. One put back that day before the switching on is sent one: that
+/// waits, handed to no old app, and its next fetch ends it: from then on it gets them one by one, and new again the one
+/// that waited, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_not_known_at_the_first_switching_on_loses_nothing() {
+    let mut cluster =
+        MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+            cluster.apps = true;
+        })
+        .await;
+    cluster.three_voters().await;
+    let mut ann = member(&cluster, "unknownann", &[0], NEW).await;
+    let ben = member(&cluster, "unknownben", &[1], NEW).await;
+    // Ann's app names no build: a device of its own, registered so.
+    let auth = KeyPair::generate(&mut rand::rng());
+    let (device, device_key): ([u8; 16], _) = (rand::random(), public(&KeyPair::generate(&mut rand::rng())));
+    ann.account = KeyPair::generate(&mut rand::rng());
+    let body = build_register_body(&ann.account, &auth, device, device_key, "namelessann", prekeys());
+    let answer = reqwest::Client::new().post(format!("{}{}", cluster.urls[0], api::REGISTER)).body(body).inside().await;
+    let user = oyip::decode::<api::Registered>(&answer.unwrap().bytes().await.unwrap()).unwrap().user_id;
+    let hash = devices::hash(&public(&ann.account), &[device_key]);
+    ann.phones = vec![Phone { user, device, hash, auth, last_time: AtomicU64::new(0) }];
+    homes(&cluster, device).await;
+    let (hers, his) = (&ann.phones[0], &ben.phones[0]);
+    assert!(hers.inbox(&cluster.urls[0], 0).await.items.is_empty());
+    assert_eq!(inbox(his, &cluster.urls[1], OLD, 0).await.len(), 0);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    cluster.group_send = Some("ios = 202612240000");
+    for i in 0..3 {
+        cluster.restart(i).await;
+    }
+    all_on(&cluster).await;
+    let builds = |i: usize| -> i64 {
+        cluster.db(i, "app").query_row("SELECT count(*) FROM device_build", [], |r| r.get(0)).unwrap()
+    };
+    assert_eq!([builds(0), builds(1), builds(2)], [0; 3], "no build is known by a fetch");
+    let (users, all, mut sender) = ([ann.user(), ben.user()], [to(&ann), to(&ben)], Sender::new());
+    let body = sender.seal(&all, b"one", SIZE).await;
+    let back = sent(&cluster.urls[2], &token(&users), body).await;
+    assert_eq!(reasons(&back), [(ann.user(), api::BACK_OLD)], "one by one to her");
+    let one_by_one = async |phone: &Phone| {
+        let status = definite(async || deliver_status(&cluster.urls[2], &phone.user, &phone.hash, 1).await).await;
+        assert_eq!(status, 202);
+    };
+    one_by_one(hers).await;
+    // His old app is not handed it, wherever it asks; and that it asked is known.
+    for url in &cluster.urls {
+        assert_eq!(inbox(his, url, OLD, 1).await.len(), 0, "his app cannot read it");
+    }
+    known_build(&cluster, his, OLD).await;
+    // Hers names a build now, and reads the one that came one by one.
+    let got = gets(hers, &cluster.urls[0], 1).await;
+    hers.ack(&cluster.urls[0], vec![got[0].id]).await;
+    known_build(&cluster, hers, NEW).await;
+    wait_for("her app at every hub", Duration::from_secs(20), || {
+        (0..3).all(|i| {
+            let sql = "SELECT app FROM device_seen WHERE id=?1";
+            let seen = cluster.db(i, "app").query_row(sql, [hers.device], |r| r.get::<_, Option<String>>(0));
+            seen.is_ok_and(|app| app.as_deref() == Some(NEW))
+        })
+    })
+    .await;
+    let body = sender.seal(&all, b"two", SIZE).await;
+    let back = sent(&cluster.urls[2], &token(&users), body).await;
+    assert_eq!(reasons(&back), [(ben.user(), api::BACK_OLD)], "now she gets it, and he one by one");
+    one_by_one(his).await;
+    let got = gets(hers, &cluster.urls[0], 1).await;
+    assert_eq!(open(&ann, got[0].envelope.as_slice()).await, b"two");
+    wait_until_async(Duration::from_secs(20), async || inbox(his, &cluster.urls[1], OLD, 0).await.len() == 1).await;
+    let got = inbox(his, &cluster.urls[1], OLD, 0).await;
+    assert_eq!(got[0].envelope.as_slice()[0], oyip::seal::envelope::SEALED);
+    his.ack(&cluster.urls[1], vec![got[0].id]).await;
+    // New again: what waited, once.
+    let got = gets(his, &cluster.urls[1], 1).await;
+    assert_eq!(open(&ben, got[0].envelope.as_slice()).await, b"one");
+    his.ack(&cluster.urls[1], vec![got[0].id]).await;
+    for url in &cluster.urls {
+        assert_eq!(inbox(his, url, NEW, 0).await.len(), 0, "once");
+    }
+}
