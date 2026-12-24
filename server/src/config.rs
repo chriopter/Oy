@@ -211,6 +211,9 @@ pub struct MurmurConfig {
     /// This node's number (`HubConfigFile::node_number`): none for a node named `hub-N` (its number is N).
     #[serde(default)]
     pub number: Option<u64>,
+    /// How long deleted envelopes are collected (`HubConfigFile::collect_deletes`); zero: not at all.
+    #[serde(default)]
+    pub collect_deletes: std::time::Duration,
 }
 
 /// Operator settings read from hub.toml.
@@ -222,6 +225,9 @@ pub struct HubConfigFile {
     /// mesh and never taken again (`node_number`). A node named `hub-N` has N without it (and only N); a node of
     /// another name (`hub-fra`) needs it. oy-deploy assigns it when it adds the node.
     pub node_number: Option<u64>,
+    /// How many seconds envelopes that were fetched are collected before they leave the database file together
+    /// (`HubConfigFile::collect_deletes`): 0 through 60, `COLLECT_DELETES_S` without it. 0: each at once.
+    pub collect_deletes_s: Option<u64>,
     pub limits: OperatorLimits,
     pub attestation: AttestationSection,
     pub mail: Switch,
@@ -253,6 +259,22 @@ pub struct HubConfigFile {
     pub service_api_home: Option<String>,
     /// This node's own host name in front of it alone (spec 4.1 Relay): named to the apps as `Oy-Relay`.
     pub relay: RelaySection,
+}
+
+/// `collect_deletes_s` where hub.toml has none.
+const COLLECT_DELETES_S: u64 = 10;
+
+impl HubConfigFile {
+    /// How long this node collects the envelopes devices have acknowledged before it takes them out of its database
+    /// file, all in one commit: each page is then written once, not once for every acknowledgement. The first four
+    /// within that time leave at once: a Yo here and there costs what it did. The others count as
+    /// deleted at once, and nothing hands them out or counts them. Each node's own choice.
+    pub fn collect_deletes(&self) -> Result<std::time::Duration, String> {
+        match self.collect_deletes_s.unwrap_or(COLLECT_DELETES_S) {
+            s @ 0..=60 => Ok(std::time::Duration::from_secs(s)),
+            s => Err(format!("collect_deletes_s = {s}: 0 (each at once) through 60")),
+        }
+    }
 }
 
 /// `[relay]`: the host name that reaches this node alone, through the same proxy (spec 4.1 Relay). `host` names it;

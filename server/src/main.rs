@@ -149,11 +149,13 @@ fn config(config_arg: Option<&str>) -> Result<(Config, String, Option<std::path:
     if var("YO_MURMUR_INVITE_FILE").is_some() {
         eprintln!("oy: YO_MURMUR_INVITE_FILE is ignored: invites are gone (oy node-key new, oy authorize)");
     }
+    let collect_deletes = file_config.clone().unwrap_or_default().collect_deletes()?;
     let node_config = node_config_path(path.as_deref()).map(|config| oy_hub::config::MurmurConfig {
         config,
         join,
         new_mesh: var("YO_MURMUR_NEW_MESH").as_deref() == Some("1"),
         number: file_config.as_ref().and_then(|c| c.node_number),
+        collect_deletes,
     });
     let push_enabled = file_config.as_ref().is_none_or(|c| c.push.enabled || !c.apps.is_empty());
     let db_path = var("YO_DB").unwrap_or_else(|| "yo-hub.sqlite".into());
@@ -290,6 +292,7 @@ fn check_config(config_arg: Option<&str>) -> Result<String, String> {
         return Err(format!("{}: no such file", path.display()));
     }
     let file = read_file_config(&path)?;
+    file.collect_deletes()?;
     let base = path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
     let apps = load_apps(Some(&file), &base)?;
     // As `Hub::open` takes them: each app's certificate and zk params, one trust root, a key id each.

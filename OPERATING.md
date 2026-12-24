@@ -267,6 +267,13 @@ again: it goes on from there, and `BIN.prev` stays the binary of before.
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
 
+`collect_deletes_s` in hub.toml (top level, 0 through 60, 10 without it): how many seconds a node collects the
+envelopes devices have acknowledged before they leave its database file, all in one commit; the first four
+within that time leave at once. `0`: each at once, as before it. Restart the node after a change. Before going back to a release that does not know the key, take the line
+out: it refuses to start with it. A stop takes out what still lies there. After a crash the next start does, also with
+`0`; if that start is of a release before it, an envelope that was fetched in the last seconds may be handed out once
+more (an app does not show it twice) and then goes, at the latest a day later.
+
 `oy check-config [--config DIR|FILE]` (Oy 0.6.13 on) reads hub.toml strictly (an unknown key, or a top-level key that
 landed in a table, refuses), its apps with their key files and certificates, the services' pins, murmur.toml and its
 node key, exactly as the start does, and starts nothing; exit 1 with the reason. Run it after every change by hand,

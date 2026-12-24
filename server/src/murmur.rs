@@ -335,7 +335,8 @@ pub(crate) fn load_config(path: &std::path::Path) -> std::io::Result<murmur::Con
 
 impl Store {
     pub(crate) fn open(options: &MurmurConfig) -> rusqlite::Result<Self> {
-        let cfg = load_config(&options.config).map_err(sql_err)?;
+        let mut cfg = load_config(&options.config).map_err(sql_err)?;
+        cfg.collect_deletes("message", options.collect_deletes).map_err(sql_err)?;
         // A text that is no authorization (an invite token of before) is refused for good: no restart reads it better.
         let join = match options.join.as_deref().map(authorization).transpose() {
             Ok(join) => join,

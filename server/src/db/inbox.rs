@@ -15,6 +15,16 @@ CREATE INDEX IF NOT EXISTS message_idx1 ON message(device,id);
 CREATE INDEX IF NOT EXISTS message_idx2 ON message(received_at);
 ";
 
+/// SQL: no delete holds for this row of `stray.message`. Murmur may take deleted envelopes out of the table together,
+/// some seconds later (its `Config::collect_deletes`); until then they lie there. Its own reads leave them out, SQL on
+/// the table has to say it.
+macro_rules! undeleted {
+    () => {
+        "NOT EXISTS (SELECT 1 FROM stray.records r WHERE r.id='message'||char(0)||message.id AND r.deleted IS NOT NULL)"
+    };
+}
+pub(crate) use undeleted;
+
 impl Store {
     /// The node's number, the lowest ten bits of every inbox id it gives: `number` (its hub.toml's `node_number`,
     /// else `YO_NODE_NUMBER`), or N of a name `hub-N`. A name `hub-N` with another number is refused: the name says it.
@@ -311,8 +321,10 @@ impl Store {
     /// whole answer. None if it did not answer within `HELD_WAIT`. A stray query as any other: every release answers it.
     pub(crate) async fn held_at(&self, node: &str, devices: &[DeviceId]) -> Option<(Vec<(DeviceId, Envelope)>, bool)> {
         note_asked(node, devices.len());
-        // One seek in `message_idx1` a device, however many envelopes one has.
-        let oldest = "id IN (SELECT (SELECT min(m.id) FROM message m WHERE m.device=w.value) FROM json_each(?) w)";
+        // One seek in `message_idx1` a device, however many envelopes one has, past those deleted that still lie there
+        // (`undeleted`): the oldest of them would hide the one that waits.
+        let oldest = "id IN (SELECT (SELECT min(m.id) FROM message m WHERE m.device=w.value AND NOT EXISTS
+             (SELECT 1 FROM records r WHERE r.id='message'||char(0)||m.id AND r.deleted IS NOT NULL)) FROM json_each(?) w)";
         let params = [murmur::Value::Text(hex_list(devices))];
         let hint = [node];
         let page = self.handle.query_stray("message", oldest, &params, "id", HELD_ROWS, &hint);
@@ -346,8 +358,11 @@ impl Store {
     async fn full_at(&self, device: &DeviceId, node: &str, most: u32) -> bool {
         let (device, hint) = (hex(device), [node]);
         // The oldest, if the last allowed slot is free: an index probe there.
-        let room = "id = (SELECT min(id) FROM message WHERE device=?) \
-                    AND NOT EXISTS (SELECT 1 FROM message WHERE device=? LIMIT 1 OFFSET ?)";
+        // Those deleted that still lie there (`undeleted`) are neither the oldest nor in a slot.
+        let room = "id = (SELECT min(m.id) FROM message m WHERE m.device=? AND NOT EXISTS
+             (SELECT 1 FROM records r WHERE r.id='message'||char(0)||m.id AND r.deleted IS NOT NULL))
+             AND NOT EXISTS (SELECT 1 FROM message m WHERE m.device=? AND NOT EXISTS
+             (SELECT 1 FROM records r WHERE r.id='message'||char(0)||m.id AND r.deleted IS NOT NULL) LIMIT 1 OFFSET ?)";
         let params = [
             murmur::Value::Text(device.clone()),
             murmur::Value::Text(device.clone()),
@@ -387,9 +402,11 @@ impl Store {
         most: usize,
         ro: &Connection,
     ) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
-        let mut stmt = ro.prepare_cached(
-            "SELECT id, envelope, received_at FROM stray.message WHERE device=? ORDER BY CAST(id AS INTEGER) LIMIT ?",
-        )?;
+        let mut stmt = ro.prepare_cached(concat!(
+            "SELECT id, envelope, received_at FROM stray.message WHERE device=? AND ",
+            undeleted!(),
+            " ORDER BY CAST(id AS INTEGER) LIMIT ?"
+        ))?;
         let rows = stmt
             .query_map(rusqlite::params![hex(device), most as i64], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64))
@@ -482,14 +499,22 @@ impl Store {
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
-        ro.prepare_cached("SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)")?
-            .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
+        ro.prepare_cached(concat!(
+            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? AND ",
+            undeleted!(),
+            " LIMIT ?)"
+        ))?
+        .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
 
     /// Whether this node holds an envelope for the device beside those with a key of before.
     pub(crate) fn waits(&self, d: &DeviceId, ro: &Connection) -> rusqlite::Result<bool> {
-        ro.prepare_cached("SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=? AND substr(envelope,1,2)<>?)")?
-            .query_row(rusqlite::params![hex(d), crate::db::EARLIER_STARTS], |r| r.get(0))
+        ro.prepare_cached(concat!(
+            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=? AND substr(envelope,1,2)<>? AND ",
+            undeleted!(),
+            ")"
+        ))?
+        .query_row(rusqlite::params![hex(d), crate::db::EARLIER_STARTS], |r| r.get(0))
     }
 
     /// Deletes this holder's envelopes that came before `cutoff`, and those of devices that are gone (retired,
@@ -523,11 +548,13 @@ impl Store {
         loop {
             let page = self
                 .read()?
-                .prepare(
-                    "SELECT m.received_at,m.id,a.app FROM stray.message m
-                     LEFT JOIN account_device d ON d.id = unhex(m.device) LEFT JOIN account a ON a.id = d.user_id
-                     WHERE m.received_at<?1 AND (m.received_at,m.id)>(?2,?3) ORDER BY m.received_at,m.id LIMIT ?4",
-                )?
+                .prepare(concat!(
+                    "SELECT message.received_at,message.id,a.app FROM stray.message
+                     LEFT JOIN account_device d ON d.id = unhex(message.device) LEFT JOIN account a ON a.id = d.user_id
+                     WHERE message.received_at<?1 AND (message.received_at,message.id)>(?2,?3) AND ",
+                    undeleted!(),
+                    " ORDER BY message.received_at,message.id LIMIT ?4"
+                ))?
                 .query_map(rusqlite::params![cutoff, after.0, after.1, BATCH], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<String>>(2)?))
                 })?
@@ -544,7 +571,7 @@ impl Store {
         for device in self.gone_devices_with_messages()? {
             let ids = self
                 .read()?
-                .prepare("SELECT id FROM stray.message WHERE device=? ORDER BY id")?
+                .prepare(concat!("SELECT id FROM stray.message WHERE device=? AND ", undeleted!(), " ORDER BY id"))?
                 .query_map([&device], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             for batch in ids.chunks(BATCH) {
@@ -668,7 +695,10 @@ impl super::Db {
         let mut rows: Vec<(String, AckRow)> = {
             let (predicate, args) = filter(ids);
             let conn = self.conn();
-            let sql = format!("SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate}");
+            let undeleted = undeleted!();
+            let sql = format!(
+                "SELECT id,to_node,from_node,device,received_at FROM stray.message WHERE {predicate} AND {undeleted}"
+            );
             let mut stmt = conn.prepare_cached(&sql)?;
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(&args), |r| {
@@ -849,14 +879,17 @@ mod tests {
         assert_eq!(arrivals.devices.len(), 1);
     }
 
-    fn store(dir: &std::path::Path) -> Store {
+    fn config(dir: &std::path::Path) -> murmur::Config {
         let mut cfg: toml::Table = toml::from_str(include_str!("../../tests/fixtures/node.toml")).unwrap();
         let node = cfg["node"].as_table_mut().unwrap();
         node.insert("id".into(), "hub-0".into());
         node.insert("listen".into(), "127.0.0.1:0".into());
         node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
-        let config = murmur::Config::from_parts(crate::murmur::TABLES, &toml::to_string(&cfg).unwrap()).unwrap();
-        let store = Store::start(config, None, true).unwrap();
+        murmur::Config::from_parts(crate::murmur::TABLES, &toml::to_string(&cfg).unwrap()).unwrap()
+    }
+
+    fn store(dir: &std::path::Path) -> Store {
+        let store = Store::start(config(dir), None, true).unwrap();
         crate::db::initialize(&store).unwrap();
         store
     }
@@ -889,6 +922,60 @@ mod tests {
         let conn = store.read().unwrap();
         let mut stmt = conn.prepare("SELECT device FROM stray.message ORDER BY device").unwrap();
         stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    /// Deleted envelopes that still lie in the table: nothing hands them out, they take no room in the inbox and are in
+    /// no count; a start takes them out.
+    #[test]
+    fn collected_envelopes_are_gone_for_every_read() {
+        let dir = tempfile::tempdir().unwrap();
+        // The same address at both starts, as a member has.
+        let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let config = |wait: u64| {
+            let mut config = config(dir.path());
+            config.node.listen = listen;
+            config.collect_deletes("message", std::time::Duration::from_secs(wait)).unwrap();
+            config
+        };
+        let store = Store::start(config(60), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let (device, now) = ([7u8; 16], 1_800_000_000_000u64);
+        let put = |n: usize| -> Vec<u64> {
+            let one = |_| {
+                let id = store.next_id(&store.read().unwrap()).unwrap();
+                store.wait(store.store_envelope(id, &device, &["hub-0".to_owned()], now, b"yo")).unwrap();
+                id
+            };
+            (0..n).map(one).collect()
+        };
+        // The first few in a row leave at once.
+        for id in put(4) {
+            store.wait(store.delete_found("message", &id.to_string())).unwrap();
+        }
+        assert!(devices_left(&store).is_empty());
+        let ids = put(5);
+        for id in &ids[..3] {
+            store.wait(store.delete_found("message", &id.to_string())).unwrap();
+        }
+        assert_eq!(devices_left(&store).len(), 5, "they still lie there");
+        let conn = store.read().unwrap();
+        let here: Vec<u64> = store.fetch_here(&device, 10, &conn).unwrap().iter().map(|(id, ..)| *id).collect();
+        assert_eq!(here, ids[3..]);
+        // The most asked for is of those that wait, not of those that lie there.
+        assert_eq!(store.fetch_here(&device, 1, &conn).unwrap()[0].0, ids[3]);
+        assert_eq!(store.message_count(&device, 10, &conn).unwrap(), 2);
+        assert_eq!(store.message_count(&device, 1, &conn).unwrap(), 1);
+        assert!(store.waits(&device, &conn).unwrap());
+        // Deleted again (an ACK sent twice): done, nothing new.
+        store.wait(store.delete_found("message", &ids[0].to_string())).unwrap();
+        // The prune does not count them either.
+        assert_eq!(store.wait(store.prune_local_messages(&[], now + 1)).unwrap(), 2);
+        assert_eq!(devices_left(&store).len(), 5);
+        assert!(!store.waits(&device, &conn).unwrap(), "no push for those that only lie there");
+        drop(conn);
+        drop(store);
+        let store = Store::start(config(0), None, false).unwrap();
+        assert!(devices_left(&store).is_empty());
     }
 
     #[test]

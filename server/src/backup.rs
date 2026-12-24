@@ -101,7 +101,11 @@ pub fn snapshot(node_config: &Path, out: &Path, version: &str) -> Result<Summary
         taken_at_ms,
         version: version.to_owned(),
         accounts: count(&app, "account")?,
-        messages: count(&stray, "message")?,
+        messages: count(
+            &stray,
+            "message m WHERE NOT EXISTS (SELECT 1 FROM records r
+             WHERE r.id = 'message' || char(0) || m.id AND r.deleted IS NOT NULL)",
+        )?,
         blobs: records.len() as i64,
         blobs_missing: missing,
     };

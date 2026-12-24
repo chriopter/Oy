@@ -1988,9 +1988,10 @@ impl Db {
             .map(|(number, device)| {
                 let waiting: i64 = match &self.murm {
                     Some(_) => conn
-                        .prepare_cached(
-                            "SELECT count(*) FROM stray.message WHERE device=?1 AND substr(envelope,1,2)=?2",
-                        )?
+                        .prepare_cached(concat!(
+                            "SELECT count(*) FROM stray.message WHERE device=?1 AND substr(envelope,1,2)=?2 AND ",
+                            inbox::undeleted!()
+                        ))?
                         .query_row(params![crate::blobs::hex(&device), EARLIER_STARTS], |r| r.get(0))?,
                     None => conn
                         .prepare_cached(
@@ -2571,7 +2572,7 @@ impl Db {
             ),
         ];
         const OTHERS_MURM: [(&str, &str); 5] = [
-            ("queue-envelopes", "SELECT count(*) FROM stray.message"),
+            ("queue-envelopes", concat!("SELECT count(*) FROM stray.message WHERE ", inbox::undeleted!())),
             ("queue-media-bytes", "SELECT bytes FROM stray.blob_disk WHERE id=1"),
             OTHERS[2],
             OTHERS[3],
@@ -2666,10 +2667,14 @@ impl Db {
                 // Count this holder's waiting envelopes by age.
                 let mut ages = [0i64; QUEUE_AGES.len()];
                 if is_murm {
-                    let sql = "SELECT coalesce(sum(age < 3600000), 0), coalesce(sum(age >= 3600000 AND age < 21600000), 0),
+                    let sql = concat!(
+                        "SELECT coalesce(sum(age < 3600000), 0), coalesce(sum(age >= 3600000 AND age < 21600000), 0),
                          coalesce(sum(age >= 21600000 AND age < 86400000), 0),
                          coalesce(sum(age >= 86400000 AND age < 604800000), 0), coalesce(sum(age >= 604800000), 0)
-                         FROM (SELECT ?1 - received_at AS age FROM stray.message)";
+                         FROM (SELECT ?1 - received_at AS age FROM stray.message WHERE ",
+                        inbox::undeleted!(),
+                        ")"
+                    );
                     let row = tx.prepare_cached(sql)?.query_row([now as i64], |r| {
                         Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, i64>(4)?])
                     })?;

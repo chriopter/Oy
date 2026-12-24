@@ -2451,7 +2451,9 @@ async fn definite(mut request: impl AsyncFnMut() -> u16) -> u16 {
     request().await
 }
 
-const WAITING: &str = "SELECT count(*) FROM message WHERE device=?1";
+/// Not those deleted that a node takes out of the table later (`collect_deletes_s`).
+const WAITING: &str = "SELECT count(*) FROM message WHERE device=?1 AND NOT EXISTS
+     (SELECT 1 FROM records r WHERE r.id='message'||char(0)||message.id AND r.deleted IS NOT NULL)";
 
 /// A synced write on a leader that no majority answers fails in time, "later", with its outcome unknown: Murmur may
 /// commit it once the others are back. Here: a new phone with the account key (the old device retired). Its replay
@@ -2849,7 +2851,7 @@ async fn a_device_fetches_where_it_is_and_its_yos_come_there() {
     Phone::deliver_to(&cluster.urls[sender], &phone, 0x42).await;
     let copies = |i: usize| {
         let db = cluster.db(i, "stray");
-        db.query_row("SELECT count(*) FROM message WHERE device=?1", [&hex], |r| r.get::<_, i64>(0)).unwrap()
+        db.query_row(WAITING, [&hex], |r| r.get::<_, i64>(0)).unwrap()
     };
     wait_for("its copies at the sender and near", Duration::from_secs(10), || copies(sender) == 1 && copies(near) == 1)
         .await;

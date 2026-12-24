@@ -541,7 +541,13 @@ mod tests {
         node.insert("data_dir".into(), dir.join("data").to_str().unwrap().into());
         let path = dir.join("murmur.toml");
         std::fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
-        let murmur = crate::config::MurmurConfig { config: path, join: None, new_mesh: true, number: None };
+        let murmur = crate::config::MurmurConfig {
+            config: path,
+            join: None,
+            new_mesh: true,
+            number: None,
+            collect_deletes: Default::default(),
+        };
         let config = Config { murmur: Some(murmur), ..Config::for_tests() };
         tokio::task::block_in_place(|| Hub::new(config, Arc::new(crate::push::Recorder::default()))).unwrap()
     }
