@@ -1289,6 +1289,10 @@ pub struct State<C> {
     /// The contacts verified before the storage kept bindings (spec 2.3) went into it once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bindings_stored: bool,
+    /// Messages are missing at this device, and the app is not told yet (`Client::take_missed`): saved before the hub
+    /// is told to forget it, so neither a lost answer nor a restart loses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missed_due: bool,
     /// Each message sent is strictly later than this.
     pub last_sent_ms: u64,
     /// Hashes of the last messages received (sender and plaintext): a copy sent again (3.2) is skipped.

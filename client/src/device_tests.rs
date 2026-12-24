@@ -430,7 +430,7 @@ fn lookup_and_conflict_keep_usable_sessions_and_reencrypt() {
             _: &[(String, String)],
             body: &[u8],
         ) -> std::result::Result<Response, String> {
-            if path == receive::inbox_path(0) {
+            if path == receive::inbox_path(0, true) {
                 return Ok(Response { status: 200, body: encode(&api::Inbox { items: vec![], prekeys_left: 10 }) });
             }
             assert_eq!(path, api::LOOKUP);

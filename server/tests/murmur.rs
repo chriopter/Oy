@@ -1452,14 +1452,15 @@ async fn a_device_off_for_long_hears_once_of_a_yo_past_its_time_and_of_one_while
     })
     .await;
     cluster.three_voters().await;
-    let ask = async |phone: &Phone, hub: usize| {
-        let path = format!("{}&missed=1", api::inbox_path(0));
+    let ask_for = async |phone: &Phone, hub: usize, wait: u64| {
+        let path = format!("{}&missed=1", api::inbox_path(wait));
         let mut request = reqwest::Client::new().get(format!("{}{path}", cluster.urls[hub]));
         for (name, value) in phone.headers("GET", &path, &[]) {
             request = request.header(name, value);
         }
         request.inside().await.unwrap().status().as_u16()
     };
+    let ask = async |phone: &Phone, hub: usize| ask_for(phone, hub, 0).await;
     let send = async |phone: &Phone, hash: &[u8; 32], hub: usize, devices: u8, urgent: &str| {
         let send = async || deliver_said(&cluster.urls[hub], &phone.user, hash, devices, urgent).await;
         assert_eq!(definite(send).await, 202);
@@ -1528,7 +1529,10 @@ async fn a_device_off_for_long_hears_once_of_a_yo_past_its_time_and_of_one_while
     ask(used, 0).await;
     send(off, &hash, 1, 2, "true").await;
     assert!(noted(off).await <= now(), "from now on, no copy waits");
-    assert_eq!(ask(off, 2).await, api::status::MISSED);
+    // A long poll says it at once, though nothing waits.
+    let began = std::time::Instant::now();
+    assert_eq!(ask_for(off, 2, 25).await, api::status::MISSED);
+    assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
     assert_eq!(ask(used, 0).await, 200);
     cleared(off).await;
     moment().await;

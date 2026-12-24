@@ -355,6 +355,19 @@ impl InboxAck {
     }
 }
 
+/// The word to the hub that this device knows of its missing messages, sent without the client: see
+/// `Client::take_missed_begin`.
+pub struct MissedWord {
+    transport: Arc<dyn Transport>,
+    headers: Vec<(String, String)>,
+}
+
+impl MissedWord {
+    pub fn send(&self) -> std::result::Result<Response, String> {
+        self.transport.request("DELETE", api::INBOX_MISSED, &self.headers, &[])
+    }
+}
+
 /// A probe's inbox wait runs beside its sealed delivery, outside the caller's state lock.
 pub struct Probe {
     pub began: std::time::Instant,
@@ -2893,7 +2906,7 @@ impl<C: AppContent> Client<C> {
         self.storage_fetched()?;
         // No longer than until what is parked is worth another try.
         let wait_s = self.deferred_due().map_or(wait_s, |ms| wait_s.min(ms.div_ceil(1000)));
-        let path = receive::inbox_path(wait_s);
+        let path = receive::inbox_path(wait_s, self.asks_missed());
         let (headers, time) = self.sign("GET", &path, &[]);
         // Idempotent GET: a signature collision after a crash is retried by sync_end.
         let mut wait = InboxWait { transport: self.transport.clone(), path, headers, time, certificate: None };
@@ -3746,7 +3759,7 @@ mod handle_tests {
             transport.0.lock().unwrap().iter().filter(|(path, _)| path.starts_with(api::INBOX)).cloned().collect();
         assert_eq!(
             polls.iter().map(|(path, _)| path.as_str()).collect::<Vec<_>>(),
-            [receive::inbox_path(25), receive::inbox_path(0)]
+            [receive::inbox_path(25, true), receive::inbox_path(0, true)]
         );
         assert_ne!(polls[0].1, polls[1].1, "signed anew, never the cut-off request's signature again");
     }
@@ -3797,8 +3810,8 @@ mod handle_tests {
                 let inbox = || encode(&api::Inbox { items: Vec::new(), prekeys_left: 10 });
                 match (method, path) {
                     ("GET", p) if p.starts_with("/v1/inbox?") => {
-                        assert!(p.ends_with("&missed=1"), "{p}");
-                        Ok(Response { status: status::MISSED, body: inbox() })
+                        let status = if p.ends_with("&missed=1") { status::MISSED } else { status::OK };
+                        Ok(Response { status, body: inbox() })
                     }
                     ("DELETE", api::INBOX_MISSED) if self.1.load(std::sync::atomic::Ordering::Relaxed) => {
                         Ok(Response { status: status::NO_CONTENT, body: Vec::new() })
@@ -3813,10 +3826,15 @@ mod handle_tests {
         assert!(!client.take_missed().unwrap(), "nothing said yet");
         client.sync(0).unwrap();
         assert!(client.take_missed().is_err(), "the hub does not know yet");
+        // Known, not told yet: not asked again, or a listener would be answered at once each time.
+        client.sync(25).unwrap();
+        assert!(client.missed());
         hub.1.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(client.take_missed().unwrap());
         client.sync(0).unwrap();
         assert!(!client.take_missed().unwrap(), "once");
+        let asked = |sent: &&String| sent.ends_with("&missed=1");
+        assert_eq!(hub.0.lock().unwrap().iter().filter(asked).count(), 1);
         let told = |sent: &str| sent.starts_with("DELETE");
         assert_eq!(hub.0.lock().unwrap().iter().filter(|s| told(s)).count(), 2);
     }

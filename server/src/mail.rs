@@ -1243,7 +1243,8 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         }
         items = with_found(items, came.arrival);
         hub.ask_others(id, came.arrival, own);
-        if items.is_empty() {
+        // That messages are missing is told at once: a person may look for a moment only.
+        if items.is_empty() && !missed {
             // A stopping hub answers at once: the client asks again and reaches the next process. So does one that
             // leaves the mesh or whose node stopped (`Hub::halt`): "later", its copy no longer follows the others.
             let mut closing = hub.closing.subscribe();

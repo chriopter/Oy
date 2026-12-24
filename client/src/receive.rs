@@ -2,11 +2,16 @@ use super::*;
 use oyip::seal::control::Control;
 use std::collections::VecDeque;
 
-pub(super) fn inbox_path(wait: u64) -> String {
-    // `missed=1`: this client knows the answer `status::MISSED`; a hub from before takes no notice.
-    match wait {
-        0 => format!("{}&split=1&missed=1", api::inbox_path(0)),
-        _ => format!("{}&missed=1", api::inbox_path(wait)),
+/// `ask`: whether messages are missing (`missed=1`, answered `status::MISSED`); a hub from before takes no notice.
+pub(super) fn inbox_path(wait: u64, ask: bool) -> String {
+    let split = if wait == 0 { "&split=1" } else { "" };
+    format!("{}{split}{}", api::inbox_path(wait), asking(ask))
+}
+
+fn asking(ask: bool) -> &'static str {
+    match ask {
+        true => "&missed=1",
+        false => "",
     }
 }
 
@@ -34,7 +39,7 @@ impl<C: AppContent> Client<C> {
         self.acknowledge_inbox()?;
         let mut wait = wait_s;
         loop {
-            let (response, time) = self.fetch_inbox(&inbox_path(wait))?;
+            let (response, time) = self.fetch_inbox(&inbox_path(wait, self.asks_missed()))?;
             let (more, ids) = self.inbox(response, time, true)?;
             self.received_ids.extend(ids);
             if !more {
@@ -94,7 +99,7 @@ impl<C: AppContent> Client<C> {
             return Ok((false, ids));
         }
         let followup = self
-            .fetch_inbox(&format!("{}&split=2&missed=1", api::inbox_path(0)))
+            .fetch_inbox(&format!("{}&split=2{}", api::inbox_path(0), asking(self.asks_missed())))
             .and_then(|(answer, time)| self.inbox_batch(answer, time, later));
         let (peer_full, peer_ids) = match followup {
             Ok(batch) => batch,
@@ -142,9 +147,7 @@ impl<C: AppContent> Client<C> {
         if !matches!(response.status, status::OK | status::MISSED | 206) {
             return Err(refused(&response));
         }
-        // Another node may say so a moment longer.
-        let told = self.missed_told.is_some_and(|at| !passed(self.monotonic(), at, MISSED_AGAIN_MS));
-        self.missed |= response.status == status::MISSED && !told;
+        self.missed |= response.status == status::MISSED && self.asks_missed();
         let inbox: api::Inbox = decode(&response.body)?;
         self.beside.refused_until_read.clear();
         if requested_at > self.prekeys_known_ms {
@@ -375,21 +378,64 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Whether `take_missed` has something to say: asks nobody.
+    /// Whether to ask the hub if messages are missing: not while the app is still to be told (the hub answers that at
+    /// once, so a listener would ask without a pause), nor just after (another node may say so a moment longer). A guest
+    /// never: it cannot tell anybody, that is the app's.
+    pub(super) fn asks_missed(&self) -> bool {
+        self.guest_events.is_none()
+            && !self.missed()
+            && self.missed_told.is_none_or(|at| passed(self.monotonic(), at, MISSED_AGAIN_MS))
+    }
+
+    /// Whether `take_missed` has something to say: asks nobody. Never a guest, which cannot tell anybody.
     pub fn missed(&self) -> bool {
-        self.missed
+        self.guest_events.is_none() && (self.missed || self.state.missed_due)
     }
 
     /// Whether messages are missing at this device (it was off for a long time: spec 3.2), since it was last
     /// told: true once, for the app to say so. Nobody knows which or whose. The hub forgets it before this returns true;
-    /// not reached, the app is told with a later call.
+    /// not reached, the app is told with a later call, also after a restart.
     pub fn take_missed(&mut self) -> Result<bool> {
-        if !self.missed {
-            return Ok(false);
+        match self.take_missed_begin()? {
+            Some(word) => {
+                let answer = word.send();
+                self.take_missed_end(answer)
+            }
+            None => Ok(false),
         }
-        let response = self.signed("DELETE", api::INBOX_MISSED, &[])?;
+    }
+
+    /// `take_missed` for a client shared behind a lock: what is missing is saved as not told yet, and the caller sends
+    /// the word to the hub without the lock, its answer then to `take_missed_end`. `None`: nothing to tell.
+    pub fn take_missed_begin(&mut self) -> Result<Option<MissedWord>> {
+        if !self.missed() {
+            return Ok(None);
+        }
+        if !self.state.missed_due {
+            self.state.missed_due = true;
+            // No room on the disk: told all the same, only a restart before that may lose it.
+            self.state.missed_due = self.persist().is_ok();
+        }
+        let (headers, _) = self.sign("DELETE", api::INBOX_MISSED, &[]);
+        Ok(Some(MissedWord { transport: self.transport.clone(), headers }))
+    }
+
+    /// The hub's answer to `take_missed_begin`'s word: true once, the app says it now.
+    pub fn take_missed_end(&mut self, answer: std::result::Result<Response, String>) -> Result<bool> {
+        let response = answer.map_err(Error::Network)?;
+        self.signed_answer(&response);
         if response.status != status::NO_CONTENT {
             return Err(refused(&response));
+        }
+        if !self.missed() {
+            return Ok(false);
+        }
+        if std::mem::take(&mut self.state.missed_due) {
+            if let Err(error) = self.persist() {
+                // Still saved as not told: said once that can be saved, not at every start.
+                self.state.missed_due = true;
+                return Err(error);
+            }
         }
         (self.missed, self.missed_told) = (false, Some(self.monotonic()));
         Ok(true)
