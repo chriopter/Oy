@@ -73,10 +73,28 @@ libsignal is pinned in `Cargo.toml`. Sessions use PQXDH with Kyber-1024 and Doub
 | 🔐 State key | 32 random bytes per device, the only device secret at rest: one copy in the platform's keychain (iOS: the App Group's keychain group alone, which the app and its extensions read; Android: behind the hardware key); never synced, never backed up | per device | this device | encrypts the device's local state (its hub password, prekeys, sessions, the vault it holds) |
 | 🔑 Profile key | 32-byte zkgroup `ProfileKey` | until rotated | accepted contacts | access key, group membership (§3.3) |
 | 🔑 Group master key | 32 random bytes | per group | members | group state (§3.4) |
+| 🔑 Access key | 16 bytes, zkgroup's `derive_access_key` of the profile key | as the profile key | who holds the profile key; the hub a hash | sealed deliveries (§3.3) |
+| 🔐 Prekeys | libsignal signed, one-time and last-resort Kyber keys | weekly; one-time: once | the hub, public halves | starting sessions (§3.1) |
+| 🔑 Media key | 32 random bytes per photo or video | one blob | who the message goes to | the blob (§4.3) |
+| 🔑 Storage key | 32 bytes, derived from the account key, or from the vault key | as its source | own devices | storage and its pages (§4.3) |
+| 🔐 Identity, 🔑 vault key, doors, 🔐 mailboxes, 🔑 hub password | §2.6 | §2.6 | §2.6 | the vault (§2.6) |
 | 🔑 Recovery key | 64 characters, libsignal `AccountEntropyPool` | until replaced | the person | opening the backup (§2.4) |
 | 🔐 Passkey | WebAuthn PRF | until removed | the password manager | opening the backup (§2.4) or vault (§2.6) |
 | 🎟️ Sender certificate | hub-signed | 24 h | recipients | sealed sender (§4.1) |
 | 🎟️ Group credentials | auth credential, endorsements | days | the hub | group requests and sends (§3.4) |
+
+**Where a client's keys lie.** The keys of the client library, each in the places named here; the hub's own are in §4.1 (Hub keys), a UnifiedPush subscription's are the app's (§4.2). HKDF is HKDF-SHA256 without salt, the label as info.
+
+| Place | What lies there | Protected by |
+|---|---|---|
+| The platform's keychain, this device only | `🔐 state key` | the platform (above) |
+| The device's state (`client/src/state.rs`, one SQLite file) | the private parts of `🔐 account key`, `🔐 auth key`, `🔐 prekeys` and sessions; `🔑 profile keys` (own and contacts'), `🔑 group master keys`, `🎟️` certificate, credentials and endorsements; `🔑 media keys` of messages not yet handed over or sent; with a vault the `🔑 vault key`, the identity's seed, the device's mailbox seed and `🔑 hub password` | each value under the `🔐 state key` (below) |
+| The synced keychain (iCloud Keychain, Google Block Store) | without a vault: the `🔐 account key`, and the `🔑 recovery key` where the app keeps it; with one: the keychain door's secret, and until the vault is enforced those beside it (§2.6) | the person's cloud account (§5.1) |
+| The hub, sealed | backup record (§2.4), vault and mailboxes (§2.6), storage and pages (§4.3) | `K`, `🔑 vault key` and doors, `🔑 storage key` |
+| The person, or their password manager | `🔑 recovery key`, `🔐 passkey` | the person |
+| Memory only | `K`, door secrets and what is derived from them, a link's one-time key (§2.5), each request's OHTTP keys (§4.1) | – |
+
+- **State at rest.** Each value of the state's database is `nonce[12] || ChaCha20-Poly1305(🔐 state key, nonce, value, aad)`, the nonce random, `aad = "yo client sqlite column v1"` and then four texts (for a row its kind, owner, entry and `row`), each as its length (8 bytes, little endian) and its bytes: no value opens in another's place. `key_check` holds `"yo state v3"` sealed so: a wrong `🔐 state key` is told before anything is read. Names that would say something in clear (a contact's handle or key in the index) are the first 16 bytes of SHA-256(`🔐 state key` || `"oy contact index v1"` || name). The state from before the database is one blob under the same key, aad `"yo state v2"`, read once and migrated (§4.4).
 ## 2. Identity
 ### 2.1 Account and devices
 The hub binds the user id to the `🔐 account key` and its certified `🪪 device keys`. Each key has one canonical encoding.
