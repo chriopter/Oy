@@ -23,9 +23,10 @@ fn io_error(error: std::io::Error) -> Error {
 fn read_error(error: rusqlite::Error) -> Error {
     use rusqlite::ErrorCode::*;
     match error.sqlite_error_code() {
-        Some(DatabaseBusy | DatabaseLocked | CannotOpen | PermissionDenied | SystemIoFailure | OutOfMemory) => {
-            later(error)
-        }
+        Some(
+            DatabaseBusy | DatabaseLocked | CannotOpen | PermissionDenied | SystemIoFailure | OutOfMemory | DiskFull
+            | ReadOnly,
+        ) => later(error),
         _ => Error::State,
     }
 }
@@ -364,8 +365,14 @@ mod tests {
         let io = || rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_READ), None);
         assert!(!absent(&io()));
         assert!(matches!(read_error(io()), Error::Network(_)));
+        // The storage full or not to be written (a database with a write-ahead log needs a file beside it to be read).
+        for code in [rusqlite::ffi::SQLITE_FULL, rusqlite::ffi::SQLITE_READONLY_CANTINIT] {
+            let error = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+            assert!(matches!(read_error(error), Error::Network(_)), "{code}");
+        }
         let corrupt = rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), None);
         assert!(!absent(&corrupt));
+        assert!(matches!(read_error(corrupt), Error::State));
         let conn = Connection::open_in_memory().unwrap();
         let query = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, Vec<u8>>(0)).unwrap_err();
         assert!(absent(&query("SELECT legacy_storage_key FROM account_storage")));
