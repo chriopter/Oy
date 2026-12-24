@@ -180,6 +180,9 @@ pub struct Incoming<'a> {
     pub from: Option<DeviceId>,
     /// An envelope for each device, by its number (`api::Copies`).
     pub copies: Vec<(u8, &'a [u8])>,
+    /// Its receiver is shown it, for certain: how long the hub keeps it, in hours. A device it does not reach hears that
+    /// messages are missing (`device_left_out`). None for what nobody would see, or the hub cannot tell.
+    pub shown: Option<u64>,
 }
 
 impl<'a> Incoming<'a> {
@@ -311,12 +314,13 @@ fn array<const N: usize>(bytes: Vec<u8>) -> rusqlite::Result<[u8; N]> {
 }
 
 enum Targets {
-    Devices(Vec<(u8, Wake)>),
+    /// Those that get their copy, and what to note of the account's others and of those away (`missing`).
+    Devices(Vec<(u8, Wake)>, Vec<(DeviceId, u64)>),
     Skip(Delivered),
 }
 
 fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Dormancy) -> rusqlite::Result<Targets> {
-    let Incoming { user, devices_hash, from, copies } = item;
+    let Incoming { user, devices_hash, from, copies, .. } = item;
     let Some(account_key) = row(tx, "SELECT account_key FROM account WHERE id = ?1", [user], |row| array(row.get(0)?))?
     else {
         return Ok(Targets::Skip(Delivered::Unknown));
@@ -327,7 +331,7 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
     }
     // Its dormant devices (db/dormant.rs) get no copy; a sender may still name them (it read the devices before, or
     // it is a device of the same account: those see them all).
-    let (active, _) = dormancy.split(&states);
+    let (active, asleep) = dormancy.split(&states);
     let awake: Vec<u8> = active.iter().map(|d| d.number).collect();
     let as_listed = |devices: &[&dormant::DeviceState]| -> Vec<api::Device> {
         devices.iter().map(|d| api::Device { key: d.key, id: d.number }).collect()
@@ -379,12 +383,51 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
         // Copies for dormant devices only: dropped, the delivery done (nothing waits for them).
         return Ok(Targets::Skip(Delivered::Stored(Vec::new())));
     }
-    Ok(Targets::Devices(devices))
+    let missing = match item.shown {
+        Some(kept) => missing(tx, &listed, &active, &asleep, dormancy, kept)?,
+        None => Vec::new(),
+    };
+    Ok(Targets::Devices(devices, missing))
 }
 
-/// Notes that a device was left out of a delivery (`device_left_out`), once until it knows.
-const LEFT_OUT: &str = "INSERT OR IGNORE INTO device_left_out(device_id, at)
-    SELECT id, ?2 FROM account_device WHERE id = ?1";
+/// What a message its receiver is shown leaves to note (`device_left_out`): a dormant device gets no copy, from now;
+/// one that has not fetched for long gets its copy, and misses it only if it does not fetch while the copy is kept
+/// (its next fetch before that takes the note back). Only what no note says already: one write per device and
+/// absence, none per message.
+fn missing(
+    tx: &Connection,
+    listed: &[u8],
+    active: &[&dormant::DeviceState],
+    asleep: &[(&dormant::DeviceState, u64)],
+    dormancy: &dormant::Dormancy,
+    kept: u64,
+) -> rusqlite::Result<Vec<(DeviceId, u64)>> {
+    // Written to some of the account's devices only: not meant for the others.
+    let all = active.iter().all(|d| listed.contains(&d.number));
+    let asleep = asleep.iter().filter(|(d, _)| all || listed.contains(&d.number)).map(|(d, _)| (d.id, dormancy.now));
+    let away = active.iter().filter(|d| listed.contains(&d.number) && dormancy.away(d));
+    let gone = dormancy.now.saturating_add((kept + dormant::PRUNED_HOURS) * dormancy.hour);
+    let away = away.map(|d| (d.id, gone));
+    let mut missing = Vec::new();
+    for (device, at) in asleep.chain(away) {
+        if left_out_from(tx, &device)?.is_none_or(|noted| noted > at) {
+            missing.push((device, at));
+        }
+    }
+    Ok(missing)
+}
+
+/// Notes from when on messages are missing at a device (`device_left_out`), until it knows: the earliest counts.
+const LEFT_OUT: &str = "INSERT INTO device_left_out(device_id, at)
+    SELECT id, ?2 FROM account_device WHERE id = ?1
+    ON CONFLICT(device_id) DO UPDATE SET at = excluded.at WHERE excluded.at < device_left_out.at";
+
+fn left_out_from(conn: &Connection, device: &DeviceId) -> rusqlite::Result<Option<u64>> {
+    conn.prepare_cached("SELECT at FROM device_left_out WHERE device_id = ?1")?
+        .query_row([device], |r| r.get::<_, i64>(0))
+        .optional()
+        .map(|at| at.map(|at| at.max(0) as u64))
+}
 
 fn deliver_local(
     tx: &Connection,
@@ -393,9 +436,9 @@ fn deliver_local(
     most: u32,
     dormancy: &dormant::Dormancy,
 ) -> rusqlite::Result<Delivered> {
-    let devices = match delivery_targets(tx, item, dormancy)? {
+    let (devices, mut left_out) = match delivery_targets(tx, item, dormancy)? {
         Targets::Skip(outcome) => return Ok(outcome),
-        Targets::Devices(devices) => devices,
+        Targets::Devices(devices, missing) => (devices, missing),
     };
     // Only the last allowed slot matters: an index probe, no count. A device without room gets no copy, the others
     // theirs; `507` only when none has room (`Db::deliver`).
@@ -403,19 +446,20 @@ fn deliver_local(
     if most == 0 {
         return Ok(Delivered::Full);
     }
-    let (mut room, mut left_out) = (Vec::with_capacity(devices.len()), Vec::new());
+    let mut room = Vec::with_capacity(devices.len());
     for (number, device) in devices {
         match slot.exists(params![device.device_id, most - 1])? {
             false => room.push((number, device)),
-            true => left_out.push(device.device_id),
+            true if item.shown.is_some() => left_out.push((device.device_id, now)),
+            true => {}
         }
     }
     let mut devices = room;
     if devices.is_empty() {
         return Ok(Delivered::Full);
     }
-    for device in left_out {
-        tx.prepare_cached(LEFT_OUT)?.execute(params![device, now as i64])?;
+    for (device, at) in left_out {
+        tx.prepare_cached(LEFT_OUT)?.execute(params![device, at as i64])?;
     }
     let mut waiting = tx.prepare_cached("SELECT COUNT(*) FROM inbox_message WHERE device_id = ?1")?;
     // Each device only its own copy (Signal's per-device message): nothing stored N times.
@@ -3396,9 +3440,22 @@ impl Db {
         }
     }
 
-    /// Whether a device was left out of a delivery, its inbox full, and does not know yet.
-    pub(crate) fn left_out(&self, device: &DeviceId) -> rusqlite::Result<bool> {
-        self.conn().prepare_cached("SELECT 1 FROM device_left_out WHERE device_id = ?1")?.exists([device])
+    /// From when on messages are missing at a device that does not know yet; later than now, what waits for it is
+    /// still here.
+    pub(crate) fn left_out(&self, device: &DeviceId) -> rusqlite::Result<Option<u64>> {
+        left_out_from(&self.conn(), device)
+    }
+
+    /// The device fetched before `at`, all that waited still there: nothing is missing (`left_out`).
+    pub(crate) async fn not_left_out(&self, device: &DeviceId, now: u64) -> rusqlite::Result<()> {
+        const SQL: &str = "DELETE FROM device_left_out WHERE device_id = ?1 AND at > ?2";
+        if let Some(murm) = &self.murm {
+            let clear = statement(SQL, params![device, now as i64])?;
+            murm.execute(clear).await?;
+            return Ok(());
+        }
+        self.run(SQL, params![device, now as i64])?;
+        Ok(())
     }
 
     /// Whether devices left out of a delivery just now are still to be noted in the mesh.
@@ -3408,18 +3465,20 @@ impl Db {
 
     /// Notes them, beside the writer, which waits for nobody: a write only for a device not noted yet. Failed, the next
     /// message it is left out of notes it.
-    pub(crate) async fn note_left_out(&self, now: u64) -> rusqlite::Result<()> {
+    pub(crate) async fn note_left_out(&self) -> rusqlite::Result<()> {
         let Some(murm) = &self.murm else { return Ok(()) };
         let mut devices = std::mem::take(&mut *murm.left_out.lock().unwrap_or_else(PoisonError::into_inner));
         let mut known = Vec::new();
-        for device in &devices {
-            if self.left_out(device)? {
+        for (device, at) in &devices {
+            if self.left_out(device)?.is_some_and(|noted| noted <= *at) {
                 known.push(*device);
             }
         }
         known.iter().for_each(|device| _ = devices.remove(device));
-        let notes: Vec<_> =
-            devices.iter().map(|device| statement(LEFT_OUT, params![device, now as i64])).collect::<Result<_, _>>()?;
+        let notes: Vec<_> = devices
+            .iter()
+            .map(|(device, at)| statement(LEFT_OUT, params![device, *at as i64]))
+            .collect::<Result<_, _>>()?;
         if !notes.is_empty() {
             murm.batch(notes).await?;
         }
@@ -3459,8 +3518,8 @@ impl Db {
             let mut to_put = Vec::new();
             let mut outcomes = Vec::with_capacity(items.len());
             let mut left_out_by_batch = Vec::with_capacity(items.len());
-            // The devices without room, by delivery.
-            let mut left_out = Vec::<(usize, DeviceId)>::new();
+            // What to note of the devices a delivery does not reach (`missing`, and those without room), by delivery.
+            let mut left_out = Vec::<(usize, DeviceId, u64)>::new();
             {
                 let conn = self.conn();
                 // Two copies (where it is taken, where the device fetches) once every member fetches from all; a
@@ -3489,7 +3548,10 @@ impl Db {
                         };
                         let devices = match targets {
                             Targets::Skip(outcome) => return Ok(outcome),
-                            Targets::Devices(devices) => devices,
+                            Targets::Devices(devices, missing) => {
+                                left_out.extend(missing.into_iter().map(|(device, at)| (index, device, at)));
+                                devices
+                            }
                         };
                         // A device without room (one that never fetches: a phone thrown away) gets no copy; the
                         // others get theirs. `507` only when none of them has room: nothing stored is never `202`.
@@ -3499,13 +3561,13 @@ impl Db {
                         let mut room = Vec::with_capacity(devices.len());
                         for (number, mut device) in devices {
                             if full_here.contains(&device.device_id) {
-                                left_out.push((index, device.device_id));
+                                left_out.push((index, device.device_id, now));
                                 continue;
                             }
                             let waiting = match counts.get(&device.device_id) {
                                 Some(&count) if count >= most => {
                                     by_batch = true;
-                                    left_out.push((index, device.device_id));
+                                    left_out.push((index, device.device_id, now));
                                     continue;
                                 }
                                 Some(&count) => count,
@@ -3520,7 +3582,7 @@ impl Db {
                                 room.push((number, device));
                             } else {
                                 full_here.insert(device.device_id);
-                                left_out.push((index, device.device_id));
+                                left_out.push((index, device.device_id, now));
                             }
                         }
                         let mut devices = room;
@@ -3602,10 +3664,14 @@ impl Db {
                 }
             }
             // Only of what was taken: a `507` or "later" stays with its sender, and nothing is missing.
-            left_out.retain(|(index, _)| matches!(outcomes[*index], Delivered::Stored(_)));
+            left_out.retain(|(index, _, _)| {
+                items[*index].shown.is_some() && matches!(outcomes[*index], Delivered::Stored(_))
+            });
             if !left_out.is_empty() {
                 let mut noted = murm.left_out.lock().unwrap_or_else(PoisonError::into_inner);
-                noted.extend(left_out.into_iter().map(|(_, device)| device));
+                for (_, device, at) in left_out {
+                    noted.entry(device).and_modify(|first: &mut u64| *first = at.min(*first)).or_insert(at);
+                }
             }
             return Ok(outcomes);
         }
@@ -5469,9 +5535,13 @@ mod tests {
         }
         let keys = (1..=16).map(|n| device(n).device_key).collect::<Vec<_>>();
         let devices_hash = oyip::net::devices::hash(&[2; 32], &keys);
-        db.deliver(&[Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=16, b"queued") }], 0, 100)
-            .wait()
-            .unwrap();
+        db.deliver(
+            &[Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=16, b"queued"), shown: None }],
+            0,
+            100,
+        )
+        .wait()
+        .unwrap();
         // The 17th: refused, nothing retired, every device keeps its mail.
         assert!(matches!(add(17, 7_200_000), Write::Refused(Conflict::DeviceLimit)));
         assert!(matches!(add(2, 7_200_001), Write::Refused(Conflict::DeviceTaken)));
@@ -5518,7 +5588,7 @@ mod tests {
         let keys = (1..=3).map(|n| device(n).device_key).collect::<Vec<_>>();
         let devices_hash = oyip::net::devices::hash(&[2; 32], &keys);
         let deliver = || {
-            let item = Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=3, b"yo") };
+            let item = Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=3, b"yo"), shown: None };
             db.deliver(&[item], 0, 2).wait().unwrap().remove(0)
         };
         let stored = |outcome: Delivered| match outcome {
@@ -5540,10 +5610,10 @@ mod tests {
             assert_eq!(db.fetch(&device(n).device_id, 10).wait().unwrap().len(), 2, "no more than its room");
         }
         // A copy for a full device alone is `Full`, whoever else has room.
-        let to_two = Incoming { user: [1; 16], devices_hash, from: None, copies: vec![(2, b"yo")] };
+        let to_two = Incoming { user: [1; 16], devices_hash, from: None, copies: vec![(2, b"yo")], shown: None };
         assert!(matches!(db.deliver(&[to_two], 0, 2).wait().unwrap()[0], Delivered::Full));
         // Device 1 stops fetching too: of two sent together one has room, the other none, and the sender hears it.
-        let item = || Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=3, b"yo") };
+        let item = || Incoming { user: [1; 16], devices_hash, from: None, copies: copies(1..=3, b"yo"), shown: None };
         let both = db.deliver(&[item(), item()], 0, 2).wait().unwrap();
         assert!(matches!(&both[..], [Delivered::Stored(woken), Delivered::Full] if woken.len() == 1));
         assert!(matches!(deliver(), Delivered::Full));
@@ -5563,7 +5633,13 @@ mod tests {
         let batch = [[1], [2], [3]];
         let items = batch
             .iter()
-            .map(|envelope| Incoming { user: [1; 16], devices_hash: hash, from: None, copies: vec![(1, envelope)] })
+            .map(|envelope| Incoming {
+                user: [1; 16],
+                devices_hash: hash,
+                from: None,
+                copies: vec![(1, envelope)],
+                shown: None,
+            })
             .collect::<Vec<_>>();
         let outcomes = db.deliver(&items, 0, 100).wait().unwrap();
         assert!(matches!(&outcomes[..], [Delivered::Stored(_), Delivered::Failed(_), Delivered::Stored(_)]));
@@ -5586,7 +5662,7 @@ mod tests {
         let hash = |ns: &[u8]| oyip::net::devices::hash(&[2; 32], &keys(ns));
         let each = |ns: &[u8]| ns.iter().map(|n| (*n, &b"for each"[..*n as usize])).collect::<Vec<_>>();
         let deliver = |hash, from, copies| {
-            db.deliver(&[Incoming { user: [1; 16], devices_hash: hash, from, copies }], 0, 100)
+            db.deliver(&[Incoming { user: [1; 16], devices_hash: hash, from, copies, shown: None }], 0, 100)
                 .wait()
                 .unwrap()
                 .remove(0)
@@ -5960,9 +6036,13 @@ mod tests {
         let db = Db::open(":memory:").unwrap();
         let leo = user(register(&db, b"LEO", 1, 1, 0));
         let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
-        db.deliver(&[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"envelope") }], 0, 10)
-            .wait()
-            .unwrap();
+        db.deliver(
+            &[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"envelope"), shown: None }],
+            0,
+            10,
+        )
+        .wait()
+        .unwrap();
         let synchronous = || -> i64 { db.conn().query_row("PRAGMA synchronous", [], |row| row.get(0)).unwrap() };
         assert_eq!(synchronous(), 1);
         assert_eq!(db.conn().query_row("PRAGMA wal_autocheckpoint", [], |row| row.get::<_, i64>(0)).unwrap(), 16384);
@@ -5993,7 +6073,11 @@ mod tests {
         };
         let committer = commit_later(other);
         let delivered = db
-            .deliver(&[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"envelope") }], 0, 10)
+            .deliver(
+                &[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"envelope"), shown: None }],
+                0,
+                10,
+            )
             .wait()
             .unwrap();
         assert!(matches!(&delivered[..], [Delivered::Stored(_)]));
@@ -6017,7 +6101,7 @@ mod tests {
         db.touch(&[1; 16], 0, Some(("cli/7", Some("1.0.4"))), false).unwrap();
         let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
         let deliver = || {
-            let item = Incoming { user: cli, devices_hash, from: None, copies: copies([1], b"envelope") };
+            let item = Incoming { user: cli, devices_hash, from: None, copies: copies([1], b"envelope"), shown: None };
             db.deliver(&[item], 0, 10).wait().unwrap()
         };
         assert!(matches!(&deliver()[..], [Delivered::Stored(devices)] if devices.iter().all(|w| !w.bot)));
@@ -6061,9 +6145,13 @@ mod tests {
             let db = Db::open(&path).unwrap();
             let leo = user(register(&db, b"LEO", 1, 1, 0));
             let devices_hash = oyip::net::devices::hash(&[1; 32], &[[1; 32]]);
-            db.deliver(&[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"committed") }], 0, 10)
-                .wait()
-                .unwrap();
+            db.deliver(
+                &[Incoming { user: leo, devices_hash, from: None, copies: copies([1], b"committed"), shown: None }],
+                0,
+                10,
+            )
+            .wait()
+            .unwrap();
             std::process::exit(0);
         }
         let path = std::env::temp_dir().join(format!("yo-db-crash-{}.sqlite", std::process::id()));
@@ -6103,6 +6191,7 @@ mod tests {
                 devices_hash: oyip::net::devices::hash(&[1; 32], &[[1; 32]]),
                 from: None,
                 copies: copies([1], b"envelope"),
+                shown: None,
             };
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             db.report(&[5; 16], &leo, 1, 0).wait().unwrap();
@@ -6219,6 +6308,7 @@ mod tests {
                 devices_hash: oyip::net::devices::hash(&[1; 32], &[[1; 32]]),
                 from: None,
                 copies: copies([1], b"envelope"),
+                shown: None,
             };
             db.deliver(&[incoming], 0, 10).wait().unwrap();
             let reported = |install: &Install, whom: &UserId| db.report(install, whom, 1, 0).wait().unwrap();
@@ -6510,6 +6600,7 @@ mod tests {
             devices_hash: hash_of(ns),
             from: None,
             copies: copies(ns.iter().copied(), b"yo"),
+            shown: None,
         };
         match db.deliver(&[item], now, 100).wait().unwrap().remove(0) {
             Delivered::Stored(wakes) => Ok(wakes.into_iter().map(|w| w.device_id).collect()),
@@ -6520,6 +6611,84 @@ mod tests {
             Delivered::Unknown => Err("unknown".into()),
             Delivered::Failed(error) => Err(error.to_string()),
         }
+    }
+
+    /// As `yo_to`, one the receiver is shown and that is kept 14 days, or none such (a receipt), with room for `most`.
+    fn shown_to(db: &Db, ns: &[u8], of: &[u8], shown: bool, now: u64, most: u32) {
+        let shown = shown.then_some(14 * 24);
+        let copies = copies(ns.iter().copied(), b"yo");
+        let item = Incoming { user: [1; 16], devices_hash: hash_of(of), from: None, copies, shown };
+        assert!(matches!(db.deliver(&[item], now, most).wait().unwrap()[0], Delivered::Stored(_)));
+    }
+
+    /// A Yo that a device away for long did not fetch while it was kept is noted from then on, once; not a receipt, not
+    /// what waits for one that fetches, and nothing once it fetched in time.
+    #[test]
+    fn a_yo_not_fetched_while_it_was_kept_is_missing_and_only_that() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0)]);
+        fetched_at(&db, 1, D_DAY);
+        let noted = || db.left_out(&[1; 16]).unwrap();
+        shown_to(&db, &[1], &[1], true, D_DAY + 12 * D_HOUR, 100);
+        assert_eq!(noted(), None, "it may have fetched since");
+        shown_to(&db, &[1], &[1], false, 3 * D_DAY, 100);
+        assert_eq!(noted(), None, "a receipt");
+        shown_to(&db, &[1], &[1], true, 4 * D_DAY, 100);
+        let gone = 18 * D_DAY + 3 * D_HOUR;
+        assert_eq!(noted(), Some(gone));
+        // No write more per Yo than the Yo.
+        let before = db.conn().total_changes();
+        shown_to(&db, &[1], &[1], true, 5 * D_DAY, 100);
+        assert_eq!((noted(), db.conn().total_changes() - before), (Some(gone), 1));
+        // Back in time: all of it is there, nothing is missing, however long it is off from then on without a Yo.
+        db.not_left_out(&[1; 16], gone - 1).wait().unwrap();
+        fetched_at(&db, 1, gone - 1);
+        assert_eq!(noted(), None);
+        db.prune(60 * D_DAY, &[("yo", 14 * D_DAY)]).unwrap();
+        assert_eq!(noted(), None, "nothing came: nothing is missing");
+        // Not back in time.
+        shown_to(&db, &[1], &[1], true, 60 * D_DAY, 100);
+        let now = 74 * D_DAY + 3 * D_HOUR;
+        db.prune(now, &[("yo", 14 * D_DAY)]).unwrap();
+        assert!(db.fetch_local(&[1; 16], 10).unwrap().is_empty(), "gone");
+        db.not_left_out(&[1; 16], now).wait().unwrap();
+        assert_eq!(noted(), Some(now), "told");
+        db.clear_left_out(&[1; 16]).wait().unwrap();
+        assert_eq!(noted(), None);
+    }
+
+    /// A dormant device gets no copy: noted at once with the first Yo the others get, not with a receipt, nor with
+    /// what goes to others of the account alone. A full one the same.
+    #[test]
+    fn a_yo_a_dormant_or_full_device_gets_no_copy_of_is_missing_there() {
+        let db = dormant_hub(0, 0);
+        account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
+        fetched_at(&db, 2, 0);
+        let noted = |n: u8| db.left_out(&[n; 16]).unwrap();
+        let now = 20 * D_DAY;
+        fetched_at(&db, 1, now);
+        shown_to(&db, &[1], &[1], false, now, 100);
+        assert_eq!(noted(2), None, "a receipt");
+        shown_to(&db, &[1], &[1], true, now, 100);
+        assert_eq!((noted(1), noted(2)), (None, Some(now)));
+        let before = db.conn().total_changes();
+        shown_to(&db, &[1], &[1], true, now + 1, 100);
+        assert_eq!((noted(2), db.conn().total_changes() - before), (Some(now), 1), "once");
+        db.clear_left_out(&[2; 16]).wait().unwrap();
+        // Awake again, its inbox full, the other's not.
+        fetched_at(&db, 2, now);
+        for _ in 0..3 {
+            shown_to(&db, &[2], &[1, 2], true, now, 3);
+        }
+        db.run("DELETE FROM message WHERE device_id = ?1", params![[1u8; 16]]).unwrap();
+        shown_to(&db, &[1, 2], &[1, 2], false, now, 3);
+        assert_eq!(noted(2), None, "a receipt");
+        shown_to(&db, &[1, 2], &[1, 2], true, now + 5, 3);
+        assert_eq!((noted(1), noted(2)), (None, Some(now + 5)));
+        db.run("DELETE FROM message WHERE device_id = ?1", params![[1u8; 16]]).unwrap();
+        let before = db.conn().total_changes();
+        shown_to(&db, &[1, 2], &[1, 2], true, now + 6, 3);
+        assert_eq!((noted(2), db.conn().total_changes() - before), (Some(now + 5), 1), "once");
     }
 
     /// The account's devices as a contact sees them, at `now`.
@@ -6664,22 +6833,45 @@ mod tests {
         account_of(&db, &[(pushed(1), 0), (pushed(2), 0)]);
         fetched_at(&db, 2, 0);
         // Phone 2 full before it went dormant.
-        let full = Incoming { user: [1; 16], devices_hash: hash_of(&[1, 2]), from: None, copies: vec![(2, b"old")] };
+        let full = Incoming {
+            user: [1; 16],
+            devices_hash: hash_of(&[1, 2]),
+            from: None,
+            copies: vec![(2, b"old")],
+            shown: None,
+        };
         for _ in 0..3 {
             db.deliver(&[full_clone(&full)], 0, 3).wait().unwrap();
         }
         let now = 10 * D_DAY;
         fetched_at(&db, 1, now);
-        let item =
-            Incoming { user: [1; 16], devices_hash: hash_of(&[1, 2]), from: None, copies: copies([1, 2], b"yo") };
+        let item = Incoming {
+            user: [1; 16],
+            devices_hash: hash_of(&[1, 2]),
+            from: None,
+            copies: copies([1, 2], b"yo"),
+            shown: None,
+        };
         assert!(matches!(db.deliver(&[item], now, 3).wait().unwrap().remove(0), Delivered::Stored(w) if w.len() == 1));
         // A copy for the dormant one alone: done, nothing stored, no 507.
-        let only = Incoming { user: [1; 16], devices_hash: hash_of(&[1, 2]), from: None, copies: vec![(2, b"x")] };
+        let only = Incoming {
+            user: [1; 16],
+            devices_hash: hash_of(&[1, 2]),
+            from: None,
+            copies: vec![(2, b"x")],
+            shown: None,
+        };
         assert!(matches!(db.deliver(&[only], now, 3).wait().unwrap().remove(0), Delivered::Stored(w) if w.is_empty()));
     }
 
     fn full_clone<'a>(item: &Incoming<'a>) -> Incoming<'a> {
-        Incoming { user: item.user, devices_hash: item.devices_hash, from: item.from, copies: item.copies.clone() }
+        Incoming {
+            user: item.user,
+            devices_hash: item.devices_hash,
+            from: item.from,
+            copies: item.copies.clone(),
+            shown: None,
+        }
     }
 
     #[test]

@@ -288,6 +288,8 @@ pub(crate) struct Delivery {
     /// Envelopes its devices may hold (`max_pending_per_device` of its recipient's app).
     pub most: u32,
     pub urgent: bool,
+    /// Its receiver is shown it, for certain (`Incoming::shown`).
+    pub shown: Option<u64>,
     /// From the operator's bots (the server's own services, or a bot account's request): `bot-yo`, not `yo-in`.
     pub from_bot: bool,
     /// A request (signed, 3.3): its pushes are paced by the requests' window, a contact's by the contacts'.
@@ -397,6 +399,7 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
                 devices_hash: d.devices_hash,
                 from: d.from,
                 copies: d.copies.iter().map(|(n, e)| (*n, e.as_slice())).collect(),
+                shown: d.shown,
             })
             .collect();
         let hub = hub.upgrade();
@@ -407,8 +410,8 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
         if db.to_note_left_out() {
             let db = db.clone();
             batch[0].runtime.spawn(async move {
-                if let Err(error) = db.note_left_out(now).await {
-                    eprintln!("oy: noting devices without room: {error}");
+                if let Err(error) = db.note_left_out().await {
+                    eprintln!("oy: noting devices messages are missing at: {error}");
                 }
             });
         }
@@ -1092,8 +1095,19 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             // With whether its Yos were going elsewhere until now (its fetch node another, or this one only just noted
             // and no ask of the others since).
             let (items, came) = hub.fetch_here(&id)?;
+            let (left_out, now) = (hub.db.left_out(&id)?, hub.clock_ms());
+            // Fetched while all that waited is still here: nothing is missing. Beside the answer, which waits for no
+            // write; failed, the next fetch says it again.
+            if left_out.is_some_and(|at| at > now) {
+                let db = hub.db.clone();
+                tokio::runtime::Handle::current().spawn(async move {
+                    if let Err(error) = db.not_left_out(&id, now).await {
+                        eprintln!("oy: a device back in time: {error}");
+                    }
+                });
+            }
             // Only for a client that asks: another would not know the answer's status.
-            let missed = asks_missed && hub.db.left_out(&id)?;
+            let missed = asks_missed && left_out.is_some_and(|at| at <= now);
             Ok((fetching, id, items, hub.db.prekeys_left(&id)?, came, waking, missed))
         })
         .await??;
@@ -1270,6 +1284,8 @@ pub(crate) async fn post_envelope(
         Some(b"false") => false,
         _ => return Err(bad()),
     };
+    // Whether the sender says so itself: without the header it is only taken for shown.
+    let named = headers.contains_key(api::HEADER_URGENT);
     let devices_hash: [u8; 32] = header(&headers, HEADER_DEVICES).and_then(b64_array).ok_or_else(bad)?;
     let signed = headers.contains_key(HEADER_DEVICE);
     // One envelope per device (spec 3.2), each a bucket's size.
@@ -1367,6 +1383,10 @@ pub(crate) async fn post_envelope(
     let (numbers, most) = (copies.iter().map(|(n, _)| *n).collect(), app.config.limits.max_pending_per_device);
     hub.db.ask_room(user, numbers, most, hub.clock_ms()).await;
 
+    // What a device misses is told it only where its receiver surely sees it: said to be shown, from a contact or a
+    // group (a stranger's request may be dropped unseen), not the account's own.
+    let shown = (urgent && named && !signed).then(|| app.config.limits.envelope_ttl_days * 24);
+
     // To the writer; full (it is behind) or gone: "later", the envelope stays with its sender. Never waits here.
     let size = body.len();
     let queued = &hub.queued_bytes;
@@ -1385,6 +1405,7 @@ pub(crate) async fn post_envelope(
             size,
             most,
             urgent,
+            shown,
             from_bot,
             request: reserved,
             stored,

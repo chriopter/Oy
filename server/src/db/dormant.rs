@@ -36,6 +36,8 @@ pub(crate) const IDLE_HOURS: u64 = 7 * 24 + NOTE_EVERY_HOURS;
 pub(crate) const REMOVED_HOURS: u64 = 90 * 24;
 /// Removed this long after its push service said the app was deleted.
 pub(crate) const PUSH_GONE_REMOVED_HOURS: u64 = 7 * 24;
+/// An envelope past its time is gone from every node after this (`Db::prune`, hourly).
+pub(crate) const PRUNED_HOURS: u64 = 3;
 /// Due for removal, a device still has this long to fetch (`device_dormant.due_at`): longer than `FRESH_MS`, so a mesh
 /// gone back to a release before removes none whose fetches that release did not note.
 pub(crate) const DUE_HOURS: u64 = 4;
@@ -131,6 +133,14 @@ impl Dormancy {
             at = Some(at.map_or(t, |a| a.min(t)));
         }
         at
+    }
+
+    /// Whether it certainly has not fetched what comes now nor in the hours before (its last fetch may be noted
+    /// `NOTE_EVERY_HOURS` too old). Known only once every member notes fetches.
+    pub fn away(&self, d: &DeviceState) -> bool {
+        let Some(since) = self.since.filter(|_| !d.bot) else { return false };
+        let last = d.last_fetch.unwrap_or(0).max(d.created_at).max(since);
+        self.now >= last.saturating_add((NOTE_EVERY_HOURS + 1) * self.hour)
     }
 
     /// How long dormant a device is removed: a week once its app was deleted.

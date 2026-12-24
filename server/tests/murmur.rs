@@ -1416,6 +1416,9 @@ async fn a_device_left_out_hears_of_it_once() {
                 }
             }
             if !again && n + 1 == MOST {
+                let receipt = async || deliver_said(&cluster.urls[1], &user, &hash, 2, "false").await;
+                assert_eq!(definite(receipt).await, 202);
+                tokio::time::sleep(Duration::from_millis(500)).await;
                 told(off, 200).await;
             }
         }
@@ -1437,6 +1440,99 @@ async fn a_device_left_out_hears_of_it_once() {
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(ask(&alone[0], 1, "&missed=1").await, 200);
+}
+
+/// Messages missing at a device that was off for long, once for the whole mesh: a Yo it did not fetch while it was kept,
+/// and one it got no copy of while dormant; neither for a receipt, and nothing for one that fetched in time, whichever
+/// hub. One hour is 20 ms: away after 13, a Yo kept 30 days 14.4 s, dormant after a week 3.6 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_off_for_long_hears_once_of_a_yo_past_its_time_and_of_one_while_dormant() {
+    let cluster = MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+        cluster.dormant_hour = Some("20");
+    })
+    .await;
+    cluster.three_voters().await;
+    let ask = async |phone: &Phone, hub: usize| {
+        let path = format!("{}&missed=1", api::inbox_path(0));
+        let mut request = reqwest::Client::new().get(format!("{}{path}", cluster.urls[hub]));
+        for (name, value) in phone.headers("GET", &path, &[]) {
+            request = request.header(name, value);
+        }
+        request.inside().await.unwrap().status().as_u16()
+    };
+    let send = async |phone: &Phone, hash: &[u8; 32], hub: usize, devices: u8, urgent: &str| {
+        let send = async || deliver_said(&cluster.urls[hub], &phone.user, hash, devices, urgent).await;
+        assert_eq!(definite(send).await, 202);
+    };
+    let notes = |phone: &Phone| -> Vec<Option<i64>> {
+        let sql = "SELECT max(at) FROM device_left_out WHERE device_id = ?1";
+        (0..3).map(|i| cluster.db(i, "app").query_row(sql, [&phone.device], |r| r.get(0)).unwrap()).collect()
+    };
+    let noted = async |phone: &Phone| {
+        let same = || notes(phone)[0].is_some() && notes(phone).iter().all(|at| *at == notes(phone)[0]);
+        wait_for("one note at every hub", Duration::from_secs(10), same).await;
+        notes(phone)[0].unwrap()
+    };
+    let cleared = async |phone: &Phone| {
+        let mut request = reqwest::Client::new().delete(format!("{}{}", cluster.urls[2], api::INBOX_MISSED));
+        for (name, value) in phone.headers("DELETE", api::INBOX_MISSED, &[]) {
+            request = request.header(name, value);
+        }
+        assert_eq!(request.inside().await.unwrap().status(), 204);
+        wait_for("told", Duration::from_secs(10), || notes(phone) == [None; 3]).await;
+    };
+    let moment = || tokio::time::sleep(Duration::from_millis(1_000));
+
+    // Alone, so never dormant.
+    let (phones, hash) = devices_of_one_account(&cluster, "alone30", &[0]).await;
+    let off = &phones[0];
+    assert_eq!(ask(off, 0).await, 200);
+    moment().await;
+    send(off, &hash, 1, 1, "false").await;
+    moment().await;
+    assert_eq!(notes(off), [None; 3], "a receipt");
+    send(off, &hash, 1, 1, "true").await;
+    let at = noted(off).await;
+    send(off, &hash, 2, 1, "true").await;
+    moment().await;
+    assert_eq!(noted(off).await, at, "one note, the first Yo's");
+    assert_eq!(ask(off, 2).await, 200, "back in time");
+    wait_for("the note gone", Duration::from_secs(10), || notes(off) == [None; 3]).await;
+    moment().await;
+    send(off, &hash, 0, 1, "true").await;
+    let at = noted(off).await;
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    assert!(at > now());
+    tokio::time::sleep(Duration::from_millis((at - now()).max(0) as u64 + 50)).await;
+    for hub in 0..3 {
+        assert_eq!(ask(off, hub).await, api::status::MISSED, "hub-{hub}");
+    }
+    cleared(off).await;
+    moment().await;
+    for hub in 0..3 {
+        assert_eq!(ask(off, hub).await, 200, "once, hub-{hub}");
+    }
+
+    // Beside one in use, a week later.
+    let (phones, hash) = devices_of_one_account(&cluster, "besides", &[0, 1]).await;
+    let (used, off) = (&phones[0], &phones[1]);
+    for _ in 0..25 {
+        assert_eq!(ask(used, 0).await, 200);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    send(off, &hash, 1, 2, "false").await;
+    moment().await;
+    assert_eq!(notes(off), [None; 3], "a receipt");
+    ask(used, 0).await;
+    moment().await;
+    ask(used, 0).await;
+    send(off, &hash, 1, 2, "true").await;
+    assert!(noted(off).await <= now(), "from now on, no copy waits");
+    assert_eq!(ask(off, 2).await, api::status::MISSED);
+    assert_eq!(ask(used, 0).await, 200);
+    cleared(off).await;
+    moment().await;
+    assert_eq!((ask(off, 0).await, ask(off, 1).await), (200, 200), "once");
 }
 
 /// Dormant devices on a mesh (spec 2.1) through a rolling update: while a hub of a release before is in the mesh,
@@ -2322,10 +2418,16 @@ fn prekeys() -> api::Prekeys {
 
 /// A sealed envelope for each of `user`'s `devices` devices, as `hash` names them: the status only.
 async fn deliver_status(url: &str, user: &oyip::UserId, hash: &[u8; 32], devices: u8) -> u16 {
+    deliver_said(url, user, hash, devices, "true").await
+}
+
+/// `deliver_status`, what the sender says of it (`Yo-Urgent`): "true" for what is shown, "false" for a receipt.
+async fn deliver_said(url: &str, user: &oyip::UserId, hash: &[u8; 32], devices: u8, urgent: &str) -> u16 {
     reqwest::Client::new()
         .post(format!("{url}{}/{}", api::INBOX, oyip::b64(user)))
         .header(api::HEADER_DEVICES, oyip::b64(hash))
         .header(api::HEADER_COPIES, "1")
+        .header(api::HEADER_URGENT, urgent)
         .body(inside::copies(devices, vec![oyip::seal::envelope::SEALED; 1024]))
         .inside()
         .await

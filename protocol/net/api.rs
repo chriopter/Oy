@@ -919,8 +919,8 @@ pub mod status {
     pub const CREATED: u16 = 201;
     pub const ACCEPTED: u16 = 202;
     pub const NO_CONTENT: u16 = 204;
-    /// An inbox answer as `200`, to a fetch that asked (`missed=1`): messages were left out for this device, its
-    /// inbox full. Until it says it knows (`DELETE` of `INBOX_MISSED`).
+    /// An inbox answer as `200`, to a fetch that asked (`missed=1`): messages are missing at this device
+    /// (spec 3.2). Until it says it knows (`DELETE` of `INBOX_MISSED`).
     pub const MISSED: u16 = 209;
     pub const BAD_REQUEST: u16 = 400;
     pub const UNAUTHORIZED: u16 = 401;

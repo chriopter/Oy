@@ -2098,7 +2098,13 @@ mod tests {
             config.yo_mut().apns = Some(apns.clone());
             let hub = Hub::new(config, service.clone()).unwrap();
             let hash = leo(&hub, None);
-            let yo = db::Incoming { user: [1; 16], devices_hash: hash, from: None, copies: vec![(1, &[7; 40])] };
+            let yo = db::Incoming {
+                user: [1; 16],
+                devices_hash: hash,
+                from: None,
+                copies: vec![(1, &[7; 40])],
+                shown: None,
+            };
             assert!(matches!(hub.db.deliver(&[yo], 10, 5000).wait().unwrap()[0], db::Delivered::Stored(_)));
             (hub, service)
         };
@@ -2401,6 +2407,7 @@ mod tests {
                 request: None,
                 stored,
                 runtime,
+                shown: None,
             })
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), notified).await.expect("its long poll answers");
@@ -2430,6 +2437,7 @@ mod tests {
                 request: None,
                 stored,
                 runtime,
+                shown: None,
             })
             .unwrap();
         assert!(matches!(outcome.await.unwrap(), Ok(Delivered::Stored(_))));
@@ -2608,6 +2616,7 @@ mod tests {
             devices_hash: *hash,
             from: None,
             copies: vec![(1, &[7; 40])],
+            shown: None,
         };
         for waiting in 1..=3u32 {
             let out = hub.db.deliver(&[item(&hash)], 10, 5000).wait().unwrap();

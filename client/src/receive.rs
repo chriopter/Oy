@@ -369,7 +369,7 @@ impl<C: AppContent> Client<C> {
         self.missed
     }
 
-    /// Whether messages for this device were left out, its inbox full (it was off for a long time), since it was last
+    /// Whether messages are missing at this device (it was off for a long time: spec 3.2), since it was last
     /// told: true once, for the app to say so. Nobody knows which or whose. The hub forgets it before this returns true;
     /// not reached, the app is told with a later call.
     pub fn take_missed(&mut self) -> Result<bool> {
