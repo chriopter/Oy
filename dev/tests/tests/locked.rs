@@ -2,6 +2,7 @@
 //! lock, and it ends as the same sync of a client nobody shares, whatever fails and whoever writes in between.
 
 mod mesh_harness;
+mod one_node;
 
 use mesh_harness::{register, Client, Inside};
 use oy_client::demo::Demo;
@@ -17,6 +18,7 @@ use std::thread::ThreadId;
 struct World {
     url: String,
     zk: Vec<u8>,
+    _node: Option<one_node::OneNode>,
 }
 
 fn world() -> World {
@@ -39,7 +41,14 @@ fn world_with(vault: bool) -> World {
     });
     let (url, zk) = rx.recv().unwrap();
     let secret: zkgroup::ServerSecretParams = zkgroup::deserialize(&zk).expect("the app's zk params");
-    World { url, zk: zkgroup::serialize(&secret.get_public_params()) }
+    World { url, zk: zkgroup::serialize(&secret.get_public_params()), _node: None }
+}
+
+/// `world` whose hub is the node of a mesh: it takes messages to several accounts.
+fn world_in_mesh() -> World {
+    let app = AppConfig { add_devices: true, ..AppConfig::for_tests(mesh_harness::APP) };
+    let node = one_node::serve(app);
+    World { url: node.url.clone(), zk: node.zk.clone(), _node: Some(node) }
 }
 
 /// Runs once the hub answered, without the lock: what others do meanwhile.
@@ -194,7 +203,8 @@ impl Held {
         let (now, saved) = (self.with(|c| c.saved()), self.store.last().unwrap());
         let json = |s: &oy_client::Saved<Demo>| serde_json::to_value(&s.state).unwrap();
         let (now, saved) = (json(&now), json(&saved));
-        for part in ["outbox", "contacts", "groups", "events", "handed", "identities"] {
+        let once = ["sent_once", "own_chains", "chains_given", "waiting"];
+        for part in ["outbox", "contacts", "groups", "events", "handed", "identities"].into_iter().chain(once) {
             assert_eq!(saved[part], now[part], "{what}: {part} only in memory");
         }
     }
@@ -627,6 +637,60 @@ fn nothing_that_waits_is_left_on_its_way() {
         assert_eq!(got, ["after", "to B", "to all"], "{path:?} failing, due {due}: B");
         a.with(|c| assert_eq!(c.waiting(), 0, "{path:?} failing, due {due}"));
     }
+}
+
+/// A group's message encrypted once: its place in the chain is saved before it leaves, and whichever step finds no turn,
+/// it goes to everyone once, and the next takes another place (`left_once`).
+#[test]
+fn what_is_encrypted_once_goes_once_whichever_step_finds_no_turn() {
+    let w = world_in_mesh();
+    let (a, mut b) = friends(&w, "ONCE");
+    let me = a.with(|c| c.user_id().to_owned());
+    let mut d = register(Inside::new(&w.url, 0), "ONCEDDD", None, &w.zk);
+    befriend(&mut b, &mut d);
+    let (group, _) = b.create_group("G", &[me.clone(), d.user_id().to_owned()]).unwrap();
+    _ = sync(&a);
+    a.with(|c| c.accept_group(&group)).unwrap();
+    drain(&mut d);
+    d.accept_group(&group).unwrap();
+    b.send_group(&group, text("hello")).unwrap();
+    d.send_group(&group, text("hello")).unwrap();
+    _ = sync(&a);
+    _ = shared::after_sync(&a);
+    a.with(|c| c.set_group_send(true));
+    let to = shared::Target::Group(group.clone());
+    let went = |a: &Held| {
+        let asked: Vec<String> = a.wire.take().into_iter().map(|(_, r)| r).collect();
+        let once = asked.iter().filter(|r| r.ends_with(api::GROUP_SEND)).count();
+        (once, asked.iter().filter(|r| r.starts_with("POST /v1/inbox/") && !r.ends_with(api::INBOX_ACK)).count())
+    };
+    shared::send(&a, &to, text("key")).unwrap();
+    let (mut at_b, mut at_d) = (drain(&mut b), drain(&mut d));
+    for before in 0..8 {
+        went(&a);
+        a.until_refused.store(before, SeqCst);
+        a.refused.store(1, SeqCst);
+        let said = shared::send(&a, &to, text(before));
+        a.refused.store(0, SeqCst);
+        a.until_refused.store(0, SeqCst);
+        a.saved(&format!("no turn after {before}"));
+        a.check(&format!("no turn after {before}"));
+        for _ in 0..3 {
+            a.with(|c| c.pass_time_for_tests(61_000));
+            _ = sync(&a);
+            _ = shared::after_sync(&a);
+        }
+        a.saved("after it");
+        a.with(|c| assert_eq!(c.waiting(), 0, "{before}"));
+        (at_b, at_d) = (drain(&mut b), drain(&mut d));
+        assert_eq!(at_b, at_d, "{before}");
+        assert!(at_b.len() == 1 || at_b.is_empty() && said.is_err(), "{before}: {at_b:?} {said:?}");
+        went(&a);
+        shared::send(&a, &to, text("next")).unwrap();
+        assert_eq!(went(&a), (1, 0), "{before}");
+        assert_eq!((drain(&mut b), drain(&mut d)), (vec!["next".to_owned()], vec!["next".to_owned()]), "{before}");
+    }
+    assert!(!at_b.is_empty() && !at_d.is_empty(), "the last had every turn");
 }
 
 /// The word of a group's change goes with a sync while somebody the outbox waits for is still to be asked about: that
@@ -1938,7 +2002,7 @@ fn a_page_written_meanwhile_is_not_taken_back() {
         let mut saved = a.with(|c| c.saved());
         saved.state.storage_read_at = now;
         // At its page, the record not written yet.
-        let line = Wire::new(&World { url: url.clone(), zk: zk.clone() });
+        let line = Wire::new(&World { url: url.clone(), zk: zk.clone(), _node: None });
         line.hook(|method, path| (method == "PUT" && path == "/v1/storage").then(|| Err("not yet".into())));
         let mut process = Client::restore(line, &saved).unwrap();
         process.set_zk_params(&zk).unwrap();

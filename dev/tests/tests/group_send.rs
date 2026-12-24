@@ -1,0 +1,872 @@
+//! A group's messages encrypted once (spec 3.4) from client to client over a real hub, the node of a mesh: which go so
+//! and which over the sessions, and that each device shows each once, whatever the hub answers, whoever comes or goes
+//! and wherever a process ends. `oy_client` itself fails when a place in a chain would leave with other content
+//! (`left_once`), in every test there is.
+
+mod mesh_harness;
+mod one_node;
+
+use mesh_harness::{register, Client, Inside};
+use one_node::{Folder, OneNode};
+use oy_client::demo::Demo;
+use oy_client::receipts::Receipts;
+use oy_client::statedb::{DbStore, Loaded, StateDb};
+use oy_client::{Event, Memory, Message, Response, Saved, Transport};
+use oy_hub::config::AppConfig;
+use oyip::net::api::{self, GivenBack, GroupSent};
+use oyip::seal::control;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const KEY: [u8; 32] = [42; 32];
+
+struct World {
+    url: String,
+    zk: Vec<u8>,
+    _node: Option<OneNode>,
+}
+
+fn world() -> World {
+    let app = AppConfig { add_devices: true, ..AppConfig::for_tests(mesh_harness::APP) };
+    let node = one_node::serve(app);
+    World { url: node.url.clone(), zk: node.zk.clone(), _node: Some(node) }
+}
+
+/// As an app asks: directly, like all it discovers.
+fn takes_them(url: &str) -> bool {
+    Client::hub_group_send(&mesh_harness::Line::new(url, 0)).unwrap()
+}
+
+/// What becomes of a request.
+enum Fate {
+    /// Never seen by the hub.
+    Says(u16, Vec<u8>),
+    /// The hub does it, and this is the answer; none: lost.
+    Done(Option<u16>),
+}
+
+fn inside(url: &str, build: u64) -> Arc<Inside> {
+    Inside::with_app(url, 0, &format!("{}/cli/{build}", mesh_harness::APP))
+}
+
+type Hook = Box<dyn FnMut(&str) -> Option<Fate> + Send>;
+
+/// How many requests are left before the one, whether once it is answered, and the state found then.
+type End = (usize, bool, Option<Saved<Demo>>);
+
+struct Wire {
+    /// The node it reaches, and the app's build.
+    inner: Mutex<Arc<Inside>>,
+    build: u64,
+    asked: Mutex<Vec<String>>,
+    hook: Mutex<Option<Hook>>,
+    store: Arc<Memory<Demo>>,
+    /// The state as saved when the request of this number (from 0) came, and once it was answered.
+    ends: Mutex<Option<End>>,
+}
+
+impl Wire {
+    fn new(w: &World, build: u64) -> Arc<Wire> {
+        Arc::new(Wire {
+            inner: Mutex::new(inside(&w.url, build)),
+            build,
+            asked: Default::default(),
+            hook: Default::default(),
+            store: Default::default(),
+            ends: Default::default(),
+        })
+    }
+
+    /// From now on through another node.
+    fn moves(&self, url: &str) {
+        *self.inner.lock().unwrap() = inside(url, self.build);
+    }
+
+    fn hook(&self, hook: impl FnMut(&str) -> Option<Fate> + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    /// To several accounts at once: `fate` for the next `times`.
+    fn once_gets(&self, times: usize, fate: impl Fn() -> Fate + Send + 'static) {
+        let mut left = times;
+        self.hook(move |asked| {
+            let hit = asked.ends_with(api::GROUP_SEND) && left > 0;
+            hit.then(|| {
+                left -= 1;
+                fate()
+            })
+        });
+    }
+
+    /// Messages to several accounts, and deliveries to one, since the last look.
+    fn went(&self) -> (usize, usize) {
+        let asked = std::mem::take(&mut *self.asked.lock().unwrap());
+        let once = asked.iter().filter(|a| a.ends_with(api::GROUP_SEND)).count();
+        let alone = |a: &&String| a.starts_with(&format!("POST {}/", api::INBOX)) && !a.ends_with(api::INBOX_ACK);
+        (once, asked.iter().filter(alone).count())
+    }
+
+    fn ending(&self, after: bool) {
+        let mut ends = self.ends.lock().unwrap();
+        if let Some((left, at, saved @ None)) = ends.as_mut() {
+            if *left == 0 && *at == after {
+                *saved = self.store.last();
+            }
+            // Counted once per request.
+            if after && *left > 0 {
+                *left -= 1;
+            }
+        }
+    }
+}
+
+impl Transport for Wire {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let asked = format!("{method} {path}");
+        self.asked.lock().unwrap().push(asked.clone());
+        if path == api::GROUP_SEND {
+            // Saved as it stands before the first byte leaves: a process that ends now never uses that place again.
+            let saved = self.store.last().expect("saved").state;
+            assert!(!saved.sent_once.is_empty(), "a message on its way that no restart would find");
+        }
+        self.ending(false);
+        let inner = self.inner.lock().unwrap().clone();
+        let fate = self.hook.lock().unwrap().as_mut().and_then(|hook| hook(&asked));
+        let answer = match fate {
+            Some(Fate::Says(status, body)) => Ok(Response { status, body }),
+            Some(Fate::Done(told)) => {
+                inner.request(method, path, headers, body)?;
+                match told {
+                    Some(status) => Ok(Response { status, body: Vec::new() }),
+                    None => Err("its answer lost".into()),
+                }
+            }
+            None => inner.request(method, path, headers, body),
+        };
+        self.ending(true);
+        answer
+    }
+
+    fn authenticated(&self) -> bool {
+        true
+    }
+}
+
+struct Phone {
+    client: Client,
+    wire: Arc<Wire>,
+    shown: BTreeMap<String, usize>,
+}
+
+impl Phone {
+    /// A new account, or the next device of `of`.
+    fn new(w: &World, name: &str, of: Option<&Phone>) -> Phone {
+        let wire = Wire::new(w, 1);
+        let mut client = register(wire.clone(), name, of.map(|p| p.client.account_secret()), &w.zk);
+        client.persist_to(wire.store.clone(), KEY).unwrap();
+        client.set_group_send(takes_them(&w.url));
+        Phone { client, wire, shown: BTreeMap::new() }
+    }
+
+    fn restart(&mut self, w: &World, saved: &Saved<Demo>) {
+        self.client = Client::restore(self.wire.clone(), saved).unwrap();
+        self.client.set_zk_params(&w.zk).unwrap();
+        self.client.persist_to(self.wire.store.clone(), KEY).unwrap();
+    }
+
+    /// Another build of the app on the same phone.
+    fn build(&mut self, w: &World, build: u64) {
+        let saved = self.client.saved();
+        self.wire = Wire::new(w, build);
+        self.restart(w, &saved);
+    }
+
+    fn clock(&mut self, ahead: &Arc<AtomicU64>) {
+        let ahead = ahead.clone();
+        self.client.set_clock(Arc::new(move || oy_client::wall_ms() + ahead.load(Relaxed)));
+    }
+
+    /// A release before opens the state, and saves it without what it does not know.
+    fn goes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>) {
+        self.build(w, 0);
+        let mut saved = self.client.saved();
+        saved.records.retain(|name, _| !name.starts_with("g/") && !name.starts_with("w/"));
+        let state = &mut saved.state;
+        (state.epoch, state.chains_in, state.group_send) = (None, None, false);
+        state.own_chains.clear();
+        state.chains_given.clear();
+        state.sent_once.clear();
+        state.waiting.clear();
+        state.asked_again.clear();
+        self.restart(w, &saved);
+        self.clock(ahead);
+        self.client.say_no_reads_for_tests();
+    }
+
+    fn comes_back(&mut self, w: &World, ahead: &Arc<AtomicU64>) {
+        self.goes_back(w, ahead);
+        self.build(w, 1);
+        self.clock(ahead);
+    }
+
+    fn take(&mut self, events: Vec<Event<Demo>>) {
+        self.client.acknowledge_only(|_| true);
+        for event in events {
+            if let Event::GroupMessage { content: Demo::Text(text), .. } = event {
+                *self.shown.entry(text).or_default() += 1;
+            }
+        }
+    }
+
+    fn say(&mut self, group: &str, text: &str) {
+        let events = self.client.send_group(group, Demo::Text(text.into())).unwrap_or_default();
+        self.take(events);
+    }
+
+    fn round(&mut self) {
+        let events = self.client.sync(0).unwrap_or_default();
+        self.take(events);
+        _ = self.client.after_sync();
+        let events = self.client.maintenance().unwrap_or_default();
+        self.take(events);
+    }
+}
+
+fn settle(phones: &mut [Phone]) {
+    for _ in 0..4 {
+        for phone in &mut *phones {
+            phone.client.pass_time_for_tests(3_600_001);
+            phone.round();
+        }
+    }
+}
+
+/// `accounts` in one group, each with `devices`; everyone wrote to it once, so everyone knows who reads what.
+fn group(w: &World, name: &str, accounts: usize, devices: usize) -> (Vec<Phone>, String) {
+    let (mut phones, id) = silent_group(w, name, accounts, devices);
+    for (i, phone) in phones.iter_mut().enumerate() {
+        phone.say(&id, &format!("hello {i}"));
+    }
+    settle(&mut phones);
+    for phone in &mut phones {
+        phone.shown.clear();
+        phone.wire.went();
+    }
+    (phones, id)
+}
+
+fn silent_group(w: &World, name: &str, accounts: usize, devices: usize) -> (Vec<Phone>, String) {
+    let mut phones: Vec<Phone> = (0..accounts).map(|i| Phone::new(w, &format!("{name}{i}"), None)).collect();
+    let ids: Vec<String> = phones[1..].iter().map(|p| p.client.user_id().to_owned()).collect();
+    let id = phones[0].client.create_group(name, &ids).unwrap().0;
+    settle(&mut phones);
+    for phone in &mut phones[1..] {
+        phone.client.accept_group(&id).unwrap();
+    }
+    for i in 0..accounts * (devices - 1) {
+        let next = Phone::new(w, &format!("{name}{}", i % accounts), Some(&phones[i % accounts]));
+        phones.push(next);
+    }
+    settle(&mut phones);
+    (phones, id)
+}
+
+/// Every phone that `gets` it shows each of `texts` once, and nobody anything twice.
+#[track_caller]
+fn all_have(phones: &mut [Phone], from: usize, gets: impl Fn(usize) -> bool, texts: &[&str]) {
+    settle(phones);
+    let sender = phones[from].client.user_id().to_owned();
+    for (i, phone) in phones.iter().enumerate().filter(|(_, p)| p.client.user_id() != sender) {
+        let says = phone.client.drop_reasons();
+        for text in texts {
+            let times = phone.shown.get(*text).copied().unwrap_or(0);
+            assert_eq!(times, gets(i) as usize, "{text} at {i}: {:?} {says:?}", phone.shown);
+        }
+        assert!(phone.shown.values().all(|n| *n == 1), "at {i}: {:?}", phone.shown);
+        assert_eq!(phone.client.saved().state.waiting.len(), 0, "at {i}");
+    }
+    assert_eq!(phones[from].client.waiting(), 0, "{:?}", phones[from].client.outbox_view());
+}
+
+/// The first brings the key, each to its account; then one request for all of them. A group from before moves so by
+/// itself: nobody does anything, nothing goes for the keys alone.
+#[test]
+fn from_the_second_on_one_request_reaches_everyone() {
+    let w = world();
+    let (mut phones, id) = group(&w, "ONCE", 4, 1);
+    phones[0].say(&id, "one");
+    assert_eq!(phones[0].wire.went(), (0, 3));
+    for text in ["two", "three"] {
+        phones[0].say(&id, text);
+        assert_eq!(phones[0].wire.went(), (1, 0), "{text}");
+    }
+    all_have(&mut phones, 0, |_| true, &["one", "two", "three"]);
+    // Each has a chain of its own.
+    phones[1].wire.went();
+    phones[1].say(&id, "four");
+    phones[1].say(&id, "five");
+    assert_eq!(phones[1].wire.went(), (1, 3));
+    all_have(&mut phones, 1, |_| true, &["four", "five"]);
+}
+
+/// Only one ever writes, the others' receipts say that they read them: the first message says it of the writer, the
+/// second brings the key, the third is one request.
+#[test]
+fn who_only_reads_is_reached_so_too() {
+    let w = world();
+    let (mut phones, id) = silent_group(&w, "READ", 4, 1);
+    phones[0].wire.went();
+    for (text, went) in [("one", (0, 3)), ("two", (0, 3)), ("three", (1, 0)), ("four", (1, 0))] {
+        phones[0].say(&id, text);
+        assert_eq!(phones[0].wire.went(), went, "{text}");
+        all_have(&mut phones, 0, |_| true, &[text]);
+        phones[0].wire.went();
+    }
+}
+
+/// The same with receipts as rare as they get, a message a day: once each reader's session owed one, on the tenth day.
+#[test]
+fn rare_receipts_only_take_longer() {
+    let w = world();
+    let (mut phones, id) = silent_group(&w, "RARE", 4, 1);
+    let rare = Receipts::Rare { after: Receipts::AFTER_MAX };
+    phones.iter_mut().for_each(|phone| phone.client.set_receipts(rare, rare).unwrap());
+    phones[0].wire.went();
+    let mut day = 0;
+    loop {
+        day += 1;
+        let text = format!("day {day}");
+        phones[0].say(&id, &text);
+        let went = phones[0].wire.went();
+        phones.iter_mut().for_each(|phone| phone.client.pass_receipt_time_for_tests(86_400_000));
+        all_have(&mut phones, 0, |_| true, &[&text]);
+        phones[0].wire.went();
+        if went == (1, 0) {
+            break;
+        }
+        assert!(day < 11, "never at once");
+    }
+}
+
+/// One whose app never says that it reads them, and one nothing is ever heard of: each gets its own delivery for good,
+/// without a key in it, and all others are reached at once all the same.
+#[test]
+fn who_never_says_it_costs_only_their_own_delivery() {
+    let w = world();
+    for silent in [false, true] {
+        let (mut phones, id) = silent_group(&w, if silent { "SILENT" } else { "OLDAPP" }, 4, 1);
+        match silent {
+            true => phones[3].wire.hook(|asked| {
+                let theirs = asked.starts_with("POST /v1/inbox/") && !asked.ends_with(api::INBOX_ACK);
+                theirs.then(|| Fate::Says(503, Vec::new()))
+            }),
+            false => {
+                phones[3].build(&w, 0);
+                phones[3].client.say_no_reads_for_tests();
+                phones[3].say(&id, "hello");
+            }
+        }
+        settle(&mut phones);
+        phones[0].wire.went();
+        for n in 0..6 {
+            let text = n.to_string();
+            phones[0].say(&id, &text);
+            assert_eq!(phones[0].wire.went(), if n < 2 { (0, 3) } else { (1, 1) }, "{n}, silent: {silent}");
+            all_have(&mut phones, 0, |_| true, &[&text]);
+            phones[0].wire.went();
+            let state = phones[0].client.saved().state;
+            let sent = state.contacts.get(phones[3].client.user_id()).unwrap().sent.iter().last().unwrap().clone();
+            assert_eq!(control::sender_key_in(&sent).is_some(), n == 1, "{n}, silent: {silent}");
+        }
+    }
+}
+
+/// A phone goes back to a release before, which drops its keys, with messages waiting that release cannot read, and
+/// comes back: each is shown once, whether the writer wrote meanwhile (over the session then) or not (asked for).
+#[test]
+fn a_phone_that_goes_back_and_comes_again_loses_nothing() {
+    let w = world();
+    for wrote in [true, false] {
+        let (mut phones, id) = group(&w, if wrote { "BACKW" } else { "BACKS" }, 3, 1);
+        let ahead = ahead(&mut phones);
+        phones[0].say(&id, "key");
+        let mut texts: Vec<String> = (0..15).map(|n| format!("waits {n}")).collect();
+        texts.iter().for_each(|text| phones[0].say(&id, text));
+        assert_eq!(phones[0].wire.went().0, texts.len());
+        phones[1].goes_back(&w, &ahead);
+        phones[1].round();
+        assert_eq!(phones[1].shown.len(), 1, "the key's message: {:?}", phones[1].shown);
+        if wrote {
+            phones[0].say(&id, "meanwhile");
+            texts.push("meanwhile".into());
+            phones[0].round();
+            phones[1].round();
+            assert_eq!(phones[1].shown.len(), 1 + texts.len(), "{:?}", phones[1].shown);
+        }
+        phones[1].comes_back(&w, &ahead);
+        hours(&mut phones, &ahead, 4);
+        all_have(&mut phones, 0, |_| true, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+}
+
+/// From now on all clocks go ahead together.
+fn ahead(phones: &mut [Phone]) -> Arc<AtomicU64> {
+    let ahead = Arc::new(AtomicU64::new(0));
+    phones.iter_mut().for_each(|phone| phone.clock(&ahead));
+    ahead
+}
+
+fn hours(phones: &mut [Phone], ahead: &AtomicU64, hours: usize) {
+    for _ in 0..hours {
+        ahead.fetch_add(3_600_001, Relaxed);
+        settle(phones);
+    }
+}
+
+/// As the hub is asked where nothing is switched on: nothing of it, and as many requests.
+#[test]
+fn switched_off_nothing_changes() {
+    let w = world();
+    let (mut phones, id) = group(&w, "OFF", 3, 1);
+    phones[0].client.set_group_send(false);
+    for text in ["one", "two", "three"] {
+        phones[0].say(&id, text);
+        assert_eq!(phones[0].wire.went(), (0, 2), "{text}");
+    }
+    assert!(phones[0].client.saved().state.own_chains.is_empty());
+    // On in operation, and off with one on its way.
+    phones[0].client.set_group_send(true);
+    phones[0].say(&id, "four");
+    phones[0].wire.once_gets(1, || Fate::Done(None));
+    phones[0].say(&id, "five");
+    assert_eq!(phones[0].wire.went(), (1, 2));
+    phones[0].client.set_group_send(false);
+    phones[0].say(&id, "six");
+    all_have(&mut phones, 0, |_| true, &["one", "two", "three", "four", "five", "six"]);
+    let went = phones[0].wire.went();
+    assert_eq!(went.0, 0, "{went:?}");
+}
+
+/// Accounts of two devices: one request for all of them.
+#[test]
+fn every_device_of_an_account_gets_it() {
+    let w = world();
+    let (mut phones, id) = group(&w, "TWO", 3, 2);
+    phones[0].say(&id, "one");
+    phones[0].wire.went();
+    phones[0].say(&id, "two");
+    assert_eq!(phones[0].wire.went().0, 1);
+    all_have(&mut phones, 0, |_| true, &["one", "two"]);
+}
+
+fn given_back(accounts: &[String], reason: u8) -> Fate {
+    let user = |id: &String| -> oyip::UserId {
+        let bytes: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&id[2 * i..2 * i + 2], 16).unwrap()).collect();
+        bytes.try_into().unwrap()
+    };
+    let back = accounts.iter().map(|id| GivenBack { user: user(id), reason, devices: Vec::new() }).collect();
+    Fate::Says(202, oyip::encode(&GroupSent { back }))
+}
+
+/// "Later" is ordinary: the same goes again, to nobody alone, with no other place in the chain and nothing to see; what
+/// comes after it waits for it.
+#[test]
+fn later_is_the_same_again() {
+    let w = world();
+    let (mut phones, id) = group(&w, "LATER", 3, 1);
+    phones[0].say(&id, "key");
+    type Case = (&'static str, usize, fn() -> Fate);
+    let cases: [Case; 5] = [
+        ("three times no", 3, || Fate::Says(503, Vec::new())),
+        ("stored, and no", 1, || Fate::Done(Some(503))),
+        ("stored, and nothing", 1, || Fate::Done(None)),
+        ("the address's limit", 1, || Fate::Says(429, b"ip 20".to_vec())),
+        ("a recipient's limit", 1, || Fate::Says(429, b"pair 20".to_vec())),
+    ];
+    for (what, times, fate) in cases {
+        phones[0].wire.went();
+        let used = |p: &Phone| p.client.saved().state.own_chains[&id].used;
+        let before = used(&phones[0]);
+        phones[0].wire.once_gets(times, fate);
+        let (one, two) = (format!("{what} 1"), format!("{what} 2"));
+        phones[0].say(&id, &one);
+        assert_eq!(phones[0].wire.went(), (1, 0), "{what}");
+        let kept = phones[0].client.saved().state.sent_once.clone();
+        assert_eq!(kept.len(), 1, "{what}");
+        if what.contains("limit") {
+            phones[0].round();
+            assert_eq!(phones[0].wire.went(), (0, 0), "{what}: asked in the pause");
+            phones[0].client.pass_time_for_tests(41_000);
+        }
+        while phones[0].client.waiting() > 0 {
+            assert_eq!(phones[0].client.saved().state.sent_once, kept, "{what}");
+            _ = phones[0].client.maintenance();
+            let went = phones[0].wire.went();
+            assert!(went.0 > 0 && went.1 == 0, "{what}: {went:?}");
+        }
+        phones[0].say(&id, &two);
+        assert_eq!((phones[0].wire.went(), used(&phones[0])), ((1, 0), before + 2), "{what}");
+        all_have(&mut phones, 0, |_| true, &[&one, &two]);
+        assert!(!phones[0].client.outbox_view().iter().any(|_| true), "{what}");
+    }
+}
+
+/// Whatever keeps it from an account sends it there alone, in the same step, with what it said.
+#[test]
+fn what_cannot_go_at_once_goes_alone() {
+    let w = world();
+    let (mut phones, id) = group(&w, "ALONE", 3, 1);
+    let ids: Vec<String> = phones[1..].iter().map(|p| p.client.user_id().to_owned()).collect();
+    let says = |status: u16| move || Fate::Says(status, Vec::new());
+    for reason in [api::BACK_FULL, api::BACK_UNKNOWN, api::BACK_LATER, 9] {
+        let text = format!("back {reason}");
+        phones[0].say(&id, &format!("key {reason}"));
+        phones[0].wire.went();
+        let ids = ids.clone();
+        phones[0].wire.once_gets(1, move || given_back(&ids, reason));
+        phones[0].say(&id, &text);
+        assert_eq!((phones[0].wire.went(), phones[0].client.waiting()), ((1, 2), 0), "{text}");
+        all_have(&mut phones, 0, |_| true, &[&text]);
+        // One does not hold up the others: at once again with the next.
+        phones[0].wire.went();
+        phones[0].say(&id, &format!("after {text}"));
+        assert_eq!(phones[0].wire.went(), (1, 0), "{text}");
+    }
+    for status in [400, 413, 403, 404] {
+        phones[0].client.set_group_send(true);
+        let text = format!("no {status}");
+        phones[0].say(&id, &format!("key {status}"));
+        phones[0].wire.went();
+        phones[0].wire.once_gets(1, says(status));
+        phones[0].say(&id, &text);
+        assert_eq!((phones[0].wire.went(), phones[0].client.waiting()), ((1, 2), 0), "{text}");
+        all_have(&mut phones, 0, |_| true, &[&text]);
+        assert_eq!(phones[0].client.saved().state.group_send, status != 404);
+    }
+    // An answer nobody can read: whoever has it shows it once.
+    phones[0].client.set_group_send(true);
+    phones[0].say(&id, "key");
+    phones[0].wire.once_gets(1, || Fate::Done(Some(202)));
+    phones[0].say(&id, "unread");
+    all_have(&mut phones, 0, |_| true, &["unread"]);
+}
+
+/// A device the sender does not know of: that account alone is written to again, and it reads all of it.
+#[test]
+fn a_new_device_of_a_member_gets_it_too() {
+    let w = world();
+    let (mut phones, id) = group(&w, "NEW", 3, 1);
+    phones[0].say(&id, "one");
+    let second = Phone::new(&w, "NEW1", Some(&phones[1]));
+    phones.push(second);
+    phones[0].wire.went();
+    phones[0].say(&id, "two");
+    assert_eq!(phones[0].wire.went(), (1, 1), "to the one account");
+    settle(&mut phones);
+    assert_eq!([1, 2, 3].map(|i| phones[i].shown.get("two").copied()), [Some(1); 3], "{:?}", phones[3].shown);
+    // Once the new one said that it reads them, one request again.
+    phones[1..].iter_mut().enumerate().for_each(|(i, phone)| phone.say(&id, &format!("back {i}")));
+    settle(&mut phones);
+    phones[0].say(&id, "three");
+    phones[0].wire.went();
+    phones[0].say(&id, "four");
+    assert_eq!(phones[0].wire.went(), (1, 0));
+    all_have(&mut phones, 0, |_| true, &["three", "four"]);
+}
+
+/// A phone put back to a build that does not read them: the hub keeps from it what it cannot, and it gets that again
+/// over its session.
+#[test]
+fn an_older_build_loses_nothing() {
+    let w = world();
+    let (mut phones, id) = group(&w, "OLDER", 3, 1);
+    phones[0].say(&id, "one");
+    phones[0].say(&id, "two");
+    // Not fetched yet.
+    phones[1].build(&w, 0);
+    phones[1].round();
+    phones[0].wire.went();
+    phones[0].say(&id, "three");
+    let went = phones[0].wire.went();
+    assert!(went.0 == 1 && went.1 >= 1, "{went:?}");
+    all_have(&mut phones, 0, |_| true, &["one", "two", "three"]);
+}
+
+/// Whoever is out of it, or blocked, has no key to what is written next; whoever comes has none to what was before.
+#[test]
+fn a_change_of_members_changes_the_key() {
+    let w = world();
+    let (mut phones, id) = group(&w, "OUT", 5, 1);
+    let ids: Vec<String> = phones.iter().map(|p| p.client.user_id().to_owned()).collect();
+    let keys: Vec<_> = phones.iter().map(|p| p.client.device_key()).collect();
+    let chain = |p: &Phone| p.client.saved().state.own_chains[&id].since;
+    let has = |p: &Phone, of: usize| p.client.saved().state.chains_given[&id].0.contains_key(&keys[of]);
+    phones[0].say(&id, "one");
+    phones[0].say(&id, "two");
+    all_have(&mut phones, 0, |_| true, &["one", "two"]);
+    let first = chain(&phones[0]);
+    assert!((1..5).all(|of| has(&phones[0], of)));
+
+    phones[4].client.leave_group(&id).unwrap();
+    settle(&mut phones);
+    phones[0].wire.went();
+    phones[0].say(&id, "three");
+    assert_eq!(phones[0].wire.went(), (0, 3), "with a new key");
+    phones[0].say(&id, "four");
+    assert_eq!(phones[0].wire.went(), (1, 0));
+    let second = chain(&phones[0]);
+    assert!(second > first && !has(&phones[0], 4));
+    all_have(&mut phones, 0, |i| i != 4, &["three", "four"]);
+
+    phones[0].client.set_blocked(&ids[3], true).unwrap();
+    phones[0].say(&id, "five");
+    phones[0].say(&id, "six");
+    assert!(chain(&phones[0]) > second && !has(&phones[0], 3));
+    settle(&mut phones);
+    assert!((1..3).all(|i| phones[i].shown["six"] == 1) && !phones[3].shown.contains_key("five"));
+
+    let mut late = Phone::new(&w, "OUT5", None);
+    let late_id = late.client.user_id().to_owned();
+    phones[0].client.add_to_group(&id, &[late_id]).unwrap();
+    late.round();
+    late.client.accept_group(&id).unwrap();
+    late.say(&id, "hello");
+    phones.push(late);
+    settle(&mut phones);
+    phones[0].say(&id, "seven");
+    phones[0].say(&id, "eight");
+    settle(&mut phones);
+    assert_eq!(phones[5].shown, [("seven".to_owned(), 1), ("eight".to_owned(), 1)].into());
+}
+
+/// The process ends at any request of a send, before the hub has it or after: what a restart finds goes on, each shows
+/// it once, and no place in the chain leaves with something else (`left_once`).
+#[test]
+fn a_process_that_ends_anywhere_loses_and_doubles_nothing() {
+    let w = world();
+    let (mut phones, id) = group(&w, "ENDS", 3, 1);
+    let mut ended = 0;
+    // With a new key on its way, and encrypted once.
+    for (with_key, at, after) in
+        [true, false].into_iter().flat_map(|k| (0..4).flat_map(move |at| [false, true].map(|after| (k, at, after))))
+    {
+        phones[0].say(&id, &format!("before {with_key} {at} {after}"));
+        settle(&mut phones);
+        if with_key {
+            let mut saved = phones[0].client.saved();
+            saved.state.own_chains.clear();
+            saved.state.chains_given.clear();
+            phones[0].restart(&w, &saved);
+        }
+        let text = format!("{with_key} {at} {after}");
+        *phones[0].wire.ends.lock().unwrap() = Some((at, after, None));
+        phones[0].say(&id, &text);
+        let saved = phones[0].wire.ends.lock().unwrap().take().unwrap().2;
+        // To all at once it is one request.
+        assert!(with_key || at > 0 || saved.is_some());
+        let Some(saved) = saved else {
+            all_have(&mut phones, 0, |_| true, &[&text]);
+            continue;
+        };
+        ended += 1;
+        let written = !saved.state.outbox.is_empty() || after;
+        phones[0].restart(&w, &saved);
+        let next = format!("after {text}");
+        phones[0].say(&id, &next);
+        all_have(&mut phones, 0, |_| true, &[&next]);
+        assert!(!written || (1..3).all(|i| phones[i].shown.contains_key(&text)), "{text} lost");
+        phones[0].wire.went();
+        phones[0].say(&id, &format!("last {text}"));
+        assert_eq!(phones[0].wire.went(), (1, 0), "{text}");
+    }
+    assert!(ended >= 5, "{ended}");
+}
+
+/// An app and its extension on one file, both sending at once: one of them reads the state again, and neither uses a
+/// place the other did (`left_once`).
+#[test]
+fn two_processes_on_one_state_share_its_chain() {
+    let w = world();
+    let (mut phones, id) = group(&w, "BOTH", 3, 1);
+    phones[0].say(&id, "key");
+    phones[0].wire.went();
+    phones[0].say(&id, "once");
+    assert_eq!(phones[0].wire.went(), (1, 0));
+    let dir = Folder::new("both");
+    let path = dir.0.join("state.sqlite");
+    let db = || Arc::new(StateDb::open_fresh(&path, KEY, Arc::new(|_| {})).unwrap());
+    phones[0].client.persist_to(Arc::new(DbStore::new(db(), None, None)), KEY).unwrap();
+    let open = || {
+        let db = db();
+        let Loaded::Newer { word, state, records } = db.load::<Demo>(None, &KEY).unwrap() else { panic!("a state") };
+        let (mut client, _) = Client::from_snapshot(inside(&w.url, 1), *state, records, false).unwrap();
+        client.set_zk_params(&w.zk).unwrap();
+        client.keep_in(Arc::new(DbStore::new(db, Some(word), None)), KEY);
+        client
+    };
+    const EACH: usize = 12;
+    let again = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for who in ["app", "extension"] {
+            let (open, id, again) = (&open, &id, &again);
+            scope.spawn(move || {
+                let mut client = open();
+                for n in 0..EACH {
+                    let text = format!("{who} {n}");
+                    while !wrote(&client, &text) {
+                        if client.send_group(id, Demo::Text(text.clone())).is_err() {
+                            again.fetch_add(1, Relaxed);
+                            client = open();
+                        }
+                    }
+                }
+            });
+        }
+    });
+    assert!(again.into_inner() > 0, "never at once");
+    let mut client = open();
+    for _ in 0..3 {
+        client.pass_time_for_tests(61_000);
+        client.sync(0).unwrap();
+        client.after_sync().unwrap();
+    }
+    assert_eq!(client.waiting(), 0);
+    phones[0].client = client;
+    let texts: Vec<String> =
+        ["app", "extension"].iter().flat_map(|w| (0..EACH).map(move |n| format!("{w} {n}"))).collect();
+    all_have(&mut phones, 0, |_| true, &texts.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// Whether a text is among what this state sent.
+fn wrote(client: &Client, text: &str) -> bool {
+    let state = client.saved().state;
+    let is = |m: &Vec<u8>| Message::<Demo>::decode(m).is_ok_and(|m| m.content == Demo::Text(text.into()));
+    let wrote = state.contacts.iter().any(|(_, contact)| contact.sent.iter().any(is));
+    wrote
+}
+
+/// The hub's folder is gone once a test is over, once it panicked, and when the hub never came to serve.
+#[test]
+fn a_hub_of_a_test_leaves_nothing_behind() {
+    let app = || AppConfig::for_tests(mesh_harness::APP);
+    for (what, starts, ends) in [("green", true, true), ("a panic", true, false), ("no start", false, false)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let before = move |dir: &std::path::Path| {
+                tx.send((dir.to_owned(), dir.join("data").is_dir())).unwrap();
+                assert!(starts, "meant: it does not start");
+            };
+            let node = one_node::serve_after(app(), before);
+            assert!(takes_them(&node.url));
+            assert!(ends, "meant: the test panics");
+        });
+        assert_eq!(test.join().is_ok(), ends, "{what}");
+        let (dir, had_data) = rx.recv().unwrap();
+        assert!(had_data && !dir.exists(), "{what}: {}", dir.display());
+    }
+}
+
+/// Three real nodes: the sender and who reads move from one to another, a node is killed under a message, one goes back
+/// to the release before (nobody is reached at once then) and comes again. `OY_BIN` this build's `oy`, `OY_OLD_BIN` the
+/// release's before.
+#[test]
+#[ignore = "real nodes: OY_BIN and OY_OLD_BIN"]
+fn a_mesh_that_changes_loses_and_doubles_nothing() {
+    const ON: &str = "[apps.demo.group_send]\ncli = 1";
+    let old = std::path::PathBuf::from(std::env::var_os("OY_OLD_BIN").expect("OY_OLD_BIN"));
+    let huge = 4_000_000_000u64;
+    let limits = format!(
+        "accounts_per_ip_per_day = 100000\nexpensive_per_ip_hour = {huge}\nanonymous_per_ip_minute = {huge}\n\
+         signed_per_device_minute = {huge}\nrequests_per_pair = 1000000\nrequest_recipients_per_sender = 1000000"
+    );
+    let mut mesh = mesh_harness::Mesh::start(&mesh_harness::binary(), 3, ON, &limits, false);
+    let urls = mesh.urls();
+    let takes = |mesh: &mesh_harness::Mesh, on: bool| {
+        let end = Instant::now() + Duration::from_secs(120);
+        let say = |n: &mesh_harness::Node| n.features().is_some_and(|f| (f["group_send"] == true) == on);
+        while !mesh.nodes.iter().all(say) {
+            assert!(Instant::now() < end, "never {on} at every node");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    takes(&mesh, true);
+    let w = World { url: urls[0].clone(), zk: mesh.zk.clone(), _node: None };
+    let (mut phones, id) = group(&w, "MESH", 4, 1);
+    let mut sent = Vec::new();
+    let mut say = |phones: &mut [Phone], text: &str| {
+        phones[0].wire.went();
+        phones[0].say(&id, text);
+        sent.push(text.to_owned());
+        phones[0].wire.went()
+    };
+    // A copy at the node somebody fetches at follows on its own.
+    let everywhere = |phones: &mut [Phone], text: &str| {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !phones[1..].iter().all(|p| p.shown.contains_key(text)) {
+            assert!(Instant::now() < end, "{text}: {:?}", phones.iter().map(|p| &p.shown).collect::<Vec<_>>());
+            for phone in &mut *phones {
+                phone.client.pass_time_for_tests(3_600_001);
+                phone.round();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    say(&mut phones, "key");
+    assert_eq!(say(&mut phones, "one node"), (1, 0));
+    for (i, phone) in phones.iter().enumerate() {
+        phone.wire.moves(&urls[(i + 1) % 3]);
+    }
+    assert_eq!(say(&mut phones, "moved"), (1, 0));
+    everywhere(&mut phones, "moved");
+    assert_eq!(say(&mut phones, "not fetched yet"), (1, 0));
+    for (i, phone) in phones.iter().enumerate() {
+        phone.wire.moves(&urls[(i + 2) % 3]);
+    }
+    everywhere(&mut phones, "not fetched yet");
+    // The one it is at dies with it; then another.
+    let at = 2;
+    mesh.nodes[at].kill();
+    say(&mut phones, "its node is dead");
+    phones.iter().for_each(|phone| phone.wire.moves(&urls[0]));
+    say(&mut phones, "through another");
+    mesh.nodes[at].begin();
+    mesh.nodes[at].ready();
+    everywhere(&mut phones, "its node is dead");
+    everywhere(&mut phones, "through another");
+    takes(&mesh, true);
+    // One of the release before: no node takes them any more.
+    say(&mut phones, "before the old one");
+    mesh.nodes[1].stop();
+    let new = std::mem::replace(&mut mesh.nodes[1].bin, old);
+    mesh.nodes[1].configure("", &limits);
+    mesh.nodes[1].begin();
+    mesh.nodes[1].ready();
+    say(&mut phones, "beside the old one");
+    phones[1].wire.moves(&urls[1]);
+    phones[2].wire.moves(&urls[1]);
+    everywhere(&mut phones, "beside the old one");
+    let there = || mesh.nodes[0].features().is_some_and(|f| f["group_send"] == true);
+    let end = Instant::now() + Duration::from_secs(120);
+    while there() {
+        assert!(Instant::now() < end, "it still takes them");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    say(&mut phones, "after it is off");
+    assert_eq!(say(&mut phones, "off").0, 0);
+    everywhere(&mut phones, "off");
+    mesh.nodes[1].stop();
+    mesh.nodes[1].bin = new;
+    mesh.nodes[1].configure(ON, &limits);
+    mesh.nodes[1].begin();
+    mesh.nodes[1].ready();
+    takes(&mesh, true);
+    phones[0].client.set_group_send(takes_them(&urls[0]));
+    say(&mut phones, "key again");
+    everywhere(&mut phones, "key again");
+    assert_eq!(say(&mut phones, "on again"), (1, 0));
+    everywhere(&mut phones, "on again");
+    let texts: Vec<&str> = sent.iter().map(String::as_str).collect();
+    all_have(&mut phones, 0, |_| true, &texts);
+}

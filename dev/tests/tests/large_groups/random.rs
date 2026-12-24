@@ -44,6 +44,8 @@ enum Route {
     Endorsed,
     /// A delivery that shows the recipient's key.
     Keyed,
+    /// To several accounts at once.
+    Once,
     Vault,
     Inbox,
     Ack,
@@ -60,6 +62,8 @@ struct Fault {
 }
 
 const STORED: &str = "stored";
+/// Messages the hub took for several accounts at once.
+static ONCE: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct Net {
@@ -84,6 +88,7 @@ impl Line {
             _ if deliver && keyed => vec![Route::Keyed, Route::Deliver],
             _ if deliver => vec![Route::Deliver],
             api::INBOX_ACK => vec![Route::Ack],
+            api::GROUP_SEND => vec![Route::Once],
             api::LOOKUP => vec![Route::Lookup],
             wire::VAULT if method == "GET" => vec![Route::Vault],
             _ if path.starts_with(api::INBOX) => vec![Route::Inbox],
@@ -123,7 +128,12 @@ impl Transport for Line {
                 self.0.request(method, path, headers, body).map(|_| Response { status: f.status, body: Vec::new() })
             }
             Some(f) => Ok(Response { status: f.status, body: f.body.as_bytes().to_vec() }),
-            None => self.0.request(method, path, headers, body),
+            None => {
+                let answer = self.0.request(method, path, headers, body);
+                let once = routes == [Route::Once] && answer.as_ref().is_ok_and(|a| a.status == 202);
+                ONCE.fetch_add(once.into(), Ordering::Relaxed);
+                answer
+            }
         }
     }
 }
@@ -283,6 +293,20 @@ impl World<'_> {
                 world.client(d).after_sync().unwrap();
             }
         }
+        // Everyone wrote to each group, so everyone knows who reads what is encrypted once.
+        for d in 0..world.devices.len() {
+            for (id, in_it) in world.groups.clone() {
+                if in_it.contains(&world.devices[d].person) {
+                    world.client(d).send_group(&id, Demo::Text("hello".into())).unwrap();
+                }
+            }
+        }
+        for _ in 0..2 {
+            for d in 0..world.devices.len() {
+                world.read(d, 0).unwrap();
+                world.client(d).after_sync().unwrap();
+            }
+        }
         for device in &mut world.devices {
             *device.net.lock().unwrap() = Net::default();
             device.shown.clear();
@@ -299,6 +323,7 @@ impl World<'_> {
     fn add(&mut self, person: usize, client: Client, net: Arc<Mutex<Net>>, line: Arc<dyn Transport>) -> usize {
         let mut client = client;
         clock(&self.ahead, &mut client);
+        client.set_group_send(!self.seed.is_multiple_of(4));
         let (client, born) = (Mutex::new(client), self.step);
         self.devices.push(Device { person, client, net, line, born, gone: false, away: 0, shown: BTreeMap::new() });
         self.devices.len() - 1
@@ -777,7 +802,11 @@ impl World<'_> {
                 let more = 1 + self.random.below(self.ids.len() - 1);
                 self.send(d, None, (person + more) % self.ids.len())?;
             }
-            25..45 => self.send(d, Some(g), person)?,
+            25..45 => {
+                for _ in 0..1 + self.random.below(3) {
+                    self.send(d, Some(g), person)?;
+                }
+            }
             45..62 => {
                 let read = self.read(d, 0);
                 self.say(format!("device {d} reads: {read:?}"));
@@ -831,7 +860,12 @@ impl World<'_> {
                 let first = alive.iter().copied().find(|o| self.devices[*o].person == person).unwrap();
                 self.swap(first)?;
             }
-            88..90 => {
+            88 => {
+                let on = self.random.below(3) > 0;
+                self.client(d).set_group_send(on);
+                self.say(format!("device {d} sends to several at once: {on}"));
+            }
+            89 => {
                 let times = 1 + self.random.below(4);
                 self.failing(d, times);
                 self.say(format!("device {d} fails at the end of {times} receives"));
@@ -844,6 +878,8 @@ impl World<'_> {
                     Route::Deliver,
                     Route::Endorsed,
                     Route::Keyed,
+                    Route::Once,
+                    Route::Once,
                     Route::Vault,
                     Route::Inbox,
                     Route::Ack,
@@ -852,6 +888,16 @@ impl World<'_> {
                 let route = *self.random.one(&routes);
                 let kinds: &[(u16, &'static str)] = match route {
                     Route::Endorsed | Route::Keyed => &[(403, "")],
+                    Route::Once => &[
+                        (503, ""),
+                        (503, STORED),
+                        (429, "ip 20"),
+                        (429, "pair 20"),
+                        (0, ""),
+                        (403, ""),
+                        (404, ""),
+                        (400, ""),
+                    ],
                     Route::Deliver => &[(503, ""), (429, "ip 20"), (429, "pair 20"), (507, ""), (0, "")],
                     Route::Groups(_) => &[(503, ""), (503, STORED), (429, "device 20"), (429, ""), (0, "")],
                     Route::Lookup => &[(503, ""), (429, "device 20"), (429, ""), (0, "")],
@@ -1074,6 +1120,13 @@ fn path_to(user: &str) -> String {
     api::deliver_path(&user.try_into().unwrap())
 }
 
+/// `hub`, the node of a mesh: it takes messages to several accounts.
+fn in_mesh() -> one_node::OneNode {
+    let mut app = AppConfig::for_tests("demo");
+    (app.group_size, app.add_devices, app.vault, app.vault_enforce) = (GROUP_SIZE, true, true, true);
+    one_node::serve(app)
+}
+
 /// `seeds` seeds, some at a time; how many Yos they sent.
 fn seeds(from: u64, count: u64, steps: usize, threads: usize) -> usize {
     let next = std::sync::atomic::AtomicU64::new(from);
@@ -1081,13 +1134,13 @@ fn seeds(from: u64, count: u64, steps: usize, threads: usize) -> usize {
     std::thread::scope(|scope| {
         for _ in 0..threads {
             scope.spawn(|| {
-                let (url, zk) = hub(GROUP_SIZE);
+                let node = in_mesh();
                 loop {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
                     if seed >= from + count {
                         return;
                     }
-                    let mut world = World::new(&url, &zk, seed);
+                    let mut world = World::new(&node.url, &node.zk, seed);
                     if let Err(why) = world.run(steps) {
                         let (mut log, mut why) = (world.log.join("\n"), why);
                         for (p, id) in world.ids.iter().enumerate() {
@@ -1116,7 +1169,10 @@ fn setting(name: &str, or: u64) -> u64 {
 fn a_few_random_orders_lose_nothing() {
     match std::env::var("SEED") {
         Ok(seed) => _ = seeds(seed.parse().unwrap(), 1, setting("STEPS", 60) as usize, 1),
-        Err(_) => _ = seeds(1, 12, 60, 6),
+        Err(_) => {
+            seeds(1, 12, 60, 6);
+            assert!(ONCE.load(Ordering::Relaxed) > 0, "none went to several at once");
+        }
     }
 }
 
@@ -1126,5 +1182,6 @@ fn a_few_random_orders_lose_nothing() {
 fn many_random_orders_lose_nothing() {
     let (from, count) = (setting("SEED_FROM", 1000), setting("SEEDS", 300));
     let sent = seeds(from, count, setting("STEPS", 60) as usize, 8);
-    println!("{count} seeds from {from}, {sent} Yos");
+    let once = ONCE.load(Ordering::Relaxed);
+    println!("{count} seeds from {from}, {sent} Yos, {once} requests to several accounts at once");
 }

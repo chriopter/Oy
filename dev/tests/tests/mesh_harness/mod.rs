@@ -365,6 +365,12 @@ impl Inside {
             oy_hub::ohttp::pq_key_config(oy_hub::config::TEST_OHTTP_PQ_KEY_ID, &oy_hub::config::TEST_OHTTP_PQ_KEY);
         Arc::new(Inside { ohttp: Ohttp::new(line.clone(), line, vec![config]), traffic })
     }
+
+    /// `new`, for the app and build named (`Yo-App`).
+    pub fn with_app(url: &str, rtt_ms: u64, app: &str) -> Arc<Inside> {
+        let Ok(Inside { ohttp, traffic }) = Arc::try_unwrap(Inside::new(url, rtt_ms)) else { unreachable!() };
+        Arc::new(Inside { ohttp: ohttp.with_app(app), traffic })
+    }
 }
 
 impl Transport for Inside {
