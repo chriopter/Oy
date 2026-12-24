@@ -910,6 +910,108 @@ fn new_keys_from_two_devices_at_once_end_with_the_last_one_everywhere() {
     assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false]), "taken at once");
 }
 
+/// A friend with two devices, one of which changes something for a third person, wrote it to the storage and told nobody.
+struct Left {
+    a: Client,
+    line: Arc<Watch>,
+    b: Client,
+    b_line: Arc<Watch>,
+    b_id: String,
+    began: Client,
+    third: Client,
+    third_line: Arc<Watch>,
+    before: Option<[u8; 32]>,
+    new: Option<[u8; 32]>,
+    world: World,
+}
+
+/// `known`: the third person is a friend of the device that stays, else of the other one alone.
+fn left(name: &str, known: bool) -> Left {
+    let Pair { mut a, line, mut b, b_id, _world: world, .. } = pair(name);
+    let began_line = Watch::new(&world, 0);
+    let mut began = register(began_line.clone(), &format!("{name}BBB"), Some(b.account_secret()), &world.zk);
+    rounds(2, &mut [&mut a, &mut b, &mut began]);
+    let third = befriend(&world, if known { &mut b } else { &mut began }, &format!("{name}THIRD"));
+    let (b_line, third_line) = (Watch::new(&world, 0), Watch::new(&world, 0));
+    let on = |line: &Arc<Watch>, c: &Client| {
+        let mut c = Client::restore(line.clone(), &c.saved()).unwrap();
+        c.set_zk_params(&world.zk).unwrap();
+        c
+    };
+    let (mut b, mut third) = (on(&b_line, &b), on(&third_line, &third));
+    rounds(2, &mut [&mut a, &mut b, &mut began, &mut third]);
+    texts(&mut b);
+    let before = b.saved().state.profile_key;
+    assert_eq!(key_of(&third, &b_id), before);
+    began_line.no_deliveries();
+    let _ = began.set_blocked(third.user_id(), true);
+    let state = began.saved().state;
+    let new = state.profile_key;
+    assert!(new != before && !state.access_key_told, "begun, and nobody told");
+    Left { a, line, b, b_line, b_id, began, third, third_line, before, new, world }
+}
+
+impl Left {
+    /// All of it done: the friend at once, the third person not any more.
+    fn is_finished(&mut self) {
+        let state = self.b.saved().state;
+        assert_eq!((state.profile_key, state.access_key_told), (self.new, true), "{:?}", self.b.drop_reasons());
+        assert_eq!(key_of(&self.a, &self.b_id), self.new);
+        self.line.to("");
+        self.a.send(&self.b_id, text("one")).unwrap();
+        assert_eq!((kept(&self.a), self.line.to(&self.b_id)), (0, vec![false]), "taken at once");
+        // As a client that says nothing of having been told late.
+        self.third_line.hub_of_before();
+        let _ = self.third.send(&self.b_id, text("still"));
+        assert_eq!(kept(&self.third), 1, "not taken from the third");
+        assert_eq!(texts(&mut self.b), ["one"]);
+    }
+}
+
+/// A device began something and left; the account's other device takes it out and reads of it only then. Nobody else is
+/// there to finish it: it does so at once.
+#[test]
+fn what_a_device_began_and_left_is_finished_by_the_one_that_stays() {
+    for (name, known) in [("LEFT", false), ("LEFTKNOWN", true)] {
+        let mut l = left(name, known);
+        assert!(l.b.remove_device_by_key(&l.began.device_key()).unwrap());
+        assert_eq!(l.b.saved().state.profile_key, l.before, "not read yet");
+        l.b.read_storage_for_tests().unwrap();
+        rounds(2, &mut [&mut l.b, &mut l.a]);
+        l.is_finished();
+    }
+}
+
+/// Two devices stay, both know what the one that left began, and both finish it, one while the other is in the middle:
+/// it is the same either way, and done twice changes nothing.
+#[test]
+fn what_a_device_began_and_left_may_be_finished_by_two() {
+    let mut l = left("BOTH", false);
+    let c_line = Watch::new(&l.world, 0);
+    let mut c = register(c_line.clone(), "BOTHBBB", Some(l.b.account_secret()), &l.world.zk);
+    rounds(2, &mut [&mut l.b, &mut c]);
+    for one in [&l.b, &c] {
+        let state = one.saved().state;
+        assert_eq!((state.profile_key, state.access_key_told), (l.new, false), "known, left to who began it");
+    }
+    l.b_line.no_deliveries();
+    c_line.no_deliveries();
+    assert!(l.b.remove_device_by_key(&l.began.device_key()).unwrap());
+    let _ = l.b.maintenance();
+    assert!(!c.remove_device_by_key(&l.began.device_key()).unwrap(), "out already");
+    let _ = c.maintenance();
+    let tells = |line: &Watch| line.asked.lock().unwrap().iter().filter(|p| *p == api::ACCESS_KEY).count();
+    let told = (tells(&l.b_line), tells(&c_line));
+    c_line.hub_itself();
+    rounds(1, &mut [&mut c]);
+    l.b_line.hub_itself();
+    rounds(2, &mut [&mut l.b, &mut c, &mut l.a]);
+    assert!(tells(&l.b_line) > told.0 && tells(&c_line) > told.1, "both told the hub");
+    let state = c.saved().state;
+    assert_eq!((state.profile_key, state.access_key_told), (l.new, true));
+    l.is_finished();
+}
+
 /// One device missed a friend's new key, its sibling has it: refused, it takes the sibling's from the storage and does
 /// not wipe it there.
 #[test]

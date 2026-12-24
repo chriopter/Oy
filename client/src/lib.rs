@@ -3402,7 +3402,10 @@ impl<C: AppContent> Client<C> {
     /// wait for each other. At worst a contact hears of it twice.
     pub(crate) fn take_over_rotation(&mut self) {
         let made_at = self.state.storage.profile_key_gen.at;
-        let due = !self.state.profile_key_taken || (self.clock)() >= made_at.saturating_add(ROTATION_TAKEOVER_MS);
+        // The account's only device: whoever began it left, perhaps before this one read of it (`retire_sibling`).
+        let alone = self.state.own_roster_known && self.own_audience().is_empty();
+        let late = (self.clock)() >= made_at.saturating_add(ROTATION_TAKEOVER_MS);
+        let due = !self.state.profile_key_taken || alone || late;
         if due && self.state.key_walk.is_none() && self.rotation_elsewhere() {
             self.note("profile key: a rotation another device or a build of before began, delivered from here".into());
             self.key_due_to_all();

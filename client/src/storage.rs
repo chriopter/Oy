@@ -2212,6 +2212,34 @@ mod owed {
             assert_eq!(c.state.key_walk.is_some(), taken_over, "delivered {:?}", c.state.storage.profile_key_delivered);
         }
     }
+
+    /// What another device began: the account's only device finishes it at once. With one more there, or not knowing yet
+    /// who is, after a while: the storage does not say who began it, and that one may be at it.
+    #[test]
+    fn what_another_device_began_waits_only_while_one_may_be_at_it() {
+        for (known, others, late, due) in [
+            (true, 0, false, true),
+            (true, 1, false, false),
+            (false, 0, false, false),
+            (true, 1, true, true),
+            (false, 0, true, true),
+        ] {
+            let line = std::sync::Arc::new(Offline);
+            let mut c =
+                Client::<Demo>::registering(line, "BEGUN", None, None, None, crate::Push::none(), None).unwrap();
+            (c.state.profile_key, c.state.profile_key_gen, c.state.profile_key_taken) = (Some([2; 32]), 2, true);
+            c.state.storage.profile_key.set(Some(oyip::b64(&[2u8; 32])), 100);
+            c.state.storage.profile_key_gen.set(2, 100);
+            c.state.storage.profile_key_delivered.set((1, String::new()), 100);
+            c.state.own_roster_known = known;
+            c.state.siblings = (0..others).map(|i| crate::state::Slot { key: [7 + i; 32], slot: 2 + i }).collect();
+            let now = if late { 100 + 3600 * 1000 } else { 101 };
+            c.set_clock(std::sync::Arc::new(move || now));
+            c.take_over_rotation();
+            assert_eq!(c.state.key_walk.is_some(), due, "known {known}, others {others}, late {late}");
+        }
+    }
+
     /// A device that does not know a friend yet (just linked, or the storage read before) blocks them: a stranger there,
     /// yet still the account's friend, and what waits for them on another device is not dropped.
     #[test]
