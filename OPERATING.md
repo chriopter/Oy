@@ -510,15 +510,13 @@ configuration asked for when it was taken.
 3. The section out of hub.toml (a release before refuses to start with it), then the binary, node by node. The
    envelopes stay as they were sealed, and a release before hands them to any build.
 
-**What is left, and is lost:** a device whose app goes back to a build that cannot read them only *after* the hubs went
-back, while such an envelope still waits for it, drops it unread. The same where only a hub of the release before heard of
-the older build, on a day the device was seen with the newer one (`device_seen` keeps the newer of a day), and this
-release makes the envelope before the device's next fetch. So put no app back while the hubs run a release before,
-or wait until its devices have fetched.
+**What is left, and is lost:** what a hub of the *release before* hands to an app that cannot read it. That is a device
+whose app went back after its messages were made ordinary envelopes, or before it on the same day, if only a hub of the
+release before saw that. So put no app back while the hubs run a release before, or wait until its devices have fetched.
 
-**Forward again:** the section into hub.toml with the update, before the new release starts (the running one reads the
-file only at its start or a reload). Without the section a hub cannot tell which builds read the envelopes made ordinary
-ones, and hands them to any.
+**Forward again:** a hub of this release hands such an envelope only to a build that reads it, with the section in hub.toml
+or without: the mesh remembers the builds each node was last configured with (`group_first_build`; the highest counts, and
+where none is known nobody is handed one). The section decides only whether new messages are taken.
 
 Counted, sums only (`stat`): `group-send`, `group-send-accounts`, `group-back-devices`, `-old`, `-full`, `-unknown`,
 `-later` (accounts given back, by why), `expired` and `group-expired` (envelopes nobody fetched in time); by the hour
