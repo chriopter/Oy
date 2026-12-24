@@ -4246,6 +4246,121 @@ async fn a_node_killed_after_an_acknowledgement_leaves_nothing_and_pushes_nothin
     assert_eq!(pushes(&cluster, "ackcrash"), 2, "one push a Yo");
 }
 
+/// `held` acknowledged at `url` all at once, each again while told "later" (`503`): the slowest answer, the most under way
+/// at once, and how many were told "later". An answer that does not come is a hub that hangs.
+async fn ack_storm(url: String, held: Vec<(Arc<Phone>, u64)>) -> (Duration, usize, usize) {
+    let (now, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let start = Arc::new(tokio::sync::Barrier::new(held.len()));
+    let acks: Vec<_> = held
+        .into_iter()
+        .map(|(phone, id)| {
+            let (url, now, most, start) = (url.clone(), now.clone(), most.clone(), start.clone());
+            tokio::spawn(async move {
+                let (mut slowest, mut later) = (Duration::ZERO, 0);
+                start.wait().await;
+                loop {
+                    let began = std::time::Instant::now();
+                    most.fetch_max(now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                    let answer =
+                        tokio::time::timeout(Duration::from_secs(30), ack_status(&phone, &url, vec![id])).await;
+                    now.fetch_sub(1, Ordering::Relaxed);
+                    slowest = slowest.max(began.elapsed());
+                    match answer.expect("an acknowledgement without an answer: the hub hangs").as_u16() {
+                        204 => return (slowest, later),
+                        503 => later += 1,
+                        other => panic!("acknowledged: {other}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+        })
+        .collect();
+    let (mut slowest, mut later) = (Duration::ZERO, 0);
+    for ack in acks {
+        let (took, told) = ack.await.unwrap();
+        (slowest, later) = (slowest.max(took), later + told);
+    }
+    (slowest, most.load(Ordering::Relaxed) as usize, later)
+}
+
+/// Far more acknowledgements at once than a hub has places for its database (32) and for deletes after the answer (256):
+/// all answered, and a Yo, a fetch and `oy status` go on beside them. With all nodes there, with one cut off, and while
+/// the leader is lost and another elected. Nothing is left at any node after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn five_hundred_acknowledgements_at_once_hold_up_nobody() {
+    const PHONES: u8 = 20;
+    const EACH: u8 = 25;
+    let cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let [here, other] = [(leader + 1) % 3, (leader + 2) % 3];
+    let url = cluster.urls[here].clone();
+    let mut phones = Vec::new();
+    for n in 0..PHONES {
+        phones.push(Arc::new(Phone::register_with_prekeys(&url, &format!("storm{n}"), [100 + n; 16], 1).await));
+    }
+    let beside = Phone::register_with_prekeys(&url, "beside", [99; 16], 1).await;
+    for what in ["all there", "all there again", "one cut off", "the leader lost"] {
+        for phone in &phones {
+            futures_util::future::join_all((0..EACH).map(|n| Phone::deliver_to(&url, phone, n))).await;
+        }
+        let mut held = Vec::new();
+        for phone in &phones {
+            let items = phone.inbox(&url, 0).await.items;
+            assert_eq!(items.len(), usize::from(EACH));
+            held.extend(items.iter().map(|item| (phone.clone(), item.id)));
+        }
+        let away = match what {
+            "one cut off" => Some(other),
+            "the leader lost" => Some(leader),
+            _ => None,
+        };
+        if let Some(i) = away {
+            cluster.signal(i, "-STOP");
+        }
+        let storm = tokio::spawn(ack_storm(url.clone(), held));
+        // The most a Yo, a fetch and the status took, and how often each went.
+        let (mut worst, mut rounds, mut elected) = ([Duration::ZERO; 3], 0, away != Some(leader));
+        while !storm.is_finished() || !elected {
+            let within = Duration::from_secs(15);
+            let began = std::time::Instant::now();
+            tokio::time::timeout(within, Phone::deliver_to(&url, &beside, 1)).await.expect("no Yo goes");
+            let sent = began.elapsed();
+            let items = tokio::time::timeout(within, beside.inbox(&url, 0)).await.expect("no fetch is answered").items;
+            assert!(!items.is_empty(), "{what}: the Yo is not there");
+            let fetched = began.elapsed() - sent;
+            beside.ack(&url, items.iter().map(|item| item.id).collect()).await;
+            let asked = std::time::Instant::now();
+            let status = tokio::task::block_in_place(|| cluster.status(here));
+            // Not of a stopped node: its status would never answer.
+            if !elected {
+                elected = status["role"] == "leader"
+                    || tokio::task::block_in_place(|| cluster.status(other))["role"] == "leader";
+            }
+            for (worst, took) in worst.iter_mut().zip([sent, fetched, asked.elapsed()]) {
+                *worst = took.max(*worst);
+            }
+            rounds += 1;
+            assert!(began.elapsed() < Duration::from_secs(60) && rounds < 2000, "{what}: no new leader");
+        }
+        let (slowest, at_once, later) = storm.await.unwrap();
+        eprintln!(
+            "{what}: {at_once} at once, slowest {slowest:?}, told later {later}; beside them {rounds} rounds, the worst \
+             Yo {:?}, fetch {:?}, status {:?}",
+            worst[0], worst[1], worst[2]
+        );
+        if let Some(i) = away {
+            cluster.signal(i, "-CONT");
+            cluster.three_voters().await;
+        }
+        for phone in &phones {
+            let hex = hex(&phone.device);
+            wait_for("nothing left anywhere", Duration::from_secs(70), || cluster.stray_rows(WAITING, &hex) == 0).await;
+            assert!(phone.inbox(&url, 0).await.items.is_empty(), "{what}: handed out again");
+        }
+    }
+}
+
 /// A Yo taken by a node that does not have the reader's push token yet, set at another a moment before (a new phone, a
 /// token replaced): pushed all the same, once per Yo; none for one fetched meanwhile, and none to a device without a token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
