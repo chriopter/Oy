@@ -3220,8 +3220,11 @@ impl<C: AppContent> Client<C> {
             }
         }
         let queued = self.queue_due_keys()?;
-        // Another device gives the contacts this key, and tells the hub after them.
-        if !self.state.access_key_told && !self.rotation_elsewhere() {
+        // Another device gives the contacts this key, and tells the hub after them; one that is off did not when it had
+        // to at the latest. Told twice changes nothing, and whoever has the new key already is let in.
+        let elsewhere = self.rotation_elsewhere()
+            && !passed((self.clock)(), self.state.storage.profile_key_gen.at, 2 * KEY_WORDS_FIRST_MS);
+        if !self.state.access_key_told && !elsewhere {
             if self.state.key_walk.is_some() && !self.key_words_late() {
                 return Ok(());
             }

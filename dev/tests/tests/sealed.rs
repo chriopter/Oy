@@ -1187,6 +1187,32 @@ fn yes_and_gone(name: &str, taken: bool) {
     assert!(came.is_some_and(|m| m <= 3), "{came:?}");
 }
 
+/// The account's other device began something, told the storage, and is switched off, not out. The one that is on
+/// finishes it soon.
+#[test]
+fn what_a_device_began_that_is_off_is_finished_soon() {
+    let mut l = left("OFF", false);
+    let clock = Moved::default();
+    clock.on(&mut l.b);
+    l.b.read_storage_for_tests().unwrap();
+    let mut after = None;
+    for minute in 0..=30 {
+        rounds(1, &mut [&mut l.b, &mut l.a]);
+        if l.b.saved().state.access_key_told {
+            after = Some(minute);
+            break;
+        }
+        clock.pass(&mut l.b, MINUTE);
+    }
+    assert!(after.is_some_and(|m| m <= 2), "{after:?}");
+    let _ = l.a.send(&l.b_id, text("one"));
+    let came = comes(&mut l.b, &clock, &mut l.a, 30);
+    assert!(came.is_some_and(|m| m <= 3), "{came:?}");
+    l.third_line.hub_of_before();
+    let _ = l.third.send(&l.b_id, text("still"));
+    assert_eq!(kept(&l.third), 1, "not taken from the third");
+}
+
 /// One device missed a friend's new key, its sibling has it: refused, it takes the sibling's from the storage and does
 /// not wipe it there.
 #[test]
