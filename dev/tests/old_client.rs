@@ -37,6 +37,7 @@ impl Transport for Http {
 
 /// A database of the new build (`DB`) opened as this version's app does: the names of the friends it shows, before it
 /// asked the hub anything and after it read the storage there, saved in the database again. `WRITES`: adds one too.
+/// `LOOK`: only opened, the hub not asked.
 fn read_database(db: &str) {
     let (url, zk): (String, Vec<u8>) =
         serde_json::from_slice(&std::fs::read(std::env::var("STATE").unwrap()).unwrap()).unwrap();
@@ -53,6 +54,10 @@ fn read_database(db: &str) {
         c.friends().into_iter().map(|f| (f.user, f.name.unwrap_or_default())).collect()
     };
     let there = names(&client);
+    if std::env::var("LOOK").is_ok() {
+        std::fs::write(std::env::var("STATE").unwrap(), serde_json::to_vec(&(&there, &there)).unwrap()).unwrap();
+        return;
+    }
     client.sync(0).unwrap();
     client.acknowledge_only(|_| true);
     if let Ok(friend) = std::env::var("WRITES") {

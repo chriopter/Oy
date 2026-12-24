@@ -56,6 +56,9 @@ pub struct StateDb {
     /// The kinds of the contacts' own rows the database had when read on demand (`load_backed`): what a write there
     /// deletes of a contact it rewrites.
     contact_kinds: Mutex<Vec<String>>,
+    /// For tests: how many more saves the disk has room for, and how many it had none for (`full_after_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    room: Mutex<(Option<usize>, usize)>,
 }
 
 struct Snapshot {
@@ -108,7 +111,44 @@ impl StateDb {
             kept: Mutex::new(None),
             snapshot: Mutex::new((None, 0)),
             contact_kinds: Mutex::new(Vec::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            room: Mutex::new((None, 0)),
         })
+    }
+
+    /// For tests: the disk is full after `saves` more saves and stays so; none: there is room again.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn full_after_for_tests(&self, saves: Option<usize>) {
+        *self.room.lock().unwrap() = (saves, 0);
+    }
+
+    /// For tests: how many saves found the disk full.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn full_for_tests(&self) -> usize {
+        self.room.lock().unwrap().1
+    }
+
+    /// SQLite's own `SQLITE_FULL`, with all of the save written but not committed: the database may not grow, and is
+    /// written on until it would have to.
+    #[cfg(any(test, feature = "test-support"))]
+    fn room_for_tests(&self, conn: &Connection) -> Result<()> {
+        let mut room = self.room.lock().unwrap();
+        match &mut room.0 {
+            None => return Ok(()),
+            Some(0) => room.1 += 1,
+            Some(left) => {
+                *left -= 1;
+                return Ok(());
+            }
+        }
+        let pragma = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).map_err(cipher::sqlite_error);
+        let pages = pragma("PRAGMA page_count")?;
+        pragma(&format!("PRAGMA max_page_count = {}", pages + 1))?;
+        let full = conn.execute_batch("CREATE TABLE no_room(x); INSERT INTO no_room VALUES (zeroblob(50000000))");
+        pragma("PRAGMA max_page_count = 1073741823")?;
+        let error = full.expect_err("the disk is full");
+        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        Err(cipher::sqlite_error(error))
     }
 
     /// Every later access runs within `access` (none: unguarded, a process that is never suspended).
@@ -312,6 +352,8 @@ impl StateDb {
                     if held.is_some_and(|held| !held()) {
                         return Err(Error::Save(TURN_ENDED.into()));
                     }
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.room_for_tests(&tx)?;
                     tx.commit().map_err(cipher::sqlite_error)?;
                     if guarded {
                         checkpoint(conn);
@@ -335,6 +377,8 @@ impl StateDb {
             if held.is_some_and(|held| !held()) {
                 return Err(Error::Save(TURN_ENDED.into()));
             }
+            #[cfg(any(test, feature = "test-support"))]
+            self.room_for_tests(&tx)?;
             tx.commit().map_err(cipher::sqlite_error)?;
             snapshot.word = word.clone();
             self.keep(clears, snapshot);

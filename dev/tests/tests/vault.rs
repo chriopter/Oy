@@ -7033,6 +7033,155 @@ fn what_this_build_saves_loads_in_the_builds_of_before() {
     }
 }
 
+/// The database as it is on the disk now, opened by a build of before that asks the hub nothing: whom it shows.
+fn seen_by_a_build_of_before(bin: &str, file: &std::path::Path, url: &str, zk: &[u8]) -> Names {
+    let copy = file.with_extension("copy");
+    let beside = |path: &std::path::Path, end: &str| std::path::PathBuf::from(format!("{}{end}", path.display()));
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(beside(&copy, end));
+        if beside(file, end).exists() {
+            std::fs::copy(beside(file, end), beside(&copy, end)).unwrap();
+        }
+    }
+    let state = file.with_extension("json");
+    std::fs::write(&state, serde_json::to_vec(&(url, zk)).unwrap()).unwrap();
+    let mut app = std::process::Command::new(std::env::var(bin).expect(bin));
+    app.env("STATE", &state).env("READ", &copy).env("LOOK", "1").env("APP", "dry/ios/100");
+    let ran = app.output().unwrap();
+    assert!(ran.status.success(), "{bin}: {}", String::from_utf8_lossy(&ran.stderr));
+    let (there, _): (Shown, Shown) = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    there.into_iter().collect()
+}
+
+/// The disk full at any save of an update from a build of before, of the storage's move and of a new key in it, and the
+/// app ended right there; every other time it starts once more with the disk still full. With room again it is the same
+/// device with every friend, what waited to go out and to come in is there once, the move is gone on with by itself, and
+/// the builds of before open what is on the disk, as it broke off and at the end.
+#[test]
+#[ignore = "needs OLD_BIN and OLDER_BIN"]
+fn a_full_disk_at_any_save_of_the_move_loses_nothing() {
+    for (way, enforced, keys) in [("UPDATE", false, 0), ("MOVE", true, 0), ("NEWKEY", true, 2)] {
+        for n in 0.. {
+            let bin = ["OLDER_BIN", "OLD_BIN"][n % 2];
+            let what = format!("{way}, full after {n} saves, {bin}");
+            let (url, zk) = hub();
+            let zk = zk.of("dry").to_vec();
+            let transport = ohttp_as(&url, "dry", "ios/100");
+            let dir = std::env::temp_dir().join(format!("oy-full-{}-{way}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("b.sqlite");
+            let (mut a, recovery) = with_pals(&transport, &zk, &format!("FULL{way}{n}"), 5);
+            let mut friend = register(transport.clone(), &format!("FRIEND{way}{n}"), None, &zk);
+            a.set_friend(friend.user_id(), Some("Friend".into()), None).unwrap();
+            go_on(&mut a).unwrap();
+            let mut b = through_on_demand(&transport, &recovery, &zk, &file);
+            for _ in 0..2 {
+                go_on(&mut b).unwrap();
+                go_on(&mut a).unwrap();
+            }
+            let (number, all) = (b.device_number(), names(&a));
+            assert_eq!((names(&b), all.len()), (all.clone(), 6), "{what}");
+            // Both have written to each other: a message with no network goes into the outbox.
+            b.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+            go_on(&mut friend).unwrap();
+            friend.send(b.user_id(), Demo::Text("hi".into())).unwrap();
+            go_on(&mut b).unwrap();
+            go_on(&mut a).unwrap();
+            drop(b);
+            // The build of before had it last: opened, synced and saved.
+            let state = dir.join("state.json");
+            std::fs::write(&state, serde_json::to_vec(&(&url, &zk)).unwrap()).unwrap();
+            let mut app = std::process::Command::new(std::env::var(bin).expect(bin));
+            let ran = app.env("STATE", &state).env("READ", &file).env("APP", "dry/ios/100").output().unwrap();
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stderr));
+            // What waits: one to go out, queued with no network, and one to come in.
+            let line = Cut::new(&transport);
+            let own: Arc<dyn Transport> = Arc::new(line.clone());
+            let mut b = ready(Client::open_backed(own.clone(), database(&file), [9; 32]).unwrap(), &zk);
+            line.after(Some((0, false)));
+            let sent = b.send(friend.user_id(), Demo::Text("queued".into()));
+            // Beside the copy for the own other device.
+            let to_friend = b.outbox_view().iter().filter(|e| e.user == friend.user_id()).count();
+            assert_eq!(to_friend, 1, "{what}: queued, {sent:?}");
+            drop(b);
+            line.after(None);
+            friend.send(a.user_id(), Demo::Text("waiting".into())).unwrap();
+            if enforced {
+                a.set_vault_enforced(true).unwrap();
+                go_on(&mut a).unwrap();
+            }
+            for _ in 0..keys {
+                a.rekey_vault().unwrap();
+                go_on(&mut a).unwrap();
+            }
+
+            let start = |db: &Arc<oy_client::statedb::StateDb>| -> Result<(), Error> {
+                let mut b = ready(Client::open_backed(own.clone(), db.clone(), [9; 32])?, &zk);
+                if enforced {
+                    b.set_vault_enforced(true)?;
+                }
+                for _ in 0..2 {
+                    b.vault_sync()?;
+                    b.sync(0)?;
+                    b.write_storage()?;
+                }
+                Ok(())
+            };
+            let db = database(&file);
+            db.full_after_for_tests(Some(n));
+            let went = start(&db);
+            let full = db.full_for_tests() > 0;
+            drop(db);
+            for old in ["OLDER_BIN", "OLD_BIN"] {
+                let shown = seen_by_a_build_of_before(old, &file, &url, &zk);
+                assert_eq!(shown, all, "{what} {went:?}: opened by {old} as it broke off");
+            }
+            if n % 4 > 1 {
+                let db = database(&file);
+                db.full_after_for_tests(Some(0));
+                let _ = start(&db);
+            }
+
+            // Room again, the app started anew.
+            let mut b = ready(Client::open_backed(own.clone(), database(&file), [9; 32]).unwrap(), &zk);
+            if enforced {
+                b.set_vault_enforced(true).unwrap();
+            }
+            let is = |e: &Event<Demo>, wanted: &str| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == wanted);
+            let (mut came, mut went_out) = (0, 0);
+            for _ in 0..4 {
+                b.vault_sync().unwrap_or_else(|e| panic!("{what} {went:?}: {e}"));
+                let events = b.sync(0).unwrap_or_else(|e| panic!("{what} {went:?}: {e}"));
+                came += events.iter().filter(|e| is(e, "waiting")).count();
+                b.acknowledge_only(|_| true);
+                b.write_storage().unwrap_or_else(|e| panic!("{what} {went:?}: {e}"));
+                go_on(&mut a).unwrap();
+                went_out += friend.sync(0).unwrap().iter().filter(|e| is(e, "queued")).count();
+                friend.acknowledge_only(|_| true);
+            }
+            assert_eq!((came, went_out), (1, 1), "{what} {went:?}: came in, went out");
+            assert_eq!((names(&b), names(&a)), (all.clone(), all.clone()), "{what} {went:?}");
+            assert_eq!(b.device_number(), number, "{what}: the same device");
+            assert_eq!(devices_twice(&mut a).0.len(), 2, "{what}: none registered again");
+            assert!(b.storage_saved_at().is_some(), "{what} {went:?}: all of it at the hub");
+            if enforced {
+                assert_eq!(pages_elsewhere(&mut a), [0; 0], "{what} {went:?}: all moved");
+            }
+            assert_eq!(names(&through(transport.clone(), &recovery, &zk)), all, "{what} {went:?}: a new device");
+            drop(b);
+            for old in ["OLDER_BIN", "OLD_BIN"] {
+                assert_eq!(seen_by_a_build_of_before(old, &file, &url, &zk), all, "{what}: and at the end, by {old}");
+            }
+            let _ = std::fs::remove_dir_all(dir);
+            if !full {
+                println!("{way}: {n} saves");
+                assert!(n > 3, "{what}: {n} saves only");
+                break;
+            }
+        }
+    }
+}
+
 type OnPages = Box<dyn FnOnce() + Send>;
 
 /// Does something as this device's read of the storage's pages is answered: what it got is older than the vault then.
