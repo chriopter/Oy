@@ -1337,6 +1337,8 @@ pub(crate) async fn post_envelope(
         None => None,
     };
     hub.db_room()?;
+    let (numbers, most) = (copies.iter().map(|(n, _)| *n).collect(), app.config.limits.max_pending_per_device);
+    hub.db.ask_room(user, numbers, most, hub.clock_ms()).await;
 
     // To the writer; full (it is behind) or gone: "later", the envelope stays with its sender. Never waits here.
     let size = body.len();
@@ -1354,7 +1356,7 @@ pub(crate) async fn post_envelope(
             from: if hub.db.murm.is_some() { sending_device } else { from },
             copies,
             size,
-            most: app.config.limits.max_pending_per_device,
+            most,
             urgent,
             from_bot,
             request: reserved,

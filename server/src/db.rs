@@ -5,7 +5,7 @@ pub(crate) use challenge::Challenge;
 mod cleanup;
 pub(crate) mod dormant;
 mod inbox;
-pub(crate) use inbox::{Arrivals, Fetching, MESSAGE_SCHEMA};
+pub(crate) use inbox::{Arrivals, Fetching, Rooms, MESSAGE_SCHEMA};
 pub mod admin_rows;
 mod leader;
 mod link;
@@ -36,7 +36,7 @@ use oyip::net::handle::{KIND_ACCOUNT_KEY, KIND_USER, KIND_USERNAME};
 use oyip::net::limits::{MAX_BLOB_FETCHES, OPEN_BLOB};
 use oyip::seal::control::BlobId;
 use oyip::{DeviceId, UserId, KEY_LEN};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 const DAY_MS: u64 = 24 * 3600 * 1000;
 const HOUR_MS: u64 = 3600 * 1000;
@@ -3358,6 +3358,36 @@ impl Db {
         conn.query_row("SELECT EXISTS(SELECT 1 FROM inbox_message WHERE device_id = ?1)", [device], |r| r.get(0))
     }
 
+    /// Before a delivery to `user`'s devices `numbers` goes to the writer: asks where each fetches whether it has room,
+    /// if this hub holds enough for it to matter. The limit is the mesh's, and only that hub holds a copy of all that
+    /// waits. Asked by the request itself, so the writer waits for nobody, and just before, so a device that has
+    /// fetched is not left out on an old word. Dormant devices get no copy: not asked about.
+    pub(crate) async fn ask_room(self: &Arc<Self>, user: UserId, numbers: Vec<u8>, most: u32, now: u64) {
+        if self.murm.is_none() {
+            return;
+        }
+        let db = self.clone();
+        let near = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<(DeviceId, String, u32)>> {
+            let Some(murm) = &db.murm else { return Ok(Vec::new()) };
+            let conn = db.conn();
+            let devices = dormant::devices(&conn, &user)?;
+            let mut near = Vec::new();
+            for device in db.dormancy(&conn, now)?.split(&devices).0 {
+                if numbers.contains(&device.number) {
+                    if let Some((node, held)) = murm.room_to_ask(&device.id, most, &conn)? {
+                        near.push((device.id, node, held));
+                    }
+                }
+            }
+            Ok(near)
+        });
+        // A read that fails says nothing here: the delivery itself reads the same and answers for it.
+        let near = near.await.ok().and_then(Result::ok).unwrap_or_default();
+        if let Some(murm) = self.murm.as_ref().filter(|_| !near.is_empty()) {
+            murm.ask_rooms(near, most).await;
+        }
+    }
+
     /// Returns one outcome per delivery, in input order. Standalone SQLite group-commits the batch.
     pub async fn deliver(&self, items: &[Incoming<'_>], now: u64, most: u32) -> rusqlite::Result<Vec<Delivered>> {
         if let Some(murm) = &self.murm {
@@ -3427,7 +3457,11 @@ impl Db {
                                 Some(&count) => count,
                                 None => murm.message_count(&device.device_id, most, &conn)?,
                             };
-                            if waiting < most {
+                            let full = || {
+                                let rooms = murm.rooms.lock().unwrap_or_else(PoisonError::into_inner);
+                                rooms.full(&device.device_id, waiting, most)
+                            };
+                            if waiting < most && !full() {
                                 device.waiting = waiting.saturating_add(1);
                                 room.push((number, device));
                             } else {

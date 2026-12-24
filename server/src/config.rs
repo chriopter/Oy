@@ -23,7 +23,8 @@ pub struct Limits {
     pub signed_per_device_minute: u32,
     /// Lookups that hand out prekeys (starting sessions), by device a day.
     pub lookup_per_device_day: u32,
-    /// Envelopes a device holds before deliveries to its user are refused; no rate a stranger could spend.
+    /// Envelopes a device holds before deliveries to its user are refused, in all nodes of a mesh together (three
+    /// times the 5000 each node of three allowed by itself: no device gets less); no rate a stranger could spend.
     pub max_pending_per_device: u32,
     /// Envelope bytes sealed deliveries bring one recipient, from everyone, as Signal's inbound message bytes: a
     /// bucket of `recipient_bytes_burst`, `recipient_bytes_per_hour` back an hour (spec 4.1); beyond, `429` with
@@ -87,7 +88,7 @@ impl Default for Limits {
             anonymous_per_ip_minute: 3000,
             signed_per_device_minute: 1200,
             lookup_per_device_day: 5000,
-            max_pending_per_device: 5000,
+            max_pending_per_device: 15_000,
             recipient_bytes_burst: 50 * MIB,
             recipient_bytes_per_hour: 50 * MIB,
             push_window_contact_ms: 1000,

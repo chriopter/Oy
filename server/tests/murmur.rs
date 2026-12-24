@@ -1304,13 +1304,13 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
         }
         assert_eq!(got.len(), want, "round {round}: the device in use got every Yo");
     }
-    // The dead ones hold no more than their room of what each hub took (each counts what it holds itself); where
-    // one fetched last (where it signed up) gets a copy of every hub's.
+    // The dead ones hold no more than their room; where one fetched last (where it signed up) has a copy of every
+    // hub's, and may hold a few more, taken before the other hubs asked it (`Db::ask_room`).
     for (inbox, dead) in phones.iter().enumerate().skip(1) {
         let hex = hex(&dead.device);
         for i in 0..3 {
             let held: i64 = cluster.db(i, "stray").query_row(WAITING, [&hex], |r| r.get(0)).unwrap();
-            let room = if i == inbox { 3 * i64::from(MOST) } else { i64::from(MOST) };
+            let room = if i == inbox { i64::from(MOST) + 3 } else { i64::from(MOST) };
             assert!(held <= room, "hub-{i} holds {held} for a dead device");
         }
     }
@@ -1332,6 +1332,47 @@ async fn a_device_that_never_fetches_does_not_hold_up_the_accounts_others() {
     }
     assert_eq!(statuses[..MOST as usize], [202; MOST as usize]);
     assert!(statuses[MOST as usize..].iter().all(|s| *s == 507), "{statuses:?}");
+}
+
+/// `max_pending_per_device` holds for the whole mesh, not for each hub: what one hub took counts at another too. The
+/// hub a device fetches at has a copy of all of it, so with every hub counting its own it held up to three times that
+/// (live: 9,216 with 5,000 allowed). Nothing accepted is lost, the rest is `507`, and there is room again right after a fetch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_devices_room_is_the_same_through_every_hub() {
+    const MOST: u32 = 10;
+    let cluster = MurmCluster::start_pending(MOST).await;
+    let (phones, hash) = devices_of_one_account(&cluster, "oneroom", &[0]).await;
+    let (phone, user) = (&phones[0], phones[0].user);
+    let held =
+        |i: usize| -> i64 { cluster.db(i, "stray").query_row(WAITING, [&hex(&phone.device)], |r| r.get(0)).unwrap() };
+    let mut accepted = 0;
+    for hub in [1, 2, 0] {
+        for _ in 0..MOST {
+            match definite(async || deliver_status(&cluster.urls[hub], &user, &hash, 1).await).await {
+                202 => accepted += 1,
+                status => assert_eq!(status, 507, "through hub-{hub}"),
+            }
+        }
+        wait_for("the copies where it fetches", Duration::from_secs(10), || held(0) >= accepted).await;
+    }
+    // One more through hub-2, which asks only once it holds some itself (`Db::ask_room`).
+    assert!((i64::from(MOST)..=i64::from(MOST) + 1).contains(&accepted), "accepted {accepted} of {MOST}");
+    let mut got = HashSet::new();
+    for _ in 0..100 {
+        let ids: Vec<u64> = phone.inbox(&cluster.urls[0], 1).await.items.iter().map(|i| i.id).collect();
+        got.extend(ids.iter().copied());
+        if !ids.is_empty() {
+            phone.ack(&cluster.urls[0], ids).await;
+        }
+        if got.len() as i64 >= accepted && (0..3).all(|i| held(i) == 0) {
+            break;
+        }
+    }
+    assert_eq!(got.len() as i64, accepted, "every Yo accepted arrives");
+    for hub in [2, 1, 0] {
+        let status = definite(async || deliver_status(&cluster.urls[hub], &user, &hash, 1).await).await;
+        assert_eq!(status, 202, "room again through hub-{hub}");
+    }
 }
 
 /// Dormant devices on a mesh (spec 2.1) through a rolling update: while a hub of a release before is in the mesh,

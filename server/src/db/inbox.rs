@@ -175,6 +175,52 @@ impl Arrivals {
     }
 }
 
+/// The most devices `Rooms` has: beyond, all go and are asked about again.
+const ROOMS: usize = 4096;
+/// How long a node's word that a device has no room counts: for the delivery that asked, on its way to the writer.
+const FULL_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What the node a device fetches at said of its room (`Db::ask_room`): that node has a copy of all that waits, any
+/// other only of what it took itself.
+#[derive(Default)]
+pub(crate) struct Rooms(std::collections::HashMap<DeviceId, Room>);
+
+struct Room {
+    /// The copies held here when it was asked.
+    held: u32,
+    /// Its word that there is none, and when.
+    full: Option<Instant>,
+}
+
+/// The copies a node takes for a device before it asks (again): a fiftieth of the limit, so all nodes together go over
+/// it by that much each at most.
+pub(crate) fn room_step(most: u32) -> u32 {
+    (most / 50).max(1)
+}
+
+impl Rooms {
+    /// Whether to ask before one more, `held` here now: not below a step, nor within a step of the last "room"; always
+    /// after a "none", and once the device has fetched some.
+    fn ask(&self, device: &DeviceId, held: u32, most: u32) -> bool {
+        let step = room_step(most);
+        held >= step
+            && held < most
+            && self.0.get(device).is_none_or(|r| r.full.is_some() || held < r.held || held - r.held >= step)
+    }
+
+    fn told(&mut self, device: DeviceId, held: u32, full: bool) {
+        if self.0.len() >= ROOMS && !self.0.contains_key(&device) {
+            self.0.clear();
+        }
+        self.0.insert(device, Room { held, full: full.then(Instant::now) });
+    }
+
+    /// Whether the device has no room, by a word of just now.
+    pub(crate) fn full(&self, device: &DeviceId, held: u32, most: u32) -> bool {
+        held >= room_step(most) && self.0.get(device).and_then(|r| r.full).is_some_and(|told| told.elapsed() < FULL_FOR)
+    }
+}
+
 const EPOCH_50US: u64 = 1_767_225_600 * 20_000;
 const SEQ_BITS: u32 = 4;
 const NODE_BITS: u32 = 10;
@@ -292,6 +338,56 @@ impl Store {
         Some((page.rows.into_iter().filter_map(read).collect(), whole))
     }
 
+    /// Asks the nodes where `devices` fetch (each with the copies held here) whether they have room below `most`, all at
+    /// once. One that does not answer within `HELD_WAIT` says nothing: room, as far as this node knows.
+    pub(crate) async fn ask_rooms(&self, devices: Vec<(DeviceId, String, u32)>, most: u32) {
+        let asks = devices.into_iter().map(|(device, node, held)| async move {
+            let full = tokio::time::timeout(HELD_WAIT, self.full_at(&device, &node, most)).await.unwrap_or(false);
+            self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner).told(device, held, full);
+        });
+        futures_util::future::join_all(asks).await;
+    }
+
+    /// Whether `node` holds `most` envelopes of the device or more; false if it does not say. Stray queries as any
+    /// other: every release answers them. Murmur runs a query's condition once more over the rows it got, so each has to
+    /// hold among those alone: "the row in the last slot" never would.
+    async fn full_at(&self, device: &DeviceId, node: &str, most: u32) -> bool {
+        let (device, hint) = (hex(device), [node]);
+        // The oldest, if the last allowed slot is free: an index probe there.
+        let room = "id = (SELECT min(id) FROM message WHERE device=?) \
+                    AND NOT EXISTS (SELECT 1 FROM message WHERE device=? LIMIT 1 OFFSET ?)";
+        let params = [
+            murmur::Value::Text(device.clone()),
+            murmur::Value::Text(device.clone()),
+            murmur::Value::Integer(i64::from(most) - 1),
+        ];
+        match self.handle.query_stray("message", room, &params, "id", 1, &hint).await {
+            Ok(page) if page.rows.is_empty() && page.complete => {}
+            _ => return false,
+        }
+        // None: full, or empty. A few and not one, so an envelope that comes to an empty one just now is not "full".
+        let few = most.min(8) as usize;
+        let some =
+            self.handle.query_stray("message", "device=?", &[murmur::Value::Text(device)], "id", few, &hint).await;
+        some.is_ok_and(|page| page.rows.len() == few)
+    }
+
+    /// Whether to ask about the device's room before taking one more: the node to ask, and the copies held here.
+    pub(crate) fn room_to_ask(
+        &self,
+        device: &DeviceId,
+        most: u32,
+        ro: &Connection,
+    ) -> rusqlite::Result<Option<(String, u32)>> {
+        let node = self.inbox_node(device, ro)?;
+        if node == self.node_id() {
+            return Ok(None);
+        }
+        let held = self.message_count(device, most, ro)?;
+        let ask = self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ask(device, held, most);
+        Ok(ask.then_some((node, held)))
+    }
+
     /// The device's envelopes this node holds, oldest first: no other node asked.
     pub(crate) fn fetch_here(
         &self,
@@ -393,7 +489,7 @@ impl Store {
     }
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
-        // Local backpressure only. A delivery never has to read every replica's queue.
+        // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
         ro.prepare_cached("SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=? LIMIT ?)")?
             .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
     }
