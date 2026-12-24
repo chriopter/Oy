@@ -107,8 +107,8 @@ pub struct NewVault<'a> {
     pub identity: Option<(&'a wire::BoundIdentity, &'a [u8])>,
     pub mailboxes: &'a [Mailbox],
     pub now: u64,
-    /// The number of the device this write takes out.
-    pub remove: Option<u8>,
+    /// The number and key of the device this write takes out.
+    pub remove: Option<(u8, [u8; 32])>,
     /// The devices the roster it replaces lists and this one does not (`account_device_proof`).
     pub left: Vec<[u8; 32]>,
 }
@@ -302,11 +302,13 @@ impl Db {
             vec![user],
         ));
         // With the roster that leaves it out, not when it goes after (`remove_own_device`, which may fail and come later).
-        if let Some(number) = new.remove {
+        // By its key too: its number may be another device's by now, which goes nowhere.
+        if let Some((number, key)) = new.remove {
             statements.push((
                 "INSERT OR IGNORE INTO account_device_removed(user_id,device_key,at)
-                 SELECT user_id,device_key,?3 FROM account_device WHERE user_id=?1 AND number=?2",
-                vec![blob(&new.user), Value::Integer(number.into()), int(new.now)],
+                 SELECT user_id,device_key,?3 FROM account_device
+                 WHERE user_id=?1 AND number=?2 AND device_key=?4",
+                vec![blob(&new.user), Value::Integer(number.into()), int(new.now), blob(&key)],
             ));
         }
         match self.write_all(statements).await {
@@ -490,10 +492,26 @@ mod tests {
     }
 
     fn put(db: &Db, user: UserId, replaces: u64, mailboxes: &[Mailbox]) -> Put {
-        put_without(db, user, replaces, mailboxes, &[], NOW)
+        put_new(db, user, replaces, mailboxes, None, &[], NOW)
     }
 
     fn put_without(db: &Db, user: UserId, replaces: u64, mailboxes: &[Mailbox], left: &[[u8; 32]], now: u64) -> Put {
+        put_new(db, user, replaces, mailboxes, None, left, now)
+    }
+
+    fn put_removing(db: &Db, user: UserId, replaces: u64, remove: (u8, [u8; 32])) -> Put {
+        put_new(db, user, replaces, &[], Some(remove), &[], NOW)
+    }
+
+    fn put_new(
+        db: &Db,
+        user: UserId,
+        replaces: u64,
+        mailboxes: &[Mailbox],
+        remove: Option<(u8, [u8; 32])>,
+        left: &[[u8; 32]],
+        now: u64,
+    ) -> Put {
         let vault = wire::Vault { serial: replaces + 1, data: vec![replaces as u8; 8].into() };
         let roster = wire::SignedRoster { roster: vec![replaces as u8 + 1].into(), signature: vec![2].into() };
         let bound =
@@ -507,7 +525,7 @@ mod tests {
             identity: (replaces == 0).then_some((&bound, &[7u8; 4][..])),
             mailboxes,
             now,
-            remove: None,
+            remove,
             left: left.to_vec(),
         };
         run(db, db.put_vault(&new)).unwrap()
@@ -598,6 +616,52 @@ mod tests {
     fn one_vault_per_account_through_the_leader() {
         let dir = tempfile::tempdir().unwrap();
         one_vault_per_account(&mesh(dir.path()));
+    }
+
+    /// A vault written without a device notes that one as removed, by its key.
+    fn only_the_device_meant_is_noted_as_removed(db: &Db) {
+        let user = account(db, 1);
+        let device = NewDevice {
+            device_id: [2; 16],
+            device_key: [2; 32],
+            auth_key: [2; 32],
+            registration_id: 1,
+            push_platform: 0,
+            push_token: vec![],
+            app: None,
+            version: None,
+        };
+        let keys = api::Prekeys { signed: None, last_resort: None, one_time: vec![], kyber: vec![] };
+        let written = db.register("yo", b"name1", "name1", &[2; 16], &[1; 32], &device, &keys, 100, None, NOW);
+        assert!(matches!(run(db, written).unwrap(), Write::Done((_, _, 2))));
+        fresh(db);
+        let noted = || -> Vec<Vec<u8>> {
+            fresh(db);
+            let conn = db.conn();
+            let mut stmt = conn.prepare("SELECT device_key FROM account_device_removed").unwrap();
+            let keys = stmt.query_map([], |r| r.get(0)).unwrap();
+            keys.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(put(db, user, 0, &[]), Put::Done);
+        assert_eq!(put_removing(db, user, 1, (2, [9; 32])), Put::Done, "the one before it was meant");
+        assert_eq!(noted(), Vec::<Vec<u8>>::new());
+        assert_eq!(put_removing(db, user, 2, (2, [2; 32])), Put::Done);
+        assert_eq!(noted(), [vec![2; 32]]);
+    }
+
+    #[test]
+    fn only_the_device_meant_is_noted_as_removed_standalone() {
+        let mut db = Db::open(":memory:").unwrap();
+        db.add_devices = true;
+        only_the_device_meant_is_noted_as_removed(&db);
+    }
+
+    #[test]
+    fn only_the_device_meant_is_noted_as_removed_through_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = mesh(dir.path());
+        db.add_devices = true;
+        only_the_device_meant_is_noted_as_removed(&db);
     }
 
     /// A device's number is not given again for 25 h, whichever way it went, but before none is given at all.

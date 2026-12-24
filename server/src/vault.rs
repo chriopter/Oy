@@ -160,7 +160,7 @@ pub(crate) async fn put_vault(
         identity: bound,
         mailboxes: &write.mailboxes,
         now: now_ms(),
-        remove: write.remove,
+        remove: going,
         left,
     };
     match hub.db.put_vault(&new).await? {
