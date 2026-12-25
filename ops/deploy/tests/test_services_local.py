@@ -753,12 +753,13 @@ def test_a_bot_with_many_contacts_links_a_new_instance_and_answers(tmp_path):
         assert not bad, bad[:3]
         # Its contacts: added through its running instance (its listener's control socket).
         def add(i: int):
-            # The listener answers a few commands at once ("busy" past them): again a moment later.
-            for _ in range(10):
+            # The listener answers a few commands at once ("busy" past them): again a moment later. The hub's own limit on
+            # one address (3,000 requests a minute, not to be set): again once its minute is over.
+            for attempt in range(40):
                 out = m.cli(account, 1, "add", f"user_{i:05d}")
                 if isinstance(out, dict) and out.get("user"):
                     return None
-                time.sleep(0.5)
+                time.sleep(0.5 if "429" not in str(out) else 2 + attempt / 4)
             return f"add {i}: {out}"
 
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
