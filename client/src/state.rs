@@ -1340,9 +1340,10 @@ pub struct State<C> {
     pub registering: Option<Registering>,
     #[serde(default, rename = "hub_groups")]
     pub groups: BTreeMap<String, Group>,
-    /// A mark, a new one whenever a group is forgotten here that was never read: an answer from before is none any more
-    /// (`Client::about`). By chance and never the same again, not a count: a build of before drops it as it saves, and may
-    /// have forgotten a group itself. Not there: no such answer holds until the next save makes one.
+    /// A mark, a new one whenever a group is forgotten here that was never read, or a message names a change the group's
+    /// own entry does not say: an answer about a group from before is none any more (`Client::about`). By chance and never
+    /// the same again, not a count: a build of before drops it as it saves, and may have forgotten a group itself. Not
+    /// there: no such answer holds until the next save makes one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub groups_forgotten: u64,
     /// When a payload last made this device look a user up, and the day's recovery lookups (day, count): saved, so

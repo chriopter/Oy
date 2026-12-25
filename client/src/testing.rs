@@ -73,6 +73,17 @@ impl<C: AppContent> Client<C> {
         self.about("POST", &path, &[])
     }
 
+    /// A Yo (`content`) or the word of a change from `from` names a group at `revision`: taken in, no group fetched yet.
+    pub fn names_group(&mut self, id: &str, revision: u32, from: &str, content: Option<C>) {
+        let key = state::unhex(&self.state.groups[id].key).unwrap().try_into().unwrap();
+        let tag = oyip::seal::control::GroupTag { key, revision };
+        match content {
+            Some(content) => self.group_yo(from, &[7; 32], tag, 1, content).unwrap(),
+            None => _ = self.group_named(tag, from),
+        }
+        self.persist().unwrap();
+    }
+
     /// A group got to know of here, that the hub then said this account is not in.
     pub fn group_came_and_went(&mut self, id: &str) {
         self.state.groups.insert(id.to_owned(), Default::default());

@@ -24,7 +24,8 @@
 //! |                     | (`Client::fits`)                                                                         |
 //! | either              | the username the answer names is somebody else's here (`Client::fits`)                   |
 //! | a group             | anything of it: members, revision, a newer one named, left, endorsements; its entry in   |
-//! |                     | the account's storage; one not known here: that it is known now, or was in between      |
+//! |                     | the account's storage; its Yos held here; that one not known is known now. Any of them:  |
+//! |                     | one was known in between, or a message named a change past the next (`groups_forgotten`) |
 //! | a day's credential  | this account                                                                             |
 //! | all others          | any save (the inbox, own devices, storage, vault, certificate, a name)                   |
 //!
@@ -547,13 +548,14 @@ impl<C: AppContent> Client<C> {
             Vec::new()
         } else if method == "POST" && path.starts_with(api::GROUPS) {
             let id = Self::group_id_at(path)?;
-            // Not known here is known too: it is what a new group's Yo begins from. Learned and forgotten in between, it
-            // is not known again, by a newer answer.
-            let known = self.state.groups.get(&id).ok_or(self.state.groups_forgotten);
-            if known == Err(0) {
+            let (mark, known) = (self.state.groups_forgotten, self.state.groups.get(&id));
+            if mark == 0 {
                 return None;
             }
-            serde_json::to_vec(&(known.ok(), known.err(), self.state.storage.groups.get(&id))).ok()?
+            // Not known here is known too: it is what a new group's Yo begins from. With the Yos that wait for it: an
+            // older answer may not have their sender, and they would be dropped.
+            let held: Vec<_> = self.state.group_held.iter().filter(|(group, _)| *group == id).collect();
+            serde_json::to_vec(&(mark, known, self.state.storage.groups.get(&id), held)).ok()?
         } else {
             return None;
         };

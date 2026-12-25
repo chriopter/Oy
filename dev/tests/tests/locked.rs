@@ -1193,6 +1193,61 @@ fn groups_not_known_yet_are_asked_about_once() {
     }
 }
 
+/// While a group is asked about, somebody comes into it and writes, and another process takes that in: the answer from
+/// before is not taken, their Yo is shown and what they changed is known.
+#[test]
+fn who_came_into_a_group_meanwhile_is_not_lost() {
+    let w = world();
+    for yo in [true, false] {
+        let (a, mut b) = friends(&w, if yo { "CAMEYO" } else { "CAMEWORD" });
+        let a = Arc::new(a);
+        let mut d = register(Inside::new(&w.url, 0), if yo { "CAMEYOD" } else { "CAMEWORDD" }, None, &w.zk);
+        befriend(&mut b, &mut d);
+        let (group, _) = b.create_group("G", &[a.with(|c| c.user_id().to_owned())]).unwrap();
+        b.send_group(&group, text("hello")).unwrap();
+        for _ in 0..2 {
+            sync(&a).1.unwrap();
+            _ = a.with(|c| c.accept_group(&group));
+            _ = shared::after_sync(&*a);
+        }
+        b.send_group(&group, text("once more")).unwrap();
+        sync(&a).1.unwrap();
+        // The next change is looked for already; the inbox is not read again before it is.
+        a.with(|c| {
+            edit(c, |s| {
+                let group = s.groups.get_mut(&group).unwrap();
+                group.named = group.revision + 1;
+            });
+        });
+        b.rename_group(&group, "H").unwrap();
+        let before = a.with(|c| c.saved().state.groups[&group].revision);
+        let (other, of) = (Arc::downgrade(&a), group.clone());
+        let mut comes = Some((b, d));
+        a.wire.meanwhile(move |method, path| {
+            if method != "POST" || !path.starts_with(api::GROUPS) {
+                return;
+            }
+            let (Some((mut b, mut d)), Some(other)) = (comes.take(), other.upgrade()) else { return };
+            let user = d.user_id().to_owned();
+            b.add_to_group(&of, &[user.clone()]).unwrap();
+            drain(&mut d);
+            d.accept_group(&of).unwrap();
+            let revision = d.saved().state.groups[&of].revision;
+            other.with(|c| c.names_group(&of, revision, &user, yo.then(|| text("from D"))));
+        });
+        let shown = shared::after_sync(&*a).unwrap();
+        a.wire.itself();
+        let state = a.with(|c| c.saved().state);
+        let known = &state.groups[&group];
+        assert!(known.revision > before + 1, "yo {yo}: at {} of {before} and two more", known.revision);
+        assert!(state.group_held.is_empty(), "yo {yo}: held still");
+        if yo {
+            let shown = [shown.as_slice(), &state.events, &state.handed].concat();
+            assert!(texts(&shown).contains(&"from D".into()), "not shown");
+        }
+    }
+}
+
 /// The app is in front and others save all the time: what a Yo waits for is asked in the hold, one by one on the thread
 /// that has the turn (`Held::step` sees to that), and all of it arrives.
 #[test]
