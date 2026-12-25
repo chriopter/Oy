@@ -1402,6 +1402,9 @@ impl Hub {
     }
 }
 
+/// The sender of a request; if it shows a key of before, the devices that take it; and whose room to ask about.
+type Admitted = (Option<UserId>, Option<Vec<u8>>, Vec<db::RoomToAsk>);
+
 /// `POST /v1/inbox/{user}`: an envelope for every device of a user, if the sender's view of them is the hub's (3.2).
 /// Sealed: no identity, but for a request (spec 3.3).
 pub(crate) async fn post_envelope(
@@ -1477,32 +1480,38 @@ pub(crate) async fn post_envelope(
     }
     let small = copies.iter().all(|(_, envelope)| envelope.len() <= EARLIER_BYTES);
     let listed: Vec<u8> = copies.iter().map(|(number, _)| *number).collect();
-    // The sender of a request; and if it shows a key of before, the devices that take it.
-    let admit = async || -> Res<(Option<UserId>, Option<Vec<u8>>)> {
-        // Another app's account is none to this one: `404`, as for an id nobody has.
-        let recipient_app = hub.blocking(move |hub| hub.db.app_of_user(&user)).await??;
-        if recipient_app.as_deref().is_some_and(|name| name != app.name()) {
-            return Err(refuse(StatusCode::NOT_FOUND));
-        }
-        if endorsed || from.is_some() {
-            return Ok((None, None));
-        }
-        match hub.blocking(move |hub| hub.db.admit(&user, shown, sender.as_ref())).await?? {
-            db::Admission::Contact => Ok((None, None)),
+    let (most, known) = (app.config.limits.max_pending_per_device, endorsed || from.is_some());
+    let admit = async || -> Res<Admitted> {
+        let (name, numbers) = (app.name().to_owned(), listed.clone());
+        // All that is read before the writer, in one trip to a thread that may wait: each costs every Yo.
+        let read = hub.blocking(move |hub| -> rusqlite::Result<_> {
+            // Another app's account is none to this one: `404`, as for an id nobody has.
+            if hub.db.app_of_user(&user)?.is_some_and(|of| of != name) {
+                return Ok(None);
+            }
+            let admission = match known {
+                true => db::Admission::Contact,
+                false => hub.db.admit(&user, shown, sender.as_ref())?,
+            };
+            Ok(Some((admission, hub.db.rooms_to_ask(&user, &numbers, most, hub.clock_ms()))))
+        });
+        let Some((admission, near)) = read.await?? else { return Err(refuse(StatusCode::NOT_FOUND)) };
+        match admission {
+            db::Admission::Contact => Ok((None, None, near)),
             // Only for devices that know what comes so, and no larger than a key's word is: else as ever.
             db::Admission::Retired if may_be_old && small => {
                 let takers = hub.blocking(move |hub| hub.db.takers(&user)).await??;
                 match listed.iter().any(|n| takers.contains(n)) {
-                    true => Ok((None, Some(takers))),
+                    true => Ok((None, Some(takers), near)),
                     false => Err(refuse(StatusCode::FORBIDDEN)),
                 }
             }
-            db::Admission::Request => Ok((sender, None)),
+            db::Admission::Request => Ok((sender, None, near)),
             db::Admission::Retired | db::Admission::Closed => Err(refuse(StatusCode::FORBIDDEN)),
             db::Admission::Unknown => Err(refuse(StatusCode::NOT_FOUND)),
         }
     };
-    let (request, takers) = match admit().await {
+    let (request, takers, mut near) = match admit().await {
         Err(Refusal(StatusCode::NOT_FOUND | StatusCode::FORBIDDEN, _)) => {
             hub.db.fresh().await?;
             admit().await?
@@ -1540,8 +1549,8 @@ pub(crate) async fn post_envelope(
         None => None,
     };
     hub.db_room()?;
-    let (numbers, most) = (copies.iter().map(|(n, _)| *n).collect(), app.config.limits.max_pending_per_device);
-    hub.db.ask_room(user, numbers, most, hub.clock_ms()).await;
+    near.retain(|ask| copies.iter().any(|(number, _)| *number == ask.number));
+    hub.db.ask_rooms(near, most).await;
 
     // What a device misses is told it only where its receiver surely sees it: said to be shown, from a contact or a
     // group (a stranger's request may be dropped unseen), not the account's own, nor with a key of before.

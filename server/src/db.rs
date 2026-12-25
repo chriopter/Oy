@@ -5,7 +5,7 @@ pub(crate) use challenge::Challenge;
 mod cleanup;
 pub(crate) mod dormant;
 mod inbox;
-pub(crate) use inbox::{Arrivals, Fetching, InboxNotes, Rooms, MESSAGE_SCHEMA};
+pub(crate) use inbox::{Arrivals, Fetching, InboxNotes, RoomToAsk, Rooms, MESSAGE_SCHEMA};
 pub mod admin_rows;
 pub(crate) mod device_build;
 mod first_build;
@@ -3620,22 +3620,32 @@ impl Db {
             return;
         }
         let db = self.clone();
-        let near = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<(DeviceId, String, u32)>> {
-            let Some(murm) = &db.murm else { return Ok(Vec::new()) };
-            let conn = db.conn();
-            let devices = dormant::devices(&conn, &user)?;
-            let mut near = Vec::new();
-            for device in db.dormancy(&conn, now)?.split(&devices).0 {
-                if numbers.contains(&device.number) {
-                    if let Some((node, held)) = murm.room_to_ask(&device.id, most, &conn)? {
-                        near.push((device.id, node, held));
-                    }
-                }
+        let near = tokio::task::spawn_blocking(move || db.rooms_to_ask(&user, &numbers, most, now)).await;
+        self.ask_rooms(near.unwrap_or_default(), most).await;
+    }
+
+    /// The devices `ask_room` asks about, for a caller that reads already: with each its number, the hub it fetches at and
+    /// the copies held here. Every delivery comes by, and mostly there is nothing to ask: where the devices fetch and what
+    /// is held here say so first, who is dormant is read only for one that is left. A read that fails says nothing here: the
+    /// delivery itself reads the same and answers for it.
+    pub(crate) fn rooms_to_ask(&self, user: &UserId, numbers: &[u8], most: u32, now: u64) -> Vec<RoomToAsk> {
+        let Some(murm) = &self.murm else { return Vec::new() };
+        let conn = self.conn();
+        let read = || -> rusqlite::Result<Vec<RoomToAsk>> {
+            let mut near = murm.rooms_to_ask(user, numbers, most, &conn)?;
+            if !near.is_empty() {
+                let devices = dormant::devices(&conn, user)?;
+                let dormancy = self.dormancy(&conn, now)?;
+                let active = dormancy.split(&devices).0;
+                near.retain(|ask| active.iter().any(|device| device.id == ask.device));
             }
             Ok(near)
-        });
-        // A read that fails says nothing here: the delivery itself reads the same and answers for it.
-        let near = near.await.ok().and_then(Result::ok).unwrap_or_default();
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Asks about the rooms of `near` (`rooms_to_ask`).
+    pub(crate) async fn ask_rooms(&self, near: Vec<RoomToAsk>, most: u32) {
         if let Some(murm) = self.murm.as_ref().filter(|_| !near.is_empty()) {
             murm.ask_rooms(near, most).await;
         }

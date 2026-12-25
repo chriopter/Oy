@@ -4,7 +4,7 @@ use crate::{
     murmur::{sql_err, Store},
 };
 use murmur::Row;
-use oyip::DeviceId;
+use oyip::{DeviceId, UserId};
 use rusqlite::Connection;
 use serde::Deserialize;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -263,6 +263,15 @@ pub(crate) fn room_step(most: u32) -> u32 {
     (most / 50).max(1)
 }
 
+/// A device whose room is asked about, and where (`Store::rooms_to_ask`).
+pub(crate) struct RoomToAsk {
+    pub(crate) device: DeviceId,
+    pub(crate) number: u8,
+    node: String,
+    /// The copies held here.
+    held: u32,
+}
+
 impl Rooms {
     /// Whether to ask before one more, `held` here now: not below a step, nor within a step of the last "room"; always
     /// after a "none", and once the device has fetched some.
@@ -487,8 +496,8 @@ impl Store {
 
     /// Asks the nodes where `devices` fetch (each with the copies held here) whether they have room below `most`, all at
     /// once. One that does not answer within `HELD_WAIT` says nothing: room, as far as this node knows.
-    pub(crate) async fn ask_rooms(&self, devices: Vec<(DeviceId, String, u32)>, most: u32) {
-        let asks = devices.into_iter().map(|(device, node, held)| async move {
+    pub(crate) async fn ask_rooms(&self, near: Vec<RoomToAsk>, most: u32) {
+        let asks = near.into_iter().map(|RoomToAsk { device, node, held, .. }| async move {
             let full = tokio::time::timeout(HELD_WAIT, self.full_at(&device, &node, most)).await.unwrap_or(false);
             self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner).told(device, held, full);
         });
@@ -528,20 +537,31 @@ impl Store {
         some.is_ok_and(|page| page.rows.len() == few)
     }
 
-    /// Whether to ask about the device's room before taking one more: the node to ask, and the copies held here.
-    pub(crate) fn room_to_ask(
+    /// Which of `user`'s devices `numbers` to ask about before taking one more for each: those that fetch at another node
+    /// (`inbox_node`) and of which this one holds enough (`Rooms::ask`).
+    pub(crate) fn rooms_to_ask(
         &self,
-        device: &DeviceId,
+        user: &UserId,
+        numbers: &[u8],
         most: u32,
         ro: &Connection,
-    ) -> rusqlite::Result<Option<(String, u32)>> {
-        let node = self.inbox_node(device, ro)?;
-        if node == self.node_id() {
-            return Ok(None);
+    ) -> rusqlite::Result<Vec<RoomToAsk>> {
+        let mut devices = ro.prepare_cached(
+            "SELECT id, number, coalesce(inbox_node, home_node) FROM account_device WHERE user_id = ?1",
+        )?;
+        let mut rows = devices.query([user])?;
+        let mut near = Vec::new();
+        while let Some(row) = rows.next()? {
+            let (device, number, node) = (row.get::<_, DeviceId>(0)?, row.get(1)?, row.get::<_, String>(2)?);
+            if node == self.node_id() || !numbers.contains(&number) {
+                continue;
+            }
+            let held = self.message_count(&device, most, ro)?;
+            if self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ask(&device, held, most) {
+                near.push(RoomToAsk { device, number, node, held });
+            }
         }
-        let held = self.message_count(device, most, ro)?;
-        let ask = self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ask(device, held, most);
-        Ok(ask.then_some((node, held)))
+        Ok(near)
     }
 
     /// The device's envelopes this node holds, oldest first: no other node asked. Beside them the rows of messages to
