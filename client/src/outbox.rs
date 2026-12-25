@@ -137,6 +137,7 @@ impl<C: AppContent> Client<C> {
         let item = self.state.outbox.get(at).cloned()?;
         self.key_lost(seq, &item.user);
         self.forget_sent(&item);
+        self.not_asked(&item);
         self.state.outbox.remove(at);
         self.drop_one(why.to_owned());
         Some(item)

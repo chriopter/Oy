@@ -39,7 +39,7 @@ impl Once {
 const IDENTITY: usize = 33;
 
 /// What a device is sent to have it send a message again (spec 3.2): the message is named by its time.
-fn ask_for(about: &Waiting) -> Option<Vec<u8>> {
+pub(crate) fn ask_for(about: &Waiting) -> Option<Vec<u8>> {
     let (kind, at) = (CiphertextMessageType::SenderKey, Timestamp::from_epoch_millis(about.sent_at));
     let made = DecryptionErrorMessage::for_original(&[], kind, at, about.number.into()).ok()?;
     Some(PlaintextContent::from(made).serialized().to_vec())
@@ -199,6 +199,15 @@ impl<C: AppContent> Client<C> {
         let Some(contact) = self.state.contacts.get_mut(&user) else { return false };
         contact.decryption_errors.push(DecryptionError { device: about.device, content });
         true
+    }
+
+    /// An ask that goes no more, not taken by the hub: what it was for is asked for anew (`retry_waiting`).
+    pub(crate) fn not_asked(&mut self, item: &crate::state::Outgoing) {
+        let Some(device) = item.device else { return };
+        let of = |w: &Waiting| w.device == device && w.asked > 0 && ask_for(w).as_ref() == Some(&item.plain);
+        if self.state.waiting.iter().any(of) {
+            self.state.waiting.iter_mut().filter(|w| of(w)).for_each(|w| w.asked = 0);
+        }
     }
 
     /// Whether an error noted is of a message that waits here and whose key may still come by itself: with the next read

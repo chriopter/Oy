@@ -550,6 +550,52 @@ fn a_message_with_a_key_is_one_for_a_build_of_before_too() {
     }
 }
 
+/// What asks for a message says nothing of who asks: of two people who ask for the same one each gets it, once.
+#[test]
+fn whoever_asks_for_the_same_is_answered() {
+    let mut w = world(&[(7, 17), (8, 18)]);
+    w.pass(1);
+    let (message, at) = (w.text("mine").encode().unwrap(), w.now());
+    let mut asks = Vec::new();
+    for who in 0..2 {
+        let (user, device) = (w.them[who].user_id().to_owned(), w.them[who].state.device_key);
+        let contact = w.me.state.contacts.get_mut(&user).unwrap();
+        contact.sent.push_back(message.clone());
+        contact.sent_devices.insert(at, vec![device]);
+        let about = Waiting { number: w.me.state.device_number, sent_at: at, ..about(0, 1, 1, 0) };
+        let ask = kept_once::ask_for(&about).unwrap();
+        let my_id = w.me.user_id().to_owned();
+        let (copies, _) = w.them[who].encrypt_for(&my_id, &ask, true, &[w.me.state.device_key]).unwrap();
+        asks.push(w.enveloped(who, for_device(&copies, 1)));
+    }
+    for _ in 0..2 {
+        w.gets(&asks).unwrap();
+        for them in &w.them {
+            let to = |o: &&state::Outgoing| o.user == them.user_id() && o.audience == [them.state.device_key];
+            assert_eq!(w.me.state.outbox.iter().filter(to).count(), 1);
+        }
+    }
+}
+
+/// An ask that ended before it went, its sender's new key not come in a day, say, is made anew.
+#[test]
+fn an_ask_that_never_went_is_made_again() {
+    let mut w = world(&[(7, 17)]);
+    let one = w.once(0, "one");
+    let message = w.text("one").encode().unwrap();
+    w.keeps(0, message);
+    w.gets(&[one]).unwrap();
+    w.pass(60_000);
+    w.me.answer_due().unwrap();
+    let ask = w.me.state.outbox.iter().find(|o| o.device.is_some()).unwrap().seq;
+    w.me.end_waiting(ask, "a friend's new key did not come");
+    w.gets(&[]).unwrap();
+    let again = w.asks(0);
+    assert_eq!(again.len(), 1);
+    w.gets(&again).unwrap();
+    assert_eq!((w.shown(), w.me.state.waiting.len()), (vec!["one".to_owned()], 0));
+}
+
 /// Who asks for a message again and may not have it, or not now: nothing leaves, and no key waits to.
 #[test]
 fn who_may_not_have_it_is_sent_no_key_again() {
