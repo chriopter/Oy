@@ -3164,7 +3164,7 @@ impl<C: AppContent> Client<C> {
 
     /// `profile_keys`, the outbox left to the caller (`shared::keys_out`): "not now" leaves it for later.
     pub(crate) fn profile_keys_shared(&mut self) -> Result<()> {
-        match self.profile_keys_with(false) {
+        match self.profile_keys_until(false, false) {
             Err(error) if !retryable(&error) => Err(error),
             _ => self.persist(),
         }
@@ -3173,7 +3173,7 @@ impl<C: AppContent> Client<C> {
     /// Whether the hub has this account's key; how far the contacts were given it (none: all of them), and whether it is
     /// on its way to some.
     pub(crate) fn keys_told(&self) -> (bool, Option<String>, bool) {
-        (self.state.access_key_told, self.state.key_walk.clone(), self.key_words_leaving())
+        (self.key_at_hub(), self.state.key_walk.clone(), self.key_words_leaving())
     }
 
     /// `after_sync`, the outbox left to the caller (`shared::after_sync`).
@@ -3283,6 +3283,19 @@ impl<C: AppContent> Client<C> {
 
     /// `deliver` false: the keys queued go with the caller's outbox, and the hub is told in a later round, after them.
     fn profile_keys_with(&mut self, deliver: bool) -> Result<()> {
+        self.profile_keys_until(deliver, true)
+    }
+
+    /// The hub took the present key, though what another device told it meanwhile may not be read yet (`told_last`).
+    pub(crate) fn key_at_hub(&self) -> bool {
+        let now = (self.state.profile_key, self.state.requests_open);
+        let unread = self.state.access_key_unread.is_some_and(|(key, open, _)| (Some(key), open) == now);
+        self.state.access_key_told || unread
+    }
+
+    /// `read` false: somebody waits for the hub to have the key (`shared::set_blocked`); what is read after that is left to
+    /// the next step, in a process of its own too (`State::access_key_unread`).
+    fn profile_keys_until(&mut self, deliver: bool, read: bool) -> Result<()> {
         if !self.state.written_noted {
             self.note_written_before();
             self.persist()?;
@@ -3397,6 +3410,10 @@ impl<C: AppContent> Client<C> {
                 },
             };
             if let Some(at) = told {
+                if !read && !self.own_audience().is_empty() {
+                    self.after_due = true;
+                    return self.persist();
+                }
                 let read = self.told_last()?;
                 self.state.access_key_unread = None;
                 if !read {

@@ -1522,6 +1522,41 @@ fn a_new_key_is_told_once() {
     }
 }
 
+/// Two devices: whoever blocks waits until the hub has the new key, not for what is read after it; the next step reads it,
+/// in a process of its own too.
+#[test]
+fn a_block_waits_for_the_new_key_only() {
+    let w = world();
+    for anew in [false, true] {
+        let name = format!("BLOCKKEY{anew}");
+        let (a, b) = friends(&w, &name);
+        let secret = a.with(|c| c.account_secret());
+        let mut sibling = register(Inside::new(&w.url, 0), &format!("{name}AAA"), Some(secret), &w.zk);
+        for _ in 0..3 {
+            sibling.maintenance().unwrap();
+            a.with(|c| c.maintenance()).unwrap();
+        }
+        a.wire.take();
+        shared::set_blocked(&a, b.user_id(), true).unwrap();
+        let asked = a.wire.take();
+        let after = asked.iter().skip_while(|(_, r)| r != "PUT /v1/access-key").skip(1).collect::<Vec<_>>();
+        assert!(asked.iter().any(|(_, r)| r == "PUT /v1/access-key") && after.is_empty(), "{asked:?}");
+        if anew {
+            a.with(|c| {
+                let saved = c.saved();
+                c.reload(&saved).unwrap();
+            });
+            shared::maintenance(&a, false).unwrap();
+        } else {
+            shared::after_sync(&a).unwrap();
+        }
+        let asked = a.wire.take();
+        assert!(asked.iter().any(|(_, r)| r.starts_with("GET /v1/storage/pages")), "{anew}: not read: {asked:?}");
+        assert!(!asked.iter().any(|(_, r)| r.contains("access-key")), "{anew}: told again: {asked:?}");
+        assert!(a.with(|c| c.saved()).state.access_key_told, "{anew}: {asked:?}");
+    }
+}
+
 /// A hub of before the pages does not take them: known for the step, and the record goes up.
 #[test]
 fn a_hub_without_pages_gets_the_record() {

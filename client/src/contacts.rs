@@ -104,7 +104,7 @@ impl<C: AppContent> Client<C> {
 
     /// A new profile key after a block: the blocked one's deliveries become requests, every other contact gets it.
     pub(super) fn rotate_profile_key(&mut self) {
-        self.key_untold(self.state.profile_key.filter(|_| !self.state.access_key_told));
+        self.key_untold(self.state.profile_key.filter(|_| !self.key_at_hub()));
         self.state.profile_key = Some(new_profile_key());
         self.state.profile_key_gen = self.state.profile_key_gen.max(1) + 1;
         self.state.profile_key_taken = false;
