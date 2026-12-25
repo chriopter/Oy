@@ -1594,6 +1594,26 @@ exit 1
 """
 
 
+FROM_092 = "an oy of 0.9 or later (from 0.8, every node to 0.9.2 first)"
+# Tables only the binaries that have them name: from 0.9.0 on, and after 0.9.2.
+KNOWS_REMOVED, AFTER_092 = b"account_device_removed", b"account_retired_key"
+
+
+def is_after_092(binary: str) -> bool:
+    """Whether this oy (a file here) is of a release after 0.9.2."""
+    path = Path(binary)
+    return path.is_file() and AFTER_092 in path.read_bytes()
+
+
+def from_092(m: Node) -> Step:
+    """Refuses while the node `m` runs an oy of before 0.9: it notes no time when a device is removed, and tells none to
+    who asks, so beside it what a device sent just before it was removed is lost to who reads it after."""
+    return Step("update", FROM_092, m, f"""grep -aq {KNOWS_REMOVED.decode()} {q(m.bin)} && exit 0
+echo "refused: {m.id} runs an oy of before 0.9: update every node to 0.9.2 first, then to this one (OPERATING.md)" >&2
+exit 1
+""")
+
+
 CONFIG_CHECK = "the new binary reads this node's configuration (else nothing is swapped or restarted)"
 
 
@@ -1631,7 +1651,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     restart, which the mesh rides out as any restart. Refused unless the hub says the mesh is safe to update now; the
     upload's SHA-256 checked on the node; in a mesh of more nodes (`alone` false) a binary of another Murmur wire
     version refused, since nodes of two wire versions refuse each other: that update stops every node at once
-    (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. The binary before
+    (OPERATING.md). Another Murmur of the same wire version runs beside the old one, node by node. There, one of after
+    0.9.2 is refused while any node runs one of before 0.9 (`from_092`). The binary before
     stays beside it (`.prev`) for a rollback by hand, also when the update runs again. Before the swap the new binary
     reads the node's configuration (`config_check`): one it would not start with refuses the update. With `services` ([services] in the config) the
     runner's unit is written anew by the new binary right before the restart: the hub starts no service beside a unit
@@ -1639,6 +1660,8 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     node of `mesh` is asked whether the leader, another one after this restart perhaps, answers it (`leader_way`)."""
     new, cur, prev = q(n.bin + ".new"), q(n.bin), q(n.bin + ".prev")
     steps = [upgrade_check(n, removed_stopped)]
+    if not alone and is_after_092(binary):
+        steps += [from_092(m) for m in [n, *(m for m in mesh if m.id != n.id)]]
     steps.append(Step("update", "upload binary (checksum checked on the node)", n,
                       f"cat > {new}\nchmod 0755 {new}\n"
                       f'echo "{sha256}  {n.bin}.new" | sha256sum -c --quiet - || '

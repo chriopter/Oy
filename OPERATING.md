@@ -271,6 +271,10 @@ It goes on with the database that runs, never with a backup of the newer release
 to another release, make a backup and keep it outside the retention: `oy-deploy backup now LEADER`, then
 `oy-deploy backup fetch --offsite --to DIR` (or `backup fetch NODE`).
 
+**From 0.8 to a release after 0.9.2** go in two rounds: every node to 0.9.2, and only then every node to the new one. The
+new one counts on what a node keeps from 0.9 on; beside one of 0.8 a message may not come. `oy-deploy update` looks at every node's
+binary and refuses the direct way in a mesh of more than one node; nothing is uploaded then.
+
 `collect_deletes_s` in hub.toml (top level, 0 through 60, 10 without it): how many seconds a node collects the
 envelopes devices have acknowledged before they leave its database file, all in one commit; the first four
 within that time leave at once. `0`: each at once, as before it. Restart the node after a change. Before going back to a release that does not know the key, take the line

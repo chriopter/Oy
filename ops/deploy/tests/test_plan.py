@@ -99,6 +99,34 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     assert "sha256sum -c" in out and ".prev" in out
 
 
+@pytest.mark.parametrize("new, running, said", [
+    ("account_device_removed account_retired_key", ("account_device_removed", "account_device_removed"), ""),
+    ("account_device_removed account_retired_key", ("", "account_device_removed"), "refused: hub-1 "),
+    # Another node of the mesh is still of before
+    ("account_device_removed account_retired_key", ("account_device_removed", ""), "refused: hub-2 "),
+    # 0.9.2 itself, the first of the two rounds
+    ("account_device_removed", ("", ""), ""),
+])
+def test_an_update_from_0_8_goes_by_0_9_2(tmp_path, new, running, said):
+    """Two rounds: a release after 0.9.2 only once no node runs one of before 0.9, whichever node is updated."""
+    binary = tmp_path / "new"
+    binary.write_text(new)
+    mesh = []
+    for i, text in enumerate(running, 1):
+        (tmp_path / f"oy{i}").write_text(text)
+        mesh.append(config.Node(f"hub-{i}", "eu", f"root@192.0.2.1{i}", bin=str(tmp_path / f"oy{i}")))
+    plan = steps.update_plan(mesh[0], str(binary), "0" * 64, alone=False, mesh=mesh)
+    titles = [st.title for st in plan]
+    checks = [st for st in plan if st.title == steps.FROM_092]
+    assert len(checks) == (2 if "retired" in new else 0)
+    assert not checks or titles.index("upload binary (checksum checked on the node)") > 2, "before anything is sent"
+    runs = [subprocess.run(["bash", "-c", "set -eu\n" + st.script], capture_output=True, text=True) for st in checks]
+    assert "".join(r.stderr for r in runs).startswith(said)
+    assert any(r.returncode for r in runs) == bool(said)
+    alone = steps.update_plan(mesh[0], str(binary), "0" * 64, alone=True)
+    assert steps.FROM_092 not in [st.title for st in alone], "one node is never beside another"
+
+
 def test_a_mesh_of_one_node_may_change_murmur(tmp_path):
     n = config.Node("hub-1", "eu", "root@192.0.2.10")
     titles = [st.title for st in steps.update_plan(n, "oy", "0" * 64, alone=True)]
