@@ -339,6 +339,15 @@ def away(s: config.Settings, name: str, source: str | None, timeout: float, obse
     return steps.not_through_sentence(n, r.values["through"]) if r.values["through"] else ""
 
 
+def server_silent(n: config.Node, r: run.Runner) -> bool:
+    """Whether nothing on `n`'s server answers, asked anew: a wait that broke off does not say so."""
+    try:
+        r.run([steps.is_through(n)])
+    except run.Failed:
+        return True
+    return False
+
+
 def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, timeout: float, log=print,
             observer=None, delete_server: bool = True, accept_loss: bool = False) -> None:
     """Every step safe to repeat; a failed one does not stop the others, except the member removal: without it the
@@ -365,6 +374,7 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
     handed = steps.handed_over(n).title
     stop_on = (member, voter, handed)
     left: list[str] = []
+    handing_over = False
     for st in steps.remove_plan(s, src, n, reachable=reachable, accept_loss=accept_loss):
         try:
             if st.title == member:
@@ -373,12 +383,12 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
                 r.run([st])
         except run.Failed as e:
             left.append(f"{st.title} ({st.node.id}): {e}" if st.title in stop_on else f"{st.title} ({st.node.id})")
-            # Its server does not answer, as the operator said: nothing there to wait for. (`refused`: it does.)
-            if st.title in stop_on and not (st.title == handed and accept_loss and "refused: " not in str(e)):
+            # Only where its server does not answer, as the operator said, there is nothing to wait for.
+            if st.title in stop_on and not (st.title == handed and accept_loss and server_silent(n, r)):
+                handing_over = st.title == handed
                 break
     member_left = bool(left) and left[-1].startswith(member)
     voter_left = bool(left) and left[-1].startswith(voter)
-    handing_over = bool(left) and left[-1].startswith(handed) and "refused: " in left[-1]
     connector_left = None
     if connector:
         left += cloudflare_sync(s, log, dry_run)

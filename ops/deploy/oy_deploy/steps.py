@@ -2472,17 +2472,17 @@ def handed_over(n: Node, accept_loss: bool = False) -> Step:
     """Waits until removed `n` holds nothing more to hand over (`_through`). One the leader did not reach at the removal is
     out all the same and hands over by itself, for up to 23 h: its hub is not stopped, nor its server deleted, meanwhile.
     With `accept_loss`, the operator's word for a hub that never comes back, one that does not answer is not waited for;
-    one that does is."""
+    one that does is, also if it then falls silent."""
     wait_s = VOTER_WAIT_POLL * VOTER_WAIT_POLLS
     left = json_field('("%s rows left" % s["handover_pending"]) if s.get("handover_pending") is not None else '
                       '"it answers, and does not say that it is through"')
     # Started again it does not answer while it hands over (it says so in its journal).
-    word = f'w=$why; [ "$w" = "its hub hands over" ] || {{ echo "{n.id}: does not answer, stopped at the operator\'s word"; exit 0; }}' if accept_loss else 'w=$why'
-    return Step("remove", f"{n.id} has handed over", n, _through(n) + f"""end=$(( $(date +%s) + {wait_s} ))
+    word = f'w=$why; [ "$w" = "its hub hands over" ] || [ -n "$answered" ] || {{ echo "{n.id}: does not answer, stopped at the operator\'s word"; exit 0; }}' if accept_loss else 'w=$why'
+    return Step("remove", f"{n.id} has handed over", n, _through(n) + f"""answered=""; end=$(( $(date +%s) + {wait_s} ))
 while :; do
   through && {{ echo "{n.id}: nothing left to hand over"; exit 0; }}
   if s=$(timeout {VOTER_STATUS_S} {mesh_cmd(n, "status", "--json")} 2>/dev/null); then
-    w=$(printf '%s' "$s" | {left}) || w="no status"
+    answered=1; w=$(printf '%s' "$s" | {left}) || w="no status"
   else {word}; fi
   [ "$(date +%s)" -ge "$end" ] && break
   sleep {VOTER_WAIT_POLL}

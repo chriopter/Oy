@@ -474,7 +474,8 @@ answers nobody (`oy status` neither), hands over and ends. While no other hub an
 `systemctl stop` ends it, and nothing is lost by that. A release before 0.10 ends at once instead, with whatever had not
 gone by then: put this release on it first. Refused again at once, it had most likely nothing left, but does not say so
 for sure: then it is your word. No `handover_pending` in its status is no sign: it says none before it begins, nor once
-the others take nothing more. `oy-deploy remove` waits for those words 3 minutes, and else leaves hub and server;
+the others take nothing more. `oy-deploy remove` waits for those words 3 minutes, and else leaves hub and server,
+also when its connection breaks off meanwhile; it says at which step it stopped, and the same command goes on from there;
 repeated while the hub does not answer, it asks for your word as below.
 
 A member that goes out of reach while it hands over ends the remove with "the outcome is unknown"; the repeat asks for the

@@ -596,3 +596,75 @@ def test_the_word_does_not_count_for_a_hub_that_is_back(fake, no_provider):
     with pytest.raises(run.Failed, match="7 rows left"):
         go()
     assert no_provider == ["hub-8"], "not a second time"
+
+
+BROKE_OFF = ["hub-8: exit 255: Connection to hub-8 closed by remote host.", "hub-8: timed out"]
+
+
+def breaks_off(monkeypatch, why, titles):
+    """Each step of these titles ends with `why`, without a word of the hub's."""
+    first = run.Runner.run
+
+    def broken(self, plan):
+        if any(st.title in titles for st in plan):
+            raise run.Failed(why)
+        return first(self, plan)
+    monkeypatch.setattr(run.Runner, "run", broken)
+    return lambda: monkeypatch.setattr(run.Runner, "run", first)
+
+
+@pytest.mark.parametrize("word", [False, True])
+@pytest.mark.parametrize("why", BROKE_OFF)
+def test_a_wait_for_the_handover_that_breaks_off_keeps_the_server(fake, no_provider, monkeypatch, why, word):
+    """The connection went, not the hub: it still hands over. Also with the word, which is for a server that does not
+    answer. The same again goes on from there, and once it is through the rest is done, once."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers"] * 99, says=HANDS_OVER)
+    go = lambda: addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None, observer=Quiet(),  # noqa: E731
+                                 accept_loss=word)
+    whole = breaks_off(monkeypatch, why, ["hub-8 has handed over"])
+    for _ in range(2):
+        with pytest.raises(run.Failed, match="has handed over.*once it has handed over.*Repeat `oy-deploy remove hub-8`") as e:
+            go()
+        assert why in str(e.value) and not stopped(fake) and no_provider == []
+    whole()
+    fake.members(member("hub-1", "1"))
+    go()
+    assert stopped(fake) and no_provider == ["hub-8"]
+
+
+@pytest.mark.parametrize("why", BROKE_OFF)
+def test_a_server_that_does_not_answer_at_all_goes_at_the_operators_word_only(fake, no_provider, monkeypatch, why):
+    fake.members(member("hub-1", "1"), at_end=[])
+    breaks_off(monkeypatch, why, ["hub-8 has handed over", "has hub-8 handed over"])
+    go = lambda word: addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None,  # noqa: E731
+                                      observer=Quiet(), accept_loss=word)
+    with pytest.raises(run.Failed, match="once it has handed over"):
+        go(False)
+    assert not stopped(fake) and no_provider == []
+    with pytest.raises(run.Failed, match="has handed over"):  # said, though the server is gone
+        go(True)
+    assert no_provider == ["hub-8"]
+
+
+@pytest.mark.parametrize("why", BROKE_OFF)
+@pytest.mark.parametrize("at", ["oy remove hub-8 (on hub-1)", "hub-8 no longer a voter (on hub-1)"])
+def test_a_remove_that_breaks_off_earlier_stops_and_deletes_nothing(fake, no_provider, monkeypatch, why, at):
+    fake.members(member("hub-1", "1"), member("hub-8", "4"))
+    whole = breaks_off(monkeypatch, why, [at])
+    with pytest.raises(run.Failed) as e:
+        remove(fake)
+    assert at in str(e.value) and why in str(e.value) and not stopped(fake) and no_provider == []
+    whole()
+    remove(fake)
+    assert stopped(fake) and no_provider == ["hub-8"]
+
+
+def test_the_word_does_not_count_once_the_hub_answered(fake, no_provider):
+    """It answers, hands over, and is silent for a moment: waited for all the same."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers", "answers", "no", "answers"], says=HANDS_OVER)
+    addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None, observer=Quiet(), accept_loss=True)
+    assert not fake.state()["runs"] and stopped(fake) and no_provider == ["hub-8"]
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers", "answers"] + ["no"] * 99, says=HANDS_OVER, at_end=[])
+    with pytest.raises(run.Failed, match="once it has handed over"):
+        addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None, observer=Quiet(), accept_loss=True)
+    assert no_provider == ["hub-8"], "not a second time"
