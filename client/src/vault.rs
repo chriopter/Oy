@@ -1660,6 +1660,9 @@ impl<C: AppContent> Client<C> {
         };
         let admit = self.state.admit_hash.unwrap_or_default();
         let message = seal::mailbox_to_be_signed(&user, &self.state.device_key, serial, &admit, &public);
+        if self.did_in_step(&message) {
+            return Ok(());
+        }
         let offered = seal::OfferedMailbox {
             public_key: public.into(),
             serial,
@@ -1668,7 +1671,9 @@ impl<C: AppContent> Client<C> {
         };
         self.persist()?;
         let response = self.signed("PUT", wire::VAULT_MAILBOX, &encode(&offered))?;
-        expect(response, status::NO_CONTENT).map(drop)
+        expect(response, status::NO_CONTENT)?;
+        self.done_in_step(&message);
+        Ok(())
     }
 
     /// A new hub password, set at the hub first and kept here only once it took it.

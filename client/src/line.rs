@@ -133,6 +133,8 @@ pub struct Line {
     /// Writes the hub did not take now, each by its path and which one to it this was in its round: that holds for the
     /// step. The next step tries again.
     untaken: BTreeMap<(String, usize), Answer>,
+    /// What the step did that the state says nothing of, and is not done again in it (`Client::done_in_step`).
+    did: BTreeSet<[u8; 32]>,
     /// No rounds for this one: it runs as without a line.
     gives_up: bool,
     round: Round,
@@ -402,6 +404,10 @@ impl<C: AppContent> Client<C> {
     ) -> Result<Option<Result<T>>> {
         let mut own = std::mem::take(line);
         own.round = Round::default();
+        if own.saves != self.saves {
+            // Another state: what was not taken of the one before may be taken now. Not before a pause is over.
+            own.untaken.retain(|_, answer| matches!(answer, Ok(r) if r.status == status::RATE_LIMITED));
+        }
         if own.saves != self.saves && !own.questions.is_empty() {
             let had = own.questions.len();
             let mut again = 0;
@@ -757,6 +763,17 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// Whether the step did `what` before (`done_in_step`); without a line nothing runs twice.
+    pub(crate) fn did_in_step(&self, what: &[u8]) -> bool {
+        self.line.as_ref().is_some_and(|line| line.did.contains(&sha256(what)))
+    }
+
+    pub(crate) fn done_in_step(&mut self, what: &[u8]) {
+        if let Some(line) = self.line.as_mut() {
+            line.did.insert(sha256(what));
+        }
+    }
+
     /// Whether this round is taken back when it ends.
     pub(crate) fn line_open(&self) -> bool {
         self.line.as_ref().is_some_and(|line| line.round.open)
@@ -830,6 +847,9 @@ impl<C: AppContent> Client<C> {
         }
         if answer.as_ref().map_or(true, |r| retryable(&Error::Refused(r.status))) {
             line.untaken.insert((to, nth), answer.clone());
+        } else if !line.round.refused {
+            // Which one to it a later write is counts anew.
+            line.untaken.retain(|(path, _), _| *path != to);
         }
         // What was asked about may be what it changed. The inbox is not.
         line.questions.retain(|q| q.path.starts_with(api::INBOX) || pauses(q));
@@ -1106,6 +1126,51 @@ mod tests {
                 assert_eq!(c.receive_all(0), Err(Error::InboxBusy));
                 assert_eq!(hub.1.load(SeqCst), 3, "at once when another request was answered");
             }
+        }
+    }
+
+    /// A refusal is of the write it was given to: once a write there was taken, or somebody else saved, the next is asked.
+    #[test]
+    fn a_refusal_is_not_for_another_write() {
+        struct First(Mutex<Vec<String>>);
+        impl Transport for First {
+            fn request(
+                &self,
+                method: &str,
+                path: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                let mut asked = self.0.lock().unwrap();
+                let first = method == "PUT" && !asked.iter().any(|a| a == "PUT /x");
+                asked.push(format!("{method} {path}"));
+                Ok(Response { status: if first { 500 } else { status::NO_CONTENT }, body: Vec::new() })
+            }
+        }
+        for others in [false, true] {
+            let hub = Arc::new(First(Mutex::default()));
+            let mut c =
+                Client::<Demo>::registering(hub.clone(), "OTHER", None, None, None, Push::none(), None).unwrap();
+            c.state.storage_dirty = true;
+            let mut last = 0;
+            let step = |c: &mut Client<Demo>| {
+                for _ in 0..if others { 0 } else { 2 } {
+                    if c.state.storage_dirty && c.on_line(false, "PUT", "/x", &[], b"one")?.status == status::NO_CONTENT
+                    {
+                        c.state.storage_dirty = false;
+                    }
+                }
+                if others {
+                    last = c.on_line(false, "PUT", "/x", &[], b"one")?.status;
+                }
+                c.on_line(true, "GET", "/y", &[], &[])?;
+                if !others {
+                    last = c.on_line(false, "PUT", "/x", &[], b"another")?.status;
+                }
+                Ok(())
+            };
+            rounds(&mut c, step, |c| c.saves += u64::from(others));
+            assert_eq!(last, status::NO_CONTENT, "others {others}: {:?}", hub.0.lock().unwrap());
         }
     }
 

@@ -1339,12 +1339,49 @@ fn a_new_key_is_told_once() {
     }
 }
 
+/// A hub of before the pages does not take them: known for the step, and the record goes up.
+#[test]
+fn a_hub_without_pages_gets_the_record() {
+    let w = world();
+    let (a, b) = friends(&w, "NOPAGES");
+    a.wire
+        .hook(|_, path| path.starts_with("/v1/storage/pages").then(|| Ok(Response { status: 404, body: Vec::new() })));
+    a.with(|c| c.set_friend(b.user_id(), Some("named".into()), None)).unwrap();
+    a.wire.take();
+    shared::write_storage(&a).unwrap();
+    let asked = a.wire.take();
+    let puts = |to: &str| asked.iter().filter(|(_, r)| r == to).count();
+    assert_eq!((puts("PUT /v1/storage/pages"), puts("PUT /v1/storage")), (1, 1), "{asked:?}");
+}
+
+/// A device that is not in the vault yet offers its mailbox once in a step, whatever the step asks after it.
+#[test]
+fn a_mailbox_is_offered_once() {
+    let w = world_with(true);
+    let ready = |mut client: Client| {
+        client.set_vault_scope(oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap());
+        client.set_vault_enforced(true).unwrap();
+        client
+    };
+    let mut first = ready(register(Inside::new(&w.url, 0), "OFFER", None, &w.zk));
+    let wire = Wire::new(&w);
+    let second = ready(register(wire.clone(), "OFFER", Some(first.account_secret()), &w.zk));
+    first.sync(0).unwrap();
+    first.migrate_to_vault(None).unwrap();
+    let a = Held::new(second, &wire);
+    assert_eq!(shared::keychain_door(&a, &[]).unwrap_err(), Error::Protocol("no vault"));
+    let asked = a.wire.take();
+    let offers = asked.iter().filter(|(_, r)| r == "PUT /v1/vault/mailbox").count();
+    assert_eq!(offers, 1, "{asked:?}");
+    assert!(asked.iter().all(|(locked, r)| !locked || writes(r)), "asked under the lock: {asked:?}");
+}
+
 /// What the hub did not take is asked of it once in a step, whatever else the step asks after it, and nothing under the
 /// lock for it. The next step tries again.
 #[test]
 fn what_the_hub_does_not_take_is_asked_once() {
     let mut wrong = Vec::new();
-    for refused in ["PUT /v1/storage/pages", "PUT /v1/storage", "PUT /v1/access-key", "PUT /v1/keys"] {
+    for refused in ["PUT /v1/storage/pages", "PUT /v1/storage", "PUT /v1/access-key", "PUT /v1/prekeys"] {
         for answer in [Some(500), Some(429), None] {
             let w = world();
             let (a, b) = friends(&w, "NOTTAKEN");
@@ -1362,12 +1399,14 @@ fn what_the_hub_does_not_take_is_asked_once() {
                 })
             });
             let mut calls = Vec::new();
+            if refused == "PUT /v1/prekeys" {
+                a.with(|c| edit(c, |state| state.prekeys.signed_at = 0));
+            }
             _ = shared::set_blocked(&a, b.user_id(), true);
             calls.push(("block", a.wire.take()));
             _ = shared::maintenance(&a, false);
             calls.push(("maintenance", a.wire.take()));
-            _ = shared::after_sync(&a);
-            calls.push(("after", a.wire.take()));
+            assert!(calls.iter().any(|(_, asked)| asked.iter().any(|(_, r)| r == refused)), "{refused}: never asked");
             for (call, asked) in calls {
                 let times = asked.iter().filter(|(_, r)| r == refused).count();
                 let held = asked.iter().filter(|(locked, r)| *locked && !writes(r)).count();
@@ -1516,7 +1555,7 @@ fn a_record_under_a_new_vault_key_is_read_before_it_is_written_again() {
     shared::write_storage(&a).unwrap();
     let asked = a.wire.take();
     let puts = asked.iter().filter(|(_, r)| r == "PUT /v1/storage").count();
-    assert!((1..=2).contains(&puts), "refused, then taken: {asked:?}");
+    assert_eq!(puts, 2, "refused, then taken: {asked:?}");
     assert!(asked.iter().all(|(locked, r)| !locked || writes(r)), "asked under the lock: {asked:?}");
     assert!(!a.with(|c| c.saved()).state.storage_locked && !a.with(|c| c.requests_open()), "the sibling's choice");
 }

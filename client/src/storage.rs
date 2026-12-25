@@ -48,6 +48,9 @@ pub(crate) const REREAD_MS: u64 = 3_600_000;
 /// How often a write that lost to another writer is merged and tried again.
 const WRITE_TRIES: usize = 4;
 
+/// Noted for the step (`Client::done_in_step`): the hub takes no pages now.
+const NO_PAGES: &[u8] = b"no pages";
+
 /// How long a page (or the record) that no key here opens is left to who may have its key, before a device that has
 /// what was on it writes it anew (`heal_storage`).
 const LOST_AFTER_MS: u64 = 60_000;
@@ -1370,6 +1373,7 @@ impl<C: AppContent> Client<C> {
                 // A hub of before the pages (a rolling update): the record alone, the pages wait.
                 status::NOT_FOUND | 405 => {
                     self.storage_cache.no_pages = true;
+                    self.done_in_step(NO_PAGES);
                     return Ok(());
                 }
                 status::GONE => return Err(Error::Replaced),
@@ -1659,7 +1663,7 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn sync_storage(&mut self) -> Result<()> {
         self.storage_cache.vault_synced = false;
         // A hub without pages may have them now (a rolling update done): tried again with each sync.
-        self.storage_cache.no_pages = false;
+        self.storage_cache.no_pages = self.did_in_step(NO_PAGES);
         let now = (self.clock)();
         let stale = crate::passed(now, self.state.storage_read_at, REREAD_MS);
         let unproven =
@@ -1847,12 +1851,14 @@ impl<C: AppContent> Client<C> {
             // A hub of before the pages (a rolling update): they wait.
             status::NOT_FOUND | 405 => {
                 self.storage_cache.no_pages = true;
+                self.done_in_step(NO_PAGES);
                 return Ok(false);
             }
             // Full: some may be written (their next write is refused with them as they are, and merged).
             status::INSUFFICIENT_STORAGE => {
                 self.drop_one("storage: pages full".into());
                 self.storage_cache.no_pages = true;
+                self.done_in_step(NO_PAGES);
                 return Ok(false);
             }
             status::GONE => return Err(Error::Replaced),
