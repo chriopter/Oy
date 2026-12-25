@@ -581,3 +581,25 @@ fn a_dormant_device_with_no_session_here_is_heard_and_written_to() {
         assert_eq!(reads(&mut old), ["to you"], "{heard_first} {:?}", old.drop_reasons());
     }
 }
+
+/// A reader that asked for the account's devices a moment ago hears of a new one, and at once from one it knows, whose
+/// account removes it in the same moment: the new one is asked for at once, the other's Yo waits for nothing, and both
+/// are shown. Six times, each with devices of its own.
+#[test]
+fn a_yo_right_behind_a_new_devices_is_shown_though_its_device_goes_at_once() {
+    for n in 0..6 {
+        let (url, zk, _hub) = hub();
+        let (mut me, mut first) = friends(&url, &zk);
+        let mut old = second(Line::new(&url), &zk, "REPLACEDFRIEND", &mut first);
+        say(&mut old, &me, "known");
+        assert_eq!(reads(&mut me), ["known"], "{n}: {:?}", me.drop_reasons());
+        let mut new = second(Line::new(&url), &zk, "REPLACEDFRIEND", &mut first);
+        say(&mut new, &me, "from the new one");
+        say(&mut old, &me, "its last");
+        assert_eq!(reads(&mut me), ["from the new one", "its last"], "{n}: {:?}", me.drop_reasons());
+        first.remove_device(old.device_number()).unwrap();
+        assert_eq!(me.deferred(), 0, "{n}");
+        say(&mut first, &me, "after");
+        assert_eq!(reads(&mut me), ["after"], "{n}: {:?}", me.drop_reasons());
+    }
+}
