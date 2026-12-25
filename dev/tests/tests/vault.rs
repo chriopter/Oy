@@ -7362,6 +7362,261 @@ fn a_build_of_before_in_between_leaves_the_last_key() {
     }
 }
 
+/// A database where the save of that number from now on fails, once (0: none).
+struct FailsOnce {
+    kept: Arc<oy_client::statedb::DbStore>,
+    next: Arc<std::sync::atomic::AtomicUsize>,
+    failed: std::sync::atomic::AtomicUsize,
+}
+
+impl oy_client::Store<Demo> for FailsOnce {
+    fn save_state(
+        &self,
+        state: &oy_client::state::State<Demo>,
+        records: oy_client::signal::Entries,
+    ) -> Result<(), String> {
+        self.kept.save_state(state, records)
+    }
+
+    fn save_records(
+        &self,
+        state: &oy_client::state::State<Demo>,
+        records: &oy_client::signal::Records,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.next.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) == Ok(1) {
+            self.failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Err("disk full".into());
+        }
+        self.kept.save_records(state, records)
+    }
+
+    fn backing_id(&self) -> Option<usize> {
+        oy_client::Store::<Demo>::backing_id(&*self.kept)
+    }
+
+    fn trail(&self, user: &str) -> Result<Option<oy_client::state::Trail>, String> {
+        oy_client::Store::<Demo>::trail(&*self.kept, user)
+    }
+
+    fn backable(&self) -> Option<Arc<oy_client::statedb::StateDb>> {
+        oy_client::Store::<Demo>::backable(&*self.kept)
+    }
+}
+
+/// Has a save fail (`FailsOnce`) once the hub answered a read of `after`, that of the number; `down`: no network.
+struct ReadThenFull {
+    inner: Arc<dyn Transport>,
+    down: std::sync::atomic::AtomicBool,
+    after: std::sync::Mutex<Option<(&'static str, usize)>>,
+    full: Arc<std::sync::atomic::AtomicUsize>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl Transport for ReadThenFull {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.down.load(SeqCst) {
+            return Err("no network".into());
+        }
+        let answer = self.inner.request(method, path, headers, body);
+        if method == "GET" && path.starts_with(oyip::net::api::STORAGE) {
+            self.reads.fetch_add(1, SeqCst);
+            let mut after = self.after.lock().unwrap();
+            if let Some((_, save)) =
+                after.take_if(|(read, _)| path == *read || read.ends_with("pages") && path.starts_with(*read))
+            {
+                self.full.store(save, SeqCst);
+            }
+        }
+        answer
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inner.authenticated()
+    }
+}
+
+/// Says a delivery to `to` is taken, once told whom, and lets it go: it is still on its way.
+struct OnItsWay(Arc<dyn Transport>, Arc<std::sync::Mutex<Option<String>>>);
+
+impl Transport for OnItsWay {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let to = self.1.lock().unwrap().clone();
+        if method == "POST" && to.is_some_and(|to| path == format!("/v1/inbox/{to}")) {
+            return Ok(Response { status: 202, body: Vec::new() });
+        }
+        self.0.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// Two devices block somebody each, the other one's key is the later one and the hub has this one's: what this one reads
+/// after that is answered, and the save right after fails, once. It is due still and read again; nothing of the one the
+/// other device blocked is shown, though that one's word of it did not come yet, what waits here and what a friend sent goes and comes once, and it is one key.
+#[test]
+fn a_save_that_fails_after_the_reading_leaves_it_due() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut wrong = Vec::new();
+    let ways = [true, false].into_iter().flat_map(|locked| {
+        ["/v1/storage/pages", oyip::net::api::STORAGE]
+            .into_iter()
+            .flat_map(move |after| (1..5).map(move |save| (locked, after, save)))
+    });
+    let mut failures = 0;
+    for (n, (locked, after, save)) in ways.enumerate() {
+        let what = format!("locked {locked}, save {save} after {after}");
+        let (url, zk) = hub();
+        let zk = zk.of("dry").to_vec();
+        let transport = ohttp_as(&url, "dry", "ios/100");
+        let dir = std::env::temp_dir().join(format!("oy-due-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut a, recovery) = with_pals(&transport, &zk, &format!("DUE{n}"), 4);
+        let mut person = |who: &str| {
+            let taken = Arc::new(Taken(transport.clone(), Default::default()));
+            let mut person = register(taken.clone(), &format!("DUE{who}{n}"), None, &zk);
+            a.send(person.user_id(), Demo::Text("first".into())).unwrap();
+            go_on(&mut person).unwrap();
+            person.accept(a.user_id()).unwrap();
+            person.send(a.user_id(), Demo::Text("first back".into())).unwrap();
+            go_on(&mut a).unwrap();
+            go_on(&mut person).unwrap();
+            (person, taken)
+        };
+        let ((mut friend, _), (mut x, _), (mut y, y_taken)) = (person("F"), person("X"), person("Y"));
+        let words = Arc::new(std::sync::Mutex::new(None));
+        let mut sibling = through(Arc::new(OnItsWay(transport.clone(), words.clone())), &recovery, &zk);
+        for _ in 0..3 {
+            for c in [&mut a, &mut sibling, &mut friend, &mut x, &mut y] {
+                go_on(c).unwrap();
+            }
+        }
+        let me = a.user_id().to_owned();
+        let file = dir.join("a.sqlite");
+        a.persist_to(Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None)), [9; 32]).unwrap();
+        drop(a);
+
+        *words.lock().unwrap() = Some(me.clone());
+        let sibling = Arc::new(std::sync::Mutex::new(sibling));
+        let (other, whom) = (sibling.clone(), y.user_id().to_owned());
+        let does: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut other = other.lock().unwrap();
+            other.set_blocked(&whom, true).unwrap();
+            go_on(&mut other).unwrap();
+        });
+        let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let line = Arc::new(ReadThenFull {
+            inner: transport.clone(),
+            down: false.into(),
+            after: Default::default(),
+            full: full.clone(),
+            reads: 0.into(),
+        });
+        let own = Arc::new(BeforeKey(line.clone(), std::sync::Mutex::new(Some(does))));
+        // Read on demand, as the apps do: what a read brought is saved between the pages and the record.
+        let db = database(&file);
+        let (loaded, backing) = db.load_backed::<Demo>(&[9; 32]).unwrap();
+        let oy_client::statedb::Loaded::Newer { word, state, records } = loaded else { panic!("no state") };
+        let (mut client, _) = Client::from_backed_snapshot(own, *state, records, backing).unwrap();
+        let kept = Arc::new(oy_client::statedb::DbStore::new(db.clone(), Some(word), None).read_on_demand());
+        let store = Arc::new(FailsOnce { kept: kept.clone(), next: full, failed: 0.into() });
+        client.keep_in(store.clone(), [9; 32]);
+        let app = Behind { client: started(client, &zk).unwrap().into(), store: kept, turn: Default::default() };
+
+        oy_client::shared::set_blocked(&app, x.user_id(), true).unwrap();
+        let noted = |app: &Behind| {
+            let state = app.client.lock().unwrap().saved().state;
+            (state.access_key_unread.is_some(), state.access_key_told)
+        };
+        assert_eq!(noted(&app), (true, false), "{what}: due");
+        // One waits to go out; the friend's comes, and the hub takes that of the one the other device blocked.
+        line.down.store(true, SeqCst);
+        let _ = app.client.lock().unwrap().send(friend.user_id(), Demo::Text("mine".into()));
+        line.down.store(false, SeqCst);
+        friend.send(&me, Demo::Text("theirs".into())).unwrap();
+        go_on(&mut y).unwrap();
+        y_taken.1.lock().unwrap().clear();
+        let _ = y.send(&me, Demo::Text("of y".into()));
+        let answers = y_taken.1.lock().unwrap().clone();
+        assert!(
+            answers.last().is_some_and(|status| *status < 300),
+            "{what}: the hub has the key of before: {answers:?}"
+        );
+
+        let texts = |events: Vec<Event<Demo>>| -> Vec<String> {
+            let text = |e| match e {
+                Event::Message { content: Demo::Text(t), .. } => Some(t),
+                _ => None,
+            };
+            events.into_iter().filter_map(text).collect()
+        };
+        // As the app looks, or as a client nobody shares.
+        let look = || -> Result<Vec<String>, Error> {
+            let events = if locked {
+                let (wait, deliveries) = oy_client::shared::sync_begin(&app, 0)?;
+                let mut events =
+                    deliveries.map_or(Vec::new(), |d| oy_client::shared::deliver(&app, d).unwrap_or_default());
+                events.extend(oy_client::shared::sync_end(&app, &wait, wait.send(), false, false)?);
+                events
+            } else {
+                app.client.lock().unwrap().sync(0)?
+            };
+            app.client.lock().unwrap().acknowledge_only(|_| true);
+            Ok(texts(events))
+        };
+        *line.after.lock().unwrap() = Some((after, save));
+        let first = look();
+        let (failed, reads, due) = (store.failed.load(SeqCst), line.reads.load(SeqCst), noted(&app));
+        println!("{what}: {failed} save failed after {reads} reads: {first:?}; due, told {due:?}");
+        // As many as there are in this look.
+        store.next.store(0, SeqCst);
+        failures += failed;
+        assert!(failed == 1 || save > 1, "{what}: no save after the reading");
+        // Due still, unless the later key is taken in, or one newer than both is made here that the hub is told yet.
+        let last = |app: &Behind| {
+            app.client.lock().unwrap().saved().state.profile_key == sibling.lock().unwrap().saved().state.profile_key
+        };
+        let taken_in = last(&app);
+        if failed == 1 && due == (false, true) && !taken_in {
+            wrong.push(format!("{what}: taken as done after the save that failed"));
+        }
+        let (mut shown, mut came) = (first.unwrap_or_default(), Vec::new());
+        shown.extend(look().unwrap());
+        if !taken_in && line.reads.load(SeqCst) < reads + 2 {
+            wrong.push(format!("{what}: not read again"));
+        }
+        if !last(&app) {
+            wrong.push(format!("{what}: the later key not known after the next look"));
+        }
+        for _ in 0..4 {
+            shown.extend(look().unwrap());
+            app.client.lock().unwrap().write_storage().unwrap();
+            came.extend(texts(friend.sync(0).unwrap()));
+            friend.acknowledge_only(|_| true);
+            for c in [&mut *sibling.lock().unwrap(), &mut friend, &mut x, &mut y] {
+                go_on(c).unwrap();
+            }
+        }
+        let there = |state: &oy_client::state::State<Demo>| (state.profile_key, state.access_key_told);
+        let states = [app.client.lock().unwrap().saved().state, sibling.lock().unwrap().saved().state];
+        if there(&states[0]) != there(&states[1]) || !states[0].access_key_told {
+            wrong.push(format!("{what}: not one key"));
+        }
+        if friend.saved().state.contacts.get(&me).and_then(|c| c.profile_key) != states[0].profile_key {
+            wrong.push(format!("{what}: the friend has another key"));
+        }
+        if (&shown[..], &came[..]) != (&["theirs".to_owned()][..], &["mine".to_owned()][..]) {
+            wrong.push(format!("{what}: shown {shown:?}, came {came:?}"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    println!("{failures} saves failed");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The disk full at any save of an update from a build of before, of the storage's move and of a new key in it, and the
 /// app ended right there; every other time it starts once more with the disk still full. With room again it is the same
 /// device with every friend, what waited to go out and to come in is there once, the move is gone on with by itself, and
