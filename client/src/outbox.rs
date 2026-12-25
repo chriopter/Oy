@@ -646,6 +646,10 @@ impl<C: AppContent> Client<C> {
             // That word alone waits: behind it their latest key is tried again, which the hub may know by now.
             let tried = self.word_tried.get(&item.user);
             if word && (self.word_waits(&item.user) || tried.is_some_and(|(_, until)| *until > now)) {
+                // Nor what goes to several at once.
+                if leading {
+                    first.remove(&item.user);
+                }
                 continue;
             }
             // An answer to a friend goes sealed only: it waits for their key. "Could not be read" stays for that long,

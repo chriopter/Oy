@@ -11,7 +11,7 @@ use one_node::{Folder, OneNode};
 use oy_client::demo::Demo;
 use oy_client::receipts::Receipts;
 use oy_client::statedb::{DbStore, Loaded, StateDb};
-use oy_client::{Event, Memory, Message, Response, Saved, Transport};
+use oy_client::{AppContent, Event, Memory, Message, Response, Saved, Transport};
 use oy_hub::config::AppConfig;
 use oyip::net::api::{self, GivenBack, GroupSent};
 use oyip::seal::control;
@@ -644,6 +644,36 @@ fn the_form_goes_by_how_many_accounts_read_it() {
     assert_eq!(says(&mut phones, "at once with it"), ((1, 0), false));
     settle(&mut out);
     assert!(["without them", "a new key", "at once with it"].iter().all(|text| !out[0].shown.contains_key(*text)));
+}
+
+/// This account's key waits for a member who was told it twice today: what goes to several at once does not wait behind it.
+#[test]
+fn a_key_that_waits_holds_nothing_back() {
+    let w = world();
+    let (mut phones, id) = group(&w, "WORD", 4, 1);
+    phones[0].say(&id, "one");
+    all_have(&mut phones, 0, |_| true, &["one"]);
+    let user = phones[1].client.user_id().to_owned();
+    let mut saved = phones[0].client.saved();
+    let state = &mut saved.state;
+    let contact = state.contacts.get_mut(&user).unwrap();
+    contact.profile_key = None;
+    contact.words_unanswered = vec![oy_client::wall_ms(); 2];
+    let word = Demo::from_control(control::Control::ProfileKey(state.profile_key.unwrap()));
+    let word = Message { sent_at_ms: oy_client::wall_ms(), group: None, content: word }.encode().unwrap();
+    let plain = oyip::encode(&oyip::seal::envelope::Plain { to: None, content: word.into() });
+    let (queued_at, seq) = (oy_client::wall_ms(), state.next_seq + 1);
+    state.next_seq = seq;
+    let word = oy_client::state::Outgoing { queued_at, seq, user, plain, ..Default::default() };
+    state.outbox.push_back(word);
+    phones[0].restart(&w, &saved);
+    phones[0].wire.went();
+    for text in ["two", "three"] {
+        phones[0].say(&id, text);
+        assert_eq!(phones[0].wire.went(), (1, 0), "{text}");
+        let left: Vec<u64> = phones[0].client.saved().state.outbox.iter().map(|o| o.seq).collect();
+        assert_eq!(left, [seq], "the key alone waits");
+    }
 }
 
 /// Accounts of two devices: one request for all of them.
