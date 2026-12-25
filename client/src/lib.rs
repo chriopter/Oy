@@ -136,6 +136,11 @@ fn test_trust_roots() -> Vec<Key> {
 /// signs in on two phones, then one more each time this has passed.
 const ROSTER_ASK_EVERY_MS: u64 = 60 * 1000;
 const ROSTER_ASKS: u64 = 3;
+/// The pauses after such a lookup the hub gave no answer to, one after the other (`Client::ask_roster`); how they are
+/// kept beside the lookups that count (`State::roster_asked`), by user and how many there were, and for how long after.
+const UNANSWERED_MS: [u64; 5] = [2_000, 5_000, 10_000, 20_000, ROSTER_ASK_EVERY_MS];
+const UNANSWERED: &str = "/unanswered/";
+const UNANSWERED_KEPT_MS: u64 = 5 * ROSTER_ASK_EVERY_MS;
 /// Lookups a day that unopened payloads may cause, by default: the rest of the hub's allowance (4.1) stays for the
 /// app. A bot the hub does not limit raises it (`set_recovery_lookups_per_day`).
 pub const RECOVERY_LOOKUPS_PER_DAY: u32 = 10;

@@ -90,11 +90,12 @@ impl<C: AppContent> Client<C> {
         if told(self).is_none() {
             // The lookup of this inbox answer asked after another device of theirs. Counted by number, which is what a
             // certificate names, not by key.
-            if !self.may_ask_roster(&format!("{user}/{}", from.slot), &[0; 32], true) {
-                return Ok(Err("not asked after"));
-            }
             let handle = Handle::user(&user_bytes(user)?);
-            let (found, username) = self.lookup(&handle, api::LOOKUP_LATE, vec![from.key])?;
+            let may = |c: &mut Self| c.may_ask_roster(&format!("{user}/{}", from.slot), &[0; 32], true);
+            let late = |c: &mut Self| c.lookup(&handle, api::LOOKUP_LATE, vec![from.key]);
+            let Some((found, username)) = self.ask_roster(user, may, late)? else {
+                return Ok(Err("not asked after"));
+            };
             if found.account_key != account_key {
                 return Ok(Err("another account key"));
             }

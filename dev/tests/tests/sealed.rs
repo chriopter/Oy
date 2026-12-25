@@ -3018,3 +3018,176 @@ fn a_yo_from_a_friends_newest_phone_waits_for_no_minute() {
     assert_eq!(texts(&mut b), ["from phone 4"], "{:?}", b.drop_reasons());
     assert_eq!((b.deferred(), b.deferred_due(), b.dropped()), (0, None, 0));
 }
+
+/// `texts` of a client whose hub may refuse something meanwhile: then it reads on, as a listener does.
+fn texts_so_far(c: &mut Client) -> Vec<String> {
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        for event in c.sync(0).unwrap_or_default() {
+            if let Event::Message { content: Demo::Text(t), .. } = event {
+                texts.push(t);
+            }
+        }
+    }
+    texts
+}
+
+/// The hub cannot say for 25 s whose device a Yo here is from, and the account, which has no vault, removes that device 40 s
+/// after it came: by then the hub was asked again and the Yo is shown. Only the question that was answered counts for the day.
+#[test]
+fn a_yo_the_hub_could_not_say_whose_it_is_does_not_wait_out_the_minute() {
+    for refused in [Ok((503, "")), Err("no connection")] {
+        let name = if refused.is_ok() { "NOANSWER" } else { "NOLINE" };
+        let Pair { mut a, b, _world: w, .. } = pair(name);
+        let line = Watch::new(&w, 0);
+        let mut b = Client::restore(line.clone(), &b.saved()).unwrap();
+        let clock = Moved::default();
+        clock.on(&mut b);
+        let mut phone = register(Watch::new(&w, 0), &format!("{name}AAA"), Some(a.account_secret()), &w.zk);
+        rounds(1, &mut [&mut phone, &mut a]);
+        phone.send(b.user_id(), text("from the new phone")).unwrap();
+        line.answer(api::LOOKUP, refused);
+        line.asked.lock().unwrap().clear();
+        let (mut at, mut got) = (0, vec![]);
+        while at < 40_000 {
+            if at >= 25_000 {
+                line.hub_itself();
+            }
+            got.extend(texts_so_far(&mut b));
+            let due = b.deferred_due().unwrap_or(5000).min(5000);
+            clock.pass(&mut b, due as i64);
+            at += due;
+        }
+        let asked = line.asked.lock().unwrap().iter().filter(|p| *p == api::LOOKUP).count();
+        a.remove_device(phone.device_number()).unwrap();
+        for _ in 0..3 {
+            clock.pass(&mut b, 60_000);
+            got.extend(texts_so_far(&mut b));
+        }
+        assert_eq!(got, ["from the new phone"], "{:?}", b.drop_reasons());
+        assert!((4..=7).contains(&asked), "{asked}");
+        assert_eq!(b.saved().state.recovery_lookups.1, 1);
+        assert_eq!((b.deferred(), b.deferred_due(), b.dropped()), (0, None, 0));
+        assert!(b.saved().state.roster_asked.keys().all(|asked| !asked.contains("unanswered")));
+    }
+}
+
+/// A Yo that does not open (the reader's state went back) from a phone the reader has to ask after: the hub cannot say for
+/// 25 s whose it is. It waits meanwhile, also where another friend's new phone was asked after just before, and holds up
+/// nobody else; once the hub answers, the phone is told and sends it again.
+#[test]
+fn a_yo_that_does_not_open_waits_until_the_hub_can_say_whose_it_is() {
+    for (n, (refused, other)) in
+        [(Ok((503, "")), false), (Err("no connection"), false), (Ok((503, "")), true)].into_iter().enumerate()
+    {
+        let name = format!("UNOPEN{n}");
+        let Pair { mut a, mut b, _world: w, .. } = pair(&name);
+        let mut c = befriend(&w, &mut b, &format!("{name}CCC"));
+        let mut d = befriend(&w, &mut b, &format!("{name}DDD"));
+        let early = b.saved();
+        let mut phone = register(Watch::new(&w, 0), &format!("{name}AAA"), Some(a.account_secret()), &w.zk);
+        rounds(1, &mut [&mut phone, &mut a]);
+        phone.send(b.user_id(), text("first")).unwrap();
+        assert_eq!(texts(&mut b), ["first"]);
+        b.send(a.user_id(), text("answer")).unwrap();
+        assert_eq!(texts(&mut phone), ["answer"]);
+        texts(&mut b);
+
+        let line = Watch::new(&w, 0);
+        let mut b = Client::restore(line.clone(), &early).unwrap();
+        let clock = Moved::default();
+        clock.on(&mut b);
+        let mut second = register(Watch::new(&w, 0), &format!("{name}CCC"), Some(c.account_secret()), &w.zk);
+        rounds(1, &mut [&mut second, &mut c]);
+        if other {
+            second.send(b.user_id(), text("of another new phone")).unwrap();
+        }
+        phone.send(b.user_id(), text("does not open")).unwrap();
+        d.send(b.user_id(), text("of a phone known")).unwrap();
+        line.answer(api::LOOKUP, refused);
+        let (mut at, mut got) = (0, vec![]);
+        while at < 60_000 {
+            if at >= 25_000 {
+                line.hub_itself();
+            }
+            got.extend(texts_so_far(&mut b));
+            if (3000..25_000).contains(&at) {
+                assert_eq!(got, ["of a phone known"], "{n}, at {at} ms: {:?}", b.drop_reasons());
+            }
+            texts(&mut phone);
+            let due = b.deferred_due().unwrap_or(5000).min(5000);
+            clock.pass(&mut b, due as i64);
+            at += due;
+        }
+        got.sort();
+        let wanted = ["does not open", "of a phone known", "of another new phone"];
+        assert_eq!(got, wanted[..2 + usize::from(other)], "{:?}", b.drop_reasons());
+        assert_eq!((b.deferred(), b.deferred_due()), (0, None));
+    }
+}
+
+/// A hub that gives nobody an answer for a minute, and many who read, each with Yos of three friends' new phones waiting:
+/// each asks after one friend once at a time and ever less often, also started again in between, and not all at the same
+/// moment. Then all of them come.
+#[test]
+fn a_hub_without_answers_is_not_run_over() {
+    const READERS: usize = 24;
+    let w = world();
+    let mut friends: Vec<Client> =
+        (0..3).map(|n| register(Watch::new(&w, 0), &format!("CROWDFRIEND{n}"), None, &w.zk)).collect();
+    let mut readers = vec![];
+    for n in 0..READERS {
+        let line = Watch::new(&w, 0);
+        let mut reader = register(line.clone(), &format!("CROWDREADER{n}"), None, &w.zk);
+        for friend in &mut friends {
+            reader.send(friend.user_id(), text("hello")).unwrap();
+            texts(friend);
+            friend.send(reader.user_id(), text("hello back")).unwrap();
+            texts(&mut reader);
+            texts(friend);
+        }
+        readers.push((line, reader));
+    }
+    let mut phones: Vec<Client> = vec![];
+    for (n, friend) in friends.iter_mut().enumerate() {
+        rounds(1, &mut [friend]);
+        let mut phone = register(Watch::new(&w, 0), &format!("CROWDFRIEND{n}"), Some(friend.account_secret()), &w.zk);
+        rounds(2, &mut [&mut phone]);
+        for (_, reader) in &readers {
+            phone.send(reader.user_id(), text(&format!("new {n}"))).unwrap();
+        }
+        phones.push(phone);
+    }
+    // How many asked in each second of the outage.
+    let mut seconds = vec![0; 60];
+    for (line, reader) in &mut readers {
+        line.answer(api::LOOKUP, Ok((503, "")));
+        let clock = Moved::default();
+        clock.on(reader);
+        let mut mine = 0;
+        for (at, second) in seconds.iter_mut().enumerate() {
+            line.asked.lock().unwrap().clear();
+            assert_eq!(texts_so_far(reader), Vec::<String>::new());
+            let asked = line.asked.lock().unwrap().iter().filter(|p| *p == api::LOOKUP).count();
+            assert!(asked <= friends.len(), "{asked} in one second");
+            (*second, mine) = (*second + asked, mine + asked);
+            if at % 7 == 3 {
+                *reader = Client::restore(line.clone(), &reader.saved()).unwrap();
+                clock.on(reader);
+            }
+            clock.pass(reader, 1000);
+        }
+        // Of each friend's: at once, then after 2, 5, 10 and 20 s.
+        assert!((3 * 4..=3 * 6).contains(&mine), "{mine} in a minute");
+        assert_eq!((reader.saved().state.recovery_lookups.1, reader.dropped()), (0, 0), "{:?}", reader.drop_reasons());
+        line.hub_itself();
+        let mut got = vec![];
+        for _ in 0..61 {
+            got.extend(texts_so_far(reader));
+            clock.pass(reader, 1000);
+        }
+        got.sort();
+        assert_eq!(got, ["new 0", "new 1", "new 2"], "{:?}", reader.drop_reasons());
+    }
+    println!("lookups in each second of the outage, {READERS} readers with 3 new phones each: {seconds:?}");
+}

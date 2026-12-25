@@ -430,7 +430,9 @@ impl<C: AppContent> Client<C> {
             let mut again = 0;
             own.questions.retain(|q| {
                 let fits = self.fits(q);
-                again += u32::from(!fits && q.recovery && q.answer.is_some());
+                // One without an answer never counted (`Client::ask_roster`).
+                let answered = matches!(&q.answer, Some(Ok(answer)) if answer.status < 500);
+                again += u32::from(!fits && q.recovery && answered);
                 fits
             });
             own.lost += usize::from(own.questions.len() < had);

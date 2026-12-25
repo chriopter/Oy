@@ -576,10 +576,62 @@ impl<C: AppContent> Client<C> {
         if whole > now + (ROSTER_ASKS - 1) * ROSTER_ASK_EVERY_MS || !self.recovery_lookup(opened) {
             return false;
         }
-        self.state.roster_asked.retain(|_, at| *at > now);
+        self.state
+            .roster_asked
+            .retain(|asked, at| *at > now || asked.contains(UNANSWERED) && !passed(now, *at, UNANSWERED_KEPT_MS));
         self.state.roster_asked.insert(asked, whole + ROSTER_ASK_EVERY_MS);
         self.state.roster_asked.insert(this, now + ROSTER_ASK_EVERY_MS);
         true
+    }
+
+    /// Asks the hub who `user` is now, for a payload of theirs: `None` if it may not be asked (`may`, which counts it).
+    /// One the hub gave no answer to (`5xx`, no connection) is none: it counts neither for the minute nor for the day,
+    /// and the next goes after a short pause that grows to that minute (`UNANSWERED_MS`), of this user alone: nobody
+    /// else's waits for it. What is parked for it waits, as under a lookup limit, and holds up nothing after it. Saved
+    /// with the state, so whoever reads it next keeps the pause.
+    pub(super) fn ask_roster<T>(
+        &mut self,
+        user: &str,
+        may: impl FnOnce(&mut Self) -> bool,
+        ask: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if self.unanswered(user) {
+            return Err(Error::Refused(status::RATE_LIMITED));
+        }
+        let (now, own) = ((self.clock)(), format!("{user}{UNANSWERED}"));
+        let tried = self.state.roster_asked.keys().find(|asked| asked.starts_with(&own)).cloned();
+        let before = (self.state.roster_asked.clone(), self.state.recovery_lookups);
+        if !may(self) {
+            return Ok(None);
+        }
+        let told = ask(self);
+        match &told {
+            // Asked once the round is taken back.
+            Err(error) if crate::line::is_closed(error) => {}
+            Err(Error::Network(_) | Error::Refused(500..)) => {
+                (self.state.roster_asked, self.state.recovery_lookups) = before;
+                let asked = &mut self.state.roster_asked;
+                let times = tried.and_then(|tried| {
+                    asked.remove(&tried);
+                    tried[own.len()..].parse::<usize>().ok()
+                });
+                let times = times.map_or(0, |times| times + 1).min(UNANSWERED_MS.len() - 1);
+                // Up to a quarter sooner: not all at once.
+                let pause = |ms: u64| now + ms - u64::from_le_bytes(crate::identity::random()) % (ms / 4);
+                asked.insert(format!("{own}{times}"), pause(UNANSWERED_MS[times]));
+            }
+            Err(_) => {}
+            Ok(_) => self.state.roster_asked.retain(|asked, _| !asked.starts_with(&own)),
+        }
+        told.map(Some)
+    }
+
+    /// Whether the hub gave no answer when `user` was asked after, and the pause is not over.
+    fn unanswered(&self, user: &str) -> bool {
+        let (now, own) = ((self.clock)(), format!("{user}{UNANSWERED}"));
+        let mut pauses = self.state.roster_asked.iter().filter(|(asked, _)| asked.starts_with(&own));
+        // One further off than the longest pause is of a clock set back.
+        pauses.any(|(_, at)| *at > now && *at <= now + ROSTER_ASK_EVERY_MS)
     }
 
     /// In how many ms what is parked for a lookup (`State::deferred`) is worth another try: no sync waits longer, and an
@@ -595,6 +647,13 @@ impl<C: AppContent> Client<C> {
         }
         // The time the hub named itself.
         if let Err(Error::Limited(wait)) = self.lookups_held() {
+            return Some(wait.max(1000));
+        }
+        // The hub gave no answer: again after its pause.
+        let unanswered = self.state.roster_asked.iter().filter(|(asked, _)| asked.contains(UNANSWERED));
+        let unanswered =
+            unanswered.map(|(_, at)| at.saturating_sub(now)).filter(|ms| (1..=ROSTER_ASK_EVERY_MS).contains(ms));
+        if let Some(wait) = unanswered.min() {
             return Some(wait.max(1000));
         }
         let users = self.state.roster_asked.iter().filter(|(asked, _)| asked.ends_with("/opened"));
@@ -872,7 +931,10 @@ impl<C: AppContent> Client<C> {
             let mut theirs = true;
             if !refreshed.contains(&payload.account_key) {
                 // A few at once, then one a minute a user: one claiming ever new devices costs no more.
-                if !self.may_ask_roster(&user, &payload.device_key, true) {
+                let handle = Handle::user(&user_bytes(&user)?);
+                let late = |c: &mut Self| c.lookup(&handle, api::LOOKUP_LATE, vec![payload.device_key]);
+                let may = |c: &mut Self| c.may_ask_roster(&user, &payload.device_key, true);
+                let Some((found, username)) = self.ask_roster(&user, may, late)? else {
                     // Of an account not known here nothing waits for the next day: each try would ask who it is.
                     if unpinned.is_some() && self.day_of_lookups().1 >= self.recovery_lookups_per_day {
                         self.drop_one("a message from a replaced device: not on the hub's roster".into());
@@ -881,9 +943,7 @@ impl<C: AppContent> Client<C> {
                     // As under a lookup limit: this envelope and the sender's next ones are deferred.
                     self.note("a device under another's number: later".into());
                     return Err(Error::Refused(status::RATE_LIMITED));
-                }
-                let handle = Handle::user(&user_bytes(&user)?);
-                let (found, username) = self.lookup(&handle, api::LOOKUP_LATE, vec![payload.device_key])?;
+                };
                 theirs = found.account_key == payload.account_key;
                 if theirs {
                     self.take_devices(&user, found.account_key, &found.devices, username)?;
@@ -948,14 +1008,20 @@ impl<C: AppContent> Client<C> {
                 // at most `KEPT_FOR_RESEND` per contact; someone not pinned here is pinned for it only when the hub
                 // names that device.
                 let known = unpinned.is_none() && self.knows_device(&user, &payload.device_key, payload.device_id);
+                // The hub could not say who it is: it waits here for the next try, and what the sender it names sends
+                // after it does not (`parks_by`). Dropped now, nobody would tell its device to send it again.
+                if !known && self.unanswered(&user) {
+                    return Err(Error::Refused(status::RATE_LIMITED));
+                }
                 // A lookup limit at the hub drops only the answer: the message did not open, so its sender is not who
                 // it says and nothing is parked by it.
+                let may = |c: &mut Self| c.may_ask_roster(&user, &payload.device_key, false);
+                let lists = |c: &mut Self| c.hub_lists(&user, &payload, unpinned.as_ref());
                 let rostered = known
-                    || (self.may_ask_roster(&user, &payload.device_key, false)
-                        && match self.hub_lists(&user, &payload, unpinned.as_ref()) {
-                            Err(Error::Refused(status::RATE_LIMITED)) => false,
-                            listed => listed?,
-                        });
+                    || match self.ask_roster(&user, may, lists) {
+                        Err(Error::Refused(status::RATE_LIMITED)) => false,
+                        listed => listed?.unwrap_or(false),
+                    };
                 let kind = if copy.kind == KIND_PREKEY {
                     CiphertextMessageType::PreKey
                 } else {
