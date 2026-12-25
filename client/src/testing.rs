@@ -180,6 +180,17 @@ impl<C: AppContent> Client<C> {
         self.least_at_once = accounts;
     }
 
+    /// Whether all that waits for `user` is this account's key, held back by how often it goes (`word_waits`).
+    pub fn only_key_words_wait_for_tests(&self, user: &str) -> bool {
+        let limited = self.word_tried.get(user).is_some_and(|(_, until)| *until > self.monotonic());
+        let word = |item: &state::Outgoing| {
+            !item.as_request
+                && key_word::<C>(item).is_some()
+                && self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_none())
+        };
+        (limited || self.word_waits(user)) && self.state.outbox.iter().filter(|item| item.user == user).all(word)
+    }
+
     pub(crate) fn received_for_tests(&mut self) -> Result<()> {
         if self.failing_receives == 0 {
             return Ok(());

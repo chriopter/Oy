@@ -552,6 +552,8 @@ impl World<'_> {
             // (And who has a new key: it waits for that.)
             left.retain(|entry| entry.user != self.ids[from] && entry.reason != oy_client::OutboxReason::TheirKey);
             left.retain(|entry| entry.reason != oy_client::OutboxReason::Blocked);
+            // (And this account's key to one asked for theirs a moment ago: it goes so often only, and holds up nothing.)
+            left.retain(|entry| !self.client(d).only_key_words_wait_for_tests(&entry.user));
             if quiet && !left.is_empty() {
                 return Err(format!("left waiting by a send: {left:?}"));
             }
