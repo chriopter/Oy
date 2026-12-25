@@ -41,6 +41,11 @@ pub(crate) fn fault(node: &Node) -> Option<std::io::Error> {
     node.fault()
 }
 
+/// What Murmur's refusals of a removed node begin with.
+const REMOVED: &str = "removed from the mesh;";
+/// What a removed node says as it starts to hand over (`oy-deploy remove` waits for its end).
+const HANDING_OVER: &str = "removed from the mesh, handing over before it ends";
+
 /// The marker an operator (or a restore script) leaves in or beside a data dir that came from a backup or snapshot.
 pub(crate) const RESTORED_MARKER: &str = "restored-from-backup";
 
@@ -412,6 +417,7 @@ impl Store {
         let result = std::thread::scope(|s| {
             s.spawn(|| {
                 rt.block_on(async {
+                    let again = cfg.clone();
                     let started = match join {
                         // A hub that joined already and starts again with its authorization still set (the unit's
                         // join environment not dropped yet): Murmur refuses a join of a data dir that has a member
@@ -434,10 +440,39 @@ impl Store {
                         None if new_mesh => Node::found(cfg).await,
                         None => Node::start(cfg).await,
                     };
-                    let node = started.map_err(|e| match refused_for_good(&e) {
+                    let started = match started {
+                        // Told only while it started: it did not look yet whether it holds what nobody else has.
+                        Err(e) if has_data && refused_for_good(&e) && e.to_string().starts_with(REMOVED) => {
+                            Node::start(again).await
+                        }
+                        started => started,
+                    };
+                    let for_good = |e| match refused_for_good(&e) {
                         true => std::io::Error::other(RefusedForGood(e)),
                         false => e,
-                    })?;
+                    };
+                    let node = started.map_err(for_good)?;
+                    // Removed, and here only for the rows no other node has: nothing it could serve or write, and the
+                    // first try to would end it. So it does that first, however long the others need, and ends.
+                    if node.handover_pending().await.is_some() {
+                        let mut said = None;
+                        loop {
+                            // Said again every minute: nobody answers `oy status` meanwhile, and it has no end while no
+                            // other node answers.
+                            if said.is_none_or(|at: tokio::time::Instant| at.elapsed() >= Duration::from_secs(60)) {
+                                said = Some(tokio::time::Instant::now());
+                                if let Some(rows) = node.handover_pending().await {
+                                    eprintln!("oy: {HANDING_OVER}: {rows} rows that no other node may have");
+                                }
+                            }
+                            if let Some(fault) = fault(&node) {
+                                eprintln!("oy: Murmur node stopped: {fault}");
+                                let _ = node.stop().await;
+                                return Err(for_good(fault));
+                            }
+                            tokio::time::sleep(Duration::from_millis(200)).await;
+                        }
+                    }
                     Ok::<_, std::io::Error>(node)
                 })
             })

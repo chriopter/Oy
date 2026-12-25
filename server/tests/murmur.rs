@@ -3115,6 +3115,144 @@ async fn remove_where_it_leads(cluster: &MurmCluster, i: usize) -> String {
     panic!("{name} is not removed: {last}");
 }
 
+/// What a phone is handed at `url`, by id.
+async fn handed(phone: &Phone, url: &str) -> Vec<u64> {
+    let answer = phone.signed(url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await;
+    assert_eq!(answer.status(), 200);
+    let items = oyip::decode::<api::Inbox>(&answer.bytes().await.unwrap()).unwrap().items;
+    items.iter().map(|item| item.id).collect()
+}
+
+/// `handed`, once it is `n`: each once, never more.
+async fn handed_all(phone: &Phone, url: &str, n: usize) {
+    let mut had = Vec::new();
+    for _ in 0..40 {
+        had = handed(phone, url).await;
+        if had.len() >= n {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let ids: std::collections::BTreeSet<u64> = had.iter().copied().collect();
+    assert_eq!((had.len(), ids.len()), (n, n));
+}
+
+/// A hub that was removed while it was down holds Yos no other hub has: started again it hands them over, all of them,
+/// says so and ends. It ended at once, with whatever had not gone by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_hub_that_starts_again_hands_over_before_it_ends() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let (gone, third) = ((leader + 1) % 3, (leader + 2) % 3);
+    let phone = Phone::register_with_prekeys(&cluster.urls[gone], "startlena", [95; 16], 1).await;
+    for i in [leader, third] {
+        cluster.signal(i, "-STOP");
+    }
+    let url = cluster.urls[gone].clone();
+    let sent = (0..60).map(|_| deliver_status(&url, &phone.user, &phone.hash, 1));
+    let sent = tokio::time::timeout(Duration::from_secs(20), futures_util::future::join_all(sent)).await;
+    cluster.kill(gone);
+    for i in [leader, third] {
+        cluster.signal(i, "-CONT");
+    }
+    let taken = sent.unwrap().into_iter().filter(|status| *status == 202).count();
+    assert!(taken > 0);
+    let name = format!("hub-{gone}");
+    wait_for("removed", Duration::from_secs(40), || {
+        (0..3).filter(|i| *i != gone).any(|i| cluster.try_command(i, &["remove", &name]).0 == Some(0))
+    })
+    .await;
+    assert_eq!(handed(&phone, &cluster.urls[third]).await.len(), 0);
+    let log = cluster.root.join("said").to_str().unwrap().to_owned();
+    (cluster.hubs[gone], _) = cluster.spawn_with(gone, Launch::Again, &[("TEST_STDERR", &log)]).await;
+    let mut ended = None;
+    wait_for("it ends", Duration::from_secs(90), || {
+        ended = cluster.hubs[gone].try_wait().unwrap();
+        ended.is_some()
+    })
+    .await;
+    assert_eq!(ended.unwrap().code(), Some(78));
+    let said = fs::read_to_string(&log).unwrap();
+    let last = said.lines().find(|line| line.starts_with("oy: Murmur node stopped: ")).unwrap_or_default();
+    assert!(last.contains("removed from the mesh") && !last.contains("not handed over"), "{said}");
+    let mut had = handed(&phone, &cluster.urls[third]).await;
+    had.sort_unstable();
+    had.dedup();
+    assert_eq!(had.len(), taken);
+}
+
+/// A hub that is not removed starts as it always did, whatever only it holds, and also once its `oy leave` was cut short:
+/// it says nothing of handing over, holds nothing up and serves. `handover_pending` is that of a removed one alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_is_not_removed_starts_as_before() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let (again, third) = ((leader + 1) % 3, (leader + 2) % 3);
+    let phone = Phone::register_with_prekeys(&cluster.urls[again], "staylena", [96; 16], 1).await;
+    for i in [leader, third] {
+        cluster.signal(i, "-STOP");
+    }
+    let only = deliver_status(&cluster.urls[again], &phone.user, &phone.hash, 1);
+    let only = tokio::time::timeout(Duration::from_secs(20), only).await;
+    cluster.kill(again);
+    for i in [leader, third] {
+        cluster.signal(i, "-CONT");
+    }
+    assert_eq!(only, Ok(202));
+    let logs = ["kept", "leaving"].map(|name| cluster.root.join(name).to_str().unwrap().to_owned());
+    let says_nothing = |log: &str| {
+        let said = fs::read_to_string(log).unwrap();
+        assert!(said.contains("oy: listening on ") && !said.contains("handing over"), "{said}");
+    };
+    cluster.restart_with(again, &[("TEST_STDERR", &logs[0])]).await;
+    let status = cluster.status(again);
+    assert!(status["handover_pending"].is_null() && status["leaving"] == false, "{status}");
+    says_nothing(&logs[0]);
+    handed_all(&phone, &cluster.urls[again], 1).await;
+    cluster.three_voters().await;
+
+    // Its leave is cut short once it is retired, while it hands over, row by row.
+    for _ in 0..20 {
+        let more = (0..50).map(|_| deliver_status(&cluster.urls[again], &phone.user, &phone.hash, 1));
+        assert!(futures_util::future::join_all(more).await.iter().all(|status| *status == 202));
+    }
+    let config = cluster.root.join(format!("config-{again}"));
+    let mut leave = Command::new(env!("CARGO_BIN_EXE_oy"));
+    let mut leave = leave.env_clear().args(["leave", "--config"]).arg(config).spawn().unwrap();
+    let name = format!("hub-{again}");
+    wait_for("retired", Duration::from_secs(30), || {
+        let members = cluster.status(leader)["members"].clone();
+        members.as_array().unwrap().iter().any(|m| m["id"] == name.as_str() && m["retired"] == true)
+    })
+    .await;
+    cluster.kill(again);
+    assert!(!leave.wait().unwrap().success(), "it was cut short");
+    (cluster.hubs[again], cluster.urls[again]) =
+        cluster.spawn_with(again, Launch::Again, &[("TEST_STDERR", &logs[1])]).await;
+    let mut status = serde_json::Value::Null;
+    wait_for("it runs", Duration::from_secs(30), || {
+        let (code, out, _) = cluster.try_command(again, &["status", "--json"]);
+        status = serde_json::from_str(&out).unwrap_or_default();
+        code == Some(0)
+    })
+    .await;
+    assert!(status["handover_pending"].is_null() && status["leaving"] == true, "{status}");
+    says_nothing(&logs[1]);
+    // Left for good now.
+    wait_for("the leave goes on", Duration::from_secs(60), || cluster.try_command(again, &["leave"]).0 == Some(0))
+        .await;
+    let mut kept = std::collections::BTreeSet::new();
+    for i in [leader, third] {
+        let db = cluster.db(i, "stray");
+        let sql = "SELECT id FROM records WHERE id>='message' AND id<'message'||char(1) AND deleted IS NULL";
+        let mut ids = db.prepare(sql).unwrap();
+        kept.extend(ids.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap));
+    }
+    assert_eq!(kept.len(), 1001, "every Yo at one that stays");
+}
+
 /// A hub whose data dir was restored from an older copy (a backup, a VM snapshot) is refused by Murmur at start:
 /// it exits 78, and the unit leaves it stopped for the operator instead of asking the mesh again every two seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
