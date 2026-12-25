@@ -109,7 +109,14 @@ def cmd_remove(s: config.Settings, a) -> int:
                  "never joins again",
                  f"then its server is DELETED at {n.provider}" if n.provider and not a.keep_server else
                  "its server is kept (stopped hub)"], f"Remove {n.id}?", a.yes)
-    addnode.removal(s, a.name, a.source, a.dry_run, a.timeout, delete_server=not a.keep_server)
+    lost = "" if a.dry_run else addnode.away(s, a.name, a.source, a.timeout)
+    if lost:  # its own question: --yes answers only the one above
+        print("  " + lost)
+        if not sys.stdin.isatty():
+            raise SystemExit(f"oy-deploy: {lost}. Not confirmed (no terminal), nothing done; --yes does not answer this")
+        if input(f"It never comes back: type {n.id} to remove it all the same: ").strip() != n.id:
+            raise SystemExit("oy-deploy: not confirmed, nothing done")
+    addnode.removal(s, a.name, a.source, a.dry_run, a.timeout, delete_server=not a.keep_server, accept_loss=bool(lost))
     print(f"{n.id} removed. Take its [[node]] out of the network config.")
     return 0
 
@@ -684,7 +691,7 @@ def parser() -> argparse.ArgumentParser:
     rm.add_argument("name", help="the node's id")
     rm.add_argument("--from", dest="source", help="the member that removes it (default: the first voter)")
     rm.add_argument("--keep-server", action="store_true", help="do not delete the server at the provider")
-    rm.add_argument("--yes", action="store_true", help="no confirmation")
+    rm.add_argument("--yes", action="store_true", help="no confirmation (one that does not answer is asked for all the same)")
     common(rm)
 
     ro = sub.add_parser("rotate", help="a node's tunnel connector into (after its health check) or out of rotation")

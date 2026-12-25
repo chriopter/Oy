@@ -494,7 +494,7 @@ def app_keys(s: Settings, src: Node, n: Node) -> list[Step]:
 
 # A lost or restored node never comes back: it is removed (`oy remove NAME` on a member) and joins anew with a NEW
 # key and an EMPTY data dir. The hub refuses the rest at start (exit 78); the join refuses it before asking for anything.
-REFUSE_JOIN = "refused: {why}; remove the old member (oy remove {id} on another node), delete {state} entirely " \
+REFUSE_JOIN = "refused: {why}; remove the old member (oy remove {id} on the node that leads), delete {state} entirely " \
     "(node.key included) and add the node again"
 
 # The operator's machine, where a join authorization is signed with the operator key (from the password manager,
@@ -2263,7 +2263,8 @@ printf '%s' "$s" | {SUMMARY}
 
 # `oy status --json` on stdin, a name as argv[1]: "gone" (no member by that name, not a voter), "retired-voter" (retired
 # or still in seats.voters while still holding a vote), or
-# "ID GENERATION" of the live member to remove (a live one first: a name re-added after a removal).
+# "ID GENERATION" of the live member to remove (a live one first: a name re-added after a removal), and "away" after
+# them when it does not answer.
 MEMBER = """import json, sys
 s = json.load(sys.stdin)
 if "members" not in s and "seats" not in s:
@@ -2274,7 +2275,7 @@ voter = any(m.get("voter") for m in ms) or any(v.get("id") == name for v in (s.g
 # One retired and still listed has not handed over what it holds (a remove that broke off): it goes on.
 live = [m for m in ms if not m.get("retired")] or ([] if voter else ms)
 if live:
-    print("%s %s" % (live[0]["member_id"], live[0]["generation"]))
+    print("%s %s%s" % (live[0]["member_id"], live[0]["generation"], " away" if live[0].get("reachable") is False else ""))
 elif voter:
     print("retired-voter")
 else:
@@ -2304,12 +2305,47 @@ VOTER_WAIT_POLLS = 36  # 180 s: bounded wait for a removed voter's handover and 
 VOTER_STATUS_S = 15  # each status call at most this: a hung one never stretches the wait (a deadline, not a count)
 
 
-def member_out(src: Node, n: Node) -> Step:
+def away_sentence(n: Node) -> str:
+    return (f"{n.id} does not answer. Removed so, whatever only it holds is lost for good: Yos (ordinary ones too), photos "
+            "and files no other hub has a copy of yet. Start its hub and repeat: it then hands them over first")
+
+
+def leads(p: Node) -> Step:
+    """`p`'s role in the mesh, under that name."""
+    return Step("remove", f"does {p.id} lead", p, mesh_cmd(p, "status", "--json") + " | " + json_field('s.get("role")') + "\n",
+                capture="leads")
+
+
+def hands_over_the_lead(n: Node) -> Step:
+    return Step("remove", f"{n.id} leads no more", n, f"{mesh_cmd(n, 'leader-handoff')} 2>&1 || true\n")
+
+
+def member_away(src: Node, n: Node) -> Step:
+    """What `src`'s hub says of `n`, under "away": "away", a member that does not answer; "gone", no member; else nothing."""
+    return Step("remove", f"does {n.id} answer (on {src.id})", src, f"""s=$({mesh_cmd(src, "status", "--json")}) || {{
+  echo "refused: no status from {src.id}'s hub" >&2; exit 1; }}
+m=$(printf '%s' "$s" | python3 -I -c {q(MEMBER)} {q(n.id)})
+case "$m" in *" away") echo away ;; gone) echo gone ;; esac
+""", capture="away")
+
+
+def member_out(src: Node, n: Node, accept_loss: bool = False) -> Step:
     """`oy remove` of `n` on `src`, safe to repeat: done when `n` is no member, or retired and a voter; otherwise by id and
     generation (never another node that took the name), tried 3 times, each unknown outcome re-checked in the status
     (`peer did not reply` while the removal did commit). A retired node that still votes is not stopped until
-    `voter_gone` sees the voter change land."""
+    `voter_gone` sees the voter change land. One that does not answer goes only with `accept_loss`, the operator's
+    word: asked here too, for a hub of a release before does not ask. One that answers by then goes the ordinary way."""
     oy_remove = mesh_cmd(src, "remove", "--id") + ' "$1" --generation "$2"'
+    away = "" if accept_loss else f"""  if [ "${{3:-}}" = away ]; then
+    echo {q("refused: " + away_sentence(n) + f"; if it never comes back, oy-deploy remove {n.id} at a terminal asks for your word")} >&2
+    exit 1
+  fi
+"""
+    plain = f"{oy_remove} 2>&1"
+    # An `oy` of a release before knows no such word (its usage), and asks for none.
+    word = (f"{oy_remove} --accept-loss 2>&1 || {{ [ $? = 2 ] && ! {{ {mesh_cmd(src, 'remove')} 2>&1 || true; }} "
+            f"| grep -q accept-loss && {oy_remove} 2>&1; }}")
+    out = f"$({plain})" if not accept_loss else f'$(if [ "${{3:-}}" = away ]; then {word}; else {plain}; fi)'
     return Step("remove", f"oy remove {n.id} (on {src.id})", src, f"""look() {{
   s=$({mesh_cmd(src, "status", "--json")}) || return 1
   printf '%s' "$s" | python3 -I -c {q(MEMBER)} {q(n.id)}
@@ -2322,7 +2358,8 @@ for try in 1 2 3 4; do
   esac
   [ "$try" = 4 ] && break
   set -- $m
-  if out=$({oy_remove} 2>&1); then echo "$out"; exit 0; fi
+{away}  if out={out}; then echo "$out"; exit 0; fi
+  case "$out" in *"leads the mesh"*) echo "refused: $out" >&2; exit 1 ;; esac
   echo "try $try: $out" >&2
   sleep 5
 done
@@ -2361,7 +2398,7 @@ else
   set -- $last
   hint=""
   if [ -n "${{2:-}}" ] && [ -n "${{3:-}}" ]; then
-    hint=" (or run oy remove --id $2 --generation $3 on {src.id} if the removal stopped)"
+    hint=" (or run oy remove --id $2 --generation $3 on the node that leads if the removal stopped)"
   fi
   echo "refused: {n.id} is still a voter after {wait_s} s ({n.id}'s hub was not stopped); check oy status --json on {src.id} (seats.voters, members) and on {n.id} (handover_pending), then repeat oy-deploy remove {n.id}$hint" >&2
 fi
@@ -2369,11 +2406,74 @@ exit 1
 """)
 
 
-def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True) -> list[Step]:
+# What a hub says last when the mesh removed it and it has handed over every row (Murmur's words, the same in every release
+# since v0.8.0; with rows left it goes on with "; N rows in this data dir were not handed over").
+REMOVED_SAID = ("removed from the mesh; a removed key never joins again: join with an empty data dir, a new node key and a new "
+                "authorization")
+
+
+def _through(n: Node) -> str:
+    """Shell: `through` is true only by a sure sign that `n`'s hub handed over all it held: its own last word before it
+    ended, with no start that came to serve after it (a start that is refused says other things), or the marker a completed
+    `oy leave` left (it completes only once others keep every row). A hub that crashed, is starting, or whose socket or
+    journal cannot be read gives none, nor one that ended with rows left: `why` says so, and how many."""
+    return f"""through() {{
+  [ -e {q(n.data + '/murmur/left')} ] && return 0
+  said=$(journalctl {q('_SYSTEMD_UNIT=' + n.service + '.service')} -o cat --no-pager -n 20000 2>/dev/null \
+| grep -E '^oy: (listening on |Murmur node stopped: |removed from the mesh, handing over)' | tail -1) || true
+  why="its hub does not answer"
+  case "$said" in "oy: removed from the mesh, handing over"*)
+    systemctl is-active --quiet {q(n.service + '.service')} && why="its hub hands over" ;; esac
+  case "$said" in {q("oy: Murmur node stopped: " + REMOVED_SAID + "; ")}*) why="its hub ended, and says: ${{said##*authorization; }}" ;; esac
+  [ "$said" = {q("oy: Murmur node stopped: " + REMOVED_SAID)} ]
+}}
+"""
+
+
+def is_through(n: Node) -> Step:
+    """Under "through": why not, where removed `n` does not answer and nothing says that it handed over."""
+    return Step("remove", f"has {n.id} handed over", n, _through(n) + f"""through && exit 0
+[ "$why" = "its hub hands over" ] && exit 0
+timeout {VOTER_STATUS_S} {mesh_cmd(n, "status", "--json")} >/dev/null 2>&1 || echo "$why"
+""", capture="through")
+
+
+def not_through_sentence(n: Node, why: str) -> str:
+    return (f"{n.id} is out of the mesh, and nothing says that it handed over what only it holds ({why}). "
+            f"Stopped or deleted now, that is lost for good. See systemctl status {n.service} and journalctl -u {n.service} there; "
+            f"started again (systemctl start {n.service}) it hands over by itself, for up to 23 h after its removal; one on a "
+            "release before 0.10 surely only with this release on it")
+
+
+def handed_over(n: Node, accept_loss: bool = False) -> Step:
+    """Waits until removed `n` holds nothing more to hand over (`_through`). One the leader did not reach at the removal is
+    out all the same and hands over by itself, for up to 23 h: its hub is not stopped, nor its server deleted, meanwhile.
+    With `accept_loss`, the operator's word for a hub that never comes back, one that does not answer is not waited for;
+    one that does is."""
+    wait_s = VOTER_WAIT_POLL * VOTER_WAIT_POLLS
+    left = json_field('("%s rows left" % s["handover_pending"]) if s.get("handover_pending") is not None else '
+                      '"it answers, and does not say that it is through"')
+    # Started again it does not answer while it hands over (it says so in its journal).
+    word = f'w=$why; [ "$w" = "its hub hands over" ] || {{ echo "{n.id}: does not answer, stopped at the operator\'s word"; exit 0; }}' if accept_loss else 'w=$why'
+    return Step("remove", f"{n.id} has handed over", n, _through(n) + f"""end=$(( $(date +%s) + {wait_s} ))
+while :; do
+  through && {{ echo "{n.id}: nothing left to hand over"; exit 0; }}
+  if s=$(timeout {VOTER_STATUS_S} {mesh_cmd(n, "status", "--json")} 2>/dev/null); then
+    w=$(printf '%s' "$s" | {left}) || w="no status"
+  else {word}; fi
+  [ "$(date +%s)" -ge "$end" ] && break
+  sleep {VOTER_WAIT_POLL}
+done
+echo "refused: {n.id} is removed, and nothing says that it handed over what only it holds ($w): its hub was not stopped. It does so by itself while it runs, for up to 23 h. Look there at oy status --json (handover_pending), systemctl status {n.service} and journalctl -u {n.service}; one that does not run: start it, with this release on it. Then repeat oy-deploy remove {n.id}: while its hub does not answer, that asks at a terminal for your word to give up what is left" >&2
+exit 1
+""")
+
+
+def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True, accept_loss: bool = False) -> list[Step]:
     """A node out, every step safe to repeat (a re-run finishes what a failed one left): its connector off first (out
     of rotation), `oy remove` on a member (`member_out`), wait until the voter change has landed (`voter_gone`), its
     hub's socket and service units stopped and disabled, the others' exposure and firewall rules for it gone.
-    `reachable` False: its server is gone, nothing runs on it. The server itself is deleted by the caller (provider
+    `reachable` False: its server is gone, nothing runs on it. `accept_loss`: `member_out`. The server itself is deleted by the caller (provider
     API) only once it is no member and no voter."""
     out = []
     if reachable and n.ingress and s.ingress:
@@ -2381,9 +2481,10 @@ def remove_plan(s: Settings, src: Node, n: Node, reachable: bool = True) -> list
                         f"systemctl disable --now {WATCH}.timer 2>/dev/null || true\nsystemctl stop {s.ingress.unit} 2>/dev/null || true\n"))
         if s.relay:  # its own tunnel's connector too (its tunnel and host name go at Cloudflare: addnode.removal)
             out.append(relay_off(s, n))
-    out.append(member_out(src, n))
+    out.append(member_out(src, n, accept_loss))
     out.append(voter_gone(src, n))
     if reachable:
+        out.append(handed_over(n, accept_loss))
         # Stop and disable the socket unit first so nothing connecting to the port starts the hub again.
         out.append(Step("remove", f"{n.id}'s hub off", n,
                         f"systemctl disable --now {q(n.service + '.socket')} 2>/dev/null || true\n"

@@ -12,11 +12,13 @@ Every step is idempotent: after a failure, fix the cause and run the same comman
 
 from __future__ import annotations
 
+import dataclasses
 import getpass
 import hashlib
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 from . import config, provider, run, steps
@@ -276,10 +278,72 @@ def snippet(n: config.Node) -> str:
     return "\n".join(out) + "\n"
 
 
+LEAD_POLL = 2  # between two looks for who leads
+
+
+def leader_of(s: config.Settings, n: config.Node, name: str | None, r: run.Runner) -> config.Node:
+    """Who removes `n`: `name` (--from), else the voter that leads, whose own connection `n` hands over by (its `oy` refuses
+    at another); none found (it does not answer, or says nothing of it): the first voter, whose `oy` says what is wrong."""
+    if not name:
+        for p in s.nodes:
+            if p.id != n.id and not p.planned and p.role == "voter":
+                try:
+                    r.run([steps.leads(p)])
+                except run.Failed:
+                    continue
+                if r.values["leads"] == "leader":
+                    return p
+    return source_of(s, n, name)
+
+
+def look(s: config.Settings, n: config.Node, source: str | None, reachable: bool, r: run.Runner) -> config.Node:
+    """`leader_of`, once `n` itself, if it leads, handed that on."""
+    if reachable:
+        try:
+            r.run([steps.hands_over_the_lead(n)])
+        except run.Failed:  # it does not answer: it does not lead for long
+            pass
+    return leader_of(s, n, source, r)
+
+
+def by_the_leader(s: config.Settings, n: config.Node, st: steps.Step, source: str | None, reachable: bool,
+                  accept_loss: bool, r: run.Runner) -> None:
+    """The remove `st`; where another leads by then, at that one: looked for again, 5 times in all."""
+    for again in range(5):
+        try:
+            return r.run([st])
+        except run.Failed as e:
+            if source or "leads the mesh" not in str(e) or again == 4:
+                raise
+        time.sleep(LEAD_POLL)
+        st = steps.member_out(look(s, n, source, reachable, r), n, accept_loss)
+
+
+def away(s: config.Settings, name: str, source: str | None, timeout: float, observer=None) -> str:
+    """What the operator is asked before `name` goes: "" while its hub answers the others; or, no member any more, answers
+    or has said that it handed over."""
+    n = s.node(name)
+    r = run.Runner(timeout=timeout, observer=observer)
+    r.run([steps.member_away(leader_of(s, n, source, r), n)])
+    if r.values["away"] != "gone":
+        return steps.away_sentence(n) if r.values["away"] else ""
+    if n.provider and n.ssh in ("", "auto"):
+        found = provider.Vultr(s.providers[n.provider], log=lambda _: None).find(n.id)
+        if not found:
+            return ""  # no server, nothing to stop or to lose
+        n = dataclasses.replace(n, ssh=f"root@{found.ip}")
+    try:
+        r.run([steps.is_through(n)])
+    except run.Failed:  # the server does not answer
+        return steps.not_through_sentence(n, "its server does not answer")
+    return steps.not_through_sentence(n, r.values["through"]) if r.values["through"] else ""
+
+
 def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, timeout: float, log=print,
-            observer=None, delete_server: bool = True) -> None:
+            observer=None, delete_server: bool = True, accept_loss: bool = False) -> None:
     """Every step safe to repeat; a failed one does not stop the others, except the member removal: without it the
-    server is not deleted (a member that vanishes costs the mesh a vote). Raises `run.Failed` naming what is left; a
+    server is not deleted (a member that vanishes costs the mesh a vote). `accept_loss`: the operator said that what
+    only a node that does not answer holds may be lost (`away`). Raises `run.Failed` naming what is left; a
     re-run of `remove` finishes it."""
     n = s.node(name)
     src = source_of(s, n, source)
@@ -294,19 +358,27 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
     connector = s.cloudflare is not None and n.ingress and s.ingress is not None and s.ingress.mode == "token"
     who = node_connector(s, n, found, dry_run) if connector and reachable else None  # before its connector stops
     r = run.Runner(dry_run=dry_run, timeout=timeout, observer=observer, out=log)
+    if not dry_run:
+        src = look(s, n, source, reachable, r)
     member = steps.member_out(src, n).title
     voter = steps.voter_gone(src, n).title
-    stop_on = (member, voter)
+    handed = steps.handed_over(n).title
+    stop_on = (member, voter, handed)
     left: list[str] = []
-    for st in steps.remove_plan(s, src, n, reachable=reachable):
+    for st in steps.remove_plan(s, src, n, reachable=reachable, accept_loss=accept_loss):
         try:
-            r.run([st])
+            if st.title == member:
+                by_the_leader(s, n, st, source, reachable, accept_loss, r)
+            else:
+                r.run([st])
         except run.Failed as e:
             left.append(f"{st.title} ({st.node.id}): {e}" if st.title in stop_on else f"{st.title} ({st.node.id})")
-            if st.title in stop_on:
+            # Its server does not answer, as the operator said: nothing there to wait for. (`refused`: it does.)
+            if st.title in stop_on and not (st.title == handed and accept_loss and "refused: " not in str(e)):
                 break
     member_left = bool(left) and left[-1].startswith(member)
     voter_left = bool(left) and left[-1].startswith(voter)
+    handing_over = bool(left) and left[-1].startswith(handed) and "refused: " in left[-1]
     connector_left = None
     if connector:
         left += cloudflare_sync(s, log, dry_run)
@@ -323,6 +395,8 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
             left.append(gone + " (once it is no member)")
         elif voter_left:
             left.append(gone + " (once it is no voter any more)")
+        elif handing_over:
+            left.append(gone + " (once it has handed over)")
         elif connector_left:  # kept: a re-run reads its connector there again
             left.append(gone + " (once its connector is cleaned up)")
         else:

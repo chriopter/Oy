@@ -211,7 +211,8 @@ A node's Murmur state (its data dir, `node.key` in it) is its own and is never r
   forgotten votes and log entries the mesh counted; Murmur refuses most of them itself, but not every one (a copy of
   the founder's single-node image, a copy younger than its last mark). The backups (below) hold no identity: they
   restore only into a NEW first node, through `oy migrate`.
-- **A lost or restored node is removed and joins anew**: `oy remove NAME` on another node, then delete the
+- **A lost or restored node is removed and joins anew**: `oy remove NAME` on the node that leads (one that is lost:
+  `--accept-loss`, see "Removing a member that does not answer"), then delete the
   node's whole data dir (`node.key` included) and `oy-deploy add` it again: a NEW key, an EMPTY data dir, a new
   authorization. A key that was ever a member never joins again: Murmur's leader refuses it ("was a member").
 - **The hub refuses at start (exit 78, not restarted)** a data dir marked `restored-from-backup` (in it or beside
@@ -442,6 +443,41 @@ A remove asked at a hub of the release before is not refused: it fails after 60 
 and must be finished the same way: this release on that member, then remove it again. **Once a remove has failed so,
 the deleted rows stay on that member for good**, also after a day: Murmur drops none of a member that is being removed. With the section in its hub.toml and no
 other hub of a release before, group sending comes on again when it starts; without it that hub takes none.
+
+### Removing a member that does not answer
+
+What only that member holds goes with it for good: Yos (ordinary ones too), photos and files it took and no other hub
+has a copy of yet. So `oy remove` of a member that is stopped or out of reach does nothing but say so (since 0.10). Start
+it again and remove it then: it hands over first. Only if it never comes back, say so: `--accept-loss` after the name, or
+after `--id ID --generation G`. The word counts only for one that does not answer: one that does goes the ordinary way,
+with it or without.
+
+The leader has a member hand over, by its own connection. So only the hub that leads removes one that answers; another
+says who leads, and does nothing: run it there (a leader of a release before asks nothing: v0.9.2 and before take out
+one they do not reach without a word). A member that leads hands that on first (`oy leader-handoff` on it). `oy-deploy
+remove` does both, and looks again if another leads meanwhile. A hub does not remove itself: on it, it is `oy leave`.
+
+A removed node that was not asked to hand over (it dropped out at that moment) does so by itself while it runs, for up to
+23 h. So before its hub is stopped or its server deleted: it ended by itself with these words, the last of
+`journalctl -u oy | grep -E 'oy: (listening on|Murmur node stopped)'`:
+
+    oy: Murmur node stopped: removed from the mesh; a removed key never joins again: join with an empty data dir, a new node key and a new authorization
+
+Followed by `; N rows in this data dir were not handed over`, or without that line (it crashed, it is starting, it was
+stopped, it was refused as it started: the same words after `oy: database:`), it may hold what no other hub has: start
+it. It then says `oy: removed from the mesh, handing over before it ends`, every minute with how many rows are left,
+answers nobody (`oy status` neither), hands over and ends. While no other hub answers it, it goes on without an end:
+`systemctl stop` ends it, and nothing is lost by that. A release before 0.10 ends at once instead, with whatever had not
+gone by then: put this release on it first. Refused again at once, it had most likely nothing left, but does not say so
+for sure: then it is your word. No `handover_pending` in its status is no sign: it says none before it begins, nor once
+the others take nothing more. `oy-deploy remove` waits for those words 3 minutes, and else leaves hub and server;
+repeated while the hub does not answer, it asks for your word as below.
+
+A member that goes out of reach while it hands over ends the remove with "the outcome is unknown"; the repeat asks for the
+word again if it is still a member and does not answer, and goes on where it was if it does.
+
+`oy-deploy remove` asks for it on its own, beside its first question: `--yes` does not answer it, and without a terminal it
+stops with the sentence and has done nothing.
 
 ### From v0.7.9: the hub key and `YO_DIRECT_GONE` go
 
@@ -998,9 +1034,10 @@ oy-deploy talks to the running hub as user `yo` with `YO_CONFIG` and `MURMUR_CON
 
 - `oy node-key new|public`: makes this node's key in its data dir (never over one) / prints its key id
 - `oy leave`: hands over, then the hub stops
-- `oy remove NAME` (on another node): removes the member of that name by its member id and generation and names
+- `oy remove NAME` (on the node that leads; another says which): removes the member of that name by its member id and generation and names
   both; after an unknown outcome check `oy status --json`, then repeat only with
-  `oy remove --id ID --generation G`, never by name (the name may be another node's by then)
+  `oy remove --id ID --generation G`, never by name (the name may be another node's by then); of a member that does
+  not answer only with `--accept-loss` ("Removing a member that does not answer")
 - `oy status --json` (as `oy service list` and `oy service secret ls`) waits 30 s at most for the hub, then says "this node
   does not answer" and exits with 2.
 - `oy status --json`: one line, e.g.

@@ -50,7 +50,8 @@ const HANDING_OVER: &str = "removed from the mesh, handing over before it ends";
 pub(crate) const RESTORED_MARKER: &str = "restored-from-backup";
 
 /// What to do with a data dir the hub will not start on: Murmur's own advice for an older copy.
-const START_ANEW: &str = "remove this member (`oy remove NAME` on a member), then join anew with a NEW key and an \
+const START_ANEW: &str =
+    "remove this member (`oy remove NAME` on the hub that leads), then join anew with a NEW key and an \
      EMPTY data dir (delete the whole data dir, node.key included; `oy node-key new`, and a new join authorization \
      for that key signed with the operator key)";
 

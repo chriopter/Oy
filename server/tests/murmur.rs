@@ -3071,13 +3071,13 @@ async fn operator_remove_keeps_the_majority_and_a_removed_hub_exits_78() {
     let (code, _, stderr) = cluster.try_command(staying, &["leave"]);
     assert!(code != Some(0) && stderr.contains("refused"), "leave {staying_name}: {code:?} {stderr}");
 
-    let mut removed = cluster.try_command(leader, &["remove", &gone_name]);
+    let mut removed = cluster.try_command(leader, &["remove", &gone_name, "--accept-loss"]);
     for _ in 0..40 {
         if removed.0 == Some(0) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        removed = cluster.try_command(leader, &["remove", &gone_name]);
+        removed = cluster.try_command(leader, &["remove", &gone_name, "--accept-loss"]);
     }
     assert!(removed.0 == Some(0) && removed.1.starts_with("ok: removed"), "{removed:?}");
     let members = cluster.status(leader)["members"].clone();
@@ -3137,6 +3137,281 @@ async fn handed_all(phone: &Phone, url: &str, n: usize) {
     assert_eq!((had.len(), ids.len()), (n, n));
 }
 
+/// A hub that is down may hold the only copy of an ordinary Yo it took. `oy remove` of it does nothing but say so, by
+/// name and by id, at any hub; started again it hands over, and no Yo is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_does_not_answer_goes_only_at_the_operators_word() {
+    let mut cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let (gone, third) = ((leader + 1) % 3, (leader + 2) % 3);
+    let phone = Phone::register_with_prekeys(&cluster.urls[gone], "wordlena", [91; 16], 1).await;
+    for _ in 0..5 {
+        let sent = definite(async || deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1).await).await;
+        assert_eq!(sent, 202);
+    }
+    handed_all(&phone, &cluster.urls[third], 5).await;
+    // One more while both others stand still: only it has that one.
+    for i in [leader, third] {
+        cluster.signal(i, "-STOP");
+    }
+    let only = deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1);
+    let only = tokio::time::timeout(Duration::from_secs(20), only).await;
+    let member = cluster.status(gone);
+    cluster.kill(gone);
+    for i in [leader, third] {
+        cluster.signal(i, "-CONT");
+    }
+    assert_eq!(only, Ok(202));
+    let name = format!("hub-{gone}");
+    let (id, generation) = (member["member_id"].as_str().unwrap(), member["generation"].as_str().unwrap());
+    for via in [leader, third] {
+        for args in [&["remove", &name][..], &["remove", "--id", id, "--generation", generation]] {
+            let (code, out, err) = cluster.try_command(via, args);
+            assert!(code != Some(0) && out.is_empty(), "{args:?} at hub-{via}: {code:?} {out} {err}");
+            assert!(err.contains("does not answer") && err.contains("ordinary ones too"), "{err}");
+            assert!(err.contains(&format!("oy remove --id {id} --generation {generation} --accept-loss")), "{err}");
+        }
+    }
+    let members = cluster.status(leader)["members"].clone();
+    let listed = members.as_array().unwrap().iter().find(|m| m["id"] == name.as_str()).unwrap().clone();
+    assert_eq!(listed["retired"], false, "nothing begun: {listed}");
+    cluster.restart(gone).await;
+    cluster.three_voters().await;
+    let mut removed = cluster.try_command(leader, &["remove", &name]);
+    for _ in 0..20 {
+        if removed.0 == Some(0) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        removed = cluster.try_command(leader, &["remove", &name]);
+    }
+    assert_eq!(removed.1, format!("ok: removed {name} (member id {id}, generation {generation})\n"), "{removed:?}");
+    handed_all(&phone, &cluster.urls[third], 6).await;
+}
+
+/// The hub to be removed leads: another says so and what to type, and that is done. On itself it is `oy leave`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_leads_hands_that_on_and_is_removed() {
+    let cluster = MurmCluster::start(false).await;
+    cluster.three_voters().await;
+    let gone = cluster.leader().await;
+    let name = format!("hub-{gone}");
+    let (code, _, err) = cluster.try_command((gone + 1) % 3, &["remove", &name]);
+    assert!(code != Some(0) && err.contains(&format!("run `oy leader-handoff` on {name}, then this")), "{err}");
+    let (code, _, err) = cluster.try_command(gone, &["remove", &name]);
+    assert!(code != Some(0) && err.contains("`oy leave` here"), "{err}");
+    let handed = cluster.command(gone, &["leader-handoff"]);
+    assert!(handed.starts_with("ok: leadership handed to hub-"), "{handed}");
+    let said = remove_where_it_leads(&cluster, gone).await;
+    assert!(said.starts_with(&format!("ok: removed {name} ")), "{said}");
+}
+
+/// `connect` that refuses the ports the file `YO_TEST_CUT` lists: one direction between two hubs cut, the others not.
+const CUT: &str = r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+int connect(int fd, const struct sockaddr *to, socklen_t len) {
+    int (*real)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "connect");
+    const char *path = getenv("YO_TEST_CUT");
+    FILE *cut = path && to->sa_family == AF_INET ? fopen(path, "r") : NULL;
+    int port, refused = 0;
+    while (cut && fscanf(cut, "%d", &port) == 1)
+        refused |= port == ntohs(((const struct sockaddr_in *)to)->sin_port);
+    if (cut) fclose(cut);
+    if (refused) { errno = ECONNREFUSED; return -1; }
+    return real(fd, to, len);
+}
+"#;
+
+/// A mesh of three whose connections `CUT` can cut: the library, the file each hub's cuts are in, each hub's mesh port.
+async fn cuttable() -> (MurmCluster, String, [String; 3], [String; 3]) {
+    let mut cluster = MurmCluster::start(false).await;
+    let (source, shim) = (cluster.root.join("cut.c"), cluster.root.join("cut.so"));
+    fs::write(&source, CUT).unwrap();
+    let built = Command::new("cc").args(["-shared", "-fPIC", "-o"]).arg(&shim).arg(&source).arg("-ldl").status();
+    assert!(built.unwrap().success());
+    let cut = |i: usize| cluster.root.join(format!("cut-{i}")).to_str().unwrap().to_owned();
+    let (cuts, shim) = ([cut(0), cut(1), cut(2)], shim.to_str().unwrap().to_owned());
+    for (i, cut) in cuts.iter().enumerate() {
+        cluster.restart_with(i, &[("LD_PRELOAD", &shim), ("YO_TEST_CUT", cut)]).await;
+    }
+    cluster.three_voters().await;
+    let port = |i: usize| -> String {
+        let config = fs::read_to_string(cluster.root.join(format!("config-{i}/murmur.toml"))).unwrap();
+        let config: toml::Table = toml::from_str(&config).unwrap();
+        config["node"]["listen"].as_str().unwrap().rsplit_once(':').unwrap().1.to_owned()
+    };
+    let ports = [port(0), port(1), port(2)];
+    (cluster, shim, cuts, ports)
+}
+
+/// What a removed hub says last, once it has handed over everything and not before: `oy-deploy remove` stops it, and has
+/// its server deleted, by these words (`REMOVED_SAID` in steps.py). Of this release and of a real one before
+/// (`OY_OLD_BIN`); asked to hand over by the leader, or not asked, for the leader did not reach it: then it does so by
+/// itself. One of a release before that is cut off as it starts is refused with the bare words and what only it holds still
+/// there: no sign, but this release on it hands that over. Started once it is through, it is refused, and the sign stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_hub_says_at_its_end_that_it_handed_over() {
+    let steps = include_str!("../../ops/deploy/oy_deploy/steps.py");
+    let words = steps.split_once("\nREMOVED_SAID = (").unwrap().1.split_once(")\n").unwrap().0;
+    let words: String = words.split('"').skip(1).step_by(2).collect();
+    let old = std::env::var("OY_OLD_BIN").ok();
+    for (bin, asked) in [(None, true), (None, false), (old.as_deref(), true), (old.as_deref(), false)]
+        .iter()
+        .take(if old.is_some() { 4 } else { 2 })
+    {
+        let case = format!("{} asked: {asked}", bin.unwrap_or("this release"));
+        let (mut cluster, shim, cuts, ports) = cuttable().await;
+        let leader = cluster.leader().await;
+        let (gone, third) = ((leader + 1) % 3, (leader + 2) % 3);
+        let name = format!("hub-{gone}");
+        let phone = Phone::register_with_prekeys(&cluster.urls[gone], "lastlena", [94; 16], 1).await;
+        for i in [leader, third] {
+            cluster.signal(i, "-STOP");
+        }
+        let only = deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1);
+        let only = tokio::time::timeout(Duration::from_secs(20), only).await;
+        cluster.kill(gone);
+        if !asked {
+            fs::write(&cuts[leader], &ports[gone]).unwrap();
+            fs::write(&cuts[gone], format!("{} {}", ports[leader], ports[third])).unwrap();
+        }
+        for i in [leader, third] {
+            cluster.signal(i, "-CONT");
+        }
+        assert_eq!(only, Ok(202), "{case}");
+        // Its journal: what each of its starts said, one after the other.
+        let log = |start: usize| cluster.root.join(format!("said-{start}")).to_str().unwrap().to_owned();
+        let logs: [String; 3] = std::array::from_fn(log);
+        let env = |start: usize| {
+            let mut env =
+                vec![("LD_PRELOAD", shim.as_str()), ("YO_TEST_CUT", &cuts[gone]), ("TEST_STDERR", &logs[start])];
+            // Started again it is of this release, as OPERATING.md says: one before ends without a word.
+            env.extend(bin.filter(|_| start == 0).map(|bin| ("YO_TEST_BIN", bin)));
+            env
+        };
+        (cluster.hubs[gone], cluster.urls[gone]) = cluster.spawn_with(gone, Launch::Again, &env(0)).await;
+        // As oy-deploy reads it: true once the last of these lines is the one with the words, and no more.
+        let through = |starts: usize| {
+            let said: String = logs[..=starts].iter().map(|log| fs::read_to_string(log).unwrap()).collect();
+            let marks = ["oy: listening on ", "oy: Murmur node stopped: "];
+            let last = said.lines().rfind(|line| marks.iter().any(|mark| line.starts_with(mark)));
+            last == Some(format!("oy: Murmur node stopped: {words}").as_str())
+        };
+        if *asked {
+            cluster.wait_serving(gone).await;
+            assert!(!through(0), "{case}");
+            remove_where_it_leads(&cluster, gone).await;
+        } else {
+            wait_for("the third reaches it", Duration::from_secs(40), || {
+                let members = cluster.status(third)["members"].clone();
+                members.as_array().unwrap().iter().any(|m| m["id"] == name.as_str() && m["reachable"] == true)
+            })
+            .await;
+            wait_for("the same leads", Duration::from_secs(40), || cluster.status(leader)["role"] == "leader").await;
+            let remove = ["remove", &name, "--accept-loss"];
+            let said = cluster.command_within(leader, &remove, Duration::from_secs(40)).unwrap();
+            assert!(said.0 == Some(0), "{case}: {said:?}");
+            // It reaches nobody; the third reaches it, and may have fetched the Yo meanwhile. Not through before that.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let sign = through(0);
+            assert!(
+                !sign || handed(&phone, &cluster.urls[third]).await.len() == 1,
+                "{case}: said to be through, and lost"
+            );
+            fs::remove_file(&cuts[gone]).unwrap();
+        }
+        let mut start = 0;
+        let mut was_through = false;
+        loop {
+            let mut ended = None;
+            wait_for("it ends", Duration::from_secs(90), || {
+                ended = cluster.hubs[gone].try_wait().unwrap();
+                ended.is_some()
+            })
+            .await;
+            assert_eq!(ended.unwrap().code(), Some(78), "{case}: start {start}");
+            let (sign, bare) = (through(start), fs::read_to_string(&logs[start]).unwrap().contains(&words));
+            let at_third = handed(&phone, &cluster.urls[third]).await.len();
+            eprintln!(
+                "LAST WORDS {case}: start {start}: the sign {sign}, the bare words {bare}, {at_third} at the third"
+            );
+            assert!(!sign || at_third == 1, "{case}: said to be through, and lost");
+            assert!(sign || bin.is_some(), "{case}: this release says it at its first end");
+            // One before may have ended without the words, and with nothing left: then this release finds nothing to hand
+            // over, and Murmur refuses it with words that do not say so. No sign, but nothing is lost either.
+            assert!(start == 0 || at_third == 1, "{case}: this release ran on it, and it is lost");
+            // Once through it stays so, also after the start its socket may bring.
+            assert!(sign || !was_through, "{case}");
+            if was_through || start == 2 {
+                break;
+            }
+            (was_through, start) = (sign, start + 1);
+            (cluster.hubs[gone], _) = cluster.spawn_with(gone, Launch::Again, &env(start)).await;
+        }
+    }
+}
+
+/// A hub that answers all but the leader, and reaches nobody, with the only copy of a Yo. The leader would take it out
+/// without a word of what it holds, whichever hub is asked: so the others send the operator to the leader, and the leader
+/// says that it does not answer. Reached again it hands over, and no Yo is lost.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_only_the_leader_does_not_reach_is_not_removed() {
+    let (mut cluster, shim, cuts, ports) = cuttable().await;
+    let leader = cluster.leader().await;
+    let (gone, third) = ((leader + 1) % 3, (leader + 2) % 3);
+    let name = format!("hub-{gone}");
+    let phone = Phone::register_with_prekeys(&cluster.urls[gone], "cutlena", [93; 16], 1).await;
+    let sent = definite(async || deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1).await).await;
+    assert_eq!(sent, 202);
+    handed_all(&phone, &cluster.urls[third], 1).await;
+    for i in [leader, third] {
+        cluster.signal(i, "-STOP");
+    }
+    let only = deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1);
+    let only = tokio::time::timeout(Duration::from_secs(20), only).await;
+    cluster.kill(gone);
+    // From here on: the leader to it cut, and it to both.
+    fs::write(&cuts[leader], &ports[gone]).unwrap();
+    fs::write(&cuts[gone], format!("{} {}", ports[leader], ports[third])).unwrap();
+    for i in [leader, third] {
+        cluster.signal(i, "-CONT");
+    }
+    assert_eq!(only, Ok(202));
+    let env = [("LD_PRELOAD", shim.as_str()), ("YO_TEST_CUT", cuts[gone].as_str())];
+    (cluster.hubs[gone], cluster.urls[gone]) = cluster.spawn_with(gone, Launch::Again, &env).await;
+    let member = |at: usize| {
+        let members = cluster.status(at)["members"].clone();
+        members.as_array().unwrap().iter().find(|m| m["id"] == name.as_str()).cloned()
+    };
+    wait_for("the third reaches it", Duration::from_secs(40), || {
+        cluster.status(leader)["role"] == "leader" && member(third).is_some_and(|m| m["reachable"] == true)
+    })
+    .await;
+    let at_third = cluster.command_within(third, &["remove", &name], Duration::from_secs(40)).unwrap();
+    assert!(at_third.0 != Some(0) && at_third.2.contains(&format!("hub-{leader} leads the mesh")), "{at_third:?}");
+    let word = ["remove", &name, "--accept-loss"];
+    let at_third = cluster.command_within(third, &word, Duration::from_secs(40)).unwrap();
+    assert!(at_third.0 != Some(0) && at_third.2.contains(&format!("hub-{leader} leads the mesh")), "{at_third:?}");
+    let at_leader = cluster.command_within(leader, &["remove", &name], Duration::from_secs(40)).unwrap();
+    assert!(at_leader.0 != Some(0) && at_leader.2.contains("does not answer"), "{at_leader:?}");
+    assert_eq!(member(leader).unwrap()["retired"], false, "nothing begun");
+    for cut in [&cuts[leader], &cuts[gone]] {
+        fs::remove_file(cut).unwrap();
+    }
+    cluster.wait_serving(gone).await;
+    cluster.three_voters().await;
+    remove_where_it_leads(&cluster, gone).await;
+    handed_all(&phone, &cluster.urls[third], 2).await;
+}
+
 /// A hub that was removed while it was down holds Yos no other hub has: started again it hands them over, all of them,
 /// says so and ends. It ended at once, with whatever had not gone by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3160,7 +3435,7 @@ async fn a_removed_hub_that_starts_again_hands_over_before_it_ends() {
     assert!(taken > 0);
     let name = format!("hub-{gone}");
     wait_for("removed", Duration::from_secs(40), || {
-        (0..3).filter(|i| *i != gone).any(|i| cluster.try_command(i, &["remove", &name]).0 == Some(0))
+        (0..3).filter(|i| *i != gone).any(|i| cluster.try_command(i, &["remove", &name, "--accept-loss"]).0 == Some(0))
     })
     .await;
     assert_eq!(handed(&phone, &cluster.urls[third]).await.len(), 0);
@@ -3676,13 +3951,13 @@ async fn operator_remove_names_the_member_id_and_a_repeat_by_id_is_safe() {
         (st["member_id"].as_str().unwrap().to_owned(), st["generation"].as_str().unwrap().to_owned());
     cluster.kill(gone);
     let name = format!("hub-{gone}");
-    let mut removed = cluster.try_command(leader, &["remove", &name]);
+    let mut removed = cluster.try_command(leader, &["remove", &name, "--accept-loss"]);
     for _ in 0..40 {
         if removed.0 == Some(0) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        removed = cluster.try_command(leader, &["remove", &name]);
+        removed = cluster.try_command(leader, &["remove", &name, "--accept-loss"]);
     }
     assert_eq!(
         removed.1.trim(),

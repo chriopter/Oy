@@ -1150,7 +1150,10 @@ async fn status_names_whom_the_first_switching_on_waits_for() {
     cluster.kill(3);
     wait_for("the new one away", Duration::from_secs(40), || waits(&cluster, "hub-3", "away")).await;
     let leader = up[0];
-    wait_until(Duration::from_secs(40), || cluster.try_command(leader, &["remove", "hub-3"]).0 == Some(0)).await;
+    wait_until(Duration::from_secs(40), || {
+        cluster.try_command(leader, &["remove", "hub-3", "--accept-loss"]).0 == Some(0)
+    })
+    .await;
     wait_for("on without it", Duration::from_secs(40), || up.iter().all(|i| is_on(&cluster, *i))).await;
     let ann = member(&cluster, "waitedann", &[up[1]], NEW).await;
     let mut sender = Sender::new();
@@ -1843,7 +1846,8 @@ fn asked_while_removed(
         let mut words = Vec::new();
         loop {
             let left = within.saturating_sub(began.elapsed());
-            match cluster.command_within(via, &["remove", name], left) {
+            // The word is asked for only where it is down.
+            match cluster.command_within(via, &["remove", name, "--accept-loss"], left) {
                 Ok((Some(0), ..)) => break,
                 Ok((code, _, error)) => words.push(format!("after {:?}: {code:?} {}", began.elapsed(), error.trim())),
                 Err(no_end) => words.push(no_end),
@@ -2040,6 +2044,10 @@ async fn a_hub_of_a_release_before_is_not_removed_with_messages_for_many() {
             let said = String::from_utf8_lossy(&said.stderr).into_owned();
             assert!(said.contains("hands over nothing more"), "{said}");
             via = third;
+            cluster.kill(gone);
+            let (code, _, err) = cluster.command_within(via, &["remove", &name], Duration::from_secs(20)).unwrap();
+            assert!(code != Some(0) && err.contains("does not answer"), "{code:?} {err}");
+            put_back(&mut cluster, gone).await;
         } else {
             cluster.three_voters().await;
         }
@@ -2053,7 +2061,7 @@ async fn a_hub_of_a_release_before_is_not_removed_with_messages_for_many() {
             status["members"].as_array().unwrap().iter().any(|m| m["id"] == name && m["reachable"] == true)
         })
         .await;
-        for args in [&["remove", &name][..], &by_id] {
+        for args in [&["remove", &name][..], &by_id, &["remove", &name, "--accept-loss"]] {
             let began = std::time::Instant::now();
             let (code, _, err) = cluster.command_within(via, args, Duration::from_secs(20)).unwrap();
             assert!(code != Some(0) && err.contains(REFUSED), "{case}: {args:?}: {code:?} {err}");
@@ -2208,6 +2216,12 @@ async fn never_switched_on_a_mesh_is_updated_and_hubs_are_removed_as_before() {
         let new_leads = updates.contains(&via);
         let member = cluster.status(gone);
         let (id, generation) = (member["member_id"].as_str().unwrap(), member["generation"].as_str().unwrap());
+        // Asked at a new one that does not lead, which so sends to the leader, of whichever release.
+        for at in updates.iter().filter(|i| **i != gone && **i != via) {
+            let (code, _, err) = cluster.try_command(*at, &["remove", &format!("hub-{gone}")]);
+            assert!(code != Some(0) && err.contains(&format!("hub-{via} leads the mesh")), "{way}: {err}");
+            assert!(!err.contains("group"), "{way}: {err}");
+        }
         let bin = if new_leads { env!("CARGO_BIN_EXE_oy") } else { &old };
         let began = std::time::Instant::now();
         let said = Command::new(bin)

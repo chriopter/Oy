@@ -1095,9 +1095,13 @@ async fn main() {
         matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload" | "leader-handoff" | "group-send-back")
     }) {
         const USAGE: &str = "usage: oy {leave|remove NODE|remove --id ID --generation G|status --json|reload|\
-                             leader-handoff|group-send-back} [--config DIR]";
+                             leader-handoff|group-send-back} [--config DIR]\n\
+                             remove of a node that does not answer: --accept-loss after its name or generation";
+        let accept = command == "remove" && args.iter().any(|arg| arg == oy_hub::ops::ACCEPT_LOSS);
+        let args: Vec<String> =
+            args.iter().filter(|arg| !accept || *arg != oy_hub::ops::ACCEPT_LOSS).cloned().collect();
         // The command as the running hub takes it, and what is left for `--config`.
-        let (sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args) {
+        let (mut sent, args): (Vec<&str>, Option<&[String]>) = match (command.as_str(), args.as_slice()) {
             ("status", [flag, rest @ ..]) if flag == "--json" => (vec!["status"], Some(rest)),
             ("status", _) => (vec![], None),
             ("remove", [flag, id, gflag, generation, rest @ ..]) if flag == "--id" && gflag == "--generation" => {
@@ -1115,10 +1119,18 @@ async fn main() {
         let path = or_exit(
             node_config_path(hub_config_path(config_arg).as_deref()).ok_or_else(|| "missing Murmur config".to_owned()),
         );
-        let reply = match sent[..] {
+        if accept {
+            sent.push(oy_hub::ops::ACCEPT_LOSS);
+        }
+        let mut reply = match sent[..] {
             ["status"] => oy_hub::ops::ask(&sent, &path).await,
             _ => oy_hub::ops::request(&sent, &path).await,
         };
+        // A running hub of a release before knows no such word, and asks for none.
+        if accept && reply.as_ref().is_err_and(|e| e.to_string().contains("invalid admin command")) {
+            sent.pop();
+            reply = oy_hub::ops::request(&sent, &path).await;
+        }
         let reply = or_exit(reply.map_err(|e| e.to_string()));
         println!("{reply}");
         return;

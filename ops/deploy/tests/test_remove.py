@@ -18,6 +18,13 @@ a = sys.argv[1:]
 s["calls"].append(a)
 def save():
     json.dump(s, open(state, "w"))
+if "hub-8" in os.environ.get("YO_CONFIG", "") and a[:2] == ["status", "--json"]:
+    if s["runs"] and s["runs"][0] == "answers":
+        s["runs"].pop(0)
+        save(); print(json.dumps(s["says"])); sys.exit(0)
+    if s["runs"]:
+        s["runs"].pop(0)
+    save(); print("oy: no such file or directory (admin.sock)", file=sys.stderr); sys.exit(2)
 if a[:2] == ["status", "--json"]:
     if s.get("voter_drops_after") is not None:
         retired_voters = [m for m in s["members"] if m.get("retired") and m.get("voter")]
@@ -29,14 +36,25 @@ if a[:2] == ["status", "--json"]:
     voters = s.get("seats_voters")
     if voters is None:
         voters = [{"id": m["id"], "zone": m["zone"]} for m in s["members"] if m.get("voter")]
-    save(); print(json.dumps({"id": "hub-1", "members": s["members"], "seats": {"voters": voters}})); sys.exit(0)
+    save(); print(json.dumps({"id": "hub-1", "members": s["members"], "seats": {"voters": voters}, "role": "leader"})); sys.exit(0)
 if a[0] == "remove":
+    accept = "--accept-loss" in a
+    if accept and s.get("before"):  # an oy of a release before: no such word
+        save(); print("usage: oy remove NODE", file=sys.stderr); sys.exit(2)
+    if len(a) == 1:
+        save(); print("usage: oy remove NODE" + ("" if s.get("before") else " --accept-loss"), file=sys.stderr); sys.exit(2)
+    a = [x for x in a if x != "--accept-loss"]
     if a[1] == "--id":
         m = [m for m in s["members"] if m["member_id"] == a[2] and m["generation"] == a[4]]
     else:
         m = [m for m in s["members"] if m["id"] == a[1]]
         if not m:
             save(); print("oy: no member named %s (removed already, or never one)" % a[1], file=sys.stderr); sys.exit(1)
+    if not s.get("before") and not accept and any(not x["reachable"] for x in m):
+        save(); print("oy: hub-8 does not answer, nothing done", file=sys.stderr); sys.exit(2)
+    if s.get("elsewhere", 0) > 0:
+        s["elsewhere"] -= 1
+        save(); print("oy: hub-4 leads the mesh, nothing done", file=sys.stderr); sys.exit(2)
     if s.get("timeouts", 0) > 0:  # the peer did not reply, but the removal committed
         s["timeouts"] -= 1
         for x in m: x["retired"] = True
@@ -54,6 +72,10 @@ def member(name, mid, gen="1", retired=False, voter=False):
             "voter": voter}
 
 
+THROUGH = ["oy: Murmur node stopped: " + steps.REMOVED_SAID, "oy: " + steps.REMOVED_SAID]
+HANDS_OVER = {"id": "hub-8", "members": [], "seats": {"voters": []}, "role": "learner", "leaving": True, "handover_pending": 7}
+
+
 @pytest.fixture
 def fake(tmp_path, monkeypatch):
     """Every node local; systemctl, ufw and sleep stubs that log; oy the fake above; a clock (`date +%s`) that goes 10 s
@@ -67,6 +89,19 @@ def fake(tmp_path, monkeypatch):
     clock = tmp_path / "clock"
     (bin_dir / "date").write_text(f"#!/bin/sh\nn=$(cat {clock} 2>/dev/null || echo 1000)\necho $((n + 10)) > {clock}\necho $n\n")
     (bin_dir / "date").chmod(0o755)
+    # hub-8's journal: its lines `said`, the last `ends` of them only once its status was asked for `runs` times.
+    (bin_dir / "journalctl").write_text(f"""#!{sys.executable}
+import json, sys
+s = json.load(open({str(tmp_path / "state.json")!r}))
+if s.get("journal") == "rotated":
+    print("-- No entries --"); sys.exit(0)
+if s.get("journal") == "unreadable":
+    print("No journal files were opened due to insufficient permissions.", file=sys.stderr); sys.exit(1)
+print("\\n".join(s["said"] + (s["at_end"] if not s["runs"] else [])))
+""")
+    (bin_dir / "journalctl").chmod(0o755)
+    with open(bin_dir / "systemctl", "a") as f:  # `is-active`: as the state says
+        f.write(f"[ \"$1\" != is-active ] || ! grep -q '\"inactive\": true' {tmp_path / 'state.json'}\n")
     oy = bin_dir / "oy"
     oy.write_text(FAKE_OY.replace("#!PYTHON", "#!" + sys.executable))
     oy.chmod(0o755)
@@ -77,12 +112,17 @@ def fake(tmp_path, monkeypatch):
     for n in s.nodes:
         n.ssh, n.run_as, n.bin = "local", "", str(oy)
     s.node("hub-8").mesh = "192.0.2.4:7400"
+    s.node("hub-8").etc, s.node("hub-8").data = str(tmp_path / "hub-8"), str(tmp_path / "hub-8-data")
 
     class Fake:
         settings = s
 
-        def members(self, *ms, **extra):
-            state.write_text(json.dumps({"members": list(ms), "calls": [], **extra}))
+        def members(self, *ms, runs=(), says=None, said=(), at_end=THROUGH, **extra):
+            """`runs`: what hub-8's hub does each time its status is asked for ("answers" with `says`, else it does not);
+            after them its journal has `at_end` too. Default: it has ended as a removed hub does."""
+            state.write_text(json.dumps({"members": list(ms), "calls": [], "runs": list(runs), "says": says or {},
+                                         "said": ["oy: listening on the socket from systemd", *said], "at_end": list(at_end),
+                                         **extra}))
 
         def state(self):
             return json.loads(state.read_text())
@@ -118,7 +158,8 @@ def test_an_unknown_outcome_that_committed_is_done_and_the_rest_runs(fake, no_pr
     fake.members(member("hub-1", "1"), member("hub-8", "4"), timeouts=1)
     remove(fake)
     st = fake.state()
-    assert st["calls"][1] == ["remove", "--id", "4", "--generation", "1"], st["calls"]
+    assert [c for c in st["calls"] if c[0] == "remove"][0] == ["remove", "--id", "4", "--generation", "1"], st["calls"]
+    assert st["calls"][0] == ["leader-handoff"], "it hands the lead over first, if it has it"
     assert not any(m["id"] == "hub-8" for m in st["members"]), "retired is not gone: the second try ends it"
     out = fake.log()
     assert "systemctl disable --now oy.socket" in out, out
@@ -344,3 +385,214 @@ def test_a_learner_whose_handover_broke_off_keeps_its_hub_and_server(fake, no_pr
         remove(fake)
     assert "still a member" in str(e.value), e.value
     assert "disable --now oy.service" not in fake.log() and no_provider == []
+
+
+def away_hub():
+    return {**member("hub-8", "4"), "reachable": False}
+
+
+def command(fake, monkeypatch, terminal, typed="", yes=True):
+    """`oy-deploy remove hub-8`: what it printed is the test's (capsys); `typed` answers what is asked."""
+    import argparse
+    from oy_deploy import cli
+    asked = []
+    monkeypatch.setattr(sys, "stdin", type("In", (), {"isatty": staticmethod(lambda: terminal)})())
+    monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or typed)
+    a = argparse.Namespace(name="hub-8", source=None, dry_run=False, timeout=30, keep_server=False, yes=yes)
+    return asked, lambda: cli.cmd_remove(fake.settings, a)
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_hub_that_does_not_answer_is_asked_for_and_yes_does_not_answer(fake, no_provider, monkeypatch, before):
+    fake.members(member("hub-1", "1"), away_hub(), before=before)
+    asked, go = command(fake, monkeypatch, terminal=False)
+    with pytest.raises(SystemExit) as e:
+        go()
+    assert "hub-8 does not answer" in str(e.value) and "ordinary ones too" in str(e.value), e.value
+    assert "nothing done" in str(e.value) and "no terminal" in str(e.value), e.value
+    asked, go = command(fake, monkeypatch, terminal=True, typed="y")
+    with pytest.raises(SystemExit, match="nothing done"):
+        go()
+    assert len(asked) == 1 and "never comes back" in asked[0], asked
+    assert [c for c in fake.state()["calls"] if c[0] == "remove"] == []
+    assert fake.log() == "" and no_provider == [], "nothing begun: its connector runs, its server stays"
+    asked, go = command(fake, monkeypatch, terminal=True, typed="hub-8")
+    go()
+    assert not any(m["id"] == "hub-8" for m in fake.state()["members"])
+    said = [c for c in fake.state()["calls"] if c[0] == "remove" and len(c) > 1]
+    assert said[0] == ["remove", "--id", "4", "--generation", "1", "--accept-loss"], said
+    assert len(said) == (2 if before else 1), said
+    assert no_provider == ["hub-8"]
+
+
+@pytest.mark.parametrize("before", [False, True])
+def test_a_hub_that_goes_out_of_reach_later_is_not_removed_without_the_word(fake, no_provider, before):
+    fake.members(member("hub-1", "1"), away_hub(), before=before)
+    with pytest.raises(run.Failed) as e:
+        remove(fake)
+    assert "does not answer" in str(e.value) and "asks for your word" in str(e.value), e.value
+    assert [c for c in fake.state()["calls"] if c[0] == "remove"] == []
+    assert "disable --now oy.service" not in fake.log() and no_provider == []
+
+
+def test_a_hub_that_answers_is_not_asked_for(fake, no_provider, monkeypatch, capsys):
+    fake.members(member("hub-1", "1"), member("hub-8", "4"))
+    asked, go = command(fake, monkeypatch, terminal=False)
+    go()
+    assert asked == [] and "does not answer" not in capsys.readouterr().out
+    assert ["remove", "--id", "4", "--generation", "1"] in fake.state()["calls"]
+
+
+def test_the_voter_that_leads_removes(fake, monkeypatch):
+    roles = {"hub-1": "follower", "hub-4": "leader"}
+    s = fake.settings
+    voters = [n for n in s.nodes if n.role == "voter" and not n.planned and n.id != "hub-8"]
+    roles = {n.id: "leader" if n is voters[-1] else "follower" for n in voters}
+
+    class Asked:
+        values = {}
+
+        def run(self, plan):
+            self.values["leads"] = roles[plan[0].node.id]
+    assert addnode.leader_of(s, s.node("hub-8"), None, Asked()) is voters[-1]
+    assert addnode.leader_of(s, s.node("hub-8"), voters[0].id, Asked()) is voters[0], "--from is the operator's"
+    roles = dict.fromkeys(roles, "follower")
+    assert addnode.leader_of(s, s.node("hub-8"), None, Asked()) is voters[0]
+
+
+def test_a_leader_that_changed_is_looked_for_again(fake, no_provider, monkeypatch):
+    monkeypatch.setattr(addnode, "LEAD_POLL", 0)
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), elsewhere=3)
+    remove(fake)
+    calls = [c[0] for c in fake.state()["calls"]]
+    assert calls.count("remove") == 4 and calls.count("leader-handoff") == 4, calls
+    assert no_provider == ["hub-8"]
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), elsewhere=99)
+    with pytest.raises(run.Failed, match="leads the mesh"):
+        remove(fake)
+    assert [c[0] for c in fake.state()["calls"]].count("remove") == 5
+    assert no_provider == ["hub-8"], "nothing more done"
+
+
+def stopped(fake):
+    return "disable --now oy.service" in fake.log() or "disable --now oy.socket" in fake.log()
+
+
+@pytest.mark.parametrize("after", [[], ["oy: Murmur: " + steps.REMOVED_SAID, "oy: not restarting: this node needs the operator"]])
+def test_a_removed_hub_that_still_hands_over_is_waited_for(fake, no_provider, after):
+    """Then it ends by itself; its socket may have it started again, which is refused."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers"] * 4, says=HANDS_OVER, at_end=THROUGH + after)
+    remove(fake)
+    out = fake.log()
+    assert out.count(f"sleep {steps.VOTER_WAIT_POLL}\n") == 4, out
+    assert out.index(f"sleep {steps.VOTER_WAIT_POLL}") < out.index("systemctl disable --now oy.socket"), out
+    assert no_provider == ["hub-8"]
+
+
+LEFT = {**HANDS_OVER, "handover_pending": None}
+NO_WORD = {k: v for k, v in LEFT.items() if k != "leaving"}
+ROWS = ["oy: Murmur node stopped: " + steps.REMOVED_SAID + "; 7 rows in this data dir were not handed over: too late"]
+
+
+@pytest.mark.parametrize("runs, says, at_end, why", [
+    (["answers"] * 99, HANDS_OVER, [], "7 rows left"),
+    (["answers"] * 99, LEFT, [], "does not say that it is through"),  # before it begins, or the others take nothing more
+    (["answers"] * 99, NO_WORD, [], "does not say that it is through"),
+    ([], None, [], "its hub does not answer"),  # crashed, its socket out of reach, refused at its start
+    ([], None, ["thread 'main' panicked at src/x.rs:1:1:"], "its hub does not answer"),
+    ([], None, ROWS, "its hub ended, and says: 7 rows in this data dir were not handed over: too late"),
+    ([], None, ["oy: " + steps.REMOVED_SAID, "oy: not restarting: this node needs the operator"], "its hub does not answer"),
+    ([], None, [*THROUGH, "oy: listening on the socket from systemd"], "its hub does not answer"),  # one before it
+], ids=["hands over", "says nothing", "an old status", "crashed", "panicked", "rows left", "refused at start", "a later start"])
+def test_a_removed_hub_without_a_sure_sign_keeps_hub_and_server(fake, no_provider, runs, says, at_end, why):
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=runs, says=says, at_end=at_end)
+    with pytest.raises(run.Failed) as e:
+        remove(fake)
+    msg = str(e.value)
+    assert why in msg and "was not stopped" in msg and "journalctl -u oy" in msg and "handover_pending" in msg, msg
+    assert "asks at a terminal for your word" in msg and "deleted at vultr (once it has handed over)" in msg, msg
+    assert not stopped(fake) and "ufw delete" not in fake.log() and no_provider == []
+
+
+@pytest.mark.parametrize("journal", ["rotated", "unreadable"])
+def test_a_journal_that_says_nothing_is_no_sign(fake, no_provider, monkeypatch, journal):
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), journal=journal)  # it did end as a removed hub does
+    with pytest.raises(run.Failed, match="nothing says that it handed over what only it holds"):
+        remove(fake)
+    assert not stopped(fake) and no_provider == []
+    asked, go = command(fake, monkeypatch, terminal=False)
+    with pytest.raises(SystemExit, match="nothing done"):
+        go()
+    assert not stopped(fake) and no_provider == []
+
+
+def test_rows_a_hub_ended_with_are_given_up_only_at_the_operators_word(fake, no_provider, monkeypatch):
+    fake.members(member("hub-1", "1"), at_end=ROWS)
+    asked, go = command(fake, monkeypatch, terminal=False)
+    with pytest.raises(SystemExit, match="7 rows in this data dir were not handed over.*lost for good.*nothing done"):
+        go()
+    assert not stopped(fake) and no_provider == []
+    asked, go = command(fake, monkeypatch, terminal=True, typed="hub-8")
+    go()
+    assert len(asked) == 1 and stopped(fake) and no_provider == ["hub-8"]
+
+
+def test_a_removed_hub_that_is_starting_again_is_waited_for(fake, no_provider):
+    """It does not answer for a moment, then hands over the rest, then ends."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["no", "no", "answers", "answers"], says=HANDS_OVER)
+    remove(fake)
+    assert fake.log().count(f"sleep {steps.VOTER_WAIT_POLL}\n") == 4
+    assert stopped(fake) and no_provider == ["hub-8"]
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_a_removed_hub_that_started_only_to_hand_over_is_waited_for(fake, no_provider, monkeypatch, active):
+    """It answers nobody then, but says so in its journal. One that ended before it was through says no more."""
+    hands_over = ["oy: removed from the mesh, handing over before it ends: 7 rows that no other node may have"]
+    fake.members(member("hub-1", "1"), said=hands_over, runs=["no"] * 3, inactive=not active)
+    asked, go = command(fake, monkeypatch, terminal=active is False, typed="hub-8")
+    go()
+    assert len(asked) == (0 if active else 1)
+    assert fake.log().count(f"sleep {steps.VOTER_WAIT_POLL}\n") == (3 if active else 0)
+    assert stopped(fake) and no_provider == ["hub-8"]
+
+
+def test_a_hub_that_left_by_itself_is_through(fake, no_provider):
+    fake.members(member("hub-1", "1"), at_end=[])
+    marker = __import__("pathlib").Path(fake.settings.node("hub-8").data) / "murmur" / "left"
+    marker.parent.mkdir(parents=True)
+    marker.touch()
+    remove(fake)
+    assert stopped(fake) and no_provider == ["hub-8"]
+
+
+def test_a_removed_hub_that_never_comes_back_is_asked_for(fake, no_provider, monkeypatch, capsys):
+    """Removed already, and crashed before it was through: a repeat asks for the word, by its own question."""
+    fake.members(member("hub-1", "1"), at_end=[])
+    asked, go = command(fake, monkeypatch, terminal=False)
+    with pytest.raises(SystemExit, match="is out of the mesh, and nothing says.*its hub does not answer.*nothing done"):
+        go()
+    assert not stopped(fake) and no_provider == []
+    asked, go = command(fake, monkeypatch, terminal=True, typed="hub-8")
+    go()
+    assert len(asked) == 1 and stopped(fake) and no_provider == ["hub-8"]
+    fake.members(member("hub-1", "1"))  # through: nothing to ask
+    asked, go = command(fake, monkeypatch, terminal=False)
+    go()
+    assert asked == []
+
+
+def test_the_word_does_not_count_for_a_hub_that_is_back(fake, no_provider):
+    """It did not answer when the operator was asked, and does now: the ordinary way, and waited for."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers"] * 3, says=HANDS_OVER, elsewhere=1)
+    go = lambda: addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None, observer=Quiet(),  # noqa: E731
+                                 accept_loss=True)
+    go()
+    said = [c for c in fake.state()["calls"] if c[0] == "remove"]
+    assert said == [["remove", "--id", "4", "--generation", "1"]] * 2, said
+    assert fake.log().count(f"sleep {steps.VOTER_WAIT_POLL}\n") == 3
+    assert no_provider == ["hub-8"]
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers"] * 99, says=HANDS_OVER)
+    with pytest.raises(run.Failed, match="7 rows left"):
+        go()
+    assert no_provider == ["hub-8"], "not a second time"

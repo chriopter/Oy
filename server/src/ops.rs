@@ -13,6 +13,9 @@ use tokio::net::{UnixListener, UnixStream};
 /// Left in the data dir by a completed `leave`; a start that serves takes it away (`Admin::serving`).
 const LEFT: &str = "left";
 
+/// After `oy remove NODE`, of a member that does not answer: the operator's word that what only it holds may be lost.
+pub const ACCEPT_LOSS: &str = "--accept-loss";
+
 /// Sends `command` (its name, then its arguments: `["remove", "hub-2"]`) to the running hub and returns its answer.
 /// One admin request through the hub's admin socket (`YO_ADMIN_SOCKET`; `oy admin`): the answer's status and body.
 /// The node is the admin there (YoAgain/yo#20): whoever may open the socket, no token. Only `/v1/admin/` paths.
@@ -602,19 +605,22 @@ impl Admin {
                         format!(
                             "leave did not finish: {e}. This hub keeps running and is still counted until it leaves \
                              (it may already be retired and answer 503): run `oy leave` again once the other \
-                             voters and the leader answer, or remove it on another member with `oy remove {}`",
+                             voters and the leader answer, or remove it on the hub that leads with `oy remove {}`",
                             store.node_id()
                         ),
                     )
                 }),
-                ["remove", name] => remove_named(store, name).await,
-                ["remove-id", id, generation] => match (id.parse::<u64>(), generation.parse::<u64>()) {
-                    (Ok(id), Ok(generation)) => remove_id(store, id, generation, None).await,
-                    _ => Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("not a member id and generation: {id} {generation}"),
-                    )),
-                },
+                ["remove", name] => remove_named(store, name, false).await,
+                ["remove", name, ACCEPT_LOSS] => remove_named(store, name, true).await,
+                ["remove-id", id, generation] | ["remove-id", id, generation, ACCEPT_LOSS] => {
+                    match (id.parse::<u64>(), generation.parse::<u64>()) {
+                        (Ok(id), Ok(generation)) => remove_id(store, id, generation, None, cmd.len() == 4).await,
+                        _ => Err(io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("not a member id and generation: {id} {generation}"),
+                        )),
+                    }
+                }
                 ["status"] => self.status(hub, store).await.map(|v| v.to_string()),
                 // Before a planned stop (`oy leader-handoff`; also on SIGTERM): leadership to another voter.
                 ["leader-handoff"] => hand_off_leadership(store).await,
@@ -889,14 +895,14 @@ pub(crate) async fn hand_off_leadership(store: &crate::murmur::Store) -> io::Res
 /// `oy remove NAME`: the member this node knows by that name, removed by its id and generation (`remove_id`): a
 /// repeat after an unknown outcome acts on that admission only, never on another node that took the name meanwhile,
 /// nor on the same id admitted again.
-async fn remove_named(store: &crate::murmur::Store, name: &str) -> io::Result<String> {
+async fn remove_named(store: &crate::murmur::Store, name: &str, accept_loss: bool) -> io::Result<String> {
     let Some(member) = store.handle.members().into_iter().find(|m| m.name == name) else {
         return Err(io::Error::new(
             ErrorKind::NotFound,
             format!("no member named {name} (removed already, or never one): `oy status --json` lists them"),
         ));
     };
-    remove_id(store, member.id, member.generation, Some(name)).await
+    remove_id(store, member.id, member.generation, Some(name), accept_loss).await
 }
 
 /// Whether `member` answers, asked now: its own word, not when it was last heard. Two tries of 3 s.
@@ -921,15 +927,32 @@ fn level(store: &crate::murmur::Store, member: &::murmur::Member) -> io::Result<
     store.read().and_then(|conn| conn.query_row(sql, said, |r| r.get(0))).map_err(io::Error::other)
 }
 
-/// Asked before anything is begun.
-async fn may_remove(store: &crate::murmur::Store, member: &::murmur::Member) -> io::Result<()> {
+/// Asked before anything is begun: Murmur has a member that answers hand over what it holds, and takes one that does
+/// not out all the same, with whatever only it held. That is the operator's to say, for each such remove, also for one
+/// begun before that broke off.
+async fn may_remove(store: &crate::murmur::Store, member: &::murmur::Member, accept_loss: bool) -> io::Result<()> {
     if member.id == store.handle.id() {
-        return Ok(());
+        return Err(io::Error::other(format!(
+            "{} is this hub itself, nothing done: `oy leave` here, which hands everything over, or remove it on the hub \
+             that leads",
+            member.name
+        )));
     }
     let (id, name) = (member.id.to_string(), &member.name);
-    // One that does not answer at all is not asked to hand over either.
     if !member.live || !answers(store, &id).await {
-        return Ok(());
+        if accept_loss {
+            return Ok(());
+        }
+        return Err(io::Error::new(
+            ErrorKind::NotConnected,
+            format!(
+                "{name} does not answer, nothing done. Removed so, whatever only it holds is lost for good: Yos (ordinary \
+                 ones too), photos and files it took and no other hub has a copy of yet. Start it and remove it again: \
+                 it then hands them over first. Only if it never comes back: `oy remove --id {id} --generation {} \
+                 {ACCEPT_LOSS}`",
+                member.generation
+            ),
+        ));
     }
     // Rows of messages to several accounts, deleted ones too, that a release before cannot hand over: its remove would
     // begin, fail after a minute each time, and hold up `oy status` meanwhile. What lies there cannot be asked: with the
@@ -953,20 +976,37 @@ async fn may_remove(store: &crate::murmur::Store, member: &::murmur::Member) -> 
             ));
         }
     }
-    Ok(())
+    // The leader has it hand over, by its own connection, and takes one it does not reach out as it is: so what this node
+    // sees of it counts only where this node leads. The operator's word changes nothing here: it answers.
+    let leader = store.handle.leader().filter(|leader| *leader != store.handle.id());
+    let Some(leader) = leader else { return Ok(()) };
+    let leads = store.handle.members().into_iter().find(|m| m.id == leader).map_or(leader.to_string(), |m| m.name);
+    let how = match leader == member.id {
+        true => format!("run `oy leader-handoff` on {name}, then this on the hub that leads then"),
+        false => format!("run this on {leads}, or `oy leader-handoff` there and then this on the hub that leads"),
+    };
+    Err(io::Error::other(format!(
+        "{leads} leads the mesh, nothing done: only the hub that leads can tell whether {name} hands over what it holds; {how}"
+    )))
 }
 
 /// `oy remove --id ID --generation G`, and `remove_named`'s step: Murmur's `remove_id`, the safe repeat. Its answer
 /// names the member id and generation; an unknown outcome (`TimedOut`: it may have been removed) says to repeat with
 /// them. A repeat for an admission that is no member any more (Murmur refuses a remove that names no member) is done.
-async fn remove_id(store: &crate::murmur::Store, id: u64, generation: u64, name: Option<&str>) -> io::Result<String> {
+async fn remove_id(
+    store: &crate::murmur::Store,
+    id: u64,
+    generation: u64,
+    name: Option<&str>,
+    accept_loss: bool,
+) -> io::Result<String> {
     let what = match name {
         Some(name) => format!("{name} (member id {id}, generation {generation})"),
         None => format!("member id {id}, generation {generation}"),
     };
     let find = || store.handle.members().into_iter().find(|m| m.id == id && m.generation == generation);
     if let Some(member) = find() {
-        may_remove(store, &member).await?;
+        may_remove(store, &member, accept_loss).await?;
     }
     let listed = || find().is_some();
     match store.handle.remove_id(id, generation).await {
