@@ -72,6 +72,8 @@ struct MurmCluster {
     /// `collect_deletes_s` of each hub's file; none: as a hub has it.
     collect_deletes_s: Option<u64>,
     apps: bool,
+    /// The `oy` its hubs start with where not this one: a release before.
+    bin: Option<String>,
 }
 
 /// Where each hub of a relay cluster is: hub-0 in Europe, hub-1 in America, hub-2 in Asia.
@@ -233,6 +235,7 @@ impl MurmCluster {
             group_send: None,
             collect_deletes_s: None,
             apps: false,
+            bin: None,
         };
         prepare(&mut cluster);
         cluster.apps |= cluster.group_send.is_some();
@@ -322,8 +325,9 @@ impl MurmCluster {
 
     /// `spawn` with more environment variables.
     async fn spawn_with(&self, i: usize, launch: Launch, env: &[(&str, &str)]) -> (Child, String) {
-        // YO_TEST_BIN: another release's `oy` for this node.
-        let bin = env.iter().find(|(name, _)| *name == "YO_TEST_BIN").map_or(env!("CARGO_BIN_EXE_oy"), |(_, bin)| *bin);
+        // YO_TEST_BIN: another release's `oy` for this node; `bin` for all.
+        let bin = self.bin.as_deref().unwrap_or(env!("CARGO_BIN_EXE_oy"));
+        let bin = env.iter().find(|(name, _)| *name == "YO_TEST_BIN").map_or(bin, |(_, bin)| *bin);
         let (root, keys) = (&self.root, self.root.join("keys"));
         let config_dir = root.join(format!("config-{i}"));
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -2157,3 +2157,80 @@ async fn the_way_back_says_when_nothing_is_left_of_messages_for_many() {
     remove_where_it_leads(&cluster, away).await;
     handed_each_once(phone, &cluster.urls[third], 1).await;
 }
+
+/// The real rollout: a mesh founded by a real release before (`OY_OLD_BIN`), group sending never on, updated hub by hub.
+/// A hub of the release before removed by one of this, and one of this by one of that: each says what it always said, at
+/// once, nothing of group messages is written or asked, and each Yo comes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_switched_on_a_mesh_is_updated_and_hubs_are_removed_as_before() {
+    let Ok(old) = std::env::var("OY_OLD_BIN") else {
+        return eprintln!("not run: OY_OLD_BIN names no release before");
+    };
+    // Who is updated, one after the other, and who may lead then: the leader does the removing of hub 1.
+    let ways: [(&str, &[usize], &[usize]); 3] = [
+        ("an old one by a new leader", &[0, 2], &[0, 2]),
+        ("a new one by an old leader", &[2, 1], &[0]),
+        ("an old one by an old leader", &[2], &[0]),
+    ];
+    for (way, updates, leaders) in ways {
+        let mut cluster =
+            MurmCluster::start_prepared(false, false, false, None, false, false, false, None, None, |cluster| {
+                cluster.bin = Some(old.clone());
+            })
+            .await;
+        cluster.three_voters().await;
+        let gone = 1;
+        let phone = Phone::register_with_prekeys(&cluster.urls[gone], "rolloutann", [92; 16], 1).await;
+        let mut taken = 0;
+        cluster.bin = None;
+        for step in std::iter::once(None).chain(updates.iter().map(Some)) {
+            if let Some(&i) = step {
+                cluster.restart(i).await;
+                cluster.three_voters().await;
+            }
+            for url in &cluster.urls {
+                for _ in 0..3 {
+                    assert_eq!(definite(async || deliver_status(url, &phone.user, &phone.hash, 1).await).await, 202);
+                    taken += 1;
+                }
+            }
+        }
+        for _ in 0..30 {
+            let leads = cluster.leader().await;
+            if leaders.contains(&leads) {
+                break;
+            }
+            cluster.command(leads, &["leader-handoff"]);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let via = cluster.leader().await;
+        assert!(leaders.contains(&via), "{way}: hub-{via} leads");
+        let new_leads = updates.contains(&via);
+        let member = cluster.status(gone);
+        let (id, generation) = (member["member_id"].as_str().unwrap(), member["generation"].as_str().unwrap());
+        let bin = if new_leads { env!("CARGO_BIN_EXE_oy") } else { &old };
+        let began = std::time::Instant::now();
+        let said = Command::new(bin)
+            .env_clear()
+            .args(["remove", &format!("hub-{gone}"), "--config"])
+            .arg(cluster.root.join(format!("config-{via}")))
+            .output()
+            .unwrap();
+        assert_eq!(
+            (String::from_utf8_lossy(&said.stdout).into_owned(), String::from_utf8_lossy(&said.stderr).into_owned()),
+            (format!("ok: removed hub-{gone} (member id {id}, generation {generation})\n"), String::new()),
+            "{way}"
+        );
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        for i in [0, 2] {
+            handed_each_once(&phone, &cluster.urls[i], taken).await;
+            assert!(cluster.status(i)["group_send"].is_null(), "{way}");
+        }
+        for &i in updates.iter().filter(|i| **i != gone) {
+            for table in ["group_look", "group_first_build"] {
+                let sql = format!("SELECT count(*) FROM {table}");
+                assert_eq!(cluster.db(i, "app").query_row(&sql, [], |r| r.get::<_, i64>(0)).unwrap(), 0, "{table}");
+            }
+        }
+    }
+}
