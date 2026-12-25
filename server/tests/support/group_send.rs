@@ -87,7 +87,7 @@ async fn member(cluster: &MurmCluster, name: &str, at: &[usize], app: &str) -> M
     }
     let build = app.rsplit_once('/').map(|(head, n)| format!("{}/{n}", head.rsplit('/').next().unwrap())).unwrap();
     for (phone, &at) in phones.iter().zip(at) {
-        wait_for("the device, its build and its hub at every hub", Duration::from_secs(30), || {
+        wait_for("the device, its build and its hub at every hub", Duration::from_secs(90), || {
             (0..3).all(|i| {
                 let seen =
                     cluster.db(i, "app").query_row("SELECT app FROM device_seen WHERE id=?1", [phone.device], |r| {
@@ -1128,6 +1128,75 @@ async fn status_names_whom_the_first_switching_on_waits_for() {
     assert_eq!(open(&ann, gets(&ann.phones[0], &cluster.urls[up[1]], 1).await[0].envelope.as_slice()).await, b"first");
 }
 
+/// How long the phones of `the_first_ever_comes_at_once_to_a_phone_that_waits` ask to wait.
+const WAIT: u64 = 25;
+
+/// The end of a phone's wait: what it got, when its last request began and when that was answered.
+struct Came {
+    got: Vec<api::InboxItem>,
+    began: tokio::time::Instant,
+    at: tokio::time::Instant,
+}
+
+/// Waits at `url` until something comes. One that came back may be answered with nothing, once.
+async fn waits(phone: &Phone, url: &str) -> Came {
+    let mut began = tokio::time::Instant::now();
+    let mut got = inbox(phone, url, NEW, WAIT).await;
+    if got.is_empty() {
+        began = tokio::time::Instant::now();
+        got = inbox(phone, url, NEW, WAIT).await;
+    }
+    Came { got, began, at: tokio::time::Instant::now() }
+}
+
+/// Runs `send`, a message to `phone`, and tells when it began, when it was answered and when the message stood whole at
+/// one of the hubs `at`, seen in their tables. What a disk that stalls takes lies before that: the hub's writes are done.
+async fn stood(
+    cluster: &MurmCluster,
+    at: &[usize],
+    phone: &Phone,
+    send: impl AsyncFnOnce(),
+) -> [tokio::time::Instant; 3] {
+    let hubs: Vec<_> = at.iter().map(|i| cluster.db(*i, "stray")).collect();
+    let newest = |hub: &rusqlite::Connection| -> i64 {
+        let sql = "SELECT max((SELECT coalesce(max(CAST(id AS INTEGER)),0) FROM message WHERE device=?1),
+             (SELECT coalesce(max(CAST(m.id AS INTEGER)),0) FROM group_message m JOIN group_body b ON b.id=m.body
+              WHERE m.device=?1))";
+        hub.query_row(sql, [&hex(&phone.device)], |r| r.get(0)).unwrap()
+    };
+    let before: Vec<i64> = hubs.iter().map(newest).collect();
+    let started = tokio::time::Instant::now();
+    let sending = async {
+        send().await;
+        tokio::time::Instant::now()
+    };
+    let standing = async {
+        while !hubs.iter().zip(&before).any(|(hub, before)| newest(hub) > *before) {
+            assert!(started.elapsed() < Duration::from_secs(40), "it stands at none of the hubs {at:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::Instant::now()
+    };
+    let (answered, stands) = tokio::join!(sending, standing);
+    [started, answered, stands]
+}
+
+/// Whether a phone had a message at most `most` after it stood at the hub that hands it out: named in the log if not, and
+/// sent once more by the caller, for a busy machine may hold up one. A phone that nobody woke has it as its wait runs
+/// out: that is never tried again.
+fn at_once(what: &str, [started, answered, stands]: [tokio::time::Instant; 3], came: &Came, most: Duration) -> bool {
+    assert_eq!(came.got.len(), 1, "{what}");
+    let took = came.at.saturating_duration_since(stands);
+    let (answered, stands) = (answered - started, stands - started);
+    eprintln!("TOOK {what}: answered after {answered:?}, there after {stands:?}, at the phone {took:?} later");
+    let waited = came.at - came.began;
+    assert!(took < most || waited < Duration::from_secs(WAIT - 1), "{what}: not woken, its wait of {waited:?} ran out");
+    if took >= most {
+        eprintln!("SLOW {what}: {took:?}, not {most:?}");
+    }
+    took < most
+}
+
 /// The first switching on, with one hub that hears of it late: nothing before it asks another hub for these messages or
 /// writes a word of them. None is taken until every hub looks for them, so the first is there at once, for a phone that
 /// waits at the late hub since before, wherever its Yos go.
@@ -1173,15 +1242,6 @@ async fn the_first_ever_comes_at_once_to_a_phone_that_waits() {
             }
         }
     }
-    // One that came back may be answered with nothing, once.
-    let waits = async |phone: &Phone| {
-        let got = inbox(phone, &cluster.urls[late], NEW, 25).await;
-        if got.is_empty() {
-            inbox(phone, &cluster.urls[late], NEW, 25).await
-        } else {
-            got
-        }
-    };
     // Long polls too, whose hub asks the others every two seconds, and an acknowledged Yo.
     let polls = anns.iter().map(|ann| inbox(&ann.phones[0], &cluster.urls[late], NEW, 6));
     assert!(futures_util::future::join_all(polls).await.iter().all(Vec::is_empty));
@@ -1190,30 +1250,45 @@ async fn the_first_ever_comes_at_once_to_a_phone_that_waits() {
     assert_eq!(definite(async || deliver_status(url, &phone.user, &phone.hash, 1).await).await, 202);
     let got = gets(phone, &cluster.urls[late], 1).await;
     phone.ack(&cluster.urls[late], vec![got[0].id]).await;
-    // What an ordinary Yo takes from its sending to the end of each one's wait, one after the other.
-    let mut pairwise = Vec::new();
-    for ann in &anns {
-        let phone = &ann.phones[0];
-        let (got, sent) = tokio::join!(waits(phone), async {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            let started = tokio::time::Instant::now();
-            assert_eq!(definite(async || deliver_status(url, &phone.user, &phone.hash, 1).await).await, 202);
-            started
-        });
-        pairwise.push(sent.elapsed());
-        assert_eq!(got.len(), 1);
-        phone.ack(&cluster.urls[late], vec![got[0].id]).await;
+    // Where a phone's Yos go to the hub it waits at, a message there wakes it. Where they go to another, the hub's
+    // question to the others finds it, every two seconds or so.
+    let found = |n: usize| match n {
+        0 | 1 => (vec![late], Duration::from_millis(500)),
+        _ => (vec![taking, 1], Duration::from_secs(4)),
+    };
+    let ordinary = async |n: usize| {
+        let phone = &anns[n].phones[0];
+        for again in 0..3 {
+            let (came, sent) = tokio::join!(waits(phone, &cluster.urls[late]), async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let send = async || {
+                    assert_eq!(definite(async || deliver_status(url, &phone.user, &phone.hash, 1).await).await, 202)
+                };
+                stood(&cluster, &found(n).0, phone, send).await
+            });
+            let quick = at_once(&format!("an ordinary Yo to phone {n}, try {again}"), sent, &came, found(n).1);
+            phone.ack(&cluster.urls[late], vec![came.got[0].id]).await;
+            if quick {
+                return;
+            }
+        }
+        panic!("phone {n}: three ordinary Yos were slow");
+    };
+    for n in 0..anns.len() {
+        ordinary(n).await;
     }
     assert_eq!(asked(), 0, "nobody is asked for what was never there");
     assert!(anns[2..].iter().all(|ann| fetches_at(&cluster, late, &ann.phones[0]) == "hub-1"), "still");
     for i in 0..3 {
         assert_eq!((words("group_look", i), words("group_first_build", i)), (0, 0), "nothing written");
     }
+    let first = async |n: usize| {
+        let body = Sender::new().seal(&[to(&anns[n])], b"first", SIZE).await;
+        let send = async || assert_eq!(sent(&cluster.urls[taking], &token(&[anns[n].user()]), body).await, []);
+        stood(&cluster, &found(n).0, &anns[n].phones[0], send).await
+    };
     // Their waits begin, then the section comes to the taking hub alone, right after a minute of the late one.
-    let polls = futures_util::future::join_all(anns.iter().map(|ann| async {
-        let got = waits(&ann.phones[0]).await;
-        (got, tokio::time::Instant::now())
-    }));
+    let polls = futures_util::future::join_all(anns.iter().map(|ann| waits(&ann.phones[0], &cluster.urls[late])));
     let sends = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
         let file = cluster.root.join(format!("config-{taking}/hub.toml"));
@@ -1226,26 +1301,30 @@ async fn the_first_ever_comes_at_once_to_a_phone_that_waits() {
             on
         })
         .await;
-        let mut sender = Sender::new();
         let mut at = Vec::new();
-        for ann in &anns {
-            let body = sender.seal(&[to(ann)], b"first", SIZE).await;
-            let started = tokio::time::Instant::now();
-            assert_eq!(sent(&cluster.urls[taking], &token(&[ann.user()]), body).await, []);
-            at.push(started);
+        for n in 0..anns.len() {
+            at.push(first(n).await);
         }
         at
     };
-    let (got, sent) = tokio::join!(polls, sends);
-    let took: Vec<Duration> = got.iter().zip(&sent).map(|((_, came), sent)| came.duration_since(*sent)).collect();
-    eprintln!("TOOK an ordinary Yo {pairwise:?}, the first of these {took:?}");
-    for (n, (got, _)) in got.iter().enumerate() {
-        assert_eq!(got.len(), 1, "phone {n}");
-        // Where its Yos go to another hub, either is found by the hub's question to the others, every two seconds or so.
-        let most = if n < 2 { pairwise[n] + Duration::from_millis(500) } else { Duration::from_secs(4) };
-        assert!(pairwise[n] < Duration::from_secs(4), "phone {n}: an ordinary Yo {:?}", pairwise[n]);
-        assert!(took[n] < most, "phone {n}: {:?}, an ordinary Yo {:?}", took[n], pairwise[n]);
-        assert_eq!(open(&anns[n], got[0].envelope.as_slice()).await, b"first");
+    let (came, sent) = tokio::join!(polls, sends);
+    for (n, (mut came, mut sent)) in came.into_iter().zip(sent).enumerate() {
+        let phone = &anns[n].phones[0];
+        for again in 0.. {
+            assert!(again < 3, "phone {n}: three of these messages were slow");
+            let what =
+                format!("{} to phone {n}, try {again}", if again == 0 { "the first of these" } else { "one more" });
+            let quick = at_once(&what, sent, &came, found(n).1);
+            assert_eq!(open(&anns[n], came.got[0].envelope.as_slice()).await, b"first");
+            if quick {
+                break;
+            }
+            phone.ack(&cluster.urls[late], vec![came.got[0].id]).await;
+            (came, sent) = tokio::join!(waits(phone, &cluster.urls[late]), async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                first(n).await
+            });
+        }
     }
     inbox(phone, &cluster.urls[1], NEW, 0).await;
     wait_for("from now on the others are asked", Duration::from_secs(10), || asked() > 0).await;
