@@ -428,6 +428,21 @@ why; repeated, it goes on from there. A row the others released on purpose (Oy's
 counts as handed over once the leaving hub's prune released it too (its prune runs hourly: a remove that gave up at
 such rows goes on when repeated after it). A row only the leaving member keeps holds the remove, as before.
 
+### Removing a member that runs a release before group messages
+
+Once group sending was ever on in the mesh, `oy remove` of a member that runs v0.9.2 or before is refused at once, and
+nothing is begun: rows of group messages may lie on it, deleted ones too, and that release cannot hand them over. **Put
+this release on it, with the `group_send` section or without, and remove it then**: it hands everything over. The hub
+reads that they were ever on from `group_first_build`, which stays, and the member's release from the level it says at
+every start (`node_feature`); one that has said none within 3 hours is refused too. So this ends for a member once it has
+this release, not after a time, even where a day has cleared everything (below, "Back to a release"): nobody but Murmur's
+tables there could tell. Where they never were on nothing is asked.
+
+A remove asked at a hub of the release before is not refused: it fails after 60 s ("the member hands over nothing more")
+and must be finished the same way: this release on that member, then remove it again. **Once a remove has failed so,
+the deleted rows stay on that member for good**, also after a day: Murmur drops none of a member that is being removed. With the section in its hub.toml and no
+other hub of a release before, group sending comes on again when it starts; without it that hub takes none.
+
 ### From v0.7.9: the hub key and `YO_DIRECT_GONE` go
 
 Releases after v0.7.9 answer OyIP only inside OHTTP and have no hub key. Every node needs an OHTTP key

@@ -1868,7 +1868,8 @@ fn asked_while_removed(
 /// waits for just that one, up or down: then group sending comes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_answers_while_a_hub_is_removed() {
-    for case in ["on", "waited for", "waited for and down"] {
+    // One waited for and up is not removed before it has this release again (`REFUSED`'s test).
+    for case in ["on", "waited for and down"] {
         let mut cluster = cluster(|_| {}).await;
         all_on(&cluster).await;
         cluster.three_voters().await;
@@ -1888,10 +1889,8 @@ async fn status_answers_while_a_hub_is_removed() {
         }
         if case != "on" {
             put_back(&mut cluster, gone).await;
-            if case == "waited for and down" {
-                cluster.kill(gone);
-            }
-            let why = if case == "waited for" { "older release" } else { "away" };
+            cluster.kill(gone);
+            let why = "away";
             wait_for("both wait for it", Duration::from_secs(40), || {
                 [leader, third].iter().all(|i| says(&cluster, *i).1 == [(name.clone(), why.to_owned())])
             })
@@ -1939,5 +1938,137 @@ async fn status_answers_while_a_hub_is_removed() {
             inbox(phone, &cluster.urls[third], NEW, 0).await.len() == 80
         })
         .await;
+    }
+}
+
+/// What `oy remove` says of a hub of a release before that may hold rows of these messages.
+const REFUSED: &str = "runs a release that does not know group messages, nothing done";
+
+/// `phone` is handed `n` at `url`, each once.
+async fn handed_each_once(phone: &Phone, url: &str, n: usize) {
+    let ids: std::collections::BTreeSet<u64> = gets(phone, url, n).await.iter().map(|item| item.id).collect();
+    assert_eq!(ids.len(), n);
+}
+
+/// Hubs `these`, stopped, start again together (one alone has nobody to serve with), without the section; before, what is
+/// deleted there was deleted 25 hours earlier. `old`: the one of them on the release before.
+async fn a_day_later(cluster: &mut MurmCluster, these: &[usize], old: Option<usize>) {
+    for &i in these {
+        cluster.kill(i);
+        let sql = "UPDATE records SET deleted=deleted-90000 WHERE deleted IS NOT NULL";
+        stopped(cluster, i).execute(sql, []).unwrap();
+    }
+    cluster.group_send = None;
+    for &i in these {
+        let bin = std::env::var("OY_OLD_BIN").ok();
+        let before = bin.as_deref().map_or(("YO_TEST_OLD_GROUP_SEND", "1"), |bin| ("YO_TEST_BIN", bin));
+        let env: Vec<(&str, &str)> = (old == Some(i)).then_some(before).into_iter().collect();
+        (cluster.hubs[i], cluster.urls[i]) = cluster.spawn_with(i, Launch::Again, &env).await;
+    }
+    for &i in these {
+        cluster.wait_serving(i).await;
+    }
+}
+
+/// A hub that went back to a release before (`OY_OLD_BIN`, else the stand-in, without the case only a real one has) with rows of these messages on it, waiting, only deleted, or the only ones there are: not removed, said at
+/// once and nothing begun; with this release on it again it is, and each message comes once. Also a day
+/// later, when none lie there any more but nobody can tell, and one whose remove a hub of the release before began, which
+/// failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_of_a_release_before_is_not_removed_with_messages_for_many() {
+    let old = std::env::var("OY_OLD_BIN").ok();
+    for case in ["waiting", "deleted", "a day later", "only there", "begun before"] {
+        if case == "begun before" && old.is_none() {
+            continue;
+        }
+        let mut cluster = cluster(|_| {}).await;
+        all_on(&cluster).await;
+        cluster.three_voters().await;
+        let leader = cluster.leader().await;
+        let (gone, third) = ((leader + 1) % 3, (leader + 2) % 3);
+        let name = format!("hub-{gone}");
+        let ann = member(&cluster, "refusedann", &[gone], NEW).await;
+        let (phone, mut sender, mut taken) = (&ann.phones[0], Sender::new(), 0);
+        for n in 0..10u8 {
+            let body = sender.seal(&[to(&ann)], &[n], SIZE).await;
+            assert_eq!(sent(&cluster.urls[gone], &token(&[ann.user()]), body).await, []);
+            let plain = deliver_status(&cluster.urls[gone], &phone.user, &phone.hash, 1);
+            assert_eq!(plain.await, 202);
+            taken += 2;
+        }
+        handed_each_once(phone, &cluster.urls[third], taken).await;
+        if ["deleted", "a day later"].contains(&case) {
+            known_build(&cluster, phone, NEW).await;
+            let done = cluster.command(gone, &["group-send-back"]);
+            assert!(done.starts_with("ok: 10 waiting"), "{done}");
+        }
+        if case == "only there" {
+            for i in [leader, third] {
+                cluster.signal(i, "-STOP");
+            }
+            let body = sender.seal(&[to(&ann)], b"only there", SIZE).await;
+            let accounts = token(&[ann.user()]);
+            let only = send(&cluster.urls[gone], &accounts, body);
+            let only = tokio::time::timeout(Duration::from_secs(20), only).await.map(|a| a.status().as_u16());
+            cluster.kill(gone);
+            for i in [leader, third] {
+                cluster.signal(i, "-CONT");
+            }
+            assert_eq!(only, Ok(202));
+            taken += 1;
+        }
+        put_back(&mut cluster, gone).await;
+        if case == "a day later" {
+            a_day_later(&mut cluster, &[0, 1, 2], Some(gone)).await;
+            wait_for("nothing left there", Duration::from_secs(150), || {
+                let sql = "SELECT count(*) FROM records WHERE id<'message'";
+                cluster.db(gone, "stray").query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap() == 0
+            })
+            .await;
+        }
+        let mut via = leader;
+        if case == "begun before" {
+            put_back(&mut cluster, leader).await;
+            cluster.three_voters().await;
+            // Whoever leads, a release before asks for nothing, begins, and fails.
+            let said = Command::new(old.as_ref().unwrap())
+                .env_clear()
+                .args(["remove", &name, "--config"])
+                .arg(cluster.root.join(format!("config-{leader}")))
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&said.stderr).into_owned();
+            assert!(said.contains("hands over nothing more"), "{said}");
+            via = third;
+        } else {
+            cluster.three_voters().await;
+        }
+        let member = cluster.status(via)["members"].as_array().unwrap().iter().find(|m| m["id"] == name).cloned();
+        let member = member.unwrap();
+        let (id, generation) = (member["member_id"].as_str().unwrap(), member["generation"].as_str().unwrap());
+        let by_id = ["remove", "--id", id, "--generation", generation];
+        // Down a moment ago, it may not be heard yet: that is said, and is not this.
+        wait_for("it answers", Duration::from_secs(20), || {
+            let status = cluster.status(via);
+            status["members"].as_array().unwrap().iter().any(|m| m["id"] == name && m["reachable"] == true)
+        })
+        .await;
+        for args in [&["remove", &name][..], &by_id] {
+            let began = std::time::Instant::now();
+            let (code, _, err) = cluster.command_within(via, args, Duration::from_secs(20)).unwrap();
+            assert!(code != Some(0) && err.contains(REFUSED), "{case}: {args:?}: {code:?} {err}");
+            assert!(began.elapsed() < Duration::from_secs(12), "{case}: {:?}", began.elapsed());
+        }
+        let members = cluster.status(via)["members"].clone();
+        let still = members.as_array().unwrap().iter().find(|m| m["id"] == name).unwrap();
+        assert_eq!(still["retired"], case == "begun before", "{case}: {still}");
+        cluster.restart(gone).await;
+        cluster.three_voters().await;
+        remove_where_it_leads(&cluster, gone).await;
+        if case == "begun before" {
+            cluster.restart(leader).await;
+        }
+        handed_each_once(phone, &cluster.urls[third], taken).await;
+        handed_each_once(phone, &cluster.urls[leader], taken).await;
     }
 }

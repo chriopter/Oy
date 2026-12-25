@@ -151,7 +151,7 @@ impl Look {
         self.0.load(SeqCst) == UNKNOWN
     }
 
-    fn known(&self) -> bool {
+    pub(super) fn known(&self) -> bool {
         self.0.load(SeqCst) == KNOWN
     }
 

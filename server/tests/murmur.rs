@@ -3093,6 +3093,24 @@ async fn operator_remove_keeps_the_majority_and_a_removed_hub_exits_78() {
     assert_eq!(status.code(), Some(78), "{status}");
 }
 
+/// Removes hub `i`, up, at the hub that leads, which is never `i` itself; what it said.
+async fn remove_where_it_leads(cluster: &MurmCluster, i: usize) -> String {
+    let (name, mut last) = (format!("hub-{i}"), String::new());
+    for _ in 0..40 {
+        let up = (0..cluster.hubs.len()).filter(|&at| cluster.try_command(at, &["status", "--json"]).0 == Some(0));
+        match up.into_iter().find(|&at| cluster.status(at)["role"] == "leader") {
+            Some(at) if at == i => drop(cluster.command(i, &["leader-handoff"])),
+            Some(at) => match cluster.command_within(at, &["remove", &name], Duration::from_secs(40)).unwrap() {
+                (Some(0), out, _) => return out,
+                said => last = format!("{said:?}"),
+            },
+            None => {}
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("{name} is not removed: {last}");
+}
+
 /// A hub whose data dir was restored from an older copy (a backup, a VM snapshot) is refused by Murmur at start:
 /// it exits 78, and the unit leaves it stopped for the operator instead of asking the mesh again every two seconds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

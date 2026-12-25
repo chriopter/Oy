@@ -520,6 +520,14 @@ impl Store {
         self.sharing.look.looks()
     }
 
+    /// Whether the mesh ever had these messages switched on: at a node of it, by what each wrote then
+    /// (`note_first_builds`), which stays; or this node found some. Not known: yes.
+    pub(crate) fn had_group_messages(&self) -> bool {
+        let sql = "SELECT EXISTS(SELECT 1 FROM group_first_build) OR EXISTS(SELECT 1 FROM group_look)";
+        let written = || self.read()?.query_row(sql, [], |r| r.get::<_, bool>(0));
+        self.sharing.look.known() || written().unwrap_or(true)
+    }
+
     /// `INBOX_TABLES`, but for that of these messages where there never were any.
     pub(crate) fn inbox_tables(&self) -> &'static [&'static str] {
         if self.looks() {

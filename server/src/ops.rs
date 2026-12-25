@@ -897,6 +897,63 @@ async fn remove_named(store: &crate::murmur::Store, name: &str) -> io::Result<St
     remove_id(store, member.id, member.generation, Some(name)).await
 }
 
+/// Whether `member` answers, asked now: its own word, not when it was last heard. Two tries of 3 s.
+async fn answers(store: &crate::murmur::Store, member: &str) -> bool {
+    for _ in 0..2 {
+        let only = [member];
+        let asked = store.handle.query_stray("message", "0", &[], "id", 1, &only);
+        let page = tokio::time::timeout(std::time::Duration::from_secs(3), asked).await;
+        if page.is_ok_and(|page| page.is_ok_and(|page| page.complete)) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+    false
+}
+
+/// The level `member` says (`node_feature`), if it said one within 3 hours.
+fn level(store: &crate::murmur::Store, member: &::murmur::Member) -> io::Result<Option<i64>> {
+    let since = crate::now_ms().saturating_sub(3 * 3_600_000) as i64;
+    let sql = "SELECT max(fetch_all) FROM node_feature WHERE node=?1 AND member=?2 AND at>=?3";
+    let said = rusqlite::params![member.name, member.id.to_string(), since];
+    store.read().and_then(|conn| conn.query_row(sql, said, |r| r.get(0))).map_err(io::Error::other)
+}
+
+/// Asked before anything is begun.
+async fn may_remove(store: &crate::murmur::Store, member: &::murmur::Member) -> io::Result<()> {
+    if member.id == store.handle.id() {
+        return Ok(());
+    }
+    let (id, name) = (member.id.to_string(), &member.name);
+    // One that does not answer at all is not asked to hand over either.
+    if !member.live || !answers(store, &id).await {
+        return Ok(());
+    }
+    // Rows of messages to several accounts, deleted ones too, that a release before cannot hand over: its remove would
+    // begin, fail after a minute each time, and hold up `oy status` meanwhile. What lies there cannot be asked: with the
+    // tables still in its file it would answer, and it does not count what is deleted. Its release can be told: each says
+    // its level at every start, before it serves, and every hour (`Db::note_features`). Not told is not known: refused.
+    if store.had_group_messages() {
+        store.fresh().await.map_err(io::Error::other)?;
+        let why = match level(store, member)? {
+            Some(level) if level >= crate::db::LEVEL_GROUP_SEND => None,
+            Some(_) => Some("runs a release that does not know group messages"),
+            None => Some("has not said yet which release it runs (it does within a minute of its start)"),
+        };
+        if let Some(why) = why {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{name} {why}, nothing done. This mesh has had some, and rows of them, deleted ones too, may still lie \
+                     there, which a release before could not hand over. Put this release on {name} (with the group_send \
+                     section in its hub.toml or without) and remove it then: it hands everything over and nothing is lost"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `oy remove --id ID --generation G`, and `remove_named`'s step: Murmur's `remove_id`, the safe repeat. Its answer
 /// names the member id and generation; an unknown outcome (`TimedOut`: it may have been removed) says to repeat with
 /// them. A repeat for an admission that is no member any more (Murmur refuses a remove that names no member) is done.
@@ -905,7 +962,11 @@ async fn remove_id(store: &crate::murmur::Store, id: u64, generation: u64, name:
         Some(name) => format!("{name} (member id {id}, generation {generation})"),
         None => format!("member id {id}, generation {generation}"),
     };
-    let listed = || store.handle.members().iter().any(|m| m.id == id && m.generation == generation);
+    let find = || store.handle.members().into_iter().find(|m| m.id == id && m.generation == generation);
+    if let Some(member) = find() {
+        may_remove(store, &member).await?;
+    }
+    let listed = || find().is_some();
     match store.handle.remove_id(id, generation).await {
         Ok(()) => Ok(format!("ok: removed {what}")),
         Err(e) if e.kind() == ErrorKind::TimedOut => Err(io::Error::new(
