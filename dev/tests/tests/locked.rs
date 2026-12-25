@@ -1140,8 +1140,8 @@ fn groups_not_known_yet_are_asked_about_once() {
         a.with(|c| befriend(c, &mut d));
         let made: Vec<String> = (0..NEW)
             .map(|n| {
-                let (group, _) = b.create_group(&format!("G{n}"), &[me.clone()]).unwrap();
-                b.send_group(&group, text(&format!("in {n}"))).unwrap();
+                let (group, _) = b.create_group(&format!("G{n}"), std::slice::from_ref(&me)).unwrap();
+                b.send_group(&group, text(format!("in {n}"))).unwrap();
                 group
             })
             .collect();
