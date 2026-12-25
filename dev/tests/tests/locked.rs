@@ -743,7 +743,9 @@ const PINNED: [u8; 32] = [9; 32];
 const BLOCKED: &str = "e";
 
 /// This account, whatever is asked.
-const OWN: [(&str, Does); 7] = [
+const OWN: [(&str, Does); 8] = [
+    // A message parked meanwhile is tried in the same round: an answer from before may not know its sender.
+    ("own: a message parked", |c, _, _| edit(c, |s| s.deferred.push_back(vec![1; 40]))),
     ("own: a new profile key", |c, _, _| {
         edit(c, |s| (s.profile_key, s.profile_key_gen) = (Some(PINNED), s.profile_key_gen + 1));
     }),
@@ -804,10 +806,9 @@ const PERSON: [(&str, Does); 14] = [
 ];
 
 /// Whom the answer to a question by key names, unknown by that key when it was asked.
-const NAMED: [(&str, Does); 9] = [
+const NAMED: [(&str, Does); 8] = [
     ("named: known by another key", |c, user, _| contact(c, user, |c| c.account_key = PINNED)),
     ("named: blocked", |c, user, _| contact(c, user, |c| c.blocked = true)),
-    ("named: accepted", |c, user, _| contact(c, user, |c| c.accepted = true)),
     ("named: another roster", PERSON[7].1),
     ("named: the same process looked them up", |c, user, _| {
         c.send(user, text("of the other process")).unwrap();
@@ -929,10 +930,9 @@ fn asked_with(w: &World, n: usize, ask: Ask, does: Option<Does>) -> (usize, Vec<
     (asked.iter().filter(of).count(), drain(&mut d))
 }
 
-/// What is asked of no person or group is asked anew whatever was saved meanwhile, and whoever changes the state without a
-/// save counts as one who saved.
+/// The inbox is asked anew once somebody received meanwhile, who did not save it yet too; not for anything else saved.
 #[test]
-fn every_other_answer_is_for_the_very_state() {
+fn the_inbox_is_read_again_only_once_somebody_received() {
     let w = world();
     for (n, unsaved) in [false, true].into_iter().enumerate() {
         let (a, mut b) = friends(&w, &format!("OTHER{n}"));
@@ -959,9 +959,36 @@ fn every_other_answer_is_for_the_very_state() {
         _ = shared::maintenance(&*a, false);
         let asked = a.wire.take();
         a.wire.itself();
-        let times = asked.iter().filter(|(_, r)| r.starts_with(&format!("GET {}", api::INBOX))).count();
-        assert!(times >= 2, "unsaved {unsaved}: {asked:?}");
+        // Something received: the inbox is read again. A name saved: not, until the step writes.
+        let first = asked.iter().take_while(|(_, r)| !writes(r));
+        let times = first.filter(|(_, r)| r.starts_with(&format!("GET {}", api::INBOX))).count();
+        assert_eq!(times, 1 + usize::from(unsaved), "{asked:?}");
     }
+}
+
+/// Others change the account's storage all the time: a step writes it once, not anew for each change; what they changed
+/// goes with a later one.
+#[test]
+fn a_step_writes_the_storage_once_whoever_changes_it() {
+    let w = world();
+    let (a, b) = friends(&w, "WRITES");
+    let a = Arc::new(a);
+    let (other, friend, mut n) = (Arc::downgrade(&a), b.user_id().to_owned(), 0);
+    a.with(|c| c.set_friend(&friend, Some("first".into()), None)).unwrap();
+    a.wire.meanwhile(move |_, _| {
+        let Some(other) = other.upgrade() else { return };
+        n += 1;
+        other.with(|c| c.set_friend(&friend, Some(format!("n{n}")), None)).unwrap();
+    });
+    a.wire.take();
+    shared::maintenance(&*a, false).unwrap();
+    let asked = a.wire.take();
+    a.wire.itself();
+    assert_eq!(asked.iter().filter(|(_, r)| r == "PUT /v1/storage/pages").count(), 1, "{asked:?}");
+    assert!(a.with(|c| c.storage_saved_at()).is_none(), "said to be there");
+    sync(&a).1.unwrap();
+    shared::after_sync(&*a).unwrap();
+    assert!(a.with(|c| c.storage_saved_at()).is_some(), "left behind: {:?}", a.wire.take());
 }
 
 /// The table in `line.rs`: an answer is not taken once another process changed, while it was on its way, what it is
@@ -980,6 +1007,16 @@ fn an_answer_is_asked_anew_once_what_it_is_about_changed() {
         println!("{ask:?}: {once} with something else saved");
         if once != 1 {
             wrong.push(format!("{ask:?}: asked {once} times though something else was saved"));
+        }
+        // Let in and called something here, before anything else is known of them.
+        if ask == Ask::Named {
+            let named = times(Some(|c: &mut Client, user: &str, _: &str| {
+                c.set_friend(user, Some("D".into()), None).unwrap();
+                c.set_friend(user, Some("Dora".into()), None).unwrap();
+            }));
+            if named.0 != 1 {
+                wrong.push(format!("asked {} times though they were only let in and named", named.0));
+            }
         }
         for (what, does) in about.iter().chain(&OWN) {
             let (asked, came) = times(Some(*does));
@@ -1198,10 +1235,11 @@ fn groups_not_known_yet_are_asked_about_once() {
 #[test]
 fn who_came_into_a_group_meanwhile_is_not_lost() {
     let w = world();
-    for yo in [true, false] {
-        let (a, mut b) = friends(&w, if yo { "CAMEYO" } else { "CAMEWORD" });
+    // Their Yo; the word of their change; the word of one that is looked for already.
+    for (n, (yo, known)) in [(true, false), (false, false), (false, true)].into_iter().enumerate() {
+        let (a, mut b) = friends(&w, &format!("CAME{n}"));
         let a = Arc::new(a);
-        let mut d = register(Inside::new(&w.url, 0), if yo { "CAMEYOD" } else { "CAMEWORDD" }, None, &w.zk);
+        let mut d = register(Inside::new(&w.url, 0), &format!("CAMED{n}"), None, &w.zk);
         befriend(&mut b, &mut d);
         let (group, _) = b.create_group("G", &[a.with(|c| c.user_id().to_owned())]).unwrap();
         b.send_group(&group, text("hello")).unwrap();
@@ -1216,31 +1254,37 @@ fn who_came_into_a_group_meanwhile_is_not_lost() {
         a.with(|c| {
             edit(c, |s| {
                 let group = s.groups.get_mut(&group).unwrap();
-                group.named = group.revision + 1;
+                group.named = group.revision + 1 + u32::from(known);
             });
         });
         b.rename_group(&group, "H").unwrap();
         let before = a.with(|c| c.saved().state.groups[&group].revision);
         let (other, of) = (Arc::downgrade(&a), group.clone());
         let mut comes = Some((b, d));
+        // Looked for in vain, it is asked of the newest at once: then.
+        let mut before_it = usize::from(known);
         a.wire.meanwhile(move |method, path| {
             if method != "POST" || !path.starts_with(api::GROUPS) {
                 return;
             }
+            if before_it > 0 {
+                before_it -= 1;
+                return;
+            }
             let (Some((mut b, mut d)), Some(other)) = (comes.take(), other.upgrade()) else { return };
-            let user = d.user_id().to_owned();
-            b.add_to_group(&of, &[user.clone()]).unwrap();
+            let (user, by) = (d.user_id().to_owned(), b.user_id().to_owned());
+            b.add_to_group(&of, std::slice::from_ref(&user)).unwrap();
             drain(&mut d);
             d.accept_group(&of).unwrap();
             let revision = d.saved().state.groups[&of].revision;
-            other.with(|c| c.names_group(&of, revision, &user, yo.then(|| text("from D"))));
+            other.with(|c| c.names_group(&of, revision, if known { &by } else { &user }, yo.then(|| text("from D"))));
         });
         let shown = shared::after_sync(&*a).unwrap();
         a.wire.itself();
         let state = a.with(|c| c.saved().state);
         let known = &state.groups[&group];
-        assert!(known.revision > before + 1, "yo {yo}: at {} of {before} and two more", known.revision);
-        assert!(state.group_held.is_empty(), "yo {yo}: held still");
+        assert!(known.revision > before + 1, "{n}: at {} of {before} and two more", known.revision);
+        assert!(state.group_held.is_empty(), "{n}: held still");
         if yo {
             let shown = [shown.as_slice(), &state.events, &state.handed].concat();
             assert!(texts(&shown).contains(&"from D".into()), "not shown");

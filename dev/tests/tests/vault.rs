@@ -7158,7 +7158,7 @@ fn a_build_of_before_in_between_loses_nothing_and_lets_answers_go() {
         friend.send(a.user_id(), Demo::Text("first back".into())).unwrap();
         go_on(&mut a).unwrap();
         go_on(&mut friend).unwrap();
-        let (group, _) = a.create_group("G", &[to.clone()]).unwrap();
+        let (group, _) = a.create_group("G", std::slice::from_ref(&to)).unwrap();
         go_on(&mut friend).unwrap();
         friend.accept_group(&group).unwrap();
 

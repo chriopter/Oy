@@ -1720,8 +1720,16 @@ impl<C: AppContent> Client<C> {
             let pages_left = |c: &Self| !c.storage_cache.no_pages && !c.pages_to_write().is_empty();
             if pages_left(self) {
                 tried = true;
+                // Changed again by others while this step asked on: each time anew it would not end while they do.
+                if self.did_in_step(&self.pages_written()) && self.leaves_the_rest() {
+                    later = true;
+                    break;
+                }
                 if self.write_pages()? {
                     (wrote, read) = (true, false);
+                }
+                if !pages_left(self) {
+                    self.done_in_step(&self.pages_written());
                 }
                 // The record last, so that who reads it finds the pages under its key: unless they do not go.
                 if round + 1 < WRITE_TRIES && (pages_left(self) || !self.state.storage_fetched) {
@@ -1766,6 +1774,11 @@ impl<C: AppContent> Client<C> {
             self.persist()?;
         }
         Ok(())
+    }
+
+    /// Noted for the step (`Client::done_in_step`): every page that was due is written, under the key of now.
+    fn pages_written(&self) -> Vec<u8> {
+        [&b"pages written"[..], &self.sealing_storage_key().unwrap_or_default()].concat()
     }
 
     /// A page as it goes up: its users' friend entries and profile keys, under the key the storage is sealed under.

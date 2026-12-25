@@ -17,8 +17,9 @@
 //! | Question            | Let go once this changed (`Client::about`)                                              |
 //! |---------------------|-----------------------------------------------------------------------------------------|
 //! | any                 | this account: its keys, devices, profile key, vault, storage key, its own lists         |
-//! |                     | (`Client::own_part`)                                                                    |
-//! | a user by id        | all known of them but what a Yo to or from them changes: contact, list entry, identity   |
+//! |                     | (`Client::own_part`); what is parked here to be tried again                             |
+//! | a user by id        | all known of them but what a Yo to or from them changes, and what they are called here:   |
+//! |                     | contact, list entry, identity                                                           |
 //! |                     | (`Client::known_of`); which devices have a session here is in the question itself        |
 //! | a user by their key | the same; nobody known by it: whoever the answer names is known by more than their id    |
 //! |                     | (`Client::fits`)                                                                         |
@@ -27,7 +28,8 @@
 //! |                     | the account's storage; its Yos held here; that one not known is known now. Any of them:  |
 //! |                     | one was known in between, or a message named a change past the next (`groups_forgotten`) |
 //! | a day's credential  | this account                                                                             |
-//! | all others          | any save (the inbox, own devices, storage, vault, certificate, a name)                   |
+//! | the inbox           | anything received or held meanwhile, by whoever                                         |
+//! | all others          | any save (own devices, storage, vault, certificate, a name)                             |
 //!
 //! Where
 //! others save faster than the hub answers, what can wait is put off for a later step (`Client::puts_off`), for so many
@@ -396,6 +398,14 @@ impl<C: AppContent> Drop for Closed<'_, C> {
     }
 }
 
+/// An entry that says only what somebody is called here.
+fn only_named(entry: &lists::Entry) -> bool {
+    let named = |f: &oyip::seal::storage::Friend| {
+        !f.removed.value && !f.blocked.value && f.binding.unset() && f.extra.is_empty()
+    };
+    entry.key.is_none() && entry.friend.as_ref().is_none_or(named)
+}
+
 /// Whether the hub asked for a pause with it.
 fn is_pause(answer: &Answer) -> bool {
     matches!(answer, Ok(r) if r.status == status::RATE_LIMITED)
@@ -506,25 +516,19 @@ impl<C: AppContent> Client<C> {
         self.state.contacts.find(&state::Ix::Key(key)).map(|(user, _)| user)
     }
 
-    /// Somebody of whom no more is known than that they are, as a member of a group.
+    /// Somebody of whom no more is known than that they are, as a member of a group, or that they were let in and called
+    /// something: this account's own choice says nothing of who they are.
     fn only_an_id(&self, user: &str) -> bool {
         let blank = |c: &Contact| {
             c.account_key == [0; 32]
                 && c.devices.is_empty()
                 && c.handles.is_empty()
-                && !(c.blocked
-                    || c.accepted
-                    || c.gone
-                    || c.unconfirmed
-                    || c.verified
-                    || c.written_to
-                    || c.chat
-                    || c.probe_service)
+                && !(c.blocked || c.gone || c.unconfirmed || c.verified || c.probe_service)
         };
         user != self.state.user_id
             && !self.state.identities.contains_key(user)
             && !self.state.bots.contains(user)
-            && self.state.lists.get(user).is_none()
+            && self.state.lists.get(user).is_none_or(|entry| only_named(&entry))
             && self.state.contacts.get(user).is_none_or(|c| blank(&c))
     }
 
@@ -546,6 +550,13 @@ impl<C: AppContent> Client<C> {
             }
         } else if method == "GET" && path.starts_with(api::GROUP_AUTH) {
             Vec::new()
+        } else if method == "GET" && path.strip_prefix(api::INBOX).is_some_and(|rest| rest.starts_with('?')) {
+            // An answer older than the state is taken after a long wait too (`Client::inbox`: what was seen is passed
+            // over). Once somebody received meanwhile the newer one saves the work.
+            let s = &self.state;
+            let mut taken: Vec<u8> = s.seen.iter().chain(&s.received).flatten().copied().collect();
+            taken.extend(sha256(&serde_json::to_vec(&s.group_held).ok()?));
+            taken
         } else if method == "POST" && path.starts_with(api::GROUPS) {
             let id = Self::group_id_at(path)?;
             let (mark, known) = (self.state.groups_forgotten, self.state.groups.get(&id));
@@ -559,7 +570,13 @@ impl<C: AppContent> Client<C> {
         } else {
             return None;
         };
-        Some(sha256(&[&self.answers_for.to_be_bytes()[..], &sha256(&self.own_part()?), &known].concat()))
+        // What was parked is tried again in the round that takes the answer: one from before may not know its sender, nor
+        // its group's members, and it would be dropped.
+        let parked = self.state.deferred.iter().chain(&self.parked).map(|payload| sha256(payload));
+        let parked = parked.collect::<Vec<_>>().concat();
+        Some(sha256(
+            &[&self.answers_for.to_be_bytes()[..], &sha256(&self.own_part()?), &sha256(&parked), &known].concat(),
+        ))
     }
 
     /// All that is known of `user` but what a Yo to them or from them changes.
@@ -570,9 +587,18 @@ impl<C: AppContent> Client<C> {
             Contact { sent, sent_devices, turns, receipt_due, ..Contact::clone(&c) }
         });
         let entry = self.state.lists.get(user);
-        let entry = entry.as_ref().map(|e| (&e.friend, &e.key));
+        // What this account calls them says nothing about who they are.
+        let entry = entry.as_ref().map(|e| {
+            let friend = e.friend.clone().map(|friend| oyip::seal::storage::Friend {
+                name: Default::default(),
+                color: Default::default(),
+                ..friend
+            });
+            (friend, &e.key)
+        });
         let bot = self.state.bots.contains(user);
-        serde_json::to_vec(&(contact, entry, self.state.identities.get(user), bot)).ok()
+        let gone: Vec<_> = self.state.gone_devices.iter().filter(|gone| gone.user == user).collect();
+        serde_json::to_vec(&(contact, entry, self.state.identities.get(user), bot, gone)).ok()
     }
 
     /// This account and device: who they are, their keys, and what opens the account's storage.
@@ -602,9 +628,7 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let guest = self.guest_events.is_some();
-        let left = self
-            .put_off
-            .is_none_or(|(steps, since)| steps < LATER_STEPS && self.monotonic().saturating_sub(since) < LATER_MS);
+        let left = self.may_put_off();
         if line.can_wait && !line.later && (guest || !line.front || left) {
             (line.later, line.lost) = (true, 0);
         } else if guest && self.guest_until.is_some() && !self.guest_late() && line.went_on < WENT_ON {
@@ -644,6 +668,21 @@ impl<C: AppContent> Client<C> {
         let Some(line) = self.line.as_mut().filter(|line| line.later) else { return false };
         line.skipped = true;
         // The app does it after its next sync.
+        self.after_due |= self.guest_events.is_none();
+        true
+    }
+
+    /// Only so many steps in a row, and so long.
+    fn may_put_off(&self) -> bool {
+        self.put_off
+            .is_none_or(|(steps, since)| steps < LATER_STEPS && self.monotonic().saturating_sub(since) < LATER_MS)
+    }
+
+    /// Whether what others changed since the step wrote the same goes with a later one, not again in this.
+    pub(crate) fn leaves_the_rest(&mut self) -> bool {
+        let left = self.may_put_off();
+        let Some(line) = self.line.as_mut().filter(|line| line.can_wait && left) else { return false };
+        line.skipped = true;
         self.after_due |= self.guest_events.is_none();
         true
     }

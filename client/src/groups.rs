@@ -1102,8 +1102,9 @@ impl<C: AppContent> Client<C> {
             Some(group) => {
                 let member = group.revision == 0 || group.members.iter().any(|m| m == from);
                 let named = if member { tag.revision } else { tag.revision.min(group.revision.saturating_add(1)) };
-                // Named past what is looked for already: what is on its way may be from before (`Client::about`).
-                if named < tag.revision && group.named >= named {
+                // A change that is looked for already, or past that: what is on its way may be from before it, and it is
+                // not said again (`Client::about`).
+                if tag.revision > group.revision && group.named >= named {
                     self.state.groups_forgotten = super::state::new_mark();
                 }
                 group.named = group.named.max(named);
