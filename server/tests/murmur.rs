@@ -4500,8 +4500,7 @@ async fn one_upload_sent_twice_at_the_same_moment_is_kept_once() {
         let other = if n % 2 == 0 { url_a } else { url_b };
         let first = alice.upload_ticket(url_a, blob_id, &payload).await;
         let second = alice.upload_ticket(url_c, blob_id, &payload).await;
-        let (x, y) =
-            tokio::join!(transfer_upload(url_a, &first, &payload), transfer_upload(other, &second, &payload));
+        let (x, y) = tokio::join!(transfer_upload(url_a, &first, &payload), transfer_upload(other, &second, &payload));
         let mut got = [x, y];
         got.sort();
         println!("upload {n}, {}: {got:?}", if n % 2 == 0 { "one hub" } else { "two hubs" });
@@ -4531,6 +4530,71 @@ async fn one_upload_sent_twice_at_the_same_moment_is_kept_once() {
     println!("upload counts {:?}", counted());
     assert_eq!(size % count as u64, 0);
     assert_eq!((count, size / count as u64), (20, size / 20), "each photo counted once");
+}
+
+/// One upload hangs twice at one hub, and is sent four times at once, at that hub and at another: the third there ends
+/// a silent one, and however they meet the blob is there once and whole, and counted once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_hung_and_came_at_several_hubs_is_kept_once() {
+    use tokio::io::AsyncWriteExt;
+    let cluster = MurmCluster::start(false).await;
+    let [url_a, url_b, url_c] = [&cluster.urls[0], &cluster.urls[1], &cluster.urls[2]];
+    let alice = Phone::register_with_prekeys(url_a, "alice", [1; 16], 1).await;
+    let client = reqwest::Client::new();
+    for n in 0..6u8 {
+        let (blob_id, payload) = ([n + 1; 16], vec![n; 400_000]);
+        let mut hanging = Vec::new();
+        for _ in 0..2 {
+            let ticket = alice.upload_ticket(url_a, blob_id, &payload).await;
+            let mut tcp = tokio::net::TcpStream::connect(url_a.trim_start_matches("http://")).await.unwrap();
+            let head = format!(
+                "PUT {} HTTP/1.1\r\nhost: hub\r\ncontent-length: {}\r\n\r\n",
+                api::ticket_path(&ticket),
+                payload.len()
+            );
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            tcp.write_all(&payload[..200_000]).await.unwrap();
+            hanging.push(tcp);
+        }
+        tokio::time::sleep(Duration::from_millis(3_300)).await;
+        let mut sends = Vec::new();
+        for url in [url_a, url_b, url_b, url_c] {
+            let ticket = alice.upload_ticket(url_c, blob_id, &payload).await;
+            let (url, payload) = (url.clone(), payload.clone());
+            sends.push(tokio::spawn(async move { transfer_upload(&url, &ticket, &payload).await }));
+        }
+        let mut got = Vec::new();
+        for send in sends {
+            got.push(send.await.unwrap());
+        }
+        println!("upload {n}: {got:?}");
+        assert!(got.contains(&201) && got.iter().all(|s| [201, 409].contains(s)), "{got:?}");
+        // What still hung wakes: nothing more is stored.
+        for mut tcp in hanging {
+            let _ = tcp.write_all(&payload[200_000..]).await;
+        }
+        for url in [url_a, url_b, url_c] {
+            let fetched = client.get(format!("{url}{}", api::blob_path(&blob_id))).inside().await.unwrap();
+            assert_eq!((fetched.status().as_u16(), fetched.bytes().await.unwrap().to_vec()), (200, payload.clone()));
+        }
+    }
+    let counted = || -> u32 {
+        (0..3)
+            .map(|i| {
+                cluster
+                    .db(i, "stray")
+                    .query_row(
+                        "SELECT coalesce(sum(count),0) FROM blob_day WHERE user_id=lower(hex(?))",
+                        [alice.user],
+                        |r| r.get::<_, u32>(0),
+                    )
+                    .unwrap()
+            })
+            .sum()
+    };
+    wait_until(Duration::from_secs(10), || counted() >= 6).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(counted(), 6, "each counted once");
 }
 
 /// Every answer through the proxy names the mesh's live node nearest the data centre the request came in through

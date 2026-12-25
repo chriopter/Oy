@@ -1001,47 +1001,151 @@ async fn t27_a_refused_upload_is_answered_after_its_body_on_an_open_connection()
     next_is_answered(&mut tcp).await;
 }
 
+/// An upload whose first half is sent, on a connection of its own.
+async fn half_sent(hub: &str, phone: &Phone, id: [u8; 16], payload: &[u8]) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let (path, hash) = (format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&id)), Sha256::digest(payload).into());
+    let mut headers = phone.headers("PUT", &path, &hash);
+    headers.push((api::HEADER_BODY_HASH, oyip::b64(&hash)));
+    let ticket = upload_ticket(hub, &path, &headers, payload.len()).await;
+    let mut tcp = tokio::net::TcpStream::connect(hub.trim_start_matches("http://")).await.unwrap();
+    let head = format!("PUT {ticket} HTTP/1.1\r\nhost: hub\r\ncontent-length: {}\r\n\r\n", payload.len());
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(&payload[..payload.len() / 2]).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    tcp
+}
+
+/// Its second half, and the answer's status.
+async fn other_half(mut tcp: tokio::net::TcpStream, payload: &[u8]) -> u16 {
+    use tokio::io::AsyncWriteExt;
+    tcp.write_all(&payload[payload.len() / 2..]).await.unwrap();
+    status_of(&mut tcp).await
+}
+
+async fn status_of(tcp: &mut tokio::net::TcpStream) -> u16 {
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(15), read_answer(tcp)).await.expect("an answer");
+    answer.split(' ').nth(1).unwrap().parse().unwrap()
+}
+
+/// What lies in a hub's blob directory: the files of uploads under way, and the sizes of the stored ones.
+fn files(dir: &std::path::Path) -> (usize, Vec<u64>) {
+    let list = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect::<Vec<_>>();
+    let shards = list(dir).into_iter().filter(|shard| !shard.ends_with("tmp"));
+    let sizes = shards.flat_map(|shard| list(&shard)).map(|file| file.metadata().unwrap().len()).collect();
+    (list(&dir.join("tmp")).len(), sizes)
+}
+
 /// An upload on a connection that went silent, and the same again on a new one: the second is taken beside it, not
 /// "later" until the first one's time is over. Kept once, counted once; the first, should it end after all, is 409.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t31_an_upload_goes_again_beside_one_that_hangs_and_counts_once() {
-    use tokio::io::AsyncWriteExt;
     let mut alpha = alpha();
     alpha.limits.blobs_per_user_day = 2;
     let hub = serve(vec![alpha], |_| {}).await;
     let a = Phone::new(&hub.url, "alpha", "Ann").await;
-    let size = 200_000;
-    let payload = vec![9u8; size];
-    let path = format!("{}/{}?fetches=1", api::BLOBS, oyip::b64(&[5u8; 16]));
-    let hash: [u8; 32] = Sha256::digest(&payload).into();
-    let mut hanging = Vec::new();
-    for _ in 0..2 {
-        let mut headers = a.headers("PUT", &path, &hash);
-        headers.push((api::HEADER_BODY_HASH, oyip::b64(&hash)));
-        let ticket = upload_ticket(&hub.url, &path, &headers, size).await;
-        let mut tcp = tokio::net::TcpStream::connect(hub.url.trim_start_matches("http://")).await.unwrap();
-        tcp.write_all(format!("PUT {ticket} HTTP/1.1\r\nhost: hub\r\ncontent-length: {size}\r\n\r\n").as_bytes())
-            .await
-            .unwrap();
-        tcp.write_all(&payload[..size / 2]).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        hanging.push(tcp);
-        if hanging.len() == 1 {
-            continue;
-        }
-        // Two under way are the most.
-        assert_eq!(upload(&hub.url, &a, [5; 16], size).await, 503);
-    }
-    let mut second = hanging.pop().unwrap();
-    second.write_all(&payload[size / 2..]).await.unwrap();
-    let answer = read_answer(&mut second).await;
-    assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
-    let mut first = hanging.pop().unwrap();
-    first.write_all(&payload[size / 2..]).await.unwrap();
-    let answer = read_answer(&mut first).await;
-    assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+    let payload = vec![9u8; 200_000];
+    let first = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    let second = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    assert_eq!(other_half(second, &payload).await, 201);
+    assert_eq!(other_half(first, &payload).await, 409);
     assert_eq!(upload(&hub.url, &a, [6; 16], 64).await, 201, "the photo counted once");
     assert_eq!(upload(&hub.url, &a, [8; 16], 64).await, 429, "the day's two are used");
+}
+
+/// The line dies in the middle of one upload after the other, and nobody tells the hub: each more of the same ends the
+/// one silent longest and goes at once, five times. What it held is free, the photo there once, whole, counted once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t32_a_third_upload_ends_the_one_silent_longest() {
+    let mut alpha = alpha();
+    alpha.limits.blobs_per_user_day = 2;
+    let mut dir = std::path::PathBuf::new();
+    let hub = serve(vec![alpha], |config| dir = config.blobs.dir.clone()).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let payload = vec![9u8; 200_000];
+    let mut hanging = std::collections::VecDeque::new();
+    for n in 0..6 {
+        let since = std::time::Instant::now();
+        hanging.push_back(half_sent(&hub.url, &a, [5; 16], &payload).await);
+        if hanging.len() == 3 {
+            // The oldest is told, on a connection that would still hear it.
+            assert_eq!(status_of(&mut hanging.pop_front().unwrap()).await, 503, "{n}");
+        }
+        assert!(files(&dir).0 <= 2, "{n}: {:?}", files(&dir));
+        println!("upload {n} under way after {:?}", since.elapsed());
+        tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+    }
+    assert_eq!(upload(&hub.url, &a, [5; 16], payload.len()).await, 201, "whole at last");
+    for left in hanging {
+        // One was ended for it, the other finds it there.
+        let _ = other_half(left, &payload).await;
+    }
+    let path = format!("{}/{}", api::BLOBS, oyip::b64(&[5u8; 16]));
+    assert_eq!(get(&hub.url, &path, &named("alpha")).await, 200);
+    assert_eq!(files(&dir), (0, vec![payload.len() as u64]), "once and whole");
+    assert_eq!(upload(&hub.url, &a, [6; 16], 64).await, 201, "counted once");
+    assert_eq!(upload(&hub.url, &a, [8; 16], 64).await, 429, "the day's two are used");
+}
+
+/// An upload ended for another of the same, whose connection wakes and brings the rest: it is not stored any more, and
+/// does no harm to the one that took its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t33_an_ended_upload_that_wakes_stores_nothing() {
+    use tokio::io::AsyncWriteExt;
+    let mut dir = std::path::PathBuf::new();
+    let hub = serve(vec![alpha()], |config| dir = config.blobs.dir.clone()).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let payload = vec![9u8; 200_000];
+    let mut first = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    let second = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+    let third = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    let _ = first.write_all(&payload[payload.len() / 2..]).await;
+    assert_eq!(status_of(&mut first).await, 503);
+    assert_eq!(files(&dir).1, [0; 0], "nothing of the one ended");
+    assert_eq!(other_half(third, &payload).await, 201);
+    assert_eq!(other_half(second, &payload).await, 409);
+    assert_eq!(files(&dir), (0, vec![payload.len() as u64]));
+}
+
+/// Two uploads that both still come are ended for nobody, and a third of another device or another content ends none
+/// however silent they are: "later", as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t34_a_third_upload_ends_none_that_comes_and_no_others() {
+    use tokio::io::AsyncWriteExt;
+    let hub = serve(vec![alpha()], |_| {}).await;
+    let a = Phone::new(&hub.url, "alpha", "Ann").await;
+    let b = Phone::new(&hub.url, "alpha", "Ben").await;
+    let payload = vec![9u8; 200_000];
+    // Slow, but coming: a little every second.
+    let slow = |mut tcp: tokio::net::TcpStream, payload: Vec<u8>| async move {
+        let mut rest = &payload[payload.len() / 2..];
+        for _ in 0..13 {
+            tcp.write_all(&rest[..1_000]).await.unwrap();
+            rest = &rest[1_000..];
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        tcp.write_all(rest).await.unwrap();
+        status_of(&mut tcp).await
+    };
+    let first = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    let second = half_sent(&hub.url, &a, [5; 16], &payload).await;
+    let (x, y, third) = tokio::join!(
+        slow(first, payload.clone()),
+        slow(second, payload.clone()),
+        upload(&hub.url, &a, [5; 16], payload.len())
+    );
+    assert_eq!(third, 503, "both others come");
+    assert_eq!((x.min(y), x.max(y)), (201, 409));
+
+    let mut first = half_sent(&hub.url, &a, [6; 16], &payload).await;
+    let second = half_sent(&hub.url, &a, [6; 16], &payload).await;
+    tokio::time::sleep(std::time::Duration::from_millis(3_200)).await;
+    assert_eq!(upload(&hub.url, &b, [6; 16], payload.len()).await, 503, "another device's");
+    assert_eq!(upload(&hub.url, &a, [6; 16], 100_000).await, 503, "another content");
+    first.write_all(&payload[payload.len() / 2..]).await.unwrap();
+    assert_eq!(status_of(&mut first).await, 201, "neither was ended");
+    assert_eq!(other_half(second, &payload).await, 409);
 }
 
 /// A request refused before anything is signed, its body far past the sockets' buffers, and the next request on the

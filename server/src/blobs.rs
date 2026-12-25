@@ -14,15 +14,15 @@ use bytes::Bytes;
 use futures_core::Stream;
 use oyip::net::api::{HEADER_BLOB_ACK, HEADER_BODY_HASH};
 use oyip::seal::control::{BlobId, BLOB_ID_LEN};
-use oyip::{net::limits, UserId};
-use std::collections::HashSet;
+use oyip::{net::limits, DeviceId, UserId};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The stray table `message_blob` (Murmur registers it on every node, `crate::murmur::STRAY_SCHEMAS`): a file's
 /// row, and beside it each holder's own counters and the upload quota, kept by triggers in the same transaction as
@@ -123,14 +123,88 @@ pub struct Blobs {
     admission: Mutex<()>,
     /// Uploads under way, by user.
     uploads: Arc<Places>,
-    /// Blob ids whose upload is under way, from its check until its row is written.
-    claimed: Arc<Places>,
+    /// The uploads under way of each blob id, from their check until the row is written.
+    claimed: Arc<Claims>,
+    /// Ids for which one upload more waits for a place (`claim`).
+    waiting: Arc<Places>,
     /// The uploads whose body is whole, one at a time for an id (`storing`).
     storing: Arc<Places>,
     /// Refused uploads whose body is read before the answer (`drained`), by user: as many as uploads, no more.
     draining: Arc<Places>,
     /// Refused requests no signature names, read before their answer (`after_refusal`): places of their own.
     unsigned: Arc<Places>,
+}
+
+/// Uploads of one blob id at once.
+const UPLOADS_PER_ID: usize = 2;
+/// An upload whose body brought nothing for this long is taken for one whose connection died (`Blobs::claim`).
+const SILENT: Duration = Duration::from_secs(3);
+/// How long one more upload of an id waits for a place.
+const CLAIM_WAIT: Duration = Duration::from_secs(10);
+
+/// Whose upload it is, and of what: its device and its body's hash.
+type By = (DeviceId, [u8; 32]);
+type Claims = Mutex<HashMap<BlobId, Vec<UnderWay>>>;
+
+/// No place for an upload now, but perhaps soon (`Blobs::claim_now`).
+struct NotYet;
+
+struct UnderWay {
+    by: By,
+    /// When its body last brought something.
+    heard: Instant,
+    /// Its body is there: it is stored, and not ended any more.
+    whole: bool,
+    /// Ended for another of the same: it is not stored any more.
+    ended: bool,
+    /// Tells it so; its own, so it names it too.
+    end: Arc<tokio::sync::Notify>,
+}
+
+/// A blob id held for an upload (`Blobs::claim`), let go when dropped.
+pub struct Claim {
+    claims: Arc<Claims>,
+    id: BlobId,
+    end: Arc<tokio::sync::Notify>,
+}
+
+impl Claim {
+    fn with<T>(&self, change: impl FnOnce(&mut UnderWay) -> T) -> Option<T> {
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        claims.get_mut(&self.id)?.iter_mut().find(|upload| Arc::ptr_eq(&upload.end, &self.end)).map(change)
+    }
+
+    /// Its body brought something.
+    fn heard(&self) {
+        self.with(|upload| upload.heard = Instant::now());
+    }
+
+    /// Its body is there: whether it is to be stored. Decided with `ended` under one lock, so it is one of the two.
+    #[must_use]
+    fn whole(&self) -> bool {
+        self.with(|upload| {
+            upload.whole = !upload.ended;
+            upload.whole
+        })
+        .unwrap_or(false)
+    }
+
+    /// Until it is ended for another of the same.
+    async fn ended(&self) {
+        self.end.notified().await;
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(under_way) = claims.get_mut(&self.id) {
+            under_way.retain(|upload| !Arc::ptr_eq(&upload.end, &self.end));
+            if under_way.is_empty() {
+                claims.remove(&self.id);
+            }
+        }
+    }
 }
 
 /// An upload under way of a user; its place is given back when it is dropped.
@@ -203,16 +277,55 @@ impl Blobs {
             admission: Mutex::default(),
             uploads: Arc::default(),
             claimed: Arc::default(),
+            waiting: Arc::default(),
             storing: Arc::default(),
             draining: Arc::default(),
             unsigned: Arc::default(),
         })
     }
 
-    /// Holds `id` for an upload: `None` while two of it are under way. The second is the same sent again beside one
-    /// whose connection went silent, which else held the id for its whole time (`UPLOAD_TIME`).
-    pub fn claim(&self, id: BlobId) -> Option<Place> {
-        take_place(&self.claimed, id, 2, None)
+    /// Holds `id` for an upload of the content `by` names. Two of it may be under way: the second is the same sent
+    /// again beside one whose connection went silent, which else held the id for its whole time (`UPLOAD_TIME`). For a
+    /// third of the same device and content the one silent longest is ended (`Claim::ended`), and it has the place once
+    /// everything of that one is let go. `None`, "later": of another device or content, or no place within
+    /// `CLAIM_WAIT`, or another waits already.
+    pub async fn claim(&self, id: BlobId, by: By) -> Option<Claim> {
+        let mut waits = None;
+        let since = Instant::now();
+        loop {
+            match self.claim_now(id, by) {
+                Some(Ok(claim)) => return Some(claim),
+                Some(Err(NotYet)) if since.elapsed() < CLAIM_WAIT => {}
+                _ => return None,
+            }
+            if waits.is_none() {
+                waits = Some(take_place(&self.waiting, id, 1, None)?);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// `claim` as it is now: `NotYet` for one that may have a place soon.
+    fn claim_now(&self, id: BlobId, by: By) -> Option<Result<Claim, NotYet>> {
+        let mut claimed = self.claimed.lock().unwrap_or_else(PoisonError::into_inner);
+        let under_way = claimed.entry(id).or_default();
+        if under_way.len() < UPLOADS_PER_ID {
+            let end = Arc::new(tokio::sync::Notify::new());
+            under_way.push(UnderWay { by, heard: Instant::now(), whole: false, end: end.clone(), ended: false });
+            return Some(Ok(Claim { claims: self.claimed.clone(), id, end }));
+        }
+        if !under_way.iter().any(|upload| upload.by == by) {
+            return None;
+        }
+        // One at a time: the place of the one ended is this one's.
+        if !under_way.iter().any(|upload| upload.ended) {
+            let silent = under_way.iter_mut().filter(|u| u.by == by && !u.whole && u.heard.elapsed() >= SILENT);
+            if let Some(upload) = silent.min_by_key(|upload| upload.heard) {
+                upload.ended = true;
+                upload.end.notify_one();
+            }
+        }
+        Some(Err(NotYet))
     }
 
     /// The turn to store `id`, its body whole: the other upload of it finds it there after (409), so it is kept and
@@ -401,13 +514,18 @@ impl<S: Stream<Item = io::Result<Bytes>> + Unpin> Stream for Counted<S> {
     }
 }
 
+/// "Later": another upload of the id is under way (spec 4.3).
+fn under_way() -> Refusal {
+    failed(StatusCode::SERVICE_UNAVAILABLE, "upload")
+}
+
 /// The outcome of storing a blob's row, as the route answers it.
 fn refused(put: &BlobPut) -> Option<Refusal> {
     match put {
         BlobPut::Stored => None,
         BlobPut::Taken => Some(refuse(StatusCode::CONFLICT)),
         // Not "there" yet: a 409 would tell the uploader it is, and its message would name a blob nobody can fetch.
-        BlobPut::Unfinished => Some(failed(StatusCode::SERVICE_UNAVAILABLE, "upload")),
+        BlobPut::Unfinished => Some(under_way()),
         BlobPut::Quota => Some(refuse(StatusCode::TOO_MANY_REQUESTS)),
         BlobPut::Full => Some(failed(StatusCode::INSUFFICIENT_STORAGE, "media-full")),
         BlobPut::DeviceGone => Some(refuse(StatusCode::GONE)),
@@ -425,9 +543,9 @@ fn sync_dir(dir: &std::path::Path) -> io::Result<()> {
 const UPLOAD_TIME: Duration = Duration::from_secs(300);
 
 /// A signed upload admitted before its body comes: its signer and quota, the id's claim, its place among the uploads,
-/// its room and its file.
+/// its room and its file. Let go in the other order, so with the claim everything is (`Blobs::claim`).
 type Admitted =
-    (crate::request::Signed, crate::db::BlobQuota, Place, Slot<'static>, Reserved, tokio::fs::File, Incoming);
+    (crate::request::Signed, crate::db::BlobQuota, Claim, Slot<'static>, Reserved, tokio::fs::File, Incoming);
 
 /// What a signed upload is checked for before its body is taken (spec 4.3).
 async fn admit_upload(
@@ -435,17 +553,18 @@ async fn admit_upload(
     id: BlobId,
     size: u64,
     fetches: u32,
+    body_hash: [u8; 32],
     device: crate::request::Signed,
 ) -> Res<Admitted> {
-    let (device, claim, quota) = hub
+    let app = &device.app.config;
+    let most = if app.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
+    if fetches > most && !is_open(fetches) {
+        return Err(bad());
+    }
+    // Held before the body comes (spec 4.3).
+    let claim = hub.blobs.claim(id, (device.device_id, body_hash)).await.ok_or_else(under_way)?;
+    let (device, quota) = hub
         .blocking(move |hub| {
-            let app = &device.app.config;
-            let most = if app.add_devices { limits::MAX_BLOB_FETCHES } else { limits::MAX_BLOB_FETCHES_ONE_DEVICE };
-            if fetches > most && !is_open(fetches) {
-                return Err(bad());
-            }
-            // Held before the body comes, so a third upload of the same id is "later" at once (spec 4.3).
-            let claim = hub.blobs.claim(id).ok_or_else(|| failed(StatusCode::SERVICE_UNAVAILABLE, "upload"))?;
             // The operator's bot accounts upload without a quota of their own (only the disk's room holds them).
             let quota = match hub.bot(&device.user_id) {
                 Some(_) => crate::config::Limits::unlimited().blob_quota(),
@@ -457,7 +576,7 @@ async fn admit_upload(
                     return Err(failed(StatusCode::INSUFFICIENT_STORAGE, "app-full"));
                 }
             }
-            Ok::<_, Refusal>((device, claim, quota))
+            Ok::<_, Refusal>((device, quota))
         })
         .await??;
     let state = match hub.db.blob_ready_state(&id).await {
@@ -470,7 +589,7 @@ async fn admit_upload(
     match state {
         Some(true) => return Err(refuse(StatusCode::CONFLICT)),
         // Another upload of it is not done: "later", not "there" (spec 4.3).
-        Some(false) => return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "upload")),
+        Some(false) => return Err(under_way()),
         None => {}
     }
     // A few uploads of one user at once, no more: none can hold the room of everyone's.
@@ -563,8 +682,8 @@ pub(crate) async fn put_blob(
     // ("there already", after a lost answer) and sent the same upload again, and again.
     // Within a budget of their own (`Blobs::draining`): a refused upload holds no upload's place meanwhile.
     let user = device.user_id;
-    let admitted = admit_upload(&hub, id, size, fetches, device).await;
-    let (device, quota, _claim, _slot, room, mut file, incoming) = match admitted {
+    let admitted = admit_upload(&hub, id, size, fetches, body_hash, device).await;
+    let (device, quota, claim, _slot, room, mut file, incoming) = match admitted {
         Ok(admitted) => admitted,
         Err(refusal) => {
             if let Some(_place) = hub.blobs.draining(user) {
@@ -586,6 +705,7 @@ pub(crate) async fn put_blob(
         while let Some(chunk) = stream.next().await {
             // The client went away, or sent something that is no body.
             let chunk = chunk.map_err(|_| bad())?;
+            claim.heard();
             got += chunk.len() as u64;
             if got > size {
                 return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
@@ -604,10 +724,17 @@ pub(crate) async fn put_blob(
         }
         Ok(())
     };
-    tokio::time::timeout(UPLOAD_TIME, taken).await.map_err(|_| refuse(StatusCode::REQUEST_TIMEOUT))??;
+    tokio::select! {
+        taken = tokio::time::timeout(UPLOAD_TIME, taken) => taken.map_err(|_| refuse(StatusCode::REQUEST_TIMEOUT))??,
+        // Silent, and the same came again: what it holds is that one's now.
+        () = claim.ended() => return Err(under_way()),
+    }
     drop(file);
+    if !claim.whole() {
+        return Err(under_way());
+    }
 
-    let turn = hub.blobs.storing(id).await.ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE))?;
+    let turn = hub.blobs.storing(id).await.ok_or_else(under_way)?;
     // The same upload on another connection was first. Not to be told now: the put below refuses one that is there.
     if matches!(hub.db.blob_ready_state(&id).await, Ok(Some(true))) {
         return Err(refuse(StatusCode::CONFLICT));
@@ -1228,17 +1355,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(blobs.dir());
     }
 
-    #[test]
-    fn an_id_is_held_by_two_uploads_at_most() {
+    #[tokio::test]
+    async fn an_id_is_held_by_two_uploads_at_most() {
         let blobs = Arc::new(Blobs::open(&crate::config::BlobConfig::for_tests()).unwrap());
-        let claim = blobs.claim([7; 16]).expect("free");
-        let beside = blobs.claim([7; 16]).expect("the same again beside it");
-        assert!(blobs.claim([7; 16]).is_none(), "a third");
-        assert!(blobs.claim([8; 16]).is_some(), "another id");
+        let (ann, ben, other) = (([1; 16], [1; 32]), ([2; 16], [1; 32]), ([1; 16], [2; 32]));
+        let claim = blobs.claim([7; 16], ann).await.expect("free");
+        let beside = blobs.claim([7; 16], ann).await.expect("the same again beside it");
+        let at_once = Instant::now();
+        assert!(blobs.claim([7; 16], ben).await.is_none(), "a third, of another device");
+        assert!(blobs.claim([7; 16], other).await.is_none(), "a third, of another content");
+        assert!(at_once.elapsed() < Duration::from_secs(1), "told at once");
+        assert!(blobs.claim([8; 16], ann).await.is_some(), "another id");
         drop(claim);
-        assert!(blobs.claim([7; 16]).is_some(), "let go");
+        assert!(blobs.claim([7; 16], ben).await.is_some(), "let go");
         drop(beside);
         assert!(blobs.claimed.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(blobs.dir());
+    }
+
+    /// Of two uploads of an id a third of the same ends the one silent longest and has its place once it is let go,
+    /// never one whose body comes or is there; whichever is first, an upload is ended or stored, not both.
+    #[tokio::test]
+    async fn a_third_upload_ends_only_one_that_is_silent_and_not_whole() {
+        let blobs = Arc::new(Blobs::open(&crate::config::BlobConfig::for_tests()).unwrap());
+        let ann = ([1; 16], [1; 32]);
+        let silent = |claim: &Claim, secs| {
+            claim.with(|upload| upload.heard = Instant::now().checked_sub(Duration::from_secs(secs)).unwrap());
+        };
+        let ended = |claim: &Claim| claim.with(|upload| upload.ended).unwrap();
+        let [first, second] = [blobs.claim([7; 16], ann).await.unwrap(), blobs.claim([7; 16], ann).await.unwrap()];
+        assert!(blobs.claim_now([7; 16], ann).unwrap().is_err() && !ended(&first) && !ended(&second), "both come");
+        silent(&first, 5);
+        silent(&second, 9);
+        assert!(first.whole(), "its body is there");
+        assert!(second.whole());
+        assert!(blobs.claim_now([7; 16], ann).unwrap().is_err() && !ended(&first) && !ended(&second), "both stored");
+        drop((first, second));
+
+        let [first, second] = [blobs.claim([7; 16], ann).await.unwrap(), blobs.claim([7; 16], ann).await.unwrap()];
+        silent(&first, 5);
+        silent(&second, 9);
+        assert!(blobs.claim_now([7; 16], ([2; 16], [1; 32])).is_none() && !ended(&second), "not for another device's");
+        assert!(blobs.claim_now([7; 16], ann).unwrap().is_err());
+        assert!(ended(&second) && !ended(&first), "the one silent longest");
+        assert!(blobs.claim_now([7; 16], ann).unwrap().is_err() && !ended(&first), "one for one");
+        tokio::time::timeout(Duration::from_secs(1), second.ended()).await.expect("told so");
+        assert!(!second.whole(), "ended: its body comes to nothing");
+        let third = tokio::spawn({
+            let blobs = blobs.clone();
+            async move { blobs.claim([7; 16], ann).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!third.is_finished(), "not before the other let go");
+        let fourth = Instant::now();
+        assert!(blobs.claim([7; 16], ann).await.is_none(), "one waits, no more");
+        assert!(fourth.elapsed() < Duration::from_secs(1));
+        drop(second);
+        let third = third.await.unwrap().expect("its place");
+        assert!(first.whole() && third.whole());
+        drop((first, third));
+
+        // Another device's is let be, however long it is silent.
+        let [mine, theirs] =
+            [blobs.claim([7; 16], ann).await.unwrap(), blobs.claim([7; 16], ([2; 16], [1; 32])).await.unwrap()];
+        silent(&mine, 5);
+        silent(&theirs, 9);
+        assert!(blobs.claim_now([7; 16], ann).unwrap().is_err());
+        assert!(ended(&mine) && !ended(&theirs));
+        drop((mine, theirs));
+        assert!(blobs.claimed.lock().unwrap().is_empty() && blobs.waiting.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(blobs.dir());
     }
 

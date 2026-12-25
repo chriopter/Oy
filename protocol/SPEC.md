@@ -762,7 +762,7 @@ sequenceDiagram
   Note over H: last DELETE: row and file gone
 ```
 - The hub MUST check the signed base64url `Yo-Body-SHA256` and `Content-Length` before keeping an upload (§4.1).
-- Answers: 201 stored · 409 id taken (after that upload completes) · 503 same id in progress · 400 < 16 bytes · 411 no length · 408 > 5 min · 413 > 10 MiB · 429 quota · 507 no room; retry later on `429`/`503`/`507`.
+- Answers: 201 stored · 409 id taken (after that upload completes) · 503 same id in progress (two uploads of it may be; a third of the same device and content takes the place of one that went silent) · 400 < 16 bytes · 411 no length · 408 > 5 min · 413 > 10 MiB · 429 quota · 507 no room; retry later on `429`/`503`/`507`.
 - The hub MUST persist the GET budget (§4.1), reserved at start and refunded on cut-off; exhausted → `404`. `DELETE` MUST still work and return `204`, also for unknown or expired ids.
 - The hub MUST delete an uploader's blobs with the account; others expire per §4.1.
 - **One upload for several chats.** Media sent to several chats at once MAY share one blob. The hub then knows that its anonymous fetches belong to one sending, and a recipient can tell that others were sent it, not who.
