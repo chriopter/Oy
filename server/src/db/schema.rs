@@ -36,6 +36,7 @@ pub(super) fn upgrade(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.execute_batch(super::short_names::TABLE)?;
     conn.execute_batch(super::short_names::BANNED)?;
     conn.execute_batch(super::short_names::REFUSED)?;
+    super::migrations::refused_ip::drop(conn);
     // The storage's pages (db/storage_pages.rs), likewise.
     conn.execute_batch(super::storage_pages::TABLE)?;
     // Dormant devices (db/dormant.rs), likewise.

@@ -4110,7 +4110,7 @@ impl Db {
         messages += conn.execute("DELETE FROM message WHERE received_at<?", [earliest as i64])?;
         // Attestation challenges past their time (on a mesh the leader clears them, `settle_cleanups`).
         conn.execute(challenge::CLEAR, [now as i64])?;
-        // Refused registrations' notes past their days (with the client's address).
+        // Refused registrations' notes past their days.
         let refused = now.saturating_sub(short_names::REFUSED_KEPT_DAYS * DAY_MS) as i64;
         conn.execute("DELETE FROM registration_refused WHERE at < ?1", [refused])?;
         // Crash and error groups not seen for 90 days go, with their uuids and installs (spec 4).

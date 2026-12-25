@@ -402,6 +402,12 @@ impl Store {
             }
             tx.commit()?;
         }
+        let local = cfg.node.data_dir.join("local.db");
+        if local.is_file() {
+            let db = Connection::open_with_flags(local, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.busy_timeout(std::time::Duration::from_secs(1))?;
+            crate::db::migrations::refused_ip::drop(&db);
+        }
         refuse_restored(&cfg, join.is_some()).map_err(|e| {
             match e.get_ref().is_some_and(|inner| inner.is::<RefusedForGood>()) {
                 true => rusqlite::Error::ToSqlConversionFailure(e.into_inner().expect("checked above")),
@@ -935,6 +941,61 @@ mod table_tests {
         crate::db::initialize(&store).unwrap();
         drop(store);
         assert!(!index(dir.path()));
+    }
+
+    /// Refused registrations noted with an address keep app, node, reason and time over a start, and no file of the node
+    /// has an address of theirs left, one of a note deleted long before neither (migrations::refused_ip).
+    #[test]
+    fn a_start_takes_the_addresses_out_of_refused_registrations() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let config = || {
+            let mut cfg = config(NODE, dir.path());
+            cfg.node.listen = format!("127.0.0.1:{port}").parse().unwrap();
+            cfg
+        };
+        let store = Store::start(config(), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        drop(store);
+        let local = || rusqlite::Connection::open(dir.path().join("data/local.db")).unwrap();
+        // As a release before left it, a thousand notes deleted since.
+        let db = local();
+        db.execute_batch(
+            "DROP TABLE registration_refused;
+             CREATE TABLE registration_refused (at INTEGER NOT NULL, ip TEXT NOT NULL, app TEXT NOT NULL,
+                 node TEXT NOT NULL, reason TEXT NOT NULL);
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+             INSERT INTO registration_refused SELECT i, '2001:db8:77::' || i, 'yo', 'hub-1', 'ip-limit' FROM n;
+             DELETE FROM registration_refused WHERE at % 2 = 0;",
+        )
+        .unwrap();
+        drop(db);
+        let with_address = || {
+            let mut found = Vec::new();
+            for file in std::fs::read_dir(dir.path().join("data")).unwrap().map(|f| f.unwrap().path()) {
+                if file.is_file() && std::fs::read(&file).unwrap().windows(13).any(|w| w == b"2001:db8:77::") {
+                    found.push(file.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+            found
+        };
+        assert!(!with_address().is_empty());
+        for _ in 0..2 {
+            let store = Store::start(config(), None, false).unwrap();
+            crate::db::initialize(&store).unwrap();
+            assert_eq!(with_address(), Vec::<String>::new(), "while it runs");
+            drop(store);
+            assert_eq!(with_address(), Vec::<String>::new());
+            let kept: (i64, i64) = local()
+                .query_row(
+                    "SELECT count(*), sum(at) FROM registration_refused
+                     WHERE app = 'yo' AND node = 'hub-1' AND reason = 'ip-limit'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(kept, (1000, 1_000_000));
+        }
     }
 
     /// A murmur.toml that does not list one of Oy's stray tables as stray is refused at start, with what to do.

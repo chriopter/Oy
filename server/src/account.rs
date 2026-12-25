@@ -241,7 +241,7 @@ async fn register(
                 // Refused for its short names alone: noted for the operator, and the challenge says so to the name
                 // checks that name it.
                 if past && Hub::long_enough(name, least).is_ok() {
-                    hub.refused_registration(app, peer, headers, "short-names");
+                    hub.refused_registration(app, "short-names");
                     if let Some(challenge) = open.as_deref() {
                         let day = hub.clock_ms() / DAY_MS;
                         let what = Short::Challenge(challenge);
@@ -952,7 +952,20 @@ mod short_names {
         hub.db.set_push_bans(&[oyip::sha256(b"token-2")], false, 1).await.unwrap();
         assert_eq!(register(&hub, "Jklmnopqrstu", &testing::device_key(), b"token-2", &c).await, 200);
         // One address, a new key and no token each time: the address holds it, its name check says 12, and the
-        // refusal is noted with the address; another address is free.
+        // refusal is noted, never the address; another address is free.
+        let refused = || -> Vec<String> {
+            let conn = hub.db.conn();
+            let mut all = conn.prepare("SELECT * FROM registration_refused WHERE reason = 'short-names'").unwrap();
+            let columns = all.column_count();
+            let row = |r: &rusqlite::Row<'_>| {
+                (0..columns)
+                    .map(|i| Ok(format!("{:?} ", r.get::<_, rusqlite::types::Value>(i)?)))
+                    .collect::<Result<String, _>>()
+            };
+            let rows = all.query_map([], row).unwrap().collect::<Result<_, _>>().unwrap();
+            rows
+        };
+        let before = refused().len();
         for (i, name) in ["Laaa", "Lbbb", "Lccc", "Lddd"].into_iter().enumerate() {
             let c = challenge(&hub).await;
             let want = if i < 3 { 200 } else { 400 };
@@ -961,14 +974,9 @@ mod short_names {
         let c = challenge(&hub).await;
         assert_eq!(check_from(&hub, "Lddd", &c, Some(7)).await, (400, "12".into()));
         assert_eq!(check_from(&hub, "Lddd", &c, Some(8)).await, (204, "4".into()));
-        let noted: (String, String) = hub
-            .db
-            .conn()
-            .query_row("SELECT ip, reason FROM registration_refused WHERE ip = '192.0.2.7'", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(noted, ("192.0.2.7".into(), "short-names".into()));
+        let noted = refused();
+        assert_eq!(noted.len(), before + 1);
+        assert!(!noted.iter().any(|row| row.contains("192.0.2.")), "{noted:?}");
         // The next UTC day: short names again.
         hub.shift_clock(DAY_MS as i64);
         let c = challenge(&hub).await;

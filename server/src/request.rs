@@ -501,7 +501,7 @@ impl Hub {
     ) -> Res<()> {
         let per = app.config.limits.accounts_per_ip_per_day;
         if !self.limit_ip(Some(app.name()), "account", peer, headers, per, DAY) {
-            self.refused_registration(app, peer, headers, "ip-limit");
+            self.refused_registration(app, "ip-limit");
             return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
         }
         // Mesh-wide too (`account_ip_day`): an address's new accounts at every node today, by its bucket.
@@ -510,24 +510,17 @@ impl Hub {
         }
         let (ip, now) = (self.ip(peer, headers), crate::now_ms());
         if self.db.accounts_from(app.name(), &ip, now)? >= u64::from(per) {
-            self.refused_registration(app, peer, headers, "ip-limit");
+            self.refused_registration(app, "ip-limit");
             return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
         }
         self.db.count_account_from(app.name(), &ip, now);
         Ok(())
     }
 
-    /// A registration a limit refused (`reason`): noted at this node with the client's address for the operator
-    /// (`Db::note_refused`, 7 days), and said in the log without it.
-    pub(crate) fn refused_registration(
-        &self,
-        app: &crate::apps::App,
-        peer: SocketAddr,
-        headers: &HeaderMap,
-        reason: &str,
-    ) {
-        let ip = self.client_ip(peer, headers).to_string();
-        if let Err(error) = self.db.note_refused(&ip, app.name(), reason, crate::now_ms()) {
+    /// A registration a limit refused (`reason`): noted at this node for the operator (`Db::note_refused`, 7 days) and
+    /// said in the log, both without the client's address.
+    pub(crate) fn refused_registration(&self, app: &crate::apps::App, reason: &str) {
+        if let Err(error) = self.db.note_refused(app.name(), reason, crate::now_ms()) {
             eprintln!("oy: refused registration not noted: {error}");
         }
         eprintln!("oy: registration refused ({reason}) for app {}", app.name());

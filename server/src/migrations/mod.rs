@@ -7,3 +7,6 @@ pub(crate) mod before_the_mesh;
 
 #[path = "202612062030_message_idx0.rs"]
 pub(crate) mod message_idx0;
+
+#[path = "202612251800_refused_ip.rs"]
+pub(crate) mod refused_ip;

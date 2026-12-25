@@ -5,8 +5,8 @@
 //! refused for it is noted the same way, so the name check that names it answers the higher minimum too.
 //! The client's address counts too, by its bucket of the day (`Db::account_ip_bucket`, as `account_ip_day`).
 //! Push tokens the operator banned (`push_banned`, by their SHA-256) register no account.
-//! Registrations refused by a limit are noted on the node that refused them (`registration_refused`, local) with the
-//! client's address, app and reason, for the operator, and deleted after `REFUSED_KEPT_DAYS` (at each note and each
+//! Registrations refused by a limit are noted on the node that refused them (`registration_refused`, local) with app and
+//! reason, never the client's address, for the operator, and deleted after `REFUSED_KEPT_DAYS` (at each note and each
 //! prune).
 
 use super::Db;
@@ -36,7 +36,6 @@ pub const REFUSED_KEPT_DAYS: u64 = 7;
 pub(super) const REFUSED: &str = "
 CREATE TABLE IF NOT EXISTS registration_refused (
     at INTEGER NOT NULL,
-    ip TEXT NOT NULL,
     app TEXT NOT NULL,
     node TEXT NOT NULL,
     reason TEXT NOT NULL
@@ -111,15 +110,15 @@ impl Db {
 }
 
 impl Db {
-    /// Notes a registration refused by a limit (`reason`) at this node, with the client's address `ip` and `app`;
-    /// the notes past `REFUSED_KEPT_DAYS` go with it.
-    pub fn note_refused(&self, ip: &str, app: &str, reason: &str, now: u64) -> rusqlite::Result<()> {
+    /// Notes a registration for `app` refused by a limit (`reason`) at this node; the notes past `REFUSED_KEPT_DAYS` go
+    /// with it.
+    pub fn note_refused(&self, app: &str, reason: &str, now: u64) -> rusqlite::Result<()> {
         let node = self.murm.as_ref().map_or("hub".to_owned(), |m| m.node_id().to_owned());
         let old = now.saturating_sub(REFUSED_KEPT_DAYS * super::DAY_MS) as i64;
         self.local_write(|tx| {
             tx.execute(
-                "INSERT INTO registration_refused(at, ip, app, node, reason) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![now as i64, ip, app, node, reason],
+                "INSERT INTO registration_refused(at, app, node, reason) VALUES (?1, ?2, ?3, ?4)",
+                params![now as i64, app, node, reason],
             )?;
             tx.execute("DELETE FROM registration_refused WHERE at < ?1", [old]).map(drop)
         })
@@ -205,17 +204,17 @@ mod tests {
         assert_eq!(db.short_names("yo", Short::Address(46077), 12).unwrap(), 0);
         // Refused registrations: noted here, gone after 7 days.
         let day = super::super::DAY_MS;
-        db.note_refused("192.0.2.1", "yo", "short-names", 10 * day).unwrap();
-        db.note_refused("192.0.2.2", "yo", "ip-limit", 17 * day + 1).unwrap();
+        db.note_refused("yo", "short-names", 10 * day).unwrap();
+        db.note_refused("yo", "ip-limit", 17 * day + 1).unwrap();
         let noted: Vec<String> = db
             .conn()
-            .prepare("SELECT ip FROM registration_refused")
+            .prepare("SELECT reason FROM registration_refused")
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(noted, vec!["192.0.2.2".to_owned()], "the first is past 7 days");
+        assert_eq!(noted, vec!["ip-limit".to_owned()], "the first is past 7 days");
         // The prune clears them too, refusals or not.
         db.prune(25 * day, &[]).unwrap();
         let left: i64 = db.conn().query_row("SELECT count(*) FROM registration_refused", [], |r| r.get(0)).unwrap();
