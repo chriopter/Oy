@@ -1030,7 +1030,7 @@ impl<C: AppContent> Client<C> {
             if matches!(result, Err(Error::Refused(status::NOT_FOUND))) && !told_again {
                 told_again = true;
                 self.note("group key: the hub has no commitment, told again".into());
-                self.state.access_key_told = false;
+                self.key_told_anew();
                 self.persist()?;
                 // Its keys queued for contacts first (`deliver` false): then the hub is told in a later round.
                 self.profile_keys_with(false)?;

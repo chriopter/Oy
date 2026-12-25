@@ -47,7 +47,7 @@ impl<C: AppContent> Client<C> {
     /// account.
     pub fn set_requests_open(&mut self, open: bool) -> Result<()> {
         self.state.requests_open = open;
-        self.state.access_key_told = false;
+        self.key_told_anew();
         // One choice for the account: kept in the storage, so its other devices take it too (4.3).
         self.storage_requests_open(open);
         self.persist()?;
@@ -114,7 +114,7 @@ impl<C: AppContent> Client<C> {
         let delivered = &mut self.state.storage.profile_key_delivered;
         let at = now.max(delivered.at + 1);
         delivered.set((self.state.profile_key_gen - 1, String::new()), at);
-        self.state.access_key_told = false;
+        self.key_told_anew();
         self.drop_old_key_words();
         self.key_due_to_all();
     }

@@ -904,7 +904,8 @@ impl<C: AppContent> Client<C> {
             let mine = self.state.profile_key.map(|key| (1, storage::key_tag(&key)));
             if Some(&self.state.storage.profile_key_delivered.value) == mine.as_ref() {
                 self.store_own_key();
-                (self.state.storage_dirty, self.state.access_key_told) = (true, false);
+                self.state.storage_dirty = true;
+                self.key_told_anew();
                 self.key_due_to_all();
             } else {
                 self.state.storage.profile_key = theirs.profile_key.clone();
@@ -1161,7 +1162,7 @@ impl<C: AppContent> Client<C> {
         if let Some(open) = self.state.storage.requests_open.value {
             if open != self.state.requests_open {
                 self.state.requests_open = open;
-                self.state.access_key_told = false;
+                self.key_told_anew();
             }
         }
     }
@@ -2022,7 +2023,13 @@ impl<C: AppContent> Client<C> {
             // Another writer was first: its version, merged, goes up again.
             status::CONFLICT => {
                 let mut changed = BTreeSet::new();
+                // Not to be opened without asking for the vault: the next round of this step reads it before it writes.
+                let read_at = self.state.storage_read_at;
+                if self.line.is_some() {
+                    self.state.storage_read_at = 0;
+                }
                 self.take_stored(decode(&response.body)?, &mut changed);
+                self.state.storage_read_at = read_at;
                 self.storage_taken(&changed);
                 // Left unsaved when locked: never shown as held by the hub.
                 self.state.storage_dirty = true;

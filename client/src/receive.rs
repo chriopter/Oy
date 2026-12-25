@@ -166,6 +166,8 @@ impl<C: AppContent> Client<C> {
         if !matches!(response.status, status::OK | status::MISSED | 206) {
             return Err(self.inbox_refused(&response));
         }
+        // It answers again: what waited for the inbox goes on at once.
+        self.inbox_busy_until = 0;
         self.missed |= response.status == status::MISSED && self.asks_missed();
         let inbox: api::Inbox = decode(&response.body)?;
         self.beside.refused_until_read.clear();
@@ -766,7 +768,7 @@ impl<C: AppContent> Client<C> {
                 Some(contact) if contact.key_given_gen != generation => contact.key_resent_at = 0,
                 // They were given the present one: the hub may have been told of one of before since, by another device
                 // that did not know of it. Told again.
-                _ => c.state.access_key_told = false,
+                _ => c.key_told_anew(),
             }
             c.identified_from(&user)
         })

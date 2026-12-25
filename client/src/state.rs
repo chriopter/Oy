@@ -1316,6 +1316,10 @@ pub struct State<C> {
     /// When (the hub's clock; 0: not noted).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub access_key_told_ms: u64,
+    /// The hub took this key with this `requests_open` then; whether another device told it of another before that is not
+    /// read yet (`Client::told_last`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_key_unread: Option<([u8; 32], bool, u64)>,
     /// Keys of before that the hub was not told of, though someone may have been given them: told as such after the
     /// present one (`api::ACCESS_KEY_EARLIER`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

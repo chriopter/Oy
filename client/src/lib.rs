@@ -3373,25 +3373,38 @@ impl<C: AppContent> Client<C> {
                     return Ok(());
                 }
             }
-            let key = self.state.profile_key.expect("made above");
-            match self.tell_access_key(&key) {
-                Ok(response) if response.status == status::NO_CONTENT => {
-                    let (at, open) = (self.wall(), self.state.requests_open);
-                    self.state.block_access_due = false;
-                    if !self.told_last()? {
-                        self.persist()?;
-                        return Ok(());
+            let (key, open) = (self.state.profile_key.expect("made above"), self.state.requests_open);
+            // Noted before the storage is asked: behind a lock the step runs again with its answer.
+            let told = match self.state.access_key_unread {
+                Some((told, with, at)) if told == key && with == open => Some(at),
+                _ => match self.tell_access_key(&key) {
+                    Ok(response) if response.status == status::NO_CONTENT => {
+                        let at = self.wall();
+                        self.state.block_access_due = false;
+                        self.state.access_key_unread = Some((key, open, at));
+                        Some(at)
                     }
-                    if self.state.profile_key != Some(key) || self.state.requests_open != open {
-                        return self.profile_keys_with(deliver);
+                    Ok(response) => {
+                        self.note(format!("profile key: {}", response.status));
+                        None
                     }
-                    self.state.access_key_told = true;
-                    self.state.access_key_told_ms = at;
+                    Err(error) if retryable(&error) => None,
+                    Err(error) => return Err(error),
+                },
+            };
+            if let Some(at) = told {
+                let read = self.told_last()?;
+                self.state.access_key_unread = None;
+                if !read {
                     self.persist()?;
+                    return Ok(());
                 }
-                Ok(response) => self.note(format!("profile key: {}", response.status)),
-                Err(error) if retryable(&error) => {}
-                Err(error) => return Err(error),
+                if self.state.profile_key != Some(key) || self.state.requests_open != open {
+                    return self.profile_keys_with(deliver);
+                }
+                self.state.access_key_told = true;
+                self.state.access_key_told_ms = at;
+                self.persist()?;
             }
         }
         self.tell_keys_of_before()?;

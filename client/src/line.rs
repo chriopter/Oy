@@ -8,7 +8,8 @@
 //!
 //! What cannot be taken back is what changes something at the hub. Before such a request all of the round so far
 //! stands and is saved, as it must for a process that dies right after it; one goes in a round. A later round begins
-//! from there, as after a restart. The same before the hub is told what was received (without the lock).
+//! from there, as after a restart. The same before the hub is told what was received (without the lock). One the hub did
+//! not take now is not asked for again in the step: a later round goes on with that answer.
 //!
 //! An answer is for the state it was asked under: another step or process saved meanwhile, and it is asked anew, unless
 //! what it is about is as it was: a Yo sent meanwhile changes nothing about who somebody is.
@@ -129,6 +130,9 @@ pub struct Line {
     whole: bool,
     /// How often each write went: the same again and again makes no way.
     wrote: BTreeMap<String, usize>,
+    /// Writes the hub did not take now, each by its path and which one to it this was in its round: that holds for the
+    /// step. The next step tries again.
+    untaken: BTreeMap<(String, usize), Answer>,
     /// No rounds for this one: it runs as without a line.
     gives_up: bool,
     round: Round,
@@ -150,6 +154,8 @@ struct Round {
     latest: u32,
     /// When the answer taken last was asked for.
     answered: (u64, u64),
+    /// How many writes went to each path, or were known as not taken.
+    tried: BTreeMap<String, usize>,
     /// It changed something at the hub.
     wrote: bool,
     /// The hub refused that for its time: it may go once more.
@@ -774,25 +780,44 @@ impl<C: AppContent> Client<C> {
         self.stands_again();
         let (depth, line) = (self.atomic_depth, self.line.as_mut().expect("asked by `on_line`"));
         let again = std::mem::take(&mut line.round.refused);
+        let to = format!("{method} {path}");
+        let nth = line.round.tried.get(&to).copied().unwrap_or(0);
+        if let Some(answer) = line.untaken.get(&(to.clone(), nth)).filter(|_| !line.round.open && !again) {
+            line.round.tried.insert(to, nth + 1);
+            return answer.clone().map_err(Error::Network);
+        }
         if line.round.open || line.round.wrote && !again {
             line.round.open = true;
             return Err(closed());
         }
-        let wrote = line.wrote.entry(format!("{method} {path}")).or_default();
+        let wrote = line.wrote.entry(to.clone()).or_default();
         *wrote += 1;
-        if line.whole || depth > 1 || *wrote > WRITES {
+        // Written again and again, it is for the next step.
+        if !line.whole && depth == 1 && *wrote > WRITES {
+            let answer: Answer = Err("written too often in one step".into());
+            line.untaken.insert((to.clone(), nth), answer.clone());
+            line.round.tried.insert(to, nth + 1);
+            return answer.map_err(Error::Network);
+        }
+        if line.whole || depth > 1 {
             (line.gives_up, line.round.open) = (true, true);
             return Err(closed());
         }
         self.stand()?;
         self.stood(false);
-        let answer = self.transport.request(method, path, headers, body).map_err(Error::Network);
+        let answer = self.transport.request(method, path, headers, body);
         let line = self.line.as_mut().expect("as above");
         line.round.wrote = true;
         line.round.refused = !again && matches!(&answer, Ok(r) if r.status == status::UNAUTHORIZED);
+        if !line.round.refused {
+            line.round.tried.insert(to.clone(), nth + 1);
+        }
+        if answer.as_ref().map_or(true, |r| retryable(&Error::Refused(r.status))) {
+            line.untaken.insert((to, nth), answer.clone());
+        }
         // What was asked about may be what it changed. The inbox is not.
         line.questions.retain(|q| q.path.starts_with(api::INBOX) || pauses(q));
-        answer
+        answer.map_err(Error::Network)
     }
 
     fn asks(&mut self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response> {
@@ -1060,6 +1085,10 @@ mod tests {
                 c.pass_time_for_tests(receive::INBOX_BUSY_MS);
                 assert_eq!(c.receive_all(0), Err(Error::InboxBusy));
                 assert_eq!(hub.1.load(SeqCst), 2, "then it is");
+                let empty = encode(&api::Inbox { prekeys_left: 100, items: Vec::new() });
+                c.inbox(Response { status: status::OK, body: empty }, 1, true).unwrap();
+                assert_eq!(c.receive_all(0), Err(Error::InboxBusy));
+                assert_eq!(hub.1.load(SeqCst), 3, "at once when another request was answered");
             }
         }
     }

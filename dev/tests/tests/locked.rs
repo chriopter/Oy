@@ -1315,6 +1315,76 @@ fn a_page_refused_is_read_before_it_is_written_again() {
     assert_eq!(puts, 2, "refused, then taken: {asked:?}");
 }
 
+/// Two devices, and a new key: the hub is told of it once, and the storage read after that without the lock.
+#[test]
+fn a_new_key_is_told_once() {
+    let w = world();
+    let (a, b) = friends(&w, "NEWKEY");
+    let secret = a.with(|c| c.account_secret());
+    let mut sibling = register(Inside::new(&w.url, 0), "NEWKEYAAA", Some(secret), &w.zk);
+    for _ in 0..3 {
+        sibling.maintenance().unwrap();
+        a.with(|c| c.maintenance()).unwrap();
+    }
+    for blocked in [true, false, true] {
+        a.wire.take();
+        shared::set_blocked(&a, b.user_id(), blocked).unwrap();
+        for _ in 0..3 {
+            sync(&a).1.unwrap();
+        }
+        let asked = a.wire.take();
+        let told = asked.iter().filter(|(_, r)| r.starts_with("PUT /v1/access-key")).count();
+        assert_eq!(told, usize::from(blocked), "{asked:?}");
+        assert!(asked.iter().all(|(locked, r)| !locked || writes(r)), "asked under the lock: {asked:?}");
+    }
+}
+
+/// What the hub did not take is asked of it once in a step, whatever else the step asks after it, and nothing under the
+/// lock for it. The next step tries again.
+#[test]
+fn what_the_hub_does_not_take_is_asked_once() {
+    let mut wrong = Vec::new();
+    for refused in ["PUT /v1/storage/pages", "PUT /v1/storage", "PUT /v1/access-key", "PUT /v1/keys"] {
+        for answer in [Some(500), Some(429), None] {
+            let w = world();
+            let (a, b) = friends(&w, "NOTTAKEN");
+            let secret = a.with(|c| c.account_secret());
+            let mut sibling = register(Inside::new(&w.url, 0), "NOTTAKENAAA", Some(secret), &w.zk);
+            for _ in 0..3 {
+                sibling.maintenance().unwrap();
+                a.with(|c| c.maintenance()).unwrap();
+            }
+            a.wire.take();
+            a.wire.hook(move |method, path| {
+                (format!("{method} {path}") == refused).then(|| match answer {
+                    Some(status) => Ok(Response { status, body: Vec::new() }),
+                    None => Err("no network".into()),
+                })
+            });
+            let mut calls = Vec::new();
+            _ = shared::set_blocked(&a, b.user_id(), true);
+            calls.push(("block", a.wire.take()));
+            _ = shared::maintenance(&a, false);
+            calls.push(("maintenance", a.wire.take()));
+            _ = shared::after_sync(&a);
+            calls.push(("after", a.wire.take()));
+            for (call, asked) in calls {
+                let times = asked.iter().filter(|(_, r)| r == refused).count();
+                let held = asked.iter().filter(|(locked, r)| *locked && !writes(r)).count();
+                if times > 2 || held > 0 {
+                    wrong.push(format!("{refused} {answer:?}, {call}: {times} times, {held} asked under the lock"));
+                }
+            }
+            a.wire.itself();
+            for _ in 0..3 {
+                sync(&a).1.unwrap();
+            }
+            assert!(a.with(|c| c.saved()).state.access_key_told, "{refused} {answer:?}: told in the end");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// While a page of the storage is on its way another process of this device writes it: the one asked for is an old one.
 #[test]
 fn a_page_written_meanwhile_is_not_taken_back() {
@@ -1406,6 +1476,49 @@ fn a_page_under_a_new_vault_key_is_read() {
     let locked = a.with(|c| c.saved()).state.storage_locked;
     assert!(named && !locked, "locked {locked}: {:?}", friends.iter().map(|f| &f.name).collect::<Vec<_>>());
     a.check("a new vault key");
+}
+
+/// The same with a change of this device's own to write: the sibling's record is read, with the key the vault has now,
+/// before this device writes again.
+#[test]
+fn a_record_under_a_new_vault_key_is_read_before_it_is_written_again() {
+    let w = world_with(true);
+    let ready = |mut client: Client| {
+        client.set_vault_scope(oy_client::vault::VaultScope::new("test.example", mesh_harness::APP).unwrap());
+        client.set_vault_enforced(true).unwrap();
+        client
+    };
+    let wire = Wire::new(&w);
+    let mut a = ready(register(wire.clone(), "RECORDAAA", None, &w.zk));
+    let mut sibling = ready(register(Inside::new(&w.url, 0), "RECORDAAA", Some(a.account_secret()), &w.zk));
+    let mut third = ready(register(Inside::new(&w.url, 0), "RECORDAAA", Some(a.account_secret()), &w.zk));
+    let mut all = [&mut a, &mut sibling, &mut third].map(|c| {
+        c.sync(0).unwrap();
+        c
+    });
+    for c in &mut all {
+        c.migrate_to_vault(None).unwrap();
+    }
+    for _ in 0..3 {
+        for c in &mut all {
+            c.vault_sync().unwrap();
+            c.maintenance().unwrap();
+        }
+    }
+    let number = all[2].device_number();
+    let friend = register(Inside::new(&w.url, 0), "RECORDBBB", None, &w.zk);
+    let a = Held::new(a, &wire);
+    sibling.remove_device(number).unwrap();
+    sibling.set_requests_open(false).unwrap();
+    sibling.write_storage().unwrap();
+    a.with(|c| c.set_friend(friend.user_id(), Some("mine".into()), None)).unwrap();
+    a.wire.take();
+    shared::write_storage(&a).unwrap();
+    let asked = a.wire.take();
+    let puts = asked.iter().filter(|(_, r)| r == "PUT /v1/storage").count();
+    assert!((1..=2).contains(&puts), "refused, then taken: {asked:?}");
+    assert!(asked.iter().all(|(locked, r)| !locked || writes(r)), "asked under the lock: {asked:?}");
+    assert!(!a.with(|c| c.saved()).state.storage_locked && !a.with(|c| c.requests_open()), "the sibling's choice");
 }
 
 /// Two devices taken out in one sync, the account's own first: the inbox is read before each goes, for what it sent

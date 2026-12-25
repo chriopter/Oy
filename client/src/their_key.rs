@@ -306,10 +306,15 @@ impl<C: AppContent> Client<C> {
         self.key_due_to_unanswered();
         self.state.profile_key_taken = true;
         // The hub's check is told again; it may be this key's already.
-        self.state.access_key_told = false;
+        self.key_told_anew();
         if self.state.block_access_due {
             self.rotate_profile_key();
         }
+    }
+
+    /// The hub is told of the present key, once more if it was.
+    pub(crate) fn key_told_anew(&mut self) {
+        (self.state.access_key_told, self.state.access_key_unread) = (false, None);
     }
 
     /// `key` is this account's no more, and the hub may not have heard of it.
