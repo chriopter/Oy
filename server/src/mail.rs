@@ -1199,7 +1199,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             hub.db.note_build(&id, build, first.map(|(_, first)| *first));
             // With whether its Yos were going elsewhere until now (its fetch node another, or this one only just noted
             // and no ask of the others since).
-            let (items, came) = hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH)?;
+            let (items, came) = hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH, since)?;
             let (left_out, now) = (hub.db.left_out(&id)?, hub.clock_ms());
             // Fetched while all that waited is still here: nothing is missing. Beside the answer, which waits for no
             // write; failed, the next fetch says it again.
@@ -1230,7 +1230,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     let mesh = !hub.db.holds_all();
     let moved_here = came.moved;
     let here = async || -> Res<_> {
-        let (held, came) = hub.blocking(move |hub| hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH)).await??;
+        let (held, came) = hub.blocking(move |hub| hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH, since)).await??;
         Ok((seen(hub.with_bodies(held).await?.0), came))
     };
     // The others' part asked and waited for, but for `known` (`split=2`: the client asks for the rest); and whether
@@ -1353,7 +1353,7 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             }
             let ((got, came), left) = hub
                 .blocking(move |hub| {
-                    let held = hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH)?;
+                    let held = hub.db.fetch_noted(&id, reads, MAX_INBOX_FETCH, since)?;
                     Ok::<_, rusqlite::Error>((held, hub.db.prekeys_left(&id)?))
                 })
                 .await??;

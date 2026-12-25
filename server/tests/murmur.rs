@@ -62,6 +62,8 @@ struct MurmCluster {
     /// How often a device's fetch node changes at most, ms (`YO_TEST_INBOX_MOVES_MS`): most tests move a phone about
     /// within seconds, each move noted; none: once an hour, as a hub has it.
     inbox_moves: Option<&'static str>,
+    /// How long it stays at another node until it is noted there within that time, ms (`YO_TEST_INBOX_STAYS_MS`).
+    inbox_stays: Option<&'static str>,
     /// Dormant devices' hour in ms (`YO_TEST_DORMANT_HOUR_MS`: a week in seconds), and a hub of a release before them
     /// (`YO_TEST_OLD_DORMANT`). Taken by the hubs started after it is set.
     dormant_hour: Option<&'static str>,
@@ -230,6 +232,7 @@ impl MurmCluster {
             relay: false,
             push_log: false,
             inbox_moves: Some("0"),
+            inbox_stays: None,
             dormant_hour: None,
             old_dormant: None,
             group_send: None,
@@ -413,6 +416,9 @@ impl MurmCluster {
         }
         if let Some(every) = self.inbox_moves {
             cmd.env("YO_TEST_INBOX_MOVES_MS", every);
+        }
+        if let Some(stays) = self.inbox_stays {
+            cmd.env("YO_TEST_INBOX_STAYS_MS", stays);
         }
         if self.old_fetch && i == 2 {
             cmd.env("YO_TEST_OLD_FETCH", "1");
@@ -5474,6 +5480,37 @@ async fn a_phone_that_stays_is_noted_once_its_time_is_over() {
     }
     assert!(moved.elapsed() >= Duration::from_secs(6), "not before: {:?}", moved.elapsed());
     assert_eq!(fetches_at(&cluster, 0, &phone), "hub-2");
+}
+
+/// A phone that moved twice within the hour and stays on its long polls is noted there once it stayed long enough, and its
+/// Yos come there of themselves; the next time in that hour it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_that_stays_after_its_second_move_is_noted_within_the_hour_once() {
+    let cluster = MurmCluster::start_prepared(false, false, false, None, false, false, false, None, None, |cluster| {
+        (cluster.inbox_moves, cluster.inbox_stays) = (None, Some("3000"));
+    })
+    .await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "settles", [97; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    phone.inbox(&cluster.urls[1], 0).await;
+    wait_for("at once", Duration::from_secs(3), || (0..3).all(|i| fetches_at(&cluster, i, &phone) == "hub-1")).await;
+    let moved = std::time::Instant::now();
+    while fetches_at(&cluster, 2, &phone) == "hub-1" {
+        assert!(moved.elapsed() < Duration::from_secs(8), "noted at hub-2 as it stays there");
+        phone.inbox(&cluster.urls[2], 1).await;
+    }
+    assert!(moved.elapsed() >= Duration::from_secs(3), "not before: {:?}", moved.elapsed());
+    wait_for("everywhere", Duration::from_secs(3), || (0..3).all(|i| fetches_at(&cluster, i, &phone) == "hub-2")).await;
+    Phone::deliver_to(&cluster.urls[0], &phone, 0x77).await;
+    wait_for("its copy there", Duration::from_secs(5), || copies_at(&cluster, 2, &phone) == 1).await;
+    let back = std::time::Instant::now();
+    while back.elapsed() < Duration::from_secs(5) {
+        let got = phone.inbox(&cluster.urls[1], 1).await;
+        phone.ack(&cluster.urls[1], got.items.iter().map(|i| i.id).collect()).await;
+    }
+    assert_eq!(fetches_at(&cluster, 1, &phone), "hub-2", "once in the hour");
 }
 
 /// `held` acknowledged at `url` all at once, each again while told "later" (`503`): the slowest answer, the most under way

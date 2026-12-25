@@ -3948,23 +3948,24 @@ impl Db {
     /// The device's envelopes this hub holds itself, oldest first (`Store::fetch_here`); the standalone hub's all.
     /// Notes that the device fetches here: its next envelopes get a copy here too (`Store::note_inbox`).
     pub fn fetch_here(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
-        Ok(self.fetch_noted(device, shared::ALL, most)?.0 .0)
+        Ok(self.fetch_noted(device, shared::ALL, most, std::time::Instant::now())?.0 .0)
     }
 
     /// `fetch_here` of what the device reads (`shared::Reads`), with the rows whose body is not here, and how the device
-    /// came to fetch here, noted in the same step.
+    /// came to fetch here, noted in the same step; `began`: when its request came.
     #[allow(clippy::type_complexity)]
     pub(crate) fn fetch_noted(
         &self,
         device: &DeviceId,
         reads: shared::Reads,
         most: usize,
+        began: std::time::Instant,
     ) -> rusqlite::Result<((Vec<(u64, Vec<u8>, u64)>, Vec<shared::Lacking>), Fetching)> {
         self.note_fetched(device, crate::now_ms());
         match &self.murm {
             Some(murm) => {
                 let conn = self.conn();
-                let fetching = murm.note_inbox(*device, &conn)?;
+                let fetching = murm.note_inbox(*device, began, &conn)?;
                 Ok((murm.fetch_here(device, reads, most, &conn)?, fetching))
             }
             None => {
