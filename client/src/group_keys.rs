@@ -95,7 +95,14 @@ impl<C: AppContent> Client<C> {
 
     /// The sender key a group's message carries is kept, once the group is known here: its device's next messages may
     /// come encrypted with it. Also from someone blocked: their sessions go on too.
-    pub(crate) fn take_sender_key(&mut self, user: &str, device: &Key, plaintext: &[u8], group: Option<GroupTag>) {
+    pub(crate) fn take_sender_key(
+        &mut self,
+        user: &str,
+        device: &Key,
+        plaintext: &[u8],
+        group: Option<GroupTag>,
+        sent_at: u64,
+    ) {
         #[cfg(any(test, feature = "test-support"))]
         if self.says_no_reads {
             return;
@@ -109,11 +116,11 @@ impl<C: AppContent> Client<C> {
         if !self.state.groups.get(&id).is_some_and(theirs) {
             return;
         }
-        let name = signal::distribution(&id, device);
+        let (chain, name) = (signal::chain_name(&id, user, device), signal::distribution(&id, device));
+        // Of a clock ahead no later than the hub took it, or what was sent after it would count as older.
+        let at = sent_at.min(self.received_ms.unwrap_or_else(|| (self.clock)()));
         // First, whether this device says it holds any.
-        let taken = self
-            .epoch()
-            .and_then(|_| self.records.sender_keys.take(&signal::chain_name(&id, user, device), name, &key));
+        let taken = self.epoch().and_then(|_| self.records.sender_keys.take(&chain, name, &key, at));
         if let Err(error) = taken {
             self.note(format!("a sender key: {error}"));
         }
@@ -306,7 +313,7 @@ mod tests {
                 let device = device.state.device_key;
                 let name = signal::distribution(group, &device);
                 let key = signal::new_chain(name).unwrap().1;
-                c.records.sender_keys.take(&signal::chain_name(group, &user, &device), name, &key).unwrap();
+                c.records.sender_keys.take(&signal::chain_name(group, &user, &device), name, &key, 1).unwrap();
             }
         }
         let has = |c: &Client| {

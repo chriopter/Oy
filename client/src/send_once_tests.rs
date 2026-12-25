@@ -153,3 +153,47 @@ fn who_comes_later_reads_nothing_of_before() {
     w.gets(&[brings, before, after]).unwrap();
     assert_eq!(w.shown(), ["brings the key", "after"]);
 }
+
+/// Who asked for a message lacks this device's key: what is sent again brings none, the next to the group does, once it
+/// is for enough who read them, and that is known of who asked.
+#[test]
+fn who_asked_gets_the_key_with_the_next() {
+    for what in ["at once", "once they are enough", "once it is known to read them"] {
+        let mut w = writes();
+        let (me, device) = (w.me.user_id().to_owned(), w.me.state.device_key);
+        w.waits(0, "one");
+        w.pass(60_000);
+        let known = w.them[0].state.contacts[&me].reads.clone();
+        match what {
+            "once they are enough" => w.them[0].least_at_once = 2,
+            "once it is known to read them" => {
+                w.them[0].state.contacts.get_mut(&me).unwrap().reads.clear();
+                w.them[0].state.chains_given.clear();
+            }
+            _ => {}
+        }
+        let again = w.asks(0);
+        w.gets(&again).unwrap();
+        assert_eq!(w.shown(), ["one"], "{what}");
+        let chain = signal::chain_name(&group_id(), w.them[0].user_id(), &w.them[0].state.device_key);
+        assert_eq!(w.me.records.sender_keys.stand(&chain).unwrap(), None, "{what}: as it first went");
+        if what != "at once" {
+            assert_eq!(says(&mut w.them[0], &me), (false, false), "{what}: not yet");
+            w.them[0].least_at_once = 1;
+            w.them[0].state.contacts.get_mut(&me).unwrap().reads = known;
+        }
+        assert_eq!(says(&mut w.them[0], &me), (true, false), "{what}");
+        let item = w.them[0].state.outbox.back().unwrap().clone();
+        let plain = decode::<oyip::seal::envelope::Plain>(&item.plain).unwrap();
+        let next = w.over_session(0, plain.content.as_slice());
+        w.gets(&[next]).unwrap();
+        let once = w.once(0, "read at once");
+        w.gets(&[once]).unwrap();
+        assert!(w.shown().contains(&"read at once".to_owned()), "{what}");
+        assert!(w.me.state.waiting.is_empty());
+        // Taken by the hub, it counts: the next goes to all at once.
+        w.them[0].state.outbox.iter_mut().for_each(|o| o.made_for = vec![device]);
+        w.them[0].chain_given(&state::Outgoing { made_for: vec![device], ..item });
+        assert_eq!(says(&mut w.them[0], &me), (false, true), "{what}");
+    }
+}

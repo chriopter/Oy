@@ -90,7 +90,7 @@ impl World {
         self.clock.load(Ordering::SeqCst)
     }
 
-    fn pass(&self, ms: u64) {
+    pub(super) fn pass(&self, ms: u64) {
         self.clock.fetch_add(ms, Ordering::SeqCst);
     }
 
@@ -158,7 +158,7 @@ impl World {
         self.over_session(who, &message)
     }
 
-    fn over_session(&mut self, who: usize, message: &[u8]) -> Vec<u8> {
+    pub(super) fn over_session(&mut self, who: usize, message: &[u8]) -> Vec<u8> {
         let plain = encode(&oyip::seal::envelope::Plain { to: None, content: message.to_vec().into() });
         let my_id = self.me.user_id().to_owned();
         let (copies, _) = self.them[who].encrypt_for(&my_id, &plain, false, &[]).unwrap();
@@ -202,7 +202,7 @@ impl World {
     }
 
     /// What this device has due for the writer, given to it; what the writer then sends again.
-    fn asks(&mut self, who: usize) -> Vec<Vec<u8>> {
+    pub(super) fn asks(&mut self, who: usize) -> Vec<Vec<u8>> {
         let asks = self.asks_sent(who);
         self.answers(who, &asks)
     }
@@ -246,8 +246,26 @@ impl World {
         each.iter().map(|payload| self.enveloped(who, payload)).collect()
     }
 
+    /// An app of before reads one that came over the session, and saves the state; how many it shows. It knows a message
+    /// only as it came, and none of keys, of what is encrypted once or of what waits for one.
+    fn read_by_a_build_of_before(&mut self, envelope: &[u8], message: &[u8]) -> usize {
+        let id = sha256(&[self.them[0].user_id().as_bytes(), &self.them[0].state.device_key, message].concat());
+        let (known, seen) = (self.me.state.received.clone(), self.me.state.seen.clone());
+        self.gets(&[envelope.to_vec()]).unwrap();
+        self.shown();
+        let shows = !known.contains(&id);
+        self.me.state.received = known;
+        self.me.state.received.extend(shows.then_some(id));
+        self.me.state.seen = seen;
+        self.me.state.waiting.clear();
+        self.me.state.asked_again.clear();
+        self.me.records.sender_keys.keep(|_| false).unwrap();
+        (self.me.state.epoch, self.me.state.chains_in) = (None, None);
+        shows.into()
+    }
+
     /// One of the writer's that waits here, kept there to be sent again.
-    fn waits(&mut self, who: usize, text: &str) {
+    pub(super) fn waits(&mut self, who: usize, text: &str) {
         let one = self.once(who, text);
         let message = self.text(text).encode().unwrap();
         self.keeps(who, message);
@@ -716,66 +734,200 @@ fn asking_again_counts_in_the_hour() {
     assert_eq!(shown.iter().filter(|text| text.starts_with("new")).count(), 2, "{shown:?}");
 }
 
-/// Who asks for a message again and may not have it, or not now: nothing leaves, and no key waits to.
+/// Asked for by who may not have it now: held back until that ends, or nothing at all; the first time they ask, or the
+/// next.
 #[test]
-fn who_may_not_have_it_is_sent_no_key_again() {
+fn who_may_not_have_it_is_sent_nothing_again() {
     type Change = fn(&mut Client, &str);
-    let cases: [(&str, Change, bool); 4] = [
-        ("a member", |_, _| {}, true),
-        ("blocked", |c, me| c.state.contacts.get_mut(me).unwrap().blocked = true, false),
-        ("unconfirmed", |c, me| c.state.contacts.get_mut(me).unwrap().unconfirmed = true, false),
-        ("taken out", |c, me| c.state.groups.get_mut(&group_id()).unwrap().members.retain(|m| m != me), false),
+    // Whether it is kept for them, and whether it goes.
+    let cases: [(&str, Change, [bool; 2]); 4] = [
+        ("a member", |_, _| {}, [true, true]),
+        ("blocked", |c, me| c.state.contacts.get_mut(me).unwrap().blocked = true, [true, false]),
+        ("unconfirmed", |c, me| c.state.contacts.get_mut(me).unwrap().unconfirmed = true, [true, false]),
+        ("taken out", |c, me| c.state.groups.get_mut(&group_id()).unwrap().members.retain(|m| m != me), [false, false]),
     ];
-    // The first time they ask, or the next, the first answered before it changed.
-    for ((what, change, gets), next) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
-        let mut w = world(&[(7, 17), (8, 18)]);
-        w.them[0].state.group_send = true;
-        w.them[0].least_at_once = 1;
-        // Somebody else reads them all the time: the group's key is worth sending, whatever becomes of this one.
-        let (other, key, roster) = (w.them[1].user_id().to_owned(), w.them[1].my_account_key(), rostered(&w.them[1]));
-        w.them[0].take_devices(&other, key, &[roster], None).unwrap();
-        for (user, device) in [(w.me.user_id().to_owned(), w.me.state.device_key), (other, w.them[1].state.device_key)]
-        {
-            let reads = state::Reads { device, epoch: Some([7; 8]), at: 1 };
-            w.them[0].state.contacts.get_mut(&user).unwrap().reads = vec![reads];
-        }
-        let one = w.once(0, "one");
-        let message = w.text("one").encode().unwrap();
-        w.keeps(0, message);
-        w.gets(&[one]).unwrap();
+    for ((what, change, [kept, goes]), next) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
+        let mut w = world(&[(7, 17)]);
+        w.waits(0, "one");
         w.pass(60_000);
         w.me.answer_due().unwrap();
-        let (their_id, my_id) = (w.them[0].user_id().to_owned(), w.me.user_id().to_owned());
-        let device = w.them[0].state.device_key;
-        let ask = |o: &&state::Outgoing| o.user == their_id && o.device == Some(device);
-        let ask = w.me.state.outbox.iter().find(ask).expect("asked").plain.clone();
-        let my_device = w.me.state.device_key;
+        let ask = w.me.state.outbox.iter().find(|o| o.device.is_some()).expect("asked").plain.clone();
         if next {
             let first = w.asking(0, &ask);
             assert_eq!(w.answers(0, &[first]).len(), 1);
-            w.them[0].state.chains_given.clear();
             w.pass(24 * HOUR_MS);
         }
         let again = w.asking(0, &ask);
-        let received_ms = w.now();
-        let items = vec![api::InboxItem { id: 100, received_ms, envelope: again.into() }];
-        let them = &mut w.them[0];
+        let items = vec![api::InboxItem { id: 100, received_ms: w.now(), envelope: again.into() }];
+        let (my_id, them) = (w.me.user_id().to_owned(), &mut w.them[0]);
         change(them, &my_id);
         let answer = Response { status: status::OK, body: encode(&api::Inbox { prekeys_left: 100, items }) };
         them.inbox(answer, 1, false).unwrap();
-        let has_key = |o: &state::Outgoing| {
-            let plain = decode::<oyip::seal::envelope::Plain>(&o.plain).unwrap();
-            control::sender_key_in(plain.content.as_slice()).is_some()
-        };
-        assert_eq!(them.state.outbox.iter().any(has_key), gets, "{what}");
-        assert_eq!(them.state.chains_given.values().any(|given| given.0.contains_key(&my_device)), gets, "{what}");
+        assert_eq!(them.state.outbox.iter().any(|o| o.user == my_id), kept, "{what}");
         let _ = them.deliveries();
-        assert_eq!(
-            them.state.outbox.iter().any(|o| !o.payloads.is_empty()),
-            gets,
-            "{what}: nothing encrypted for them"
-        );
+        assert_eq!(them.state.outbox.iter().any(|o| !o.payloads.is_empty()), goes, "{what}: encrypted for them");
     }
+}
+
+/// Every way one message can come, in every order, one of them read by an app of before or none: encrypted once, to this
+/// device alone, and sent again. Whether it brings a key or not, it is shown once, and nothing waits on.
+#[test]
+fn however_a_message_comes_it_is_shown_once() {
+    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for carries in [false, true] {
+        for order in orders {
+            for before in [None, Some(0), Some(1), Some(2)] {
+                let mut w = world(&[(7, 17)]);
+                w.pass(1);
+                let key = w.key(0);
+                let mut message = w.text("one").encode().unwrap();
+                if carries {
+                    message = control::with_sender_key(&message, &key).unwrap();
+                }
+                w.keeps(0, message.clone());
+                let once = w.encrypted(0, &message);
+                let once = w.sealed(0, &once, w.now());
+                let ways = [once, w.over_session(0, &message), w.over_session(0, &message)];
+                let mut shown = 0;
+                let mut kept_back = None;
+                for (n, way) in order.into_iter().enumerate() {
+                    match before == Some(n) {
+                        // The hub keeps from it what it cannot read.
+                        true if way == 0 => kept_back = Some(&ways[0]),
+                        true => shown += w.read_by_a_build_of_before(&ways[way], &message),
+                        false => w.gets(std::slice::from_ref(&ways[way])).unwrap(),
+                    }
+                    shown += w.shown().len();
+                }
+                w.gets(&kept_back.into_iter().cloned().collect::<Vec<_>>()).unwrap();
+                for _ in 0..3 {
+                    w.pass(24 * HOUR_MS);
+                    w.gets(&[]).unwrap();
+                    let again = w.asks(0);
+                    w.gets(&again).unwrap();
+                }
+                shown += w.shown().len();
+                let how = format!("with a key {carries}, order {order:?}, before {before:?}");
+                assert_eq!((shown, w.me.state.waiting.len()), (1, 0), "{how}");
+            }
+        }
+    }
+}
+
+/// One that waits here, its acknowledgement lost, is sent again and read by an app of before. Here once more the hub
+/// hands it out again: it is the same, whatever the writer's key did meanwhile, and shown no second time.
+#[test]
+fn what_a_build_of_before_read_when_sent_again_is_not_shown_here_again() {
+    for carries in [false, true] {
+        for how in ["the same key", "a step on", "a new key", "its key comes"] {
+            let mut w = world(&[(7, 17)]);
+            w.pass(1);
+            let start = w.key(0);
+            let mut message = w.text("one").encode().unwrap();
+            if carries {
+                message = control::with_sender_key(&message, &start).unwrap();
+            }
+            w.keeps(0, message.clone());
+            let once = w.encrypted(0, &message);
+            let once = w.sealed(0, &once, w.now());
+            w.gets(std::slice::from_ref(&once)).unwrap();
+            w.pass(60_000);
+            let again = w.asks(0);
+            assert_eq!(again.len(), 1);
+            assert_eq!(w.read_by_a_build_of_before(&again[0], &message), 1);
+            match how {
+                "a step on" => drop(w.encrypted(0, b"another")),
+                "a new key" => w.them[0].state.own_chains.clear(),
+                _ => {}
+            }
+            w.gets(std::slice::from_ref(&once)).unwrap();
+            if how == "its key comes" {
+                let next = w.alone(0, "next", Some(start));
+                w.gets(&[next]).unwrap();
+            }
+            for _ in 0..2 {
+                w.pass(24 * HOUR_MS);
+                w.gets(&[]).unwrap();
+                let again = w.asks(0);
+                w.gets(&again).unwrap();
+            }
+            let shown = w.shown().iter().filter(|text| *text == "one").count();
+            assert_eq!((shown, w.me.state.waiting.len()), (0, 0), "with a key {carries}, {how}");
+        }
+    }
+}
+
+/// With no sender key at all and nobody writing for days, what waits is read by what is sent again alone.
+#[test]
+fn what_waits_needs_no_key_to_be_read() {
+    let mut w = world(&[(7, 17)]);
+    (0..3).for_each(|n| w.waits(0, &n.to_string()));
+    w.pass(3 * 24 * HOUR_MS);
+    w.gets(&[]).unwrap();
+    let again = w.asks(0);
+    w.gets(&again).unwrap();
+    assert_eq!((w.shown().len(), w.me.state.waiting.len()), (3, 0));
+    let chain = signal::chain_name(&group_id(), w.them[0].user_id(), &w.them[0].state.device_key);
+    assert_eq!(w.me.records.sender_keys.stand(&chain).unwrap(), None);
+}
+
+/// A writer's clock was a year ahead once: its keys after that are no older ones for it, also when all come together.
+#[test]
+fn a_clock_ahead_does_not_make_later_keys_old() {
+    for together in [false, true] {
+        let mut w = world(&[(7, 17)]);
+        let key = w.key(0);
+        let ahead = Message { sent_at_ms: w.now() + 365 * 24 * HOUR_MS, ..w.text("ahead") };
+        let ahead = w.over_session(0, &control::with_sender_key(&ahead.encode().unwrap(), &key).unwrap());
+        let mut items = vec![api::InboxItem { id: 100, received_ms: w.now(), envelope: ahead.into() }];
+        for n in 101..107 {
+            w.them[0].state.own_chains.clear();
+            let key = w.key(0);
+            let next = w.alone(0, &n.to_string(), Some(key));
+            items.push(api::InboxItem { id: n, received_ms: w.now(), envelope: next.into() });
+        }
+        w.pass(HOUR_MS);
+        for items in items.chunks(if together { items.len() } else { 1 }) {
+            let inbox = api::Inbox { prekeys_left: 100, items: items.to_vec() };
+            let answer = Response { status: status::OK, body: encode(&inbox) };
+            w.me.inbox(answer, 1, false).unwrap();
+        }
+        assert_eq!(w.shown().len(), 7);
+        let next = w.once(0, "next");
+        w.gets(&[next]).unwrap();
+        assert_eq!(w.shown(), ["next"], "together: {together}");
+    }
+}
+
+/// Messages sent again bring the keys of their time: the newest opens what comes, and nothing read comes back.
+#[test]
+fn a_key_of_a_message_sent_again_replaces_none() {
+    let mut w = world(&[(7, 17)]);
+    let mut old = Vec::new();
+    for n in 0..8 {
+        w.pass(1);
+        let key = w.key(0);
+        let message = control::with_sender_key(&w.text(&format!("old {n}")).encode().unwrap(), &key).unwrap();
+        old.push(w.over_session(0, &message));
+        w.them[0].state.own_chains.clear();
+    }
+    let key = w.key(0);
+    let start = control::with_sender_key(&w.text("start").encode().unwrap(), &key).unwrap();
+    let first = w.over_session(0, &start);
+    let read = [w.once(0, "a"), w.once(0, "b")];
+    w.gets(&[first]).unwrap();
+    w.gets(&read).unwrap();
+    assert_eq!(w.shown(), ["start", "a", "b"]);
+    w.gets(&old).unwrap();
+    assert_eq!(w.shown().len(), 8);
+    // The first of this chain, once more: its key is of a place before.
+    let again = w.over_session(0, &start);
+    w.gets(&[again]).unwrap();
+    w.me.state.seen.clear();
+    let next = w.once(0, "c");
+    w.gets(&[read[0].clone(), next]).unwrap();
+    assert_eq!(w.shown(), ["c"], "read at once");
+    assert_eq!(w.me.state.waiting.len(), 1, "what was read opens no second time");
 }
 
 /// One that floods a group with what nobody can open, from several devices, neither holds up the inbox nor costs an

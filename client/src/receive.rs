@@ -1239,7 +1239,7 @@ impl<C: AppContent> Client<C> {
         if let Some((key, generation)) = Message::<C>::profile_key_of(plaintext) {
             self.take_key(user, key, generation, message.sent_at_ms);
         }
-        self.take_sender_key(user, device, plaintext, message.group);
+        self.take_sender_key(user, device, plaintext, message.group, message.sent_at_ms);
         // A blocked user's messages are opened (sessions go on) and dropped unseen (3.3); group changes still count.
         if self.blocked(user) && !matches!(control, Some(Control::Group(_) | Control::ProfileKey(_))) {
             return Ok(());
@@ -1273,9 +1273,10 @@ impl<C: AppContent> Client<C> {
         self.note_reads(user, device, plaintext, &message)?;
         // A Yo to a group: `group_yo` decides alone, its receipt too.
         if let Some(tag) = message.group.filter(|_| control.is_none()) {
-            self.group_yo(user, device, tag, message.sent_at_ms, message.content)?;
+            let sent_at = message.sent_at_ms;
+            self.group_yo(user, device, tag, sent_at, message.content)?;
             // Its group known by it.
-            self.take_sender_key(user, device, plaintext, Some(tag));
+            self.take_sender_key(user, device, plaintext, Some(tag), sent_at);
             return Ok(());
         }
         // Everything but a receipt may get a receipt so the ratchet moves on (spec 3.2, `Receipts`); not a request yet
@@ -1374,10 +1375,8 @@ impl<C: AppContent> Client<C> {
                 let tag = Message::<C>::decode(&message).ok().and_then(|m| m.group);
                 let in_group = self.both_in(tag.as_ref(), user);
                 if in_group {
-                    let message = match error.ratchet_key() {
-                        Some(_) => message,
-                        None => self.again_with_chain(user, message, tag.as_ref(), device),
-                    };
+                    // As it first went, to the byte: a build of before knows it by nothing else. The sender key it lacks
+                    // comes with the next (`lost_chains`).
                     self.enqueue_with_urgency(user, encode(&Plain { to: None, content: message.into() }), true);
                     self.state.outbox.back_mut().expect("enqueued").audience = vec![device];
                 }

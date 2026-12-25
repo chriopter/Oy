@@ -983,21 +983,64 @@ pub fn chain_encrypt(record: &[u8], name: Uuid, plain: &[u8]) -> Result<(Vec<u8>
     Ok((message, chain.bytes()?))
 }
 
+/// How many chains of a device libsignal keeps for a name: the newest first, the last goes for a new one.
+const CHAINS: usize = 5;
+
+/// The chains in a `SenderKeyRecord`, each with its tag and length (protobuf, `repeated sender_key_states = 1`).
+fn chains_in(record: &[u8]) -> Vec<&[u8]> {
+    let (mut chains, mut left) = (Vec::new(), record);
+    while left.first() == Some(&0x0a) {
+        let (mut length, mut at) = (0usize, 1);
+        while let Some(byte) = left.get(at).filter(|_| at < 6) {
+            length |= usize::from(byte & 0x7f) << (7 * (at - 1));
+            at += 1;
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let Some((chain, rest)) = left.split_at_checked(at + length) else { break };
+        chains.push(chain);
+        left = rest;
+    }
+    chains
+}
+
+/// What is kept of a device's sender keys: when the message with the newest was sent (ms), and libsignal's record.
+fn kept_keys(kept: &[u8]) -> Result<(u64, &[u8])> {
+    let (at, record) = kept.split_first_chunk().ok_or(Error::Internal("a sender key"))?;
+    Ok((u64::from_be_bytes(*at), record))
+}
+
 impl SenderKeys {
-    /// Another device's sender key taken in, beside those it gave before. One known already changes nothing: its chain
-    /// never goes back.
-    pub fn take(&mut self, chain: &str, name: Uuid, key: &[u8]) -> Result<()> {
+    /// Another device's sender key taken in, beside those it gave before; `at`: when the message with it was sent. One
+    /// known already changes nothing: its chain never goes back. One older than the newest, as a message sent again
+    /// brings, goes behind all others, if there is room: it takes no newer one's place.
+    pub fn take(&mut self, chain: &str, name: Uuid, key: &[u8], at: u64) -> Result<()> {
         let key = SenderKeyDistributionMessage::try_from(key).map_err(signal)?;
         if key.distribution_id().map_err(signal)? != name || key.iteration().map_err(signal)? >= CHAIN_READ {
             return Err(Error::Protocol("a sender key"));
         }
-        let held = self.0.get(chain)?.map(|record| record.to_vec());
-        let mut one = OneChain::of(held.as_deref())?;
+        let held = self.0.get(chain)?.map(|kept| kept.to_vec());
+        let (newest, record) = held.as_deref().map(kept_keys).transpose()?.unzip();
+        let mut one = OneChain::of(record)?;
         let address = OneChain::address();
         now(libsignal_protocol::process_sender_key_distribution_message(&address, &key, &mut one)).map_err(signal)?;
-        let record = one.bytes()?;
-        if held.as_ref() != Some(&record) {
-            self.0.insert(chain.to_owned(), record);
+        let mut taken = one.bytes()?;
+        if let Some((newest, record)) = newest.zip(record).filter(|(newest, _)| at < *newest) {
+            let (before, first) = (chains_in(record), chains_in(&taken).first().map_or(&[][..], |first| first));
+            if before.len() >= CHAINS || before.contains(&first) {
+                return Ok(());
+            }
+            taken = [record, first].concat();
+            return self.put(chain, held.as_deref(), newest, &taken);
+        }
+        self.put(chain, held.as_deref(), at, &taken)
+    }
+
+    fn put(&mut self, chain: &str, held: Option<&[u8]>, at: u64, record: &[u8]) -> Result<()> {
+        let kept = [&at.to_be_bytes()[..], record].concat();
+        if held != Some(&kept[..]) {
+            self.0.insert(chain.to_owned(), kept);
         }
         Ok(())
     }
@@ -1008,11 +1051,12 @@ impl SenderKeys {
         if parsed.distribution_id() != name || parsed.iteration() >= CHAIN_READ {
             return Err(Error::Protocol("a sender key's message"));
         }
-        let Some(record) = self.0.get(chain)?.map(|record| record.to_vec()) else { return Ok(Opened::NoKey) };
-        let mut one = OneChain::of(Some(&record))?;
+        let Some(kept) = self.0.get(chain)?.map(|kept| kept.to_vec()) else { return Ok(Opened::NoKey) };
+        let (at, record) = kept_keys(&kept)?;
+        let mut one = OneChain::of(Some(record))?;
         match now(libsignal_protocol::group_decrypt(message, &mut one, &OneChain::address())) {
             Ok(plain) => {
-                self.0.insert(chain.to_owned(), one.bytes()?);
+                self.put(chain, None, at, &one.bytes()?)?;
                 Ok(Opened::Message(plain))
             }
             // Also one from before the key was given, which libsignal takes for one read already.
@@ -1034,7 +1078,7 @@ impl SenderKeys {
 
     /// The keys under this name as they stand, to know whether they changed; none: none is kept.
     pub fn stand(&self, chain: &str) -> Result<Option<Key>> {
-        Ok(self.0.get(chain)?.map(|record| oyip::sha256(&record)))
+        Ok(self.0.get(chain)?.map(|kept| oyip::sha256(kept.get(8..).unwrap_or_default())))
     }
 }
 
@@ -1265,13 +1309,13 @@ mod tests {
         let (before, record) = chain_encrypt(&record, name, b"before").unwrap();
         assert_eq!(keys.open(&chain, name, &before).unwrap(), Opened::NoKey);
         let later = chain_key(&record, name).unwrap();
-        keys.take(&chain, name, &later).unwrap();
+        keys.take(&chain, name, &later, 1).unwrap();
         assert_eq!(keys.open(&chain, name, &before).unwrap(), Opened::NoKey, "nothing before the key");
         let (one, record) = chain_encrypt(&record, name, b"one").unwrap();
         let (two, record) = chain_encrypt(&record, name, b"two").unwrap();
         assert_eq!(keys.open(&chain, name, &two).unwrap(), Opened::Message(b"two".to_vec()));
         for again in [&later, &first] {
-            keys.take(&chain, name, again).unwrap();
+            keys.take(&chain, name, again, 1).unwrap();
             assert_eq!(keys.open(&chain, name, &two).unwrap(), Opened::NoKey, "read once");
         }
         assert_eq!(keys.open(&chain, name, &one).unwrap(), Opened::Message(b"one".to_vec()));
@@ -1279,7 +1323,7 @@ mod tests {
         let mut newer = Vec::new();
         for n in 0..5 {
             let (record, key) = new_chain(name).unwrap();
-            keys.take(&chain, name, &key).unwrap();
+            keys.take(&chain, name, &key, 2 + u64::from(n)).unwrap();
             newer.push(chain_encrypt(&record, name, &[n]).unwrap().0);
         }
         let (three, _) = chain_encrypt(&record, name, b"three").unwrap();
@@ -1289,19 +1333,53 @@ mod tests {
         }
         // Another device's name, and a place no build reaches.
         let other = distribution("aa", &[2; 32]);
-        assert!(keys.take(&chain, other, &later).is_err() && keys.open(&chain, other, &one).is_err());
+        assert!(keys.take(&chain, other, &later, 7).is_err() && keys.open(&chain, other, &one).is_err());
         let (mut record, key) = new_chain(name).unwrap();
-        keys.take(&chain, name, &key).unwrap();
+        keys.take(&chain, name, &key, 7).unwrap();
         for _ in 0..CHAIN_READ {
             record = chain_encrypt(&record, name, b"x").unwrap().1;
         }
         let far = chain_encrypt(&record, name, b"far").unwrap().0;
         assert!(keys.open(&chain, name, &far).is_err());
-        assert!(keys.take(&chain, name, &chain_key(&record, name).unwrap()).is_err());
+        assert!(keys.take(&chain, name, &chain_key(&record, name).unwrap(), 8).is_err());
         // A message changed on its way.
         let mut bad = newer[4].clone();
         *bad.last_mut().unwrap() ^= 1;
         assert!(keys.open(&chain, name, &bad).is_err());
+    }
+
+    /// A key older than the newest goes behind the others while there is room, one known stays where it is: what was
+    /// newer is read on, and goes last.
+    #[test]
+    fn an_older_sender_key_takes_no_newer_ones_place() {
+        let name = distribution("aa", &[1; 32]);
+        let mut records = Records::new(&Entries::new(), &[7; 32], 1).unwrap();
+        let keys = &mut records.sender_keys;
+        let made: Vec<(Vec<u8>, Vec<u8>)> = (0..9).map(|_| new_chain(name).unwrap()).collect();
+        let reads = |keys: &mut SenderKeys, n: usize| {
+            let message = chain_encrypt(&made[n].0, name, b"x").unwrap().0;
+            // Without using it up.
+            let mut once =
+                SenderKeys(Entries::from([("c".to_owned(), keys.0.get("c").unwrap().unwrap().to_vec())]).into());
+            once.open("c", name, &message).unwrap() != Opened::NoKey
+        };
+        let held = |keys: &mut SenderKeys| (0..9).filter(|n| reads(keys, *n)).collect::<Vec<_>>();
+        for (n, holds) in [
+            (6, vec![6]),
+            (7, vec![6, 7]),
+            // Older ones, as messages sent again bring them: three find room.
+            (0, vec![0, 6, 7]),
+            (6, vec![0, 6, 7]),
+            (1, vec![0, 1, 6, 7]),
+            (2, vec![0, 1, 2, 6, 7]),
+            (3, vec![0, 1, 2, 6, 7]),
+            (4, vec![0, 1, 2, 6, 7]),
+            // A newer one: the last that came behind goes.
+            (8, vec![0, 1, 6, 7, 8]),
+        ] {
+            keys.take("c", name, &made[n].1, n as u64).unwrap();
+            assert_eq!(held(keys), holds, "after {n}");
+        }
     }
 
     #[test]
