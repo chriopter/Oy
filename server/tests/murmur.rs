@@ -542,6 +542,47 @@ impl MurmCluster {
         (output.status.code(), text(output.stdout), text(output.stderr))
     }
 
+    /// `try_command`, ended if it has not after `limit`: what it was and how long, as the error. Its words are short.
+    fn command_within(
+        &self,
+        i: usize,
+        args: &[&str],
+        limit: Duration,
+    ) -> Result<(Option<i32>, String, String), String> {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_oy"))
+            .env_clear()
+            .env("TOKIO_WORKER_THREADS", "1")
+            .args(args)
+            .arg("--config")
+            .arg(self.root.join(format!("config-{i}")))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Read meanwhile: a full pipe would hold it up.
+        let read = |mut from: Box<dyn std::io::Read + Send>| {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = from.read_to_end(&mut bytes);
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+        };
+        let out = read(Box::new(command.stdout.take().unwrap()));
+        let error = read(Box::new(command.stderr.take().unwrap()));
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(status) = command.try_wait().unwrap() {
+                return Ok((status.code(), out.join().unwrap(), error.join().unwrap()));
+            }
+            if started.elapsed() >= limit {
+                let _ = command.kill();
+                let _ = command.wait();
+                return Err(format!("no answer to `oy {}` at hub-{i} in {limit:?}", args.join(" ")));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Rows of a stray table that are still there on any hub (`device`/`user_id` as hex).
     fn stray_rows(&self, sql: &str, hex: &str) -> i64 {
         (0..3)

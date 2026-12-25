@@ -1737,47 +1737,98 @@ async fn a_late_push_token_brings_no_push_for_what_is_withheld() {
     }
 }
 
-/// One answer of `oy status --json`: when it was asked, how long it took, and what it said or why not.
+/// What `oy status --json` answered at one hub while another was removed: only what is checked, however often it was asked.
+#[derive(Debug, Default)]
 struct Told {
-    at: Duration,
-    took: Duration,
-    said: Result<serde_json::Value, String>,
+    asked: usize,
+    longest: Duration,
+    /// How many were no answer, the first and the last of them: when, and why.
+    failed: usize,
+    failures: [Option<(Duration, String)>; 2],
+    /// How many had the removed one retired and still listed.
+    retired: usize,
+    /// How many were wrong, and the first of them.
+    wrong: usize,
+    first_wrong: Option<String>,
 }
 
-/// `oy status --json` over and over at each hub, from before `remove` is asked of `via` until `after` it is done: each
-/// hub's answers, and when the remove began and ended.
+/// How long a hub may take to be removed: far more than it takes (half a second), and than Murmur gives one that hands
+/// over nothing more (a minute).
+const REMOVED_WITHIN: Duration = Duration::from_secs(120);
+
+/// `oy status --json` over and over at each hub, with a pause, from before `name` is removed by `via` until `after` it is
+/// out: what each told, by `check` of an answer or of why there was none, whether the remove had begun; whether it had
+/// the removed one retired and still listed, or what is wrong. And how long the remove took. An error, if it is not
+/// done `within`: what it said, asked again as an operator would.
 fn asked_while_removed(
     cluster: &MurmCluster,
     via: usize,
     name: &str,
-    after: Duration,
-) -> (Vec<Vec<Told>>, [Duration; 2]) {
-    let (started, done) = (std::time::Instant::now(), std::sync::atomic::AtomicBool::new(false));
+    [after, within]: [Duration; 2],
+    check: impl Fn(usize, &Result<serde_json::Value, String>, bool) -> Result<bool, String> + Sync,
+) -> Result<(Vec<Told>, Duration), String> {
+    /// Ends the questions however the remove ends, a panic too: the scope waits for them.
+    struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let (done, begun) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
+    let started = std::time::Instant::now();
     std::thread::scope(|scope| {
-        let ask = |i: usize| {
-            let mut told = Vec::new();
+        let ending = Done(&done);
+        let (done, begun, check) = (&done, &begun, &check);
+        let ask = move |i: usize| {
+            let mut told = Told::default();
             while !done.load(Ordering::SeqCst) {
                 let at = started.elapsed();
-                let (code, out, error) = cluster.try_command(i, &["status", "--json"]);
-                let said = match code {
-                    Some(0) => Ok(serde_json::from_str(&out).unwrap()),
-                    _ => Err(format!("{code:?} {}", error.trim())),
+                let said = match cluster.command_within(i, &["status", "--json"], Duration::from_secs(40)) {
+                    Ok((Some(0), out, _)) => Ok(serde_json::from_str(&out).unwrap()),
+                    Ok((code, _, error)) => Err(format!("{code:?} {}", error.trim())),
+                    Err(no_end) => Err(no_end),
                 };
-                told.push(Told { at, took: started.elapsed() - at, said });
+                let took = started.elapsed() - at;
+                (told.asked, told.longest) = (told.asked + 1, told.longest.max(took));
+                match check(i, &said, begun.load(Ordering::SeqCst)) {
+                    Ok(retired) => told.retired += usize::from(retired),
+                    Err(wrong) => {
+                        told.wrong += 1;
+                        told.first_wrong.get_or_insert(format!("at {at:?}: {wrong}"));
+                    }
+                }
+                if let Err(why) = said {
+                    told.failed += 1;
+                    told.failures[usize::from(told.failed > 1)] = Some((at, why));
+                }
+                std::thread::sleep(Duration::from_millis(20));
             }
             told
         };
         let asking: Vec<_> = (0..3).map(|i| scope.spawn(move || ask(i))).collect();
         std::thread::sleep(Duration::from_secs(2));
-        let began = started.elapsed();
-        while cluster.try_command(via, &["remove", name]).0 != Some(0) {
-            assert!(started.elapsed() < Duration::from_secs(90), "{name} is not removed");
-            std::thread::sleep(Duration::from_millis(200));
+        begun.store(true, Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        let mut words = Vec::new();
+        loop {
+            let left = within.saturating_sub(began.elapsed());
+            match cluster.command_within(via, &["remove", name], left) {
+                Ok((Some(0), ..)) => break,
+                Ok((code, _, error)) => words.push(format!("after {:?}: {code:?} {}", began.elapsed(), error.trim())),
+                Err(no_end) => words.push(no_end),
+            }
+            if began.elapsed() + Duration::from_secs(1) >= within {
+                let last = words.split_off(words.len().saturating_sub(3));
+                return Err(format!(
+                    "{name} is not removed within {within:?}; `oy remove {name}` said last: {last:#?}"
+                ));
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
-        let ended = started.elapsed();
+        let took = began.elapsed();
         std::thread::sleep(after);
-        done.store(true, Ordering::SeqCst);
-        (asking.into_iter().map(|asking| asking.join().unwrap()).collect(), [began, ended])
+        drop(ending);
+        Ok((asking.into_iter().map(|asking| asking.join().unwrap()).collect(), took))
     })
 }
 
@@ -1815,43 +1866,36 @@ async fn status_answers_while_a_hub_is_removed() {
             })
             .await;
         }
-        let (told, [began, ended]) =
-            tokio::task::block_in_place(|| asked_while_removed(&cluster, leader, &name, Duration::from_secs(6)));
-        let mut retired = 0;
-        for (i, told) in told.iter().enumerate() {
-            let longest = told.iter().map(|t| t.took).max().unwrap();
-            let failed: Vec<_> = told.iter().filter_map(|t| t.said.as_ref().err().map(|e| (t.at, e))).collect();
-            eprintln!(
-                "STATUS {case}: hub-{i}{}: {} asked, the longest {longest:?}, removed {began:?} to {ended:?}, failed {:?}",
-                if i == gone { " (removed)" } else { "" },
-                told.len(),
-                (failed.len(), failed.first(), failed.last())
-            );
-            assert!(longest < Duration::from_secs(30), "{case}: hub-{i} took {longest:?}");
-            for t in told {
-                match &t.said {
-                    Ok(said) => {
-                        let members = said["members"].as_array().unwrap();
-                        let listed = members.iter().find(|m| m["id"] == name);
-                        let waits = said["group_send"]["waits_for"].as_array().unwrap();
-                        if listed.is_none_or(|m| m["retired"] == true) {
-                            retired += usize::from(listed.is_some());
-                            assert!(
-                                waits.iter().all(|w| w["node"] != name),
-                                "{case}: hub-{i} at {:?}: {waits:?}",
-                                t.at
-                            );
-                        }
-                    }
-                    // Only the removed one has nobody to answer: down before, or gone once it is out.
-                    Err(why) => assert!(
-                        i == gone && (case == "waited for and down" || t.at + t.took >= began),
-                        "{case}: hub-{i} at {:?}: {why}",
-                        t.at
-                    ),
+        let check = |i: usize, said: &Result<serde_json::Value, String>, begun: bool| match said {
+            Ok(said) => {
+                let listed = said["members"].as_array().unwrap().iter().find(|m| m["id"] == name);
+                let waits = &said["group_send"]["waits_for"];
+                let named = waits.as_array().is_none_or(|waits| waits.iter().any(|w| w["node"] == name));
+                match listed.is_none_or(|m| m["retired"] == true) {
+                    true if named => Err(format!("it is out, and waited for: {waits}")),
+                    out => Ok(out && listed.is_some()),
                 }
             }
+            // Only the removed one has nobody to answer: down before, or gone once it is out.
+            Err(_) if i == gone && (case == "waited for and down" || begun) => Ok(false),
+            Err(why) => Err(why.clone()),
+        };
+        let times = [Duration::from_secs(6), REMOVED_WITHIN];
+        let asked = tokio::task::block_in_place(|| asked_while_removed(&cluster, leader, &name, times, check));
+        let (told, took) = asked.unwrap_or_else(|not| panic!("{case}: {not}"));
+        for (i, told) in told.iter().enumerate() {
+            eprintln!(
+                "STATUS {case}: hub-{i}{}: {} asked, the longest {:?}, removed in {took:?}, {} failed {:?}",
+                if i == gone { " (removed)" } else { "" },
+                told.asked,
+                told.longest,
+                told.failed,
+                told.failures
+            );
+            assert!(told.longest < Duration::from_secs(30), "{case}: hub-{i} took {:?}", told.longest);
+            assert_eq!(told.wrong, 0, "{case}: hub-{i} {}", told.first_wrong.as_deref().unwrap_or_default());
         }
+        let retired: usize = told.iter().map(|told| told.retired).sum();
         eprintln!("STATUS {case}: {retired} answers with it retired and still listed");
         wait_for("on without it", Duration::from_secs(40), || {
             [leader, third].iter().all(|i| says(&cluster, *i) == ("group sending is on".to_owned(), Vec::new()))
