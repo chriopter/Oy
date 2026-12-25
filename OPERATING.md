@@ -520,6 +520,10 @@ whatever its configuration says. So the order does not matter; the simple one:
 
 Lowering it again, or the 3 hours, break nothing: groups larger already keep working and only grow no more.
 
+Clients from before `group_size` (Yo before 1.1) read and write in a group past 20, but from 22 members on cannot
+leave it by themselves (Oy spec 4.4, Kept); the hub cannot see that one is in a group. So raise it once few are left,
+or with a `min_build` that turns them away: then none is in this state.
+
 **Back to v0.8.0** with a group past 20 there: its members go on receiving and sending at every node, but the v0.8.0 node
 answers `400` to any change of such a group (rename, remove, leave, a join's own key; those that land on a new node work)
 and to a photo or video for more than 320 devices. The apps say so and do not try again by themselves (a join's key
