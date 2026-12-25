@@ -2261,8 +2261,8 @@ printf '%s' "$s" | {SUMMARY}
     return Step("check", "final check", n, "".join(lines))
 
 
-# `oy status --json` on stdin, a name as argv[1]: "gone" (no member by that name, not a voter), "retired" (removed
-# and no voter any more), "retired-voter" (retired or still in seats.voters while still holding a vote), or
+# `oy status --json` on stdin, a name as argv[1]: "gone" (no member by that name, not a voter), "retired-voter" (retired
+# or still in seats.voters while still holding a vote), or
 # "ID GENERATION" of the live member to remove (a live one first: a name re-added after a removal).
 MEMBER = """import json, sys
 s = json.load(sys.stdin)
@@ -2270,14 +2270,13 @@ if "members" not in s and "seats" not in s:
     sys.exit(1)
 name = sys.argv[1]
 ms = [m for m in s.get("members") or [] if m.get("id") == name]
-live = [m for m in ms if not m.get("retired")]
 voter = any(m.get("voter") for m in ms) or any(v.get("id") == name for v in (s.get("seats") or {}).get("voters") or [])
+# One retired and still listed has not handed over what it holds (a remove that broke off): it goes on.
+live = [m for m in ms if not m.get("retired")] or ([] if voter else ms)
 if live:
     print("%s %s" % (live[0]["member_id"], live[0]["generation"]))
 elif voter:
     print("retired-voter")
-elif ms:
-    print("retired")
 else:
     print("gone")
 """
@@ -2306,7 +2305,7 @@ VOTER_STATUS_S = 15  # each status call at most this: a hung one never stretches
 
 
 def member_out(src: Node, n: Node) -> Step:
-    """`oy remove` of `n` on `src`, safe to repeat: done when `n` is no member or retired already; otherwise by id and
+    """`oy remove` of `n` on `src`, safe to repeat: done when `n` is no member, or retired and a voter; otherwise by id and
     generation (never another node that took the name), tried 3 times, each unknown outcome re-checked in the status
     (`peer did not reply` while the removal did commit). A retired node that still votes is not stopped until
     `voter_gone` sees the voter change land."""
@@ -2319,7 +2318,6 @@ for try in 1 2 3 4; do
   m=$(look) || {{ echo "refused: no status from {src.id}'s hub" >&2; exit 1; }}
   case "$m" in
     gone) echo "{n.id}: no member (removed already)"; exit 0 ;;
-    retired) echo "{n.id}: retired (removed)"; exit 0 ;;
     retired-voter) echo "{n.id}: retired, still a voter (waiting for the voter change to land)"; exit 0 ;;
   esac
   [ "$try" = 4 ] && break

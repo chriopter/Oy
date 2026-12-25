@@ -119,7 +119,7 @@ def test_an_unknown_outcome_that_committed_is_done_and_the_rest_runs(fake, no_pr
     remove(fake)
     st = fake.state()
     assert st["calls"][1] == ["remove", "--id", "4", "--generation", "1"], st["calls"]
-    assert any(m["retired"] for m in st["members"] if m["id"] == "hub-8")
+    assert not any(m["id"] == "hub-8" for m in st["members"]), "retired is not gone: the second try ends it"
     out = fake.log()
     assert "systemctl disable --now oy.socket" in out, out
     assert "systemctl disable --now oy.service" in out, out  # the hub off: the old remove stopped before it
@@ -335,3 +335,12 @@ def test_remove_stops_and_disables_the_hub_socket_unit_before_the_service(fake, 
     assert "systemctl disable --now oy-dev.service\n" in out, out
     assert out.index("systemctl disable --now oy-dev.socket\n") < out.index("systemctl disable --now oy-dev.service\n")
     assert no_provider == ["hub-8"]
+
+
+def test_a_learner_whose_handover_broke_off_keeps_its_hub_and_server(fake, no_provider):
+    """Retired and still listed: it holds rows no other hub took. It was taken for removed, its server deleted."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4", retired=True), stuck=True)
+    with pytest.raises(run.Failed) as e:
+        remove(fake)
+    assert "still a member" in str(e.value), e.value
+    assert "disable --now oy.service" not in fake.log() and no_provider == []
