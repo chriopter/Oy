@@ -3375,13 +3375,28 @@ fn hook_id() -> Option<String> {
     Some(crate::blobs::hex(&id))
 }
 
+/// The headers by which a proxy says whom it speaks for: none goes on to a service. A sender cannot have signed them,
+/// they are written on the way.
+const ADDRESS_HEADERS: [&str; 9] = [
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "cf-pseudo-ipv4",
+    "forwarded",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-forwarded-for",
+    "x-real-ip",
+];
+
 /// A web call as its instance gets it: the path after `/v1/svc/NAME/hook/`, the query, the headers but the caller's
 /// cookies and address, the body as text (when it is) and in base64.
 fn hook_request(id: &str, method: &Method, uri: &Uri, headers: &HeaderMap, body: &Bytes) -> Value {
     let path = uri.path().splitn(6, '/').nth(5).unwrap_or("").to_owned();
     let kept: BTreeMap<String, String> = headers
         .iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "cookie" | "authorization-proxy" | "cf-connecting-ip"))
+        .filter(|(name, _)| !matches!(name.as_str(), "cookie" | "authorization-proxy"))
+        .filter(|(name, _)| !ADDRESS_HEADERS.contains(&name.as_str()))
         .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
         .collect();
     let text = std::str::from_utf8(body).ok().map(str::to_owned);
@@ -3952,6 +3967,44 @@ mod tests {
         let answer = home.router().oneshot(ask("api.example.org", "/")).await.unwrap();
         assert_eq!(answer.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(answer.headers()["location"], "https://example.org/services");
+    }
+
+    /// Whatever header says where a web call came from, however it is written and however often, the service does not get
+    /// it, nor does a call handed to another node carry it (`hand_over` writes this very request). All else goes along,
+    /// what a sender signs with too: the body to the byte.
+    #[test]
+    fn a_web_call_tells_a_service_nothing_of_the_caller_s_address() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("X-Forwarded-For", "192.0.2.7"),
+            ("x-forwarded-for", "192.0.2.7, 198.51.100.4"),
+            ("Forwarded", "for=192.0.2.7;proto=https"),
+            ("FORWARDED", "for=\"[2001:db8:77::1]\""),
+            ("X-Real-IP", "192.0.2.7"),
+            ("True-Client-IP", "192.0.2.7"),
+            ("CF-Connecting-IP", "192.0.2.7"),
+            ("cf-connecting-ip", "192.0.2.7"),
+            ("CF-Connecting-IPv6", "2001:db8:77::1"),
+            ("Cf-Pseudo-IPv4", "192.0.2.7"),
+            ("X-Client-IP", "192.0.2.7"),
+            ("X-Cluster-Client-IP", "192.0.2.7"),
+            ("Cookie", "a=b"),
+            ("Authorization", "Bearer key"),
+            ("X-Hub-Signature-256", "sha256=00ff"),
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-Proto", "https"),
+        ] {
+            headers.append(axum::http::HeaderName::try_from(name).unwrap(), value.parse().unwrap());
+        }
+        let uri: Uri = "/v1/svc/ping/hook/a/b?c=d".parse().unwrap();
+        let body = Bytes::from_static(b"{\"a\" : 1}\n");
+        let request = hook_request("00", &Method::POST, &uri, &headers, &body);
+        let kept: Vec<&str> = request["headers"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(kept, ["authorization", "content-type", "x-forwarded-proto", "x-hub-signature-256"]);
+        let text = request.to_string();
+        assert!(!text.contains("192.0.2.") && !text.contains("198.51.100.") && !text.contains("2001:db8"), "{text}");
+        assert_eq!((request["path"].as_str(), request["query"].as_str()), (Some("a/b"), Some("c=d")));
+        assert_eq!(request["body_b64"], oyip::b64(&body));
     }
 
     #[test]
