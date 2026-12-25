@@ -568,16 +568,19 @@ configuration asked for when it was taken.
    node with such rows on it cannot be removed while it runs the release before. There too the deleted ones go after a
    day, unless a remove was tried before, and the kept ones never: then this release on that node, with the section or
    without, and remove it ("Removing a member that runs a release before group messages").
-1. `oy group-send-back` on the node that goes back first. The mesh takes no more of them until that node starts again,
-   and all that wait, at every node, become ordinary envelopes of the same id and time, but for those *kept for devices
-   on an app that cannot read them*: such an app would drop and acknowledge one. It ends with `ok:` and both numbers; on
-   an error (a node that does not answer, say) run it again: whatever it ended in, nothing is lost or handed out twice.
-   What is kept stays in its two tables, which a release before leaves alone, and is handed out once the hubs run a
-   release that has them again and the device's app reads them, within the usual time envelopes are kept. The hub goes by
-   what the device's last fetch named (`device_build`: a build its app is not below; written once the app reads them,
-   then only when it is put back, or new again). A device that has not fetched since they are taken is not known, and what
-   waits for it is kept as well: late, not lost. The command takes a minute: so long a node may need to tell of an app
-   that was put back.
+1. `oy group-send-back` on the node that goes back first. Always on one node at a time: it has ended there before it
+   is run on another. Breaking the command off (Ctrl-C, a lost connection) does not end it, the node works on: it no
+   longer runs once `oy status --json` on that node answers, or that node's hub was stopped. That does not mean it is
+   done: run it again, on one node, until it ends with `ok:`. The mesh takes no more of them until that node starts
+   again, and all that wait, at every node, become ordinary envelopes of the same id and time, but for those *kept for
+   devices on an app that cannot read them*: such an app would drop and acknowledge one. It ends with `ok:` and both
+   numbers; on an error (a node that does not answer, say) run it again: whatever it ended in, nothing is lost or
+   handed out twice. What is kept stays in its two tables, which a release before leaves alone, and is handed out once
+   the hubs run a release that has them again and the device's app reads them, within the usual time envelopes are
+   kept. The hub goes by what the device's last fetch named (`device_build`: a build its app is not below; written
+   once the app reads them, then only when it is put back, or new again). A device that has not fetched since they are
+   taken is not known, and what waits for it is kept as well: late, not lost. The command takes a minute: so long a
+   node may need to tell of an app that was put back.
 2. `oy status --json` names in `group_send` whether they are taken (`on`) or `configured`, the `rows` that wait at each node, those
    `kept` there, and the `bodies` here. `oy-deploy update` refuses a binary that does not know the table while any node
    has `rows`, does not say, or this one has the section. It does not wait for the `kept` ones.
