@@ -10,7 +10,7 @@ use oy_client::{Error, Event, Memory, Response, Transport};
 use oy_hub::config::{AppConfig, Config};
 use oy_hub::{push, Hub};
 use oyip::net::api;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::ThreadId;
 
@@ -1087,6 +1087,61 @@ fn a_friends_new_device_is_heard_and_written_to_all_the_same() {
     println!("the new device had its first after {sent} sent: {there:?}");
     assert_eq!(had, (1..=sent).map(|n| n.to_string()).collect::<Vec<_>>());
     assert_eq!(came, ["from the new one"]);
+}
+
+/// Who was asked after for one answer of the inbox is asked after again for the next one, though it reads the same (empty
+/// both times): in between another process of the app (an iPhone's extension) kept what a still newer device sent.
+#[test]
+fn a_newer_device_s_message_kept_by_another_process_is_asked_after() {
+    let w = world();
+    let (a, mut b) = friends(&w, "KEPT");
+    let me = a.with(|c| c.user_id().to_owned());
+    let passed = Arc::new(AtomicU64::new(0));
+    let (clock, wall) = (passed.clone(), || std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64);
+    a.with(|c| c.set_clock(Arc::new(move || wall() + clock.load(SeqCst))));
+    let minute = || {
+        passed.fetch_add(61_000, SeqCst);
+        a.with(|c| c.pass_time_for_tests(61_000));
+    };
+    let unanswered =
+        |_: &str, path: &str| (path == api::LOOKUP).then(|| Ok(Response { status: 503, body: Vec::new() }));
+    let mut second = register(Inside::new(&w.url, 0), "KEPTBBB", Some(b.account_secret()), &w.zk);
+    drain(&mut b);
+    drain(&mut second);
+    second.send(&me, text("one")).unwrap();
+    a.wire.hook(unanswered);
+    for _ in 0..3 {
+        assert!(texts(&sync(&a).0).is_empty());
+    }
+    assert!(a.with(|c| c.deferred()) > 0);
+    let empty = a.wire.inbox.lock().unwrap().last().unwrap().clone();
+    a.wire.hook(move |method, path| {
+        let sends = method == "POST" && path.starts_with("/v1/inbox/") && path != "/v1/inbox/ack";
+        // What it sends itself would tell it of the newest device.
+        let unsent = sends.then(|| Ok(Response { status: 503, body: Vec::new() }));
+        let empty = || Ok(Response { status: 200, body: empty.clone() });
+        unsent.or_else(|| (method == "GET" && path.starts_with("/v1/inbox")).then(empty))
+    });
+    minute();
+    assert_eq!(texts(&sync(&a).0), ["one"]);
+
+    let mut third = register(Inside::new(&w.url, 0), "KEPTBBB", Some(b.account_secret()), &w.zk);
+    drain(&mut b);
+    drain(&mut third);
+    third.send(&me, text("two")).unwrap();
+    let wire = Wire::new(&w);
+    let mut other = again(&w, &wire, &a.with(|c| c.saved()));
+    // Asked for the one before this very minute.
+    assert!(!texts(&other.sync(0).unwrap()).contains(&"two".to_owned()));
+    assert!(other.deferred() > 0);
+    let kept = other.saved();
+    a.with(|c| c.reload_snapshot(kept.state, kept.records).unwrap());
+    let mut came = Vec::new();
+    for _ in 0..4 {
+        minute();
+        came.extend(texts(&sync(&a).0));
+    }
+    assert_eq!(came, ["two"], "{:?}", a.with(|c| c.drop_reasons().to_vec()));
 }
 
 /// The hub asks for a pause: whatever others save meanwhile, and however the step ends, nobody is asked about again

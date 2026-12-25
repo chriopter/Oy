@@ -161,6 +161,10 @@ impl<C: AppContent> Client<C> {
         if !self.parked.is_empty() {
             self.state.deferred = std::mem::take(&mut self.parked);
         }
+        // Read to its end, it says nothing for the next one, though that may read the same.
+        if !received.as_ref().is_err_and(line::is_closed) {
+            self.refreshed = Default::default();
+        }
         received
     }
 
