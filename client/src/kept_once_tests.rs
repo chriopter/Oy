@@ -203,19 +203,39 @@ impl World {
 
     /// What this device has due for the writer, given to it; what the writer then sends again.
     fn asks(&mut self, who: usize) -> Vec<Vec<u8>> {
+        let asks = self.asks_sent(who);
+        self.answers(who, &asks)
+    }
+
+    /// The envelopes of what this device asks the writer for now.
+    fn asks_sent(&mut self, who: usize) -> Vec<Vec<u8>> {
         self.me.answer_due().unwrap();
-        let (their_id, my_id) = (self.them[who].user_id().to_owned(), self.me.user_id().to_owned());
-        let device = self.them[who].state.device_key;
-        let asks: Vec<Vec<u8>> = (self.me.state.outbox.iter())
-            .filter(|o| o.user == their_id && o.device == Some(device))
-            .map(|o| o.plain.clone())
+        let (user, device) = (self.them[who].user_id().to_owned(), self.them[who].state.device_key);
+        let asks: Vec<Vec<u8>> = (std::mem::take(&mut self.me.state.outbox).into_iter())
+            .filter(|o| o.user == user && o.device == Some(device))
+            .map(|o| o.plain)
             .collect();
-        self.me.state.outbox.clear();
-        let address = self.them[who].address(&my_id, 1).unwrap();
-        let my_device = self.me.state.device_key;
-        for ask in &asks {
-            self.them[who].decryption_error(&my_id, my_device, &address, ask).unwrap();
-        }
+        asks.iter().map(|ask| self.asking(who, ask)).collect()
+    }
+
+    fn asking(&mut self, who: usize, ask: &[u8]) -> Vec<u8> {
+        let (user, device) = (self.them[who].user_id().to_owned(), self.them[who].state.device_key);
+        let (copies, _) = self.me.encrypt_for(&user, ask, true, &[device]).unwrap();
+        let own = identity::account_pair(&self.me.state.account_secret).unwrap();
+        let to = signal::identity_of(&self.them[who].my_account_key()).unwrap();
+        sealed::seal(&certificate(&self.me), &own, &to, for_device(&copies, self.them[who].state.device_number), false)
+            .unwrap()
+    }
+
+    /// What the writer sends this device after these envelopes of its.
+    fn answers(&mut self, who: usize, asks: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let (my_id, received_ms) = (self.me.user_id().to_owned(), self.now());
+        let items = asks.iter().map(|envelope| {
+            self.inbox += 1;
+            api::InboxItem { id: self.inbox, received_ms, envelope: envelope.clone().into() }
+        });
+        let inbox = api::Inbox { prekeys_left: 100, items: items.collect() };
+        self.them[who].inbox(Response { status: status::OK, body: encode(&inbox) }, 1, false).unwrap();
         let again: Vec<Vec<u8>> =
             std::mem::take(&mut self.them[who].state.outbox).into_iter().map(|o| o.plain).collect();
         let each = again.iter().map(|plain| {
@@ -224,6 +244,14 @@ impl World {
         });
         let each: Vec<Vec<u8>> = each.collect();
         each.iter().map(|payload| self.enveloped(who, payload)).collect()
+    }
+
+    /// One of the writer's that waits here, kept there to be sent again.
+    fn waits(&mut self, who: usize, text: &str) {
+        let one = self.once(who, text);
+        let message = self.text(text).encode().unwrap();
+        self.keeps(who, message);
+        self.gets(&[one]).unwrap();
     }
 
     /// The writer keeps a message to send it again, as any it sent.
@@ -581,19 +609,111 @@ fn whoever_asks_for_the_same_is_answered() {
 #[test]
 fn an_ask_that_never_went_is_made_again() {
     let mut w = world(&[(7, 17)]);
-    let one = w.once(0, "one");
-    let message = w.text("one").encode().unwrap();
-    w.keeps(0, message);
-    w.gets(&[one]).unwrap();
+    w.waits(0, "one");
     w.pass(60_000);
     w.me.answer_due().unwrap();
     let ask = w.me.state.outbox.iter().find(|o| o.device.is_some()).unwrap().seq;
+    w.pass(24 * HOUR_MS);
+    w.gets(&[]).unwrap();
+    w.me.answer_due().unwrap();
+    assert_eq!(w.me.state.outbox.iter().filter(|o| o.device.is_some()).count(), 1, "not twice at a time");
     w.me.end_waiting(ask, "a friend's new key did not come");
     w.gets(&[]).unwrap();
     let again = w.asks(0);
     assert_eq!(again.len(), 1);
     w.gets(&again).unwrap();
     assert_eq!((w.shown(), w.me.state.waiting.len()), (vec!["one".to_owned()], 0));
+}
+
+/// The day until the next begins once the hub took it, however long it waited here.
+#[test]
+fn an_ask_counts_from_when_it_went() {
+    let mut w = world(&[(7, 17)]);
+    w.waits(0, "one");
+    w.pass(60_000);
+    w.me.answer_due().unwrap();
+    w.pass(23 * HOUR_MS);
+    let ask = w.me.state.outbox.pop_front().unwrap();
+    w.me.ask_went(&ask);
+    for (hours, asks) in [(23, 0), (1, 1)] {
+        w.pass(hours * HOUR_MS);
+        w.gets(&[]).unwrap();
+        assert_eq!(w.asks(0).len(), asks);
+    }
+}
+
+/// What was asked for and still waits is asked for once more after a day, for its answer may be lost: shown once, also if
+/// both come. No app wakes for that, and it ends with who may not be asked any more.
+#[test]
+fn an_answer_that_is_lost_is_asked_for_again() {
+    for late in [false, true] {
+        let mut w = world(&[(7, 17)]);
+        w.waits(0, "one");
+        w.pass(60_000);
+        w.gets(&[]).unwrap();
+        let first = w.asks(0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(w.me.waiting_due(), None, "nothing to wake for");
+        w.pass(23 * HOUR_MS);
+        w.gets(&[]).unwrap();
+        assert_eq!(w.asks(0).len(), 0, "within the day");
+        w.pass(HOUR_MS);
+        assert_eq!(w.me.waiting_due(), None, "nor now");
+        w.gets(&[]).unwrap();
+        w.restarts();
+        let second = w.asks(0);
+        assert_eq!(second.len(), 1, "the second is no repeat of the first");
+        if late {
+            w.gets(&first).unwrap();
+        }
+        w.gets(&second).unwrap();
+        w.gets(&first).unwrap();
+        assert_eq!((w.shown(), w.me.state.waiting.len()), (vec!["one".to_owned()], 0));
+        w.pass(24 * HOUR_MS);
+        w.gets(&[]).unwrap();
+        assert_eq!(w.asks(0).len(), 0, "it came");
+        w.waits(0, "two");
+        w.gets(&[]).unwrap();
+        assert_eq!(w.asks(0).len(), 1);
+        let user = w.them[0].user_id().to_owned();
+        w.me.state.contacts.get_mut(&user).unwrap().blocked = true;
+        w.pass(24 * HOUR_MS);
+        w.gets(&[]).unwrap();
+        assert!(w.me.state.contacts[&user].decryption_errors.is_empty(), "blocked");
+    }
+}
+
+/// The hub hands out an envelope again until it is acknowledged: the same ask is answered once.
+#[test]
+fn the_same_ask_handed_out_again_is_answered_once() {
+    let mut w = world(&[(7, 17)]);
+    w.waits(0, "one");
+    w.pass(60_000);
+    let ask = w.asks_sent(0);
+    assert_eq!(w.answers(0, &ask).len(), 1);
+    w.pass(24 * HOUR_MS);
+    assert_eq!(w.answers(0, &ask).len(), 0);
+}
+
+/// Asked again they count as any: ten an hour, and those never asked for go first.
+#[test]
+fn asking_again_counts_in_the_hour() {
+    let mut w = world(&[(7, 17)]);
+    (0..10).for_each(|n| w.waits(0, &format!("old {n}")));
+    w.gets(&[]).unwrap();
+    assert_eq!(w.asks(0).len(), 10);
+    w.pass(23 * HOUR_MS);
+    (0..12).for_each(|n| w.waits(0, &format!("new {n}")));
+    w.gets(&[]).unwrap();
+    assert_eq!(w.asks(0).len(), 10);
+    // The day of the old ones is over, and two new ones found no room in the hour.
+    w.pass(HOUR_MS);
+    w.gets(&[]).unwrap();
+    let again = w.asks(0);
+    assert_eq!(again.len(), 10, "of twelve");
+    w.gets(&again).unwrap();
+    let shown = w.shown();
+    assert_eq!(shown.iter().filter(|text| text.starts_with("new")).count(), 2, "{shown:?}");
 }
 
 /// Who asks for a message again and may not have it, or not now: nothing leaves, and no key waits to.
@@ -606,7 +726,8 @@ fn who_may_not_have_it_is_sent_no_key_again() {
         ("unconfirmed", |c, me| c.state.contacts.get_mut(me).unwrap().unconfirmed = true, false),
         ("taken out", |c, me| c.state.groups.get_mut(&group_id()).unwrap().members.retain(|m| m != me), false),
     ];
-    for (what, change, gets) in cases {
+    // The first time they ask, or the next, the first answered before it changed.
+    for ((what, change, gets), next) in cases.into_iter().flat_map(|case| [(case, false), (case, true)]) {
         let mut w = world(&[(7, 17), (8, 18)]);
         w.them[0].state.group_send = true;
         w.them[0].least_at_once = 1;
@@ -628,10 +749,20 @@ fn who_may_not_have_it_is_sent_no_key_again() {
         let device = w.them[0].state.device_key;
         let ask = |o: &&state::Outgoing| o.user == their_id && o.device == Some(device);
         let ask = w.me.state.outbox.iter().find(ask).expect("asked").plain.clone();
-        let (my_device, them) = (w.me.state.device_key, &mut w.them[0]);
+        let my_device = w.me.state.device_key;
+        if next {
+            let first = w.asking(0, &ask);
+            assert_eq!(w.answers(0, &[first]).len(), 1);
+            w.them[0].state.chains_given.clear();
+            w.pass(24 * HOUR_MS);
+        }
+        let again = w.asking(0, &ask);
+        let received_ms = w.now();
+        let items = vec![api::InboxItem { id: 100, received_ms, envelope: again.into() }];
+        let them = &mut w.them[0];
         change(them, &my_id);
-        let address = them.address(&my_id, 1).unwrap();
-        them.decryption_error(&my_id, my_device, &address, &ask).unwrap();
+        let answer = Response { status: status::OK, body: encode(&api::Inbox { prekeys_left: 100, items }) };
+        them.inbox(answer, 1, false).unwrap();
         let has_key = |o: &state::Outgoing| {
             let plain = decode::<oyip::seal::envelope::Plain>(&o.plain).unwrap();
             control::sender_key_in(plain.content.as_slice()).is_some()

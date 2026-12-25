@@ -931,9 +931,13 @@ impl<C: AppContent> Client<C> {
         let Some(copy) = std::mem::take(&mut payload.copies).into_iter().find(|c| c.device_key == mine) else {
             return Ok(());
         };
-        // A decryption error of a message encrypted once is the same whoever asks: known by the device, too.
+        // A decryption error of a message encrypted once is the same whoever asks, and each time: known by the device and
+        // when it asked, too.
         let hash = match copy.kind {
-            KIND_PLAINTEXT => sha256(&[&payload.device_key[..], copy.message.as_slice()].concat()),
+            KIND_PLAINTEXT => {
+                let (device, at) = (&payload.device_key[..], payload.sent_at.to_be_bytes());
+                sha256(&[device, &at, copy.message.as_slice()].concat())
+            }
             _ => sha256(copy.message.as_slice()),
         };
         if payload.device_key == mine || self.state.seen.contains(&hash) {

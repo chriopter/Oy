@@ -1016,8 +1016,8 @@ pub struct Waiting {
     pub since: u64,
     /// The inbox was read once more since: its key did not come right behind it.
     pub read_on: u8,
-    /// Its device was asked to send it again.
-    pub asked: u8,
+    /// When its device was last asked to send it again (this device's clock, ms); 0: not yet.
+    pub asked: u64,
 }
 
 impl Serialize for Waiting {

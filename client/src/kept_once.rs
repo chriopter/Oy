@@ -21,6 +21,8 @@ const MOST_BYTES: usize = 4 << 20;
 const WAITS_MS: u64 = 30 * 24 * HOUR_MS;
 /// How often a device is asked in an hour to send something again.
 const ASKS_AN_HOUR: u32 = 10;
+/// How long after one the same is asked for once more, if it still waits: the answer may be lost.
+const ASK_ANEW_MS: u64 = 24 * HOUR_MS;
 
 /// One as it is tried: what it says of itself, its sender's identity by the certificate, and the message.
 pub(crate) struct Once {
@@ -148,7 +150,7 @@ impl<C: AppContent> Client<C> {
         }
         // First: one made later would take what waits for another state's.
         self.epoch()?;
-        about.asked = self.ask_again(&about).into();
+        about.asked = if self.ask_again(&about) { (self.clock)() } else { 0 };
         let record = [&identity.serialize()[..], &message].concat();
         self.records.waiting.put(&about.hash, record);
         let own = (about.user, about.number);
@@ -201,13 +203,21 @@ impl<C: AppContent> Client<C> {
         true
     }
 
-    /// An ask that goes no more, not taken by the hub: what it was for is asked for anew (`retry_waiting`).
-    pub(crate) fn not_asked(&mut self, item: &crate::state::Outgoing) {
-        let Some(device) = item.device else { return };
-        let of = |w: &Waiting| w.device == device && w.asked > 0 && ask_for(w).as_ref() == Some(&item.plain);
+    /// The hub took an ask: the day until the next begins now.
+    pub(crate) fn ask_went(&mut self, item: &crate::state::Outgoing) {
+        let (Some(device), now) = (item.device, (self.clock)()) else { return };
+        let of = |w: &Waiting| w.device == device && ask_for(w).as_ref() == Some(&item.plain);
         if self.state.waiting.iter().any(of) {
-            self.state.waiting.iter_mut().filter(|w| of(w)).for_each(|w| w.asked = 0);
+            self.state.waiting.iter_mut().filter(|w| of(w)).for_each(|w| w.asked = now);
         }
+    }
+
+    /// Whether an ask for it is still here, not yet taken by the hub.
+    fn ask_waits(&self, about: &Waiting) -> bool {
+        let (user, ask) = (hex(&about.user), ask_for(about));
+        self.state.contacts.get(&user).is_some_and(|c| {
+            c.decryption_errors.iter().any(|e| e.device == about.device && Some(&e.content) == ask.as_ref())
+        }) || self.state.outbox.iter().any(|o| o.device == Some(about.device) && Some(&o.plain) == ask.as_ref())
     }
 
     /// Whether an error noted is of a message that waits here and whose key may still come by itself: with the next read
@@ -267,7 +277,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// After an answer of the inbox: those whose sender key came are read, those kept for long enough go, and what is not
-    /// asked for yet is, as far as it may be. `before`: what waited before the answer; `whole`: it was read to its end.
+    /// asked for yet, or not for a day, is, as far as it may be. `before`: what waited before the answer; `whole`: it was read to its end.
     /// Whether anything changed.
     pub(crate) fn retry_waiting(&mut self, before: crate::state::Shared<Vec<Waiting>>, whole: bool) -> bool {
         if self.state.waiting.is_empty() {
@@ -307,10 +317,13 @@ impl<C: AppContent> Client<C> {
             }
             changed = true;
         }
-        let unasked: Vec<Waiting> = self.state.waiting.iter().filter(|w| w.asked == 0).cloned().collect();
-        for about in unasked {
+        // Those never asked for first.
+        let due = |w: &&Waiting| w.asked == 0 || passed(now, w.asked, ASK_ANEW_MS) && !self.ask_waits(w);
+        let mut due: Vec<Waiting> = self.state.waiting.iter().filter(due).cloned().collect();
+        due.sort_by_key(|w| w.asked);
+        for about in due {
             if self.ask_again(&about) {
-                self.state.waiting.iter_mut().filter(|w| w.hash == about.hash).for_each(|w| w.asked = 1);
+                self.state.waiting.iter_mut().filter(|w| w.hash == about.hash).for_each(|w| w.asked = now);
                 changed = true;
             }
         }

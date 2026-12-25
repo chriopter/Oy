@@ -137,7 +137,6 @@ impl<C: AppContent> Client<C> {
         let item = self.state.outbox.get(at).cloned()?;
         self.key_lost(seq, &item.user);
         self.forget_sent(&item);
-        self.not_asked(&item);
         self.state.outbox.remove(at);
         self.drop_one(why.to_owned());
         Some(item)
@@ -810,6 +809,7 @@ impl<C: AppContent> Client<C> {
                     self.key_word_taken(item.seq);
                     if let Some(sent) = self.state.outbox.iter().find(|o| o.seq == item.seq).cloned() {
                         self.chain_given(&sent);
+                        self.ask_went(&sent);
                     }
                 }
                 Some(Ok(response)) if response.status == status::CONFLICT => {
