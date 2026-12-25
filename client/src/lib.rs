@@ -3207,7 +3207,8 @@ impl<C: AppContent> Client<C> {
         }
         self.vault_step_quietly()?;
         self.sync_storage_quietly()?;
-        self.after_due = false;
+        // What the step left for a later one is due still.
+        self.after_due = self.left_in_step();
         Ok(())
     }
 

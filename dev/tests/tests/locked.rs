@@ -971,24 +971,41 @@ fn the_inbox_is_read_again_only_once_somebody_received() {
 #[test]
 fn a_step_writes_the_storage_once_whoever_changes_it() {
     let w = world();
-    let (a, b) = friends(&w, "WRITES");
-    let a = Arc::new(a);
-    let (other, friend, mut n) = (Arc::downgrade(&a), b.user_id().to_owned(), 0);
-    a.with(|c| c.set_friend(&friend, Some("first".into()), None)).unwrap();
-    a.wire.meanwhile(move |_, _| {
-        let Some(other) = other.upgrade() else { return };
-        n += 1;
-        other.with(|c| c.set_friend(&friend, Some(format!("n{n}")), None)).unwrap();
-    });
-    a.wire.take();
-    shared::maintenance(&*a, false).unwrap();
-    let asked = a.wire.take();
-    a.wire.itself();
-    assert_eq!(asked.iter().filter(|(_, r)| r == "PUT /v1/storage/pages").count(), 1, "{asked:?}");
-    assert!(a.with(|c| c.storage_saved_at()).is_none(), "said to be there");
-    sync(&a).1.unwrap();
-    shared::after_sync(&*a).unwrap();
-    assert!(a.with(|c| c.storage_saved_at()).is_some(), "left behind: {:?}", a.wire.take());
+    // The work after a sync leaves the rest for the next one too, not for a sync that finds something.
+    for after in [false, true] {
+        let (a, mut b) = friends(&w, &format!("WRITES{after}"));
+        let a = Arc::new(a);
+        let (other, friend, mut n) = (Arc::downgrade(&a), b.user_id().to_owned(), 0);
+        if after {
+            // As after a start: the record is read before it is written, after the pages.
+            a.with(|c| edit(c, |_| {}));
+            b.send(&a.with(|c| c.user_id().to_owned()), text("due")).unwrap();
+            sync(&a).1.unwrap();
+        }
+        a.with(|c| c.set_friend(&friend, Some("first".into()), None)).unwrap();
+        a.wire.meanwhile(move |_, path| {
+            // What is changed once all is written goes with the change's own step.
+            let Some(other) = other.upgrade().filter(|_| !path.ends_with("/ack")) else { return };
+            n += 1;
+            other.with(|c| c.set_friend(&friend, Some(format!("n{n}")), None)).unwrap();
+        });
+        a.wire.take();
+        if after {
+            _ = shared::after_sync(&*a).unwrap();
+        } else {
+            _ = shared::maintenance(&*a, false).unwrap();
+        }
+        let asked = a.wire.take();
+        a.wire.itself();
+        assert_eq!(asked.iter().filter(|(_, r)| r == "PUT /v1/storage/pages").count(), 1, "{after}: {asked:?}");
+        assert!(a.with(|c| c.storage_saved_at()).is_none(), "{after}: said to be there: {asked:?}");
+        _ = shared::after_sync(&*a).unwrap();
+        assert!(
+            a.with(|c| c.storage_saved_at()).is_some(),
+            "{after}: left behind: {:?} after {asked:?}",
+            a.wire.take()
+        );
+    }
 }
 
 /// The table in `line.rs`: an answer is not taken once another process changed, while it was on its way, what it is

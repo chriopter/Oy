@@ -678,6 +678,11 @@ impl<C: AppContent> Client<C> {
             .is_none_or(|(steps, since)| steps < LATER_STEPS && self.monotonic().saturating_sub(since) < LATER_MS)
     }
 
+    /// Whether the step left something for a later one (`puts_off`, `leaves_the_rest`).
+    pub(crate) fn left_in_step(&self) -> bool {
+        self.line.as_ref().is_some_and(|line| line.skipped)
+    }
+
     /// Whether what others changed since the step wrote the same goes with a later one, not again in this.
     pub(crate) fn leaves_the_rest(&mut self) -> bool {
         let left = self.may_put_off();
