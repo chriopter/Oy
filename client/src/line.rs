@@ -250,15 +250,21 @@ impl Line {
     pub(crate) fn ask_here(&mut self, may: impl Fn() -> bool) -> bool {
         self.keep_pauses();
         let mut refused: Vec<(String, Answer)> = Vec::new();
+        let mut lost: Option<String> = None;
         for q in self.questions.iter_mut().filter(|q| q.answer.is_none()) {
             if !may() {
                 return false;
             }
             let paused = refused.iter().find(|(kind, _)| kind == limit_kind(&q.path));
-            q.answer = Some(match paused {
-                Some((_, answer)) => answer.clone(),
-                None => q.transport.request(&q.method, &q.path, &q.headers, &q.body),
+            q.answer = Some(match (&lost, paused) {
+                (Some(lost), _) => Err(lost.clone()),
+                (None, Some((_, answer))) => answer.clone(),
+                (None, None) => q.transport.request(&q.method, &q.path, &q.headers, &q.body),
             });
+            // No network: the turn is not held for as many more requests that end so.
+            if let Some(Err(why)) = &q.answer {
+                lost.get_or_insert_with(|| why.clone());
+            }
             if pauses(q) {
                 refused.push((limit_kind(&q.path).to_owned(), q.answer.clone().expect("just asked")));
             }
@@ -270,8 +276,9 @@ impl Line {
     /// Asks what the last round noted, without the client: `TOGETHER` at a time. Whether more is to be asked.
     pub(crate) fn ask(&mut self) -> bool {
         self.keep_pauses();
+        let group: Vec<usize> = (0..self.questions.len()).filter(|n| self.questions[*n].answer.is_none()).collect();
+        let more = group.len() > TOGETHER;
         let mut due: Vec<&mut Question> = self.questions.iter_mut().filter(|q| q.answer.is_none()).collect();
-        let more = due.len() > TOGETHER;
         let ask = |q: &mut Question| {
             let turn = q.turn.clone();
             let _turn = turn.as_ref().map(|turn| turn.lock().unwrap_or_else(PoisonError::into_inner));
@@ -301,6 +308,15 @@ impl Line {
                 }
             }
         });
+        // None of a whole group was answered: no network, or no time left. The others are not asked in this step.
+        let why = |n: &usize| self.questions[*n].answer.as_ref().and_then(|answer| answer.as_ref().err()).cloned();
+        let lost: Option<Vec<String>> = group.iter().take(TOGETHER).map(why).collect();
+        if let (true, Some(why)) = (more, lost.and_then(|all| all.into_iter().next())) {
+            for q in self.questions.iter_mut().filter(|q| q.answer.is_none()) {
+                q.answer = Some(Err(why.clone()));
+            }
+            return false;
+        }
         more
     }
 
@@ -1090,6 +1106,49 @@ mod tests {
                 assert_eq!(c.receive_all(0), Err(Error::InboxBusy));
                 assert_eq!(hub.1.load(SeqCst), 3, "at once when another request was answered");
             }
+        }
+    }
+
+    /// With no network nobody asks on, group after group, each as long as a request may take: a whole group without an
+    /// answer is enough, in a hold a single one. One lost among others stops nobody.
+    #[test]
+    fn no_network_is_found_out_once() {
+        struct Lost(usize, AtomicUsize);
+        impl Transport for Lost {
+            fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                match self.1.fetch_add(1, SeqCst) < self.0 {
+                    true => Err("lost".into()),
+                    false => Ok(Response { status: status::OK, body: Vec::new() }),
+                }
+            }
+        }
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let many = 3 * TOGETHER;
+        for (lost, held, asked) in [(many, false, TOGETHER), (many, true, 1), (1, false, many)] {
+            let hub = Arc::new(Lost(lost, AtomicUsize::new(0)));
+            let mut c = Client::<Demo>::registering(hub.clone(), "LOST", None, None, None, Push::none(), None).unwrap();
+            let step = |c: &mut Client<Demo>| {
+                let answers = (0..many as u8).map(|n| c.on_line(true, "POST", api::LOOKUP, &[], &[n]));
+                Ok(answers.filter(|answer| answer.is_ok()).count())
+            };
+            let mut line = Line::default();
+            assert!(c.round(&mut line, step).unwrap().is_none());
+            match held {
+                true => assert!(line.ask_here(|| true)),
+                false => {
+                    while line.ask() {}
+                    line.asked();
+                }
+            }
+            assert_eq!(hub.1.load(SeqCst), asked, "{lost} lost, held {held}");
+            let had = c.round(&mut line, step).unwrap().expect("each has an answer").unwrap();
+            assert_eq!(had, many - lost, "{lost} lost, held {held}");
         }
     }
 
