@@ -7226,6 +7226,142 @@ fn a_build_of_before_in_between_loses_nothing_and_lets_answers_go() {
     }
 }
 
+/// What the hub answered to each delivery: a sealed one is taken with the account's key only.
+struct Taken(Arc<dyn Transport>, Arc<std::sync::Mutex<Vec<u16>>>);
+
+impl Transport for Taken {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let answer = self.0.request(method, path, headers, body);
+        if let (true, Ok(answer)) =
+            (method == "POST" && path.starts_with("/v1/inbox/") && !path.ends_with("/ack"), &answer)
+        {
+            self.1.lock().unwrap().push(answer.status);
+        }
+        answer
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// Does something else just before the hub gets a new key.
+struct BeforeKey(Arc<dyn Transport>, Meanwhile);
+
+impl Transport for BeforeKey {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if (method, path) == ("PUT", oyip::net::api::ACCESS_KEY) {
+            let what = self.1.lock().unwrap().take();
+            if let Some(what) = what {
+                what();
+            }
+        }
+        self.0.request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// The app is ended after a block, with what it reads after the new key still due, and a build of before has the database
+/// in between: it drops the note of that. Also where the account's other device made a later key and told the hub first.
+/// In the end it is one key for both devices, the friend and the hub, and whom either blocked is blocked.
+#[test]
+#[ignore = "needs OLDER_BIN, OLD_BIN and LAST_BIN"]
+fn a_build_of_before_in_between_leaves_the_last_key() {
+    for (n, bin) in ["OLDER_BIN", "OLD_BIN", "LAST_BIN"].into_iter().enumerate() {
+        for later in [false, true] {
+            let what = format!("{bin}, a later key {later}");
+            let (url, zk) = hub();
+            let zk = zk.of("dry").to_vec();
+            let transport = ohttp_as(&url, "dry", "ios/100");
+            let dir = std::env::temp_dir().join(format!("oy-key-{}-{bin}-{later}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut a, recovery) = with_pals(&transport, &zk, &format!("KEYOF{n}{later}"), 4);
+            let mut person = |who: &str| {
+                let taken = Arc::new(Taken(transport.clone(), Default::default()));
+                let mut person = register(taken.clone(), &format!("KEYOF{who}{n}{later}"), None, &zk);
+                a.send(person.user_id(), Demo::Text("first".into())).unwrap();
+                go_on(&mut person).unwrap();
+                person.accept(a.user_id()).unwrap();
+                person.send(a.user_id(), Demo::Text("first back".into())).unwrap();
+                go_on(&mut a).unwrap();
+                go_on(&mut person).unwrap();
+                (person, taken)
+            };
+            let ((mut friend, taken), (mut x, x_taken), (mut y, y_taken)) = (person("F"), person("X"), person("Y"));
+            let mut sibling = through(transport.clone(), &recovery, &zk);
+            for _ in 0..3 {
+                for c in [&mut a, &mut sibling, &mut friend, &mut x, &mut y] {
+                    go_on(c).unwrap();
+                }
+            }
+            let me = a.user_id().to_owned();
+            let file = dir.join("a.sqlite");
+            a.persist_to(Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None)), [9; 32]).unwrap();
+            drop(a);
+
+            let sibling = Arc::new(std::sync::Mutex::new(sibling));
+            let (other, whom) = (sibling.clone(), y.user_id().to_owned());
+            let does = later.then(|| -> Box<dyn FnOnce() + Send> {
+                Box::new(move || {
+                    let mut other = other.lock().unwrap();
+                    other.set_blocked(&whom, true).unwrap();
+                    go_on(&mut other).unwrap();
+                })
+            });
+            let line = Arc::new(BeforeKey(transport.clone(), std::sync::Mutex::new(does)));
+            let app = Behind::open(line, &zk, &file, &Default::default());
+            oy_client::shared::set_blocked(&app, x.user_id(), true).unwrap();
+            let state = app.client.lock().unwrap().saved().state;
+            assert!(state.access_key_unread.is_some() && !state.access_key_told, "{what}: the reading is due");
+            let theirs = sibling.lock().unwrap().saved().state.profile_key;
+            assert!(!later || theirs != state.profile_key, "{what}: the hub has the one of before");
+            drop(app);
+
+            let state = dir.join("state.json");
+            std::fs::write(&state, serde_json::to_vec(&(&url, &zk)).unwrap()).unwrap();
+            let mut old = std::process::Command::new(std::env::var(bin).expect(bin));
+            old.env("STATE", &state).env("READ", &file).env("APP", "dry/ios/100").env("WRITES", pal(77));
+            let ran = old.output().unwrap();
+            assert!(ran.status.success(), "{what}: {}", String::from_utf8_lossy(&ran.stderr));
+
+            let mut a = ready(Client::open_backed(transport.clone(), database(&file), [9; 32]).unwrap(), &zk);
+            let after = a.saved().state;
+            println!("{what}: noted {}, told {}", after.access_key_unread.is_some(), after.access_key_told);
+            let mut sibling = sibling.lock().unwrap();
+            for _ in 0..4 {
+                for c in [&mut a, &mut *sibling, &mut friend, &mut x, &mut y] {
+                    go_on(c).unwrap();
+                }
+            }
+            let states = [a.saved().state, sibling.saved().state];
+            let keys = states.each_ref().map(|s| (s.profile_key, s.access_key_told, s.access_key_unread.is_some()));
+            assert_eq!(keys[0], keys[1], "{what}");
+            assert_eq!((keys[0].1, keys[0].2), (true, false), "{what}");
+            assert_eq!(friend.saved().state.contacts.get(&me).and_then(|c| c.profile_key), keys[0].0, "{what}");
+            for state in &states {
+                let blocked = |who: &Client| state.contacts.get(who.user_id()).is_some_and(|c| c.blocked);
+                assert_eq!((blocked(&x), blocked(&y)), (true, later), "{what}");
+            }
+            // The hub's: a friend's message goes, a blocked one's does not.
+            let goes = |who: &mut Client, taken: &Taken| {
+                taken.1.lock().unwrap().clear();
+                let _ = who.send(&me, Demo::Text("end".into()));
+                let answers = taken.1.lock().unwrap().clone();
+                println!("{what}: answered {answers:?}");
+                answers.last().is_some_and(|status| *status < 300) && who.saved().state.outbox.is_empty()
+            };
+            assert!(goes(&mut friend, &taken), "{what}: the friend");
+            assert!(goes(&mut friend, &taken) && taken.1.lock().unwrap().len() == 1, "{what}: the friend, again");
+            assert!(!goes(&mut x, &x_taken), "{what}: x is blocked");
+            assert_eq!(goes(&mut y, &y_taken), !later, "{what}: y");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// The disk full at any save of an update from a build of before, of the storage's move and of a new key in it, and the
 /// app ended right there; every other time it starts once more with the disk still full. With room again it is the same
 /// device with every friend, what waited to go out and to come in is there once, the move is gone on with by itself, and

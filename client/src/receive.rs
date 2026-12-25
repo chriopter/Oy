@@ -86,8 +86,10 @@ impl<C: AppContent> Client<C> {
         Ok((response, self.asked_at((time, 0)).0))
     }
 
-    /// The storage, fetched once before anything is received, so its blocks hold from the first message on.
+    /// The storage, fetched once before anything is received, so its blocks hold from the first message on. Read again if
+    /// that is still due after a new key: another device may have blocked somebody whom this one gave it to.
     pub(super) fn storage_fetched(&mut self) -> Result<()> {
+        self.read_what_is_due()?;
         if self.state.storage_fetched {
             return Ok(());
         }

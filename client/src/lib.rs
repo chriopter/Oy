@@ -3455,6 +3455,26 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// What `profile_keys_until` left to be read after the hub took a new key.
+    pub(crate) fn read_what_is_due(&mut self) -> Result<()> {
+        let Some((_, _, at)) =
+            self.state.access_key_unread.filter(|_| !self.state.access_key_told && self.key_at_hub())
+        else {
+            return Ok(());
+        };
+        match self.read_storage_whole() {
+            Err(error) if retryable(&error) || error == Error::Replaced => return Err(error),
+            Err(error) => self.drop_one(format!("storage: {error}")),
+            Ok(()) => {}
+        }
+        // Another one there: told anew (`key_told_anew`).
+        if self.key_at_hub() {
+            (self.state.access_key_told, self.state.access_key_told_ms) = (true, at);
+            self.state.access_key_unread = None;
+        }
+        self.persist()
+    }
+
     /// The present key told, the hub hears of those of before it never did, as such: whoever has only one of them gets
     /// the word of their own through (`word_key`).
     fn tell_keys_of_before(&mut self) -> Result<()> {

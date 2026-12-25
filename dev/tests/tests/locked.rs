@@ -1557,6 +1557,172 @@ fn a_block_waits_for_the_new_key_only() {
     }
 }
 
+/// What the hub answered to each delivery: a sealed one is taken with the account's key only.
+struct Taken(Arc<dyn Transport>, Arc<std::sync::Mutex<Vec<u16>>>);
+
+impl Transport for Taken {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let answer = self.0.request(method, path, headers, body);
+        if let (true, Ok(answer)) =
+            (method == "POST" && path.starts_with("/v1/inbox/") && !path.ends_with("/ack"), &answer)
+        {
+            self.1.lock().unwrap().push(answer.status);
+        }
+        answer
+    }
+
+    fn authenticated(&self) -> bool {
+        self.0.authenticated()
+    }
+}
+
+/// A look as the apps make it, and what was shown.
+fn look(held: &Held) -> Vec<String> {
+    let (events, ended) = sync(held);
+    ended.unwrap();
+    let mut shown = texts(&events);
+    shown.extend(texts(&shared::after_sync(held).unwrap()));
+    shown.extend(texts(&shared::maintenance(held, false).unwrap()));
+    held.with(|c| c.acknowledge_only(|_| true));
+    shown
+}
+
+/// Two devices block somebody each, the second one just before any request of the first one's; either is ended after its
+/// call, with what it reads after the new key still due, and starts again later. Nothing the two send from the end of
+/// that call on is shown anywhere, every friend's message is, once, and it is one key for both devices and the hub.
+#[test]
+fn two_blocks_at_once_and_a_device_ended_leave_one_key() {
+    let (mut wrong, mut due, mut cases) = (Vec::new(), 0, 0);
+    for first_ends in [true, false] {
+        for at in 0.. {
+            let w = world();
+            let name = format!("ATONCE{first_ends}{at}");
+            let case = format!("first ends {first_ends}, before request {at}");
+            let wires = [Wire::new(&w), Wire::new(&w)];
+            let mut one = register(wires[0].clone(), &format!("{name}ONE"), None, &w.zk);
+            let person = |of: &mut Client, who: &str| {
+                let taken = Arc::new(Taken(Inside::new(&w.url, 0), Default::default()));
+                let mut person = register(taken.clone(), &format!("{name}{who}"), None, &w.zk);
+                befriend(of, &mut person);
+                (person, taken)
+            };
+            let (mut x, x_taken) = person(&mut one, "X");
+            let (mut y, y_taken) = person(&mut one, "Y");
+            let mut friends = [person(&mut one, "F"), person(&mut one, "G")];
+            let mut two = register(wires[1].clone(), &format!("{name}TWO"), Some(one.account_secret()), &w.zk);
+            for _ in 0..3 {
+                drain(&mut one);
+                drain(&mut two);
+                for c in [&mut x, &mut y].into_iter().chain(friends.iter_mut().map(|(f, _)| f)) {
+                    drain(c);
+                }
+            }
+            let me = one.user_id().to_owned();
+            let devices = [Arc::new(Held::new(one, &wires[0])), Arc::new(Held::new(two, &wires[1]))];
+
+            let (second, whom, mut n, fired) =
+                (devices[1].clone(), y.user_id().to_owned(), 0, Arc::new(AtomicBool::new(false)));
+            let y = Arc::new(Mutex::new(y));
+            let (theirs, to, did) = (y.clone(), me.clone(), fired.clone());
+            wires[0].hook(move |_, _| {
+                if n == at {
+                    shared::set_blocked(&*second, &whom, true).unwrap();
+                    let _ = theirs.lock().unwrap().send(&to, text("of y"));
+                    did.store(true, SeqCst);
+                }
+                n += 1;
+                None
+            });
+            shared::set_blocked(&*devices[0], x.user_id(), true).unwrap();
+            wires[0].itself();
+            if !fired.load(SeqCst) {
+                break;
+            }
+            cases += 1;
+            let _ = x.send(&me, text("of x"));
+            friends[0].0.send(&me, text("at once")).unwrap();
+
+            let [first, second] = devices;
+            let (ended, stays, wire) = if first_ends { (first, second, &wires[0]) } else { (second, first, &wires[1]) };
+            let saved = ended.store.last().unwrap();
+            due += usize::from(saved.state.access_key_unread.is_some());
+            drop(ended);
+
+            let mut shown = [Vec::new(), Vec::new()];
+            let others = |friends: &mut [(Client, Arc<Taken>); 2], x: &mut Client| {
+                for c in friends.iter_mut().map(|(f, _)| f).chain([x, &mut *y.lock().unwrap()]) {
+                    drain(c);
+                }
+            };
+            for _ in 0..2 {
+                shown[0].extend(look(&stays));
+                others(&mut friends, &mut x);
+            }
+            friends[1].0.send(&me, text("one off")).unwrap();
+            let _ = x.send(&me, text("of x"));
+            shown[0].extend(look(&stays));
+
+            let ended = Held::new(again(&w, wire, &saved), wire);
+            for _ in 0..4 {
+                shown[1].extend(look(&ended));
+                shown[0].extend(look(&stays));
+                others(&mut friends, &mut x);
+            }
+            // The hub's key: a friend's message goes in the call, the next at the first try (the key was refused while the
+            // hub had another device's of before); a blocked one's does not.
+            for (n, (friend, taken)) in friends.iter_mut().enumerate() {
+                for again in [false, true] {
+                    taken.1.lock().unwrap().clear();
+                    friend.send(&me, text(format!("end {n} {again}"))).unwrap();
+                    let answers = taken.1.lock().unwrap().clone();
+                    let went = answers.last().is_some_and(|status| *status < 300) && (answers.len() == 1 || !again);
+                    if !went || !friend.saved().state.outbox.is_empty() {
+                        wrong.push(format!("{case}: friend {n}, {again}, answered {answers:?}"));
+                    }
+                }
+            }
+            for (who, person, taken) in [("x", &mut x, &x_taken), ("y", &mut *y.lock().unwrap(), &y_taken)] {
+                taken.1.lock().unwrap().clear();
+                let _ = person.send(&me, text(format!("of {who}")));
+                let answers = taken.1.lock().unwrap().clone();
+                if answers.iter().any(|status| *status < 300) || person.saved().state.outbox.is_empty() {
+                    wrong.push(format!("{case}: {who}, blocked, answered {answers:?}"));
+                }
+            }
+            for _ in 0..2 {
+                shown[1].extend(look(&ended));
+                shown[0].extend(look(&stays));
+            }
+            for (which, shown) in ["the one that stays", "the one ended"].iter().zip(&mut shown) {
+                shown.sort();
+                if *shown != ["at once", "end 0 false", "end 0 true", "end 1 false", "end 1 true", "one off"] {
+                    wrong.push(format!("{case}: {which} showed {shown:?}"));
+                }
+            }
+            let states = [&stays, &ended].map(|held| held.with(|c| c.saved()).state);
+            let keys = states.each_ref().map(|s| (s.profile_key, s.access_key_told, s.access_key_unread.is_some()));
+            if keys[0] != keys[1] || (keys[0].1, keys[0].2) != (true, false) {
+                wrong.push(format!("{case}: {keys:?}"));
+            }
+            for state in &states {
+                for who in [x.user_id(), y.lock().unwrap().user_id()] {
+                    if !state.contacts.get(who).is_some_and(|c| c.blocked) {
+                        wrong.push(format!("{case}: not blocked"));
+                    }
+                }
+            }
+            for (friend, _) in &friends {
+                if friend.saved().state.contacts.get(&me).and_then(|c| c.profile_key) != keys[0].0 {
+                    wrong.push(format!("{case}: a friend has another key"));
+                }
+            }
+        }
+    }
+    println!("{cases} cases, {due} ended with the reading due");
+    assert!(cases >= 8 && due >= cases / 2, "{cases} cases, {due} with the reading due");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A hub of before the pages does not take them: known for the step, and the record goes up.
 #[test]
 fn a_hub_without_pages_gets_the_record() {
