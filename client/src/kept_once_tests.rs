@@ -880,11 +880,13 @@ fn a_clock_ahead_does_not_make_later_keys_old() {
         let ahead = Message { sent_at_ms: w.now() + 365 * 24 * HOUR_MS, ..w.text("ahead") };
         let ahead = w.over_session(0, &control::with_sender_key(&ahead.encode().unwrap(), &key).unwrap());
         let mut items = vec![api::InboxItem { id: 100, received_ms: w.now(), envelope: ahead.into() }];
+        let mut reads = Vec::new();
         for n in 101..107 {
             w.them[0].state.own_chains.clear();
             let key = w.key(0);
             let next = w.alone(0, &n.to_string(), Some(key));
             items.push(api::InboxItem { id: n, received_ms: w.now(), envelope: next.into() });
+            reads.push(w.once(0, &format!("with {n}")));
         }
         w.pass(HOUR_MS);
         for items in items.chunks(if together { items.len() } else { 1 }) {
@@ -893,9 +895,9 @@ fn a_clock_ahead_does_not_make_later_keys_old() {
             w.me.inbox(answer, 1, false).unwrap();
         }
         assert_eq!(w.shown().len(), 7);
-        let next = w.once(0, "next");
-        w.gets(&[next]).unwrap();
-        assert_eq!(w.shown(), ["next"], "together: {together}");
+        // As many as are kept, the newest of them.
+        w.gets(&reads[1..]).unwrap();
+        assert_eq!(w.shown(), ["with 102", "with 103", "with 104", "with 105", "with 106"], "together: {together}");
     }
 }
 
@@ -928,6 +930,58 @@ fn a_key_of_a_message_sent_again_replaces_none() {
     w.gets(&[read[0].clone(), next]).unwrap();
     assert_eq!(w.shown(), ["c"], "read at once");
     assert_eq!(w.me.state.waiting.len(), 1, "what was read opens no second time");
+}
+
+/// A writer's clock is set back by weeks, and all places for its keys are taken: each new one is read at once all the
+/// same, also once a message brings it again.
+#[test]
+fn a_new_key_of_a_clock_set_back_is_read_at_once() {
+    let mut w = world(&[(7, 17)]);
+    for n in 0..5 {
+        w.them[0].state.own_chains.clear();
+        let key = w.key(0);
+        let next = w.alone(0, &format!("before {n}"), Some(key));
+        w.gets(&[next]).unwrap();
+    }
+    assert_eq!(w.shown().len(), 5);
+    for change in 0..2 {
+        w.them[0].state.own_chains.clear();
+        let key = w.key(0);
+        for n in 0..3 {
+            w.pass(1);
+            let back = w.now() - 21 * 24 * HOUR_MS;
+            let message = |w: &World, text: &str| Message { sent_at_ms: back, ..w.text(text) }.encode().unwrap();
+            let alone = control::with_sender_key(&message(&w, "alone"), &key).unwrap();
+            let alone = w.over_session(0, &alone);
+            let once = message(&w, "once");
+            let once = w.encrypted(0, &once);
+            let once = w.sealed(0, &once, back);
+            w.gets(&[alone, once]).unwrap();
+            assert_eq!(w.shown(), ["alone", "once"], "change {change}, {n}");
+        }
+    }
+    w.pass(HOUR_MS);
+    w.gets(&[]).unwrap();
+    assert!(w.me.state.waiting.is_empty() && w.asks(0).is_empty());
+}
+
+/// Several messages sent again in a row, each with a key of its time: the four newest held are read on.
+#[test]
+fn keys_of_messages_sent_again_leave_the_newest_four() {
+    let mut w = world(&[(7, 17)]);
+    let (mut brings, mut reads) = (Vec::new(), Vec::new());
+    for n in 0..9 {
+        w.them[0].state.own_chains.clear();
+        let key = w.key(0);
+        brings.push(w.alone(0, "brings", Some(key)));
+        reads.push(w.once(0, &n.to_string()));
+    }
+    w.gets(&brings[4..]).unwrap();
+    w.gets(&brings[..4]).unwrap();
+    assert_eq!(w.shown().len(), 9);
+    w.gets(&reads[4..]).unwrap();
+    assert_eq!(w.shown(), ["5", "6", "7", "8"]);
+    assert_eq!(w.me.state.waiting.len(), 1, "the fifth is asked for");
 }
 
 /// One that floods a group with what nobody can open, from several devices, neither holds up the inbox nor costs an

@@ -1014,7 +1014,8 @@ fn kept_keys(kept: &[u8]) -> Result<(u64, &[u8])> {
 impl SenderKeys {
     /// Another device's sender key taken in, beside those it gave before; `at`: when the message with it was sent. One
     /// known already changes nothing: its chain never goes back. One older than the newest, as a message sent again
-    /// brings, goes behind all others, if there is room: it takes no newer one's place.
+    /// brings, goes behind the others; with all places full it takes the last, which goes next anyway: it may be the one
+    /// in use, of a clock set back.
     pub fn take(&mut self, chain: &str, name: Uuid, key: &[u8], at: u64) -> Result<()> {
         let key = SenderKeyDistributionMessage::try_from(key).map_err(signal)?;
         if key.distribution_id().map_err(signal)? != name || key.iteration().map_err(signal)? >= CHAIN_READ {
@@ -1025,14 +1026,15 @@ impl SenderKeys {
         let mut one = OneChain::of(record)?;
         let address = OneChain::address();
         now(libsignal_protocol::process_sender_key_distribution_message(&address, &key, &mut one)).map_err(signal)?;
-        let mut taken = one.bytes()?;
+        let taken = one.bytes()?;
         if let Some((newest, record)) = newest.zip(record).filter(|(newest, _)| at < *newest) {
-            let (before, first) = (chains_in(record), chains_in(&taken).first().map_or(&[][..], |first| first));
-            if before.len() >= CHAINS || before.contains(&first) {
+            let (mut chains, first) = (chains_in(record), chains_in(&taken).first().map_or(&[][..], |first| first));
+            if chains.contains(&first) {
                 return Ok(());
             }
-            taken = [record, first].concat();
-            return self.put(chain, held.as_deref(), newest, &taken);
+            chains.truncate(CHAINS - 1);
+            chains.push(first);
+            return self.put(chain, held.as_deref(), newest, &chains.concat());
         }
         self.put(chain, held.as_deref(), at, &taken)
     }
@@ -1348,10 +1350,10 @@ mod tests {
         assert!(keys.open(&chain, name, &bad).is_err());
     }
 
-    /// A key older than the newest goes behind the others while there is room, one known stays where it is: what was
-    /// newer is read on, and goes last.
+    /// A key older than the newest goes behind the others, with no room in the last place, and one known stays where it
+    /// is: the four before are read on.
     #[test]
-    fn an_older_sender_key_takes_no_newer_ones_place() {
+    fn an_older_sender_key_takes_the_last_place_alone() {
         let name = distribution("aa", &[1; 32]);
         let mut records = Records::new(&Entries::new(), &[7; 32], 1).unwrap();
         let keys = &mut records.sender_keys;
@@ -1372,9 +1374,11 @@ mod tests {
             (6, vec![0, 6, 7]),
             (1, vec![0, 1, 6, 7]),
             (2, vec![0, 1, 2, 6, 7]),
-            (3, vec![0, 1, 2, 6, 7]),
-            (4, vec![0, 1, 2, 6, 7]),
-            // A newer one: the last that came behind goes.
+            // No room: one known costs no place, others take the last.
+            (6, vec![0, 1, 2, 6, 7]),
+            (3, vec![0, 1, 3, 6, 7]),
+            (4, vec![0, 1, 4, 6, 7]),
+            // A newer one: the last goes.
             (8, vec![0, 1, 6, 7, 8]),
         ] {
             keys.take("c", name, &made[n].1, n as u64).unwrap();
