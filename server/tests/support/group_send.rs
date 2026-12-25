@@ -2072,3 +2072,88 @@ async fn a_hub_of_a_release_before_is_not_removed_with_messages_for_many() {
         handed_each_once(phone, &cluster.urls[leader], taken).await;
     }
 }
+
+/// `group_send.remains` of hub `i`: what waits there and what is deleted.
+fn remains(cluster: &MurmCluster, i: usize) -> (i64, i64) {
+    let said = &cluster.status(i)["group_send"]["remains"];
+    (said["waiting"].as_i64().unwrap(), said["deleted"].as_i64().unwrap())
+}
+
+/// The way back with nothing left behind: `oy group-send-back` says what still lies there, and a day later that it is
+/// clear. Not while a hub is away: that one still has what was acknowledged meanwhile, and only the deletes keep it from
+/// handing it out. Clear, every hub on the release before, one is removed like any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_way_back_says_when_nothing_is_left_of_messages_for_many() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    cluster.three_voters().await;
+    let leader = cluster.leader().await;
+    let (away, third) = ((leader + 1) % 3, (leader + 2) % 3);
+    let ann = member(&cluster, "clearann", &[away], NEW).await;
+    let (phone, mut sender) = (&ann.phones[0], Sender::new());
+    for n in 0..6u8 {
+        let body = sender.seal(&[to(&ann)], &[n], SIZE).await;
+        assert_eq!(sent(&cluster.urls[away], &token(&[ann.user()]), body).await, []);
+    }
+    // Her app is put back: they are kept.
+    assert_eq!(inbox(phone, &cluster.urls[away], OLD, 0).await.len(), 0);
+    known_build(&cluster, phone, OLD).await;
+    let done = cluster.command(leader, &["group-send-back"]);
+    assert!(done.starts_with("ok: 0 waiting") && done.contains("6 kept"), "{done}");
+    assert_eq!(remains(&cluster, away), (12, 0));
+    let done = cluster.command(away, &["group-send-back"]);
+    assert!(done.contains("not clear yet: 12 rows wait here for apps"), "{done}");
+    // The hub goes away with them; her app is new again, and she has them, acknowledged, at another.
+    cluster.kill(away);
+    let had: Vec<u64> = gets(phone, &cluster.urls[third], 6).await.iter().map(|item| item.id).collect();
+    assert_eq!(definite(async || ack_status(phone, &cluster.urls[third], had.clone()).await.as_u16()).await, 204);
+    wait_for("the rows deleted at both", Duration::from_secs(20), || {
+        [leader, third].iter().all(|i| rows_at(&cluster, *i, phone) == 0)
+    })
+    .await;
+    // A day goes by without it: they stay (Murmur looks every 2 s, a minute after a start).
+    a_day_later(&mut cluster, &[leader, third], None).await;
+    tokio::time::sleep(Duration::from_secs(80)).await;
+    let there: Vec<i64> = [leader, third].iter().map(|i| remains(&cluster, *i).1).collect();
+    assert!(there.iter().sum::<i64>() >= 6, "gone while a hub was away: {there:?}");
+    // Back, it hands out none of them, and gets the deletes. Asked itself in the first moments, before it heard of them, it
+    // hands out its copies, of ordinary messages just the same (measured: up to 134 ms). Never after that.
+    cluster.restart(away).await;
+    let caught_up = std::time::Instant::now() + Duration::from_secs(5);
+    while !inbox(phone, &cluster.urls[away], NEW, 0).await.is_empty() {
+        assert!(std::time::Instant::now() < caught_up, "it does not hear that they were acknowledged");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < until {
+        assert_eq!(inbox(phone, &cluster.urls[away], NEW, 0).await.len(), 0, "acknowledged, and handed out again");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    wait_for("the rows deleted there too", Duration::from_secs(30), || rows_at(&cluster, away, phone) == 0).await;
+    cluster.three_voters().await;
+    // The bodies no row names any more go with the command, and their deletes a day after.
+    let done = cluster.command(away, &["group-send-back"]);
+    assert!(done.contains("deleted rows lie here for"), "{done}");
+    a_day_later(&mut cluster, &[0, 1, 2], None).await;
+    wait_for("clear at every hub", Duration::from_secs(400), || {
+        std::thread::sleep(Duration::from_secs(1));
+        (0..3).all(|i| remains(&cluster, i) == (0, 0))
+    })
+    .await;
+    let done = cluster.command(away, &["group-send-back"]);
+    assert!(done.ends_with("clear: nothing of them lies here any more\n"), "{done}");
+    assert_eq!(deliver_status(&cluster.urls[away], &phone.user, &phone.hash, 1).await, 202);
+    for i in 0..3 {
+        put_back(&mut cluster, i).await;
+    }
+    cluster.three_voters().await;
+    // Theirs refuse nothing. The stand-in for one does, being this release: then it is this release that removes.
+    if std::env::var("OY_OLD_BIN").is_err() {
+        for i in 0..3 {
+            cluster.restart(i).await;
+        }
+        cluster.three_voters().await;
+    }
+    remove_where_it_leads(&cluster, away).await;
+    handed_each_once(phone, &cluster.urls[third], 1).await;
+}

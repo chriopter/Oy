@@ -120,6 +120,14 @@ pub(crate) fn undeleted_in(table: &str) -> String {
     )
 }
 
+/// What of these messages lies at this node (`Store::remains`): rows and bodies that wait, deleted ones, and the hours
+/// until the last of those is a day old.
+pub(crate) struct Remains {
+    pub(crate) waiting: u64,
+    pub(crate) deleted: u64,
+    pub(crate) hours: u64,
+}
+
 /// What this module keeps in memory.
 #[derive(Default)]
 pub(crate) struct Sharing {
@@ -703,6 +711,50 @@ impl Store {
         let sql = format!("SELECT count(*) FROM stray.group_body WHERE {}", undeleted_in("group_body"));
         let bodies = self.read().and_then(|conn| conn.query_row(&sql, [], |r| r.get::<_, i64>(0)));
         Left { rows, kept, bodies: bodies.ok().map(|n| n.max(0) as u64) }
+    }
+
+    /// What of these messages lies here, deleted ones too, which a release before could not hand over (`oy remove`).
+    /// Murmur's own table is read, never written: it drops a deleted row a day after the delete, and none while a member
+    /// is away, for that one may bring the row back. So none is dropped by hand either.
+    pub(crate) fn remains(&self) -> rusqlite::Result<Remains> {
+        const DELETED: &str = "SELECT count(*),max(deleted) FROM stray.records WHERE deleted IS NOT NULL AND
+             ((id>'group_message'||char(0) AND id<'group_message'||char(1)) OR
+              (id>'group_body'||char(0) AND id<'group_body'||char(1)))";
+        let conn = self.read()?;
+        let (deleted, last): (i64, Option<i64>) = conn.query_row(DELETED, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut waiting = 0;
+        for table in ["group_message", "group_body"] {
+            let sql = format!("SELECT count(*) FROM stray.{table} WHERE {}", undeleted_in(table));
+            waiting += conn.query_row(&sql, [], |r| r.get::<_, i64>(0))?;
+        }
+        let left = last.map_or(0, |last| (last + 24 * 3600).saturating_sub(crate::now_ms() as i64 / 1000).max(0));
+        let hours = (left as u64).div_ceil(3600);
+        Ok(Remains { waiting: waiting as u64, deleted: deleted as u64, hours })
+    }
+
+    /// `remains` in words, for the end of `oy group-send-back`.
+    pub(crate) fn remains_said(&self) -> rusqlite::Result<String> {
+        let Remains { waiting, deleted, hours } = self.remains()?;
+        if waiting + deleted == 0 {
+            return Ok("clear: nothing of them lies here any more".into());
+        }
+        let mut said = "not clear yet:".to_owned();
+        if deleted > 0 {
+            said += &format!(" {deleted} deleted rows lie here for {hours} h more at least");
+            let away = self.handle.members().into_iter().filter(|m| !m.live).map(|m| m.name).collect::<Vec<_>>();
+            if !away.is_empty() {
+                said += &format!(", and none goes while {} is away", away.join(", "));
+            }
+            said += ";";
+        }
+        if waiting > 0 {
+            said += &format!(
+                " {waiting} rows wait here for apps that cannot read them, until their users update the app (then run this \
+                 again) or the messages expire; if you cannot wait, go back all the same: they come once this release is back;"
+            );
+        }
+        Ok(said
+            + " going back now loses nothing, but this hub cannot be removed on the release before until they are gone. Ask                again any time: oy group-send-back, or oy status --json (group_send.remains), at every hub")
     }
 
     /// One pass of the way back: every row the members hold becomes an ordinary one of `message` with the whole

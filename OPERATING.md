@@ -519,6 +519,15 @@ configuration asked for when it was taken.
 **Back to a release that does not have it** (v0.9.2 and before), which would hand out nothing of what waits in
 `group_message`:
 
+0. If there is time (a day), so that nothing is left behind: the section out of every hub.toml and a reload, node by
+   node; `oy group-send-back` on one; and the binary only once it says `clear` at **every** node. Else its last line says
+   what still lies there and for how long at least: deleted rows, which Murmur drops a day after the delete, and none
+   while a node is away (a node that comes back could otherwise bring back what was acknowledged), and rows kept for an
+   app that cannot read them. Nothing waits for it at a terminal: ask again with the same command, or
+   `oy status --json` (`group_send.remains`: `waiting`, `deleted`, `hours`). Going back sooner loses no message; but a
+   node with such rows on it cannot be removed while it runs the release before. There too the deleted ones go after a
+   day, unless a remove was tried before, and the kept ones never: then this release on that node, with the section or
+   without, and remove it ("Removing a member that runs a release before group messages").
 1. `oy group-send-back` on the node that goes back first. The mesh takes no more of them until that node starts again,
    and all that wait, at every node, become ordinary envelopes of the same id and time, but for those *kept for devices
    on an app that cannot read them*: such an app would drop and acknowledge one. It ends with `ok:` and both numbers; on

@@ -549,9 +549,10 @@ impl Hub {
             }
             if none == 2 {
                 store.sweep_bodies(self.clock_ms(), false).await.map_err(std::io::Error::other)?;
+                let remains = store.remains_said().map_err(std::io::Error::other)?;
                 return Ok(format!(
                     "ok: {made} waiting messages are ordinary ones now, {kept} kept for devices on an app that cannot read them; \
-                     none taken until oy starts again"
+                     none taken until oy starts again\n{remains}"
                 ));
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;

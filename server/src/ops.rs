@@ -768,8 +768,10 @@ async fn group_send_status(hub: &Arc<Hub>, store: &crate::murmur::Store) -> io::
     };
     let waits: Vec<Value> = waits.iter().map(|(node, why)| json!({"node": node, "why": why})).collect();
     let left = store.shared_left().await;
+    let remains = store.remains().map_err(io::Error::other)?;
+    let remains = json!({"waiting": remains.waiting, "deleted": remains.deleted, "hours": remains.hours});
     Ok(Some(json!({"says": says, "on": on, "configured": configured, "waits_for": waits,
-        "rows": left.rows, "kept": left.kept, "bodies": left.bodies})))
+        "rows": left.rows, "kept": left.kept, "bodies": left.bodies, "remains": remains})))
 }
 
 /// What `oy status` reads from this node's databases.
