@@ -1504,6 +1504,8 @@ impl<C: AppContent> Client<C> {
         // Left to the hub's repeat: the state taken in says whether they are seen.
         self.unacked.clear();
         self.received_ids.clear();
+        // It may hold a message of a device newer than what the hub was asked about.
+        self.refreshed = Default::default();
         if self.guest_events.is_some() {
             self.guest_events = Some(self.state.events.len());
         }
@@ -1530,6 +1532,7 @@ impl<C: AppContent> Client<C> {
         self.state.discard_profiles();
         self.unacked.clear();
         self.received_ids.clear();
+        self.refreshed = Default::default();
         if guest {
             self.guest_events = Some(self.state.events.len());
         }

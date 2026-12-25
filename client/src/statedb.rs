@@ -1374,6 +1374,30 @@ mod tests {
         assert!(client.contact_info(&"bb".repeat(16)).is_some(), "the app's contact, read on demand");
         assert_eq!(client.state.contacts.keys().count(), 0, "none held for it");
     }
+    /// What another process saved may hold a message of a device newer than the one asked about: with its state taken in,
+    /// read whole or on demand, whom the hub was asked about is asked about again. Nothing saved meanwhile: it is not.
+    #[test]
+    fn whom_the_hub_was_asked_about_is_forgotten_with_another_process_s_state() {
+        for on_demand in [false, true] {
+            let dir = Dir::new(if on_demand { "asked-on-demand" } else { "asked-whole" });
+            let path = dir.0.join("state.sqlite");
+            let db = Arc::new(open(&path));
+            let (first, entries) = (initial(), crate::signal::Entries::from([("seen".to_owned(), Vec::new())]));
+            DbStore::new(db.clone(), None, None).save_state(&first, entries.clone()).unwrap();
+            let Loaded::Newer { word, state, records } = db.load::<C>(None, &KEY).unwrap() else { panic!() };
+            let (mut client, _) = Client::from_snapshot(Arc::new(Offline), *state, records, true).unwrap();
+            let store = DbStore::new(db.clone(), Some(word.clone()), None);
+            let store = Arc::new(if on_demand { store.read_on_demand() } else { store });
+            client.keep_in(store.clone(), KEY);
+            let asked = ([1; 32], std::collections::BTreeSet::from([[2; 32]]));
+            client.refreshed = asked.clone();
+            assert!(client.catch_up(&store).unwrap());
+            assert!(client.refreshed == asked, "nothing new, on demand {on_demand}");
+            DbStore::new(Arc::new(open(&path)), Some(word), None).save_state(&first, entries).unwrap();
+            assert!(client.catch_up(&store).unwrap());
+            assert!(client.refreshed.1.is_empty(), "another process saved, on demand {on_demand}");
+        }
+    }
     /// An account turned stateless owes no receipt and holds nobody, those of its contacts too that are only in the
     /// database (spec 3.3, 4.3).
     #[test]
