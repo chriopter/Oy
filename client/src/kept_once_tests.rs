@@ -607,11 +607,17 @@ fn who_may_not_have_it_is_sent_no_key_again() {
         ("taken out", |c, me| c.state.groups.get_mut(&group_id()).unwrap().members.retain(|m| m != me), false),
     ];
     for (what, change, gets) in cases {
-        let mut w = world(&[(7, 17)]);
+        let mut w = world(&[(7, 17), (8, 18)]);
         w.them[0].state.group_send = true;
         w.them[0].least_at_once = 1;
-        let reads = state::Reads { device: w.me.state.device_key, epoch: Some([7; 8]), at: 1 };
-        w.them[0].state.contacts.get_mut(w.me.user_id()).unwrap().reads = vec![reads];
+        // Somebody else reads them all the time: the group's key is worth sending, whatever becomes of this one.
+        let (other, key, roster) = (w.them[1].user_id().to_owned(), w.them[1].my_account_key(), rostered(&w.them[1]));
+        w.them[0].take_devices(&other, key, &[roster], None).unwrap();
+        for (user, device) in [(w.me.user_id().to_owned(), w.me.state.device_key), (other, w.them[1].state.device_key)]
+        {
+            let reads = state::Reads { device, epoch: Some([7; 8]), at: 1 };
+            w.them[0].state.contacts.get_mut(&user).unwrap().reads = vec![reads];
+        }
         let one = w.once(0, "one");
         let message = w.text("one").encode().unwrap();
         w.keeps(0, message);
