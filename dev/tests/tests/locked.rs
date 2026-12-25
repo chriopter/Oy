@@ -1733,6 +1733,42 @@ fn two_blocks_at_once_and_a_device_ended_leave_one_key() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The hub asks for a pause as the storage is read after a new key: the look ends, and nothing of it is asked again in it,
+/// behind a lock or not.
+#[test]
+fn a_pause_as_the_storage_is_read_after_a_new_key_is_kept() {
+    let mut wrong = Vec::new();
+    for (n, (shared, refused)) in
+        [(true, "/v1/storage/pages"), (true, "/v1/storage"), (false, "/v1/storage/pages"), (false, "/v1/storage")]
+            .into_iter()
+            .enumerate()
+    {
+        let w = world();
+        let (a, b) = friends(&w, &format!("PAUSE{n}"));
+        let secret = a.with(|c| c.account_secret());
+        let mut sibling = register(Inside::new(&w.url, 0), &format!("PAUSE{n}AAA"), Some(secret), &w.zk);
+        for _ in 0..3 {
+            sibling.maintenance().unwrap();
+            a.with(|c| c.maintenance()).unwrap();
+        }
+        shared::set_blocked(&a, b.user_id(), true).unwrap();
+        a.wire.hook(move |method, path| {
+            let this = path == refused || refused.ends_with("pages") && path.starts_with(refused);
+            (method == "GET" && this).then(|| Ok(Response { status: 429, body: b"device 60".to_vec() }))
+        });
+        a.wire.take();
+        let ended = if shared { shared::sync_begin(&a, 0).map(drop) } else { a.with(|c| c.sync_begin(0).map(drop)) };
+        let asked: Vec<String> = a.wire.take().into_iter().map(|(_, r)| r).collect();
+        let reads = |of: &str| asked.iter().filter(|r| r.starts_with(of)).count();
+        let (all, pages) = (reads("GET /v1/storage"), reads("GET /v1/storage/pages"));
+        if ended.is_ok() || pages != 1 || all != 1 + usize::from(!refused.ends_with("pages")) {
+            wrong.push(format!("shared {shared}, {refused}: {ended:?}, {asked:?}"));
+        }
+        a.wire.itself();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A hub of before the pages does not take them: known for the step, and the record goes up.
 #[test]
 fn a_hub_without_pages_gets_the_record() {

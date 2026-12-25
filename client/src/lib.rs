@@ -803,6 +803,8 @@ pub struct Client<C: AppContent> {
     handed_pending: bool,
     /// `sync_end` received: the work after it waits for `after_sync` or the next `sync_begin`.
     after_due: bool,
+    /// Why the storage was not read after a new key (`told_last`): not asked again in the same look.
+    not_read: Option<Error>,
     /// The outbox is the caller's in every step (`leave_outbox`), and whether something is to go.
     leaves_outbox: Option<bool>,
     /// Deliveries of this step go one by one on its thread (`deliver_here`).
@@ -1432,6 +1434,7 @@ impl<C: AppContent> Client<C> {
             inbox_ids: std::collections::VecDeque::new(),
             handed_pending: false,
             after_due: false,
+            not_read: None,
             put_off: None,
             delivers_here: false,
             answers_for: 0,
@@ -2992,6 +2995,7 @@ impl<C: AppContent> Client<C> {
 
     fn sync_begin_with(&mut self, wait_s: u64, deliver: bool, ack: bool) -> Result<(InboxWait, Option<Deliveries>)> {
         self.refresh_own_roster()?;
+        self.not_read = None;
         // What the last sync left (`after_sync`), then the outbox; a guest leaves the outbox to the app.
         let before = self.after_sync_inner(deliver, ack).and_then(|()| match self.guest_events {
             Some(_) => Ok(()),
@@ -3003,6 +3007,10 @@ impl<C: AppContent> Client<C> {
                 self.persist()?;
                 return Err(error);
             }
+        }
+        // Tried just now: the hub may have asked for a pause.
+        if let Some(error) = self.not_read.take() {
+            return Err(error);
         }
         // The inbox's answer is processed in `sync_end`, without `receive_all`: the storage first.
         self.storage_fetched()?;
@@ -3446,7 +3454,10 @@ impl<C: AppContent> Client<C> {
             return Ok(true);
         }
         match self.read_storage_whole() {
-            Err(error) if retryable(&error) => Ok(false),
+            Err(error) if retryable(&error) => {
+                self.not_read = Some(error);
+                Ok(false)
+            }
             Err(error @ (Error::Replaced | Error::Save(_))) => Err(error),
             Err(error) => {
                 self.drop_one(format!("storage: {error}"));
