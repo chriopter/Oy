@@ -860,12 +860,13 @@ impl<C: AppContent> Client<C> {
 
     /// This account is not in the group (any more). A change it asked for may be why: whoever was in it is to be told
     /// then, that the group is at that revision (any way out makes one).
-    fn out_of(&mut self, id: &str) {
+    pub(crate) fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
         self.state.held_from.retain(|h| h.group != id);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
+            self.state.groups_forgotten += 1;
         } else {
             if let Some(asked) = group.asked.take() {
                 group.revision = group.revision.max(asked.revision);
@@ -1074,9 +1075,8 @@ impl<C: AppContent> Client<C> {
     }
 
     /// The group whose place at the hub `path` is.
-    pub(crate) fn group_at(&self, path: &str) -> Option<&Group> {
-        let id = oyip::unb64(path.strip_prefix(api::GROUPS)?.strip_prefix("/")?).ok()?;
-        self.state.groups.get(&hex(&id))
+    pub(crate) fn group_id_at(path: &str) -> Option<String> {
+        oyip::unb64(path.strip_prefix(api::GROUPS)?.strip_prefix("/")?).ok().map(|id| hex(&id))
     }
 
     /// `refresh_groups`, whatever comes of it: noted, tried again after the next read.

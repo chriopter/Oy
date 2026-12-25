@@ -67,6 +67,13 @@ impl<C: AppContent> Client<C> {
         .collect()
     }
 
+    /// A group got to know of here, that the hub then said this account is not in.
+    pub fn group_came_and_went(&mut self, id: &str) {
+        self.state.groups.insert(id.to_owned(), Default::default());
+        self.out_of(id);
+        self.persist().unwrap();
+    }
+
     /// Pauses that end later than `ms` from now, and work still put off: for a client that had its time to do it all.
     pub fn still_waits(&self, ms: u64) -> Vec<String> {
         let (mono, now) = (self.monotonic() + ms, (self.clock)());

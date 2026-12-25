@@ -23,8 +23,8 @@
 //! | a user by their key | the same; nobody known by it: whoever the answer names is known by more than their id    |
 //! |                     | (`Client::fits`)                                                                         |
 //! | either              | the username the answer names is somebody else's here (`Client::fits`)                   |
-//! | a group             | anything of it: members, revision, a newer one named, left, endorsements; one not known  |
-//! |                     | here: that it is known now                                                              |
+//! | a group             | anything of it: members, revision, a newer one named, left, endorsements; its entry in   |
+//! |                     | the account's storage; one not known here: that it is known now, or was in between      |
 //! | a day's credential  | this account                                                                             |
 //! | all others          | any save (the inbox, own devices, storage, vault, certificate, a name)                   |
 //!
@@ -546,8 +546,11 @@ impl<C: AppContent> Client<C> {
         } else if method == "GET" && path.starts_with(api::GROUP_AUTH) {
             Vec::new()
         } else if method == "POST" && path.starts_with(api::GROUPS) {
-            // Not known here is known too: it is what a new group's Yo begins from.
-            self.group_at(path).map_or(Some(Vec::new()), |group| serde_json::to_vec(group).ok())?
+            let id = Self::group_id_at(path)?;
+            // Not known here is known too: it is what a new group's Yo begins from. Learned and forgotten in between, it
+            // is not known again, by a newer answer.
+            let known = self.state.groups.get(&id).ok_or(self.state.groups_forgotten);
+            serde_json::to_vec(&(known.ok(), known.err(), self.state.storage.groups.get(&id))).ok()?
         } else {
             return None;
         };

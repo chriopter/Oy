@@ -1335,6 +1335,10 @@ pub struct State<C> {
     pub registering: Option<Registering>,
     #[serde(default, rename = "hub_groups")]
     pub groups: BTreeMap<String, Group>,
+    /// How many groups were forgotten here before they were ever read: an answer from before one was is none any more
+    /// (`Client::about`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub groups_forgotten: u64,
     /// When a payload last made this device look a user up, and the day's recovery lookups (day, count): saved, so
     /// a restart or an extension does not reset the limits (spec 3.2).
     pub roster_asked: BTreeMap<String, u64>,

@@ -1127,16 +1127,16 @@ fn what_others_save_leaves_the_answers_about_somebody_else() {
 }
 
 /// Yos of groups not known here wait and others save all the time: each group is asked about once, never in a hold, and
-/// once more if somebody else got to know one meanwhile.
+/// once more if somebody else got to know one meanwhile, also if that one is forgotten again.
 #[test]
 fn groups_not_known_yet_are_asked_about_once() {
     const NEW: usize = 3;
     let w = world();
-    for learned in [false, true] {
-        let (a, mut b) = friends(&w, if learned { "NEWGRPL" } else { "NEWGRP" });
+    for (case, learned) in ["", "learned", "in the storage", "came and went"].into_iter().enumerate() {
+        let (a, mut b) = friends(&w, &format!("NEWGRP{case}"));
         let a = Arc::new(a);
         let me = a.with(|c| c.user_id().to_owned());
-        let mut d = register(Inside::new(&w.url, 0), if learned { "NEWGRPLD" } else { "NEWGRPD" }, None, &w.zk);
+        let mut d = register(Inside::new(&w.url, 0), &format!("NEWGRPD{case}"), None, &w.zk);
         a.with(|c| befriend(c, &mut d));
         let made: Vec<String> = (0..NEW)
             .map(|n| {
@@ -1148,14 +1148,22 @@ fn groups_not_known_yet_are_asked_about_once() {
         // Another process gets to know the first of them, as from its message: not fetched yet.
         let mut known = b.saved().state.groups.get(&made[0]).unwrap().clone();
         (known.revision, known.accepted) = (0, false);
+        let stored = b.saved().state.storage.groups.get(&made[0]).unwrap().clone();
+        let mut once = !learned.is_empty();
         let (other, friend, id, mut n) = (Arc::downgrade(&a), d.user_id().to_owned(), made[0].clone(), 0);
         a.wire.meanwhile(move |method, path| {
             let Some(other) = other.upgrade() else { return };
             if let Ok(mut c) = other.client.try_lock() {
                 n += 1;
                 c.set_friend(&friend, Some(format!("D{n}")), None).unwrap();
-                if learned && method == "POST" && path.starts_with(api::GROUPS) {
-                    edit(&mut c, |state| _ = state.groups.entry(id.clone()).or_insert_with(|| known.clone()));
+                if method == "POST" && path.starts_with(api::GROUPS) && std::mem::take(&mut once) {
+                    match learned {
+                        "learned" => edit(&mut c, |state| _ = state.groups.insert(id.clone(), known.clone())),
+                        "in the storage" => {
+                            edit(&mut c, |state| _ = state.storage.groups.insert(id.clone(), stored.clone()));
+                        }
+                        _ => c.group_came_and_went(&id),
+                    }
                 }
             };
         });
@@ -1173,15 +1181,15 @@ fn groups_not_known_yet_are_asked_about_once() {
             *of.entry(r.clone()).or_insert(0) += 1;
         }
         // Asked anew, those read after it are too: never an older answer after a newer one.
-        let most = 1 + i32::from(learned);
-        assert!(of.len() == NEW && of.values().all(|times| *times <= most), "learned {learned}: {asked:?}");
-        assert_eq!(of.values().max(), Some(&most), "learned {learned}: {asked:?}");
+        let most = 1 + i32::from(!learned.is_empty());
+        assert!(of.len() == NEW && of.values().all(|times| *times <= most), "{learned:?}: {asked:?}");
+        assert_eq!(of.values().max(), Some(&most), "{learned:?}: {asked:?}");
         for group in &made {
             a.with(|c| c.accept_group(group)).unwrap();
         }
         came.extend(texts(&sync(&a).0));
         came.sort();
-        assert_eq!(came, ["in 0", "in 1", "in 2"], "learned {learned}");
+        assert_eq!(came, ["in 0", "in 1", "in 2"], "{learned:?}");
     }
 }
 
