@@ -1594,11 +1594,31 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
             .map(|i| cluster.db(i, "stray").query_row(WAITING, [&hex(&phone.device)], |r| r.get::<_, i64>(0)).unwrap())
             .sum()
     }
+    /// How often a hub said `503`: "later", as the apps take it.
+    static LATER: AtomicU64 = AtomicU64::new(0);
+    /// The phone's inbox. A machine whose disk stands still leaves the mesh without a majority for seconds, and a phone
+    /// found dormant then is not woken: `503`. It asks again, for ten seconds at most; each is counted and named.
+    async fn fetch(phone: &Phone, url: &str) -> api::Inbox {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let resp = phone.signed(url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await;
+            let status = resp.status();
+            let body = resp.bytes().await.unwrap();
+            if status == 200 {
+                return oyip::decode(&body).unwrap();
+            }
+            assert_eq!(status, 503, "{}", String::from_utf8_lossy(&body));
+            let nth = LATER.fetch_add(1, Ordering::Relaxed) + 1;
+            eprintln!("LATER goes_dormant: 503 number {nth} at a fetch, asked again");
+            assert!(std::time::Instant::now() < until, "503 for ten seconds, {nth} in all");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
     /// The phone in use fetches (and acks) for `ms`.
     async fn keep_using(cluster: &MurmCluster, used: &Phone, ms: u64) {
         let until = std::time::Instant::now() + Duration::from_millis(ms);
         while std::time::Instant::now() < until {
-            let ids: Vec<u64> = used.inbox(&cluster.urls[0], 0).await.items.iter().map(|i| i.id).collect();
+            let ids: Vec<u64> = fetch(used, &cluster.urls[0]).await.items.iter().map(|i| i.id).collect();
             if !ids.is_empty() {
                 used.ack(&cluster.urls[0], ids).await;
             }
@@ -1650,7 +1670,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     }
     assert_eq!(waiting(&cluster, unused), before, "no copy for the dormant phone");
     // Its first fetch wakes it, at every hub: a Yo right after it is stored for it, whichever hub takes it.
-    unused.inbox(&cluster.urls[2], 0).await;
+    fetch(unused, &cluster.urls[2]).await;
     for url in &cluster.urls {
         let before = waiting(&cluster, unused);
         assert_eq!(definite(async || deliver_status(url, &user, &hash, 2).await).await, 202);
@@ -1691,6 +1711,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     assert!(app.query_row("SELECT 1 FROM account_device WHERE id=?1", [&used.device], |_| Ok(())).is_ok());
     // Those a node still holds go with its next clean-up, after the device itself.
     wait_for("its envelopes went with it", Duration::from_secs(20), || waiting(&cluster, unused) == 0).await;
+    eprintln!("LATER goes_dormant: {} times 503 in all", LATER.load(Ordering::Relaxed));
 }
 
 /// A registration whose answer was lost (a follower's 5xx after the leader committed it) is sent again with the same
