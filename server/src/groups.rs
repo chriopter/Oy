@@ -837,6 +837,42 @@ pub(crate) mod tests {
         assert_eq!(hub.group_size(&app(51)).unwrap(), MAX_GROUP);
     }
 
+    /// The largest group has room in a request (`MAX_BODY`) also with everyone a contact, each with its key's proof (many
+    /// times an invited stranger's entry), and so has the largest change: everyone but the maker replaced.
+    #[test]
+    fn the_largest_group_of_contacts_fits_a_request() {
+        let hub = hub();
+        let config = crate::config::AppConfig { group_size: MAX_GROUP, ..crate::config::AppConfig::for_tests("yo") };
+        let app = crate::apps::app_of(config);
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x5b; 32]));
+        let id = secret.get_group_identifier();
+        let user = |i: usize| [1 + i as u8; 16];
+        let new = NewGroup {
+            public_params: zkgroup::serialize(&secret.get_public_params()).into(),
+            auth: auth(&hub, &user(0), &secret),
+            title: secret.encrypt_blob_with_padding(random(), &[b'T'; oyip::seal::control::MAX_NAME_LEN], 0).into(),
+            members: (0..MAX_GROUP).map(|i| keyed(&hub, &user(i), [9; 32], &secret)).collect(),
+        };
+        let bytes = encode(&new).len();
+        assert!(bytes <= oyip::net::limits::MAX_BODY, "made: {bytes} B");
+        let made = hub.create_group(&app, &id, &new).wait().unwrap();
+        assert_eq!(made.state.members.len(), MAX_GROUP);
+
+        let mut actions: Vec<GroupAction> = (made.state.members[1..].iter())
+            .map(|m| GroupAction { kind: api::ACTION_REMOVE, data: m.user.clone() })
+            .collect();
+        actions.extend((MAX_GROUP..2 * MAX_GROUP - 1).map(|i| {
+            let member = keyed(&hub, &user(i), [9; 32], &secret);
+            GroupAction { kind: api::ACTION_ADD, data: encode(&member).into() }
+        }));
+        let request = api::GroupRequest { auth: auth(&hub, &user(0), &secret), revision: 2, actions };
+        let changed = encode(&request).len();
+        assert!(changed <= oyip::net::limits::MAX_BODY, "all replaced: {changed} B");
+        let answer = hub.group_request(&app, &id, &request).wait().unwrap();
+        assert_eq!(answer.state.members.len(), MAX_GROUP);
+        println!("made {bytes} B, all replaced {changed} B, answered {} B", encode(&answer).len());
+    }
+
     /// The most a change can cost: a group of 50 all replaced, every proof good, the last one wrong (refused, so it can
     /// be sent again), and the same good. A measurement: run alone, in release.
     #[test]
