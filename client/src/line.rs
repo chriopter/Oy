@@ -394,6 +394,11 @@ impl<C: AppContent> Drop for Closed<'_, C> {
     }
 }
 
+/// Whether the hub asked for a pause with it.
+fn is_pause(answer: &Answer) -> bool {
+    matches!(answer, Ok(r) if r.status == status::RATE_LIMITED)
+}
+
 impl<C: AppContent> Client<C> {
     /// One round of `step`; `None`: taken back, its questions are in `line`. Else the step's end, saved if it asked for
     /// a save; one that fails takes it back too.
@@ -406,7 +411,7 @@ impl<C: AppContent> Client<C> {
         own.round = Round::default();
         if own.saves != self.saves {
             // Another state: what was not taken of the one before may be taken now. Not before a pause is over.
-            own.untaken.retain(|_, answer| matches!(answer, Ok(r) if r.status == status::RATE_LIMITED));
+            own.untaken.retain(|_, answer| is_pause(answer));
         }
         if own.saves != self.saves && !own.questions.is_empty() {
             let had = own.questions.len();
@@ -815,7 +820,10 @@ impl<C: AppContent> Client<C> {
         let again = std::mem::take(&mut line.round.refused);
         let to = format!("{method} {path}");
         let nth = line.round.tried.get(&to).copied().unwrap_or(0);
-        if let Some(answer) = line.untaken.get(&(to.clone(), nth)).filter(|_| !line.round.open && !again) {
+        // A pause is for each write there, whichever it is.
+        let paused = line.untaken.iter().find(|((path, _), answer)| *path == to && is_pause(answer)).map(|(_, a)| a);
+        let untaken = paused.or_else(|| line.untaken.get(&(to.clone(), nth)));
+        if let Some(answer) = untaken.filter(|_| !line.round.open && !again) {
             line.round.tried.insert(to, nth + 1);
             return answer.clone().map_err(Error::Network);
         }
@@ -849,7 +857,7 @@ impl<C: AppContent> Client<C> {
             line.untaken.insert((to, nth), answer.clone());
         } else if !line.round.refused {
             // Which one to it a later write is counts anew.
-            line.untaken.retain(|(path, _), _| *path != to);
+            line.untaken.retain(|(path, _), answer| *path != to || is_pause(answer));
         }
         // What was asked about may be what it changed. The inbox is not.
         line.questions.retain(|q| q.path.starts_with(api::INBOX) || pauses(q));
@@ -1171,6 +1179,61 @@ mod tests {
             };
             rounds(&mut c, step, |c| c.saves += u64::from(others));
             assert_eq!(last, status::NO_CONTENT, "others {others}: {:?}", hub.0.lock().unwrap());
+        }
+    }
+
+    /// A pause the hub asks for holds every write there for the step: a second one too, and though somebody else saves.
+    #[test]
+    fn a_pause_holds_each_write_there() {
+        struct Paused(Mutex<Vec<u16>>, u16);
+        impl Transport for Paused {
+            fn request(
+                &self,
+                method: &str,
+                _: &str,
+                _: &[(String, String)],
+                _: &[u8],
+            ) -> std::result::Result<Response, String> {
+                if method != "PUT" {
+                    return Ok(Response { status: status::OK, body: Vec::new() });
+                }
+                let mut puts = self.0.lock().unwrap();
+                let status = if puts.is_empty() { self.1 } else { status::RATE_LIMITED };
+                puts.push(status);
+                Ok(Response { status, body: Vec::new() })
+            }
+        }
+        // The first is refused for a while, or fails and the second is.
+        for (first, puts) in [(status::RATE_LIMITED, 1), (500, 2)] {
+            for others in [false, true] {
+                let hub = Arc::new(Paused(Mutex::default(), first));
+                let mut c =
+                    Client::<Demo>::registering(hub.clone(), "PAUSE", None, None, None, Push::none(), None).unwrap();
+                let step = |c: &mut Client<Demo>| {
+                    for body in [b"one", b"two"] {
+                        c.on_line(false, "PUT", "/x", &[], body)?;
+                    }
+                    for path in ["/y", "/z"] {
+                        c.on_line(true, "GET", path, &[], &[])?;
+                    }
+                    Ok(())
+                };
+                // Once, as soon as the pause is known.
+                let mut saved = !others;
+                rounds(&mut c, step, |c| {
+                    if !saved && hub.0.lock().unwrap().contains(&status::RATE_LIMITED) {
+                        (saved, c.saves) = (true, c.saves + 1);
+                    }
+                });
+                assert!(saved);
+                let asked = hub.0.lock().unwrap();
+                assert_eq!(
+                    asked.iter().filter(|s| **s == status::RATE_LIMITED).count(),
+                    1,
+                    "{first} {others}: {asked:?}"
+                );
+                assert!(asked.len() >= puts, "{first} {others}: {asked:?}");
+            }
         }
     }
 

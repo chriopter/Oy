@@ -1410,7 +1410,9 @@ fn what_the_hub_does_not_take_is_asked_once() {
             for (call, asked) in calls {
                 let times = asked.iter().filter(|(_, r)| r == refused).count();
                 let held = asked.iter().filter(|(locked, r)| *locked && !writes(r)).count();
-                if times > 2 || held > 0 {
+                // A step of its own each but "block", which is more than one; a pause holds each of them.
+                let most = if answer == Some(429) && call == "maintenance" { 1 } else { 2 };
+                if times > most || held > 0 {
                     wrong.push(format!("{refused} {answer:?}, {call}: {times} times, {held} asked under the lock"));
                 }
             }
