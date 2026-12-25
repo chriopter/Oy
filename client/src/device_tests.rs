@@ -1313,3 +1313,145 @@ fn past_the_limit_a_guest_lets_yos_go_and_no_new_chat() {
         matches!(c.state.events.last(), Some(Event::Message { sent_at_ms, .. }) if *sent_at_ms == GUEST_EVENTS as u64 - 1)
     );
 }
+
+/// A hub with one envelope at two of its nodes, whose copies do not know of each other: each answer of the inbox as
+/// scripted, by the ids it hands out, and what was acknowledged.
+struct Doubled {
+    envelope: Vec<u8>,
+    answers: Mutex<std::collections::VecDeque<(u16, Vec<u64>)>>,
+    acked: Mutex<Vec<Vec<u64>>>,
+}
+
+impl Transport for Doubled {
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        _: &[(String, String)],
+        body: &[u8],
+    ) -> std::result::Result<Response, String> {
+        match (method, path) {
+            ("GET", path) if path.starts_with("/v1/inbox?") => {
+                let (status, ids) = self.answers.lock().unwrap().pop_front().unwrap_or((200, Vec::new()));
+                let item = |id| api::InboxItem { id, received_ms: 5_000, envelope: self.envelope.clone().into() };
+                let items = ids.into_iter().map(item).collect();
+                Ok(Response { status, body: encode(&api::Inbox { items, prekeys_left: 100 }) })
+            }
+            ("POST", api::INBOX_ACK) => {
+                self.acked.lock().unwrap().push(decode::<api::Ack>(body).unwrap().ids);
+                Ok(Response { status: status::NO_CONTENT, body: Vec::new() })
+            }
+            _ => Err("offline".into()),
+        }
+    }
+}
+
+/// `payload` as a device gets a message to several accounts (`envelope::KEPT_ONCE`), and the root it is checked
+/// against.
+fn kept_once(from: &Client, to: &Client, payload: &[u8]) -> (Vec<u8>, Key) {
+    use libsignal_protocol::{
+        sealed_sender_multi_recipient_encrypt, Aci, CiphertextMessageType, ContentHint, KeyPair,
+        SealedSenderV2SentMessage, SenderCertificate, ServerCertificate, SessionStore,
+        UnidentifiedSenderMessageContent,
+    };
+    let [root, server] = [0; 2].map(|_| KeyPair::generate(&mut rand::rng()));
+    let signer = ServerCertificate::new(1, server.public_key, &root.private_key, &mut rand::rng()).unwrap();
+    let own = identity::account_pair(&from.state.account_secret).unwrap();
+    let certificate = SenderCertificate::new(
+        Aci::from_uuid_bytes(user_bytes(from.user_id()).unwrap()).service_id_string(),
+        None,
+        *own.public_key(),
+        DeviceId::new(from.state.device_number).unwrap(),
+        Timestamp::from_epoch_millis(10_000),
+        signer,
+        &server.private_key,
+        &mut rand::rng(),
+    )
+    .unwrap();
+    let at = from.address(to.user_id(), to.state.device_number).unwrap();
+    let session = signal::now(from.records.sessions.load_session(&at)).unwrap().unwrap();
+    let make = |size: usize| {
+        let contents = oyip::seal::envelope::pad(payload, &[size]).map_err(|_| Error::Protocol("too large"))?;
+        let kind = CiphertextMessageType::Plaintext;
+        let content =
+            UnidentifiedSenderMessageContent::new(kind, certificate.clone(), contents, ContentHint::Default, None);
+        let sent = signal::now(sealed_sender_multi_recipient_encrypt(
+            &[&at],
+            &[&session],
+            [],
+            &content.unwrap(),
+            &from.records.identities,
+            &mut rand::rng(),
+        ))
+        .map_err(signal::signal)?;
+        let sent = SealedSenderV2SentMessage::parse(&sent).map_err(signal::signal)?;
+        let received = sent.received_message_parts_for_recipient(&sent.recipients[0]).as_ref().concat();
+        Ok(received)
+    };
+    let envelope =
+        oyip::seal::sealed::seal(&oyip::seal::envelope::BUCKETS, payload.len(), make, Error::Protocol("too large"))
+            .unwrap();
+    assert_eq!(envelope[0], oyip::seal::envelope::KEPT_ONCE);
+    (envelope, root.public_key.public_key_bytes().try_into().unwrap())
+}
+
+/// One envelope that lies at two nodes of the hub under one id, so that it comes twice in one answer, in the two halves
+/// of one, in a later answer, and after the app was closed and opened again: the app is told of it once, and each
+/// answer that has it is acknowledged once, which ends it wherever it came from.
+#[test]
+fn an_envelope_that_lies_twice_at_the_hub_is_one_message() {
+    const ID: u64 = 7;
+    // Each a sync: the answers of the inbox it reads, and whether the app is closed and opened again before it.
+    type Syncs<'a> = &'a [(&'a [(u16, &'a [u64])], bool)];
+    let (one, both, none): (&[u64], &[u64], &[u64]) = (&[ID], &[ID, ID], &[]);
+    let cases: [(&str, Syncs); 6] = [
+        ("in one answer", &[(&[(200, both)], false)]),
+        ("in the halves of one", &[(&[(206, one), (200, one)], false)]),
+        ("in a later one", &[(&[(200, one)], false), (&[(200, none)], false), (&[(200, one)], false)]),
+        ("in a later one, opened again", &[(&[(200, one)], false), (&[(200, one)], true)]),
+        ("twice, then twice opened again", &[(&[(200, both)], false), (&[(200, both)], true)]),
+        (
+            "in halves, then again and opened again",
+            &[(&[(206, one), (200, one)], false), (&[(200, one)], false), (&[(206, both), (200, one)], true)],
+        ),
+    ];
+    for (case, syncs) in cases {
+        let (mut from, mut to) = (phone(2, 2), phone(1, 1));
+        let (user, me) = (from.user_id().to_owned(), to.user_id().to_owned());
+        from.take_devices(&me, to.my_account_key(), &[rostered(&to)], None).unwrap();
+        from.take_bundles(&me, to.my_account_key(), &[bundle(&mut to)]).unwrap();
+        to.take_devices(&user, from.my_account_key(), &[rostered(&from)], None).unwrap();
+        let (made, _) = from.encrypt_for(&me, &plaintext(None, Demo::Ping), false, &[]).unwrap();
+        let (envelope, root) = kept_once(&from, &to, &made[0].payload);
+        let hub = Arc::new(Doubled { envelope, answers: Mutex::default(), acked: Mutex::default() });
+        let ready = |c: &mut Client| {
+            c.set_trust_roots(vec![root]);
+            c.state.storage_fetched = true;
+            c.state.own_roster_at = wall_ms();
+        };
+        let store = attach_store(&mut to);
+        to.transport = hub.clone();
+        ready(&mut to);
+
+        let (mut shown, mut acks) = (0, 0);
+        for (answers, opened_again) in syncs {
+            if *opened_again {
+                to = Client::restore(hub.clone(), &store.last().expect("saved")).unwrap();
+                to.keep_in(store.clone(), [0; 32]);
+                ready(&mut to);
+            }
+            hub.answers.lock().unwrap().extend(answers.iter().map(|(status, ids)| (*status, ids.to_vec())));
+            let events = to.sync(0).unwrap();
+            shown += events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+            to.acknowledge_events();
+            // The acknowledgement is part of what follows a sync; the rest of that needs a network.
+            let _ = to.after_sync();
+            assert!(hub.answers.lock().unwrap().is_empty(), "{case}: all of it was read");
+            acks += usize::from(answers.iter().any(|(_, ids)| !ids.is_empty()));
+            let acked = hub.acked.lock().unwrap();
+            assert_eq!(acked.len(), acks, "{case}: one acknowledgement for each sync that had it: {acked:?}");
+            assert!(acked.iter().all(|ids| !ids.is_empty() && ids.iter().all(|id| *id == ID)), "{case}: {acked:?}");
+        }
+        assert_eq!((shown, to.dropped()), (1, 0), "{case}: one message, nothing dropped");
+    }
+}
