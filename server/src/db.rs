@@ -4082,6 +4082,9 @@ impl Db {
             // Expired envelopes go through the mesh; a holder out of reach fails that part ("later", the next prune
             // goes on), never the local part below.
             let messages = murm.wait(murm.prune_local_messages(&cutoffs, earliest));
+            if let Err(error) = self.prune_days(murm, now) {
+                eprintln!("oy: counts of days past left for later: {error}");
+            }
             let kept = now.saturating_sub(DIAGNOSTICS_KEPT_DAYS * DAY_MS);
             let refused = now.saturating_sub(short_names::REFUSED_KEPT_DAYS * DAY_MS) as i64;
             self.local_write(|tx| {
@@ -4118,6 +4121,23 @@ impl Db {
         conn.execute("DELETE FROM diag WHERE last_seen < ?1", [kept as i64])?;
         conn.execute("DELETE FROM diag_install WHERE day < ?1", [(kept / DAY_MS) as i64])?;
         Ok(messages)
+    }
+
+    /// On the leader: the counts per address bucket and per short name of the days before yesterday. A new count takes
+    /// them along too, but none may come for days.
+    fn prune_days(&self, murm: &crate::murmur::Store, now: u64) -> rusqlite::Result<()> {
+        if murm.handle.leader() != Some(murm.handle.id()) {
+            return Ok(());
+        }
+        let yesterday = (now / DAY_MS) as i64 - 1;
+        for table in ["account_ip_day", "name_short_day"] {
+            let there = format!("SELECT 1 FROM {table} WHERE day < ?1");
+            if self.conn().prepare_cached(&there)?.exists([yesterday])? {
+                let clear = statement(&format!("DELETE FROM {table} WHERE day < ?1"), params![yesterday])?;
+                murm.wait(murm.execute(clear))?;
+            }
+        }
+        Ok(())
     }
 
     /// How many accounts an app has.

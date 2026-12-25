@@ -255,6 +255,29 @@ mod tests {
         counted_per_app_day_and_device(&Db::open(":memory:").unwrap());
     }
 
+    /// The counts of a day go with the hourly prune once the day after it is over, new accounts or not.
+    #[test]
+    fn a_day_s_counts_go_without_a_new_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::test_mesh(dir.path());
+        let store = db.murm.as_ref().unwrap();
+        for day in [8, 9, 10] {
+            for sql in [
+                "INSERT INTO account_ip_day(app, day, bucket, n) VALUES ('yo', ?1, 7, 1)",
+                "INSERT INTO name_short_day(app, day, key, n) VALUES ('yo', ?1, x'07', 1)",
+            ] {
+                store.wait(store.execute(statement(sql, params![day]).unwrap())).unwrap();
+            }
+        }
+        db.prune(10 * super::super::DAY_MS, &[]).unwrap();
+        store.wait(store.fresh()).unwrap();
+        for table in ["account_ip_day", "name_short_day"] {
+            let sql = format!("SELECT group_concat(day) FROM (SELECT day FROM {table} ORDER BY day)");
+            let left: String = db.conn().query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(left, "9,10", "{table}");
+        }
+    }
+
     #[test]
     fn through_the_leader_short_names_are_counted_per_app_day_and_device() {
         let dir = tempfile::tempdir().unwrap();

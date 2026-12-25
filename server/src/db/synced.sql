@@ -125,7 +125,7 @@ CREATE TABLE IF NOT EXISTS grp_change (
 ) WITHOUT ROWID;
 -- New accounts per address and UTC day, mesh-wide (`Db::accounts_from`): never the address, only a bucket of it
 -- (16 bits of a hash with the day and app: each bucket stands for some 65 000 IPv4 addresses, other ones each day).
--- One write per registration; the days before yesterday deleted with it.
+-- One write per registration; the days before yesterday deleted with it, or by the hourly prune.
 CREATE TABLE IF NOT EXISTS account_ip_day (
     app TEXT NOT NULL,
     day INTEGER NOT NULL,
