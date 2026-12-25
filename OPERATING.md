@@ -266,6 +266,9 @@ is behind): no other node touched, an ingress node still out of rotation. Look a
 again: it goes on from there, and `BIN.prev` stays the binary of before.
 
 Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
+It goes on with the database that runs, never with a backup of the newer release (Backups, below). So before an update
+to another release, make a backup and keep it outside the retention: `oy-deploy backup now LEADER`, then
+`oy-deploy backup fetch --offsite --to DIR` (or `backup fetch NODE`).
 
 `collect_deletes_s` in hub.toml (top level, 0 through 60, 10 without it): how many seconds a node collects the
 envelopes devices have acknowledged before they leave its database file, all in one commit; the first four
@@ -1027,6 +1030,9 @@ pytest`.
 Every node backs itself up every hour, encrypted to a key only the operator has, and the copies live off the
 server: pulled to the operator's machine (`remote = "local"`) or uploaded to an rclone remote. A backup restores
 into a **new** first node (a new key, a new mesh) through `oy migrate`: never as the old node, never as a data dir.
+It restores with the release that wrote it or a later one, not with an earlier one, which knows fewer tables: v0.9.2
+leaves out `account_device_proof` of a v0.10.0 backup. Back to an earlier release: the database that runs, or a backup
+from before the update.
 
 ### What a backup is
 
