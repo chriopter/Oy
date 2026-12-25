@@ -15,6 +15,26 @@ from test_backup_offsite import CFG, SCRIPT, needs_tools, setup
 NONE = CFG.replace('remote = "local"', 'remote = "none"')
 
 
+# As app.db is built: foreign keys, WITHOUT ROWID, AUTOINCREMENT, generated columns, a partial index, a trigger; one-time
+# prekeys (kinds 2, 3).
+APP = """
+CREATE TABLE IF NOT EXISTS account(id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS account_prekey(device_id BLOB NOT NULL REFERENCES account(id) ON DELETE CASCADE,
+  kind INTEGER NOT NULL, id INTEGER NOT NULL, key BLOB NOT NULL, PRIMARY KEY(device_id, kind, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS counted(n INTEGER PRIMARY KEY AUTOINCREMENT, "a ""name" TEXT);
+CREATE TABLE IF NOT EXISTS made(a INTEGER, twice INTEGER AS (2 * a), b TEXT, thrice INTEGER AS (3 * a) STORED);
+INSERT INTO made(a, b) VALUES(7, 'x');
+CREATE INDEX IF NOT EXISTS counted_named ON counted("a ""name") WHERE "a ""name" IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS account_counted AFTER INSERT ON account BEGIN INSERT INTO counted("a ""name") VALUES(new.id); END;
+INSERT OR IGNORE INTO account VALUES('a'),('b');
+INSERT OR IGNORE INTO account_prekey SELECT a.id, k.value, n.value, zeroblob(1600)
+  FROM account a, json_each('[0,1,2,3]') k, json_each('[1,2,3]') n WHERE k.value > 1 OR n.value = 1;
+DELETE FROM counted WHERE n = 2;
+PRAGMA user_version = 77;
+PRAGMA application_id = 7;
+"""
+
+
 def cfg(tmp_path, text=NONE):
     (tmp_path / "pub").write_text("age1examplepublickey\n")
     path = tmp_path / "oy-deploy.toml"
@@ -47,13 +67,12 @@ def test_fetch_of_a_node_archive_is_refused(tmp_path):
 
 
 def node(tmp_path, role, calls, **extra):
-    """A node: murmur.toml with its data dir (a real app.db there), and `oy` as a stub for status, report and
-    `backup synced` (the real one also leaves out the one-time prekeys)."""
+    """A node: murmur.toml with its data dir (a real app.db there), and `oy` as a stub for status and report."""
     data = tmp_path / "data"
     data.mkdir(exist_ok=True)
     db = sqlite3.connect(data / "app.db")
     db.execute("PRAGMA journal_mode=WAL")
-    db.executescript("CREATE TABLE IF NOT EXISTS account(id TEXT PRIMARY KEY); INSERT OR IGNORE INTO account VALUES('a'),('b');")
+    db.executescript(APP)
     db.commit()  # left open: the WAL stays, as on a running node
     etc = tmp_path / "etc"
     etc.mkdir(exist_ok=True)
@@ -64,8 +83,6 @@ def node(tmp_path, role, calls, **extra):
 if [ "$1" = report ]; then a=("${{@:2}}"); echo "${{a[*]:0:${{#a[@]}}-2}}" >> {calls}; exit 0; fi
 if [ "$1" = --version ]; then echo "oy 9.9.9 (test)"; exit 0; fi
 if [ "$1 $2" = "status --json" ]; then echo '{{"role":"{role}","lag":0}}'; exit 0; fi
-if [ "$1 $2" = "backup synced" ]; then mkdir -p "$4" && cp "$3/app.db" "$3/manifest.json" "$3/restored-from-backup" "$4/" \\
-  && echo '{{"accounts":2,"one_time_prekeys":0}}'; exit 0; fi
 exit 2
 """)
     stub.chmod(0o755)
@@ -119,7 +136,8 @@ def test_the_leader_uploads_app_db_alone(tmp_path):
     assert last["name"] == sent[0].name and last["remote"] == "none" and last["bytes"] == sent[0].stat().st_size
     assert last["snapshot"]["accounts"] == 3 and last["snapshot"]["synced_only"] is True
     assert last["snapshot"]["version"] == "oy 9.9.9 (test)"
-    assert last["offsite"]["role"] == "leader" and last["offsite"]["synced"]["accounts"] == 2
+    assert last["offsite"]["role"] == "leader" and last["offsite"]["synced"]["accounts"] == 3
+    assert last["offsite"]["synced"]["one_time_prekeys"] == 12 and last["offsite"]["synced"]["prekeys_kept"] == 4
     assert sorted(p.name for p in spool.iterdir()) == ["last.json", "offsite-last.json"]
     out = tmp_path / "x"
     out.mkdir()
@@ -131,6 +149,20 @@ def test_the_leader_uploads_app_db_alone(tmp_path):
     copy = sqlite3.connect(out / "snapshot" / "app.db")
     assert copy.execute("SELECT count(*) FROM account").fetchone()[0] == 3
     assert json.loads((out / "snapshot" / "manifest.json").read_text())["node"] == "hub-1"
+    # All else as the node has it: every row, the schema, the numbers AUTOINCREMENT goes on from.
+    assert copy.execute("SELECT DISTINCT kind FROM account_prekey ORDER BY 1").fetchall() == [(0,), (1,)]
+    for sql in ("SELECT * FROM account ORDER BY 1", "SELECT * FROM account_prekey WHERE kind < 2 ORDER BY 1, 2, 3",
+                "SELECT * FROM counted ORDER BY 1", "SELECT * FROM made", "SELECT * FROM sqlite_sequence",
+                "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY 1, 2", "PRAGMA user_version",
+                "PRAGMA application_id", "PRAGMA page_size"):
+        assert copy.execute(sql).fetchall() == db.execute(sql).fetchall(), sql
+    assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
+def test_the_script_leaves_out_the_prekeys_oy_backup_synced_does():
+    rust = (Path(__file__).parents[3] / "server" / "src" / "backup.rs").read_text()
+    kinds = rust.split("ONE_TIME_PREKEYS: [i64; 2] = [", 1)[1].split("]", 1)[0].replace(" ", "")
+    assert f"kind IN ({kinds})" in SCRIPT.read_text()
 
 
 @needs_tools

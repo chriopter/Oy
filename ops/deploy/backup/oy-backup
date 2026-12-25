@@ -19,9 +19,10 @@
 # on top, default 2048): a full disk would stop the node, a missed backup does not.
 #
 # OY_BACKUP_REMOTE=none: off site only (needs OY_BACKUP_OFFSITE). No full archive: 1 to 3 are skipped. The node that
-# leads the mesh copies app.db alone (VACUUM INTO, read only, as `oy backup snapshot` copies it), makes the off-site
-# copy of 4 from it and uploads that; the others write a skip (`oy report backup ok`, `offsite skip`) and nothing else.
-# The free-space check then counts app.db three times (its copy, the off-site copy's work file and result) plus the margin.
+# leads the mesh writes the off-site copy of 4 straight from its app.db (one read transaction, never blocking the
+# writer; the one-time prekeys, most of the file, are never written) and uploads that; the others write a skip
+# (`oy report backup ok`, `offsite skip`) and nothing else. The free-space check then counts app.db twice (the copy and
+# the archive are a fraction of it each) plus the margin.
 #
 # Settings: $OY_ETC/backup.env (root, 0600; oy-deploy writes it beside the node's hub.toml), or the environment:
 #   OY_BACKUP_REMOTE      required: "local:/var/lib/oy/backup/out" (kept here, pulled by the operator), an rclone
@@ -175,8 +176,7 @@ if [ "$OY_BACKUP_REMOTE" = none ]; then
     report offsite skip "$role"
     exit 0
   fi
-  # app.db (with its WAL) three times: its copy, and `oy backup synced`'s work copy and compacted result beside it
-  # (the archive is a fraction of it).
+  # app.db (with its WAL) twice: the copy without the one-time prekeys and the archive, a fraction of it each.
   step="the free-space check"
   data=$(python3 -I -c '
 import pathlib, sys, tomllib
@@ -185,7 +185,7 @@ d = pathlib.Path(tomllib.loads(cfg.read_text())["node"]["data_dir"])
 print(d if d.is_absolute() else cfg.parent / d)' "$OY_ETC/murmur.toml")
   [ -f "$data/app.db" ] || { echo "oy-backup: $data/app.db: no node data here" >&2; exit 1; }
   app_bytes=$(( $(stat -c %s "$data/app.db") + $( { stat -c %s "$data/app.db-wal" 2>/dev/null || echo 0; } ) ))
-  need=$(( app_bytes * 3 / 1048576 + MIN_FREE_MB ))
+  need=$(( app_bytes * 2 / 1048576 + MIN_FREE_MB ))
   free=$(( $(df -B1 --output=avail "$SPOOL" | tail -1) / 1048576 ))
   [ "$free" -ge "$need" ] || { echo "oy-backup: $SPOOL: ${free} MiB free, ${need} MiB needed; no backup" >&2; exit 1; }
   work="$SPOOL/work"
@@ -193,32 +193,66 @@ print(d if d.is_absolute() else cfg.parent / d)' "$OY_ETC/murmur.toml")
   step="the snapshot"
   install -d -m 0700 ${OY_USER:+-o "$OY_USER"} "$work/snapshot"
   version=$("$OY_BIN" --version 2>/dev/null | head -1 || true)
-  # As `oy backup snapshot` copies app.db (one read transaction, never blocking the writer), with its manifest and the
-  # marker a hub refuses to start on.
+  # What `oy backup snapshot` and `oy backup synced` make of app.db in three copies, in one: every table, index and
+  # trigger as the node has them, without the one-time prekeys (backup.rs: ONE_TIME_PREKEYS), with the manifest and the
+  # marker a hub refuses to start on. One read transaction on the node's file; the copy needs no journal (a run that
+  # fails deletes it).
   as_node python3 -I -c '
-import json, pathlib, sqlite3, sys, time
+import json, pathlib, sqlite3, sys, time, urllib.parse
 src, out, node, version = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+one_time = "kind IN (2,3)"
 taken = int(time.time() * 1000)
-db = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=30)
-db.execute("VACUUM INTO ?", (str(out / "app.db"),))
+db = sqlite3.connect("file:" + urllib.parse.quote(str(out / "app.db")), uri=True, isolation_level=None, timeout=30)
+one = lambda sql: db.execute(sql).fetchone()[0]
+name = lambda n: "\"" + n.replace("\"", "\"\"") + "\""
+db.execute("ATTACH ? AS src", ("file:" + urllib.parse.quote(str(src)) + "?mode=ro",))
+for pragma in ("page_size", "auto_vacuum"):
+    db.execute(f"PRAGMA main.{pragma}={one(f'"'"'PRAGMA src.{pragma}'"'"')}")
+db.execute("PRAGMA main.journal_mode=OFF")
+db.execute("PRAGMA main.synchronous=OFF")
+db.execute("BEGIN")
+schema = "SELECT type, name, tbl_name, sql FROM {}.sqlite_schema WHERE name NOT LIKE '"'"'sqlite~_%'"'"' ESCAPE '"'"'~'"'"' ORDER BY rowid"
+parts = db.execute(schema.format("src")).fetchall()
+for kind, table, _, sql in parts:
+    if kind == "table":
+        db.execute(sql)
+        only = f" WHERE NOT {one_time}" if table == "account_prekey" else ""
+        # Generated columns (hidden 2 and 3) make themselves.
+        cols = ", ".join(name(c[1]) for c in db.execute(f"PRAGMA src.table_xinfo({name(table)})").fetchall() if not c[6])
+        db.execute(f"INSERT INTO main.{name(table)}({cols}) SELECT {cols} FROM src.{name(table)}{only}")
+left_out = kept = 0
+if any(p[1] == "account_prekey" for p in parts):
+    kept = one("SELECT count(*) FROM main.account_prekey")
+    left_out = one("SELECT count(*) FROM src.account_prekey") - kept
+# The node may still have it from a table that is gone.
+if one("SELECT count(*) FROM main.sqlite_schema WHERE name='"'"'sqlite_sequence'"'"'"):
+    db.execute("DELETE FROM main.sqlite_sequence")
+    db.execute("INSERT INTO main.sqlite_sequence SELECT * FROM src.sqlite_sequence")
+for kind, _, _, sql in parts:
+    if kind != "table":
+        db.execute(sql)
+for pragma in ("user_version", "application_id"):
+    db.execute(f"PRAGMA main.{pragma}={one(f'"'"'PRAGMA src.{pragma}'"'"')}")
+if sorted(db.execute(schema.format("main"))) != sorted(parts):
+    sys.exit("oy-backup: the copy of app.db has another schema than the node")
+accounts = one("SELECT count(*) FROM main.account")
+db.execute("COMMIT")
 db.close()
-copy = sqlite3.connect("file:" + str(out / "app.db") + "?mode=ro", uri=True)
-accounts = copy.execute("SELECT count(*) FROM account").fetchone()[0]
-copy.close()
 summary = {"node": node, "taken_at_ms": taken, "version": version, "accounts": accounts, "messages": None,
            "blobs": 0, "blobs_missing": [], "synced_only": True}
 (out / "manifest.json").write_text(json.dumps(summary, indent=2))
 (out / "restored-from-backup").write_text(
     "an Oy backup snapshot: never a node'"'"'s data dir; `oy backup export`, then `oy migrate` into a new node\n")
-print(json.dumps(summary))' "$data/app.db" "$work/snapshot" "$node" "$version" > "$work/summary.json"
+print(json.dumps(summary))
+print(json.dumps({"accounts": accounts, "one_time_prekeys": left_out, "prekeys_kept": kept,
+                  "bytes": (out / "app.db").stat().st_size}))' "$data/app.db" "$work/snapshot" "$node" "$version" > "$work/made.json"
+  sed -n 1p "$work/made.json" > "$work/summary.json"
+  sed -n 2p "$work/made.json" > "$work/synced.json"
   cp -a "$OY_ETC" "$work/etc"
   step="the off-site copy" offsite_why="the upload failed"
   offname="oy-synced-$stamp-$node.tar.zst.age"
-  install -d -m 0700 ${OY_USER:+-o "$OY_USER"} "$work/synced"
-  as_node "$OY_BIN" backup synced "$work/snapshot" "$work/synced/snapshot" > "$work/synced.json"
+  tar -cf - -C "$work" snapshot etc | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/$offname"
   rm -rf "$work/snapshot"
-  tar -cf - -C "$work/synced" snapshot -C "$work" etc | zstd -q -T0 -6 | age -R "$RECIPIENTS" -o "$work/$offname"
-  rm -rf "$work/synced/snapshot"
   offsize=$(stat -c %s "$work/$offname")
   upload "$work/$offname" "$off" "$offname"
   if [ "$offsite_delete" != "0" ]; then

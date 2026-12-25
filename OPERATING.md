@@ -1050,11 +1050,11 @@ disk would stop the node; a missed backup only shows in `backup status`.
 ### Off site only (`remote = "none"`)
 
 `[backup] remote = "none"` with `offsite` set: no node writes the full archive above (no photos, no envelopes, no
-node-local data in any backup), only the off-site copy below. Each hour the node that **leads** the mesh copies
-`app.db` alone (`VACUUM INTO`, one read transaction, as the snapshot copies it, with its manifest and the refusal
-marker), makes the off-site archive from it, uploads and checks it; every other node writes its skip to `last.json`
+node-local data in any backup), only the off-site copy below. Each hour the node that **leads** the mesh writes the
+off-site copy straight from its `app.db` (one read transaction; the one-time prekeys, most of the file, are left out as
+it copies, so nothing the size of `app.db` is ever written), uploads and checks it; every other node writes its skip to `last.json`
 (`"name": null`, `"offsite": {"skipped": "follower", …}`) and reports `backup ok`, `offsite skip`. The free-space
-check counts `app.db` (and its WAL) three times plus 2 GiB, at the leader only; the spool keeps nothing but `last.json` and
+check counts `app.db` (and its WAL) twice plus 2 GiB, at the leader only; the spool keeps nothing but `last.json` and
 `offsite-last.json` (a full archive left from before is deleted at the next run). `backup pull` and a node's
 `backup fetch` have nothing to take: restore with `backup fetch --offsite` (below). A restore is a new mesh with every
 account and none of the Yos or photos in flight, as from the off-site copy.
