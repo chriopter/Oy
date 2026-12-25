@@ -4216,20 +4216,20 @@ async fn split_one_is_whole_when_the_others_were_clean() {
     wait_for("the device fetches at hub-1", Duration::from_secs(10), || fetches_at(&cluster, 0, &phone) == "hub-1")
         .await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    let split1 = async || {
-        let path = format!("{}&split=1", api::inbox_path(0));
+    let split = async |part: u8| {
+        let path = format!("{}&split={part}", api::inbox_path(0));
         let resp = phone.signed(here, reqwest::Method::GET, &path, vec![]).await;
         let status = resp.status().as_u16();
         let inbox: api::Inbox = oyip::decode(&resp.bytes().await.unwrap()).unwrap();
         (status, inbox.items.iter().map(|i| (i.id, i.envelope.as_slice()[1])).collect::<Vec<_>>())
     };
-    split1().await;
-    let mut answer = split1().await;
+    split(1).await;
+    let mut answer = split(1).await;
     let started = std::time::Instant::now();
     while answer.0 != 200 {
         assert!(started.elapsed() < Duration::from_secs(5), "clean: whole at once");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        answer = split1().await;
+        answer = split(1).await;
     }
     assert!(answer.1.is_empty());
     // Taken at hub-2, which keeps it to itself (a second copy follows where redundancy puts it, maybe hub-1): the next
@@ -4240,7 +4240,11 @@ async fn split_one_is_whole_when_the_others_were_clean() {
     while got.is_empty() {
         assert!(started.elapsed() < Duration::from_secs(5), "the next fetches have it");
         tokio::time::sleep(Duration::from_millis(100)).await;
-        got = split1().await.1;
+        let (status, part) = split(1).await;
+        got = part;
+        if status == 206 {
+            got.extend(split(2).await.1);
+        }
     }
     assert_eq!(got.iter().map(|(_, m)| *m).collect::<Vec<_>>(), [0x84]);
     phone.ack(here, got.iter().map(|(id, _)| *id).collect()).await;
@@ -5403,6 +5407,42 @@ async fn a_swinging_phone(old: Option<&str>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_swinging_phones_fetch_node_is_noted_once_an_hour_and_every_yo_comes_once() {
     a_swinging_phone(None).await;
+}
+
+/// A phone that goes to and fro within the hour its move is not noted again: what a node still has of the others' answer
+/// is not handed out once it was acknowledged at another, whichever of them is noted and however it is asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn to_and_fro_within_the_hour_brings_back_nothing_acknowledged() {
+    let cluster = hourly_mesh().await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "toandfro", [96; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    phone.inbox(&cluster.urls[1], 1).await;
+    for i in 0..3 {
+        wait_for("noted at hub-1", Duration::from_secs(5), || fetches_at(&cluster, i, &phone) == "hub-1").await;
+    }
+    let mut marker = 0;
+    for wait in [0, 1] {
+        for (at, acked) in [(2, 1), (0, 1), (2, 0), (0, 2)] {
+            let what = format!("at hub-{at}, wait {wait}, acknowledged at hub-{acked}");
+            // One taken where it fetches, handed out at once, and one it asks the others for meanwhile.
+            for taken in [at, 3 - at - usize::from(at != 1)] {
+                Phone::deliver_to(&cluster.urls[taken], &phone, marker).await;
+                marker += 1;
+            }
+            wait_for("both at hub-1", Duration::from_secs(5), || copies_at(&cluster, 1, &phone) == 2).await;
+            assert!(!phone.inbox(&cluster.urls[at], 10).await.items.is_empty(), "{what}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let all = phone.inbox(&cluster.urls[acked], 0).await;
+            assert_eq!(markers(&all), [marker - 2, marker - 1], "{what}: both, wherever they lie");
+            let ids = all.items.iter().map(|i| i.id).collect();
+            assert_eq!(ack_status(&phone, &cluster.urls[acked], ids).await, 204, "{what}");
+            let back = markers(&phone.inbox(&cluster.urls[at], wait).await);
+            assert!(back.is_empty(), "{what}: {back:?} again");
+        }
+        assert_eq!(fetches_at(&cluster, 1, &phone), "hub-1", "noted once");
+    }
 }
 
 /// The same with the node noted of the release before (`OY_OLD_BIN`).
