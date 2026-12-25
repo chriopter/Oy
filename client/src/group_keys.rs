@@ -283,6 +283,30 @@ mod tests {
         assert_eq!(chains(&mut opened(&copy)), anew, "once");
     }
 
+    /// A state copied after the hub took this account's key and before it was read whether another device told it of one
+    /// since: the copy begins its own chains anew and still has that to read.
+    #[test]
+    fn a_copy_keeps_what_is_to_be_read_of_the_accounts_key() {
+        let dir = Dir::new("unread");
+        let path = dir.0.join("state.sqlite");
+        let mut c = phone(1, 1);
+        c.persist_to(Arc::new(DbStore::new(db(&path), None, None)), KEY).unwrap();
+        let first = chains(&mut c);
+        let unread = Some(([3; 32], true, 5));
+        c.state.access_key_unread = unread;
+        c.persist().unwrap();
+        drop(c);
+        let mut again = opened(&path);
+        assert_eq!((chains(&mut again), again.state.access_key_unread), (first.clone(), unread));
+        drop(again);
+        let copy = dir.0.join("copy.sqlite");
+        std::fs::copy(&path, &copy).unwrap();
+        let mut copied = opened(&copy);
+        let anew = chains(&mut copied);
+        assert!(anew.0 != first.0 && anew.1 != first.1);
+        assert_eq!(copied.state.access_key_unread, unread);
+    }
+
     /// Without an epoch this device's own chains begin anew, whatever else a build of before left of them: a copy made
     /// meanwhile has them too, and nothing here would tell.
     #[test]

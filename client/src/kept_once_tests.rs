@@ -1100,3 +1100,31 @@ fn a_device_is_asked_a_few_times_an_hour() {
     w.gets(&[]).unwrap();
     assert_eq!((w.me.state.waiting.len(), w.me.dropped()), (0, 1));
 }
+
+/// The inbox is busy for a while: what is parked, what waits for its key and the ask that is due wait with it, and all go
+/// on with the first answer.
+#[test]
+fn a_busy_inbox_costs_nothing_that_waits() {
+    let mut w = world(&[(7, 17), (8, 18)]);
+    w.waits(0, "one");
+    w.pass(60_000);
+    w.gets(&[]).unwrap();
+    assert_eq!(w.asks(0).len(), 1, "its answer is lost");
+    w.pass(24 * HOUR_MS);
+    let parked = w.alone(1, "parked", None);
+    let parked = w.me.open(&parked, w.now()).unwrap();
+    w.me.park(parked, w.now());
+    for _ in 0..3 {
+        let busy = Response { status: status::RATE_LIMITED, body: Vec::new() };
+        assert_eq!(w.me.inbox(busy, 1, false).unwrap_err(), Error::InboxBusy);
+        assert_eq!(w.asks(0).len(), 0);
+        assert_eq!((w.me.state.waiting.len(), w.me.state.deferred.len()), (1, 1));
+        w.pass(1000);
+    }
+    w.gets(&[]).unwrap();
+    assert_eq!((w.shown(), w.me.state.deferred.len()), (vec!["parked".to_owned()], 0));
+    let again = w.asks(0);
+    assert_eq!(again.len(), 1, "the day is over");
+    w.gets(&again).unwrap();
+    assert_eq!((w.shown(), w.me.state.waiting.len()), (vec!["one".to_owned()], 0));
+}
