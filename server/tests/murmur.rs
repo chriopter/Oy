@@ -76,6 +76,8 @@ struct MurmCluster {
     apps: bool,
     /// The `oy` its hubs start with where not this one: a release before.
     bin: Option<String>,
+    /// More environment variables of every hub started after they are set.
+    env: Vec<(&'static str, String)>,
 }
 
 /// Where each hub of a relay cluster is: hub-0 in Europe, hub-1 in America, hub-2 in Asia.
@@ -239,6 +241,7 @@ impl MurmCluster {
             collect_deletes_s: None,
             apps: false,
             bin: None,
+            env: vec![],
         };
         prepare(&mut cluster);
         cluster.apps |= cluster.group_send.is_some();
@@ -444,6 +447,7 @@ impl MurmCluster {
             }
             Launch::Again => {}
         }
+        cmd.envs(self.env.iter().map(|(name, value)| (name, value)));
         cmd.envs(env.iter().copied());
         // A test that reads what the hub said: its stderr to that file.
         if let Some((_, path)) = env.iter().find(|(name, _)| *name == "TEST_STDERR") {

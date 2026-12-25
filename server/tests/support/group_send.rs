@@ -2,6 +2,8 @@
 //! `sealed_sender_multi_recipient_encrypt` and the token a group's endorsements give; what each account's answer is, what
 //! each device gets, and that nothing is lost, doubled or left whatever ends or changes in between.
 
+#[path = "way_back.rs"]
+mod way_back;
 use super::*;
 use libsignal_protocol::{
     kem, process_prekey_bundle, sealed_sender_decrypt_to_usmc, sealed_sender_multi_recipient_encrypt, Aci,

@@ -22,7 +22,9 @@ pub(crate) mod shared;
 pub(crate) mod short_names;
 pub(crate) mod storage_pages;
 pub(crate) use short_names::{Short, LIMITED_MIN, SHORT_NAMES_PER_DEVICE};
+mod staged;
 pub(crate) mod vault;
+pub(crate) mod way_back;
 use crate::murmur::{field, statement};
 pub(crate) use mesh_stat::MESH_DEVICES;
 
@@ -50,15 +52,23 @@ const HOUR_MS: u64 = 3600 * 1000;
 /// 3: it takes changes of groups past `GROUP_SIZE` (spec 3.4). Each is asked for by its own number: a new level turns
 /// off nothing the release before has too. 4: it says whether an account has a backup and stores a first one only as one
 /// (`HEADER_BACKUP`, spec 2.4). 5: it has the tables of messages to several accounts and hands them out (db/shared.rs).
-pub const LEVEL: i64 = 5;
+/// 6: its way back from them never deletes an ordinary envelope (`Store::unshare`).
+pub const LEVEL: i64 = 6;
 /// Local first and the storage's pages.
 pub const LEVEL_PAGES: i64 = 2;
 /// Groups past `GROUP_SIZE`.
 const LEVEL_LARGER_GROUPS: i64 = 3;
 /// First backups (`put_first_backup`).
 const LEVEL_FIRST_BACKUPS: i64 = 4;
-/// Messages to several accounts, stored once (db/shared.rs).
+/// Messages to several accounts, stored once (db/shared.rs): who has their tables, is asked for them and hands them
+/// out.
 pub(crate) const LEVEL_GROUP_SEND: i64 = 5;
+/// Whose way back loses none of them: every member, before any is taken.
+pub(crate) const LEVEL_WAY_BACK: i64 = 6;
+/// Rows of `node_feature` whose name begins with `!` are no node's: that of a way back (db/way_back.rs), and this with
+/// a node's name after it while that node may have waiting envelopes in `yo.db` (`Store::yo_stores`). Whoever goes
+/// through all rows passes over them.
+pub(crate) const YO_STORE: &str = "!yo-store:";
 /// A standalone hub's own row of `node_dormant` (its node and member).
 const STANDALONE: &str = "standalone";
 /// A device's fetch noted again from this node at most this often while the mesh has not taken the last one yet.
@@ -4269,9 +4279,11 @@ impl Db {
         // YO_TEST_OLD_SERVICES=1 (tests only): as a node of the release before local first (0.6.x).
         // YO_TEST_OLD_GROUP_SEND=1 (tests only): as one of the release before messages to several accounts.
         let is = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        // YO_TEST_OLD_WAY_BACK=1 (tests only): as one of an earlier build with them.
         let level = match (is("YO_TEST_OLD_SERVICES"), is("YO_TEST_OLD_GROUP_SEND")) {
             (true, _) => 1,
             (_, true) => LEVEL_GROUP_SEND - 1,
+            _ if is("YO_TEST_OLD_WAY_BACK") => LEVEL_WAY_BACK - 1,
             _ => LEVEL,
         };
         let feature = statement(
@@ -4440,7 +4452,7 @@ impl Db {
         if self.murm.as_ref().is_none_or(|m| m.sharing.going_back()) {
             return Ok(false);
         }
-        Ok(self.all_at_level(conn, LEVEL_GROUP_SEND)? && self.all_look(conn)?)
+        Ok(self.all_at_level(conn, LEVEL_WAY_BACK)? && self.all_look(conn)?)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).

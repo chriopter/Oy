@@ -394,6 +394,11 @@ const RUNS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// How often owed cleanups are retried (`Db::settle_cleanups`): a local query when nothing is owed.
 const CLEANUP_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What becomes of the messages `oy group-send-back` keeps. `oy-deploy` says the same (steps.py `KEPT_STAYS`).
+const KEPT_STAYS: &str = " (they stay in the hubs' tables and come once every hub has this release again and the app reads \
+                          them; until then remove no hub and restore no backup under the older release, and stay there no \
+                          longer than envelopes are kept)";
+
 /// A hub's minute. YO_MINUTE_MS: a shorter one for the tests (the counters' flushes, local and into the mesh); never set
 /// on a hub.
 fn minute() -> std::time::Duration {
@@ -511,11 +516,12 @@ impl Hub {
         Ok(hub)
     }
 
-    /// `oy group-send-back`, before this node goes back to a release that does not know messages to several accounts: the
-    /// mesh takes none until its next start (`group_look`), and all that wait, at whichever node, become ordinary
-    /// envelopes; all but those of a device whose app does not read them, which would acknowledge them unread: they stay
-    /// for the next release that has them (`Store::unshare`). Safe to repeat; done once two passes in a row, further apart
-    /// than the others need to hear of it, find none to make one.
+    /// `oy group-send-back`, before this node goes back to a release that does not know messages to several accounts:
+    /// the mesh takes none until its next start (`group_look`), and all that wait, at whichever node, become ordinary
+    /// envelopes; all but those of a device whose app does not read them, which would acknowledge them unread: they
+    /// stay for the next release that has them (`Store::unshare`). Safe to repeat; done once two passes in a row,
+    /// further apart than the others need to hear of it, find none at all to make one and nobody is in the way. One at
+    /// a time in the mesh (db/way_back.rs), for the operator's sake: two at once lose nothing either.
     pub(crate) async fn go_back(self: &Arc<Self>) -> std::io::Result<String> {
         self.go_back_after(minute() + std::time::Duration::from_secs(5)).await
     }
@@ -524,34 +530,90 @@ impl Hub {
     /// the build each device's last fetch named. Told of an older one, a node writes it at once, or failing that with its
     /// next minute; once none are taken no node writes a newer (`Db::build_rows`).
     pub(crate) async fn go_back_after(self: &Arc<Self>, told: std::time::Duration) -> std::io::Result<String> {
-        const PASSES: usize = 60;
         let store = self.db.murm.as_ref().ok_or_else(|| std::io::Error::other("no mesh: nothing waits"))?;
+        store.no_yo_store().await?;
+        let run = self.db.begin_way_back().await?;
+        // Kept beside it: a pass over many rows takes longer than it holds.
+        let other = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                if let Ok(Some(other)) = self.db.keep_way_back(&run).await {
+                    return other;
+                }
+            }
+        };
+        let done = tokio::select! {
+            done = self.send_back(store, told) => done,
+            other = other => Err(std::io::Error::other(format!("{other} goes on with it, this one ran out: not all here"))),
+        };
+        // Not let go: it runs out.
+        let _ = self.db.end_way_back(&run).await;
+        done
+    }
+
+    async fn send_back(self: &Arc<Self>, store: &murmur::Store, told: std::time::Duration) -> std::io::Result<String> {
         store.sharing.go_back();
         // With the first builds: who may be handed what is made here goes by them, whatever the file says later.
         let noted = self.blocking(|hub| hub.note_first_builds().and_then(|()| hub.db.note_features())).await;
         noted.map_err(|_| std::io::Error::other("stopping"))?.map_err(std::io::Error::other)?;
-        tokio::time::sleep(told).await;
+        store.fresh().await.and_then(|()| store.note_stop()).map_err(std::io::Error::other)?;
+        // One that was away goes on with what it had taken, its clock may have stood still with it: no pass counts
+        // until everyone has answered for as long as that may take.
+        let settles = told.min(db::shared::TAKEN_FOR + std::time::Duration::from_secs(5));
+        let (began, mut calm) = (std::time::Instant::now(), std::time::Instant::now());
+        while began.elapsed() < told {
+            tokio::time::sleep(told.min(std::time::Duration::from_secs(2))).await;
+            if store.anyone_away() {
+                calm = std::time::Instant::now() + settles;
+            }
+        }
+        // Given up once so long nothing came of it: more than a node needs that was started again.
+        let most = (2 * told).max(std::time::Duration::from_secs(10));
         let (mut made, mut kept, mut none, mut last) = (0, 0, 0, String::new());
-        for _ in 0..PASSES {
+        let mut moved = std::time::Instant::now();
+        while none > 0 || moved.elapsed() < most {
             // By what the mesh knows of each device's build now.
             let pass = match store.fresh().await {
                 Ok(()) => store.unshare().await,
                 Err(error) => Err(error),
             };
+            let others = store.in_the_way().await.unwrap_or_else(|error| vec![error.to_string()]);
+            if pass.is_err() || !others.is_empty() {
+                calm = std::time::Instant::now() + settles;
+            }
+            let calm = std::time::Instant::now() >= calm;
             match pass {
                 Ok(pass) => {
                     kept = pass.kept;
                     made += pass.made;
-                    none = if pass.made + pass.stay == 0 { none + 1 } else { 0 };
-                    last = format!("{} stay: their body is at no node that answers", pass.stay);
+                    if pass.made > 0 {
+                        moved = std::time::Instant::now();
+                    }
+                    let open = pass.made + pass.stay + pass.gone + others.len();
+                    none = if open == 0 && calm { none + 1 } else { 0 };
+                    last = match (pass.stay, pass.gone) {
+                        (0, 0) if others.is_empty() && !calm => "a node was away until just now".to_owned(),
+                        (0, 0) => String::new(),
+                        (0, gone) => format!(
+                            "{gone} were found, but gone when asked for again (one that comes with each pass: a \
+                             node that leaves or runs a release before knows of its delete)"
+                        ),
+                        (stay, _) => format!("{stay} stay: {}", pass.why),
+                    };
                 }
                 Err(error) => (none, last) = (0, error.to_string()),
             }
+            for other in others {
+                last += if last.is_empty() { "" } else { "; " };
+                last += &other;
+            }
             if none == 2 {
                 store.sweep_bodies(self.clock_ms(), false).await.map_err(std::io::Error::other)?;
+                store.no_yo_store().await?;
                 let remains = store.remains_said().map_err(std::io::Error::other)?;
+                let stays = if kept == 0 { "" } else { KEPT_STAYS };
                 return Ok(format!(
-                    "ok: {made} waiting messages are ordinary ones now, {kept} kept for devices on an app that cannot read them; \
+                    "ok: {made} waiting messages are ordinary ones now, {kept} kept for devices on an app that cannot read them{stays}; \
                      none taken until oy starts again\n{remains}"
                 ));
             }

@@ -544,7 +544,7 @@ android = 202612240000
 
 Without the section (the default) none is taken, and every sender delivers to each account, as before. A platform not
 listed does not read them: an account with such a device, or with one of an older build, comes back to the sender, who
-gives it a delivery of its own. It holds once **every** member runs a release that has it (`node_feature` level 5; a
+gives it a delivery of its own. It holds once **every** member runs a release that has it (`node_feature` level 6; a
 member not seen for 3 hours counts as one that does not); until then every node answers `404` and
 `/.well-known/yo-hub` does not name it, whatever the configuration says.
 
@@ -556,7 +556,10 @@ started, or `oy group-send-back` ran there), then that group sending
 is on; a mesh that never had the section has no `group_send` there.
 
 1. `oy-deploy update` node by node, as any update.
-2. The section into each node's hub.toml, then a reload (SIGHUP) or restart, node by node.
+2. The section into each node's hub.toml, then a reload (SIGHUP) or restart, node by node. **Only once every node runs
+   this release:** an earlier build with group messages (level 5) takes them as soon as every node has their tables, and its
+   `oy group-send-back` can lose some when it runs on two nodes at once. A node of this release waits for all of them
+   (`waits_for`: `older release`), also when one is put back to such a build later.
 
 **Off again:** the section out, and a reload. What waits is still handed out, to builds at least as new as the
 configuration asked for when it was taken.
@@ -573,19 +576,39 @@ configuration asked for when it was taken.
    node with such rows on it cannot be removed while it runs the release before. There too the deleted ones go after a
    day, unless a remove was tried before, and the kept ones never: then this release on that node, with the section or
    without, and remove it ("Removing a member that runs a release before group messages").
-1. `oy group-send-back` on the node that goes back first. Always on one node at a time: it has ended there before it
-   is run on another. Breaking the command off (Ctrl-C, a lost connection) does not end it, the node works on: it no
-   longer runs once `oy status --json` on that node answers, or that node's hub was stopped. That does not mean it is
-   done: run it again, on one node, until it ends with `ok:`. The mesh takes no more of them until that node starts
-   again, and all that wait, at every node, become ordinary envelopes of the same id and time, but for those *kept for
-   devices on an app that cannot read them*: such an app would drop and acknowledge one. It ends with `ok:` and both
-   numbers; on an error (a node that does not answer, say) run it again: whatever it ended in, nothing is lost or
-   handed out twice. What is kept stays in its two tables, which a release before leaves alone, and is handed out once
-   the hubs run a release that has them again and the device's app reads them, within the usual time envelopes are
-   kept. The hub goes by what the device's last fetch named (`device_build`: a build its app is not below; written
-   once the app reads them, then only when it is put back, or new again). A device that has not fetched since they are
-   taken is not known, and what waits for it is kept as well: late, not lost. The command takes a minute: so long a
+1. `oy group-send-back` on the node that goes back first. The mesh takes no more of them until that node starts again, and
+   all that wait, at every node, become ordinary envelopes of the same id and time, but for those *kept for devices on an
+   app that cannot read them*: such an app would drop and acknowledge one. No ordinary envelope is ever deleted for it, and
+   a group message only once two nodes have its envelope (in a mesh of one, that one). It takes a minute at least: so long a
    node may need to tell of an app that was put back.
+
+   **`ok:`** comes only when nothing waits anywhere and nobody may still take one. It says how many became ordinary ones and
+   how many are kept. While some are kept: **remove no hub and restore no backup under the older release**, and stay there no
+   longer than envelopes are kept. They lie in their two tables, at two nodes each, which a release before leaves alone and
+   does not mend, and are handed out once every hub has this release again and the device's app reads them. The hub goes by
+   what the device's last fetch named (`device_build`: a build its app is not below; written once the app reads them, then
+   only when it is put back, or new again). A device that has not fetched since they are taken is not known, and what waits
+   for it is kept as well: late, not lost.
+
+   **An error** says what is in the way, by node. Put that right and run it again: whatever it ended in, nothing is lost.
+   - `may have waiting messages in yo.db`: `oy yo-store off` on each hub it names, and wait until `oy yo-store` says it is
+     done. Nothing was begun, or, said at the end, all else is done.
+   - `is away`: start it, or remove it ("Removing a member that does not answer").
+   - `is leaving or has left`: it stays on the list until it is removed. Start its hub again, then `oy remove` on the node
+     that leads, which has it hand over what it still has. Only if it cannot be started any more, and its `oy leave` had
+     ended with ok: `oy remove NAME --accept-loss`.
+   - `runs an earlier build with group messages`: start its hub again, so that it surely has heard that none are taken.
+   - `runs a release before group messages and has N of them`: it went back too soon. This release on it again.
+   - `stay` or `gone when asked for again`: rows whose body or second copy is not to be had, or that are nowhere to be found.
+     A row that cannot be found counts as open: it may be on its way from one node to another.
+
+   One node at a time. Nodes of this release refuse a second command while the first runs, and for five minutes after a node
+   stopped in the middle of it (on that node it may be run again at once). Two at once lose nothing all the same. Beside a
+   node of an earlier build with group messages (level 5) nothing but this rule keeps its own command from losing some: run
+   it on nodes of this release only. Breaking the command off (Ctrl-C, a lost connection) does not end it, the node works on:
+   it no longer runs once `oy status --json` on that node answers, or that node's hub was stopped. That does not mean it is
+   done: run it again until it ends with `ok:`. Now and then a device is handed one of them a second time; its app shows it
+   once.
 2. `oy status --json` names in `group_send` whether they are taken (`on`) or `configured`, the `rows` that wait at each node, those
    `kept` there, and the `bodies` here. `oy-deploy update` refuses a binary that does not know the table while any node
    has `rows`, does not say, or this one has the section. It does not wait for the `kept` ones.

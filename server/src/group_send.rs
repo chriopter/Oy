@@ -287,6 +287,14 @@ pub(crate) async fn post_group_send(
             .iter()
             .map(|(user, _)| hub.db.ask_room(*user, accounts[user].devices.keys().copied().collect(), most, now));
         futures_util::future::join_all(ask).await;
+        // What takes long from here on is not stored (`Store::put_shared`).
+        let taken = std::time::Instant::now();
+        // Asked again by a read point of now: `oy group-send-back` elsewhere may have ended the taking, and then goes by
+        // none being stored later. No round trip as a rule.
+        hub.db.fresh_within(READ_POINT_AGE).await?;
+        if hub.group_send(&app)?.is_none() {
+            return Err(refuse(StatusCode::NOT_FOUND));
+        }
         // The body first; its rows name it only once it stands here. Its bytes count as a delivery's do.
         if hub.queued_bytes.fetch_add(size, Relaxed) + size > mail::QUEUED_BYTES {
             hub.queued_bytes.fetch_sub(size, Relaxed);
@@ -294,7 +302,7 @@ pub(crate) async fn post_group_send(
         }
         let queued = Queued(&hub, size);
         let inboxes: BTreeSet<String> = to.iter().flat_map(|(_, to)| to.inboxes.iter().cloned()).collect();
-        let body = hub.db.put_shared_body(&inboxes, now, &body).await.map_err(|error| {
+        let body = hub.db.put_shared_body(&inboxes, now, &body, taken).await.map_err(|error| {
             eprintln!("oy: storing a message to several accounts: {error}");
             failed(StatusCode::SERVICE_UNAVAILABLE, "mesh")
         })?;
@@ -365,9 +373,10 @@ impl Db {
         inboxes: &BTreeSet<String>,
         now: u64,
         body: &[u8],
+        taken: std::time::Instant,
     ) -> rusqlite::Result<shared::Body> {
         let store = self.murm.as_ref().ok_or(rusqlite::Error::InvalidQuery)?;
         let id = store.next_id(&self.conn())?;
-        store.put_body(id, inboxes, now, body).await
+        store.put_body(id, inboxes, now, body, taken).await
     }
 }

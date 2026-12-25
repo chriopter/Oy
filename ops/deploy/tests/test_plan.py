@@ -220,6 +220,8 @@ def test_a_way_back_waits_for_the_group_messages(tmp_path, knows, new_knows, sai
     assert (run.returncode == 0) == allowed, run.stderr
     assert new.exists() == allowed
     assert allowed or "oy group-send-back" in run.stderr
+    kept = allowed and not new_knows and (said or {}).get("kept")
+    assert (steps.KEPT_STAYS in run.stdout and "hub-2 4" in run.stdout) == bool(kept), run.stdout
 
 
 def test_no_secret_on_any_command_line():

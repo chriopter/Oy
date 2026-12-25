@@ -116,13 +116,13 @@ impl Db {
             let id = member.id.to_string();
             let said = level.query_row(params![member.name, id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)));
             let said = said.optional()?;
-            let has = said.is_some_and(|(level, at)| level >= LEVEL_GROUP_SEND && at >= since);
+            let has = said.is_some_and(|(level, at)| level >= LEVEL_WAY_BACK && at >= since);
             if has && looks.exists(params![member.name, id])? {
                 continue;
             }
             let why = match said {
                 _ if !member.live => "away",
-                Some((level, _)) if level < LEVEL_GROUP_SEND => "older release",
+                Some((level, _)) if level < LEVEL_WAY_BACK => "older release",
                 _ => "not heard yet",
             };
             waits.push((member.name, why));

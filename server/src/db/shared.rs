@@ -11,6 +11,7 @@
 //! - A row's id comes from the counter of `message`, so a device's envelopes of both kinds are in one order.
 
 use super::inbox::Envelope;
+use super::staged;
 use crate::murmur::{sql_err, Store};
 use murmur::{Row, Value};
 use oyip::DeviceId;
@@ -112,6 +113,14 @@ const NODES_FOR: Duration = Duration::from_secs(2);
 /// A body is any holder's to sweep once it is so old: nothing of it is under way at the node that took it, which may be
 /// gone, or have lost its copy.
 const ORPHANED_MS: u64 = 3_600_000;
+/// A row is put this long after its message was taken at most: the way back waits longer before its first pass.
+pub(crate) const TAKEN_FOR: Duration = Duration::from_secs(30);
+/// How many members have a row of a stray table (two nodes in two zones). Murmur confirms a put with the first.
+const COPIES: usize = 2;
+/// How long the way back waits for the second copy of what it put, and of how many it asks at once: the answers bring
+/// the whole envelopes.
+const COPIED_WAIT: Duration = Duration::from_secs(5);
+const COPIED_AT_ONCE: usize = 32;
 
 /// SQL: no delete holds for this row of `table` (`inbox::undeleted!`, for a table named at run time).
 pub(crate) fn undeleted_in(table: &str) -> String {
@@ -142,6 +151,8 @@ pub(crate) struct Sharing {
     pub(crate) look: super::first_build::Look,
     /// This node is on its way back to a release before (`Hub::go_back`): until its next start it says so.
     back: std::sync::atomic::AtomicBool,
+    /// Once it is: when each hub of an earlier build with them had said its level (`Store::unheard`).
+    stopped: Mutex<Option<HashMap<String, i64>>>,
 }
 
 impl Sharing {
@@ -167,6 +178,7 @@ impl Drop for Placing {
 pub(crate) struct Body {
     id: u64,
     nodes: Vec<String>,
+    taken: Instant,
     _placing: Placing,
 }
 
@@ -198,13 +210,25 @@ pub(crate) struct Left {
     pub bodies: Option<u64>,
 }
 
-/// One pass of the way back: rows made ordinary envelopes, kept for devices whose app does not read them, and those that
-/// could not be made one this time.
+/// One pass of the way back: rows made ordinary envelopes, kept for devices whose app does not read them, those that
+/// could not be made one this time with the last reason, and those that were gone before their turn (acknowledged, or
+/// made one by another node).
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Pass {
     pub made: usize,
     pub kept: usize,
     pub stay: usize,
+    pub gone: usize,
+    pub why: String,
+}
+
+impl Pass {
+    fn stays(&mut self, rows: usize, why: impl Into<String>) {
+        if rows > 0 {
+            self.stay += rows;
+            self.why = why.into();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -268,14 +292,16 @@ impl Store {
     }
 
     /// Stores what a message has once, before any of its rows; `inboxes` are the nodes its devices fetch at. Once this
-    /// returns it stands here, as an envelope of `message` does.
+    /// returns it stands here, as an envelope of `message` does. `taken`: before it was asked whether any are taken.
     pub(crate) async fn put_body(
         &self,
         id: u64,
         inboxes: &BTreeSet<String>,
         received_at: u64,
         body: &[u8],
+        taken: Instant,
     ) -> rusqlite::Result<Body> {
+        staged::step(self.node_id(), "looked").await;
         self.sharing.placing.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
         let placing = Placing(self.sharing.placing.clone(), id);
         let nodes = self.body_nodes(id, inboxes);
@@ -283,7 +309,7 @@ impl Store {
         let at: Vec<&str> = nodes.iter().map(String::as_str).collect();
         let row = Row { id: id.to_string(), value: value.to_string(), blob: None };
         self.handle.put_stray("group_body", row, &at).await.map_err(sql_err)?;
-        Ok(Body { id, nodes, _placing: placing })
+        Ok(Body { id, nodes, taken, _placing: placing })
     }
 
     /// Stores that `device`, which fetches at `inbox`, gets `body`, with what its account alone has of it.
@@ -298,6 +324,12 @@ impl Store {
         body: &Body,
         part: &[u8],
     ) -> rusqlite::Result<()> {
+        // Told "later", its sender sends it again.
+        let late = || match body.taken.elapsed() > TAKEN_FOR {
+            true => Err(sql_err(std::io::Error::new(std::io::ErrorKind::TimedOut, "taken too long ago"))),
+            false => Ok(()),
+        };
+        late()?;
         let nodes = self.row_nodes(body, inbox);
         let value = serde_json::json!({
             "from_node": nodes[0], "to_node": nodes.get(1).unwrap_or(&nodes[0]), "device": crate::blobs::hex(device),
@@ -305,7 +337,15 @@ impl Store {
         });
         let at: Vec<&str> = nodes.iter().map(String::as_str).collect();
         let row = Row { id: id.to_string(), value: value.to_string(), blob: None };
-        self.handle.put_stray("group_message", row, &at).await.map_err(sql_err)
+        staged::step(self.node_id(), "taken").await;
+        self.handle.put_stray("group_message", row, &at).await.map_err(sql_err)?;
+        // The hub may have stood still since the look above, and the way back be over: the row goes, or, if that fails,
+        // is one its sender sends again all the same.
+        let late = late();
+        if late.is_err() {
+            self.delete_found("group_message", &id.to_string()).await?;
+        }
+        late
     }
 
     // ---- handing it out ----
@@ -560,7 +600,8 @@ impl Store {
         let members = self.handle.members();
         let before = || -> rusqlite::Result<HashSet<(String, String)>> {
             let conn = self.read()?;
-            let mut stmt = conn.prepare("SELECT node,member FROM node_feature WHERE fetch_all<?1")?;
+            let mut stmt =
+                conn.prepare("SELECT node,member FROM node_feature WHERE fetch_all<?1 AND substr(node,1,1)<>'!'")?;
             let rows = stmt.query_map([super::LEVEL_GROUP_SEND], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
             rows
         };
@@ -758,9 +799,11 @@ impl Store {
     }
 
     /// One pass of the way back: every row the members hold becomes an ordinary one of `message` with the whole
-    /// envelope, the same id and the same time, which a release before hands out. The envelope is there before its row
-    /// goes: what ends in between leaves both, one to whoever fetches since their id is one (`Store::fetch_here`), and
-    /// the next pass ends it. An error if not every member answered.
+    /// envelope, the same id and the same time, which a release before hands out. The envelope is at two members before
+    /// its row goes: what ends in between leaves both, one to whoever fetches since their id is one
+    /// (`Store::fetch_here`), and the next pass ends it. Nothing here deletes an ordinary envelope: of two nodes at it
+    /// at once, one finds the row gone and cannot tell whether it was acknowledged. An error if not every member
+    /// answered.
     ///
     /// One whose device is not known to read it stays as it is: a release before would hand the envelope to any build,
     /// and an app that cannot open one drops and acknowledges it. A release before leaves both tables alone; the next one
@@ -775,6 +818,7 @@ impl Store {
             let from = [Value::Text(after.clone())];
             let page = self.handle.query_stray("group_message", PAST, &from, "id", PAGE, &hints).await;
             let page = page.map_err(sql_err)?;
+            staged::note(self.node_id(), "-", || format!("page {} {}", page.rows.len(), page.complete));
             super::cleared(page.complete)?;
             let Some(last) = page.rows.last().map(|row| row.id.clone()) else { return Ok(pass) };
             let read = |row: &Row| serde_json::from_str::<RowOf>(&row.value).map_err(sql_err);
@@ -784,19 +828,39 @@ impl Store {
             let readable = self.read_by_device(rows.iter().map(|(_, row)| row))?;
             let rows: Vec<_> = rows.into_iter().zip(readable).filter_map(|(row, read)| read.then_some(row)).collect();
             pass.kept += all - rows.len();
+            self.kept_stays(&page.rows, &rows, &mut pass).await;
             let bodies =
                 self.bodies(rows.iter().map(|(_, row)| number(&row.body)).collect::<rusqlite::Result<_>>()?).await;
+            let mut put = Vec::new();
             for (id, row) in rows {
                 // Without its body it stays, and with it the way back is not free: asked again with the next pass.
                 let Some(body) = bodies.get(&number(&row.body)?) else {
-                    pass.stay += 1;
+                    pass.stays(1, "their body is at no node that answers");
                     continue;
                 };
-                match self.unshare_one(id, &row, &envelope(&row.part, body)?).await {
-                    Ok(()) => pass.made += 1,
+                match self.put_ordinary(id, &row, &envelope(&row.part, body)?).await {
+                    Ok(true) => put.push(id),
+                    Ok(false) => pass.gone += 1,
                     Err(error) => {
-                        pass.stay += 1;
                         eprintln!("oy: a waiting message to several accounts stays for the next pass: {error}");
+                        pass.stays(1, error.to_string());
+                    }
+                }
+            }
+            for ids in put.chunks(COPIED_AT_ONCE) {
+                let (copied, short) = self.copied("message", ids).await;
+                pass.stays(short, "their envelopes are not at two nodes yet");
+                pass.gone += ids.len() - copied.len() - short;
+                for id in copied {
+                    staged::step(self.node_id(), "found").await;
+                    staged::step(self.node_id(), "during").await;
+                    match self.delete_found("group_message", &id).await {
+                        Ok(()) => {
+                            pass.made += 1;
+                            staged::note(self.node_id(), &id, || "row deleted".to_owned());
+                            staged::step(self.node_id(), "deleted").await;
+                        }
+                        Err(error) => pass.stays(1, error.to_string()),
                     }
                 }
             }
@@ -804,36 +868,238 @@ impl Store {
         }
     }
 
-    async fn unshare_one(&self, id: &str, of: &RowOf, envelope: &[u8]) -> rusqlite::Result<()> {
-        // The same bytes and nodes from whichever node does it: two at once put one row.
+    /// Puts the ordinary envelope of a row that is still there: whether it lies now, by this put or one before. Not if
+    /// its device had it, whose delete holds for the id: then the row goes as well.
+    async fn put_ordinary(&self, id: &str, of: &RowOf, envelope: &[u8]) -> rusqlite::Result<bool> {
+        // The same bytes and nodes from whichever node does it, whatever members it knows: two at once put one row, and
+        // its one delete holds for both. A node that is retired or gone names its heir, or another takes its place.
         let value = serde_json::json!({
             "from_node": of.from_node, "to_node": of.to_node, "device": of.device, "received_at": of.received_at,
             "envelope": oyip::b64(envelope),
         });
-        let members = self.handle.members();
-        let mut at: Vec<&str> = [of.from_node.as_str(), of.to_node.as_str()]
-            .into_iter()
-            .filter(|n| members.iter().any(|m| m.name == **n && !m.retired))
-            .collect();
+        let mut at = vec![of.from_node.as_str(), of.to_node.as_str()];
         at.dedup();
-        if at.is_empty() {
-            at.push(self.node_id());
+        // None: one knows of its delete, or nobody had it when asked; also a row that went from one node to another
+        // meanwhile. (One that does not answer is an error, and all are asked, not only those named.) So nothing is
+        // deleted for it, and it counts as open: a delete known to those the query asks is left out of the next pass.
+        if self.handle.get_stray_from("group_message", id, &at).await.map_err(sql_err)?.is_none() {
+            return Ok(false);
         }
         let row = Row { id: id.to_owned(), value: value.to_string(), blob: None };
-        if let Err(error) = self.handle.put_stray("message", row, &at).await {
-            // Put before by another node, with other nodes named or not: there; else its device had it (its delete
-            // holds for the id); else it stays as it is.
-            let there = self.handle.get_stray_from("message", id, &at).await.map_err(sql_err)?;
-            if there.is_none() && !error.to_string().contains("row ID already deleted") {
-                return Err(sql_err(error));
-            }
+        staged::step(self.node_id(), "put").await;
+        let mut put = self.handle.put_stray("message", row.clone(), &at).await;
+        if put.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) {
+            // A name the mesh does not know any more: by the id, which is the same everywhere too.
+            put = self.handle.put_stray("message", row, &[]).await;
+        }
+        staged::note(self.node_id(), id, || {
+            let how = put.as_ref().map_or_else(|error| error.to_string(), |()| "ok".to_owned());
+            format!("put {} {how}", at.join(","))
+        });
+        staged::step(self.node_id(), "asked").await;
+        let Err(error) = put else { return Ok(true) };
+        if error.to_string().contains("row ID already deleted") {
             self.delete_found("group_message", id).await?;
+            return Ok(false);
+        }
+        // Put before with other nodes named (a release before went by the members it knew): there all the same.
+        match self.handle.get_stray_from("message", id, &at).await.map_err(sql_err)? {
+            Some(_) => Ok(true),
+            None => Err(sql_err(error)),
+        }
+    }
+
+    /// How many members have each of `ids` in `table`, each asked by itself; whether all answered, and how many they
+    /// are. One that leaves hands its copy over: not counted.
+    async fn lies_at(&self, table: &str, ids: &[&str]) -> (HashMap<String, usize>, bool, usize) {
+        let nodes: Vec<String> = self.handle.members().into_iter().filter(|m| !m.retired).map(|m| m.name).collect();
+        let nodes: Vec<String> = match table {
+            "message" => nodes,
+            _ => self.group_nodes(),
+        };
+        let wanted = [Value::Text(serde_json::json!(ids).to_string())];
+        let asks = nodes.iter().map(|node| {
+            let wanted = &wanted;
+            async move {
+                let hint = [node.as_str()];
+                let page = self.handle.query_stray(table, BY_ID, wanted, "id", ids.len(), &hint);
+                let page = tokio::time::timeout(BODY_WAIT, page).await;
+                page.ok().and_then(Result::ok).filter(|page| page.complete).map(|page| page.rows)
+            }
+        });
+        let answers = futures_util::future::join_all(asks).await;
+        let all = answers.iter().all(Option::is_some);
+        let mut at: HashMap<String, usize> = HashMap::new();
+        for row in answers.into_iter().flatten().flatten() {
+            *at.entry(row.id).or_default() += 1;
+        }
+        (at, all, nodes.len())
+    }
+
+    /// Those of `ids`, all put, that `COPIES` members have in `table`, and how many have fewer after `COPIED_WAIT`. The
+    /// rest lies nowhere any more: acknowledged since.
+    async fn copied(&self, table: &str, ids: &[&str]) -> (BTreeSet<String>, usize) {
+        let (until, mut pause) = (Instant::now() + COPIED_WAIT, Duration::from_millis(20));
+        loop {
+            let (at, all, members) = self.lies_at(table, ids).await;
+            let gone = if all { ids.len() - at.len() } else { 0 };
+            let copied: BTreeSet<String> =
+                at.into_iter().filter(|(_, n)| *n >= COPIES.min(members)).map(|(id, _)| id).collect();
+            let short = ids.len() - gone - copied.len();
+            if short == 0 || Instant::now() >= until {
+                return (copied, short);
+            }
+            tokio::time::sleep(pause).await;
+            pause *= 2;
+        }
+    }
+
+    /// Whether what is kept outlasts a release before, which leaves it where it lies and mends no copy: each row and
+    /// its body at two nodes. Both tables lie in `stray.db` alone, never in `yo.db` (`yo_stores`).
+    async fn kept_stays(&self, all: &[Row], made: &[(&str, RowOf)], pass: &mut Pass) {
+        let made: HashSet<&str> = made.iter().map(|(id, _)| *id).collect();
+        let kept: Vec<&Row> = all.iter().filter(|row| !made.contains(row.id.as_str())).collect();
+        let bodies: BTreeSet<String> =
+            kept.iter().filter_map(|row| serde_json::from_str::<RowOf>(&row.value).ok()).map(|row| row.body).collect();
+        let (rows, bodies): (Vec<&str>, Vec<&str>) =
+            (kept.iter().map(|row| row.id.as_str()).collect(), bodies.iter().map(String::as_str).collect());
+        for (table, ids) in [("group_message", rows), ("group_body", bodies)] {
+            for ids in ids.chunks(COPIED_AT_ONCE) {
+                let (_, short) = self.copied(table, ids).await;
+                pass.stays(short, format!("they are kept, and {table} has them at one node only"));
+            }
+        }
+    }
+
+    /// Who keeps the way back from its end, by name and why.
+    pub(crate) async fn in_the_way(&self) -> rusqlite::Result<Vec<String>> {
+        let mut why = Vec::new();
+        for m in self.handle.members().into_iter().filter(|m| m.id != self.handle.id()) {
+            why.extend(holds_up(&m.name, m.retired, m.live));
+        }
+        why.extend(self.at_a_release_before().await?);
+        why.extend(self.unheard()?);
+        Ok(why)
+    }
+
+    /// Members that keep waiting envelopes in `yo.db`, which a release before does not open, by name; also those that
+    /// left or are away. Each writes `YO_STORE` and its name with its member id before its first envelope lies there,
+    /// and takes it away once that file is empty and gone. By what this node knows: ask after a read point of now
+    /// (`fresh`).
+    pub(crate) fn yo_stores(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare_cached("SELECT member FROM node_feature WHERE substr(node,1,length(?1))=?1")?;
+        let has: HashSet<String> = stmt.query_map([super::YO_STORE], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let members = self.handle.members().into_iter().filter(|m| has.contains(&m.id.to_string()));
+        Ok(members.map(|m| m.name).collect())
+    }
+
+    /// An error while any member has one: what is made an ordinary envelope, or was one already, may lie there.
+    pub(crate) async fn no_yo_store(&self) -> std::io::Result<()> {
+        self.fresh().await.map_err(std::io::Error::other)?;
+        let conn = self.read().map_err(std::io::Error::other)?;
+        let hubs = self.yo_stores(&conn).map_err(std::io::Error::other)?;
+        if hubs.is_empty() {
             return Ok(());
         }
-        // Acknowledged since it was read: what was just put goes too.
-        let gone = self.handle.get_stray_from("group_message", id, &at).await.map_err(sql_err)?.is_none();
-        self.delete_found(if gone { "message" } else { "group_message" }, id).await?;
-        Ok(())
+        Err(std::io::Error::other(format!(
+            "{} may have waiting messages in yo.db, which a release before does not read: run `oy yo-store off` there and wait \
+             until `oy yo-store` says it is done, then repeat this",
+            hubs.join(", ")
+        )))
+    }
+
+    /// Whether a member does not answer now.
+    pub(crate) fn anyone_away(&self) -> bool {
+        self.handle.members().iter().any(|m| m.id != self.handle.id() && !m.live)
+    }
+
+    /// Hubs that were put back to a release before group messages while rows still lay there. It answers a query from
+    /// its file, which keeps the table; where there never was one it says so. What a member knows to be deleted is left
+    /// out.
+    async fn at_a_release_before(&self) -> rusqlite::Result<Vec<String>> {
+        const MOST: usize = 1000;
+        let has = self.group_nodes();
+        let old = self.handle.members().into_iter().filter(|m| !m.retired && m.live && !has.contains(&m.name));
+        let mut why = Vec::new();
+        for m in old {
+            let mut hints: Vec<&str> = has.iter().map(String::as_str).collect();
+            hints.push(&m.name);
+            let name = &m.name;
+            match self.handle.query_stray("group_message", "1", &[], "id", MOST, &hints).await {
+                Ok(page) if page.complete => {
+                    let rows: Vec<RowOf> =
+                        page.rows.iter().filter_map(|r| serde_json::from_str(&r.value).ok()).collect();
+                    // The others' are ordinary envelopes by now, or kept: those left are there.
+                    let waits = self.read_by_device(rows.iter())?.into_iter().filter(|read| *read).count();
+                    if waits > 0 || page.rows.len() == MOST {
+                        why.push(format!(
+                            "{name} runs a release before group messages and has {waits} of them that wait (put this release \
+                             on it again, then repeat)"
+                        ));
+                    }
+                }
+                Err(error) if error.to_string().contains("no such table") => {}
+                _ => why.push(format!(
+                    "{name} runs a release before group messages and does not say whether some wait there"
+                )),
+            }
+        }
+        Ok(why)
+    }
+
+    /// Hubs that may still take one because they have not heard of the stop. One of this release takes none without a
+    /// read point asked for after it (`group_send::post_group_send`), and is through with one it took before long
+    /// before the first pass (`TAKEN_FOR`). An earlier build with them looks before it asks for that point: known only
+    /// once it wrote its level again since the stop, which goes through the leader, every hour and at its start. Not
+    /// one that never had the section.
+    fn unheard(&self) -> rusqlite::Result<Vec<String>> {
+        let now = self.levels_said()?;
+        let mut first = self.sharing.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+        let first = first.get_or_insert_with(|| now.clone());
+        let members = self.handle.members().into_iter().filter(|m| !m.retired && m.id != self.handle.id());
+        let same = members.filter(|m| now.get(&m.name).is_some_and(|at| first.get(&m.name) == Some(at)));
+        Ok(same
+            .map(|m| {
+                format!(
+                    "{} runs an earlier build with group messages and may not have heard yet that none are taken (start its \
+                     hub again, then repeat here)",
+                    m.name
+                )
+            })
+            .collect())
+    }
+
+    /// Of the hubs of an earlier build with these messages that ever had them configured: when each last said its
+    /// level.
+    fn levels_said(&self) -> rusqlite::Result<HashMap<String, i64>> {
+        let conn = self.read()?;
+        let mut stmt = conn.prepare(
+            "SELECT node,at FROM node_feature f WHERE fetch_all>=?1 AND fetch_all<?2 AND substr(node,1,1)<>'!'
+             AND EXISTS(SELECT 1 FROM group_first_build b WHERE b.node=f.node)",
+        )?;
+        let rows = stmt.query_map([super::LEVEL_GROUP_SEND, super::LEVEL_WAY_BACK], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// From here on `unheard` counts what is said: the stop is in the mesh.
+    pub(crate) fn note_stop(&self) -> rusqlite::Result<()> {
+        self.unheard().map(drop)
+    }
+}
+
+/// Why a member keeps the way back from its end. One that left stays a member, retired and away, until it is removed,
+/// and nobody else knows whether it had handed over all: Murmur tells of no difference to one that crashed in the
+/// middle.
+fn holds_up(name: &str, retired: bool, live: bool) -> Option<String> {
+    match (retired, live) {
+        (true, true) => Some(format!("{name} is leaving and still hands over (wait for its `oy leave` or `oy remove`)")),
+        (true, false) => Some(format!(
+            "{name} is leaving or has left, and does not answer (start its hub again, then `oy remove {name}` on the hub that \
+             leads: it hands over what it still has and is off the list. Only if it cannot be started any more, and its \
+             `oy leave` had ended with ok: `oy remove {name} --accept-loss`)"
+        )),
+        (false, false) => Some(format!("{name} is away")),
+        (false, true) => None,
     }
 }
 
@@ -914,7 +1180,7 @@ mod tests {
     }
 
     fn body(store: &Store, text: &[u8]) -> Body {
-        store.wait(store.put_body(next(store), &nodes(), NOW, text)).unwrap()
+        store.wait(store.put_body(next(store), &nodes(), NOW, text, Instant::now())).unwrap()
     }
 
     fn row(store: &Store, device: &DeviceId, body: &Body, least: i64) -> u64 {
@@ -984,7 +1250,7 @@ mod tests {
         let shared = body(&store, b"shared");
         let ids = [row(&store, &ANN, &shared, 7), row(&store, &ANN, &shared, 9)];
         row(&store, &BEN, &shared, NEVER);
-        let pass = |made, kept| Pass { made, kept, stay: 0 };
+        let pass = |made, kept| Pass { made, kept, ..Pass::default() };
         for (fetched, seen) in [(None, None), (None, Some("ios/9")), (Some(6), Some("ios/9")), (Some(9), Some("ios/6"))]
         {
             builds(&store, &ANN, fetched, seen);
@@ -1022,6 +1288,37 @@ mod tests {
         let (done, ()) = tokio::join!(hub.go_back_after(Duration::from_secs(2)), lower);
         let done = done.unwrap();
         assert!(done.starts_with("ok: 0 waiting") && done.contains(" 1 kept "), "{done}");
+    }
+
+    /// With an entry of `yo.db` the command begins nothing; with one written while it runs it does its work and does not say
+    /// `ok:`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_way_back_has_no_end_beside_a_yo_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = crate::groups::tests::murmur_hub(dir.path());
+        let store = hub.db.murm.as_ref().unwrap();
+        tokio::task::block_in_place(|| {
+            row(store, &ANN, &body(store, b"shared"), 7);
+            builds(store, &ANN, Some(9), None);
+        });
+        let run = async |sql: String| {
+            store.execute(crate::murmur::statement(&sql, &[]).unwrap()).await.unwrap();
+        };
+        let (name, me) = (store.node_id().to_owned(), store.handle.id());
+        let enter = format!("INSERT INTO node_feature VALUES('{}{name}','{me}',0,1)", super::super::YO_STORE);
+        run(enter.clone()).await;
+        let refused = hub.go_back_after(Duration::from_secs(1)).await.unwrap_err().to_string();
+        assert!(refused.starts_with(&name) && refused.contains("oy yo-store off"), "{refused}");
+        assert!(!store.sharing.going_back(), "it goes on taking them");
+        assert_eq!(store.shared_left().await.rows[&name], Some(1), "and the row waits as before");
+        run("DELETE FROM node_feature WHERE node LIKE '!yo-store:%'".into()).await;
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            run(enter).await;
+        };
+        let (done, ()) = tokio::join!(hub.go_back_after(Duration::from_secs(1)), late);
+        assert!(done.unwrap_err().to_string().contains("oy yo-store off"));
+        assert_eq!(store.shared_left().await.rows[&name], Some(0), "all else is done");
     }
 
     /// How many statements SQLite runs on `conn` during `f`.
@@ -1215,14 +1512,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let id = next(&store);
-        let late = Body { id, nodes: vec!["hub-0".into()], _placing: Placing(store.sharing.placing.clone(), id) };
+        let placing = Placing(store.sharing.placing.clone(), id);
+        let late = Body { id, nodes: vec!["hub-0".into()], taken: Instant::now(), _placing: placing };
         let waits = row(&store, &ANN, &late, 1);
         let other = plain(&store, &ANN);
         assert_eq!(handed(&store, &ANN, ALL), (vec![other], 1));
         assert_eq!(count(&store, &ANN), 2);
         let lacking = store.fetch_here(&ANN, ALL, 10, &store.read().unwrap()).unwrap().1;
         assert_eq!(store.wait(store.with_bodies(lacking.clone())).unwrap(), (vec![], false), "not all of it");
-        store.wait(store.put_body(id, &nodes(), NOW, b"late")).unwrap();
+        store.wait(store.put_body(id, &nodes(), NOW, b"late", Instant::now())).unwrap();
         let (found, whole) = store.wait(store.with_bodies(lacking)).unwrap();
         assert!(whole && found.len() == 1 && found[0].0 == waits && found[0].1.ends_with(b"late"));
         assert_eq!(handed(&store, &ANN, ALL), (vec![waits, other], 0));
@@ -1384,6 +1682,91 @@ mod tests {
         assert!(!store.waits(&ANN, &store.read().unwrap()).unwrap(), "no push for what only lies there");
     }
 
+    /// A hub of an earlier build with them that had the section: the way back is not through before it said its level
+    /// again. One that never had it, or is of this release, is not waited for.
+    #[test]
+    fn a_hub_that_may_not_have_heard_of_the_stop_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let set = |sql: &str| store.wait(store.execute(crate::murmur::statement(sql, &[]).unwrap())).unwrap();
+        set("INSERT INTO node_feature VALUES('early','7',5,100),('bare','8',5,100),('late','9',6,100)");
+        set("INSERT INTO group_first_build VALUES('yo','ios','early',7),('yo','ios','late',7)");
+        assert_eq!(store.levels_said().unwrap(), HashMap::from([("early".to_owned(), 100)]));
+        store.note_stop().unwrap();
+        assert!(store.unheard().unwrap().is_empty(), "no member is one");
+        assert_eq!(store.sharing.stopped.lock().unwrap().as_ref().unwrap()["early"], 100, "as it was at the stop");
+        set("UPDATE node_feature SET at=200 WHERE node='early'");
+        store.note_stop().unwrap();
+        assert_eq!(store.sharing.stopped.lock().unwrap().as_ref().unwrap()["early"], 100, "a repeat goes by the first");
+    }
+
+    /// A member with waiting envelopes in `yo.db` is known by its row, one that is no member any more is not asked; it
+    /// is a node of no older release for it; and the way back begins with nothing while there is one.
+    #[test]
+    fn a_member_with_a_yo_store_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let names = || store.yo_stores(&store.read().unwrap()).unwrap();
+        let set = |sql: &str| store.wait(store.execute(crate::murmur::statement(sql, &[]).unwrap())).unwrap();
+        assert!(names().is_empty() && store.wait(store.no_yo_store()).is_ok());
+        set("INSERT INTO node_feature VALUES('!yo-store:gone','7',0,100)");
+        assert!(names().is_empty());
+        let me = store.handle.id();
+        set(&format!("INSERT INTO node_feature VALUES('!yo-store:hub-0','{me}',0,100)"));
+        assert_eq!(names(), ["hub-0"]);
+        assert_eq!(store.group_nodes(), ["hub-0"]);
+        let refused = store.wait(store.no_yo_store()).unwrap_err().to_string();
+        assert!(refused.starts_with("hub-0 may have") && refused.contains("oy yo-store off"), "{refused}");
+    }
+
+    /// Who holds the way back up, and what to do of one that left.
+    #[test]
+    fn one_that_left_is_told_from_one_that_leaves() {
+        assert_eq!(holds_up("hub-2", false, true), None);
+        assert!(holds_up("hub-2", false, false).unwrap().contains("is away"));
+        assert!(holds_up("hub-2", true, true).unwrap().contains("still hands over"));
+        let left = holds_up("hub-2", true, false).unwrap();
+        let at = |what: &str| left.find(what).unwrap();
+        assert!(at("start its hub again") < at("Only if it cannot be started"), "{left}");
+        assert!(at("had ended with ok") < at("--accept-loss"), "{left}");
+    }
+
+    /// A row taken too long ago is not put: the way back may have looked already.
+    #[test]
+    fn a_row_long_after_its_message_is_not_put() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mut shared = body(&store, b"shared");
+        shared.taken = Instant::now().checked_sub(TAKEN_FOR + Duration::from_secs(1)).unwrap();
+        let put = store.wait(store.put_shared(next(&store), &ANN, "hub-0", NOW, 1, &shared, &PART));
+        assert!(put.unwrap_err().to_string().contains("too long ago"));
+        assert_eq!(store.wait(store.unshare()).unwrap(), Pass::default());
+    }
+
+    /// A row gone since it was read, by another node on the way back or by its device: nothing is put, and the ordinary
+    /// envelope the other node made is not touched.
+    #[test]
+    fn a_row_gone_meanwhile_costs_no_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let shared = body(&store, b"shared");
+        let ids = [row(&store, &ANN, &shared, 1), row(&store, &ANN, &shared, 1)];
+        builds(&store, &ANN, Some(1), None);
+        let read = |id: u64| -> RowOf {
+            let row = store.wait(store.handle.get_stray_from("group_message", &id.to_string(), &["hub-0"]));
+            serde_json::from_str(&row.unwrap().unwrap().value).unwrap()
+        };
+        let whole = [&[0x22][..], &PART, b"shared"].concat();
+        let (first, second) = (read(ids[0]), read(ids[1]));
+        // Another node was through with the first; the second was acknowledged.
+        assert_eq!(store.wait(store.unshare()).unwrap().made, 2);
+        delete(&store, "message", ids[1]);
+        for (id, of) in [(ids[0], &first), (ids[1], &second)] {
+            assert!(!store.wait(store.put_ordinary(&id.to_string(), of, &whole)).unwrap());
+        }
+        assert_eq!(handed(&store, &ANN, ALL), (vec![ids[0]], 0), "the first is there, the second does not come back");
+    }
+
     /// The way back, ended at any step and begun again: each row is one envelope with its id and time throughout; one
     /// its device has meanwhile does not come again; one without its body stays.
     #[test]
@@ -1417,15 +1800,19 @@ mod tests {
         delete(&store, "message", ids[1]);
         // And one whose body is nowhere.
         let id = next(&store);
-        let nowhere = Body { id, nodes: vec!["hub-0".into()], _placing: Placing(store.sharing.placing.clone(), id) };
+        let placing = Placing(store.sharing.placing.clone(), id);
+        let nowhere = Body { id, nodes: vec!["hub-0".into()], taken: Instant::now(), _placing: placing };
         let lost = row(&store, &BEN, &nowhere, 1);
         builds(&store, &ANN, Some(1), Some("ios/1"));
         builds(&store, &BEN, Some(1), None);
-        let pass = |made, stay| Pass { made, kept: 0, stay };
-        assert_eq!(store.wait(store.unshare()).unwrap(), pass(4, 1));
-        assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 1), "only the one without its body");
+        let pass = |made, gone, stay| {
+            let why = if stay > 0 { "their body is at no node that answers" } else { "" };
+            Pass { made, kept: 0, stay, gone, why: why.into() }
+        };
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(3, 1, 1), "the acknowledged one is not made one");
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 0, 1), "only the one without its body");
         delete(&store, "group_message", lost);
-        assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 0));
+        assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 0, 0));
         // To a build that reads no rows of the other table: a release before hands out just these.
         let after = store.plain_here(&ANN, ALL, 10, &store.read().unwrap()).unwrap();
         assert_eq!(after, [before[0].clone(), before[2].clone(), before[3].clone()]);
