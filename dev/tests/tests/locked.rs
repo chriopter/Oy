@@ -1126,6 +1126,65 @@ fn what_others_save_leaves_the_answers_about_somebody_else() {
     reaches_all(&a, &group, &mut more);
 }
 
+/// Yos of groups not known here wait and others save all the time: each group is asked about once, never in a hold, and
+/// once more if somebody else got to know one meanwhile.
+#[test]
+fn groups_not_known_yet_are_asked_about_once() {
+    const NEW: usize = 3;
+    let w = world();
+    for learned in [false, true] {
+        let (a, mut b) = friends(&w, if learned { "NEWGRPL" } else { "NEWGRP" });
+        let a = Arc::new(a);
+        let me = a.with(|c| c.user_id().to_owned());
+        let mut d = register(Inside::new(&w.url, 0), if learned { "NEWGRPLD" } else { "NEWGRPD" }, None, &w.zk);
+        a.with(|c| befriend(c, &mut d));
+        let made: Vec<String> = (0..NEW)
+            .map(|n| {
+                let (group, _) = b.create_group(&format!("G{n}"), &[me.clone()]).unwrap();
+                b.send_group(&group, text(&format!("in {n}"))).unwrap();
+                group
+            })
+            .collect();
+        // Another process gets to know the first of them, as from its message: not fetched yet.
+        let mut known = b.saved().state.groups.get(&made[0]).unwrap().clone();
+        (known.revision, known.accepted) = (0, false);
+        let (other, friend, id, mut n) = (Arc::downgrade(&a), d.user_id().to_owned(), made[0].clone(), 0);
+        a.wire.meanwhile(move |method, path| {
+            let Some(other) = other.upgrade() else { return };
+            if let Ok(mut c) = other.client.try_lock() {
+                n += 1;
+                c.set_friend(&friend, Some(format!("D{n}")), None).unwrap();
+                if learned && method == "POST" && path.starts_with(api::GROUPS) {
+                    edit(&mut c, |state| _ = state.groups.entry(id.clone()).or_insert_with(|| known.clone()));
+                }
+            };
+        });
+        a.wire.take();
+        let mut came = Vec::new();
+        for _ in 0..3 {
+            came.extend(texts(&sync(&a).0));
+            _ = shared::after_sync(&*a);
+        }
+        let asked = a.wire.take();
+        a.wire.itself();
+        assert!(held_asks(&asked).is_empty(), "{asked:?}");
+        let mut of = std::collections::BTreeMap::new();
+        for (_, r) in asked.iter().filter(|(_, r)| r.starts_with(&format!("POST {}", api::GROUPS))) {
+            *of.entry(r.clone()).or_insert(0) += 1;
+        }
+        // Asked anew, those read after it are too: never an older answer after a newer one.
+        let most = 1 + i32::from(learned);
+        assert!(of.len() == NEW && of.values().all(|times| *times <= most), "learned {learned}: {asked:?}");
+        assert_eq!(of.values().max(), Some(&most), "learned {learned}: {asked:?}");
+        for group in &made {
+            a.with(|c| c.accept_group(group)).unwrap();
+        }
+        came.extend(texts(&sync(&a).0));
+        came.sort();
+        assert_eq!(came, ["in 0", "in 1", "in 2"], "learned {learned}");
+    }
+}
+
 /// The app is in front and others save all the time: what a Yo waits for is asked in the hold, one by one on the thread
 /// that has the turn (`Held::step` sees to that), and all of it arrives.
 #[test]
