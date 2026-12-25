@@ -1608,6 +1608,11 @@ async fn a_restored_backup_hands_out_once_what_waited() {
         stray.execute(&format!("DELETE FROM {table} WHERE {column}=?1"), [value]).unwrap()
     };
     assert_eq!((gone("group_body", "id", &no_body), gone("group_message", "body", &no_row)), (1, 2));
+    // A hub that left the old mesh long ago took them from an earlier build on: the highest is what counts.
+    let app = rusqlite::Connection::open(format!("{snapshot}/app.db")).unwrap();
+    let left = "INSERT INTO group_first_build(app,platform,node,build) VALUES('yo','ios','hub-9',2)";
+    assert_eq!(app.execute(left, []).unwrap(), 1);
+    drop(app);
     let said: serde_json::Value =
         serde_json::from_str(&oy(&cluster, 0, &["backup", "export", &snapshot, &export])).unwrap();
     assert_eq!((&said["messages"], &said["skipped"]), (&8.into(), &2.into()), "{said}");
