@@ -866,7 +866,7 @@ impl<C: AppContent> Client<C> {
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {
             self.state.groups.remove(id);
-            self.state.groups_forgotten += 1;
+            self.state.groups_forgotten = super::state::new_mark();
         } else {
             if let Some(asked) = group.asked.take() {
                 group.revision = group.revision.max(asked.revision);

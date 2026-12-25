@@ -528,7 +528,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// What this device knows of what a question is about. `None`: its answer is only for the very state.
-    fn about(&self, method: &str, path: &str, body: &[u8]) -> Option<[u8; 32]> {
+    pub(crate) fn about(&self, method: &str, path: &str, body: &[u8]) -> Option<[u8; 32]> {
         let known = if method == "POST" && path == api::LOOKUP {
             let handle = decode::<api::Lookup>(body).ok()?.handle;
             let user = match handle.kind {
@@ -550,6 +550,9 @@ impl<C: AppContent> Client<C> {
             // Not known here is known too: it is what a new group's Yo begins from. Learned and forgotten in between, it
             // is not known again, by a newer answer.
             let known = self.state.groups.get(&id).ok_or(self.state.groups_forgotten);
+            if known == Err(0) {
+                return None;
+            }
             serde_json::to_vec(&(known.ok(), known.err(), self.state.storage.groups.get(&id))).ok()?
         } else {
             return None;
@@ -1058,6 +1061,19 @@ mod tests {
             meanwhile(c);
         }
         panic!("no end");
+    }
+
+    /// Without a mark (a build of before saved last) no answer about a group not known here is kept; each mark is another.
+    #[test]
+    fn without_a_mark_no_answer_about_a_group_not_known_is_kept() {
+        let (_, mut c) = client(status::OK);
+        let id = "5".repeat(64);
+        c.state.groups_forgotten = 0;
+        assert_eq!(c.answer_about_group(&id), None);
+        c.state.groups_forgotten = state::new_mark();
+        let one = c.answer_about_group(&id);
+        c.state.groups_forgotten = state::new_mark();
+        assert!(one.is_some() && c.answer_about_group(&id) != one);
     }
 
     /// Of many questions at once some are refused for a time: the others of their kind are not asked any more.

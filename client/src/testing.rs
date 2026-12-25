@@ -67,6 +67,12 @@ impl<C: AppContent> Client<C> {
         .collect()
     }
 
+    /// What an answer about group `id` would be for (`Client::about`).
+    pub fn answer_about_group(&self, id: &str) -> Option<[u8; 32]> {
+        let path = format!("{}/{}", api::GROUPS, oyip::b64(&state::unhex(id).unwrap()));
+        self.about("POST", &path, &[])
+    }
+
     /// A group got to know of here, that the hub then said this account is not in.
     pub fn group_came_and_went(&mut self, id: &str) {
         self.state.groups.insert(id.to_owned(), Default::default());

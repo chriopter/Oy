@@ -914,6 +914,11 @@ pub struct KeyAside {
     pub tried_at: u64,
 }
 
+/// Another mark than any before (`State::groups_forgotten`), never 0.
+pub(crate) fn new_mark() -> u64 {
+    u64::from_ne_bytes(crate::identity::random()).max(1)
+}
+
 fn is_zero32(n: &u32) -> bool {
     *n == 0
 }
@@ -1335,8 +1340,9 @@ pub struct State<C> {
     pub registering: Option<Registering>,
     #[serde(default, rename = "hub_groups")]
     pub groups: BTreeMap<String, Group>,
-    /// How many groups were forgotten here before they were ever read: an answer from before one was is none any more
-    /// (`Client::about`).
+    /// A mark, a new one whenever a group is forgotten here that was never read: an answer from before is none any more
+    /// (`Client::about`). By chance and never the same again, not a count: a build of before drops it as it saves, and may
+    /// have forgotten a group itself. Not there: no such answer holds until the next save makes one.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub groups_forgotten: u64,
     /// When a payload last made this device look a user up, and the day's recovery lookups (day, count): saved, so

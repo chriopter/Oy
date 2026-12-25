@@ -1,4 +1,5 @@
-//! A build of before, for the tests that need one (`OLD_BIN`, `OLDER_BIN`, `RC1_BIN`): this file as
+//! A build of before, for the tests that need one (`OLD_BIN`, `OLDER_BIN`, `LAST_BIN`,
+//! `RC1_BIN`): this file as
 //! `dev/tests/tests/old_client.rs` of that version, built there (`cargo test --no-run -p oy-tests --test old_client`).
 //! In v0.4.0 without the lines marked 080, elsewhere without those marked 040; v0.4.0's tests need `serde_json` too.
 //! It opens the state in `STATE` (or the database `DB`), does what the file says, and saves it.

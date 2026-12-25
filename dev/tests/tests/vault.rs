@@ -7136,6 +7136,96 @@ fn builds_of_before_open_what_is_noted_of_an_awaited_key() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A build of before has the database in between, writes a friend and saves: nothing is lost, neither friends, the group,
+/// what waited to go out nor what waited to come in, all of it there once. It drops the mark the answers about groups not
+/// known here are for: none from before it holds then.
+#[test]
+#[ignore = "needs OLDER_BIN, OLD_BIN and LAST_BIN"]
+fn a_build_of_before_in_between_loses_nothing_and_lets_answers_go() {
+    for (n, bin) in ["OLDER_BIN", "OLD_BIN", "LAST_BIN"].into_iter().enumerate() {
+        let (url, zk) = hub();
+        let zk = zk.of("dry").to_vec();
+        let transport = ohttp_as(&url, "dry", "ios/100");
+        let dir = std::env::temp_dir().join(format!("oy-mark-{}-{bin}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut a, _) = with_pals(&transport, &zk, &format!("MARK{n}"), 4);
+        let mut friend = register(transport.clone(), &format!("MARKFRIEND{n}"), None, &zk);
+        let to = friend.user_id().to_owned();
+        a.set_friend(&to, Some("Friend".into()), None).unwrap();
+        a.send(&to, Demo::Text("first".into())).unwrap();
+        go_on(&mut friend).unwrap();
+        friend.accept(a.user_id()).unwrap();
+        friend.send(a.user_id(), Demo::Text("first back".into())).unwrap();
+        go_on(&mut a).unwrap();
+        go_on(&mut friend).unwrap();
+        let (group, _) = a.create_group("G", &[to.clone()]).unwrap();
+        go_on(&mut friend).unwrap();
+        friend.accept_group(&group).unwrap();
+
+        let file = dir.join("a.sqlite");
+        let line = Cut::new(&transport);
+        let own: Arc<dyn Transport> = Arc::new(line.clone());
+        let mut a = ready(Client::restore(own.clone(), &a.saved()).unwrap(), &zk);
+        a.persist_to(Arc::new(oy_client::statedb::DbStore::new(database(&file), None, None)), [9; 32]).unwrap();
+        // One waits to go out, one to come in.
+        line.after(Some((0, false)));
+        let _ = a.send(&to, Demo::Text("queued".into()));
+        line.after(None);
+        friend.send(a.user_id(), Demo::Text("waiting".into())).unwrap();
+        let (unknown, there) = ("5".repeat(64), names(&a));
+        let known = |c: &Client| c.saved().state.groups.get(&group).map(|g| (g.name.clone(), g.members.clone()));
+        let (asked, in_group, unread) = (a.answer_about_group(&unknown), known(&a), a.unread());
+        assert!(asked.is_some() && in_group.is_some(), "{bin}: {asked:?}, {in_group:?}");
+        let marked = saved_field(&a, "groups_forgotten");
+        assert!(!marked.is_null(), "{bin}");
+        drop(a);
+
+        let state = dir.join("state.json");
+        std::fs::write(&state, serde_json::to_vec(&(&url, &zk)).unwrap()).unwrap();
+        let mut app = std::process::Command::new(std::env::var(bin).expect(bin));
+        app.env("STATE", &state).env("READ", &file).env("APP", "dry/ios/100").env("WRITES", pal(77));
+        let ran = app.output().unwrap();
+        assert!(ran.status.success(), "{bin}: {}", String::from_utf8_lossy(&ran.stderr));
+
+        let mut a = ready(Client::open_backed(own.clone(), database(&file), [9; 32]).unwrap(), &zk);
+        let mut with_new = there.clone();
+        with_new.insert(pal(77), "Of before".into());
+        assert_eq!((names(&a), known(&a)), (with_new.clone(), in_group.clone()), "{bin}");
+        // Its mark was dropped: another is made as it is opened, and no answer from before holds, whatever is saved then.
+        let now = saved_field(&a, "groups_forgotten");
+        assert!(!now.is_null() && now != marked, "{bin}: {now}");
+        assert_ne!(a.answer_about_group(&unknown), asked, "{bin}: an old answer holds");
+        a.set_friend(&pal(78), Some("Of now".into()), None).unwrap();
+        assert_ne!(a.answer_about_group(&unknown), asked, "{bin}: an old answer holds");
+
+        a.send_group(&group, Demo::Text("in the group".into())).unwrap();
+        friend.send(a.user_id(), Demo::Text("after".into())).unwrap();
+        let mut came = Vec::new();
+        for _ in 0..3 {
+            came.extend(friend.sync(0).unwrap());
+            friend.acknowledge_only(|_| true);
+            go_on(&mut a).unwrap();
+        }
+        let texts = |events: &[Event<Demo>]| -> Vec<String> {
+            let text = |e: &Event<Demo>| match e {
+                Event::Message { content: Demo::Text(t), .. } | Event::GroupMessage { content: Demo::Text(t), .. } => {
+                    Some(t.clone())
+                }
+                _ => None,
+            };
+            let mut all: Vec<String> = events.iter().filter_map(text).collect();
+            all.sort();
+            all
+        };
+        assert_eq!(texts(&came), ["in the group", "queued"], "{bin}");
+        with_new.insert(pal(78), "Of now".into());
+        assert_eq!((names(&a), known(&a), a.outbox_view().len()), (with_new, in_group, 0), "{bin}");
+        // What waited to come in was read by the build of before, what came later here: each counted once.
+        assert_eq!(a.unread(), unread + 2, "{bin}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The disk full at any save of an update from a build of before, of the storage's move and of a new key in it, and the
 /// app ended right there; every other time it starts once more with the disk still full. With room again it is the same
 /// device with every friend, what waited to go out and to come in is there once, the move is gone on with by itself, and

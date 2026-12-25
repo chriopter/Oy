@@ -1837,6 +1837,9 @@ impl<C: AppContent> Client<C> {
                 return Err(Error::Internal("records read on demand are saved only to their own database"));
             }
             self.records.before_save()?;
+            if self.state.groups_forgotten == 0 {
+                self.state.groups_forgotten = state::new_mark();
+            }
             // With what is parked: the hub may have been told it is taken.
             let parked = !self.parked.is_empty();
             if parked {
