@@ -476,6 +476,7 @@ impl Hub {
         });
         if let Some(store) = &hub.db.murm {
             store.watch_blob_acks().map_err(|e| format!("blob acknowledgements: {e}"))?;
+            store.watch_inbox_notes();
             for table in ["message", "group_message", "group_body"] {
                 let mut rows = store.handle.subscribe(table);
                 let weak = Arc::downgrade(&hub);

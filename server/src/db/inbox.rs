@@ -56,8 +56,20 @@ impl Store {
         Ok(n)
     }
 }
-/// How often a node notes at most that a device fetches there (`Store::note_inbox`).
+/// How long a node waits before it tries again to note that a device fetches there (`Store::note_inbox`).
 const INBOX_NOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+/// How often a device's fetch node changes at most, whichever nodes note it (`InboxNotes`). Only the note waits: the
+/// device fetches at any node at any time.
+const INBOX_MOVES_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// `INBOX_MOVES_EVERY`; `YO_TEST_INBOX_MOVES_MS` the tests' shorter, never set on a hub.
+fn moves_every() -> std::time::Duration {
+    static EVERY: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let ms = std::env::var("YO_TEST_INBOX_MOVES_MS").ok().and_then(|ms| ms.parse().ok());
+        ms.map_or(INBOX_MOVES_EVERY, std::time::Duration::from_millis)
+    })
+}
 /// How long a fetch waits for each other member's part (`Store::fetch_elsewhere`): one that does not answer by then is
 /// left out, asked again with the next fetch.
 const ELSEWHERE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -95,8 +107,10 @@ pub(crate) struct Arrivals {
 
 struct Arrival {
     number: u64,
-    /// When this node last wrote that the device fetches here.
+    /// When this node last wrote that the device fetches here, or the device came while that had to wait.
     noted: Instant,
+    /// Not written: its fetch node was noted lately, or the note failed. Written as soon as that is over.
+    waits: bool,
     /// Its fetch node as last known here: at its last fetch, or this one once the note went through (`written`).
     /// Another one than that says that it was away.
     node: String,
@@ -107,13 +121,25 @@ struct Arrival {
 impl Arrivals {
     /// `device` fetches at `me`, `node` its fetch node as the mesh has it; also whether that is to be written now. It
     /// just came if its fetch node is another than at its last fetch here, or it is to be written anew; not while the
-    /// note is on its way, fails or waits its time (the same other node, fetch after fetch).
-    pub(crate) fn fetched(&mut self, device: DeviceId, node: &str, me: &str, now: Instant) -> (Fetching, bool) {
+    /// note is on its way, fails or waits its time (the same other node, fetch after fetch). `lately`: that node was
+    /// noted lately and is there (`InboxNotes`), so it stays.
+    pub(crate) fn fetched(
+        &mut self,
+        device: DeviceId,
+        node: &str,
+        me: &str,
+        lately: bool,
+        now: Instant,
+    ) -> (Fetching, bool) {
         let here = node == me;
         let known = self.devices.get_mut(&device);
-        let write = !here && known.as_ref().is_none_or(|a| now.duration_since(a.noted) >= INBOX_NOTE_EVERY);
+        let write = !here
+            && !lately
+            && known.as_ref().is_none_or(|a| a.waits || now.duration_since(a.noted) >= INBOX_NOTE_EVERY);
         match known {
             Some(arrival) if !write => {
+                // Once that is over, or its node is gone, at once: not held up by a note of this node's own before it.
+                arrival.waits |= !here && lately;
                 if arrival.node != node {
                     node.clone_into(&mut arrival.node);
                     if !here {
@@ -126,7 +152,8 @@ impl Arrivals {
             _ => {
                 self.make_room(now);
                 self.given += 1;
-                let arrival = Arrival { number: self.given, noted: now, node: node.to_owned(), caught_up: false };
+                let arrival =
+                    Arrival { number: self.given, noted: now, waits: !write, node: node.to_owned(), caught_up: false };
                 self.devices.insert(device, arrival);
             }
         }
@@ -140,6 +167,13 @@ impl Arrivals {
     pub(crate) fn written(&mut self, device: &DeviceId, me: &str, noted: Instant) {
         if let Some(arrival) = self.devices.get_mut(device).filter(|a| a.noted == noted) {
             me.clone_into(&mut arrival.node);
+        }
+    }
+
+    /// The note of `noted` failed: the next fetch tries again (one at a time).
+    fn not_written(&mut self, device: &DeviceId, noted: Instant) {
+        if let Some(arrival) = self.devices.get_mut(device).filter(|a| a.noted == noted) {
+            arrival.waits = true;
         }
     }
 
@@ -175,6 +209,34 @@ impl Arrivals {
         if let Some(arrival) = self.devices.get_mut(device).filter(|a| came.here && a.number == came.arrival) {
             arrival.caught_up = true;
         }
+    }
+}
+
+/// When each device's fetch node was last noted, by whichever node, as this one saw it come into its copy
+/// (`Store::watch_inbox_notes`): in memory, so a node that just started notes a device once without knowing. A device
+/// whose requests reach one node after another (an app that knows no relay) would have each of them write to the whole
+/// mesh every five minutes, and gain nothing: its next fetch is elsewhere. With the node noted: a row that comes with
+/// the same one changed otherwise (a new push token) or came again.
+#[derive(Default)]
+pub(crate) struct InboxNotes(std::collections::HashMap<DeviceId, (String, Instant)>);
+
+impl InboxNotes {
+    fn noted(&mut self, device: DeviceId, node: &str, now: Instant) {
+        if self.0.get(&device).is_some_and(|(known, _)| known == node) {
+            return;
+        }
+        if self.0.len() >= ARRIVALS && !self.0.contains_key(&device) {
+            self.0.retain(|_, (_, at)| now.duration_since(*at) < moves_every());
+            if self.0.len() >= ARRIVALS {
+                self.0.clear(); // too many to know: each may be noted once more
+            }
+        }
+        self.0.insert(device, (node.to_owned(), now));
+    }
+
+    /// Whether the device's fetch node was noted less than `INBOX_MOVES_EVERY` ago.
+    fn lately(&self, device: &DeviceId, now: Instant) -> bool {
+        self.0.get(device).is_some_and(|(_, at)| now.duration_since(*at) < moves_every())
     }
 }
 
@@ -270,9 +332,9 @@ impl Store {
     }
 
     /// The device fetches here: its envelopes from now on get a copy here too (`inbox_node`), so the next fetch here
-    /// finds them without asking the others. A synced write, only when it changes, at most once every 5 minutes per
-    /// device from this node (a device that alternates between nodes writes at most once per node in that time), and
-    /// never waited for: a fetch finds what is elsewhere by asking the others anyway. Its coming here is noted in the
+    /// finds them without asking the others. A synced write, only when it changes, at most once an hour per device from
+    /// all nodes together (`InboxNotes`), at once if the node noted is down or gone from the mesh, and never waited
+    /// for: a fetch finds what is elsewhere by asking the others anyway. Its coming here is noted in the
     /// same step (`Arrivals`), so no fetch cut off or overtaken after it loses it.
     pub(crate) fn note_inbox(&self, device: DeviceId, ro: &Connection) -> rusqlite::Result<Fetching> {
         let node = match self.inbox_node(&device, ro) {
@@ -282,10 +344,16 @@ impl Store {
             Err(error) => return Err(error),
         };
         let now = std::time::Instant::now();
+        let lately = node.as_deref().is_some_and(|node| {
+            node != self.node_id()
+                && self.inbox_notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).lately(&device, now)
+                && self.handle.members().iter().any(|m| m.name == node && m.live && !m.retired)
+        });
         let (fetching, write) = self.arrivals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).fetched(
             device,
             node.as_deref().unwrap_or_default(),
             self.node_id(),
+            lately,
             now,
         );
         if write {
@@ -296,6 +364,8 @@ impl Store {
                 let args = [murmur::Value::Blob(device.to_vec()), murmur::Value::Text(here.clone())];
                 if let Err(error) = node.execute_synced(sql, &args).await {
                     eprintln!("oy: noting where a device fetches: {error}");
+                    // No leader, say, as when the node noted was it and went: with the next fetch again.
+                    arrivals.lock().unwrap_or_else(std::sync::PoisonError::into_inner).not_written(&device, now);
                     return;
                 }
                 // Committed, and with a read point after it in this node's copy too: another node there now is newer.
@@ -305,6 +375,37 @@ impl Store {
             });
         }
         Ok(fetching)
+    }
+
+    /// Keeps `InboxNotes`: every note of any node, from when this one's copy has it. Of a device this node saw none of
+    /// since its start any other change of its row counts as one (rare: a new push token); one never noted has none.
+    pub(crate) fn watch_inbox_notes(&self) {
+        let (mut rows, notes) = (self.handle.subscribe("account_device"), self.inbox_notes.clone());
+        self.spawn(async move {
+            loop {
+                let event = match rows.recv().await {
+                    Ok(event) => event,
+                    // Some missed: those devices may be noted once more.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
+                let (mut device, mut noted) = (None, None);
+                for (name, value) in event.columns {
+                    match (name.as_str(), value) {
+                        ("id", murmur::Value::Blob(id)) => device = DeviceId::try_from(&id[..]).ok(),
+                        ("inbox_node", murmur::Value::Text(node)) => noted = Some(node),
+                        _ => {}
+                    }
+                }
+                if let (Some(device), Some(node)) = (device, noted) {
+                    notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).noted(
+                        device,
+                        &node,
+                        Instant::now(),
+                    );
+                }
+            }
+        });
     }
 
     /// Those of `devices` whose Yos go to another node as this copy has it, or did until a moment ago: one waiting here
@@ -1091,7 +1192,7 @@ pub(crate) mod tests {
         let mut last = 0;
         for n in 0..2 * ARRIVALS as u32 {
             let now = start + std::time::Duration::from_micros(u64::from(n));
-            let (fetching, write) = arrivals.fetched(device(n), "hub-0", "hub-1", now);
+            let (fetching, write) = arrivals.fetched(device(n), "hub-0", "hub-1", false, now);
             assert!(write && fetching.moved && fetching.arrival > last);
             last = fetching.arrival;
             assert!(arrivals.devices.len() <= ARRIVALS);
@@ -1100,9 +1201,9 @@ pub(crate) mod tests {
         // Past their time all go at once, for the next one that comes.
         while arrivals.devices.len() < ARRIVALS {
             last += 1;
-            arrivals.fetched(device(u32::MAX - last as u32), "hub-0", "hub-1", start);
+            arrivals.fetched(device(u32::MAX - last as u32), "hub-0", "hub-1", false, start);
         }
-        arrivals.fetched(device(u32::MAX), "hub-0", "hub-1", start + 2 * INBOX_NOTE_EVERY);
+        arrivals.fetched(device(u32::MAX), "hub-0", "hub-1", false, start + 2 * INBOX_NOTE_EVERY);
         assert_eq!(arrivals.devices.len(), 1);
     }
 
@@ -1119,6 +1220,56 @@ pub(crate) mod tests {
         let store = Store::start(config(dir), None, true).unwrap();
         crate::db::initialize(&store).unwrap();
         store
+    }
+
+    /// A day of a device that fetches every 25 s: at a random one of three nodes, one note an hour from all of them
+    /// together; at one node, then for good at another, one note, at its first fetch there.
+    #[test]
+    fn a_fetch_node_changes_once_an_hour() {
+        let names = ["hub-0", "hub-1", "hub-2"];
+        let day = |at: &dyn Fn(u64) -> usize| {
+            let start = Instant::now();
+            let (mut nodes, mut notes): ([Arrivals; 3], [InboxNotes; 3]) = Default::default();
+            let (mut inbox, mut writes) = ("hub-0", Vec::new());
+            for n in 0..3456 {
+                let (me, now) = (at(n), start + std::time::Duration::from_secs(25 * n));
+                let lately = inbox != names[me] && notes[me].lately(&[7; 16], now);
+                if nodes[me].fetched([7; 16], inbox, names[me], lately, now).1 {
+                    (inbox, _) = (names[me], writes.push(n));
+                    notes.iter_mut().for_each(|node| node.noted([7; 16], inbox, now));
+                }
+            }
+            (inbox, writes)
+        };
+        let (_, writes) = day(&|n| (n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize % 3);
+        assert!((20..=24).contains(&writes.len()), "{writes:?}");
+        assert!(writes.windows(2).all(|two| two[1] - two[0] >= 144), "{writes:?}");
+        assert_eq!(day(&|n| usize::from(n >= 2000)), ("hub-1", vec![2000]));
+    }
+
+    /// Noted here, then at another node, which goes down: here again at once, though this node noted it a moment ago.
+    #[test]
+    fn a_fetch_node_that_goes_down_is_replaced_at_once() {
+        let (mut arrivals, start) = (Arrivals::default(), Instant::now());
+        let at = |s| start + std::time::Duration::from_secs(s);
+        assert!(arrivals.fetched([7; 16], "hub-0", "hub-1", false, at(0)).1);
+        assert!(!arrivals.fetched([7; 16], "hub-2", "hub-1", true, at(1)).1, "noted there since");
+        assert!(arrivals.fetched([7; 16], "hub-2", "hub-1", false, at(20)).1, "down");
+        assert!(!arrivals.fetched([7; 16], "hub-2", "hub-1", false, at(21)).1, "on its way");
+        arrivals.not_written(&[7; 16], at(20));
+        assert!(arrivals.fetched([7; 16], "hub-2", "hub-1", false, at(22)).1, "it failed");
+    }
+
+    /// Another change of the device's row (a new push token) does not hold up its next move.
+    #[test]
+    fn only_another_fetch_node_counts_as_noted() {
+        let (mut notes, start) = (InboxNotes::default(), Instant::now());
+        let at = |m: u64| start + std::time::Duration::from_secs(60 * m);
+        notes.noted([7; 16], "hub-0", at(0));
+        notes.noted([7; 16], "hub-0", at(55));
+        assert!(notes.lately(&[7; 16], at(59)) && !notes.lately(&[7; 16], at(61)));
+        notes.noted([7; 16], "hub-1", at(61));
+        assert!(notes.lately(&[7; 16], at(62)));
     }
 
     /// The others are asked only for a device whose Yos go to another node, or did until it came here a moment ago.
@@ -1139,7 +1290,7 @@ pub(crate) mod tests {
             conn.execute("INSERT INTO account_device VALUES(?1,?2,?3)", (&device[..], home, inbox)).unwrap();
         }
         assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, far]);
-        let (came, _) = store.arrivals.lock().unwrap().fetched(back, "hub-1", "hub-0", Instant::now());
+        let (came, _) = store.arrivals.lock().unwrap().fetched(back, "hub-1", "hub-0", false, Instant::now());
         assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, back, far], "it only just came");
         store.arrivals.lock().unwrap().caught_up(&back, Fetching { here: true, ..came });
         assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, far], "all asked since");

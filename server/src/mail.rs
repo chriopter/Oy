@@ -77,7 +77,7 @@ type Held = (Envelopes, Vec<shared::Lacking>);
 
 /// How often the others are asked for the devices that wait here while their Yos go to another node
 /// (`Hub::ask_for_waiting`), in ms: each round anew somewhere between, so the nodes' rounds do not fall together.
-const ASK_FOR_WAITING_MS: std::ops::Range<u64> = 1500..2500;
+const ASK_FOR_WAITING_MS: std::ops::Range<u64> = 400..600;
 /// The most waiting devices one round looks at (one read), and the most it asks for: the next goes on from there.
 const WAITING_LOOKED_AT: usize = 2048;
 const WAITING_ASKED_FOR: usize = 512;
@@ -945,9 +945,9 @@ impl Hub {
     }
 
     /// While serving in a mesh: a device whose requests reach one node and another may wait here while its Yos go
-    /// there (`Store::note_inbox` writes seldom), and nothing would wake it before its poll ends. So every two seconds
+    /// there (`Store::note_inbox` writes seldom), and nothing would wake it before its poll ends. So every half second
     /// or so the others are asked for all such devices at once: one question to each, whatever the number of devices,
-    /// never a second before the first is answered or given up, none if there is no such device, and none for a while to
+    /// never another before the last is answered or given up, none if there is no such device, and none for a while to
     /// a node that did not answer in time. The oldest envelope found is kept as an ask of the device's own is
     /// (`ask_others`) and wakes its poll; the rest comes with its next fetch.
     pub(crate) async fn ask_for_waiting(self: Arc<Self>) {
@@ -1563,7 +1563,7 @@ mod others_tests {
     impl Node {
         /// The blocking step of a fetch, the phone's fetch node being `node`.
         fn fetch(&mut self, node: &str) -> u64 {
-            self.arrivals.fetched(PHONE, node, HERE, Instant::now()).0.arrival
+            self.arrivals.fetched(PHONE, node, HERE, false, Instant::now()).0.arrival
         }
 
         /// The rest of it, with `own` held here: what it hands out, and the ask it starts.
@@ -1667,7 +1667,7 @@ mod others_tests {
     fn away_and_back_after_one_fetch_is_a_new_coming() {
         let mut arrivals = db::Arrivals::default();
         let noted = Instant::now();
-        let fetch = |arrivals: &mut db::Arrivals, node| arrivals.fetched(PHONE, node, HERE, noted).0.arrival;
+        let fetch = |arrivals: &mut db::Arrivals, node| arrivals.fetched(PHONE, node, HERE, false, noted).0.arrival;
         let first = fetch(&mut arrivals, "hub-0");
         assert_eq!(fetch(&mut arrivals, "hub-0"), first, "on its way");
         arrivals.written(&PHONE, HERE, noted);
@@ -1681,10 +1681,10 @@ mod others_tests {
     fn a_phone_is_not_caught_up_before_its_yos_come_here() {
         let mut arrivals = db::Arrivals::default();
         for (node, moved_after) in [("hub-0", true), (HERE, false)] {
-            let came = arrivals.fetched(PHONE, node, HERE, Instant::now()).0;
+            let came = arrivals.fetched(PHONE, node, HERE, false, Instant::now()).0;
             assert!(came.moved);
             arrivals.caught_up(&PHONE, came);
-            assert_eq!(arrivals.fetched(PHONE, HERE, HERE, Instant::now()).0.moved, moved_after);
+            assert_eq!(arrivals.fetched(PHONE, HERE, HERE, false, Instant::now()).0.moved, moved_after);
         }
     }
 

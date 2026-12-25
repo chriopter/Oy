@@ -254,6 +254,8 @@ pub(crate) struct Store {
     read_point: std::sync::Mutex<Option<std::time::Instant>>,
     /// The devices that came to fetch here lately (`note_inbox`).
     pub(crate) arrivals: std::sync::Arc<std::sync::Mutex<crate::db::Arrivals>>,
+    /// When any node last noted where a device fetches (`watch_inbox_notes`).
+    pub(crate) inbox_notes: std::sync::Arc<std::sync::Mutex<crate::db::InboxNotes>>,
     /// What the nodes devices fetch at said of their room (`Db::ask_room`).
     pub(crate) rooms: std::sync::Mutex<crate::db::Rooms>,
     /// Messages to several accounts, stored once (db/shared.rs).
@@ -462,6 +464,7 @@ impl Store {
                 barrier_failure: std::sync::Mutex::new(None),
                 read_point: std::sync::Mutex::new(None),
                 arrivals: Default::default(),
+                inbox_notes: Default::default(),
                 rooms: Default::default(),
                 sharing: Default::default(),
                 expired: Default::default(),

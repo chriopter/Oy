@@ -59,6 +59,9 @@ struct MurmCluster {
     /// Pushes on (UnifiedPush) and noted, never sent: each hub's in `push-<i>.log` of the root (`YO_TEST_PUSH_LOG`).
     /// Taken by the hubs started after it is set.
     push_log: bool,
+    /// How often a device's fetch node changes at most, ms (`YO_TEST_INBOX_MOVES_MS`): most tests move a phone about
+    /// within seconds, each move noted; none: once an hour, as a hub has it.
+    inbox_moves: Option<&'static str>,
     /// Dormant devices' hour in ms (`YO_TEST_DORMANT_HOUR_MS`: a week in seconds), and a hub of a release before them
     /// (`YO_TEST_OLD_DORMANT`). Taken by the hubs started after it is set.
     dormant_hour: Option<&'static str>,
@@ -224,6 +227,7 @@ impl MurmCluster {
             pending,
             relay: false,
             push_log: false,
+            inbox_moves: Some("0"),
             dormant_hour: None,
             old_dormant: None,
             group_send: None,
@@ -402,6 +406,9 @@ impl MurmCluster {
         }
         if self.push_log {
             cmd.env("YO_TEST_PUSH_LOG", root.join(format!("push-{i}.log")));
+        }
+        if let Some(every) = self.inbox_moves {
+            cmd.env("YO_TEST_INBOX_MOVES_MS", every);
         }
         if self.old_fetch && i == 2 {
             cmd.env("YO_TEST_OLD_FETCH", "1");
@@ -4303,7 +4310,7 @@ async fn waiting_phones_are_asked_for_together_and_a_slow_or_dead_node_is_left_a
             }
         }));
         let sends = async {
-            // Past the ask each poll began itself (5 s at most) and a round after it (2.5 s at most).
+            // Past the ask each poll began itself (5 s at most) and a round after it (0.6 s, and what its answers take).
             tokio::time::sleep(Duration::from_secs(8)).await;
             for phone in &phones {
                 Phone::deliver_to(&urls[taking], phone, marker).await;
@@ -4314,8 +4321,8 @@ async fn waiting_phones_are_asked_for_together_and_a_slow_or_dead_node_is_left_a
         assert!(longest < Duration::from_secs(16), "{how}: woken, not at the poll's end: {longest:?}");
         let secs = began.elapsed().as_secs_f64();
         let now = [asked(taking) - before[0], asked(failing) - before[1]];
-        // A round takes 1.5 s at least, and the one under way at the start counts too.
-        assert!(now[0] >= 1 && now[0] as f64 <= secs / 1.5 + 2.0, "{how}: {now:?} questions in {secs:.0} s");
+        // A round takes 0.4 s at least, and the one under way at the start counts too.
+        assert!(now[0] >= 1 && now[0] as f64 <= secs / 0.4 + 2.0, "{how}: {now:?} questions in {secs:.0} s");
         assert!(now[1] as f64 <= secs / 15.0 + 2.0, "{how}: the node that does not answer: {now:?} in {secs:.0} s");
     }
     // Nobody waits: nobody is asked.
@@ -4798,8 +4805,159 @@ async fn a_readers_home_and_fetch_node_with_the_relay_every_yo_once_one_push_eac
     wait_for("a push per Yo", Duration::from_secs(10), || pushes(&cluster, "relayreader") >= 10).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(pushes(&cluster, "relayreader"), 10, "one push per Yo, never two");
-    // The home stays where it signed up (the fetch node follows the reader, noted at most every 5 minutes per node).
+    // The home stays where it signed up (the fetch node follows the reader).
     assert_eq!(homes(&cluster, reader.device).await.0, "hub-2");
+}
+
+/// A cluster as hubs run: a device's fetch node changes once an hour; pushes noted.
+async fn hourly_mesh() -> MurmCluster {
+    MurmCluster::start_prepared(false, false, false, None, false, false, false, None, None, |cluster| {
+        (cluster.inbox_moves, cluster.push_log) = (None, true);
+    })
+    .await
+}
+
+/// A phone that waits at `at` while Yo `marker` is taken at `taken`: how long after that its fetch has it; acknowledged.
+async fn comes_while_it_waits(cluster: &MurmCluster, phone: &Phone, at: usize, taken: usize, marker: u8) -> Duration {
+    let sent = async {
+        tokio::time::sleep(Duration::from_millis(500 + u64::from(marker) * 137 % 1000)).await;
+        Phone::deliver_to(&cluster.urls[taken], phone, marker).await;
+        std::time::Instant::now()
+    };
+    let waits = async {
+        let mut got = phone.inbox(&cluster.urls[at], 20).await;
+        if got.items.is_empty() {
+            got = phone.inbox(&cluster.urls[at], 20).await;
+        }
+        (got, std::time::Instant::now())
+    };
+    let ((got, answered), sent) = tokio::join!(waits, sent);
+    assert_eq!(markers(&got), [marker], "at hub-{at}, taken at hub-{taken}");
+    phone.ack(&cluster.urls[at], got.items.iter().map(|i| i.id).collect()).await;
+    answered.saturating_duration_since(sent)
+}
+
+/// A phone whose requests go to one node after another: its first move is noted at once, then none for an hour,
+/// whichever node it fetches at, and no fetch is refused. Every Yo comes once, while it waits too, with one push. Once
+/// the node noted is down, or left the mesh, its next fetch elsewhere is noted at once.
+/// `old`: another release's `oy` for the node noted.
+async fn a_swinging_phone(old: Option<&str>) {
+    let mut cluster = hourly_mesh().await;
+    cluster.three_voters().await;
+    let away = (cluster.leader().await + 1) % 3;
+    let (home, third) = ((away + 1) % 3, (away + 2) % 3);
+    if let Some(old) = old {
+        cluster.kill(away);
+        cluster.restart_with(away, &[("YO_TEST_BIN", old)]).await;
+    }
+    let phone = Phone::register_with_prekeys(&cluster.urls[home], "hourly", [97; 16], 1).await;
+    for i in 0..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    let push = oyip::encode(&unifiedpush("hourly"));
+    assert_eq!(phone.signed(&cluster.urls[home], reqwest::Method::PUT, api::PUSH, push).await.status(), 204);
+    push_known(&cluster, phone.device).await;
+    let everywhere = |cluster: &MurmCluster, node: usize, up: &[usize]| {
+        up.iter().all(|i| fetches_at(cluster, *i, &phone) == format!("hub-{node}"))
+    };
+    phone.inbox(&cluster.urls[away], 1).await;
+    wait_for("the first move, at once", Duration::from_secs(5), || everywhere(&cluster, away, &[0, 1, 2])).await;
+    let (mut marker, mut sent) = (0, 0);
+    let mut late = Vec::new();
+    for _ in 0..4 {
+        for at in [third, home, away] {
+            for taken in 0..3 {
+                late.push(comes_while_it_waits(&cluster, &phone, at, taken, marker).await);
+                (marker, sent) = (marker + 1, sent + 1);
+            }
+            assert!(everywhere(&cluster, away, &[0, 1, 2]), "not noted again at hub-{at}");
+        }
+    }
+    late.sort();
+    eprintln!("SWING {sent} Yos: median {:?}, longest {:?}", late[late.len() / 2], late[late.len() - 1]);
+    assert!(late[late.len() - 1] < Duration::from_secs(5), "{late:?}");
+    let device = hex(&phone.device);
+    wait_for("nothing left anywhere", Duration::from_secs(10), || cluster.stray_rows(WAITING, &device) == 0).await;
+    wait_for("a push per Yo", Duration::from_secs(10), || pushes(&cluster, "hourly") >= sent).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(pushes(&cluster, "hourly"), sent, "one push per Yo, never two");
+
+    // The node noted goes down with a Yo it has a copy of; the other copy is where it was taken.
+    Phone::deliver_to(&cluster.urls[home], &phone, 0xf0).await;
+    wait_for("at both", Duration::from_secs(5), || copies_at(&cluster, away, &phone) == 1).await;
+    cluster.kill(away);
+    let began = std::time::Instant::now();
+    let mut got = Vec::new();
+    while !everywhere(&cluster, third, &[home, third]) || got.is_empty() {
+        assert!(began.elapsed() < Duration::from_secs(30), "noted at hub-{third}: {got:?}");
+        let inbox = phone.inbox(&cluster.urls[third], 1).await;
+        got.extend(markers(&inbox));
+        phone.ack(&cluster.urls[third], inbox.items.iter().map(|i| i.id).collect()).await;
+    }
+    eprintln!("SWING noted elsewhere {:?} after its node went down", began.elapsed());
+    assert_eq!(got, [0xf0], "once, from where it was taken");
+    let late = comes_while_it_waits(&cluster, &phone, third, home, 0xf1).await;
+    assert!(late < Duration::from_secs(1), "a copy goes to its new fetch node: {late:?}");
+    match old {
+        Some(old) => cluster.restart_with(away, &[("YO_TEST_BIN", old)]).await,
+        None => cluster.restart(away).await,
+    }
+    // Murmur brings it the delete of its copy; until then that may come once more, wherever it is noted
+    // (`acknowledged_again_deletes_the_copy_of_a_node_that_was_down`).
+    wait_for("nothing left anywhere", Duration::from_secs(60), || cluster.stray_rows(WAITING, &device) == 0).await;
+    for _ in 0..3 {
+        for at in [away, home, third] {
+            assert!(phone.inbox(&cluster.urls[at], 1).await.items.is_empty(), "nothing again, at hub-{at}");
+        }
+    }
+
+    // The node back up knows no note from before and noted the phone once more. Now it leaves the mesh for good.
+    wait_for("noted there", Duration::from_secs(5), || everywhere(&cluster, away, &[0, 1, 2])).await;
+    assert_eq!(cluster.command(away, &["leave"]).trim(), "ok");
+    let began = std::time::Instant::now();
+    while !everywhere(&cluster, home, &[home, third]) {
+        assert!(began.elapsed() < Duration::from_secs(30), "noted at hub-{home}");
+        phone.inbox(&cluster.urls[home], 1).await;
+    }
+    eprintln!("SWING noted elsewhere {:?} after its node left", began.elapsed());
+    comes_while_it_waits(&cluster, &phone, home, third, 0xf2).await;
+    assert!(phone.inbox(&cluster.urls[third], 1).await.items.is_empty(), "once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swinging_phones_fetch_node_is_noted_once_an_hour_and_every_yo_comes_once() {
+    a_swinging_phone(None).await;
+}
+
+/// The same with the node noted of the release before (`OY_OLD_BIN`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OY_OLD_BIN, the release before"]
+async fn a_swinging_phone_noted_at_a_hub_of_the_release_before() {
+    a_swinging_phone(Some(&std::env::var("OY_OLD_BIN").expect("OY_OLD_BIN"))).await;
+}
+
+/// A phone that moves for good is noted at its first fetch there, and one that moved lately once its time is over, by
+/// its fetches alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_phone_that_stays_is_noted_once_its_time_is_over() {
+    let cluster = MurmCluster::start_prepared(false, false, false, None, false, false, false, None, None, |cluster| {
+        cluster.inbox_moves = Some("6000");
+    })
+    .await;
+    let phone = Phone::register_with_prekeys(&cluster.urls[0], "stays", [98; 16], 1).await;
+    for i in 1..3 {
+        known_at(&cluster, i, &phone).await;
+    }
+    let moved = std::time::Instant::now();
+    phone.inbox(&cluster.urls[1], 0).await;
+    wait_for("at once", Duration::from_secs(3), || (0..3).all(|i| fetches_at(&cluster, i, &phone) == "hub-1")).await;
+    while fetches_at(&cluster, 0, &phone) == "hub-1" {
+        assert!(moved.elapsed() < Duration::from_secs(10), "noted at hub-2 once its time is over");
+        phone.inbox(&cluster.urls[2], 0).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(moved.elapsed() >= Duration::from_secs(6), "not before: {:?}", moved.elapsed());
+    assert_eq!(fetches_at(&cluster, 0, &phone), "hub-2");
 }
 
 /// `held` acknowledged at `url` all at once, each again while told "later" (`503`): the slowest answer, the most under way

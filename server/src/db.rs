@@ -5,7 +5,7 @@ pub(crate) use challenge::Challenge;
 mod cleanup;
 pub(crate) mod dormant;
 mod inbox;
-pub(crate) use inbox::{Arrivals, Fetching, Rooms, MESSAGE_SCHEMA};
+pub(crate) use inbox::{Arrivals, Fetching, InboxNotes, Rooms, MESSAGE_SCHEMA};
 pub mod admin_rows;
 pub(crate) mod device_build;
 mod first_build;
