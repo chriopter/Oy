@@ -59,9 +59,14 @@ impl Db {
         } else if sure {
             m.sharing.look.never();
         }
+        // On its way back it takes no more of them: said by not saying that it looks, for it still does, and is asked.
+        let back = m.sharing.going_back();
+        if back && looking.contains_key(m.node_id()) {
+            writes.push(statement("DELETE FROM group_look WHERE node=?1", params![m.node_id()])?);
+        }
         // Said only now that it does.
         let me = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
-        if let Some(me) = me.filter(|me| m.sharing.look.known() && looking.get(m.node_id()) != Some(me)) {
+        if let Some(me) = me.filter(|me| !back && m.sharing.look.known() && looking.get(m.node_id()) != Some(me)) {
             writes.push(statement(
                 "INSERT OR REPLACE INTO group_look(node,member) VALUES(?1,?2)",
                 params![m.node_id(), me],

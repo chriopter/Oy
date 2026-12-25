@@ -729,6 +729,37 @@ async fn what_an_old_app_cannot_read_outlasts_the_way_back() {
     none_left(&cluster).await;
 }
 
+/// What was kept at a hub that goes back but still runs this release: a device whose app is new again gets it at
+/// another hub, also with the third one down, which has the only other copy of some; acknowledged there, it is gone at
+/// the one that goes back too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_that_goes_back_is_still_asked_for_what_it_kept() {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    cluster.three_voters().await;
+    let ann = member(&cluster, "askedann", &[1], NEW).await;
+    let (phone, mut sender) = (&ann.phones[0], Sender::new());
+    for n in 0..12u8 {
+        let body = sender.seal(&[to(&ann)], &[n], SIZE).await;
+        assert_eq!(sent(&cluster.urls[1], &token(&[ann.user()]), body).await, []);
+    }
+    assert_eq!(inbox(phone, &cluster.urls[1], OLD, 0).await.len(), 0);
+    known_build(&cluster, phone, OLD).await;
+    let done = cluster.command(0, &["group-send-back"]);
+    assert!(done.contains("12 kept"), "{done}");
+    assert_eq!(cluster.status(2)["group_send"]["kept"].as_object().unwrap().len(), 3);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for i in 0..3 {
+        assert!(!on(&cluster, i).await, "hub-{i} takes more of them while one goes back");
+    }
+    assert!(rows_at(&cluster, 2, phone) < 12, "some are at hub-0 and not at hub-2");
+    cluster.kill(1);
+    let ids: Vec<u64> = gets(phone, &cluster.urls[2], 12).await.iter().map(|item| item.id).collect();
+    assert_eq!(definite(async || ack_status(phone, &cluster.urls[2], ids.clone()).await.as_u16()).await, 204);
+    wait_for("gone at both", Duration::from_secs(20), || [0, 2].iter().all(|i| rows_at(&cluster, *i, phone) == 0))
+        .await;
+}
+
 /// One hub of the release before beside two of this one, with rows that were kept: a device whose app is new again gets
 /// its own at once from those that know them, and never a second time from the old one's copy, not even once the word of
 /// its delete is gone there too; the other's waits on. A copy lost while only hubs of before could mend it is no loss.

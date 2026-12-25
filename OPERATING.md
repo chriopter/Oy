@@ -491,7 +491,8 @@ member not seen for 3 hours counts as one that does not); until then every node 
 A mesh that never had the section does not look for such messages at all. With the first section every node hears of it
 within a minute, looks from then on and says so (`group_look`, a row a member); the first is taken once all did. So a member
 that is down at the first switching on holds it up until it is back or removed. `oy status --json` names in
-`group_send.says` whom it waits for (`waits_for`: `away`, on an `older release`, or `not heard yet`), then that group sending
+`group_send.says` whom it waits for (`waits_for`: `away`, on an `older release`, or `not heard yet`: just
+started, or `oy group-send-back` ran there), then that group sending
 is on; a mesh that never had the section has no `group_send` there.
 
 1. `oy-deploy update` node by node, as any update.

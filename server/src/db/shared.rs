@@ -530,7 +530,9 @@ impl Store {
     }
 
     /// The members that have these tables: all but those that say a level of before (`node_feature`). A query to one of
-    /// them would fail as a whole; none was ever given a row. Whoever asks others for these messages goes by it.
+    /// them would fail as a whole, or, where it had this release once, tell of what was deleted long ago. One of this
+    /// release that goes back (`Hub::go_back`) says its own level until it does: it still has what it kept. Whoever asks
+    /// others for these messages goes by it.
     pub(crate) fn group_nodes(&self) -> Vec<String> {
         super::inbox::note_asked("group_message", 1);
         let mut known = self.sharing.nodes.lock().unwrap_or_else(PoisonError::into_inner);

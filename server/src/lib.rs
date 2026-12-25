@@ -512,7 +512,7 @@ impl Hub {
     }
 
     /// `oy group-send-back`, before this node goes back to a release that does not know messages to several accounts: the
-    /// mesh takes none until its next start (`node_feature`), and all that wait, at whichever node, become ordinary
+    /// mesh takes none until its next start (`group_look`), and all that wait, at whichever node, become ordinary
     /// envelopes; all but those of a device whose app does not read them, which would acknowledge them unread: they stay
     /// for the next release that has them (`Store::unshare`). Safe to repeat; done once two passes in a row, further apart
     /// than the others need to hear of it, find none to make one.

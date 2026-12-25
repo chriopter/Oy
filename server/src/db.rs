@@ -4238,7 +4238,7 @@ impl Db {
         // YO_TEST_OLD_SERVICES=1 (tests only): as a node of the release before local first (0.6.x).
         // YO_TEST_OLD_GROUP_SEND=1 (tests only): as one of the release before messages to several accounts.
         let is = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
-        let level = match (is("YO_TEST_OLD_SERVICES"), is("YO_TEST_OLD_GROUP_SEND") || m.sharing.going_back()) {
+        let level = match (is("YO_TEST_OLD_SERVICES"), is("YO_TEST_OLD_GROUP_SEND")) {
             (true, _) => 1,
             (_, true) => LEVEL_GROUP_SEND - 1,
             _ => LEVEL,
