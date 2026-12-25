@@ -5,7 +5,8 @@ Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [-
                       [--keep]
   Decrypts BACKUP.tar.zst.age into WORKDIR (0700; refused if non-empty), exports the snapshot, migrates it into a new
   first node ("hub-1") on 127.0.0.1 with a throwaway operator key, checks the migrated app.db against the snapshot
-  (every restored table, row by row, every column; device activity aside),
+  (every restored table, row by row, every column; device activity aside) and the envelopes that wait against stray.db
+  (messages to several accounts each as the whole envelope its device gets; the first builds that read them),
   starts hub-1, joins N-1 more nodes, waits until caught up, checks GET /.well-known/yo-hub (200) on each, stops all
   nodes, and compares every joined node's app.db with hub-1 row by row on every restored table.
   Uses only the backup's key files — never oy.env, hub.toml, or push/admin/peer credentials: a test node sends no push
@@ -21,6 +22,7 @@ Usage: restore-test.py BACKUP.tar.zst.age IDENTITY OY_BIN WORKDIR [--nodes N] [-
   Prints one line per check and a JSON summary at the end; exit 1 on the first failure."""
 
 import argparse
+import base64
 from contextlib import closing
 import json
 import os
@@ -151,6 +153,39 @@ def compare_rows(want_con, got_con, table, skip=(), same_schema=False):
     if got == want:
         return True, f"{len(got)} rows ({len(cols)} cols)"
     return False, f"row mismatch ({len(got)} vs {len(want)} rows, {len(cols)} cols)"
+
+
+def waiting(stray, devices):
+    """What a restore of the node's stray.db must hand out, {id: (device, envelope, time)}: the ordinary envelopes of
+    `devices` (hex), and each message to several accounts as an envelope of its own (0x22, the account's part, the body
+    all share); and how many of the latter have no body there, which are left out."""
+    unb64 = lambda text: base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    alive = "EXISTS (SELECT 1 FROM records r WHERE r.id = '{0}' || char(0) || {1} AND r.deleted IS NULL)".format
+    out, no_body = {}, 0
+    for i, device, envelope, at in stray.execute(
+            f"SELECT id, device, envelope, received_at FROM message m WHERE {alive('message', 'm.id')}"):
+        if device in devices:
+            out[i] = (device, unb64(envelope), at)
+    ordinary = len(out)
+    if not stray.execute("SELECT 1 FROM sqlite_master WHERE name = 'group_message'").fetchone():
+        return out, ordinary, no_body  # a node of a release before
+    for i, device, part, body, at in stray.execute(
+            f"SELECT m.id, m.device, m.part, b.body, m.received_at FROM group_message m LEFT JOIN group_body b "
+            f"ON b.id = m.body AND {alive('group_body', 'b.id')} WHERE {alive('group_message', 'm.id')}"):
+        if device not in devices or i in out:
+            continue
+        if body is None:
+            no_body += 1
+            continue
+        out[i] = (device, b"\x22" + unb64(part) + unb64(body), at)
+    return out, ordinary, no_body
+
+
+def first_builds(con):
+    """The highest first build of each app's platform that reads messages to several accounts, over the nodes' rows."""
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'group_first_build'").fetchone():
+        return []
+    return con.execute("SELECT app, platform, max(build) FROM group_first_build GROUP BY 1, 2 ORDER BY 1, 2").fetchall()
 
 
 def caught_up(st, n):
@@ -395,10 +430,23 @@ def main():
                 skip = DEVICE_SKIP_COLS if table == "account_device" else ()
                 ok, detail = compare_rows(snap_con, hub1_con, table, skip=skip)
                 check(ok, f"hub-1 {table} rows equal: {detail}")
+            builds = first_builds(snap_con)
+            check(first_builds(hub1_con) == builds,
+                  f"hub-1 knows the first builds that read messages to several accounts: {builds}")
+            devices = {r[0].hex() for r in snap_con.execute("SELECT id FROM account_device")}
         if synced_only:
             with closing(open_ro(n1 / "data" / "stray.db")) as stray_con:
-                waiting = stray_con.execute("SELECT (SELECT count(*) FROM message) + (SELECT count(*) FROM message_blob)")
-                check(waiting.fetchone()[0] == 0, "hub-1 has no envelope and no photo")
+                waits = stray_con.execute("SELECT (SELECT count(*) FROM message) + (SELECT count(*) FROM message_blob)")
+                check(waits.fetchone()[0] == 0, "hub-1 has no envelope and no photo")
+        else:
+            with closing(open_ro(snap / "stray.db")) as was, closing(open_ro(n1 / "data" / "stray.db")) as is_now:
+                want, ordinary, no_body = waiting(was, devices)
+                got, _, _ = waiting(is_now, devices)
+                shared = is_now.execute("SELECT (SELECT count(*) FROM group_message) + (SELECT count(*) FROM group_body)")
+                check(shared.fetchone()[0] == 0, "hub-1 has every envelope as an ordinary one")
+            check(got == want, f"hub-1 has what waited, each once (id, device, bytes, time): {ordinary} ordinary, "
+                               f"{len(want) - ordinary} of messages to several accounts ({no_body} without a body left out)")
+            SUMMARY["waiting"] = {"ordinary": ordinary, "several_accounts": len(want) - ordinary, "no_body": no_body}
 
         step(f"6. start hub-1 and join {args.nodes - 1} more node(s)")
         p1, url1 = start_node(n1, etc, {})
@@ -446,6 +494,13 @@ def main():
             time.sleep(1)
         brief = [{k: x.get(k) for k in ("id", "role", "lag", "sync")} for x in st]
         check(done, f"all {args.nodes} nodes caught up: {json.dumps(brief)}")
+        # No section here (hub.toml is not used): off, but never "there never were any" where the backup knew a first build.
+        end = time.monotonic() + 150  # a joined node hears of it with its next minute
+        while bool(builds) != all("group_send" in x for x in st) and time.monotonic() < end:
+            time.sleep(2)
+            st = [status(d) for _, d, _ in nodes]
+        says = [(x.get("group_send") or {}).get("says") for x in st]
+        check(all(bool(s) == bool(builds) for s in says), f"what each node says of group sending: {says}")
         for ident, _, url in nodes:
             code = http_status(url + "/.well-known/yo-hub")
             check(code == 200, f"{ident} GET /.well-known/yo-hub -> {code}")

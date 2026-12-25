@@ -88,13 +88,16 @@ class Keys:
         self.root = tool("trust-root", "new", "root.key")
         tool("trust-root", "server", "root.key", "1", "server.cert")
         self.zk = tool("zk", "new", "zk.params")
-        self.ohttp = tool("ohttp", "new", "ohttp.key", "1")
+        (d / "ohttp-pq.key").write_bytes(os.urandom(32))
+        self.ohttp = ",".join((tool("ohttp", "new", "ohttp.key", "1"),
+                               tool("ohttp", "public", "ohttp-pq.key", "3", "--mlkem1024")))
         (d / "root.key").rename(W / "root.key")  # the trust root stays offline, never on a node
 
 
 def node_env(etc):
     return {"YO_SERVER_CERT_FILE": str(etc / "server.cert"),
             "YO_ZK_PARAMS_FILE": str(etc / "zk.params"), "YO_OHTTP_KEY_FILE": str(etc / "ohttp.key"),
+            "YO_OHTTP_PQ_KEY_FILE": str(etc / "ohttp-pq.key"),
             "YO_ADMIN_TOKEN": "roundtrip-admin", "PATH": PATH}
 
 
@@ -121,7 +124,7 @@ class Cli:
 def murmur_toml(path, ident, peer, data_dir):
     template = MURMUR_TOML.read_text()
     path.write_text(f'[node]\nid = "{ident}"\nzone = "eu"\nlisten = "127.0.0.1:{peer}"\ndata_dir = "{data_dir}"\n'
-                    f'key = "node.key"\n\n[cluster]\nredundancy = 3\nseeds = []\n\n'
+                    f'key = "node.key"\n\n[cluster]\nmesh = "roundtrip"\noperator_keys = []\nredundancy = 3\nseeds = []\n\n'
                     + template[template.index("\n[tables") + 1:])
 
 
@@ -166,12 +169,60 @@ def backup(etc, spool, remote, recipients, extra=None):
     return json.loads(r.stdout.strip().splitlines()[-1]), r.stdout
 
 
+FIRST_BUILD = 202612240000
+
+
+def several_accounts(data, devices):
+    """Messages to several accounts, written into the stopped node's stray.db as the hub stores them (db/shared.rs), for no
+    app here sends one: three for all of `devices` (hex), of which one has lost its body, and a body no row names. And the
+    first build that reads them, as a node with the section writes it. What a restore hands out of them, as `waiting`
+    reads it."""
+    out = {}
+    b64 = lambda raw: base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    con = sqlite3.connect(data / "stray.db")
+    top = max(int(r[0]) for r in con.execute("SELECT id FROM message"))
+    now = int(time.time() * 1000)
+
+    def put(table, i, row):
+        cols = ",".join(row)
+        con.execute(f"INSERT INTO {table}(id,{cols}) VALUES(?{',?' * len(row)})", (str(i), *row.values()))
+        con.execute("INSERT INTO records(id,addr,value,blob) VALUES(?1||char(0)||?2,?1||char(0)||?2,'',0)", (table, str(i)))
+
+    for n in range(4):
+        body, i = os.urandom(975), top + 100 * (n + 1)
+        if n != 2:
+            put("group_body", i, {"from_node": "hub-1", "received_at": now, "body": b64(body)})
+        for k, device in enumerate(devices if n != 3 else []):
+            part = os.urandom(48)
+            put("group_message", i + k + 1, {
+                "from_node": "hub-1", "to_node": "hub-1", "device": device, "received_at": now + k,
+                "least": FIRST_BUILD, "body": str(i), "part": b64(part)})
+            if n != 2:
+                out[str(i + k + 1)] = (device, b64(b"\x22" + part + body), now + k)
+    con.commit()
+    con.close()
+    return out
+
+
 def rows(db, table, order, skip=()):
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     cols = [r[1] for r in con.execute(f"PRAGMA table_info({table})") if r[1] not in skip]
     data = con.execute(f"SELECT {','.join(cols)} FROM {table} ORDER BY {order}").fetchall()
     con.close()
     return data
+
+
+def group_send(etc, want, timeout=90):
+    """Whether the running node of `etc` comes to say `want` of group sending (`oy status`)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        r = run([OY, "status", "--json"], env={"MURMUR_CONFIG": str(etc / "murmur.toml"), "PATH": PATH}, cwd=etc, ok=False)
+        said = (json.loads(r.stdout).get("group_send") or {}).get("says") if r.returncode == 0 else r.stderr
+        if said == want:
+            return True
+        time.sleep(1)
+    print(f"   it says {said!r}, not {want!r}", flush=True)
+    return False
 
 
 def restore(name, remote, identity, dest):
@@ -190,7 +241,8 @@ SYNCED = (("account", "id"), ("account_key", "key"), ("account_name", "app, kind
           ("account_contact_key", "user_id"), ("account_attestation", "user_id"), ("account_storage", "user_id"),
           ("account_profile", "user_id"), ("grp", "id"), ("grp_gone", "id"), ("grp_change", "id"),
           ("account_slot_gone", "user_id, number"),
-          ("account_device_removed", "user_id, device_key"), ("account_device_proof", "user_id, device_key"))
+          ("account_device_removed", "user_id, device_key"), ("account_device_proof", "user_id, device_key"),
+          ("support", "id"))
 
 
 def main():
@@ -249,8 +301,9 @@ def main():
                 sender("send", to, ok=False)
             sent["n"] += 1
 
-    threads = [threading.Thread(target=load, args=(alice, names["bob"], 5)),
-               threading.Thread(target=load, args=(carol, f"group:{gid}", 7))]
+    # Daemons: a failed check ends the script, and with it the load.
+    threads = [threading.Thread(target=load, args=(alice, names["bob"], 5), daemon=True),
+               threading.Thread(target=load, args=(carol, f"group:{gid}", 7), daemon=True)]
     for t in threads:
         t.start()
     under_load = []
@@ -267,6 +320,26 @@ def main():
     for t in threads:
         t.join()
     SUMMARY["sends_under_load"] = sent["n"]
+
+    step("3b. group sending on, and messages to several accounts wait (one without its body, one body without a row)")
+    stop(node)
+    section = (f'[mail]\nenabled = true\n\n[apps.yo]\nlink = true\nserver_certificate = "{etc / "server.cert"}"\nzk_params = "{etc / "zk.params"}"\n'
+               f'[apps.yo.group_send]\nios = {FIRST_BUILD}\nandroid = {FIRST_BUILD}\n')
+    (etc / "hub.toml").write_text(section)  # beside its murmur.toml, as on a server
+    node, url = start(etc, {"YO_CONFIG": str(etc / "hub.toml")}, W / "hub-1-section.log")
+    check(wait_http(url + "/", 120), "hub-1 serves with the section")
+    check(group_send(etc, "group sending is on"), "group sending is on")
+    stop(node)
+    with sqlite3.connect(W / "var" / "murmur" / "app.db") as con:
+        readers = [r[0].hex() for r in con.execute(
+            "SELECT d.id FROM account_device d JOIN account_name n ON n.user_id=d.user_id "
+            "WHERE n.spelling IN (?,?) OR n.value IN (?,?)", (names["bob"], names["carol"]) * 2)]
+    check(len(readers) == 2, "bob's and carol's devices")
+    shared = several_accounts(W / "var" / "murmur", readers)
+    node, url = start(etc, {"YO_CONFIG": str(etc / "hub.toml")}, W / "hub-1-again.log")
+    check(wait_http(url + "/", 120), f"hub-1 serves with {len(shared)} of them waiting, and 2 without a body")
+    for c in (alice, bob, carol):
+        c.url = url
 
     step("4. retention: hourly for 24 h, then the last of each day for 14 days")
     now = datetime.now(timezone.utc)
@@ -309,7 +382,7 @@ def main():
           f"snapshot holds the databases, photos, manifest and marker only: {names_in}")
     check(not list(got.rglob("node.key")) and not list(got.rglob("synchronized.db")),
           "no node.key and no Raft state anywhere in the backup")
-    for k in ("server.cert", "zk.params", "ohttp.key", "murmur.toml", "backup.age-recipients"):
+    for k in ("server.cert", "zk.params", "ohttp.key", "ohttp-pq.key", "murmur.toml", "backup.age-recipients"):
         check((got / "etc" / k).read_bytes() == (etc / k).read_bytes(), f"etc/{k} in the backup, identical")
     for db in ("app.db", "local.db", "stray.db"):
         r = sqlite3.connect(snap / db).execute("PRAGMA integrity_check").fetchone()[0]
@@ -358,13 +431,20 @@ def main():
         check(a == b, f"{table}: {len(a)} rows identical")
     homes = {r[0] for r in sqlite3.connect(new / "app.db").execute("SELECT DISTINCT home_node FROM account_device")}
     check(homes == {"hub-2"}, f"every device's home is the new node: {homes}")
-    for table, order in (("support", "id"), ("diag", "id")):
+    for table, order in (("diag", "id"),):
         check(rows(ref / "local.db", table, order) == rows(new / "local.db", table, order), f"{table}: identical")
     msg = lambda d: sorted((r[0], r[1], r[2].rstrip("="), r[3]) for r in sqlite3.connect(d / "stray.db").execute(  # noqa
         "SELECT m.id, m.device, m.envelope, m.received_at FROM message m JOIN records r "
         "ON r.id='message'||char(0)||m.id WHERE r.deleted IS NULL"))
     a, b = msg(ref), msg(new)
-    check(len(a) > 0 and a == b, f"message: {len(a)} waiting envelopes identical (id, device, bytes, time)")
+    check(len(a) > 0 and sorted(a + [(i, *rest) for i, rest in shared.items()]) == b,
+          f"message: {len(a)} waiting envelopes identical (id, device, bytes, time), and {len(shared)} of messages to "
+          "several accounts, whole")
+    check(exported["messages"] == len(b) and exported["skipped"] >= 2, "counted, those without a body as skipped")
+    con = sqlite3.connect(new / "app.db")
+    builds = con.execute("SELECT app, platform, node, build FROM group_first_build ORDER BY platform").fetchall()
+    con.close()
+    check(builds == [("yo", p, "hub-2", FIRST_BUILD) for p in ("android", "ios")], f"the first builds that read them: {builds}")
 
     def blobs(d):
         con = sqlite3.connect(d / "stray.db")
@@ -382,13 +462,22 @@ def main():
     SUMMARY["restored"] = exported
 
     step("9. the restored node serves the apps as before (Yo main's CLI, same keys)")
-    node2, url2 = start(new_etc, {}, W / "hub-2.log")
+    # Its hub.toml came with the backup, and a node reads the one beside its murmur.toml: first without the section.
+    section = new_etc / "hub.toml"
+    whole = section.read_text().replace(str(etc), str(new_etc))
+    section.write_text(whole[:whole.index("[apps.yo.group_send]")])
+    node2, url2 = start(new_etc, {"YO_CONFIG": str(section)}, W / "hub-2.log")
     check(wait_http(url2 + "/", 120), "hub-2 serves")
     for c in (alice, bob, carol):
         c.url = url2
     events = bob("sync", "--wait", "5")
     text = json.dumps(events)
     check('"photo"' in text, "bob gets the photos that waited in his inbox")
+    carol("sync", "--wait", "5")
+    left = {r[0] for r in msg(new)}
+    check(set(shared) <= left, "the messages to several accounts still wait: this app does not say that it reads them")
+    check(group_send(new_etc, "group sending is off: no app here has the section"),
+          "without the section: off, not that it never was")
     bob("send", names["alice"])
     got_alice = alice("sync", "--wait", "5")
     got_alice = got_alice if isinstance(got_alice, list) else [got_alice]
@@ -398,6 +487,12 @@ def main():
     again = Cli("alice-again", keys, url2)
     r = again("signin", "--recovery-key", alice_key, ok=False)
     check("AliceRoundTrip" in json.dumps(r), f"alice signs in with her recovery key: {json.dumps(r)[:160]}")
+    stop(node2)
+    section.write_text(whole)
+    node2, url2 = start(new_etc, {"YO_CONFIG": str(section)}, W / "hub-2-section.log")
+    check(wait_http(url2 + "/", 120), "hub-2 serves with the section")
+    check(group_send(new_etc, "group sending is on"), "group sending comes on by itself")
+    check(set(shared) <= {r[0] for r in msg(new)}, "and they wait still")
     stop(node2)
 
     step("10. every backup taken under load restores too")
