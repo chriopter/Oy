@@ -1527,8 +1527,8 @@ fn a_new_key_is_told_once() {
 #[test]
 fn a_block_waits_for_the_new_key_only() {
     let w = world();
-    for anew in [false, true] {
-        let name = format!("BLOCKKEY{anew}");
+    for (anew, fails) in [(false, false), (true, false), (false, true)] {
+        let name = format!("BLOCKKEY{}{}", u8::from(anew), u8::from(fails));
         let (a, b) = friends(&w, &name);
         let secret = a.with(|c| c.account_secret());
         let mut sibling = register(Inside::new(&w.url, 0), &format!("{name}AAA"), Some(secret), &w.zk);
@@ -1541,7 +1541,17 @@ fn a_block_waits_for_the_new_key_only() {
         let asked = a.wire.take();
         let after = asked.iter().skip_while(|(_, r)| r != "PUT /v1/access-key").skip(1).collect::<Vec<_>>();
         assert!(asked.iter().any(|(_, r)| r == "PUT /v1/access-key") && after.is_empty(), "{asked:?}");
-        if anew {
+        if fails {
+            // Not now: it is due still, and read before anything is received.
+            a.wire.hook(|method, path| {
+                (method == "GET" && path.starts_with("/v1/storage")).then(|| Err("no network".into()))
+            });
+            let _ = shared::after_sync(&a);
+            a.wire.itself();
+            assert!(a.wire.take().iter().any(|(_, r)| r.starts_with("GET /v1/storage")), "tried");
+            assert!(a.with(|c| c.saved()).state.access_key_unread.is_some(), "due still");
+            sync(&a).1.unwrap();
+        } else if anew {
             a.with(|c| {
                 let saved = c.saved();
                 c.reload(&saved).unwrap();

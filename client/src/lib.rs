@@ -3208,7 +3208,7 @@ impl<C: AppContent> Client<C> {
         self.vault_step_quietly()?;
         self.sync_storage_quietly()?;
         // What the step left for a later one is due still.
-        self.after_due = self.left_in_step();
+        self.after_due = self.left_in_step() || self.key_at_hub() && !self.state.access_key_told;
         Ok(())
     }
 
@@ -3415,11 +3415,12 @@ impl<C: AppContent> Client<C> {
                     return self.persist();
                 }
                 let read = self.told_last()?;
-                self.state.access_key_unread = None;
                 if !read {
-                    self.persist()?;
-                    return Ok(());
+                    // Noted still: read before anything is received (`read_what_is_due`), and with the next sync.
+                    self.after_due = true;
+                    return self.persist();
                 }
+                self.state.access_key_unread = None;
                 if self.state.profile_key != Some(key) || self.state.requests_open != open {
                     return self.profile_keys_with(deliver);
                 }
@@ -3439,14 +3440,14 @@ impl<C: AppContent> Client<C> {
 
     /// The hub was just told of a key. Another device of the account may have told it of a later one before that: such a
     /// one is in the storage before the hub hears of it, so the storage is read once more, and what is there holds.
-    /// `false`: not read now, so the hub is told again.
+    /// `false`: not read now, so it is due still.
     fn told_last(&mut self) -> Result<bool> {
         if self.own_audience().is_empty() || self.state.storage_locked {
             return Ok(true);
         }
         match self.read_storage_whole() {
             Err(error) if retryable(&error) => Ok(false),
-            Err(Error::Replaced) => Err(Error::Replaced),
+            Err(error @ (Error::Replaced | Error::Save(_))) => Err(error),
             Err(error) => {
                 self.drop_one(format!("storage: {error}"));
                 Ok(true)
@@ -3463,7 +3464,7 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         };
         match self.read_storage_whole() {
-            Err(error) if retryable(&error) || error == Error::Replaced => return Err(error),
+            Err(error) if retryable(&error) || matches!(error, Error::Replaced | Error::Save(_)) => return Err(error),
             Err(error) => self.drop_one(format!("storage: {error}")),
             Ok(()) => {}
         }
