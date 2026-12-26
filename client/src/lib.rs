@@ -1818,7 +1818,7 @@ impl<C: AppContent> Client<C> {
 
     /// This device's wall clock: the system's, off by the skew a test set.
     fn device_wall(&self) -> u64 {
-        (self.clock)().saturating_add_signed(self.skew_ms)
+        wall_ms().saturating_add_signed(self.skew_ms)
     }
 
     /// The hub's time as this device knows it: its wall clock corrected by what the hub told (spec 4.1).

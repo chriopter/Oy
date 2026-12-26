@@ -235,6 +235,8 @@ impl World {
     }
 
     fn asking(&mut self, who: usize, ask: &[u8]) -> Vec<u8> {
+        // An ask is of the time the phone shows (`Client::wall`): this world's.
+        self.me.skew_ms = self.now() as i64 - wall_ms() as i64;
         let (user, device) = (self.them[who].user_id().to_owned(), self.them[who].state.device_key);
         let (copies, _) = self.me.encrypt_for(&user, ask, true, &[device]).unwrap();
         let own = identity::account_pair(&self.me.state.account_secret).unwrap();

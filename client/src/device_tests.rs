@@ -1346,55 +1346,6 @@ impl Transport for Doubled {
     }
 }
 
-/// `payload` as a device gets a message to several accounts (`envelope::KEPT_ONCE`), and the root it is checked
-/// against.
-fn kept_once(from: &Client, to: &Client, payload: &[u8]) -> (Vec<u8>, Key) {
-    use libsignal_protocol::{
-        sealed_sender_multi_recipient_encrypt, Aci, CiphertextMessageType, ContentHint, KeyPair,
-        SealedSenderV2SentMessage, SenderCertificate, ServerCertificate, SessionStore,
-        UnidentifiedSenderMessageContent,
-    };
-    let [root, server] = [0; 2].map(|_| KeyPair::generate(&mut rand::rng()));
-    let signer = ServerCertificate::new(1, server.public_key, &root.private_key, &mut rand::rng()).unwrap();
-    let own = identity::account_pair(&from.state.account_secret).unwrap();
-    let certificate = SenderCertificate::new(
-        Aci::from_uuid_bytes(user_bytes(from.user_id()).unwrap()).service_id_string(),
-        None,
-        *own.public_key(),
-        DeviceId::new(from.state.device_number).unwrap(),
-        Timestamp::from_epoch_millis(10_000),
-        signer,
-        &server.private_key,
-        &mut rand::rng(),
-    )
-    .unwrap();
-    let at = from.address(to.user_id(), to.state.device_number).unwrap();
-    let session = signal::now(from.records.sessions.load_session(&at)).unwrap().unwrap();
-    let make = |size: usize| {
-        let contents = oyip::seal::envelope::pad(payload, &[size]).map_err(|_| Error::Protocol("too large"))?;
-        let kind = CiphertextMessageType::Plaintext;
-        let content =
-            UnidentifiedSenderMessageContent::new(kind, certificate.clone(), contents, ContentHint::Default, None);
-        let sent = signal::now(sealed_sender_multi_recipient_encrypt(
-            &[&at],
-            &[&session],
-            [],
-            &content.unwrap(),
-            &from.records.identities,
-            &mut rand::rng(),
-        ))
-        .map_err(signal::signal)?;
-        let sent = SealedSenderV2SentMessage::parse(&sent).map_err(signal::signal)?;
-        let received = sent.received_message_parts_for_recipient(&sent.recipients[0]).as_ref().concat();
-        Ok(received)
-    };
-    let envelope =
-        oyip::seal::sealed::seal(&oyip::seal::envelope::BUCKETS, payload.len(), make, Error::Protocol("too large"))
-            .unwrap();
-    assert_eq!(envelope[0], oyip::seal::envelope::KEPT_ONCE);
-    (envelope, root.public_key.public_key_bytes().try_into().unwrap())
-}
-
 /// One envelope that lies at two nodes of the hub under one id, so that it comes twice in one answer, in the two halves
 /// of one, in a later answer, and after the app was closed and opened again: the app is told of it once, and each
 /// answer that has it is acknowledged once, which ends it wherever it came from.
@@ -1416,18 +1367,21 @@ fn an_envelope_that_lies_twice_at_the_hub_is_one_message() {
         ),
     ];
     for (case, syncs) in cases {
-        let (mut from, mut to) = (phone(2, 2), phone(1, 1));
-        let (user, me) = (from.user_id().to_owned(), to.user_id().to_owned());
-        from.take_devices(&me, to.my_account_key(), &[rostered(&to)], None).unwrap();
-        from.take_bundles(&me, to.my_account_key(), &[bundle(&mut to)]).unwrap();
-        to.take_devices(&user, from.my_account_key(), &[rostered(&from)], None).unwrap();
-        let (made, _) = from.encrypt_for(&me, &plaintext(None, Demo::Ping), false, &[]).unwrap();
-        let (envelope, root) = kept_once(&from, &to, &made[0].payload);
+        // A group's message encrypted once, its key here: read, not left waiting.
+        let mut world = kept_once_tests::world(&[(2, 2)]);
+        let key = world.key(0);
+        let before = world.alone(0, "with the key", Some(key));
+        world.gets(&[before]).unwrap();
+        assert_eq!(world.shown(), ["with the key"], "{case}");
+        let envelope = world.once(0, "once");
+        assert_eq!(envelope[0], oyip::seal::envelope::KEPT_ONCE);
+        let mut to = world.me;
+        let (clock, roots) = (to.clock.clone(), to.trust_roots.clone());
         let hub = Arc::new(Doubled { envelope, answers: Mutex::default(), acked: Mutex::default() });
         let ready = |c: &mut Client| {
-            c.set_trust_roots(vec![root]);
+            (c.clock, c.trust_roots) = (clock.clone(), roots.clone());
             c.state.storage_fetched = true;
-            c.state.own_roster_at = wall_ms();
+            c.state.own_roster_at = clock();
         };
         let store = attach_store(&mut to);
         to.transport = hub.clone();
@@ -1442,7 +1396,8 @@ fn an_envelope_that_lies_twice_at_the_hub_is_one_message() {
             }
             hub.answers.lock().unwrap().extend(answers.iter().map(|(status, ids)| (*status, ids.to_vec())));
             let events = to.sync(0).unwrap();
-            shown += events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+            let once = |e: &&Event| matches!(e, Event::GroupMessage { content: Demo::Text(t), .. } if t == "once");
+            shown += events.iter().filter(once).count();
             to.acknowledge_events();
             // The acknowledgement is part of what follows a sync; the rest of that needs a network.
             let _ = to.after_sync();
