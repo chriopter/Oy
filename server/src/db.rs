@@ -3792,7 +3792,7 @@ impl Db {
                                     continue;
                                 }
                                 Some(&count) => count,
-                                None => murm.message_count(&device.device_id, most, &conn)?,
+                                None => murm.held(&device.device_id, most, &conn)?,
                             };
                             let full = || {
                                 let rooms = murm.rooms.lock().unwrap_or_else(PoisonError::into_inner);

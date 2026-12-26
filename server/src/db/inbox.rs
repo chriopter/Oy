@@ -608,7 +608,7 @@ impl Store {
             if node == self.node_id() || !numbers.contains(&number) {
                 continue;
             }
-            let held = self.message_count(&device, most, ro)?;
+            let held = self.held(&device, most, ro)?;
             if self.rooms.lock().unwrap_or_else(std::sync::PoisonError::into_inner).ask(&device, held, most) {
                 near.push(RoomToAsk { device, number, node, held });
             }
@@ -816,6 +816,31 @@ impl Store {
         #[cfg(test)]
         tests::count_steps(&count);
         Ok(held)
+    }
+
+    /// How many envelopes for the device this node holds, for a delivery: never fewer than wait. Below a step
+    /// (`room_step`) and from half the limit on it is their exact number (`message_count`), so no device is taken for full
+    /// but by that. Between, the index alone is counted, with the acknowledged ones that still lie in the table.
+    pub(crate) fn held(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
+        let step = room_step(most);
+        let few = self.message_count(d, step, ro)?;
+        if few < step {
+            return Ok(few);
+        }
+        let shared = match self.looks() {
+            true => "UNION ALL SELECT 1 FROM stray.group_message WHERE device=?1",
+            false => "",
+        };
+        let mut count = ro.prepare_cached(&format!(
+            "SELECT count(*) FROM (SELECT 1 FROM message WHERE device=?1 {shared} LIMIT ?2)"
+        ))?;
+        let rows: u32 = count.query_row(rusqlite::params![hex(d), most], |r| r.get(0))?;
+        #[cfg(test)]
+        tests::count_steps(&count);
+        match rows < most / 2 {
+            true => Ok(rows),
+            false => self.message_count(d, most, ro),
+        }
     }
 
     /// Whether this node holds an envelope for the device that a push would be for: none with a key of before, nor one of
@@ -1490,6 +1515,10 @@ pub(crate) mod tests {
         assert_eq!(store.plain_here(&device, super::super::shared::ALL, 1, &conn).unwrap()[0].0, ids[3]);
         assert_eq!(store.message_count(&device, 10, &conn).unwrap(), 2);
         assert_eq!(store.message_count(&device, 1, &conn).unwrap(), 1);
+        // For a delivery: exact near the limit and below a step; between, those that lie there too.
+        assert_eq!([2, 3, 6, 10].map(|most| store.held(&device, most, &conn).unwrap()), [2, 2, 2, 2]);
+        assert_eq!(store.held(&device, 11, &conn).unwrap(), 2);
+        assert_eq!(store.held(&device, 12, &conn).unwrap(), 5);
         assert!(store.waits(&device, &conn).unwrap());
         // The prune does not count them either.
         assert_eq!(store.wait(store.prune_local_messages(&[], now + 1)).unwrap(), 2);
