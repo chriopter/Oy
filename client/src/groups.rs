@@ -641,7 +641,11 @@ impl<C: AppContent> Client<C> {
             untold.sort();
             untold.dedup();
         }
-        let out: Vec<String> = old.members.iter().filter(|m| left || !members.contains(m)).cloned().collect();
+        let known: Vec<String> = match old.revision {
+            0 => self.state.contacts.keys().cloned().collect(),
+            _ => old.members.clone(),
+        };
+        let out: Vec<String> = known.into_iter().filter(|m| left || !members.contains(m)).collect();
         self.members_out(id, &out, left);
         if !left {
             self.note_waiting_members(id, &members, accepted || self.state.requests_open);
@@ -868,7 +872,13 @@ impl<C: AppContent> Client<C> {
     pub(crate) fn out_of(&mut self, id: &str) {
         self.state.group_held.retain(|(g, _)| g != id);
         self.state.held_from.retain(|h| h.group != id);
-        let members = self.state.groups.get(id).map(|g| g.members.clone()).unwrap_or_default();
+        let members = self
+            .state
+            .groups
+            .get(id)
+            .filter(|g| g.revision > 0)
+            .map(|g| g.members.clone())
+            .unwrap_or_else(|| self.state.contacts.keys().cloned().collect());
         self.members_out(id, &members, true);
         let Some(group) = self.state.groups.get_mut(id) else { return };
         if group.revision == 0 {

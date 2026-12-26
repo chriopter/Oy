@@ -1453,3 +1453,150 @@ fn repairs_never_go_unsealed_and_unsent_group_messages_leave_no_trail() {
     assert!(them.state.contacts[&me].sent_devices.is_empty());
     assert!(them.state.contacts[&me].sent_keys.is_empty());
 }
+
+/// A message encrypted once that arrives before its group is known here waits until the group and its key come, and is
+/// shown once when the group is taken in.
+#[test]
+fn a_message_before_the_group_is_known_waits_for_it() {
+    let mut w = world(&[(7, 17)]);
+    let fetched = w.me.state.groups.remove(&group_id()).unwrap();
+    let key = w.key(0);
+    let invite = {
+        w.pass(1);
+        let content = Demo::Control(oyip::seal::control::Control::Group(tag(1)));
+        let plain = Message { sent_at_ms: w.now(), group: None, content }.encode().unwrap();
+        w.over_session(0, &plain)
+    };
+    let first = w.alone(0, "first", Some(key));
+    let second = w.once(0, "second");
+    let third = w.once(0, "third");
+
+    w.gets(std::slice::from_ref(&second)).unwrap();
+    assert!(!w.me.state.groups.contains_key(&group_id()));
+    assert_eq!((w.shown(), w.me.state.waiting.len()), (Vec::<String>::new(), 1));
+
+    w.gets(&[invite, first]).unwrap();
+    assert_eq!(w.me.state.groups[&group_id()].revision, 0);
+    assert_eq!(w.me.state.waiting.len(), 0);
+    w.gets(std::slice::from_ref(&third)).unwrap();
+    assert_eq!(w.me.state.group_held.len(), 3);
+
+    w.me.state.groups.insert(group_id(), fetched.clone());
+    w.me.release_held(&group_id());
+    w.gets(&[second, third]).unwrap();
+    assert_eq!(w.shown(), ["first", "second", "third"]);
+
+    // Also when its step's key answers an ask before the group itself is fetched.
+    let mut w = world(&[(7, 17)]);
+    let fetched = w.me.state.groups.remove(&group_id()).unwrap();
+    let early = w.once(0, "early");
+    w.keeps(0, w.text("early").encode().unwrap());
+    w.gets(std::slice::from_ref(&early)).unwrap();
+    assert!(!w.me.state.groups.contains_key(&group_id()));
+    assert_eq!(w.me.state.waiting.len(), 1);
+    w.pass(60_000);
+    w.gets(&[]).unwrap();
+    let answer = w.asks(0);
+    assert_eq!(answer.len(), 1);
+    w.gets(&answer).unwrap();
+    assert_eq!((w.me.state.waiting.len(), w.me.state.group_held.len()), (0, 1));
+    w.me.state.groups.insert(group_id(), fetched);
+    w.me.release_held(&group_id());
+    w.gets(std::slice::from_ref(&early)).unwrap();
+    assert_eq!(w.shown(), ["early"]);
+}
+
+/// Removing a device clears any wake-up for its ask limit and lets expired `asked_again` entries go on the next pass.
+#[test]
+fn a_removed_device_does_not_keep_the_ask_timer_waking() {
+    let mut w = world(&[(7, 17), (7, 18)]);
+    let mut batch = Vec::new();
+    for i in 0..=kept_once::ASKS_AN_HOUR {
+        batch.push(w.once(1, &format!("m{i}")));
+    }
+    w.gets(&batch).unwrap();
+    w.gets(&[]).unwrap();
+    assert_eq!(w.me.state.asked_again.len(), 1);
+    assert_eq!(w.me.waiting_due(), Some(HOUR_MS));
+
+    let (user, account, stays) = (w.them[0].user_id().to_owned(), w.them[0].my_account_key(), rostered(&w.them[0]));
+    w.me.told_removed(&user, &[api::RemovedDevice { key: w.them[1].state.device_key, at_ms: w.now() + 10_000 }]);
+    w.me.take_devices(&user, account, &[stays], None).unwrap();
+    assert_eq!(w.me.waiting_due(), None);
+
+    w.pass(HOUR_MS);
+    assert_eq!(w.me.waiting_due(), None);
+    w.gets(&[]).unwrap();
+    assert!(w.me.state.asked_again.is_empty());
+}
+
+/// Invented unknown groups from one device (even a stranger's, never a blocked account's) bypass `PER_CHAIN` but hit
+/// `MOST` and evict only that device's own entries, leaving another contact's waiting message intact.
+#[test]
+fn invented_groups_from_one_device_cost_nobody_else_a_waiting_message() {
+    let mut w = world(&[(7, 17)]);
+    let key = w.key(0);
+    let honest = w.once(0, "honest");
+    w.gets(std::slice::from_ref(&honest)).unwrap();
+    assert_eq!(w.me.state.waiting.len(), 1);
+
+    let my_id = w.me.user_id().to_owned();
+    let make_for_group = |sender: &Client, me: &Client, group: [u8; 32], n: u64| -> Vec<u8> {
+        let mut msg = [0u8; 32];
+        msg[..8].copy_from_slice(&n.to_be_bytes());
+        let payload = GroupPayload {
+            version: GROUP_PAYLOAD,
+            device_key: sender.state.device_key,
+            sent_at: START + n,
+            key_commit: [1; 32],
+            message: msg.to_vec().into(),
+        };
+        let to = sender.address(&my_id, 1).unwrap();
+        let session = signal::now(sender.records.sessions.load_session(&to)).unwrap().unwrap();
+        let identity = signal::identity_of(&me.my_account_key()).unwrap();
+        let own = identity::account_pair(&sender.state.account_secret).unwrap();
+        let sent = sealed::seal_once(&certificate(sender), &own, &group, &[(to, identity, session)], &encode(&payload))
+            .unwrap();
+        let parsed = SealedSenderV2SentMessage::parse(&sent).unwrap();
+        let one = parsed.recipients.values().next().unwrap();
+        let received = parsed.received_message_parts_for_recipient(one).as_ref().concat();
+        received
+    };
+
+    // A blocked account cannot place even one invented group into `waiting`.
+    let mut blocked = phone(98, 28);
+    blocked.take_devices(&my_id, w.me.my_account_key(), &[rostered(&w.me)], None).unwrap();
+    let b_bundle = bundle(&mut w.me);
+    blocked.take_bundles(&my_id, w.me.my_account_key(), &[b_bundle]).unwrap();
+    w.me.take_devices(blocked.user_id(), blocked.my_account_key(), &[rostered(&blocked)], None).unwrap();
+    w.me.state.contacts.get_mut(blocked.user_id()).unwrap().blocked = true;
+    let from_blocked = make_for_group(&blocked, &w.me, [0xfe; 32], 1);
+    w.gets(&[from_blocked]).unwrap();
+    assert_eq!(w.me.state.waiting.len(), 1);
+
+    // A stranger (not in `contacts`) fills past `MOST` (1,024) with distinct invented groups: only the stranger's own
+    // newest entries are evicted, and the contact's waiting message opens once its key arrives.
+    let mut stranger = phone(99, 29);
+    stranger.take_devices(&my_id, w.me.my_account_key(), &[rostered(&w.me)], None).unwrap();
+    let s_bundle = bundle(&mut w.me);
+    stranger.take_bundles(&my_id, w.me.my_account_key(), &[s_bundle]).unwrap();
+    assert!(!w.me.state.contacts.contains_key(stranger.user_id()));
+
+    let mut flood = Vec::with_capacity(1050);
+    for n in 1..=1050u64 {
+        let mut g = [0xaa; 32];
+        g[..8].copy_from_slice(&n.to_be_bytes());
+        flood.push(make_for_group(&stranger, &w.me, g, n));
+    }
+    for page in flood.chunks(50) {
+        w.gets(page).unwrap();
+    }
+    assert_eq!(w.me.state.waiting.len(), 1024);
+    assert_eq!(w.me.dropped(), 27);
+    assert!(!w.me.state.contacts.contains_key(stranger.user_id()));
+
+    let brings = w.alone(0, "key", Some(key));
+    w.gets(&[brings]).unwrap();
+    assert_eq!(w.shown(), ["key", "honest"]);
+    assert_eq!(w.me.state.waiting.len(), 1023);
+}

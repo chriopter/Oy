@@ -142,9 +142,11 @@ fn refuse_restored(cfg: &murmur::Config, joining: bool) -> std::io::Result<()> {
         let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{why}: {START_ANEW}"));
         Err(std::io::Error::other(RefusedForGood(error)))
     };
-    for marker in [dir.join(RESTORED_MARKER), dir.with_file_name(RESTORED_MARKER)] {
-        // Murmur's own while `yo.db` holds envelopes (yo_store.rs): against a release before, not this one.
-        if marker.exists() && !murmur::yo_store_holds(dir) {
+    for (marker, own) in
+        [(dir.join(RESTORED_MARKER), murmur::yo_store_holds(dir)), (dir.with_file_name(RESTORED_MARKER), false)]
+    {
+        // Murmur's own in `dir` while `yo.db` holds envelopes (yo_store.rs): against a release before, not this one.
+        if marker.exists() && !own {
             return refused(format!("{} says this data dir was restored from a backup", marker.display()));
         }
     }
@@ -820,6 +822,39 @@ mod table_tests {
             let made = tables.iter().find(|t| &t.name == name).and_then(|t| t.place);
             assert!(made.is_some(), "murmur.toml lists {name}, the hub makes no such table");
         }
+    }
+
+    /// While `yo.db` holds envelopes, only Murmur's own `restored-from-backup` inside the data dir is allowed; a marker
+    /// beside the data dir is still refused for good.
+    #[test]
+    fn restored_marker_beside_data_dir_is_refused_even_when_yo_db_holds_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("yo-store"), "on\n").unwrap();
+        let store = Store::start(config(NODE, dir.path()), None, true).unwrap();
+        crate::db::initialize(&store).unwrap();
+        let value = serde_json::json!({
+            "from_node": "hub-0",
+            "to_node": "hub-0",
+            "device": "00".repeat(32),
+            "received_at": 1,
+            "envelope": oyip::b64(&[0x22; 4]),
+        })
+        .to_string();
+        let row = murmur::Row { id: "1".into(), value, blob: None };
+        store.wait(store.handle.put_stray("message", row, &["hub-0"])).unwrap();
+        drop(store);
+
+        assert!(murmur::yo_store_holds(&data) && data.join(RESTORED_MARKER).exists());
+        let cfg = config(NODE, dir.path());
+        assert!(refuse_restored(&cfg, false).is_ok());
+
+        let beside = data.with_file_name(RESTORED_MARKER);
+        std::fs::write(&beside, "restored\n").unwrap();
+        let err = refuse_restored(&cfg, false).unwrap_err();
+        assert!(err.get_ref().is_some_and(|inner| inner.is::<RefusedForGood>()), "{err}");
+        assert!(err.to_string().contains(&beside.display().to_string()), "{err}");
     }
 
     /// Oy's tables with a node of today (its node and mesh only), and the schemas Oy registers, are release-8's

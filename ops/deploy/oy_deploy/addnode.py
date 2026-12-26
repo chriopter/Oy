@@ -384,7 +384,8 @@ def removal(s: config.Settings, name: str, source: str | None, dry_run: bool, ti
         except run.Failed as e:
             left.append(f"{st.title} ({st.node.id}): {e}" if st.title in stop_on else f"{st.title} ({st.node.id})")
             # Only where its server does not answer, as the operator said, there is nothing to wait for.
-            if st.title in stop_on and not (st.title == handed and accept_loss and server_silent(n, r)):
+            silent = st.title == handed and accept_loss and "refused: " not in str(e) and server_silent(n, r)
+            if st.title in stop_on and not silent:
                 handing_over = st.title == handed
                 break
     member_left = bool(left) and left[-1].startswith(member)

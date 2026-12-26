@@ -668,3 +668,14 @@ def test_the_word_does_not_count_once_the_hub_answered(fake, no_provider):
     with pytest.raises(run.Failed, match="once it has handed over"):
         addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None, observer=Quiet(), accept_loss=True)
     assert no_provider == ["hub-8"], "not a second time"
+
+
+@pytest.mark.parametrize("why", BROKE_OFF)
+def test_a_refusal_of_the_handover_keeps_the_server_even_if_it_then_falls_silent(fake, no_provider, monkeypatch, why):
+    """Its hub refused to be stopped because rows remain to hand over: never treated as a silent server, even if the
+    probe right after breaks off."""
+    fake.members(member("hub-1", "1"), member("hub-8", "4"), runs=["answers"] * 99, says=HANDS_OVER)
+    breaks_off(monkeypatch, why, ["has hub-8 handed over"])
+    with pytest.raises(run.Failed, match="refused: .*7 rows left.*once it has handed over"):
+        addnode.removal(fake.settings, "hub-8", None, dry_run=False, timeout=30, log=lambda _: None, observer=Quiet(), accept_loss=True)
+    assert not stopped(fake) and no_provider == []

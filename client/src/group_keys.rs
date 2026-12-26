@@ -112,7 +112,11 @@ impl<C: AppContent> Client<C> {
 
     /// Whether `user`'s `device` may keep a sender key in `group` past `retry_waiting`.
     pub(crate) fn may_keep_chain(&self, group: &str, user: &str, device: &Key) -> bool {
-        let in_group = self.state.groups.get(group).is_some_and(|g| !g.left && g.members.iter().any(|m| m == user));
+        let in_group = self
+            .state
+            .groups
+            .get(group)
+            .is_some_and(|g| !g.left && (g.revision < g.named || g.members.iter().any(|m| m == user)));
         let listed = self.devices_of(user).iter().any(|d| d.key == *device && self.vouched(user, device))
             || self
                 .state

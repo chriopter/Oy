@@ -20,7 +20,7 @@ const MOST_BYTES: usize = 4 << 20;
 /// How long one waits, from when the hub took it: as long as the hub would have kept it.
 const WAITS_MS: u64 = 30 * 24 * HOUR_MS;
 /// How often a device is asked in an hour to send something again.
-const ASKS_AN_HOUR: u32 = 10;
+pub(super) const ASKS_AN_HOUR: u32 = 10;
 /// How long after one the same is asked for once more, if it still waits: the answer may be lost.
 const ASK_ANEW_MS: u64 = 24 * HOUR_MS;
 
@@ -116,33 +116,18 @@ impl<C: AppContent> Client<C> {
         if once.about.device == self.state.device_key || self.state.seen.contains(&once.about.hash) {
             return Ok(true);
         }
-        if from_waiting {
-            let Some(g) = self.state.groups.get(&group).filter(|g| !g.left) else {
+        if let Some(g) = self.state.groups.get(&group) {
+            if g.left || g.revision > 0 && !g.accepted && !self.state.requests_open {
+                if !from_waiting {
+                    self.note("a message to a group from no member".into());
+                }
                 return Ok(true);
-            };
+            }
             if g.revision > 0 && g.members.contains(&user) {
                 once.about.was_member = 1;
-            }
-            if g.revision > 0 && !g.accepted && !self.state.requests_open {
-                return Ok(true);
-            }
-            if once.about.was_member == 0 && g.revision > 0 && g.named <= g.revision && !g.members.contains(&user) {
+            } else if once.about.was_member == 0 && g.revision > 0 && g.named <= g.revision {
                 self.note("a message to a group from no member".into());
                 return Ok(true);
-            }
-        } else {
-            let out = self.state.groups.get(&group).is_some_and(|g| {
-                g.left
-                    || g.revision > 0
-                        && (!g.accepted && !self.state.requests_open
-                            || g.named <= g.revision && !g.members.contains(&user))
-            });
-            if out {
-                self.note("a message to a group from no member".into());
-                return Ok(true);
-            }
-            if self.state.groups.get(&group).is_some_and(|g| !g.left && g.revision > 0 && g.members.contains(&user)) {
-                once.about.was_member = 1;
             }
         }
         // Their block may be in the storage alone.
@@ -223,22 +208,18 @@ impl<C: AppContent> Client<C> {
             .collect();
         for mut about in matching {
             let group = hex(&about.group);
-            let Some(g) = self.state.groups.get(&group).filter(|g| !g.left) else {
-                self.waits_no_more(|w| w.hash == about.hash);
-                continue;
-            };
-            if g.revision > 0 && g.members.iter().any(|m| m == user) {
-                about.was_member = 1;
-            }
-            if g.revision > 0 && !g.accepted && !self.state.requests_open {
-                self.waits_no_more(|w| w.hash == about.hash);
-                continue;
-            }
-            if about.was_member == 0 && g.revision > 0 && g.named <= g.revision && !g.members.iter().any(|m| m == user)
-            {
-                self.waits_no_more(|w| w.hash == about.hash);
-                self.note("a message to a group from no member".into());
-                continue;
+            if let Some(g) = self.state.groups.get(&group) {
+                if g.left || g.revision > 0 && !g.accepted && !self.state.requests_open {
+                    self.waits_no_more(|w| w.hash == about.hash);
+                    continue;
+                }
+                if g.revision > 0 && g.members.iter().any(|m| m == user) {
+                    about.was_member = 1;
+                } else if about.was_member == 0 && g.revision > 0 && g.named <= g.revision {
+                    self.waits_no_more(|w| w.hash == about.hash);
+                    self.note("a message to a group from no member".into());
+                    continue;
+                }
             }
             let slot = Slot { key: about.device, slot: about.number };
             if self.knows_device(user, &slot.key, slot.slot) {
@@ -396,10 +377,10 @@ impl<C: AppContent> Client<C> {
     /// asked too often. Whether it was noted.
     fn ask_again(&mut self, about: &Waiting) -> bool {
         let (user, now) = (hex(&about.user), (self.clock)());
+        self.state.asked_again.retain(|a| !passed(now, a.since, HOUR_MS));
         if self.blocked(&user) || !self.knows_device(&user, &about.device, about.number) {
             return false;
         }
-        self.state.asked_again.retain(|a| !passed(now, a.since, HOUR_MS));
         let times = self.state.asked_again.iter().find(|a| a.device == about.device).map_or(0, |a| a.times);
         let due = self.state.contacts.get(&user).map_or(0, |c| c.decryption_errors.len());
         let Some(content) = ask_for(about).filter(|_| times < ASKS_AN_HOUR && due < KEPT_FOR_RESEND) else {
@@ -471,6 +452,10 @@ impl<C: AppContent> Client<C> {
         let (now, hour) = ((self.clock)(), HOUR_MS);
         let mut due = None::<u64>;
         for w in self.state.waiting.iter().filter(|w| w.asked == 0 || w.read_on == 0) {
+            let user = hex(&w.user);
+            if self.blocked(&user) || !self.knows_device(&user, &w.device, w.number) {
+                continue;
+            }
             let at = match w.asked {
                 0 => self.state.asked_again.iter().find(|a| a.device == w.device).map(|a| a.since + hour),
                 _ => Some(w.since + ROSTER_ASK_EVERY_MS),
@@ -515,7 +500,14 @@ impl<C: AppContent> Client<C> {
             .state
             .waiting
             .iter()
-            .filter(|w| self.blocked(&hex(&w.user)) || !self.state.groups.get(&hex(&w.group)).is_some_and(|g| !g.left))
+            .filter(|w| {
+                self.blocked(&hex(&w.user))
+                    || self
+                        .state
+                        .groups
+                        .get(&hex(&w.group))
+                        .is_some_and(|g| g.left || g.revision > 0 && !g.accepted && !self.state.requests_open)
+            })
             .map(|w| w.hash)
             .collect();
         let mut changed = self.waits_no_more(|w| ended.contains(&w.hash));
