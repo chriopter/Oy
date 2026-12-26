@@ -9,6 +9,7 @@ use libsignal_protocol::{
     extract_decryption_error_message_from_serialized_content, CiphertextMessageType, DecryptionErrorMessage,
     IdentityKey, PlaintextContent, Timestamp,
 };
+use oyip::net::handle::Handle;
 use std::collections::BTreeMap;
 
 /// How many of a device's messages to one group wait at most: all of a chain. The next chain's key goes ahead of it
@@ -135,7 +136,8 @@ impl<C: AppContent> Client<C> {
         if self.blocked(&user) {
             return Ok(true);
         }
-        let Some(contact) = self.state.contacts.get(&user) else { return Ok(false) };
+        // Known without their key (a group's member, a friend from the storage): it waits, as from nobody known here.
+        let Some(contact) = self.state.contacts.get(&user).filter(|c| c.has_key()) else { return Ok(false) };
         if signal::identity_of(&contact.account_key)? != once.identity {
             self.drop_one("a sender certificate for another identity".into());
             return Ok(true);
@@ -404,6 +406,14 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// Something of `device` over its session did not open: what waits of it is asked for again now, not a day later
+    /// (`ask_again` counts them).
+    pub(crate) fn ask_waiting_anew(&mut self, device: &Key) {
+        if self.state.waiting.iter().any(|w| w.device == *device && w.asked != 0) {
+            self.state.waiting.iter_mut().filter(|w| w.device == *device).for_each(|w| w.asked = 0);
+        }
+    }
+
     /// Whether an ask for it is still here, not yet taken by the hub.
     fn ask_waits(&self, about: &Waiting) -> bool {
         let (user, Some(ask)) = (hex(&about.user), ask_for(about)) else { return false };
@@ -486,6 +496,36 @@ impl<C: AppContent> Client<C> {
             }
         }
         true
+    }
+
+    /// Asks the hub who the members are whose messages wait here while their key is not: pinned as by a first message, so
+    /// what waits can be asked for. Whether one is known now; else asked again as `ask_roster` may.
+    pub(crate) fn know_waiting(&mut self) -> bool {
+        let unknown = |w: &&Waiting| {
+            let user = hex(&w.user);
+            // Or of a group the account's storage names, not fetched here yet.
+            let group = self.state.storage.groups.get(&hex(&w.group));
+            let ours = w.was_member != 0 || group.is_some_and(|g| !g.removed.value);
+            ours && !self.blocked(&user) && self.state.contacts.get(&user).is_none_or(|c| !c.has_key())
+        };
+        let mut members: Vec<Waiting> = self.state.waiting.iter().filter(unknown).cloned().collect();
+        members.sort_by_key(|w| w.user);
+        members.dedup_by_key(|w| w.user);
+        let mut known = false;
+        for w in members {
+            let user = hex(&w.user);
+            // The sender certificate names them, so it counts as one that opened.
+            let may = |c: &mut Self| c.may_ask_roster(&user, &w.device, true);
+            let who = |c: &mut Self| {
+                let (found, username) = c.lookup(&Handle::user(&w.user), 0, Vec::new())?;
+                c.take_devices(&user, found.account_key, &found.devices, username)
+            };
+            match self.ask_roster(&user, may, who) {
+                Ok(told) => known |= told.is_some(),
+                Err(error) => self.note(format!("who a member is: {error}")),
+            }
+        }
+        known
     }
 
     /// After an answer of the inbox: those whose sender key came are read, those kept for long enough go, and what is not

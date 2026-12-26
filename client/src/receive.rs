@@ -328,7 +328,8 @@ impl<C: AppContent> Client<C> {
         self.state.deferred = std::mem::take(&mut self.parked);
         self.note_parked();
         // The sender key some wait for may have come with this answer, behind them.
-        let changed = self.retry_waiting(waited, !full && stopped.is_none());
+        let known = self.know_waiting();
+        let changed = self.retry_waiting(waited, !full && stopped.is_none()) || known;
         // What those after it need is asked with what one stopped at.
         if stopped.as_ref().is_some_and(line::is_closed) {
             self.ask_senders(items);
@@ -1094,6 +1095,10 @@ impl<C: AppContent> Client<C> {
                         if contact.decryption_errors.len() < KEPT_FOR_RESEND {
                             contact.decryption_errors.push(DecryptionError { device: payload.device_key, content });
                         }
+                    }
+                    // It may have been the answer to an ask: that goes again, behind this.
+                    if certified.is_some() {
+                        self.ask_waiting_anew(&payload.device_key);
                     }
                 }
                 self.drop_one(format!("session: {error}"));
