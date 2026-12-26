@@ -266,8 +266,9 @@ node does not answer" after 5 minutes without a word while it catches up (after 
 is behind): no other node touched, an ingress node still out of rotation. Look at its hub, then run the same command
 again: it goes on from there, and `BIN.prev` stays the binary of before.
 
-Rollback of a node: `mv BIN.prev BIN` and restart it, the same way. To 0.9.2 or before, first `oy yo-store off` on a node
-that has it on, and wait until `oy yo-store` says `off` ("Where the envelopes that wait lie", below).
+Rollback of a node: `mv BIN.prev BIN` and restart it, the same way. To 0.10.0 or before, first `oy yo-store off` on a node
+that has it on, and wait until `oy yo-store` says `off` ("Where the envelopes that wait lie", below). The same before an
+update from 0.10.0.
 It goes on with the database that runs, never with a backup of the newer release (Backups, below). So before an update
 to another release, make a backup and keep it outside the retention: `oy-deploy backup now LEADER`, then
 `oy-deploy backup fetch --offsite --to DIR` (or `backup fetch NODE`).
@@ -596,7 +597,7 @@ configuration asked for when it was taken.
    for it is kept as well: late, not lost.
 
    **An error** says what is in the way, by node. Put that right and run it again: whatever it ended in, nothing is lost.
-   - `may have waiting messages in yo.db`: `oy yo-store off` on each hub it names, and wait until `oy yo-store` says it is
+   - `may have waiting messages in append.db`: `oy yo-store off` on each hub it names, and wait until `oy yo-store` says it is
      done. Nothing was begun, or, said at the end, all else is done.
    - `is away`: start it, or remove it ("Removing a member that does not answer").
    - `is leaving or has left`: it stays on the list until it is removed. Start its hub again, then `oy remove` on the node
@@ -637,18 +638,24 @@ no share of all.
 
 ### Where the envelopes that wait lie (`oy yo-store`)
 
-A hub keeps them in `stray.db`, or in `yo.db`, a file that is only appended to: the same envelopes with a fraction of the
+A hub keeps them in `stray.db`, or in `append.db`, a file that is only appended to: the same envelopes with a fraction of the
 disk writes, and each on the disk before its sender hears "accepted". Photos, reports and messages to several accounts stay in
 `stray.db`. It is each hub's own choice and changes nothing between the hubs. The default is `stray.db`.
 
 - `oy yo-store`: what this hub does now. `oy status --json` has it as `yo_store`.
-- `oy yo-store on`, then a restart (`systemctl restart yo`): from that start on new envelopes go to `yo.db`; those in
+- `oy yo-store on`, then a restart (`systemctl restart yo`): from that start on new envelopes go to `append.db`; those in
   `stray.db` stay until they are fetched. Refused until every hub of the mesh runs a release that has it. One hub at a time.
 - `oy yo-store off`: at once, without a restart. New envelopes go to `stray.db`, the others are carried back meanwhile; done
   once `oy yo-store` says `off`.
 
-**Back to a release that does not have it** (Yo 1.0.x's hub and before, 0.9.2 for one): `oy yo-store off` on that node and
-wait until `oy yo-store` says `off`, then the binary. `oy-deploy update` refuses it before that. While `yo.db` holds envelopes
+**From 0.10.0,** which has them in `yo.db`: `oy yo-store off` there and wait until `oy yo-store` says `off`, then the update, then
+`oy yo-store on` again if you want it. `oy-deploy update` refuses it before that. A hub that finds a `yo.db` with envelopes does
+not start (exit 78, `yo.db holds rows`) and leaves its databases as they are: put the binary of 0.10.0 back (`BIN.prev`) and
+turn it off there. **Between 0.10.0 and a later release, both ways, use the `oy-deploy` of the later one:** that of 0.10.0 does
+not tell the two files apart and lets the change through with the store on.
+
+**Back to a release that does not have it** (0.10.0, and 0.9.2 and before): `oy yo-store off` on that node and
+wait until `oy yo-store` says `off`, then the binary. `oy-deploy update` refuses it before that. While `append.db` holds envelopes
 the data dir has the file `restored-from-backup` with a text that says why: every release before refuses to start there
 (exit 78). **Its advice to remove the member and delete the data dir is for a restored backup, not for this: it would throw the
 waiting envelopes away.** Never delete that file by hand either: the hub would start and hand out none of them. Start this

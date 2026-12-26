@@ -1,7 +1,9 @@
 import dataclasses
 import json
 import os
+import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -224,27 +226,95 @@ def test_a_way_back_waits_for_the_group_messages(tmp_path, knows, new_knows, sai
     assert (steps.KEPT_STAYS in run.stdout and "hub-2 4" in run.stdout) == bool(kept), run.stdout
 
 
-@pytest.mark.parametrize("knows, new_knows, said, allowed", [
-    (True, True, {"off": False, "says": "on: 5 envelopes in yo.db, 0 MB"}, True),  # another release that has it
-    (False, False, {}, True),
-    (True, False, {"off": True, "says": "off: every envelope that waits here is in stray.db"}, True),
-    (True, False, {"off": False, "says": "going back: 3 envelopes"}, False),
-    (True, False, {"off": False, "says": "on from this hub's next start: restart it"}, False),
-    (True, False, None, False),  # the hub does not answer
-])
-def test_a_way_back_waits_for_the_envelopes_in_yo_db(tmp_path, knows, new_knows, said, allowed):
-    """A release that does not know `yo.db` would not start on the data dir: refused while the node uses it, or will."""
-    n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
-    new, status = tmp_path / "oy.new", tmp_path / "status.json"
-    status.write_text(json.dumps({"id": "hub-1", **({"yo_store": said} if said else {})}))
-    for path, word in ((tmp_path / "oy", knows), (new, new_knows)):
+# What an oy of each release has in it: 0.10.0 the command and its file, those after it another file and the name of the first.
+OYS = {"0.9.2": "message", "0.10.0": "oy yo-store: in yo.db", "0.10.1": "oy yo-store: in append.db, no longer yo.db"}
+# The marks of Murmur 0.7.7 and 0.7.8 in the data dir (append.rs), and one of a real backup.
+MARKS = {"yo.db": "yo.db holds waiting Yos an older version does not know: `oy yo-store off` first. Not a backup.\n",
+         "append.db": "Not a backup: append.db holds rows that a version without it does not read. Turn that store off first, "
+                      "with the version that wrote it.\n", "backup": "an Oy backup snapshot: never a node's data dir\n"}
+HOLDS = {"off": False, "says": "going back: 3 envelopes"}
+WILL = {"off": False, "says": "on from this hub's next start: restart it"}
+OFF = {"off": True, "says": "off: every envelope that waits here is in stray.db"}
+OTHERS = [("0.10.0", "0.9.2"), ("0.10.1", "0.9.2"), ("0.10.1", "0.10.0"), ("0.10.0", "0.10.1")]
+
+
+@pytest.fixture
+def hub(tmp_path):
+    """yo_back on a node: `runs` the release of the process (None: stopped), `lies` that of the file at its path, which also
+    answers `status` with `said` (None: it does not answer)."""
+    running = []
+
+    def go(runs, lies, new, said=None, mark=None):
+        n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), data=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
+        new_bin, status, pid = tmp_path / "oy.new", tmp_path / "status.json", 0
+        if runs:
+            # A program with that release's words in it; gone from its path, as after a swap.
+            program = tmp_path / "running" / "sleep"
+            program.parent.mkdir()
+            program.write_bytes(Path(shutil.which("sleep")).read_bytes() + OYS[runs].encode())
+            program.chmod(0o755)
+            running.append(subprocess.Popen([program, "60"]))
+            pid = running[0].pid
+            program.unlink()
+        (tmp_path / "stub").mkdir()
+        nounit.write(tmp_path / "stub" / "systemctl", f"#!/bin/sh\n[ \"$*\" = 'show -p MainPID --value oy.service' ] && echo {pid}\n")
+        (tmp_path / "murmur").mkdir()
+        if mark:
+            (tmp_path / "murmur" / "restored-from-backup").write_text(MARKS[mark])
+        status.write_text(json.dumps({"id": "hub-1", **({"yo_store": said} if said else {})}))
         answer = "exit 1" if said is None else f"cat {status}"
-        path.write_text(f"#!/bin/sh\n# {'yo-store' if word else 'message'}\n{answer}\n")
-        path.chmod(0o755)
-    run = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + steps.yo_back(n, str(new))], capture_output=True, text=True)
-    assert (run.returncode == 0) == allowed, run.stderr
-    assert new.exists() == allowed
-    assert allowed or "oy yo-store off" in run.stderr
+        nounit.write(tmp_path / "oy", f"#!/bin/sh\n# {OYS[lies]}\n{answer}\n")
+        nounit.write(new_bin, f"#!/bin/sh\n# {OYS[new]}\n")
+        ran = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + steps.yo_back(n, str(new_bin))], capture_output=True, text=True,
+                             env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}"})
+        assert new_bin.exists() == (ran.returncode == 0), ran.stderr
+        assert ran.returncode == 0 or "oy yo-store off" in ran.stderr
+        return ran
+
+    yield go
+    for process in running:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("runs, new, said, allowed", [
+    ("0.9.2", "0.9.2", {}, True),
+    ("0.9.2", "0.10.1", {}, True),
+    ("0.10.0", "0.10.0", HOLDS, True),  # another build that reads the same file
+    ("0.10.1", "0.10.1", HOLDS, True),
+    *[(runs, new, said, said is OFF) for runs, new in OTHERS for said in (OFF, HOLDS, WILL, None)],  # None: no answer
+])
+def test_an_oy_that_does_not_read_the_file_waits_for_its_envelopes(hub, runs, new, said, allowed):
+    """The hub would not start on that data dir: refused while the node keeps envelopes there, or will."""
+    ran = hub(runs, runs, new, said)
+    assert (ran.returncode == 0) == allowed, ran.stderr
+    assert allowed or f"does not read {'yo.db' if runs == '0.10.0' else 'append.db'} " in ran.stderr
+
+
+@pytest.mark.parametrize("runs, lies, new, said, allowed", [
+    ("0.10.0", "0.10.1", "0.10.1", HOLDS, False),  # stopped before the restart, then `oy yo-store on`, and the update again
+    ("0.10.0", "0.10.1", "0.10.1", OFF, True),
+    ("0.10.0", "0.10.1", "0.10.0", HOLDS, True),  # put back before the restart
+    ("0.10.1", "0.10.0", "0.10.0", HOLDS, False),
+])
+def test_the_oy_that_runs_counts_not_the_file_at_its_path(hub, runs, lies, new, said, allowed):
+    ran = hub(runs, lies, new, said)
+    assert (ran.returncode == 0) == allowed, ran.stderr
+
+
+@pytest.mark.parametrize("lies, new, mark, allowed", [
+    ("0.10.1", "0.10.1", "yo.db", False),  # 0.10.1 did not start on it, and is not put there again
+    ("0.10.1", "0.10.0", "yo.db", True),  # what puts it right
+    ("0.10.1", "0.10.1", "append.db", True),
+    ("0.10.1", "0.10.0", "append.db", False),
+    ("0.10.0", "0.9.2", "yo.db", False),
+    ("0.10.0", "0.10.1", None, True),
+    ("0.10.0", "0.10.1", "backup", True),  # the hub itself refuses that one
+])
+def test_where_no_hub_runs_the_mark_names_the_file(hub, lies, new, mark, allowed):
+    ran = hub(None, lies, new, mark=mark)
+    assert (ran.returncode == 0) == allowed, ran.stderr
+    assert allowed or f"does not read {mark} (its hub does not run" in ran.stderr
 
 
 def test_no_secret_on_any_command_line():

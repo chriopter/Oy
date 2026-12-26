@@ -127,7 +127,7 @@ pub(crate) fn record_runs(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Refuses, for good, a start the operator tools forbid because Murmur cannot tell (or it breaks the mesh):
-/// - a data dir marked `restored-from-backup` (in it or beside it), but for `yo.db`'s own mark (yo_store.rs);
+/// - a data dir marked `restored-from-backup` (in it or beside it), but for `append.db`'s own mark (yo_store.rs);
 /// - a data dir older than its last recorded run (`ledger_path`): restored from a backup or snapshot;
 /// - a `node.key` without the data it belongs to (no `synchronized.db`) on a start that does not join: a lost disk
 ///   with the key kept or copied back. A join with a lone key is how every node but the founder begins (`oy node-key
@@ -143,9 +143,10 @@ fn refuse_restored(cfg: &murmur::Config, joining: bool) -> std::io::Result<()> {
         Err(std::io::Error::other(RefusedForGood(error)))
     };
     for (marker, own) in
-        [(dir.join(RESTORED_MARKER), murmur::yo_store_holds(dir)), (dir.with_file_name(RESTORED_MARKER), false)]
+        [(dir.join(RESTORED_MARKER), murmur::append_store_holds(dir)), (dir.with_file_name(RESTORED_MARKER), false)]
     {
-        // Murmur's own in `dir` while `yo.db` holds envelopes (yo_store.rs): against a release before, not this one.
+        // Murmur's own in `dir` while `append.db` holds envelopes (yo_store.rs): against a release before, not this
+        // one.
         if marker.exists() && !own {
             return refused(format!("{} says this data dir was restored from a backup", marker.display()));
         }
@@ -389,6 +390,14 @@ impl Store {
         new_mesh: bool,
         number: Option<u64>,
     ) -> rusqlite::Result<Self> {
+        // Before anything there is written: the oy of before goes on with it as it is.
+        murmur::check_append_store(&cfg.node.data_dir).map_err(|e| match refused_for_good(&e) {
+            true => {
+                let e = std::io::Error::new(e.kind(), format!("{e}. {}", crate::yo_store::EARLIER));
+                rusqlite::Error::ToSqlConversionFailure(Box::new(RefusedForGood(e)))
+            }
+            false => sql_err(e),
+        })?;
         register_stray(&mut cfg).map_err(sql_err)?;
         crate::yo_store::configure(&mut cfg).map_err(sql_err)?;
         // Replicated rows include every SQL column. Align existing holders with fresh nodes
@@ -824,10 +833,10 @@ mod table_tests {
         }
     }
 
-    /// While `yo.db` holds envelopes, only Murmur's own `restored-from-backup` inside the data dir is allowed; a marker
-    /// beside the data dir is still refused for good.
+    /// While `append.db` holds envelopes, only Murmur's own `restored-from-backup` inside the data dir is allowed; a
+    /// marker beside the data dir is still refused for good.
     #[test]
-    fn restored_marker_beside_data_dir_is_refused_even_when_yo_db_holds_envelopes() {
+    fn restored_marker_beside_data_dir_is_refused_even_when_append_db_holds_envelopes() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         std::fs::create_dir_all(&data).unwrap();
@@ -846,7 +855,7 @@ mod table_tests {
         store.wait(store.handle.put_stray("message", row, &["hub-0"])).unwrap();
         drop(store);
 
-        assert!(murmur::yo_store_holds(&data) && data.join(RESTORED_MARKER).exists());
+        assert!(murmur::append_store_holds(&data) && data.join(RESTORED_MARKER).exists());
         let cfg = config(NODE, dir.path());
         assert!(refuse_restored(&cfg, false).is_ok());
 

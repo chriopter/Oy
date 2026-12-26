@@ -53,21 +53,21 @@ def stray_dir(root, node):
     return path
 
 
-def yo_db(path, waiting, open_at=1):
-    """The node's yo.db with `waiting` (id, writer, the node it is for, device, received), beside one deleted, one that went to
-    stray.db and one let go of; the first of `waiting` was deleted once and put again, and is just moved to the next table."""
-    db = sqlite3.connect(os.path.join(path, "yo.db"))
+def append_db(path, waiting, open_at=1, file="append.db", rows="row_"):
+    """The node's append.db with `waiting` (id, writer, the node it is for, device, received), beside one deleted, one that
+    went to stray.db and one let go of; the first of `waiting` was deleted once and put again, and is just moved to the next table."""
+    db = sqlite3.connect(os.path.join(path, file))
     db.execute("CREATE TABLE place(n INTEGER PRIMARY KEY, place TEXT NOT NULL)")
     for n in (open_at, open_at + 1):
-        db.execute(f"CREATE TABLE yo_{n}(seq INTEGER PRIMARY KEY, id INTEGER, device BLOB, place INTEGER, received_at INTEGER,"
+        db.execute(f"CREATE TABLE {rows}{n}(seq INTEGER PRIMARY KEY, id INTEGER, device BLOB, place INTEGER, received_at INTEGER,"
                    " written INTEGER, envelope BLOB)")
         db.execute(f"CREATE TABLE end_{n}(seq INTEGER PRIMARY KEY, id INTEGER, at INTEGER, kind INTEGER, place INTEGER,"
                    " written INTEGER, segment INTEGER)")
     gone = [(str(n), "hub-1", "hub-1", "cc", NOW) for n in (901, 902, 903)]
     for seq, (id_, writer, to, device, at) in enumerate([*waiting, *gone], 1):
         db.execute("INSERT INTO place VALUES (?, ?)", (seq, json.dumps({"from": writer, "to": to, "addr": "", "aliases": []})))
-        db.execute(f"INSERT INTO yo_{open_at} VALUES (?, ?, ?, ?, ?, 0, x'00')", (seq, int(id_), bytes.fromhex(device), seq, at))
-    db.execute(f"INSERT INTO yo_{open_at + 1} SELECT * FROM yo_{open_at} WHERE seq = 1")
+        db.execute(f"INSERT INTO {rows}{open_at} VALUES (?, ?, ?, ?, ?, 0, x'00')", (seq, int(id_), bytes.fromhex(device), seq, at))
+    db.execute(f"INSERT INTO {rows}{open_at + 1} SELECT * FROM {rows}{open_at} WHERE seq = 1")
     n, again = len(waiting), int(waiting[0][0])
     db.executemany(f"INSERT INTO end_{open_at + 1} VALUES (?, ?, 0, ?, NULL, 0, NULL)",
                    [(n + 1, 901, 0), (n + 2, 902, 1), (n + 3, 903, 2), (n + 9, again, 0)])
@@ -76,19 +76,20 @@ def yo_db(path, waiting, open_at=1):
 
 
 class YoStoreTests(unittest.TestCase):
-    """The same figures wherever a node keeps its envelopes: all in stray.db, all in yo.db, or some in each."""
+    """The same figures wherever a node keeps its envelopes: all in stray.db, all in append.db (yo.db of oy 0.10.0), or some in
+    each."""
 
     def test_the_same_from_either_store(self):
         with tempfile.TemporaryDirectory() as root:
             want = ns.stray(NOW, "hub-14", MEMBERS, stray_dir(root, "hub-14"))
-            for part in (0, 1):
+            for part, file in ((0, ("append.db", "row_")), (1, ("append.db", "row_")), (2, ("yo.db", "yo_"))):
                 path = stray_dir(os.path.join(root, str(part)), "hub-14")
-                mine = [m[:5] for m in MESSAGES if "hub-14" in m[5]][part:]
+                mine = [m[:5] for m in MESSAGES if "hub-14" in m[5]][part % 2:]
                 db = sqlite3.connect(os.path.join(path, "stray.db"))
                 db.executemany("DELETE FROM message WHERE id = ?", [(m[0],) for m in mine])
                 db.commit()
                 db.close()
-                yo_db(path, mine)
+                append_db(path, mine, file=file[0], rows=file[1])
                 index = os.path.join(root, f"index-{part}.db")
                 for index_ in (None, index, index):
                     got = ns.stray(NOW, "hub-14", MEMBERS, path, index_)

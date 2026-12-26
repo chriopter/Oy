@@ -1048,7 +1048,7 @@ impl Hub {
                         Ok(Ok(())) => {}
                     }
                     if let Err(error) = store.keep_yo_store().await {
-                        eprintln!("oy: whether envelopes lie in yo.db here, for the other hubs: {error}");
+                        eprintln!("oy: whether envelopes lie in append.db here, for the other hubs: {error}");
                     }
                 }
                 _ = fault.tick() => {

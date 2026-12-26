@@ -1,10 +1,10 @@
 //! Where this hub keeps the envelopes that wait (`message`): in `stray.db` with Murmur's other stray tables (the default),
-//! or in `yo.db`, a store that only appends and writes a fraction of it (`murmur::Config::yo_store`). A hub's own choice,
-//! hub by hub (`oy yo-store on|off`); between the hubs nothing changes.
+//! or in `append.db`, a store that only appends and writes a fraction of it (`murmur::Config::append_store`). A hub's
+//! own choice, hub by hub (`oy yo-store on|off`); between the hubs nothing changes.
 //!
 //! The choice lies in the data dir (`CHOICE`). On counts from the hub's next start, off at once: new envelopes go to
-//! `stray.db` again, the others are carried back while it runs. While `yo.db` holds any, two things say so:
-//! - `restored-from-backup` in the data dir, Murmur's (`murmur::yo_store_holds`): a release before refuses every data dir
+//! `stray.db` again, the others are carried back while it runs. While `append.db` holds any, two things say so:
+//! - `restored-from-backup` in the data dir, Murmur's (`murmur::append_store_holds`): a release before refuses every data dir
 //!   with that file, and so does not start without them;
 //! - a row of `node_feature` (`YO_STORE` and the hub's name), for the other hubs, from before its first envelope goes there
 //!   until after the last has left: `oy group-send-back` has to know that all lies in `stray.db`.
@@ -15,6 +15,9 @@ use std::path::Path;
 
 /// The file with this hub's choice: `on`, or not there.
 const CHOICE: &str = "yo-store";
+/// What to do where Murmur finds envelopes in the file of oy 0.10.0.
+pub(crate) const EARLIER: &str =
+    "For a hub: put oy 0.10.0 back, start it, run `oy yo-store off`, wait until `oy yo-store` says off, then update again";
 
 fn chosen(dir: &Path) -> Result<bool> {
     match std::fs::read_to_string(dir.join(CHOICE)) {
@@ -43,17 +46,17 @@ fn choose(dir: &Path, on: bool) -> Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// This hub's choice into its node's config, before it starts: not on, what an earlier start left in `yo.db` is carried
-/// back.
+/// This hub's choice into its node's config, before it starts: not on, what an earlier start left in `append.db` is
+/// carried back.
 pub(crate) fn configure(cfg: &mut murmur::Config) -> Result<()> {
-    let state = if chosen(&cfg.node.data_dir)? { murmur::YoStore::On } else { murmur::YoStore::Back };
-    cfg.yo_store("message", state)
+    let state = if chosen(&cfg.node.data_dir)? { murmur::AppendStore::On } else { murmur::AppendStore::Back };
+    cfg.append_store("message", state)
 }
 
 /// What `oy yo-store` and `oy status` say.
 pub(crate) struct State {
     chosen: bool,
-    held: Option<murmur::YoState>,
+    held: Option<murmur::AppendState>,
 }
 
 impl State {
@@ -68,11 +71,11 @@ impl State {
             (None, false) => "off: every envelope that waits here is in stray.db".into(),
             (None, true) => "on from this hub's next start: restart it".into(),
             (Some(held), true) if held.on => {
-                format!("on: {} in yo.db, {} MB", count(held.rows, "envelope"), held.bytes / 1_000_000)
+                format!("on: {} in append.db, {} MB", count(held.rows, "envelope"), held.bytes / 1_000_000)
             }
             (Some(_), true) => "going back until this hub's next start, then on: restart it".into(),
             (Some(held), false) => format!(
-                "going back: {} and {} still in yo.db; no release before starts here until it says off",
+                "going back: {} and {} still in append.db; no release before starts here until it says off",
                 count(held.rows, "envelope"),
                 count(held.deletions, "delete")
             ),
@@ -89,7 +92,7 @@ impl State {
 
 impl Store {
     pub(crate) fn yo_store(&self) -> Result<State> {
-        Ok(State { chosen: chosen(&self.data_dir)?, held: self.handle.yo_state() })
+        Ok(State { chosen: chosen(&self.data_dir)?, held: self.handle.append_state() })
     }
 
     /// `oy yo-store on`: from the next start on. The other hubs know before the first envelope can go there.
@@ -105,12 +108,12 @@ impl Store {
         let _one = self.yo_choice.lock().await;
         // First the choice: a hub that ends in between goes on with it at its next start.
         choose(&self.data_dir, false)?;
-        self.handle.yo_store_back()?;
+        self.handle.append_store_back()?;
         self.yo_noted().await?;
         Ok(self.yo_store()?.says())
     }
 
-    /// Every minute: the row the other hubs read is there while `yo.db` is in use or will be, and only then.
+    /// Every minute: the row the other hubs read is there while `append.db` is in use or will be, and only then.
     pub(crate) async fn keep_yo_store(&self) -> Result<()> {
         let _one = self.yo_choice.lock().await;
         self.yo_noted().await
@@ -180,11 +183,11 @@ mod tests {
 
     #[test]
     fn it_says_when_a_release_before_may_start() {
-        let held = |on| Some(murmur::YoState { on, rows: 1, deletions: 2, bytes: 3_000_000 });
+        let held = |on| Some(murmur::AppendState { on, rows: 1, deletions: 2, bytes: 3_000_000 });
         let said = [
             (false, None, true, "off: "),
             (true, None, false, "on from this hub's next start"),
-            (true, held(true), false, "on: 1 envelope in yo.db, 3 MB"),
+            (true, held(true), false, "on: 1 envelope in append.db, 3 MB"),
             (true, held(false), false, "going back until"),
             (false, held(false), false, "going back: 1 envelope and 2 deletes still"),
         ];

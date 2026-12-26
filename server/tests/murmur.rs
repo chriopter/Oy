@@ -3919,6 +3919,55 @@ async fn a_data_dir_marked_restored_from_backup_does_not_start() {
     assert!(said.contains("restored from a backup") && said.contains("oy remove"), "{said}");
 }
 
+/// Envelopes in `yo.db`, as oy 0.10.0 keeps them: exit 78 with what to do, never the advice to delete the data dir, and
+/// not a byte of its databases is another. Once that store ended the hub starts, and the file and its mark go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_dir_with_envelopes_in_yo_db_does_not_start_and_stays_as_it_is() {
+    let mut cluster = MurmCluster::start(false).await;
+    let follower = (cluster.leader().await + 1) % 3;
+    cluster.kill(follower);
+    let dir = cluster.root.join(format!("hub-{follower}"));
+    let (file, mark) = (dir.join("yo.db"), dir.join("restored-from-backup"));
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute_batch(
+        "CREATE TABLE segment(n INTEGER PRIMARY KEY, opened INTEGER NOT NULL, seq INTEGER NOT NULL, leaving INTEGER NOT NULL);
+         CREATE TABLE mark(name TEXT PRIMARY KEY, n INTEGER NOT NULL) WITHOUT ROWID;
+         INSERT INTO segment VALUES(1,0,0,0);",
+    )
+    .unwrap();
+    drop(db);
+    // Murmur 0.7.7's text.
+    let text = "yo.db holds waiting Yos an older version does not know: `oy yo-store off` first. Not a backup.\n";
+    fs::write(&mark, text).unwrap();
+    let databases = || -> Vec<(String, Vec<u8>)> {
+        let mut all: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file() && !path.to_str().unwrap().ends_with("-shm"))
+            .map(|path| (path.file_name().unwrap().to_str().unwrap().to_owned(), fs::read(&path).unwrap()))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = databases();
+    let (code, said) = cluster.run_to_exit(follower, Launch::Again, 30).await;
+    assert_eq!(code, Some(78), "{said}");
+    assert!(said.contains("yo.db holds rows") && said.contains("oy yo-store off"), "{said}");
+    assert!(!said.contains("oy remove") && !said.contains("node-key new"), "{said}");
+    let after = databases();
+    let names = |all: &[(String, Vec<u8>)]| all.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&after), names(&before));
+    for (was, is) in before.iter().zip(&after) {
+        assert!(was == is, "{} was changed", was.0);
+    }
+
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute("INSERT INTO mark VALUES('void',1)", []).unwrap();
+    drop(db);
+    cluster.restart(follower).await;
+    assert!(!file.exists() && !mark.exists());
+}
+
 /// A data dir restored from a copy taken before its last run, started while no member answers (Murmur cannot ask
 /// anyone whether it is an older copy): the run ledger beside it refuses it at once, exit 78.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

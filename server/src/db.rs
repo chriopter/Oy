@@ -66,7 +66,7 @@ pub(crate) const LEVEL_GROUP_SEND: i64 = 5;
 /// Whose way back loses none of them: every member, before any is taken; also groups up to `MAX_GROUP` (100).
 pub(crate) const LEVEL_WAY_BACK: i64 = 6;
 /// Rows of `node_feature` whose name begins with `!` are no node's: that of a way back (db/way_back.rs), and this with
-/// a node's name after it while that node may have waiting envelopes in `yo.db` (`Store::yo_stores`). Whoever goes
+/// a node's name after it while that node may have waiting envelopes in `append.db` (`Store::yo_stores`). Whoever goes
 /// through all rows passes over them.
 pub(crate) const YO_STORE: &str = "!yo-store:";
 /// A standalone hub's own row of `node_dormant` (its node and member).
@@ -4469,7 +4469,7 @@ impl Db {
         Ok(self.all_at_level(conn, LEVEL_WAY_BACK)? && self.all_look(conn)?)
     }
 
-    /// Whether every member runs a release whose way back asks who has envelopes in `yo.db` (yo_store.rs).
+    /// Whether every member runs a release whose way back asks who has envelopes in `append.db` (yo_store.rs).
     pub(crate) fn yo_store_known(&self) -> rusqlite::Result<bool> {
         self.all_at_level(&self.conn(), LEVEL_WAY_BACK)
     }

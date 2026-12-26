@@ -72,9 +72,9 @@ pub fn snapshot(node_config: &Path, out: &Path, version: &str) -> Result<Summary
     fs::create_dir_all(parent)?;
     let stage = tempfile::Builder::new().prefix(".oy-snapshot-").tempdir_in(parent)?;
     let taken_at_ms = now_ms();
-    // The envelopes in `yo.db` first: from there they go to `stray.db` only, so none is missed by both. In the copy they
-    // are in its `stray.db`, as every release reads it.
-    let apart = murmur::YoRows::read(&data)?;
+    // The envelopes in `append.db` first: from there they go to `stray.db` only, so none is missed by both. In the copy
+    // they are in its `stray.db`, as every release reads it.
+    let apart = murmur::AppendRows::read(&data)?;
     for file in FILES {
         let target = stage.path().join(file);
         let target = target.to_str().ok_or("non-UTF-8 path")?;

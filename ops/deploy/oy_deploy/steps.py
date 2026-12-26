@@ -1604,19 +1604,38 @@ exit 1
 """
 
 
-YO_BACK = "no envelope where a release before would not look"
+YO_BACK = "no envelope where the new oy would not look"
 
 
 def yo_back(n: Node, new: str) -> str:
-    """Refuses `new` (quoted) where it does not know `yo.db` and the running oy keeps envelopes there, or will from its next
-    start (`oy yo-store`): a release before does not start on that data dir, and its advice is to delete it. Refused when
-    the node does not say. The running oy's archives hold those envelopes; one that a binary of before makes there does not."""
+    """Refuses `new` (quoted) where the hub keeps envelopes in a file `new` does not read, or will from its next start
+    (`oy yo-store`): no oy before 0.10.0 reads any, 0.10.0 reads yo.db, and those after it append.db. So on the way back
+    and on the way from 0.10.0 alike. The hub would not start on that data dir, and the advice of an oy of before is to
+    delete it.
+    What counts is the oy that runs, not the file at its path: an update that stopped before the restart left another one
+    there. Refused when it does not say. Where none runs, the mark in the data dir names the file: there from before the
+    first envelope lies in it until after the last has left. Only an oy that reads the file has them in its archives."""
     word = json_field('"" if (s.get("yo_store") or {"off": True})["off"] else s["yo_store"]["says"]')
-    return f"""if grep -aq yo-store {new} || ! grep -aq yo-store {q(n.bin)}; then exit 0; fi
-w=$({mesh_cmd(n, "status", "--json")} | {word}) || w="no status"
+    mark = q(f"{n.data}/murmur/restored-from-backup")
+    return f"""reads() {{ if grep -aqF append.db "$1"; then echo append.db; elif grep -aqF yo-store "$1"; then echo yo.db; fi; }}
+to=$(reads {new})
+pid=$(systemctl show -p MainPID --value {n.service}.service 2>/dev/null) || pid=""
+case "$pid" in ""|0|*[!0-9]*) pid="" ;; esac
+if [ -n "$pid" ] && [ ! -r "/proc/$pid/exe" ]; then
+  has="the file of the oy that runs"; w="its program cannot be read"
+elif [ -n "$pid" ]; then
+  has=$(reads "/proc/$pid/exe")
+  if [ -z "$has" ] || [ "$has" = "$to" ]; then exit 0; fi
+  w=$({mesh_cmd(n, "status", "--json")} | {word}) || w="no status"
+else
+  [ -e {mark} ] || exit 0
+  has=$(reads {mark})
+  if [ -z "$has" ] || [ "$has" = "$to" ]; then exit 0; fi
+  w="its hub does not run: start the oy that reads it first"
+fi
 [ -z "$w" ] && exit 0
 rm -f {new}
-echo "refused: {n.id} would go back to an oy that does not know yo.db ($w): run oy yo-store off there and wait until oy yo-store says off; never delete its data dir for that, nor take a backup with the oy of before meanwhile (OPERATING.md)" >&2
+echo "refused: {n.id} would go to an oy that does not read $has ($w): run oy yo-store off there and wait until oy yo-store says off; never delete its data dir for that, nor take a backup with the other oy meanwhile (OPERATING.md)" >&2
 exit 1
 """
 

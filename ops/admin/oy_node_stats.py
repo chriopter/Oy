@@ -159,7 +159,7 @@ def status() -> dict:
 
 
 def yo_rows():
-    """rows.py beside this (python3 -I leaves it out): it reads yo.db for every page alike."""
+    """rows.py beside this (python3 -I leaves it out): it reads append.db for every page alike."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     try:
         import rows
@@ -174,8 +174,8 @@ def holding(data: str = DATA) -> dict:
     the admin's Mesh card, where data lives."""
     size = lambda name: sum(os.path.getsize(p) for p in (os.path.join(data, name), os.path.join(data, name + "-wal"))  # noqa: E731
                             if os.path.exists(p))
-    out = {"synced_bytes": size("app.db"), "stray_bytes": size("stray.db") + size("yo.db"), "local_bytes": size("local.db"),
-           "rows": {}}
+    out = {"synced_bytes": size("app.db"), "stray_bytes": size("stray.db") + size("append.db") + size("yo.db"),
+           "local_bytes": size("local.db"), "rows": {}}
     db = sqlite3.connect(f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro", uri=True, timeout=5)
     try:
         for table in ("message", "group_message", "group_body", "message_blob", "support_report", "blob_done"):
@@ -451,7 +451,7 @@ def band(age_ms: int) -> int:
 # every row each time (all pages of a file of 850 MB, on a node of 1 GB) took memory and disk from the hub (15 Dec).
 INDEX_BATCH = 2000
 INDEX_AGAIN = 200
-YO = 1 << 61  # the numbers of those in yo.db begin here: never given twice, so none is read again
+YO = 1 << 61  # the numbers of those in append.db begin here: never given twice, so none is read again
 
 
 def stray_index(data: str, path: str | None):

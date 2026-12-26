@@ -16,10 +16,9 @@ CREATE INDEX IF NOT EXISTS message_idx1 ON message(device,id);
 CREATE INDEX IF NOT EXISTS message_idx2 ON message(received_at);
 ";
 
-/// SQL: no delete holds for this row of `message` (never `stray.message`: where the envelopes lie in `yo.db`, that one
-/// lacks them, `yo_store`). Murmur may take deleted envelopes out of the table together,
-/// some seconds later (its `Config::collect_deletes`); until then they lie there. Its own reads leave them out, SQL on
-/// the table has to say it.
+/// SQL: no delete holds for this row of `message` (never `stray.message`: where the envelopes lie in `append.db`, that
+/// one lacks them, `yo_store`). Murmur may take deleted envelopes out of the table together, some seconds later (its
+/// `Config::collect_deletes`); until then they lie there. Its own reads leave them out, SQL on the table has to say it.
 macro_rules! undeleted {
     () => {
         "NOT EXISTS (SELECT 1 FROM stray.records r WHERE r.id='message'||char(0)||message.id AND r.deleted IS NOT NULL)"

@@ -1010,7 +1010,7 @@ impl Store {
     }
 
     /// Whether what is kept outlasts a release before, which leaves it where it lies and mends no copy: each row and
-    /// its body at two nodes. Both tables lie in `stray.db` alone, never in `yo.db` (`yo_stores`).
+    /// its body at two nodes. Both tables lie in `stray.db` alone, never in `append.db` (`yo_stores`).
     async fn kept_stays(&self, all: &[Row], made: &[(&str, RowOf)], pass: &mut Pass) {
         let made: HashSet<&str> = made.iter().map(|(id, _)| *id).collect();
         let kept: Vec<&Row> = all.iter().filter(|row| !made.contains(row.id.as_str())).collect();
@@ -1037,10 +1037,10 @@ impl Store {
         Ok(why)
     }
 
-    /// Members that keep waiting envelopes in `yo.db`, which a release before does not open, by name; also those that
-    /// left or are away. Each writes `YO_STORE` and its name with its member id before its first envelope lies there,
-    /// and takes it away once that file is empty and gone. By what this node knows: ask after a read point of now
-    /// (`fresh`).
+    /// Members that keep waiting envelopes in `append.db`, which a release before does not open, by name; also those
+    /// that left or are away. Each writes `YO_STORE` and its name with its member id before its first envelope lies
+    /// there, and takes it away once that file is empty and gone. By what this node knows: ask after a read point of
+    /// now (`fresh`).
     pub(crate) fn yo_stores(&self, conn: &Connection) -> rusqlite::Result<Vec<String>> {
         let mut stmt = conn.prepare_cached("SELECT member FROM node_feature WHERE substr(node,1,length(?1))=?1")?;
         let has: HashSet<String> = stmt.query_map([super::YO_STORE], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
@@ -1057,7 +1057,7 @@ impl Store {
             return Ok(());
         }
         Err(std::io::Error::other(format!(
-            "{} may have waiting messages in yo.db, which a release before does not read: run `oy yo-store off` there and wait \
+            "{} may have waiting messages in append.db, which a release before does not read: run `oy yo-store off` there and wait \
              until `oy yo-store` says it is done, then repeat this",
             hubs.join(", ")
         )))
@@ -1345,8 +1345,8 @@ mod tests {
         assert!(done.starts_with("ok: 0 waiting") && done.contains(" 1 kept "), "{done}");
     }
 
-    /// With an entry of `yo.db` the command begins nothing; with one written while it runs it does its work and does not say
-    /// `ok:`.
+    /// With an entry of `append.db` the command begins nothing; with one written while it runs it does its work and
+    /// does not say `ok:`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_way_back_has_no_end_beside_a_yo_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -1755,8 +1755,8 @@ mod tests {
         assert_eq!(store.sharing.stopped.lock().unwrap().as_ref().unwrap()["early"], 100, "a repeat goes by the first");
     }
 
-    /// A member with waiting envelopes in `yo.db` is known by its row, one that is no member any more is not asked; it
-    /// is a node of no older release for it; and the way back begins with nothing while there is one.
+    /// A member with waiting envelopes in `append.db` is known by its row, one that is no member any more is not asked;
+    /// it is a node of no older release for it; and the way back begins with nothing while there is one.
     #[test]
     fn a_member_with_a_yo_store_is_known() {
         let dir = tempfile::tempdir().unwrap();

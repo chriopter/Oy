@@ -68,6 +68,10 @@ jobs:
           echo "$v"
           case "$v" in *"$GITHUB_SHA"*) ;; *) echo "::error::oy is not from $GITHUB_SHA: $v"; exit 1 ;; esac
           case "$v" in *dirty*) echo "::error::dirty build: $v"; exit 1 ;; esac
+          # By these words oy-deploy tells which file of waiting envelopes an oy reads (steps.py, yo_back).
+          for word in append.db yo-store; do
+            grep -aqF "$word" "out/oy$SUFFIX" || { echo "::error::no $word in oy: oy-deploy would not know what it reads"; exit 1; }
+          done
           # oy-client has no --version: without a command it prints its usage (exit 1).
           u=$("out/oy-client$SUFFIX" 2>&1 || true)
           case "$u" in *"usage: oy-client"*) ;; *) echo "::error::oy-client does not run: $u"; exit 1 ;; esac

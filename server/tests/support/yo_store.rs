@@ -1,5 +1,5 @@
-//! `oy yo-store`: a hub of a mesh keeps its waiting envelopes in `yo.db` and goes back to `stray.db`, and no device and no
-//! other hub notices.
+//! `oy yo-store`: a hub of a mesh keeps its waiting envelopes in `append.db` and goes back to `stray.db`, and no device
+//! and no other hub notices.
 
 use super::*;
 
@@ -26,7 +26,7 @@ async fn waiting(cluster: &MurmCluster, i: usize, phone: &Phone) -> Vec<(u64, u8
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_hub_keeps_its_envelopes_in_yo_db_and_goes_back() {
+async fn a_hub_keeps_its_envelopes_in_append_db_and_goes_back() {
     let mut cluster = MurmCluster::start(false).await;
     cluster.three_voters().await;
     let mark = cluster.root.join("hub-1/restored-from-backup");
@@ -49,7 +49,7 @@ async fn a_hub_keeps_its_envelopes_in_yo_db_and_goes_back() {
     for marker in 2..5 {
         Phone::deliver_to(&cluster.urls[usize::from(marker) % 3], &phone, marker).await;
     }
-    wait_for("three in yo.db", Duration::from_secs(5), || state(&cluster, 1)["rows"] == 3).await;
+    wait_for("three in append.db", Duration::from_secs(5), || state(&cluster, 1)["rows"] == 3).await;
     assert_eq!((copies_at(&cluster, 1, &phone), mark.exists()), (1, true));
     let all = waiting(&cluster, 1, &phone).await;
     assert_eq!(all.iter().map(|(_, marker)| *marker).collect::<Vec<_>>(), [1, 2, 3, 4]);
@@ -57,7 +57,7 @@ async fn a_hub_keeps_its_envelopes_in_yo_db_and_goes_back() {
     // The archive has them where every release looks.
     let archive = cluster.root.join("archive");
     super::group_send::oy(&cluster, 1, &["backup", "snapshot", archive.to_str().unwrap()]);
-    assert!(!archive.join("yo.db").exists());
+    assert!(!archive.join("append.db").exists());
     let copy = rusqlite::Connection::open(archive.join("stray.db")).unwrap();
     let held: i64 = copy.query_row(WAITING, [&hex(&phone.device)], |r| r.get(0)).unwrap();
     assert_eq!(held, 4);
@@ -85,7 +85,7 @@ async fn a_hub_keeps_its_envelopes_in_yo_db_and_goes_back() {
     assert_eq!(last[..3], left);
     assert_eq!((last.len(), last[3].1), (4, 5));
     cluster.restart(1).await;
-    assert!(!cluster.root.join("hub-1/yo.db").exists());
+    assert!(!cluster.root.join("hub-1/append.db").exists());
     assert_eq!(waiting(&cluster, 1, &phone).await, last);
     phone.ack(&cluster.urls[1], last.iter().map(|(id, _)| *id).collect()).await;
     wait_for("none at any hub", Duration::from_secs(10), || (0..3).all(|i| copies_at(&cluster, i, &phone) == 0)).await;
