@@ -65,6 +65,16 @@ const RUNNER: &str = include_str!("runner.py");
 
 /// Whether the definition in `dir` (its `NAME.toml`, the folder's name) declares an address from outside.
 pub fn external(dir: &Path) -> bool {
+    says(dir, gatekeeper::header::external)
+}
+
+/// Whether the definition in `dir` says that the service never sleeps (`awake = true`).
+pub fn awake(dir: &Path) -> bool {
+    says(dir, gatekeeper::header::awake)
+}
+
+/// What `asked` finds in the definition in `dir` (its text, the folder's name); `false` where none can be read.
+fn says(dir: &Path, asked: fn(&str, &str) -> bool) -> bool {
     let Some(folder) = dir.file_name().and_then(|n| n.to_str()) else { return false };
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -80,7 +90,7 @@ pub fn external(dir: &Path) -> bool {
     }
     let mut text = String::new();
     match file.take(64 * 1024 + 1).read_to_string(&mut text) {
-        Ok(n) if n <= 64 * 1024 => gatekeeper::header::external(&text, folder),
+        Ok(n) if n <= 64 * 1024 => asked(&text, folder),
         _ => false,
     }
 }
@@ -230,6 +240,8 @@ pub fn host(args: &[&str]) -> ! {
     // Its listening, ended from the idle watch (`sleep_when_idle`) to go to sleep.
     let stopper: Arc<Mutex<Option<std::os::unix::net::UnixStream>>> = Arc::new(Mutex::new(listener.stopper()));
     let sleepy = match (mesh::socket(), executor.yo.served()) {
+        // It says so itself: never.
+        _ if executor.header.awake => 0,
         (Some(_), true) => match std::env::var("SERVICES_IDLE_S") {
             Ok(n) => n.parse().unwrap_or_else(|_| fail(USAGE, "SERVICES_IDLE_S: a number")),
             Err(_) => IDLE_S,

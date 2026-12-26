@@ -725,6 +725,8 @@ env = { YO_BIN = "/opt/yo/yo-svc", YO_SERVE = "{state}/../_shared/yo.sock", SCRI
 `oy service list` shows a sleeping one as `"asleep": true`. The order: Oy first on every node (an Oy of before knows
 no `[shared]` and no `/sleep`), then a CLI with `yo serve` at `YO_BIN`, then the pins.
 
+A service whose definition says `awake = true` (from Oy 0.10.1) never sleeps, about 9 MB a node; an older Oy refuses the whole definition, so first Oy on every node, then the services' commit with the key, and back in the opposite order.
+
 The services repository holds only each service's definition and script (`DIR/NAME.toml`, `DIR/NAME.py`, assets): Oy
 runs them all (`oy service-host`, `oy service-script`, spec 4.5). A service that declares `external = true` gets an
 address from outside, at every node: `/v1/svc/NAME/hook/…`, and with `service_api_host = "api.example.org"` in

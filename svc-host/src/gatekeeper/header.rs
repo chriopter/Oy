@@ -13,6 +13,10 @@ pub struct Header {
     /// services' API host's `/NAME/…`. Without it both are `404`.
     #[serde(default)]
     pub external: bool,
+    /// Whether it never sleeps (spec 4.5): its processes stay up at every node, so its first answer after a quiet while
+    /// is as fast as any. Without it, it sleeps after `SERVICES_IDLE_S`.
+    #[serde(default)]
+    pub awake: bool,
     /// Optional per-sender token bucket size (default 3, 1..=1000).
     pub burst: Option<f64>,
     /// Optional per-sender token refill rate per second (default 1, 0.01..=1000).
@@ -132,6 +136,11 @@ pub fn external(text: &str, folder: &str) -> bool {
     Header::parse(text, folder).is_ok_and(|h| h.external)
 }
 
+/// Whether the definition `text` of the service in `folder` says it never sleeps; as `external` otherwise.
+pub fn awake(text: &str, folder: &str) -> bool {
+    Header::parse(text, folder).is_ok_and(|h| h.awake)
+}
+
 impl Bridge {
     fn good(&self) -> bool {
         let header = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
@@ -189,6 +198,7 @@ mod tests {
         assert!(Header::parse("", "").is_err());
         assert!(Header::parse(&(GOOD.to_owned() + "awake = true\n"), "yogpt").is_ok(), "a service that never sleeps");
         assert!(Header::parse(&(GOOD.to_owned() + "awake = \"yes\"\n"), "yogpt").is_err());
+        assert!(awake(&(GOOD.to_owned() + "awake = true\n"), "yogpt") && !awake(GOOD, "yogpt"), "asleep by default");
         let with = |back: &str, call: &str| {
             let connect =
                 format!("external = true\n[bridge]\nclient_id = \"c\"\nreturn_url = \"{back}\"\ncall_urls = [\"{call}\"]\nkey_header = \"X-Key\"\nhelp_url = \"{back}\"\n");

@@ -2068,6 +2068,8 @@ pub struct Services {
     /// The services with an address from outside, as their pins and definitions say: read with the pins, never per
     /// web call.
     externals: Mutex<HashSet<String>>,
+    /// The services that never sleep, as their definitions say (`awake = true`): read with the pins too.
+    awakes: Mutex<HashSet<String>>,
     /// The services as a list for the web (the API host's `/services`), from the checkout, read with the pins.
     list: Mutex<Arc<oy_svc_host::list::List>>,
     hub: Weak<Hub>,
@@ -2096,6 +2098,7 @@ impl Services {
             hooks_open: Default::default(),
             plan,
             externals: Mutex::default(),
+            awakes: Mutex::default(),
             list: Mutex::default(),
             hub: Arc::downgrade(hub),
             turn: Arc::default(),
@@ -2121,6 +2124,7 @@ impl Services {
             hooks_open: Default::default(),
             plan: Arc::new(RunnerPlan { path: checkout.join("runner.plan"), services: Mutex::default() }),
             externals: Mutex::default(),
+            awakes: Mutex::default(),
             list: Mutex::default(),
             hub: Arc::downgrade(hub),
             turn: Arc::default(),
@@ -2132,12 +2136,15 @@ impl Services {
         Arc::new(services)
     }
 
-    /// Which pinned services declare an address from outside (`pin_external`), read again with the pins.
+    /// Which pinned services declare an address from outside (`pin_external`) and which never sleep (`pin_awake`), read
+    /// again with the pins.
     fn read_externals(&self) {
         let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let checkout = self.config.checkout.as_deref();
         let names = pins.iter().filter(|(_, pin)| pin_external(pin, checkout)).map(|(name, _)| name.clone()).collect();
         *self.externals.lock().unwrap_or_else(PoisonError::into_inner) = names;
+        let names = pins.iter().filter(|(_, pin)| pin_awake(pin, checkout)).map(|(name, _)| name.clone()).collect();
+        *self.awakes.lock().unwrap_or_else(PoisonError::into_inner) = names;
         let list = checkout.map(oy_svc_host::list::List::read).unwrap_or_default();
         *self.list.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(list);
     }
@@ -2445,11 +2452,15 @@ impl Services {
 
     /// Whether something for an instance asleep came (spec 4.5): mail to its device here (its waker; a Yo taken at
     /// another node has a copy where the device fetches, `Store::inbox_node`, so every instance hears of it), a web
-    /// call, a timer due soon, or a link another instance offers.
+    /// call, a timer due soon, or a link another instance offers. One that never sleeps is always woken: it slept
+    /// before its definition said so.
     fn wakes(&self, instance: &Instance) -> Option<&'static str> {
         let name = &instance.name;
         if instance.lock_run().wake {
             return Some("mail");
+        }
+        if self.awakes.lock().unwrap_or_else(PoisonError::into_inner).contains(name) {
+            return Some("it never sleeps");
         }
         if !instance.hooks.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
             return Some("a web call");
@@ -3778,12 +3789,21 @@ async fn post_sleep(State(i): Inst, Json(body): Json<SleepBody>) -> Response {
 
 /// Whether a pin's service has an address from outside: the pin says so, or its definition in the checkout.
 fn pin_external(pin: &Pin, checkout: Option<&Path>) -> bool {
+    pin.external || pin_says(pin, checkout, oy_svc_host::external)
+}
+
+/// Whether a pin's service never sleeps: its definition in the checkout says so.
+fn pin_awake(pin: &Pin, checkout: Option<&Path>) -> bool {
+    pin_says(pin, checkout, oy_svc_host::awake)
+}
+
+/// What `asked` says of the pin's folder in the checkout; `false` without one.
+fn pin_says(pin: &Pin, checkout: Option<&Path>, asked: fn(&Path) -> bool) -> bool {
     match (&pin.folder, checkout) {
-        _ if pin.external => true,
         // Its folder, links resolved, inside the checkout, as `plan_processes` takes it.
         (Some(folder), Some(checkout)) if dir_ok(folder) => {
             match (checkout.canonicalize(), checkout.join(folder).canonicalize()) {
-                (Ok(root), Ok(dir)) => dir.starts_with(&root) && oy_svc_host::external(&dir),
+                (Ok(root), Ok(dir)) => dir.starts_with(&root) && asked(&dir),
                 _ => false,
             }
         }
@@ -4101,6 +4121,10 @@ mod tests {
         assert!(!pin_external(&pin(Some("../hooked"), false), at));
         assert!(pin_external(&pin(None, true), at), "a pin of the configuration");
         assert!(!pin_external(&pin(None, false), at));
+        // Which never sleeps is read the same way; without the word it sleeps.
+        def("up", &format!("names = [\"UP\"]\n{base}awake = true\n"));
+        assert!(pin_awake(&pin(Some("up"), false), at) && !pin_awake(&pin(Some("ping"), false), at));
+        assert!(!pin_external(&pin(Some("up"), false), at) && !pin_awake(&pin(None, true), at));
     }
 
     #[test]
