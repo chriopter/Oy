@@ -127,7 +127,7 @@ pub(crate) fn record_runs(dir: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// Refuses, for good, a start the operator tools forbid because Murmur cannot tell (or it breaks the mesh):
-/// - a data dir marked `restored-from-backup` (in it or beside it);
+/// - a data dir marked `restored-from-backup` (in it or beside it), but for `yo.db`'s own mark (yo_store.rs);
 /// - a data dir older than its last recorded run (`ledger_path`): restored from a backup or snapshot;
 /// - a `node.key` without the data it belongs to (no `synchronized.db`) on a start that does not join: a lost disk
 ///   with the key kept or copied back. A join with a lone key is how every node but the founder begins (`oy node-key
@@ -143,7 +143,8 @@ fn refuse_restored(cfg: &murmur::Config, joining: bool) -> std::io::Result<()> {
         Err(std::io::Error::other(RefusedForGood(error)))
     };
     for marker in [dir.join(RESTORED_MARKER), dir.with_file_name(RESTORED_MARKER)] {
-        if marker.exists() {
+        // Murmur's own while `yo.db` holds envelopes (yo_store.rs): against a release before, not this one.
+        if marker.exists() && !murmur::yo_store_holds(dir) {
             return refused(format!("{} says this data dir was restored from a backup", marker.display()));
         }
     }
@@ -258,6 +259,8 @@ pub(crate) struct Store {
     barrier_failure: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     /// When the newest read barrier that passed was asked for (`read_point_age`).
     read_point: std::sync::Mutex<Option<std::time::Instant>>,
+    /// One change at a time of where the envelopes lie (yo_store.rs).
+    pub(crate) yo_choice: tokio::sync::Mutex<()>,
     /// The devices that came to fetch here lately (`note_inbox`).
     pub(crate) arrivals: std::sync::Arc<std::sync::Mutex<crate::db::Arrivals>>,
     /// When any node last noted where a device fetches (`watch_inbox_notes`).
@@ -385,6 +388,7 @@ impl Store {
         number: Option<u64>,
     ) -> rusqlite::Result<Self> {
         register_stray(&mut cfg).map_err(sql_err)?;
+        crate::yo_store::configure(&mut cfg).map_err(sql_err)?;
         // Replicated rows include every SQL column. Align existing holders with fresh nodes
         // before Murmur caches the schema, keeping outstanding completion rows.
         let stray = cfg.node.data_dir.join("stray.db");
@@ -505,6 +509,7 @@ impl Store {
                 clock_limit: 0.into(),
                 barrier_failure: std::sync::Mutex::new(None),
                 read_point: std::sync::Mutex::new(None),
+                yo_choice: Default::default(),
                 arrivals: Default::default(),
                 inbox_notes: Default::default(),
                 rooms: Default::default(),

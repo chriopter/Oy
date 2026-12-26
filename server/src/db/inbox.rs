@@ -16,7 +16,8 @@ CREATE INDEX IF NOT EXISTS message_idx1 ON message(device,id);
 CREATE INDEX IF NOT EXISTS message_idx2 ON message(received_at);
 ";
 
-/// SQL: no delete holds for this row of `stray.message`. Murmur may take deleted envelopes out of the table together,
+/// SQL: no delete holds for this row of `message` (never `stray.message`: where the envelopes lie in `yo.db`, that one
+/// lacks them, `yo_store`). Murmur may take deleted envelopes out of the table together,
 /// some seconds later (its `Config::collect_deletes`); until then they lie there. Its own reads leave them out, SQL on
 /// the table has to say it.
 macro_rules! undeleted {
@@ -343,7 +344,7 @@ impl Rooms {
 
 /// `Store::plain_here`: ?3 whether those made of messages to several accounts are among them.
 pub(super) const PLAIN_HERE: &str = concat!(
-    "SELECT id, envelope, received_at FROM stray.message WHERE device=?1 AND (?3 OR ",
+    "SELECT id, envelope, received_at FROM message WHERE device=?1 AND (?3 OR ",
     not_made!("envelope"),
     ") AND ",
     undeleted!(),
@@ -807,7 +808,7 @@ impl Store {
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
         ro.prepare_cached(&format!(
-            "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE device=?1 AND {} {} LIMIT ?2)",
+            "SELECT count(*) FROM (SELECT 1 FROM message WHERE device=?1 AND {} {} LIMIT ?2)",
             undeleted!(),
             self.or_shared()
         ))?
@@ -818,7 +819,7 @@ impl Store {
     /// a message to several accounts that is withheld from the device's app (`Store::reads_known`).
     pub(crate) fn waits(&self, d: &DeviceId, ro: &Connection) -> rusqlite::Result<bool> {
         let plain = concat!(
-            "SELECT EXISTS(SELECT 1 FROM stray.message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND (?3 OR ",
+            "SELECT EXISTS(SELECT 1 FROM message WHERE device=?1 AND substr(envelope,1,2)<>?2 AND (?3 OR ",
             not_made!("envelope"),
             ") AND ",
             undeleted!(),
@@ -880,7 +881,7 @@ impl Store {
             let page = self
                 .read()?
                 .prepare(&format!(
-                    "SELECT {table}.received_at,{table}.id,a.app FROM stray.{table}
+                    "SELECT {table}.received_at,{table}.id,a.app FROM {table}
                      LEFT JOIN account_device d ON d.id = unhex({table}.device) LEFT JOIN account a ON a.id = d.user_id
                      WHERE {table}.received_at<?1 AND ({table}.received_at,{table}.id)>(?2,?3) AND {}
                      ORDER BY {table}.received_at,{table}.id LIMIT ?4",
@@ -912,10 +913,7 @@ impl Store {
         for device in self.gone_devices_in(table)? {
             let ids = self
                 .read()?
-                .prepare(&format!(
-                    "SELECT id FROM stray.{table} WHERE device=? AND {} ORDER BY id",
-                    undeleted_in(table)
-                ))?
+                .prepare(&format!("SELECT id FROM {table} WHERE device=? AND {} ORDER BY id", undeleted_in(table)))?
                 .query_map([&device], |r| r.get(0))?
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             for batch in ids.chunks(1024) {
@@ -933,7 +931,7 @@ impl Store {
     fn gone_devices_in(&self, table: &str) -> rusqlite::Result<Vec<String>> {
         let conn = self.read()?;
         let devices = conn
-            .prepare(&format!("SELECT DISTINCT device FROM stray.{table}"))?
+            .prepare(&format!("SELECT DISTINCT device FROM {table}"))?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut gone = conn.prepare("SELECT 1 FROM account_device_gone WHERE id=?")?;
@@ -1046,7 +1044,7 @@ impl super::Db {
             let conn = self.conn();
             for table in tables {
                 let sql = format!(
-                    "SELECT id,to_node,from_node,device,received_at FROM stray.{table} WHERE {predicate} AND {}",
+                    "SELECT id,to_node,from_node,device,received_at FROM {table} WHERE {predicate} AND {}",
                     undeleted_in(table)
                 );
                 let mut stmt = conn.prepare_cached(&sql)?;
@@ -1386,7 +1384,7 @@ pub(crate) mod tests {
 
     fn devices_left(store: &Store) -> Vec<String> {
         let conn = store.read().unwrap();
-        let mut stmt = conn.prepare("SELECT device FROM stray.message ORDER BY device").unwrap();
+        let mut stmt = conn.prepare("SELECT device FROM message ORDER BY device").unwrap();
         stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
     }
 

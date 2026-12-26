@@ -9,6 +9,8 @@ mod group_send;
 mod inside;
 #[path = "support/ports.rs"]
 mod ports;
+#[path = "support/yo_store.rs"]
+mod yo_store;
 
 use inside::Inside;
 use libsignal_protocol::KeyPair;

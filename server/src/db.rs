@@ -2631,7 +2631,7 @@ impl Db {
         const OTHERS_MURM: [(&str, &str); 5] = [
             (
                 "queue-envelopes",
-                "SELECT count(*) FROM (SELECT 1 FROM stray.message WHERE {message} UNION ALL
+                "SELECT count(*) FROM (SELECT 1 FROM message WHERE {message} UNION ALL
                  SELECT 1 FROM stray.group_message WHERE {group_message})",
             ),
             ("queue-media-bytes", "SELECT bytes FROM stray.blob_disk WHERE id=1"),
@@ -2646,7 +2646,7 @@ impl Db {
             ("group-bodies", "SELECT count(*) FROM stray.group_body WHERE {group_body}"),
             (
                 "message-oldest-s",
-                "SELECT coalesce(max(0, (?1 - min(received_at)) / 1000), 0) FROM stray.message WHERE {message}",
+                "SELECT coalesce(max(0, (?1 - min(received_at)) / 1000), 0) FROM message WHERE {message}",
             ),
             (
                 "group-message-oldest-s",
@@ -2762,7 +2762,7 @@ impl Db {
                         "SELECT coalesce(sum(age < 3600000), 0), coalesce(sum(age >= 3600000 AND age < 21600000), 0),
                          coalesce(sum(age >= 21600000 AND age < 86400000), 0),
                          coalesce(sum(age >= 86400000 AND age < 604800000), 0), coalesce(sum(age >= 604800000), 0)
-                         FROM (SELECT ?1 - received_at AS age FROM stray.message WHERE {}
+                         FROM (SELECT ?1 - received_at AS age FROM message WHERE {}
                          UNION ALL SELECT ?1 - received_at FROM stray.group_message WHERE {})",
                         inbox::undeleted!(),
                         shared::undeleted_in("group_message")
@@ -4017,15 +4017,7 @@ impl Db {
         if self.murm.is_none() || ids.peek().is_none() {
             return Ok(Vec::new());
         }
-        let conn = self.conn();
-        let mut deleted =
-            conn.prepare_cached("SELECT 1 FROM stray.records WHERE id='message'||char(0)||?1 AND deleted IS NOT NULL")?;
-        ids.filter_map(|id| match deleted.exists([id.to_string()]) {
-            Ok(true) => Some(Ok(id)),
-            Ok(false) => None,
-            Err(error) => Some(Err(error)),
-        })
-        .collect()
+        self.murm.as_ref().map_or(Ok(Vec::new()), |murm| murm.gone_here(ids))
     }
 
     pub(crate) fn fetch_local(&self, device: &DeviceId, most: usize) -> rusqlite::Result<Vec<(u64, Vec<u8>, u64)>> {
@@ -4453,6 +4445,11 @@ impl Db {
             return Ok(false);
         }
         Ok(self.all_at_level(conn, LEVEL_WAY_BACK)? && self.all_look(conn)?)
+    }
+
+    /// Whether every member runs a release whose way back asks who has envelopes in `yo.db` (yo_store.rs).
+    pub(crate) fn yo_store_known(&self) -> rusqlite::Result<bool> {
+        self.all_at_level(&self.conn(), LEVEL_WAY_BACK)
     }
 
     /// Whether every member's fetches ask every other node (`node_feature` level 1 or more).

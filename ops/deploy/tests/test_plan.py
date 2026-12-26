@@ -89,7 +89,7 @@ def test_update_is_one_node_in_place(tmp_path, capsys):
     out = dry(tmp_path, capsys, "update", "hub-6", "--dry-run")
     titles = [line.split("] ", 1)[1].split(" -- ")[0] for line in out.splitlines() if line.startswith("# [")]
     assert titles == ["safe to update (upgrade blockers)", "upload binary (checksum checked on the node)",
-                      steps.SAME_WIRE, steps.GROUP_BACK, steps.CONFIG_CHECK, steps.NO_SERVICES_CHECK, steps.UNIT_SETTINGS,
+                      steps.SAME_WIRE, steps.GROUP_BACK, steps.YO_BACK, steps.CONFIG_CHECK, steps.NO_SERVICES_CHECK, steps.UNIT_SETTINGS,
                       "hand leadership over (if it leads)",
                       "swap binary (the one before kept as .prev)", "restart", "wait healthy", "catch up",
                       "the leader answers this node", "the leader answers this node"]
@@ -222,6 +222,29 @@ def test_a_way_back_waits_for_the_group_messages(tmp_path, knows, new_knows, sai
     assert allowed or "oy group-send-back" in run.stderr
     kept = allowed and not new_knows and (said or {}).get("kept")
     assert (steps.KEPT_STAYS in run.stdout and "hub-2 4" in run.stdout) == bool(kept), run.stdout
+
+
+@pytest.mark.parametrize("knows, new_knows, said, allowed", [
+    (True, True, {"off": False, "says": "on: 5 envelopes in yo.db, 0 MB"}, True),  # another release that has it
+    (False, False, {}, True),
+    (True, False, {"off": True, "says": "off: every envelope that waits here is in stray.db"}, True),
+    (True, False, {"off": False, "says": "going back: 3 envelopes"}, False),
+    (True, False, {"off": False, "says": "on from this hub's next start: restart it"}, False),
+    (True, False, None, False),  # the hub does not answer
+])
+def test_a_way_back_waits_for_the_envelopes_in_yo_db(tmp_path, knows, new_knows, said, allowed):
+    """A release that does not know `yo.db` would not start on the data dir: refused while the node uses it, or will."""
+    n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
+    new, status = tmp_path / "oy.new", tmp_path / "status.json"
+    status.write_text(json.dumps({"id": "hub-1", **({"yo_store": said} if said else {})}))
+    for path, word in ((tmp_path / "oy", knows), (new, new_knows)):
+        answer = "exit 1" if said is None else f"cat {status}"
+        path.write_text(f"#!/bin/sh\n# {'yo-store' if word else 'message'}\n{answer}\n")
+        path.chmod(0o755)
+    run = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + steps.yo_back(n, str(new))], capture_output=True, text=True)
+    assert (run.returncode == 0) == allowed, run.stderr
+    assert new.exists() == allowed
+    assert allowed or "oy yo-store off" in run.stderr
 
 
 def test_no_secret_on_any_command_line():

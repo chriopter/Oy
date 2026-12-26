@@ -628,6 +628,28 @@ Counted, sums only (`stat`): `group-send`, `group-send-accounts`, `group-back-de
 `group-messages`, `group-bodies`, `group-held-back` (rows that wait because the device's build does not read them) and
 `message-oldest-s`, `group-message-oldest-s`, `group-body-oldest-s`. Who was in a request is in no table and no log.
 
+### Where the envelopes that wait lie (`oy yo-store`)
+
+A hub keeps them in `stray.db`, or in `yo.db`, a file that is only appended to: the same envelopes with a fraction of the
+disk writes, and each on the disk before its sender hears "accepted". Photos, reports and messages to several accounts stay in
+`stray.db`. It is each hub's own choice and changes nothing between the hubs. The default is `stray.db`.
+
+- `oy yo-store`: what this hub does now. `oy status --json` has it as `yo_store`.
+- `oy yo-store on`, then a restart (`systemctl restart yo`): from that start on new envelopes go to `yo.db`; those in
+  `stray.db` stay until they are fetched. Refused until every hub of the mesh runs a release that has it. One hub at a time.
+- `oy yo-store off`: at once, without a restart. New envelopes go to `stray.db`, the others are carried back meanwhile; done
+  once `oy yo-store` says `off`.
+
+**Back to a release that does not have it** (Yo 1.0.x's hub and before, 0.9.2 for one): `oy yo-store off` on that node and
+wait until `oy yo-store` says `off`, then the binary. `oy-deploy update` refuses it before that. While `yo.db` holds envelopes
+the data dir has the file `restored-from-backup` with a text that says why: every release before refuses to start there
+(exit 78). **Its advice to remove the member and delete the data dir is for a restored backup, not for this: it would throw the
+waiting envelopes away.** Never delete that file by hand either: the hub would start and hand out none of them. Start this
+release again and turn it off.
+
+`oy backup snapshot` puts them into the archive's `stray.db`, so any release reads the archive. A snapshot that the binary of a
+release before takes on such a node lacks them. `oy group-send-back` waits until every hub is off.
+
 ### Release-9 from release-8
 
 Node by node: `oy-deploy update NODE --binary OY` (Murmur 0.6.0, wire 2 as release-8's de294fe: `update` takes it node

@@ -546,6 +546,8 @@ def murmur_db(path: str):
             sql = MESH_ACCOUNT_DEVICE
         if view == "message" and has("stray", "group_message"):
             sql = WAITING_MESSAGE
+        if view == "message" and (apart := rows.yo_attach(db, path)):
+            sql += f" UNION ALL SELECT id, unhex(device), received_at FROM ({rows.yo_living(apart)})"
         if has(schema, table):
             db.execute(f"CREATE TEMP VIEW {view} AS {sql}")
     return db

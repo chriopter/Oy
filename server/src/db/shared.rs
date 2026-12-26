@@ -524,13 +524,12 @@ impl Store {
         }
         let mut gone = Vec::new();
         {
+            let ordinary = self.gone_here(rows.iter().map(|(_, row)| row.id))?;
             let conn = self.read()?;
-            let mut deleted = conn.prepare(
-                "SELECT 1 FROM stray.records WHERE id IN ('group_message'||char(0)||?1, 'message'||char(0)||?1)
-                 AND deleted IS NOT NULL",
-            )?;
+            let mut deleted = conn
+                .prepare("SELECT 1 FROM stray.records WHERE id='group_message'||char(0)||?1 AND deleted IS NOT NULL")?;
             for (_, row) in &rows {
-                if deleted.exists([row.id.to_string()])? {
+                if ordinary.contains(&row.id) || deleted.exists([row.id.to_string()])? {
                     gone.push(row.id);
                 }
             }

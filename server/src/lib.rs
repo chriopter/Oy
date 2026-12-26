@@ -38,6 +38,7 @@ pub mod services;
 mod support;
 mod vault;
 pub mod webpush;
+mod yo_store;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::CONTENT_TYPE;
@@ -1015,6 +1016,9 @@ impl Hub {
                         Ok(Err(error)) => eprintln!("oy: recording the data dir's runs: {error}"),
                         Err(error) => eprintln!("oy: recording the data dir's runs: {error}"),
                         Ok(Ok(())) => {}
+                    }
+                    if let Err(error) = store.keep_yo_store().await {
+                        eprintln!("oy: whether envelopes lie in yo.db here, for the other hubs: {error}");
                     }
                 }
                 _ = fault.tick() => {

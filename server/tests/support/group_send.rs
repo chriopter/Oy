@@ -1566,7 +1566,7 @@ async fn restored(cluster: &mut MurmCluster, i: usize, export: &str) {
 }
 
 /// `oy` with hub `i`'s murmur.toml, as the backup script calls it: what it printed.
-fn oy(cluster: &MurmCluster, i: usize, args: &[&str]) -> String {
+pub(super) fn oy(cluster: &MurmCluster, i: usize, args: &[&str]) -> String {
     let dir = cluster.root.join(format!("config-{i}"));
     let mut command = Command::new(env!("CARGO_BIN_EXE_oy"));
     command.env_clear().current_dir(&dir).env("MURMUR_CONFIG", dir.join("murmur.toml"));

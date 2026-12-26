@@ -234,6 +234,39 @@ def bodies(rows_, kind: str) -> dict:
     return {key: body for k, key, _, _, body in rows_ if k == kind}
 
 
+# --- Envelopes in yo.db --------------------------------------------------------------------------------------------
+# A node with `oy yo-store on` keeps the envelopes that wait (`message`) in yo.db beside stray.db: tables yo_N with the rows,
+# end_N with what ended them, by the row's number (deleted, gone to stray.db, or let go of), `place` with the nodes they are
+# for. By the number, never the id: one put again after its delete waits. A row on its way from one table to another is in
+# both for a moment. While the node changes over, some lie in yo.db and some in stray.db.
+
+def yo_attach(db, data: str, schema: str = "y") -> list[str]:
+    """Attaches the node's yo.db to `db`, read only: the names of its tables of rows; none where it has no yo.db."""
+    import os
+    import sqlite3
+    from urllib.parse import quote
+    path = os.path.join(data, "yo.db")
+    if not os.path.isfile(path):
+        return []
+    try:
+        db.execute(f"ATTACH ? AS {schema}", (f"file:{quote(path)}?mode=ro",))
+        names = [r[0] for r in db.execute(f"SELECT name FROM {schema}.sqlite_master WHERE type = 'table'")]
+    except sqlite3.OperationalError:
+        if os.path.isfile(path):
+            raise
+        return []  # gone meanwhile: all of it is in stray.db again
+    return sorted(n for n in names if n.startswith("yo_") and n[3:].isdigit() and f"end_{n[3:]}" in names)
+
+
+def yo_living(tables: list[str], schema: str = "y") -> str:
+    """SQL: the rows that wait there, as (seq, id, device, from_node, to_node, received_at), ids as stray.db has them."""
+    ends = " UNION ALL ".join(f"SELECT seq FROM {schema}.end_{n[3:]}" for n in tables)
+    rows = " UNION ALL ".join(f"SELECT seq, id, device, place, received_at FROM {schema}.{n}" for n in tables)
+    return (f"SELECT r.seq, CAST(r.id AS TEXT) AS id, lower(hex(r.device)) AS device, json_extract(p.place, '$.from') AS from_node,"
+            f" json_extract(p.place, '$.to') AS to_node, r.received_at FROM ({rows}) r LEFT JOIN {schema}.place p ON p.n = r.place"
+            f" WHERE r.seq NOT IN (SELECT seq FROM ({ends})) GROUP BY r.seq")
+
+
 # --- A node's stray rows as sums --------------------------------------------------------------------------------------
 # oy_node_stats.py `stray` names each row of nodes that left ("orphan") by a hash, so two holders' are counted once: a
 # list that grows with the rows (15 Dec: 11,000 of a node that left, 100 KB packed; after the nodes got other names all

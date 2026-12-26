@@ -635,6 +635,16 @@ impl Admin {
                 // Before a release that does not know them: what waits of messages to several accounts made ordinary
                 // envelopes (`oy group-send-back`).
                 ["group-send-back"] => hub.go_back().await,
+                // Where the envelopes that wait lie here (yo_store.rs).
+                ["yo-store"] => store.yo_store().map(|state| state.says()),
+                ["yo-store", "on"] => match hub.blocking(|hub| hub.db.yo_store_known()).await {
+                    Ok(Ok(true)) => store.yo_store_on().await,
+                    Ok(Ok(false)) => Err(io::Error::other(
+                        "not yet: a hub of the mesh runs a release before this one, or was not heard for 3 hours",
+                    )),
+                    _ => Err(io::Error::other("this node's databases could not be read")),
+                },
+                ["yo-store", "off"] => store.yo_store_off().await,
                 // An operator's role change (`oy grant --apply`), checked here and at the leader.
                 ["grant", text] => apply_grant(store, text).await,
                 // The services of the mesh (`oy service …`, spec 4.5).
@@ -738,7 +748,8 @@ impl Admin {
             // This node's number (the lowest ten bits of its inbox ids) and every number the mesh gave out, for good.
             "number": store.node_tag,
             // None when it cannot be read: `oy-deploy add` then refuses a node of a free name.
-            "numbers": here.numbers
+            "numbers": here.numbers,
+            "yo_store": store.yo_store()?.json()
         });
         if let Some(group_send) = group_send {
             status["group_send"] = group_send;

@@ -1604,6 +1604,23 @@ exit 1
 """
 
 
+YO_BACK = "no envelope where a release before would not look"
+
+
+def yo_back(n: Node, new: str) -> str:
+    """Refuses `new` (quoted) where it does not know `yo.db` and the running oy keeps envelopes there, or will from its next
+    start (`oy yo-store`): a release before does not start on that data dir, and its advice is to delete it. Refused when
+    the node does not say. The running oy's archives hold those envelopes; one that a binary of before makes there does not."""
+    word = json_field('"" if (s.get("yo_store") or {"off": True})["off"] else s["yo_store"]["says"]')
+    return f"""if grep -aq yo-store {new} || ! grep -aq yo-store {q(n.bin)}; then exit 0; fi
+w=$({mesh_cmd(n, "status", "--json")} | {word}) || w="no status"
+[ -z "$w" ] && exit 0
+rm -f {new}
+echo "refused: {n.id} would go back to an oy that does not know yo.db ($w): run oy yo-store off there and wait until oy yo-store says off; never delete its data dir for that, nor take a backup with the oy of before meanwhile (OPERATING.md)" >&2
+exit 1
+"""
+
+
 FROM_092 = "an oy of 0.9 or later (from 0.8, every node to 0.9.2 first)"
 # Tables only the binaries that have them name: from 0.9.0 on, and after 0.9.2.
 KNOWS_REMOVED, AFTER_092 = b"account_device_removed", b"account_retired_key"
@@ -1680,6 +1697,7 @@ def update_plan(n: Node, binary: str, sha256: str, alone: bool, removed_stopped:
     if not alone:
         steps.append(Step("update", SAME_WIRE, n, same_wire(cur, new)))
     steps.append(Step("update", GROUP_BACK, n, group_back(n, new)))
+    steps.append(Step("update", YO_BACK, n, yo_back(n, new)))
     steps.append(Step("update", CONFIG_CHECK, n, config_check(n, new)))
     steps.append(service_units_check(n, new) if services else no_services_check(n, new))
     steps += [

@@ -158,13 +158,24 @@ def status() -> dict:
     return {k: s.get(k) for k in ("id", "zone", "role", "lag", "leader_heard_ms", "serving", "verify_warnings", "verify")}
 
 
+def yo_rows():
+    """rows.py beside this (python3 -I leaves it out): it reads yo.db for every page alike."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        import rows
+    finally:
+        sys.path.pop(0)
+    return rows
+
+
 def holding(data: str = DATA) -> dict:
     """What this node holds of the mesh's data: its copies of the stray rows per table (each row lives on two nodes or
     more), its photos' bytes, and the size of its synced, stray and local databases (with their write-ahead logs):
     the admin's Mesh card, where data lives."""
     size = lambda name: sum(os.path.getsize(p) for p in (os.path.join(data, name), os.path.join(data, name + "-wal"))  # noqa: E731
                             if os.path.exists(p))
-    out = {"synced_bytes": size("app.db"), "stray_bytes": size("stray.db"), "local_bytes": size("local.db"), "rows": {}}
+    out = {"synced_bytes": size("app.db"), "stray_bytes": size("stray.db") + size("yo.db"), "local_bytes": size("local.db"),
+           "rows": {}}
     db = sqlite3.connect(f"file:{quote(os.path.join(data, 'stray.db'))}?mode=ro", uri=True, timeout=5)
     try:
         for table in ("message", "group_message", "group_body", "message_blob", "support_report", "blob_done"):
@@ -172,6 +183,8 @@ def holding(data: str = DATA) -> dict:
                 out["rows"][table] = db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
             except sqlite3.Error:
                 pass
+        if apart := yo_rows().yo_attach(db, data):
+            out["rows"]["message"] += db.execute(f"SELECT count(*) FROM ({yo_rows().yo_living(apart)})").fetchone()[0]
         # Murmur's own sum, kept with every photo; the rows read only where it has none.
         for sql in ("SELECT bytes FROM blob_disk WHERE id = 1", "SELECT coalesce(sum(size), 0) FROM message_blob"):
             try:
@@ -438,6 +451,7 @@ def band(age_ms: int) -> int:
 # every row each time (all pages of a file of 850 MB, on a node of 1 GB) took memory and disk from the hub (15 Dec).
 INDEX_BATCH = 2000
 INDEX_AGAIN = 200
+YO = 1 << 61  # the numbers of those in yo.db begin here: never given twice, so none is read again
 
 
 def stray_index(data: str, path: str | None):
@@ -458,8 +472,11 @@ def stray_index(data: str, path: str | None):
             db.execute("INSERT INTO now SELECT -rowid, received_at FROM s.group_message WHERE NOT EXISTS (SELECT 1 FROM"
                        " s.records r WHERE r.id = 'group_message' || char(0) || group_message.id AND r.deleted IS NOT NULL)")
         # The newest are read again each time: only there SQLite gives a number again (the last row's, once that is gone).
-        db.execute("DELETE FROM seen WHERE n > (SELECT max(n) FROM seen) - :again AND n > 0"
-                   " OR n < (SELECT min(n) FROM seen) + :again AND n < 0", {"again": INDEX_AGAIN})
+        db.execute("DELETE FROM seen WHERE n > (SELECT max(n) FROM seen WHERE n < :yo) - :again AND n > 0 AND n < :yo"
+                   " OR n < (SELECT min(n) FROM seen) + :again AND n < 0", {"again": INDEX_AGAIN, "yo": YO})
+        apart = yo_rows().yo_attach(db, data)
+        if apart:
+            db.execute(f"INSERT INTO now SELECT {YO} + seq, received_at FROM ({yo_rows().yo_living(apart)})")
         # Gone, or its number given to another.
         db.execute("DELETE FROM seen WHERE NOT EXISTS (SELECT 1 FROM now WHERE now.n = seen.n"
                    " AND now.received_at IS seen.received_at)")
@@ -471,6 +488,11 @@ def stray_index(data: str, path: str | None):
                 db.execute(f"INSERT INTO seen SELECT now.n, m.received_at, m.from_node, m.to_node, short(m.device), short(m.id)"
                            f" FROM now CROSS JOIN s.{table} m ON m.rowid = {sign}now.n WHERE now.n > ? AND now.n <= ?",
                            (first, last))
+            for table in apart:
+                db.execute(f"INSERT OR IGNORE INTO seen SELECT now.n, m.received_at, json_extract(p.place, '$.from'), json_extract(p.place,"
+                           f" '$.to'), short(lower(hex(m.device))), short(CAST(m.id AS TEXT)) FROM now CROSS JOIN y.{table} m"
+                           f" ON m.seq = now.n - {YO} LEFT JOIN y.place p ON p.n = m.place WHERE now.n > ? AND now.n <= ?",
+                           (max(first, YO - 1), last))
             first = last
         return db
     except BaseException:

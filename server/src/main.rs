@@ -1092,10 +1092,13 @@ async fn main() {
         return;
     }
     if let Some((command, args)) = args.split_first().filter(|(cmd, _)| {
-        matches!(cmd.as_str(), "leave" | "remove" | "status" | "reload" | "leader-handoff" | "group-send-back")
+        matches!(
+            cmd.as_str(),
+            "leave" | "remove" | "status" | "reload" | "leader-handoff" | "group-send-back" | "yo-store"
+        )
     }) {
         const USAGE: &str = "usage: oy {leave|remove NODE|remove --id ID --generation G|status --json|reload|\
-                             leader-handoff|group-send-back} [--config DIR]\n\
+                             leader-handoff|group-send-back|yo-store [on|off]} [--config DIR]\n\
                              remove of a node that does not answer: --accept-loss after its name or generation";
         let accept = command == "remove" && args.iter().any(|arg| arg == oy_hub::ops::ACCEPT_LOSS);
         let args: Vec<String> =
@@ -1109,6 +1112,9 @@ async fn main() {
             }
             ("remove", [node, rest @ ..]) if !node.starts_with("--") => (vec!["remove", node.as_str()], Some(rest)),
             ("remove", _) => (vec![], None),
+            ("yo-store", [state, rest @ ..]) if state == "on" || state == "off" => {
+                (vec!["yo-store", state.as_str()], Some(rest))
+            }
             (command, args) => (vec![command], Some(args)),
         };
         let config_arg = match args {
