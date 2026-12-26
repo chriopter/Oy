@@ -2670,6 +2670,170 @@ fn contacts_pin_the_identity_and_the_safety_number_names_it() {
     text(&mut b, "after");
 }
 
+/// A hub that answers no lookup (`key`: none), or names this account key for `user`.
+struct Naming {
+    inner: Arc<dyn Transport>,
+    user: [u8; 16],
+    key: Option<[u8; 32]>,
+}
+
+impl Transport for Naming {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        if path != oyip::net::api::LOOKUP {
+            return self.inner.request(method, path, headers, body);
+        }
+        let key = self.key.ok_or("no lookup now")?;
+        let mut response = self.inner.request(method, path, headers, body)?;
+        if response.status == 200 {
+            let mut answer = oyip::net::api::LookupRemoved::read(&response.body).unwrap();
+            if answer.identity.bot.named.found.user_id == self.user {
+                answer.identity.bot.named.found.account_key = key;
+                response.body = oyip::encode(&answer);
+            }
+        }
+        Ok(response)
+    }
+
+    fn authenticated(&self) -> bool {
+        self.inner.authenticated()
+    }
+}
+
+/// Two friends who wrote each other, and a new device of the first one's account that read its storage and has no
+/// message of the friend yet. `identities`: the friend has a vault too. The friend, their user id, the new device.
+fn friend_and_new_device(url: &str, zk: &[u8], names: [&str; 2], identities: bool) -> (Client, String, Client) {
+    let transport = ohttp(url, "demo");
+    let mut a = register(transport.clone(), names[0], None, zk);
+    let mut friend = register(transport.clone(), names[1], None, zk);
+    a.send(names[1], Demo::Text("hi".into())).unwrap();
+    text(&mut friend, "hi");
+    friend.send(a.user_id(), Demo::Text("hi back".into())).unwrap();
+    text(&mut a, "hi back");
+    let Migrated::Made { keychain } = a.migrate_to_vault(None).unwrap() else { panic!("not made") };
+    a.keychain_door_saved().unwrap();
+    if identities {
+        assert!(matches!(friend.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    }
+    a.write_storage().unwrap();
+    let mut new = through(transport, &DoorSecret::keychain(&keychain), zk);
+    new.sync(0).unwrap();
+    let user = friend.user_id().to_owned();
+    assert!(new.contact_info(&user).is_some_and(|c| c.accepted), "the friend from the storage");
+    (friend, user, new)
+}
+
+/// The same device with another way to the hub.
+fn by_way_of(client: &Client, transport: Arc<dyn Transport>, zk: &[u8]) -> Client {
+    let mut again = Client::restore(transport, &client.saved()).unwrap();
+    again.set_zk_params(zk).unwrap();
+    again.set_vault_scope(scope(zk));
+    again
+}
+
+fn key_changes(events: &[Event<Demo>]) -> usize {
+    events.iter().filter(|e| matches!(e, Event::IdentityChanged { .. })).count()
+}
+
+/// A new device knows a friend from the storage before it has their key (spec 2.3): the safety code waits for it. Looked
+/// up as it is opened, it is the friend's own; the next message goes with that very key and tells of no change.
+#[test]
+fn the_safety_code_waits_for_the_friends_key() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    for (identities, names) in [(false, ["CODEWAITSA", "CODEWAITSB"]), (true, ["CODEWAITSC", "CODEWAITSD"])] {
+        let (mut friend, user, new) = friend_and_new_device(&url, &zk, names, identities);
+        let me = new.user_id().to_owned();
+        let shown = friend.safety_code(&me).unwrap();
+        // The hub not to be reached: no code, nothing to compare, nothing marked.
+        let away = Naming { inner: ohttp(&url, "demo"), user: hex_user(&user), key: None };
+        let mut offline = by_way_of(&new, Arc::new(away), &zk);
+        assert!(offline.refresh_contact_identity(&user).is_err());
+        assert!(offline.safety_number(&user).is_err(), "no number before the key");
+        assert!(offline.safety_code(&user).is_err(), "no code before the key");
+        assert!(offline.safety_code_matches(&user, &shown).is_err(), "no match and no mismatch before the key");
+        assert!(offline.set_verified(&user, true).is_err(), "nothing to mark before the key");
+        assert!(offline.account_key_of(&user).is_none());
+        assert!(!offline.contact_info(&user).unwrap().verified);
+        // Opened with the hub there.
+        let mut new = by_way_of(&offline, ohttp(&url, "demo"), &zk);
+        new.refresh_contact_identity(&user).unwrap();
+        friend.refresh_contact_identity(&me).unwrap();
+        assert_eq!(new.safety_number(&user).unwrap(), friend.safety_number(&me).unwrap(), "the same on both sides");
+        assert!(new.safety_code_matches(&user, &friend.safety_code(&me).unwrap()).unwrap());
+        assert!(friend.safety_code_matches(&me, &new.safety_code(&user).unwrap()).unwrap());
+        // Kept, and the key the next message goes with: marked now, it stays so.
+        let mut new = by_way_of(&new, ohttp(&url, "demo"), &zk);
+        let number = new.safety_number(&user).unwrap();
+        new.set_verified(&user, true).unwrap();
+        let sent = new.send(&user, Demo::Text("from the new one".into())).unwrap();
+        assert_eq!(key_changes(&sent), 0, "no change to tell of");
+        text(&mut friend, "from the new one");
+        friend.send(&me, Demo::Text("to the new one".into())).unwrap();
+        let came =
+            |e: &Event<Demo>| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "to the new one");
+        assert_eq!(key_changes(&until(&mut new, came)), 0, "no change to tell of");
+        let contact = new.contact_info(&user).unwrap();
+        assert!(contact.verified && !contact.unconfirmed);
+        assert_eq!(new.safety_number(&user).unwrap(), number);
+    }
+}
+
+/// A friend's key that is another one after the code was opened is told, and held if they were marked verified.
+#[test]
+fn a_key_that_changes_after_the_code_was_opened_is_told() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    for (verified, names) in [(false, ["CODETELLSA", "CODETELLSB"]), (true, ["CODETELLSC", "CODETELLSD"])] {
+        let (_friend, user, new) = friend_and_new_device(&url, &zk, names, false);
+        let before = Naming { inner: ohttp(&url, "demo"), user: hex_user(&user), key: Some([7; 32]) };
+        let mut new = by_way_of(&new, Arc::new(before), &zk);
+        new.refresh_contact_identity(&user).unwrap();
+        assert_eq!(new.account_key_of(&user), Some("07".repeat(32)));
+        if verified {
+            new.set_verified(&user, true).unwrap();
+        }
+        let mut new = by_way_of(&new, ohttp(&url, "demo"), &zk);
+        // Told with the send itself, or with the next sync where that one is held.
+        let mut events = new.send(&user, Demo::Text("hello".into())).unwrap_or_default();
+        events.extend(new.sync(0).unwrap());
+        assert_eq!(key_changes(&events), 1, "told once: {events:?}");
+        let contact = new.contact_info(&user).unwrap();
+        assert_eq!((contact.verified, contact.unconfirmed), (false, verified), "held only if it was marked");
+    }
+}
+
+/// Verified is only ever said of a key that is here. The first key is no change: nothing is told and nothing held. The
+/// code is there to compare.
+#[test]
+fn a_mark_counts_only_with_the_friends_key() {
+    let (url, zk) = hub();
+    let zk = zk.of("demo").to_vec();
+    for (opened, names) in [(true, ["MARKBEFORA", "MARKBEFORB"]), (false, ["MARKBEFORC", "MARKBEFORD"])] {
+        let (mut friend, user, new) = friend_and_new_device(&url, &zk, names, true);
+        let mut saved = new.saved();
+        let contact = saved.state.contacts.get_mut(&user).unwrap();
+        assert_eq!(contact.account_key, [0; 32], "as the storage has a friend");
+        contact.verified = true;
+        let mut new = Client::restore(ohttp(&url, "demo"), &saved).unwrap();
+        new.set_zk_params(&zk).unwrap();
+        new.set_vault_scope(scope(&zk));
+        assert!(!new.contact_info(&user).unwrap().verified, "not before the key");
+        assert!(!new.contacts().iter().any(|c| c.verified));
+        assert_eq!(new.security_status().verified, 0);
+        if opened {
+            new.refresh_contact_identity(&user).unwrap();
+        }
+        let sent = new.send(&user, Demo::Text("goes".into())).unwrap();
+        assert_eq!(key_changes(&sent), 0);
+        text(&mut friend, "goes");
+        assert_eq!(key_changes(&new.sync(0).unwrap()), 0);
+        let contact = new.contact_info(&user).unwrap();
+        assert!(!contact.verified && !contact.unconfirmed, "to be compared, and nothing held");
+        new.set_verified(&user, true).unwrap();
+        assert!(new.contact_info(&user).unwrap().verified);
+    }
+}
+
 /// Linking v2 (spec 2.5): the code holds the hash of the new device's ML-KEM-1024 key, the bundle the vault key and an
 /// admit token; the new device registers with it, takes its place in the vault by itself, and the old device follows
 /// the new vault key. A link v1 is refused for an account with a vault. Device names live in the vault.
