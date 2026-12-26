@@ -2711,7 +2711,7 @@ dependencies = [
 
 [[package]]
 name = "oy-cli"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "getrandom 0.4.4",
  "oy-client",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "oy-client"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2752,7 +2752,7 @@ dependencies = [
 
 [[package]]
 name = "oy-hub"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "oy-tests"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aws-lc-rs",
  "libsignal-protocol",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "oyip"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",
