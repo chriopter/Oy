@@ -937,6 +937,42 @@ mod tests {
         }
     }
 
+    /// The services' catalog for the apps (spec 4.5): the API host's list and logos, inside OHTTP only, to anyone, counted
+    /// at its address as every unsigned request. A logo that would take more than the 64 KiB answer is none.
+    #[tokio::test]
+    async fn the_services_catalog_is_answered_inside_ohttp_only() {
+        let checkout = tempfile::tempdir().unwrap();
+        let png = |len: usize| [&b"\x89PNG\r\n\x1a\n"[..], &vec![7; len - 8]].concat();
+        for (name, logo) in [("ping", png(60 * 1024)), ("big", png(60 * 1024 + 1))] {
+            let folder = checkout.path().join("yo").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let definition = format!("names = [\"{}\"]\nabout = \"a\"\ntriggers = [\"yo\"]\n", name.to_uppercase());
+            std::fs::write(folder.join(format!("{name}.toml")), definition).unwrap();
+            std::fs::write(folder.join("logo.png"), logo).unwrap();
+        }
+        let mut config = Config::for_tests();
+        config.yo_mut().limits.anonymous_per_ip_minute = 6;
+        let hub = hub(config);
+        let ask = async |path: &str| {
+            let (wrapped, opener) = wrap_pq("GET", path, &[], std::time::SystemTime::now());
+            open_pq(post(&hub, wrapped, [192, 0, 2, 1]).await, &opener).await
+        };
+        assert_eq!(ask("/v1/services").await, (200, b"[]".to_vec()), "a hub without services");
+        assert!(hub.services.set(crate::services::Services::listing(&hub, checkout.path())).is_ok());
+        let (status, list) = ask("/v1/services").await;
+        assert_eq!((status, list), (200, hub.services.get().unwrap().web_list().json.clone().into_bytes()));
+        assert_eq!(ask("/v1/services/ping.png?v=1f7f3249").await, (200, png(60 * 1024)));
+        assert_eq!(ask("/v1/services/big.png").await.0, 404, "too large for an app");
+        assert_eq!(ask("/v1/services/none.png").await.0, 404);
+        assert_eq!(ask("/v1/services/ping").await.0, 404);
+        assert_eq!(ask("/v1/services").await.0, 429, "the seventh from one address");
+        for path in ["/v1/services", "/v1/services/ping.png"] {
+            let mut direct = Request::get(path).body(Body::empty()).unwrap();
+            direct.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 2], 1))));
+            assert_eq!(hub.router().oneshot(direct).await.unwrap().status(), StatusCode::UPGRADE_REQUIRED, "{path}");
+        }
+    }
+
     /// A request with a body as the apps wrap it, to the hub's ML-KEM-1024 key.
     fn wrap_pq_body(
         method: &str,

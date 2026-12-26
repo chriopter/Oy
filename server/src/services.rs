@@ -2110,6 +2110,28 @@ impl Services {
         Some(Arc::new(services))
     }
 
+    /// Those of `checkout`, only to be listed: without a mesh, none of them runs.
+    #[cfg(test)]
+    pub(crate) fn listing(hub: &Arc<Hub>, checkout: &Path) -> Arc<Self> {
+        let services = Self {
+            config: ServicesConfig { checkout: Some(checkout.to_owned()), ..Default::default() },
+            pins: Mutex::default(),
+            tables: Arc::new(Tables { store: Arc::new(StoreRef::Hub(Arc::downgrade(hub))), node: "hub-1".into() }),
+            instances: Mutex::default(),
+            hooks_open: Default::default(),
+            plan: Arc::new(RunnerPlan { path: checkout.join("runner.plan"), services: Mutex::default() }),
+            externals: Mutex::default(),
+            list: Mutex::default(),
+            hub: Arc::downgrade(hub),
+            turn: Arc::default(),
+            asleep: Mutex::default(),
+            pins_seen: Mutex::default(),
+            churned: Mutex::default(),
+        };
+        services.read_externals();
+        Arc::new(services)
+    }
+
     /// Which pinned services declare an address from outside (`pin_external`), read again with the pins.
     fn read_externals(&self) {
         let pins = self.pins.lock().unwrap_or_else(PoisonError::into_inner).clone();
