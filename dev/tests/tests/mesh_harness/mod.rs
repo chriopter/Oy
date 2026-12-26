@@ -111,6 +111,11 @@ impl Node {
         self.start(&[]);
     }
 
+    /// `begin` with more environment variables.
+    pub fn begin_with(&mut self, env: &[(&str, String)]) {
+        self.start(env);
+    }
+
     /// The first row of `query` on its `stray.db`, two numbers.
     pub fn stray(&self, query: &str) -> (u64, u64) {
         let read = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
