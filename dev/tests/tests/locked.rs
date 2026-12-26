@@ -847,6 +847,34 @@ fn a_group_that_grew_without_an_answer_grew_once() {
     grown(&a, &group, &mut more);
 }
 
+/// The safety code opened asks for the friend's key without the lock: with no network the lock is free all the while and
+/// there is no code yet; with the hub there it is the friend's.
+#[test]
+fn the_safety_code_asks_for_the_key_without_the_lock() {
+    let w = world();
+    let (a, b) = friends(&w, "OPENS");
+    let (user, me) = (b.user_id().to_owned(), a.with(|c| c.user_id().to_owned()));
+    let a = Arc::new(a);
+    // As the storage has a friend.
+    a.with(|c| contact(c, &user, |known| (known.account_key, known.devices) = ([0; 32], Vec::new())));
+    a.wire.take();
+    let free = Arc::new(AtomicUsize::new(0));
+    let (seen, held) = (free.clone(), Arc::downgrade(&a));
+    a.wire.hook(move |_, path| {
+        assert_eq!(path, api::LOOKUP);
+        seen.fetch_add(held.upgrade().unwrap().client.try_lock().is_ok() as usize, SeqCst);
+        Some(Err("no network".into()))
+    });
+    assert!(matches!(shared::refresh_contact_identity(&*a, &user), Err(Error::Network(_))));
+    a.wire.itself();
+    assert_eq!((free.load(SeqCst), a.wire.take().len()), (1, 1), "asked once, the lock free");
+    assert!(a.with(|c| c.safety_number(&user)).is_err(), "no code yet");
+    shared::refresh_contact_identity(&*a, &user).unwrap();
+    a.check("the code opened");
+    assert_eq!(a.with(|c| c.safety_number(&user)).unwrap(), b.safety_number(&me).unwrap());
+    a.saved("the key");
+}
+
 /// What another process does to the state it shares with the client under test, `(user, group)` those asked about.
 type Does = fn(&mut Client, &str, &str);
 

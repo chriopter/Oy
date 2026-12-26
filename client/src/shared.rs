@@ -235,6 +235,12 @@ pub fn vault_sync<L: Locked>(locked: &L) -> Result<(), L::Error> {
     Ok(rounds(locked, Line::default(), |c| c.vault_sync())?.0?)
 }
 
+/// `Client::refresh_contact_identity`, without the lock while the hub is asked: a page with the safety code open asks
+/// again and again, also with no network, and nothing sent meanwhile waits for that.
+pub fn refresh_contact_identity<L: Locked>(locked: &L, who: &str) -> Result<(), L::Error> {
+    Ok(rounds(locked, Line::default(), |c| c.refresh_contact_identity(who))?.0?)
+}
+
 /// `Client::keychain_door`, without the lock while the hub is asked. A new door's secret is saved before the write that
 /// makes it, so one whose answer never came is the same door the next time.
 pub fn keychain_door<L: Locked>(locked: &L, held: &[[u8; 32]]) -> Result<[u8; 32], L::Error> {
