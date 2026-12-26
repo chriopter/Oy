@@ -1582,17 +1582,35 @@ KEPT_STAYS = ("they stay in the hubs' tables and come once every hub has this re
               "remove no hub and restore no backup under the older release, and stay there no longer than envelopes are kept")
 
 
+def running(n: Node) -> str:
+    """Shell: `exe`, the program of the node's oy as it runs, which an update that stopped before the restart left with another
+    one at its path; "" where none runs, "?" where it cannot be read."""
+    return f"""pid=$(systemctl show -p MainPID --value {n.service}.service 2>/dev/null) || pid=""
+case "$pid" in ""|0|*[!0-9]*) exe="" ;; *) exe="/proc/$pid/exe"; [ -r "$exe" ] || exe="?" ;; esac
+"""
+
+
 def group_back(n: Node, new: str) -> str:
     """Refuses `new` (quoted) where it does not know the table `group_message` (a release before Oy 0.10) and the running
     one does, while rows of it wait at any node or may still come: a node of before hands out none of them. `oy
     group-send-back` makes them ordinary envelopes. Refused when a node does not say how many it has. Those it keeps, for
-    an app that cannot read them, do not hold it up: how many lie at each node is said, and what becomes of them."""
+    an app that cannot read them, do not hold it up: how many lie at each node is said, and what becomes of them.
+    Where no oy runs, the table in the data dir tells: nobody says then whether rows wait, so it has to run first."""
+    stray = " ".join(q(f"{n.data}/murmur/stray.db{end}") for end in ("", "-wal"))
     word = json_field('"" if "group_send" not in s else "still taken" if s["group_send"]["on"] or s["group_send"].get("configured") else ", ".join('
                       '"%s %s" % (k, "does not say" if v is None else v) for k, v in s["group_send"]["rows"].items() if v != 0)')
     kept = json_field('", ".join("%s %s" % kv for kv in s.get("group_send", {}).get("kept", {}).items())')
-    return f"""if grep -aq group_message {new} || ! grep -aq group_message {q(n.bin)}; then exit 0; fi
-s=$({mesh_cmd(n, "status", "--json")}) || s=""
-w=$(printf '%s' "$s" | {word}) || w="no status"
+    return f"""if grep -aqF group_message {new}; then exit 0; fi
+{running(n)}w=""
+case "$exe" in
+  "") grep -aqsF group_message {stray} || exit 0; w="its hub does not run: start the oy that was there first" ;;
+  "?") w="the program that runs cannot be read" ;;
+  *) grep -aqF group_message "$exe" || exit 0 ;;
+esac
+if [ -z "$w" ]; then
+  s=$({mesh_cmd(n, "status", "--json")}) || s=""
+  w=$(printf '%s' "$s" | {word}) || w="no status"
+fi
 if [ -z "$w" ]; then
   k=$(printf '%s' "$s" | {kept})
   [ -z "$k" ] || echo "group messages kept for an app that cannot read them, by node: $k:" {q(KEPT_STAYS)}
@@ -1619,12 +1637,10 @@ def yo_back(n: Node, new: str) -> str:
     mark = q(f"{n.data}/murmur/restored-from-backup")
     return f"""reads() {{ if grep -aqF append.db "$1"; then echo append.db; elif grep -aqF yo-store "$1"; then echo yo.db; fi; }}
 to=$(reads {new})
-pid=$(systemctl show -p MainPID --value {n.service}.service 2>/dev/null) || pid=""
-case "$pid" in ""|0|*[!0-9]*) pid="" ;; esac
-if [ -n "$pid" ] && [ ! -r "/proc/$pid/exe" ]; then
+{running(n)}if [ "$exe" = "?" ]; then
   has="the file of the oy that runs"; w="its program cannot be read"
-elif [ -n "$pid" ]; then
-  has=$(reads "/proc/$pid/exe")
+elif [ -n "$exe" ]; then
+  has=$(reads "$exe")
   if [ -z "$has" ] || [ "$has" = "$to" ]; then exit 0; fi
   w=$({mesh_cmd(n, "status", "--json")} | {word}) || w="no status"
 else

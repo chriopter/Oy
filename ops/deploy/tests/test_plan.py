@@ -199,35 +199,9 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     assert plan.index(steps.CONFIG_CHECK) < plan.index("swap binary (the one before kept as .prev)") < plan.index("restart")
 
 
-@pytest.mark.parametrize("knows, new_knows, said, allowed", [
-    (True, True, {"on": True, "rows": {"hub-1": 5}}, True),  # another release that has them
-    (False, False, {}, True),
-    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 0}}, True),
-    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 0}, "kept": {"hub-2": 4}}, True),  # they stay for later
-    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}, False),
-    (True, False, {"on": False, "rows": {"hub-1": 0, "hub-2": None}}, False),  # hub-2 does not say
-    (True, False, {"on": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),
-    (True, False, {"on": False, "configured": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),  # on any moment
-    (True, False, None, False),  # the hub does not answer
-])
-def test_a_way_back_waits_for_the_group_messages(tmp_path, knows, new_knows, said, allowed):
-    """A release that does not know `group_message` hands out none of its rows: refused while any node has some."""
-    n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
-    new = tmp_path / "oy.new"
-    answer = "exit 1" if said is None else "echo '" + json.dumps({"id": "hub-1", **({"group_send": said} if said else {})}) + "'"
-    for path, table in ((tmp_path / "oy", knows), (new, new_knows)):
-        path.write_text(f"#!/bin/sh\n# {'group_message' if table else 'message'}\n{answer}\n")
-        path.chmod(0o755)
-    run = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + steps.group_back(n, str(new))], capture_output=True, text=True)
-    assert (run.returncode == 0) == allowed, run.stderr
-    assert new.exists() == allowed
-    assert allowed or "oy group-send-back" in run.stderr
-    kept = allowed and not new_knows and (said or {}).get("kept")
-    assert (steps.KEPT_STAYS in run.stdout and "hub-2 4" in run.stdout) == bool(kept), run.stdout
-
-
 # What an oy of each release has in it: 0.10.0 the command and its file, those after it another file and the name of the first.
-OYS = {"0.9.2": "message", "0.10.0": "oy yo-store: in yo.db", "0.10.1": "oy yo-store: in append.db, no longer yo.db"}
+OYS = {"0.9.2": "message", "0.10.0": "group_message oy yo-store: in yo.db",
+       "0.10.1": "group_message oy yo-store: in append.db, no longer yo.db"}
 # The marks of Murmur 0.7.7 and 0.7.8 in the data dir (append.rs), and one of a real backup.
 MARKS = {"yo.db": "yo.db holds waiting Yos an older version does not know: `oy yo-store off` first. Not a backup.\n",
          "append.db": "Not a backup: append.db holds rows that a version without it does not read. Turn that store off first, "
@@ -240,11 +214,11 @@ OTHERS = [("0.10.0", "0.9.2"), ("0.10.1", "0.9.2"), ("0.10.1", "0.10.0"), ("0.10
 
 @pytest.fixture
 def hub(tmp_path):
-    """yo_back on a node: `runs` the release of the process (None: stopped), `lies` that of the file at its path, which also
+    """yo_back, or another `step`, on a node: `runs` the release of the process (None: stopped), `lies` that of the file at its path, which also
     answers `status` with `said` (None: it does not answer)."""
     running = []
 
-    def go(runs, lies, new, said=None, mark=None):
+    def go(runs, lies, new, said=None, mark=None, step=steps.yo_back, key="yo_store", advice="oy yo-store off", stray=None):
         n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), data=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
         new_bin, status, pid = tmp_path / "oy.new", tmp_path / "status.json", 0
         if runs:
@@ -261,14 +235,16 @@ def hub(tmp_path):
         (tmp_path / "murmur").mkdir()
         if mark:
             (tmp_path / "murmur" / "restored-from-backup").write_text(MARKS[mark])
-        status.write_text(json.dumps({"id": "hub-1", **({"yo_store": said} if said else {})}))
+        if stray:
+            (tmp_path / "murmur" / stray).write_text("CREATE TABLE group_message(id TEXT PRIMARY KEY)")
+        status.write_text(json.dumps({"id": "hub-1", **({key: said} if said else {})}))
         answer = "exit 1" if said is None else f"cat {status}"
         nounit.write(tmp_path / "oy", f"#!/bin/sh\n# {OYS[lies]}\n{answer}\n")
         nounit.write(new_bin, f"#!/bin/sh\n# {OYS[new]}\n")
-        ran = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + steps.yo_back(n, str(new_bin))], capture_output=True, text=True,
+        ran = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + step(n, str(new_bin))], capture_output=True, text=True,
                              env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}"})
         assert new_bin.exists() == (ran.returncode == 0), ran.stderr
-        assert ran.returncode == 0 or "oy yo-store off" in ran.stderr
+        assert ran.returncode == 0 or advice in ran.stderr
         return ran
 
     yield go
@@ -315,6 +291,44 @@ def test_where_no_hub_runs_the_mark_names_the_file(hub, lies, new, mark, allowed
     ran = hub(None, lies, new, mark=mark)
     assert (ran.returncode == 0) == allowed, ran.stderr
     assert allowed or f"does not read {mark} (its hub does not run" in ran.stderr
+
+
+GROUP = {"step": steps.group_back, "key": "group_send", "advice": "oy group-send-back"}
+NONE = {"on": False, "rows": {"hub-1": 0, "hub-2": 0}}
+SOME = {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}
+
+
+@pytest.mark.parametrize("runs, new, said, allowed", [
+    ("0.10.1", "0.10.0", {"on": True, "rows": {"hub-1": 5}}, True),  # another release that has them
+    ("0.9.2", "0.9.2", {}, True),
+    ("0.10.0", "0.9.2", {"on": False, "rows": {"hub-1": 0, "hub-2": 0}}, True),
+    ("0.10.0", "0.9.2", {"on": False, "rows": {"hub-1": 0, "hub-2": 0}, "kept": {"hub-2": 4}}, True),  # they stay for later
+    ("0.10.0", "0.9.2", {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}, False),
+    ("0.10.0", "0.9.2", {"on": False, "rows": {"hub-1": 0, "hub-2": None}}, False),  # hub-2 does not say
+    ("0.10.0", "0.9.2", {"on": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),
+    ("0.10.0", "0.9.2", {"on": False, "configured": True, "rows": {"hub-1": 0, "hub-2": 0}}, False),  # on any moment
+    ("0.10.0", "0.9.2", None, False),  # the hub does not answer
+])
+def test_a_way_back_waits_for_the_group_messages(hub, runs, new, said, allowed):
+    """A release that does not know `group_message` hands out none of its rows: refused while any node has some."""
+    ran = hub(runs, runs, new, said, **GROUP)
+    assert (ran.returncode == 0) == allowed, ran.stderr
+    kept = allowed and new == "0.9.2" and (said or {}).get("kept")
+    assert (steps.KEPT_STAYS in ran.stdout and "hub-2 4" in ran.stdout) == bool(kept), ran.stdout
+
+
+@pytest.mark.parametrize("runs, lies, new, said, stray, allowed", [
+    ("0.10.0", "0.9.2", "0.9.2", SOME, None, False),  # stopped before the restart, and the update again
+    ("0.10.0", "0.9.2", "0.9.2", NONE, None, True),
+    ("0.9.2", "0.10.0", "0.9.2", {}, "stray.db", True),  # an update that stopped there, taken back
+    (None, "0.10.0", "0.9.2", None, "stray.db", False),  # nobody says what waits
+    (None, "0.9.2", "0.9.2", None, "stray.db-wal", False),
+    (None, "0.10.0", "0.10.1", None, "stray.db", True),
+    (None, "0.9.2", "0.9.2", None, None, True),  # it never had any
+])
+def test_the_oy_that_runs_counts_for_group_messages_too(hub, runs, lies, new, said, stray, allowed):
+    ran = hub(runs, lies, new, said, stray=stray, **GROUP)
+    assert (ran.returncode == 0) == allowed, ran.stderr
 
 
 def test_no_secret_on_any_command_line():
