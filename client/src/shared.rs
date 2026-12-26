@@ -314,6 +314,33 @@ pub fn create_group<L: Locked>(
     Ok((id, events))
 }
 
+/// `Client::add_to_group`, without the lock while the hub is asked: who comes in first, then all of them in one change
+/// (the one request made under the lock), then the word to its members. Whoever changes the group meanwhile, the change
+/// is made on it as it is then; if this account left it, none is made. The core's own error is apart from the lock's,
+/// for a caller that goes on by it.
+#[allow(clippy::type_complexity)]
+pub fn add_to_group<L: Locked>(
+    locked: &L,
+    id: &str,
+    users: &[String],
+) -> Result<crate::Result<Vec<Event<L::Content>>>, L::Error> {
+    // Not `Line::waited`: where others save it would soon ask for each of them in the hold.
+    let mut events = match rounds(locked, Line::default(), |c| c.add_to_group(id, users))?.0 {
+        Ok(events) => events,
+        Err(error) => return Ok(Err(error)),
+    };
+    // Made is made: who is not told now is told with a later sync.
+    if let Ok((Ok(()), delivers)) = rounds(locked, Line::default(), |c| c.tell_new(id)) {
+        events.extend(deliver_waiting(locked, delivers));
+    }
+    Ok(Ok(events))
+}
+
+/// `Client::fetch_stored_group`, without the lock while the hub is asked.
+pub fn fetch_stored_group<L: Locked>(locked: &L, id: &str) -> Result<Vec<Event<L::Content>>, L::Error> {
+    Ok(rounds(locked, Line::default(), |c| c.fetch_stored_group(id))?.0?)
+}
+
 /// `Client::deliver_begin`, whom it has to ask about asked without the lock.
 pub fn deliver_begin<L: Locked>(locked: &L) -> Result<Deliveries, L::Error> {
     Ok(rounds(locked, Line::default(), |c| c.deliver_begin())?.0?)

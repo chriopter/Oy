@@ -28,6 +28,8 @@
 //! |                     | the account's storage; its Yos held here; that one not known is known now. Any of them:  |
 //! |                     | one was known in between, or a message named a change past the next (`groups_forgotten`) |
 //! | a day's credential  | this account                                                                             |
+//! | a member's          | nothing, nor this account: who, and by which key, is in the question itself              |
+//! | credential          |                                                                                          |
 //! | the inbox           | anything received or held meanwhile, by whoever                                         |
 //! | all others          | any save (own devices, storage, vault, certificate, a name)                             |
 //!
@@ -536,6 +538,10 @@ impl<C: AppContent> Client<C> {
 
     /// What this device knows of what a question is about. `None`: its answer is only for the very state.
     pub(crate) fn about(&self, method: &str, path: &str, body: &[u8]) -> Option<[u8; 32]> {
+        // A large group asks for many: one Yo sent meanwhile is no reason to ask for all of them again.
+        if method == "POST" && path == api::GROUP_CREDENTIAL {
+            return Some(sha256(&self.answers_for.to_be_bytes()));
+        }
         let known = if method == "POST" && path == api::LOOKUP {
             let handle = decode::<api::Lookup>(body).ok()?.handle;
             let user = match handle.kind {

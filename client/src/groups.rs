@@ -272,7 +272,7 @@ impl<C: AppContent> Client<C> {
         Ok(id)
     }
 
-    /// The members of a group just made told of it.
+    /// The members of a group just made, or grown, told of it.
     pub(crate) fn tell_new(&mut self, id: &str) -> Result<()> {
         self.tell_due(id, None)
     }
@@ -1209,6 +1209,8 @@ impl<C: AppContent> Client<C> {
             }
         }
         let leaving = matches!(&intent, Intent::Remove(users) if users.contains(&me));
+        // In rounds that is one of its own (`shared::add_to_group`): made is made.
+        let told_later = self.line.is_some() && matches!(intent, Intent::Add(_));
         let mut was_refused = false;
         // Whether the hub said how the group is now; for a purge or a key it need not: nothing the user waits for.
         let mut sure = looked || matches!(intent, Intent::Purge | Intent::Key);
@@ -1234,11 +1236,19 @@ impl<C: AppContent> Client<C> {
             match &intent {
                 Intent::Purge => {}
                 Intent::Add(users) => {
+                    let mut waits = Ok(());
                     for user in users.iter().filter(|u| !group.members.contains(u)) {
-                        let member = self.new_member(&zk, &secret, user)?;
-                        actions.push(GroupAction { kind: api::ACTION_ADD, data: encode(&member).into() });
-                        after.push(user.clone());
+                        match self.new_member(&zk, &secret, user) {
+                            Ok(member) => {
+                                actions.push(GroupAction { kind: api::ACTION_ADD, data: encode(&member).into() });
+                                after.push(user.clone());
+                            }
+                            // Asked with the next.
+                            Err(error) if is_closed(&error) => waits = Err(error),
+                            Err(error) => return Err(error),
+                        }
                     }
+                    waits?;
                 }
                 Intent::Remove(users) => {
                     for user in users.iter().filter(|u| group.members.contains(u)) {
@@ -1264,7 +1274,7 @@ impl<C: AppContent> Client<C> {
             }
             // Done already, as the group is known here: only if the hub says so too. Not every change is told (`tell`).
             if actions.is_empty() && sure {
-                return self.tell_due(id, before.as_ref());
+                return if told_later { Ok(()) } else { self.tell_due(id, before.as_ref()) };
             }
             if actions.is_empty() {
                 self.fetch_group(id)?;
@@ -1311,7 +1321,7 @@ impl<C: AppContent> Client<C> {
                         return Err(bad_answer());
                     }
                     self.take_answer(id, answer, asked)?;
-                    return self.tell_due(id, before.as_ref());
+                    return if told_later { Ok(()) } else { self.tell_due(id, before.as_ref()) };
                 }
                 // Another change first: the group as it is now, and this one made again on it.
                 // Without this account in it, removed meanwhile perhaps: a fetch says so.

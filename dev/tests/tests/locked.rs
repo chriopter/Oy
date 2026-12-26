@@ -790,6 +790,63 @@ fn reaches_all(a: &Held, group: &str, more: &mut [Client]) {
     }
 }
 
+/// A in a group with B, and friends of A's who are to come in.
+fn grows(w: &World, name: &str) -> (Arc<Held>, Client, Vec<Client>, String) {
+    const MORE: usize = 10;
+    let wire = Wire::new(w);
+    let mut a = register(wire.clone(), &format!("{name}AAA"), None, &w.zk);
+    let mut b = register(Inside::new(&w.url, 0), &format!("{name}BBB"), None, &w.zk);
+    befriend(&mut a, &mut b);
+    let mut more: Vec<Client> =
+        (0..MORE).map(|n| register(Inside::new(&w.url, 0), &format!("{name}{n}"), None, &w.zk)).collect();
+    more.iter_mut().for_each(|d| befriend(&mut a, d));
+    let (group, _) = a.create_group("G", &[b.user_id().to_owned()]).unwrap();
+    drain(&mut b);
+    (Arc::new(Held::new(a, &wire)), b, more, group)
+}
+
+/// The group has all of `more`, by one change, and each of them was told.
+fn grown(a: &Held, group: &str, more: &mut [Client]) {
+    let known = a.with(|c| c.groups()).into_iter().find(|g| g.id == group).unwrap();
+    assert_eq!((known.members.len(), known.revision), (2 + more.len(), 2), "one change");
+    a.saved("grown");
+    for d in more {
+        drain(d);
+        assert_eq!(d.groups().iter().filter(|g| g.id == group).count(), 1, "told");
+    }
+}
+
+/// Several come into a group while others save all the time: each is asked about once and never in a hold, and the
+/// change is the one request made in it.
+#[test]
+fn who_comes_into_a_group_is_asked_about_without_the_lock() {
+    let w = world();
+    let (a, b, mut more, group) = grows(&w, "COMES");
+    let ids: Vec<String> = more.iter().map(|d| d.user_id().to_owned()).collect();
+    crowd(&a, b.user_id(), false);
+    a.wire.take();
+    shared::add_to_group(&*a, &group, &ids).unwrap().unwrap();
+    a.wire.itself();
+    let asked = a.wire.take();
+    let credentials = asked.iter().filter(|(_, r)| r.ends_with(api::GROUP_CREDENTIAL)).count();
+    assert_eq!(credentials, ids.len(), "once each: {asked:?}");
+    let held = held_asks(&asked);
+    assert!(held.len() == 1 && held[0].starts_with("POST /v1/groups/"), "in a hold: {held:?}");
+    grown(&a, &group, &mut more);
+}
+
+/// The hub made the change and its answer is lost: found out without the lock, and not made twice.
+#[test]
+fn a_group_that_grew_without_an_answer_grew_once() {
+    let w = world();
+    let (a, _b, mut more, group) = grows(&w, "LOSES");
+    let ids: Vec<String> = more.iter().map(|d| d.user_id().to_owned()).collect();
+    *a.wire.lost.lock().unwrap() = Some("POST /v1/groups/");
+    shared::add_to_group(&*a, &group, &ids).unwrap().unwrap();
+    assert!(a.wire.lost.lock().unwrap().is_none(), "nothing was lost");
+    grown(&a, &group, &mut more);
+}
+
 /// What another process does to the state it shares with the client under test, `(user, group)` those asked about.
 type Does = fn(&mut Client, &str, &str);
 
