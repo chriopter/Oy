@@ -238,7 +238,7 @@ def test_every_nodes_page_shows_the_same_and_two_go_on_without_the_third(tmp_pat
         urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/feedback/done", data=b"hub=live&id=12&done=1",
                                                       headers={"Cf-Access-Jwt-Assertion": "x", "Cookie": cookie()}), timeout=10)
         for n in nodes:
-            assert "live:12" in m.get(n, "/done.json")
+            wait_until(lambda n=n: "live:12" in m.get(n, "/done.json"), 30, f"{n['id']} has the mark")
         # The collector: the writer (the first page by name) computes the slow figures, the others take them.
         for n in nodes:
             m.collect(n)
