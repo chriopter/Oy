@@ -138,8 +138,16 @@ async fn one_at_a_time(beside: Option<&str>) {
     cluster.kill(0);
     let _ = first.wait();
     cluster.restart(0).await;
-    let done = cluster.command(0, &["group-send-back"]);
-    assert!(done.starts_with("ok: "), "{done}");
+    let (code, out, err) = cluster.try_command(0, &["group-send-back"]);
+    if code != Some(0) {
+        // This start of hub 0 has not seen one of the earlier build since the stop: named, and what to do.
+        assert!(beside.is_some() && err.contains("hub-2 runs an earlier build"), "{out}{err}");
+        let section = cluster.group_send.take();
+        cluster.restart_with(2, &[("YO_TEST_BIN", beside.unwrap())]).await;
+        cluster.group_send = section;
+        let done = cluster.command(0, &["group-send-back"]);
+        assert!(done.starts_with("ok: "), "{done}");
+    }
     wait_for("the entry gone at every hub", Duration::from_secs(20), || (0..3).all(|i| has(&cluster, i) == 0)).await;
     assert_eq!(gets(&ann.phones[0], &cluster.urls[1], 6).await.len(), 6);
 }
@@ -235,6 +243,99 @@ async fn rows_at_a_hub_of_the_release_before_keep_the_way_back_from_its_end() {
     let done = cluster.command(0, &["group-send-back"]);
     assert!(done.starts_with("ok: 0 waiting"), "{done}");
     assert_eq!(gets(&ann.phones[0], &cluster.urls[2], 3).await.len(), 3);
+}
+
+/// Files of hub `i`, which is stopped, put aside or, `back`, there again: as it was then.
+fn aside(cluster: &MurmCluster, i: usize, back: bool) {
+    let (hub, kept) = (cluster.root.join(format!("hub-{i}")), cluster.root.join("aside"));
+    fs::create_dir_all(&kept).unwrap();
+    let (from, to) = if back { (&kept, &hub) } else { (&hub, &kept) };
+    for name in ["stray.db", "stray.db-wal", "stray.db-shm"] {
+        let _ = fs::remove_file(to.join(name));
+        if from.join(name).exists() {
+            fs::copy(from.join(name), to.join(name)).unwrap();
+        }
+    }
+}
+
+/// Hub 0 misses the deletes of what its phone acknowledged, as one killed before its own was written: all others know
+/// them, and no query to all of them tells of its rows. `ok:` comes only once they are gone there. Else, once the word of
+/// the deletes is gone, the phone gets them again: here a day at the release before, and then this one again.
+async fn missed_deletes(at: usize, seen_before: bool) {
+    let mut cluster = cluster(|_| {}).await;
+    all_on(&cluster).await;
+    cluster.three_voters().await;
+    let ann = member(&cluster, "missedann", &[0], NEW).await;
+    let phone = &ann.phones[0];
+    known_build(&cluster, phone, NEW).await;
+    some_for(&cluster, &ann, 1, 3).await;
+    let ids: Vec<u64> = gets(phone, &cluster.urls[0], 3).await.iter().map(|item| item.id).collect();
+    wait_for("all at hub-0", Duration::from_secs(20), || rows(&cluster, "group_message")[0] == 3).await;
+    cluster.kill(0);
+    aside(&cluster, 0, false);
+    cluster.restart(0).await;
+    cluster.three_voters().await;
+    assert_eq!(definite(async || ack_status(phone, &cluster.urls[1], ids.clone()).await.as_u16()).await, 204);
+    none_left(&cluster).await;
+    cluster.kill(0);
+    aside(&cluster, 0, true);
+    let there: i64 = stopped(&cluster, 0)
+        .query_row("SELECT count(*) FROM records WHERE deleted IS NULL AND id LIKE 'group_message%'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(there, 3);
+    if seen_before {
+        put_back(&mut cluster, 0).await;
+    } else {
+        cluster.restart(0).await;
+    }
+    cluster.three_voters().await;
+    eprintln!("MISSED before: {:?}", rows(&cluster, "group_message"));
+    let done = cluster.command(at, &["group-send-back"]);
+    assert!(done.starts_with("ok: 0 waiting"), "{done}");
+    let left = rows(&cluster, "group_message");
+    for i in 0..3 {
+        put_back(&mut cluster, i).await;
+    }
+    for i in 0..3 {
+        cluster.kill(i);
+        stopped(&cluster, i)
+            .execute("DELETE FROM records WHERE deleted IS NOT NULL AND id LIKE 'group_%'", [])
+            .unwrap();
+    }
+    // All at once: one alone has no majority to start with.
+    for i in 0..3 {
+        (cluster.hubs[i], cluster.urls[i]) = cluster.spawn_with(i, Launch::Again, &[]).await;
+    }
+    for i in 0..3 {
+        cluster.wait_serving(i).await;
+    }
+    all_on(&cluster).await;
+    let mut again = 0;
+    for _ in 0..20 {
+        for url in &cluster.urls {
+            again = again.max(inbox(phone, url, NEW, 0).await.len());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    eprintln!(
+        "MISSED at hub-{at}, hub-0 at a release before {seen_before}: {left:?} after ok, {again} handed out again"
+    );
+    assert_eq!((left, again), (vec![0, 0, 0], 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_a_hub_missed_is_there_before_the_way_back_ends() {
+    missed_deletes(1, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_the_hub_that_goes_back_missed_is_there_before_its_end() {
+    missed_deletes(0, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delete_missed_at_a_hub_of_the_release_before_is_there_before_the_end() {
+    missed_deletes(1, true).await;
 }
 
 fn seeds(usual: &str) -> Vec<u64> {
@@ -422,6 +523,17 @@ impl Way {
         path
     }
 
+    /// The rows of hub `i`, by whether they are `deleted` ("NULL", "NOT NULL").
+    fn rows_of(&self, i: usize, deleted: &str) -> Ids {
+        let sql = format!(
+            "SELECT CAST(substr(id,15) AS INTEGER) FROM records
+             WHERE substr(id,1,14)='group_message'||char(0) AND deleted IS {deleted}"
+        );
+        let db = self.cluster.db(i, "stray");
+        let mut found = db.prepare(&sql).unwrap();
+        found.query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+    }
+
     /// Asked of `hubs`: everything not acknowledged is handed out. The path of each that is not, and a line of counts.
     async fn verdict(&mut self, what: &str, hubs: &[usize]) -> Vec<String> {
         let started = tokio::time::Instant::now();
@@ -575,8 +687,10 @@ async fn killed(step: &str, nth: u64, elsewhere: bool, seed: u64) -> Vec<String>
     way.unsay(first, "stop");
     if elsewhere {
         let down = ended(begun(&way.cluster, other, &BACK), MOST).await;
-        if !down.starts_with("Some(1)") || !down.contains(&format!("hub-{first}")) {
-            wrong.push(format!("{what}: with the first down an error that names it, not: {down}"));
+        // If the first led the mesh, there may be nobody yet to begin it with.
+        let names_it = down.contains(&format!("hub-{first}")) || down.contains("no read point");
+        if !down.starts_with("Some(2)") || !names_it {
+            wrong.push(format!("{what}: with the first down an error that says so, not: {down}"));
         }
     }
     way.cluster.restart(first).await;
@@ -662,8 +776,9 @@ async fn a_way_back_whose_caller_is_gone_goes_on_and_loses_nothing() {
 
 /// Hub 2 takes a message and stands still at `step`: `looked`, it knows that they are taken and has stored nothing;
 /// `taken`, just before the row is put. The one request alone, or the `whole` hub (SIGSTOP). Meanwhile the way back at
-/// hub 0, which waits as long as an operator's. After its end the message goes on: it is not stored, and its sender
-/// hears "later". With the whole hub still there is no end before it is back.
+/// hub 0, which waits as long as an operator's, longer than a hub works on a request (60 s): its sender hears that by
+/// then and sends it again. After the end of the way back the message goes on: none of it stays. With the whole hub
+/// still there is no end before it is back.
 async fn stands_still(whole: bool, step: &str) -> Vec<String> {
     let mut way = waiting(&mut Dice(7), [0, 1, 2, 0]).await;
     // The clusters' minute is shorter.
@@ -680,7 +795,7 @@ async fn stands_still(whole: bool, step: &str) -> Vec<String> {
     if whole {
         way.cluster.signal(2, "-STOP");
         let said = ended(begun(&way.cluster, 0, &BACK), MOST).await;
-        assert!(said.starts_with("Some(1)") && said.contains("hub-2"), "{said}");
+        assert!(said.starts_with("Some(2)") && said.contains("hub-2"), "{said}");
         way.say(2, "on", "");
         way.cluster.signal(2, "-CONT");
     }
@@ -688,12 +803,18 @@ async fn stands_still(whole: bool, step: &str) -> Vec<String> {
     let said = ended(begun(&way.cluster, 0, &BACK), MOST).await;
     assert!(said.starts_with("Some(0) ok"), "{said}");
     assert!(began.elapsed() > Duration::from_secs(65), "{:?}", began.elapsed());
-    if !whole {
-        assert!(!sending.is_finished(), "it still stands");
-        way.say(2, "on", "");
-    }
+    // Its own look at the time may come before the end of the request if the whole hub stood still.
     let status = tokio::time::timeout(Duration::from_secs(60), sending).await.unwrap().unwrap();
-    assert_eq!(status, 503, "sent again by its sender");
+    assert!(status == 408 || whole && status == 503, "sent again by its sender: {status}");
+    // Of a request that ended nothing goes on: not even a row about to be put.
+    if !whole {
+        let before: Ids = way.had.iter().flat_map(|had| had.sent.iter().copied()).collect();
+        let put_and_deleted = || !way.rows_of(2, "NOT NULL").is_subset(&before);
+        assert!(!put_and_deleted(), "it still stands");
+        way.say(2, "on", "");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!put_and_deleted(), "nothing of it was put");
+    }
     wait_for("none of them is left", Duration::from_secs(20), || rows(&way.cluster, "group_message") == [0, 0, 0])
         .await;
     way.verdict(&format!("stood still at {step}, the whole hub {whole}"), &[0, 1, 2]).await

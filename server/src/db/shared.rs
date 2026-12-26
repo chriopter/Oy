@@ -211,14 +211,16 @@ pub(crate) struct Left {
 }
 
 /// One pass of the way back: rows made ordinary envelopes, kept for devices whose app does not read them, those that
-/// could not be made one this time with the last reason, and those that were gone before their turn (acknowledged, or
-/// made one by another node).
+/// could not be made one this time with the last reason, those that were gone before their turn (acknowledged, or
+/// made one by another node), and copies a node still had of deleted ones (`Store::end_hidden`; looked for only once
+/// there is nothing else).
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Pass {
     pub made: usize,
     pub kept: usize,
     pub stay: usize,
     pub gone: usize,
+    pub hidden: usize,
     pub why: String,
 }
 
@@ -819,7 +821,12 @@ impl Store {
             let page = page.map_err(sql_err)?;
             staged::note(self.node_id(), "-", || format!("page {} {}", page.rows.len(), page.complete));
             super::cleared(page.complete)?;
-            let Some(last) = page.rows.last().map(|row| row.id.clone()) else { return Ok(pass) };
+            let Some(last) = page.rows.last().map(|row| row.id.clone()) else {
+                if pass.made + pass.stay + pass.gone == 0 {
+                    pass.hidden = self.end_hidden().await?;
+                }
+                return Ok(pass);
+            };
             let read = |row: &Row| serde_json::from_str::<RowOf>(&row.value).map_err(sql_err);
             let rows =
                 page.rows.iter().map(|row| Ok((row.id.as_str(), read(row)?))).collect::<rusqlite::Result<Vec<_>>>()?;
@@ -865,6 +872,55 @@ impl Store {
             }
             after = last;
         }
+    }
+
+    /// Deletes once more what a node still has although another knows that it is deleted, and says how many. A delete goes
+    /// to the others first: a node that ends before its own is written has the row still, and no query to all of them
+    /// tells of it. It would be handed out again once the word of the delete is gone, which Murmur drops after a day, and
+    /// a release before in between does not mend it. Asked of each node by itself, a release before with these tables too.
+    async fn end_hidden(&self) -> rusqlite::Result<usize> {
+        const PAGE: usize = 128;
+        let has = self.group_nodes();
+        let members = self.handle.members().into_iter().filter(|m| !m.retired && (m.live || has.contains(&m.name)));
+        let mut hidden = 0;
+        for (node, id) in members.map(|m| (m.name, m.id)) {
+            let silent =
+                |why: String| sql_err(std::io::Error::other(format!("{node} does not say what it still has ({why})")));
+            let alone = [node.as_str()];
+            let mut all: Vec<&str> = has.iter().map(String::as_str).filter(|n| *n != node).collect();
+            all.push(&node);
+            let mut after = String::new();
+            loop {
+                let from = [Value::Text(after)];
+                let page = match self.handle.query_stray("group_message", PAST, &from, "id", PAGE, &alone).await {
+                    Err(error) if !has.contains(&node) && error.to_string().contains("no such table") => break,
+                    page => page.map_err(|e| silent(e.to_string()))?,
+                };
+                super::cleared(page.complete).map_err(|e| silent(e.to_string()))?;
+                let Some(last) = page.rows.last().map(|row| row.id.clone()) else { break };
+                let ask = async |ids: BTreeSet<String>, of: &[&str]| -> rusqlite::Result<BTreeSet<String>> {
+                    let wanted = [Value::Text(serde_json::json!(ids).to_string())];
+                    let page = self.handle.query_stray("group_message", BY_ID, &wanted, "id", PAGE, of).await;
+                    let page = page.map_err(|e| silent(e.to_string()))?;
+                    super::cleared(page.complete).map_err(|e| silent(e.to_string()))?;
+                    Ok(page.rows.into_iter().map(|row| row.id).collect())
+                };
+                let there: BTreeSet<String> = page.rows.into_iter().map(|row| row.id).collect();
+                let known = ask(there.clone(), &all).await?;
+                let missing: BTreeSet<String> = there.difference(&known).cloned().collect();
+                if !missing.is_empty() {
+                    // This node had it before and after it was asked with the others: so one of them knows of a delete.
+                    // Else it may have gone from one node to another meanwhile.
+                    for row in ask(missing, &alone).await? {
+                        hidden += 1;
+                        staged::note(self.node_id(), &row, || format!("hidden at {node}"));
+                        self.handle.delete_stray_on("group_message", &row, &[id]).await.map_err(sql_err)?;
+                    }
+                }
+                after = last;
+            }
+        }
+        Ok(hidden)
     }
 
     /// Puts the ordinary envelope of a row that is still there: whether it lies now, by this put or one before. Not if
@@ -1806,7 +1862,7 @@ mod tests {
         builds(&store, &BEN, Some(1), None);
         let pass = |made, gone, stay| {
             let why = if stay > 0 { "their body is at no node that answers" } else { "" };
-            Pass { made, kept: 0, stay, gone, why: why.into() }
+            Pass { made, kept: 0, stay, gone, hidden: 0, why: why.into() }
         };
         assert_eq!(store.wait(store.unshare()).unwrap(), pass(3, 1, 1), "the acknowledged one is not made one");
         assert_eq!(store.wait(store.unshare()).unwrap(), pass(0, 0, 1), "only the one without its body");

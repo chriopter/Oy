@@ -590,9 +590,14 @@ impl Hub {
                     if pass.made > 0 {
                         moved = std::time::Instant::now();
                     }
-                    let open = pass.made + pass.stay + pass.gone + others.len();
+                    let open = pass.made + pass.stay + pass.gone + pass.hidden + others.len();
                     none = if open == 0 && calm { none + 1 } else { 0 };
                     last = match (pass.stay, pass.gone) {
+                        (0, 0) if pass.hidden > 0 => format!(
+                            "{} were deleted, and a node still had them (one that comes with each pass: it does not take \
+                             the delete)",
+                            pass.hidden
+                        ),
                         (0, 0) if others.is_empty() && !calm => "a node was away until just now".to_owned(),
                         (0, 0) => String::new(),
                         (0, gone) => format!(
