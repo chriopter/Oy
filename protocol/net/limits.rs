@@ -104,6 +104,9 @@ pub fn ohttp_pq_request_padded(len: usize) -> Option<usize> {
         .map(|b| b - OHTTP_PQ_REQUEST_OVERHEAD)
 }
 
+/// The largest logo of a service an app gets (spec 4.5): its answer fits the 64 KiB bucket.
+pub const MAX_SERVICE_LOGO: usize = 60 * 1024;
+
 /// A blob ticket's lifetime (spec 4.1): 5 minutes.
 pub const TICKET_MS: u64 = 5 * 60 * 1000;
 /// A wrapped request's inner `Date` may differ from the hub's clock by this much (spec 4.1).

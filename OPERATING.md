@@ -732,7 +732,8 @@ address from outside, at every node: `/v1/svc/NAME/hook/…`, and with `service_
 (oy-deploy `[cloudflare] routes`: `{ hostname = "api.example.org", port = 8080 }`, the hub's port); a new service needs nothing there. Every other service, and every other path on that host: `404`.
 The host's own pages, at every node alike: `/services`, the services of the checkout as a list for the web (each one's
 name, group, about, bridge and logo path; any page may read it, cached an hour), `/services/FOLDER.png` their logos,
-and `/` a redirect to `service_api_home` (`[services] api_home`, an `https://` address; without it `404`). A web call
+and `/` a redirect to `service_api_home` (`[services] api_home`, an `https://` address; without it `404`). The apps get
+the same list and logos from the hub itself, inside OHTTP (`/v1/services`; a logo over 60 KiB not). A web call
 goes to this node's instance first; where none runs here (its program gone, the runner down, a node starting) the hub
 hands it to the mesh (the synced `service_hook`, the request with its body of at most 64 KB): a node whose instance runs
 takes it through its claim (one node only), answers it, and the node the call came to sends that answer, then the row

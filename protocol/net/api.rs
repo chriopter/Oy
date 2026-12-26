@@ -137,6 +137,20 @@ pub fn blob_close_path(id: &crate::seal::control::BlobId, fetches: u32) -> Strin
 /// one whose answer was lost and that is sent again counts once (spec 4.3). It names neither device nor account.
 pub const HEADER_BLOB_ACK: &str = "yo-blob-ack";
 
+/// `GET`, anonymous: the services' catalog (spec 4.5), the JSON the services' API host has at `/services`.
+/// `GET {SERVICES}/NAME.png`: a logo of it, at most `limits::MAX_SERVICE_LOGO` bytes; `404` none.
+pub const SERVICES: &str = "/v1/services";
+
+/// The path of a logo as the catalog names it (`/services/NAME.png?v=MARK`), or none for anything else.
+pub fn service_logo_path(logo: &str) -> Option<String> {
+    let (name, mark) = logo.strip_prefix("/services/")?.split_once(".png")?;
+    let plain = |text: &str| {
+        (1..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    };
+    let marked = mark.is_empty() || mark.strip_prefix("?v=").is_some_and(plain);
+    (plain(name) && marked).then(|| format!("{SERVICES}/{name}.png{mark}"))
+}
+
 /// `POST`: a request wrapped to the hub's OHTTP key (spec 4.1, RFC 9458), answered wrapped.
 pub const OHTTP: &str = "/v1/ohttp";
 /// What this hub offers, as JSON: `{"link": true}` when it adds devices (`YO_ADD_DEVICES`, spec 2.5).
@@ -183,6 +197,8 @@ pub fn anonymous(method: &str, path: &str) -> bool {
     (method == "POST" && path.starts_with(&format!("{INBOX}/")) && path != INBOX_ACK)
         || path.starts_with(&format!("{BLOBS}/"))
         || path.starts_with("/v1/help/")
+        || path == SERVICES
+        || path.starts_with(&format!("{SERVICES}/"))
         || path.starts_with(&format!("{GROUPS}/"))
         || (method == "POST" && (path == GROUP_CREDENTIAL || path == GROUP_SEND))
 }
@@ -1010,6 +1026,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_logo_s_path_is_only_one_of_the_catalog() {
+        let path = |logo: &str| service_logo_path(logo);
+        assert_eq!(path("/services/ifttt.png?v=1f7f3249").as_deref(), Some("/v1/services/ifttt.png?v=1f7f3249"));
+        assert_eq!(path("/services/my-bot_2.png").as_deref(), Some("/v1/services/my-bot_2.png"));
+        for bad in [
+            "",
+            "/services/.png",
+            "/services/a.svg",
+            "/services/../inbox.png",
+            "/services/a/b.png",
+            "/services/a.png?u=1",
+            "/services/a.png?v=",
+            "/services/a.png?v=1&u=2",
+            "/services/a.png\n",
+            "//evil.example/a.png",
+            "https://evil.example/services/a.png",
+        ] {
+            assert_eq!(path(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn only_requests_naming_nobody_are_anonymous() {
         assert!(anonymous("POST", &deliver_path(&[1; 16])));
         assert!(anonymous("DELETE", "/v1/blobs/abc"));
@@ -1020,6 +1058,7 @@ mod tests {
             assert!(anonymous("POST", path), "{path}");
         }
         assert!(anonymous("GET", HELP_MESSAGES));
+        assert!(anonymous("GET", SERVICES) && anonymous("GET", "/v1/services/ifttt.png?v=1"));
         // Groups by their zkgroup proof (spec 3.4); the day's auth credential names the account.
         assert!(
             anonymous("PUT", &group_path(&[1; GROUP_ID_LEN])) && anonymous("POST", &group_path(&[1; GROUP_ID_LEN]))

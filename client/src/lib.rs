@@ -54,6 +54,7 @@ pub mod relay;
 pub mod sealed;
 pub mod security;
 mod send_once;
+pub mod services;
 pub mod shared;
 pub mod shared_media;
 mod siblings;

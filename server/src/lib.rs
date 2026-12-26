@@ -744,6 +744,9 @@ impl Hub {
             .route("/", get(|| async { axum::response::Html(include_str!("index.html")) }))
             .route("/v1/link/{id}", get(link::get_link))
             .route("/v1/link/{id}/key", get(link::get_link_key))
+            // The services' catalog for the apps (spec 4.5), from memory.
+            .route(api::SERVICES, get(services::get_catalog))
+            .route("/v1/services/{logo}", get(services::get_logo))
             .route(
                 "/v1/blobs/{id}",
                 put(blobs::put_blob).get(blobs::get_blob).delete(blobs::delete_blob).post(blobs::close_blob),

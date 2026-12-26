@@ -3865,7 +3865,7 @@ fn api_page(hub: &Hub, method: &Method, path: &str) -> Option<Response> {
     if method != Method::GET && method != Method::HEAD {
         return Some(StatusCode::METHOD_NOT_ALLOWED.into_response());
     }
-    let list = hub.services.get().map(|s| s.web_list()).unwrap_or_default();
+    let list = listed(hub);
     let cached = (header::CACHE_CONTROL, "public, max-age=3600");
     Some(match path {
         "/" => match hub.config.services.api_home.as_deref().and_then(|to| header::HeaderValue::from_str(to).ok()) {
@@ -3873,12 +3873,10 @@ fn api_page(hub: &Hub, method: &Method, path: &str) -> Option<Response> {
             None => StatusCode::NOT_FOUND.into_response(),
         },
         "/services" => {
-            let json = if list.json.is_empty() { "[]".to_owned() } else { list.json.clone() };
             let kind = (header::CONTENT_TYPE, "application/json; charset=utf-8");
-            ([kind, cached, (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], json).into_response()
+            ([kind, cached, (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], catalog(&list)).into_response()
         }
-        _ => match path.strip_prefix("/services/").and_then(|f| f.strip_suffix(".png")).and_then(|f| list.logos.get(f))
-        {
+        _ => match path.strip_prefix("/services/").and_then(|file| logo(&list, file)) {
             Some(png) => {
                 let kind = (header::CONTENT_TYPE, "image/png");
                 ([kind, cached, (header::X_CONTENT_TYPE_OPTIONS, "nosniff")], png.clone()).into_response()
@@ -3886,6 +3884,47 @@ fn api_page(hub: &Hub, method: &Method, path: &str) -> Option<Response> {
             None => StatusCode::NOT_FOUND.into_response(),
         },
     })
+}
+
+/// The services of the checkout and their logos; without services, none.
+fn listed(hub: &Hub) -> Arc<oy_svc_host::list::List> {
+    hub.services.get().map(|s| s.web_list()).unwrap_or_default()
+}
+
+fn catalog(list: &oy_svc_host::list::List) -> String {
+    if list.json.is_empty() {
+        "[]".to_owned()
+    } else {
+        list.json.clone()
+    }
+}
+
+/// The logo `file` names (`FOLDER.png`).
+fn logo<'a>(list: &'a oy_svc_host::list::List, file: &str) -> Option<&'a Vec<u8>> {
+    list.logos.get(file.strip_suffix(".png")?)
+}
+
+/// `GET /v1/services`: `/services` of the API host for the apps (spec 4.5), so inside OHTTP only.
+pub(crate) async fn get_catalog(
+    State(hub): crate::request::Hubs,
+    axum::extract::ConnectInfo(peer): crate::request::Peer,
+    headers: HeaderMap,
+) -> crate::error::Res<String> {
+    hub.limit_anonymous(peer, &headers)?;
+    Ok(catalog(&listed(&hub)))
+}
+
+/// `GET /v1/services/FOLDER.png`: a logo, `404` for none or one larger than an app gets.
+pub(crate) async fn get_logo(
+    State(hub): crate::request::Hubs,
+    axum::extract::ConnectInfo(peer): crate::request::Peer,
+    UrlPath(file): UrlPath<String>,
+    headers: HeaderMap,
+) -> crate::error::Res<Vec<u8>> {
+    hub.limit_anonymous(peer, &headers)?;
+    let list = listed(&hub);
+    let png = logo(&list, &file).filter(|png| png.len() <= oyip::net::limits::MAX_SERVICE_LOGO);
+    png.cloned().ok_or_else(|| crate::error::refuse(StatusCode::NOT_FOUND))
 }
 
 /// `/NAME/REST?QUERY` on the API host as the hub's `/v1/svc/NAME/hook/REST?QUERY`; None for anything else.
