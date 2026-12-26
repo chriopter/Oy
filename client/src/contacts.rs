@@ -3,6 +3,11 @@ use super::*;
 /// One side of a safety number: a user id and its account key.
 type Side = (Vec<u8>, Key);
 
+/// The safety code waits for the contact's key: asked for as it is opened, so the hub was not reached.
+fn no_key_yet() -> Error {
+    Error::Network("the contact's key is not here yet".into())
+}
+
 impl<C: AppContent> Client<C> {
     /// The person says yes to them here, whichever way (writes, adds, accepts, unblocks): a contact from now on, made if
     /// there is none yet. The one place that notes it (`Contact::written_to`).
@@ -186,7 +191,7 @@ impl<C: AppContent> Client<C> {
             user: user.to_owned(),
             handles: c.handles.clone(),
             name: c.name.clone(),
-            verified: c.verified,
+            verified: c.is_verified(),
             code: c.code && !c.verified,
             unconfirmed: c.unconfirmed,
             blocked: c.blocked,
@@ -211,7 +216,7 @@ impl<C: AppContent> Client<C> {
                 user,
                 handles: c.handles.clone(),
                 name: c.name.clone(),
-                verified: c.verified,
+                verified: c.is_verified(),
                 code: c.code && !c.verified,
                 unconfirmed: c.unconfirmed,
                 blocked: c.blocked,
@@ -237,9 +242,9 @@ impl<C: AppContent> Client<C> {
             .collect()
     }
 
-    /// The account key a contact is pinned to (hex): what the safety number is made of (2.3).
+    /// The account key a contact is pinned to (hex): what the safety number is made of (2.3). None: not here yet.
     pub fn account_key_of(&self, user: &str) -> Option<String> {
-        self.state.contacts.get(user).map(|c| hex(&c.account_key))
+        self.state.contacts.get(user).filter(|c| c.has_key()).map(|c| hex(&c.account_key))
     }
 
     /// The contact a handle names, as this device knows it.
@@ -313,7 +318,8 @@ impl<C: AppContent> Client<C> {
         Ok((user, shown))
     }
 
-    /// The safety number with a contact (spec 2.3): this user's id and account key, and theirs as pinned here.
+    /// The safety number with a contact (spec 2.3): this user's id and account key, and theirs as pinned here. An error
+    /// until their key is here (`refresh_contact_identity`), as for the code and what is compared with it.
     pub fn safety_number(&self, who: &str) -> Result<String> {
         let (version, (mine, my_key), (theirs, key)) = self.safety_sides(who)?;
         identity::safety_number(version, (&mine, &my_key), (&theirs, &key))
@@ -324,7 +330,11 @@ impl<C: AppContent> Client<C> {
     /// match also says both see the same identities.
     fn safety_sides(&self, who: &str) -> Result<(u32, Side, Side)> {
         let user = self.contact_user(who)?;
-        let key = self.state.contacts.get(&user).ok_or(Error::NoSuchAccount)?.account_key;
+        let contact = self.state.contacts.get(&user).ok_or(Error::NoSuchAccount)?;
+        if !contact.has_key() {
+            return Err(no_key_yet());
+        }
+        let key = contact.account_key;
         let (mut mine, mut theirs) = (unhex(&self.state.user_id).unwrap_or_default(), unhex(&user).unwrap_or_default());
         let version = match (self.own_identity_key(), self.state.identities.get(&user)) {
             (Some(own), Some(pin)) => {
@@ -349,12 +359,16 @@ impl<C: AppContent> Client<C> {
         identity::safety_code_matches(version, (&mine, &my_key), (&theirs, &key), scanned)
     }
 
-    /// Marks a contact verified (or not) after comparing safety numbers. Any contact can be verified (spec 2.3).
+    /// Marks a contact verified (or not) after comparing safety numbers. Any contact whose key is here can be verified
+    /// (spec 2.3).
     pub fn set_verified(&mut self, who: &str, verified: bool) -> Result<()> {
         let user = self.contact_user(who)?;
         // Saved, or not made at all: a change kept only in memory would hold until a restart undid it.
         self.atomic(|c| {
             let contact = c.state.contacts.get_mut(&user).ok_or(Error::NoSuchAccount)?;
+            if verified && !contact.has_key() {
+                return Err(no_key_yet());
+            }
             contact.verified = verified;
             contact.code &= verified;
             c.store_binding(&user);

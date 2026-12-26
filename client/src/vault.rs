@@ -1173,10 +1173,21 @@ impl<C: AppContent> Client<C> {
 
     /// Before the safety number is shown (spec 2.3): the contact looked up again, so its identity is pinned (or
     /// checked) here as on its side. Both sides doing so show the same number, version 3 once both have an identity.
+    /// A contact whose account key is not here yet (known from the storage or a group) is pinned to the one the lookup
+    /// names, just as by a first message: the next one goes with it, and another key after is a change.
     pub fn refresh_contact_identity(&mut self, who: &str) -> Result<()> {
         let user = self.contact_user(who)?;
         let id = user_bytes(&user)?;
-        self.lookup(&Handle::user(&id), 0, Vec::new()).map(drop)
+        let (found, username) = self.lookup(&Handle::user(&id), 0, Vec::new())?;
+        if self.state.contacts.get(&user).is_none_or(|c| c.has_key()) {
+            return Ok(());
+        }
+        // Their page first: it may say which key the person checked on another device (`first_binding`).
+        self.page_of_opened(&user)?;
+        self.atomic(|c| {
+            c.pin(&user, found.account_key, username);
+            c.persist()
+        })
     }
 
     /// A contact whose devices the pinned identity does not all vouch for: looked up again (its roster may be newer).

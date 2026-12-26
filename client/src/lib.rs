@@ -2538,11 +2538,13 @@ impl<C: AppContent> Client<C> {
         let contact =
             self.state.contacts.entry(user.to_owned()).or_insert_with(|| Contact { account_key, ..Contact::default() });
         if contact.account_key != account_key {
-            let known = contact.account_key != [0; 32] && !stateless;
+            let known = contact.has_key() && !stateless;
             contact.account_key = account_key;
             // A checked contact's new key is held until confirmed: the warning before the message (spec 2.3).
-            // Stateless: a hold from before the flag goes too.
-            contact.unconfirmed = !stateless && (contact.unconfirmed || contact.verified || contact.code);
+            // Stateless: a hold from before the flag goes too. A mark counts only for a key that is here; the first
+            // key is no change, so nothing is held.
+            let checked = known && (contact.verified || contact.code);
+            contact.unconfirmed = !stateless && (contact.unconfirmed || checked);
             (contact.verified, contact.code) = (false, false);
             self.forget_device(user);
             if known {

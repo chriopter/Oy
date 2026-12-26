@@ -811,13 +811,26 @@ pub struct Slot {
     pub slot: u8,
 }
 
+impl Contact {
+    /// Whether their account key is here. A contact made from the storage, or as a group's member, has none yet: it comes
+    /// with the first lookup or message (`Client::pin`).
+    pub fn has_key(&self) -> bool {
+        self.account_key != [0; 32]
+    }
+
+    /// Verified with the person: only ever said of a key that is here (spec 2.3).
+    pub fn is_verified(&self) -> bool {
+        self.verified && self.has_key()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Contact {
     /// PING routing state; hidden only until explicitly added or written to.
     pub probe_service: bool,
     pub probe_reply_tag: [u8; 32],
     pub probe_pending: Option<[u8; 32]>,
-    /// The account key pinned on first contact, or the one confirmed after a change.
+    /// The account key pinned on first contact, or the one confirmed after a change; zero: not here yet (`has_key`).
     pub account_key: Key,
     pub name: Option<String>,
     pub verified: bool,

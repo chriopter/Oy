@@ -53,7 +53,7 @@ impl<C: AppContent> Client<C> {
                 return true;
             }
             status.contacts += 1;
-            status.verified += contact.verified as u32;
+            status.verified += contact.is_verified() as u32;
             for device in &contact.devices {
                 status.devices += 1;
                 let usable = self.address(user, device.slot).is_ok_and(|a| self.records.usable(&a));
