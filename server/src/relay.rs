@@ -162,11 +162,17 @@ impl Hub {
             Ok("http") => "http",
             _ => "https",
         };
-        let answer = client
-            .get(format!("{scheme}://{host}/.well-known/yo-hub"))
-            .send()
-            .await
-            .map_err(|e| format!("no answer: {}", e.without_url()))?;
+        self.answers_at(client, &format!("{scheme}://{host}")).await
+    }
+
+    /// `answers_as_me` for the address `base`. It names an app this node serves: a request that names none is answered
+    /// for `yo` alone, and a network without that app found no node of its own.
+    async fn answers_at(&self, client: &reqwest::Client, base: &str) -> Result<(), String> {
+        let mut request = client.get(format!("{base}/.well-known/yo-hub"));
+        if let Some(app) = self.apps().iter().find(|app| !app.config.disabled) {
+            request = request.header(api::HEADER_APP, format!("{}/hub/0", app.name()));
+        }
+        let answer = request.send().await.map_err(|e| format!("no answer: {}", e.without_url()))?;
         if !answer.status().is_success() {
             return Err(format!("answered {}", answer.status().as_u16()));
         }
@@ -301,6 +307,22 @@ mod tests {
         let untrusted = Hub::new(Config::for_tests(), push).unwrap();
         untrusted.relays.set(vec![at("hub-2", "FRA")]);
         assert_eq!(ask(&untrusted, Some("8f1e-AMS"), Some("192.0.2.7"), loopback).await, None);
+    }
+
+    /// A node finds itself behind its relay host whichever apps its network serves, `yo` or not.
+    #[tokio::test]
+    async fn a_node_knows_itself_whatever_its_apps_are() {
+        use crate::config::AppConfig;
+        for names in [&["yo"][..], &["alpha"], &["alpha", "beta"]] {
+            let apps = names.iter().map(|name| AppConfig::for_tests(name)).collect();
+            let push = Arc::new(crate::push::Recorder::default());
+            let hub = Hub::new(Config { apps, ..Config::for_tests() }, push).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let serving = tokio::spawn(hub.clone().serve(listener, std::future::pending::<()>()));
+            assert_eq!(hub.answers_at(&reqwest::Client::new(), &base).await, Ok(()), "{names:?}");
+            serving.abort();
+        }
     }
 
     fn at(node: &str, colo: &str) -> Candidate {
