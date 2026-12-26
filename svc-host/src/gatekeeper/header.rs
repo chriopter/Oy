@@ -187,6 +187,8 @@ mod tests {
             assert!(Header::parse(&bad, "yogpt").is_err(), "{bad}");
         }
         assert!(Header::parse("", "").is_err());
+        assert!(Header::parse(&(GOOD.to_owned() + "awake = true\n"), "yogpt").is_ok(), "a service that never sleeps");
+        assert!(Header::parse(&(GOOD.to_owned() + "awake = \"yes\"\n"), "yogpt").is_err());
         let with = |back: &str, call: &str| {
             let connect =
                 format!("external = true\n[bridge]\nclient_id = \"c\"\nreturn_url = \"{back}\"\ncall_urls = [\"{call}\"]\nkey_header = \"X-Key\"\nhelp_url = \"{back}\"\n");

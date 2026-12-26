@@ -909,6 +909,57 @@ def test_a_service_sleeps_through_the_node_s_one_yo_and_a_yo_wakes_it(tmp_path):
         shutil.rmtree(root, ignore_errors=True)
 
 
+@pytest.mark.skipif(not (OY and CLIENT and APP_CLI), reason="needs oy, oy-client and an app's CLI (OY_TEST_YO_BIN)")
+@pytest.mark.skipif(local.sandbox() != "user", reason="needs a systemd of this user (the runner is its unit)")
+def test_a_service_that_says_awake_never_sleeps_and_comes_up_again_by_itself(tmp_path):
+    """Without `awake` it sleeps (the default). Its definition then says `awake = true`: every node starts it, with no
+    Yo for it, and it stays up far past `SERVICES_IDLE_S`. Its process killed, the runner started anew, Oy started
+    anew: each time it runs again by itself."""
+    import signal
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="oyw", dir="/tmp"))
+    m = AppMesh(root)
+    nodes = (1, 2, 3)
+
+    def pid(i: int):
+        """Its main process at node `i`, alive; none while it sleeps or is down."""
+        seen = here(m, i)
+        status = seen.get("status") or {}
+        found = ((status.get("processes") or {}).get("main") or {}).get("pid")
+        if seen.get("asleep") or not status.get("running") or not found or not Path(f"/proc/{found}").exists():
+            return None
+        return found
+
+    def until(what: str, true, timeout: float) -> None:
+        deadline = time.monotonic() + timeout
+        while not true():
+            assert time.monotonic() < deadline, (what, [here(m, i) for i in nodes])
+            time.sleep(1)
+
+    try:
+        m.start_service("ping", FAST, shared=True)
+        until("asleep by default", lambda: all(here(m, i).get("asleep") for i in nodes), 120)
+        with open(m.root / "services" / "ping" / "ping.toml", "a") as f:
+            f.write("awake = true\n")
+        until("started without a Yo", lambda: all(pid(i) for i in nodes), 120)
+        up = [pid(i) for i in nodes]
+        time.sleep(20)  # `SERVICES_IDLE_S` is 3 here
+        assert [pid(i) for i in nodes] == up, "it slept or started anew"
+
+        os.kill(up[0], signal.SIGKILL)
+        until("again after a crash", lambda: pid(1) not in (None, up[0]), 90)
+        subprocess.run(["systemctl", "--user", "restart", f"oy-svc-{m.node(2)['id']}-runner.service"], check=True)
+        until("again after the runner's restart", lambda: pid(2) not in (None, up[1]), 90)
+        m.local.down(purge=False)
+        m.local.up()
+        until("again after Oy's restart", lambda: all(pid(i) for i in nodes), 120)
+        time.sleep(20)
+        assert all(pid(i) for i in nodes), [here(m, i) for i in nodes]
+    finally:
+        m.finish()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def node_memory(m: "AppMesh") -> tuple[int, int, int]:
     """Bytes: the runner's unit (every service's processes and the node's `yo serve`; its anonymous memory, not the
     page cache of the accounts' files), and Oy itself (hub-1, its RSS)."""
