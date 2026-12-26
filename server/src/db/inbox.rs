@@ -807,12 +807,15 @@ impl Store {
 
     pub(crate) fn message_count(&self, d: &DeviceId, most: u32, ro: &Connection) -> rusqlite::Result<u32> {
         // What this node holds: all of it where the device fetches, elsewhere what this node took (`Db::ask_room`).
-        ro.prepare_cached(&format!(
+        let mut count = ro.prepare_cached(&format!(
             "SELECT count(*) FROM (SELECT 1 FROM message WHERE device=?1 AND {} {} LIMIT ?2)",
             undeleted!(),
             self.or_shared()
-        ))?
-        .query_row(rusqlite::params![hex(d), most], |r| r.get(0))
+        ))?;
+        let held = count.query_row(rusqlite::params![hex(d), most], |r| r.get(0))?;
+        #[cfg(test)]
+        tests::count_steps(&count);
+        Ok(held)
     }
 
     /// Whether this node holds an envelope for the device that a push would be for: none with a key of before, nor one of
@@ -1399,6 +1402,40 @@ pub(crate) mod tests {
         assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, back, far], "it only just came");
         store.arrivals.lock().unwrap().caught_up(&back, Fetching { here: true, ..came });
         assert_eq!(store.away(&devices, &conn).unwrap(), [elsewhere, far], "all asked since");
+    }
+
+    thread_local!(static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+    /// What a count of waiting envelopes cost, in SQLite's own steps: the same on any machine.
+    pub(super) fn count_steps(count: &rusqlite::Statement<'_>) {
+        let steps = count.reset_status(rusqlite::StatementStatus::VmStep);
+        STEPS.set(STEPS.get() + steps as u64);
+    }
+
+    /// A device that never fetches again (a phone thrown away, a service's device of a node long gone) has thousands
+    /// waiting. A send to its account looks at that before each delivery, and does not look each of them up.
+    #[test]
+    fn a_send_does_not_look_up_all_that_waits_for_a_device_that_never_fetches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        crate::db::initialize(&store).unwrap();
+        let (user, device, most) = ([9u8; 16], [7u8; 16], 5_000);
+        for _ in 0..2_000 {
+            let id = store.next_id(&store.read().unwrap()).unwrap();
+            store.wait(store.store_envelope(id, &device, &["hub-0".to_owned()], 1_800_000_000_000, b"yo")).unwrap();
+        }
+        let conn = store.read().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE account_device(id BLOB, user_id BLOB, number INTEGER, home_node TEXT, inbox_node TEXT)",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO temp.account_device VALUES(?1,?2,1,'hub-gone',NULL)", (&device[..], &user[..]))
+            .unwrap();
+        STEPS.set(0);
+        let near = store.rooms_to_ask(&user, &[1], most, &conn).unwrap();
+        assert_eq!(near.iter().map(|ask| ask.held).collect::<Vec<_>>(), [2_000]);
+        // One count that looks up each of the 2,000 takes 24,000 steps; the first hundred looked up and all counted, 18,500.
+        assert!(STEPS.get() < 21_000, "{} steps", STEPS.get());
     }
 
     fn devices_left(store: &Store) -> Vec<String> {
