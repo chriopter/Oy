@@ -960,8 +960,10 @@ pub(crate) fn cleared(complete: bool) -> rusqlite::Result<()> {
 /// How many rows of a retired device `clear_device_rows` deletes at once.
 const CLEARED: usize = 128;
 
-/// Deletes all that `page` finds (the ids after one, in order, `CLEARED` at most, and whether every holder answered).
-/// How many failures there were, and the first.
+/// Deletes all that `page` finds (the ids after one, in order, `CLEARED` at most, and whether every holder answered),
+/// again from the first until a pass finds nothing: while another hub clears the same device, a page can end past rows
+/// it does not show (one holder's part read before those deletes, another's after), so one pass alone is no proof. Ends
+/// too after a pass that deleted nothing. Its failures, and the first.
 async fn clear_pages<P, D>(
     page: impl Fn(String) -> P,
     delete: impl Fn(Vec<String>) -> D,
@@ -970,35 +972,38 @@ where
     P: std::future::Future<Output = std::io::Result<(Vec<String>, bool)>>,
     D: std::future::Future<Output = Vec<std::io::Result<()>>>,
 {
-    let (mut left, mut first_error) = (0, None);
-    let mut after = String::new();
     loop {
-        let (ids, complete) = match page(after).await {
-            Ok(page) => page,
-            Err(error) => return (left + 1, first_error.or(Some(error))),
-        };
-        if !complete {
-            left += 1;
-            first_error.get_or_insert_with(not_connected);
-        }
-        let full = ids.len() == CLEARED;
-        let Some(last) = ids.last().cloned() else { break };
-        for result in delete(ids).await {
-            match result {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    left += 1;
-                    first_error.get_or_insert(error);
+        let (mut left, mut first_error) = (0, None);
+        let (mut found, mut deleted) = (0, 0);
+        let mut after = String::new();
+        loop {
+            let (ids, complete) = match page(after).await {
+                Ok(page) => page,
+                Err(error) => return (left + 1, first_error.or(Some(error))),
+            };
+            if !complete {
+                left += 1;
+                first_error.get_or_insert_with(not_connected);
+            }
+            let Some(last) = ids.last().cloned() else { break };
+            found += ids.len();
+            for result in delete(ids).await {
+                match result {
+                    Ok(()) => deleted += 1,
+                    // Another hub was faster.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => deleted += 1,
+                    Err(error) => {
+                        left += 1;
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
+            after = last;
         }
-        if !full {
-            break;
+        if found == 0 || deleted == 0 {
+            return (left, first_error);
         }
-        after = last;
     }
-    (left, first_error)
 }
 
 /// An envelope: id, its bytes, when it came (ms).
