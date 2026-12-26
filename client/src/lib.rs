@@ -861,6 +861,8 @@ pub struct Client<C: AppContent> {
     new_session: bool,
     /// What is read now came encrypted once for its group: over no session, so none is answered for it.
     came_once: bool,
+    /// Its sender was a member of the group here when it arrived.
+    was_member_in: bool,
     /// A test network's build: a vault the hub no longer has is made again (`allow_vault_remake`). Off: never.
     vault_remake: bool,
     /// What the storage keeps in memory beside the state (`storage::Cache`).
@@ -1483,6 +1485,7 @@ impl<C: AppContent> Client<C> {
             receipts: Default::default(),
             new_session: false,
             came_once: false,
+            was_member_in: false,
             vault_remake: false,
             storage_cache: Default::default(),
             trust_roots: test_trust_roots(),
@@ -1815,7 +1818,7 @@ impl<C: AppContent> Client<C> {
 
     /// This device's wall clock: the system's, off by the skew a test set.
     fn device_wall(&self) -> u64 {
-        wall_ms().saturating_add_signed(self.skew_ms)
+        (self.clock)().saturating_add_signed(self.skew_ms)
     }
 
     /// The hub's time as this device knows it: its wall clock corrected by what the hub told (spec 4.1).
@@ -1851,7 +1854,8 @@ impl<C: AppContent> Client<C> {
         let Some((store, _)) = self.store.clone() else { return Err(Error::Internal("a trail without its store")) };
         let trail = store.trail(user).map_err(Error::Save)?.ok_or(Error::Internal("a trail not in its store"))?;
         let contact = self.state.contacts.unnoted(user).expect("checked");
-        (contact.sent, contact.sent_devices, contact.trail_out) = (trail.sent, trail.sent_devices, false);
+        (contact.sent, contact.sent_devices, contact.sent_keys, contact.trail_out) =
+            (trail.sent, trail.sent_devices, trail.sent_keys, false);
         self.beside.trails.push(user.to_owned());
         Ok(())
     }
@@ -1901,6 +1905,7 @@ impl<C: AppContent> Client<C> {
                 if let Some(contact) = self.state.contacts.unnoted(&user) {
                     contact.sent = Default::default();
                     contact.sent_devices = Default::default();
+                    contact.sent_keys = Default::default();
                     contact.trail_out = true;
                 }
             }
@@ -2138,6 +2143,7 @@ impl<C: AppContent> Client<C> {
         for device in self.devices_of(user).to_vec() {
             self.forget_chains(user, &device.key);
         }
+        self.waits_no_more(|w| hex(&w.user) == user);
         if let Some(contact) = self.state.contacts.get_mut(user) {
             contact.reads.clear();
             for device in std::mem::take(&mut contact.devices) {
@@ -2184,6 +2190,9 @@ impl<C: AppContent> Client<C> {
             .collect();
         devices.sort_unstable_by_key(|d| d.key);
         let known = self.devices_of(user).to_vec();
+        if !own {
+            self.note_waiting_devices(user);
+        }
         if known != devices {
             for old in &known {
                 if !devices.contains(old) {
@@ -2246,6 +2255,7 @@ impl<C: AppContent> Client<C> {
                 contact.turns.retain(|t| devices.iter().any(|d| d.key == t.device && known.contains(d)));
                 contact.reads.retain(|r| devices.iter().any(|d| d.key == r.device));
                 contact.devices = devices;
+                self.note_waiting_devices(user);
             }
         }
         // What waits for the user is encrypted for its devices and sessions as they are now.

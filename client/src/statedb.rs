@@ -1128,7 +1128,10 @@ mod tests {
         DbStore::new(db.clone(), None, None).save_state(&truth, entries).unwrap();
         let (Loaded::Newer { word, state, records }, backing) = db.load_backed::<C>(&KEY).unwrap() else { panic!() };
         let mut lazy = *state;
-        assert!(lazy.contacts.values().all(|c| c.trail_out && c.sent.is_empty() && c.sent_devices.is_empty()));
+        assert!(lazy
+            .contacts
+            .values()
+            .all(|c| c.trail_out && c.sent.is_empty() && c.sent_devices.is_empty() && c.sent_keys.is_empty()));
         let records = crate::signal::Records::backed(backing, records, &[5; 32], 1).unwrap();
         let store = DbStore::new(db.clone(), Some(word), None);
         let mut dice = 0x2545_F491_4F6C_DD1Du64;
@@ -1156,7 +1159,8 @@ mod tests {
                 if lazy.contacts.get(&user).is_some_and(|c| c.trail_out) {
                     let trail = <DbStore as Store<C>>::trail(&store, &user).unwrap().unwrap();
                     let contact = lazy.contacts.unnoted(&user).unwrap();
-                    (contact.sent, contact.sent_devices, contact.trail_out) = (trail.sent, trail.sent_devices, false);
+                    (contact.sent, contact.sent_devices, contact.sent_keys, contact.trail_out) =
+                        (trail.sent, trail.sent_devices, trail.sent_keys, false);
                     taken.push(user.clone());
                 }
             };
@@ -1167,6 +1171,10 @@ mod tests {
                         if let Some(c) = state.contacts.get_mut(&user) {
                             c.sent.push_back(round.to_be_bytes().to_vec());
                             c.sent_devices.insert(u64::from(round), vec![[round as u8; 32]]);
+                            c.sent_keys.insert(
+                                u64::from(round),
+                                crate::state::SentKey { seed: [round as u8; 32], signing_key: [1; 32] },
+                            );
                             if c.sent.len() > 5 {
                                 c.sent.pop_front();
                             }
@@ -1257,7 +1265,8 @@ mod tests {
                 lazy.lists.saved();
                 for user in taken.drain(..) {
                     if let Some(c) = lazy.contacts.unnoted(&user) {
-                        (c.sent, c.sent_devices, c.trail_out) = (Default::default(), Default::default(), true);
+                        (c.sent, c.sent_devices, c.sent_keys, c.trail_out) =
+                            (Default::default(), Default::default(), Default::default(), true);
                     }
                 }
                 let (_, saved) = read(&db);

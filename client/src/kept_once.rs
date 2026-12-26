@@ -39,12 +39,38 @@ impl Once {
 
 /// The length of an identity key, serialized.
 const IDENTITY: usize = 33;
+/// Field `99 = 1` on `PlaintextContent`'s `Content` protobuf (before `0x80`): this device holds the encrypted message,
+/// so the sender answers with that step's key (`TYPE_MESSAGE_KEY`). An earlier release skips unknown fields.
+const HAS_CIPHERTEXT: [u8; 3] = [0x98, 0x06, 0x01];
 
 /// What a device is sent to have it send a message again (spec 3.2): the message is named by its time.
 pub(crate) fn ask_for(about: &Waiting) -> Option<Vec<u8>> {
     let (kind, at) = (CiphertextMessageType::SenderKey, Timestamp::from_epoch_millis(about.sent_at));
     let made = DecryptionErrorMessage::for_original(&[], kind, at, about.number.into()).ok()?;
     Some(PlaintextContent::from(made).serialized().to_vec())
+}
+
+/// Marks a `SenderKey` ask as coming from a device that holds the encrypted message (spec 3.4).
+pub(crate) fn mark_holding(ask: &[u8]) -> Vec<u8> {
+    match ask.split_last() {
+        Some((&0x80, body)) if !body.ends_with(&HAS_CIPHERTEXT) => [body, &HAS_CIPHERTEXT[..], &[0x80]].concat(),
+        _ => ask.to_vec(),
+    }
+}
+
+pub(crate) fn holds_ciphertext(bytes: &[u8]) -> bool {
+    bytes.ends_with(&[0x98, 0x06, 0x01, 0x80])
+}
+
+pub(crate) fn is_sender_key_ask(bytes: &[u8]) -> bool {
+    PlaintextContent::try_from(bytes)
+        .ok()
+        .and_then(|content| extract_decryption_error_message_from_serialized_content(content.body()).ok())
+        .is_some_and(|named| named.ratchet_key().is_none())
+}
+
+fn same_ask(a: &[u8], b: &[u8]) -> bool {
+    mark_holding(a) == mark_holding(b)
 }
 
 impl<C: AppContent> Client<C> {
@@ -60,15 +86,18 @@ impl<C: AppContent> Client<C> {
             device: opened.payload.device_key,
             group: opened.group.try_into().map_err(|_| Error::Protocol("a group's id"))?,
             sent_at: opened.payload.sent_at,
+            key_commit: opened.payload.key_commit,
             size: message.len() as u32,
             received_ms,
             since: (self.clock)(),
+            was_member: 0,
+            was_device: 0,
             read_on: 0,
             asked: 0,
         };
-        let once = Once { about, identity: opened.identity, message };
+        let mut once = Once { about, identity: opened.identity, message };
         self.atomic(|c| {
-            if !c.read_once(&once)? {
+            if !c.read_once(&mut once, false)? {
                 c.let_wait(once)?;
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -79,22 +108,42 @@ impl<C: AppContent> Client<C> {
 
     /// Reads one, in this order: whether it was read before, whether its sender may write to the group, whether its
     /// device is the account's, then the message. False: not yet, its key (or its sender) is not known here.
-    fn read_once(&mut self, once: &Once) -> Result<bool> {
+    fn read_once(&mut self, once: &mut Once, from_waiting: bool) -> Result<bool> {
         // First, whether the keys here are still to be used.
         self.epoch()?;
-        let (about, user, group) = (&once.about, once.user(), hex(&once.about.group));
+        let (user, group) = (once.user(), hex(&once.about.group));
         // The same envelope again (an answer lost, or made another of on the hub), whatever was read meanwhile.
-        if about.device == self.state.device_key || self.state.seen.contains(&about.hash) {
+        if once.about.device == self.state.device_key || self.state.seen.contains(&once.about.hash) {
             return Ok(true);
         }
-        let out = self
-            .state
-            .groups
-            .get(&group)
-            .is_some_and(|g| g.left || g.revision > 0 && g.named <= g.revision && !g.members.contains(&user));
-        if out {
-            self.note("a message to a group from no member".into());
-            return Ok(true);
+        if from_waiting {
+            let Some(g) = self.state.groups.get(&group).filter(|g| !g.left) else {
+                return Ok(true);
+            };
+            if g.revision > 0 && g.members.contains(&user) {
+                once.about.was_member = 1;
+            }
+            if g.revision > 0 && !g.accepted && !self.state.requests_open {
+                return Ok(true);
+            }
+            if once.about.was_member == 0 && g.revision > 0 && g.named <= g.revision && !g.members.contains(&user) {
+                self.note("a message to a group from no member".into());
+                return Ok(true);
+            }
+        } else {
+            let out = self.state.groups.get(&group).is_some_and(|g| {
+                g.left
+                    || g.revision > 0
+                        && (!g.accepted && !self.state.requests_open
+                            || g.named <= g.revision && !g.members.contains(&user))
+            });
+            if out {
+                self.note("a message to a group from no member".into());
+                return Ok(true);
+            }
+            if self.state.groups.get(&group).is_some_and(|g| !g.left && g.revision > 0 && g.members.contains(&user)) {
+                once.about.was_member = 1;
+            }
         }
         // Their block may be in the storage alone.
         self.page_of_opened(&user)?;
@@ -106,10 +155,12 @@ impl<C: AppContent> Client<C> {
             self.drop_one("a sender certificate for another identity".into());
             return Ok(true);
         }
-        let device = Slot { key: about.device, slot: about.number };
-        if !self.knows_device(&user, &device.key, device.slot) {
-            match self.gone_before(&user, &device, about.received_ms) {
-                Some(true) => {}
+        let device = Slot { key: once.about.device, slot: once.about.number };
+        if self.knows_device(&user, &device.key, device.slot) {
+            once.about.was_device = 1;
+        } else if once.about.was_device == 0 {
+            match self.gone_before(&user, &device, once.about.received_ms) {
+                Some(true) => once.about.was_device = 1,
                 Some(false) => {
                     self.drop_one("a message from a removed device, not from before its removal".into());
                     return Ok(true);
@@ -118,27 +169,187 @@ impl<C: AppContent> Client<C> {
             }
         }
         let (chain, name) = (signal::chain_name(&group, &user, &device.key), signal::distribution(&group, &device.key));
-        let plain = match self.records.sender_keys.open(&chain, name, &once.message) {
+        let plain = match self.records.sender_keys.open(&chain, name, &once.message, &once.about.key_commit) {
             Ok(signal::Opened::Message(plain)) => plain,
+            Ok(signal::Opened::Duplicate) => {
+                self.remember(&once.message);
+                return Ok(true);
+            }
             Ok(signal::Opened::NoKey) => return Ok(false),
-            // Not the key's: sent again over the session, it is read or refused there.
+            // Not the key's: asked for over the session, it is opened by its step's key or refused there.
             Err(Error::Session(error)) => {
                 self.note(format!("a sender key: {error}"));
                 return Ok(false);
             }
             Err(error) => return Err(error),
         };
+        self.deliver_once(once, &user, &group, plain)
+    }
+
+    fn deliver_once(&mut self, once: &Once, user: &str, group: &str, plain: Vec<u8>) -> Result<bool> {
         let message = Message::<C>::decode(&plain)?;
         let to = message.group.map(|tag| crate::groups::group_id_of(&tag.key));
         // No control message names one so.
-        if message.sent_at_ms != about.sent_at || to != Some(group) {
+        if message.sent_at_ms != once.about.sent_at || to.as_deref() != Some(group) {
             return Err(Error::Protocol("a group's message that is another"));
         }
         self.remember(&once.message);
         self.came_once = true;
-        let received = self.received(&user, &device.key, &plain, message);
-        self.came_once = false;
+        self.was_member_in = once.about.was_member != 0;
+        let received = self.received(user, &once.about.device, &plain, message);
+        (self.came_once, self.was_member_in) = (false, false);
         received.map(|()| true)
+    }
+
+    /// Opens a message that waits here with the single-message key its sender sent (`TYPE_MESSAGE_KEY`, spec 3.4).
+    pub(crate) fn take_message_key(
+        &mut self,
+        user: &str,
+        device: &Key,
+        mk: oyip::seal::control::MessageKey,
+    ) -> Result<()> {
+        if self.state.waiting.is_empty() || self.blocked(user) {
+            return Ok(());
+        }
+        let commit = oyip::seal::control::key_commit(&mk.seed, &mk.signing_key);
+        let matching: Vec<Waiting> = self
+            .state
+            .waiting
+            .iter()
+            .filter(|w| {
+                w.device == *device && w.sent_at == mk.sent_at && w.key_commit == commit && hex(&w.user) == user
+            })
+            .cloned()
+            .collect();
+        for mut about in matching {
+            let group = hex(&about.group);
+            let Some(g) = self.state.groups.get(&group).filter(|g| !g.left) else {
+                self.waits_no_more(|w| w.hash == about.hash);
+                continue;
+            };
+            if g.revision > 0 && g.members.iter().any(|m| m == user) {
+                about.was_member = 1;
+            }
+            if g.revision > 0 && !g.accepted && !self.state.requests_open {
+                self.waits_no_more(|w| w.hash == about.hash);
+                continue;
+            }
+            if about.was_member == 0 && g.revision > 0 && g.named <= g.revision && !g.members.iter().any(|m| m == user)
+            {
+                self.waits_no_more(|w| w.hash == about.hash);
+                self.note("a message to a group from no member".into());
+                continue;
+            }
+            let slot = Slot { key: about.device, slot: about.number };
+            if self.knows_device(user, &slot.key, slot.slot) {
+                about.was_device = 1;
+            } else if about.was_device == 0 {
+                match self.gone_before(user, &slot, about.received_ms) {
+                    Some(true) => about.was_device = 1,
+                    Some(false) => {
+                        self.waits_no_more(|w| w.hash == about.hash);
+                        self.drop_one("a message from a removed device, not from before its removal".into());
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
+            let Some(record) = self.records.waiting.get(&about.hash)? else {
+                self.waits_no_more(|w| w.hash == about.hash);
+                continue;
+            };
+            let Some((identity_bytes, message_bytes)) = record.split_at_checked(IDENTITY) else {
+                self.waits_no_more(|w| w.hash == about.hash);
+                continue;
+            };
+            let identity = IdentityKey::decode(identity_bytes).map_err(signal::signal)?;
+            let Some(contact) = self.state.contacts.get(user) else { continue };
+            if signal::identity_of(&contact.account_key)? != identity {
+                self.waits_no_more(|w| w.hash == about.hash);
+                self.drop_one("a sender certificate for another identity".into());
+                continue;
+            }
+            let name = signal::distribution(&group, device);
+            let once = Once { about: about.clone(), identity, message: message_bytes.to_vec() };
+            let opened = signal::open_single(&once.message, name, &mk.seed, &mk.signing_key, &about.key_commit)
+                .and_then(|plain| self.deliver_once(&once, user, &group, plain));
+            if !self.may_keep_chain(&group, user, device) {
+                self.records.sender_keys.forget(&signal::chain_name(&group, user, device));
+            }
+            match opened {
+                Ok(_) => {
+                    self.waits_no_more(|w| w.hash == about.hash);
+                }
+                Err(error) if crate::groups::not_now(&error) => return Err(error),
+                Err(error) => {
+                    self.waits_no_more(|w| w.hash == about.hash);
+                    self.drop_one(error.to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates waiting messages of `group` once the group is fetched from the hub: members are noted, non-members go.
+    pub(crate) fn note_waiting_members(&mut self, group: &str, members: &[String], visible: bool) {
+        if self.state.waiting.is_empty() {
+            return;
+        }
+        if !visible {
+            self.waits_no_more(|w| hex(&w.group) == group);
+            return;
+        }
+        if self
+            .state
+            .waiting
+            .iter()
+            .any(|w| w.was_member == 0 && hex(&w.group) == group && members.contains(&hex(&w.user)))
+        {
+            for w in self.state.waiting.iter_mut() {
+                if w.was_member == 0 && hex(&w.group) == group && members.contains(&hex(&w.user)) {
+                    w.was_member = 1;
+                }
+            }
+        }
+        self.waits_no_more(|w| w.was_member == 0 && hex(&w.group) == group && !members.contains(&hex(&w.user)));
+    }
+
+    /// Updates waiting messages of `user` around a roster change: devices listed (or removed after `received_ms`) stay.
+    pub(crate) fn note_waiting_devices(&mut self, user: &str) {
+        if self.state.waiting.is_empty() {
+            return;
+        }
+        let valid: Vec<Key> = self
+            .state
+            .waiting
+            .iter()
+            .filter(|w| w.was_device == 0 && hex(&w.user) == user)
+            .filter(|w| {
+                let slot = Slot { key: w.device, slot: w.number };
+                self.knows_device(user, &slot.key, slot.slot)
+                    || self.gone_before(user, &slot, w.received_ms) == Some(true)
+            })
+            .map(|w| w.hash)
+            .collect();
+        if !valid.is_empty() {
+            for w in self.state.waiting.iter_mut().filter(|w| valid.contains(&w.hash)) {
+                w.was_device = 1;
+            }
+        }
+        let late: Vec<Key> = self
+            .state
+            .waiting
+            .iter()
+            .filter(|w| w.was_device == 0 && hex(&w.user) == user)
+            .filter(|w| self.gone_before(user, &Slot { key: w.device, slot: w.number }, w.received_ms) == Some(false))
+            .map(|w| w.hash)
+            .collect();
+        if !late.is_empty() {
+            self.waits_no_more(|w| late.contains(&w.hash));
+            for _ in late {
+                self.drop_one("a message from a removed device, not from before its removal".into());
+            }
+        }
     }
 
     /// Keeps one that cannot be read yet, and notes that its device is to send it again, in the same save: a build of
@@ -206,7 +417,7 @@ impl<C: AppContent> Client<C> {
     /// The hub took an ask: the day until the next begins now.
     pub(crate) fn ask_went(&mut self, item: &crate::state::Outgoing) {
         let (Some(device), now) = (item.device, (self.clock)()) else { return };
-        let of = |w: &Waiting| w.device == device && ask_for(w).as_ref() == Some(&item.plain);
+        let of = |w: &Waiting| w.device == device && ask_for(w).is_some_and(|ask| same_ask(&ask, &item.plain));
         if self.state.waiting.iter().any(of) {
             self.state.waiting.iter_mut().filter(|w| of(w)).for_each(|w| w.asked = now);
         }
@@ -214,10 +425,25 @@ impl<C: AppContent> Client<C> {
 
     /// Whether an ask for it is still here, not yet taken by the hub.
     fn ask_waits(&self, about: &Waiting) -> bool {
-        let (user, ask) = (hex(&about.user), ask_for(about));
-        self.state.contacts.get(&user).is_some_and(|c| {
-            c.decryption_errors.iter().any(|e| e.device == about.device && Some(&e.content) == ask.as_ref())
-        }) || self.state.outbox.iter().any(|o| o.device == Some(about.device) && Some(&o.plain) == ask.as_ref())
+        let (user, Some(ask)) = (hex(&about.user), ask_for(about)) else { return false };
+        self.state
+            .contacts
+            .get(&user)
+            .is_some_and(|c| c.decryption_errors.iter().any(|e| e.device == about.device && same_ask(&e.content, &ask)))
+            || self.state.outbox.iter().any(|o| o.device == Some(about.device) && same_ask(&o.plain, &ask))
+    }
+
+    /// Whether an error noted is for a message still kept in `waiting` here (`mark_holding`).
+    pub(crate) fn holds_waiting(&self, user: &str, error: &DecryptionError) -> bool {
+        if self.state.waiting.is_empty() {
+            return false;
+        }
+        let named = PlaintextContent::try_from(error.content.as_slice())
+            .ok()
+            .and_then(|content| extract_decryption_error_message_from_serialized_content(content.body()).ok());
+        let Some(named) = named.filter(|named| named.ratchet_key().is_none()) else { return false };
+        let sent_at = named.timestamp().epoch_millis();
+        self.state.waiting.iter().any(|w| w.device == error.device && w.sent_at == sent_at && hex(&w.user) == user)
     }
 
     /// Whether an error noted is of a message that waits here and whose key may still come by itself: with the next read
@@ -266,7 +492,8 @@ impl<C: AppContent> Client<C> {
         for w in gone {
             self.records.waiting.forget(&w.hash);
             let (user, content) = (hex(&w.user), ask_for(&w));
-            let noted = |e: &DecryptionError| e.device == w.device && Some(&e.content) == content.as_ref();
+            let noted =
+                |e: &DecryptionError| e.device == w.device && content.as_ref().is_some_and(|c| same_ask(&e.content, c));
             if self.state.contacts.get(&user).is_some_and(|c| c.decryption_errors.iter().any(noted)) {
                 if let Some(contact) = self.state.contacts.get_mut(&user) {
                     contact.decryption_errors.retain(|e| !noted(e));
@@ -284,9 +511,17 @@ impl<C: AppContent> Client<C> {
             return false;
         }
         let now = (self.clock)();
+        let ended: Vec<Key> = self
+            .state
+            .waiting
+            .iter()
+            .filter(|w| self.blocked(&hex(&w.user)) || !self.state.groups.get(&hex(&w.group)).is_some_and(|g| !g.left))
+            .map(|w| w.hash)
+            .collect();
+        let mut changed = self.waits_no_more(|w| ended.contains(&w.hash));
         let old = |w: &Waiting| now >= w.received_ms.saturating_add(WAITS_MS);
         let over = self.state.waiting.iter().filter(|w| old(w)).count();
-        let mut changed = self.waits_no_more(old);
+        changed |= self.waits_no_more(old);
         (0..over).for_each(|_| self.drop_one("a group's message whose key never came".into()));
         // Each chain once: as it stood when last tried, it opens nothing more.
         let mut chains: BTreeMap<String, Vec<Waiting>> = BTreeMap::new();
@@ -295,6 +530,7 @@ impl<C: AppContent> Client<C> {
         }
         self.beside.keys_tried.retain(|chain, _| chains.contains_key(chain));
         for (chain, waiting) in chains {
+            let sample = waiting.first().map(|w| (hex(&w.group), hex(&w.user), w.device));
             let stands = |c: &Self| c.records.sender_keys.stand(&chain).ok().flatten();
             let Some(key) = stands(self).filter(|key| self.beside.keys_tried.get(&chain) != Some(key)) else {
                 continue;
@@ -306,7 +542,11 @@ impl<C: AppContent> Client<C> {
                     None => later = true,
                 }
             }
-            if !later {
+            if let Some((group, user, device)) = sample.filter(|(g, u, d)| !later && !self.may_keep_chain(g, u, d)) {
+                self.records.sender_keys.forget(&signal::chain_name(&group, &user, &device));
+                self.beside.keys_tried.remove(&chain);
+                changed = true;
+            } else if !later {
                 self.beside.keys_tried.insert(chain.clone(), stands(self).unwrap_or(key));
             }
         }
@@ -332,16 +572,26 @@ impl<C: AppContent> Client<C> {
 
     /// Tries one that waits. Whether it waits no more; none: not now (no room, a save that failed), whatever its key.
     fn read_waiting(&mut self, about: Waiting) -> Option<bool> {
+        let hash = about.hash;
         let read = self.atomic(|c| {
-            let record = c.records.waiting.get(&about.hash)?;
-            let read = record.as_deref().and_then(|r| r.split_at_checked(IDENTITY)).map(|(identity, message)| {
-                let identity = IdentityKey::decode(identity).map_err(signal::signal)?;
-                c.read_once(&Once { about: about.clone(), identity, message: message.to_vec() })
-            });
-            // Without its bytes there is nothing to try again.
-            let read = read.unwrap_or(Ok(true))?;
+            let record = c.records.waiting.get(&hash)?;
+            let mut once = match record.as_deref().and_then(|r| r.split_at_checked(IDENTITY)) {
+                Some((identity, message)) => {
+                    let identity = IdentityKey::decode(identity).map_err(signal::signal)?;
+                    Once { about, identity, message: message.to_vec() }
+                }
+                // Without its bytes there is nothing to try again.
+                None => {
+                    c.waits_no_more(|w| w.hash == hash);
+                    return Ok(true);
+                }
+            };
+            let read = c.read_once(&mut once, true)?;
             if read {
-                c.waits_no_more(|w| w.hash == about.hash);
+                c.waits_no_more(|w| w.hash == hash);
+            } else if let Some(kept) = c.state.waiting.iter_mut().find(|w| w.hash == hash) {
+                kept.was_member |= once.about.was_member;
+                kept.was_device |= once.about.was_device;
             }
             Ok(read)
         });
@@ -349,7 +599,7 @@ impl<C: AppContent> Client<C> {
             Ok(read) => Some(read),
             Err(error) if crate::groups::not_now(&error) => None,
             Err(error) => {
-                self.waits_no_more(|w| w.hash == about.hash);
+                self.waits_no_more(|w| w.hash == hash);
                 self.drop_one(error.to_string());
                 Some(true)
             }

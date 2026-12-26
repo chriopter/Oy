@@ -37,6 +37,8 @@ pub type Epoch = [u8; 8];
 
 /// Control types (spec 3.2). Types 1, 3–5, 7, 9 and 14 and up are the apps' (Yo's: 1 a Yo, 14 a service's
 /// connection).
+/// Silent: one group message's key and signing key (spec 3.4).
+pub const TYPE_MESSAGE_KEY: u16 = 0;
 pub const TYPE_PROFILE: u16 = 2;
 /// Silent: a delivery receipt, the answer that moves the sender's ratchet on (spec 3.2).
 pub const TYPE_RECEIPT: u16 = 6;
@@ -54,7 +56,14 @@ pub const TYPE_SYNC: u16 = 13;
 pub fn is_control(kind: u16) -> bool {
     matches!(
         kind,
-        TYPE_PROFILE | TYPE_RECEIPT | TYPE_GROUP | TYPE_PROFILE_KEY | TYPE_PROBE | TYPE_PROBE_REPLY | TYPE_SYNC
+        TYPE_MESSAGE_KEY
+            | TYPE_PROFILE
+            | TYPE_RECEIPT
+            | TYPE_GROUP
+            | TYPE_PROFILE_KEY
+            | TYPE_PROBE
+            | TYPE_PROBE_REPLY
+            | TYPE_SYNC
     )
 }
 
@@ -287,6 +296,48 @@ pub fn reads_in(message: &[u8]) -> Option<Epoch> {
     with.iter().find(|w| w.kind == WITH_READS)?.data.as_slice().try_into().ok()
 }
 
+/// Type 0 (spec 3.2, 3.4): one group message's key seed and public signing key, sent over the session to a device that
+/// holds the encrypted message and asked for its key.
+#[derive(Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct MessageKey {
+    pub sent_at: u64,
+    pub seed: [u8; 32],
+    pub signing_key: [u8; 32],
+}
+
+/// No key seed in a log.
+impl std::fmt::Debug for MessageKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MessageKey").field("sent_at", &self.sent_at).finish_non_exhaustive()
+    }
+}
+
+impl Drop for MessageKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.seed.zeroize();
+    }
+}
+
+/// What `GroupPayload::key_commit` holds for one step of a sender key (spec 3.4).
+pub fn key_commit(seed: &[u8; 32], signing_key: &[u8; 32]) -> [u8; 32] {
+    crate::sha256(&[b"oy sender message key v1".as_slice(), seed, signing_key].concat())
+}
+
+/// A frame of type `TYPE_MESSAGE_KEY` carrying `key`.
+pub fn message_key_frame(sent_at_ms: u64, key: &MessageKey) -> Vec<u8> {
+    Frame::new(sent_at_ms, TYPE_MESSAGE_KEY, crate::encode(key)).encode()
+}
+
+/// The `MessageKey` a frame of `TYPE_MESSAGE_KEY` carries; `Ok(None)` for any other type, `Err` for a malformed body.
+pub fn message_key_in(message: &[u8]) -> Result<Option<MessageKey>, Error> {
+    let frame = Frame::decode(message)?;
+    if frame.kind != TYPE_MESSAGE_KEY {
+        return Ok(None);
+    }
+    crate::decode::<MessageKey>(frame.body.as_slice()).map(Some)
+}
+
 /// The name a message frame carries (`WITH_NAME`), if it is an app message with a well-formed one.
 pub fn name_in(message: &[u8]) -> Option<String> {
     let frame = Frame::decode(message).ok()?;
@@ -403,6 +454,15 @@ mod tests {
             assert_eq!(Control::decode(app, &[1, 2]).unwrap(), None);
         }
         assert_eq!(Control::decode(TYPE_RECEIPT, &[0]), Err(Error::Format));
+        assert!(is_control(TYPE_MESSAGE_KEY));
+        assert_eq!(Control::decode(TYPE_MESSAGE_KEY, &[0; 72]).unwrap(), None);
+        let mk = MessageKey { sent_at: 42, seed: [7; 32], signing_key: [8; 32] };
+        let frame = message_key_frame(99, &mk);
+        assert_eq!(message_key_in(&frame).unwrap(), Some(mk.clone()));
+        assert!(!format!("{mk:?}").contains('7'));
+        assert_eq!(message_key_in(&Frame::new(99, TYPE_MESSAGE_KEY, vec![1]).encode()), Err(Error::Format));
+        assert_ne!(key_commit(&[7; 32], &[8; 32]), key_commit(&[7; 32], &[9; 32]));
+        assert_ne!(key_commit(&[7; 32], &[8; 32]), key_commit(&[6; 32], &[8; 32]));
     }
 
     #[test]

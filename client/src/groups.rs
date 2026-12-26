@@ -643,6 +643,9 @@ impl<C: AppContent> Client<C> {
         }
         let out: Vec<String> = old.members.iter().filter(|m| left || !members.contains(m)).cloned().collect();
         self.members_out(id, &out, left);
+        if !left {
+            self.note_waiting_members(id, &members, accepted || self.state.requests_open);
+        }
         let now = (self.clock)();
         let change = change.filter(|c| !c.over(now)).map(|c| Asked { looked_at: now, ..c });
         let group = Group {
@@ -708,7 +711,7 @@ impl<C: AppContent> Client<C> {
     fn show_group_yo(&mut self, group: &Group, event: Event<C>, from: &[HeldFrom]) -> bool {
         let Event::GroupMessage { user, .. } = &event else { return false };
         let shown = !group.left
-            && group.members.contains(user)
+            && (group.members.contains(user) || self.was_member_in)
             && !self.blocked(user)
             && (group.accepted || self.state.requests_open);
         if !shown {
@@ -1146,7 +1149,7 @@ impl<C: AppContent> Client<C> {
     ) -> Result<()> {
         let Some(id) = self.group_named(tag, from) else { return Ok(()) };
         let group = self.state.groups[&id].clone();
-        let current = group.revision > 0 && group.revision >= tag.revision;
+        let current = group.revision > 0 && (group.revision >= tag.revision || self.was_member_in);
         if !current && self.hold_full() {
             // Without the app's group params no group is ever fetched or shown here: no reason to stop the inbox.
             if self.zk.is_none() {
@@ -1610,6 +1613,7 @@ impl<C: AppContent> Client<C> {
                     while contact.sent.len() > crate::KEPT_FOR_RESEND {
                         if let Some(old) = contact.sent.pop_front().and_then(|m| Message::<C>::decode(&m).ok()) {
                             contact.sent_devices.remove(&old.sent_at_ms);
+                            contact.sent_keys.remove(&old.sent_at_ms);
                         }
                     }
                 }

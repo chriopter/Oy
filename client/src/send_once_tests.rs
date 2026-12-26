@@ -87,7 +87,7 @@ fn a_key_ends_in_time_and_with_who_has_it() {
             },
             [false, false, false],
         ),
-        ("switched off", |c, _, _| c.set_group_send(false), [false, false, false]),
+        ("switched off", |c, _, _| c.set_group_send(false).unwrap(), [false, false, false]),
     ];
     for (what, change, [anew, key, once]) in cases {
         let mut w = writes();
@@ -196,4 +196,41 @@ fn who_asked_gets_the_key_with_the_next() {
         w.them[0].chain_given(&state::Outgoing { made_for: vec![device], ..item });
         assert_eq!(says(&mut w.them[0], &me), (false, true), "{what}");
     }
+}
+
+/// `set_group_send` writes once when the choice changes, stays across a reopen and a reload, and writes nothing when
+/// called with the value already held.
+#[test]
+fn group_send_is_saved_when_it_changes_and_only_then() {
+    let dir = std::env::temp_dir().join(format!("oy-group-send-{}", crate::hex(&crate::identity::random::<8>())));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.sqlite");
+    let key = [4; 32];
+    let db = Arc::new(crate::statedb::StateDb::open_fresh(&path, key, Arc::new(|_| {})).unwrap());
+    let store = Arc::new(crate::statedb::DbStore::new(db.clone(), None, None));
+    let mut c = phone(1, 1);
+    c.persist_to(store.clone(), key).unwrap();
+    assert!(!c.group_send());
+    let (saves, word) = (c.saves, db.word().unwrap());
+    c.set_group_send(false).unwrap();
+    assert_eq!((c.saves, db.word().unwrap()), (saves, word), "unchanged: no write");
+    c.set_group_send(true).unwrap();
+    assert!(c.group_send());
+    let word = db.word().unwrap();
+    assert_eq!(c.saves, saves + 1);
+    c.set_group_send(true).unwrap();
+    assert_eq!((c.saves, db.word().unwrap()), (saves + 1, word.clone()), "true again: no write");
+    // Reopened by another process, and after that process saves over it (`catch_up`).
+    let db2 = Arc::new(crate::statedb::StateDb::open_fresh(&path, key, Arc::new(|_| {})).unwrap());
+    let crate::statedb::Loaded::Newer { word: w2, state, records } = db2.load::<Demo>(None, &key).unwrap() else {
+        panic!("a state")
+    };
+    let records = crate::signal::Records::from_entries(records, &state.account_secret, 100).unwrap();
+    let mut other = Client::with(Arc::new(crate::device_tests::NoNetwork), records, *state);
+    other.keep_in(Arc::new(crate::statedb::DbStore::new(db2, Some(w2), None)), key);
+    assert!(other.group_send());
+    other.persist().unwrap();
+    c.catch_up(&store).unwrap();
+    assert!(c.group_send());
+    let _ = std::fs::remove_dir_all(&dir);
 }

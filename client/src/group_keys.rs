@@ -68,7 +68,7 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Members who are not in a group any more: the sender keys of their devices go, and this device's own once it is
-    /// out itself (`left`).
+    /// out itself (`left`). What waited from a member before their removal stays while this device is still in the group.
     pub(crate) fn members_out(&mut self, group: &str, members: &[String], left: bool) {
         for user in members {
             let gone = self.state.gone_devices.iter().filter(|g| g.user == *user).map(|g| g.device.key);
@@ -76,25 +76,55 @@ impl<C: AppContent> Client<C> {
             for device in devices {
                 self.records.sender_keys.forget(&signal::chain_name(group, user, &device));
             }
-            self.waits_no_more(|w| hex(&w.group) == group && hex(&w.user) == *user);
+            if !left {
+                self.waits_no_more(|w| hex(&w.group) == group && w.was_member == 0 && hex(&w.user) == *user);
+            }
         }
-        if left && self.state.own_chains.contains_key(group) {
-            self.state.own_chains.remove(group);
-            self.state.chains_given.remove(group);
+        if left {
+            self.waits_no_more(|w| hex(&w.group) == group);
+            if self.state.own_chains.contains_key(group) {
+                self.state.own_chains.remove(group);
+                self.state.chains_given.remove(group);
+            }
         }
     }
 
-    /// The sender keys of a device that is gone, in every group.
+    /// The sender keys of a device that is gone, in every group. What waited from it while it was listed stays.
     pub(crate) fn forget_chains(&mut self, user: &str, device: &Key) {
-        let groups = self.state.groups.iter().filter(|(_, g)| g.members.iter().any(|m| m == user));
-        for group in groups.map(|(id, _)| id) {
+        let groups: Vec<String> = self.state.groups.keys().cloned().collect();
+        for group in &groups {
             self.records.sender_keys.forget(&signal::chain_name(group, user, device));
         }
-        self.waits_no_more(|w| w.device == *device && hex(&w.user) == user);
+        self.waits_no_more(|w| w.device == *device && w.was_device == 0 && hex(&w.user) == user);
+    }
+
+    /// Whether a message from `user`'s `device` in `group`, taken in while both were valid, waits for its key here.
+    pub(crate) fn waits_for_chain(&self, group: &str, user: &str, device: &Key) -> bool {
+        !self.blocked(user)
+            && self.state.waiting.iter().any(|w| {
+                w.was_member != 0
+                    && w.was_device != 0
+                    && w.device == *device
+                    && hex(&w.group) == group
+                    && hex(&w.user) == user
+            })
+    }
+
+    /// Whether `user`'s `device` may keep a sender key in `group` past `retry_waiting`.
+    pub(crate) fn may_keep_chain(&self, group: &str, user: &str, device: &Key) -> bool {
+        let in_group = self.state.groups.get(group).is_some_and(|g| !g.left && g.members.iter().any(|m| m == user));
+        let listed = self.devices_of(user).iter().any(|d| d.key == *device && self.vouched(user, device))
+            || self
+                .state
+                .gone_devices
+                .iter()
+                .any(|g| g.user == user && g.device.key == *device && self.is_gone(user, &g.device));
+        in_group && !self.blocked(user) && listed
     }
 
     /// The sender key a group's message carries is kept, once the group is known here: its device's next messages may
-    /// come encrypted with it. Also from someone blocked: their sessions go on too.
+    /// come encrypted with it, or one that waited from before a removal opens with it. Also from someone blocked while
+    /// they are a member: their sessions go on too.
     pub(crate) fn take_sender_key(
         &mut self,
         user: &str,
@@ -109,9 +139,10 @@ impl<C: AppContent> Client<C> {
         }
         let Some((tag, key)) = group.zip(control::sender_key_in(plaintext)) else { return };
         let id = crate::groups::group_id_of(&tag.key);
+        let waits = self.waits_for_chain(&id, user, device);
         let theirs = |g: &crate::state::Group| {
-            // One added since may write first.
-            !g.left && (g.revision < tag.revision || g.members.iter().any(|m| m == user))
+            // One added since may write first; one removed since may still open what waited from before.
+            !g.left && (g.revision < tag.revision || g.members.iter().any(|m| m == user) || waits)
         };
         if !self.state.groups.get(&id).is_some_and(theirs) {
             return;
@@ -314,7 +345,13 @@ mod tests {
         let mut c = phone(1, 1);
         let first = chains(&mut c);
         c.state.chains_given.entry("aa".into()).or_default().0.insert([3; 32], [2; 8]);
-        c.state.sent_once.push(SendOnce { group: "aa".into(), sent_at: 1, message: vec![1], entries: vec![1] });
+        c.state.sent_once.push(SendOnce {
+            group: "aa".into(),
+            sent_at: 1,
+            key_commit: [0; 32],
+            message: vec![1],
+            entries: vec![1],
+        });
         (c.state.epoch, c.state.chains_in) = (None, None);
         let epoch = c.epoch().unwrap();
         assert!(c.state.own_chains.is_empty() && c.state.chains_given.is_empty() && c.state.sent_once.is_empty());

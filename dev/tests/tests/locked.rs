@@ -658,7 +658,7 @@ fn what_is_encrypted_once_goes_once_whichever_step_finds_no_turn() {
     _ = sync(&a);
     _ = shared::after_sync(&a);
     a.with(|c| c.set_least_at_once_for_tests(1));
-    a.with(|c| c.set_group_send(true));
+    a.with(|c| c.set_group_send(true)).unwrap();
     let to = shared::Target::Group(group.clone());
     let went = |a: &Held| {
         let asked: Vec<String> = a.wire.take().into_iter().map(|(_, r)| r).collect();

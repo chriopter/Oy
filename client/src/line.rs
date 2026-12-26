@@ -557,6 +557,7 @@ impl<C: AppContent> Client<C> {
             // over). Once somebody received meanwhile the newer one saves the work.
             let s = &self.state;
             let mut taken: Vec<u8> = s.seen.iter().chain(&s.received).flatten().copied().collect();
+            taken.extend(s.waiting.iter().flat_map(|w| w.hash));
             taken.extend(sha256(&serde_json::to_vec(&s.group_held).ok()?));
             taken
         } else if method == "POST" && path.starts_with(api::GROUPS) {
@@ -568,7 +569,8 @@ impl<C: AppContent> Client<C> {
             // Not known here is known too: it is what a new group's Yo begins from. With the Yos that wait for it: an
             // older answer may not have their sender, and they would be dropped.
             let held: Vec<_> = self.state.group_held.iter().filter(|(group, _)| *group == id).collect();
-            serde_json::to_vec(&(mark, known, self.state.storage.groups.get(&id), held)).ok()?
+            let waits: Vec<_> = self.state.waiting.iter().filter(|w| hex(&w.group) == id).map(|w| &w.hash).collect();
+            serde_json::to_vec(&(mark, known, self.state.storage.groups.get(&id), held, waits)).ok()?
         } else {
             return None;
         };
@@ -584,9 +586,10 @@ impl<C: AppContent> Client<C> {
     /// All that is known of `user` but what a Yo to them or from them changes.
     fn known_of(&self, user: &str) -> Option<Vec<u8>> {
         let contact = self.state.contacts.get(user).map(|c| {
-            let changing = (state::SentCache::default(), BTreeMap::new(), Vec::new(), Vec::new(), false);
-            let (sent, sent_devices, turns, reads, receipt_due) = changing;
-            Contact { sent, sent_devices, turns, reads, receipt_due, ..Contact::clone(&c) }
+            let changing =
+                (state::SentCache::default(), BTreeMap::new(), BTreeMap::new(), Vec::new(), Vec::new(), false);
+            let (sent, sent_devices, sent_keys, turns, reads, receipt_due) = changing;
+            Contact { sent, sent_devices, sent_keys, turns, reads, receipt_due, ..Contact::clone(&c) }
         });
         let entry = self.state.lists.get(user);
         // What this account calls them says nothing about who they are.

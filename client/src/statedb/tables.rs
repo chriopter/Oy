@@ -721,11 +721,13 @@ pub(super) fn write_lazy<C: AppContent>(
             write_index(db, key, &mut writer, user, contact.map(|c| &**c))?;
         }
         let out = contact.is_some_and(|c| c.trail_out);
-        // Its trail while out: the database's `sent_devices` (in its own row) and `sent` rows stay.
-        let devices = match out {
-            true => read_value(db, key, &(CONTACTS.to_owned(), String::new(), user.clone()))?
-                .and_then(|mut fields: Object| fields.remove("sent_devices")),
-            false => None,
+        // Its trail while out: the database's `sent_devices`, `sent_keys` (in its own row) and `sent` rows stay.
+        let (devices, keys) = match out {
+            true => match read_value::<Object>(db, key, &(CONTACTS.to_owned(), String::new(), user.clone()))? {
+                Some(mut fields) => (fields.remove("sent_devices"), fields.remove("sent_keys")),
+                None => (None, None),
+            },
+            false => (None, None),
         };
         for kind in kinds.iter().filter(|kind| !(out && **kind == SENT)) {
             drop_kind.execute(params![kind, user]).map_err(sql)?;
@@ -734,10 +736,15 @@ pub(super) fn write_lazy<C: AppContent>(
         let Some(contact) = contact else { continue };
         let mut fresh = Plain(Rows::new());
         contact_rows(&mut fresh.0, user, contact);
-        if let Some(devices) = devices {
+        if devices.is_some() || keys.is_some() {
             let own = (CONTACTS.to_owned(), String::new(), user.clone());
             let mut fields: Object = parse(&fresh.0[&own])?;
-            fields.insert("sent_devices".into(), devices);
+            if let Some(devices) = devices {
+                fields.insert("sent_devices".into(), devices);
+            }
+            if let Some(keys) = keys {
+                fields.insert("sent_keys".into(), keys);
+            }
             if let Some(mut old) = fresh.0.insert(own, json(&Value::Object(fields))) {
                 old.zeroize();
             }
@@ -983,6 +990,9 @@ pub(super) fn read_trail(db: &Connection, key: &[u8; 32], user: &str) -> crate::
     if let Some(devices) = fields.remove("sent_devices") {
         trail.insert("sent_devices".into(), devices);
     }
+    if let Some(keys) = fields.remove("sent_keys") {
+        trail.insert("sent_keys".into(), keys);
+    }
     let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
     let sent = Plain(select(db, key, query, [SENT, user])?);
     join(&sent.0, CONTACTS, user, &mut trail, &[("sent", List)])?;
@@ -1125,6 +1135,7 @@ fn read_into<C: AppContent>(
             }
             if lazy {
                 fields.remove("sent_devices");
+                fields.remove("sent_keys");
             }
             join(&own.0, CONTACTS, &user, &mut fields, CONTACT_PARTS)?;
             if !lazy {
@@ -1243,6 +1254,7 @@ pub(super) fn read_contact(
     let own = (CONTACTS.to_owned(), String::new(), user.to_owned());
     let Some(mut fields) = read_value::<Object>(db, key, &own)? else { return Ok(None) };
     fields.remove("sent_devices");
+    fields.remove("sent_keys");
     let query = "SELECT kind, owner, entry, value FROM rows WHERE kind = ?1 AND owner = ?2";
     let mut parts = Plain(Rows::new());
     for kind in ["contacts.handles", "contacts.decryption_errors"] {

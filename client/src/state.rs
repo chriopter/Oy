@@ -843,6 +843,9 @@ pub struct Contact {
     /// Which devices the cached content was encrypted for, by its original timestamp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sent_devices: BTreeMap<u64, Vec<Key>>,
+    /// The step's key of each cached message encrypted once for a group (`sent_at`), erased with `sent`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sent_keys: BTreeMap<u64, SentKey>,
     /// Something came from the user since the last receipt (spec 3.2): one is due to all their devices.
     pub receipt_due: bool,
     /// Whose turn it is on the sessions with their devices (`Receipts::Rare`).
@@ -1010,10 +1013,15 @@ pub struct Waiting {
     /// The group's id.
     pub group: [u8; 32],
     pub sent_at: u64,
+    pub key_commit: Key,
     pub size: u32,
     /// When the hub took it, and when it was put here (this device's clock), ms.
     pub received_ms: u64,
     pub since: u64,
+    /// Its sender was a member of the group here when it arrived (or when the group was fetched).
+    pub was_member: u8,
+    /// Its device was on the sender's list (or removed after `received_ms`) when it arrived.
+    pub was_device: u8,
     /// The inbox was read once more since: its key did not come right behind it.
     pub read_on: u8,
     /// When its device was last asked to send it again (this device's clock, ms); 0: not yet.
@@ -1039,6 +1047,51 @@ pub struct AskedAgain {
     pub times: u32,
 }
 
+/// One group message's step key and public signing key (spec 3.4), kept alongside `Contact::sent` and erased with it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SentKey {
+    pub seed: [u8; 32],
+    pub signing_key: [u8; 32],
+}
+
+impl std::fmt::Debug for SentKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SentKey").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SentKey {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+impl Serialize for SentKey {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut bytes = [0u8; 64];
+        bytes[..32].copy_from_slice(&self.seed);
+        bytes[32..].copy_from_slice(&self.signing_key);
+        let result = compact::bytes::serialize(&bytes, s);
+        bytes.zeroize();
+        result
+    }
+}
+
+impl<'de> Deserialize<'de> for SentKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut bytes = compact::bytes::deserialize(d)?;
+        let out = match bytes.len() {
+            64 => Ok(SentKey {
+                seed: bytes[..32].try_into().expect("32"),
+                signing_key: bytes[32..].try_into().expect("32"),
+            }),
+            _ => Err(serde::de::Error::custom("a message's key")),
+        };
+        bytes.zeroize();
+        out
+    }
+}
+
 /// A group's message encrypted once (`signal::chain_encrypt`), as it goes until the hub took it for each account it is
 /// for: again only as it is, so a place in the chain never carries two.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1046,6 +1099,8 @@ pub struct SendOnce {
     /// The group's id (hex).
     pub group: String,
     pub sent_at: u64,
+    #[serde(default)]
+    pub key_commit: Key,
     #[serde(with = "compact::bytes")]
     pub message: Vec<u8>,
     /// The outbox's entries (`Outgoing::seq`) it goes for. Without it, or with a build of before, each goes alone.
@@ -1059,6 +1114,8 @@ pub struct Trail {
     pub sent: SentCache,
     #[serde(default)]
     pub sent_devices: BTreeMap<u64, Vec<Key>>,
+    #[serde(default)]
+    pub sent_keys: BTreeMap<u64, SentKey>,
 }
 
 /// A `DecryptionErrorMessage` (as libsignal's `PlaintextContent`) due to a contact's device (spec 3.2).

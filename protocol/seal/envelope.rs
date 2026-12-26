@@ -52,6 +52,8 @@ pub struct GroupPayload {
     pub device_key: [u8; KEY_LEN],
     /// The content's `sent_at` (ms), which it must equal: what a `DecryptionErrorMessage` names (spec 3.2).
     pub sent_at: u64,
+    /// Commits to the message's key and signing key (spec 3.4).
+    pub key_commit: [u8; KEY_LEN],
     /// libsignal's `SenderKeyMessage` over the message's frame.
     pub message: VLBytes,
 }

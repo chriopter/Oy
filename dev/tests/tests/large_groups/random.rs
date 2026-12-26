@@ -332,7 +332,7 @@ impl World<'_> {
     fn add(&mut self, person: usize, client: Client, net: Arc<Mutex<Net>>, line: Arc<Line>) -> usize {
         let mut client = client;
         clock(&self.ahead, &mut client);
-        client.set_group_send(!self.seed.is_multiple_of(4));
+        client.set_group_send(!self.seed.is_multiple_of(4)).unwrap();
         if self.few {
             client.set_least_at_once_for_tests(1);
         }
@@ -448,7 +448,7 @@ impl World<'_> {
         *self.devices[d].line.0.lock().unwrap() = if old { line_of(self.url, "demo/cli/0") } else { line(self.url) };
         self.restart_as(d, |saved| one_node::left_by_a_release_before(saved, leaves));
         let on = !old && !self.seed.is_multiple_of(4);
-        self.client(d).set_group_send(on);
+        self.client(d).set_group_send(on).unwrap();
         self.say(format!("device {d} is on a release before: {old}, which leaves others' keys: {leaves}"));
     }
 
@@ -908,7 +908,7 @@ impl World<'_> {
             }
             88 if !self.devices[d].old => {
                 let on = self.random.below(3) > 0;
-                self.client(d).set_group_send(on);
+                self.client(d).set_group_send(on).unwrap();
                 self.say(format!("device {d} sends to several at once: {on}"));
             }
             89 => {

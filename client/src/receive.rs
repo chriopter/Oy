@@ -694,7 +694,7 @@ impl<C: AppContent> Client<C> {
         let unanswered =
             unanswered.map(|(_, at)| at.saturating_sub(now)).filter(|ms| (1..=ROSTER_ASK_EVERY_MS).contains(ms));
         if let Some(wait) = unanswered.min() {
-            return Some(wait.max(1000));
+            return wait.max(1000);
         }
         let users = self.state.roster_asked.iter().filter(|(asked, _)| asked.ends_with("/opened"));
         let next = users.map(|(_, whole)| whole.saturating_sub(now + (ROSTER_ASKS - 1) * ROSTER_ASK_EVERY_MS));
@@ -1194,6 +1194,18 @@ impl<C: AppContent> Client<C> {
         // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now;
         // one that does not open now keeps the message for later.
         self.page_of_opened(user)?;
+        #[cfg(any(test, feature = "test-support"))]
+        let reads_keys = !self.says_no_reads;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let reads_keys = true;
+        if reads_keys && message.content.unknown() == Some(control::TYPE_MESSAGE_KEY) {
+            if let Some(mk) = control::message_key_in(plaintext)? {
+                if !self.blocked(user) && self.first_time(user, device, plaintext) && message.group.is_none() {
+                    self.take_message_key(user, device, mk)?;
+                }
+                return Ok(());
+            }
+        }
         if message.content.unknown().is_some() {
             self.drop_one(oyip::Error::Unsupported.to_string());
             return Ok(());
@@ -1263,7 +1275,7 @@ impl<C: AppContent> Client<C> {
                 return Ok(());
             }
         }
-        if message.group.is_some() {
+        if message.group.is_some() && self.both_in(message.group.as_ref(), user) {
             self.came_again(user, device, message.sent_at_ms);
         }
         // A copy resent for a decryption error and seen already (3.2): messages differ at least in their time.
@@ -1362,6 +1374,16 @@ impl<C: AppContent> Client<C> {
         }
         self.take_trail(user)?;
         let Some(contact) = self.state.contacts.get(user) else { return Ok(()) };
+        if error.ratchet_key().is_none() && crate::kept_once::holds_ciphertext(bytes) {
+            let sent_to_device = contact.sent_devices.get(&sent_at).is_some_and(|keys| keys.contains(&device));
+            if let Some(sk) = contact.sent_keys.get(&sent_at).filter(|_| sent_to_device).cloned() {
+                let mk = control::MessageKey { sent_at, seed: sk.seed, signing_key: sk.signing_key };
+                let frame = control::message_key_frame(self.next_sent_at(), &mk);
+                self.enqueue_with_urgency(user, encode(&Plain { to: None, content: frame.into() }), true);
+                self.state.outbox.back_mut().expect("enqueued").audience = vec![device];
+                return Ok(());
+            }
+        }
         let intended = contact.sent_devices.get(&sent_at).is_none_or(|keys| keys.contains(&device));
         let kept = contact
             .sent
@@ -1399,20 +1421,27 @@ impl<C: AppContent> Client<C> {
                 .filter_map(|user| Some((self.state.contacts.get(&user)?, user)))
                 .filter(|(c, _)| !c.blocked && !c.gone && !c.unconfirmed)
                 .map(|(c, user)| {
-                    let user = &user;
                     // Not to a request not said yes to (3.3); one whose first message never opened gets one so its session
-                    // heals.
-                    let answers = c.accepted || !c.chat || self.in_joined_group(user);
-                    let ready = c.decryption_errors.iter().filter(|e| !self.key_may_come(user, e)).cloned();
-                    let errors = if answers { ready.collect() } else { Vec::new() };
-                    (user.clone(), c.receipt_due && !c.devices.is_empty(), self.receipts_owed(user), errors)
+                    // heals, and one for a group message that waits here goes too.
+                    let answers = c.accepted || !c.chat || self.in_joined_group(&user);
+                    let errors: Vec<DecryptionError> = c
+                        .decryption_errors
+                        .iter()
+                        .filter(|e| !self.key_may_come(&user, e) && (answers || self.holds_waiting(&user, e)))
+                        .cloned()
+                        .collect();
+                    (user.clone(), c.receipt_due && !c.devices.is_empty(), self.receipts_owed(&user), errors)
                 })
                 .filter(|(_, receipt, owed, errors)| *receipt || !owed.is_empty() || !errors.is_empty())
                 .collect();
         for (user, receipt, owed, errors) in due {
             self.atomic(|c| {
                 for error in &errors {
-                    c.enqueue_plaintext(&user, error.device, error.content.clone());
+                    let content = match c.holds_waiting(&user, error) {
+                        true => crate::kept_once::mark_holding(&error.content),
+                        false => error.content.clone(),
+                    };
+                    c.enqueue_plaintext(&user, error.device, content);
                 }
                 if receipt || !owed.is_empty() {
                     c.send_message(&user, C::from_control(Control::Receipt))?;

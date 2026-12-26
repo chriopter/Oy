@@ -470,6 +470,7 @@ impl<C: AppContent> Client<C> {
             };
             self.state.events.retain(|e| !theirs(e));
             self.state.handed.retain(|e| !theirs(e));
+            self.waits_no_more(|w| hex(&w.user) == user);
         }
     }
 

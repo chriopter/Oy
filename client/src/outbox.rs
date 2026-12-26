@@ -156,6 +156,34 @@ impl<C: AppContent> Client<C> {
         if let Some(contact) = self.state.contacts.get_mut(&item.user) {
             contact.sent.retain(|sent| Message::<C>::decode(sent).map_or(true, |m| m.sent_at_ms != at));
             contact.sent_devices.remove(&at);
+            contact.sent_keys.remove(&at);
+        }
+    }
+
+    fn forget_unsent_group(&mut self, item: &Outgoing) {
+        let plain = decode::<Plain>(&item.plain).ok().filter(|_| item.device.is_none());
+        let Some(message) = plain.and_then(|p| Message::<C>::decode(p.content.as_slice()).ok()) else { return };
+        if let Err(error) = self.take_trail(&item.user) {
+            self.note(format!("resend trail: {error}"));
+        }
+        let at = message.sent_at_ms;
+        if let Some(contact) = self.state.contacts.get_mut(&item.user) {
+            contact.sent.retain(|sent| Message::<C>::decode(sent).map_or(true, |m| m.sent_at_ms != at));
+            contact.sent_devices.remove(&at);
+            contact.sent_keys.remove(&at);
+        }
+    }
+
+    /// Whether `item` asks for or answers a group message's key (`SenderKey` ask or `TYPE_MESSAGE_KEY`): sealed only.
+    fn is_group_repair(&self, item: &Outgoing) -> bool {
+        if item.user == self.state.user_id {
+            return false;
+        }
+        match item.device.is_some() {
+            true => crate::kept_once::is_sender_key_ask(&item.plain),
+            false => decode::<Plain>(&item.plain)
+                .ok()
+                .is_some_and(|p| oyip::seal::control::message_key_in(p.content.as_slice()).ok().flatten().is_some()),
         }
     }
 
@@ -482,7 +510,8 @@ impl<C: AppContent> Client<C> {
             }
             // A group's Yo or media only while both are still in it (a change goes to everyone and carries no tag).
             if !self.still_in_group(&self.state.outbox[i]) {
-                self.state.outbox.remove(i);
+                let removed = self.state.outbox.remove(i).expect("checked");
+                self.forget_unsent_group(&removed);
                 self.note("a group's message after its member left".into());
                 continue;
             }
@@ -653,9 +682,10 @@ impl<C: AppContent> Client<C> {
             }
             // An answer to a friend goes sealed only: it waits for their key. "Could not be read" stays for that long,
             // as their session heals by it, and holds nothing else back; a receipt is owed again with their next word.
+            let repair = self.is_group_repair(item);
             if !seals && !sibling && !item.as_request && self.befriended(&item.user) {
                 let written = self.state.contacts.get(&item.user).is_some_and(|c| c.written_to);
-                if item.device.is_some() && !written {
+                if repair || (item.device.is_some() && !written) {
                     continue;
                 }
                 if is_receipt::<C>(item) {
@@ -663,7 +693,7 @@ impl<C: AppContent> Client<C> {
                     continue;
                 }
             }
-            if !seals && (self.is_parting(item) || self.stray_key(item)) {
+            if !seals && (repair || self.is_parting(item) || self.stray_key(item)) {
                 unsealed.push(item.seq);
                 continue;
             }

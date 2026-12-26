@@ -917,7 +917,9 @@ pub fn distribution(group: &str, device: &Key) -> Uuid {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Opened {
     Message(Vec<u8>),
-    /// Its key is not here (yet), or it is past.
+    /// Decrypted before on this chain (at or past the place it was taken at).
+    Duplicate,
+    /// Its key is not here (yet), or the key held begins after this place.
     NoKey,
 }
 
@@ -974,17 +976,83 @@ pub fn chain_id(key: &[u8]) -> Option<u32> {
     SenderKeyDistributionMessage::try_from(key).ok()?.chain_id().ok()
 }
 
-/// Encrypts with this device's chain: the message, and the record one place further, to be saved before it leaves.
-pub fn chain_encrypt(record: &[u8], name: Uuid, plain: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// What one step of a sender key made: the encrypted message, the record one place further, and the step's own key.
+pub struct ChainStep {
+    pub message: Vec<u8>,
+    pub record: Vec<u8>,
+    pub seed: [u8; 32],
+    pub signing_key: [u8; 32],
+    pub key_commit: [u8; 32],
+}
+
+impl Drop for ChainStep {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
+}
+
+fn hmac_sha256(key: &[u8], input: &[u8]) -> [u8; 32] {
+    let mut mac = signal_crypto::CryptographicMac::new("HmacSha256", key).expect("HmacSha256");
+    mac.update(input);
+    let mut out = mac.finalize();
+    let array: [u8; 32] = out.as_slice().try_into().expect("32 bytes");
+    out.zeroize();
+    array
+}
+
+/// Encrypts with this device's chain: the message, the record one place further (saved before it leaves), and this
+/// step's message-key seed, signing key and commitment.
+pub fn chain_encrypt(record: &[u8], name: Uuid, plain: &[u8]) -> Result<ChainStep> {
     let mut chain = OneChain::of(Some(record))?;
+    let current = chain.key(name)?;
+    let skdm = SenderKeyDistributionMessage::try_from(current.as_slice()).map_err(signal)?;
+    let chain_seed = skdm.chain_key().map_err(signal)?;
+    let seed = hmac_sha256(chain_seed, &[0x01]);
+    let signing_key: [u8; 32] = skdm
+        .signing_key()
+        .map_err(signal)?
+        .public_key_bytes()
+        .try_into()
+        .map_err(|_| Error::Internal("a sender key"))?;
+    let key_commit = oyip::seal::control::key_commit(&seed, &signing_key);
     let (address, rng) = (OneChain::address(), &mut rand::rng());
     let made = libsignal_protocol::group_encrypt(&mut chain, &address, name, plain, rng);
     let message = now(made).map_err(signal)?.serialized().to_vec();
-    Ok((message, chain.bytes()?))
+    Ok(ChainStep { message, record: chain.bytes()?, seed, signing_key, key_commit })
+}
+
+/// Opens one message encrypted with a sender key by that step's seed and signing key alone (spec 3.4): neither earlier
+/// nor later steps can be derived from it.
+pub fn open_single(
+    message: &[u8],
+    name: Uuid,
+    seed: &[u8; 32],
+    signing_key: &[u8; 32],
+    key_commit: &[u8; 32],
+) -> Result<Vec<u8>> {
+    if oyip::seal::control::key_commit(seed, signing_key) != *key_commit {
+        return Err(Error::Protocol("a sender key's commitment"));
+    }
+    let parsed = libsignal_protocol::SenderKeyMessage::try_from(message).map_err(signal)?;
+    if parsed.distribution_id() != name || parsed.iteration() >= CHAIN_READ {
+        return Err(Error::Protocol("a sender key's message"));
+    }
+    let public = PublicKey::from_djb_public_key_bytes(signing_key).map_err(|_| Error::Protocol("a signing key"))?;
+    if !parsed.verify_signature(&public).map_err(signal)? {
+        return Err(Error::Protocol("a sender key's signature"));
+    }
+    let mut derived = zeroize::Zeroizing::new([0u8; 48]);
+    hkdf::Hkdf::<sha2::Sha256>::new(None, seed)
+        .expand(b"WhisperGroup", &mut *derived)
+        .map_err(|_| Error::Internal("hkdf"))?;
+    signal_crypto::aes_256_cbc_decrypt(parsed.ciphertext(), &derived[16..48], &derived[0..16])
+        .map_err(|_| Error::Protocol("a sender key's ciphertext"))
 }
 
 /// How many chains of a device libsignal keeps for a name: the newest first, the last goes for a new one.
 const CHAINS: usize = 5;
+const STARTS_MARKER: u8 = 0xff;
+type ChainStart = (u32, [u8; 32], u32);
 
 /// The chains in a `SenderKeyRecord`, each with its tag and length (protobuf, `repeated sender_key_states = 1`).
 fn chains_in(record: &[u8]) -> Vec<&[u8]> {
@@ -1005,10 +1073,130 @@ fn chains_in(record: &[u8]) -> Vec<&[u8]> {
     chains
 }
 
-/// What is kept of a device's sender keys: when the message with the newest was sent (ms), and libsignal's record.
-fn kept_keys(kept: &[u8]) -> Result<(u64, &[u8])> {
-    let (at, record) = kept.split_first_chunk().ok_or(Error::Internal("a sender key"))?;
-    Ok((u64::from_be_bytes(*at), record))
+struct ParsedChain {
+    chain_id: u32,
+    chain_iter: u32,
+    chain_seed: [u8; 32],
+    signing_key: [u8; 32],
+    message_keys: Vec<(u32, [u8; 32])>,
+}
+
+fn read_varint(buf: &mut &[u8]) -> Option<u64> {
+    let (mut val, mut shift) = (0u64, 0);
+    loop {
+        let (&byte, rest) = buf.split_first()?;
+        *buf = rest;
+        val |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+}
+
+fn read_bytes<'a>(buf: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(read_varint(buf)?).ok()?;
+    let (head, rest) = buf.split_at_checked(len)?;
+    *buf = rest;
+    Some(head)
+}
+
+fn skip_field(wire: u64, buf: &mut &[u8]) -> Option<()> {
+    match wire {
+        0 => drop(read_varint(buf)?),
+        1 => *buf = buf.split_at_checked(8)?.1,
+        2 => drop(read_bytes(buf)?),
+        5 => *buf = buf.split_at_checked(4)?.1,
+        _ => return None,
+    }
+    Some(())
+}
+
+fn parse_iter_seed(mut buf: &[u8]) -> Option<(u32, [u8; 32])> {
+    let (mut iter, mut seed) = (0u32, None);
+    while !buf.is_empty() {
+        let tag = read_varint(&mut buf)?;
+        match (tag >> 3, tag & 7) {
+            (1, 0) => iter = u32::try_from(read_varint(&mut buf)?).ok()?,
+            (2, 2) => seed = Some(read_bytes(&mut buf)?.try_into().ok()?),
+            (_, wire) => skip_field(wire, &mut buf)?,
+        }
+    }
+    Some((iter, seed?))
+}
+
+fn parse_signing_public(mut buf: &[u8]) -> Option<[u8; 32]> {
+    let mut public = None;
+    while !buf.is_empty() {
+        let tag = read_varint(&mut buf)?;
+        match (tag >> 3, tag & 7) {
+            (1, 2) => {
+                let key = PublicKey::deserialize(read_bytes(&mut buf)?).ok()?;
+                public = Some(key.public_key_bytes().try_into().ok()?);
+            }
+            (_, wire) => skip_field(wire, &mut buf)?,
+        }
+    }
+    public
+}
+
+fn parse_chain_state(mut entry: &[u8]) -> Option<ParsedChain> {
+    if read_varint(&mut entry)? != 0x0a {
+        return None;
+    }
+    let mut body = read_bytes(&mut entry)?;
+    let (mut chain_id, mut chain_key, mut signing_key, mut message_keys) = (0u32, None, None, Vec::new());
+    while !body.is_empty() {
+        let tag = read_varint(&mut body)?;
+        match (tag >> 3, tag & 7) {
+            (1, 0) => chain_id = u32::try_from(read_varint(&mut body)?).ok()?,
+            (2, 2) => chain_key = Some(parse_iter_seed(read_bytes(&mut body)?)?),
+            (3, 2) => signing_key = Some(parse_signing_public(read_bytes(&mut body)?)?),
+            (4, 2) => message_keys.push(parse_iter_seed(read_bytes(&mut body)?)?),
+            (_, wire) => skip_field(wire, &mut body)?,
+        }
+    }
+    let (chain_iter, chain_seed) = chain_key?;
+    Some(ParsedChain { chain_id, chain_iter, chain_seed, signing_key: signing_key?, message_keys })
+}
+
+impl ParsedChain {
+    fn seed_at(&self, iteration: u32) -> Option<[u8; 32]> {
+        if iteration >= self.chain_iter {
+            let mut ck = self.chain_seed;
+            for _ in self.chain_iter..iteration {
+                ck = hmac_sha256(&ck, &[0x02]);
+            }
+            let seed = hmac_sha256(&ck, &[0x01]);
+            ck.zeroize();
+            return Some(seed);
+        }
+        self.message_keys.iter().find(|(it, _)| *it == iteration).map(|(_, seed)| *seed)
+    }
+}
+
+/// What is kept of a device's sender keys: when the message with the newest was sent (ms), where each chain began, and
+/// libsignal's record.
+fn kept_keys(kept: &[u8]) -> Result<(u64, Vec<ChainStart>, &[u8])> {
+    let (at, rest) = kept.split_first_chunk().ok_or(Error::Internal("a sender key"))?;
+    let at = u64::from_be_bytes(*at);
+    let Some(after_marker) = rest.strip_prefix(&[STARTS_MARKER]) else {
+        return Ok((at, Vec::new(), rest));
+    };
+    let (&count, mut rest) = after_marker.split_first().ok_or(Error::Internal("a sender key"))?;
+    let mut starts = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let (entry, left) = rest.split_first_chunk::<40>().ok_or(Error::Internal("a sender key"))?;
+        let cid = u32::from_be_bytes(entry[0..4].try_into().expect("4"));
+        let pk: [u8; 32] = entry[4..36].try_into().expect("32");
+        let iter = u32::from_be_bytes(entry[36..40].try_into().expect("4"));
+        starts.push((cid, pk, iter));
+        rest = left;
+    }
+    Ok((at, starts, rest))
 }
 
 impl SenderKeys {
@@ -1018,11 +1206,25 @@ impl SenderKeys {
     /// in use, of a clock set back.
     pub fn take(&mut self, chain: &str, name: Uuid, key: &[u8], at: u64) -> Result<()> {
         let key = SenderKeyDistributionMessage::try_from(key).map_err(signal)?;
-        if key.distribution_id().map_err(signal)? != name || key.iteration().map_err(signal)? >= CHAIN_READ {
+        let (cid, iter) = (key.chain_id().map_err(signal)?, key.iteration().map_err(signal)?);
+        if key.distribution_id().map_err(signal)? != name || iter >= CHAIN_READ {
             return Err(Error::Protocol("a sender key"));
         }
+        let pk: [u8; 32] = key
+            .signing_key()
+            .map_err(signal)?
+            .public_key_bytes()
+            .try_into()
+            .map_err(|_| Error::Protocol("a sender key"))?;
         let held = self.0.get(chain)?.map(|kept| kept.to_vec());
-        let (newest, record) = held.as_deref().map(kept_keys).transpose()?.unzip();
+        let parsed_held = held.as_deref().map(kept_keys).transpose()?;
+        let newest = parsed_held.as_ref().map(|(at, ..)| *at);
+        let mut starts = parsed_held.as_ref().map(|(_, s, _)| s.clone()).unwrap_or_default();
+        let record = parsed_held.map(|(.., r)| r);
+        if !starts.iter().any(|(c, p, _)| *c == cid && *p == pk) {
+            starts.retain(|(c, ..)| *c != cid);
+            starts.push((cid, pk, iter));
+        }
         let mut one = OneChain::of(record)?;
         let address = OneChain::address();
         now(libsignal_protocol::process_sender_key_distribution_message(&address, &key, &mut one)).map_err(signal)?;
@@ -1034,37 +1236,67 @@ impl SenderKeys {
             }
             chains.truncate(CHAINS - 1);
             chains.push(first);
-            return self.put(chain, held.as_deref(), newest, &chains.concat());
+            return self.put(chain, held.as_deref(), newest, &starts, &chains.concat());
         }
-        self.put(chain, held.as_deref(), at, &taken)
+        self.put(chain, held.as_deref(), at, &starts, &taken)
     }
 
-    fn put(&mut self, chain: &str, held: Option<&[u8]>, at: u64, record: &[u8]) -> Result<()> {
-        let kept = [&at.to_be_bytes()[..], record].concat();
+    fn put(&mut self, chain: &str, held: Option<&[u8]>, at: u64, starts: &[ChainStart], record: &[u8]) -> Result<()> {
+        let live: Vec<(u32, [u8; 32])> =
+            chains_in(record).into_iter().filter_map(parse_chain_state).map(|c| (c.chain_id, c.signing_key)).collect();
+        let starts: Vec<ChainStart> =
+            starts.iter().copied().filter(|(c, p, _)| live.contains(&(*c, *p))).take(CHAINS).collect();
+        let mut kept = Vec::with_capacity(10 + 40 * starts.len() + record.len());
+        kept.extend_from_slice(&at.to_be_bytes());
+        kept.push(STARTS_MARKER);
+        kept.push(starts.len() as u8);
+        for (cid, pk, iter) in &starts {
+            kept.extend_from_slice(&cid.to_be_bytes());
+            kept.extend_from_slice(pk);
+            kept.extend_from_slice(&iter.to_be_bytes());
+        }
+        kept.extend_from_slice(record);
         if held != Some(&kept[..]) {
             self.0.insert(chain.to_owned(), kept);
         }
         Ok(())
     }
 
-    /// Opens a message with the key another device gave.
-    pub fn open(&mut self, chain: &str, name: Uuid, message: &[u8]) -> Result<Opened> {
+    /// Opens a message with the key another device gave, checking `key_commit`.
+    pub fn open(&mut self, chain: &str, name: Uuid, message: &[u8], key_commit: &[u8; 32]) -> Result<Opened> {
         let parsed = libsignal_protocol::SenderKeyMessage::try_from(message).map_err(signal)?;
         if parsed.distribution_id() != name || parsed.iteration() >= CHAIN_READ {
             return Err(Error::Protocol("a sender key's message"));
         }
         let Some(kept) = self.0.get(chain)?.map(|kept| kept.to_vec()) else { return Ok(Opened::NoKey) };
-        let (at, record) = kept_keys(&kept)?;
+        let (at, starts, record) = kept_keys(&kept)?;
+        let state =
+            chains_in(record).into_iter().filter_map(parse_chain_state).find(|c| c.chain_id == parsed.chain_id());
+        let step_key = state.as_ref().and_then(|s| Some((s.seed_at(parsed.iteration())?, s.signing_key)));
         let mut one = OneChain::of(Some(record))?;
         match now(libsignal_protocol::group_decrypt(message, &mut one, &OneChain::address())) {
             Ok(plain) => {
-                self.put(chain, None, at, &one.bytes()?)?;
+                let Some((mut seed, signing_key)) = step_key else {
+                    return Err(Error::Internal("a sender key's state"));
+                };
+                let matches = oyip::seal::control::key_commit(&seed, &signing_key) == *key_commit;
+                seed.zeroize();
+                if !matches {
+                    return Err(Error::Protocol("a sender key's commitment"));
+                }
+                self.put(chain, None, at, &starts, &one.bytes()?)?;
                 Ok(Opened::Message(plain))
             }
-            // Also one from before the key was given, which libsignal takes for one read already.
-            Err(SignalProtocolError::NoSenderKeyState { .. } | SignalProtocolError::DuplicatedMessage(..)) => {
-                Ok(Opened::NoKey)
+            Err(SignalProtocolError::DuplicatedMessage(_, iter)) => {
+                let read_before = state.is_some_and(|s| {
+                    starts
+                        .iter()
+                        .find(|(c, p, _)| *c == s.chain_id && *p == s.signing_key)
+                        .is_some_and(|(_, _, start)| iter >= *start)
+                });
+                Ok(if read_before { Opened::Duplicate } else { Opened::NoKey })
             }
+            Err(SignalProtocolError::NoSenderKeyState { .. }) => Ok(Opened::NoKey),
             Err(error) => Err(signal(error)),
         }
     }
@@ -1080,7 +1312,9 @@ impl SenderKeys {
 
     /// The keys under this name as they stand, to know whether they changed; none: none is kept.
     pub fn stand(&self, chain: &str) -> Result<Option<Key>> {
-        Ok(self.0.get(chain)?.map(|kept| oyip::sha256(kept.get(8..).unwrap_or_default())))
+        let Some(kept) = self.0.get(chain)? else { return Ok(None) };
+        let (.., record) = kept_keys(&kept)?;
+        Ok(Some(oyip::sha256(record)))
     }
 }
 
@@ -1308,46 +1542,68 @@ mod tests {
         let keys = &mut records.sender_keys;
         let chain = chain_name("aa", "u", &[1; 32]);
         let (record, first) = new_chain(name).unwrap();
-        let (before, record) = chain_encrypt(&record, name, b"before").unwrap();
-        assert_eq!(keys.open(&chain, name, &before).unwrap(), Opened::NoKey);
-        let later = chain_key(&record, name).unwrap();
+        let before = chain_encrypt(&record, name, b"before").unwrap();
+        assert_eq!(keys.open(&chain, name, &before.message, &before.key_commit).unwrap(), Opened::NoKey);
+        let later = chain_key(&before.record, name).unwrap();
         keys.take(&chain, name, &later, 1).unwrap();
-        assert_eq!(keys.open(&chain, name, &before).unwrap(), Opened::NoKey, "nothing before the key");
-        let (one, record) = chain_encrypt(&record, name, b"one").unwrap();
-        let (two, record) = chain_encrypt(&record, name, b"two").unwrap();
-        assert_eq!(keys.open(&chain, name, &two).unwrap(), Opened::Message(b"two".to_vec()));
+        assert_eq!(
+            keys.open(&chain, name, &before.message, &before.key_commit).unwrap(),
+            Opened::NoKey,
+            "nothing before the key"
+        );
+        // Its own step's key opens that one alone, and refuses another commitment.
+        assert_eq!(
+            open_single(&before.message, name, &before.seed, &before.signing_key, &before.key_commit).unwrap(),
+            b"before"
+        );
+        assert!(open_single(&before.message, name, &before.seed, &before.signing_key, &[9; 32]).is_err());
+        let one = chain_encrypt(&before.record, name, b"one").unwrap();
+        assert!(open_single(&one.message, name, &before.seed, &before.signing_key, &one.key_commit).is_err());
+        let two = chain_encrypt(&one.record, name, b"two").unwrap();
+        assert!(keys.open(&chain, name, &two.message, &[9; 32]).is_err(), "wrong commitment leaves the step");
+        assert_eq!(keys.open(&chain, name, &two.message, &two.key_commit).unwrap(), Opened::Message(b"two".to_vec()));
         for again in [&later, &first] {
             keys.take(&chain, name, again, 1).unwrap();
-            assert_eq!(keys.open(&chain, name, &two).unwrap(), Opened::NoKey, "read once");
+            assert_eq!(
+                keys.open(&chain, name, &two.message, &two.key_commit).unwrap(),
+                Opened::Duplicate,
+                "read once, known as read"
+            );
         }
-        assert_eq!(keys.open(&chain, name, &one).unwrap(), Opened::Message(b"one".to_vec()));
+        assert_eq!(keys.open(&chain, name, &one.message, &one.key_commit).unwrap(), Opened::Message(b"one".to_vec()));
+        assert_eq!(keys.open(&chain, name, &one.message, &one.key_commit).unwrap(), Opened::Duplicate);
         // Another chain beside it; five are kept.
         let mut newer = Vec::new();
         for n in 0..5 {
             let (record, key) = new_chain(name).unwrap();
             keys.take(&chain, name, &key, 2 + u64::from(n)).unwrap();
-            newer.push(chain_encrypt(&record, name, &[n]).unwrap().0);
+            newer.push(chain_encrypt(&record, name, &[n]).unwrap());
         }
-        let (three, _) = chain_encrypt(&record, name, b"three").unwrap();
-        assert_eq!(keys.open(&chain, name, &three).unwrap(), Opened::NoKey, "the sixth last");
-        for (n, message) in (0..).zip(&newer) {
-            assert_eq!(keys.open(&chain, name, message).unwrap(), Opened::Message(vec![n]));
+        let three = chain_encrypt(&two.record, name, b"three").unwrap();
+        assert_eq!(
+            keys.open(&chain, name, &three.message, &three.key_commit).unwrap(),
+            Opened::NoKey,
+            "the sixth last"
+        );
+        for (n, step) in (0..).zip(&newer) {
+            assert_eq!(keys.open(&chain, name, &step.message, &step.key_commit).unwrap(), Opened::Message(vec![n]));
         }
         // Another device's name, and a place no build reaches.
         let other = distribution("aa", &[2; 32]);
-        assert!(keys.take(&chain, other, &later, 7).is_err() && keys.open(&chain, other, &one).is_err());
+        assert!(keys.take(&chain, other, &later, 7).is_err());
+        assert!(keys.open(&chain, other, &one.message, &one.key_commit).is_err());
         let (mut record, key) = new_chain(name).unwrap();
         keys.take(&chain, name, &key, 7).unwrap();
         for _ in 0..CHAIN_READ {
-            record = chain_encrypt(&record, name, b"x").unwrap().1;
+            record = chain_encrypt(&record, name, b"x").unwrap().record.clone();
         }
-        let far = chain_encrypt(&record, name, b"far").unwrap().0;
-        assert!(keys.open(&chain, name, &far).is_err());
+        let far = chain_encrypt(&record, name, b"far").unwrap();
+        assert!(keys.open(&chain, name, &far.message, &far.key_commit).is_err());
         assert!(keys.take(&chain, name, &chain_key(&record, name).unwrap(), 8).is_err());
         // A message changed on its way.
-        let mut bad = newer[4].clone();
+        let mut bad = newer[4].message.clone();
         *bad.last_mut().unwrap() ^= 1;
-        assert!(keys.open(&chain, name, &bad).is_err());
+        assert!(keys.open(&chain, name, &bad, &newer[4].key_commit).is_err());
     }
 
     /// A key older than the newest goes behind the others, with no room in the last place, and one known stays where it
@@ -1359,11 +1615,11 @@ mod tests {
         let keys = &mut records.sender_keys;
         let made: Vec<(Vec<u8>, Vec<u8>)> = (0..9).map(|_| new_chain(name).unwrap()).collect();
         let reads = |keys: &mut SenderKeys, n: usize| {
-            let message = chain_encrypt(&made[n].0, name, b"x").unwrap().0;
+            let step = chain_encrypt(&made[n].0, name, b"x").unwrap();
             // Without using it up.
             let mut once =
                 SenderKeys(Entries::from([("c".to_owned(), keys.0.get("c").unwrap().unwrap().to_vec())]).into());
-            once.open("c", name, &message).unwrap() != Opened::NoKey
+            once.open("c", name, &step.message, &step.key_commit).unwrap() != Opened::NoKey
         };
         let held = |keys: &mut SenderKeys| (0..9).filter(|n| reads(keys, *n)).collect::<Vec<_>>();
         for (n, holds) in [

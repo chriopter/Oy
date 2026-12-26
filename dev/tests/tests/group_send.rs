@@ -181,7 +181,7 @@ impl Phone {
         let wire = Wire::new(w, 1);
         let mut client = register(wire.clone(), name, of.map(|p| p.client.account_secret()), &w.zk);
         client.persist_to(wire.store.clone(), KEY).unwrap();
-        client.set_group_send(takes_them(&w.url));
+        client.set_group_send(takes_them(&w.url)).unwrap();
         w.least.iter().for_each(|least| client.set_least_at_once_for_tests(*least));
         Phone { client, wire, shown: BTreeMap::new() }
     }
@@ -469,19 +469,19 @@ fn hours(phones: &mut [Phone], ahead: &AtomicU64, hours: usize) {
 fn switched_off_nothing_changes() {
     let w = world();
     let (mut phones, id) = group(&w, "OFF", 3, 1);
-    phones[0].client.set_group_send(false);
+    phones[0].client.set_group_send(false).unwrap();
     for text in ["one", "two", "three"] {
         phones[0].say(&id, text);
         assert_eq!(phones[0].wire.went(), (0, 2), "{text}");
     }
     assert!(phones[0].client.saved().state.own_chains.is_empty());
     // On in operation, and off with one on its way.
-    phones[0].client.set_group_send(true);
+    phones[0].client.set_group_send(true).unwrap();
     phones[0].say(&id, "four");
     phones[0].wire.once_gets(1, || Fate::Done(None));
     phones[0].say(&id, "five");
     assert_eq!(phones[0].wire.went(), (1, 2));
-    phones[0].client.set_group_send(false);
+    phones[0].client.set_group_send(false).unwrap();
     phones[0].say(&id, "six");
     all_have(&mut phones, 0, |_| true, &["one", "two", "three", "four", "five", "six"]);
     let went = phones[0].wire.went();
@@ -523,7 +523,7 @@ fn an_existing_group_moves_over_by_itself() {
             settle(&mut phones);
             let (before, shown) = (view(&phones[who]), phones[who].shown.clone());
             phones[who].comes_back(&w, &ahead, false);
-            phones[who].client.set_group_send(takes_them(&w.url));
+            phones[who].client.set_group_send(takes_them(&w.url)).unwrap();
             phones[who].round();
             assert_eq!(phones[who].wire.went(), (0, 0), "an update sends nothing");
             assert_eq!((view(&phones[who]), &phones[who].shown), (before, &shown), "nor shows any");
@@ -555,7 +555,7 @@ fn an_existing_group_moves_over_by_itself() {
         phones[0].say(&id, "but one again");
         assert_eq!(phones[0].wire.went(), (1, 1));
         phones[6].comes_back(&w, &ahead, false);
-        phones[6].client.set_group_send(takes_them(&w.url));
+        phones[6].client.set_group_send(takes_them(&w.url)).unwrap();
         used(&mut phones, members, "all");
         used(&mut phones, members, "all again");
         for phone in &mut phones {
@@ -762,7 +762,7 @@ fn what_cannot_go_at_once_goes_alone() {
         assert_eq!(phones[0].wire.went(), (1, 0), "{text}");
     }
     for status in [400, 413, 403, 404] {
-        phones[0].client.set_group_send(true);
+        phones[0].client.set_group_send(true).unwrap();
         let text = format!("no {status}");
         phones[0].say(&id, &format!("key {status}"));
         phones[0].wire.went();
@@ -773,7 +773,7 @@ fn what_cannot_go_at_once_goes_alone() {
         assert_eq!(phones[0].client.saved().state.group_send, status != 404);
     }
     // An answer nobody can read: whoever has it shows it once.
-    phones[0].client.set_group_send(true);
+    phones[0].client.set_group_send(true).unwrap();
     phones[0].say(&id, "key");
     phones[0].wire.once_gets(1, || Fate::Done(Some(202)));
     phones[0].say(&id, "unread");
@@ -1167,7 +1167,7 @@ fn a_mesh_that_changes_loses_and_doubles_nothing() {
     mesh.nodes[1].begin();
     mesh.nodes[1].ready();
     takes(&mesh, true);
-    phones[0].client.set_group_send(takes_them(&urls[0]));
+    phones[0].client.set_group_send(takes_them(&urls[0])).unwrap();
     say(&mut phones, "key again");
     everywhere(&mut phones, "key again");
     assert_eq!(say(&mut phones, "on again"), (1, 0));

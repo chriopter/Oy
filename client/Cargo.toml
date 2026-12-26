@@ -23,6 +23,8 @@ unicode-segmentation = "=1.14.0"
 base64 = { workspace = true }
 thiserror = { workspace = true }
 libsignal-protocol = { workspace = true }
+signal-crypto = { workspace = true }
+hkdf = "=0.13.0"
 zkgroup = { workspace = true }
 async-trait = { workspace = true }
 # The name of a sender key, as libsignal takes it.

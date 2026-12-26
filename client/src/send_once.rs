@@ -41,8 +41,16 @@ impl<C: AppContent> Client<C> {
     /// requests: each account gets its own delivery. `true` though it takes none (any more) costs one: on its `404` the
     /// same message goes to each account at once, and this is off again. So an app asks at each start, once a day while
     /// it runs, and when it goes to another hub.
-    pub fn set_group_send(&mut self, on: bool) {
-        self.state.group_send = on;
+    pub fn set_group_send(&mut self, on: bool) -> Result<()> {
+        if self.state.group_send != on {
+            self.state.group_send = on;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn group_send(&self) -> bool {
+        self.state.group_send
     }
 
     /// A group's message as it goes out: with this device's sender key while a device that reads them lacks it. The key
@@ -137,17 +145,25 @@ impl<C: AppContent> Client<C> {
         let sent_at = Message::<C>::decode(message)?.sent_at_ms;
         let name = signal::distribution(&group, &self.state.device_key);
         let chain = self.own_chain(&group)?;
-        let (made, record) = signal::chain_encrypt(&chain.record, name, message)?;
-        chain.record = record;
+        let step = signal::chain_encrypt(&chain.record, name, message)?;
+        chain.record = step.record.clone();
         chain.used += 1;
+        let sent_key = crate::state::SentKey { seed: step.seed, signing_key: step.signing_key };
         for (user, _) in &has {
             let devices = self.devices_of(user).iter().map(|d| d.key).collect();
             if let Some(contact) = self.state.contacts.get_mut(user) {
                 contact.sent_devices.insert(sent_at, devices);
+                contact.sent_keys.insert(sent_at, sent_key.clone());
             }
         }
         let entries = has.into_iter().map(|(_, seq)| seq).collect();
-        self.state.sent_once.push(SendOnce { group, sent_at, message: made, entries });
+        self.state.sent_once.push(SendOnce {
+            group,
+            sent_at,
+            key_commit: step.key_commit,
+            message: step.message.clone(),
+            entries,
+        });
         self.beside.envelopes_unsaved.set(true);
         Ok(())
     }
@@ -215,6 +231,7 @@ impl<C: AppContent> Client<C> {
             version: GROUP_PAYLOAD,
             device_key: self.state.device_key,
             sent_at: once.sent_at,
+            key_commit: once.key_commit,
             message: once.message.clone().into(),
         };
         let group = crate::state::unhex(&once.group).ok_or(Error::Internal("a group's id"))?;
