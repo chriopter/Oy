@@ -266,10 +266,14 @@ node does not answer" after 5 minutes without a word while it catches up (after 
 is behind): no other node touched, an ingress node still out of rotation. Look at its hub, then run the same command
 again: it goes on from there, and `BIN.prev` stays the binary of before.
 
-Rollback of a node: `mv BIN.prev BIN` and restart it, the same way.
+Rollback of a node: `mv BIN.prev BIN` and restart it, the same way. To 0.9.2 or before, first `oy yo-store off` on a node
+that has it on, and wait until `oy yo-store` says `off` ("Where the envelopes that wait lie", below).
 It goes on with the database that runs, never with a backup of the newer release (Backups, below). So before an update
 to another release, make a backup and keep it outside the retention: `oy-deploy backup now LEADER`, then
 `oy-deploy backup fetch --offsite --to DIR` (or `backup fetch NODE`).
+
+**After a full disk:** make room, then restart the hub. Until that restart the node may not take what the whole mesh shares
+(accounts, devices, groups), also once there is room again.
 
 **From 0.8 to a release after 0.9.2** go in two rounds: every node to 0.9.2, and only then every node to the new one. The
 new one counts on what a node keeps from 0.9 on; beside one of 0.8 a message may not come. `oy-deploy update` looks at every node's
