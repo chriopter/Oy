@@ -4081,8 +4081,10 @@ if (document.body.classList.contains("login")) {
         newest.includes(null) ? null : Math.min(...newest), { head: "Phones that know the new ways (30 days)", rows: rows.flatMap(([p, r]) => [
           { section: PLATFORM[p] },
           ...r.ways.map(([since, what, n]) => ({ label: `${since}: ${what}`, value: `${num(n)} of ${num(r.seen)} · ${r.seen ? pctText(share(n, r.seen)) : "–"}` })),
-          { label: "Named no version", value: num(r.unnamed) }]),
-          note: "By the version the app names. Yos to groups: every version still sends them the old way, so there is nothing to count yet." }));
+          { label: "Named no version", value: num(r.unnamed) }]).concat(h.group_ways ? [{ section: "Group Yos, by account reached" },
+          { label: "Several in one request", value: num(h.group_ways.once) },
+          { label: "One by one, on a group's token", value: h.group_ways.alone == null ? "–" : num(h.group_ways.alone) }] : []),
+          note: "Phones by the version the app names. Group Yos to friends look like any other Yo to the hub and are not counted; a Yo to one fellow member who is no friend may be." }));
     }
     if (h.attestation) {
       // Attestation (spec 4.2), measured only: accounts attested, of those with a verdict or seen without one.

@@ -1630,6 +1630,10 @@ pub(crate) async fn post_envelope(
     match outcome {
         Delivered::Failed(error) => Err(error.into()),
         Delivered::Stored(_) => {
+            // A bare total (spec 1.1), beside those of `POST /v1/group-send`.
+            if endorsed && shown.is_some() {
+                hub.count(crate::Event::GroupAlone, 1);
+            }
             if let Some(sender) = request {
                 let now = hub.clock_ms();
                 // Counted by its sender (the operator's "Requests 24h"); a contact's delivery never is.

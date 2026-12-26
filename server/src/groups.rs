@@ -544,6 +544,25 @@ pub(crate) mod tests {
         NewMember { user: user.into(), presentation: Vec::new().into() }
     }
 
+    /// A group send token for `user` alone, of a group it is in with its key.
+    pub(crate) fn token(hub: &Arc<Hub>, user: &UserId) -> String {
+        let app = hub.app("yo").unwrap();
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([7; 32]));
+        let new = NewGroup {
+            public_params: zkgroup::serialize(&secret.get_public_params()).into(),
+            auth: auth(hub, user, &secret),
+            title: secret.encrypt_blob_with_padding(random(), b"T", 31).into(),
+            members: vec![keyed(hub, user, [9; 32], &secret)],
+        };
+        let made = hub.create_group(&app, &secret.get_group_identifier(), &new).wait().unwrap();
+        let response: GroupSendEndorsementsResponse = zkgroup::deserialize(made.endorsements.as_slice()).unwrap();
+        let expiration = response.expiration();
+        let received = response
+            .receive_with_service_ids_single_threaded([aci(user).into()], hub.zk_now(), &secret, test_public())
+            .unwrap();
+        oyip::b64(&zkgroup::serialize(&received[0].decompressed.to_token(secret).into_full_token(expiration)))
+    }
+
     /// A hub on a one-node Murmur mesh in `dir` (where a "later" may follow a change committed after all).
     pub(crate) fn murmur_hub(dir: &std::path::Path) -> Arc<Hub> {
         let mut cfg: toml::Table = toml::from_str(include_str!("../tests/fixtures/node.toml")).unwrap();

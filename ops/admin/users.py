@@ -359,6 +359,20 @@ def new_ways(db, now):
     return out
 
 
+def group_ways(db, now):
+    """Issue #29: messages within 30 days by account reached: "once", in one request for several (those given back left
+    out: each gets its own), and "alone", to one on a group's token; None on hubs that never counted one. Totals of the
+    whole mesh, of no group, account or device. The two make no share: a group's message to someone whose key the sender
+    has looks like any other to the hub, and one to a fellow member alone goes on the token too."""
+    since = (now - 30 * DAY_MS) // 3_600_000
+    total = lambda what: db.execute(f"SELECT sum(value) FROM stat WHERE key = '' AND {what} AND hour > ?", (since,)).fetchone()[0]
+    once, back = total("metric = 'group-send-accounts'") or 0, total("metric GLOB 'group-back-*'") or 0
+    alone = total("metric = 'group-alone'")
+    if alone is None and db.execute("SELECT 1 FROM stat WHERE metric = 'group-alone' LIMIT 1").fetchone():
+        alone = 0
+    return {"once": max(0, once - back), "alone": alone}
+
+
 def ohttp_share(db, now):
     """Issue #8: per platform, the phones seen within 30 days and of them those that came inside OHTTP in that time
     (account_device.ohttp_at, written by the hub at most once a day); counts only, None before the hub has the column."""
@@ -614,7 +628,9 @@ COUNTER_KINDS = (
     "yo-in", "yo-out", "media-in", "media-out", "group-create", "yo-in-bot", "media-in-bytes", "latency-1s",
     "latency-5s", "latency-60s", "latency-slow", "push-ok", "push-fail", "http", "http-4xx", "http-429", "http-5xx",
     "account-gone", "bot-yo", "bot-media", "push-folded", "push-paced", "crash", "error", "yo-out-bot", "latency-10m",
-    "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed", "push-token-rejected")
+    "latency-1h", "latency-6h", "latency-24h", "deliveries", "vault-not-offered", "vault-migrated", "vault-failed", "push-token-rejected",
+    "group-send", "group-send-accounts", "group-back-devices", "group-back-old", "group-back-full", "group-back-unknown",
+    "group-back-later", "group-alone")
 COUNTER_SQL = ("(key = '' AND (metric IN (" + ",".join(f"'{k}'" for k in COUNTER_KINDS) + ") OR metric GLOB 'bot-media:*'"
                " OR metric GLOB 'rtt-*' OR metric GLOB 'http-5xx:*' OR metric GLOB 'diagnostics:*') OR metric = 'diag')")
 
@@ -1883,6 +1899,7 @@ def hub(name: str, path: str, fast: bool = False) -> dict:
             "ohttp": part("ohttp", lambda: ohttp_share(db, now) if has_app else None),
             # The new ways (#29): devices seen in 30 days whose version knows each, per platform.
             "new_ways": part("new_ways", lambda: new_ways(db, now) if has_app else None),
+            "group_ways": part("group_ways", lambda: group_ways(db, now)),
             "bot_min": bot_min(name),
             "apps": part("apps", lambda: db.execute(
                 "SELECT coalesce(app, 'unknown'), count(*) FROM account_device GROUP BY 1 ORDER BY 2 DESC").fetchall()

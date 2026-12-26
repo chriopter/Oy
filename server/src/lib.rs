@@ -182,11 +182,14 @@ pub(crate) enum Event {
     /// Envelopes nobody fetched in time, deleted: those of `message`, and rows of `group_message`.
     Expired,
     GroupExpired,
+    /// A delivery to one account on a group send token, said to be shown: a group's message gone the way of before. An
+    /// indication, no share of all.
+    GroupAlone,
 }
 
 impl Event {
     /// The kinds as stored, in the order of the variants.
-    const KINDS: [&str; 44] = [
+    const KINDS: [&str; 45] = [
         "yo-in",
         "yo-out",
         "media-in",
@@ -231,6 +234,7 @@ impl Event {
         "group-back-later",
         "expired",
         "group-expired",
+        "group-alone",
     ];
 
     /// The latency bucket of a Yo acknowledged `ms` after it was accepted.
@@ -2961,6 +2965,54 @@ mod tests {
         assert_eq!(hub.db.left_out(&[2; 16]).unwrap(), None, "no room there, and nothing said of it");
         assert_eq!(deliver(present, &[1, 2]).await, 202);
         assert!(hub.db.left_out(&[2; 16]).unwrap().is_some(), "a contact's is missing there");
+    }
+
+    /// Spec 1.1: a delivery to one account on a group send token, said to be shown and stored, is counted: a bare total.
+    /// One that shows the contact's key may be anything and is not guessed at.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delivery_on_a_groups_token_is_counted_as_a_bare_total() {
+        use axum::{body::Body, extract::ConnectInfo, http::Request};
+        use tower::ServiceExt;
+        let (hub, _) = apns_hub(config::Limits::unlimited());
+        let hash = leo(&hub, None);
+        let token = groups::tests::token(&hub, &[1; 16]);
+        let key = [3u8; 16];
+        hub.db.set_access_key(&[1; 16], &api::access_check(&key), true, &[1]).wait().unwrap().done().unwrap();
+        let deliver = async |shows: (&'static str, String), urgent: Option<&'static str>, hash: [u8; 32]| {
+            let envelope = vec![oyip::seal::envelope::SEALED; 1024].into();
+            let copies = api::Copies { copies: vec![api::CopyFor { device: 1, envelope }] };
+            let mut request = Request::post(api::deliver_path(&[1; 16]))
+                .header(api::HEADER_DEVICES, oyip::b64(&hash))
+                .header(api::HEADER_COPIES, "1")
+                .header(shows.0, shows.1);
+            if let Some(urgent) = urgent {
+                request = request.header(api::HEADER_URGENT, urgent);
+            }
+            let mut request = request.body(Body::from(oyip::encode(&copies))).unwrap();
+            request.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+            hub.inside().oneshot(request).await.unwrap().status().as_u16()
+        };
+        let group = || (api::HEADER_GROUP_SEND, token.clone());
+        for _ in 0..2 {
+            assert_eq!(deliver(group(), Some("true"), hash).await, 202);
+        }
+        // A friend's, whatever it is; what nobody is shown (a receipt, a change); one that does not say; one not taken.
+        assert_eq!(deliver((api::HEADER_ACCESS, oyip::b64(&key)), Some("true"), hash).await, 202);
+        assert_eq!(deliver(group(), Some("false"), hash).await, 202);
+        assert_eq!(deliver(group(), None, hash).await, 202);
+        assert_eq!(deliver(group(), Some("true"), [0; 32]).await, 409);
+        assert_eq!(deliver((api::HEADER_GROUP_SEND, "x".into()), Some("true"), hash).await, 403);
+        hub.flush_events(60_000).unwrap();
+        let counted: Vec<(String, i64, i64)> = hub
+            .db
+            .conn()
+            .prepare("SELECT key, hour, value FROM stat WHERE metric = 'group-alone'")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(counted, [(String::new(), 0, 2)], "the hour and how many, nothing else");
     }
 
     /// Spec 3.3, earlier keys: what shows one is taken for a device that said it knows what comes so, marked, a few a day,

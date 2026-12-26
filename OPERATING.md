@@ -632,6 +632,8 @@ Counted, sums only (`stat`): `group-send`, `group-send-accounts`, `group-back-de
 `-later` (accounts given back, by why), `expired` and `group-expired` (envelopes nobody fetched in time); by the hour
 `group-messages`, `group-bodies`, `group-held-back` (rows that wait because the device's build does not read them) and
 `message-oldest-s`, `group-message-oldest-s`, `group-body-oldest-s`. Who was in a request is in no table and no log.
+`group-alone`: messages to be shown that went to one account alone on a group's token, the way of before. An indication,
+no share of all.
 
 ### Where the envelopes that wait lie (`oy yo-store`)
 

@@ -3,7 +3,7 @@ import contextlib
 import sqlite3
 import unittest
 
-from users import DAY_MS, new_ways, version_parts
+from users import COUNTER_KINDS, DAY_MS, group_ways, new_ways, version_parts
 
 
 class NewWaysTests(unittest.TestCase):
@@ -21,6 +21,26 @@ class NewWaysTests(unittest.TestCase):
             self.assertEqual((out["ios"]["seen"], out["ios"]["unnamed"]), (4, 1))
             self.assertEqual([[since, n] for since, _, n in out["ios"]["ways"]], [["1.0.3", 2], ["1.1.0", 1]])
             self.assertEqual([n for *_, n in out["android"]["ways"]], [1, 1])
+
+    def test_group_yos_in_one_request_and_one_by_one(self):
+        now = 100 * DAY_MS
+        hour = now // 3_600_000
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE stat(metric, key, hour, value)")
+            self.assertEqual(group_ways(db, now), {"once": 0, "alone": None}, "a hub that does not count them yet")
+            db.executemany("INSERT INTO stat VALUES(?, '', ?, ?)", [
+                ("group-send", hour, 3), ("group-send-accounts", hour, 30), ("group-send-accounts", hour - 1, 10),
+                ("group-back-devices", hour, 2), ("group-back-old", hour, 1), ("group-back-full", hour, 1),
+                ("group-back-unknown", hour, 1), ("group-back-later", hour, 1),
+                ("group-alone", hour, 7), ("group-alone", hour - 29 * 24, 5),
+                ("group-alone", hour - 31 * 24, 900), ("group-send-accounts", hour - 31 * 24, 900)])
+            # Given back is not reached at once: that account gets its own.
+            self.assertEqual(group_ways(db, now), {"once": 34, "alone": 12})
+            self.assertEqual(group_ways(db, now + 60 * DAY_MS), {"once": 0, "alone": 0}, "counted before, none lately")
+
+    def test_the_groups_counts_are_the_meshs_not_this_nodes_twice(self):
+        for kind in ("group-send-accounts", "group-alone", "group-back-old"):
+            self.assertIn(kind, COUNTER_KINDS)
 
     def test_a_version_without_numbers_is_none(self):
         self.assertEqual([version_parts(v) for v in (None, "", "dev", "1.0.3-RC6")], [None, None, None, (1, 0, 3)])

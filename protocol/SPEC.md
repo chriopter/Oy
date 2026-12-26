@@ -29,6 +29,7 @@ Lookups expose the one social-graph edge (§5). The hub sees time, size and IP p
 | group: id, encrypted state, revision, change time | nothing | id forever |
 | lookups, requests, IPs, certificate and credential fetches | account or IP | seen, not stored; rate buckets in memory |
 | round-trip bucket (`Yo-Rtt`), proxy continent | nothing | hourly counts per continent and bucket |
+| that a shown message came on a group send token (§3.4) | nothing | hourly totals, with no group, account or device |
 
 Security comes first, but not at any price: where the risk is small, OyIP chooses comfort and says so in §5.1; an app's own such choices are in its spec. Example: the `🔐 account key` syncs via the platform keychain, so a new phone needs no `🔑 recovery key`.
 
