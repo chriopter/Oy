@@ -414,6 +414,14 @@ pub struct ProbeReply {
     response: Option<Answer>,
 }
 
+impl ProbeReply {
+    /// Whether another fetch of this client had the reply and opened it: the probe is over, without a step more
+    /// (`round_trip_probe_poll` would say so too, but waits for its turn on the client).
+    pub fn answered(&self) -> bool {
+        self.response.is_none()
+    }
+}
+
 /// The signed lookup of `Client::whois_begin`, sent without the client.
 pub struct Whois {
     transport: Arc<dyn Transport>,

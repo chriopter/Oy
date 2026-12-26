@@ -666,7 +666,9 @@ fn a_message_a_probes_poll_took_in_is_there_once_after_a_restart() {
         line.on.store(true, Ordering::Relaxed);
         let probe = a.round_trip_probe_begin("PING", 3000).unwrap();
         bob.send("PROBETAKER", Demo::Ping).unwrap();
-        let polled = a.round_trip_probe_poll(&mut probe.receive(5000).expect("the poll's answer"));
+        let mut reply = probe.receive(5000).expect("the poll's answer");
+        assert!(!reply.answered(), "its own poll's answer is still to be opened");
+        let polled = a.round_trip_probe_poll(&mut reply);
         assert_eq!(polled.is_err(), half, "{polled:?}");
         line.on.store(false, Ordering::Relaxed);
 
@@ -753,6 +755,7 @@ fn a_probe_ends_when_the_listener_took_its_answer() {
         let probe = shared.0.lock().unwrap().round_trip_probe_begin("PING", 3000).unwrap();
         let began = probe.began;
         let reply = probe.receive(3000);
+        assert!(reply.as_ref().is_some_and(|reply| reply.answered()), "known without the client");
         let done = reply.is_some_and(|mut reply| shared.0.lock().unwrap().round_trip_probe_poll(&mut reply).unwrap());
         let took = began.elapsed();
         assert!(done && took < Duration::from_secs(2), "done {done} after {took:?}");
