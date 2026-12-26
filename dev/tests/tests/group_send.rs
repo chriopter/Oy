@@ -11,10 +11,12 @@ use one_node::{Folder, OneNode};
 use oy_client::demo::Demo;
 use oy_client::receipts::Receipts;
 use oy_client::statedb::{DbStore, Loaded, StateDb};
-use oy_client::{AppContent, Event, Memory, Message, Response, Saved, Transport};
+use oy_client::vault::{Migrated, VaultScope};
+use oy_client::{AppContent, Event, Memory, Message, Push, Response, Saved, Transport};
 use oy_hub::config::AppConfig;
 use oyip::net::api::{self, GivenBack, GroupSent};
 use oyip::seal::control;
+use oyip::seal::vault::DoorSecret;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -801,6 +803,252 @@ fn a_new_device_of_a_member_gets_it_too() {
     phones[0].say(&id, "four");
     assert_eq!(phones[0].wire.went(), (1, 0));
     all_have(&mut phones, 0, |_| true, &["three", "four"]);
+}
+
+/// An app whose accounts have a vault, as the live ones.
+fn with_vaults() -> World {
+    let app =
+        AppConfig { add_devices: true, vault: true, vault_enforce: true, ..AppConfig::for_tests(mesh_harness::APP) };
+    let node = one_node::serve(app);
+    World { url: node.url.clone(), zk: node.zk.clone(), least: Some(1), _node: Some(node) }
+}
+
+impl Phone {
+    fn scoped(&mut self) {
+        self.client.set_vault_scope(VaultScope::new("test.example", mesh_harness::APP).unwrap());
+    }
+
+    /// A new account with a vault, and what opens that from the keychain.
+    fn with_vault(w: &World, name: &str) -> (Phone, [u8; 32]) {
+        let mut phone = Phone::new(w, name, None);
+        phone.scoped();
+        let Migrated::Made { keychain } = phone.client.migrate_to_vault(None).unwrap() else { panic!("not made") };
+        phone.client.set_vault_enforced(true).unwrap();
+        phone.client.keychain_door_saved().unwrap();
+        (phone, keychain)
+    }
+
+    /// A device just signed in through the account's vault; nothing read yet.
+    fn signs_in(w: &World, keychain: &[u8; 32]) -> Phone {
+        let wire = Wire::new(w, 1);
+        let scope = VaultScope::new("test.example", mesh_harness::APP).unwrap();
+        let door = DoorSecret::keychain(keychain);
+        let opened = Client::open_door(wire.as_ref(), &scope, &door).unwrap();
+        let store = wire.store.clone();
+        let mut client =
+            Client::register_through_door(wire.clone(), store, KEY, opened, &door, None, Push::none()).unwrap();
+        client.set_zk_params(&w.zk).unwrap();
+        client.set_group_send(takes_them(&w.url)).unwrap();
+        w.least.iter().for_each(|least| client.set_least_at_once_for_tests(*least));
+        let mut phone = Phone { client, wire, shown: BTreeMap::new() };
+        phone.scoped();
+        phone
+    }
+
+    fn starts_again(&mut self, w: &World) {
+        let saved = self.wire.store.last().unwrap();
+        self.restart(w, &saved);
+        self.scoped();
+    }
+
+    /// Whether `user` is known here without their key; none: not at all.
+    fn lacks_key(&self, user: &str) -> Option<bool> {
+        self.client.saved().state.contacts.get(user).map(|c| c.account_key == [0; 32])
+    }
+}
+
+/// How the hub fails who asks for somebody's key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fails {
+    Never,
+    /// It asks for a pause.
+    Later,
+    /// It has an error of its own.
+    Error,
+    /// The answer does not arrive.
+    Lost,
+}
+
+impl Fails {
+    fn begins(self, phone: &Phone) {
+        phone.wire.hook(move |asked| {
+            asked.contains(api::LOOKUP).then_some(())?;
+            match self {
+                Fails::Never => None,
+                Fails::Later => Some(Fate::Says(429, b"device 60".to_vec())),
+                Fails::Error => Some(Fate::Says(500, Vec::new())),
+                Fails::Lost => Some(Fate::Done(None)),
+            }
+        });
+    }
+
+    fn ends(phone: &Phone) {
+        phone.wire.hook(|_| None);
+    }
+}
+
+/// Ann makes a group with Ben and Cleo, who are no friends and never wrote to each other alone. `wrote`: all of them
+/// wrote to it before. What opens Cleo's vault comes with it.
+fn ben_and_cleo(w: &World, name: &str, wrote: bool) -> (Vec<Phone>, String, [u8; 32]) {
+    let (mut phones, mut doors): (Vec<_>, Vec<_>) = (0..3).map(|i| Phone::with_vault(w, &format!("{name}{i}"))).unzip();
+    let ids: Vec<String> = phones[1..].iter().map(|p| p.client.user_id().to_owned()).collect();
+    let id = phones[0].client.create_group(name, &ids).unwrap().0;
+    settle(&mut phones);
+    phones[1..].iter_mut().for_each(|p| drop(p.client.accept_group(&id).unwrap()));
+    settle(&mut phones);
+    if wrote {
+        for (i, phone) in phones.iter_mut().enumerate() {
+            phone.say(&id, &format!("hello {i}"));
+        }
+        settle(&mut phones);
+        phones.iter_mut().for_each(|p| p.shown.clear());
+    }
+    phones[2].client.write_storage().unwrap();
+    (phones, id, doors.remove(2))
+}
+
+/// Cleo signs in on a new device: what Ben, no friend of theirs, writes to their group shows there once, a photo too,
+/// whenever the hub fails to say who Ben is, over a restart, and whichever way Ben's app sends it.
+#[test]
+fn a_members_first_yos_reach_a_device_just_signed_in() {
+    let w = with_vaults();
+    let mut n = 0;
+    let mut unknown = 0;
+    for fails in [Fails::Never, Fails::Later, Fails::Error, Fails::Lost] {
+        for (wrote, before, read_first) in
+            [(false, true, false), (true, true, false), (true, false, false), (true, false, true), (true, true, true)]
+        {
+            n += 1;
+            let case =
+                format!("{fails:?}, wrote {wrote}, Ben's app a release before {before}, read first {read_first}");
+            let (mut phones, id, door) = ben_and_cleo(&w, &format!("SIGNSIN{n}X"), wrote);
+            let ben = phones[1].client.user_id().to_owned();
+            if before {
+                phones[1].goes_back(&w, &Arc::new(AtomicU64::new(0)), false);
+                phones[1].scoped();
+            }
+            let mut cleo = Phone::signs_in(&w, &door);
+            if read_first {
+                // Only the inbox and the storage: nothing is sent from here yet.
+                let events = cleo.client.sync(0).unwrap();
+                cleo.take(events);
+            }
+            fails.begins(&cleo);
+            let mut texts = Vec::new();
+            for text in ["one", "two", "three"] {
+                phones[1].say(&id, text);
+                texts.push(text.to_owned());
+                if text == "two" {
+                    texts.push(phones[1].shows(&id));
+                }
+                unknown += (cleo.lacks_key(&ben) == Some(true)) as usize;
+                cleo.round();
+                phones[1].round();
+            }
+            cleo.starts_again(&w);
+            cleo.round();
+            phones[1].say(&id, "four");
+            texts.push("four".into());
+            cleo.round();
+            Fails::ends(&cleo);
+            phones.push(cleo);
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            all_have(&mut phones, 1, |_| true, &texts);
+            let cleo = &phones[3].client;
+            assert_eq!((cleo.dropped(), cleo.deferred()), (0, 0), "{case}: {:?}", cleo.drop_reasons());
+        }
+    }
+    assert!(unknown > 0, "Ben was never known without a key");
+}
+
+/// Dan comes into the group while Cleo's new device is away, and writes to it at once.
+#[test]
+fn the_yos_of_a_member_added_meanwhile_reach_a_device_just_signed_in() {
+    let w = with_vaults();
+    for (n, fails) in [Fails::Never, Fails::Later, Fails::Error, Fails::Lost].into_iter().enumerate() {
+        for before in [false, true] {
+            let name = format!("ADDED{n}{}X", before as u8);
+            let (mut phones, id, door) = ben_and_cleo(&w, &name, true);
+            let mut cleo = Phone::signs_in(&w, &door);
+            let events = cleo.client.sync(0).unwrap();
+            cleo.take(events);
+            let (mut dan, _) = Phone::with_vault(&w, &format!("{name}DAN"));
+            phones[0].client.add_to_group(&id, &[dan.client.user_id().to_owned()]).unwrap();
+            phones[0].round();
+            dan.round();
+            dan.client.accept_group(&id).unwrap();
+            if before {
+                dan.goes_back(&w, &Arc::new(AtomicU64::new(0)), false);
+                dan.scoped();
+            }
+            fails.begins(&cleo);
+            let mut texts = vec!["one".to_owned()];
+            dan.say(&id, "one");
+            texts.push(dan.shows(&id));
+            cleo.round();
+            dan.round();
+            dan.say(&id, "two");
+            texts.push("two".into());
+            cleo.starts_again(&w);
+            cleo.round();
+            Fails::ends(&cleo);
+            phones.push(cleo);
+            phones.push(dan);
+            let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            all_have(&mut phones, 4, |_| true, &texts);
+            let cleo = &phones[3].client;
+            assert_eq!((cleo.dropped(), cleo.deferred()), (0, 0), "{fails:?} {before}: {:?}", cleo.drop_reasons());
+        }
+    }
+}
+
+/// A phone put back to its state of before it had Ben's key (a backup of it): Ben's app counts on what this device said
+/// since. What Ben writes shows all the same, once, a photo too, whatever the hub says first when asked who Ben is.
+#[test]
+fn a_members_yos_reach_a_device_put_back_to_before_their_key() {
+    let w = with_vaults();
+    for (n, fails) in [Fails::Never, Fails::Later, Fails::Error, Fails::Lost].into_iter().enumerate() {
+        let (mut phones, id, door) = ben_and_cleo(&w, &format!("PUTBACK{n}X"), true);
+        let ben = phones[1].client.user_id().to_owned();
+        let mut cleo = Phone::signs_in(&w, &door);
+        let events = cleo.client.sync(0).unwrap();
+        cleo.take(events);
+        let early = cleo.wire.store.last().unwrap();
+        assert_eq!(cleo.lacks_key(&ben), Some(true), "a member without their key");
+        phones.push(cleo);
+        for i in [1, 3, 1, 3] {
+            phones[i].say(&id, &format!("before {i}"));
+            settle(&mut phones);
+        }
+        phones.iter_mut().for_each(|p| p.shown.clear());
+        phones[1].wire.went();
+        phones[1].say(&id, "one");
+        assert_eq!(phones[1].wire.went().0, 1, "to all at once");
+        phones[3].restart(&w, &early);
+        phones[3].scoped();
+        fails.begins(&phones[3]);
+        phones[3].round();
+        assert_eq!(phones[3].client.dropped(), 0, "{fails:?}: {:?}", phones[3].client.drop_reasons());
+        phones[1].say(&id, "two");
+        let photo = phones[1].shows(&id);
+        phones[3].round();
+        phones[3].starts_again(&w);
+        phones[3].round();
+        Fails::ends(&phones[3]);
+        // The pause is over: the hub's, or that after no answer.
+        ahead(&mut phones).fetch_add(120_000, Relaxed);
+        settle(&mut phones);
+        phones[1].say(&id, "three");
+        all_have(&mut phones, 1, |_| true, &["one", "two", &photo, "three"]);
+        let cleo = &phones[3].client;
+        // Only answers over the sessions of before did not open, and were asked for again.
+        assert!(
+            cleo.drop_reasons().iter().all(|why| ["session: ", "who a member is: "].iter().any(|w| why.starts_with(w))),
+            "{:?}",
+            cleo.drop_reasons()
+        );
+        assert_eq!(cleo.deferred(), 0);
+    }
 }
 
 /// A phone put back to a build that does not read them: the hub keeps from it what it cannot, and it gets that again
