@@ -957,6 +957,50 @@ pub(crate) fn cleared(complete: bool) -> rusqlite::Result<()> {
     }
 }
 
+/// How many rows of a retired device `clear_device_rows` deletes at once.
+const CLEARED: usize = 128;
+
+/// Deletes all that `page` finds (the ids after one, in order, `CLEARED` at most, and whether every holder answered).
+/// How many failures there were, and the first.
+async fn clear_pages<P, D>(
+    page: impl Fn(String) -> P,
+    delete: impl Fn(Vec<String>) -> D,
+) -> (usize, Option<std::io::Error>)
+where
+    P: std::future::Future<Output = std::io::Result<(Vec<String>, bool)>>,
+    D: std::future::Future<Output = Vec<std::io::Result<()>>>,
+{
+    let (mut left, mut first_error) = (0, None);
+    let mut after = String::new();
+    loop {
+        let (ids, complete) = match page(after).await {
+            Ok(page) => page,
+            Err(error) => return (left + 1, first_error.or(Some(error))),
+        };
+        if !complete {
+            left += 1;
+            first_error.get_or_insert_with(not_connected);
+        }
+        let full = ids.len() == CLEARED;
+        let Some(last) = ids.last().cloned() else { break };
+        for result in delete(ids).await {
+            match result {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    left += 1;
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if !full {
+            break;
+        }
+        after = last;
+    }
+    (left, first_error)
+}
+
 /// An envelope: id, its bytes, when it came (ms).
 pub(crate) type Envelope = (u64, Vec<u8>, u64);
 
@@ -1193,49 +1237,19 @@ impl Store {
                 "message" => Vec::new(),
                 _ => nodes.iter().map(String::as_str).collect(),
             };
-            let mut after = String::new();
-            loop {
-                let page = match self
-                    .handle
-                    .query_stray(
-                        table,
-                        "device=? AND id>?",
-                        &[hex(device).into(), after.clone().into()],
-                        "id",
-                        128,
-                        &hints,
-                    )
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(error) => {
-                        left += 1;
-                        first_error.get_or_insert(error);
-                        break;
-                    }
-                };
-                if !page.complete {
-                    left += 1;
-                    first_error.get_or_insert_with(not_connected);
-                }
-                let Some(last) = page.rows.last().map(|row| row.id.clone()) else { break };
-                let full = page.rows.len() == 128;
-                let ids: Vec<&str> = page.rows.iter().map(|row| row.id.as_str()).collect();
-                for result in self.handle.delete_stray_many(table, &ids, &[]).await {
-                    match result {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            left += 1;
-                            first_error.get_or_insert(error);
-                        }
-                    }
-                }
-                if !full {
-                    break;
-                }
-                after = last;
-            }
+            let hints = &hints;
+            let page = |after: String| async move {
+                let of = [hex(device).into(), after.into()];
+                let page = self.handle.query_stray(table, "device=? AND id>?", &of, "id", CLEARED, hints).await?;
+                Ok((page.rows.into_iter().map(|row| row.id).collect(), page.complete))
+            };
+            let delete = |ids: Vec<String>| async move {
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                self.handle.delete_stray_many(table, &ids, &[]).await
+            };
+            let (stay, why) = clear_pages(page, delete).await;
+            left += stay;
+            first_error = first_error.or(why);
         }
         if let Some(error) = first_error {
             eprintln!("oy: clearing retired devices' envelopes: {left} left for the hourly prune: {error}");
@@ -1447,6 +1461,42 @@ pub(crate) mod tests {
         drop(store);
         let store = Store::start(config(0), None, false).unwrap();
         assert!(devices_left(&store).is_empty());
+    }
+
+    /// Two hubs clear the same device (the one that took its removal, and the leader): one holder's part of a page was
+    /// read before the other hub's deletes, another's after them. The page then ends past rows it does not show, for the
+    /// first holder's part ended before them. They go all the same; a row whose delete fails holds up no other and is
+    /// not asked for without end.
+    #[tokio::test]
+    async fn rows_a_page_passed_over_are_cleared_too() {
+        use std::cell::{Cell, RefCell};
+        for stuck in [None, Some("0150")] {
+            let rows: RefCell<std::collections::BTreeSet<String>> =
+                RefCell::new((0..600).map(|n| format!("{n:04}")).collect());
+            let asked = Cell::new(0);
+            let page = |after: String| {
+                asked.set(asked.get() + 1);
+                assert!(asked.get() < 40, "asked without end");
+                // The first page: the late holder shows its own up to 0400, the early one's end at 0127.
+                let shown = |id: &&String| asked.get() > 1 || id.as_str() < "0064" || id.as_str() >= "0336";
+                let ids = rows.borrow().iter().filter(|id| **id > after).filter(shown).take(CLEARED).cloned().collect();
+                std::future::ready(Ok((ids, true)))
+            };
+            let delete = |ids: Vec<String>| {
+                let gone = ids.iter().map(|id| match Some(id.as_str()) == stuck {
+                    true => Err(not_connected()),
+                    false => {
+                        rows.borrow_mut().remove(id);
+                        Ok(())
+                    }
+                });
+                std::future::ready(gone.collect())
+            };
+            let (left, why) = clear_pages(page, delete).await;
+            let stay: Vec<String> = rows.borrow().iter().cloned().collect();
+            assert_eq!(stay, Vec::from_iter(stuck.map(str::to_owned)));
+            assert_eq!((left > 0, why.is_some()), (stuck.is_some(), stuck.is_some()));
+        }
     }
 
     #[test]
