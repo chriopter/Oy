@@ -12,8 +12,9 @@ const MOST_DEFINITION: u64 = 64 * 1024;
 
 #[derive(Default, Debug)]
 pub struct List {
-    /// `[{ name, group, about, bridge, logo }]`: `group` the folder above, `bridge` `{ return_url, help_url }` or null,
-    /// `logo` its path at the API host (`/services/FOLDER.png?v=…`, another for another picture) or null.
+    /// `[{ name, group, about, bridge, logo }]`: `group` the folder above, `bridge` `{ return_url, help_url, open }` or
+    /// null (`open` false: the apps do not offer to connect it yet), `logo` its path at the API host
+    /// (`/services/FOLDER.png?v=…`, another for another picture) or null.
     pub json: String,
     /// The logos (PNG), by the service's folder.
     pub logos: HashMap<String, Vec<u8>>,
@@ -34,7 +35,8 @@ impl List {
                 let hash = Sha256::digest(png);
                 format!("/services/{folder}.png?v={:02x}{:02x}{:02x}{:02x}", hash[0], hash[1], hash[2], hash[3])
             });
-            let bridge = header.bridge.as_ref().map(|b| json!({ "return_url": b.return_url, "help_url": b.help_url }));
+            let bridge = header.bridge.as_ref();
+            let bridge = bridge.map(|b| json!({ "return_url": b.return_url, "help_url": b.help_url, "open": b.open }));
             values.push(json!({ "name": name, "group": group, "about": header.about, "bridge": bridge, "logo": path }));
             if let Some(logo) = logo {
                 list.logos.insert(folder, logo);
@@ -103,6 +105,26 @@ mod tests {
         assert!(parsed[0]["logo"].as_str().unwrap().starts_with("/services/ping.png?v="));
         assert_eq!(list.logos.get("ping").map(Vec::len), Some(12));
         assert_eq!(List::read(&dir.join("none")).json, "[]");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Open unless its definition says it is not yet; the addresses are listed either way (the web flow reads them).
+    #[test]
+    fn a_bridge_not_open_yet_is_listed_as_such() {
+        let dir = tempfile_dir();
+        let folder = dir.join("partner/other");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (said, open) in [("", true), ("open = true\n", true), ("open = false\n", false)] {
+            let definition = format!(
+                "names = [\"OTHER\"]\nabout = \"a\"\ntriggers = [\"yo\"]\nexternal = true\n[bridge]\nclient_id = \"c\"\n\
+                 return_url = \"https://example.com/back\"\nhelp_url = \"https://example.com/help\"\n\
+                 call_urls = [\"https://example.com/a/\"]\nkey_header = \"X-Key\"\n{said}"
+            );
+            std::fs::write(folder.join("other.toml"), definition).unwrap();
+            let list: Value = serde_json::from_str(&List::read(&dir).json).unwrap();
+            let bridge = json!({ "return_url": "https://example.com/back", "help_url": "https://example.com/help", "open": open });
+            assert_eq!(list[0]["bridge"], bridge, "{said}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

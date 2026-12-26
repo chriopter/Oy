@@ -34,6 +34,14 @@ pub struct Bridge {
     pub call_urls: Vec<String>,
     /// The header with the other side's key.
     pub key_header: String,
+    /// `false`: not open to everyone yet (the other side still reviews it), so the apps do not offer to connect. All
+    /// else works, a connect begun at the other side too.
+    #[serde(default = "yes")]
+    pub open: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
