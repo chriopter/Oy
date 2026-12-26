@@ -52,7 +52,7 @@ const HOUR_MS: u64 = 3600 * 1000;
 /// 3: it takes changes of groups past `GROUP_SIZE` (spec 3.4). Each is asked for by its own number: a new level turns
 /// off nothing the release before has too. 4: it says whether an account has a backup and stores a first one only as one
 /// (`HEADER_BACKUP`, spec 2.4). 5: it has the tables of messages to several accounts and hands them out (db/shared.rs).
-/// 6: its way back from them never deletes an ordinary envelope (`Store::unshare`).
+/// 6: its way back from them never deletes an ordinary envelope (`Store::unshare`), and it takes groups past 50.
 pub const LEVEL: i64 = 6;
 /// Local first and the storage's pages.
 pub const LEVEL_PAGES: i64 = 2;
@@ -63,7 +63,7 @@ const LEVEL_FIRST_BACKUPS: i64 = 4;
 /// Messages to several accounts, stored once (db/shared.rs): who has their tables, is asked for them and hands them
 /// out.
 pub(crate) const LEVEL_GROUP_SEND: i64 = 5;
-/// Whose way back loses none of them: every member, before any is taken.
+/// Whose way back loses none of them: every member, before any is taken; also groups up to `MAX_GROUP` (100).
 pub(crate) const LEVEL_WAY_BACK: i64 = 6;
 /// Rows of `node_feature` whose name begins with `!` are no node's: that of a way back (db/way_back.rs), and this with
 /// a node's name after it while that node may have waiting envelopes in `yo.db` (`Store::yo_stores`). Whoever goes
@@ -4424,6 +4424,25 @@ impl Db {
     pub fn larger_groups_on(&self) -> rusqlite::Result<bool> {
         let conn = self.conn();
         self.all_at_level(&conn, LEVEL_LARGER_GROUPS)
+    }
+
+    /// Whether every member takes changes of groups past 50 (`Hub::group_size`).
+    /// Whether every member takes changes of groups past 50 (`Hub::group_size`).
+    pub fn groups_to_100_on(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn();
+        self.all_at_level(&conn, LEVEL_WAY_BACK)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn note_feature_for_tests(&self, level: i64) -> rusqlite::Result<()> {
+        let Some(m) = &self.murm else { return Ok(()) };
+        let member = m.handle.members().into_iter().find(|x| x.name == m.node_id()).map(|x| x.id.to_string());
+        let Some(member) = member else { return Ok(()) };
+        let feature = statement(
+            "INSERT OR REPLACE INTO node_feature(node, member, fetch_all, at) VALUES (?1, ?2, ?3, ?4)",
+            params![m.node_id(), member, level, crate::now_ms() as i64],
+        )?;
+        m.wait(m.execute(feature)).map(drop)
     }
 
     /// Whether every member stores a first backup only as one (`put_first_backup`).

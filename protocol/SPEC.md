@@ -489,7 +489,7 @@ sequenceDiagram
 
 - Actions: 1 add `NewMember` · 2 remove a ciphertext (self = leave) · 3 replace title · 4 present own `🔑 profile key`.
 - The hub MUST require a zkgroup proof on every call except `group-auth` (signed calls are also accepted). The creator is a member. The last member out ends the group; ended ids MUST stay taken.
-- **Size.** The hub names its most accounts in a group as `group_size` in `/.well-known/yo-hub` (2 to 50; none named, or less than 2: 20). In a rolling update it MUST name and take 20 at most until every node of the mesh takes changes of larger groups (`node_feature` level 3, §4.3 Pages). Clients MUST NOT make or grow a group past it. A group larger already (the limit lowered, or one node of a mesh configured before another) stays usable: the hub MUST take any change that leaves it no larger.
+- **Size.** The hub names its most accounts in a group as `group_size` in `/.well-known/yo-hub` (2 to 100; none named, or less than 2: 20). In a rolling update it MUST name and take 20 at most until every node of the mesh takes changes of larger groups (`node_feature` level 3, §4.3 Pages), and 50 at most until every node takes groups up to 100 (`node_feature` level 6). Clients MUST NOT make or grow a group past it. A group larger already (the limit lowered, or one node of a mesh configured before another) stays usable: the hub MUST take any change that leaves it no larger.
 - Title: 1–32 bytes, padded to 32, sealed. Receivers MUST treat an invalid title as absent.
 - Inviters SHOULD send an `ExpiringProfileKeyCredentialPresentation`, else the ciphertext. Invitees MUST join at once only if their entry has a key or the inviter is self or a contact; otherwise they see a request, accepted with action 4 or declined by leaving.
 - Senders MUST seal with `Yo-Group-Send` (endorsed `GroupSendFullToken`, base64url); invitees and members without a `🔑 profile key` get a request (§3.3), counted as any (§4.1): being named in a group by someone vouches for nobody, else a group of strangers would be a way past the limit. Group sends create no direct chat. One blob serves all current members (§4.3).
@@ -691,14 +691,14 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | request, new recipients per sender | 20, +1/h (`request_recipients_per_sender`) | `429 new` |
 | request, to one recipient | 1000, +1000/day (`requests_per_recipient`) | `429 recipient` |
 | type 10 with an earlier access key, to one recipient | 32, +32/day at a node for each such key (at most 8 keys), from all who show it together; 128, +128/day for all keys of an account; not taken (`404`, `409`, the recipient's bytes): 32 a day for each key not counted; envelope 4 KiB (§3.3) | `429 recipient` |
-| body | 65 KiB, delivery 257 KiB (+1 KiB → `413` at once); blob 10 MiB; within 20 s, request 60 s, upload 300 s | `413`, `408` |
+| body | 65 KiB, group 160 KiB, delivery 257 KiB (+1 KiB → `413` at once); blob 10 MiB; within 20 s, request 60 s, upload 300 s | `413`, `408` |
 | bodies in flight | 512, 64 per IP (`reading_per_ip`; blobs excluded) | `503` |
 | `🔐 prekeys` | 2 KiB each, 32 one-time per kind per upload, 64 kept | `400`; `413` over 32 |
 | inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
 | push token / storage | 512 B / 60 KiB (each page too; 512 pages, 16 MiB) | `400` / `413` (`507` pages) |
-| blob | 1–64 fetches (800 with added devices; an open one named 0–800 later), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
+| blob | 1–128 fetches (1600 with added devices; an open one named 0–1600 later, `fetches=800` beside `open=1` for older hubs), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
 | blobs per user | 2000 and 2 GiB/day (`blobs_per_user_day`, `blob_bytes_per_user_day`), 1 GiB waiting (`blob_bytes_stored_per_user`), 4 uploads at once (256 per node) | `429` |
-| group | 20 accounts (`group_size`, 2 to 50; only growing past it is refused); a change: ≤ members + `group_size` + 2 actions, one title, one key; title ≤ 256 B sealed | `400` |
+| group | 20 accounts (`group_size`, 2 to 100; only growing past it is refused); a change: ≤ members + `group_size` + 2 actions, one title, one key; title ≤ 256 B sealed | `400` |
 | open attestation challenges / device links | 8192 / 10 000 per app | `429` / `503` |
 | disk | < 1 GiB free (`db_min_free_bytes`): deliveries and new groups | `507` |
 

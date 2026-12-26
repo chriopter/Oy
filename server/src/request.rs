@@ -224,6 +224,8 @@ pub(crate) fn body_limit(method: &Method, path: &str) -> usize {
         limits::MAX_DELIVERY_BODY
     } else if *method == Method::POST && path == api::GROUP_SEND {
         limits::MAX_GROUP_SEND_BODY
+    } else if (*method == Method::PUT || *method == Method::POST) && path.starts_with(&format!("{}/", api::GROUPS)) {
+        limits::MAX_GROUP_BODY
     } else if *method == Method::PUT && path == oyip::net::vault::VAULT {
         oyip::net::vault::MAX_VAULT_BODY
     } else {

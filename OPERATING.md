@@ -508,10 +508,11 @@ never asked for a signature.
 
 ### Groups past 20 (`group_size`)
 
-`group_size` in `[apps.NAME.limits]` (2 to 50, default 20; another number refuses the start, and `oy check-config` says so
-before it) is the most members of a group. It holds once **every** member of the mesh runs a release that takes larger
-groups (after v0.8.0): until then, and while such a member has not been seen for 3 hours, every node names and takes 20,
-whatever its configuration says. So the order does not matter; the simple one:
+`group_size` in `[apps.NAME.limits]` (2 to 100, default 20; another number refuses the start, and `oy check-config` says so
+before it) is the most members of a group. It holds up to 50 once **every** member of the mesh runs a release that takes
+larger groups (after v0.8.0), and past 50 once every member runs 0.10 or later (`node_feature` level 6): until then, and
+while such a member has not been seen for 3 hours, every node names and takes 20 (with a v0.8.0 member) or 50 (with a
+v0.9.x member), whatever its configuration says. So the order does not matter; the simple one:
 
 1. `oy-deploy update` node by node, as any update.
 2. `group_size` into each node's `oy.toml`, then a reload (SIGHUP) or restart, node by node. A node without it yet keeps

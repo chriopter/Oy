@@ -75,7 +75,9 @@ mod tests {
         let asked = |status, body| Client::<Demo>::hub_group_size(&Says(status, body)).unwrap();
         assert_eq!(asked(200, r#"{"group_size":32}"#), 32);
         assert_eq!(asked(200, r#"{"group_size":2}"#), 2);
-        assert_eq!(asked(200, r#"{"group_size":51}"#), MAX_GROUP);
+        assert_eq!(asked(200, r#"{"group_size":51}"#), 51);
+        assert_eq!(asked(200, r#"{"group_size":100}"#), MAX_GROUP);
+        assert_eq!(asked(200, r#"{"group_size":101}"#), MAX_GROUP);
         assert_eq!(asked(200, r#"{"group_size":4294967296}"#), MAX_GROUP, "past 32 bits");
         for none in [r#"{"group_size":0}"#, r#"{"group_size":1}"#, r#"{"group_size":true}"#, "{}"] {
             assert_eq!(asked(200, none), GROUP_SIZE, "{none}");

@@ -710,7 +710,6 @@ impl Hub {
             .route("/v1/backup/{id}", get(account::get_backup))
             .route(api::GROUP_AUTH, get(groups::get_group_auth))
             .route(api::GROUP_CREDENTIAL, post(groups::post_group_credential))
-            .route("/v1/groups/{id}", put(groups::put_group).post(groups::post_group))
             // No key any more: iOS builds take its `200` for "the hub answers" (spec 4.4, kept now).
             .route("/.well-known/yo-hub-key", get(|| async {}))
             .route(api::TRUST_ROOT_PATH, get(trust_root))
@@ -726,6 +725,11 @@ impl Hub {
             .merge(admin::routes(self))
             .route_layer(from_fn_with_state(self.clone(), off_workers))
             .route_layer(from_fn_with_state(self.clone(), admit));
+        let group_routes = Router::new()
+            .route("/v1/groups/{id}", put(groups::put_group).post(groups::post_group))
+            .route_layer(from_fn_with_state(self.clone(), off_workers))
+            .route_layer(from_fn_with_state(self.clone(), admit))
+            .layer(DefaultBodyLimit::max(limits::MAX_GROUP_BODY));
         let delivering = Router::new()
             .route("/v1/inbox/{user}", post(mail::post_envelope))
             .route(api::GROUP_SEND, post(group_send::post_group_send))
@@ -745,6 +749,7 @@ impl Hub {
                 any(services::hook_route).layer(DefaultBodyLimit::max(services::HOOK_BODY_MAX)),
             )
             .merge(synchronous)
+            .merge(group_routes)
             .merge(admin::live_route(self));
         if self.config.mail_enabled {
             router = router.merge(delivering).route(api::INBOX, get(mail::get_inbox));

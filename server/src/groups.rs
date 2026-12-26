@@ -169,10 +169,18 @@ impl Hub {
     }
 
     /// The most members this hub takes in a group of `app` now: its `group_size`, but no more than `GROUP_SIZE` while a
-    /// node of the mesh is from before larger groups (it refuses every change of one, and is asked as any other).
+    /// node of the mesh is from before larger groups, and no more than `50` while one is from before 0.10 (each refuses
+    /// changes past its own limit, and is asked as any other).
     pub(crate) fn group_size(&self, app: &App) -> Res<usize> {
+        const BEFORE_010: usize = 50;
         let size = app.config.group_size.min(MAX_GROUP);
-        Ok(if size <= GROUP_SIZE || self.db.larger_groups_on()? { size } else { GROUP_SIZE })
+        if size <= GROUP_SIZE {
+            return Ok(size);
+        }
+        if !self.db.larger_groups_on()? {
+            return Ok(GROUP_SIZE);
+        }
+        Ok(if size <= BEFORE_010 || self.db.groups_to_100_on()? { size } else { BEFORE_010 })
     }
 
     /// Makes a group (`409` if its id is taken).
@@ -392,9 +400,8 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
             .map(|axum::extract::ConnectInfo(peer)| *peer)
             .ok_or_else(|| failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
         let (parts, body) = request.into_parts();
-        let body = axum::body::to_bytes(body, oyip::net::limits::MAX_BODY)
-            .await
-            .map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
+        let most = crate::request::body_limit(&parts.method, parts.uri.path());
+        let body = axum::body::to_bytes(body, most).await.map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
         // Every group request reads this hub's copy: the signing device, the group and its members, a user's profile
         // key commitment. A copy behind the others would answer "no such group" for a new one, show a member list
         // from before a change, or vouch for a device retired meanwhile. Read at the hub's read point, at most
@@ -822,8 +829,8 @@ pub(crate) mod tests {
         assert_eq!(run(&low, change(5, api::ACTION_REMOVE, member(1))).unwrap(), 3, "left");
     }
 
-    /// Past 20 only once every node of the mesh takes changes of such a group (`node_feature` level 3): until this one
-    /// said so its mesh has a member that may not, and the hub names and takes 20.
+    /// Past 20 only once every node of the mesh takes changes of such a group (`node_feature` level 3), and past 50
+    /// only once every node runs 0.10 (`node_feature` level 6): until then the hub names and takes the older bound.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn groups_past_20_wait_until_every_node_takes_them() {
         let dir = tempfile::tempdir().unwrap();
@@ -832,30 +839,62 @@ pub(crate) mod tests {
             crate::apps::app_of(crate::config::AppConfig { group_size, ..crate::config::AppConfig::for_tests("yo") })
         };
         assert_eq!((hub.group_size(&app(50)).unwrap(), hub.group_size(&app(8)).unwrap()), (GROUP_SIZE, 8));
+        assert_eq!(hub.group_size(&app(100)).unwrap(), GROUP_SIZE);
+        // A mesh whose member is still on v0.9.2 (level 4): up to 50 holds, past 50 waits for level 6.
+        tokio::task::block_in_place(|| hub.db.note_feature_for_tests(4)).unwrap();
+        assert_eq!((hub.group_size(&app(50)).unwrap(), hub.group_size(&app(100)).unwrap()), (50, 50));
         tokio::task::block_in_place(|| hub.db.note_features()).unwrap();
         assert_eq!((hub.group_size(&app(50)).unwrap(), hub.group_size(&app(8)).unwrap()), (50, 8));
-        assert_eq!(hub.group_size(&app(51)).unwrap(), MAX_GROUP);
+        assert_eq!(hub.group_size(&app(100)).unwrap(), 100);
+        assert_eq!(hub.group_size(&app(101)).unwrap(), MAX_GROUP);
+        assert_eq!(
+            crate::request::body_limit(&axum::http::Method::PUT, "/v1/groups/abc"),
+            oyip::net::limits::MAX_GROUP_BODY
+        );
+        assert_eq!(
+            crate::request::body_limit(&axum::http::Method::POST, "/v1/groups/abc"),
+            oyip::net::limits::MAX_GROUP_BODY
+        );
     }
 
-    /// The largest group has room in a request (`MAX_BODY`) also with everyone a contact, each with its key's proof (many
-    /// times an invited stranger's entry), and so has the largest change: everyone but the maker replaced.
-    #[test]
-    fn the_largest_group_of_contacts_fits_a_request() {
-        let hub = hub();
+    /// The largest group has room in a request (`MAX_GROUP_BODY`, inside the 256 KiB OHTTP bucket) also with everyone a
+    /// contact, each with its key's proof (many times an invited stranger's entry), and so has the largest change:
+    /// everyone but the maker replaced.
+    #[tokio::test]
+    async fn the_largest_group_of_contacts_fits_a_request() {
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::Request;
+        use std::net::SocketAddr;
+        use tower::ServiceExt;
+
         let config = crate::config::AppConfig { group_size: MAX_GROUP, ..crate::config::AppConfig::for_tests("yo") };
-        let app = crate::apps::app_of(config);
+        let hub =
+            Hub::new(Config { apps: vec![config], ..Config::for_tests() }, Arc::new(crate::push::Recorder::default()))
+                .unwrap();
         let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new([0x5b; 32]));
         let id = secret.get_group_identifier();
+        let path = api::group_path(&id);
         let user = |i: usize| [1 + i as u8; 16];
+        let send = |method: &str, body: Vec<u8>| {
+            let mut req = Request::builder().method(method).uri(&path).body(Body::from(body)).unwrap();
+            req.extensions_mut().insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 1))));
+            let router = hub.inside();
+            async move { router.oneshot(req).await.unwrap() }
+        };
         let new = NewGroup {
             public_params: zkgroup::serialize(&secret.get_public_params()).into(),
             auth: auth(&hub, &user(0), &secret),
             title: secret.encrypt_blob_with_padding(random(), &[b'T'; oyip::seal::control::MAX_NAME_LEN], 0).into(),
             members: (0..MAX_GROUP).map(|i| keyed(&hub, &user(i), [9; 32], &secret)).collect(),
         };
-        let bytes = encode(&new).len();
-        assert!(bytes <= oyip::net::limits::MAX_BODY, "made: {bytes} B");
-        let made = hub.create_group(&app, &id, &new).wait().unwrap();
+        let encoded = encode(&new);
+        let bytes = encoded.len();
+        assert!(bytes > oyip::net::limits::MAX_BODY && bytes <= oyip::net::limits::MAX_GROUP_BODY, "made: {bytes} B");
+        let resp = send("PUT", encoded).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let made: GroupAnswer = decode(&body).unwrap();
         assert_eq!(made.state.members.len(), MAX_GROUP);
 
         let mut actions: Vec<GroupAction> = (made.state.members[1..].iter())
@@ -866,10 +905,17 @@ pub(crate) mod tests {
             GroupAction { kind: api::ACTION_ADD, data: encode(&member).into() }
         }));
         let request = api::GroupRequest { auth: auth(&hub, &user(0), &secret), revision: 2, actions };
-        let changed = encode(&request).len();
-        assert!(changed <= oyip::net::limits::MAX_BODY, "all replaced: {changed} B");
-        let answer = hub.group_request(&app, &id, &request).wait().unwrap();
+        let encoded_change = encode(&request);
+        let changed = encoded_change.len();
+        assert!(changed <= oyip::net::limits::MAX_GROUP_BODY, "all replaced: {changed} B");
+        assert!(oyip::net::limits::ohttp_pq_request_padded(changed + 512).is_some_and(|b| b <= 256 * 1024));
+        let resp = send("POST", encoded_change).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let answer: GroupAnswer = decode(&body).unwrap();
         assert_eq!(answer.state.members.len(), MAX_GROUP);
+        let too_big = send("POST", vec![0; oyip::net::limits::MAX_GROUP_BODY + 1]).await;
+        assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
         println!("made {bytes} B, all replaced {changed} B, answered {} B", encode(&answer).len());
     }
 

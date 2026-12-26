@@ -19,17 +19,21 @@ pub const MAX_ACK: usize = 1000;
 pub const MAX_WAIT_S: u64 = 60;
 /// The largest blob (spec 4.3): a photo or a short video, encrypted.
 pub const MAX_BLOB_LEN: usize = 10 * 1024 * 1024;
-/// The most fetches one blob is stored for: every device it goes to, 16 devices of a 50-member group (spec 4.3).
-pub const MAX_BLOB_FETCHES: u32 = 800;
+/// The most fetches one blob is stored for: every device it goes to, 16 devices of a 100-member group (spec 4.3).
+pub const MAX_BLOB_FETCHES: u32 = 1600;
+/// What `api::blob_open_path` names beside `open=1` for a hub before 0.10 that does not read `open` (its `MAX_BLOB_FETCHES`).
+pub const OPEN_FALLBACK_FETCHES: u32 = 800;
 /// What an open blob is stored for (spec 4.3, `api::blob_open_path`): more than any blob's fetches, so nothing takes it
 /// away before its uploader names the final number, on a hub from before neither.
 pub const OPEN_BLOB: u32 = 1_000_000;
-/// The most while every account has one device (the hub replaces, spec 4.2): a 50-member group and room.
-pub const MAX_BLOB_FETCHES_ONE_DEVICE: u32 = 64;
+/// The most while every account has one device (the hub replaces, spec 4.2): a 100-member group and room.
+pub const MAX_BLOB_FETCHES_ONE_DEVICE: u32 = 128;
 /// The new recipients a sender's requests reach at once by default, more only with time (spec 4.1).
 pub const NEW_RECIPIENTS: usize = 20;
 /// The largest request body: the largest envelope bucket and some room.
 pub const MAX_BODY: usize = 64 * 1024 + 1024;
+/// The largest group create or change body (`api::GROUPS`): 100 contact members with their zkgroup proofs (or 99 replaced).
+pub const MAX_GROUP_BODY: usize = 160 * 1024;
 /// The largest delivery (spec 3.2): one envelope per device of the user, together at most this.
 pub const MAX_DELIVERY_BODY: usize = 256 * 1024 + 1024;
 /// The largest message to several accounts (`api::GROUP_SEND`): the largest envelope once, and for each account of the

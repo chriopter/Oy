@@ -123,7 +123,7 @@ pub fn blob_put_path(id: &crate::seal::control::BlobId, fetches: u32) -> String 
 /// `PUT`: stores a blob whose number of fetches is not known yet (spec 4.3): it stays until `blob_close_path` names it.
 /// The most fetches beside it are for a hub that does not know `open`: it keeps the blob for its time, never less.
 pub fn blob_open_path(id: &crate::seal::control::BlobId) -> String {
-    format!("{}&open=1", blob_put_path(id, crate::net::limits::MAX_BLOB_FETCHES))
+    format!("{}&open=1", blob_put_path(id, crate::net::limits::OPEN_FALLBACK_FETCHES))
 }
 
 /// `POST /v1/blobs/{id}?fetches={n}`, signed by the uploader, no body: an open blob is for `n` fetches in all, those
