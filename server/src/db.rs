@@ -2154,11 +2154,14 @@ impl Db {
         take: bool,
         except: &[Key],
     ) -> rusqlite::Result<Option<Found>> {
-        self.lookup_for(app, kind, value, take, except, None).await
+        self.lookup_for(app, kind, value, take, except, None, None).await
     }
 
     /// `lookup` asked by a device of `asker`: an account's own devices see all its devices, anyone else them as
-    /// senders see them, its dormant ones left out (db/dormant.rs), with no bundle of theirs taken.
+    /// senders see them, its dormant ones left out (db/dormant.rs), with no bundle of theirs taken. `after`: the one
+    /// device asked after, which wrote just now (`LOOKUP_LATE`): named also while this node takes it for dormant, or its
+    /// Yo would be thrown away as a replaced device's. Never with bundles.
+    #[allow(clippy::too_many_arguments)]
     pub async fn lookup_for(
         &self,
         app: &str,
@@ -2167,6 +2170,7 @@ impl Db {
         take: bool,
         except: &[Key],
         asker: Option<&UserId>,
+        after: Option<&Key>,
     ) -> rusqlite::Result<Option<Found>> {
         let now = crate::now_ms();
         // The dormant devices' keys, left out for someone else (none for the account itself).
@@ -2176,7 +2180,8 @@ impl Db {
             }
             let dormancy = self.dormancy(conn, now)?;
             let devices = dormant::devices(conn, user)?;
-            Ok(dormancy.split(&devices).1.into_iter().map(|(d, _)| d.key).collect())
+            let named = after.filter(|_| !take);
+            Ok(dormancy.split(&devices).1.into_iter().map(|(d, _)| d.key).filter(|key| Some(key) != named).collect())
         };
         if let Some(murm) = &self.murm {
             // Account metadata is read at the hub's read point, at most READ_POINT_AGE old, as a send reads its
@@ -7279,7 +7284,7 @@ mod tests {
         );
         assert!(db.fetch_local(&[2; 16], 10).unwrap().is_empty(), "nothing stored for the dormant one");
         // Its own account's devices see both (the own lookup), a contact only phone 1.
-        let own = db.lookup_for("yo", KIND_USER, &[1; 16], false, &[], Some(&[1; 16])).wait().unwrap().unwrap();
+        let own = db.lookup_for("yo", KIND_USER, &[1; 16], false, &[], Some(&[1; 16]), None).wait().unwrap().unwrap();
         assert_eq!(own.devices.len(), 2);
         // 90 days dormant from the first sweep that saw it, phone 1 in use all along: due, and hours later it goes.
         let due = day8 + dormant::REMOVED_HOURS * D_HOUR;
@@ -7434,11 +7439,34 @@ mod tests {
         let now = crate::now_ms();
         account_of(&db, &[(pushed(1), now - 30 * D_DAY), (pushed(2), now - 30 * D_DAY)]);
         fetched_at(&db, 1, now - D_HOUR);
-        let found = db.lookup_for("yo", KIND_USER, &[1; 16], true, &[], Some(&[9; 16])).wait().unwrap().unwrap();
+        let found = db.lookup_for("yo", KIND_USER, &[1; 16], true, &[], Some(&[9; 16]), None).wait().unwrap().unwrap();
         assert_eq!(found.devices.iter().map(|d| d.id).collect::<Vec<_>>(), [1]);
         assert_eq!(found.bundles.iter().map(|b| b.device_key).collect::<Vec<_>>(), [[1; 32]]);
-        let own = db.lookup_for("yo", KIND_USER, &[1; 16], true, &[], Some(&[1; 16])).wait().unwrap().unwrap();
+        let own = db.lookup_for("yo", KIND_USER, &[1; 16], true, &[], Some(&[1; 16]), None).wait().unwrap().unwrap();
         assert_eq!(own.devices.len(), 2);
+    }
+
+    /// Asked after by its key, a dormant device is named: it wrote just now. No other dormant one with it, none that is
+    /// removed, and it gets no copy and no bundle for that.
+    #[test]
+    fn a_dormant_device_asked_after_is_named_and_only_that() {
+        let db = dormant_hub(0, 0);
+        let now = crate::now_ms();
+        account_of(&db, &[1, 2, 3].map(|n| (pushed(n), now - 30 * D_DAY)));
+        fetched_at(&db, 1, now - D_HOUR);
+        let named = |take: bool, after: Option<&Key>| {
+            let found = db.lookup_for("yo", KIND_USER, &[1; 16], take, &[], Some(&[9; 16]), after);
+            let found = found.wait().unwrap().unwrap();
+            assert!(found.bundles.iter().all(|b| b.device_key == [1; 32]), "a dormant one's bundle");
+            found.devices.iter().map(|d| d.id).collect::<Vec<_>>()
+        };
+        assert_eq!(named(false, None), [1]);
+        assert_eq!(named(false, Some(&[2; 32])), [1, 2]);
+        assert_eq!(named(false, Some(&[8; 32])), [1], "no device of theirs");
+        assert_eq!(named(true, Some(&[2; 32])), [1], "bundles: as senders see them");
+        assert_eq!(yo_to(&db, &[1, 2, 3], now).unwrap(), [[1; 16]], "no copy for it");
+        assert!(matches!(db.leave(&[2; 16], now).wait().unwrap(), Write::Done(true)));
+        assert_eq!(named(false, Some(&[2; 32])), [1], "removed");
     }
 
     #[test]

@@ -419,6 +419,8 @@ pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(devic
         return Err(bad());
     }
     let take = request.flags & api::LOOKUP_PREKEYS != 0;
+    // The one device asked after (spec 3.2).
+    let after = request.except.first().filter(|_| request.flags & api::LOOKUP_LATE != 0);
     // One without prekeys counts as any signed request.
     if take {
         hub.limit_signed(&device, "lookup", &device.device_id, device.app.config.limits.lookup_per_device_day, DAY)?;
@@ -433,6 +435,7 @@ pub(crate) async fn post_lookup(State(hub): Hubs, headers: HeaderMap, Auth(devic
             &request.except,
             // Its own account's devices see all of them; anyone else not the dormant ones (db/dormant.rs).
             Some(&device.user_id),
+            after,
         )
         .await?
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;

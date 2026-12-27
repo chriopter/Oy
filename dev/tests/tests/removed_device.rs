@@ -17,6 +17,11 @@ fn hub() -> (String, Vec<u8>, Arc<Hub>) {
 
 /// `enforce`: the old path off; else the dry run.
 fn hub_with(enforce: bool) -> (String, Vec<u8>, Arc<Hub>) {
+    hub_at(enforce, ":memory:")
+}
+
+fn hub_at(enforce: bool, db: &str) -> (String, Vec<u8>, Arc<Hub>) {
+    let db = db.to_owned();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         tokio::runtime::Runtime::new().unwrap().block_on(async move {
@@ -25,7 +30,7 @@ fn hub_with(enforce: bool) -> (String, Vec<u8>, Arc<Hub>) {
             demo.vault = true;
             demo.vault_enforce = enforce;
             let zk = demo.zk_params.clone();
-            let config = Config { apps: vec![demo], ..Config::for_tests() };
+            let config = Config { apps: vec![demo], db_path: db, ..Config::for_tests() };
             let hub = Hub::new(config, Arc::new(push::Recorder::default())).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send((format!("http://{}", listener.local_addr().unwrap()), zk, hub.clone())).unwrap();
@@ -621,6 +626,63 @@ fn a_dormant_device_with_no_session_here_is_heard_and_written_to() {
         say(&mut me, &old, "to you");
         assert_eq!(me.waiting(), 0, "{heard_first}");
         assert_eq!(reads(&mut old), ["to you"], "{heard_first} {:?}", old.drop_reasons());
+    }
+}
+
+/// A friend's device `me` never saw listed writes after a month beside the one in use, and the hub does not know yet that
+/// it is awake (in a mesh another node heard it): its first Yo is shown, of an account with a vault and without one, and
+/// the answer reaches the friend at once, also where another device of theirs is dormant and still left out.
+#[test]
+fn the_first_yo_of_a_device_the_hub_takes_for_dormant_is_shown() {
+    for (vault, others) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+        let way = format!("vault {vault}, {others} other dormant");
+        let dir = std::env::temp_dir().join(format!("oy-dormant-{}-{vault}-{others}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let (url, zk, _hub) = hub_at(true, path.to_str().unwrap());
+        let (mut me, mut first) = match vault {
+            true => friends(&url, &zk),
+            false => {
+                let mut me = unvaulted(Line::new(&url), &zk, "REPLACEDME");
+                let mut first = unvaulted(Line::new(&url), &zk, "REPLACEDFRIEND");
+                say(&mut me, &first, "hi");
+                first.sync(0).unwrap();
+                say(&mut first, &me, "hi");
+                settle(&mut [&mut me, &mut first]);
+                (me, first)
+            }
+        };
+        let line = Line::new(&url);
+        let mut link = |line: Arc<Line>| match vault {
+            true => second(line, &zk, "REPLACEDFRIEND", &mut first),
+            false => second_unvaulted(line, &zk, &mut first),
+        };
+        let asleep: Vec<Client> = (0..others).map(|_| link(Line::new(&url))).collect();
+        let mut old = link(line.clone());
+        *line.1.lock().unwrap() = Some(Vec::new());
+        say(&mut old, &me, "awake");
+        line.deliver_kept();
+        // As another node of the mesh has them: not seen for a month; and as a hub says it hourly, it decides dormancy.
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let month = oy_client::wall_ms() as i64 - 30 * 86_400_000;
+        let sql = "INSERT OR REPLACE INTO node_dormant VALUES ('standalone', 'standalone', ?1, ?2)";
+        db.execute(sql, [month, oy_client::wall_ms() as i64]).unwrap();
+        for device in asleep.iter().chain([&old]) {
+            let key = device.device_key().to_vec();
+            for sql in [
+                "UPDATE device_fetched SET first_at = ?1, last_at = ?1
+                 WHERE device_id = (SELECT id FROM account_device WHERE device_key = ?2)",
+                "UPDATE account_device SET created_at = ?1, last_seen_at = ?1 WHERE device_key = ?2",
+            ] {
+                assert_eq!(db.execute(sql, (month, &key)).unwrap(), 1, "{way}: {sql}");
+            }
+        }
+        assert_eq!(reads(&mut me), ["awake"], "{way} {:?}", me.drop_reasons());
+        say(&mut me, &first, "back");
+        assert_eq!(me.waiting(), 0, "{way}");
+        assert_eq!(reads(&mut first), ["back"], "{way} {:?}", first.drop_reasons());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
