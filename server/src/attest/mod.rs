@@ -109,7 +109,7 @@ pub(crate) async fn challenge(
 ) -> Res<Response> {
     // One synced write each (db/challenge.rs): never before the request's own limit passed.
     let issued = if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
-        let device = hub.authenticate(&method, &uri, &headers, &body)?;
+        let device = hub.signed(&method, &uri, &headers, &body).await?;
         if !device.app.config.attest {
             return Ok((StatusCode::NO_CONTENT, [(CACHE_CONTROL, "no-store")]).into_response());
         }

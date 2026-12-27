@@ -664,7 +664,7 @@ pub(crate) async fn put_blob(
             _ => query(&uri, "fetches").filter(|n| (1..=most).contains(n)).ok_or_else(bad)?,
         };
         let body_hash: [u8; 32] = header(&headers, HEADER_BODY_HASH).and_then(b64_array).ok_or_else(bad)?;
-        let device = hub.blocking(move |hub| hub.authenticate_hash(&method, &uri, &headers, &body_hash)).await??;
+        let device = hub.signed_by_hash(method, uri, headers, body_hash).await?;
         Ok((id, size, fetches, body_hash, device))
     }
     .await;
@@ -908,7 +908,7 @@ pub(crate) async fn delete_blob(
 
     if let Some(store) = &hub.db.murm {
         if headers.contains_key(oyip::net::request::HEADER_DEVICE) {
-            hub.authenticate(&Method::DELETE, &uri, &headers, &[])?;
+            hub.signed(&Method::DELETE, &uri, &headers, &[]).await?;
         }
         // Another app's blob is none to this one: nothing marked.
         if let Some(meta) = store.find_blob(&id).await?.filter(|meta| owned(&hub, &app, meta).unwrap_or(false)) {
@@ -952,7 +952,7 @@ pub(crate) async fn close_blob(
 ) -> Res<StatusCode> {
     let id: BlobId = path_id(&id)?;
     let fetches: u32 = query(&uri, "fetches").filter(|n| *n <= limits::MAX_BLOB_FETCHES).ok_or_else(bad)?;
-    let device = hub.blocking(move |hub| hub.authenticate(&method, &uri, &headers, &body)).await??;
+    let device = hub.signed_by_hash(method, uri, headers, oyip::sha256(&body)).await?;
     let ttl = device.app.config.limits.blob_ttl_days * DAY_MS;
     if let Some(store) = &hub.db.murm {
         let user = hex(&device.user_id);

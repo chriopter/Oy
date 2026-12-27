@@ -265,7 +265,7 @@ impl FromRequest<Arc<Hub>> for Auth {
         let vault = parts.method == Method::PUT && parts.uri.path() == oyip::net::vault::VAULT;
         let most = if vault { oyip::net::vault::MAX_VAULT_BODY } else { limits::MAX_BODY };
         let body = axum::body::to_bytes(body, most).await.map_err(|_| refuse(StatusCode::PAYLOAD_TOO_LARGE))?;
-        let device = hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body)?;
+        let device = hub.signed(&parts.method, &parts.uri, &parts.headers, &body).await?;
         Ok(Auth(device, body))
     }
 }
@@ -298,18 +298,52 @@ impl Hub {
         }
     }
 
-    pub(crate) fn authenticate(&self, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Res<Signed> {
-        self.authenticate_hash(method, uri, headers, &sha256(body))
+    /// The device a request is signed by. A device not known here is asked after at the leader, and that is waited for
+    /// without a thread or a place, however many ask so at once.
+    pub(crate) async fn signed(&self, method: &Method, uri: &Uri, headers: &HeaderMap, body: &[u8]) -> Res<Signed> {
+        self.known(self.signed_here(method, uri, headers, &sha256(body))?).await
     }
 
-    /// `authenticate` by the body's hash, before the body is there (a blob, spec 4.3).
-    pub(crate) fn authenticate_hash(
+    /// `signed_here` on a blocking place, and then the leader, as `signed`.
+    pub(crate) async fn signed_by_hash(
+        self: &Arc<Self>,
+        method: Method,
+        uri: Uri,
+        headers: HeaderMap,
+        body_hash: [u8; 32],
+    ) -> Res<Signed> {
+        self.known(self.blocking(move |hub| hub.signed_here(&method, &uri, &headers, &body_hash)).await??).await
+    }
+
+    /// What was read for a device this hub's copy has, or the answer to one it does not (`signed_here`).
+    pub(crate) async fn known<T>(&self, read: Result<T, DeviceId>) -> Res<T> {
+        match read {
+            Ok(read) => Ok(read),
+            Err(device) => Err(self.unknown_here(&device).await),
+        }
+    }
+
+    /// The answer to a device this hub's copy does not have. A follower may not have heard of it yet (registered a moment
+    /// ago through another hub, the follower behind after an election): the leader decides, "later" if it knows the
+    /// device. Asked on the leader too: one cut off from the others may have been replaced meanwhile, and its question
+    /// then fails ("later") instead of saying the device is unknown.
+    async fn unknown_here(&self, device: &DeviceId) -> Refusal {
+        let Some(store) = &self.db.murm else { return refuse(StatusCode::UNAUTHORIZED) };
+        match store.known_device_at_leader(device).await {
+            Ok(true) => failed(StatusCode::SERVICE_UNAVAILABLE, "behind"),
+            Ok(false) => refuse(StatusCode::UNAUTHORIZED),
+            Err(error) => error.into(),
+        }
+    }
+
+    /// The device a request is signed by, as this hub's copy says; `Err` within: one it does not have, for `known`.
+    pub(crate) fn signed_here(
         &self,
         method: &Method,
         uri: &Uri,
         headers: &HeaderMap,
         body_hash: &[u8; 32],
-    ) -> Res<Signed> {
+    ) -> Res<Result<Signed, DeviceId>> {
         let unauthorized = || refuse(StatusCode::UNAUTHORIZED);
         let device_id: DeviceId = header(headers, HEADER_DEVICE).and_then(b64_array).ok_or_else(unauthorized)?;
         let now = crate::now_ms();
@@ -331,33 +365,17 @@ impl Hub {
         };
         let Some(device) = self.db.device(&device_id)? else {
             // A replaced device learns that it was replaced.
-            return Err(if self.db.is_gone(&device_id)? {
+            if self.db.is_gone(&device_id)? {
                 // Removed as dormant (db/dormant.rs): it says so, for the app to say "link again".
-                match self.db.gone_reason(&device_id)? {
+                return Err(match self.db.gone_reason(&device_id)? {
                     Some(reason) => crate::error::Refusal(StatusCode::GONE, reason.into_bytes()),
                     None => refuse(StatusCode::GONE),
-                }
-            } else if self.db.murm.as_ref().is_some_and(|store| store.replication_lagging()) {
-                failed(StatusCode::SERVICE_UNAVAILABLE, "behind")
-            } else if let Some(store) = self.db.murm.as_ref().filter(|_| {
-                tokio::runtime::Handle::try_current()
-                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-            }) {
-                // A follower that has not heard of the device yet (registered a moment ago through another hub, the
-                // follower behind after an election): the leader decides, "later" if it knows the device. Asked on
-                // the leader too: one cut off from the others may have been replaced meanwhile, and its question then
-                // fails ("later") instead of saying the device is unknown.
-                let known = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(store.known_device_at_leader(&device_id))
-                })?;
-                if known {
-                    failed(StatusCode::SERVICE_UNAVAILABLE, "behind")
-                } else {
-                    unauthorized()
-                }
-            } else {
-                unauthorized()
-            });
+                });
+            }
+            if self.db.murm.as_ref().is_some_and(|store| store.replication_lagging()) {
+                return Err(failed(StatusCode::SERVICE_UNAVAILABLE, "behind"));
+            }
+            return Ok(Err(device_id));
         };
         let path = uri.path_and_query().map(|p| p.as_str()).unwrap_or("/");
         match password {
@@ -407,7 +425,7 @@ impl Hub {
         if new_app || ohttp_due || now.saturating_sub(device.last_seen_at) >= DAY_MS {
             self.db.touch(&device_id, now, app, inside)?;
         }
-        Ok(signed)
+        Ok(Ok(signed))
     }
 
     /// Each signature once (the replay cache, per signer: a device, a backup's id), while its time is in the window.

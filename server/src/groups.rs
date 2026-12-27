@@ -409,7 +409,7 @@ impl axum::extract::FromRequest<std::sync::Arc<Hub>> for GroupAsk {
         // "not a member" waits for a read barrier ("later" without one): see the handlers.
         hub.db.fresh_within(crate::mail::READ_POINT_AGE).await?;
         let app = match parts.headers.contains_key(oyip::net::request::HEADER_DEVICE) {
-            true => hub.authenticate(&parts.method, &parts.uri, &parts.headers, &body)?.app,
+            true => hub.signed(&parts.method, &parts.uri, &parts.headers, &body).await?.app,
             // Anonymous: limited by its address, as every unsigned request (spec 4.1).
             // An app this hub does not have: said so, a bare `404` is "no such group".
             false => hub.limit_anonymous(peer, &parts.headers).map_err(|refusal| match refusal {

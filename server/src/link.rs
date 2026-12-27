@@ -128,9 +128,11 @@ pub(crate) async fn get_link(
         match answered().await? {
             None => return Err(refuse(StatusCode::NOT_FOUND)),
             Some(true) => {
-                let (runtime, now) = (tokio::runtime::Handle::current(), hub.clock_ms());
-                let take = hub.blocking(move |hub| runtime.block_on(hub.db.take_link(app.name(), &id, now)));
-                let bundle = take.await??.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
+                // Taken to its end even if the request is cut off.
+                let (db, now) = (hub.db.clone(), hub.clock_ms());
+                let take = tokio::spawn(async move { db.take_link(app.name(), &id, now).await });
+                let taken = take.await.map_err(|_| failed(StatusCode::INTERNAL_SERVER_ERROR, "internal"))?;
+                let bundle = taken?.ok_or_else(|| refuse(StatusCode::NOT_FOUND))?;
                 return Ok(crate::request::octets(bundle.len() as u64, bundle.into()));
             }
             Some(false) if tokio::time::Instant::now() >= deadline => return Ok(StatusCode::NO_CONTENT.into_response()),

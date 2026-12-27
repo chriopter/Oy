@@ -1187,9 +1187,12 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
     // What a fetch reads first, in one trip to a blocking thread (a trip each was most of a fetch's cost on a busy
     // hub): the signature, whether this node holds all of the device's envelopes (at its home, or a standalone hub:
     // one answer, as before release-4), this node's part, and the prekeys left.
-    let (fetching, (id, reads), first, mut prekeys_left, mut came, waking, missed) = hub
+    let read = hub
         .blocking(move |hub| -> Res<_> {
-            let signed = hub.authenticate(&method, &uri, &headers, &[])?;
+            let signed = match hub.signed_here(&method, &uri, &headers, &oyip::sha256(&[]))? {
+                Ok(signed) => signed,
+                Err(device) => return Ok(Err(device)),
+            };
             let (id, reads) = (signed.device_id, reads(&hub.db, &signed.app, &headers));
             let fetching = hub.fetching(id).ok_or_else(|| refuse(StatusCode::TOO_MANY_REQUESTS))?;
             let waking = hub.db.waking(&id, crate::now_ms())?;
@@ -1213,9 +1216,10 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
             }
             // Only for a client that asks: another would not know the answer's status.
             let missed = asks_missed && left_out.is_some_and(|at| at <= now);
-            Ok((fetching, (id, reads), items, hub.db.prekeys_left(&id)?, came, waking, missed))
+            Ok(Ok((fetching, (id, reads), items, hub.db.prekeys_left(&id)?, came, waking, missed)))
         })
         .await??;
+    let (fetching, (id, reads), first, mut prekeys_left, mut came, waking, missed) = hub.known(read).await?;
     // A device that may be dormant (db/dormant.rs) is awake in the mesh before it is answered: no Yo sent after this
     // fetch misses it, and it is not removed.
     if waking {
@@ -1494,7 +1498,7 @@ pub(crate) async fn post_envelope(
     // which its sending device signs; unsigned it is `403`.
     let signer = if signed {
         let (uri, headers, body) = (uri.clone(), headers.clone(), body.clone());
-        Some(hub.blocking(move |hub| hub.authenticate(&method, &uri, &headers, &body)).await??)
+        Some(hub.signed_by_hash(method, uri, headers, oyip::sha256(&body)).await?)
     } else {
         None
     };

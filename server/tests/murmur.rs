@@ -2697,6 +2697,134 @@ async fn a_cut_off_leader_answers_later_not_unknown() {
     assert_eq!(definite(async || deliver_status(&url, &made_up, &phone.hash, 1).await).await, 404);
 }
 
+/// How many threads hub `i` has.
+fn threads(cluster: &MurmCluster, i: usize) -> usize {
+    let status = fs::read_to_string(format!("/proc/{}/status", cluster.hubs[i].id())).unwrap();
+    status.lines().find_map(|l| l.strip_prefix("Threads:")).unwrap().trim().parse().unwrap()
+}
+
+/// A device this hub does not know is asked after at the leader. However many ask at once while no leader answers, they
+/// hold no thread each, and the hub answers everyone else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_nobody_knows_hold_no_threads_while_the_leader_is_asked() {
+    let cluster = MurmCluster::start(false).await;
+    let leader = cluster.leader().await;
+    let url = cluster.urls[leader].clone();
+    let before = threads(&cluster, leader);
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader).collect();
+    for &i in &followers {
+        cluster.signal(i, "-STOP");
+    }
+    let asking: Vec<_> = (0..200u8)
+        .map(|n| {
+            let url = url.clone();
+            tokio::spawn(async move {
+                let stranger = Phone {
+                    user: [0xEE; 16],
+                    device: [n; 16],
+                    hash: [0; 32],
+                    auth: KeyPair::generate(&mut rand::rng()),
+                    last_time: AtomicU64::new(0),
+                };
+                stranger.signed(&url, reqwest::Method::GET, api::DEVICES, vec![]).await.status().as_u16()
+            })
+        })
+        .collect();
+    let (mut most, mut longest) = (0, Duration::ZERO);
+    for _ in 0..20 {
+        let asked = std::time::Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(10), reqwest::get(&url)).await;
+        assert_eq!(answer.expect("an answer").unwrap().status().as_u16(), 200);
+        longest = longest.max(asked.elapsed());
+        most = most.max(threads(&cluster, leader));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for &i in &followers {
+        cluster.signal(i, "-CONT");
+    }
+    for one in asking {
+        assert!(matches!(one.await.unwrap(), 401 | 503));
+    }
+    println!("{before} threads before, {most} at most, the others answered within {longest:?}");
+    assert!(most < before + 40, "{before} threads before, {most} while they waited");
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+/// While no leader answers, fetches, sends, sign-ups and devices nobody knows all come at once: a phone this hub knows
+/// still gets what waits for it here as fast as without them, and each of the others gets an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetches_and_sends_go_on_while_no_leader_answers() {
+    let cluster = MurmCluster::start(false).await;
+    let leader = cluster.leader().await;
+    let url = cluster.urls[leader].clone();
+    let phone = Phone::register_with_prekeys(&url, "gina", [72; 16], 1).await;
+    Phone::deliver_to(&url, &phone, 7).await;
+    let followers: Vec<usize> = (0..3).filter(|&i| i != leader).collect();
+    for &i in &followers {
+        cluster.signal(i, "-STOP");
+    }
+    let fetch = async || {
+        let asked = std::time::Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(20), async {
+            phone.signed(&url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await.status().as_u16()
+        })
+        .await;
+        assert_eq!(answer.expect("an answer"), 200);
+        asked.elapsed()
+    };
+    let alone = fetch().await;
+    let mut asking = Vec::new();
+    for n in 0..240u8 {
+        let (url, user, hash) = (url.clone(), phone.user, phone.hash);
+        asking.push(tokio::spawn(async move {
+            let stranger = Phone {
+                user: [0xEE; 16],
+                device: [n; 16],
+                hash: [0; 32],
+                auth: KeyPair::generate(&mut rand::rng()),
+                last_time: AtomicU64::new(0),
+            };
+            let asked = std::time::Instant::now();
+            let status = match n % 6 {
+                0 | 1 => {
+                    stranger.signed(&url, reqwest::Method::GET, &api::inbox_path(0), vec![]).await.status().as_u16()
+                }
+                2 => stranger.signed(&url, reqwest::Method::GET, api::DEVICES, vec![]).await.status().as_u16(),
+                3 => {
+                    let path = format!("/v1/blobs/{}?fetches=1", oyip::b64(&[n; 16]));
+                    stranger.signed(&url, reqwest::Method::POST, &path, vec![]).await.status().as_u16()
+                }
+                4 => deliver_status(&url, &user, &hash, 1).await,
+                _ => {
+                    let (account, device) = (KeyPair::generate(&mut rand::rng()), KeyPair::generate(&mut rand::rng()));
+                    let auth = KeyPair::generate(&mut rand::rng());
+                    let name = format!("silent{n}");
+                    let body = build_register_body(&account, &auth, [n; 16], public(&device), &name, prekeys());
+                    let register = reqwest::Client::new().post(format!("{url}{}", api::REGISTER)).body(body);
+                    register.inside().await.unwrap().status().as_u16()
+                }
+            };
+            (n % 6, status, asked.elapsed())
+        }));
+    }
+    let mut longest = Duration::ZERO;
+    for _ in 0..8 {
+        longest = longest.max(fetch().await);
+    }
+    let mut answers = std::collections::BTreeMap::<(u8, u16), (usize, Duration)>::new();
+    for one in asking {
+        let (kind, status, took) =
+            tokio::time::timeout(Duration::from_secs(60), one).await.expect("no answer").unwrap();
+        let seen = answers.entry((kind, status)).or_default();
+        *seen = (seen.0 + 1, seen.1.max(took));
+    }
+    for &i in &followers {
+        cluster.signal(i, "-CONT");
+    }
+    println!("a fetch alone {alone:?}, among all of them {longest:?} at most; answers {answers:?}");
+    assert!(longest < alone + Duration::from_secs(1), "alone {alone:?}, among them {longest:?}");
+}
+
 /// A hub that was cut off while a device was replaced, and comes back, has the old roster until it catches up. A
 /// delivery addressed to the old roster must not be stored for the retired device there (`202`, then never read:
 /// the Yo is lost): it is `409` with the new roster, or "later". Here the old leader, frozen while the others
