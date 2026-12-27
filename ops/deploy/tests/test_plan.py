@@ -199,9 +199,10 @@ def test_an_update_starts_nothing_the_new_binary_would_not_start_with(tmp_path, 
     assert plan.index(steps.CONFIG_CHECK) < plan.index("swap binary (the one before kept as .prev)") < plan.index("restart")
 
 
-# What an oy of each release has in it: 0.10.0 the command and its file, those after it another file and the name of the first.
+# What an oy of each release has in it: 0.10.0 and 0.10.1 the command and its file, those after them another file and the name of the first.
 OYS = {"0.9.2": "message", "0.10.0": "group_message oy yo-store: in yo.db",
-       "0.10.1": "group_message oy yo-store: in append.db, no longer yo.db"}
+       "0.10.1": "group_message oy yo-store: in yo.db",
+       "0.10.2": "group_message oy yo-store: in append.db, no longer yo.db"}
 # The marks of Murmur 0.7.7 and 0.7.8 in the data dir (append.rs), and one of a real backup.
 MARKS = {"yo.db": "yo.db holds waiting Yos an older version does not know: `oy yo-store off` first. Not a backup.\n",
          "append.db": "Not a backup: append.db holds rows that a version without it does not read. Turn that store off first, "
@@ -209,7 +210,8 @@ MARKS = {"yo.db": "yo.db holds waiting Yos an older version does not know: `oy y
 HOLDS = {"off": False, "says": "going back: 3 envelopes"}
 WILL = {"off": False, "says": "on from this hub's next start: restart it"}
 OFF = {"off": True, "says": "off: every envelope that waits here is in stray.db"}
-OTHERS = [("0.10.0", "0.9.2"), ("0.10.1", "0.9.2"), ("0.10.1", "0.10.0"), ("0.10.0", "0.10.1")]
+OTHERS = [("0.10.0", "0.9.2"), ("0.10.2", "0.9.2"), ("0.10.2", "0.10.0"), ("0.10.0", "0.10.2"),
+          ("0.10.1", "0.10.2"), ("0.10.2", "0.10.1")]
 
 
 @pytest.fixture
@@ -255,23 +257,25 @@ def hub(tmp_path):
 
 @pytest.mark.parametrize("runs, new, said, allowed", [
     ("0.9.2", "0.9.2", {}, True),
-    ("0.9.2", "0.10.1", {}, True),
+    ("0.9.2", "0.10.2", {}, True),
     ("0.10.0", "0.10.0", HOLDS, True),  # another build that reads the same file
-    ("0.10.1", "0.10.1", HOLDS, True),
+    ("0.10.0", "0.10.1", HOLDS, True),
+    ("0.10.1", "0.10.0", HOLDS, True),
+    ("0.10.2", "0.10.2", HOLDS, True),
     *[(runs, new, said, said is OFF) for runs, new in OTHERS for said in (OFF, HOLDS, WILL, None)],  # None: no answer
 ])
 def test_an_oy_that_does_not_read_the_file_waits_for_its_envelopes(hub, runs, new, said, allowed):
     """The hub would not start on that data dir: refused while the node keeps envelopes there, or will."""
     ran = hub(runs, runs, new, said)
     assert (ran.returncode == 0) == allowed, ran.stderr
-    assert allowed or f"does not read {'yo.db' if runs == '0.10.0' else 'append.db'} " in ran.stderr
+    assert allowed or f"does not read {'yo.db' if runs in ('0.10.0', '0.10.1') else 'append.db'} " in ran.stderr
 
 
 @pytest.mark.parametrize("runs, lies, new, said, allowed", [
-    ("0.10.0", "0.10.1", "0.10.1", HOLDS, False),  # stopped before the restart, then `oy yo-store on`, and the update again
-    ("0.10.0", "0.10.1", "0.10.1", OFF, True),
-    ("0.10.0", "0.10.1", "0.10.0", HOLDS, True),  # put back before the restart
-    ("0.10.1", "0.10.0", "0.10.0", HOLDS, False),
+    ("0.10.0", "0.10.2", "0.10.2", HOLDS, False),  # stopped before the restart, then `oy yo-store on`, and the update again
+    ("0.10.0", "0.10.2", "0.10.2", OFF, True),
+    ("0.10.0", "0.10.2", "0.10.0", HOLDS, True),  # put back before the restart
+    ("0.10.2", "0.10.0", "0.10.0", HOLDS, False),
 ])
 def test_the_oy_that_runs_counts_not_the_file_at_its_path(hub, runs, lies, new, said, allowed):
     ran = hub(runs, lies, new, said)
@@ -279,13 +283,13 @@ def test_the_oy_that_runs_counts_not_the_file_at_its_path(hub, runs, lies, new, 
 
 
 @pytest.mark.parametrize("lies, new, mark, allowed", [
-    ("0.10.1", "0.10.1", "yo.db", False),  # 0.10.1 did not start on it, and is not put there again
-    ("0.10.1", "0.10.0", "yo.db", True),  # what puts it right
-    ("0.10.1", "0.10.1", "append.db", True),
-    ("0.10.1", "0.10.0", "append.db", False),
+    ("0.10.2", "0.10.2", "yo.db", False),  # 0.10.2 did not start on it, and is not put there again
+    ("0.10.2", "0.10.0", "yo.db", True),  # what puts it right
+    ("0.10.2", "0.10.2", "append.db", True),
+    ("0.10.2", "0.10.0", "append.db", False),
     ("0.10.0", "0.9.2", "yo.db", False),
-    ("0.10.0", "0.10.1", None, True),
-    ("0.10.0", "0.10.1", "backup", True),  # the hub itself refuses that one
+    ("0.10.0", "0.10.2", None, True),
+    ("0.10.0", "0.10.2", "backup", True),  # the hub itself refuses that one
 ])
 def test_where_no_hub_runs_the_mark_names_the_file(hub, lies, new, mark, allowed):
     ran = hub(None, lies, new, mark=mark)
@@ -299,7 +303,7 @@ SOME = {"on": False, "rows": {"hub-1": 0, "hub-2": 3}}
 
 
 @pytest.mark.parametrize("runs, new, said, allowed", [
-    ("0.10.1", "0.10.0", {"on": True, "rows": {"hub-1": 5}}, True),  # another release that has them
+    ("0.10.2", "0.10.0", {"on": True, "rows": {"hub-1": 5}}, True),  # another release that has them
     ("0.9.2", "0.9.2", {}, True),
     ("0.10.0", "0.9.2", {"on": False, "rows": {"hub-1": 0, "hub-2": 0}}, True),
     ("0.10.0", "0.9.2", {"on": False, "rows": {"hub-1": 0, "hub-2": 0}, "kept": {"hub-2": 4}}, True),  # they stay for later
@@ -323,7 +327,7 @@ def test_a_way_back_waits_for_the_group_messages(hub, runs, new, said, allowed):
     ("0.9.2", "0.10.0", "0.9.2", {}, "stray.db", True),  # an update that stopped there, taken back
     (None, "0.10.0", "0.9.2", None, "stray.db", False),  # nobody says what waits
     (None, "0.9.2", "0.9.2", None, "stray.db-wal", False),
-    (None, "0.10.0", "0.10.1", None, "stray.db", True),
+    (None, "0.10.0", "0.10.2", None, "stray.db", True),
     (None, "0.9.2", "0.9.2", None, None, True),  # it never had any
 ])
 def test_the_oy_that_runs_counts_for_group_messages_too(hub, runs, lies, new, said, stray, allowed):

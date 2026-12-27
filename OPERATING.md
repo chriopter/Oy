@@ -266,9 +266,9 @@ node does not answer" after 5 minutes without a word while it catches up (after 
 is behind): no other node touched, an ingress node still out of rotation. Look at its hub, then run the same command
 again: it goes on from there, and `BIN.prev` stays the binary of before.
 
-Rollback of a node: `mv BIN.prev BIN` and restart it, the same way. To 0.10.0 or before, first `oy yo-store off` on a node
+Rollback of a node: `mv BIN.prev BIN` and restart it, the same way. To 0.10.1 or before, first `oy yo-store off` on a node
 that has it on, and wait until `oy yo-store` says `off` ("Where the envelopes that wait lie", below). The same before an
-update from 0.10.0.
+update from 0.10.0 or 0.10.1.
 It goes on with the database that runs, never with a backup of the newer release (Backups, below). So before an update
 to another release, make a backup and keep it outside the retention: `oy-deploy backup now LEADER`, then
 `oy-deploy backup fetch --offsite --to DIR` (or `backup fetch NODE`).
@@ -648,13 +648,13 @@ disk writes, and each on the disk before its sender hears "accepted". Photos, re
 - `oy yo-store off`: at once, without a restart. New envelopes go to `stray.db`, the others are carried back meanwhile; done
   once `oy yo-store` says `off`.
 
-**From 0.10.0,** which has them in `yo.db`: `oy yo-store off` there and wait until `oy yo-store` says `off`, then the update, then
+**From 0.10.0 or 0.10.1,** which have them in `yo.db`: `oy yo-store off` there and wait until `oy yo-store` says `off`, then the update, then
 `oy yo-store on` again if you want it. `oy-deploy update` refuses it before that. A hub that finds a `yo.db` with envelopes does
-not start (exit 78, `yo.db holds rows`) and leaves its databases as they are: put the binary of 0.10.0 back (`BIN.prev`) and
-turn it off there. **Between 0.10.0 and a later release, both ways, use the `oy-deploy` of the later one:** that of 0.10.0 does
-not tell the two files apart and lets the change through with the store on.
+not start (exit 78, `yo.db holds rows`) and leaves its databases as they are: put the binary of before back (`BIN.prev`) and
+turn it off there. **Between one of these and a later release, both ways, use the `oy-deploy` of the later one:** it
+knows both files and compares them.
 
-**Back to a release that does not have it** (0.10.0, and 0.9.2 and before): `oy yo-store off` on that node and
+**Back to a release that does not have it** (0.10.1 and before): `oy yo-store off` on that node and
 wait until `oy yo-store` says `off`, then the binary. `oy-deploy update` refuses it before that. While `append.db` holds envelopes
 the data dir has the file `restored-from-backup` with a text that says why: every release before refuses to start there
 (exit 78). **Its advice to remove the member and delete the data dir is for a restored backup, not for this: it would throw the

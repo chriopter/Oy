@@ -15,9 +15,9 @@ use std::path::Path;
 
 /// The file with this hub's choice: `on`, or not there.
 const CHOICE: &str = "yo-store";
-/// What to do where Murmur finds envelopes in the file of oy 0.10.0.
+/// What to do where Murmur finds envelopes in the file of oy 0.10.0 and 0.10.1.
 pub(crate) const EARLIER: &str =
-    "For a hub: put oy 0.10.0 back, start it, run `oy yo-store off`, wait until `oy yo-store` says off, then update again";
+    "For a hub: put the oy of before back, start it, run `oy yo-store off`, wait until `oy yo-store` says off, then update again";
 
 fn chosen(dir: &Path) -> Result<bool> {
     match std::fs::read_to_string(dir.join(CHOICE)) {

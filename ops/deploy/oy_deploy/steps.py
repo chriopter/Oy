@@ -1627,8 +1627,8 @@ YO_BACK = "no envelope where the new oy would not look"
 
 def yo_back(n: Node, new: str) -> str:
     """Refuses `new` (quoted) where the hub keeps envelopes in a file `new` does not read, or will from its next start
-    (`oy yo-store`): no oy before 0.10.0 reads any, 0.10.0 reads yo.db, and those after it append.db. So on the way back
-    and on the way from 0.10.0 alike. The hub would not start on that data dir, and the advice of an oy of before is to
+    (`oy yo-store`): no oy before 0.10.0 reads any, 0.10.0 and 0.10.1 read yo.db, and those after them append.db. So on the
+    way back and on the way from those two alike. The hub would not start on that data dir, and the advice of an oy of before is to
     delete it.
     What counts is the oy that runs, not the file at its path: an update that stopped before the restart left another one
     there. Refused when it does not say. Where none runs, the mark in the data dir names the file: there from before the

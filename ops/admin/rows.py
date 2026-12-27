@@ -239,8 +239,8 @@ def bodies(rows_, kind: str) -> dict:
 # rows, end_N with what ended them, by the row's number (deleted, gone to stray.db, or let go of), `place` with the nodes they are
 # for. By the number, never the id: one put again after its delete waits. A row on its way from one table to another is in
 # both for a moment. While the node changes over, some lie in append.db and some in stray.db.
-# An oy 0.10.0 has the same in yo.db, its tables of rows named yo_N. That one first: a later oy removes it before it starts,
-# while 0.10.0 leaves an append.db alone that ended before the way back to it.
+# An oy 0.10.0 or 0.10.1 has the same in yo.db, its tables of rows named yo_N. That one first: a later oy removes it before it starts,
+# while those two leave an append.db alone that ended before the way back to it.
 APPENDED = (("yo.db", "yo_"), ("append.db", "row_"))
 
 
