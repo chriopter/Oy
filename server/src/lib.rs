@@ -350,6 +350,19 @@ const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const CUT_OFF_ON_STOP: std::time::Duration = std::time::Duration::from_millis(1200);
 const LIVE_QUEUE: usize = 256;
 
+/// Threads for blocking work, in each of the hub's two runtimes.
+pub(crate) const BLOCKING_THREADS: usize = 64;
+
+/// How long one of them waits for more work. They take turns, so as many stay as work comes in this time.
+const BLOCKING_THREAD_IDLE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A runtime of the hub.
+pub fn runtime() -> tokio::runtime::Builder {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    runtime.enable_all().max_blocking_threads(BLOCKING_THREADS).thread_keep_alive(BLOCKING_THREAD_IDLE);
+    runtime
+}
+
 /// Blocking work at once (`Hub::blocking`): the database is one connection, more would only wait for it.
 const BLOCKING_AT_ONCE: usize = 32;
 
@@ -2143,6 +2156,43 @@ mod tests {
         assert_eq!(Event::http(429).map(|e| Event::KINDS[e as usize]), Some("http-429"));
         assert_eq!(Event::http(503).map(|e| Event::KINDS[e as usize]), Some("http-5xx"));
         assert!(Event::http(204).is_none() && Event::http(304).is_none());
+    }
+
+    /// However much blocking work comes at once, it runs on a bounded number of threads, and all of it is done; those
+    /// threads end soon after, also while a little work goes on.
+    #[test]
+    fn blocking_threads_are_bounded_and_end_after_a_rush() {
+        use std::time::Duration;
+        let runtime = runtime().worker_threads(2).build().unwrap();
+        runtime.block_on(async {
+            let (now, most) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+            let rush: Vec<_> = (0..400)
+                .map(|_| {
+                    let (now, most) = (now.clone(), most.clone());
+                    tokio::task::spawn_blocking(move || {
+                        most.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(20));
+                        now.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            for one in rush {
+                one.await.unwrap();
+            }
+            let most = most.load(Ordering::SeqCst);
+            // The threads that wait take turns: each may get some of a little work.
+            let mut late = std::collections::HashSet::new();
+            for i in 0..160 {
+                let on = tokio::task::spawn_blocking(|| std::thread::current().id()).await.unwrap();
+                if i >= 80 {
+                    late.insert(on);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            println!("{most} threads in the rush, {} at work after it", late.len());
+            assert!(most <= BLOCKING_THREADS as u64, "{most} at once");
+            assert!(late.len() <= 24, "{} threads still there", late.len());
+        });
     }
 
     /// What runs on one of the places for blocking work and asks for another goes on without one: with all of them held

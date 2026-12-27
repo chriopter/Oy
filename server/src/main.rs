@@ -820,8 +820,11 @@ fn tracing() {
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    oy_hub::runtime().build().expect("a runtime").block_on(run())
+}
+
+async fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|s| s == "--version" || s == "version") {
         println!("{}", version());

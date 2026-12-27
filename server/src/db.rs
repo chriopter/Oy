@@ -3621,17 +3621,20 @@ impl Db {
         )
     }
 
-    /// Before a delivery to `user`'s devices `numbers` goes to the writer: asks where each fetches whether it has room,
-    /// if this hub holds enough for it to matter. The limit is the mesh's, and only that hub holds a copy of all that
-    /// waits. Asked by the request itself, so the writer waits for nobody, and just before, so a device that has
+    /// Before a delivery goes to the writer, to each user's devices with these numbers: asks where each fetches whether
+    /// it has room, if this hub holds enough for it to matter. The limit is the mesh's, and only that hub holds a copy of
+    /// all that waits. Asked by the request itself, so the writer waits for nobody, and just before, so a device that has
     /// fetched is not left out on an old word. Dormant devices get no copy: not asked about.
-    pub(crate) async fn ask_room(self: &Arc<Self>, user: UserId, numbers: Vec<u8>, most: u32, now: u64) {
+    pub(crate) async fn ask_room(self: &Arc<Self>, to: Vec<(UserId, Vec<u8>)>, most: u32, now: u64) {
         if self.murm.is_none() {
             return;
         }
         let db = self.clone();
-        let near = tokio::task::spawn_blocking(move || db.rooms_to_ask(&user, &numbers, most, now)).await;
-        self.ask_rooms(near.unwrap_or_default(), most).await;
+        // All in one piece of work, however many accounts a message goes to.
+        let near = tokio::task::spawn_blocking(move || -> Vec<RoomToAsk> {
+            to.iter().flat_map(|(user, numbers)| db.rooms_to_ask(user, numbers, most, now)).collect()
+        });
+        self.ask_rooms(near.await.unwrap_or_default(), most).await;
     }
 
     /// The devices `ask_room` asks about, for a caller that reads already: with each its number, the hub it fetches at and

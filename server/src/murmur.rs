@@ -426,7 +426,7 @@ impl Store {
         let (mesh, operator_keys) = (cfg.cluster.mesh.clone(), cfg.cluster.operator_keys.clone());
         let voters = cfg.cluster.voters;
         let node_tag = Self::node_tag(&name, number)?;
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().map_err(sql_err)?;
+        let rt = crate::runtime().worker_threads(4).build().map_err(sql_err)?;
         let result = std::thread::scope(|s| {
             s.spawn(|| {
                 rt.block_on(async {

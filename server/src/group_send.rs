@@ -283,10 +283,8 @@ pub(crate) async fn post_group_send(
     let tried = to.len();
     if !to.is_empty() {
         let most = app.config.limits.max_pending_per_device;
-        let ask = to
-            .iter()
-            .map(|(user, _)| hub.db.ask_room(*user, accounts[user].devices.keys().copied().collect(), most, now));
-        futures_util::future::join_all(ask).await;
+        let rooms = to.iter().map(|(user, _)| (*user, accounts[user].devices.keys().copied().collect())).collect();
+        hub.db.ask_room(rooms, most, now).await;
         // What takes long from here on is not stored (`Store::put_shared`).
         let taken = std::time::Instant::now();
         // Asked again by a read point of now: `oy group-send-back` elsewhere may have ended the taking, and then goes by

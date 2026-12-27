@@ -584,6 +584,37 @@ pub(crate) mod tests {
         tokio::task::block_in_place(|| Hub::new(config, Arc::new(crate::push::Recorder::default()))).unwrap()
     }
 
+    /// Whether the many accounts of a group message have room is read by one thread, not by one for each.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_rooms_of_many_accounts_are_read_by_one_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = murmur_hub(dir.path());
+        let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+        let before = threads();
+        // Every read waits for the database here, as many do at a busy hub.
+        let (held, holds) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let holder = hub.clone();
+        let holder = std::thread::spawn(move || {
+            let _conn = holder.db.conn();
+            held.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        holds.recv().unwrap();
+        let rooms = (0..200u8).map(|n| ([n; 16], vec![1])).collect();
+        let asked = tokio::spawn({
+            let hub = hub.clone();
+            async move { hub.db.ask_room(rooms, 1000, 1).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let most = threads();
+        go.send(()).unwrap();
+        holder.join().unwrap();
+        asked.await.unwrap();
+        // Other tests of this process have threads of their own.
+        assert!(most < before + 100, "{before} threads before, {most} while 200 accounts were read");
+    }
+
     /// A group made or changed by a request whose answer was lost, or that answered "later" with the outcome unknown
     /// and was committed after all: the same request sent again is answered as done, not `409` (a client redoing its
     /// change would add a member twice). Another request is still `409`.
