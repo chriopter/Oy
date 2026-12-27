@@ -224,12 +224,14 @@ def hub(tmp_path):
         n = config.Node("hub-1", "eu", "root@192.0.2.10", etc=str(tmp_path), data=str(tmp_path), bin=str(tmp_path / "oy"), run_as="")
         new_bin, status, pid = tmp_path / "oy.new", tmp_path / "status.json", 0
         if runs:
-            # A program with that release's words in it; gone from its path, as after a swap.
-            program = tmp_path / "running" / "sleep"
+            # A program with that release's words in it; gone from its path, as after a swap. A bash that waits in a builtin: it has no
+            # child, and unlike `sleep` it is a program of its own everywhere (Ubuntu 26.04's coreutils are one, which refuses a copy).
+            program = tmp_path / "running" / "bash"
             program.parent.mkdir()
-            program.write_bytes(Path(shutil.which("sleep")).read_bytes() + OYS[runs].encode())
+            program.write_bytes(Path(shutil.which("bash")).read_bytes() + OYS[runs].encode())
             program.chmod(0o755)
-            running.append(subprocess.Popen([program, "60"]))
+            running.append(subprocess.Popen([program, "-c", "echo up; read"], stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+            assert running[0].stdout.readline() == b"up\n", "the stand-in for the running oy did not start"
             pid = running[0].pid
             program.unlink()
         (tmp_path / "stub").mkdir()
@@ -245,6 +247,7 @@ def hub(tmp_path):
         nounit.write(new_bin, f"#!/bin/sh\n# {OYS[new]}\n")
         ran = subprocess.run(["bash", "-c", "set -eu -o pipefail\n" + step(n, str(new_bin))], capture_output=True, text=True,
                              env={**os.environ, "PATH": f"{tmp_path / 'stub'}:{os.environ['PATH']}"})
+        assert not running or running[0].poll() is None, "the stand-in for the running oy ended before the step did"
         assert new_bin.exists() == (ran.returncode == 0), ran.stderr
         assert ran.returncode == 0 or advice in ran.stderr
         return ran
@@ -252,7 +255,7 @@ def hub(tmp_path):
     yield go
     for process in running:
         process.kill()
-        process.wait()
+        process.communicate()
 
 
 @pytest.mark.parametrize("runs, new, said, allowed", [
