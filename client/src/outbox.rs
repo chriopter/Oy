@@ -1,5 +1,9 @@
 use super::*;
 
+/// How long the hub is not asked again whether this device is still listed after it did not say (`Client::ask_listed`):
+/// what waits for that waits alone.
+const LISTED_PAUSE_MS: u64 = 30_000;
+
 /// What sending means once the message is queued and saved: no answer, a `429` or any other "not now" is no failure,
 /// it waits. Nor is a failed save after it: the saved outbox still has it, and a second copy is known by its plaintext.
 pub(crate) fn queued(result: Result<()>) -> Result<()> {
@@ -307,18 +311,130 @@ impl<C: AppContent> Client<C> {
         while rounds > 0 {
             rounds -= 1;
             self.prepare()?;
-            let deliveries = self.deliveries()?;
+            let deliveries = self.next_deliveries()?;
+            let none = deliveries.is_empty();
             let answers = if self.delivers_here { deliveries.send_on(1) } else { deliveries.send() };
             let certified = self.certified(&deliveries, &answers);
             let again = self.delivered(&deliveries, answers)?;
             let certified = certified? && deliveries.awaited;
             if certified && fetches > 0 {
                 (rounds, fetches) = (rounds + 1, fetches - 1);
-            } else if !again {
+            } else if !again && (none || !self.listed_due()) {
                 break;
             }
         }
+        self.still_listed()
+    }
+
+    /// `deliveries`, or where nothing else can go now, what waits for `ask_listed`: nobody else's waits for that answer.
+    pub(super) fn next_deliveries(&mut self) -> Result<Deliveries> {
+        let deliveries = self.deliveries()?;
+        if !deliveries.is_empty() || !self.listed_due() {
+            return Ok(deliveries);
+        }
+        self.ask_listed()?;
+        self.deliveries()
+    }
+
+    /// Whether something of `user` goes again only once the hub said that this device is still listed. Only beside other
+    /// devices, one of which removes it: their copy goes signed, so this question tells the hub nothing new of who
+    /// writes when.
+    pub(super) fn listed_first(&self, user: &str) -> bool {
+        !self.state.siblings.is_empty() && self.state.outbox.iter().any(|item| item.ask_listed && item.user == user)
+    }
+
+    /// Whether to ask now (`ask_listed`): something waits for it that nothing else holds.
+    pub(super) fn listed_due(&self) -> bool {
+        let now = self.monotonic();
+        self.listed_pause <= now
+            && self.held_until.deliveries <= now
+            && self.held_until.signed <= now
+            && !self.state.siblings.is_empty()
+            && self.state.outbox.iter().any(|item| {
+                item.ask_listed
+                    && !self.on_its_way(&item.user)
+                    && !self.blocked(&item.user)
+                    && !self.contact_wait.get(&item.user).is_some_and(|until| *until > now)
+            })
+    }
+
+    /// Before what the hub took is told as sent, where nothing signed that went with it said that this device is still one
+    /// of its account (`unsure`): asked once. Removed: `Error::Replaced`. No answer: it is with the hub all the same.
+    pub(super) fn still_listed(&mut self) -> Result<()> {
+        // Alone, the question would tell the hub who wrote just now; beside other devices the signed copies do anyway.
+        let unsure = std::mem::take(&mut self.beside.unsure) && !self.state.siblings.is_empty();
+        if !unsure || self.held_until.signed > self.monotonic() {
+            return Ok(());
+        }
+        match self.signed("GET", api::DEVICES, &[]) {
+            _ if self.replaced.get() => Err(Error::Replaced),
+            Err(error) if line::is_closed(&error) || matches!(error, Error::Save(_)) => Err(error),
+            Ok(response) => {
+                self.limit_holds(&response);
+                Ok(())
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Whether, of these answers, something sealed was taken while nothing signed says that this device is still listed:
+    /// its copy for the own devices had no answer, or it went again (`Outgoing::tried`). What had none is tried from here
+    /// on.
+    fn note_unsure(&mut self, deliveries: &Deliveries, answers: &[Option<Answer>]) {
+        let unsaid = |answer: &Option<Answer>| match answer {
+            Some(Ok(response)) => response.status >= 500 && response.status != status::INSUFFICIENT_STORAGE,
+            Some(Err(_)) => true,
+            None => false,
+        };
+        let (mut taken_again, mut taken, mut known, mut copy_unsaid) = (false, false, false, false);
+        for (item, answer) in deliveries.items.iter().zip(answers) {
+            if !item.sealed {
+                known |= answer.is_some() && !unsaid(answer);
+                copy_unsaid |= unsaid(answer) && item.user == self.state.user_id;
+                continue;
+            }
+            let accepted = matches!(answer, Some(Ok(response)) if response.status == status::ACCEPTED);
+            let limited = matches!(answer, Some(Ok(response)) if limit_of(response).is_some());
+            let again = unsaid(answer) || limited;
+            taken |= accepted;
+            let of_it = |entry: &Outgoing| match item.once.is_empty() {
+                true => entry.seq == item.seq,
+                false => item.once.iter().any(|(_, seq)| *seq == entry.seq),
+            };
+            for entry in self.state.outbox.iter_mut().filter(|entry| of_it(entry)) {
+                taken_again |= accepted && entry.tried;
+                entry.tried |= again;
+            }
+        }
+        self.beside.unsure |= !known && (taken_again || taken && copy_unsaid);
+    }
+
+    /// Before what a `409` held up goes again: whether this device is still one of its account. Sealed, the hub takes a
+    /// message whoever sends it; the answer to a signed request says whether the device is listed. Removed:
+    /// `Error::Replaced`, and it does not go. No answer: it waits, and is asked for again after a pause.
+    fn ask_listed(&mut self) -> Result<()> {
+        match self.signed("GET", api::DEVICES, &[]) {
+            Ok(response) if response.status == status::OK => {
+                self.listed = true;
+                return Ok(());
+            }
+            _ if self.replaced.get() => return Err(Error::Replaced),
+            Err(error) if line::is_closed(&error) || matches!(error, Error::Save(_)) => return Err(error),
+            Ok(response) => self.limit_holds(&response),
+            Err(_) => {}
+        }
+        self.listed_pause = self.monotonic() + LISTED_PAUSE_MS;
+        self.note("whether this device is still listed: no answer, later".into());
         Ok(())
+    }
+
+    /// This entry was refused for the recipient's devices: `ask_listed` before it goes again.
+    pub(super) fn ask_before_again(&mut self, seq: u64) {
+        let own = self.state.user_id.clone();
+        // One to the own devices is signed: the hub sees whose it is.
+        if let Some(item) = self.state.outbox.iter_mut().find(|item| item.seq == seq && item.user != own) {
+            item.ask_listed = true;
+        }
     }
 
     /// Takes the answer to the certificate asked for with `deliveries`, if one was: whether what waits for it may go
@@ -490,6 +606,9 @@ impl<C: AppContent> Client<C> {
         self.settle_once()?;
         // Users whose envelopes another flush is sending, or that cannot be written to now: theirs wait, in order.
         let mut waiting = self.on_their_way();
+        if !std::mem::take(&mut self.listed) && !self.state.siblings.is_empty() {
+            waiting.extend(self.state.outbox.iter().filter(|item| item.ask_listed).map(|item| item.user.clone()));
+        }
         let now = self.monotonic();
         // A request's hold ends at its time or with their key, however it came (an extension may have taken it in).
         let contacts = &self.state.contacts;
@@ -799,6 +918,7 @@ impl<C: AppContent> Client<C> {
         let mut recover = BTreeSet::new();
         let mut changed = false;
         let mut result = Ok(());
+        self.note_unsure(deliveries, &answers);
         for (item, answer) in deliveries.items.iter().zip(answers) {
             self.delivering.remove(&item.user);
             if !item.once.is_empty() {
@@ -817,6 +937,14 @@ impl<C: AppContent> Client<C> {
             if let Some(Ok(response)) = &answer {
                 if !item.sealed && self.hub_told_time(response) {
                     changed = true;
+                    continue;
+                }
+            }
+            // Signed, and this device is gone: nothing was sent from here, whatever the hub took beside it.
+            if let Some(Ok(response)) = answer.as_ref().filter(|_| !item.sealed) {
+                if response.status == status::GONE {
+                    self.signed_answer(response);
+                    result = Err(Error::Replaced);
                     continue;
                 }
             }
@@ -850,6 +978,7 @@ impl<C: AppContent> Client<C> {
                             .and_then(|()| self.take_devices(&item.user, devices.account_key, &devices.devices, None))
                         {
                             Ok(()) => {
+                                self.ask_before_again(item.seq);
                                 self.lookup_wait.remove(&item.user);
                                 // A device the pinned identity does not vouch for yet: its newer roster asked for.
                                 self.refresh_identity(&item.user);

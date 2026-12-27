@@ -285,8 +285,11 @@ impl<C: AppContent> Client<C> {
                 let users: BTreeSet<&String> = delivery.once.iter().map(|(user, _)| user).collect();
                 sent.changed =
                     self.state.outbox.iter().any(|item| users.contains(&item.user) && !sent.taken.contains(&item.seq));
-                for (user, _) in again {
+                for (user, seq) in again {
                     let given = &back[user];
+                    if given.reason == api::BACK_DEVICES {
+                        self.ask_before_again(*seq);
+                    }
                     match (given.reason, given.devices.first()) {
                         (api::BACK_DEVICES, Some(devices)) => self.take_named(user, devices)?,
                         (api::BACK_OLD, _) => self.reads_no_more(user)?,

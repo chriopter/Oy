@@ -411,7 +411,8 @@ fn a_device_never_listed_here_is_shown_by_its_accounts_roster() {
         assert_eq!(reads(&mut l.me), [""; 0], "once");
         // It is a removed one from here on: what it sends now is not shown.
         *l.line.1.lock().unwrap() = Some(Vec::new());
-        say(&mut l.late, &l.me, "after it");
+        let said = l.late.send(l.me.user_id(), Demo::Text("after it".into()));
+        assert!(matches!(said, Err(oy_client::Error::Replaced)), "{said:?}");
         l.deliver(0);
         l.dropped("not from before its removal");
         say(&mut l.first, &l.me, "still");
@@ -897,7 +898,8 @@ fn a_late_device_of_an_account_without_a_vault_is_shown() {
             l.deliver(-60_000);
             assert_eq!(reads(&mut l.me), [""; 0], "once: {way}");
             *l.line.1.lock().unwrap() = Some(Vec::new());
-            say(&mut l.late, &l.me, "after it");
+            let said = l.late.send(l.me.user_id(), Demo::Text("after it".into()));
+            assert!(matches!(said, Err(oy_client::Error::Replaced)), "{said:?}");
             l.deliver(0);
             l.dropped("not from before its removal");
             say(&mut l.first, &l.me, "still");
@@ -987,4 +989,417 @@ fn a_late_device_without_a_vault_is_shown_in_a_group() {
     l.removed();
     l.deliver(-60_000);
     assert_eq!(reads(&mut l.me), ["late"], "{:?}", l.me.drop_reasons());
+}
+
+type Before = Box<dyn FnMut(&str) -> Option<Result<Response, String>> + Send>;
+
+/// A device's line that notes every request ("POST /v1/lookup") and what the hub said (0: no answer). `before` runs ahead
+/// of each and may answer in the hub's place.
+struct Told {
+    line: Arc<Line>,
+    before: Mutex<Option<Before>>,
+    said: Mutex<Vec<(String, u16)>>,
+}
+
+impl Told {
+    fn new(url: &str) -> Arc<Told> {
+        Arc::new(Told { line: Line::new(url), before: Mutex::new(None), said: Mutex::default() })
+    }
+
+    fn before(&self, before: impl FnMut(&str) -> Option<Result<Response, String>> + Send + 'static) {
+        *self.before.lock().unwrap() = Some(Box::new(before));
+    }
+
+    /// What went since the last look.
+    fn said(&self) -> Vec<(String, u16)> {
+        std::mem::take(&mut *self.said.lock().unwrap())
+    }
+}
+
+impl Transport for Told {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        let what = format!("{method} {path}");
+        let instead = self.before.lock().unwrap().as_mut().and_then(|before| before(&what));
+        let answer = instead.unwrap_or_else(|| self.line.request(method, path, headers, body));
+        self.said.lock().unwrap().push((what, answer.as_ref().map_or(0, |r| r.status)));
+        answer
+    }
+}
+
+/// The question whether this device is still one of its account.
+const LISTED: &str = "GET /v1/devices";
+
+/// A delivery to `who`'s account.
+fn to(who: &Client) -> String {
+    let id: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&who.user_id()[2 * i..][..2], 16).unwrap()).collect();
+    format!("POST /v1/inbox/{}", oyip::b64(&id))
+}
+
+/// The answers to `what`, in order.
+fn answers(said: &[(String, u16)], what: &str) -> Vec<u16> {
+    said.iter().filter(|(w, _)| w == what).map(|(_, status)| *status).collect()
+}
+
+/// A client behind a lock, as the apps have it.
+struct Behind(Mutex<Client>);
+
+impl oy_client::shared::Locked for Behind {
+    type Error = oy_client::Error;
+    type Content = Demo;
+    fn step<T>(&self, step: impl FnOnce(&mut Client) -> T) -> oy_client::Result<T> {
+        Ok(step(&mut self.0.lock().unwrap()))
+    }
+}
+
+/// A friend's device (`sender`) beside `first`. It wrote to `knows_it`, whose account linked `fresh` since: its next Yo is
+/// refused once. `other` is one more friend of its.
+struct Sending {
+    zk: Vec<u8>,
+    vault: bool,
+    line: Arc<Told>,
+    store: Arc<oy_client::Memory<Demo>>,
+    first: Arc<Mutex<Client>>,
+    sender: Behind,
+    knows_it: Client,
+    fresh: Client,
+    other: Client,
+}
+
+impl Sending {
+    fn new(vault: bool) -> Sending {
+        let (url, zk, _hub) = hub_with(vault);
+        let line = Told::new(&url);
+        let register = |name| match vault {
+            true => client(Line::new(&url), &zk, name),
+            false => {
+                let mut c = Client::register_username(Line::new(&url), name, None, None, Push::none()).unwrap();
+                c.set_zk_params(&zk).unwrap();
+                c
+            }
+        };
+        let (mut knows_it, mut other, mut first) =
+            (register("REPLACEDME"), register("REPLACEDOTHER"), register("REPLACEDFRIEND"));
+        for friend in [&mut knows_it, &mut other] {
+            say(friend, &first, "hi");
+            first.sync(0).unwrap();
+            say(&mut first, friend, "hi");
+            settle(&mut [friend, &mut first]);
+        }
+        let mut sender = match vault {
+            true => second(line.clone(), &zk, "REPLACEDFRIEND", &mut first),
+            false => second_unvaulted(line.clone(), &zk, &mut first),
+        };
+        for friend in [&mut knows_it, &mut other] {
+            say(&mut sender, friend, "known");
+            assert_eq!(reads(friend), ["known"], "{:?}", friend.drop_reasons());
+        }
+        settle(&mut [&mut sender, &mut first]);
+        let fresh = match vault {
+            true => second(Line::new(&url), &zk, "REPLACEDME", &mut knows_it),
+            false => second_unvaulted(Line::new(&url), &zk, &mut knows_it),
+        };
+        let store = Arc::new(oy_client::Memory::<Demo>::default());
+        sender.persist_to(store.clone(), [7; 32]).unwrap();
+        line.said();
+        let (first, sender) = (Arc::new(Mutex::new(first)), Behind(Mutex::new(sender)));
+        Sending { zk, vault, line, store, first, sender, knows_it, fresh, other }
+    }
+
+    fn say(&self, shared: bool, to: &Client, text: &str) -> oy_client::Result<Vec<Event<Demo>>> {
+        let (to, content) = (to.user_id().to_owned(), Demo::Text(text.into()));
+        match shared {
+            true => oy_client::shared::send(&self.sender, &oy_client::shared::Target::User(to), content),
+            false => self.sender.0.lock().unwrap().send(&to, content),
+        }
+    }
+
+    /// A sync of the sender, on its way as the apps do it or in one.
+    fn sync(&self, shared: bool) -> oy_client::Result<()> {
+        if !shared {
+            return self.sender.0.lock().unwrap().sync(0).map(drop);
+        }
+        let (wait, deliveries) = oy_client::shared::sync_begin(&self.sender, 0)?;
+        if let Some(deliveries) = deliveries {
+            oy_client::shared::deliver(&self.sender, deliveries)?;
+        }
+        let answer = wait.send();
+        oy_client::shared::sync_end(&self.sender, &wait, answer, false, false).map(drop)
+    }
+
+    /// The app was killed, and starts again from what it had saved.
+    fn killed(&mut self, saved: &oy_client::Saved<Demo>) {
+        let mut again = Client::restore(self.line.clone(), saved).unwrap();
+        again.set_zk_params(&self.zk).unwrap();
+        if self.vault {
+            again.set_vault_scope(scope());
+            again.set_vault_enforced(true).unwrap();
+        }
+        self.store = Arc::new(oy_client::Memory::default());
+        again.persist_to(self.store.clone(), [7; 32]).unwrap();
+        self.sender = Behind(Mutex::new(again));
+    }
+
+    fn removes(&self) -> impl FnOnce() + Send + 'static {
+        let (first, number) = (self.first.clone(), self.sender.0.lock().unwrap().device_number());
+        move || first.lock().unwrap().remove_device(number).unwrap()
+    }
+
+    /// What the account's other device shows as sent from here.
+    fn copies(&self) -> Vec<String> {
+        let events = self.first.lock().unwrap().sync(0).unwrap();
+        let text = |e| match e {
+            Event::Sent { content: Demo::Text(text), .. } => Some(text),
+            _ => None,
+        };
+        events.into_iter().filter_map(text).collect()
+    }
+}
+
+/// With a vault and without; on its own, and behind a lock as the apps have it.
+const WAYS: [(bool, bool); 4] = [(true, false), (true, true), (false, false), (false, true)];
+
+/// Refused once, for the friend linked a device, and its own device removed before it goes again: it does not. No device
+/// of the friend shows it, it is not told as sent here. (Its copy for the own devices went beside the first try.)
+#[test]
+fn a_yo_refused_once_does_not_go_again_from_a_device_removed_since() {
+    for (vault, shared) in WAYS {
+        let mut s = Sending::new(vault);
+        let mut removes = Some(s.removes());
+        let refused = Arc::new(Mutex::new(false));
+        let to_them = to(&s.knows_it);
+        let (seen, line) = (refused.clone(), Arc::downgrade(&s.line));
+        // Right after the lookup that follows the refusal.
+        s.line.before(move |what| {
+            let line = line.upgrade()?;
+            *seen.lock().unwrap() |= answers(&line.said.lock().unwrap(), &to_them).contains(&409);
+            if *seen.lock().unwrap() && !what.starts_with("POST /v1/lookup") {
+                if let Some(removes) = removes.take() {
+                    removes();
+                }
+            }
+            None
+        });
+        let dropped = (s.knows_it.dropped(), s.fresh.dropped());
+        let said = s.say(shared, &s.knows_it, "meanwhile");
+        assert!(*refused.lock().unwrap(), "it was refused once");
+        let went = s.line.said();
+        assert_eq!(answers(&went, &to(&s.knows_it)), [409], "vault {vault}, shared {shared}: {went:?}");
+        assert!(matches!(said, Err(oy_client::Error::Replaced)), "vault {vault}, shared {shared}: {said:?}");
+        assert_eq!((reads(&mut s.knows_it), reads(&mut s.fresh)), (vec![], vec![]));
+        assert_eq!((s.knows_it.dropped(), s.fresh.dropped()), dropped, "nothing came");
+    }
+}
+
+/// The question costs one request, after a refusal alone: any other Yo goes with its copy and nothing else.
+#[test]
+fn a_device_still_there_is_asked_after_once_and_only_after_a_refusal() {
+    for (vault, shared) in WAYS {
+        let mut s = Sending::new(vault);
+        s.say(shared, &s.knows_it, "one").unwrap();
+        let went = s.line.said();
+        assert_eq!(answers(&went, &to(&s.knows_it)), [409, 202], "vault {vault}, shared {shared}: {went:?}");
+        assert_eq!(answers(&went, LISTED), [200], "vault {vault}, shared {shared}: {went:?}");
+        // This account's key goes to their new device beside the next one.
+        s.say(shared, &s.knows_it, "two").unwrap();
+        s.line.said();
+        s.say(shared, &s.knows_it, "three").unwrap();
+        let (mut went, own) = (s.line.said(), to(&s.first.lock().unwrap()));
+        went.sort();
+        let mut both = [(to(&s.knows_it), 202), (own, 202)];
+        both.sort();
+        assert_eq!(went, both, "vault {vault}, shared {shared}");
+        assert_eq!(reads(&mut s.knows_it), ["one", "two", "three"], "{:?}", s.knows_it.drop_reasons());
+        assert_eq!(reads(&mut s.fresh), ["one", "two", "three"], "{:?}", s.fresh.drop_reasons());
+    }
+}
+
+/// The question has no answer: the Yo waits, other friends' go on, and later it goes once, also from an app that was
+/// killed meanwhile.
+#[test]
+fn a_yo_whose_question_has_no_answer_goes_once_later() {
+    for ((vault, shared), killed) in WAYS.into_iter().flat_map(|way| [(way, false), (way, true)]) {
+        let way = format!("vault {vault}, shared {shared}, killed {killed}");
+        let mut s = Sending::new(vault);
+        s.line.before(|what| (what == LISTED).then(|| Err("no answer".into())));
+        s.say(shared, &s.knows_it, "waits").unwrap();
+        let went = s.line.said();
+        assert_eq!((answers(&went, &to(&s.knows_it)), answers(&went, LISTED)), (vec![409], vec![0]), "{way}: {went:?}");
+        // Not asked again for each one that goes elsewhere.
+        s.say(shared, &s.other, "goes").unwrap();
+        let went = s.line.said();
+        assert_eq!((answers(&went, &to(&s.other)), answers(&went, LISTED)), (vec![202], vec![]), "{way}: {went:?}");
+        assert_eq!(reads(&mut s.other), ["goes"], "{way}");
+        s.sync(shared).unwrap();
+        assert_eq!(answers(&s.line.said(), &to(&s.knows_it)), [0; 0], "{way}");
+        assert_eq!((reads(&mut s.knows_it), reads(&mut s.fresh)), (vec![], vec![]), "{way}");
+        // Their copies went beside the first try, as they always do.
+        assert_eq!(s.copies(), ["waits", "goes"], "{way}");
+
+        s.line.before(|_| None);
+        if killed {
+            let saved = s.store.last().unwrap();
+            s.killed(&saved);
+        }
+        s.sender.0.lock().unwrap().pass_time_for_tests(40_000);
+        let mut went = Vec::new();
+        for _ in 0..3 {
+            s.sync(shared).unwrap();
+            went.extend(s.line.said());
+        }
+        // The Yo, and behind it this account's key for their new device.
+        assert_eq!(
+            (answers(&went, &to(&s.knows_it)), answers(&went, LISTED)),
+            (vec![202, 202], vec![200]),
+            "{way}: {went:?}"
+        );
+        assert_eq!(reads(&mut s.knows_it), ["waits"], "{way}: {:?}", s.knows_it.drop_reasons());
+        assert_eq!(reads(&mut s.fresh), ["waits"], "{way}: {:?}", s.fresh.drop_reasons());
+        assert_eq!((reads(&mut s.knows_it), reads(&mut s.fresh), s.copies()), (vec![], vec![], vec![]), "{way}: once");
+    }
+}
+
+/// While the question is on its way nobody else's Yo waits for it: what can go went before.
+#[test]
+fn nobody_elses_yo_waits_for_the_question() {
+    for (vault, shared) in WAYS {
+        let mut s = Sending::new(vault);
+        // Both wait for a hub not reached, then go in one step.
+        s.line.before(|_| Some(Err("no network".into())));
+        s.say(shared, &s.knows_it, "refused first").unwrap();
+        s.say(shared, &s.other, "goes").unwrap();
+        s.line.said();
+        s.line.before(|what| (what == LISTED).then(|| Err("no answer".into())));
+        s.sync(shared).unwrap();
+        let went = s.line.said();
+        let at = |what: &str, status| went.iter().position(|(w, s)| w == what && *s == status);
+        let (other, asked) = (at(&to(&s.other), 202), at(LISTED, 0));
+        assert!(other.is_some() && asked.is_some() && other < asked, "vault {vault}, shared {shared}: {went:?}");
+        assert_eq!(reads(&mut s.other), ["goes"]);
+    }
+}
+
+/// What the hub says to a signed copy or question in place of its own answer.
+fn instead(status: u16) -> Result<Response, String> {
+    match status {
+        0 => Err("no answer".into()),
+        status => Ok(Response { status, body: Vec::new() }),
+    }
+}
+
+/// The hub says to its copy for the own devices that this device is gone: that is what the send says, at once.
+#[test]
+fn a_copy_refused_to_a_removed_device_is_no_sent() {
+    for (vault, shared) in WAYS {
+        let s = Sending::new(vault);
+        (s.removes())();
+        let said = s.say(shared, &s.other, "late");
+        let (went, own) = (s.line.said(), to(&s.first.lock().unwrap()));
+        assert!(matches!(said, Err(oy_client::Error::Replaced)), "vault {vault}, shared {shared}: {said:?} {went:?}");
+        assert_eq!((answers(&went, &own), answers(&went, LISTED)), (vec![410], vec![]), "{went:?}");
+        assert!(matches!(s.say(shared, &s.other, "later"), Err(oy_client::Error::Replaced)));
+        assert!(s.line.said().is_empty(), "nothing goes any more");
+    }
+}
+
+/// Its copy had no answer, or the hub had none to give: asked once whether this device is still listed, before "sent".
+#[test]
+fn a_copy_without_an_answer_is_asked_about_once() {
+    for ((vault, shared), status) in WAYS.into_iter().flat_map(|way| [(way, 0), (way, 503)]) {
+        for removed in [true, false] {
+            let way = format!("vault {vault}, shared {shared}, {status}, removed {removed}");
+            let mut s = Sending::new(vault);
+            if removed {
+                (s.removes())();
+            }
+            let own = to(&s.first.lock().unwrap());
+            let copy = own.clone();
+            s.line.before(move |what| (what == copy).then(|| instead(status)));
+            let said = s.say(shared, &s.other, "one");
+            let went = s.line.said();
+            assert_eq!(answers(&went, &to(&s.other)), [202], "{way}: {went:?}");
+            assert_eq!(answers(&went, LISTED), [if removed { 410 } else { 200 }], "{way}: {went:?}");
+            assert_eq!(matches!(said, Err(oy_client::Error::Replaced)), removed, "{way}: {said:?}");
+            assert_eq!(said.is_ok(), !removed, "{way}: {said:?}");
+            if !removed {
+                s.line.before(|_| None);
+                assert_eq!(reads(&mut s.other), ["one"], "{way}");
+                s.sync(shared).unwrap();
+                assert_eq!(s.copies(), ["one"], "{way}");
+                assert_eq!(reads(&mut s.other), [""; 0], "{way}: once");
+            }
+        }
+    }
+}
+
+/// A Yo the hub did not take at first goes again without its copy, taken already: asked once when it went.
+#[test]
+fn a_yo_that_goes_again_is_asked_about_once() {
+    for ((vault, shared), status) in WAYS.into_iter().flat_map(|way| [(way, 0), (way, 503)]) {
+        for removed in [true, false] {
+            let way = format!("vault {vault}, shared {shared}, {status}, removed {removed}");
+            let mut s = Sending::new(vault);
+            let them = to(&s.other);
+            s.line.before(move |what| (what == them).then(|| instead(status)));
+            s.say(shared, &s.other, "one").unwrap();
+            let went = s.line.said();
+            assert_eq!(answers(&went, LISTED), [0; 0], "{way}: {went:?}");
+            s.line.before(|_| None);
+            if removed {
+                (s.removes())();
+            }
+            let again = match shared {
+                true => oy_client::shared::deliver_begin(&s.sender)
+                    .and_then(|deliveries| oy_client::shared::deliver(&s.sender, deliveries).map(drop)),
+                false => s.sync(false),
+            };
+            let went = s.line.said();
+            assert_eq!(answers(&went, &to(&s.other)), [202], "{way}: {went:?}");
+            assert_eq!(answers(&went, LISTED), [if removed { 410 } else { 200 }], "{way}: {went:?}");
+            assert_eq!(matches!(again, Err(oy_client::Error::Replaced)), removed, "{way}: {again:?}");
+            assert_eq!(reads(&mut s.other), ["one"], "{way}");
+        }
+    }
+}
+
+/// No answer to that question either: it is with the hub, so it is sent, and does not go again.
+#[test]
+fn a_question_without_an_answer_holds_no_sent_back() {
+    for (vault, shared) in WAYS {
+        let mut s = Sending::new(vault);
+        let own = to(&s.first.lock().unwrap());
+        s.line.before(move |what| (what == own || what == LISTED).then(|| instead(0)));
+        s.say(shared, &s.other, "one").unwrap();
+        assert_eq!(answers(&s.line.said(), LISTED), [0], "vault {vault}, shared {shared}");
+        s.line.before(|_| None);
+        s.sync(shared).unwrap();
+        assert_eq!(answers(&s.line.said(), &to(&s.other)), [0; 0]);
+        assert_eq!(reads(&mut s.other), ["one"]);
+    }
+}
+
+/// Nothing is asked for a Yo the hub takes, to one friend or a group.
+#[test]
+fn a_yo_taken_at_once_asks_nothing() {
+    for (vault, shared) in WAYS {
+        let mut s = Sending::new(vault);
+        let id = s.sender.0.lock().unwrap().create_group("SCENE", &[s.other.user_id().to_owned()]).unwrap().0;
+        for _ in 0..2 {
+            s.other.sync(0).unwrap();
+            let _ = s.other.accept_group(&id);
+            settle(&mut [&mut s.other, &mut s.sender.0.lock().unwrap(), &mut s.first.lock().unwrap()]);
+        }
+        s.line.said();
+        s.say(shared, &s.other, "one").unwrap();
+        let (mut went, mut both) = (s.line.said(), [(to(&s.other), 202), (to(&s.first.lock().unwrap()), 202)]);
+        went.sort();
+        both.sort();
+        assert_eq!(went, both, "vault {vault}, shared {shared}");
+        let content = Demo::Text("two".into());
+        match shared {
+            true => oy_client::shared::send(&s.sender, &oy_client::shared::Target::Group(id), content).unwrap(),
+            false => s.sender.0.lock().unwrap().send_group(&id, content).unwrap(),
+        };
+        assert_eq!(s.line.said().len(), 1, "vault {vault}, shared {shared}");
+        assert_eq!(reads(&mut s.other), ["one", "two"]);
+    }
 }

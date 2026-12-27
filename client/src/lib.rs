@@ -835,6 +835,10 @@ pub struct Client<C: AppContent> {
     after_due: bool,
     /// Why the storage was not read after a new key (`told_last`): not asked again in the same look.
     not_read: Option<Error>,
+    /// The hub said just now that this device is still listed (`ask_listed`): for the next `deliveries` alone.
+    listed: bool,
+    /// Until when (`monotonic`) that is not asked again, for it had no answer.
+    listed_pause: u64,
     /// The outbox is the caller's in every step (`leave_outbox`), and whether something is to go.
     leaves_outbox: Option<bool>,
     /// Deliveries of this step go one by one on its thread (`deliver_here`).
@@ -936,6 +940,8 @@ pub struct Client<C: AppContent> {
 struct Beside<C: AppContent> {
     /// Users refused as a request though their key was shown (3.3): held until the inbox, where a new key may wait.
     refused_until_read: BTreeSet<String>,
+    /// What the hub took may be from a device removed since (`note_unsure`).
+    unsure: bool,
     /// Groups the hub gave no endorsements for though asked, until when (`monotonic`) it is not asked again: what goes
     /// to their members waits (`endorsements_due`). Not saved: a restart asks once more.
     endorse_none: BTreeMap<String, u64>,
@@ -1482,6 +1488,8 @@ impl<C: AppContent> Client<C> {
             answers_for: 0,
             inbox_turn: Default::default(),
             inbox_busy_until: 0,
+            listed: false,
+            listed_pause: 0,
             leaves_outbox: None,
             replaced: std::cell::Cell::new(false),
             removed_inactive: std::cell::Cell::new(false),
@@ -2879,6 +2887,7 @@ impl<C: AppContent> Client<C> {
             || contact.devices.is_empty()
             || self.no_session(&user)
             || self.endorsements_first(&user)
+            || self.listed_first(&user)
         {
             return None;
         }
@@ -2935,7 +2944,7 @@ impl<C: AppContent> Client<C> {
         // Whatever it changes, saved or not: answers to questions under way are for the state before.
         self.saves += 1;
         self.prepare()?;
-        let mut deliveries = self.deliveries()?;
+        let mut deliveries = self.next_deliveries()?;
         // The hub is asked anyway: a certificate due soon is renewed beside it.
         if deliveries.certificate.is_none() {
             deliveries.certificate = self.certificate_ask(false);
@@ -2965,11 +2974,11 @@ impl<C: AppContent> Client<C> {
                 .all(|(answer, item)| matches!(answer, Some(Ok(r)) if settled(r.status, item)));
         // What waited for the certificate goes with it; a renewal that failed holds nothing back.
         let more = if deliveries.awaited { matches!(certified, Ok(true)) } else { all_taken };
-        let result = match self.delivered(deliveries, answers) {
+        let result = match self.delivered(deliveries, answers).map(|again| again || self.listed_due()) {
             // In rounds the way of what goes again is the caller's too.
             // So often only, as `deliver`: then it waits. Made and not sent, its users would stay marked as on their way.
             Ok(true) if self.line.is_some() && deliveries.again >= DEVICE_ROUNDS => Ok(()),
-            Ok(true) if self.line.is_some() => match self.prepare().and_then(|()| self.deliveries()) {
+            Ok(true) if self.line.is_some() => match self.prepare().and_then(|()| self.next_deliveries()) {
                 Ok(mut again) if !again.is_empty() => {
                     (again.to, again.again) = (deliveries.to.clone(), deliveries.again + 1);
                     return Sent::More(again);
@@ -2988,6 +2997,7 @@ impl<C: AppContent> Client<C> {
             Ok(false) => certified.map(drop),
             Err(error) => Err(error),
         };
+        let result = result.and_then(|()| self.still_listed());
         // As `send`: what was queued waits, it is not told as unsent (the app would send it a second time).
         let result = outbox::queued(result).and_then(|()| match deliveries.to.as_deref() {
             Some(to) => self.refused_send(to).and_then(|()| self.check_sendable(Some(to))),
@@ -5170,6 +5180,7 @@ mod handle_tests {
         let some = |name: &str| BTreeSet::from([name.to_owned()]);
         let full = |name: &str, on: bool| Beside::<C> {
             refused_until_read: some(name),
+            unsure: on,
             endorse_none: BTreeMap::from([(name.to_owned(), 1)]),
             inbox_read_at: on.then_some(5),
             key_unheard_next: u64::from(on),

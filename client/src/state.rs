@@ -1191,6 +1191,14 @@ pub struct Outgoing {
     /// no other. (None: it goes with their key or not at all, `Client::is_parting`.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parting: Option<String>,
+    /// The hub refused it for the recipient's devices, which are others by now: before it goes again the hub is asked
+    /// whether this device is still one of its account (`Client::ask_listed`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask_listed: bool,
+    /// It went and the hub did not take it, or did not say: once it does, the hub is asked whether this device is still
+    /// one of its account (`Client::still_listed`), for its copy may have gone before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tried: bool,
 }
 
 /// One device's payload of a message: its number and the payload (`envelope::Payload` with its one copy).
