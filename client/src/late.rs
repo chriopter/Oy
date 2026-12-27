@@ -1,7 +1,8 @@
 //! What a contact's device sent before its account removed it, where this device never saw it listed (spec 3.2): it was
 //! linked and removed while this one was away. Shown only on the account's own word: the last roster it signed with the
 //! device in it, which the hub keeps, and only what the hub took before that roster ended. Then it is one of those gone
-//! (`gone`). Anything missing or not agreeing, and it is dropped.
+//! (`gone`). Anything missing or not agreeing, and it is dropped. An account without a vault signs no roster: there the
+//! hub says which devices are the account's, here as in every list, and its two times decide.
 
 use crate::gone::MARGIN_MS;
 use crate::state::{GoneDevice, Slot};
@@ -18,14 +19,23 @@ const KEPT: usize = 64;
 pub(crate) struct Told {
     user: String,
     key: Key,
-    /// Its number and until when it was the account's, as its signed roster proves; else why not.
-    proven: std::result::Result<(u8, u64), &'static str>,
+    /// Until when it was the account's; else why it is not taken.
+    until: std::result::Result<Until, &'static str>,
+}
+
+/// Until when a device was its account's (the hub's clock, ms).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Until {
+    /// As the account's signed roster proves, with the number it lists.
+    Signed(u8, u64),
+    /// As the hub says, of an account without a vault.
+    Said(u64),
 }
 
 #[cfg(test)]
 impl Told {
     pub(crate) fn for_tests() -> Told {
-        Told { user: String::new(), key: [0; 32], proven: Err("for tests") }
+        Told { user: String::new(), key: [0; 32], until: Err("for tests") }
     }
 }
 
@@ -36,6 +46,7 @@ impl<C: AppContent> Client<C> {
         found: &api::LookupResult,
         key: Key,
         removed: &[api::RemovedDevice],
+        vault: bool,
         proof: Option<&api::LateProof>,
     ) {
         let user = hex(&found.user_id);
@@ -43,21 +54,30 @@ impl<C: AppContent> Client<C> {
         if found.devices.iter().any(|d| d.key == key) {
             return;
         }
-        let proven = self.proven_late(found, &key, removed, proof);
-        self.late_told.push(Told { user, key, proven });
+        let until = self.late_until(found, &key, removed, vault, proof);
+        self.late_told.push(Told { user, key, until });
         let over = self.late_told.len().saturating_sub(KEPT);
         self.late_told.drain(..over);
     }
 
-    fn proven_late(
+    /// `vault`: the hub named an identity of the account.
+    fn late_until(
         &self,
         found: &api::LookupResult,
         key: &Key,
         removed: &[api::RemovedDevice],
+        vault: bool,
         proof: Option<&api::LateProof>,
-    ) -> std::result::Result<(u8, u64), &'static str> {
+    ) -> std::result::Result<Until, &'static str> {
         let removed = removed.iter().find(|r| r.key == *key).ok_or("the hub says no time")?;
-        let proof = proof.ok_or("no roster to prove it")?;
+        // Where this device holds an identity of theirs: that one, and no roster from after the one it saw.
+        let pin = self.state.identities.get(&hex(&found.user_id));
+        let Some(proof) = proof else {
+            return match vault || pin.is_some() {
+                true => Err("no roster to prove it"),
+                false => Ok(Until::Said(removed.at_ms)),
+            };
+        };
         let late = proof.rosters.iter().find(|r| r.key == *key).ok_or("no roster to prove it")?;
         let binding =
             self.scope().and_then(|scope| scope.binding(&proof.identity)).map_err(|_| "an identity not bound")?;
@@ -69,13 +89,11 @@ impl<C: AppContent> Client<C> {
         if roster.user_id != found.user_id {
             return Err("a roster of another account");
         }
-        // Where this device holds an identity of theirs: that one, and no roster from after the one it saw.
-        let pin = self.state.identities.get(&hex(&found.user_id));
         if pin.is_some_and(|pin| pin.key != identity || roster.serial > pin.serial) {
             return Err("a roster that is not theirs");
         }
         let listed = roster.devices.iter().find(|d| d.device_key == *key).ok_or("not in their roster")?;
-        Ok((listed.slot, late.until_ms.min(removed.at_ms)))
+        Ok(Until::Signed(listed.slot, late.until_ms.min(removed.at_ms)))
     }
 
     /// What `from`, a device of `user` neither listed nor known here, sent and is read now: taken as of one that is gone
@@ -86,7 +104,7 @@ impl<C: AppContent> Client<C> {
         from: Slot,
         account_key: Key,
     ) -> Result<std::result::Result<(), &'static str>> {
-        let told = |c: &Self| c.late_told.iter().find(|t| t.user == user && t.key == from.key).map(|t| t.proven);
+        let told = |c: &Self| c.late_told.iter().find(|t| t.user == user && t.key == from.key).map(|t| t.until);
         if told(self).is_none() {
             // The lookup of this inbox answer asked after another device of theirs. Counted by number, which is what a
             // certificate names, not by key.
@@ -105,14 +123,14 @@ impl<C: AppContent> Client<C> {
                 return Err(crate::Error::Refused(api::status::RATE_LIMITED));
             }
         }
-        let (number, until) = match told(self) {
-            Some(Ok(proven)) => proven,
+        let until = match told(self) {
+            Some(Ok(Until::Signed(number, _))) if number != from.slot => return Ok(Err("another number than its own")),
+            Some(Ok(Until::Signed(_, until))) => until,
+            // Its number is the certificate's, which is the hub's word too.
+            Some(Ok(Until::Said(until))) => until,
             Some(Err(why)) => return Ok(Err(why)),
             None => return Ok(Err("not asked after")),
         };
-        if number != from.slot {
-            return Ok(Err("another number than its own"));
-        }
         if !self.received_ms.is_some_and(|at| at < until.saturating_sub(MARGIN_MS)) {
             return Ok(Err("not from before its removal"));
         }
@@ -131,7 +149,7 @@ mod tests {
     #[test]
     fn a_late_device_is_taken_with_its_own_number_and_in_time() {
         let (mut c, user, key) = (phone(1, 1), hex(&[2; 16]), [7; 32]);
-        c.late_told.push(Told { user: user.clone(), key, proven: Ok((3, 10_000)) });
+        c.late_told.push(Told { user: user.clone(), key, until: Ok(Until::Signed(3, 10_000)) });
         for (number, taken, why) in [
             (4, Some(1_000), Err("another number than its own")),
             (3, Some(5_000), Err("not from before its removal")),

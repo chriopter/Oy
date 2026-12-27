@@ -825,3 +825,166 @@ fn a_request_of_a_late_device_asks_nothing() {
     assert!(me.dropped() > dropped && *mine.4.lock().unwrap() == 0, "{:?}", me.drop_reasons());
     assert!(!knows(&me, &first));
 }
+
+/// An account without a vault.
+fn unvaulted(line: Arc<dyn Transport>, zk: &[u8], name: &str) -> Client {
+    let mut c = Client::register_username(line, name, None, None, Push::none()).unwrap();
+    c.set_zk_params(zk).unwrap();
+    c.set_vault_scope(scope());
+    c
+}
+
+/// Another device of an account without a vault.
+fn second_unvaulted(line: Arc<dyn Transport>, zk: &[u8], first: &mut Client) -> Client {
+    let request = oy_client::link::start(line.as_ref()).unwrap();
+    first.link_approve(&oy_client::link::offer(&request.text).unwrap()).unwrap();
+    let linked = oy_client::link::wait(line.as_ref(), &request, 5).unwrap().expect("the bundle");
+    let store = Arc::new(oy_client::Memory::<Demo>::default());
+    let mut added = Client::register_linked(line, store, [8; 32], &linked, None, Push::none(), None).unwrap();
+    added.set_zk_params(zk).unwrap();
+    added.set_vault_scope(scope());
+    settle(&mut [first, &mut added]);
+    added
+}
+
+impl Late {
+    /// The friend's account has no vault; `me` has one, or none either. `new`: read by a device of `me` that knows
+    /// nothing of the friend's account yet.
+    fn unvaulted(vault: bool, new: bool) -> Late {
+        let (url, zk, hub) = hub_with(true);
+        let (mine, line) = (Line::new(&url), Line::new(&url));
+        let own = if new { Line::new(&url) } else { mine.clone() };
+        let mut me = match vault {
+            true => client(own, &zk, "REPLACEDME"),
+            false => unvaulted(own, &zk, "REPLACEDME"),
+        };
+        let mut first = unvaulted(Line::new(&url), &zk, "REPLACEDFRIEND");
+        say(&mut me, &first, "hi");
+        first.sync(0).unwrap();
+        say(&mut first, &me, "hi");
+        settle(&mut [&mut me, &mut first]);
+        if new {
+            me = match vault {
+                true => second(mine.clone(), &zk, "REPLACEDME", &mut me),
+                false => second_unvaulted(mine.clone(), &zk, &mut me),
+            };
+        }
+        let late = second_unvaulted(line.clone(), &zk, &mut first);
+        *line.1.lock().unwrap() = Some(Vec::new());
+        Late { url, zk, hub, mine, me, first, line, late }
+    }
+}
+
+const READERS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+
+/// Of an account without a vault it is shown by the hub's time of the removal: what the hub took a minute before, and six
+/// seconds before, once; and nothing the device says after.
+#[test]
+fn a_late_device_of_an_account_without_a_vault_is_shown() {
+    for (vault, new) in READERS {
+        for ms in [-60_000, -6_000] {
+            let way = format!("vault {vault}, new {new}, {ms} ms");
+            let mut l = Late::unvaulted(vault, new);
+            say(&mut l.late, &l.me, "late");
+            say(&mut l.late, &l.me, "late 2");
+            let again = l.line.1.lock().unwrap().clone();
+            let dropped = l.me.dropped();
+            l.removed();
+            l.deliver(ms);
+            assert_eq!(reads(&mut l.me), ["late", "late 2"], "{way} {:?}", l.me.drop_reasons());
+            assert_eq!(l.me.dropped(), dropped, "{way}");
+            *l.line.1.lock().unwrap() = again;
+            l.deliver(-60_000);
+            assert_eq!(reads(&mut l.me), [""; 0], "once: {way}");
+            *l.line.1.lock().unwrap() = Some(Vec::new());
+            say(&mut l.late, &l.me, "after it");
+            l.deliver(0);
+            l.dropped("not from before its removal");
+            say(&mut l.first, &l.me, "still");
+            assert_eq!(reads(&mut l.me), ["still"], "{way} {:?}", l.me.drop_reasons());
+            say(&mut l.me, &l.first, "back");
+            assert_eq!(reads(&mut l.first), ["back"], "{way} {:?}", l.first.drop_reasons());
+        }
+    }
+}
+
+/// Taken after the removal it is not shown: neither at once, nor by a node whose clock is up to 4 s behind the one that
+/// removed. The hub says of no time which clock it is by, so nothing of the last 5 s is shown.
+#[test]
+fn a_late_device_without_a_vault_says_nothing_after_its_removal() {
+    for ms in [0, -500, -1_500, -4_000, 60_000] {
+        let mut l = Late::unvaulted(false, false);
+        l.late.set_clock(Arc::new(|| oy_client::wall_ms() - 7_200_000));
+        say(&mut l.late, &l.me, "late");
+        l.removed();
+        l.deliver(ms);
+        l.dropped("not from before its removal");
+    }
+}
+
+/// Without the hub's time, or where the hub names an identity but no roster, nothing is taken on its word.
+#[test]
+fn a_late_device_without_a_vault_needs_the_hubs_time() {
+    let mut l = Late::unvaulted(false, false);
+    say(&mut l.late, &l.me, "late");
+    l.removed();
+    l.deliver(-60_000);
+    let none: Bend = |mut l| {
+        l.told.removed.clear();
+        oyip::encode(&l)
+    };
+    *l.mine.3.lock().unwrap() = Some(none);
+    l.dropped("the hub says no time");
+}
+
+/// An account known here to have a vault is taken at its own word alone, though the hub now says it has none.
+#[test]
+fn an_account_known_with_a_vault_is_not_taken_at_the_hubs_word() {
+    let mut l = Late::new(true);
+    say(&mut l.late, &l.me, "late");
+    l.removed();
+    l.deliver(-60_000);
+    let none: Bend = |mut l| {
+        l.proof = None;
+        l.told.identity.identity = None;
+        oyip::encode(&l)
+    };
+    *l.mine.3.lock().unwrap() = Some(none);
+    l.dropped("identity withheld");
+}
+
+/// One that writes in the name of the account, but not with its account key, is not shown.
+#[test]
+fn a_late_device_with_another_account_key_is_not_shown() {
+    let mut l = Late::unvaulted(false, false);
+    say(&mut l.late, &l.me, "known to the hub");
+    l.line.1.lock().unwrap().as_mut().unwrap().clear();
+    let mut saved = l.late.saved();
+    saved.state.account_secret = [7; 32];
+    l.late = Client::restore(l.line.clone(), &saved).unwrap();
+    l.late.set_zk_params(&l.zk).unwrap();
+    let _ = l.late.send(l.me.user_id(), Demo::Text("late".into()));
+    l.removed();
+    l.deliver(-60_000);
+    assert_eq!(reads(&mut l.me), [""; 0]);
+    assert!(!format!("{:?}", l.me.drop_reasons()).contains("no roster"), "{:?}", l.me.drop_reasons());
+}
+
+/// The same in a group.
+#[test]
+fn a_late_device_without_a_vault_is_shown_in_a_group() {
+    let mut l = Late::unvaulted(false, false);
+    let id = l.first.create_group("LATE", &[l.me.user_id().to_owned()]).unwrap().0;
+    l.me.sync(0).unwrap();
+    l.me.accept_group(&id).unwrap();
+    settle(&mut [&mut l.me, &mut l.first, &mut l.late]);
+    let line = Line::new(&l.url);
+    l.late = second_unvaulted(line.clone(), &l.zk, &mut l.first);
+    settle(&mut [&mut l.first, &mut l.late]);
+    l.line = line;
+    *l.line.1.lock().unwrap() = Some(Vec::new());
+    l.late.send_group(&id, Demo::Text("late".into())).unwrap();
+    l.removed();
+    l.deliver(-60_000);
+    assert_eq!(reads(&mut l.me), ["late"], "{:?}", l.me.drop_reasons());
+}

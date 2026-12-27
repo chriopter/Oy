@@ -223,7 +223,7 @@ impl<C: AppContent> Client<C> {
         let user = hex(&named.found.user_id);
         self.told_removed(&user, &removed);
         if let Some(key) = late {
-            self.told_late(&named.found, key, &removed, proof.as_ref());
+            self.told_late(&named.found, key, &removed, identity.is_some(), proof.as_ref());
         }
         match bot == 1 {
             true => self.state.bots.insert(user),
