@@ -19,8 +19,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// On a request to the platform's transport only, never sent: the host to send it to instead of the base URL's.
 pub const HEADER_HOST: &str = "oy-relay-host";
-/// How long a relay that failed is left before it is tried again (named again meanwhile or not).
+/// The longest a relay that failed is left before it is tried again (named again meanwhile or not).
 pub const RESTING: Duration = Duration::from_secs(300);
+/// How long after its first failure, the second in a row, and each one after: most are the phone's (another network, a
+/// connection dead after a sleep) and over at once.
+const RESTS: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(60), RESTING];
 
 /// Whether a request may go to a relay: an OHTTP post or a ticket transfer, nothing else (spec 4.1 Relay). Every
 /// direct request stays with the shared host whatever the relay.
@@ -58,6 +61,18 @@ fn judged(answer: &Answered) -> Outcome {
         Ok((r, _)) if matches!(r.status, 403 | 404) => Outcome::Unknown,
         Ok(_) => Outcome::Answered,
     }
+}
+
+/// Whether a refusal is the hub's own (a blob gone, a store full): it names a relay on it, which the proxy never does.
+fn refused_by_hub(answer: &Answered) -> bool {
+    matches!(answer, Ok((r, headers)) if matches!(r.status, 403 | 404 | 507)
+        && headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(api::HEADER_RELAY)))
+}
+
+/// Whether an answer shows that its host is there. A `408` does not: an app's transport may say it of a request it cut
+/// off itself.
+fn heard(answer: &Answered) -> bool {
+    judged(answer) == Outcome::Answered && !matches!(answer, Ok((r, _)) if r.status == 408)
 }
 
 /// How the error of a request begins that the platform's transport cut off itself (Yo left the front, another network):
@@ -133,18 +148,25 @@ pub fn acceptable(shared: &str, relay: &str) -> bool {
 }
 
 /// When a relay failed, by both clocks: `Instant` stands still while a phone sleeps deeply (Android, iOS), so that the
-/// rest lasted much longer there than `RESTING`; the wall clock goes on, but may be set.
+/// rest lasted much longer there than its time; the wall clock goes on, but may be set.
 struct Failed {
     host: String,
     at: Instant,
     wall: SystemTime,
+    /// Which of `RESTS` it has.
+    rest: usize,
+    /// The shared host answered since: the relay's fault, not the network's.
+    elsewhere: bool,
 }
 
 impl Failed {
-    /// Over once either clock says so; a wall clock set back since says nothing.
     fn resting(&self, now: Instant, wall: SystemTime) -> bool {
-        now.saturating_duration_since(self.at) < RESTING
-            && wall.duration_since(self.wall).map_or(true, |past| past < RESTING)
+        self.within(RESTS[self.rest], now, wall)
+    }
+
+    /// Over once either clock says so; a wall clock set back since says nothing.
+    fn within(&self, time: Duration, now: Instant, wall: SystemTime) -> bool {
+        now.saturating_duration_since(self.at) < time && wall.duration_since(self.wall).map_or(true, |past| past < time)
     }
 }
 
@@ -152,9 +174,11 @@ impl Failed {
 struct State {
     /// The relay named last, if acceptable.
     host: Option<String>,
-    /// When each relay last failed (`RESTING`), whether named now or not: one named again within its rest still
-    /// rests. Only failures within `RESTING` are kept.
+    /// When each relay last failed (`RESTS`) and has not answered since, whether named now or not: one named again
+    /// within its rest still rests. Kept for twice `RESTING`, for a next failure to rest longer.
     failed: Vec<Failed>,
+    /// The relay that answered last, and when.
+    answered: Option<(String, Instant)>,
 }
 
 /// Each process's temporary files of a store (`Relay::keep`) apart from each other's.
@@ -179,7 +203,7 @@ impl Relay {
             [of, host] if of == shared && acceptable(&shared, host) => Some(host.to_owned()),
             _ => None,
         };
-        Relay { shared, store, state: Mutex::new(State { host, failed: Vec::new() }) }
+        Relay { shared, store, state: Mutex::new(State { host, ..State::default() }) }
     }
 
     /// Whether this is the relay of the shared host `url` (its URL or host).
@@ -187,7 +211,7 @@ impl Relay {
         host_of(url) == self.shared
     }
 
-    /// The relay to send to now: the one named last, unless it failed within `RESTING`.
+    /// The relay to send to now: the one named last, unless it rests after a failure (`RESTS`).
     pub fn current(&self, now: Instant) -> Option<String> {
         self.current_at(now, SystemTime::now())
     }
@@ -222,12 +246,36 @@ impl Relay {
         self.keep(&named);
     }
 
-    /// `host` failed (no answer, a timeout, a `5xx`): left for `RESTING`, named now or later.
-    pub fn failed(&self, host: &str, now: Instant) {
+    /// A request sent to `host` at `sent` failed (no answer, a timeout, a `5xx`): the relay is left for a while, named now
+    /// or later; longer than the last time only if the shared host answered meanwhile. One sent before the last failure
+    /// was known is part of that one; one sent before the relay's last answer was lost with its own connection.
+    pub fn failed(&self, host: &str, sent: Instant, now: Instant) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.answered.as_ref().is_some_and(|(by, at)| by == host && sent < *at) {
+            return;
+        }
         let wall = SystemTime::now();
-        state.failed.retain(|f| f.host != host && f.resting(now, wall));
-        state.failed.push(Failed { host: host.to_owned(), at: now, wall });
+        state.failed.retain(|f| f.within(2 * RESTING, now, wall));
+        let last = state.failed.iter().position(|f| f.host == host);
+        if last.is_some_and(|i| sent < state.failed[i].at) {
+            return;
+        }
+        let rest = last.map(|i| state.failed.swap_remove(i)).map_or(0, |f| f.rest + usize::from(f.elsewhere));
+        let rest = rest.min(RESTS.len() - 1);
+        state.failed.push(Failed { host: host.to_owned(), at: now, wall, rest, elsewhere: false });
+    }
+
+    /// `host` answered: its failures are over.
+    fn answered(&self, host: &str, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.failed.retain(|f| f.host != host);
+        state.answered = Some((host.to_owned(), now));
+    }
+
+    /// The shared host answered: the network is there.
+    fn elsewhere(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.failed.iter_mut().for_each(|f| f.elsewhere = true);
     }
 
     /// Into `store`, beside it first (a file of this process's and this write's own) and then renamed over it: a
@@ -278,8 +326,12 @@ impl Transport for Relayed {
         if let Some(host) = relay {
             let mut via = plain.clone();
             via.push((HEADER_HOST.to_owned(), host.clone()));
+            let sent = Instant::now();
             let answer = self.line.request_headers(method, path, &via, body);
             let outcome = judged(&answer);
+            if heard(&answer) {
+                self.relay.answered(&host, Instant::now());
+            }
             if outcome == Outcome::Answered {
                 if let Ok((_, headers)) = &answer {
                     self.relay.learn(headers);
@@ -289,7 +341,9 @@ impl Transport for Relayed {
             if matches!(&answer, Err(why) if why.starts_with(CUT)) {
                 return answer;
             }
-            self.relay.failed(&host, Instant::now());
+            if !refused_by_hub(&answer) {
+                self.relay.failed(&host, sent, Instant::now());
+            }
             // Nothing lost or taken twice: once more to the shared host only when no hub took it, or when taking it
             // twice changes nothing (a ticket's download, which spends no fetch). A wrapped one never as it is: a hub
             // that had it refuses the same wrapping (`Ohttp` wraps a listed one anew). Nor an upload by ticket: its
@@ -303,7 +357,11 @@ impl Transport for Relayed {
                 return answer;
             }
         }
-        let (response, answer) = self.line.request_headers(method, path, &plain, body)?;
+        let answer = self.line.request_headers(method, path, &plain, body);
+        if heard(&answer) {
+            self.relay.elsewhere();
+        }
+        let (response, answer) = answer?;
         self.relay.learn(&answer);
         Ok((response, answer))
     }
@@ -445,7 +503,7 @@ mod tests {
             // Named again by that answer, it rests: the shared host meanwhile, then the relay again.
             relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
             assert_eq!(line.sent(), [("/v1/ohttp".to_owned(), None)], "{failure}: resting");
-            assert_eq!(relay.current(Instant::now() + RESTING).as_deref(), Some("hub-2.example.org"));
+            assert_eq!(relay.current(Instant::now() + RESTS[0]).as_deref(), Some("hub-2.example.org"));
         }
         // The shared host failing too: that failure is the caller's, as without a relay; two tries, no more.
         let line = Line::new(|host| match host {
@@ -534,14 +592,14 @@ mod tests {
         let relay = Relay::new(SHARED, None);
         let (now, named) = (Instant::now(), |host: &str| vec![("oy-relay".to_owned(), host.to_owned())]);
         relay.learn(&named("hub-2.example.org"));
-        relay.failed("hub-2.example.org", now);
+        relay.failed("hub-2.example.org", now, now);
         relay.learn(&named("hub-4.example.org"));
         assert_eq!(relay.current(now).as_deref(), Some("hub-4.example.org"));
         relay.learn(&named("hub-2.example.org"));
-        assert_eq!(relay.current(now + RESTING / 2), None, "still resting");
-        assert_eq!(relay.current(now + RESTING).as_deref(), Some("hub-2.example.org"));
+        assert_eq!(relay.current(now + RESTS[0] / 2), None, "still resting");
+        assert_eq!(relay.current(now + RESTS[0]).as_deref(), Some("hub-2.example.org"));
         // A failure of one not named now (a request under way when another was learned) counts too.
-        relay.failed("hub-4.example.org", now);
+        relay.failed("hub-4.example.org", now, now);
         relay.learn(&named("hub-4.example.org"));
         assert_eq!(relay.current(now), None);
     }
@@ -551,14 +609,144 @@ mod tests {
         let relay = Relay::new(SHARED, None);
         relay.learn(&[("oy-relay".into(), "hub-2.example.org".into())]);
         let (now, wall) = (Instant::now(), SystemTime::now());
-        relay.failed("hub-2.example.org", now);
+        relay.failed("hub-2.example.org", now, now);
         // The phone slept: a second by its steady clock, ten minutes in truth.
         let second = now + Duration::from_secs(1);
-        assert_eq!(relay.current_at(second, wall + RESTING / 2), None, "still resting");
-        assert_eq!(relay.current_at(second, wall + 2 * RESTING).as_deref(), Some("hub-2.example.org"));
+        assert_eq!(relay.current_at(second, wall + RESTS[0] / 2), None, "still resting");
+        assert_eq!(relay.current_at(second, wall + 2 * RESTS[0]).as_deref(), Some("hub-2.example.org"));
         // Its clock set back meanwhile: the steady one counts.
-        assert_eq!(relay.current_at(second, wall - 2 * RESTING), None);
-        assert_eq!(relay.current_at(now + RESTING, wall - 2 * RESTING).as_deref(), Some("hub-2.example.org"));
+        assert_eq!(relay.current_at(second, wall - 2 * RESTS[0]), None);
+        assert_eq!(relay.current_at(now + RESTS[0], wall - 2 * RESTS[0]).as_deref(), Some("hub-2.example.org"));
+    }
+
+    const NODE: &str = "hub-2.example.org";
+
+    /// A relay named, and the time `s` seconds from its start.
+    fn named() -> (Relay, impl Fn(u64) -> Instant) {
+        let relay = Relay::new(SHARED, None);
+        relay.learn(&[("oy-relay".into(), NODE.into())]);
+        let start = Instant::now();
+        (relay, move |s| start + Duration::from_secs(s))
+    }
+
+    #[test]
+    fn after_one_fault_the_relay_is_back_within_seconds() {
+        let (relay, at) = named();
+        relay.failed(NODE, at(0), at(1));
+        relay.elsewhere();
+        assert_eq!(relay.current(at(10)), None, "resting");
+        assert_eq!(relay.current(at(11)).as_deref(), Some(NODE));
+        // It answers: the next fault is a first one again.
+        relay.answered(NODE, at(12));
+        relay.failed(NODE, at(20), at(21));
+        assert_eq!(relay.current(at(31)).as_deref(), Some(NODE));
+    }
+
+    #[test]
+    fn a_node_down_for_long_is_asked_ever_more_rarely() {
+        let (relay, at) = named();
+        // An hour, a request each second; each at the relay fails at once, each at the shared host is answered.
+        let mut asked = Vec::new();
+        for s in 0..3600 {
+            match relay.current(at(s)) {
+                Some(_) => {
+                    asked.push(s);
+                    relay.failed(NODE, at(s), at(s));
+                }
+                None => relay.elsewhere(),
+            }
+        }
+        assert_eq!(asked[..5], [0, 10, 70, 370, 670]);
+        assert_eq!(asked.len(), 14, "two more in the hour than with 5 minutes each time");
+    }
+
+    #[test]
+    fn without_any_network_the_rest_does_not_grow() {
+        let (relay, at) = named();
+        // Out of reach for ten minutes: the shared host answers no more than the relay.
+        for s in (0..600).step_by(10) {
+            assert_eq!(relay.current(at(s)).as_deref(), Some(NODE), "{s}");
+            relay.failed(NODE, at(s), at(s));
+        }
+        assert_eq!(relay.current(at(600)).as_deref(), Some(NODE), "back with the network");
+    }
+
+    #[test]
+    fn what_was_asked_before_a_fault_was_known_is_the_same_fault() {
+        let (relay, at) = named();
+        // Five at once, and a long wait that hangs on: one fault, its rest neither longer nor begun anew.
+        for _ in 0..5 {
+            relay.failed(NODE, at(0), at(2));
+            relay.elsewhere();
+        }
+        assert_eq!(relay.current(at(12)).as_deref(), Some(NODE));
+        relay.failed(NODE, at(0), at(60));
+        assert_eq!(relay.current(at(60)).as_deref(), Some(NODE));
+        // One lost after the relay answered another asked later: its connection's fault, not the relay's.
+        relay.answered(NODE, at(65));
+        relay.failed(NODE, at(61), at(90));
+        assert_eq!(relay.current(at(90)).as_deref(), Some(NODE));
+        relay.failed(NODE, at(66), at(91));
+        assert_eq!(relay.current(at(91)), None, "asked since: a fault");
+    }
+
+    #[test]
+    fn a_long_rest_ends_and_is_forgotten_while_the_phone_sleeps() {
+        let (relay, at) = named();
+        for s in [0, 10, 70] {
+            relay.failed(NODE, at(s), at(s));
+            relay.elsewhere();
+        }
+        let wall = SystemTime::now();
+        assert_eq!(relay.current_at(at(71), wall + RESTING / 2), None, "still resting");
+        // Asleep: a second by its steady clock, five minutes in truth.
+        assert_eq!(relay.current_at(at(71), wall + RESTING + RESTS[0]).as_deref(), Some(NODE));
+        // Faults long ago make no new one longer.
+        relay.failed(NODE, at(1000), at(1000));
+        assert_eq!(relay.current(at(1010)).as_deref(), Some(NODE));
+    }
+
+    #[test]
+    fn a_hubs_own_refusal_of_a_ticket_leaves_the_relay_in_use() {
+        // A photo gone at the hub, a full store: the hub's word, as it names a relay; the proxy's own names none.
+        for (status, by_hub) in [(404, true), (403, true), (507, true), (404, false), (502, true), (530, true)] {
+            let line = Line::new(move |_| Ok((status, by_hub.then_some(NODE))));
+            let (relayed, relay) = relayed(&line, None);
+            relay.learn(&[("oy-relay".into(), NODE.into())]);
+            let _ = relayed.request("GET", "/v1/blobs/t/abc", &[], b"");
+            assert_eq!(line.sent().len(), 2, "{status}: once more, as before");
+            let used = by_hub && status != 502 && status != 530;
+            assert_eq!(relay.current(Instant::now()).is_some(), used, "{status} {by_hub}");
+        }
+    }
+
+    #[test]
+    fn answers_at_the_relay_and_at_the_shared_host_are_noted() {
+        // The status at the relay; the shared host answers always.
+        let at_node = Arc::new(std::sync::atomic::AtomicU16::new(530));
+        let line = {
+            let at_node = at_node.clone();
+            Line::new(move |host| Ok((host.map_or(200, |_| at_node.load(std::sync::atomic::Ordering::Relaxed)), None)))
+        };
+        let (relayed, relay) = relayed(&line, None);
+        relay.learn(&[("oy-relay".into(), NODE.into())]);
+        let ask = || relayed.request("POST", "/v1/ohttp", &[], b"").unwrap();
+        ask();
+        // The shared host answered: a second fault rests longer.
+        let later = Instant::now() + RESTS[0];
+        relay.failed(NODE, later, later);
+        assert_eq!(relay.current(later + RESTS[0]), None);
+        assert_eq!(relay.current(later + RESTS[1]).as_deref(), Some(NODE));
+        // A `408` is the app's own word for a request it cut off (Android): no answer of the relay's.
+        relay.state.lock().unwrap().failed.clear();
+        for (status, back) in [(408, false), (200, true)] {
+            at_node.store(status, std::sync::atomic::Ordering::Relaxed);
+            let before = Instant::now();
+            ask();
+            relay.failed(NODE, before, Instant::now());
+            assert_eq!(relay.current(Instant::now()).is_some(), back, "{status}: asked before it");
+            relay.state.lock().unwrap().failed.clear();
+        }
     }
 
     #[test]
