@@ -4,13 +4,14 @@
 <b>Oy is a server for the Signal protocol.<br>Run it on one machine, or on several as a mesh near your users.</b>
 </p>
 
-<p align="center"><a href="protocol/SPEC.md">Spec</a> · <a href="OPERATING.md">Operating</a> · <a href="https://github.com/chriopter/Oy/releases">Releases</a> · <a href="https://github.com/chriopter/murmur">Murmur</a> · <a href="https://github.com/YoAgain/yo">Yo</a></p>
+<p align="center">Used by <a href="https://github.com/YoAgain/yo">Yo</a></p>
+
+<p align="center"><a href="protocol/SPEC.md">Spec</a> · <a href="OPERATING.md">Operating</a> · <a href="https://github.com/chriopter/Oy/releases">Releases</a> · <a href="https://github.com/chriopter/murmur">Murmur</a></p>
 
 Oy is a private messaging backend you run yourself. Your app gets Signal's own encryption,
 [libsignal](https://github.com/signalapp/libsignal), through the Oy client, a library for iOS, Android and the command line; a reference client lets you try it in minutes. Start with
 one node, and add nodes around the world later without changing the app: they share one database through
-[Murmur](https://github.com/chriopter/murmur). [Yo](https://github.com/YoAgain/yo) runs
-on Oy.
+[Murmur](https://github.com/chriopter/murmur).
 
 <p align="center"><img src="dev/img/world.svg?v=2" width="800" alt="A world map with Oy nodes in North America, Europe and Asia, linked as one mesh, and a dashed new node joining near Sydney. A message from Alice in Europe goes to the node in Europe, along the mesh to the node in Asia, and on to Bob in East Asia. It is end-to-end encrypted: the nodes carry sealed envelopes they cannot read."></p>
 
