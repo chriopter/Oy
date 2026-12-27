@@ -1,7 +1,8 @@
 //! Steps on a client that others share behind a lock (the bindings' turn, the CLI's mutex): what travels to the hub goes
 //! without holding it, so receiving goes on meanwhile. The same for every app and the CLI.
 
-use crate::line::Line;
+use crate::asking;
+use crate::line::{Line, Turn};
 use crate::media::Media;
 use crate::shared_media::Share;
 use crate::vault::Migrated;
@@ -91,6 +92,8 @@ fn rounds_of<L: Locked, T>(
     mut step: impl FnMut(&mut Client<L::Content>) -> crate::Result<T>,
 ) -> Result<(crate::Result<T>, bool), L::Error> {
     let mut rounds = 0;
+    // Taken and waited for between the rounds only, never in one: who has it takes the lock, not the other way round.
+    let (mut turn, mut patience) = (None, asking::WAIT);
     loop {
         line.front = locked.front();
         let held = |c: &mut Client<L::Content>| loop {
@@ -102,6 +105,7 @@ fn rounds_of<L: Locked, T>(
         };
         match locked.step(held)? {
             Ok(Some(ended)) => {
+                drop(turn);
                 line.stood = true;
                 if line.received {
                     // Not told now, the hub sends it again: it is known.
@@ -119,6 +123,10 @@ fn rounds_of<L: Locked, T>(
                 return Ok((Err(error), false));
             }
         }
+        // What it learned is saved: the next may see it, and need not wait until the hub is told.
+        if !line.has_senders() {
+            turn = None;
+        }
         if line.paused() && line.gives_up(rounds) {
             locked.step(|c| c.hold_for(line))?;
         }
@@ -133,6 +141,20 @@ fn rounds_of<L: Locked, T>(
             match tell(locked, line)? {
                 true => rounds = 0,
                 false => line.untold = true,
+            }
+        }
+        if turn.is_none() {
+            let before = patience;
+            match line.asks_senders(&mut patience) {
+                Turn::None => {}
+                Turn::Mine(mine) => turn = Some(mine),
+                Turn::Known(mine) => {
+                    turn = Some(mine);
+                    continue;
+                }
+            }
+            if patience < before {
+                locked.current()?;
             }
         }
         while line.ask() {

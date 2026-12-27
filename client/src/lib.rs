@@ -10,6 +10,7 @@ uniffi::setup_scaffolding!("oy");
 mod aead;
 pub mod app;
 pub mod app_only;
+mod asking;
 pub mod backup;
 #[cfg(feature = "ffi")]
 pub mod bindings;
@@ -864,6 +865,8 @@ pub struct Client<C: AppContent> {
     answers_for: u64,
     /// Whoever asks for the inbox without the lock (`line`): the hub takes only so many of a device at once.
     inbox_turn: Arc<Mutex<()>>,
+    /// Whose fetch asks who unknown senders are (`shared::rounds`).
+    asking_turn: Arc<asking::Asking>,
     /// Until when it is not asked again, for it had too many (`Error::InboxBusy`).
     inbox_busy_until: u64,
     /// In how many steps in a row work was put off, and since when (`line`).
@@ -1508,6 +1511,7 @@ impl<C: AppContent> Client<C> {
             delivers_here: false,
             answers_for: 0,
             inbox_turn: Default::default(),
+            asking_turn: Default::default(),
             inbox_busy_until: 0,
             listed: false,
             listed_pause: 0,

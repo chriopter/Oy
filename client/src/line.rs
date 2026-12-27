@@ -39,6 +39,8 @@
 //! while the app is in front (`Locked::front`): a process that may be suspended never waits for the hub in its turn.
 
 use super::*;
+use crate::asking::{Asking, Mine};
+use std::time::Duration;
 
 /// Why a request was not made: the line is closed (`Error::Network`, so "not now" for whoever asked).
 const CLOSED: &str = "the line is closed under the lock";
@@ -62,6 +64,13 @@ fn pauses(q: &Question) -> bool {
 /// What limits of the hub's go by: lookups, groups, or the very path.
 fn limit_kind(path: &str) -> &str {
     [api::LOOKUP, api::GROUPS].into_iter().find(|kind| path.starts_with(kind)).unwrap_or(path)
+}
+
+/// Whether it asks who somebody is of whom nothing is known here but the account key.
+fn asks_a_sender(q: &Question) -> bool {
+    q.path == api::LOOKUP
+        && q.whom.is_none()
+        && decode::<api::Lookup>(&q.body).is_ok_and(|asked| asked.handle.kind == oyip::net::handle::KIND_ACCOUNT_KEY)
 }
 
 struct Question {
@@ -88,6 +97,14 @@ struct Question {
     /// With which others it was asked.
     asked: u32,
     answer: Option<Answer>,
+}
+
+/// The turn to ask about unknown senders (`Line::asks_senders`).
+pub(crate) enum Turn {
+    /// None needed, or it did not come in time: asked without it.
+    None,
+    Mine(Mine),
+    Known(Mine),
 }
 
 /// What a step's rounds know, between them without the client.
@@ -143,6 +160,8 @@ pub struct Line {
     did: BTreeSet<[u8; 32]>,
     /// No rounds for this one: it runs as without a line.
     gives_up: bool,
+    /// Whose fetch asks about unknown senders, and how many had asked as the last round began.
+    asking: Option<(Arc<Asking>, u64)>,
     round: Round,
 }
 
@@ -344,6 +363,28 @@ impl Line {
         }
     }
 
+    /// Before unknown senders are asked about: a fetch waits for another one's turn to end, no longer than `patience`.
+    /// `Known`: another had it since the last round began, so what that round lacked may be known now.
+    pub(crate) fn asks_senders(&mut self, patience: &mut Duration) -> Turn {
+        if !self.can_wait || !self.questions.iter().any(|q| q.answer.is_none() && asks_a_sender(q)) {
+            return Turn::None;
+        }
+        let Some((asking, ended)) = &self.asking else { return Turn::None };
+        match asking.take(patience) {
+            Some((mine, before)) if before != *ended => {
+                self.questions.retain(|q| q.answer.is_some());
+                Turn::Known(mine)
+            }
+            Some((mine, _)) => Turn::Mine(mine),
+            None => Turn::None,
+        }
+    }
+
+    /// Whether what it learned of unknown senders is not in the state yet.
+    pub(crate) fn has_senders(&self) -> bool {
+        self.questions.iter().any(asks_a_sender)
+    }
+
     /// Whether the hub asked for a pause.
     pub(crate) fn paused(&self) -> bool {
         self.questions.iter().any(pauses)
@@ -424,6 +465,7 @@ impl<C: AppContent> Client<C> {
     ) -> Result<Option<Result<T>>> {
         let mut own = std::mem::take(line);
         own.round = Round::default();
+        own.asking = Some((self.asking_turn.clone(), self.asking_turn.ended()));
         if own.saves != self.saves {
             // Another state: what was not taken of the one before may be taken now. Not before a pause is over.
             own.untaken.retain(|_, answer| is_pause(answer));
