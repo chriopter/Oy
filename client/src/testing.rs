@@ -136,6 +136,13 @@ impl<C: AppContent> Client<C> {
         Saved::of(&self.state, &self.records.export().expect("the records read"))
     }
 
+    /// What the state says of refused lookups (`REFUSED_MS`) was `ms` earlier.
+    pub fn refused_earlier_for_tests(&mut self, ms: u64) {
+        if let Some((since, last, _)) = self.state.lookups_refused.as_mut() {
+            (*since, *last) = (*since - ms, *last - ms);
+        }
+    }
+
     /// The client a restart opens from `saved`.
     pub fn restore(transport: Arc<dyn Transport>, saved: &Saved<C>) -> Result<Client<C>> {
         let (state, records) = saved.reread()?;

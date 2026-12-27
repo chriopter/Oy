@@ -155,10 +155,17 @@ const UNANSWERED_KEPT_MS: u64 = 5 * ROSTER_ASK_EVERY_MS;
 /// app. A bot the hub does not limit raises it (`set_recovery_lookups_per_day`).
 pub const RECOVERY_LOOKUPS_PER_DAY: u32 = 10;
 /// Payloads parked for a lookup or a roster that could not be had yet (`State::deferred`), and their bytes. The hub was
-/// told they are taken, so past it one is lost (`park`). Every open and save holds them all, at seven times their bytes at
-/// its peak: what the iOS notification service has room for. As many as the bytes hold of a first message (about 2 KB).
+/// told they are taken, so past it one is lost (`park`): what only a `429` keeps waiting stays at the hub instead
+/// (`leaves`). Every open and save holds them all, at seven times their bytes at its peak: what the iOS notification
+/// service has room for. As many as the bytes hold of a first message (about 2 KB).
 const DEFERRED: usize = 512;
 const DEFERRED_BYTES: usize = 1 << 20;
+/// Lookups of unknown senders refused for so long, in so many different minutes and none answered between: what has no
+/// room is dropped after all, and told (`take_missed`), so friends' messages behind it at the hub wait no longer. Of a
+/// time further back than `REFUSED_KEPT_MS` nothing is said: the device was off.
+const REFUSED_MS: u64 = 10 * 60 * 1000;
+const REFUSED_TIMES: u32 = 3;
+const REFUSED_KEPT_MS: u64 = 24 * HOUR_MS;
 /// Names a contact is remembered by at most: the newest.
 const HANDLES_KEPT: usize = 4;
 /// Events a guest (the notification service) keeps for the app at most: bounds its state while the app is closed.
@@ -802,6 +809,14 @@ pub struct Client<C: AppContent> {
     in_parts: bool,
     /// A guest's answer was not taken in to its end, or was a full one (`sync_end` makes `guest_more` of it).
     guest_left: bool,
+    /// Nothing new of the last inbox answer could be taken: it stays at the hub, for no lookup is to be had now and there
+    /// is no room to park it (`receive::leaves`).
+    all_left: bool,
+    /// Inbox ids taken while a `429` holds lookups, of answers of which something stayed at the hub: they come again
+    /// beside it until the hub has the acknowledgement, and are nothing new.
+    taken_ids: BTreeSet<u64>,
+    /// Whether the hub just answered who an unknown sender is, or refused with a `429` (`sender`, for `receive`).
+    sender_told: Option<bool>,
     /// The hub said that messages for this device were left out (`take_missed`), and when the app was told last.
     missed: bool,
     missed_told: Option<u64>,
@@ -1469,6 +1484,9 @@ impl<C: AppContent> Client<C> {
             in_parts: false,
             missed: false,
             missed_told: None,
+            all_left: false,
+            taken_ids: BTreeSet::new(),
+            sender_told: None,
             guest_left: false,
             guest_until: None,
             parked: Default::default(),
@@ -1693,6 +1711,13 @@ impl<C: AppContent> Client<C> {
         self.dropped += 1;
         timing::dropped(&reason);
         self.note(reason);
+    }
+
+    /// `drop_one` of what may be somebody's message: the app is told that some are missing (`take_missed`), as nobody
+    /// sends it again.
+    fn lose_one(&mut self, reason: String) {
+        self.state.missed_due = true;
+        self.drop_one(reason);
     }
 
     /// Something odd that dropped nothing, for diagnostics with the drops.

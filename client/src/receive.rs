@@ -111,7 +111,12 @@ impl<C: AppContent> Client<C> {
         let partial = response.status == 206;
         self.beside.inbox_read_at = None;
         let (local_full, mut ids) = self.inbox_batch(response, requested_at, later)?;
+        let all_left = self.all_left;
         if !partial {
+            if all_left {
+                self.received_ids.extend(ids);
+                return Err(Error::InboxBusy);
+            }
             self.inbox_read(local_full)?;
             return Ok((local_full, ids));
         }
@@ -132,6 +137,15 @@ impl<C: AppContent> Client<C> {
         };
         ids.extend(peer_ids);
         let more = local_full || peer_full;
+        if !more && (all_left || self.all_left) {
+            // What a guest was woken for may be in the other half: shown, and the next call ends so.
+            if self.guest_events.is_some() && self.news(&ids) {
+                self.guest_left = true;
+                return Ok((false, ids));
+            }
+            self.received_ids.extend(ids);
+            return Err(Error::InboxBusy);
+        }
         self.inbox_read(more)?;
         if more && !ids.is_empty() {
             // The shorter half also has to advance before asking for another page.
@@ -155,7 +169,16 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// Whether one of these inbox ids is taken for the first time while lookups are held (`taken_ids`).
+    fn news(&mut self, ids: &[u64]) -> bool {
+        ids.iter().filter(|id| self.taken_ids.insert(**id)).count() > 0
+    }
+
     fn inbox_batch(&mut self, response: Response, requested_at: u64, later: bool) -> Result<(bool, Vec<u64>)> {
+        self.all_left = false;
+        if self.lookups_held().is_ok() {
+            self.taken_ids.clear();
+        }
         let received = self.receive_batch(response, requested_at, later);
         // However it ended, what is parked is the state's again.
         if !self.parked.is_empty() {
@@ -229,6 +252,9 @@ impl<C: AppContent> Client<C> {
             self.bound_guest_events();
         }
         self.parked = parked;
+        // Left at the hub, not acknowledged: which, and whose next ones stay there too, keeping their order.
+        let ids: Vec<u64> = inbox.items.iter().map(|item| item.id).collect();
+        let (mut left, mut left_of) = (BTreeSet::new(), BTreeSet::new());
         let mut items = inbox.items.into_iter();
         for item in items.by_ref() {
             if self.told_already(item.id) {
@@ -287,8 +313,13 @@ impl<C: AppContent> Client<C> {
             };
             let sender = sender_of(&payload);
             if sender.is_some_and(|s| kept.contains(&s)) && self.proven(&payload) {
-                self.park(payload, item.received_ms);
-                done.push(item.id);
+                let behind = sender.is_some_and(|s| left_of.contains(&s));
+                if self.parks(payload, item.received_ms, behind) {
+                    done.push(item.id);
+                } else {
+                    left_of.extend(sender);
+                    left.insert(item.id);
+                }
                 continue;
             }
             // No room for one more group Yo: the groups of those held are fetched before the next envelope is read, so
@@ -309,10 +340,15 @@ impl<C: AppContent> Client<C> {
                 }
                 Ok(()) => {}
                 // A lookup limit for this sender: its envelopes are parked here and acknowledged, so what comes after
-                // them is read and received (no envelope holds up the inbox).
+                // them is read and received (no envelope holds up the inbox). No room: they stay at the hub.
                 Err(Error::Refused(status::RATE_LIMITED)) => {
-                    kept.extend(sender.filter(|s| self.parks_by(s, verified)));
-                    self.park(payload, item.received_ms);
+                    let behind = sender.filter(|s| self.parks_by(s, verified));
+                    kept.extend(behind);
+                    if !self.parks(payload, item.received_ms, false) {
+                        left_of.extend(behind);
+                        left.insert(item.id);
+                        continue;
+                    }
                 }
                 // Not this envelope's fault (the network, this device refused or replaced, the state not readable now):
                 // it stays at the hub and is read again next time.
@@ -327,9 +363,17 @@ impl<C: AppContent> Client<C> {
         }
         self.state.deferred = std::mem::take(&mut self.parked);
         self.note_parked();
+        // What was left comes again with the next page, in front of what is new. A page of nothing new ends the reading
+        // for now (`inbox`), as does each until lookups are to be had again.
+        if !left.is_empty() && stopped.is_none() {
+            let taken: Vec<u64> = ids.into_iter().filter(|id| !left.contains(id)).collect();
+            self.all_left = !self.news(&taken);
+        }
+        let full = !self.all_left && (full || !left.is_empty());
+        self.guest_left |= guest && full;
         // The sender key some wait for may have come with this answer, behind them.
         let known = self.know_waiting();
-        let changed = self.retry_waiting(waited, !full && stopped.is_none()) || known;
+        let changed = self.retry_waiting(waited, !full && left.is_empty() && stopped.is_none()) || known;
         // What those after it need is asked with what one stopped at.
         if stopped.as_ref().is_some_and(line::is_closed) {
             self.ask_senders(items);
@@ -379,6 +423,7 @@ impl<C: AppContent> Client<C> {
         let is_yo = |event: &Event<C>| matches!(event, Event::Message { .. } | Event::GroupMessage { .. });
         let mut yos = over.min(self.state.events.iter().filter(|e| is_yo(e)).count().saturating_sub(1));
         let mut others = over - yos;
+        let lost = yos > 0;
         let (mut at, mut gone_returned) = (0, 0);
         self.state.events.retain(|event| {
             let left = if is_yo(event) { &mut yos } else { &mut others };
@@ -391,6 +436,8 @@ impl<C: AppContent> Client<C> {
             !goes
         });
         self.guest_events = Some(returned - gone_returned);
+        // The app tells of them: a guest cannot.
+        self.state.missed_due |= lost;
         self.dropped += over as u64;
         self.note(format!("{over} events held for the app, too many waiting"));
     }
@@ -426,9 +473,34 @@ impl<C: AppContent> Client<C> {
         [certified, &encode(&payload)].concat()
     }
 
+    /// Parks an envelope's payload that cannot be read now. `false`: it stays at the hub, not acknowledged, for there is
+    /// no room (`leaves`) or it is `behind` one of its sender's that stays. One parked already came again because the
+    /// hub did not hear so: it takes no second place.
+    fn parks(&mut self, payload: Vec<u8>, received_ms: u64, behind: bool) -> bool {
+        let payload = self.for_this_device(payload);
+        if self.parked_at(&payload).is_some() {
+            return true;
+        }
+        if behind || self.leaves(&payload) {
+            return false;
+        }
+        self.park(payload, received_ms);
+        true
+    }
+
+    /// Whether a payload stays at the hub: only a `429` keeps lookups from it, and there is no room to park it. Not once
+    /// they are refused for `REFUSED_MS`: then `park` drops.
+    fn leaves(&self, payload: &[u8]) -> bool {
+        let refused = self.state.lookups_refused;
+        self.lookups_held().is_err()
+            && !refused.is_some_and(|(since, last, times)| times >= REFUSED_TIMES && last >= since + REFUSED_MS)
+            && (self.parked.len() >= DEFERRED
+                || self.parked.iter().map(Vec::len).sum::<usize>() + payload.len() > DEFERRED_BYTES)
+    }
+
     /// Parks a payload for a later sync (`State::deferred`), so the inbox never stops behind it. Past `DEFERRED` the
     /// sender with the most parked (or the most bytes, past those) loses their oldest, a contact only when no stranger
-    /// has any.
+    /// has any; the app is told (`lose_one`).
     pub(crate) fn park(&mut self, payload: Vec<u8>, received_ms: u64) {
         let payload = self.for_this_device(payload);
         if self.parked_at(&payload).is_none() {
@@ -452,7 +524,7 @@ impl<C: AppContent> Client<C> {
             let Some((loses, _)) = stranger.or(most.first()) else { return };
             let Some(at) = senders.iter().position(|s| s == loses) else { return };
             self.parked.remove(at);
-            self.drop_one("a parked message, too many waiting for a lookup".into());
+            self.lose_one("a parked message, too many waiting for a lookup".into());
         }
     }
 
@@ -465,9 +537,13 @@ impl<C: AppContent> Client<C> {
             && self.missed_told.is_none_or(|at| passed(self.monotonic(), at, MISSED_AGAIN_MS))
     }
 
-    /// Whether `take_missed` has something to say: asks nobody. Never a guest, which cannot tell anybody.
+    /// Whether `take_missed` has something to say: asks nobody. Never a guest, which cannot tell anybody. What is lost
+    /// just after it was told is told with the next: not once for each part of a long inbox.
     pub fn missed(&self) -> bool {
-        self.guest_events.is_none() && (self.missed || self.state.missed_due)
+        self.guest_events.is_none()
+            && (self.missed
+                || self.state.missed_due
+                    && self.missed_told.is_none_or(|at| passed(self.monotonic(), at, MISSED_AGAIN_MS)))
     }
 
     /// Whether messages are missing at this device (it was off for a long time: spec 3.2), since it was last
@@ -683,13 +759,13 @@ impl<C: AppContent> Client<C> {
 
     fn parked_due(&self) -> u64 {
         let (now, day) = ((self.clock)(), 24 * crate::HOUR_MS);
+        // The time the hub named itself: unknown senders wait no longer, whatever is left of the day's own lookups.
+        if let Err(Error::Limited(wait)) = self.lookups_held() {
+            return wait.max(1000);
+        }
         let (spent_on, spent) = self.state.recovery_lookups;
         if spent_on == now / day && spent >= self.recovery_lookups_per_day {
             return day - now % day;
-        }
-        // The time the hub named itself.
-        if let Err(Error::Limited(wait)) = self.lookups_held() {
-            return wait.max(1000);
         }
         // The hub gave no answer: again after its pause.
         let unanswered = self.state.roster_asked.iter().filter(|(asked, _)| asked.contains(UNANSWERED));
@@ -761,9 +837,19 @@ impl<C: AppContent> Client<C> {
         if self.lookups_held().is_err() {
             return Err(Error::Refused(status::RATE_LIMITED));
         }
-        match self.asking(|c| c.lookup(&Handle::account_key(&account_key), 0, Vec::new())) {
+        let asked = self.asking(|c| c.lookup(&Handle::account_key(&account_key), 0, Vec::new()));
+        self.sender_told = match &asked {
+            Ok(_) | Err(Error::NoSuchAccount) => Some(true),
+            Err(Error::Limited(_) | Error::Refused(status::RATE_LIMITED)) => Some(false),
+            Err(_) => None,
+        };
+        match asked {
             Ok((found, username)) if found.account_key == account_key => {
                 let user = hex(&found.user_id);
+                // It has no name: not asked for one again (`learn_name`).
+                if username.is_none() {
+                    self.names_asked.insert(user.clone());
+                }
                 // Their page of the storage, if kept unopened: a friend's contact is made from it before anything
                 // makes one of them as a stranger's (a link opens no page).
                 self.open_page_of(&user);
@@ -802,6 +888,10 @@ impl<C: AppContent> Client<C> {
             c.received_for_tests()?;
             Ok(())
         });
+        // Of the state, so after what an error took back.
+        if let Some(told) = self.sender_told.take() {
+            self.sender_asked(told);
+        }
         // A roster asked is shared, but only with what it told taken in: an envelope that did not commit took that back,
         // and the sender's next ones ask again (`may_ask_roster`, committed or not).
         if result.is_ok() {
@@ -814,6 +904,24 @@ impl<C: AppContent> Client<C> {
             }
         }
         result
+    }
+
+    /// Notes that the hub answered who an unknown sender is, or refused with a `429`: one a minute counts, however many
+    /// processes ask.
+    fn sender_asked(&mut self, answered: bool) {
+        if answered {
+            self.state.lookups_refused = None;
+            return;
+        }
+        let now = (self.clock)();
+        let before = self.state.lookups_refused.filter(|(_, last, _)| !passed(now, *last, REFUSED_KEPT_MS));
+        // Asked again after a minute, or a little less by this clock.
+        let (since, times) = match before {
+            Some((_, last, _)) if !passed(now, last, LOOKUP_LIMIT_WAIT_MS * 3 / 4) => return,
+            Some((since, _, times)) => (since, times + 1),
+            None => (now, 1),
+        };
+        self.state.lookups_refused = Some((since, now, times));
     }
 
     /// An envelope that showed a key this account had before (`envelope::EARLIER`): only type 10, sealed, from a friend's
@@ -988,7 +1096,7 @@ impl<C: AppContent> Client<C> {
                 let Some((found, username)) = self.ask_roster(&user, may, late)? else {
                     // Of an account not known here nothing waits for the next day: each try would ask who it is.
                     if unpinned.is_some() && self.day_of_lookups().1 >= self.recovery_lookups_per_day {
-                        self.drop_one("a message from a replaced device: not on the hub's roster".into());
+                        self.lose_one("a message from a replaced device: not on the hub's roster".into());
                         return Ok(());
                     }
                     // As under a lookup limit: this envelope and the sender's next ones are deferred.

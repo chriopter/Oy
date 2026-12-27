@@ -1091,6 +1091,294 @@ fn new_senders_under_a_lookup_limit_lose_nothing_and_hold_nobody_up() {
     assert_eq!((got.len(), me.deferred(), me.dropped()), (240, 0, 0), "{:?}", me.drop_reasons());
 }
 
+/// The texts among `events`, in order.
+fn texts_of(events: Vec<Event<Demo>>) -> Vec<String> {
+    let text = |e| match e {
+        Event::Message { content: Demo::Text(text), .. } => Some(text),
+        _ => None,
+    };
+    events.into_iter().filter_map(text).collect()
+}
+
+/// `name` with a friend, and what the hub answers it instead.
+fn with_a_friend(url: &str, zk: &[u8], name: &str) -> (Client, Client, Arc<dyn Transport>, Instead) {
+    let instead = Instead::default();
+    let to: Arc<dyn Transport> = Arc::new(Answering(line(url), instead.clone()));
+    let mut me = client_on(to.clone(), zk, name);
+    let mut friend = client(url, zk, &format!("{name}FRIEND"));
+    me.send(friend.user_id(), Demo::Text("hi".into())).unwrap();
+    friend.sync(0).unwrap();
+    friend.send(me.user_id(), Demo::Text("hi".into())).unwrap();
+    me.sync(0).unwrap();
+    me.acknowledge_only(|_| true);
+    (me, friend, to, instead)
+}
+
+/// More Yos of new senders than can be parked while the hub answers no lookup (`429`): the rest stays at the hub, a
+/// friend's behind them on the same page is shown at once, behind more than a page as soon as the limit is over. None is
+/// lost or shown twice, over a restart too.
+#[test]
+fn more_than_can_be_parked_waits_at_the_hub() {
+    let (url, zk) = hub(GROUP_SIZE);
+    for (of_each, at_once) in [(190, true), (250, false)] {
+        let (mut me, mut friend, to, instead) = with_a_friend(&url, &zk, &format!("PARKS{of_each}"));
+        answer(&instead, "/v1/lookup", 429, "device 60");
+        let my_id = me.user_id().to_owned();
+        let mut names: Vec<String> = (0..3).map(|n| format!("PARK{of_each}X{n}")).collect();
+        each(&mut names, |_, name| {
+            let mut stranger = client(&url, &zk, name);
+            for n in 0..of_each {
+                stranger.send(&my_id, Demo::Text(format!("{name} {n:03}"))).unwrap();
+            }
+        });
+        friend.send(&my_id, Demo::Text("meanwhile".into())).unwrap();
+        let mut got = match me.sync(0) {
+            Err(Error::InboxBusy) if !at_once => Vec::new(),
+            events => texts_of(events.unwrap()),
+        };
+        me.acknowledge_only(|_| true);
+        assert_eq!(got.len(), usize::from(at_once), "{got:?}");
+        assert_eq!((me.deferred(), me.dropped()), (512, 0), "{:?}", me.drop_reasons());
+        // Not asked in a circle: a listener pauses after it.
+        assert_eq!(me.sync(0).unwrap_err(), Error::InboxBusy);
+        assert!(!me.missed());
+        *instead.lock().unwrap() = None;
+        let mut me = ready(Client::restore(to, &me.saved()).unwrap(), &zk);
+        for _ in 0..2 {
+            got.extend(texts_of(me.sync(0).unwrap()));
+            me.acknowledge_only(|_| true);
+        }
+        for name in &names {
+            let theirs: Vec<&String> = got.iter().filter(|t| t.starts_with(&format!("{name} "))).collect();
+            let all: Vec<String> = (0..of_each).map(|n| format!("{name} {n:03}")).collect();
+            assert_eq!(theirs, all.iter().collect::<Vec<_>>(), "{name}");
+        }
+        assert_eq!(got.iter().filter(|t| *t == "meanwhile").count(), 1);
+        assert_eq!((got.len(), me.deferred(), me.dropped()), (3 * of_each + 1, 0, 0), "{:?}", me.drop_reasons());
+    }
+}
+
+/// `of_each` Yos of three new senders to `to`, each with `more` behind it.
+fn strangers_write(url: &str, zk: &[u8], to: &str, name: &str, of_each: usize, more: &str) {
+    each(&mut (0..3).collect::<Vec<_>>(), |_, k| {
+        let mut stranger = client(url, zk, &format!("{name}X{k}"));
+        for n in 0..of_each {
+            stranger.send(to, Demo::Text(format!("{k} {n:03}{more}"))).unwrap();
+        }
+    });
+}
+
+/// A hub that goes on refusing every lookup holds a friend's Yo up for ten minutes, not for good, also where each fetch
+/// is a new process: then strangers' go, counted, and the app is told that some are missing, once. Fetches in quick
+/// succession are no minutes.
+#[test]
+fn a_limit_without_end_drops_strangers_and_says_so() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let (mut me, mut friend, to, instead) = with_a_friend(&url, &zk, "ENDLESS");
+    answer(&instead, "/v1/lookup", 429, "device 60");
+    strangers_write(&url, &zk, me.user_id(), "ENDLESS", 250, "");
+    friend.send(me.user_id(), Demo::Text("behind".into())).unwrap();
+    let again = |me: &Client| ready(Client::restore(to.clone(), &me.saved()).unwrap(), &zk);
+    for _ in 0..12 {
+        assert_eq!(me.sync(0).unwrap_err(), Error::InboxBusy);
+        assert_eq!((me.deferred(), me.dropped()), (512, 0));
+        me = again(&me);
+    }
+    let mut minutes = 0;
+    let got = loop {
+        me.refused_earlier_for_tests(4 * 60_000);
+        minutes += 4;
+        match me.sync(0) {
+            Err(Error::InboxBusy) => assert_eq!((me.deferred(), me.dropped()), (512, 0)),
+            events => break texts_of(events.unwrap()),
+        }
+        me = again(&me);
+    };
+    assert_eq!((got, minutes), (vec!["behind".to_owned()], 12));
+    assert_eq!((me.deferred(), me.dropped()), (512, 750 - 512), "{:?}", me.drop_reasons());
+    assert!(me.take_missed().unwrap(), "told");
+    assert!(!me.take_missed().unwrap(), "once");
+}
+
+/// A hub (a mesh's slower node) that gives out what was acknowledged for a while yet, beside what stays there: no page
+/// is asked for again and again without a pause. What is parked and comes again takes no second place.
+#[test]
+fn a_page_of_nothing_new_is_not_asked_for_again_at_once() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let (mut me, mut friend, _, instead) = with_a_friend(&url, &zk, "STALE");
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let count = fetches.clone();
+    *instead.lock().unwrap() = Some(Box::new(move |path, _| match path {
+        // The acknowledgement is refused as well: the limit counts every signed request.
+        "/v1/lookup" | "/v1/inbox/ack" => Some(Response { status: 429, body: b"device 60".to_vec() }),
+        _ => {
+            count.fetch_add(usize::from(path.starts_with("/v1/inbox?")), Ordering::Relaxed);
+            None
+        }
+    }));
+    strangers_write(&url, &zk, me.user_id(), "STALE", 20, "");
+    for _ in 0..12 {
+        let _ = me.sync(0);
+        assert_eq!((me.deferred(), me.dropped()), (60, 0), "each once");
+    }
+    *instead.lock().unwrap() = None;
+    let count = fetches.clone();
+    let refused = Arc::new(AtomicBool::new(false));
+    let no_acks = refused.clone();
+    *instead.lock().unwrap() = Some(Box::new(move |path, _| match path {
+        "/v1/lookup" => Some(Response { status: 429, body: b"device 60".to_vec() }),
+        "/v1/inbox/ack" if no_acks.load(Ordering::Relaxed) => Some(Response { status: 204, body: Vec::new() }),
+        _ => {
+            count.fetch_add(usize::from(path.starts_with("/v1/inbox?")), Ordering::Relaxed);
+            None
+        }
+    }));
+    // 60 parked, 452 more find room, 58 stay; from here on the hub hears no acknowledgement and says it did.
+    strangers_write(&url, &zk, me.user_id(), "STALEMORE", 170, "");
+    let _ = me.sync(0);
+    let _ = me.sync(0);
+    assert_eq!((me.deferred(), me.dropped()), (512, 0));
+    refused.store(true, Ordering::Relaxed);
+    friend.send(me.user_id(), Demo::Text("friend".into())).unwrap();
+    fetches.store(0, Ordering::Relaxed);
+    assert_eq!(texts_of(me.sync(0).unwrap()), ["friend"]);
+    me.acknowledge_only(|_| true);
+    assert_eq!(me.sync(0).unwrap_err(), Error::InboxBusy);
+    assert!(fetches.load(Ordering::Relaxed) <= 4, "{fetches:?} fetches");
+}
+
+/// The bound by bytes as the one by number; and a guest (the notification extension) shows a friend's Yo beside what
+/// stays at the hub, ends its reading there, and leaves all to the app.
+#[test]
+fn large_ones_wait_at_the_hub_and_a_guest_shows_a_friends() {
+    let (url, zk) = hub(GROUP_SIZE);
+    let (me, mut friend, to, instead) = with_a_friend(&url, &zk, "HEAVY");
+    answer(&instead, "/v1/lookup", 429, "device 60");
+    let mut guest = ready(Client::restore_guest(to.clone(), &me.saved()).unwrap(), &zk);
+    // How a guest reads on until it is told to stop: what it shows.
+    let reads = |guest: &mut Client| {
+        let mut shown = Vec::new();
+        for _ in 0..12 {
+            match guest.sync(0) {
+                Ok(events) => shown.extend(texts_of(events)),
+                Err(error) => {
+                    assert_eq!(error, Error::InboxBusy);
+                    return (shown, true);
+                }
+            }
+            if !guest.inbox_more() {
+                return (shown, false);
+            }
+        }
+        panic!("a guest reads on without an end");
+    };
+    let mut strangers: Vec<Client> = (0..3).map(|k| client(&url, &zk, &format!("HEAVYX{k}"))).collect();
+    let (mut sent, mut stays) = (0, false);
+    while !stays {
+        assert!(sent < 170, "no bound by bytes: {} parked", guest.deferred());
+        for _ in 0..10 {
+            for (k, stranger) in strangers.iter_mut().enumerate() {
+                let text = Demo::Text(format!("{k} {sent:03}{}", "x".repeat(900)));
+                stranger.send(me.user_id(), text).unwrap();
+            }
+            sent += 1;
+        }
+        stays = reads(&mut guest).1;
+    }
+    assert!(guest.deferred() < 512, "{}", guest.deferred());
+    friend.send(me.user_id(), Demo::Text("friend".into())).unwrap();
+    assert_eq!(reads(&mut guest), (vec!["friend".to_owned()], true));
+    assert_eq!(guest.dropped(), 0);
+    *instead.lock().unwrap() = None;
+    let mut app = ready(Client::restore(to, &guest.saved()).unwrap(), &zk);
+    let mut got = texts_of(app.saved_for_app().unwrap());
+    for _ in 0..3 {
+        got.extend(texts_of(app.sync(0).unwrap()));
+    }
+    assert_eq!((got.len(), app.deferred(), app.dropped()), (3 * sent + 1, 0, 0));
+    for k in 0..3 {
+        let theirs: Vec<&str> = got.iter().filter(|t| t.starts_with(&format!("{k} "))).map(|t| &t[2..5]).collect();
+        assert_eq!(theirs, (0..sent).map(|n| format!("{n:03}")).collect::<Vec<_>>(), "{k}");
+    }
+}
+
+/// More than 1,100 new senders at once, 300 lookups a minute answered, the app killed after each minute with what it
+/// had not saved: each Yo comes, and once.
+#[test]
+fn many_new_senders_under_a_lookup_limit_all_arrive() {
+    const SENDERS: usize = 1_150;
+    const A_MINUTE: usize = 300;
+    let (url, zk) = hub(GROUP_SIZE);
+    let (mut me, mut friend, to, instead) = with_a_friend(&url, &zk, "CROWD");
+    let my_id = me.user_id().to_owned();
+    each(&mut (0..SENDERS).collect::<Vec<_>>(), |_, n| {
+        client(&url, &zk, &format!("CROWDX{n}")).send(&my_id, Demo::Text(format!("{n}"))).unwrap();
+    });
+    friend.send(&my_id, Demo::Text("friend".into())).unwrap();
+    let (asked, all) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (count, total) = (asked.clone(), all.clone());
+    *instead.lock().unwrap() = Some(Box::new(move |path, _| {
+        if !path.starts_with("/v1/lookup") {
+            return None;
+        }
+        total.fetch_add(1, Ordering::Relaxed);
+        let over = count.fetch_add(1, Ordering::Relaxed) >= A_MINUTE;
+        over.then(|| Response { status: 429, body: b"device 60".to_vec() })
+    }));
+    let (mut got, mut minutes) = (Vec::new(), 0);
+    while got.len() <= SENDERS {
+        minutes += 1;
+        assert!(minutes < 20, "{} after {minutes} minutes, {:?}", got.len(), me.drop_reasons());
+        for _ in 0..3 {
+            match me.sync(0) {
+                Err(Error::InboxBusy) => break,
+                events => got.extend(texts_of(events.unwrap())),
+            }
+            me.acknowledge_only(|_| true);
+        }
+        assert_eq!((me.dropped(), me.missed()), (0, false), "{:?}", me.drop_reasons());
+        me = ready(Client::restore(to.clone(), &me.saved()).unwrap(), &zk);
+        asked.store(0, Ordering::Relaxed);
+    }
+    eprintln!("{} lookups for {SENDERS} new senders in {minutes} minutes", all.load(Ordering::Relaxed));
+    got.extend(texts_of(me.sync(0).unwrap()));
+    got.sort();
+    let mut every: Vec<String> = (0..SENDERS).map(|n| n.to_string()).chain(["friend".to_owned()]).collect();
+    every.sort();
+    assert_eq!(got, every);
+    assert_eq!(me.deferred(), 0);
+}
+
+/// As the apps fetch (`shared`, whole or in parts): who a new sender is costs one lookup, so a minute's limit holds for
+/// as many senders as it has requests.
+#[test]
+fn a_new_sender_costs_an_app_one_lookup() {
+    const SENDERS: usize = 120;
+    let (url, zk) = hub(GROUP_SIZE);
+    for parts in [false, true] {
+        let (me, _friend, _, instead) = with_a_friend(&url, &zk, &format!("ONCE{parts}").to_uppercase());
+        let my_id = me.user_id().to_owned();
+        each(&mut (0..SENDERS).collect::<Vec<_>>(), |_, n| {
+            let name = format!("ONCE{parts}X{n}").to_uppercase();
+            client(&url, &zk, &name).send(&my_id, Demo::Text(name.clone())).unwrap();
+        });
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        *instead.lock().unwrap() = Some(Box::new(move |path, _| {
+            count.fetch_add(usize::from(path == "/v1/lookup"), Ordering::Relaxed);
+            None
+        }));
+        let (me, mut got) = (Mutex::new(me), 0);
+        for _ in 0..4 {
+            let (wait, _) = shared::sync_begin(&Shared(&me), 0).unwrap();
+            let response = wait.send();
+            got += texts_of(shared::sync_end(&Shared(&me), &wait, response, false, parts).unwrap()).len();
+            me.lock().unwrap().acknowledge_only(|_| true);
+        }
+        assert_eq!((got, asked.load(Ordering::Relaxed)), (SENDERS, SENDERS), "parts: {parts}");
+    }
+}
+
 /// Who has a friend whose new device has the number of one removed: what it sends first, a Yo among it, waits, parked,
 /// for a lookup the hub does not answer now (`429`).
 struct Parked {

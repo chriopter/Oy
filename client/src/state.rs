@@ -1485,6 +1485,10 @@ pub struct State<C> {
     /// is told to forget it, so neither a lost answer nor a restart loses it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missed_due: bool,
+    /// Lookups of unknown senders the hub refuses (`429`), none answered since: when the first and the last were, and in
+    /// how many different minutes (`Client::sender_asked`). Saved: a `yo sync` or an extension is a new process each time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookups_refused: Option<(u64, u64, u32)>,
     /// Each message sent is strictly later than this.
     pub last_sent_ms: u64,
     /// Hashes of the last messages received (sender and plaintext): a copy sent again (3.2) is skipped.

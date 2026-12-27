@@ -211,6 +211,7 @@ memory! {
     contact_wait: BTreeMap<String, u64>,
     lookup_wait: BTreeMap<String, u64>,
     held_until: Held,
+    taken_ids: BTreeSet<u64>,
     endorse_refused: BTreeMap<u64, Option<u64>>,
     guest_events: Option<usize>,
     guest_more: bool,
