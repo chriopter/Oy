@@ -442,6 +442,21 @@ pub(crate) fn writer(
     }
 }
 
+/// How the devices of a delivery are told of it (`Delivery`).
+#[derive(Clone, Copy)]
+struct Told {
+    urgent: bool,
+    quiet: bool,
+    request: bool,
+}
+
+/// Beside the deliveries, which wait for none of it.
+async fn note_left_out(db: Arc<Db>) {
+    if let Err(error) = db.note_left_out().await {
+        eprintln!("oy: noting devices messages are missing at: {error}");
+    }
+}
+
 /// One run of deliveries with one inbox limit: stored together, then each answered and its devices woken.
 fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued: &Arc<std::sync::atomic::AtomicUsize>) {
     {
@@ -464,12 +479,7 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
         drop(items);
         queued.fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
         if db.to_note_left_out() {
-            let db = db.clone();
-            batch[0].runtime.spawn(async move {
-                if let Err(error) = db.note_left_out().await {
-                    eprintln!("oy: noting devices messages are missing at: {error}");
-                }
-            });
+            batch[0].runtime.spawn(note_left_out(db.clone()));
         }
         match delivered {
             Ok(outcomes) => {
@@ -482,6 +492,14 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
                     }
                     // Here, not in the request: one cut off after its envelope was stored still wakes and pushes.
                     if let (Delivered::Stored(devices), Some(hub)) = (&mut outcome, &hub) {
+                        let (asleep, awake): (Vec<_>, Vec<_>) =
+                            std::mem::take(devices).into_iter().partition(|wake| wake.asleep.is_some());
+                        *devices = awake;
+                        if !asleep.is_empty() {
+                            let told = Told { urgent: delivery.urgent, quiet: delivery.quiet, request };
+                            let (shown, shared) = (delivery.shown.is_some(), delivery.shared.is_some());
+                            hub.settle(delivery.user, asleep, now, (shown, shared), told, &delivery.runtime);
+                        }
                         // Counted here too: a bot's inbox apart (every device a bot's), nothing of whose.
                         let bot = !devices.is_empty() && devices.iter().all(|w| w.bot);
                         hub.count(
@@ -493,11 +511,8 @@ fn write(db: &Arc<Db>, batch: Vec<Delivery>, most: u32, hub: &Weak<Hub>, queued:
                             1,
                         );
                         let devices = std::mem::take(devices);
-                        match delivery.quiet {
-                            // Only a fetch that waits is told, no push now or later.
-                            true => devices.iter().for_each(|wake| hub.end_poll(&wake.device_id)),
-                            false => hub.woken(devices, delivery.urgent, request, &delivery.runtime),
-                        }
+                        let told = Told { urgent: delivery.urgent, quiet: delivery.quiet, request };
+                        hub.tell(devices, told, &delivery.runtime);
                     }
                     let _ = delivery.stored.send(Ok(outcome));
                 }
@@ -595,6 +610,38 @@ impl Hub {
         if let Some(notify) = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).get(device) {
             notify.notify_waiters();
         }
+    }
+
+    fn tell(self: &Arc<Self>, devices: Vec<db::Wake>, told: Told, runtime: &tokio::runtime::Handle) {
+        match told.quiet {
+            // Only a fetch that waits is told, no push now or later.
+            true => devices.iter().for_each(|wake| self.end_poll(&wake.device_id)),
+            false => self.woken(devices, told.urgent, told.request, runtime),
+        }
+    }
+
+    /// The copies of devices dormant as this hub knows it, beside the delivery, which is answered already
+    /// (`Db::settle_asleep`). Too many of them at once: kept, their devices told as any.
+    fn settle(
+        self: &Arc<Self>,
+        user: UserId,
+        asleep: Vec<db::Wake>,
+        at: u64,
+        (shown, shared): (bool, bool),
+        told: Told,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let Ok(place) = self.settling.clone().try_acquire_owned() else { return self.tell(asleep, told, runtime) };
+        let (db, hub, here) = (self.db.clone(), Arc::downgrade(self), runtime.clone());
+        runtime.spawn(async move {
+            let _place = place;
+            let settled = db.settle_asleep(&user, asleep, at, shown, shared).await;
+            match (settled, hub.upgrade()) {
+                (Ok(woke), Some(hub)) => hub.tell(woke, told, &here),
+                (Err(error), _) => eprintln!("oy: a dormant device's copy: {error}"),
+                _ => {}
+            }
+        });
     }
 
     /// What follows a stored delivery: its devices' long polls answer, and each is pushed (spec 4.2), paced.

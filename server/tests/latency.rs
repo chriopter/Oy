@@ -162,6 +162,10 @@ struct Mesh {
     tables: String,
     /// Whether its hubs add devices, with the vault on (`YO_ADD_DEVICES`, `YO_VAULT`): links of v1 and v2.
     link: bool,
+    /// Dormant devices' hour, ms (`start_dormant`).
+    dormant_hour: Option<u64>,
+    /// The hubs' own limits, not `YO_LIMITS=unlimited`.
+    limited: bool,
 }
 
 impl Drop for Mesh {
@@ -221,20 +225,38 @@ impl Mesh {
 
     /// `start_from`, the nodes' tables from `tables` (another release's murmur.toml).
     async fn start_old(voters: u64, bin: String, tables: String) -> Self {
-        Self::start_inner(voters, false, bin, Some(tables), false).await
+        Self::start_inner(voters, false, bin, Some(tables), false, None, false).await
     }
 
     /// `start_with`, the hubs started from `bin`.
     async fn start_from(voters: u64, attest: bool, bin: String) -> Self {
-        Self::start_inner(voters, attest, bin, None, false).await
+        Self::start_inner(voters, attest, bin, None, false, None, false).await
     }
 
     /// `start_from`, the hubs adding devices with the vault on (`link`).
     async fn start_linking(voters: u64, bin: String) -> Self {
-        Self::start_inner(voters, false, bin, None, true).await
+        Self::start_inner(voters, false, bin, None, true, None, false).await
     }
 
-    async fn start_inner(voters: u64, attest: bool, bin: String, tables: Option<String>, link: bool) -> Self {
+    /// `start_linking` this build, dormant devices' hour `hour` ms long (`YO_TEST_DORMANT_HOUR_MS`).
+    async fn start_dormant(voters: u64, hour: u64) -> Self {
+        Self::start_inner(voters, false, oy(), None, true, Some(hour), false).await
+    }
+
+    /// `start_dormant`, the hubs limiting requests as live (accounts from one address: not).
+    async fn start_dormant_limited(voters: u64, hour: u64) -> Self {
+        Self::start_inner(voters, false, oy(), None, true, Some(hour), true).await
+    }
+
+    async fn start_inner(
+        voters: u64,
+        attest: bool,
+        bin: String,
+        tables: Option<String>,
+        link: bool,
+        dormant_hour: Option<u64>,
+        limited: bool,
+    ) -> Self {
         // Unique per mesh: in latency-mesh.sh's PID namespace every run has the same small process id.
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("oy-latency-{}-{nanos}-{voters}", std::process::id()));
@@ -243,7 +265,18 @@ impl Mesh {
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
         let tables = tables.unwrap_or_else(|| include_str!("fixtures/node.toml").to_owned());
-        let mut mesh = Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables, link };
+        let mut mesh = Self {
+            root,
+            hubs: vec![],
+            urls: vec![],
+            mesh: mesh_name,
+            attest,
+            bin,
+            tables,
+            link,
+            dormant_hour,
+            limited,
+        };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
             mesh.configure(i, pin.trim(), voters);
@@ -272,7 +305,10 @@ impl Mesh {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("murmur.toml"), toml::to_string(&config).unwrap()).unwrap();
         let attestation = if self.attest { "[attestation]\nenabled = true\n" } else { "" };
-        let config = format!("listen = \"{}:8080\"\n[mail]\nenabled = true\n{attestation}", addr(i));
+        let config = format!(
+            "listen = \"{}:8080\"\n[mail]\nenabled = true\n{attestation}[limits]\naccounts_per_ip_per_day = 1000000\n",
+            addr(i)
+        );
         fs::write(dir.join("hub.toml"), config).unwrap();
     }
 
@@ -356,7 +392,7 @@ impl Mesh {
             .env("TOKIO_WORKER_THREADS", "2")
             .env("YO_CONFIG", dir.join("hub.toml"))
             .env("YO_DB", ":memory:")
-            .env("YO_LIMITS", "unlimited")
+            .env("YO_LIMITS", if self.limited { "" } else { "unlimited" })
             .env("YO_BLOB_DIR", self.root.join(format!("blobs-{name}")))
             .env("YO_BLOB_MIN_FREE_MB", "0")
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
@@ -370,6 +406,9 @@ impl Mesh {
         }
         if self.link {
             cmd.env("YO_ADD_DEVICES", "1").env("YO_VAULT", "1");
+        }
+        if let Some(hour) = self.dormant_hour {
+            cmd.env("YO_TEST_DORMANT_HOUR_MS", hour.to_string());
         }
         if i == 0 && !self.root.join(name).join("synchronized.db").exists() {
             cmd.env("YO_MURMUR_NEW_MESH", "1");
@@ -494,6 +533,13 @@ impl Phone {
     /// Signs up at `url` (a synced write): the phone and the time it took.
     async fn register(url: &str, name: &str) -> (Self, Duration) {
         let account = KeyPair::generate(&mut rand::rng());
+        let (phone, _, took) = Self::register_device(url, name, &account).await;
+        (phone, took)
+    }
+
+    /// One more device of `account` (the first signs it up), its hash as if it were the only one: the phone, its key and
+    /// the time it took.
+    async fn register_device(url: &str, name: &str, account: &KeyPair) -> (Self, [u8; 32], Duration) {
         let auth = KeyPair::generate(&mut rand::rng());
         let device_key = public(&KeyPair::generate(&mut rand::rng()));
         let mut device_id = [0u8; 16];
@@ -503,10 +549,8 @@ impl Phone {
         let sign = |msg: &[u8]| -> [u8; 64] {
             (*account.private_key.calculate_signature(msg, &mut rand::rng()).unwrap()).try_into().unwrap()
         };
-        let certificate = cert::DeviceCertificate {
-            account_key: public(&account),
-            signature: sign(&cert::to_be_signed(&device_key)),
-        };
+        let certificate =
+            cert::DeviceCertificate { account_key: public(account), signature: sign(&cert::to_be_signed(&device_key)) };
         let body = oyip::encode(&api::Register {
             username: handle.value.clone(),
             attest: None,
@@ -535,8 +579,8 @@ impl Phone {
         };
         assert_eq!(status, 200, "sign-up at {url}: {}", String::from_utf8_lossy(&bytes));
         let user = oyip::decode::<api::Registered>(&bytes).unwrap().user_id;
-        let hash = devices::hash(&public(&account), &[device_key]);
-        (Self { user, device: device_id, hash, auth, last_time: AtomicU64::new(0) }, took)
+        let hash = devices::hash(&public(account), &[device_key]);
+        (Self { user, device: device_id, hash, auth, last_time: AtomicU64::new(0) }, device_key, took)
     }
 
     fn headers(&self, method: &str, path: &str, body: &[u8]) -> [(&'static str, String); 3] {
@@ -2098,4 +2142,335 @@ async fn bytes_per_yo() {
     if let Some(most) = std::env::var("OY_MAX_BYTES_PER_YO").ok().and_then(|v| v.parse::<u64>().ok()) {
         assert!(total <= most, "{total} bytes per Yo in the mesh, more than {most}");
     }
+}
+
+/// The devices of one account, signed up at hub-1, each with the hash of them all.
+async fn devices_of_one_account(mesh: &Mesh, name: &str, count: usize) -> Vec<Arc<Phone>> {
+    let account = KeyPair::generate(&mut rand::rng());
+    let (mut phones, mut keys) = (vec![], vec![]);
+    for _ in 0..count {
+        let (phone, key, _) = Phone::register_device(&mesh.urls[0], name, &account).await;
+        phones.push(phone);
+        keys.push(key);
+    }
+    let hash = devices::hash(&public(&account), &keys);
+    phones.into_iter().map(|phone| Arc::new(Phone { hash, ..phone })).collect()
+}
+
+/// A Yo with a copy for each of the account's first `copies` devices through `url`: its status and the time it took.
+async fn send_copies(url: &str, to: &Phone, copies: u8, marker: u64) -> (u16, Duration) {
+    let request = reqwest::Client::new()
+        .post(format!("{url}{}/{}", api::INBOX, oyip::b64(&to.user)))
+        .header(api::HEADER_DEVICES, oyip::b64(&to.hash))
+        .header(api::HEADER_COPIES, "1")
+        .timeout(Duration::from_secs(20))
+        .body(inside::copies(copies, envelope(marker)));
+    let started = Instant::now();
+    let status = request.inside().await.map_or(599, |r| r.status().as_u16());
+    (status, started.elapsed())
+}
+
+/// A Yo to an account with devices left behind (dormant, db/dormant.rs), from a sender that still names them, as PING
+/// does (it is never told they are gone: what it names is the account's real list): the device in use, waiting in a
+/// long poll at the same hub, hears it as soon as one with no such device, and the sender its answer. Whether the others
+/// are dormant takes the mesh's word (a read barrier: here, at the leader, the nearest follower's 100 ms), beside it. That
+/// word still counts: one that woke at another hub a moment before gets its copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_dormant_device_holds_up_no_yo_to_the_one_in_use() {
+    if !netem() {
+        return;
+    }
+    const HOUR: u64 = 50;
+    let mesh = Mesh::start_dormant(3, HOUR).await;
+    mesh.wait_roles("hub-1 leads", 60, |r| r[0] == "leader" && r[1..].iter().all(|r| r == "follower")).await;
+    let here = &mesh.urls[0];
+    let pid = std::process::id() % 10000;
+    let mut accounts = vec![];
+    for (label, count, all_in_use) in [
+        ("1 device", 1, true),
+        ("5, all in use", 5, true),
+        ("2, 1 dormant", 2, false),
+        ("5, 4 dormant", 5, false),
+        ("16, 15 dormant", 16, false),
+    ] {
+        let phones = devices_of_one_account(&mesh, &format!("dm{count}{}x{pid}", u8::from(all_in_use)), count).await;
+        accounts.push((label, all_in_use, phones));
+    }
+    // An idle week and more: only those in use fetch, the others in use in Asia.
+    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 9);
+    while Instant::now() < until {
+        for (_, all, phones) in &accounts {
+            drain(&phones[0], here).await;
+            for phone in phones.iter().skip(1).filter(|_| *all) {
+                drain(phone, &mesh.urls[1]).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    eprintln!("\n{:<16} {:<44} | the sender's answer", "account", "until the device in use has it (ms, sorted)");
+    let mut heard = vec![];
+    for (label, all, phones) in &accounts {
+        let (used, count) = (&phones[0], phones.len() as u8);
+        let (mut got, mut said) = (vec![], vec![]);
+        for _ in 0..12 {
+            for phone in phones.iter().skip(1).filter(|_| *all) {
+                drain(phone, &mesh.urls[1]).await;
+            }
+            drain(used, here).await;
+            let poll = tokio::spawn({
+                let (used, url) = (used.clone(), here.clone());
+                async move { (used.inbox(&url, 10).await, Instant::now()) }
+            });
+            tokio::time::sleep(Duration::from_millis(330)).await;
+            let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+            let started = Instant::now();
+            let (status, took) = send_copies(here, used, count, marker).await;
+            assert_eq!(status, 202, "{label}");
+            let (items, at) = poll.await.unwrap();
+            assert!(items.unwrap().iter().any(|(_, m)| *m == marker), "{label}: another Yo woke the poll");
+            got.push(at - started);
+            said.push(took);
+        }
+        let sorted = |times: &[Duration]| {
+            let mut all: Vec<u128> = times.iter().map(|t| ms(*t)).collect();
+            all.sort();
+            all.iter().map(u128::to_string).collect::<Vec<_>>().join(" ")
+        };
+        eprintln!("{label:<16} {:<44} | {}", sorted(&got), sorted(&said));
+        assert!(median(said) < Duration::from_millis(50), "{label}: the sender waits for the mesh");
+        heard.push((label, median(got)));
+    }
+    // One wakes in Asia: a Yo taken in Europe right after its fetch is answered `202` only with its copy stored.
+    let (_, _, phones) = &accounts[2];
+    drain(&phones[1], &mesh.urls[1]).await;
+    let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(send_copies(here, &phones[0], 2, marker).await.0, 202);
+    let until = Instant::now() + Duration::from_secs(10);
+    while !phones[1].inbox(&mesh.urls[1], 1).await.unwrap().iter().any(|(_, m)| *m == marker) {
+        assert!(Instant::now() < until, "a Yo right after the device woke never reached it");
+    }
+    let alone = heard[0].1;
+    for (label, median) in &heard {
+        assert!(*median < alone + Duration::from_millis(50), "{label}: {} ms, alone {} ms", ms(*median), ms(alone));
+    }
+}
+
+/// Yos to an account with dormant devices, from a sender that still names them, while one of these is removed, the other
+/// wakes at another hub and the leader is killed: whatever the sender hears (`409`, `503`: it sends again, through
+/// another hub), the device in use has each Yo once, never one that was refused after it had it. What a hub killed
+/// takes along unanswered may come twice, as ever, and is counted apart. The one that woke has every Yo sent after.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn no_yo_comes_twice_while_dormant_devices_change() {
+    if !netem() {
+        return;
+    }
+    // A week of 45 s: longer than the fetches of one in use go unnoted while a new leader is chosen.
+    const HOUR: u64 = 250;
+    let mut mesh = Mesh::start_dormant(3, HOUR).await;
+    mesh.wait_roles("hub-1 leads", 60, |r| r[0] == "leader" && r[1..].iter().all(|r| r == "follower")).await;
+    let urls = mesh.urls.clone();
+    let account = KeyPair::generate(&mut rand::rng());
+    let (mut phones, mut keys) = (vec![], vec![]);
+    for _ in 0..3 {
+        let name = format!("chg{}", std::process::id() % 10000);
+        let (phone, key, _) = Phone::register_device(&urls[0], &name, &account).await;
+        phones.push(phone);
+        keys.push(key);
+    }
+    let hashes = [devices::hash(&public(&account), &keys), devices::hash(&public(&account), &keys[..2])];
+    let phones: Vec<Arc<Phone>> = phones.into_iter().map(Arc::new).collect();
+    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 9);
+    while Instant::now() < until {
+        drain(&phones[0], &urls[2]).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // A device in use at one hub: when its first fetch was answered, and every envelope it is handed, by its id.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader = |phone: usize, hub: usize| {
+        let (phone, url, stop) = (phones[phone].clone(), urls[hub].clone(), stop.clone());
+        tokio::spawn(async move {
+            let (mut first, mut got) = (None, BTreeMap::<u64, u64>::new());
+            let mut quiet = 0;
+            while quiet < 5 {
+                let Ok(items) = phone.inbox(&url, u64::from(first.is_some())).await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                first.get_or_insert_with(Instant::now);
+                quiet = if stop.load(Ordering::Relaxed) && items.is_empty() { quiet + 1 } else { 0 };
+                got.extend(items.iter().copied());
+                if !items.is_empty() {
+                    let _ = phone.ack(&url, items.iter().map(|(id, _)| *id).collect()).await;
+                }
+            }
+            (first.unwrap(), got)
+        })
+    };
+    let used = reader(0, 2);
+    let started = Instant::now();
+    let mut sends = vec![];
+    let (mut removed, mut woke, mut killed) = (None, None, false);
+    for n in 0u64..500 {
+        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+        let (to, hubs) = (phones[0].user, urls.clone());
+        let begun = Instant::now();
+        sends.push((
+            marker,
+            begun,
+            tokio::spawn(async move {
+                // (refused, unanswered) before it was taken.
+                let (mut list, mut refused, mut unanswered) = (0, 0, 0);
+                for attempt in 0..100 {
+                    let request = reqwest::Client::new()
+                        .post(format!(
+                            "{}{}/{}",
+                            hubs[[2, 1, 0][(n as usize + attempt) % 3]],
+                            api::INBOX,
+                            oyip::b64(&to)
+                        ))
+                        .header(api::HEADER_DEVICES, oyip::b64(&hashes[list]))
+                        .header(api::HEADER_COPIES, "1")
+                        .timeout(Duration::from_secs(20))
+                        .body(inside::copies(3 - list as u8, envelope(marker)));
+                    match request.inside().await.map_or(599, |r| r.status().as_u16()) {
+                        202 => return (refused, unanswered),
+                        409 => (list, refused) = (1 - list, refused + 1),
+                        599 => unanswered += 1,
+                        _ => refused += 1,
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                panic!("a Yo was never taken");
+            }),
+        ));
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        if n == 100 {
+            removed = Some(tokio::spawn({
+                let (used, url) = (phones[0].clone(), urls[2].clone());
+                async move { timed(used.signed(&url, reqwest::Method::DELETE, "/v1/devices/3", vec![])).await.0 }
+            }));
+        }
+        if n == 250 {
+            woke = Some(reader(1, 1));
+        }
+        if n == 380 {
+            mesh.kill(0);
+            killed = true;
+        }
+    }
+    assert!(killed);
+    assert_eq!(removed.unwrap().await.unwrap(), 204);
+    let mut taken = vec![];
+    for (marker, begun, send) in sends {
+        let (refused, unanswered) = send.await.unwrap();
+        taken.push((marker, begun, refused, unanswered));
+    }
+    eprintln!("500 sent in {} ms", ms(started.elapsed()));
+    mesh.restart(0).await;
+    stop.store(true, Ordering::Relaxed);
+    let (_, got) = used.await.unwrap();
+    let (woke, second) = woke.unwrap().await.unwrap();
+    let times = |marker: u64| got.values().filter(|m| **m == marker).count();
+    let lost = taken.iter().filter(|(m, ..)| times(*m) == 0).count();
+    let twice: Vec<_> = taken.iter().filter(|(m, ..)| times(*m) > 1).map(|(_, _, r, u)| (r, u)).collect();
+    let again = taken.iter().filter(|(_, _, refused, _)| *refused > 0).count();
+    let unheard = taken.iter().filter(|(m, begun, ..)| *begun > woke && !second.values().any(|s| s == m)).count();
+    let doubled = taken
+        .iter()
+        .filter(|(m, _, _, unanswered)| *unanswered == 0 && second.values().filter(|s| *s == m).count() > 1)
+        .count();
+    let after = taken.iter().filter(|(_, begun, ..)| *begun > woke).count();
+    eprintln!("{again} sent again after a refusal; lost {lost}; twice (refused, unanswered) {twice:?}");
+    eprintln!("the device that woke: {unheard} of {after} sent after it missing");
+    assert!(again > 0, "nothing changed under a Yo");
+    assert_eq!((lost, unheard, doubled), (0, 0, 0));
+    assert_eq!(twice.iter().filter(|(_, unanswered)| **unanswered == 0).count(), 0, "refused after it was delivered");
+}
+
+/// A request (spec 3.3) to an account with a dormant device, one of whose devices is removed while the hub has it: sent
+/// again until taken, it took one of the ten places a sender has at a recipient, not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_request_sent_again_while_devices_change_counts_once() {
+    if !netem() {
+        return;
+    }
+    const HOUR: u64 = 250;
+    let mesh = Mesh::start_dormant_limited(3, HOUR).await;
+    mesh.wait_roles("hub-1 leads", 60, |r| r[0] == "leader" && r[1..].iter().all(|r| r == "follower")).await;
+    let here = &mesh.urls[0];
+    let pid = std::process::id() % 10000;
+    // How long after its device's removal began the Yo is sent: the removal takes a round trip of 100 ms.
+    const AFTER: [u64; 10] = [0, 0, 20, 40, 70, 100, 130, 170, 210, 250];
+    let mut pairs = vec![];
+    for n in 0..AFTER.len() {
+        let account = KeyPair::generate(&mut rand::rng());
+        let (mut phones, mut keys) = (vec![], vec![]);
+        for _ in 0..3 {
+            let (phone, key, _) = Phone::register_device(here, &format!("rq{n}x{pid}"), &account).await;
+            phones.push(phone);
+            keys.push(key);
+        }
+        // With a contact key set, a Yo that does not show it is a request.
+        let check = api::access_check(&[4; 16]);
+        let aci = libsignal_protocol::Aci::from_uuid_bytes(phones[0].user);
+        let commitment = zkgroup::serialize(&zkgroup::profiles::ProfileKey::create([4; 32]).get_commitment(aci));
+        let key = oyip::encode(&api::AccessKey { check, requests_open: 1, commitment: commitment.into() });
+        let set = phones[0].signed(here, reqwest::Method::PUT, api::ACCESS_KEY, key);
+        assert_eq!(timed(set).await.0, 204);
+        let hashes = [devices::hash(&public(&account), &keys), devices::hash(&public(&account), &keys[..2])];
+        pairs.push((Phone::register(here, &format!("rs{n}x{pid}")).await.0, phones, hashes));
+    }
+    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 8);
+    while Instant::now() < until {
+        for (_, phones, _) in &pairs {
+            drain(&phones[0], here).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let ask = async |from: &Phone, to: &Phone, hashes: &[[u8; 32]; 2], list: usize, marker: u64| {
+        let path = format!("{}/{}", api::INBOX, oyip::b64(&to.user));
+        let request = from
+            .signed(here, reqwest::Method::POST, &path, inside::copies(3 - list as u8, envelope(marker)))
+            .header(api::HEADER_DEVICES, oyip::b64(&hashes[list]))
+            .header(api::HEADER_COPIES, "1")
+            .timeout(Duration::from_secs(20));
+        timed(request).await.0
+    };
+    let mut wrong = vec![];
+    let mut refused = 0;
+    for ((from, phones, hashes), after) in pairs.iter().zip(AFTER) {
+        let removal = tokio::spawn(timed(phones[0].signed(here, reqwest::Method::DELETE, "/v1/devices/3", vec![])));
+        tokio::time::sleep(Duration::from_millis(after)).await;
+        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+        let (mut list, mut answers) = (0, vec![]);
+        loop {
+            let status = ask(from, &phones[0], hashes, list, marker).await;
+            answers.push(status);
+            match status {
+                202 => break,
+                409 => list = 1 - list,
+                500 | 503 => {}
+                other => panic!("{other} after {answers:?}\n{}", mesh.log_tail(0)),
+            }
+            assert!(answers.len() < 50, "{answers:?}");
+        }
+        assert_eq!(removal.await.unwrap().0, 204);
+        refused += answers.len() - 1;
+        let mut more = 0;
+        loop {
+            match ask(from, &phones[0], hashes, 1, MARKER.fetch_add(1, Ordering::Relaxed)).await {
+                202 => more += 1,
+                429 => break,
+                409 => tokio::time::sleep(Duration::from_millis(50)).await,
+                other => panic!("{other}"),
+            }
+        }
+        let copies = phones[0].inbox(here, 0).await.unwrap().iter().filter(|(_, m)| *m == marker).count();
+        eprintln!("sent {after} ms after: {answers:?}, then {more} more; the device in use has it {copies} times");
+        if (more, copies) != (9, 1) {
+            wrong.push(after);
+        }
+    }
+    assert!(refused > 0, "no list changed under a request");
+    assert_eq!(wrong, Vec::<u64>::new());
 }

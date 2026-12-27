@@ -1732,7 +1732,9 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
             "an old sender's Yo is taken"
         );
     }
-    assert_eq!(waiting(&cluster, unused), before, "no copy for the dormant phone");
+    // Stored with the others', and taken back on the mesh's word.
+    let gone = || waiting(&cluster, unused) == before;
+    wait_for("no copy is left for the dormant phone", Duration::from_secs(10), gone).await;
     // Its first fetch wakes it, at every hub: a Yo right after it is stored for it, whichever hub takes it.
     fetch(unused, &cluster.urls[2]).await;
     for url in &cluster.urls {

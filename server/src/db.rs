@@ -177,6 +177,9 @@ pub struct Wake {
     pub waiting: u32,
     /// Its account's app: whose push credentials, texts and pacing wake it.
     pub app: String,
+    /// Dormant as this hub knows it (db/dormant.rs), in a mesh: the id of its copy, stored all the same, until the mesh's
+    /// word on it (`Db::settle_asleep`). Not woken before.
+    pub asleep: Option<u64>,
 }
 
 /// A bot's device: its account carries the bot marker (`PUT /v1/bot`: the bots on the CLI, STATUS, PING, …), or its
@@ -384,7 +387,13 @@ enum Targets {
     Skip(Delivered),
 }
 
-fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Dormancy) -> rusqlite::Result<Targets> {
+/// `keep`: a dormant device a copy is named for is among them, marked `Wake::asleep`.
+fn delivery_targets(
+    tx: &Connection,
+    item: &Incoming<'_>,
+    dormancy: &dormant::Dormancy,
+    keep: bool,
+) -> rusqlite::Result<Targets> {
     let Incoming { user, devices_hash, from, copies, .. } = item;
     let Some(account_key) = row(tx, "SELECT account_key FROM account WHERE id = ?1", [user], |row| array(row.get(0)?))?
     else {
@@ -417,6 +426,7 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
                     bot: is_bot(row.get(6)?, row.get::<_, Option<String>>(4)?.as_deref()),
                     waiting: 0,
                     app: row.get(5)?,
+                    asleep: None,
                 },
             ))
         })?
@@ -440,7 +450,8 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
         let current = Roster { account_key, devices: as_listed(if sender.is_some() { &all } else { &active }) };
         return Ok(Targets::Skip(Delivered::Mismatch(current)));
     }
-    devices.retain(|(number, _)| listed.contains(number) && awake.contains(number));
+    devices.retain(|(number, _)| listed.contains(number) && (keep || awake.contains(number)));
+    devices.iter_mut().for_each(|(number, wake)| wake.asleep = (!awake.contains(number)).then_some(0));
     if let Some(token) = stale_push() {
         devices.iter_mut().for_each(|(_, wake)| wake.push_token = token.into());
     }
@@ -448,6 +459,8 @@ fn delivery_targets(tx: &Connection, item: &Incoming<'_>, dormancy: &dormant::Do
         // Copies for dormant devices only: dropped, the delivery done (nothing waits for them).
         return Ok(Targets::Skip(Delivered::Stored(Vec::new())));
     }
+    // One kept misses nothing yet.
+    let asleep: Vec<_> = asleep.into_iter().filter(|(d, _)| !(keep && listed.contains(&d.number))).collect();
     let missing = match item.shown {
         Some(kept) => missing(tx, &listed, &active, &asleep, dormancy, kept)?,
         None => Vec::new(),
@@ -501,7 +514,7 @@ fn deliver_local(
     most: u32,
     dormancy: &dormant::Dormancy,
 ) -> rusqlite::Result<Delivered> {
-    let (devices, mut left_out) = match delivery_targets(tx, item, dormancy)? {
+    let (devices, mut left_out) = match delivery_targets(tx, item, dormancy, false)? {
         Targets::Skip(outcome) => return Ok(outcome),
         Targets::Devices(devices, missing) => (devices, missing),
     };
@@ -3722,22 +3735,12 @@ impl Db {
     }
 
     /// Returns one outcome per delivery, in input order. Standalone SQLite group-commits the batch.
+    ///
+    /// In a mesh a copy named for a dormant device is stored as any (`Wake::asleep`): this hub may not have heard yet that
+    /// it woke at another, and nobody waits to learn it, a round trip to the nearest other voter at best. Once one device
+    /// has its copy nothing may answer "later" any more, or it would come twice. `settle_asleep` takes it back.
     pub async fn deliver(&self, items: &[Incoming<'_>], now: u64, most: u32) -> rusqlite::Result<Vec<Delivered>> {
         if let Some(murm) = &self.murm {
-            // A copy named for a device dormant here would be dropped: only on the mesh's word (a barrier), since this
-            // hub may not have heard yet that it woke at another. No word to be had: nobody is dormant in this batch.
-            let drops = {
-                let conn = self.conn();
-                let dormancy = self.dormancy(&conn, now)?;
-                let mut drops = false;
-                for item in items.iter().filter(|_| dormancy.since.is_some()) {
-                    let devices = dormant::devices(&conn, &item.user)?;
-                    let dormant = dormancy.split(&devices).1;
-                    drops |= dormant.iter().any(|(d, _)| item.copies.iter().any(|(n, _)| *n == d.number));
-                }
-                drops
-            };
-            let sure = !drops || murm.fresh().await.is_ok();
             // Read each recipient's roster locally, then put each envelope through the mesh.
             let mut to_put = Vec::new();
             let mut outcomes = Vec::with_capacity(items.len());
@@ -3750,10 +3753,7 @@ impl Db {
                 // third at the device's home while one of a release before is in the mesh.
                 let two_copies = self.all_fetch_all(&conn)?;
                 // Which devices are dormant (db/dormant.rs): one decision for the batch.
-                let mut dormancy = self.dormancy(&conn, now)?;
-                if !sure {
-                    dormancy.since = None;
-                }
+                let dormancy = self.dormancy(&conn, now)?;
                 // What this batch adds to its devices' inboxes, before it is stored; the devices this hub already
                 // holds a full inbox for.
                 let mut counts = std::collections::HashMap::<DeviceId, u32>::new();
@@ -3766,7 +3766,7 @@ impl Db {
                         // gives the old device's number to the new one.
                         let targets = {
                             let snapshot = conn.unchecked_transaction()?;
-                            let targets = delivery_targets(&snapshot, item, &dormancy)?;
+                            let targets = delivery_targets(&snapshot, item, &dormancy, true)?;
                             snapshot.commit()?;
                             targets
                         };
@@ -3783,6 +3783,7 @@ impl Db {
                             return Ok(Delivered::Full);
                         }
                         let mut room = Vec::with_capacity(devices.len());
+                        let awake = devices.iter().any(|(_, device)| device.asleep.is_none());
                         for (number, mut device) in devices {
                             if full_here.contains(&device.device_id) {
                                 left_out.push((index, device.device_id, now));
@@ -3810,7 +3811,12 @@ impl Db {
                             }
                         }
                         let mut devices = room;
-                        if devices.is_empty() {
+                        // For dormant devices only, and full: as without a copy (noted above).
+                        if devices.is_empty() && !awake {
+                            return Ok(Delivered::Stored(Vec::new()));
+                        }
+                        // Nor `202` when only one that is dormant, and may lose its copy again, has room.
+                        if !devices.iter().any(|(_, device)| device.asleep.is_none() == awake) {
                             return Ok(Delivered::Full);
                         }
                         // Its first copy here, the hub that takes it (Murmur confirms a stray row once its first
@@ -3820,10 +3826,12 @@ impl Db {
                         let from_node = murm.node_id().to_owned();
                         let mut pending = Vec::new();
                         for (number, device) in &mut devices {
+                            let id = murm.next_id(&conn)?;
+                            device.asleep = device.asleep.map(|_| id);
                             let row = (
                                 index,
                                 (device.device_id, *number),
-                                murm.next_id(&conn)?,
+                                id,
                                 {
                                     // YO_TEST_STALE_INBOX=1 (tests only, never on a hub): as a delivery reading where
                                     // the device fetches wrong, its only copy here.
@@ -3927,6 +3935,58 @@ impl Db {
         }
         tx.commit()?;
         Ok(outcomes)
+    }
+
+    /// What became of the copies stored at `at` for devices of `user` that were dormant as this hub knew it (`Wake::asleep`),
+    /// on the mesh's word, a read barrier begun after they were stored: a device still dormant loses its copy again, and
+    /// what its receiver would have been `shown` is noted as missing there, as every message while it sleeps. Returned
+    /// are the others, that woke at another hub, to be told; all of them when there is no word to be had. A copy not
+    /// taken back (the hub stopped, its holder is away) waits for its device as any, and ends with its time.
+    pub(crate) async fn settle_asleep(
+        &self,
+        user: &UserId,
+        copies: Vec<Wake>,
+        at: u64,
+        shown: bool,
+        shared: bool,
+    ) -> rusqlite::Result<Vec<Wake>> {
+        let Some(murm) = &self.murm else { return Ok(copies) };
+        if murm.fresh().await.is_err() {
+            return Ok(copies);
+        }
+        let asleep = || -> rusqlite::Result<std::collections::HashSet<DeviceId>> {
+            let conn = self.conn();
+            let devices = dormant::devices(&conn, user)?;
+            let dormancy = self.dormancy(&conn, at)?;
+            let asleep = dormancy.split(&devices).1.iter().map(|(d, _)| d.id).collect();
+            Ok(asleep)
+        };
+        // Noted in the mesh first: a copy goes only from a device that will hear that it misses something.
+        if shown {
+            let mut notes = Vec::new();
+            for device in asleep()?.iter().filter(|id| copies.iter().any(|wake| wake.device_id == **id)) {
+                if !self.left_out(device)?.is_some_and(|noted| noted <= at) {
+                    notes.push(statement(LEFT_OUT, params![device, at as i64])?);
+                }
+            }
+            if !notes.is_empty() {
+                if let Err(error) = murm.batch(notes).await {
+                    eprintln!("oy: a dormant device keeps its copy, not noted as left out: {error}");
+                    return Ok(copies);
+                }
+            }
+        }
+        // Read again: it may have woken while that was written.
+        let asleep = asleep()?;
+        let (gone, woke): (Vec<_>, Vec<_>) = copies.into_iter().partition(|wake| asleep.contains(&wake.device_id));
+        let table = if shared { "group_message" } else { "message" };
+        let ids: Vec<String> = gone.iter().filter_map(|wake| wake.asleep).map(|id| id.to_string()).collect();
+        for taken in futures_util::future::join_all(ids.iter().map(|id| murm.delete_found(table, id))).await {
+            if let Err(error) = taken {
+                eprintln!("oy: taking back a dormant device's copy: {error}");
+            }
+        }
+        Ok(woke)
     }
 
     /// A device's envelopes, oldest first: id, envelope, when it came (ms).

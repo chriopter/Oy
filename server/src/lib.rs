@@ -310,6 +310,8 @@ pub struct Hub {
     pushes: Mutex<mail::Pushes>,
     /// Pushes APNs refused for now that wait to go again (`mail::push`): past these a refused one is given up.
     pushes_again: Arc<Semaphore>,
+    /// Deliveries whose dormant devices' copies are looked at (`Hub::settle`), so many at once.
+    settling: Arc<Semaphore>,
     /// Devices whose push token is looked for again after a Yo (`mail::Hub::push_late`).
     late_tokens: Mutex<mail::LateTokens>,
     /// Long polls waiting for mail, by device; in order, for `mail::Hub::ask_for_waiting` to go through them in parts.
@@ -371,6 +373,8 @@ std::thread_local! {
     static PLACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// How many deliveries wait at once for the mesh's word on dormant devices (`Hub::settling`).
+const SETTLING: usize = 256;
 /// How many refused pushes wait at once to go again (`Hub::pushes_again`).
 const PUSHES_AGAIN: usize = 4096;
 
@@ -480,6 +484,7 @@ impl Hub {
             halted: std::sync::OnceLock::new(),
             pushes: Mutex::default(),
             pushes_again: Arc::new(Semaphore::new(PUSHES_AGAIN)),
+            settling: Arc::new(Semaphore::new(SETTLING)),
             late_tokens: Mutex::default(),
             waiting: Mutex::default(),
             others: Mutex::default(),
@@ -2328,6 +2333,7 @@ mod tests {
         .unwrap();
         let wake = || db::Wake {
             app: "yo".into(),
+            asleep: None,
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
@@ -2401,6 +2407,7 @@ mod tests {
         };
         let wake = || db::Wake {
             app: "yo".into(),
+            asleep: None,
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
@@ -2519,6 +2526,7 @@ mod tests {
         }
         let wake = |n: u8| db::Wake {
             app: "yo".into(),
+            asleep: None,
             device_id: [n; 16],
             push_platform: api::PUSH_APNS,
             push_token: format!("a1b2c{n}").into_bytes(),
@@ -2823,6 +2831,7 @@ mod tests {
         let (hub, recorder) = apns_hub(config::Limits::unlimited());
         let wake = || db::Wake {
             app: "yo".into(),
+            asleep: None,
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
@@ -2871,6 +2880,7 @@ mod tests {
         let (hub, recorder) = apns_hub(limits);
         let wake = || db::Wake {
             app: "yo".into(),
+            asleep: None,
             device_id: [1; 16],
             push_platform: api::PUSH_APNS,
             push_token: b"a1b2c3".to_vec(),
