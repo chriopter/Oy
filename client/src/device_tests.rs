@@ -1169,6 +1169,26 @@ fn a_removed_device_is_its_accounts_alone() {
     assert!(c.records.usable(&back), "its own session");
 }
 
+/// Removed devices end none that was only left out, nor the other way round; of each kind the oldest go first.
+#[test]
+fn removed_and_dormant_devices_have_bounds_of_their_own() {
+    let mut c = phone(1, 1);
+    let (user, now) = (hex(&[2; 16]), (c.clock)());
+    let slot = |n: u8| crate::state::Slot { key: [n; 32], slot: n };
+    let keep = |c: &mut Client, n: u8, removed: Option<u64>| {
+        c.keep_gone(crate::state::GoneDevice { user: user.clone(), device: slot(n), learned: now, removed });
+        (1..=9).filter(|n| c.is_gone(&user, &slot(*n))).collect::<Vec<u8>>()
+    };
+    assert_eq!(keep(&mut c, 1, None), [1]);
+    assert_eq!(keep(&mut c, 2, None), [1, 2]);
+    assert_eq!(keep(&mut c, 3, Some(7)), [1, 2, 3]);
+    assert_eq!(keep(&mut c, 4, Some(7)), [1, 2, 3, 4]);
+    assert_eq!(keep(&mut c, 5, Some(7)), [1, 2, 4, 5], "the oldest removed one");
+    assert_eq!(keep(&mut c, 6, None), [1, 2, 4, 5, 6]);
+    assert_eq!(keep(&mut c, 7, None), [1, 2, 4, 5, 6, 7]);
+    assert_eq!(keep(&mut c, 8, None), [2, 4, 5, 6, 7, 8], "the oldest left out");
+}
+
 /// The device whose message makes this one ask the hub is asked after, whatever else is known of its account.
 #[test]
 fn the_device_that_wrote_is_asked_after_first() {

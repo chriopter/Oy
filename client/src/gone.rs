@@ -18,7 +18,9 @@ const KEPT_MS: u64 = 60 * 60 * 1000;
 const DORMANT_KEPT_MS: u64 = 100 * 24 * 60 * 60 * 1000;
 /// How many of one contact, the latest removed.
 pub(crate) const PER_CONTACT: usize = 2;
-/// How many of all contacts.
+/// How many of one contact not told to be removed, the latest left out.
+pub(crate) const DORMANT_PER_CONTACT: usize = 4;
+/// How many of all contacts, of each kind.
 const KEPT: usize = 64;
 /// How long before the removal the hub must have taken it: its nodes' clocks may be 2 s off each way.
 pub(crate) const MARGIN_MS: u64 = 5000;
@@ -84,17 +86,24 @@ impl<C: AppContent> Client<C> {
         Ok(())
     }
 
-    /// Kept from now on, within the bounds.
+    /// Kept from now on, within the bounds: those removed and those only left out each their own, so none of the one kind
+    /// ends one of the other.
     pub(crate) fn keep_gone(&mut self, gone: GoneDevice) {
-        let user: &str = &gone.user.clone();
+        let user = gone.user.clone();
         self.state.gone_devices.push(gone);
-        let of_theirs = self.state.gone_devices.iter().filter(|g| g.user == user).count();
-        if of_theirs > PER_CONTACT {
-            let oldest = self.state.gone_devices.iter().find(|g| g.user == user).map(|g| g.device.key);
-            self.forget_gone(|g| oldest.is_some_and(|key| g.is(user, &key)));
-        } else if self.state.gone_devices.len() > KEPT {
-            let oldest = self.state.gone_devices[0].clone();
-            self.forget_gone(|g| g.is(&oldest.user, &oldest.device.key));
+        for (told, most) in [(true, PER_CONTACT), (false, DORMANT_PER_CONTACT)] {
+            self.at_most(most, |g| g.removed.is_some() == told && g.user == user);
+            self.at_most(KEPT, |g| g.removed.is_some() == told);
+        }
+    }
+
+    /// Of those `which` names only the latest `most` stay.
+    fn at_most(&mut self, most: usize, which: impl Fn(&GoneDevice) -> bool) {
+        let named = || self.state.gone_devices.iter().filter(|g| which(g));
+        let over = named().count().saturating_sub(most);
+        let oldest: Vec<(String, Key)> = named().take(over).map(|g| (g.user.clone(), g.device.key)).collect();
+        if !oldest.is_empty() {
+            self.forget_gone(|g| oldest.iter().any(|(user, key)| g.is(user, key)));
         }
     }
 
