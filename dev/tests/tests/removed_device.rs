@@ -686,6 +686,67 @@ fn the_first_yo_of_a_device_the_hub_takes_for_dormant_is_shown() {
     }
 }
 
+/// The same where `me` knew the device: while it was dormant a list came without it. Its session is kept for when it
+/// writes again, minutes or weeks later, whether `me` ever answered it or not, and every Yo of it is shown.
+#[test]
+fn a_known_device_left_out_while_dormant_is_shown_again() {
+    const MINUTE: u64 = 60_000;
+    for (away, answered) in
+        [(10 * MINUTE, false), (180 * MINUTE, false), (180 * MINUTE, true), (30 * 1440 * MINUTE, false)]
+    {
+        let way = format!("{} min, answered {answered}", away / MINUTE);
+        let dir = std::env::temp_dir().join(format!("oy-known-{}-{away}-{answered}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hub.db");
+        let (url, zk, _hub) = hub_at(true, path.to_str().unwrap());
+        let (mut me, mut first) = friends(&url, &zk);
+        let line = Line::new(&url);
+        let mut old = second(line.clone(), &zk, "REPLACEDFRIEND", &mut first);
+        say(&mut old, &me, "known");
+        assert_eq!(reads(&mut me), ["known"], "{way} {:?}", me.drop_reasons());
+        if answered {
+            settle(&mut [&mut me, &mut first, &mut old]);
+            say(&mut me, &old, "answer");
+            assert_eq!(reads(&mut old), ["answer"], "{way} {:?}", old.drop_reasons());
+            settle(&mut [&mut me, &mut first, &mut old]);
+        }
+        let key = old.device_key().to_vec();
+        let asleep = || {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+            let month = oy_client::wall_ms() as i64 - 30 * 86_400_000;
+            let sql = "INSERT OR REPLACE INTO node_dormant VALUES ('standalone', 'standalone', ?1, ?2)";
+            db.execute(sql, [month, oy_client::wall_ms() as i64]).unwrap();
+            for sql in [
+                "INSERT OR REPLACE INTO device_fetched(device_id, first_at, last_at)
+                 SELECT id, ?1, ?1 FROM account_device WHERE device_key = ?2",
+                "UPDATE account_device SET created_at = ?1, last_seen_at = ?1 WHERE device_key = ?2",
+            ] {
+                assert_eq!(db.execute(sql, (month, &key)).unwrap(), 1, "{way}: {sql}");
+            }
+        };
+        asleep();
+        me.set_clock(Arc::new(|| oy_client::wall_ms() + 61_000));
+        let mut new = second(Line::new(&url), &zk, "REPLACEDFRIEND", &mut first);
+        say(&mut new, &me, "new");
+        assert_eq!(reads(&mut me), ["new"], "{way} {:?}", me.drop_reasons());
+        assert!(
+            !me.saved().state.contacts[&first.user_id().to_owned()].devices.iter().any(|d| d.key == old.device_key()),
+            "{way}"
+        );
+        me.set_clock(Arc::new(move || oy_client::wall_ms() + 61_000 + away));
+        me.sync(0).unwrap();
+        for text in ["awake", "awake 2"] {
+            *line.1.lock().unwrap() = Some(Vec::new());
+            say(&mut old, &me, text);
+            line.deliver_kept();
+            asleep();
+            assert_eq!(reads(&mut me), [text], "{way} {:?}", me.drop_reasons());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A reader that asked for the account's devices a moment ago hears of a new one, and at once from one it knows, whose
 /// account removes it in the same moment: the new one is asked for at once, the other's Yo waits for nothing, and both
 /// are shown. Six times, each with devices of its own.

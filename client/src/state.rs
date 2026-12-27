@@ -798,7 +798,8 @@ where
 pub struct GoneDevice {
     pub user: String,
     pub device: Slot,
-    /// When this device learned of it (its own clock, ms): kept for an hour from then.
+    /// When this device learned of it (its own clock, ms): kept for an hour from then, one not told to be removed for
+    /// as long as it may be dormant.
     pub learned: u64,
     /// When the hub removed it (the hub's clock, ms); none: not told yet.
     pub removed: Option<u64>,

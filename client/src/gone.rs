@@ -1,5 +1,7 @@
 //! What a contact's device sent before its account removed it, read only after this device learned of that (spec 3.2):
 //! the device stays known for an hour, its session aside under its key, only to read what the hub took from it before.
+//! One the hub leaves out without a word on its removal is most likely dormant: kept for as long as it may be that, and
+//! goes on in its session once it writes again.
 //! Nothing is encrypted to it, and nothing it says starts a session.
 
 use crate::receive::session_message;
@@ -12,6 +14,8 @@ use oyip::seal::envelope::{ForDevice, Payload, Plain};
 
 /// How long one is kept after this device learned of its removal: what waits for this device is read then.
 const KEPT_MS: u64 = 60 * 60 * 1000;
+/// How long one not told to be removed: a dormant one is after 90 days and some hours (spec 2.1).
+const DORMANT_KEPT_MS: u64 = 100 * 24 * 60 * 60 * 1000;
 /// How many of one contact, the latest removed.
 pub(crate) const PER_CONTACT: usize = 2;
 /// How many of all contacts.
@@ -23,6 +27,11 @@ impl GoneDevice {
     /// Whether it is this one of `user`: another account may name the same key.
     fn is(&self, user: &str, key: &Key) -> bool {
         self.user == user && self.device.key == *key
+    }
+
+    /// Whether its time here is over.
+    fn over(&self, now: u64) -> bool {
+        passed(now, self.learned, if self.removed.is_some() { KEPT_MS } else { DORMANT_KEPT_MS })
     }
 }
 
@@ -48,8 +57,11 @@ impl<C: AppContent> Client<C> {
         self.removed_told.extend(removed.iter().map(|r| (user.to_owned(), *r)));
         let over = self.removed_told.len().saturating_sub(KEPT);
         self.removed_told.drain(..over);
+        let now = (self.clock)();
         for gone in self.state.gone_devices.iter_mut().filter(|g| g.user == user && g.removed.is_none()) {
-            gone.removed = removed.iter().find(|r| r.key == gone.device.key).map(|r| r.at_ms);
+            if let Some(told) = removed.iter().find(|r| r.key == gone.device.key) {
+                (gone.removed, gone.learned) = (Some(told.at_ms), now);
+            }
         }
     }
 
@@ -62,7 +74,7 @@ impl<C: AppContent> Client<C> {
             return Ok(());
         }
         let now = (self.clock)();
-        self.forget_gone(|g| passed(now, g.learned, KEPT_MS) || g.is(user, &device.key));
+        self.forget_gone(|g| g.over(now) || g.is(user, &device.key));
         // Without a session there is nothing to open with: it is one not known here, as before.
         if !self.records.set_aside(&address, &device.key)? {
             return Ok(());
@@ -103,16 +115,16 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Those kept for their hour are forgotten. Whether there were any.
+    /// Those kept for their time are forgotten. Whether there were any.
     pub(crate) fn forget_gone_in_time(&mut self) -> bool {
         let (now, before) = ((self.clock)(), self.state.gone_devices.len());
-        self.forget_gone(|g| passed(now, g.learned, KEPT_MS));
+        self.forget_gone(|g| g.over(now));
         self.state.gone_devices.len() < before
     }
 
     pub(crate) fn is_gone(&self, user: &str, device: &Slot) -> bool {
         let now = (self.clock)();
-        let kept = |g: &&GoneDevice| g.user == user && g.device == *device && !passed(now, g.learned, KEPT_MS);
+        let kept = |g: &&GoneDevice| g.user == user && g.device == *device && !g.over(now);
         self.state.gone_devices.iter().any(|g| kept(&g))
     }
 
@@ -156,7 +168,8 @@ impl<C: AppContent> Client<C> {
         }
         *verified = true;
         let handle = Handle::user(&user_bytes(user)?);
-        let after = |c: &mut Self| c.lookup(&handle, 0, vec![key]);
+        // Named so also while the hub asked takes it for dormant.
+        let after = |c: &mut Self| c.lookup(&handle, api::LOOKUP_LATE, vec![key]);
         let Some((found, username)) = self.ask_roster(user, |c| c.recovery_lookup(true), after)? else {
             return Err(crate::Error::Refused(oyip::net::api::status::RATE_LIMITED));
         };
