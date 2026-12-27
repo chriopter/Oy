@@ -1646,6 +1646,78 @@ async fn a_device_off_for_long_hears_once_of_a_yo_past_its_time_and_of_one_while
     assert_eq!((ask(off, 0).await, ask(off, 1).await), (200, 200), "once");
 }
 
+/// A dormant device's copy that could not be stored holds up nothing: the sender is answered at once and never sends again what
+/// the device in use has fetched meanwhile, which has each Yo once; the dormant one hears that it misses something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dormant_devices_copy_that_fails_brings_no_yo_twice() {
+    let cluster = MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+        cluster.dormant_hour = Some("20");
+        cluster.env = vec![("YO_TEST_ASLEEP_FAILS", "1".into())];
+    })
+    .await;
+    cluster.three_voters().await;
+    let (phones, hash) = devices_of_one_account(&cluster, "asleepfails", &[0, 1]).await;
+    let (used, off) = (&phones[0], &phones[1]);
+    let sent = std::sync::atomic::AtomicBool::new(false);
+    // Waits at one hub, as an app, and acknowledges what it has.
+    let reads = async {
+        let mut had = Vec::new();
+        loop {
+            let last = sent.load(Ordering::Relaxed);
+            let items = used.inbox(&cluster.urls[1], 1).await.items;
+            if !items.is_empty() {
+                used.ack(&cluster.urls[1], items.iter().map(|item| item.id).collect()).await;
+            } else if last {
+                return had;
+            }
+            had.extend(items.iter().map(|item| (item.envelope.as_slice()[1], item.id)));
+        }
+    };
+    let sends = async {
+        tokio::time::sleep(Duration::from_millis(4_500)).await;
+        let mut refused = 0;
+        for marker in 0..12u8 {
+            let mut envelope = vec![oyip::seal::envelope::SEALED; 1024];
+            envelope[1] = marker;
+            // "Later" goes again, twice at most.
+            for hub in 0..3 {
+                let answer = reqwest::Client::new()
+                    .post(format!(
+                        "{}{}/{}",
+                        cluster.urls[(usize::from(marker) + hub) % 3],
+                        api::INBOX,
+                        oyip::b64(&used.user)
+                    ))
+                    .header(api::HEADER_DEVICES, oyip::b64(&hash))
+                    .header(api::HEADER_COPIES, "1")
+                    .header(api::HEADER_URGENT, "true")
+                    .body(inside::copies(2, envelope.clone()))
+                    .inside()
+                    .await
+                    .unwrap();
+                if answer.status() == 202 {
+                    break;
+                }
+                refused += 1;
+            }
+        }
+        sent.store(true, Ordering::Relaxed);
+        refused
+    };
+    let (had, refused) = tokio::join!(reads, sends);
+    let times = |marker: u8| had.iter().filter(|(m, _)| *m == marker).count();
+    assert_eq!((0..12).map(times).collect::<Vec<_>>(), [1; 12], "each once, {refused} refused");
+    assert_eq!(refused, 0);
+    let path = format!("{}&missed=1", api::inbox_path(0));
+    wait_for("the note at every hub", Duration::from_secs(10), || {
+        let sql = "SELECT count(*) FROM device_left_out WHERE device_id = ?1";
+        (0..3).all(|i| cluster.db(i, "app").query_row(sql, [&off.device], |r| r.get::<_, i64>(0)).unwrap() == 1)
+    })
+    .await;
+    let answer = off.signed(&cluster.urls[2], reqwest::Method::GET, &path, vec![]).await;
+    assert_eq!(answer.status(), api::status::MISSED);
+}
+
 /// Dormant devices on a mesh (spec 2.1) through a rolling update: while a hub of a release before is in the mesh,
 /// nobody is dormant (an unused phone beside one in use gets every Yo); once every hub decides it, the unused phone is
 /// dormant after an idle week (here seconds), left out for a contact and given no copy, though an old sender names it;

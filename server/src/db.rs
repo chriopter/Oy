@@ -1146,6 +1146,13 @@ fn stale_inbox() -> bool {
     *STALE.get_or_init(|| std::env::var("YO_TEST_STALE_INBOX").is_ok_and(|v| v == "1"))
 }
 
+/// `YO_TEST_ASLEEP_FAILS=1`: a dormant device's copy is refused half a second after the others are stored, as one its holder did
+/// not take (tests only); never set on a hub.
+fn asleep_fails() -> bool {
+    static FAILS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAILS.get_or_init(|| std::env::var("YO_TEST_ASLEEP_FAILS").is_ok_and(|v| v == "1"))
+}
+
 /// A look for a token that came late begins (`inbox::note_asked`: tests only).
 pub(crate) fn note_late_look() {
     inbox::note_asked("push_token", 1);
@@ -3859,7 +3866,23 @@ impl Db {
                     left_out_by_batch.push(by_batch);
                 }
             }
+            let fail: Vec<u64> = match asleep_fails() {
+                true => outcomes
+                    .iter()
+                    .flat_map(|outcome| match outcome {
+                        Delivered::Stored(devices) => devices.iter().filter_map(|wake| wake.asleep).collect(),
+                        _ => Vec::new(),
+                    })
+                    .collect(),
+                false => Vec::new(),
+            };
+            let fail = &fail;
             let writes = to_put.into_iter().map(|(index, (device, number), id, holders, envelope)| async move {
+                if fail.contains(&id) {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let refused = std::io::Error::new(std::io::ErrorKind::NotConnected, "YO_TEST_ASLEEP_FAILS");
+                    return (index, id, Err(crate::murmur::sql_err(refused)));
+                }
                 let put = match items[index].shared {
                     None => murm.store_envelope(id, &device, &holders, now, envelope).await,
                     Some(shared) => {
@@ -3869,12 +3892,33 @@ impl Db {
                 };
                 (index, id, put)
             });
+            let results = futures_util::future::join_all(writes).await;
+            // A copy for a dormant device was not stored: on the mesh's word that it is dormant still, it is left out
+            // as without one. "Later" would take back what the device in use may have fetched by now, and send it
+            // again. One that woke at another hub, or no word to be had: "later", never a `202` without its copy.
+            let asleep_id = |outcome: &Delivered, id: u64| match outcome {
+                Delivered::Stored(devices) => devices.iter().position(|wake| wake.asleep == Some(id)),
+                _ => None,
+            };
+            let mut unsure =
+                results.iter().filter(|(index, id, put)| put.is_err() && asleep_id(&outcomes[*index], *id).is_some());
+            let word = unsure.next().is_some() && murm.fresh().await.is_ok();
             let mut stored = Vec::new();
             let mut failed = false;
-            for (index, id, result) in futures_util::future::join_all(writes).await {
+            for (index, id, result) in results {
                 match result {
                     Ok(()) => stored.push((index, id)),
                     Err(error) => {
+                        if let (true, Some(at)) = (word, asleep_id(&outcomes[index], id)) {
+                            let asleep = self.asleep(&items[index].user, now).unwrap_or_default();
+                            if let Delivered::Stored(devices) = &mut outcomes[index] {
+                                if asleep.contains(&devices[at].device_id) {
+                                    eprintln!("oy: a dormant device's copy was not stored: {error}");
+                                    left_out.push((index, devices.remove(at).device_id, now));
+                                    continue;
+                                }
+                            }
+                        }
                         failed = true;
                         outcomes[index] = Delivered::Failed(error);
                     }
@@ -3937,6 +3981,15 @@ impl Db {
         Ok(outcomes)
     }
 
+    /// The devices of `user` dormant at `at`, as this hub has them now.
+    fn asleep(&self, user: &UserId, at: u64) -> rusqlite::Result<std::collections::HashSet<DeviceId>> {
+        let conn = self.conn();
+        let devices = dormant::devices(&conn, user)?;
+        let dormancy = self.dormancy(&conn, at)?;
+        let asleep = dormancy.split(&devices).1.iter().map(|(d, _)| d.id).collect();
+        Ok(asleep)
+    }
+
     /// What became of the copies stored at `at` for devices of `user` that were dormant as this hub knew it (`Wake::asleep`),
     /// on the mesh's word, a read barrier begun after they were stored: a device still dormant loses its copy again, and
     /// what its receiver would have been `shown` is noted as missing there, as every message while it sleeps. Returned
@@ -3954,17 +4007,10 @@ impl Db {
         if murm.fresh().await.is_err() {
             return Ok(copies);
         }
-        let asleep = || -> rusqlite::Result<std::collections::HashSet<DeviceId>> {
-            let conn = self.conn();
-            let devices = dormant::devices(&conn, user)?;
-            let dormancy = self.dormancy(&conn, at)?;
-            let asleep = dormancy.split(&devices).1.iter().map(|(d, _)| d.id).collect();
-            Ok(asleep)
-        };
         // Noted in the mesh first: a copy goes only from a device that will hear that it misses something.
         if shown {
             let mut notes = Vec::new();
-            for device in asleep()?.iter().filter(|id| copies.iter().any(|wake| wake.device_id == **id)) {
+            for device in self.asleep(user, at)?.iter().filter(|id| copies.iter().any(|wake| wake.device_id == **id)) {
                 if !self.left_out(device)?.is_some_and(|noted| noted <= at) {
                     notes.push(statement(LEFT_OUT, params![device, at as i64])?);
                 }
@@ -3977,7 +4023,7 @@ impl Db {
             }
         }
         // Read again: it may have woken while that was written.
-        let asleep = asleep()?;
+        let asleep = self.asleep(user, at)?;
         let (gone, woke): (Vec<_>, Vec<_>) = copies.into_iter().partition(|wake| asleep.contains(&wake.device_id));
         let table = if shared { "group_message" } else { "message" };
         let ids: Vec<String> = gone.iter().filter_map(|wake| wake.asleep).map(|id| id.to_string()).collect();

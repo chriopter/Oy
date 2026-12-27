@@ -164,8 +164,8 @@ struct Mesh {
     link: bool,
     /// Dormant devices' hour, ms (`start_dormant`).
     dormant_hour: Option<u64>,
-    /// The hubs' own limits, not `YO_LIMITS=unlimited`.
-    limited: bool,
+    /// More of each hub's environment.
+    env: &'static [(&'static str, &'static str)],
 }
 
 impl Drop for Mesh {
@@ -225,27 +225,27 @@ impl Mesh {
 
     /// `start_from`, the nodes' tables from `tables` (another release's murmur.toml).
     async fn start_old(voters: u64, bin: String, tables: String) -> Self {
-        Self::start_inner(voters, false, bin, Some(tables), false, None, false).await
+        Self::start_inner(voters, false, bin, Some(tables), false, None, &[]).await
     }
 
     /// `start_with`, the hubs started from `bin`.
     async fn start_from(voters: u64, attest: bool, bin: String) -> Self {
-        Self::start_inner(voters, attest, bin, None, false, None, false).await
+        Self::start_inner(voters, attest, bin, None, false, None, &[]).await
     }
 
     /// `start_from`, the hubs adding devices with the vault on (`link`).
     async fn start_linking(voters: u64, bin: String) -> Self {
-        Self::start_inner(voters, false, bin, None, true, None, false).await
+        Self::start_inner(voters, false, bin, None, true, None, &[]).await
     }
 
     /// `start_linking` this build, dormant devices' hour `hour` ms long (`YO_TEST_DORMANT_HOUR_MS`).
     async fn start_dormant(voters: u64, hour: u64) -> Self {
-        Self::start_inner(voters, false, oy(), None, true, Some(hour), false).await
+        Self::start_inner(voters, false, oy(), None, true, Some(hour), &[]).await
     }
 
-    /// `start_dormant`, the hubs limiting requests as live (accounts from one address: not).
-    async fn start_dormant_limited(voters: u64, hour: u64) -> Self {
-        Self::start_inner(voters, false, oy(), None, true, Some(hour), true).await
+    /// `start_dormant`, each hub with `env` as well.
+    async fn start_dormant_with(voters: u64, hour: u64, env: &'static [(&'static str, &'static str)]) -> Self {
+        Self::start_inner(voters, false, oy(), None, true, Some(hour), env).await
     }
 
     async fn start_inner(
@@ -255,7 +255,7 @@ impl Mesh {
         tables: Option<String>,
         link: bool,
         dormant_hour: Option<u64>,
-        limited: bool,
+        env: &'static [(&'static str, &'static str)],
     ) -> Self {
         // Unique per mesh: in latency-mesh.sh's PID namespace every run has the same small process id.
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -265,18 +265,8 @@ impl Mesh {
         assert!(Command::new(&bin).env_clear().arg("test-keys").arg(root.join("keys")).status().unwrap().success());
         let mesh_name = format!("latency-{}", std::process::id());
         let tables = tables.unwrap_or_else(|| include_str!("fixtures/node.toml").to_owned());
-        let mut mesh = Self {
-            root,
-            hubs: vec![],
-            urls: vec![],
-            mesh: mesh_name,
-            attest,
-            bin,
-            tables,
-            link,
-            dormant_hour,
-            limited,
-        };
+        let mut mesh =
+            Self { root, hubs: vec![], urls: vec![], mesh: mesh_name, attest, bin, tables, link, dormant_hour, env };
         let pin = mesh.run(None, &["operator-key", "new", mesh.root.join("operator.key").to_str().unwrap()]);
         for i in 0..NODES.len() {
             mesh.configure(i, pin.trim(), voters);
@@ -392,7 +382,7 @@ impl Mesh {
             .env("TOKIO_WORKER_THREADS", "2")
             .env("YO_CONFIG", dir.join("hub.toml"))
             .env("YO_DB", ":memory:")
-            .env("YO_LIMITS", if self.limited { "" } else { "unlimited" })
+            .env("YO_LIMITS", "unlimited")
             .env("YO_BLOB_DIR", self.root.join(format!("blobs-{name}")))
             .env("YO_BLOB_MIN_FREE_MB", "0")
             .env("YO_SERVER_CERT_FILE", keys.join("server.cert"))
@@ -401,6 +391,7 @@ impl Mesh {
             .stderr(
                 fs::OpenOptions::new().create(true).append(true).open(self.root.join(format!("{name}.log"))).unwrap(),
             );
+        cmd.envs(self.env.iter().copied());
         if self.attest {
             cmd.env("YO_NAME_ATTEST", "on");
         }
@@ -2395,7 +2386,8 @@ async fn a_request_sent_again_while_devices_change_counts_once() {
         return;
     }
     const HOUR: u64 = 250;
-    let mesh = Mesh::start_dormant_limited(3, HOUR).await;
+    // The hubs' own limits.
+    let mesh = Mesh::start_dormant_with(3, HOUR, &[("YO_LIMITS", "")]).await;
     mesh.wait_roles("hub-1 leads", 60, |r| r[0] == "leader" && r[1..].iter().all(|r| r == "follower")).await;
     let here = &mesh.urls[0];
     let pid = std::process::id() % 10000;
@@ -2473,4 +2465,74 @@ async fn a_request_sent_again_while_devices_change_counts_once() {
     }
     assert!(refused > 0, "no list changed under a request");
     assert_eq!(wrong, Vec::<u64>::new());
+}
+
+/// The copy for a dormant device cannot be stored: the device in use, which may have fetched its own by then, has the Yo
+/// once and the sender is not told "later". One that wakes at another hub meanwhile is no
+/// dormant one: never `202` without its copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_dormant_device_s_copy_that_fails_refuses_nothing_but_for_one_that_woke() {
+    if !netem() {
+        return;
+    }
+    const HOUR: u64 = 250;
+    let mesh = Mesh::start_dormant_with(3, HOUR, &[("YO_TEST_ASLEEP_FAILS", "1")]).await;
+    mesh.wait_roles("hub-1 leads", 60, |r| r[0] == "leader" && r[1..].iter().all(|r| r == "follower")).await;
+    let pid = std::process::id() % 10000;
+    let mut accounts = vec![];
+    for n in 0..12 {
+        accounts.push(devices_of_one_account(&mesh, &format!("cf{n}x{pid}"), 2).await);
+    }
+    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 8);
+    while Instant::now() < until {
+        for phones in &accounts {
+            drain(&phones[0], &mesh.urls[2]).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let (mut refused, mut twice, mut woken_refused, mut lost) = (0, 0, 0, 0);
+    for (n, phones) in accounts.iter().enumerate() {
+        let here = &mesh.urls[2];
+        // Dormant: one answer.
+        let poll = tokio::spawn({
+            let (used, url) = (phones[0].clone(), here.clone());
+            async move { used.inbox(&url, 10).await.unwrap() }
+        });
+        tokio::time::sleep(Duration::from_millis(330)).await;
+        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+        while send_copies(here, &phones[0], 2, marker).await.0 != 202 {
+            refused += 1;
+            assert!(refused < 200, "never taken");
+        }
+        let mut got: BTreeMap<u64, u64> = poll.await.unwrap().into_iter().collect();
+        got.extend(phones[0].inbox(here, 0).await.unwrap());
+        twice += usize::from(got.values().filter(|m| **m == marker).count() != 1);
+        // It wakes at hub-14 while its copy, which will fail, is on its way.
+        let marker = MARKER.fetch_add(1, Ordering::Relaxed);
+        let first = tokio::spawn({
+            let (to, url) = (phones[0].clone(), here.clone());
+            async move { send_copies(&url, &to, 2, marker).await.0 }
+        });
+        tokio::time::sleep(Duration::from_millis(5 * n as u64)).await;
+        phones[1].inbox(&mesh.urls[1], 0).await.unwrap();
+        let mut tries = 0;
+        if first.await.unwrap() != 202 {
+            tries += 1;
+            while send_copies(here, &phones[0], 2, marker).await.0 != 202 {
+                tries += 1;
+                assert!(tries < 50, "never taken");
+            }
+        }
+        woken_refused += tries;
+        let until = Instant::now() + Duration::from_secs(3);
+        while !phones[1].inbox(&mesh.urls[1], 1).await.unwrap().iter().any(|(_, m)| *m == marker) {
+            if Instant::now() > until {
+                lost += 1;
+                break;
+            }
+        }
+    }
+    eprintln!("dormant: {refused} refused, {twice} not once; woken: {woken_refused} refused, {lost} lost after 202");
+    assert_eq!((refused, twice, lost), (0, 0, 0));
+    assert!(woken_refused > 0, "none woke in time: nothing shown");
 }
