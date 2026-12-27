@@ -817,6 +817,8 @@ pub struct Client<C: AppContent> {
     late_told: Vec<late::Told>,
     /// Inbox ids saved and handed out, not yet acknowledged at the hub. Lost with the process, they come again.
     unacked: Vec<u64>,
+    /// The ids a probe acknowledges beside its poll, there while that request is on its way (`acknowledge_beside`).
+    probe_ack: Option<(Vec<u64>, std::sync::Weak<()>)>,
     /// Users this process asked the hub the name of (a contact known without one: a group's member), once each.
     names_asked: BTreeSet<String>,
     /// Inbox ids received and not yet handed out: acknowledged only once their events are saved and handed over.
@@ -1474,6 +1476,7 @@ impl<C: AppContent> Client<C> {
             removed_told: Vec::new(),
             late_told: Vec::new(),
             unacked: Vec::new(),
+            probe_ack: None,
             names_asked: BTreeSet::new(),
             received_ids: Vec::new(),
             hand_unsaved: false,

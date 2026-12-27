@@ -160,6 +160,26 @@ impl<C: AppContent> Client<C> {
         received.and(saved)
     }
 
+    /// What was received and saved, to be acknowledged beside the probe's next long poll, not before it: the hub answers
+    /// an acknowledgement only once the envelope's other copy is gone too, at another node (~270 ms on the live mesh,
+    /// more than the whole probe), and the reply waited behind it. The poll may be answered before the hub has it, with
+    /// the same again: known by its bytes, and not acknowledged again while the first is on its way. One that fails is
+    /// not repeated here: the hub hands the envelopes out again, and they are acknowledged then.
+    fn acknowledge_beside(&mut self) -> Result<Option<(crate::InboxAck, Arc<()>)>> {
+        if self.line.is_some() {
+            self.acknowledge_inbox()?; // told with the line's next step, no request of its own
+            return Ok(None);
+        }
+        if let Some((ids, _)) = self.probe_ack.as_ref().filter(|(_, under_way)| under_way.strong_count() > 0) {
+            self.unacked.retain(|id| !ids.contains(id));
+        }
+        let Some(ack) = self.ack_begin() else { return Ok(None) };
+        self.unacked.retain(|id| !ack.ids.contains(id));
+        let under_way = Arc::new(());
+        self.probe_ack = Some((ack.ids.clone(), Arc::downgrade(&under_way)));
+        Ok(Some((ack, under_way)))
+    }
+
     /// Continues waiting when unrelated mail woke the first long poll.
     pub fn round_trip_probe_wait(&mut self, user: &ProbeReply, timeout_ms: u64) -> Result<Probe> {
         self.probe_wake = None;
@@ -175,9 +195,15 @@ impl<C: AppContent> Client<C> {
                 response,
             });
         }
-        self.acknowledge_inbox()?;
+        let ack = self.acknowledge_beside()?;
         let wait = self.probe_wait(timeout_ms);
-        self.persist()?; // Reserve the signed request before another process can sign.
+        self.persist()?; // Reserve the signed requests before another process can sign.
+        if let Some((ack, under_way)) = ack {
+            std::thread::spawn(move || {
+                let _ = ack.send();
+                drop(under_way);
+            });
+        }
         let sending = wait.clone();
         let (received, response) = std::sync::mpsc::channel();
         let wake = received.clone();

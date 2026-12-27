@@ -841,3 +841,89 @@ fn help_works_over_ohttp_and_direct() {
     help::report(direct.as_ref(), &install, reported_id, api::REPORT_ABUSE).unwrap();
     assert!(matches!(help::report(direct.as_ref(), &install, [8u8; 16], api::REPORT_OTHER), Err(Error::NoSuchAccount)));
 }
+
+/// Over a client's OHTTP: an acknowledgement is held until an inbox request begun after it is on its way, or for two
+/// seconds, which is noted: whoever waits for its answer before it asks the inbox again.
+#[derive(Default)]
+struct AckHeld {
+    inner: Option<Arc<dyn Transport>>,
+    on: std::sync::atomic::AtomicBool,
+    polls: std::sync::Mutex<usize>,
+    polled: std::sync::Condvar,
+    acks: std::sync::atomic::AtomicUsize,
+    waited_for: std::sync::atomic::AtomicUsize,
+}
+
+impl Transport for AckHeld {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if path.starts_with("/v1/inbox?wait=") {
+            *self.polls.lock().unwrap() += 1;
+            self.polled.notify_all();
+        }
+        if path == oyip::net::api::INBOX_ACK && self.on.load(Relaxed) {
+            self.acks.fetch_add(1, Relaxed);
+            let polls = self.polls.lock().unwrap();
+            let before = *polls;
+            let (_polls, held) =
+                self.polled.wait_timeout_while(polls, Duration::from_secs(2), |polls| *polls == before).unwrap();
+            if held.timed_out() {
+                self.waited_for.fetch_add(1, Relaxed);
+            }
+        }
+        self.inner.as_ref().unwrap().request(method, path, headers, body)
+    }
+}
+
+/// A probe's poll that brings something else (the answer to the last probe, never acknowledged by a process that ended;
+/// a message come meanwhile) is asked again at once, its acknowledgement beside it: on the live mesh that took 270 ms
+/// of the time measured, and the reply was there long before. Nothing of it is lost, twice, or left at the hub.
+#[test]
+fn a_probe_woken_by_other_mail_waits_for_no_acknowledgement() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let messages = |events: &[Event<Demo>]| events.iter().filter(|e| matches!(e, Event::Message { .. })).count();
+    let (url, zk) = hub();
+    let mut ping = client(&url, "demo", "PING", &zk);
+    let mut bob = client(&url, "demo", "ACKBOB", &zk);
+    let line = Arc::new(AckHeld { inner: Some(ohttp(&url, "demo")), ..Default::default() });
+    let mut a = client_over(line.clone(), "ACKPROBER", &zk);
+    a.set_requests_open(true).unwrap();
+    let store = Arc::new(Kept::default());
+    a.persist_to(store.clone(), [7; 32]).unwrap();
+    a.sync(0).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    let responder = std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            ping.sync(1).unwrap();
+            for (user, token) in ping.take_probe_requests() {
+                ping.echo_probe(&user, token).unwrap();
+            }
+        }
+    });
+    let first = a.round_trip_probe("PING", 5000);
+    bob.send("ACKPROBER", Demo::Ping).unwrap();
+    drop(a);
+    // Another process on the saved state: it knows of nothing to acknowledge, and the hub hands both out again.
+    let mut again = Client::restore(line.clone(), store.0.lock().unwrap().as_ref().unwrap()).unwrap();
+    again.set_zk_params(&zk).unwrap();
+    line.on.store(true, Ordering::Relaxed);
+    let second = again.round_trip_probe("PING", 10_000);
+    line.on.store(false, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    responder.join().unwrap();
+    assert!(first.unwrap().is_some());
+    assert!(second.unwrap().is_some());
+    assert!(line.acks.load(Ordering::Relaxed) > 0, "nothing was left to acknowledge");
+    assert_eq!(line.waited_for.load(Ordering::Relaxed), 0, "the probe waited for its acknowledgement");
+    let got = messages(&again.sync(0).unwrap()) + messages(&again.sync(0).unwrap());
+    assert_eq!(got, 1, "the message that came meanwhile, once");
+    // All of it acknowledged: a restart finds nothing at the hub.
+    let mut last = Client::restore(line.clone(), store.0.lock().unwrap().as_ref().unwrap()).unwrap();
+    last.set_zk_params(&zk).unwrap();
+    line.on.store(true, Ordering::Relaxed);
+    let _ = last.sync(0).unwrap();
+    let acks = line.acks.swap(0, Ordering::Relaxed);
+    let _ = (acks, last.sync(0).unwrap());
+    assert_eq!(line.acks.load(Ordering::Relaxed), 0, "left at the hub");
+}
