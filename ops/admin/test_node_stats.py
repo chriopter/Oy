@@ -109,6 +109,24 @@ class EventsTests(unittest.TestCase):
                  self.entry(131, "oy: service ping: not started: the unit is wrong"), run(160, "ping/main: started (pid 3)"), run(170, "ping/main: started (pid 4)")]
         self.assertEqual(self.read((200, lines)), [[100, "svc-down", "ping", 100], [101, "svc-why", "ping: the unit is wrong", 131], [160, "svc-up", "ping", 160]])
 
+    def test_a_service_asleep_over_the_runners_restart_stays_up(self):
+        run = lambda s, m: self.entry(s, "oy-runner: " + m, ns.SERVICES_RUNNER)  # noqa: E731
+        stop = lambda s: self.entry(s, f"Stopping {ns.SERVICES_RUNNER} - Oy services...", "init.scope", "1", ns.SERVICES_RUNNER)  # noqa: E731
+        slept = [run(1, "ifttt/main: started (pid 1)"), run(2, "ping/main: started (pid 2)"),
+                 run(60, "ifttt/main (err): asleep after 60 s without work"), run(60.5, "ifttt: stopping")]
+        ping = [[110, "svc-down", "ping", 110], [111, "svc-up", "ping", 111]]
+        # Asleep since a round before: the hub keeps it asleep and says nothing, one that ran is down until it starts.
+        restarted = [stop(110), run(111, "ping/main: started (pid 3)")]
+        self.assertEqual(self.read((100, slept), (200, restarted)), ping)
+        # Woken later, then stopped with the runner as any that runs.
+        woken = [run(300, "ifttt/main: started (pid 4)"), stop(310)]
+        self.assertEqual(self.read((100, slept), (200, restarted), (400, woken)),
+                         [*ping, [310, "svc-down", "ifttt", 310], [310, "svc-down", "ping", 310]])
+        # Something came for it and it does not start: down from then on, till it does.
+        refused = [self.entry(300, "oy: service ifttt: not started: the unit is wrong"), run(400, "ifttt/main: started (pid 5)")]
+        self.assertEqual(self.read((100, slept), (200, restarted), (500, refused)),
+                         [*ping, [300, "svc-down", "ifttt", 300], [300, "svc-why", "ifttt: the unit is wrong", 300], [400, "svc-up", "ifttt", 400]])
+
     def test_a_service_that_never_started_is_logged_as_down(self):
         run = lambda s, m: self.entry(s, "oy-runner: " + m, ns.SERVICES_RUNNER)  # noqa: E731
         lines = [self.entry(10, "oy: service bot: not started: missing pin"), run(100, "bot/main: started (pid 9)")]

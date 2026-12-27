@@ -782,14 +782,15 @@ class Events:
 
     def add(self, ms: int, kind: str, detail: str) -> None:
         # A service asleep (Oy's idle services: woken by the next Yo) is up: the stop right after it is no outage, and
-        # of a service's comings and goings only the changes between down and up count.
+        # of a service's comings and goings only the changes between down and up count. Kept with the time it fell asleep
+        # (0: it runs): no process of it ends with the runner, and the hub wakes it after the runner's restart as before.
         if kind == "svc-asleep":
             self.services[detail] = ["up", ms]
             return
         if kind == "svc-down":
             for name in ([n for n in self.services] if detail == "*" else [detail]):
                 state, at = self.services.get(name, ("up", 0))
-                if state == "up" and (detail == "*" or ms - at > 5000):
+                if state == "up" and (not at if detail == "*" else ms - at > 5000):
                     self.services[name] = ["down", 0]
                     self.events.append([ms, "svc-down", name, ms])
             return
@@ -800,8 +801,8 @@ class Events:
                 return
         if kind == "svc-why":
             svc = detail.partition(":")[0]
-            if svc not in self.services:
-                # Never seen running on this node: treat as down so a service that fails to start at all is logged.
+            if svc not in self.services or self.services[svc][0] == "up" and self.services[svc][1]:
+                # Never seen running on this node, or asleep and not to be woken: down, so that it is logged.
                 self.services[svc] = ["down", 0]
                 self.events.append([ms, "svc-down", svc, ms])
             elif self.services[svc][0] == "up":
