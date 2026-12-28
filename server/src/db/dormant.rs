@@ -39,6 +39,9 @@ pub(crate) const IDLE_HOURS: u64 = 7 * 24 + KNOWN_HOURS;
 /// Once the last fetch the mesh knows is this old, the next is answered only when the mesh has it (`waking`): a hub cut
 /// off from the others answers nothing they never hear of for longer than this.
 pub(crate) const KNOWN_HOURS: u64 = 48;
+/// A device this young is answered though the mesh knows no fetch of it: one just signed in gets what waits for it while
+/// there is no leader. Without push it would be dormant 48 hours old (`NEVER_HOURS`), should this hub lose the note.
+pub(crate) const NEW_HOURS: u64 = 1;
 pub(crate) const REMOVED_HOURS: u64 = 90 * 24;
 /// Removed this long after its push service said the app was deleted.
 pub(crate) const PUSH_GONE_REMOVED_HOURS: u64 = 7 * 24;
@@ -252,20 +255,22 @@ pub(crate) const FETCHED: &str = "INSERT INTO device_fetched(device_id, first_at
     ON CONFLICT(device_id) DO UPDATE SET last_at = max(device_fetched.last_at, excluded.last_at)";
 
 /// Whether a fetch of the device now is in the mesh before it is answered: the last one known here `KNOWN_HOURS` old
-/// (the device may be dormant, or a hub cut off has noted none since), none known, or its app said to be deleted since
-/// then.
+/// (the device may be dormant, or a hub cut off has noted none since), none known of a device `NEW_HOURS` old, or its
+/// app said to be deleted since then.
 pub(crate) fn waking(conn: &Connection, device: &DeviceId, now: u64) -> rusqlite::Result<bool> {
-    let found: Option<(Option<i64>, Option<i64>)> = conn
+    let found: Option<(i64, Option<i64>, Option<i64>)> = conn
         .prepare_cached(
-            "SELECT f.last_at, g.at FROM account_device d LEFT JOIN device_fetched f ON f.device_id = d.id
+            "SELECT d.created_at, f.last_at, g.at FROM account_device d LEFT JOIN device_fetched f ON f.device_id = d.id
              LEFT JOIN device_push_gone g ON g.device_id = d.id WHERE d.id = ?1",
         )?
-        .query_row([device], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_row([device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let Some((last, gone)) = found else { return Ok(false) };
-    let Some(last) = last else { return Ok(true) };
-    let quiet = now.saturating_sub(last.max(0) as u64);
-    Ok(quiet >= KNOWN_HOURS * hour_ms() || gone.is_some_and(|gone| gone >= last))
+    let Some((created, last, gone)) = found else { return Ok(false) };
+    let since = |at: i64| now.saturating_sub(at.max(0) as u64);
+    Ok(match last {
+        Some(last) => since(last) >= KNOWN_HOURS * hour_ms() || gone.is_some_and(|gone| gone >= last),
+        None => since(created) >= NEW_HOURS * hour_ms() || gone.is_some(),
+    })
 }
 
 /// Whether a device's fetch is to be noted now: none noted, its last one `NOTE_EVERY_HOURS` old, or its push service
@@ -331,6 +336,8 @@ mod tests {
         conn.execute_batch(TABLES).unwrap();
         let (device, now) = ([1; 16], 1000 * H);
         assert!(waking(&conn, &device, now).unwrap(), "no fetch known yet");
+        assert!(waking(&conn, &device, H).unwrap(), "nor of one an hour old");
+        assert!(!waking(&conn, &device, H - 1).unwrap(), "one that signed in just now");
         assert!(!waking(&conn, &[2; 16], now).unwrap(), "no such device");
         let fetched = |at: u64| conn.execute(FETCHED, params![device, at as i64]).unwrap();
         for (hours, waits) in [(200, true), (72, true), (48, true), (47, false), (24, false), (0, false)] {
