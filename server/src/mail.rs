@@ -621,7 +621,9 @@ impl Hub {
     }
 
     /// The copies of devices dormant as this hub knows it, beside the delivery, which is answered already
-    /// (`Db::settle_asleep`). Too many of them at once: kept, their devices told as any.
+    /// (`Db::settle_asleep`). Those of devices that woke at another hub are told at once; the others' are taken back a
+    /// little later (`KEPT_FOR_WAKING`): a device may be waking just now, its fetch on the way to the mesh, and would miss
+    /// what came in that moment. Too many of them at once: kept, their devices told as any.
     fn settle(
         self: &Arc<Self>,
         user: UserId,
@@ -634,8 +636,22 @@ impl Hub {
         let Ok(place) = self.settling.clone().try_acquire_owned() else { return self.tell(asleep, told, runtime) };
         let (db, hub, here) = (self.db.clone(), Arc::downgrade(self), runtime.clone());
         runtime.spawn(async move {
-            let _place = place;
-            let settled = db.settle_asleep(&user, asleep, at, shown, shared).await;
+            let (asleep, woke) = db.woken_since(&user, asleep, at).await;
+            drop(place);
+            if let Some(hub) = hub.upgrade().filter(|_| !woke.is_empty()) {
+                hub.tell(woke, told, &here);
+            }
+            if asleep.is_empty() {
+                return;
+            }
+            tokio::time::sleep(crate::KEPT_FOR_WAKING).await;
+            let settled = {
+                let settling = hub.upgrade().map(|hub| hub.settling.clone());
+                match settling.and_then(|settling| settling.try_acquire_owned().ok()) {
+                    Some(_place) => db.settle_asleep(&user, asleep, at, shown, shared).await,
+                    None => Ok(asleep),
+                }
+            };
             match (settled, hub.upgrade()) {
                 (Ok(woke), Some(hub)) => hub.tell(woke, told, &here),
                 (Err(error), _) => eprintln!("oy: a dormant device's copy: {error}"),

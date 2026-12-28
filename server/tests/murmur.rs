@@ -1731,6 +1731,43 @@ fn unix_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
+/// A dormant device wakes just after a Yo was taken, its fetch on the way: a sender that wrote it a copy did not write in
+/// vain. It has the Yo once and nothing is missing. Before, the copy was taken back within a round trip of the answer. One
+/// that sleeps on has its copy taken back and misses it. One hour is 20 ms: dormant after 4.3 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_waking_as_a_yo_is_taken_keeps_its_copy() {
+    let cluster = MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+        cluster.dormant_hour = Some("20");
+    })
+    .await;
+    cluster.three_voters().await;
+    let (phones, hash) = devices_of_one_account(&cluster, "wakesnow", &[0, 1, 1]).await;
+    let (used, waking, sleeping) = (&phones[0], &phones[1], &phones[2]);
+    for _ in 0..25 {
+        assert_eq!(fetch_status(&cluster, used, 0).await, 200);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let sent = async || deliver_status(&cluster.urls[0], &used.user, &hash, 3).await;
+    assert_eq!(definite(sent).await, 202);
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let missed = |phone: &Phone| -> i64 {
+        let sql = "SELECT count(*) FROM device_left_out WHERE device_id = ?1";
+        cluster.db(0, "app").query_row(sql, [&phone.device], |r| r.get(0)).unwrap()
+    };
+    let mut had = 0;
+    let until = std::time::Instant::now() + Duration::from_secs(9);
+    while std::time::Instant::now() < until {
+        let ids: Vec<u64> = waking.inbox(&cluster.urls[2], 1).await.items.iter().map(|item| item.id).collect();
+        had += ids.len();
+        if !ids.is_empty() {
+            waking.ack(&cluster.urls[2], ids).await;
+        }
+    }
+    assert_eq!((had, missed(waking)), (1, 0), "it has the Yo once, and nothing is missing");
+    assert_eq!(missed(sleeping), 1, "one that slept on is noted");
+    assert_eq!(sleeping.inbox(&cluster.urls[1], 0).await.items.len(), 0, "and has no copy");
+}
+
 /// A dormant device's copy that could not be stored holds up nothing: the sender is answered at once and never sends again what
 /// the device in use has fetched meanwhile, which has each Yo once; the dormant one hears that it misses something.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

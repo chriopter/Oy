@@ -4042,6 +4042,20 @@ impl Db {
         Ok(asleep)
     }
 
+    /// Of `copies` stored at `at` for devices of `user` that were dormant as this hub knew it, on the mesh's word (a read
+    /// barrier): those of devices dormant still, and those of devices that woke at another hub; all of these when there is
+    /// no word to be had.
+    pub(crate) async fn woken_since(&self, user: &UserId, copies: Vec<Wake>, at: u64) -> (Vec<Wake>, Vec<Wake>) {
+        let Some(murm) = &self.murm else { return (Vec::new(), copies) };
+        if murm.fresh().await.is_err() {
+            return (Vec::new(), copies);
+        }
+        match self.asleep(user, at) {
+            Ok(asleep) => copies.into_iter().partition(|wake| asleep.contains(&wake.device_id)),
+            Err(_) => (Vec::new(), copies),
+        }
+    }
+
     /// What became of the copies stored at `at` for devices of `user` that were dormant as this hub knew it (`Wake::asleep`),
     /// on the mesh's word, a read barrier begun after they were stored: a device still dormant loses its copy again, and
     /// what its receiver would have been `shown` is noted as missing there, as every message while it sleeps. Returned

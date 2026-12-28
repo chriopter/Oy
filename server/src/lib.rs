@@ -375,6 +375,9 @@ std::thread_local! {
 
 /// How many deliveries wait at once for the mesh's word on dormant devices (`Hub::settling`).
 const SETTLING: usize = 256;
+/// How long a dormant device's copy is kept before it is taken back (`Hub::settle`): longer than a fetch that wakes it
+/// takes to be in the mesh.
+const KEPT_FOR_WAKING: std::time::Duration = std::time::Duration::from_secs(5);
 /// How many refused pushes wait at once to go again (`Hub::pushes_again`).
 const PUSHES_AGAIN: usize = 4096;
 
