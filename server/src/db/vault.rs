@@ -618,6 +618,45 @@ mod tests {
         one_vault_per_account(&mesh(dir.path()));
     }
 
+    /// The record of a device that holds the vault is not replaced from a build before it; one without the vault, and the
+    /// same device on a build of the vault's, replace it.
+    fn a_build_before_the_vault_replaces_no_storage(db: &Db) {
+        let (alice, bob) = (account(db, 1), account(db, 2));
+        let write = |n: u8, replaces: u64, data: &[u8], before: bool| match run(
+            db,
+            db.put_storage(&[n; 16], replaces, data, before, NOW),
+        )
+        .unwrap()
+        {
+            Write::Done(stored) => stored,
+            Write::Refused(conflict) => panic!("{conflict:?}"),
+        };
+        let mailbox = |n: u8| Mailbox { kind: wire::MAILBOX_DEVICE, id: vec![n; 32].into(), ..door(n) };
+        assert_eq!(write(1, 0, b"one", true), Ok(()), "no vault yet");
+        assert_eq!(put(db, alice, 0, &[mailbox(1), door(3)]), Put::Done);
+        assert_eq!(write(1, 1, b"two", true), Err(None), "holds the vault");
+        assert_eq!(write(1, 0, b"two", true), Err(None));
+        assert_eq!(write(1, 1, b"two", false), Ok(()), "on a build of the vault's");
+        assert_eq!(write(1, 1, b"three", false), Err(Some((2, b"two".to_vec()))), "came second");
+        assert_eq!(put(db, bob, 0, &[mailbox(9)]), Put::Done);
+        assert_eq!(write(2, 0, b"bob", true), Ok(()), "another device holds the vault, this one does not");
+        assert_eq!(write(2, 0, b"eve", true), Err(Some((1, b"bob".to_vec()))), "came second");
+        fresh(db);
+        assert_eq!(db.storage(&alice).unwrap(), Some((2, b"two".to_vec())));
+        assert_eq!(db.storage(&bob).unwrap(), Some((1, b"bob".to_vec())));
+    }
+
+    #[test]
+    fn a_build_before_the_vault_replaces_no_storage_standalone() {
+        a_build_before_the_vault_replaces_no_storage(&Db::open(":memory:").unwrap());
+    }
+
+    #[test]
+    fn a_build_before_the_vault_replaces_no_storage_through_the_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        a_build_before_the_vault_replaces_no_storage(&mesh(dir.path()));
+    }
+
     /// A vault written without a device notes that one as removed, by its key.
     fn only_the_device_meant_is_noted_as_removed(db: &Db) {
         let user = account(db, 1);

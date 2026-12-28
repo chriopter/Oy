@@ -630,6 +630,9 @@ pub(crate) async fn delete_account(State(hub): Hubs, Auth(device, _): Auth) -> R
 
 // ---- storage (spec 4.3) ----
 
+/// A record sealed under no key.
+const HELD_BACK: &[u8] = &[0; 64];
+
 /// `GET /v1/storage`: `404` while there is none.
 pub(crate) async fn get_storage(State(hub): Hubs, Auth(device, _): Auth) -> Res<Vec<u8>> {
     // "None yet" from a copy behind the others would start the account's storage anew.
@@ -639,7 +642,13 @@ pub(crate) async fn get_storage(State(hub): Hubs, Auth(device, _): Auth) -> Res<
 }
 
 /// `PUT /v1/storage`: replaces it if the request names the version stored now; else `409` with that one.
-pub(crate) async fn put_storage(State(hub): Hubs, Auth(device, body): Auth) -> Res<StatusCode> {
+///
+/// In the dry run `409` also for a device that holds the vault but is back on a build from before it (Yo 1.0.3): that
+/// build seals the record under the vault's key, which the account's devices without the vault cannot open, and which
+/// tells the others that the old path is off. It gets a record it cannot open (`HELD_BACK`), not the one stored: with
+/// that one it writes again at once and at every sync, for good; with this it leaves the storage alone, says nothing,
+/// still reads what the others write, and goes on with its own changes once it is a build of the vault's again.
+pub(crate) async fn put_storage(State(hub): Hubs, headers: HeaderMap, Auth(device, body): Auth) -> Res<StatusCode> {
     let request: api::Storage = decode(&body)?;
     if request.data.as_slice().len() > limits::MAX_STORAGE_LEN {
         return Err(refuse(StatusCode::PAYLOAD_TOO_LARGE));
@@ -647,9 +656,13 @@ pub(crate) async fn put_storage(State(hub): Hubs, Auth(device, body): Auth) -> R
     if request.data.as_slice().is_empty() {
         return Err(bad());
     }
-    let stored =
-        hub.db.put_storage(&device.device_id, request.version, request.data.as_slice(), now_ms()).await?.done()?;
-    if let Err((version, data)) = stored {
+    let (id, data, before) = (&device.device_id, request.data.as_slice(), crate::vault::before(&device.app, &headers));
+    let stored = hub.db.put_storage(id, request.version, data, before, now_ms()).await?.done()?;
+    if let Err(current) = stored {
+        let Some((version, data)) = current else {
+            let held = api::Storage { version: request.version, data: HELD_BACK.to_vec().into() };
+            return Err(Refusal(StatusCode::CONFLICT, encode(&held)));
+        };
         // This very write, stored by this request sent before (its answer lost, or "later" with the outcome unknown,
         // committed after all): done, not `409` (a client merging its own data into itself would write it again).
         if version == request.version.wrapping_add(1) && data == request.data.as_slice() {

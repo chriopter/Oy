@@ -3,6 +3,8 @@
 //! account key alone is refused; a device let in by a signed-in one, a sibling from before, and a device taken out
 //! with a new vault key it never sees. An app without the setting sees none of it.
 
+mod mesh_harness;
+
 use oy_client::demo::Demo;
 use oy_client::vault::{BackupStatus, Migrated, VaultScope};
 use oy_client::{Error, Event, Memory, Push, Response, Transport};
@@ -9343,5 +9345,233 @@ fn keeps_every_friend(url: &str, zk: &[u8], seed: u64, with_old: bool, trace: &s
         assert_eq!(names(new.client()), there, "a new device, on demand {on_demand:?}");
     }
     drop(devices);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same client as one build or another, at one node or another: the line in use of several.
+struct Lines(Vec<Arc<dyn Transport>>, std::sync::atomic::AtomicUsize);
+
+impl Lines {
+    fn new(lines: Vec<Arc<dyn Transport>>) -> Arc<Lines> {
+        Arc::new(Lines(lines, 0.into()))
+    }
+}
+
+impl Transport for Lines {
+    fn request(&self, method: &str, path: &str, headers: &[(String, String)], body: &[u8]) -> Result<Response, String> {
+        self.0[self.1.load(std::sync::atomic::Ordering::SeqCst)].request(method, path, headers, body)
+    }
+
+    fn authenticated(&self) -> bool {
+        true
+    }
+}
+
+/// `c` writes the stored record again over its line `line`: the status, and whether it is held back (a record nobody
+/// can open for an answer).
+fn writes_storage(c: &mut Client, lines: &Lines, line: usize) -> (u16, bool) {
+    lines.1.store(line, std::sync::atomic::Ordering::SeqCst);
+    let stored = c.signed_for_tests("GET", oyip::net::api::STORAGE, &[]).unwrap();
+    assert_eq!(stored.status, 200);
+    let answer = c.signed_for_tests("PUT", oyip::net::api::STORAGE, &stored.body).unwrap();
+    let held = |body: &[u8]| oyip::decode::<oyip::net::api::Storage>(body).unwrap().data.as_slice() == [0; 64];
+    (answer.status, answer.status == 409 && held(&answer.body))
+}
+
+/// In the dry run a device that holds the vault writes no storage from a build before it: that build seals it under the
+/// vault's key. Alone it, by the build the request names: a later build or a platform not listed writes, as does a
+/// device of the same account and old build that holds no vault.
+#[test]
+fn a_vaults_device_on_a_build_before_it_writes_no_storage() {
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let builds = ["ios/100", "ios/99", "cli/1", "android/1"];
+    let lines = Lines::new(builds.map(|build| ohttp_as(&url, "dry", build)).into());
+    let mut a = register(lines.clone(), "BACKBEFORE", None, &zk);
+    befriend(&mut a, 0..2);
+    go_on(&mut a).unwrap();
+    assert_eq!(writes_storage(&mut a, &lines, 1), (204, false), "no vault yet");
+    lines.1.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let old = Lines::new(vec![ohttp_as(&url, "dry", "ios/99")]);
+    let mut c = register(old.clone(), "BACKBEFORE", Some(a.account_secret()), &zk);
+    for _ in 0..2 {
+        assert_eq!(writes_storage(&mut a, &lines, 1), (409, true), "back on a build before the vault");
+        assert_eq!(writes_storage(&mut c, &old, 0), (204, false), "never had the vault");
+        for line in [0, 2, 3] {
+            assert_eq!(writes_storage(&mut a, &lines, line), (204, false), "{}", builds[line]);
+        }
+    }
+}
+
+/// The same in a mesh, whichever node is asked, its leader too; and while the nodes are updated one by one
+/// (`OY_OLD_BIN`: the release before): the updated ones hold such a write back, the others not yet.
+#[test]
+#[ignore = "needs OY_BIN and OY_OLD_BIN (the release before)"]
+fn every_node_holds_back_a_build_before_the_vault() {
+    let old = std::path::PathBuf::from(std::env::var_os("OY_OLD_BIN").expect("OY_OLD_BIN: the `oy` of before"));
+    let section = "vault = true\nvault_min_build = [\"ios/100\"]";
+    let mut mesh = mesh_harness::Mesh::start(&old, 3, section, "", false);
+    let at = |build: &str| -> Vec<Arc<dyn Transport>> {
+        let line = |url: &String| -> Arc<dyn Transport> { mesh_harness::Inside::with_app(url, 0, build) };
+        mesh.urls().iter().map(line).collect()
+    };
+    let lines = Lines::new([at("demo/ios/100"), at("demo/ios/99")].concat());
+    let mut a = mesh_harness::register(lines.clone(), "BACKINMESH", None, &mesh.zk);
+    a.set_vault_scope(VaultScope::new("test.example", "demo").unwrap());
+    befriend(&mut a, 0..2);
+    go_on(&mut a).unwrap();
+    assert!(matches!(a.migrate_to_vault(None).unwrap(), Migrated::Made { .. }));
+    let without = Lines::new(at("demo/ios/99"));
+    let mut c = mesh_harness::register(without.clone(), "BACKINMESH", Some(a.account_secret()), &mesh.zk);
+    for updated in 0..=3 {
+        if updated > 0 {
+            mesh.nodes[updated - 1].bin = mesh_harness::binary();
+            mesh.restart(updated - 1);
+        }
+        for _ in 0..2 {
+            for node in 0..3 {
+                let back = if node < updated { (409, true) } else { (204, false) };
+                assert_eq!(writes_storage(&mut a, &lines, 3 + node), back, "{updated} updated, node {node}");
+                assert_eq!(writes_storage(&mut a, &lines, node), (204, false), "{updated} updated, node {node}");
+                assert_eq!(writes_storage(&mut c, &without, node), (204, false), "{updated} updated, node {node}");
+            }
+        }
+        let leaders = mesh.nodes.iter().map(|n| n.status()["role"].to_string()).collect::<Vec<_>>();
+        println!("{updated} of 3 updated: {leaders:?}");
+    }
+}
+
+/// A device of Yo 1.0.3 (`APP_103`: `dev/tests/app_103.rs` built in v0.4.0), its state in a database as the app's.
+struct Store103<'a> {
+    url: &'a str,
+    zk: &'a [u8],
+    name: &'a str,
+    file: std::path::PathBuf,
+    /// It holds the vault: the hub holds back what it writes, which it says nowhere but in its diagnostics, once.
+    back: bool,
+}
+
+impl Store103<'_> {
+    /// Does `steps`, one word list each; what it shows after them, nothing failed.
+    fn does(&self, steps: &[&[&str]]) -> serde_json::Value {
+        let state = self.file.with_extension("json");
+        std::fs::write(&state, serde_json::to_vec(&(self.url, self.zk, self.name, steps)).unwrap()).unwrap();
+        let mut app = std::process::Command::new(std::env::var("APP_103").expect("APP_103"));
+        app.env("STATE", &state).env("DB", &self.file).env("APP", "dry/ios/99").arg("--nocapture");
+        let ran = app.output().unwrap();
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+        let shows: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        assert_eq!(shows["failed"], serde_json::json!([]), "{shows}");
+        assert_eq!(shows["locked"], self.back, "{shows}");
+        let why = shows["why"].as_array().unwrap();
+        assert!(why.len() <= self.back.into() && why.iter().all(|w| w == "storage: protocol: storage"), "{shows}");
+        shows
+    }
+}
+
+/// The dry run as live is, and a phone with the vault goes back to Yo 1.0.3 for days: a phone of 1.0.3 without the vault
+/// and one signed in there meanwhile have every friend, the old path stays on at the one of this build, Yos go both
+/// ways, nothing fails on its screen, and what it asks of the hub stays bounded. Its own change waits, and is
+/// everywhere once it is updated.
+#[test]
+#[ignore = "needs APP_103"]
+fn a_phone_back_on_the_store_version() {
+    const DAYS: usize = 30;
+    let (url, zk) = hub();
+    let zk = zk.of("dry").to_vec();
+    let transport = ohttp_as(&url, "dry", "ios/100");
+    let name = "BACKFORDAYS";
+    let dir = std::env::temp_dir().join(format!("oy-103-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = |file: &str| Store103 { url: &url, zk: &zk, name, file: dir.join(file), back: file == "a" };
+    let mut a = register(transport.clone(), name, None, &zk);
+    let mut mia = register(transport.clone(), "MIAFORDAYS", None, &zk);
+    let me = a.user_id().to_owned();
+    let secret: String = a.account_secret().iter().map(|b| format!("{b:02x}")).collect();
+    let code = oy_client::backup::new_recovery_key();
+    let none = oyip::seal::backup::PasskeyDoor::None;
+    a.put_backup(&oy_client::backup::make(&oy_client::backup::new_k(), secret.as_bytes(), &code, none).unwrap())
+        .unwrap();
+    assert!(matches!(a.migrate_to_vault(Some(&code.to_string())).unwrap(), Migrated::Made { .. }));
+    a.keychain_door_saved().unwrap();
+    a.persist_to(Arc::new(oy_client::statedb::DbStore::new(database(&dir.join("a")), None, None)), [9; 32]).unwrap();
+    befriend(&mut a, 0..50);
+    go_on(&mut a).unwrap();
+    let mut b = through(transport.clone(), &DoorSecret::recovery_key(&code), &zk);
+    go_on(&mut b).unwrap();
+    let c = old("c");
+    c.does(&[&["keychain", &secret]]);
+    drop(a);
+
+    let phone = old("a");
+    let pals = |shows: &serde_json::Value, of: std::ops::Range<u64>| {
+        of.filter(|n| shows["friends"].get(pal(*n)).is_some()).count()
+    };
+    let shows = phone.does(&[&["start"], &["friend", &pal(50), "Of 103"], &["start"]]);
+    assert_eq!((pals(&shows, 0..51), &shows["saved"]), (51, &false.into()), "its own change waits");
+    // Days: each a start, a Yo that comes, one that goes, and turns with nothing new. Beside it the same without the vault.
+    let mut asked = [("back", &phone), ("no vault", &c)].map(|(what, device)| (what, device, vec![]));
+    for day in 0..DAYS {
+        minutes_later(&mut mia, day as u64 * 24 * 60);
+        mia.send(&me, Demo::Text(format!("day {day}"))).unwrap();
+        mia.sync(0).unwrap();
+        if day == 9 {
+            befriend(&mut b, 60..61);
+            b.remove_friend(&pal(0)).unwrap();
+        }
+        go_on(&mut b).unwrap();
+        for (what, device, asked) in &mut asked {
+            let text = format!("{what} {day}");
+            for (kind, steps) in [
+                ("a Yo comes", vec![vec!["sync"]]),
+                ("a start", vec![vec!["start"]]),
+                ("nothing new", vec![vec!["sync"]; 10]),
+                ("one goes", vec![vec!["send", mia.user_id(), &text], vec!["sync"]]),
+            ] {
+                let steps: Vec<&[&str]> = std::iter::once(&["open"][..]).chain(steps.iter().map(|s| &s[..])).collect();
+                let shows = device.does(&steps);
+                if kind == "a Yo comes" {
+                    assert!(shows["got"].to_string().contains(&format!("\"day {day}\"")), "{what} {day}: {shows}");
+                }
+                let put = shows["asked"]["PUT /v1/storage"].as_array();
+                assert!(
+                    put.is_none() || !device.back,
+                    "asked once, never again: day {day}, {kind}: {}",
+                    shows["asked"]
+                );
+                asked.push((day, kind, shows["asked"].clone()));
+            }
+            self::text(&mut mia, &text);
+        }
+        assert!(!b.vault_enforced(), "the old path stays on");
+    }
+    for (what, _, asked) in &asked {
+        for kind in ["a Yo comes", "a start", "nothing new", "one goes"] {
+            let of = |day: usize| asked.iter().find(|(d, k, _)| *d == day && *k == kind).map(|(.., n)| n.to_string());
+            println!("{what}, {kind}:\n  day 1 {}\n  last {}", of(1).unwrap(), of(DAYS - 1).unwrap());
+        }
+    }
+    let shows = phone.does(&[&["start"]]);
+    assert_eq!((pals(&shows, 0..1), pals(&shows, 1..51), pals(&shows, 60..61)), (0, 50, 1), "it follows the others");
+    assert_eq!(pals(&c.does(&[&["start"]]), 0..61), 50, "all but the one that waits");
+    for (n, sign_in) in [("d", ["keychain", &secret]), ("e", ["recovery", &code.to_string()])] {
+        assert_eq!(pals(&old(n).does(&[&sign_in]), 0..61), 50, "{n} signs in on 1.0.3");
+    }
+    // Updated: written at once, without anyone's doing.
+    let mut a = ready(Client::open_backed(transport.clone(), database(&dir.join("a")), [9; 32]).unwrap(), &zk);
+    go_on(&mut a).unwrap();
+    go_on(&mut b).unwrap();
+    let ends = |c: &Client| -> Vec<String> { names(c).into_keys().collect() };
+    let mut all: Vec<String> = (1..51).chain([60]).map(pal).chain([mia.user_id().to_owned()]).collect();
+    all.sort();
+    assert_eq!(
+        (ends(&a), ends(&b)),
+        (all.clone(), all),
+        "every friend, whoever was written to, and not the one removed"
+    );
+    assert_eq!(pals(&c.does(&[&["start"]]), 0..61), 51);
+    assert!(!a.vault_enforced() && !b.vault_enforced());
     let _ = std::fs::remove_dir_all(dir);
 }

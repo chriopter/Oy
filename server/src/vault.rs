@@ -31,6 +31,18 @@ pub(crate) fn seen(app: &crate::apps::App, headers: &HeaderMap) -> bool {
     }
 }
 
+/// Whether the request names a build from before the vault's first one (`vault_min_build`) while the old path is still
+/// the account's (the dry run). Only one it names: no `Yo-App`, or a platform not listed, is none.
+pub(crate) fn before(app: &crate::apps::App, headers: &HeaderMap) -> bool {
+    is_before(&app.config, crate::request::named_app(headers).map(|(_, named, _)| named))
+}
+
+fn is_before(config: &crate::config::AppConfig, named: Option<&str>) -> bool {
+    let named = named.and_then(crate::config::app).filter(|_| config.vault && !config.vault_enforce);
+    named
+        .is_some_and(|(platform, build)| config.vault_min_app.iter().any(|(p, first)| *p == platform && build < *first))
+}
+
 /// The vault shown to this request (`seen`), else `404` (spec 2.6: nothing of it shows where it is off).
 fn on(app: &crate::apps::App, headers: &HeaderMap) -> Res<()> {
     match seen(app, headers) {
@@ -369,5 +381,32 @@ impl Hub {
         }
         let gone = self.db.reset_vaults(app).await.map_err(Error::other)?;
         Ok(format!("{gone} vaults of {app} deleted: each device makes its vault again with its next start"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_before;
+    use crate::config::AppConfig;
+
+    /// Held back is only who names a build before the vault's first one, and only in the dry run.
+    #[test]
+    fn before_the_vault_is_only_a_build_that_says_so() {
+        let mut config = AppConfig::for_tests("yo");
+        config.vault = true;
+        config.vault_min_app = vec![("ios".into(), 100), ("cli".into(), 100)];
+        for old in ["ios/99", "ios/0", "cli/99"] {
+            assert!(is_before(&config, Some(old)), "{old}");
+        }
+        for other in ["ios/100", "ios/101", "cli/100", "android/1", "watchos/1", "yogpt/0", "ios", ""] {
+            assert!(!is_before(&config, Some(other)), "{other}");
+        }
+        assert!(!is_before(&config, None), "names none");
+        config.vault_enforce = true;
+        assert!(!is_before(&config, Some("ios/99")), "the old path off");
+        (config.vault, config.vault_enforce) = (false, false);
+        assert!(!is_before(&config, Some("ios/99")), "no vault");
+        (config.vault, config.vault_min_app) = (true, vec![]);
+        assert!(!is_before(&config, Some("ios/99")), "no first build");
     }
 }

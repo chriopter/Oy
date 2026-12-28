@@ -2973,27 +2973,33 @@ impl Db {
         })
     }
 
-    /// Replaces a user's storage if it is at version `replaces` (0: none); else `Err` with the current one.
+    /// Replaces a user's storage if it is at version `replaces` (0: none); else `Err` with the current one. `before`:
+    /// the device is on a build from before the vault; if it holds the vault, nothing is replaced: `Err(None)`
+    /// (`account::put_storage`).
     pub async fn put_storage(
         &self,
         device: &DeviceId,
         replaces: u64,
         data: &[u8],
+        before: bool,
         now: u64,
-    ) -> rusqlite::Result<Write<Result<(), Sealed>>> {
+    ) -> rusqlite::Result<Write<Result<(), Option<Sealed>>>> {
         if let Some(m) = &self.murm {
             let batch = vec![
                 statement("INSERT INTO account_storage SELECT d.user_id,?2+1,?3,?4 FROM account_device d WHERE d.id=?1
                     AND coalesce((SELECT version FROM account_storage WHERE user_id=d.user_id),0)=?2
+                    AND NOT (?5 AND EXISTS(SELECT 1 FROM account_mailbox WHERE user_id=d.user_id AND kind=0 AND id=d.device_key))
                     ON CONFLICT(user_id) DO UPDATE SET version=excluded.version,data=excluded.data,updated_at=excluded.updated_at",
-                    params![device,replaces,data,now])?,
-                statement("SELECT coalesce(s.version,0),coalesce(s.data,x'') FROM account_device d LEFT JOIN account_storage s ON s.user_id=d.user_id WHERE d.id=?",params![device])?,
+                    params![device,replaces,data,now,before])?,
+                statement("SELECT coalesce(s.version,0),coalesce(s.data,x''),?2 AND EXISTS(SELECT 1 FROM account_mailbox WHERE user_id=d.user_id AND kind=0 AND id=d.device_key)
+                    FROM account_device d LEFT JOIN account_storage s ON s.user_id=d.user_id WHERE d.id=?1",params![device,before])?,
             ];
             let r = m.batch(batch).await?;
             return Ok(match r[1].rows.first() {
                 None => Write::Refused(Conflict::DeviceGone),
                 Some(_) if r[0].changes > 0 => Write::Done(Ok(())),
-                Some(row) => Write::Done(Err((field(row, 0)?, field(row, 1)?))),
+                Some(row) if field::<u64>(row, 2)? != 0 => Write::Done(Err(None)),
+                Some(row) => Write::Done(Err(Some((field(row, 0)?, field(row, 1)?)))),
             });
         }
         self.as_device(device, |tx, user| {
@@ -3002,8 +3008,15 @@ impl Db {
                     Ok((row.get::<_, i64>(0)? as u64, row.get(1)?))
                 })?
                 .unwrap_or_default();
+            let mut holds = tx.prepare_cached(
+                "SELECT 1 FROM account_device d JOIN account_mailbox m
+                 ON m.user_id = d.user_id AND m.kind = 0 AND m.id = d.device_key WHERE d.id = ?1",
+            )?;
+            if before && holds.exists([device])? {
+                return Ok(Write::Done(Err(None)));
+            }
             if current.0 != replaces {
-                return Ok(Write::Done(Err(current)));
+                return Ok(Write::Done(Err(Some(current))));
             }
             tx.prepare_cached(
                 "INSERT INTO account_storage (user_id, version, data, updated_at) VALUES (?1, ?2, ?3, ?4)
