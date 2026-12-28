@@ -2,17 +2,18 @@
 //! Someone who does not open Yo for a long time loses nothing: only a device **beside another one in use** is ever
 //! dormant.
 //!
-//! A device is **idle** once it has not fetched for `IDLE_HOURS` (7 days; any fetch: the app, its notification
-//! extension on a push, a background fetch, the watch), or once it is `NEVER_HOURS` (48 h) old without push and
-//! without a fetch (a registration left behind: a sign-up tried again, a link given up). An idle device is
-//! **dormant** only while its account has another device that is not idle; an account whose devices are all idle has
-//! none dormant (the one with the latest fetch is its last, and its devices all keep their copies, 30 days and the
-//! cap), so senders always have devices to write to. Dormant, a device is left out of its account's devices as
-//! senders see them (`roster`, a lookup's bundles): senders encrypt nothing for it, the hub stores nothing for it, a
-//! photo's fetches do not count it, and no push goes to it (a push announces a stored copy; one without would wake an
-//! app to nothing). A sender that still writes it a copy (an app that read the devices before) is not refused: that
-//! copy is dropped. Its first fetch wakes it: it is in the devices again and gets new copies; what came while it slept
-//! is not there for it (its account's other devices have it, and the account's state is in its storage).
+//! A device is **idle** once the mesh has known of no fetch for 9 days (`IDLE_HOURS`: the 7 promised, and 2 it may
+//! not have heard of; any fetch: the app, its notification extension on a push, a background fetch, the watch), or
+//! once it is `NEVER_HOURS` (48 h) old without push and without a fetch (a registration left behind: a sign-up
+//! tried again, a link given up). An idle device is **dormant** only while its account has another device that is
+//! not idle; an account whose devices are all idle has none dormant (the one with the latest fetch is its last, and
+//! its devices all keep their copies, 30 days and the cap), so senders always have devices to write to. Dormant, a
+//! device is left out of its account's devices as senders see them (`roster`, a lookup's bundles): senders encrypt
+//! nothing for it, the hub stores nothing for it, a photo's fetches do not count it, and no push goes to it (a push
+//! announces a stored copy; one without would wake an app to nothing). A sender that still writes it a copy (an app
+//! that read the devices before) is not refused: that copy is dropped. Its first fetch wakes it: it is in the
+//! devices again and gets new copies; what came while it slept is not there for it (its account's other devices
+//! have it, and the account's state is in its storage).
 //! A device whose push service says its app was deleted (APNs 410 Unregistered, FCM UNREGISTERED, UnifiedPush 404
 //! or 410: `device_push_gone`) is idle at once, and removed `PUSH_GONE_REMOVED_HOURS` (7 days) after, unless it
 //! fetches again (it wakes as any, and sets a new token).
@@ -22,7 +23,8 @@
 //! `inactive`. A bot's devices (`is_bot`: the operator's services) are never dormant.
 //!
 //! Mesh-wide by the synced tables alone, so every node decides the same: `device_fetched` (a device's first and last
-//! fetch, written by the node it fetches through, at most every `NOTE_EVERY_HOURS`) and `node_dormant` (each node's
+//! fetch, written by the node it fetches through, at most every `NOTE_EVERY_HOURS`; a fetch is answered before the
+//! mesh has it only if the mesh knows one of the last `KNOWN_HOURS`, `waking`) and `node_dormant` (each node's
 //! release does this, since when). While a member does not say so (a release before, in a rolling update), nobody is
 //! dormant; a device that registered before every member said so is never idle for "never fetched" (a node of a
 //! release before may have served its fetches), only for an idle week counted from then.
@@ -31,8 +33,12 @@ use oyip::DeviceId;
 use rusqlite::{params, Connection, OptionalExtension};
 
 pub(crate) const NEVER_HOURS: u64 = 48;
-/// A week, and the half day by which a noted last fetch may be old (`NOTE_EVERY_HOURS`): never a day too soon.
-pub(crate) const IDLE_HOURS: u64 = 7 * 24 + NOTE_EVERY_HOURS;
+/// A week, and the time by which a last fetch the mesh knows may be older than the last one answered (`KNOWN_HOURS`):
+/// never a day too soon.
+pub(crate) const IDLE_HOURS: u64 = 7 * 24 + KNOWN_HOURS;
+/// Once the last fetch the mesh knows is this old, the next is answered only when the mesh has it (`waking`): a hub cut
+/// off from the others answers nothing they never hear of for longer than this.
+pub(crate) const KNOWN_HOURS: u64 = 48;
 pub(crate) const REMOVED_HOURS: u64 = 90 * 24;
 /// Removed this long after its push service said the app was deleted.
 pub(crate) const PUSH_GONE_REMOVED_HOURS: u64 = 7 * 24;
@@ -240,24 +246,26 @@ pub(crate) const NOTE: &str = "INSERT INTO node_dormant(node, member, since, at)
                 ELSE excluded.since END,
         member = excluded.member, at = excluded.at";
 
-/// A fetch noted (`device_fetched`): its first and its last.
-pub(crate) const FETCHED: &str = "INSERT INTO device_fetched(device_id, first_at, last_at) VALUES (?1, ?2, ?2)
+/// A fetch noted (`device_fetched`): its first and its last; nothing for a device that is gone.
+pub(crate) const FETCHED: &str = "INSERT INTO device_fetched(device_id, first_at, last_at)
+    SELECT id, ?2, ?2 FROM account_device WHERE id = ?1
     ON CONFLICT(device_id) DO UPDATE SET last_at = max(device_fetched.last_at, excluded.last_at)";
 
-/// Whether a fetch of the device now may be its waking, with a day's room (another node may know less of it): idle
-/// for nearly a week, never fetched for nearly 48 hours, or its app said to be deleted since its last fetch.
+/// Whether a fetch of the device now is in the mesh before it is answered: the last one known here `KNOWN_HOURS` old
+/// (the device may be dormant, or a hub cut off has noted none since), none known, or its app said to be deleted since
+/// then.
 pub(crate) fn waking(conn: &Connection, device: &DeviceId, now: u64) -> rusqlite::Result<bool> {
-    let found: Option<(i64, Option<i64>, Option<i64>)> = conn
+    let found: Option<(Option<i64>, Option<i64>)> = conn
         .prepare_cached(
-            "SELECT d.created_at, f.last_at, g.at FROM account_device d LEFT JOIN device_fetched f ON f.device_id = d.id
+            "SELECT f.last_at, g.at FROM account_device d LEFT JOIN device_fetched f ON f.device_id = d.id
              LEFT JOIN device_push_gone g ON g.device_id = d.id WHERE d.id = ?1",
         )?
-        .query_row([device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row([device], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some((created, last, gone)) = found else { return Ok(false) };
-    let quiet = now.saturating_sub(last.unwrap_or(created).max(0) as u64);
-    let hours = if last.is_some() { IDLE_HOURS - 24 } else { NEVER_HOURS - 24 };
-    Ok(quiet >= hours * hour_ms() || gone.is_some_and(|gone| gone >= last.unwrap_or(0)))
+    let Some((last, gone)) = found else { return Ok(false) };
+    let Some(last) = last else { return Ok(true) };
+    let quiet = now.saturating_sub(last.max(0) as u64);
+    Ok(quiet >= KNOWN_HOURS * hour_ms() || gone.is_some_and(|gone| gone >= last))
 }
 
 /// Whether a device's fetch is to be noted now: none noted, its last one `NOTE_EVERY_HOURS` old, or its push service
@@ -308,6 +316,36 @@ mod tests {
         let pushed = device(2, true, 10 * H, None);
         assert_eq!(at(58 * H).idle(&pushed), None, "a device with push is not dormant for never fetching");
         assert_eq!(at(10 * H + IDLE_HOURS * H).idle(&pushed), Some(10 * H + IDLE_HOURS * H));
+    }
+
+    /// What a hub answers without the mesh knowing of it may make the last fetch known too old, never by more than idle
+    /// allows for: a device that fetched within 7 days is not dormant.
+    #[test]
+    fn a_fetch_waits_for_the_mesh_once_the_last_one_known_is_two_days_old() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE account_device (id BLOB PRIMARY KEY, created_at INTEGER NOT NULL);
+             INSERT INTO account_device VALUES (x'01010101010101010101010101010101', 0);",
+        )
+        .unwrap();
+        conn.execute_batch(TABLES).unwrap();
+        let (device, now) = ([1; 16], 1000 * H);
+        assert!(waking(&conn, &device, now).unwrap(), "no fetch known yet");
+        assert!(!waking(&conn, &[2; 16], now).unwrap(), "no such device");
+        let fetched = |at: u64| conn.execute(FETCHED, params![device, at as i64]).unwrap();
+        for (hours, waits) in [(200, true), (72, true), (48, true), (47, false), (24, false), (0, false)] {
+            fetched(now - hours * H);
+            assert_eq!(waking(&conn, &device, now).unwrap(), waits, "the last one known {hours} hours ago");
+        }
+        // The last answered unknown to the mesh, as late as it can be.
+        let known = device_of_last(100 * H);
+        let answered = 100 * H + KNOWN_HOURS * H - 1;
+        assert_eq!(at(answered + 7 * 24 * H).idle(&known), None, "it fetched within 7 days");
+        assert_eq!(conn.execute(FETCHED, params![[2u8; 16], 5]).unwrap(), 0, "a device that is gone");
+    }
+
+    fn device_of_last(last: u64) -> DeviceState {
+        device(1, true, 0, Some((H, last)))
     }
 
     #[test]

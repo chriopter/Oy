@@ -1267,8 +1267,9 @@ pub(crate) async fn get_inbox(State(hub): Hubs, method: Method, uri: Uri, header
         })
         .await??;
     let (fetching, (id, reads), first, mut prekeys_left, mut came, waking, missed) = hub.known(read).await?;
-    // A device that may be dormant (db/dormant.rs) is awake in the mesh before it is answered: no Yo sent after this
-    // fetch misses it, and it is not removed.
+    // The mesh has not heard of the device for two days (db/dormant.rs): it does before this is answered, or it is
+    // "later". No Yo sent after this fetch misses it, it is not removed, and no hub cut off from the others answers a
+    // device for days that they take for dormant.
     if waking {
         hub.db.wake(&id, crate::now_ms()).await?;
     }

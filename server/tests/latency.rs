@@ -2188,7 +2188,7 @@ async fn a_dormant_device_holds_up_no_yo_to_the_one_in_use() {
         accounts.push((label, all_in_use, phones));
     }
     // An idle week and more: only those in use fetch, the others in use in Asia.
-    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 9);
+    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 11);
     while Instant::now() < until {
         for (_, all, phones) in &accounts {
             drain(&phones[0], here).await;
@@ -2270,7 +2270,7 @@ async fn no_yo_comes_twice_while_dormant_devices_change() {
     }
     let hashes = [devices::hash(&public(&account), &keys), devices::hash(&public(&account), &keys[..2])];
     let phones: Vec<Arc<Phone>> = phones.into_iter().map(Arc::new).collect();
-    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 9);
+    let until = Instant::now() + Duration::from_millis(HOUR * 24 * 11);
     while Instant::now() < until {
         drain(&phones[0], &urls[2]).await;
         tokio::time::sleep(Duration::from_millis(300)).await;

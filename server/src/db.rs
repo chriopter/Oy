@@ -73,6 +73,53 @@ pub(crate) const YO_STORE: &str = "!yo-store:";
 const STANDALONE: &str = "standalone";
 /// A device's fetch noted again from this node at most this often while the mesh has not taken the last one yet.
 const FETCH_NOTED_AT_MOST: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long after a fetch's note failed those that failed are tried again (`Unnoted`), and how many are kept: past that
+/// a device's next fetch notes it.
+const UNNOTED_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+const UNNOTED_MOST: usize = 4096;
+/// How many of them go in one write.
+const UNNOTED_AT_ONCE: usize = 256;
+
+/// Fetches answered here whose note the mesh did not take (this hub cut off, no leader): the newest of each device, kept
+/// with the time it was, until the mesh has it. Late is as good: the latest counts (`dormant::FETCHED`). Gone with the
+/// process: the mesh then knows of a fetch at most `dormant::KNOWN_HOURS` before the last one answered.
+#[derive(Default)]
+pub(crate) struct Unnoted {
+    at: std::collections::HashMap<DeviceId, u64>,
+    /// `note_again` runs.
+    trying: bool,
+}
+
+/// Tries them again until none is left. One runs at a time (`Unnoted::trying`).
+async fn note_again(node: murmur::Node, unnoted: std::sync::Arc<Mutex<Unnoted>>) {
+    loop {
+        tokio::time::sleep(UNNOTED_AGAIN).await;
+        loop {
+            let some: Vec<(DeviceId, u64)> = {
+                let mut unnoted = unnoted.lock().unwrap_or_else(PoisonError::into_inner);
+                if unnoted.at.is_empty() {
+                    unnoted.trying = false;
+                    return;
+                }
+                unnoted.at.iter().take(UNNOTED_AT_ONCE).map(|(device, at)| (*device, *at)).collect()
+            };
+            let note = |(device, at): &(DeviceId, u64)| {
+                let args = vec![murmur::Value::Blob(device.to_vec()), murmur::Value::Integer(*at as i64)];
+                (dormant::FETCHED.to_owned(), args)
+            };
+            if node.transaction_synced(some.iter().map(note).collect()).await.is_err() {
+                break;
+            }
+            // Not one that failed anew meanwhile.
+            let mut unnoted = unnoted.lock().unwrap_or_else(PoisonError::into_inner);
+            for (device, at) in &some {
+                if unnoted.at.get(device) == Some(at) {
+                    unnoted.at.remove(device);
+                }
+            }
+        }
+    }
+}
 
 /// A time as the hub keeps when a device or an install was last heard from (spec 1): the start of its hour (UTC),
 /// fine enough for the hourly levels' 24- and 48-hour windows (`phones-24h`, `build:`), no finer.
@@ -4470,7 +4517,7 @@ impl Db {
 
     /// A fetch of the device (any: the app, its notification extension, a background fetch), in `device_fetched`:
     /// its first, and its last at most every `dormant::NOTE_EVERY_HOURS` (db/dormant.rs). A dormant device wakes.
-    /// Never waited for in a mesh: the fetch goes on.
+    /// Never waited for in a mesh: the fetch goes on (but `waking`). Not taken, it is tried again (`Unnoted`).
     pub(crate) fn note_fetched(&self, device: &DeviceId, now: u64) {
         match &self.murm {
             Some(m) => {
@@ -4491,12 +4538,23 @@ impl Db {
                     }
                     noted.insert(*device, at);
                 }
-                let node = m.handle.clone();
+                let (node, unnoted, device) = (m.handle.clone(), m.unnoted.clone(), *device);
                 let args = [murmur::Value::Blob(device.to_vec()), murmur::Value::Integer(now as i64)];
                 m.spawn(async move {
-                    if let Err(error) = node.execute_synced(dormant::FETCHED, &args).await {
-                        eprintln!("oy: noting a device's fetch: {error}");
+                    let Err(error) = node.execute_synced(dormant::FETCHED, &args).await else { return };
+                    eprintln!("oy: noting a device's fetch: {error}");
+                    {
+                        let mut unnoted = unnoted.lock().unwrap_or_else(PoisonError::into_inner);
+                        if unnoted.at.len() >= UNNOTED_MOST && !unnoted.at.contains_key(&device) {
+                            return;
+                        }
+                        let at = unnoted.at.entry(device).or_insert(now);
+                        *at = now.max(*at);
+                        if std::mem::replace(&mut unnoted.trying, true) {
+                            return;
+                        }
                     }
+                    note_again(node, unnoted).await;
                 });
             }
             None => {
@@ -4509,7 +4567,7 @@ impl Db {
         }
     }
 
-    /// Whether a fetch of the device may be its waking: long idle, or its app said to be deleted since its last one.
+    /// Whether a fetch of the device is in the mesh before it is answered (`dormant::waking`).
     pub(crate) fn waking(&self, device: &DeviceId, now: u64) -> rusqlite::Result<bool> {
         if self.murm.is_some() {
             dormant::waking(&self.conn(), device, now)
@@ -7273,12 +7331,13 @@ mod tests {
         fetched_at(&db, 2, D_DAY);
         let used = |at: u64| fetched_at(&db, 1, at);
         used(6 * D_DAY);
-        let day8 = 8 * D_DAY + 13 * D_HOUR;
-        // Phone 2 last fetched on day 1: an idle week on day 8, phone 1 in use.
-        assert_eq!(seen_by_contact(&db, day8), [1]);
-        assert_eq!(yo_to(&db, &[1], day8).unwrap(), [[1; 16]], "senders write only to phone 1");
+        let day10 = 10 * D_DAY + D_HOUR;
+        // Phone 2 last fetched on day 1, as far as the mesh knows: idle nine days later (`IDLE_HOURS`), phone 1 in use.
+        assert_eq!(seen_by_contact(&db, 10 * D_DAY - 1), [1, 2]);
+        assert_eq!(seen_by_contact(&db, day10), [1]);
+        assert_eq!(yo_to(&db, &[1], day10).unwrap(), [[1; 16]], "senders write only to phone 1");
         assert_eq!(
-            yo_to(&db, &[1, 2], day8).unwrap(),
+            yo_to(&db, &[1, 2], day10).unwrap(),
             [[1; 16]],
             "an old sender's copy for phone 2 is dropped, not refused"
         );
@@ -7287,9 +7346,9 @@ mod tests {
         let own = db.lookup_for("yo", KIND_USER, &[1; 16], false, &[], Some(&[1; 16]), None).wait().unwrap().unwrap();
         assert_eq!(own.devices.len(), 2);
         // 90 days dormant from the first sweep that saw it, phone 1 in use all along: due, and hours later it goes.
-        let due = day8 + dormant::REMOVED_HOURS * D_HOUR;
-        used(day8);
-        assert_eq!(db.remove_dormant(day8).wait().unwrap(), 0, "its sweep begins");
+        let due = day10 + dormant::REMOVED_HOURS * D_HOUR;
+        used(day10);
+        assert_eq!(db.remove_dormant(day10).wait().unwrap(), 0, "its sweep begins");
         used(due);
         assert_eq!(db.remove_dormant(due - 1).wait().unwrap(), 0);
         assert_eq!(db.remove_dormant(due).wait().unwrap(), 0, "due: it has some hours more");

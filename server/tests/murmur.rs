@@ -1551,7 +1551,7 @@ async fn a_device_left_out_hears_of_it_once() {
 
 /// Messages missing at a device that was off for long, once for the whole mesh: a Yo it did not fetch while it was kept,
 /// and one it got no copy of while dormant; neither for a receipt, and nothing for one that fetched in time, whichever
-/// hub. One hour is 20 ms: away after 13, a Yo kept 30 days 14.4 s, dormant after a week 3.6 s.
+/// hub. One hour is 20 ms: away after 13, a Yo kept 30 days 14.4 s, dormant after a week and two days 4.3 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_off_for_long_hears_once_of_a_yo_past_its_time_and_of_one_while_dormant() {
     let cluster = MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
@@ -1646,6 +1646,91 @@ async fn a_device_off_for_long_hears_once_of_a_yo_past_its_time_and_of_one_while
     assert_eq!((ask(off, 0).await, ask(off, 1).await), (200, 200), "once");
 }
 
+/// A mesh of three for fetches at a hub the others do not hear, one hour of dormancy 200 ms (a fetch is noted again after
+/// 2.4 s, waited for after 9.6 s, a week and two days 43 s): two phones that fetched once at that hub, which is no
+/// leader, and are known at every hub; the hub; when they fetched.
+async fn known_at_a_follower() -> (MurmCluster, Vec<Phone>, usize, std::time::Instant) {
+    let cluster = MurmCluster::start_prepared(true, false, true, None, false, false, false, None, None, |cluster| {
+        cluster.dormant_hour = Some("200");
+    })
+    .await;
+    cluster.three_voters().await;
+    let hub = (cluster.leader().await + 1) % 3;
+    let mut phones = Vec::new();
+    for name in ["cutoffa", "cutoffb"] {
+        phones.push(devices_of_one_account(&cluster, name, &[hub]).await.0.remove(0));
+    }
+    let fetched = std::time::Instant::now();
+    for phone in &phones {
+        assert_eq!(fetch_status(&cluster, phone, hub).await, 200);
+        wait_for("its fetch at every hub", Duration::from_secs(5), || {
+            (0..3).all(|i| last_fetch(&cluster, i, phone).is_some())
+        })
+        .await;
+    }
+    (cluster, phones, hub, fetched)
+}
+
+async fn fetch_status(cluster: &MurmCluster, phone: &Phone, hub: usize) -> u16 {
+    let path = api::inbox_path(0);
+    let asked = phone.signed(&cluster.urls[hub], reqwest::Method::GET, &path, vec![]);
+    tokio::time::timeout(Duration::from_secs(30), asked).await.expect("no answer in 30 s").status().as_u16()
+}
+
+fn last_fetch(cluster: &MurmCluster, hub: usize, phone: &Phone) -> Option<i64> {
+    let sql = "SELECT max(last_at) FROM device_fetched WHERE device_id = ?1";
+    cluster.db(hub, "app").query_row(sql, [&phone.device], |r| r.get(0)).unwrap()
+}
+
+/// Cuts `hub` off (the two others stand still) or gives them back.
+fn cut_off(cluster: &MurmCluster, hub: usize, signal: &str) {
+    (0..3).filter(|i| *i != hub).for_each(|i| cluster.signal(i, signal));
+}
+
+/// A hub the others do not hear answers a fetch it cannot note, and the device never comes again: once the hub is back,
+/// they know when it was. Before, the note was gone with its first failure, and the device dormant from the fetch before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fetch_answered_by_a_hub_cut_off_is_noted_once_it_is_back() {
+    let (cluster, phones, hub, _) = known_at_a_follower().await;
+    let phone = &phones[0];
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    cut_off(&cluster, hub, "-STOP");
+    let at = unix_ms();
+    let answered = fetch_status(&cluster, phone, hub).await;
+    // The note's first try is given up while they stand still.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    cut_off(&cluster, hub, "-CONT");
+    assert_eq!(answered, 200, "a device of the last two days is not held up");
+    wait_for("the fetch at every hub, by its own time", Duration::from_secs(40), || {
+        (0..3).all(|i| last_fetch(&cluster, i, phone).is_some_and(|last| (at..at + 10_000).contains(&last)))
+    })
+    .await;
+}
+
+/// A device the mesh has not heard of for two days is not answered by a hub that cannot tell it: "later", and through a
+/// hub that can it is at once. Before, that hub answered it for 6.5 days, and the others took it for dormant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hub_cut_off_answers_later_to_a_device_unheard_of_for_two_days() {
+    let (cluster, phones, hub, fetched) = known_at_a_follower().await;
+    let phone = &phones[1];
+    tokio::time::sleep(Duration::from_millis(10_500).saturating_sub(fetched.elapsed())).await;
+    cut_off(&cluster, hub, "-STOP");
+    let answered = fetch_status(&cluster, phone, hub).await;
+    cut_off(&cluster, hub, "-CONT");
+    assert_eq!(answered, 503);
+    cluster.three_voters().await;
+    let at = unix_ms();
+    assert_eq!(fetch_status(&cluster, phone, (hub + 1) % 3).await, 200);
+    wait_for("its fetch in the mesh", Duration::from_secs(5), || {
+        last_fetch(&cluster, (hub + 1) % 3, phone).is_some_and(|last| last >= at)
+    })
+    .await;
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
 /// A dormant device's copy that could not be stored holds up nothing: the sender is answered at once and never sends again what
 /// the device in use has fetched meanwhile, which has each Yo once; the dormant one hears that it misses something.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1722,7 +1807,8 @@ async fn a_dormant_devices_copy_that_fails_brings_no_yo_twice() {
 /// nobody is dormant (an unused phone beside one in use gets every Yo); once every hub decides it, the unused phone is
 /// dormant after an idle week (here seconds), left out for a contact and given no copy, though an old sender names it;
 /// its first fetch wakes it; dormant again 90 days (seconds) beside the phone in use, the leader removes it, gone at
-/// every hub as `inactive`. One hour is 20 ms: a week 3.4 s, 90 days 43 s; the hubs' hour 30 s (`YO_MINUTE_MS`).
+/// every hub as `inactive`. One hour is 20 ms: a week and two days 4.3 s, 90 days 43 s; the hubs' hour 30 s
+/// (`YO_MINUTE_MS`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_through_a_rolling_update() {
     fn waiting(cluster: &MurmCluster, phone: &Phone) -> i64 {
@@ -1794,7 +1880,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     cluster.kill(2);
     cluster.restart(2).await;
     cluster.three_voters().await;
-    keep_using(&cluster, used, 4_500).await;
+    keep_using(&cluster, used, 5_500).await;
     assert!(!listed(&cluster, &contact, user, 2).await, "left out for a contact");
     let before = waiting(&cluster, unused);
     for url in &cluster.urls {
@@ -1823,7 +1909,7 @@ async fn a_device_unused_beside_one_in_use_goes_dormant_wakes_and_is_removed_thr
     assert_eq!(definite(async || deliver_status(&cluster.urls[0], &user, &hash, 2).await).await, 202);
     assert!(waiting(&cluster, unused) > before, "awake: its Yos again");
     // A hub goes back to the release before: nobody is dormant any more, at once.
-    keep_using(&cluster, used, 4_500).await;
+    keep_using(&cluster, used, 5_500).await;
     assert!(!listed(&cluster, &contact, user, 0).await, "dormant again");
     cluster.old_dormant = Some(2);
     cluster.restart(2).await;
