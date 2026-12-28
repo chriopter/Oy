@@ -184,6 +184,10 @@ class BrowserTests(unittest.TestCase):
         self.assertNotIn("bad", ring["cls"])
         self.assertNotIn("warn", out["res"]["StatusFresh"], "security updates younger than a day on every node: not yellow")
         self.assertNotIn("bad", out["res"]["StatusFresh"])
+        rb = out["res"]["StatusReboot"]
+        self.assertIn("Packages", dict(rb["rows"]), "the packages that need the reboot")
+        self.assertEqual([r for r in rb["rows"] if r[1] > 24], [], "every label on one line")
+        self.assertEqual(rb["wide"], 0, "nothing past the card")
         st = out["res"]["Status"]
         self.assertIn("warn", st["cls"], "an update pending past a day on a node: yellow")
         self.assertNotIn("bad", st["cls"])

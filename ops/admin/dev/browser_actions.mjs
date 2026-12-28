@@ -123,6 +123,21 @@ for (const name of engines.split(",")) {
   await page.locator("#c-svc").click().catch(() => {});
   await page.waitForTimeout(600);
   res.Status = await page.evaluate(() => ({ cls: [...document.getElementById("c-svc").classList], tip: [...document.querySelectorAll(".ctip")].find((t) => !t.hidden)?.innerText || "" }));
+  // A reboot needed, with a long list of packages: each label of the card on one line, no value past the card.
+  await page.route("**/users.json*", async (r) => {
+    const resp = await r.fetch(), j = await resp.json().catch(() => null);
+    if (j?.updates) j.updates = { ...j.updates, reboot: true, reboot_packages: ["libc6", "linux-base", "linux-image-6.8.0-163-generic"] };
+    await r.fulfill(j ? { response: resp, body: JSON.stringify(j) } : { response: resp });
+  });
+  await load();
+  await page.locator("#c-svc").click().catch(() => {});
+  await page.waitForTimeout(600);
+  res.StatusReboot = await page.evaluate(() => {
+    const tip = [...document.querySelectorAll(".ctip")].find((t) => !t.hidden), rows = [...(tip?.querySelectorAll(":scope > .tr") || [])];
+    return { rows: rows.map((r) => [r.querySelector(".tl").textContent, Math.round(r.querySelector(".tl").getBoundingClientRect().height)]), wide: tip ? tip.scrollWidth - tip.clientWidth : null };
+  });
+  if (process.env.SHOT) await page.locator(".ctip:visible").first().screenshot({ path: `${process.env.SHOT}-${name}.png` });
+  await page.unroute("**/users.json*");
   // The users not collected yet: a 503 is asked again only with the next publish, not at once (9 Dec: 141 in 17 s);
   // "pending" shows "Loading…" in the table.
   for (const [kind, reply] of [["503", { status: 503, body: "Not collected yet" }],

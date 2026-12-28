@@ -1779,10 +1779,11 @@ if (document.body.classList.contains("login")) {
   closeTip.setAttribute("aria-label", "Close card");
   tipBox.hidden = true;
   document.body.append(tipBox);
-  // A popup row: the series' colour (a swatch) or a symbol, what it is, its value.
+  // A popup row: the series' colour (a swatch) or a symbol, what it is, its value. A long value (a list
+  // of packages) wraps beside its label.
   const tipRow = ({ ico, color, label, sub, value, cls, section, line }) => {
     if (section) return el("div", "tsec", section);
-    const r = el("div", `tr${cls ? ` ${cls}` : ""}`), mark = el("span", "tm"), l = el("span", "tl", label);
+    const r = el("div", `tr${cls ? ` ${cls}` : ""}${typeof value === "string" && value.length > 24 ? " long" : ""}`), mark = el("span", "tm"), l = el("span", "tl", label);
     if (color) { mark.classList.add("sw"); if (line) mark.classList.add("ln"); mark.style.background = color; } else if (ico) mark.append(icon(ico));
     if (sub) l.append(el("small", "tsub", sub));
     r.append(mark, l, el("b", "tv", value));
