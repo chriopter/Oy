@@ -1617,6 +1617,9 @@ pub struct State<C> {
     /// The generation that walk gives (`Storage::profile_key_delivered` once done).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub key_walk_gen: u32,
+    /// Whose blocks' times the storage has (`Friend::blocks`), to be forgotten in time.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub blocks_noted: BTreeSet<String>,
     /// `Contact::written_to` is noted, also for the contacts a build of before left (`Client::note_written_before`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub written_noted: bool,

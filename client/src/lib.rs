@@ -3510,6 +3510,7 @@ impl<C: AppContent> Client<C> {
         }
         self.take_over_rotation();
         self.key_due_again();
+        self.forget_blocks();
         // The account's other devices first: one key of two made at once stays (`record_met`), and after a block whichever
         // runs next goes on should this one be gone (`take_over_rotation`). Then every contact; then the hub (spec 3.3):
         // whoever is refused with the old key has the new one in the inbox, also two who make a new one at the same time.

@@ -1368,7 +1368,10 @@ impl<C: AppContent> Client<C> {
         }
         self.take_sender_key(user, device, plaintext, message.group, message.sent_at_ms);
         // A blocked user's messages are opened (sessions go on) and dropped unseen (3.3); group changes still count.
-        if self.blocked(user) && !matches!(control, Some(Control::Group(_) | Control::ProfileKey(_))) {
+        // So is what they wrote then and comes only now, the block taken back.
+        if !matches!(control, Some(Control::Group(_) | Control::ProfileKey(_)))
+            && (self.blocked(user) || self.wrote_while_blocked(user, message.sent_at_ms))
+        {
             return Ok(());
         }
         // Requests off: drop strangers' direct messages and group changes, and anyone's Yos to an unjoined group.

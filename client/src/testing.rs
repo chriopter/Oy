@@ -187,6 +187,16 @@ impl<C: AppContent> Client<C> {
         self.least_at_once = accounts;
     }
 
+    /// When the blocks of `user` ended, as the storage has it.
+    pub fn block_ends_for_tests(&self, user: &str) -> Vec<u64> {
+        self.state.lists.friend(user).map_or(Vec::new(), |f| f.blocks.value.iter().map(|(_, to)| *to).collect())
+    }
+
+    /// How many blocks of `user` the storage still has the times of.
+    pub fn block_spans_for_tests(&self, user: &str) -> usize {
+        self.state.lists.friend(user).map_or(0, |f| f.blocks.value.len())
+    }
+
     /// How many messages the person sent wait, also those nobody is told of (`waits_untold`).
     pub fn unsent_for_tests(&self) -> usize {
         let theirs = |item: &&state::Outgoing| urgent::<C>(&item.plain, item.non_urgent || item.device.is_some());

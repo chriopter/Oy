@@ -187,6 +187,14 @@ fn same_besides_lists(a: &Storage, b: &Storage) -> bool {
         && *extra == b.extra
 }
 
+/// A block's times are kept so long after it was taken back: a message can wait at its sender, then 14 days at the hub.
+const BLOCKS_KEPT_MS: u64 = 30 * 24 * 3600 * 1000;
+/// And so many of one friend.
+const BLOCKS_KEPT: usize = 16;
+/// Two phones' clocks may be so far off each other: written that shortly before the end of a block, it counts as after
+/// (better one shown of then than one lost of now).
+const CLOCKS_MS: u64 = 60_000;
+
 impl<C: AppContent> Client<C> {
     fn user_id_bytes(&self) -> Vec<u8> {
         crate::state::unhex(&self.state.user_id).unwrap_or_default()
@@ -683,9 +691,75 @@ impl<C: AppContent> Client<C> {
         }
     }
 
+    /// Whether `user` wrote it, at `sent_at` by their clock, while blocked, the block taken back since: it is dropped as
+    /// it would have been then (spec 3.3). Only where the time is clearly in it.
+    pub(crate) fn wrote_while_blocked(&mut self, user: &str, sent_at: u64) -> bool {
+        if !self.state.blocks_noted.contains(user) || !self.open_page_of(user) {
+            return false;
+        }
+        // One left open was taken back by a build of before: when, nobody noted. An end to come was noted by a wrong clock
+        // (`forget_blocks` puts it right).
+        let latest = self.wall().saturating_add(CLOCKS_MS);
+        self.state.lists.friend(user).is_some_and(|friend| {
+            let within = |from: u64, to: u64| sent_at >= from && sent_at.saturating_add(CLOCKS_MS) <= to;
+            friend.blocks.value.iter().any(|(from, to)| *to <= latest && within(*from, *to))
+        })
+    }
+
+    /// What waits to be handed out of what they wrote then.
+    fn drop_events_while_blocked(&mut self, user: &str) {
+        let at = |e: &crate::Event<C>| match e {
+            crate::Event::Message { user: from, sent_at_ms, .. }
+            | crate::Event::GroupMessage { user: from, sent_at_ms, .. }
+                if from == user =>
+            {
+                Some(*sent_at_ms)
+            }
+            _ => None,
+        };
+        let times: BTreeSet<u64> = self.state.events.iter().chain(&self.state.handed).filter_map(at).collect();
+        let out: BTreeSet<u64> = times.into_iter().filter(|at| self.wrote_while_blocked(user, *at)).collect();
+        if !out.is_empty() {
+            self.state.events.retain(|e| at(e).is_none_or(|at| !out.contains(&at)));
+            self.state.handed.retain(|e| at(e).is_none_or(|at| !out.contains(&at)));
+        }
+    }
+
+    /// The times of blocks nothing can come from any more are forgotten. An end to come, noted by a wrong clock, is now.
+    pub(crate) fn forget_blocks(&mut self) {
+        let (now, wall) = ((self.clock)(), self.wall());
+        for user in self.state.blocks_noted.clone() {
+            if !self.open_page_of(&user) {
+                continue;
+            }
+            let Some(friend) = self.state.lists.friend(&user) else {
+                self.state.blocks_noted.remove(&user);
+                continue;
+            };
+            let (mut left, blocked) = (friend.blocks.value.clone(), friend.blocked.value);
+            left.retain(|(_, to)| if *to == 0 { blocked } else { now < to.saturating_add(BLOCKS_KEPT_MS) });
+            if left.is_empty() {
+                self.state.blocks_noted.remove(&user);
+            }
+            for (_, to) in left.iter_mut().filter(|(_, to)| *to > wall.saturating_add(CLOCKS_MS)) {
+                *to = wall;
+            }
+            if left != friend.blocks.value {
+                let at = crate::wall_ms().max(friend.blocks.at + 1);
+                if let Some(friend) = self.state.lists.existing_friend_mut(&user) {
+                    friend.blocks.set(left, at);
+                }
+                self.storage_touch(&user);
+            }
+        }
+    }
+
     /// A block or unblock, kept in the storage too (`set_blocked`).
     pub(crate) fn storage_block(&mut self, user: &str, blocked: bool) {
         self.open_page_of(user);
+        // By this phone's clock and by what the hub told of it, which can be old: only what is in the block by both.
+        let clocks = (self.wall(), self.device_wall());
+        let (begins, ends) = (clocks.0.max(clocks.1), clocks.0.min(clocks.1));
         // Blocking someone never on the list (a stranger's request) keeps only the block: the entry is marked
         // removed, so no device takes them for a friend, now or after the unblock (spec 3.3, 4.3).
         // Stateless, everyone it answered is accepted and none on the list: each a stranger here, blocked or unblocked.
@@ -700,6 +774,21 @@ impl<C: AppContent> Client<C> {
             touched = true;
         }
         if friend.blocked.value != blocked || friend.blocked.at == 0 {
+            let mut blocks = friend.blocks.value.clone();
+            let before = friend.blocked.at;
+            // One left open was taken back meanwhile by a build of before, which notes no times: forgotten.
+            let open = blocks.iter().position(|(_, to)| *to == 0).map(|i| blocks.remove(i).0);
+            if blocked {
+                blocks.push((begins, 0));
+            } else if let Some(from) = open.or((before > 0).then_some(before)) {
+                blocks.push((from, ends));
+            }
+            let more = blocks.len().saturating_sub(BLOCKS_KEPT);
+            blocks.drain(..more);
+            if blocks != friend.blocks.value {
+                friend.blocks.set(blocks, crate::wall_ms().max(friend.blocks.at + 1));
+                self.state.blocks_noted.insert(user.to_owned());
+            }
             friend.blocked.set(blocked, crate::wall_ms());
             touched = true;
         }
@@ -1138,6 +1227,11 @@ impl<C: AppContent> Client<C> {
                 let has = |c: &crate::state::Contact| !c.blocked && c.key_given && c.key_given_gen == generation;
                 out |= blocked.value && self.state.contacts.get(&user).is_some_and(|c| has(&c));
                 self.apply_block(&user, blocked.value);
+            }
+            // Blocked and unblocked elsewhere while this device did not hear of it: nor is what came meanwhile shown.
+            if self.state.lists.friend(&user).is_some_and(|f| !f.blocks.value.is_empty()) {
+                self.state.blocks_noted.insert(user.clone());
+                self.drop_events_while_blocked(&user);
             }
             // Taken off the list on another device: whoever is written to from here is on it (`keep_friend`).
             if removed && !self.state.stateless {

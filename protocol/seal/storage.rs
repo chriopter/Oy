@@ -73,6 +73,10 @@ pub struct Friend {
     /// Taken off the list (kept, so the removal reaches the other side of a merge).
     #[serde(default, rename = "r", skip_serializing_if = "Field::unset")]
     pub removed: Field<bool>,
+    /// The latest blocks of the friend, each from when to when (ms, by the hub's time; to 0: not taken back yet): what
+    /// they wrote then is never shown (spec 3.3).
+    #[serde(default, rename = "bs", skip_serializing_if = "Field::unset")]
+    pub blocks: Field<Vec<(u64, u64)>>,
     /// The account key the person checked for the friend, and how (spec 2.3).
     #[serde(default, rename = "v", skip_serializing_if = "Field::unset")]
     pub binding: Field<Option<Binding>>,
@@ -107,6 +111,7 @@ impl Friend {
         self.color.merge(&other.color);
         self.blocked.merge(&other.blocked);
         self.removed.merge(&other.removed);
+        self.blocks.merge(&other.blocks);
         self.binding.merge(&other.binding);
         merge_extra(&mut self.extra, &other.extra);
     }

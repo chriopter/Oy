@@ -1096,6 +1096,8 @@ fn what_waits_for_a_key_waits_a_day() {
 fn what_waits_for_a_key_has_an_end_nobody_sees() {
     let Pair { mut a, line, clock, mut b, b_id, _world } = pair("UNTOLDMANY");
     let empty = serde_json::to_vec(&a.saved()).unwrap().len();
+    // Their clock is fast: by it all this was written before the block, so what comes is what the outbox kept.
+    b.set_clock_skew(240_000);
     b.set_blocked(a.user_id(), true).unwrap();
     for n in 0..1_050 {
         clock.pass(&mut a, 1000);
@@ -1254,6 +1256,169 @@ fn who_blocked_and_is_added_again_looks_like_a_phone_that_is_off() {
             assert_eq!((a.waiting(), a.waiting_unheld(), a.dropped()), (0, 0, dropped));
         }
         assert!(texts(&mut b).is_empty());
+    }
+}
+
+/// All that `b` and `b2` have been handed, texts and photos.
+fn came(clients: &mut [&mut Client]) -> Vec<Vec<String>> {
+    let mut all = vec![Vec::new(); clients.len()];
+    for _ in 0..3 {
+        for (c, all) in clients.iter_mut().zip(&mut all) {
+            for event in c.sync(0).unwrap().into_iter().chain(c.maintenance().unwrap()) {
+                match event {
+                    Event::Message { content: Demo::Text(t), .. } => all.push(t),
+                    Event::Message { content: Demo::Media(_), .. } => all.push("photo".into()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    all
+}
+
+/// Who blocks never sees what was written meanwhile, not after the block is taken back either (as with Signal), on none
+/// of their devices, whichever of them blocked: a Yo, a photo. What was written before the block and after it comes, once.
+/// The one blocked is told nothing. So with each block; and the times of blocks are forgotten after a while.
+#[test]
+fn what_was_written_while_blocked_never_comes() {
+    let Pair { mut a, line, mut b, b_id, _world: w, .. } = pair("MEANWHILE");
+    let a_id = a.user_id().to_owned();
+    let mut b2 = register(Watch::new(&w, 0), "MEANWHILE2", Some(b.account_secret()), &w.zk);
+    rounds(3, &mut [&mut b, &mut b2, &mut a]);
+    a.acknowledge_only(|_| true);
+    // The hub's time no test can move: these phones' clocks go slow instead, by less than the hub refuses.
+    let ago = |c: &mut Client, seconds: i64| c.set_clock_skew(-1000 * seconds);
+    let photo = |n: u8| {
+        Demo::Media(oyip::seal::media::Media {
+            id: [n; 16],
+            key: [2; 32],
+            sha256: [3; 32],
+            size: 9,
+            width: 1,
+            height: 2,
+        })
+    };
+    for round in 0..3u8 {
+        // Written before the block, and not gone yet.
+        line.no_deliveries();
+        ago(&mut a, 280);
+        let _ = a.send(&b_id, text(&format!("before {round}")));
+        // One device blocks, the other takes it back, then the same one both.
+        ago(&mut b, 240);
+        b.set_blocked(&a_id, true).unwrap();
+        ago(&mut b, 0);
+        b.write_storage().unwrap();
+        ago(&mut a, 120);
+        rounds(2, &mut [&mut b, &mut b2]);
+        line.hub_itself();
+        for n in 0..3 {
+            a.send(&b_id, text(&format!("meanwhile {round} {n}"))).unwrap();
+        }
+        a.send(&b_id, photo(round)).unwrap();
+        a.sync(0).unwrap();
+        assert!(came(&mut [&mut b, &mut b2]).iter().all(Vec::is_empty));
+        let back = if round == 1 { &mut b } else { &mut b2 };
+        back.set_blocked(&a_id, false).unwrap();
+        back.write_storage().unwrap();
+        rounds(2, &mut [&mut b, &mut b2]);
+        ago(&mut a, 0);
+        a.sync(0).unwrap();
+        a.send(&b_id, text(&format!("after {round}"))).unwrap();
+        a.sync(0).unwrap();
+        assert_eq!((kept(&a), a.waiting(), a.dropped()), (0, 0, 0), "{round}: all went");
+        let want = vec![format!("before {round}"), format!("after {round}")];
+        assert_eq!(came(&mut [&mut b, &mut b2]), [want.clone(), want], "{round}");
+        let events = a.sync(0).unwrap();
+        assert!(!events.iter().any(|e| matches!(e, Event::NotSent { .. })), "{events:?}");
+    }
+    let spans = |c: &Client| c.block_spans_for_tests(&a_id);
+    assert_eq!((spans(&b), spans(&b2)), (3, 3));
+    for c in [&mut b, &mut b2] {
+        let later = Moved::default();
+        later.on(c);
+        later.pass(c, 31 * DAY);
+        c.maintenance().unwrap();
+        let _ = c.write_storage();
+    }
+    assert_eq!((spans(&b), spans(&b2)), (0, 0), "forgotten");
+}
+
+/// A sender's clock half a minute slow loses nothing of what they write after the block.
+#[test]
+fn what_is_written_after_a_block_comes_also_with_a_slow_clock() {
+    let Pair { mut a, mut b, b_id, _world, .. } = pair("SLOWCLOCK");
+    let a_id = a.user_id().to_owned();
+    b.set_clock_skew(-240_000);
+    b.set_blocked(&a_id, true).unwrap();
+    b.set_clock_skew(0);
+    b.set_blocked(&a_id, false).unwrap();
+    a.set_clock_skew(-30_000);
+    a.sync(0).unwrap();
+    a.send(&b_id, text("after")).unwrap();
+    a.sync(0).unwrap();
+    assert_eq!(texts(&mut b), ["after"]);
+}
+
+/// The hub told a phone the time while its clock was wrong; the clock is right since, or the hub was wrong. A block taken
+/// back then does not last on: what is written after it comes, once.
+#[test]
+fn what_is_written_after_a_block_comes_also_if_the_hub_told_another_time() {
+    for wrong in [-600_000, 600_000] {
+        let Pair { mut a, mut b, b_id, _world, .. } = pair(&format!("TOLDTIME{}", u8::from(wrong > 0)));
+        let a_id = a.user_id().to_owned();
+        b.set_blocked(&a_id, true).unwrap();
+        b.set_clock_skew(wrong);
+        b.sync(0).unwrap();
+        assert!((b.hub_offset_for_tests() + wrong).abs() < 60_000, "told");
+        b.set_clock_skew(0);
+        b.set_blocked(&a_id, false).unwrap();
+        a.sync(0).unwrap();
+        a.send(&b_id, text("after")).unwrap();
+        a.sync(0).unwrap();
+        assert_eq!(texts(&mut b), ["after"], "{wrong}");
+        assert!(texts(&mut b).is_empty(), "{wrong}");
+    }
+}
+
+/// A phone whose clock is an hour fast takes a block back before the hub told it so. The end of the block is put right with
+/// the clock: what is written after it comes, once, on each device of the account, also what comes only an hour later.
+#[test]
+fn what_is_written_after_a_block_comes_also_if_the_clock_was_fast() {
+    for fast_at_the_block in [false, true] {
+        let Pair { mut a, mut b, b_id, _world: w, .. } = pair(&format!("FAST{}", u8::from(fast_at_the_block)));
+        let a_id = a.user_id().to_owned();
+        let mut b2 = register(Watch::new(&w, 0), "FASTOTHER", Some(b.account_secret()), &w.zk);
+        rounds(3, &mut [&mut b, &mut b2, &mut a]);
+        // Started anew, it knows nothing of the time until the hub refuses something signed.
+        let fast = |b: &Client| {
+            let mut b = Client::restore(Watch::new(&w, 0), &b.saved()).unwrap();
+            b.set_zk_params(&w.zk).unwrap();
+            b.set_clock_skew(3_600_000);
+            assert_eq!(b.hub_offset_for_tests(), 0, "not told yet");
+            b
+        };
+        if fast_at_the_block {
+            b = fast(&b);
+        }
+        b.set_blocked(&a_id, true).unwrap();
+        if !fast_at_the_block {
+            rounds(2, &mut [&mut b, &mut b2]);
+            b = fast(&b);
+        }
+        b.set_blocked(&a_id, false).unwrap();
+        b.write_storage().unwrap();
+        rounds(2, &mut [&mut b2]);
+        a.sync(0).unwrap();
+        a.send(&b_id, text("after")).unwrap();
+        a.sync(0).unwrap();
+        assert_eq!(came(&mut [&mut b, &mut b2]), [["after"], ["after"]], "{fast_at_the_block}");
+        rounds(2, &mut [&mut b, &mut b2]);
+        assert!((b.hub_offset_for_tests() + 3_600_000).abs() < 60_000, "told");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        for c in [&b, &b2] {
+            let ends = c.block_ends_for_tests(&a_id);
+            assert!(!ends.is_empty() && ends.iter().all(|to| (1..=now + 1000).contains(to)), "{ends:?} {now}");
+        }
     }
 }
 
