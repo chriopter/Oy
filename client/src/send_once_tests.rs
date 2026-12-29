@@ -100,6 +100,42 @@ fn a_key_ends_in_time_and_with_who_has_it() {
     }
 }
 
+/// With nothing said for a test: 19 other accounts that read it are enough, 18 are not, also where a twentieth is in
+/// the group with a build that does not read it. Below the line no key goes either.
+#[test]
+fn nineteen_others_are_enough() {
+    for (others, of_before, once) in [(19, 0, true), (18, 0, false), (18, 1, false), (19, 1, true)] {
+        let mut c = phone(7, 17);
+        assert_eq!(c.least_at_once, 19);
+        c.state.group_send = true;
+        c.own_chain(&group_id()).unwrap();
+        let mut users = Vec::new();
+        for n in 0..others + of_before {
+            let other = phone(20 + n, 60 + n);
+            let (user, device) = (other.user_id().to_owned(), other.state.device_key);
+            c.take_devices(&user, other.my_account_key(), &[rostered(&other)], None).unwrap();
+            let contact = c.state.contacts.get_mut(&user).unwrap();
+            contact.accepted = true;
+            let epoch = (n < others).then_some(EPOCH);
+            contact.reads = vec![Reads { device, epoch, at: 1 }];
+            if epoch.is_some() {
+                c.state.chains_given.entry(group_id()).or_default().0.insert(device, EPOCH);
+            }
+            users.push(user);
+        }
+        let members = users.iter().cloned().chain([c.user_id().to_owned()]).collect();
+        let group = state::Group { revision: 1, named: 1, members, accepted: true, ..Default::default() };
+        c.state.groups.insert(group_id(), group);
+        c.queue(&users, Some(tag(1)), Demo::Text("one".into())).unwrap();
+        let went = c.state.outbox.iter().filter(|item| c.goes_once(item.seq)).count();
+        assert_eq!(went, if once { usize::from(others) } else { 0 }, "{others} and {of_before}");
+        // A newcomer's device lacks the key: it goes only where it is of use.
+        let first = users[0].clone();
+        c.state.chains_given.get_mut(&group_id()).unwrap().0.remove(&[60; 32]);
+        assert_eq!(says(&mut c, &first).0, once, "{others} and {of_before}: a key");
+    }
+}
+
 /// Who is blocked, or whose new key is not confirmed, gets neither a key nor anything encrypted once.
 #[test]
 fn who_is_held_back_is_no_part_of_it() {

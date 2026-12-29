@@ -27,7 +27,7 @@ const KEY: [u8; 32] = [42; 32];
 struct World {
     url: String,
     zk: Vec<u8>,
-    /// From how many accounts on at once; none: as apps do.
+    /// From how many other accounts on at once; none: as apps do.
     least: Option<usize>,
     _node: Option<OneNode>,
 }
@@ -35,6 +35,11 @@ struct World {
 /// One of small groups: to however few at once.
 fn world() -> World {
     World { least: Some(1), ..as_apps() }
+}
+
+/// Where the line lies among a few.
+fn from_four() -> World {
+    World { least: Some(4), ..as_apps() }
 }
 
 fn as_apps() -> World {
@@ -495,7 +500,7 @@ fn switched_off_nothing_changes() {
 /// more requests than before, each is shown once, and in the end one request reaches everyone, with a photo too.
 #[test]
 fn an_existing_group_moves_over_by_itself() {
-    let w = as_apps();
+    let w = from_four();
     for (n, order) in [[0, 1, 2, 3, 4, 5], [5, 2, 0, 4, 1, 3]].into_iter().enumerate() {
         let (mut phones, id) = silent_group(&w, &format!("MOVES{n}X"), 6, 1);
         let ahead = ahead(&mut phones);
@@ -572,12 +577,28 @@ fn an_existing_group_moves_over_by_itself() {
     }
 }
 
-/// Which form goes by how many accounts can read it, not by their devices: from the fourth on at once, below it as ever
-/// and without a key in it. Over that line and back, no place in the chain is used twice, and whoever had the key and is
+/// As apps do: in a group of 19 each gets a delivery of its own as ever, and no key goes; from 20 on one request
+/// reaches everyone.
+#[test]
+fn from_twenty_members_on_one_request_reaches_everyone() {
+    let w = as_apps();
+    for (name, members, first, next) in [("NINETEEN", 19, (0, 18), (0, 18)), ("TWENTY", 20, (0, 19), (1, 0))] {
+        let (mut phones, id) = group(&w, name, members, 1);
+        for (text, went) in [("one", first), ("two", next), ("three", next)] {
+            phones[0].say(&id, text);
+            assert_eq!(phones[0].wire.went(), went, "{members} members: {text}");
+        }
+        assert_eq!(phones[0].client.saved().state.own_chains.is_empty(), members < 20);
+        all_have(&mut phones, 0, |_| true, &["one", "two", "three"]);
+    }
+}
+
+/// Which form goes by how many accounts can read it, not by their devices: over the line (here four) at once, below it
+/// as ever and without a key in it. Over that line and back, no place in the chain is used twice, and whoever had the key and is
 /// out reads nothing once there are enough again.
 #[test]
 fn the_form_goes_by_how_many_accounts_read_it() {
-    let w = as_apps();
+    let w = from_four();
     let (mut phones, id) = group(&w, "TWODEV", 4, 2);
     for text in ["one", "two", "three"] {
         phones[0].say(&id, text);
