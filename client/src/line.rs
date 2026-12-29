@@ -240,6 +240,7 @@ memory! {
     removed_told: Vec<(String, api::RemovedDevice)>,
     late_told: Vec<late::Told>,
     word_tried: BTreeMap<String, (BTreeSet<[u8; 32]>, u64)>,
+    later_refused: BTreeMap<String, ([u8; 32], u64, u64)>,
     missed: bool,
     missed_told: Option<u64>,
     unacked: Vec<u64>,

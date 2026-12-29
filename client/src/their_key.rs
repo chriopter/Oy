@@ -40,6 +40,12 @@ fn again_after(since: u64) -> u64 {
     since.saturating_mul(2).clamp(TRY_SOON_MS, TRY_AGAIN_MS)
 }
 
+/// Whether a key refused first at `refused_at`, last at `tried_at`, is tried again.
+fn again_now(now: u64, refused_at: u64, tried_at: u64) -> bool {
+    let seldom = passed(now, refused_at, 10 * TRY_AGAIN_MS);
+    passed(now, tried_at, if seldom { HOUR_MS } else { again_after(tried_at.saturating_sub(refused_at)) })
+}
+
 impl Contact {
     /// A key named by a message made at `at`, of `generation` (0: not told): both the contact's word, only ever compared
     /// with other words of theirs. Whether it is the one used now.
@@ -165,29 +171,42 @@ impl Contact {
         }
     }
 
-    /// While a friend's new key is awaited: the latest one refused, when it may be tried again.
-    pub(crate) fn key_again(&self, now: u64) -> Option<[u8; 32]> {
+    /// The key refused that is tried again: the latest, and of several of its generation (two of their devices each made
+    /// one) the one not tried for longest. With when they were refused first, and one of them tried last.
+    fn key_refused_latest(&self) -> Option<(&KeyAside, u64, u64)> {
         if self.profile_key.is_some() || self.key_refused_at == 0 {
             return None;
         }
         let latest = self.keys_aside.iter().max_by(|a, b| made(a, b))?;
-        let seldom = passed(now, latest.refused_at, 10 * TRY_AGAIN_MS);
-        let wait = if seldom { HOUR_MS } else { again_after(latest.tried_at.saturating_sub(latest.refused_at)) };
-        passed(now, latest.tried_at, wait).then_some(latest.key)
+        let as_late = |k: &&KeyAside| k.key == latest.key || k.generation > 0 && k.generation == latest.generation;
+        let among = || self.keys_aside.iter().filter(as_late);
+        let next = among().min_by(|a, b| a.tried_at.cmp(&b.tried_at).then_with(|| made(b, a)))?;
+        Some((next, among().map(|k| k.refused_at).max()?, among().map(|k| k.tried_at).max()?))
+    }
+
+    /// While a friend's new key is awaited: the latest one refused, when it may be tried again.
+    pub(crate) fn key_again(&self, now: u64) -> Option<[u8; 32]> {
+        let (next, refused_at, tried_at) = self.key_refused_latest()?;
+        again_now(now, refused_at, tried_at).then_some(next.key)
     }
 
     /// In how many ms that is, for as long as it is soon (ten minutes): nobody is woken for the hourly ones. One due by
     /// now is on its way, or held by something else: the time of the one after it.
     fn key_again_due(&self, now: u64) -> Option<u64> {
-        if self.profile_key.is_some() || self.key_refused_at == 0 {
+        let (_, refused_at, tried_at) = self.key_refused_latest()?;
+        if passed(now, refused_at, 10 * TRY_AGAIN_MS) {
             return None;
         }
-        let latest = self.keys_aside.iter().max_by(|a, b| made(a, b))?;
-        if passed(now, latest.refused_at, 10 * TRY_AGAIN_MS) {
-            return None;
-        }
-        let at = latest.tried_at.saturating_add(again_after(latest.tried_at.saturating_sub(latest.refused_at)));
-        Some(at.checked_sub(now).filter(|ms| *ms > 0).unwrap_or_else(|| again_after(now - latest.refused_at)))
+        let at = tried_at.saturating_add(again_after(tried_at.saturating_sub(refused_at)));
+        Some(at.checked_sub(now).filter(|ms| *ms > 0).unwrap_or_else(|| again_after(now - refused_at)))
+    }
+
+    /// A key of theirs made later than the one used, that the hub is not known to refuse now: it was not told of it when
+    /// it took the one used.
+    fn later_key(&self) -> Option<KeyAside> {
+        let held = KeyAside { key: self.profile_key?, generation: self.key_held_gen, at: self.key_at, ..Default::default() };
+        let later = self.keys_aside.iter().filter(|k| k.refused_at == 0 && k.at > 0 && made(k, &held).is_gt());
+        later.max_by(|a, b| made(a, b)).cloned()
     }
 
     /// Of the keys left or refused the latest one `but` does not have.
@@ -233,6 +252,20 @@ impl<C: AppContent> Client<C> {
         self.state.request_wait.remove(user);
         self.beside.refused_until_read.remove(user);
         self.word_tried.remove(user);
+    }
+
+    /// Before a delivery to `user`: their later key goes first from now on, if the hub may know it by now. Refused, the
+    /// one used until now goes in the same go, and it is tried again less and less often (`later_refused`).
+    pub(crate) fn later_key_first(&mut self, user: &str) {
+        let Some(later) = self.state.contacts.get(user).and_then(|c| c.later_key()) else { return };
+        let now = (self.clock)();
+        let refused = self.later_refused.get(user).filter(|(key, ..)| *key == later.key);
+        if refused.is_some_and(|(_, first, last)| !again_now(now, *first, *last)) {
+            return;
+        }
+        if let Some(contact) = self.state.contacts.get_mut(user) {
+            contact.use_key(later.key, later.generation, later.at);
+        }
     }
 
     /// The key of theirs this account's key is shown with while a friend's new one is awaited: the hub takes one they had
@@ -287,6 +320,10 @@ impl<C: AppContent> Client<C> {
             return;
         }
         let mut next = contact.profile_key;
+        match self.later_refused.get_mut(user).filter(|(later, ..)| *later == key) {
+            Some((_, _, last)) => *last = now,
+            None => _ = self.later_refused.insert(user.to_owned(), (key, now, now)),
+        }
         // A sibling may have the new one already: only the refused one is forgotten there.
         self.open_page_of(user);
         let stored = self.state.lists.key(user).unwrap_or_default();
@@ -618,6 +655,33 @@ mod tests {
         c.key_worked(A);
         c.key_refused(A, 101);
         assert_eq!(c.profile_key, Some(B));
+    }
+
+    /// Two of their devices made a key of one generation, and both were refused before the hub knew the right one: each
+    /// is tried again in turn, in no more tries than one alone; one of an earlier generation is not.
+    #[test]
+    fn of_two_keys_as_late_both_are_tried_again() {
+        for right in [A, B] {
+            let mut c = Contact::default();
+            c.key_named(C, 7, 5);
+            c.key_named(A, 8, 10);
+            c.key_named(B, 8, 11);
+            let at = 1_000_000;
+            for key in [B, A, C] {
+                assert_eq!(c.profile_key, Some(key));
+                c.key_refused(key, at);
+            }
+            c.key_refused_at = at;
+            let mut tries = Vec::new();
+            for now in (at..=at + 2 * HOUR_MS).step_by(1000) {
+                if let Some(key) = c.key_again(now) {
+                    tries.push(key);
+                    c.key_refused(key, now);
+                }
+            }
+            assert!(tries[..2].contains(&right) && !tries.contains(&C), "{tries:?}");
+            assert_eq!(tries.len(), 13, "as many as for one");
+        }
     }
 
     /// A key theirs again after another (their phone set up from an older storage): used once the one held is refused, at

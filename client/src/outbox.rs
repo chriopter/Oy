@@ -616,6 +616,10 @@ impl<C: AppContent> Client<C> {
             .request_wait
             .retain(|user, (until, _)| *until > now && contacts.get(user).is_none_or(|c| c.profile_key.is_none()));
         self.contact_wait.retain(|_, until| *until > now);
+        let to: BTreeSet<String> = self.state.outbox.iter().map(|item| item.user.clone()).collect();
+        for user in to.difference(&waiting) {
+            self.later_key_first(user);
+        }
         let mut encrypted = false;
         let mut i = 0;
         while i < self.state.outbox.len() {

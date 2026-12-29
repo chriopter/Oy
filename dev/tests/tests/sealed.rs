@@ -985,6 +985,44 @@ fn a_yo_while_a_friend_is_giving_out_a_new_key_goes_sealed() {
     assert_eq!(texts(&mut b), ["two", "three"]);
 }
 
+/// The hub took the old key while the new one was not told it yet: from seconds later on the new one goes first, so the
+/// next Yo needs one delivery, not two. A new key the hub never hears of costs a delivery now and then, not with each Yo.
+#[test]
+fn the_new_key_goes_first_once_the_hub_may_know_it() {
+    for told in [true, false] {
+        let Pair { mut a, line, clock, b, b_id, _world: w } = pair(&format!("FIRST{}", told as u8));
+        let b_line = Watch::new(&w, 0);
+        let mut b = Client::restore(b_line.clone(), &b.saved()).unwrap();
+        let rude = register(Watch::new(&w, 0), &format!("FIRSTRUDE{}", told as u8), None, &w.zk);
+        b_line.answer(api::ACCESS_KEY, Err("the line went down"));
+        b.set_blocked(rude.user_id(), true).unwrap();
+        a.sync(0).unwrap();
+        line.to("");
+        a.send(&b_id, text("0")).unwrap();
+        assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false, false]), "the new key refused, the old one taken");
+        if told {
+            b_line.hub_itself();
+            b.maintenance().unwrap();
+            clock.pass(&mut a, 4000);
+            a.send(&b_id, text("1")).unwrap();
+            assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false]), "the new one at once");
+            assert_eq!(key_of(&a, &b_id), b.saved().state.profile_key);
+            assert_eq!(texts(&mut b), ["0", "1"]);
+            continue;
+        }
+        let mut sent = 0;
+        for i in 1..=60 {
+            clock.pass(&mut a, 1000);
+            a.send(&b_id, text(&i.to_string())).unwrap();
+            let went = line.to(&b_id);
+            assert!(kept(&a) == 0 && !went.contains(&true), "{went:?}");
+            sent += went.len();
+        }
+        assert!((61..=64).contains(&sent), "{sent} for 60 Yos");
+        assert_eq!(texts(&mut b).len(), 61, "each once");
+    }
+}
+
 /// A friend's other device, not up to date, names their old key after the new one is here: the new one stays.
 #[test]
 fn a_late_word_of_a_friends_old_key_changes_nothing() {

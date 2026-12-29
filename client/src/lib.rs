@@ -788,6 +788,9 @@ pub struct Client<C: AppContent> {
     /// The keys of before of a friend's this account's key was shown with (`word_key`), not taken: each once, then with
     /// the next try of the latest (`Contact::key_again`). And until when (`monotonic`) a `429` holds that word.
     word_tried: BTreeMap<String, (BTreeSet<[u8; 32]>, u64)>,
+    /// The key used of each user the hub refused last, first and last when: one it refused only because it was not told
+    /// of it yet goes first again (`later_key_first`), but not with each delivery. Not saved.
+    later_refused: BTreeMap<String, ([u8; 32], u64, u64)>,
     /// Users whose session the hub had no answer for that will do, until when they are not looked up again: a lookup
     /// with every send and sync would spend the day's. Not saved.
     lookup_wait: BTreeMap<String, u64>,
@@ -1477,6 +1480,7 @@ impl<C: AppContent> Client<C> {
             refused_for_good: BTreeMap::new(),
             contact_wait: BTreeMap::new(),
             word_tried: BTreeMap::new(),
+            later_refused: BTreeMap::new(),
             lookup_wait: BTreeMap::new(),
             held_until: Held::default(),
             endorse_refused: BTreeMap::new(),
