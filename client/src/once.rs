@@ -62,7 +62,10 @@ impl<C: AppContent> Client<C> {
             let made = self.state.groups.get(group).is_some_and(|g| g.revision > 0);
             return made.then(|| Became::Group(group.clone()));
         }
-        Some(match done.seqs.iter().any(|seq| self.state.outbox.iter().any(|item| item.seq == *seq)) {
+        let waits = || self.state.outbox.iter().filter(|item| done.seqs.contains(&item.seq));
+        Some(match waits().next().is_some() {
+            // For a friend's key alone: as if taken (`waits_untold`).
+            true if waits().all(|item| self.waits_untold(item)) => Became::Taken,
             true => Became::Waits,
             false if done.taken => Became::Taken,
             false => Became::Dropped,
@@ -150,6 +153,7 @@ mod tests {
                 certificate: None,
                 awaited: false,
                 again: 0,
+                last_seq: 0,
                 _going: Default::default(),
             },
             answers,

@@ -568,7 +568,7 @@ fn kept(c: &Client) -> usize {
 
 /// How many texts the person wrote wait: not the word of this account's key that goes ahead of them.
 fn unsent(c: &Client) -> usize {
-    c.outbox_view().len()
+    c.unsent_for_tests()
 }
 
 /// A friend blocks someone else: their key is new, and the word of it waits in the inbox. The Yo sent with the old one
@@ -675,7 +675,7 @@ fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {
     let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
     clock.on(&mut a);
     line.answer("/", Err("offline"));
-    clock.pass(&mut a, 30 * HOUR);
+    clock.pass(&mut a, 25 * HOUR);
     let _ = a.sync(0);
     assert_eq!(unsent(&a), 1, "the inbox was not read: the key may be there");
     line.hub_itself();
@@ -699,7 +699,7 @@ fn a_friends_key_that_never_comes_ends_and_only_a_tap_signs() {
 
 /// A build of before threw a friend's new key away when a node that had not heard of it refused it, in the storage too,
 /// and the friend does not know (seen with 1.0.3 in the gate, chaos seed 62). The Yo waits, never signed: anything of
-/// the friend's brings the key and it goes, once; without a word of theirs it ends after a day, and is told.
+/// the friend's brings the key and it goes, once; without a word of theirs it ends after a day, untold.
 #[test]
 fn a_key_a_build_of_before_threw_away_comes_with_the_friends_next_yo() {
     for heard in [true, false] {
@@ -713,7 +713,7 @@ fn a_key_a_build_of_before_threw_away_comes_with_the_friends_next_yo() {
         clock.on(&mut a);
         a.send(&b_id, text("one")).unwrap();
         a.sync(0).unwrap();
-        assert_eq!((kept(&a), line.to(&b_id)), (1, vec![]), "it waits");
+        assert_eq!((kept(&a), line.to(&b_id)), (1, vec![false]), "asked for once, sealed: it waits");
         if heard {
             b.send(a.user_id(), text("hi")).unwrap();
             assert_eq!(texts(&mut a), ["hi"]);
@@ -724,7 +724,7 @@ fn a_key_a_build_of_before_threw_away_comes_with_the_friends_next_yo() {
             clock.pass(&mut a, 25 * HOUR);
             let ended = a.sync(0).unwrap();
             let told = |e: &Event<Demo>| matches!(e, Event::NotSent { user, .. } if *user == b_id);
-            assert_eq!((ended.iter().filter(|e| told(e)).count(), kept(&a)), (1, 0), "{ended:?}");
+            assert_eq!((ended.iter().filter(|e| told(e)).count(), unsent(&a)), (0, 0), "{ended:?}");
             assert!(!line.to(&b_id).contains(&true), "never signed");
         }
     }
@@ -880,7 +880,7 @@ fn taking_a_friend_off_and_adding_them_again_mends_old_keys() {
         a.set_friend(&b_id, None, None).unwrap();
         let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
         clock.on(&mut a);
-        a.sync(0).unwrap();
+        rounds(2, &mut [&mut a]);
         let sent = line.to(&b_id);
         assert_eq!(sent.iter().filter(|signed| **signed).count(), 1, "one request: {sent:?}");
         rounds(3, &mut [&mut b, &mut a]);
@@ -919,37 +919,342 @@ fn who_is_blocked_and_adds_again_reaches_nobody() {
     assert_eq!(hour(&mut a, &mut b), 0, "a new key of this account's does not go signed by itself");
     a.send(&b_id, text("after")).unwrap();
     assert!((1..=2).contains(&hour(&mut a, &mut b)), "the person wrote: a request, the key ahead of it");
-    assert_eq!(hour(&mut a, &mut b), 0);
+    for n in 0..12 {
+        a.send(&b_id, text(&n.to_string())).unwrap();
+    }
+    assert_eq!(hour(&mut a, &mut b), 0, "the first alone: what follows waits for their key, sealed");
     assert!(seen.is_empty(), "who blocked sees nothing: {seen:?}");
     assert_eq!(b.waiting(), 0, "nor is anything answered");
 }
 
-/// What the person is told of it: "not delivered yet" on the friend's row while it waits (no banner), and once at its
-/// end, with what it was, over a restart too.
+/// What the app, the command line and a script can tell of what waits for `user`, and of the whole outbox.
+fn seen(c: &Client, user: &str, command: &str) -> String {
+    let theirs: Vec<_> = c.outbox_view().into_iter().filter(|e| e.user == user).map(|e| (e.count, e.reason)).collect();
+    format!(
+        "{theirs:?}, held {}, waiting {}, unheld {}, {:?}, dropped {} {:?}",
+        c.request_held(user),
+        c.waiting(),
+        c.waiting_unheld(),
+        c.command(command),
+        c.dropped(),
+        c.drop_reasons(),
+    )
+}
+
+/// Blocking says nothing to the blocked one (Yo's core/SPEC.md 3.3): whatever they do, they see what they see of a friend
+/// whose phone is only off. Also without a network, after a restart, days later, and where the storage alone tells that a
+/// key was refused.
 #[test]
-fn a_yo_waiting_for_a_friends_key_is_told_on_their_row_and_at_its_end() {
-    let Pair { mut a, line, clock, mut b, b_id, _world } = pair("TOLD");
-    b.set_blocked(a.user_id(), true).unwrap();
-    a.send(&b_id, text("one")).expect("taken: it waits");
-    let view = a.outbox_view();
-    assert_eq!((view.len(), view[0].reason, view[0].sealed), (1, OutboxReason::TheirKey, true), "{view:?}");
-    assert!(a.request_held(&b_id) && a.waiting_unheld() == 0, "their row says it, no banner");
-    clock.pass(&mut a, 25 * HOUR);
-    let ended = |events: Vec<Event<Demo>>| -> Vec<(String, Demo)> {
-        let ended = events.into_iter().filter_map(|e| match e {
-            Event::NotSent { user, group: None, content, .. } => Some((user, content)),
-            _ => None,
-        });
-        ended.collect()
+fn a_block_looks_like_a_phone_that_is_off() {
+    let steps = |name: &str, blocked: bool, forgotten: bool| -> Vec<String> {
+        let Pair { mut a, line, clock, mut b, b_id, _world } = pair(name);
+        if blocked {
+            b.set_blocked(a.user_id(), true).unwrap();
+            b.maintenance().unwrap();
+        }
+        if blocked && forgotten {
+            let mut saved = a.saved();
+            let mut contact = oy_client::state::Contact::clone(&saved.state.contacts.get(&b_id).unwrap());
+            contact.profile_key = None;
+            saved.state.contacts.insert(b_id.clone(), contact);
+            saved.state.insert_key_for_tests(&b_id, Field { value: None, at: wall_ms() });
+            a = Client::restore(line.clone(), &saved).unwrap();
+            clock.on(&mut a);
+        }
+        let mut all = Vec::new();
+        let mut n = 0;
+        let mut send = |a: &mut Client, all: &mut Vec<String>, when: &str| {
+            n += 1;
+            let command = format!("{n}");
+            let sent = a.for_command(Some(&command), |a| a.send(&b_id, text(&command)));
+            let told = sent.map(|e| e.len()).map_err(|e| e.to_string());
+            all.push(format!("{when}: {told:?} {}", seen(a, &b_id, &command)));
+            command
+        };
+        let turn = |a: &mut Client| -> usize {
+            let mut ended = 0;
+            for _ in 0..3 {
+                let events = a.sync(0).unwrap_or_default();
+                let _ = a.after_sync();
+                ended += events.iter().filter(|e| matches!(e, Event::NotSent { .. })).count();
+                a.acknowledge_only(|_| true);
+            }
+            ended
+        };
+        let first = send(&mut a, &mut all, "online");
+        for i in 0..14 {
+            send(&mut a, &mut all, &format!("quickly {i}"));
+        }
+        all.push(format!("read: ended {}, {}", turn(&mut a), seen(&a, &b_id, &first)));
+        // No network: it says so, for them as for anyone.
+        line.answer("/", Err("offline"));
+        let offline = send(&mut a, &mut all, "offline");
+        a = Client::restore(line.clone(), &a.saved()).unwrap();
+        clock.on(&mut a);
+        all.push(format!("started offline: {}", seen(&a, &b_id, &offline)));
+        send(&mut a, &mut all, "offline still");
+        line.hub_itself();
+        all.push(format!("network: ended {}, {}", turn(&mut a), seen(&a, &b_id, &offline)));
+        // The hub down, then the address past its limit.
+        for (status, body) in [(503, ""), (429, "ip")] {
+            line.answer("/v1/inbox/", Ok((status, body)));
+            let waits = send(&mut a, &mut all, &format!("{status}"));
+            line.hub_itself();
+            clock.pass(&mut a, 2 * MINUTE);
+            all.push(format!("after {status}: ended {}, {}", turn(&mut a), seen(&a, &b_id, &waits)));
+        }
+        for hours in [1, 22, 2, 1, 24, 31 * 24] {
+            clock.pass(&mut a, hours * HOUR);
+            all.push(format!("{hours} h on: ended {}, {}", turn(&mut a), seen(&a, &b_id, &first)));
+            send(&mut a, &mut all, &format!("{hours} h on"));
+        }
+        assert!(!line.to(&b_id).contains(&true), "never signed");
+        assert_eq!(texts(&mut b).is_empty(), blocked);
+        all
     };
-    let told = [(b_id.clone(), text("one"))];
-    assert_eq!(ended(a.sync(0).unwrap()), told);
-    assert!(a.waiting() == 0 && !a.request_held(&b_id));
+    let off = steps("LOOKSOFF", false, false);
+    assert!(off.iter().any(|s| s.contains("Offline")), "offline is told: {off:#?}");
+    for (name, forgotten) in [("LOOKSBLOCKED", false), ("LOOKSFORGOT", true)] {
+        let blocked = steps(name, true, forgotten);
+        for (blocked, off) in blocked.iter().zip(&off) {
+            assert_eq!(blocked, off, "{name}");
+        }
+        assert_eq!(blocked.len(), off.len());
+    }
+}
+
+/// A certificate not to be had is told the same of a friend whose key is awaited as of any other: the hub was not asked.
+#[test]
+fn without_a_certificate_a_block_looks_like_any_friend() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("UNTOLDCERT");
+    let c_id = befriend(&w, &mut a, "UNTOLDCERTC").user_id().to_owned();
+    a.sync(0).unwrap();
+    b.set_blocked(a.user_id(), true).unwrap();
+    a.send(&b_id, text("before")).unwrap();
+    for (answer, why) in [
+        (Ok((503, "")), OutboxReason::Offline),
+        (Ok((429, "device 90")), OutboxReason::RateLimited),
+        (Err("offline"), OutboxReason::Offline),
+    ] {
+        a.set_sender_certificate_for_tests(None);
+        line.answer(api::CERTIFICATE, answer);
+        for user in [&c_id, &b_id] {
+            a.send(user, text("one")).unwrap();
+        }
+        let look = |a: &Client, user: &str| {
+            let view = a.outbox_view().into_iter().filter(|e| e.user == *user);
+            (view.map(|e| (e.reason, e.count, e.retry_at_ms.is_some())).collect::<Vec<_>>(), a.request_held(user))
+        };
+        assert_eq!(look(&a, &c_id).0[0].0, why, "{answer:?}");
+        assert_eq!(look(&a, &b_id), look(&a, &c_id), "{answer:?}");
+        line.hub_itself();
+        clock.pass(&mut a, 2 * MINUTE);
+        a.sync(0).unwrap();
+        assert!(a.outbox_view().is_empty() && a.waiting() == 0, "{:?}", a.outbox_view());
+    }
+}
+
+/// What waits for a friend's key waits a day: after 23 hours their key comes and all goes at once, in order, each once;
+/// after 25 it is gone, untold.
+#[test]
+fn what_waits_for_a_key_waits_a_day() {
+    for comes in [true, false] {
+        let Pair { mut a, line, clock, mut b, b_id, _world } = pair(&format!("ONEDAY{}", comes as u8));
+        b.set_blocked(a.user_id(), true).unwrap();
+        let all: Vec<String> = (0..20).map(|n| n.to_string()).collect();
+        for n in &all {
+            a.send(&b_id, text(n)).unwrap();
+        }
+        let mut events = Vec::new();
+        let mut hours = |a: &mut Client, n: i64| {
+            for _ in 0..n {
+                clock.pass(a, HOUR);
+                events.extend(a.sync(0).unwrap());
+            }
+            line.to(&b_id)
+        };
+        let went = hours(&mut a, if comes { 22 } else { 23 });
+        println!("in a day, asked: {}", went.len());
+        assert!(!went.contains(&true) && went.len() <= 20 + 2 * 24, "{went:?}");
+        assert!(unsent(&a) == 20 && a.waiting() == 0 && a.outbox_view().is_empty());
+        if comes {
+            b.set_blocked(a.user_id(), false).unwrap();
+            assert!(!hours(&mut a, 1).contains(&true), "never signed");
+            a.sync(0).unwrap();
+            assert_eq!((kept(&a), texts(&mut b)), (0, all));
+        } else {
+            hours(&mut a, 2);
+            assert_eq!((kept(&a), texts(&mut b).len()), (0, 0), "gone");
+        }
+        assert!(!events.iter().any(|e| matches!(e, Event::NotSent { .. })), "untold");
+        assert_eq!(a.dropped(), 0);
+    }
+}
+
+/// Who is blocked and writes on fills no more than any outbox holds for one recipient: the oldest go, untold.
+#[test]
+fn what_waits_for_a_key_has_an_end_nobody_sees() {
+    let Pair { mut a, line, clock, mut b, b_id, _world } = pair("UNTOLDMANY");
+    let empty = serde_json::to_vec(&a.saved()).unwrap().len();
+    b.set_blocked(a.user_id(), true).unwrap();
+    for n in 0..1_050 {
+        clock.pass(&mut a, 1000);
+        // As many ids are known as messages wait: only the first has one.
+        a.for_command((n == 0).then_some("0"), |a| a.send(&b_id, text(&n.to_string()))).unwrap();
+        assert!(a.outbox_view().is_empty() && a.waiting() == 0 && !a.request_held(&b_id), "{n}");
+    }
+    let full = serde_json::to_vec(&a.saved()).unwrap().len();
+    println!("state as JSON: {empty} bytes, with {} waiting {full}", kept(&a));
+    assert!(kept(&a) <= 1_001 && a.dropped() == 0, "{} {:?}", kept(&a), a.drop_reasons());
+    assert_eq!(a.command("0"), Some(oy_client::once::Became::Taken), "the oldest, gone");
+    assert!(!a.sync(0).unwrap().iter().any(|e| matches!(e, Event::NotSent { .. })));
+    assert!(!line.to(&b_id).contains(&true));
+    b.set_blocked(a.user_id(), false).unwrap();
+    for _ in 0..4 {
+        a.sync(0).unwrap();
+    }
+    let came = texts(&mut b);
+    assert_eq!((kept(&a), came.last().map(String::as_str)), (0, Some("1049")));
+    assert_eq!(came.iter().collect::<std::collections::BTreeSet<_>>().len(), came.len(), "each once");
+    assert!(came.len() >= 999, "{}", came.len());
+}
+
+/// A friend whose key is awaited may have blocked: what waits for it looks like what the hub took, to the app, the
+/// person and a caller's id, while it waits, with each try, and at its end. Only `outbox_diagnosis` has it.
+#[test]
+fn a_yo_waiting_for_a_friends_key_is_told_nowhere() {
+    let Pair { mut a, line, clock, mut b, b_id, _world } = pair("UNTOLD");
+    b.set_blocked(a.user_id(), true).unwrap();
+    let dropped = (a.dropped(), a.drop_reasons().to_vec());
+    a.for_command(Some("id"), |a| a.send(&b_id, text("one"))).expect("taken");
+    assert_eq!(a.command("id"), Some(oy_client::once::Became::Taken));
+    let nothing = |a: &Client| {
+        assert!(a.outbox_view().is_empty() && !a.request_held(&b_id), "{:?}", a.outbox_view());
+        assert_eq!((a.waiting(), a.waiting_unheld()), (0, 0));
+        assert_eq!((a.dropped(), a.drop_reasons().to_vec()), dropped);
+    };
+    let diagnosis = a.outbox_diagnosis();
+    assert_eq!((diagnosis.len(), diagnosis[0].reason, diagnosis[0].sealed), (1, OutboxReason::TheirKey, true));
+    for _ in 0..60 {
+        nothing(&a);
+        clock.pass(&mut a, 6 * HOUR + MINUTE);
+        let events = a.sync(0).unwrap();
+        assert!(events.is_empty(), "{events:?}");
+    }
+    nothing(&a);
+    assert!(kept(&a) == 0 && a.outbox_diagnosis().is_empty(), "it ended");
     let mut a = Client::restore(line, &a.saved()).unwrap();
     clock.on(&mut a);
-    assert_eq!(ended(a.sync(0).unwrap()), told, "not acknowledged: again");
-    a.acknowledge_only(|_| true);
-    assert_eq!(ended(a.sync(0).unwrap()), []);
+    let events = a.sync(0).unwrap();
+    assert!(events.is_empty(), "{events:?}");
+}
+
+/// Without a network a Yo to a friend whose key is awaited says so, as to any friend; with it back, both look taken. Each
+/// Yo asks the hub once, so it takes as long as any; one that looked taken stays so when the network goes again.
+#[test]
+fn a_yo_waiting_for_a_friends_key_says_offline_like_any_other() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("UNTOLDOFF");
+    let c = befriend(&w, &mut a, "UNTOLDOFFC");
+    let c_id = c.user_id().to_owned();
+    a.sync(0).unwrap();
+    b.set_blocked(a.user_id(), true).unwrap();
+    a.send(&b_id, text("one")).unwrap();
+    assert!(a.outbox_view().is_empty());
+    line.to("");
+    a.send(&b_id, text("two")).unwrap();
+    // The Yo once, and this account's key with one of theirs of before.
+    assert_eq!((a.outbox_view().len(), line.to(&b_id)), (0, vec![false; 2]), "asked, sealed");
+    let look = |a: &Client, user: &str| {
+        let view = a.outbox_view();
+        let entry = view.iter().find(|e| e.user == user).map(|e| (e.reason, e.count));
+        (entry, a.request_held(user))
+    };
+    line.answer("/", Err("offline"));
+    for user in [&b_id, &c_id] {
+        let _ = a.for_command(Some(user), |a| a.send(user, text("three")));
+        assert_eq!(a.command(user), Some(oy_client::once::Became::Waits));
+    }
+    clock.pass(&mut a, MINUTE);
+    let _ = a.sync(0);
+    assert_eq!(look(&a, &b_id), (Some((OutboxReason::Offline, 1)), false));
+    assert_eq!(look(&a, &b_id), look(&a, &c_id));
+    assert_eq!((a.waiting(), a.waiting_unheld()), (2, 2));
+    line.hub_itself();
+    clock.pass(&mut a, MINUTE);
+    a.sync(0).unwrap();
+    assert_eq!((look(&a, &b_id), look(&a, &c_id), a.waiting()), ((None, false), (None, false), 0));
+    for user in [&b_id, &c_id] {
+        assert_eq!(a.command(user), Some(oy_client::once::Became::Taken));
+    }
+    line.answer("/", Err("offline"));
+    clock.pass(&mut a, MINUTE);
+    let _ = a.sync(0);
+    assert_eq!((look(&a, &b_id).0, a.waiting()), (None, 0), "as if taken: it does not come back");
+}
+
+/// What a build of before kept to tell of a Yo that waited for a key is told no more; what this one tells stays.
+#[test]
+fn a_yo_not_sent_by_a_build_of_before_is_told_no_more() {
+    let Pair { a, line, b_id, _world, .. } = pair("UNTOLDSAVED");
+    for ruled in [false, true] {
+        let mut saved = a.saved();
+        let not_sent = |n| Event::NotSent { user: b_id.clone(), group: None, sent_at_ms: n, content: text("one") };
+        (saved.state.events, saved.state.handed) = (vec![not_sent(1)], vec![not_sent(2)]);
+        saved.state.not_sent_ruled = ruled;
+        let mut a = Client::restore(line.clone(), &saved).unwrap();
+        let told = a.sync(0).unwrap().iter().filter(|e| matches!(e, Event::NotSent { .. })).count();
+        assert_eq!(told, if ruled { 2 } else { 0 });
+    }
+}
+
+/// Taken off and added again, who blocked looks like a friend whose phone is off: with many Yos, past the hub's limit for
+/// requests, with requests from strangers off there, without a network, and for days after.
+#[test]
+fn who_blocked_and_is_added_again_looks_like_a_phone_that_is_off() {
+    for closed in [false, true] {
+        let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair(&format!("ALIKE{}", closed as u8));
+        let c = befriend(&w, &mut a, &format!("ALIKE{}C", closed as u8));
+        let c_id = c.user_id().to_owned();
+        a.sync(0).unwrap();
+        if closed {
+            b.set_requests_open(false).unwrap();
+        }
+        b.set_blocked(a.user_id(), true).unwrap();
+        a.send(&b_id, text("before")).unwrap();
+        for user in [&b_id, &c_id] {
+            a.remove_friend(user).unwrap();
+            a.set_friend(user, None, None).unwrap();
+        }
+        a.sync(0).unwrap();
+        let dropped = a.dropped();
+        let look = |a: &Client, user: &str, n: usize| {
+            let view = a.outbox_view().into_iter().find(|e| e.user == user).map(|e| (e.reason, e.count));
+            (view, a.request_held(user), a.command(&format!("{user}{n}")))
+        };
+        let both = |a: &mut Client, n: usize| {
+            let went = [&b_id, &c_id].map(|user| {
+                let sent = a.for_command(Some(&format!("{user}{n}")), |a| a.send(user, text(&n.to_string())));
+                (sent.is_ok(), look(a, user, n))
+            });
+            assert_eq!(went[0], went[1], "Yo {n}, requests closed: {closed}");
+            went[0].clone()
+        };
+        for n in 0..15 {
+            assert_eq!(both(&mut a, n), (true, (None, false, Some(oy_client::once::Became::Taken))));
+        }
+        line.answer("/", Err("offline"));
+        let off = both(&mut a, 15);
+        assert_eq!(off.1 .2, Some(oy_client::once::Became::Waits), "{off:?}");
+        line.hub_itself();
+        for _ in 0..50 {
+            clock.pass(&mut a, HOUR);
+            let events = a.sync(0).unwrap();
+            assert!(!events.iter().any(|e| matches!(e, Event::NotSent { .. })), "{events:?}");
+            assert_eq!(look(&a, &b_id, 15), look(&a, &c_id, 15));
+            assert_eq!((a.waiting(), a.waiting_unheld(), a.dropped()), (0, 0, dropped));
+        }
+        assert!(texts(&mut b).is_empty());
+    }
 }
 
 /// The same pair with a group in common: each one's Yo goes under its endorsement, with the key in it, and both are
@@ -1071,12 +1376,14 @@ fn the_new_key_goes_first_once_the_hub_may_know_it() {
         assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false, false]), "the new key refused, the old one taken");
         if told {
             b_line.hub_itself();
-            b.maintenance().unwrap();
+            // Reads the inbox, too.
+            let came = |e: &Event<Demo>| matches!(e, Event::Message { content: Demo::Text(t), .. } if t == "0");
+            assert_eq!(b.maintenance().unwrap().iter().filter(|e| came(e)).count(), 1);
             clock.pass(&mut a, 4000);
             a.send(&b_id, text("1")).unwrap();
             assert_eq!((kept(&a), line.to(&b_id)), (0, vec![false]), "the new one at once");
             assert_eq!(key_of(&a, &b_id), b.saved().state.profile_key);
-            assert_eq!(texts(&mut b), ["0", "1"]);
+            assert_eq!(texts(&mut b), ["1"]);
             continue;
         }
         let mut sent = 0;
@@ -1634,7 +1941,8 @@ fn a_friend_with_two_keys_of_before_asks_at_once() {
 }
 
 /// A friend whose key is awaited and who is away: however often the person writes, and with the app started anew each time,
-/// they are asked for it twice a day and no more. Back again, they have all that waits; what waited a day was told.
+/// they are asked for it twice a day and no more. Back again, they have all of the last day, each once; what waited longer
+/// ended untold.
 #[test]
 fn a_friend_who_is_away_is_asked_twice_a_day() {
     let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("ASKED");
@@ -1650,14 +1958,10 @@ fn a_friend_who_is_away_is_asked_twice_a_day() {
     let mut a = Client::restore(line.clone(), &before).unwrap();
     clock.on(&mut a);
     let words = || line.words.lock().unwrap().iter().filter(|status| **status == 202).count();
-    let mut ended = std::collections::BTreeSet::new();
     for hour in 0..48 {
         let told = a.send(&b_id, text(&format!("at {hour:02}"))).unwrap();
         let told = told.into_iter().chain(a.sync(0).unwrap()).chain(a.maintenance().unwrap());
-        ended.extend(told.filter_map(|event| match event {
-            Event::NotSent { content: Demo::Text(t), .. } => Some(t),
-            _ => None,
-        }));
+        assert!(!told.into_iter().any(|event| matches!(event, Event::NotSent { .. })), "untold");
         clock.pass(&mut a, HOUR);
         a = Client::restore(line.clone(), &a.saved()).unwrap();
         clock.on(&mut a);
@@ -1671,10 +1975,9 @@ fn a_friend_who_is_away_is_asked_twice_a_day() {
         b.maintenance().unwrap();
     }
     assert!(unsent(&a) == 0 && got.len() >= 20, "{} {got:?}", unsent(&a));
-    let mut all: Vec<String> = ended.into_iter().chain(got).collect();
-    all.sort();
     let sent: Vec<String> = (0..48).map(|hour| format!("at {hour:02}")).collect();
-    assert_eq!(all, sent, "each came once, or was told as not sent");
+    assert!((23..=26).contains(&got.len()), "{got:?}");
+    assert_eq!(got, sent[48 - got.len()..], "the last day's, each once, in order");
 }
 
 /// The hub knows a friend's new key a moment later than the person, and takes no word with the one before today: only that
@@ -1947,7 +2250,7 @@ fn friends_whose_keys_both_changed_find_each_other() {
             b.send(&a_id, text("early")).unwrap();
             rounds(3, &mut [&mut b]);
             assert_eq!(texts(&mut a), Vec::<String>::new());
-            let reasons: Vec<_> = b.outbox_view().iter().map(|o| o.reason).collect();
+            let reasons: Vec<_> = b.outbox_diagnosis().iter().map(|o| o.reason).collect();
             assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == OutboxReason::TheirKey), "{reasons:?}");
         }
         rounds(2, &mut [&mut a, &mut b]);
@@ -2199,7 +2502,7 @@ fn released_apps_get_nothing_with_a_key_of_before() {
 }
 
 /// With a hub of before (0.9.2), which refuses every key of before, friends whose keys both changed: nothing is signed by
-/// itself; each Yo ends told, and one tap brings both together.
+/// itself; each Yo ends untold, and one request brings both together.
 #[test]
 fn with_a_hub_of_before_friends_whose_keys_both_changed_need_a_tap() {
     for (name, each_other) in [("APART", false), ("EACH", true)] {
@@ -2221,12 +2524,11 @@ fn with_a_hub_of_before_friends_whose_keys_both_changed_need_a_tap() {
         a.send(&b_id, text("from a")).unwrap();
         b.send(&a_id, text("from b")).unwrap();
         rounds(3, &mut [&mut a, &mut b]);
-        clock.pass(&mut a, 25 * HOUR);
-        b_clock.pass(&mut b, 25 * HOUR);
+        clock.pass(&mut a, 15 * DAY);
+        b_clock.pass(&mut b, 15 * DAY);
         for c in [&mut a, &mut b] {
             let ended = c.sync(0).unwrap().into_iter().filter(|e| matches!(e, Event::NotSent { .. })).count();
-            assert_eq!(ended, 1, "{name}: told");
-            c.acknowledge_only(|_| true);
+            assert_eq!((ended, unsent(c)), (0, 0), "{name}: ended, untold");
         }
         assert!(!line.to(&b_id).contains(&true) && !b_line.to(&a_id).contains(&true), "{name}: never signed");
         a.send(&b_id, text("again")).unwrap();
@@ -2747,7 +3049,7 @@ fn nobody_is_flooded_with_a_key() {
         a.send(&b_id, text("one")).unwrap();
         let rude = register(Watch::new(&w, 0), &format!("{name}RUDE"), None, &w.zk);
         a.set_blocked(rude.user_id(), true).unwrap();
-        most.push(("blocked by them", a_month(&mut a, &line, &clock, &b_id), (0, 40)));
+        most.push(("blocked by them", a_month(&mut a, &line, &clock, &b_id), (0, 53)));
         println!("{name}: {most:?}");
         for (who, (signed, sealed), (may_sign, may_seal)) in most {
             assert!(signed <= may_sign && sealed <= may_seal, "{name}, {who}: {signed} signed, {sealed} sealed");
@@ -2948,9 +3250,9 @@ fn a_photo_not_delivered_can_be_sent_again() {
     a.send(&b_id, photo()).unwrap();
     a.send(&b_id, photo()).unwrap();
     assert_eq!(kept(&a), 1, "sent twice by mistake: once");
-    clock.pass(&mut a, 25 * HOUR);
+    clock.pass(&mut a, 15 * DAY);
     let ended = a.sync(0).unwrap().into_iter().filter(|e| matches!(e, Event::NotSent { .. })).count();
-    assert_eq!((ended, kept(&a)), (1, 0));
+    assert_eq!((ended, kept(&a)), (0, 0));
     b.set_blocked(a.user_id(), false).unwrap();
     texts(&mut b);
     line.to("");

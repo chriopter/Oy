@@ -223,7 +223,7 @@ pub enum Event<C> {
     /// sent ("Sent Yo!"), and the contact is accepted.
     Sent { user: String, sent_at_ms: u64, content: C },
     /// What the user sent to `user` (in a group: its id, hex) waited until its end and goes no more (spec 3.2): for the
-    /// app to say on its row, once for each, with no reason (it may be a block), push or banner, and to offer sending `content` again (`Client::send_as_request`).
+    /// app to say on its row, once for each, with no reason, push or banner. Not of one that waited for a friend's key.
     NotSent { user: String, group: Option<String>, sent_at_ms: u64, content: C },
 }
 
@@ -555,6 +555,8 @@ pub struct Deliveries {
     awaited: bool,
     /// How often in a row a device the hub named was taken in for them (`send_end`).
     again: usize,
+    /// The last message queued when these were made (`Client::now_untold`).
+    last_seq: u64,
     /// Its users are on their way as long as this is there (`Client::delivering`).
     _going: Arc<()>,
 }
@@ -580,6 +582,17 @@ struct Delivery {
 /// Whether a queued message is this account's profile key (type 10).
 fn is_key<C: AppContent>(item: &state::Outgoing) -> bool {
     key_word::<C>(item).is_some()
+}
+
+/// Takes out the `Event::NotSent` a build of before kept (`State::not_sent_ruled`): the wait for a friend's key ends
+/// untold. Whether there was any.
+fn drop_unruled<C: AppContent>(state: &mut State<C>) -> bool {
+    let before = state.events.len() + state.handed.len();
+    if !state.not_sent_ruled {
+        state.events.retain(|e| !matches!(e, Event::NotSent { .. }));
+        state.handed.retain(|e| !matches!(e, Event::NotSent { .. }));
+    }
+    state.events.len() + state.handed.len() < before
 }
 
 /// Whether a queued message is a receipt.
@@ -1420,8 +1433,9 @@ impl<C: AppContent> Client<C> {
             return Ok((client, discarded));
         }
         // What the last call handed out may not have reached the app before the restart: it comes again.
+        let unruled = drop_unruled(&mut state);
         let handed = std::mem::take(&mut state.handed);
-        let changed = discarded || !handed.is_empty();
+        let changed = discarded || unruled || !handed.is_empty();
         state.events.splice(0..0, handed);
         let records = Records::from_entries(entries, &state.account_secret, state.registration_id)?;
         Ok((Client::with(transport, records, state), changed))
@@ -1455,14 +1469,16 @@ impl<C: AppContent> Client<C> {
             return Ok((client, discarded));
         }
         let discarded = state.discard_profiles();
+        let unruled = drop_unruled(&mut state);
         let handed = std::mem::take(&mut state.handed);
-        let changed = discarded || !handed.is_empty();
+        let changed = discarded || unruled || !handed.is_empty();
         state.events.splice(0..0, handed);
         let records = Records::backed(backing, entries, &state.account_secret, state.registration_id)?;
         Ok((Client::with(transport, records, state), changed))
     }
 
-    fn with(transport: Arc<dyn Transport>, records: Records, state: State<C>) -> Client<C> {
+    fn with(transport: Arc<dyn Transport>, records: Records, mut state: State<C>) -> Client<C> {
+        state.not_sent_ruled = true;
         Client {
             transport,
             store: None,
@@ -1737,9 +1753,37 @@ impl<C: AppContent> Client<C> {
 
     /// What waits in the outbox, per recipient and conversation, and why (Settings › Encryption).
     pub fn outbox_view(&self) -> Vec<OutboxEntry> {
+        self.outbox_entries(|item| !self.waits_untold(item))
+    }
+
+    /// `outbox_view` with what waits for a friend's key too (`waits_untold`). For tests and finding faults, not for an app
+    /// or anything a person reads.
+    pub fn outbox_diagnosis(&self) -> Vec<OutboxEntry> {
+        self.outbox_entries(|_| true)
+    }
+
+    /// Whether a message waits for a friend's new key alone, the hub asked for it: they may have blocked this account, so
+    /// it looks like what the hub took (spec 3.3), as with a phone that is off. Before that it waits as any does.
+    pub(crate) fn waits_untold(&self, item: &state::Outgoing) -> bool {
+        let refused = || self.state.contacts.get(&item.user).is_some_and(|c| c.key_refused_at > 0);
+        // Blocked here, or held for a new account key: that is the person's own to know.
+        if self.state.contacts.get(&item.user).is_some_and(|c| c.blocked || c.unconfirmed) {
+            return false;
+        }
+        // Nor this account's key ahead of it, which waits for nobody else.
+        let word = || !item.as_request && self.key_awaited(&item.user) && is_key::<C>(item);
+        word()
+            || item.untold
+                && (self.anew(&item.user)
+                    || self.beside.refused_until_read.contains(&item.user)
+                    || self.waits_for_key(&item.user)
+                    || refused() && self.unendorsed_until(&item.user).is_some())
+    }
+
+    fn outbox_entries(&self, shown: impl Fn(&state::Outgoing) -> bool) -> Vec<OutboxEntry> {
         let now = (self.clock)();
         let mut entries: Vec<OutboxEntry> = Vec::new();
-        for item in &self.state.outbox {
+        for item in self.state.outbox.iter().filter(|item| shown(item)) {
             let group = decode::<oyip::seal::envelope::Plain>(&item.plain)
                 .ok()
                 .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())
@@ -1789,7 +1833,8 @@ impl<C: AppContent> Client<C> {
             _ if self.beside.refused_until_read.contains(user) => OutboxReason::TheirKey,
             _ if self.roster_unknown(user) || self.no_session(user) => OutboxReason::Roster,
             _ if unendorsed.is_some() => return (OutboxReason::TheirKey, unendorsed),
-            _ if self.waits_for_key(user) => OutboxReason::TheirKey,
+            // One the hub was not asked for yet waits as to anyone.
+            _ if self.waits_for_key(user) && !self.fresh(user) => OutboxReason::TheirKey,
             _ if uncertified.is_some() => return uncertified.unwrap_or((OutboxReason::Next, None)),
             Some(status::INSUFFICIENT_STORAGE) => OutboxReason::InboxFull,
             Some(status::RATE_LIMITED) => OutboxReason::RateLimited,
@@ -1810,9 +1855,13 @@ impl<C: AppContent> Client<C> {
     }
 
     /// Envelopes waiting to be taken by the hub; not those held for a blocked user (spec 3.3), nor for own devices
-    /// the signed roster does not list: an app tries again while this is not 0, and those can wait for weeks.
+    /// the signed roster does not list: an app tries again while this is not 0, and those can wait for weeks. Nor those
+    /// that wait for a friend's key (`waits_untold`).
     pub fn waiting(&self) -> usize {
-        self.state.outbox.iter().filter(|item| !self.blocked(&item.user) && !self.waits_for_roster(item)).count()
+        let counts = |item: &&state::Outgoing| {
+            !self.blocked(&item.user) && !self.waits_for_roster(item) && !self.waits_untold(item)
+        };
+        self.state.outbox.iter().filter(counts).count()
     }
 
     /// Whether what waits for `user` waits for this recipient alone: a request past its bucket (`429`, spec 3.3: it
@@ -1822,14 +1871,16 @@ impl<C: AppContent> Client<C> {
     pub fn request_held(&self, target: &str) -> bool {
         let now = self.monotonic();
         if !self.state.groups.contains_key(target) {
-            return self.recipient_holds(target, now) && self.state.outbox.iter().any(|item| item.user == target);
+            return self.recipient_holds(target, now)
+                && self.state.outbox.iter().any(|item| item.user == target && !self.waits_untold(item));
         }
         let to_group = |plain: &[u8]| {
             let plain = decode::<oyip::seal::envelope::Plain>(plain).ok();
             let message = plain.and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok());
             message.is_some_and(|m| m.group.is_some_and(|tag| groups::group_id_of(&tag.key) == target))
         };
-        (self.state.outbox.iter()).any(|item| self.recipient_holds(&item.user, now) && to_group(&item.plain))
+        (self.state.outbox.iter())
+            .any(|item| self.recipient_holds(&item.user, now) && !self.waits_untold(item) && to_group(&item.plain))
     }
 
     /// What of `waiting` the "Waiting to Send" banner is about: what the user sent and the hub should have taken by
@@ -1845,6 +1896,7 @@ impl<C: AppContent> Client<C> {
             .filter(|item| urgent::<C>(&item.plain, item.non_urgent || item.device.is_some()))
             .filter(|item| !self.on_its_way(&item.user))
             .filter(|item| !contact_holds(&item.user) && !self.recipient_holds(&item.user, now))
+            .filter(|item| !self.waits_untold(item))
             .count()
     }
 
@@ -1855,7 +1907,6 @@ impl<C: AppContent> Client<C> {
             || until(&self.contact_wait)
             || until(&self.lookup_wait)
             || self.unendorsed_until(user).is_some()
-            || self.waits_for_key(user)
             || self.last_answer.get(user) == Some(&status::INSUFFICIENT_STORAGE)
     }
 
@@ -2958,6 +3009,7 @@ impl<C: AppContent> Client<C> {
             certificate: None,
             awaited: false,
             again: 0,
+            last_seq: 0,
             _going: Default::default(),
         }
     }
@@ -3826,7 +3878,8 @@ impl<C: AppContent> Client<C> {
         // Added again: that sent it once. Signed once more only ahead of what the person writes.
         let told = |c: &Contact| c.added_again > 0 && c.profile_key.is_none() && c.key_sent_at >= c.added_again;
         if self.state.contacts.get(user).is_some_and(|c| told(&c)) && !self.in_joined_group(user) {
-            let wrote = |i: &state::Outgoing| i.user == user && urgent::<C>(&i.plain, i.non_urgent || i.device.is_some());
+            let wrote =
+                |i: &state::Outgoing| i.user == user && urgent::<C>(&i.plain, i.non_urgent || i.device.is_some());
             if !self.state.outbox.iter().any(wrote) {
                 return Ok(false);
             }
@@ -4423,6 +4476,7 @@ mod handle_tests {
                 certificate: None,
                 awaited: false,
                 again: 0,
+                last_seq: 0,
                 items: vec![Delivery {
                     word: false,
                     access: None,
@@ -4496,6 +4550,7 @@ mod handle_tests {
             certificate: None,
             awaited: false,
             again: 0,
+            last_seq: 0,
             _going: Default::default(),
         };
         let answers = deliveries.send();
@@ -4524,6 +4579,7 @@ mod handle_tests {
             certificate: None,
             awaited: false,
             again: 0,
+            last_seq: 0,
             items: vec![Delivery {
                 word: false,
                 access,

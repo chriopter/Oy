@@ -190,6 +190,11 @@ impl Contact {
         again_now(now, refused_at, tried_at).then_some(next.key)
     }
 
+    /// The one that would be tried again next, whenever.
+    pub(crate) fn key_latest_refused(&self) -> Option<[u8; 32]> {
+        self.key_refused_latest().map(|(next, ..)| next.key)
+    }
+
     /// In how many ms that is, for as long as it is soon (ten minutes): nobody is woken for the hourly ones. One due by
     /// now is on its way, or held by something else: the time of the one after it.
     fn key_again_due(&self, now: u64) -> Option<u64> {
@@ -204,7 +209,8 @@ impl Contact {
     /// A key of theirs made later than the one used, that the hub is not known to refuse now: it was not told of it when
     /// it took the one used.
     fn later_key(&self) -> Option<KeyAside> {
-        let held = KeyAside { key: self.profile_key?, generation: self.key_held_gen, at: self.key_at, ..Default::default() };
+        let held =
+            KeyAside { key: self.profile_key?, generation: self.key_held_gen, at: self.key_at, ..Default::default() };
         let later = self.keys_aside.iter().filter(|k| k.refused_at == 0 && k.at > 0 && made(k, &held).is_gt());
         later.max_by(|a, b| made(a, b)).cloned()
     }

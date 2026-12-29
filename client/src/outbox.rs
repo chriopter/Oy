@@ -24,6 +24,11 @@ const KEY_WAIT_MS: u64 = 24 * HOUR_MS;
 /// How long the inbox counts as just read (`settle`): the round that read it.
 const INBOX_READ_MS: u64 = 60_000;
 
+/// Whether the hub was not asked yet for a message that is none of this account's key (`Outgoing::untold`).
+fn is_fresh<C: AppContent>(item: &Outgoing) -> bool {
+    !item.untold && !item.as_request && !is_key::<C>(item)
+}
+
 impl<C: AppContent> Client<C> {
     /// Sends the outbox now, the message just queued and saved. What cannot go now waits: the send succeeded (3.2), so
     /// the app never sends it a second time.
@@ -98,7 +103,8 @@ impl<C: AppContent> Client<C> {
             let age = now.saturating_sub(item.queued_at);
             if self.on_its_way(&item.user) {
                 *count += 1;
-            } else if age > OUTBOX_KEPT_MS || *count >= OUTBOX_PER_RECIPIENT {
+            } else if age > OUTBOX_KEPT_MS || *count >= OUTBOX_PER_RECIPIENT && !is_key::<C>(item) {
+                // This account's key stays: one at most waits, and an answer to it brings theirs.
                 kept.push(item.seq);
             } else {
                 *count += 1;
@@ -137,12 +143,17 @@ impl<C: AppContent> Client<C> {
 
     /// Takes a message that goes no more out of the outbox.
     fn forget_waiting(&mut self, seq: u64, why: &str) -> Option<Outgoing> {
+        let item = self.take_waiting(seq)?;
+        self.drop_one(why.to_owned());
+        Some(item)
+    }
+
+    fn take_waiting(&mut self, seq: u64) -> Option<Outgoing> {
         let at = self.state.outbox.iter().position(|item| item.seq == seq)?;
         let item = self.state.outbox.get(at).cloned()?;
         self.key_lost(seq, &item.user);
         self.forget_sent(&item);
         self.state.outbox.remove(at);
-        self.drop_one(why.to_owned());
         Some(item)
     }
 
@@ -193,6 +204,12 @@ impl<C: AppContent> Client<C> {
 
     /// Ends a message's wait: it goes no more, and the app is told if the user sent it (`Event::NotSent`).
     pub(crate) fn end_waiting(&mut self, seq: u64, why: &str) {
+        // For a friend's key alone: untold, as it may be a block, and to a caller's id as if taken.
+        if self.state.outbox.iter().any(|item| item.seq == seq && self.waits_untold(item)) {
+            self.commands_taken(&BTreeSet::from([seq]));
+            self.take_waiting(seq);
+            return;
+        }
         let Some(item) = self.forget_waiting(seq, why) else { return };
         if !urgent::<C>(&item.plain, item.non_urgent || item.device.is_some()) {
             return;
@@ -202,6 +219,48 @@ impl<C: AppContent> Client<C> {
             let group = message.group.map(|tag| groups::group_id_of(&tag.key));
             let (sent_at_ms, content) = (message.sent_at_ms, message.content);
             self.push_event(Event::NotSent { user: item.user, group, sent_at_ms, content });
+        }
+    }
+
+    /// Taken off the list and added again, no key of theirs here since: written to as a new contact, but told as a friend.
+    /// Whether the hub takes that many requests, or they any, is not told: blocking stays local.
+    pub(crate) fn anew(&self, user: &str) -> bool {
+        self.state.contacts.get(user).is_some_and(|c| c.added_again > 0 && c.profile_key.is_none())
+    }
+
+    /// The first the person wrote to who was added again went as a request: enough to have their key for an answer, and
+    /// what follows waits for it, sealed, so no limit of requests is met.
+    fn asked_again(&mut self, user: &str, seq: u64) {
+        let wrote = |i: &Outgoing| i.seq == seq && urgent::<C>(&i.plain, i.non_urgent || i.device.is_some());
+        if !self.anew(user) || !self.state.outbox.iter().any(wrote) {
+            return;
+        }
+        let now = (self.clock)().max(1);
+        if let Some(contact) = self.state.contacts.get_mut(user) {
+            contact.added_again = 0;
+            contact.key_refused_at = now;
+        }
+    }
+
+    /// Something waits for `user` that the hub was not asked for yet (`Outgoing::untold`): it asks at once.
+    pub(crate) fn fresh(&self, user: &str) -> bool {
+        self.state.outbox.iter().any(|item| item.user == user && is_fresh::<C>(item))
+    }
+
+    fn all_fresh(&self) -> BTreeSet<String> {
+        self.state.outbox.iter().filter(|item| is_fresh::<C>(item)).map(|item| item.user.clone()).collect()
+    }
+
+    /// The hub was asked for what waits for `user`, up to `seq`, and their key alone was wanting.
+    fn now_untold(&mut self, user: &str, seq: u64) {
+        if self.key_awaited(user)
+            || self.anew(user)
+            || self.state.contacts.get(user).is_some_and(|c| c.key_refused_at > 0)
+        {
+            for item in self.state.outbox.iter_mut().filter(|item| item.user == user && item.seq <= seq && !item.untold)
+            {
+                item.untold = true;
+            }
         }
     }
 
@@ -703,6 +762,7 @@ impl<C: AppContent> Client<C> {
         let mut limited = BTreeSet::new();
         let mut alone = Vec::new();
         let unendorsed = self.endorsements_due();
+        let fresh = self.all_fresh();
         // Messages encrypted once, each with the accounts it goes to now.
         let mut went_once = BTreeMap::new();
         let mut once: Vec<Vec<(String, u64)>> = vec![Vec::new(); self.state.sent_once.len()];
@@ -735,7 +795,10 @@ impl<C: AppContent> Client<C> {
             // A request held back by the hub's limit (`429`) waits, all but the key ahead of it: keys first (3.3).
             let leading = first.insert(item.user.clone());
             let key_may = leading && is_key::<C>(item);
-            if self.state.request_wait.get(&item.user).is_some_and(|(_, key_refused)| *key_refused || !key_may) {
+            // One just written to who was added again asks the hub all the same, with the old key: that is no request.
+            let held = self.state.request_wait.get(&item.user);
+            let asks = held.is_some() && self.anew(&item.user) && fresh.contains(&item.user);
+            if held.is_some_and(|(_, key_refused)| *key_refused || !key_may) && !asks {
                 continue;
             }
             // To this account's other devices: identified and signed, so the hub leaves out this one (Signal's sync).
@@ -743,12 +806,21 @@ impl<C: AppContent> Client<C> {
             let (account_key, access, word) = if sibling {
                 (self.my_account_key(), None, false)
             } else if let Some(contact) = self.state.contacts.get(&item.user) {
-                let again = contact.key_again((self.clock)()).filter(|_| !item.as_request);
+                // One just written asks the hub as any does, so it takes as long and knows a network that is down.
+                let again = match fresh.contains(&item.user) && !is_key::<C>(item) {
+                    // None of theirs left: any key is refused the same.
+                    true if self.key_awaited(&item.user) => {
+                        contact.key_latest_refused().or_else(|| Some(new_profile_key()))
+                    }
+                    true => contact.key_latest_refused(),
+                    false => contact.key_again((self.clock)()),
+                };
+                let again = again.filter(|_| !item.as_request);
                 let again = again.filter(|_| self.group_send_token(&item.user).is_none());
                 // This account's key goes with a key of theirs of before: only it brings two together who both have a
                 // new one the other does not know (spec 3.3).
                 let anew = contact.added_again > 0;
-                let again = again.filter(|_| !anew);
+                let again = again.filter(|_| !anew || asks);
                 let word = contact.profile_key.is_none() && !item.as_request && !anew && is_key::<C>(item);
                 let before = if word { self.word_key(&item.user) } else { None };
                 (contact.account_key, contact.profile_key.or(before).or(again), word)
@@ -785,6 +857,13 @@ impl<C: AppContent> Client<C> {
             // Identified only as a request (spec 3.3) or to an own device; an envelope per device.
             let identity = signal::identity_of(&account_key)?;
             let seals = access.is_some() || endorsed;
+            // That word with no key left to show holds nothing back: what the person wrote behind it asks the hub.
+            if word && !seals && fresh.contains(&item.user) && self.key_awaited(&item.user) {
+                if leading {
+                    first.remove(&item.user);
+                }
+                continue;
+            }
             // Held by a `429` for the time it named: not posted again before (4.1), so a limit is never hammered. Or
             // until the group's endorsements are here, or the hub takes them again (3.4), or a friend's new key (3.3):
             // signed instead, it names its sender. Only the person may choose that (`send_as_request`).
@@ -913,6 +992,7 @@ impl<C: AppContent> Client<C> {
             certificate,
             awaited,
             again: 0,
+            last_seq: self.state.next_seq,
             _going: going,
         })
     }
@@ -974,6 +1054,9 @@ impl<C: AppContent> Client<C> {
                         None => {}
                     }
                     self.key_word_taken(item.seq);
+                    if item.access.is_none() && !item.endorsed {
+                        self.asked_again(&item.user, item.seq);
+                    }
                     if let Some(sent) = self.state.outbox.iter().find(|o| o.seq == item.seq).cloned() {
                         self.chain_given(&sent);
                         self.ask_went(&sent);
@@ -1027,6 +1110,10 @@ impl<C: AppContent> Client<C> {
                     }
                     // The last of their keys: only now does it wait for the new one.
                     let last = !awaited && self.key_awaited(&item.user);
+                    if !item.word && (item.access.is_some() || item.endorsed || self.anew(&item.user)) {
+                        // All that waited when it went: they are held behind it.
+                        self.now_untold(&item.user, deliveries.last_seq);
+                    }
                     match self.state.outbox.iter_mut().find(|o| o.seq == item.seq) {
                         Some(kept) if item.access.is_some() || item.endorsed => {
                             // One refresh for this envelope, and one with their last key; then it waits (`key_awaited`,
@@ -1056,6 +1143,9 @@ impl<C: AppContent> Client<C> {
                         Some(Limit::Recipient(wait)) => {
                             let key_refused = self.state.request_wait.contains_key(&item.user);
                             self.state.request_wait.insert(item.user.clone(), (now + wait, key_refused));
+                            if self.anew(&item.user) {
+                                self.now_untold(&item.user, deliveries.last_seq);
+                            }
                             save_wait = true;
                         }
                         _ => self.limit_holds(&response),

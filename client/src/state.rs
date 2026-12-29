@@ -1204,6 +1204,10 @@ pub struct Outgoing {
     /// one of its account (`Client::still_listed`), for its copy may have gone before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tried: bool,
+    /// The hub was asked for it and only the friend's key was wanting: it looks as if taken from then on, as they may
+    /// have blocked this account (`Client::waits_untold`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untold: bool,
 }
 
 /// One device's payload of a message: its number and the payload (`envelope::Payload` with its one copy).
@@ -1412,6 +1416,9 @@ pub struct State<C> {
     pub request_wait: BTreeMap<String, (u64, bool)>,
     /// Events not yet handed to the app: saved, so a crash after the hub's ack loses nothing.
     pub events: Vec<crate::Event<C>>,
+    /// No `Event::NotSent` in here is of a wait for a friend's key, as builds of before kept them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_sent_ruled: bool,
     /// Handed out and not yet acknowledged: they come again after a crash.
     pub handed: Vec<crate::Event<C>>,
     /// Hashes of session messages processed, against redelivery.

@@ -187,6 +187,12 @@ impl<C: AppContent> Client<C> {
         self.least_at_once = accounts;
     }
 
+    /// How many messages the person sent wait, also those nobody is told of (`waits_untold`).
+    pub fn unsent_for_tests(&self) -> usize {
+        let theirs = |item: &&state::Outgoing| urgent::<C>(&item.plain, item.non_urgent || item.device.is_some());
+        self.state.outbox.iter().filter(theirs).count()
+    }
+
     /// Whether all that waits for `user` is this account's key, held back by how often it goes (`word_waits`).
     pub fn only_key_words_wait_for_tests(&self, user: &str) -> bool {
         let limited = self.word_tried.get(user).is_some_and(|(_, until)| *until > self.monotonic());

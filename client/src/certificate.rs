@@ -185,7 +185,8 @@ impl<C: AppContent> Client<C> {
 
     /// Why what goes sealed to `user` waits, if it does for want of a certificate, and until when if the hub said.
     pub(crate) fn waits_for_certificate(&self, user: &str, now: u64) -> Option<(OutboxReason, Option<u64>)> {
-        let keyed = self.state.contacts.get(user).is_some_and(|c| c.profile_key.is_some());
+        // One that waits for their new key asks the hub sealed as well.
+        let keyed = self.has_key(user) || self.waits_for_key(user);
         if !(keyed || self.group_send_token(user).is_some()) || self.certificate_in_date().is_some() {
             return None;
         }
