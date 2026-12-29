@@ -240,6 +240,8 @@ impl<C: AppContent> Client<C> {
     /// A contact's key a message named (`Contact::key_named`): kept, also in the storage (spec 4.3), and what waits for
     /// them goes now as a contact's.
     pub(crate) fn take_key(&mut self, user: &str, key: [u8; 32], generation: u32, at: u64) {
+        // No word is later than the hub had it: one of a fast clock would stay the latest, whatever they name after it.
+        let at = self.received_ms.filter(|ms| *ms > 0).map_or(at, |ms| at.min(ms));
         let Some(contact) = self.state.contacts.get_mut(user) else { return };
         let before = contact.profile_key;
         // One not seen before answers what asked for it; one the hub refused already does not.
@@ -743,6 +745,32 @@ mod tests {
         // Kept in the storage by a sibling whose clock is ahead: their next word is later all the same.
         let mut c = Contact::default();
         assert!(c.key_stored(A) && c.key_named(B, 0, 1));
+    }
+
+    /// Their clock was an hour fast for one word, and right again for the next: the next is the later one, taken and,
+    /// refused before the hub had it, the one tried again.
+    #[test]
+    fn a_word_of_a_fast_clock_is_no_later_than_the_hub_had_it() {
+        let user = "ab".repeat(16);
+        for refused in [false, true] {
+            let mut c = client(&user, B);
+            c.received_ms = Some(1_000);
+            c.take_key(&user, A, 0, 1_000 + HOUR_MS);
+            assert_eq!(c.state.contacts.get(&user).unwrap().profile_key, Some(A));
+            if refused {
+                c.their_key_refused(&user, A);
+                c.their_key_refused(&user, B);
+            }
+            c.received_ms = Some(2_000);
+            c.take_key(&user, C, 0, 2_000);
+            assert_eq!(c.state.contacts.get(&user).unwrap().profile_key, Some(C), "refused before: {refused}");
+            c.their_key_refused(&user, C);
+            if !refused {
+                c.their_key_refused(&user, A);
+                c.their_key_refused(&user, B);
+            }
+            assert_eq!(c.state.contacts.get(&user).unwrap().key_latest_refused(), Some(C), "refused before: {refused}");
+        }
     }
 
     /// A friend's new key awaited: this account's word goes with each of theirs of before, the latest first, once; then

@@ -973,7 +973,9 @@ impl<C: AppContent> Client<C> {
             }
             c.remember(bytes);
             let generation = Message::<C>::profile_key_of(plain.content.as_slice()).filter(|(named, _)| *named == key);
+            c.received_ms = Some(received_ms);
             c.take_key(&user, key, generation.map_or(0, |(_, generation)| generation), message.sent_at_ms);
+            c.received_ms = None;
             // They hold a key of before. Answered this minute with another one than now, that is no answer.
             let generation = c.state.profile_key_gen;
             match c.state.contacts.get_mut(&user) {
