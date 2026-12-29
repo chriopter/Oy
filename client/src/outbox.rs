@@ -234,6 +234,9 @@ impl<C: AppContent> Client<C> {
         if self.has_key(user) {
             return false;
         }
+        if self.state.contacts.get(user).is_some_and(|c| c.added_again > 0) {
+            return false;
+        }
         self.state.contacts.get(user).is_some_and(|c| c.key_refused_at > 0)
             || self.befriended(user) && self.state.lists.key(user).is_some_and(|f| f.value.is_none() && !f.unset())
     }
@@ -744,7 +747,9 @@ impl<C: AppContent> Client<C> {
                 let again = again.filter(|_| self.group_send_token(&item.user).is_none());
                 // This account's key goes with a key of theirs of before: only it brings two together who both have a
                 // new one the other does not know (spec 3.3).
-                let word = contact.profile_key.is_none() && !item.as_request && is_key::<C>(item);
+                let anew = contact.added_again > 0;
+                let again = again.filter(|_| !anew);
+                let word = contact.profile_key.is_none() && !item.as_request && !anew && is_key::<C>(item);
                 let before = if word { self.word_key(&item.user) } else { None };
                 (contact.account_key, contact.profile_key.or(before).or(again), word)
             } else {

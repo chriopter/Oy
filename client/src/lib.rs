@@ -3823,6 +3823,14 @@ impl<C: AppContent> Client<C> {
         if !written && !self.in_joined_group(user) && !self.sealable(user) && !self.word_way(user) {
             return Ok(false);
         }
+        // Added again: that sent it once. Signed once more only ahead of what the person writes.
+        let told = |c: &Contact| c.added_again > 0 && c.profile_key.is_none() && c.key_sent_at >= c.added_again;
+        if self.state.contacts.get(user).is_some_and(|c| told(&c)) && !self.in_joined_group(user) {
+            let wrote = |i: &state::Outgoing| i.user == user && urgent::<C>(&i.plain, i.non_urgent || i.device.is_some());
+            if !self.state.outbox.iter().any(wrote) {
+                return Ok(false);
+            }
+        }
         // One word of it waits for them, never two.
         let waits = self.state.outbox.iter().any(|i| i.user == user && key_word::<C>(i) == Some(key));
         if waits {

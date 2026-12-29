@@ -567,6 +567,7 @@ impl<C: AppContent> Client<C> {
         let now = crate::wall_ms();
         // Added (again): a contact as a yes makes one (spec 3.3), told this account's key.
         let adding = self.state.lists.friend(user).is_none_or(|f| f.removed.value);
+        self.added_again(user);
         if adding && user != self.state.user_id {
             let contact = self.said_yes(user);
             contact.chat = true;
@@ -604,10 +605,21 @@ impl<C: AppContent> Client<C> {
         if self.state.lists.friend(user).is_some_and(|f| !f.removed.value && !f.removed.unset()) {
             return;
         }
+        self.added_again(user);
         let friend = self.state.lists.friend_mut(user, page);
         friend.removed.set(false, crate::wall_ms().max(friend.removed.at + 1));
         self.storage_touch(user);
         self.storage_cache.let_in = true;
+    }
+
+    /// The person takes back a removal: should no key of theirs work any more, what goes to them now goes as to a new
+    /// contact, not waiting for one that may never come (spec 3.3).
+    fn added_again(&mut self, user: &str) {
+        let removed = self.state.lists.friend(user).is_some_and(|f| f.removed.value && !f.removed.unset());
+        let now = (self.clock)().max(1);
+        if let Some(contact) = self.state.contacts.get_mut(user).filter(|_| removed) {
+            contact.added_again = now;
+        }
     }
 
     /// Takes a friend off the list (a block stays as it is). No contact from then on, as after a no and as a phone
@@ -620,6 +632,7 @@ impl<C: AppContent> Client<C> {
             (contact.accepted, contact.written_to) = (false, false);
             contact.chat = false;
             contact.key_due = false;
+            contact.added_again = 0;
             contact.owe_nothing();
         }
         self.drop_waiting(user);

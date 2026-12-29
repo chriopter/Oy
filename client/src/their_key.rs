@@ -240,6 +240,10 @@ impl<C: AppContent> Client<C> {
         if before != Some(key) && !contact.keys_aside.iter().any(|k| k.key == key) {
             contact.words_unanswered.clear();
         }
+        // It answers who added them again, too: what the hub refuses of it from now on waits as ever.
+        if !contact.keys_aside.iter().any(|k| k.key == key && k.refused_at > 0) {
+            contact.added_again = 0;
+        }
         let named = contact.key_named(key, generation, at);
         match contact.profile_key {
             Some(used) if named || before != Some(used) => self.key_used(user, used),
@@ -349,9 +353,10 @@ impl<C: AppContent> Client<C> {
 
     /// The hub took what showed `key` for `user`: theirs, also in the storage, whatever a sibling wrote there.
     pub(crate) fn their_key_worked(&mut self, user: &str, key: [u8; 32]) {
-        let settled = |c: &Contact| c.profile_key == Some(key) && c.keys_aside.is_empty();
+        let settled = |c: &Contact| c.profile_key == Some(key) && c.keys_aside.is_empty() && c.added_again == 0;
         if self.state.contacts.get(user).is_some_and(|c| !settled(&c)) {
             if let Some(contact) = self.state.contacts.get_mut(user) {
+                contact.added_again = 0;
                 contact.key_worked(key);
             }
         }

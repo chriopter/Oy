@@ -855,6 +855,75 @@ fn a_yo_that_waits_never_makes_the_poll_spin() {
     }
 }
 
+/// Both hold an old key of the other, and the hub knows neither: the person takes the friend off the list and adds them
+/// again. That sends this account's key as to a new contact, one request, over a restart too; the friend answers with
+/// theirs, and all goes sealed from then on. Also where the old key was not known to be refused before.
+#[test]
+fn taking_a_friend_off_and_adding_them_again_mends_old_keys() {
+    for refused_before in [true, false] {
+        let Pair { a, line, clock, b, b_id, _world: w } = pair(&format!("AGAIN{}", refused_before as u8));
+        let (b_line, a_id) = (Watch::new(&w, 0), a.user_id().to_owned());
+        line.hub_of_before();
+        b_line.hub_of_before();
+        let mut a = with_an_old_key(&a, line.clone(), &clock, &b_id);
+        let mut b = with_an_old_key(&b, b_line.clone(), &Moved::default(), &a_id);
+        if refused_before {
+            a.send(&b_id, text("before")).unwrap();
+            rounds(2, &mut [&mut a, &mut b]);
+            assert_eq!(unsent(&a), 1);
+        }
+        assert!(!line.to(&b_id).contains(&true), "never signed by itself");
+        a.remove_friend(&b_id).unwrap();
+        let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
+        clock.on(&mut a);
+        clock.pass(&mut a, 1000);
+        a.set_friend(&b_id, None, None).unwrap();
+        let mut a = Client::restore(line.clone(), &a.saved()).unwrap();
+        clock.on(&mut a);
+        a.sync(0).unwrap();
+        let sent = line.to(&b_id);
+        assert_eq!(sent.iter().filter(|signed| **signed).count(), 1, "one request: {sent:?}");
+        rounds(3, &mut [&mut b, &mut a]);
+        let own = |c: &Client| c.saved().state.profile_key;
+        assert_eq!((key_of(&a, &b_id), key_of(&b, &a_id)), (own(&b), own(&a)), "each has the other's");
+        line.to("");
+        a.send(&b_id, text("from a")).unwrap();
+        b.send(&a_id, text("from b")).unwrap();
+        assert_eq!((texts(&mut a), texts(&mut b)), (vec!["from b".to_owned()], vec!["from a".to_owned()]));
+        assert!(!line.to(&b_id).contains(&true) && !b_line.to(&a_id).contains(&true), "sealed from then on");
+    }
+}
+
+/// Blocked, and the one who blocked added again: they see nothing of it, now or later, and nothing goes signed by itself
+/// beside that one word: what the person writes does, as to any new contact who has not answered.
+#[test]
+fn who_is_blocked_and_adds_again_reaches_nobody() {
+    let Pair { mut a, line, clock, mut b, b_id, _world: w } = pair("AGAINOUT");
+    let rude = register(Watch::new(&w, 0), "AGAINOUTRUDE", None, &w.zk);
+    b.set_blocked(a.user_id(), true).unwrap();
+    a.send(&b_id, text("before")).unwrap();
+    a.remove_friend(&b_id).unwrap();
+    a.set_friend(&b_id, None, None).unwrap();
+    line.to("");
+    let mut seen = Vec::new();
+    let mut hour = |a: &mut Client, b: &mut Client| {
+        for _ in 0..60 {
+            clock.pass(a, MINUTE);
+            a.sync(0).unwrap();
+            seen.extend(b.sync(0).unwrap());
+        }
+        line.to(&b_id).into_iter().filter(|signed| *signed).count()
+    };
+    assert_eq!(hour(&mut a, &mut b), 1, "this account's key, once");
+    a.set_blocked(rude.user_id(), true).unwrap();
+    assert_eq!(hour(&mut a, &mut b), 0, "a new key of this account's does not go signed by itself");
+    a.send(&b_id, text("after")).unwrap();
+    assert!((1..=2).contains(&hour(&mut a, &mut b)), "the person wrote: a request, the key ahead of it");
+    assert_eq!(hour(&mut a, &mut b), 0);
+    assert!(seen.is_empty(), "who blocked sees nothing: {seen:?}");
+    assert_eq!(b.waiting(), 0, "nor is anything answered");
+}
+
 /// What the person is told of it: "not delivered yet" on the friend's row while it waits (no banner), and once at its
 /// end, with what it was, over a restart too.
 #[test]

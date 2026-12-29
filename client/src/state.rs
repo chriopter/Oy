@@ -884,6 +884,10 @@ pub struct Contact {
     /// signed instead (spec 3.3).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub key_refused_at: u64,
+    /// When the person took them off the list and then added them again or wrote to them (ms; 0: not), until a key of
+    /// theirs comes or one held is taken: without a key that works, what goes to them goes as to a new contact.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub added_again: u64,
     /// This account's profile key is still to go to them.
     pub key_due: bool,
     /// The current profile key was queued for them.
