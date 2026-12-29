@@ -3732,7 +3732,13 @@ async fn a_hub_only_the_leader_does_not_reach_is_not_removed() {
         cluster.status(leader)["role"] == "leader" && member(third).is_some_and(|m| m["reachable"] == true)
     })
     .await;
-    let at_third = cluster.command_within(third, &["remove", &name], Duration::from_secs(40)).unwrap();
+    // Its status may still be that of before the end; asked now, it answers once it is up again.
+    let mut at_third = (None, String::new(), String::new());
+    wait_for("it answers the third", Duration::from_secs(40), || {
+        at_third = cluster.command_within(third, &["remove", &name], Duration::from_secs(40)).unwrap();
+        !at_third.2.contains("does not answer")
+    })
+    .await;
     assert!(at_third.0 != Some(0) && at_third.2.contains(&format!("hub-{leader} leads the mesh")), "{at_third:?}");
     let word = ["remove", &name, "--accept-loss"];
     let at_third = cluster.command_within(third, &word, Duration::from_secs(40)).unwrap();
