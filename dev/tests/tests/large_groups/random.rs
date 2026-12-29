@@ -62,7 +62,7 @@ struct Fault {
 }
 
 const STORED: &str = "stored";
-/// Messages the hub took for several accounts at once: from as many on as apps need, and from however few.
+/// Messages the hub took for several accounts at once: from four on, and from however few.
 static ONCE: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
 #[derive(Default)]
@@ -228,7 +228,7 @@ type Checked = Result<(), String>;
 impl World<'_> {
     fn new<'a>(url: &'a str, zk: &'a [u8], seed: u64) -> World<'a> {
         let mut random = Random(seed);
-        // In two of three worlds as many at once as apps need, with groups about that size; else however few.
+        // In two of three worlds from four on at once, with groups about that size (apps: 19, too many here); else however few.
         let few = seed.is_multiple_of(3);
         let people = if few { 3 + random.below(2) } else { 6 };
         let names: Vec<String> = (0..people).map(|p| format!("RND{seed}P{p}")).collect();
@@ -333,9 +333,7 @@ impl World<'_> {
         let mut client = client;
         clock(&self.ahead, &mut client);
         client.set_group_send(!self.seed.is_multiple_of(4)).unwrap();
-        if self.few {
-            client.set_least_at_once_for_tests(1);
-        }
+        client.set_least_at_once_for_tests(if self.few { 1 } else { 4 });
         let (client, born) = (Mutex::new(client), self.step);
         self.devices.push(Device {
             person,
@@ -431,9 +429,7 @@ impl World<'_> {
         let line = self.devices[d].line.clone();
         let mut client = ready(Client::restore(line, &saved).unwrap(), self.zk);
         clock(&self.ahead, &mut client);
-        if self.few {
-            client.set_least_at_once_for_tests(1);
-        }
+        client.set_least_at_once_for_tests(if self.few { 1 } else { 4 });
         if self.devices[d].old {
             client.say_no_reads_for_tests();
         }
@@ -1231,5 +1227,5 @@ fn a_few_random_orders_lose_nothing() {
 fn many_random_orders_lose_nothing() {
     let (from, count) = (setting("SEED_FROM", 1000), setting("SEEDS", 300));
     let sent = seeds(from, count, setting("STEPS", 60) as usize, 8);
-    println!("{count} seeds from {from}, {sent} Yos; requests to several accounts at once, as apps and however few: {ONCE:?}");
+    println!("{count} seeds from {from}, {sent} Yos; requests to several accounts at once, from four and however few: {ONCE:?}");
 }

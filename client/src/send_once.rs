@@ -12,8 +12,9 @@ use oyip::seal::control::{self, GroupTag};
 use oyip::seal::envelope::{GroupPayload, Plain, GROUP_PAYLOAD};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// From how many accounts on a message goes to them at once: for fewer the hubs write more than for one delivery each.
-pub(crate) const LEAST: usize = 4;
+/// From how many other accounts on a message goes to them at once: in a group of 20 and more. Measured, the hubs write
+/// a sixth to two fifths more for one of 5 than with one delivery each, and never more from 20 on.
+pub(crate) const LEAST: usize = 19;
 
 /// What became of a message to several accounts at once: the entries it is through with, and whether something can go now
 /// that could not before.
