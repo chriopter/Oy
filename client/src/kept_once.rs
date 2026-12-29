@@ -2,7 +2,7 @@
 //! message encrypted with the sending device's sender key. One whose key is not here waits for it on this device, so it
 //! holds up nothing: the key may lie right behind it, or its sender is asked to send the message again over the session.
 
-use crate::state::{hex, AskedAgain, DecryptionError, Slot, Waiting};
+use crate::state::{hex, AskedAgain, DecryptionError, OpenedLate, Slot, Waiting};
 use crate::{identity, passed, sealed, sha256, signal, user_bytes, AppContent, Client, Error, Key, Message, Result};
 use crate::{HOUR_MS, KEPT_FOR_RESEND, ROSTER_ASK_EVERY_MS};
 use libsignal_protocol::{
@@ -40,27 +40,15 @@ impl Once {
 
 /// The length of an identity key, serialized.
 const IDENTITY: usize = 33;
-/// Field `99 = 1` on `PlaintextContent`'s `Content` protobuf (before `0x80`): this device holds the encrypted message,
-/// so the sender answers with that step's key (`TYPE_MESSAGE_KEY`). An earlier release skips unknown fields.
-const HAS_CIPHERTEXT: [u8; 3] = [0x98, 0x06, 0x01];
+/// Field `99 = 1` on `PlaintextContent`'s `Content` protobuf (before `0x80`), as 1.1 marks its asks: known only so that
+/// one it left here is no other than this build's for the same message.
+const MARK_OF_1_1: [u8; 3] = [0x98, 0x06, 0x01];
 
 /// What a device is sent to have it send a message again (spec 3.2): the message is named by its time.
 pub(crate) fn ask_for(about: &Waiting) -> Option<Vec<u8>> {
     let (kind, at) = (CiphertextMessageType::SenderKey, Timestamp::from_epoch_millis(about.sent_at));
     let made = DecryptionErrorMessage::for_original(&[], kind, at, about.number.into()).ok()?;
     Some(PlaintextContent::from(made).serialized().to_vec())
-}
-
-/// Marks a `SenderKey` ask as coming from a device that holds the encrypted message (spec 3.4).
-pub(crate) fn mark_holding(ask: &[u8]) -> Vec<u8> {
-    match ask.split_last() {
-        Some((&0x80, body)) if !body.ends_with(&HAS_CIPHERTEXT) => [body, &HAS_CIPHERTEXT[..], &[0x80]].concat(),
-        _ => ask.to_vec(),
-    }
-}
-
-pub(crate) fn holds_ciphertext(bytes: &[u8]) -> bool {
-    bytes.ends_with(&[0x98, 0x06, 0x01, 0x80])
 }
 
 pub(crate) fn is_sender_key_ask(bytes: &[u8]) -> bool {
@@ -71,7 +59,11 @@ pub(crate) fn is_sender_key_ask(bytes: &[u8]) -> bool {
 }
 
 fn same_ask(a: &[u8], b: &[u8]) -> bool {
-    mark_holding(a) == mark_holding(b)
+    let unmarked = |ask: &[u8]| match ask.split_last() {
+        Some((end, body)) => [body.strip_suffix(&MARK_OF_1_1).unwrap_or(body), &[*end]].concat(),
+        None => Vec::new(),
+    };
+    unmarked(a) == unmarked(b)
 }
 
 impl<C: AppContent> Client<C> {
@@ -156,14 +148,14 @@ impl<C: AppContent> Client<C> {
             }
         }
         let (chain, name) = (signal::chain_name(&group, &user, &device.key), signal::distribution(&group, &device.key));
-        let plain = match self.records.sender_keys.open(&chain, name, &once.message, &once.about.key_commit) {
+        let plain = match self.records.sender_keys.open(&chain, name, &once.message) {
             Ok(signal::Opened::Message(plain)) => plain,
             Ok(signal::Opened::Duplicate) => {
                 self.remember(&once.message);
                 return Ok(true);
             }
             Ok(signal::Opened::NoKey) => return Ok(false),
-            // Not the key's: asked for over the session, it is opened by its step's key or refused there.
+            // Not the key's: asked for, it comes again over the session.
             Err(Error::Session(error)) => {
                 self.note(format!("a sender key: {error}"));
                 return Ok(false);
@@ -186,91 +178,6 @@ impl<C: AppContent> Client<C> {
         let received = self.received(user, &once.about.device, &plain, message);
         (self.came_once, self.was_member_in) = (false, false);
         received.map(|()| true)
-    }
-
-    /// Opens a message that waits here with the single-message key its sender sent (`TYPE_MESSAGE_KEY`, spec 3.4).
-    pub(crate) fn take_message_key(
-        &mut self,
-        user: &str,
-        device: &Key,
-        mk: oyip::seal::control::MessageKey,
-    ) -> Result<()> {
-        if self.state.waiting.is_empty() || self.blocked(user) {
-            return Ok(());
-        }
-        let commit = oyip::seal::control::key_commit(&mk.seed, &mk.signing_key);
-        let matching: Vec<Waiting> = self
-            .state
-            .waiting
-            .iter()
-            .filter(|w| {
-                w.device == *device && w.sent_at == mk.sent_at && w.key_commit == commit && hex(&w.user) == user
-            })
-            .cloned()
-            .collect();
-        for mut about in matching {
-            let group = hex(&about.group);
-            if let Some(g) = self.state.groups.get(&group) {
-                if g.left || g.revision > 0 && !g.accepted && !self.state.requests_open {
-                    self.waits_no_more(|w| w.hash == about.hash);
-                    continue;
-                }
-                if g.revision > 0 && g.members.iter().any(|m| m == user) {
-                    about.was_member = 1;
-                } else if about.was_member == 0 && g.revision > 0 && g.named <= g.revision {
-                    self.waits_no_more(|w| w.hash == about.hash);
-                    self.note("a message to a group from no member".into());
-                    continue;
-                }
-            }
-            let slot = Slot { key: about.device, slot: about.number };
-            if self.knows_device(user, &slot.key, slot.slot) {
-                about.was_device = 1;
-            } else if about.was_device == 0 {
-                match self.gone_before(user, &slot, about.received_ms) {
-                    Some(true) => about.was_device = 1,
-                    Some(false) => {
-                        self.waits_no_more(|w| w.hash == about.hash);
-                        self.drop_one("a message from a removed device, not from before its removal".into());
-                        continue;
-                    }
-                    None => continue,
-                }
-            }
-            let Some(record) = self.records.waiting.get(&about.hash)? else {
-                self.waits_no_more(|w| w.hash == about.hash);
-                continue;
-            };
-            let Some((identity_bytes, message_bytes)) = record.split_at_checked(IDENTITY) else {
-                self.waits_no_more(|w| w.hash == about.hash);
-                continue;
-            };
-            let identity = IdentityKey::decode(identity_bytes).map_err(signal::signal)?;
-            let Some(contact) = self.state.contacts.get(user) else { continue };
-            if signal::identity_of(&contact.account_key)? != identity {
-                self.waits_no_more(|w| w.hash == about.hash);
-                self.drop_one("a sender certificate for another identity".into());
-                continue;
-            }
-            let name = signal::distribution(&group, device);
-            let once = Once { about: about.clone(), identity, message: message_bytes.to_vec() };
-            let opened = signal::open_single(&once.message, name, &mk.seed, &mk.signing_key, &about.key_commit)
-                .and_then(|plain| self.deliver_once(&once, user, &group, plain));
-            if !self.may_keep_chain(&group, user, device) {
-                self.records.sender_keys.forget(&signal::chain_name(&group, user, device));
-            }
-            match opened {
-                Ok(_) => {
-                    self.waits_no_more(|w| w.hash == about.hash);
-                }
-                Err(error) if crate::groups::not_now(&error) => return Err(error),
-                Err(error) => {
-                    self.waits_no_more(|w| w.hash == about.hash);
-                    self.drop_one(error.to_string());
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Updates waiting messages of `group` once the group is fetched from the hub: members are noted, non-members go.
@@ -424,7 +331,7 @@ impl<C: AppContent> Client<C> {
             || self.state.outbox.iter().any(|o| o.device == Some(about.device) && same_ask(&o.plain, &ask))
     }
 
-    /// Whether an error noted is for a message still kept in `waiting` here (`mark_holding`).
+    /// Whether an error noted is for a message still kept in `waiting` here.
     pub(crate) fn holds_waiting(&self, user: &str, error: &DecryptionError) -> bool {
         if self.state.waiting.is_empty() {
             return false;
@@ -620,6 +527,7 @@ impl<C: AppContent> Client<C> {
             };
             let read = c.read_once(&mut once, true)?;
             if read {
+                c.opened_late(&once.about);
                 c.waits_no_more(|w| w.hash == hash);
             } else if let Some(kept) = c.state.waiting.iter_mut().find(|w| w.hash == hash) {
                 kept.was_member |= once.about.was_member;
@@ -636,6 +544,36 @@ impl<C: AppContent> Client<C> {
                 Some(true)
             }
         }
+    }
+
+    /// One that waited is read, its sender perhaps asked for it already (no ask leaves before `key_may_come` ends): the
+    /// answer is the whole message, and may come after `received` forgot this one.
+    fn opened_late(&mut self, about: &Waiting) {
+        let now = (self.clock)();
+        self.state.opened_late.retain(|o| !passed(now, o.since, WAITS_MS));
+        if about.read_on == 0 && !passed(now, about.since, ROSTER_ASK_EVERY_MS) {
+            return;
+        }
+        self.state.opened_late.push(OpenedLate { device: about.device, sent_at: about.sent_at, since: now });
+        let over = self.state.opened_late.len().saturating_sub(MOST);
+        self.state.opened_late.drain(..over);
+    }
+
+    /// Whether a group's message of `device` was read here from what waited (`opened_late`).
+    pub(crate) fn was_opened_late(&self, device: &Key, sent_at: u64) -> bool {
+        self.state.opened_late.iter().any(|o| o.sent_at == sent_at && o.device == *device)
+    }
+
+    /// Whether a group's message of `device`, over its session, is one that waits here from while `user` was a member:
+    /// taken in though they left since. Only the very one, by its time: they write nothing new to the group.
+    pub(crate) fn waited_from_member(&self, group: &str, user: &str, device: &Key, sent_at: u64) -> bool {
+        self.state.waiting.iter().any(|w| {
+            w.was_member != 0
+                && w.device == *device
+                && w.sent_at == sent_at
+                && hex(&w.group) == group
+                && hex(&w.user) == user
+        })
     }
 
     /// A group's message of `device` came over its session: what waited here for it was that one.

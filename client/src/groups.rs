@@ -1172,7 +1172,8 @@ impl<C: AppContent> Client<C> {
         let event = Event::GroupMessage { group: id.clone(), user: from.to_owned(), sent_at_ms, content };
         let from =
             HeldFrom { group: id.clone(), user: from.to_owned(), device: *device, new_session: self.new_session };
-        let answered = !self.came_once;
+        // Nobody out of the group by now is owed one.
+        let answered = !self.came_once && !self.was_member_in;
         if !current {
             self.state.group_held.push((id, event));
             if answered && !self.state.held_from.contains(&from) {
@@ -1633,7 +1634,6 @@ impl<C: AppContent> Client<C> {
                     while contact.sent.len() > crate::KEPT_FOR_RESEND {
                         if let Some(old) = contact.sent.pop_front().and_then(|m| Message::<C>::decode(&m).ok()) {
                             contact.sent_devices.remove(&old.sent_at_ms);
-                            contact.sent_keys.remove(&old.sent_at_ms);
                         }
                     }
                 }

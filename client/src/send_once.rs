@@ -148,12 +148,10 @@ impl<C: AppContent> Client<C> {
         let step = signal::chain_encrypt(&chain.record, name, message)?;
         chain.record = step.record.clone();
         chain.used += 1;
-        let sent_key = crate::state::SentKey { seed: step.seed, signing_key: step.signing_key };
         for (user, _) in &has {
             let devices = self.devices_of(user).iter().map(|d| d.key).collect();
             if let Some(contact) = self.state.contacts.get_mut(user) {
                 contact.sent_devices.insert(sent_at, devices);
-                contact.sent_keys.insert(sent_at, sent_key.clone());
             }
         }
         let entries = has.into_iter().map(|(_, seq)| seq).collect();

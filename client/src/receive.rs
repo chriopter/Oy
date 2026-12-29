@@ -1309,17 +1309,12 @@ impl<C: AppContent> Client<C> {
         // Their page of the storage, if kept unopened (a link opens none): their block, their friendship hold now;
         // one that does not open now keeps the message for later.
         self.page_of_opened(user)?;
-        #[cfg(any(test, feature = "test-support"))]
-        let reads_keys = !self.says_no_reads;
-        #[cfg(not(any(test, feature = "test-support")))]
-        let reads_keys = true;
-        if reads_keys && message.content.unknown() == Some(control::TYPE_MESSAGE_KEY) {
-            if let Some(mk) = control::message_key_in(plaintext)? {
-                if !self.blocked(user) && self.first_time(user, device, plaintext) && message.group.is_none() {
-                    self.take_message_key(user, device, mk)?;
-                }
-                return Ok(());
+        // One step's key alone, as 1.1 answers an ask from before this device's update: it asks for the message now.
+        if message.content.unknown() == Some(control::TYPE_MESSAGE_KEY) {
+            if !self.blocked(user) && self.first_time(user, device, plaintext) {
+                self.ask_waiting_anew(device);
             }
+            return Ok(());
         }
         if message.content.unknown().is_some() {
             self.drop_one(oyip::Error::Unsupported.to_string());
@@ -1393,17 +1388,37 @@ impl<C: AppContent> Client<C> {
                 return Ok(());
             }
         }
-        if message.group.is_some() && self.both_in(message.group.as_ref(), user) {
+        let both_in = self.both_in(message.group.as_ref(), user);
+        let outlived = message.group.filter(|_| !both_in && !self.came_once).map(|tag| groups::group_id_of(&tag.key));
+        let outlived = outlived.filter(|id| self.waited_from_member(id, user, device, message.sent_at_ms));
+        // Also while the group, or a change of it, is still to be fetched: until then it is held (`group_yo`).
+        let held = message.group.is_some_and(|tag| {
+            let group = self.state.groups.get(&groups::group_id_of(&tag.key));
+            group.is_none_or(|g| !g.left && g.revision < tag.revision)
+        });
+        if message.group.is_some() && both_in || outlived.is_some() || held {
             self.came_again(user, device, message.sent_at_ms);
         }
         // A copy resent for a decryption error and seen already (3.2): messages differ at least in their time.
-        if !self.first_time(user, device, plaintext) {
+        if !self.first_time(user, device, plaintext)
+            || message.group.is_some() && self.was_opened_late(device, message.sent_at_ms)
+        {
             return Ok(());
         }
         self.note_reads(user, device, plaintext, &message)?;
         // A Yo to a group: `group_yo` decides alone, its receipt too.
         if let Some(tag) = message.group.filter(|_| control.is_none()) {
             let sent_at = message.sent_at_ms;
+            if let Some(id) = outlived {
+                self.was_member_in = true;
+                let shown = self.group_yo(user, device, tag, sent_at, message.content);
+                self.was_member_in = false;
+                // A key it carried is of use only to what still waits (`retry_waiting`).
+                if !self.waits_for_chain(&id, user, device) && !self.may_keep_chain(&id, user, device) {
+                    self.records.sender_keys.forget(&crate::signal::chain_name(&id, user, device));
+                }
+                return shown;
+            }
             self.group_yo(user, device, tag, sent_at, message.content)?;
             // Its group known by it.
             self.take_sender_key(user, device, plaintext, Some(tag), sent_at);
@@ -1492,17 +1507,8 @@ impl<C: AppContent> Client<C> {
         }
         self.take_trail(user)?;
         let Some(contact) = self.state.contacts.get(user) else { return Ok(()) };
-        if error.ratchet_key().is_none() && crate::kept_once::holds_ciphertext(bytes) {
-            let sent_to_device = contact.sent_devices.get(&sent_at).is_some_and(|keys| keys.contains(&device));
-            if let Some(sk) = contact.sent_keys.get(&sent_at).filter(|_| sent_to_device).cloned() {
-                let mk = control::MessageKey { sent_at, seed: sk.seed, signing_key: sk.signing_key };
-                let frame = control::message_key_frame(self.next_sent_at(), &mk);
-                self.enqueue_with_urgency(user, encode(&Plain { to: None, content: frame.into() }), true);
-                self.state.outbox.back_mut().expect("enqueued").audience = vec![device];
-                return Ok(());
-            }
-        }
-        let intended = contact.sent_devices.get(&sent_at).is_none_or(|keys| keys.contains(&device));
+        let went = contact.sent_devices.get(&sent_at).is_some_and(|keys| keys.contains(&device));
+        let intended = went || !contact.sent_devices.contains_key(&sent_at);
         let kept = contact
             .sent
             .iter()
@@ -1511,14 +1517,16 @@ impl<C: AppContent> Client<C> {
             .cloned();
         match kept {
             Some(message) => {
-                // A group's message only while both are still in it (left, or the user removed: not again).
+                // A group's message while both are still in it, or one encrypted once that went to this very device
+                // while they were: it is no loss that somebody left since. Nothing newer goes so.
                 let tag = Message::<C>::decode(&message).ok().and_then(|m| m.group);
                 let in_group = self.both_in(tag.as_ref(), user);
-                if in_group {
+                if in_group || error.ratchet_key().is_none() && went {
                     // As it first went, to the byte: a build of before knows it by nothing else. The sender key it lacks
                     // comes with the next (`lost_chains`).
                     self.enqueue_with_urgency(user, encode(&Plain { to: None, content: message.into() }), true);
-                    self.state.outbox.back_mut().expect("enqueued").audience = vec![device];
+                    let item = self.state.outbox.back_mut().expect("enqueued");
+                    (item.audience, item.resent) = (vec![device], !in_group);
                 }
             }
             None if archived => {
@@ -1555,11 +1563,7 @@ impl<C: AppContent> Client<C> {
         for (user, receipt, owed, errors) in due {
             self.atomic(|c| {
                 for error in &errors {
-                    let content = match c.holds_waiting(&user, error) {
-                        true => crate::kept_once::mark_holding(&error.content),
-                        false => error.content.clone(),
-                    };
-                    c.enqueue_plaintext(&user, error.device, content);
+                    c.enqueue_plaintext(&user, error.device, error.content.clone());
                 }
                 if receipt || !owed.is_empty() {
                     c.send_message(&user, C::from_control(Control::Receipt))?;

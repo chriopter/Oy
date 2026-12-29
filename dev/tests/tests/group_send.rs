@@ -1076,6 +1076,43 @@ fn an_older_build_loses_nothing() {
     }
 }
 
+/// One lost the keys: what is written then waits for it. The writer leaves, or is taken out, before it is asked: every
+/// Yo of before is there all the same, once, sealed. Nothing written after comes, and the two need not be friends.
+#[test]
+fn a_yo_whose_key_is_missing_outlives_its_writers_leaving() {
+    let w = world();
+    for (name, taken_out) in [("LEAVES", false), ("TAKEN", true)] {
+        let (mut phones, id) = group(&w, name, 4, 1);
+        phones[0].say(&id, "one");
+        settle(&mut phones);
+        let mut saved = phones[1].client.saved();
+        let before = saved.records.len();
+        saved.records.retain(|name, _| !name.starts_with("g/"));
+        assert!(saved.records.len() < before);
+        phones[1].restart(&w, &saved);
+        phones[0].wire.went();
+        phones[0].say(&id, "two");
+        phones[0].say(&id, "three");
+        assert_eq!(phones[0].wire.went(), (2, 0));
+        // The others have read them: who learns of the leaving before it reads the inbox shows nothing of it, as ever.
+        phones[2].round();
+        phones[3].round();
+        let writer = phones[0].client.user_id().to_owned();
+        match taken_out {
+            true => drop(phones[2].client.remove_from_group(&id, &[writer]).unwrap()),
+            false => drop(phones[0].client.leave_group(&id).unwrap()),
+        }
+        phones[0].round();
+        phones[1].round();
+        assert_eq!(phones[1].client.saved().state.waiting.len(), 2, "{name}: asked for only after");
+        settle(&mut phones);
+        all_have(&mut phones, 0, |_| true, &["one", "two", "three"]);
+        phones[0].say(&id, "after");
+        settle(&mut phones);
+        assert!(phones[1..].iter().all(|p| !p.shown.contains_key("after")), "{name}");
+    }
+}
+
 /// Whoever is out of it, or blocked, has no key to what is written next; whoever comes has none to what was before.
 #[test]
 fn a_change_of_members_changes_the_key() {

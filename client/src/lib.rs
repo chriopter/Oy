@@ -1958,8 +1958,7 @@ impl<C: AppContent> Client<C> {
         let Some((store, _)) = self.store.clone() else { return Err(Error::Internal("a trail without its store")) };
         let trail = store.trail(user).map_err(Error::Save)?.ok_or(Error::Internal("a trail not in its store"))?;
         let contact = self.state.contacts.unnoted(user).expect("checked");
-        (contact.sent, contact.sent_devices, contact.sent_keys, contact.trail_out) =
-            (trail.sent, trail.sent_devices, trail.sent_keys, false);
+        (contact.sent, contact.sent_devices, contact.trail_out) = (trail.sent, trail.sent_devices, false);
         self.beside.trails.push(user.to_owned());
         Ok(())
     }
@@ -2009,7 +2008,6 @@ impl<C: AppContent> Client<C> {
                 if let Some(contact) = self.state.contacts.unnoted(&user) {
                     contact.sent = Default::default();
                     contact.sent_devices = Default::default();
-                    contact.sent_keys = Default::default();
                     contact.trail_out = true;
                 }
             }

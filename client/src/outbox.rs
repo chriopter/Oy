@@ -171,7 +171,6 @@ impl<C: AppContent> Client<C> {
         if let Some(contact) = self.state.contacts.get_mut(&item.user) {
             contact.sent.retain(|sent| Message::<C>::decode(sent).map_or(true, |m| m.sent_at_ms != at));
             contact.sent_devices.remove(&at);
-            contact.sent_keys.remove(&at);
         }
     }
 
@@ -185,20 +184,24 @@ impl<C: AppContent> Client<C> {
         if let Some(contact) = self.state.contacts.get_mut(&item.user) {
             contact.sent.retain(|sent| Message::<C>::decode(sent).map_or(true, |m| m.sent_at_ms != at));
             contact.sent_devices.remove(&at);
-            contact.sent_keys.remove(&at);
         }
     }
 
-    /// Whether `item` asks for or answers a group message's key (`SenderKey` ask or `TYPE_MESSAGE_KEY`): sealed only.
+    /// Whether `item` asks for a group's message, is one sent again to who is no fellow member now (`Outgoing::resent`),
+    /// or a step's key 1.1 left here (`TYPE_MESSAGE_KEY`): sealed only.
     fn is_group_repair(&self, item: &Outgoing) -> bool {
         if item.user == self.state.user_id {
             return false;
+        }
+        if item.resent {
+            return true;
         }
         match item.device.is_some() {
             true => crate::kept_once::is_sender_key_ask(&item.plain),
             false => decode::<Plain>(&item.plain)
                 .ok()
-                .is_some_and(|p| oyip::seal::control::message_key_in(p.content.as_slice()).ok().flatten().is_some()),
+                .and_then(|p| oyip::seal::control::Frame::decode(p.content.as_slice()).ok())
+                .is_some_and(|frame| frame.kind == oyip::seal::control::TYPE_MESSAGE_KEY),
         }
     }
 
@@ -534,8 +537,12 @@ impl<C: AppContent> Client<C> {
         }
     }
 
-    /// Whether a queued message may still go: one of a group only while this account and its user are in the group.
+    /// Whether a queued message may still go: one of a group only while this account and its user are in the group, or
+    /// again to a device it went to while they were (`Outgoing::resent`).
     pub(super) fn still_in_group(&self, item: &Outgoing) -> bool {
+        if item.resent {
+            return true;
+        }
         let tag = decode::<oyip::seal::envelope::Plain>(&item.plain)
             .ok()
             .and_then(|plain| Message::<C>::decode(plain.content.as_slice()).ok())

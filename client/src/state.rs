@@ -857,9 +857,6 @@ pub struct Contact {
     /// Which devices the cached content was encrypted for, by its original timestamp.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sent_devices: BTreeMap<u64, Vec<Key>>,
-    /// The step's key of each cached message encrypted once for a group (`sent_at`), erased with `sent`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub sent_keys: BTreeMap<u64, SentKey>,
     /// Something came from the user since the last receipt (spec 3.2): one is due to all their devices.
     pub receipt_due: bool,
     /// Whose turn it is on the sessions with their devices (`Receipts::Rare`).
@@ -1031,6 +1028,7 @@ pub struct Waiting {
     /// The group's id.
     pub group: [u8; 32],
     pub sent_at: u64,
+    /// Kept for 1.1, which reads this and opens nothing without it, should this device go back to it.
     pub key_commit: Key,
     pub size: u32,
     /// When the hub took it, and when it was put here (this device's clock), ms.
@@ -1065,48 +1063,24 @@ pub struct AskedAgain {
     pub times: u32,
 }
 
-/// One group message's step key and public signing key (spec 3.4), kept alongside `Contact::sent` and erased with it.
-#[derive(Clone, PartialEq, Eq)]
-pub struct SentKey {
-    pub seed: [u8; 32],
-    pub signing_key: [u8; 32],
+/// A group's message that waited here until its key came, its sender perhaps asked for it meanwhile (`opened_late`).
+#[derive(Debug, Clone, PartialEq, Eq, TlsSerialize, TlsDeserializeBytes, TlsSize)]
+pub struct OpenedLate {
+    pub device: Key,
+    pub sent_at: u64,
+    /// When it was read (this device's clock, ms).
+    pub since: u64,
 }
 
-impl std::fmt::Debug for SentKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SentKey").finish_non_exhaustive()
-    }
-}
-
-impl Drop for SentKey {
-    fn drop(&mut self) {
-        self.seed.zeroize();
-    }
-}
-
-impl Serialize for SentKey {
+impl Serialize for OpenedLate {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut bytes = [0u8; 64];
-        bytes[..32].copy_from_slice(&self.seed);
-        bytes[32..].copy_from_slice(&self.signing_key);
-        let result = compact::bytes::serialize(&bytes, s);
-        bytes.zeroize();
-        result
+        compact::bytes::serialize(&oyip::encode(self), s)
     }
 }
 
-impl<'de> Deserialize<'de> for SentKey {
+impl<'de> Deserialize<'de> for OpenedLate {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let mut bytes = compact::bytes::deserialize(d)?;
-        let out = match bytes.len() {
-            64 => Ok(SentKey {
-                seed: bytes[..32].try_into().expect("32"),
-                signing_key: bytes[32..].try_into().expect("32"),
-            }),
-            _ => Err(serde::de::Error::custom("a message's key")),
-        };
-        bytes.zeroize();
-        out
+        oyip::decode(&compact::bytes::deserialize(d)?).map_err(|_| serde::de::Error::custom("what was read late"))
     }
 }
 
@@ -1117,6 +1091,7 @@ pub struct SendOnce {
     /// The group's id (hex).
     pub group: String,
     pub sent_at: u64,
+    /// Written for readers of 1.1 alone (spec 3.4).
     #[serde(default)]
     pub key_commit: Key,
     #[serde(with = "compact::bytes")]
@@ -1132,8 +1107,6 @@ pub struct Trail {
     pub sent: SentCache,
     #[serde(default)]
     pub sent_devices: BTreeMap<u64, Vec<Key>>,
-    #[serde(default)]
-    pub sent_keys: BTreeMap<u64, SentKey>,
 }
 
 /// A `DecryptionErrorMessage` (as libsignal's `PlaintextContent`) due to a contact's device (spec 3.2).
@@ -1192,6 +1165,10 @@ pub struct Outgoing {
     /// The person chose to send it as a request, which names this account to the hub (`Client::send_as_request`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub as_request: bool,
+    /// A group's message asked for again (`Client::decryption_error`) by a device it went to, one of both out of the group
+    /// since: it goes all the same, sealed only. A build of before drops it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resent: bool,
     /// The word of a group left, or of its user taken out: the group send token of before (spec 3.4), as the hub gives
     /// no other. (None: it goes with their key or not at all, `Client::is_parting`.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1582,6 +1559,9 @@ pub struct State<C> {
     /// The devices asked lately to send something again that waits (or found no room): since when, and how often.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asked_again: Vec<AskedAgain>,
+    /// Those that waited and were read lately, the oldest first: sent again for an ask they are the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened_late: Vec<OpenedLate>,
     /// Payloads from an unknown device that could not be looked up now: received again later (at most `DEFERRED`).
     #[serde(with = "compact::list")]
     pub deferred: VecDeque<Vec<u8>>,
