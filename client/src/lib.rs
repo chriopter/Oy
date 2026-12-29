@@ -3138,8 +3138,9 @@ impl<C: AppContent> Client<C> {
         }
         // The inbox's answer is processed in `sync_end`, without `receive_all`: the storage first.
         self.storage_fetched()?;
-        // No longer than until what is parked is worth another try.
-        let wait_s = self.deferred_due().map_or(wait_s, |ms| wait_s.min(ms.div_ceil(1000)));
+        // No longer than until what is parked, or a friend's new key, is worth another try.
+        let due = self.deferred_due().into_iter().chain(self.key_due()).min();
+        let wait_s = due.map_or(wait_s, |ms| wait_s.min(ms.div_ceil(1000)));
         let path = receive::inbox_path(wait_s, self.asks_missed());
         let (headers, time) = self.sign("GET", &path, &[]);
         // Idempotent GET: a signature collision after a crash is retried by sync_end.

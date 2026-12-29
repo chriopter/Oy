@@ -756,6 +756,105 @@ fn two_friends_with_old_keys_of_each_other_are_mended_by_one_tap() {
     assert!(b_line.to(&a_id).iter().all(|signed| !signed), "only the one who tapped was named");
 }
 
+/// A friend whose new key the hub had not heard of yet: its next try comes after seconds, the client is up for it (its
+/// long poll ends then, and an app that sleeps is told when), and the Yo goes once, sealed.
+#[test]
+fn a_yo_refused_too_early_goes_after_seconds() {
+    let Pair { mut a, line, clock, mut b, b_id, _world } = pair("EARLY");
+    *line.instead.lock().unwrap() = Some(Box::new(|asked: &str| {
+        let delivery = asked.starts_with("/v1/inbox/") && asked != api::INBOX_ACK;
+        let poll = asked.starts_with("/v1/inbox?") && !asked.contains("wait=0");
+        delivery.then(|| Ok(Response { status: 403, body: vec![] })).or(poll.then(|| Err("ends".into())))
+    }));
+    let waits = |line: &Watch| -> Vec<u64> {
+        let asked = std::mem::take(&mut *line.asked.lock().unwrap());
+        let wait = |p: &String| p.split_once("wait=").map(|(_, w)| w.split('&').next().unwrap().parse().unwrap());
+        asked.iter().filter_map(wait).filter(|s| *s > 0).collect()
+    };
+    assert_eq!(a.deferred_due(), None, "nothing waits");
+    a.send(&b_id, text("one")).unwrap();
+    assert_eq!(unsent(&a), 1);
+    assert!(a.deferred_due().is_some_and(|ms| (1..=3000).contains(&ms)), "{:?}", a.deferred_due());
+    waits(&line);
+    let _ = a.sync(25);
+    assert!(matches!(waits(&line)[..], [1..=3]), "the poll ends for it");
+    // Refused again, the poll made ready before the answer came: as the apps and the CLI ask.
+    clock.pass(&mut a, 3000);
+    let shared = Shared(Mutex::new(a));
+    let (wait, deliveries) = shared::sync_begin(&shared, 25).unwrap();
+    shared::deliver(&shared, deliveries.expect("tried again")).unwrap();
+    let _ = wait.send();
+    let waited = waits(&line);
+    assert!(matches!(waited[..], [6..=8]), "up for the try after this one as well: {waited:?}");
+    let mut a = shared.0.into_inner().unwrap();
+    assert!(a.deferred_due().is_some_and(|ms| (4000..=8000).contains(&ms)), "{:?}", a.deferred_due());
+    line.hub_itself();
+    line.to("");
+    clock.pass(&mut a, 8000);
+    a.sync(0).unwrap();
+    assert_eq!((kept(&a), line.to(&b_id).contains(&true), a.deferred_due()), (0, false, None));
+    assert_eq!((texts(&mut b), texts(&mut b)), (vec!["one".to_owned()], vec![]), "once");
+}
+
+/// Blocked, a client with Yos waiting asks the hub only a few times more than once a minute, then once an hour, never
+/// signed; and nobody is woken for the hourly ones.
+#[test]
+fn who_is_blocked_asks_seldom() {
+    let Pair { mut a, line, clock, mut b, b_id, _world } = pair("SELDOM");
+    b.set_blocked(a.user_id(), true).unwrap();
+    for i in 0..5 {
+        a.send(&b_id, text(&format!("{i}"))).unwrap();
+    }
+    let first = line.to(&b_id);
+    let mut asked = [0; 3];
+    for (part, (steps, ms)) in [(60, 1000), (108, 5000), (23 * 60, MINUTE)].into_iter().enumerate() {
+        for _ in 0..steps {
+            clock.pass(&mut a, ms);
+            a.sync(0).unwrap();
+            let sent = line.to(&b_id);
+            assert!(!sent.contains(&true), "never signed");
+            asked[part] += sent.len();
+        }
+    }
+    println!("blocked, asked: at the Yos {}, then in the 1st minute, to ten minutes, to a day {asked:?}", first.len());
+    assert_eq!(a.deferred_due(), None, "nobody is woken once an hour");
+    assert!(unsent(&a) > 0 && texts(&mut b).is_empty() && !first.contains(&true));
+    // Each try is one Yo, and at most this account's word with each key of theirs of before.
+    assert!(asked[0] <= 6 && asked[1] <= 18 && asked[2] <= 48, "{asked:?}");
+}
+
+/// An app asks its inbox again as soon as the last ask ended: a Yo that waits for a friend's key makes that a few asks
+/// more than without one, not a loop; also while no delivery gets to the hub, so that a try due stays due.
+#[test]
+fn a_yo_that_waits_never_makes_the_poll_spin() {
+    for (name, offline) in [("SPINNO", false), ("SPINOFF", true)] {
+        let Pair { mut a, line, clock, mut b, b_id, _world } = pair(name);
+        b.set_blocked(a.user_id(), true).unwrap();
+        a.send(&b_id, text("one")).unwrap();
+        *line.instead.lock().unwrap() = Some(Box::new(move |asked: &str| {
+            let delivery = asked.starts_with("/v1/inbox/") && asked != api::INBOX_ACK;
+            let poll = asked.starts_with("/v1/inbox?") && !asked.contains("wait=0");
+            // An empty inbox, at once: the clock is moved by as long as was asked.
+            (offline && delivery).then(|| Err("down".into())).or(poll.then(|| Err("ends".into())))
+        }));
+        let (mut passed, mut waits) = (0, Vec::new());
+        while passed < 20 * 60 {
+            line.asked.lock().unwrap().clear();
+            let _ = a.sync(25);
+            let asked = std::mem::take(&mut *line.asked.lock().unwrap());
+            let wait = |p: &String| p.split_once("wait=").map(|(_, w)| w.split('&').next().unwrap().parse().unwrap());
+            let wait: i64 = asked.iter().filter_map(wait).max().unwrap_or(25);
+            assert!(wait > 0, "never without a pause");
+            clock.pass(&mut a, wait * 1000);
+            passed += wait;
+            waits.push(wait);
+        }
+        println!("{name}: {} asks in 20 min, 48 without a Yo: {waits:?}", waits.len());
+        assert!(waits.len() <= 48 + 12, "{name}: {waits:?}");
+        assert!(waits[waits.len() - 20..].iter().all(|s| *s == 25), "{name}: from ten minutes on as ever, {waits:?}");
+    }
+}
+
 /// What the person is told of it: "not delivered yet" on the friend's row while it waits (no banner), and once at its
 /// end, with what it was, over a restart too.
 #[test]

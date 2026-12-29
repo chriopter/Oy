@@ -11,8 +11,9 @@ use oyip::seal::control::Control;
 
 /// The keys kept beside the one used.
 const KEYS_ASIDE: usize = 6;
-/// The latest key refused is tried again once a minute, after ten minutes once an hour: the hub may not have been told
-/// of it yet.
+/// The latest key refused is tried again after 3 s, 9 s, 27 s, then once a minute, after ten minutes once an hour: the
+/// hub may not have been told of it yet, mostly for seconds.
+const TRY_SOON_MS: u64 = 3_000;
 const TRY_AGAIN_MS: u64 = 60_000;
 /// When this account's key goes again to a contact with a device that did not show it: so long after the first, then ...
 /// (the hub keeps an envelope 30 days: one away for longer finds the last).
@@ -32,6 +33,11 @@ fn made(a: &KeyAside, b: &KeyAside) -> std::cmp::Ordering {
         true => (a.generation, a.at).cmp(&(b.generation, b.at)),
         false => a.at.cmp(&b.at),
     }
+}
+
+/// The pause after a try `since` ms after the refusal.
+fn again_after(since: u64) -> u64 {
+    since.saturating_mul(2).clamp(TRY_SOON_MS, TRY_AGAIN_MS)
 }
 
 impl Contact {
@@ -165,8 +171,23 @@ impl Contact {
             return None;
         }
         let latest = self.keys_aside.iter().max_by(|a, b| made(a, b))?;
-        let wait = if passed(now, latest.refused_at, 10 * TRY_AGAIN_MS) { HOUR_MS } else { TRY_AGAIN_MS };
+        let seldom = passed(now, latest.refused_at, 10 * TRY_AGAIN_MS);
+        let wait = if seldom { HOUR_MS } else { again_after(latest.tried_at.saturating_sub(latest.refused_at)) };
         passed(now, latest.tried_at, wait).then_some(latest.key)
+    }
+
+    /// In how many ms that is, for as long as it is soon (ten minutes): nobody is woken for the hourly ones. One due by
+    /// now is on its way, or held by something else: the time of the one after it.
+    fn key_again_due(&self, now: u64) -> Option<u64> {
+        if self.profile_key.is_some() || self.key_refused_at == 0 {
+            return None;
+        }
+        let latest = self.keys_aside.iter().max_by(|a, b| made(a, b))?;
+        if passed(now, latest.refused_at, 10 * TRY_AGAIN_MS) {
+            return None;
+        }
+        let at = latest.tried_at.saturating_add(again_after(latest.tried_at.saturating_sub(latest.refused_at)));
+        Some(at.checked_sub(now).filter(|ms| *ms > 0).unwrap_or_else(|| again_after(now - latest.refused_at)))
     }
 
     /// Of the keys left or refused the latest one `but` does not have.
@@ -176,6 +197,21 @@ impl Contact {
 }
 
 impl<C: AppContent> Client<C> {
+    /// In how many ms a friend's new key is worth another try for what waits for it (`Contact::key_again`): no sync waits
+    /// longer. None: nothing waits so, or a guest, which has no outbox to send.
+    pub fn key_due(&self) -> Option<u64> {
+        if self.guest_events.is_some() {
+            return None;
+        }
+        let now = (self.clock)();
+        let users: std::collections::BTreeSet<&String> = self.state.outbox.iter().map(|item| &item.user).collect();
+        let due = users.into_iter().filter_map(|user| {
+            let contact = self.state.contacts.get(user).filter(|c| !c.blocked)?;
+            contact.key_again_due(now).filter(|_| self.waits_for_key(user))
+        });
+        due.min()
+    }
+
     /// A contact's key a message named (`Contact::key_named`): kept, also in the storage (spec 4.3), and what waits for
     /// them goes now as a contact's.
     pub(crate) fn take_key(&mut self, user: &str, key: [u8; 32], generation: u32, at: u64) {
@@ -550,6 +586,20 @@ mod tests {
         assert_eq!(c.key_again(100), None);
         assert_eq!(c.key_again(100 + TRY_AGAIN_MS), Some(A), "the hub may not have known it yet");
         assert!(c.key_named(B, 0, 20) && c.key_again(HOUR_MS).is_none());
+
+        // Soon at first, as the hub mostly hears of it within seconds, then less and less often.
+        let (mut c, mut tries) = (Contact::default(), Vec::new());
+        c.key_named(C, 0, 30);
+        let at = 1_000_000;
+        c.key_refused(C, at);
+        c.key_refused_at = at;
+        for now in (at..=at + 2 * HOUR_MS).step_by(1000) {
+            if let Some(key) = c.key_again(now) {
+                tries.push((now - at) / 1000);
+                c.key_refused(key, now);
+            }
+        }
+        assert_eq!(tries, [3, 9, 27, 81, 141, 201, 261, 321, 381, 441, 501, 561, 4161]);
 
         // Two of their devices made a key at once: the wrong one refused, the other goes in the same go.
         let mut c = Contact::default();

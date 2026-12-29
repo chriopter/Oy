@@ -747,11 +747,12 @@ impl<C: AppContent> Client<C> {
     }
 
     /// In how many ms what is parked for a lookup (`State::deferred`) is worth another try: no sync waits longer, and an
-    /// app that sleeps wakes for it. None: nothing is parked.
+    /// app that sleeps wakes for it; with nothing parked, also when a friend's new key is (`key_due`). None: neither.
     pub fn deferred_due(&self) -> Option<u64> {
         let waiting = self.waiting_due();
+        // Not beside those parked: who waits for them asks for nothing sooner than the hub said.
         if self.state.deferred.is_empty() {
-            return waiting;
+            return waiting.into_iter().chain(self.key_due()).min();
         }
         let parked = self.parked_due();
         Some(waiting.map_or(parked, |ms| ms.min(parked)))
