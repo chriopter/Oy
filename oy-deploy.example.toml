@@ -1,0 +1,16 @@
+# Copy to oy-deploy.toml. Replace the sample addresses and operator fingerprint.
+# See OPERATING.md for setup and ops/deploy/oy-deploy.example.toml for optional sections.
+mesh_name = "example"
+operator_keys = ["0000000000000000000000000000000000000000000000000000000000000000"]
+
+# Existing Tailscale hosts. Each IP sets root SSH, mesh and mesh_listen.
+node_defaults = { listen = "127.0.0.1:8080", service = "oy" }
+node = [
+  { id = "hub-1", zone = "eu", tailscale_ip = "100.64.0.11" },
+  { id = "hub-2", zone = "us", tailscale_ip = "100.64.0.12" },
+  { id = "hub-3", zone = "ap", tailscale_ip = "100.64.0.13" },
+]
+
+[limits]
+accounts_per_ip_per_day = 10
+new_contacts_per_day = 20

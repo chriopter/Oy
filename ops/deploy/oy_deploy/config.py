@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import ipaddress
+import json
 import os
 import re
 import subprocess
@@ -512,6 +513,7 @@ def shell_value(v: str) -> str:
 @dataclass
 class Settings:
     nodes: list[Node] = field(default_factory=list)
+    node_defaults: dict = field(default_factory=dict, compare=False)  # for printing reusable node entries
     mesh_port: int = 7400
     # The mesh's voters: [murmur] redundancy as it resolves (set by `parse`, not in the config).
     voters: int = 3
@@ -625,6 +627,23 @@ def relative(raw: dict, base: Path) -> dict:
         raw["app"] = apps
     if isinstance(raw.get("services"), dict):
         svc = dict(raw["services"])
+        if "public_env" in svc:
+            path = svc.pop("public_env")
+            if not isinstance(path, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+\.json", path):
+                raise SystemExit("oy-deploy: [services] public_env: expected a JSON filename beside the config")
+            try:
+                file = base / path
+                if file.is_symlink():
+                    raise ValueError
+                pins = json.loads(file.read_text())
+                main = svc["process"]["main"]
+                env = main.get("env", {})
+                if not isinstance(pins, dict) or not isinstance(env, dict) or pins.keys() & env.keys() or not all(
+                        re.fullmatch("[A-Z_][A-Z_0-9]*", k) and isinstance(v, str) for k, v in pins.items()):
+                    raise ValueError
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                raise SystemExit("oy-deploy: [services] public_env: expected unique public strings for process.main") from None
+            svc["process"] = {**svc["process"], "main": {**main, "env": {**env, **pins}}}
         if isinstance(svc.get("checkout"), str) and svc["checkout"]:
             svc["checkout"] = at(svc["checkout"])
         raw["services"] = svc
@@ -638,6 +657,37 @@ def load(arg: str | None = None) -> Settings:
     return parse(relative(tomllib.loads(path.read_text()), path.resolve().parent) if path else {})
 
 
+def configured_nodes(defaults: dict, entries: list, port: int, tailscale: bool) -> list[Node]:
+    """Only share deployment settings. Node identity, membership and mesh bindings stay explicit."""
+    shared = {"provider", "plan", "ingress", "listen", "etc", "data", "bin", "run_as", "service"}
+    if not isinstance(defaults, dict):
+        raise SystemExit("oy-deploy: [node_defaults] must be a table")
+    for key, value in defaults.items():
+        if key not in shared:
+            raise SystemExit(f"oy-deploy: [node_defaults]: unsupported field {key!r}")
+        expected = bool if key == "ingress" else str
+        if not isinstance(value, expected):
+            raise SystemExit(f"oy-deploy: [node_defaults] {key}: expected {expected.__name__}")
+    nodes = []
+    for n in entries:
+        if "tailscale_ip" in n:
+            n = dict(n)
+            ip = n.pop("tailscale_ip")
+            if not tailscale or {"ssh", "mesh", "mesh_listen"} & n.keys():
+                raise SystemExit("oy-deploy: tailscale_ip requires Tailscale and replaces ssh, mesh and mesh_listen")
+            try:
+                if not isinstance(ip, str) or ipaddress.IPv4Address(ip) not in ipaddress.ip_network("100.64.0.0/10"):
+                    raise ValueError
+            except ValueError:
+                raise SystemExit("oy-deploy: tailscale_ip: expected a Tailscale IPv4 address") from None
+            n.update(ssh=f"root@{ip}", mesh=f"{ip}:{port}", mesh_listen=f"{ip}:{port}")
+        if "reboot" in n:
+            raise SystemExit(f"oy-deploy: {n.get('id')}: reboot = {n['reboot']!r}: no fixed reboot times any more; "
+                             "`oy-deploy reboot` reboots the nodes one at a time, the leader last (take the line out)")
+        nodes.append(Node(**{**defaults, **n}))
+    return nodes
+
+
 def parse(raw: dict) -> Settings:
     from .cloudflare import parse_cloudflare
     from .provider import Provider
@@ -646,11 +696,8 @@ def parse(raw: dict) -> Settings:
     raw.pop("secrets", None)
     # [apps.NAME]: this network's values for an app, over its [[app]] section; only with an [[app]] of that name.
     values = raw.pop("apps", {})
-    for n in raw.get("node", []):
-        if "reboot" in n:
-            raise SystemExit(f"oy-deploy: {n.get('id')}: reboot = {n['reboot']!r}: no fixed reboot times any more; "
-                             "`oy-deploy reboot` reboots the nodes one at a time, the leader last (take the line out)")
-    nodes = [Node(**n) for n in raw.pop("node", [])]
+    nodes = configured_nodes(raw.get("node_defaults", {}), raw.pop("node", []),
+                             raw.get("mesh_port", Settings.mesh_port), raw.get("tailscale", Settings.tailscale))
     apps = [App(**a, values=values.get(a.get("name"), {})) for a in raw.pop("app", [])]
     backup = Backup(**raw.pop("backup")) if "backup" in raw else None
     services = parse_services(raw.pop("services")) if "services" in raw else None

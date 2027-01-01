@@ -30,6 +30,95 @@ def test_defaults():
     assert not one.sudo and two.sudo and not config.Node("hub-8", "x", "local").sudo
 
 
+def test_root_example():
+    s = config.load(str(Path(__file__).resolve().parents[3] / "oy-deploy.example.toml"))
+    assert len(s.nodes) == s.voters == 3
+    for i, n in enumerate(s.nodes, 11):
+        assert n.mesh == n.mesh_listen == f"100.64.0.{i}:7400"
+        assert n.ssh == f"root@100.64.0.{i}"
+
+
+def test_tailnet_address():
+    n = dict(id="hub-1", zone="eu", tailscale_ip="100.64.0.11")
+    assert config.parse({"mesh_port": 7410, "node": [n]}).nodes[0].mesh_listen == "100.64.0.11:7410"
+    for change in (dict(ssh="x"), dict(mesh="x"), dict(mesh_listen="x"), dict(tailscale_ip="0.0.0.0")):
+        with pytest.raises(SystemExit, match="tailscale_ip"):
+            config.parse({"node": [{**n, **change}]})
+    with pytest.raises(SystemExit, match="tailscale_ip"):
+        config.parse({"tailscale": False, "node": [n]})
+
+
+def test_public_service_env(tmp_path):
+    svc = {"public_env": "pins.json", "process": {"main": {"env": {"A": "a"}}}}
+    file = tmp_path / "pins.json"
+    file.write_text('{"B":"b"}')
+    merged = config.relative({"services": svc}, tmp_path)["services"]
+    assert merged["process"]["main"]["env"] == {"A": "a", "B": "b"}
+    assert "public_env" not in merged and svc["process"]["main"]["env"] == {"A": "a"}
+    for bad in ('{"A":"override"}', '{"B":1}', "[]", "broken"):
+        file.write_text(bad)
+        with pytest.raises(SystemExit, match="public_env"):
+            config.relative({"services": svc}, tmp_path)
+
+
+def test_node_defaults_match_explicit_nodes(tmp_path):
+    path = tmp_path / "cluster.toml"
+    path.write_text("""
+[node_defaults]
+listen = "127.0.0.1:8090"
+service = "oy-dev"
+data = "/var/lib/oy-dev"
+etc = "/etc/oy-dev"
+bin = "/opt/oy-dev"
+run_as = "oy-dev"
+
+[[node]]
+id = "hub-1"
+zone = "eu"
+[[node]]
+id = "hub-2"
+zone = "us"
+listen = "127.0.0.1:8091"
+""")
+    actual = config.load(str(path))
+    common = dict(service="oy-dev", data="/var/lib/oy-dev", etc="/etc/oy-dev", bin="/opt/oy-dev", run_as="oy-dev")
+    expected = config.parse({"node": [
+        dict(common, id="hub-1", zone="eu", listen="127.0.0.1:8090"),
+        dict(common, id="hub-2", zone="us", listen="127.0.0.1:8091"),
+    ]})
+    assert actual == expected
+
+
+def test_node_defaults_keep_explicit_false_and_validate_inherited_settings():
+    raw = {"node_defaults": {"ingress": True}, "node": [{"id": "hub-1", "zone": "eu", "ingress": False}]}
+    assert not config.parse(raw).nodes[0].ingress
+    with pytest.raises(SystemExit, match="needs an .*ingress"):
+        config.parse({**raw, "node": RAW["node"]})
+    with pytest.raises(SystemExit, match=r"no \[provider\.missing\]"):
+        config.parse({**RAW, "node_defaults": {"provider": "missing", "plan": "small"}})
+    assert settings().nodes[0].provider == ""
+
+
+def test_node_snippets_preserve_overrides():
+    from oy_deploy import addnode, cli
+    defaults = dict(ingress=True, provider="missing", service="other", run_as="svc")
+    node = dict(id="hub-1", zone="eu", ingress=False, provider="", service="oy", run_as="",
+                mesh_listen="192.0.2.1:7400")
+    s = config.parse({"node_defaults": defaults, "node": [node]})
+    for snippet in (cli.snippet, addnode.snippet):
+        entry = tomllib.loads(snippet(s.nodes[0], s.node_defaults))
+        assert config.parse({"node_defaults": defaults, **entry}).nodes == s.nodes
+
+
+@pytest.mark.parametrize("defaults", [
+    "bad", {"ingress": "false"}, {"plan": 1}, {"typo": "x"},
+    *[{key: "x"} for key in ("id", "number", "zone", "role", "region", "ssh", "mesh", "mesh_listen", "planned")],
+])
+def test_invalid_node_defaults_rejected_even_without_nodes(defaults):
+    with pytest.raises(SystemExit, match="node_defaults"):
+        config.parse({"node_defaults": defaults})
+
+
 @pytest.mark.parametrize("node", [
     {"id": "node-1", "zone": "eu", "ssh": "x"},
     {"id": "hub-1024", "zone": "eu", "ssh": "x"},

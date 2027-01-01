@@ -151,6 +151,8 @@ Report vulnerabilities privately through [Yo's form](https://github.com/YoAgain/
 
 </details>
 
+For a cluster, start with [oy-deploy.example.toml](oy-deploy.example.toml) and the [deployment guide](OPERATING.md).
+
 <details>
 <summary><b>Configuration and apps</b></summary>
 

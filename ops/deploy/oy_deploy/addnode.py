@@ -267,12 +267,16 @@ def free_number(s: config.Settings, src: config.Node, n: config.Node, log=print)
 
 
 
-def snippet(n: config.Node) -> str:
-    keys = ["id", "number", "zone", "role", "provider", "region", "plan", "ssh", "mesh", "ingress"]
+def snippet(n: config.Node, defaults: dict | None = None) -> str:
+    defaults = defaults or {}
+    keys = ["id", "number", "zone", "role", "provider", "region", "plan", "ssh", "mesh", "mesh_listen", "ingress"]
     out = ["[[node]]"]
-    for k in keys:
+    for k in dict.fromkeys([*keys, *defaults]):
         v = getattr(n, k)
-        if (k != "number" and v in ("", False)) or v is None or (k == "role" and v == "voter"):
+        if k in defaults:
+            if v == defaults[k]:
+                continue
+        elif (k != "number" and v in ("", False)) or v is None or (k == "role" and v == "voter"):
             continue
         out.append(f"{k} = {config.toml_value(v)}")
     return "\n".join(out) + "\n"

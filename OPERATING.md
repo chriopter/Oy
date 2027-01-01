@@ -12,7 +12,8 @@ terminal; `--plain` for scripts; `--dry-run` prints every command and runs nothi
 
 ```sh
 uv tool install ./ops/deploy            # or: pip install ./ops/deploy
-mkdir -p ~/.config/oy-deploy && cp ops/deploy/oy-deploy.example.toml ~/.config/oy-deploy/config.toml   # your servers, outside the repo
+mkdir -p ~/.config/oy-deploy && cp oy-deploy.example.toml ~/.config/oy-deploy/config.toml
+# Edit the copy: set your own addresses and operator fingerprint before connecting.
 oy-deploy status
 oy-deploy add --from hub-1 --ssh root@NEW-ADDRESS --id hub-8 --zone us --binary target/release/oy
 oy-deploy update --all --dry-run                 # blocked without --dry-run
@@ -22,7 +23,7 @@ oy-deploy update --all --dry-run                 # blocked without --dry-run
 
 `--config`, else `$OY_DEPLOY_CONFIG`, `./oy-deploy.toml`, `~/.config/oy-deploy/config.toml`. It holds the nodes
 (id, zone, SSH login, mesh address), the hub's `[limits]` and module switches; see
-[oy-deploy.example.toml](ops/deploy/oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
+[minimal inventory](oy-deploy.example.toml) and [optional sections](ops/deploy/oy-deploy.example.toml). Hostnames, addresses and tailnet names live there only, never in
 the repo. One file per network or service (e.g. `yo.toml` in an operator's private repo) holds everything:
 relative paths in it (`tables`, each `[[app]]`'s `section` and `keys`) are relative to that file; `[apps.NAME]` in it
 is this network's values for an app, merged over the `[[app]]`'s section files (the app repo's defaults; a list is
@@ -69,6 +70,29 @@ every step with `sudo -n`.
 
 Every step is an idempotent shell snippet: after a failure, fix the cause and run the same command again.
 Once done, oy-deploy prints the `[[node]]` entry to add to your config.
+
+### Shared node settings
+
+With `oy-deploy` 0.10.6 or later, put common settings in `[node_defaults]` once per network.
+Each `[[node]]` can override them, including `ingress = false`. The same validation applies after merging.
+The supported keys are `provider`, `plan`, `ingress`, `listen`, `etc`, `data`, `bin`, `run_as` and `service`.
+Keep identity, role, region and mesh addresses on individual nodes. Defaults apply only to nodes in the file.
+`tailscale_ip` on a node sets SSH to `root@IP` and both mesh addresses to `IP:mesh_port`.
+For a different SSH user or bind address, use `ssh`, `mesh` and `mesh_listen` instead.
+
+Optional `[services] public_env = "pins.json"` adds public strings to `process.main.env`.
+Use a flat JSON object beside the config. Its values go to every node. Never include secrets.
+
+```toml
+[node_defaults]
+provider = "vultr"
+plan = "vhf-1c-1gb"
+
+[[node]]
+id = "hub-8"
+zone = "eu"
+region = "fra"
+```
 
 ### add NAME: a node of the network config, complete
 

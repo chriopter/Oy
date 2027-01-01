@@ -50,7 +50,10 @@ def new_node(s: config.Settings, ssh: str, ident: str, zone: str) -> config.Node
     return config.fill(s, n, len(s.nodes))
 
 
-def snippet(n: config.Node) -> str:
+def snippet(n: config.Node, defaults: dict | None = None) -> str:
+    if defaults:
+        from . import addnode
+        return addnode.snippet(n, defaults)
     number = f"number = {n.number}\n" if n.number is not None else ""
     return f'[[node]]\nid = "{n.id}"\n{number}zone = "{n.zone}"\nssh = "{n.ssh}"\nmesh = "{n.mesh}"\n'
 
@@ -95,7 +98,7 @@ def cmd_add_node(s: config.Settings, a) -> int:
         confirm(add.summary(), "Go?", a.yes)
     n = add.run()
     if not a.dry_run:
-        print(f"\n{n.id} is in the mesh as a {n.role}. Its entry for the network config:\n\n{addnode.snippet(n)}")
+        print(f"\n{n.id} is in the mesh as a {n.role}. Its entry for the network config:\n\n{addnode.snippet(n, s.node_defaults)}")
     return 0
 
 
@@ -186,7 +189,7 @@ def cmd_add(s: config.Settings, a) -> int:
         secrets["operator-key"] = operator_key(s) or getpass.getpass("Operator key (from the password manager): ")
     run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout, voters=s.voters).run(plan)
     if not a.dry_run:
-        print(f"\n{n.id} is in the mesh. Add it to your oy-deploy config:\n\n{snippet(n)}")
+        print(f"\n{n.id} is in the mesh. Add it to your oy-deploy config:\n\n{snippet(n, s.node_defaults)}")
     return 0
 
 
@@ -205,7 +208,7 @@ def cmd_found(s: config.Settings, a) -> int:
     run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout).run(plan)
     if not a.dry_run:
         print(f"\n{n.id} is ready for `oy migrate` (nothing started). Its entry in your oy-deploy config:\n\n"
-              f"{snippet(n)}")
+              f"{snippet(n, s.node_defaults)}")
     return 0
 
 
@@ -576,7 +579,7 @@ def cmd_restore(s: config.Settings, a) -> int:
         run.Runner(secrets, dry_run=a.dry_run, timeout=a.timeout, voters=s.voters).run(plan)
     if not a.dry_run:
         print(f"\n{n.id} serves the restored data as the first node of a new mesh. Its entry in your config:\n\n"
-              f"{snippet(n)}")
+              f"{snippet(n, s.node_defaults)}")
     return 0
 
 
