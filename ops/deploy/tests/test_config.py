@@ -33,6 +33,8 @@ def test_defaults():
 def test_root_example():
     s = config.load(str(Path(__file__).resolve().parents[3] / "oy-deploy.example.toml"))
     assert len(s.nodes) == s.voters == 3
+    assert s.limits["accounts_per_ip_per_day"] == 100
+    assert s.limits["requests_per_ip_minute"] == 12_000
     assert s.operator_key_command == ["op", "read", "op://Example/Operator/signing-key"]
     assert s.apps[0].sections() == [] and s.apps[0].files() == ["server.cert", "zk.params"]
     assert s.apps[0].table()["limits"] == {"group_size": 20}

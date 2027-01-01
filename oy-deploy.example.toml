@@ -18,7 +18,8 @@ node = [
 app = [{ name = "example", keys = "~/oy-keys/example" }]
 
 [limits]
-accounts_per_ip_per_day = 10
+accounts_per_ip_per_day = 100
+requests_per_ip_minute = 12_000
 new_contacts_per_day = 20
 storage_per_user = 104_857_600  # 100 MiB
 
