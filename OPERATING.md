@@ -797,6 +797,15 @@ argv = ["service-host", "{checkout}/{dir}"]
 env = { YO_BIN = "/opt/yo/yo-svc", YO_SERVE = "{state}/../_shared/yo.sock", SCRIPT_SOCKET = "{runtime}/script.sock", YO_STATE = "{state}/account", SERVICES_DB = "{state}/book.sqlite" }
 ```
 
+For this setup, set `runtime = "yo-shared"` in `[services]` and omit all `process` and `shared` tables.
+It supplies the script process above, the shared `yo` process and the main process with its five environment values.
+
+With either form, set `pins_from = "pins.toml"` and `pins_sha256 = "…"` together in `[services]`.
+Paths resolve like `checkout` (relative to the inventory, absolute or starting with `~/`). Use the 64 hex digits
+from `sha256sum pins.toml` for the exact file bytes, including line endings. A mismatch stops deployment.
+Give it exactly three top-level strings: `YO_TRUST_ROOTS`, `YO_ZK_PARAMS`, `YO_OHTTP_KEYS` (unpadded base64url;
+separate multiple roots or keys with commas). They go into the main process environment. Inline duplicates are errors.
+
 `oy service list` shows a sleeping one as `"asleep": true`. The order: Oy first on every node (an Oy of before knows
 no `[shared]` and no `/sleep`), then a CLI with `yo serve` at `YO_BIN`, then the pins.
 

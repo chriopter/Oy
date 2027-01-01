@@ -58,6 +58,99 @@ def setup_services(tmp_path: Path, monkeypatch, section: str = SERVICES, head: s
     return str(cfg), checkout
 
 
+SHARED = SERVICES.split("[services.process.script]")[0] + 'runtime = "yo-shared"\n'
+PINS = f'YO_TRUST_ROOTS = "{"A" * 43}"\nYO_ZK_PARAMS = "YWJj"\nYO_OHTTP_KEYS = "ZA,ZWY"\n'
+PIN_HASH = hashlib.sha256(PINS.encode()).hexdigest()
+
+
+def pin_source(contents=PINS):
+    return f'pins_from = "pins.toml"\npins_sha256 = "{hashlib.sha256(contents.encode()).hexdigest()}"\n'
+
+
+def test_shared_runtime_renders_like_explicit_services(tmp_path, monkeypatch):
+    cfg, _ = setup_services(tmp_path, monkeypatch, SHARED)
+    monkeypatch.chdir(tmp_path)
+    explicit = BASE_CFG + SHARED.split("runtime =")[0] + """
+[services.process.script]
+program = "{oy}"
+argv = ["service-script", "{checkout}/{dir}/{name}.py"]
+listen = true
+[services.shared.yo]
+program = "/opt/yo/yo-svc"
+argv = ["serve", "{state}/yo.sock", "--root", "{state}/.."]
+[services.process.main]
+program = "{oy}"
+argv = ["service-host", "{checkout}/{dir}"]
+[services.process.main.env]
+YO_BIN = "/opt/yo/yo-svc"
+YO_SERVE = "{state}/../_shared/yo.sock"
+SCRIPT_SOCKET = "{runtime}/script.sock"
+YO_STATE = "{state}/account"
+SERVICES_DB = "{state}/book.sqlite"
+"""
+    simple = config.load(cfg).services.text()
+    Path(cfg).write_text(explicit)
+    assert config.load(cfg).services.text() == simple
+    Path(cfg).write_text(explicit + PINS)
+    expected = config.load(cfg).services.text()
+    contents = "\n".join(reversed(PINS.splitlines()))
+    Path(cfg).with_name("pins.toml").write_text(contents)
+    Path(cfg).write_text(BASE_CFG + SHARED + pin_source(contents))
+    assert config.load(cfg).services.text() == expected
+
+
+@pytest.mark.parametrize("section", [
+    SHARED.replace("yo-shared", "unknown"), SHARED + "[services.process.main]", SHARED + "[services.shared]",
+    SHARED + f'pins_from = false\npins_sha256 = "{PIN_HASH}"', SHARED + f'pins_sha256 = "{PIN_HASH}"',
+])
+def test_bad_service_defaults(tmp_path, monkeypatch, section):
+    cfg, _ = setup_services(tmp_path, monkeypatch, section)
+    with pytest.raises(SystemExit, match="runtime|pins_from"):
+        config.load(cfg)
+
+
+@pytest.mark.parametrize("contents", [
+    None, "", "invalid", PINS + "extra = 1", "[pins]\n" + PINS, PINS + PINS,
+    PINS.replace('"YWJj"', "1"), PINS.replace("YWJj", ""), PINS.replace("YWJj", "YWJj,YWJj"),
+    PINS.replace("ZA,ZWY", "ZA,ZA"), PINS.replace("ZA", "{oy}"), PINS.replace("A" * 43, "ZA"),
+])
+def test_bad_service_pins(tmp_path, monkeypatch, contents):
+    cfg, _ = setup_services(tmp_path, monkeypatch, SHARED + pin_source(contents or ""))
+    if contents is not None:
+        Path(cfg).with_name("pins.toml").write_text(contents)
+    with pytest.raises(SystemExit, match="pins_from"):
+        config.load(cfg)
+
+
+@pytest.mark.parametrize("digest", ["", 'pins_sha256 = true', 'pins_sha256 = "abc"', f'pins_sha256 = "{"x"*64}"'])
+def test_pins_require_sha256(tmp_path, monkeypatch, digest):
+    cfg, _ = setup_services(tmp_path, monkeypatch, SHARED + 'pins_from = "pins.toml"\n' + digest)
+    Path(cfg).with_name("pins.toml").write_text(PINS)
+    with pytest.raises(SystemExit, match="pins_sha256"):
+        config.load(cfg)
+
+
+def test_pins_hash_exact_bytes_in_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg, _ = setup_services(tmp_path, monkeypatch, SHARED + pin_source().replace("pins.toml", "~/pins.toml"))
+    path = tmp_path / "pins.toml"
+    path.write_bytes(PINS.encode())
+    assert config.load(cfg).services.processes["main"]["env"]["YO_ZK_PARAMS"] == "YWJj"
+    path.write_bytes(PINS.replace("\n", "\r\n").encode())
+    with pytest.raises(SystemExit, match="pins_sha256 mismatch"):
+        config.load(cfg)
+
+
+def test_explicit_main_with_separate_pins(tmp_path, monkeypatch):
+    section = SERVICES.replace("[services]", "[services]\n" + pin_source())
+    cfg, _ = setup_services(tmp_path, monkeypatch, section)
+    Path(cfg).with_name("pins.toml").write_text(PINS)
+    assert config.load(cfg).services.processes["main"]["env"] == {"YO_STATE": "{state}/account", **tomllib.loads(PINS)}
+    Path(cfg).write_text(BASE_CFG + section.replace("YO_STATE =", 'YO_ZK_PARAMS = "YWJj", YO_STATE ='))
+    with pytest.raises(SystemExit, match="pins_from"):
+        config.load(cfg)
+
+
 def test_one_standard_for_every_service_and_relative_paths(tmp_path, monkeypatch):
     cfg, checkout = setup_services(tmp_path, monkeypatch)
     monkeypatch.chdir(tmp_path)  # not the config's directory

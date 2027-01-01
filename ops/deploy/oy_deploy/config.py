@@ -5,7 +5,9 @@ Lookup: --config, $OY_DEPLOY_CONFIG, ./oy-deploy.toml, ~/.config/oy-deploy/confi
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import ipaddress
 import os
 import re
@@ -260,10 +262,42 @@ class Services:
         return "\n".join(lines) + "\n"
 
 
+def service_pins(source: object, digest: object) -> dict[str, str]:
+    where = "oy-deploy: [services] pins_from"
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise SystemExit(f"{where}: pins_sha256 must be 64 hex digits")
+    try:
+        if not isinstance(source, str) or not source.strip() or not Path(source).is_file():
+            raise SystemExit(f"{where}: expected a local TOML file")
+        content = Path(source).read_bytes()
+        if hashlib.sha256(content).hexdigest() != digest.lower():
+            raise SystemExit(f"{where}: pins_sha256 mismatch")
+        pins = tomllib.loads(content.decode("utf-8"))
+    except (OSError, ValueError):
+        raise SystemExit(f"{where}: cannot read valid TOML") from None
+    names = ("YO_TRUST_ROOTS", "YO_ZK_PARAMS", "YO_OHTTP_KEYS")
+    if set(pins) != set(names):
+        raise SystemExit(f"{where}: expected exactly {', '.join(names)}")
+    for name in names:
+        value = pins[name]
+        parts = value.split(",") if isinstance(value, str) else []
+        if not parts or len(set(parts)) != len(parts) or (name == "YO_ZK_PARAMS" and len(parts) != 1):
+            raise SystemExit(f"{where}: invalid or duplicate {name}")
+        for part in parts:
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", part) or len(part) % 4 == 1:
+                raise SystemExit(f"{where}: invalid {name}")
+            data = base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+            if (base64.urlsafe_b64encode(data).rstrip(b"=").decode() != part
+                    or (name == "YO_TRUST_ROOTS" and len(data) != 32)):
+                raise SystemExit(f"{where}: invalid {name}")
+    return {name: pins[name] for name in names}
+
+
 def parse_services(raw: object) -> Services:
     if not isinstance(raw, dict):
         raise SystemExit("oy-deploy: [services] must be a table")
-    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "api_home", "commit", "shared"}
+    extra = set(raw) - {"checkout", "app", "services", "process", "executor", "api_host", "api_home", "commit",
+                        "shared", "runtime", "pins_from", "pins_sha256"}
     if extra:
         raise SystemExit(f"oy-deploy: [services]: unknown keys {', '.join(sorted(extra))}")
     checkout = raw.get("checkout")
@@ -275,6 +309,19 @@ def parse_services(raw: object) -> Services:
     services = raw.get("services", {})
     if not isinstance(services, dict):
         raise SystemExit("oy-deploy: [services] services: a table, each service's name = its folder in the checkout")
+    if "runtime" in raw:
+        if raw["runtime"] != "yo-shared" or "process" in raw or "shared" in raw:
+            raise SystemExit("oy-deploy: [services] runtime: expected yo-shared without process or shared tables")
+        raw = dict(raw)
+        raw["process"] = {
+            "script": {"program": "{oy}", "argv": ["service-script", "{checkout}/{dir}/{name}.py"], "listen": True},
+            "main": {"program": "{oy}", "argv": ["service-host", "{checkout}/{dir}"], "env": {
+                "YO_BIN": "/opt/yo/yo-svc", "YO_SERVE": "{state}/../_shared/yo.sock",
+                "SCRIPT_SOCKET": "{runtime}/script.sock", "YO_STATE": "{state}/account",
+                "SERVICES_DB": "{state}/book.sqlite",
+            }},
+        }
+        raw["shared"] = {"yo": {"program": "/opt/yo/yo-svc", "argv": ["serve", "{state}/yo.sock", "--root", "{state}/.."]}}
     processes = raw.get("process")
     if not isinstance(processes, dict):
         raise SystemExit("oy-deploy: [services.process.*]: how every service starts, one of them main")
@@ -293,6 +340,12 @@ def parse_services(raw: object) -> Services:
         raise SystemExit("oy-deploy: [services.shared.*]: the node's shared processes, each a table")
     svc = Services(checkout=checkout, app=app, services=dict(services), processes=dict(processes), executor=executor,
                    api_host=api_host, api_home=api_home, commit=commit, shared=dict(shared))
+    if "pins_from" in raw or "pins_sha256" in raw:
+        pins = service_pins(raw.get("pins_from"), raw.get("pins_sha256"))
+        main = processes.get("main")
+        if not isinstance(main, dict) or not isinstance(env := main.get("env", {}), dict) or pins.keys() & env.keys():
+            raise SystemExit("oy-deploy: [services] pins_from requires a main process without inline pins")
+        svc.processes["main"] = {**main, "env": {**env, **pins}}
     svc.check()
     return svc
 
@@ -607,7 +660,7 @@ def config_path(arg: str | None) -> Path | None:
 def relative(raw: dict, base: Path) -> dict:
     """Local paths in the config that are relative (after ~) are relative to the config file's directory, wherever
     oy-deploy runs: `tables`, each [[app]]'s `section` (one or a list) and `keys`, and `[services]`'s `checkout` and
-    `pins`."""
+    `pins_from`."""
     def at(p: str) -> str:
         path = Path(p).expanduser()
         return str(path if path.is_absolute() else base / path)
@@ -628,6 +681,11 @@ def relative(raw: dict, base: Path) -> dict:
         svc = dict(raw["services"])
         if isinstance(svc.get("checkout"), str) and svc["checkout"]:
             svc["checkout"] = at(svc["checkout"])
+        if isinstance(svc.get("pins_from"), str) and svc["pins_from"].strip():
+            try:
+                svc["pins_from"] = at(svc["pins_from"])
+            except RuntimeError:
+                raise SystemExit("oy-deploy: [services] pins_from: cannot expand path") from None
         raw["services"] = svc
     return raw
 
