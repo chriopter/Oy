@@ -413,6 +413,38 @@ async fn t06_blobs_go_by_their_apps_retention() {
     assert_eq!(get(&hub.url, &path([2; 16]), &named("beta")).await, 200, "beta keeps its 30");
 }
 
+/// Lowering a quota keeps existing media fetchable. Only the last acknowledgement frees its space.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hundred_mib_after_reload_keeps_media_over_the_new_limit() {
+    let mut app = alpha();
+    app.limits.storage_per_user = 1 << 30;
+    let hub = serve(vec![app.clone()], |_| {}).await;
+    let phone = Phone::new(&hub.url, "alpha", "Ann").await;
+    for id in 1..=10 {
+        assert_eq!(upload(&hub.url, &phone, [id; 16], 10 << 20).await, 201);
+    }
+    assert_eq!(upload(&hub.url, &phone, [11; 16], 64).await, 201);
+    app.limits.storage_per_user = 100 << 20;
+    hub.hub.set_apps(vec![app]).unwrap();
+    let next = || upload(&hub.url, &phone, [12; 16], 64);
+    assert_eq!(next().await, 429, "64 bytes over");
+    for (id, status) in [(11, 429), (1, 201)] {
+        let path = blob_path([id; 16]);
+        let fetched = reqwest::Client::new()
+            .get(format!("{}{path}", hub.url))
+            .header(api::HEADER_APP, named("alpha"))
+            .inside()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), 200);
+        assert_eq!(fetched.bytes().await.unwrap().len(), if id == 11 { 64 } else { 10 << 20 });
+        assert_eq!(next().await, 429, "GET alone releases nothing");
+        assert_eq!(delete(&hub.url, &path, &named("alpha")).await, 204);
+        assert_eq!(get(&hub.url, &path, &named("alpha")).await, 404);
+        assert_eq!(next().await, status, "after acknowledgement of {id}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t07_an_address_has_one_limit_for_all_apps() {
     let (mut alpha, mut beta) = (alpha(), beta());

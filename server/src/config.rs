@@ -34,7 +34,7 @@ pub struct Limits {
     /// Deliveries are refused (`507`) while the database's disk has less than this free.
     pub db_min_free_bytes: u64,
     /// Messages to strangers (requests, spec 3.3), one number for all of it (`limiter::Requests`): so many new people a
-    /// sender writes to a day, half as many to one of them, fifty times as many to one person from everyone.
+    /// sender writes to a day, half as many to one (at most 10), fifty times as many to one from everyone (at most 1000).
     pub new_contacts_per_day: u64,
     pub envelope_ttl_days: u64,
     /// A blob not fetched by all its devices is deleted after this long (spec 4.3).

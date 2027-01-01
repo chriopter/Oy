@@ -692,7 +692,7 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | hourly safeguards | registrations, new links and failed recoveries together 1200/h per IP per app; signed attestation challenges and vault reports each 20/h per device | `429` |
 | `🔐 prekeys`, per device | 5000/day, lookups handing out `🔐 prekeys` | `429` |
 | inbox, per recipient | 15000 waiting per device (`max_pending_per_device`), in all hubs of a mesh together (a hub may take a fiftieth more before it asks the one the device fetches at): a device without room gets no copy, its account's others theirs; `507` only when no addressed device has room. 50 MiB, +50 MiB/h from contacts | `507`; `429 recipient` |
-| messages to strangers (requests, §3.3) | one number N = 20 (`new_contacts_per_day`), each part back evenly over a day: N new recipients per sender; N/2 from a sender to one recipient; 50 N to one recipient from everyone | `429 new`, `429 pair`, `429 recipient`, each with the seconds |
+| messages to strangers (requests, §3.3) | one number N = 20 (`new_contacts_per_day`), each part back evenly over a day: N new recipients per sender; floor(N/2) clamped to 1–10 from a sender to one recipient; min(50 N, 1000) to one recipient from everyone | `429 new`, `429 pair`, `429 recipient`, each with the seconds |
 | type 10 with an earlier access key, to one recipient | 32, +32/day at a node for each such key (at most 8 keys), from all who show it together; 128, +128/day for all keys of an account; not taken (`404`, `409`, the recipient's bytes): 32 a day for each key not counted; envelope 4 KiB (§3.3) | `429 recipient` |
 | body | 65 KiB, group 160 KiB, delivery 257 KiB (+1 KiB → `413` at once); blob 10 MiB; within 20 s, request 60 s, upload 300 s | `413`, `408` |
 | bodies in flight | 512, 64 per IP (`reading_per_ip`; blobs excluded) | `503` |
@@ -700,10 +700,12 @@ Status: `404` unknown · `409` devices changed or name/locator/blob id taken · 
 | inbox | 100 per fetch, wait ≤ 60 s, 1000 ids per ack, 4 fetches per device at once; kept 30 days (`envelope_ttl_days`) | `413` over 1000 ids; `429` |
 | push token / storage | 512 B / 60 KiB (each page too; 512 pages, 16 MiB) | `400` / `413` (`507` pages) |
 | blob | 1–128 fetches (1600 with added devices; an open one named 0–1600 later, `fetches=800` beside `open=1` for older hubs), GETs fetches + 3, kept ≤ 30 days (`blob_ttl_days`) | `400` bad count; `404` used up |
-| blobs per user | 1 GiB waiting (`storage_per_user`); a day twice that, and a blob for each 512 KiB of it (2048); 4 uploads at once (256 per node) | `429` |
+| blobs per user | 1 GiB waiting (`storage_per_user`); per UTC day twice that many bytes and one blob per 512 KiB of storage (2048); 4 uploads at once (256 per node) | `429` |
 | group | 20 accounts (`group_size`, 2 to 100; only growing past it is refused); a change: ≤ members + `group_size` + 2 actions, one title, one key; title ≤ 256 B sealed | `400` |
 | open attestation challenges / device links | 8192 / 10 000 per app | `429` / `503` |
 | disk | < 1 GiB free (`db_min_free_bytes`): deliveries and new groups | `507` |
+
+With N = 100 the three request buckets hold 100, 10 and 1000 respectively. With 100 MiB storage a user may upload 200 MiB and 200 files per UTC day. Lowering storage MUST leave existing media fetchable. A GET alone frees no space. The last acknowledgement or expiry frees waiting bytes without refunding either daily quota. Uploads exceeding any quota get `429`.
 
 New accounts per IP count mesh-wide: each registration adds one to a synced count per UTC day of a 16-bit bucket of its address (a hash with the app and day; never the address, each bucket some 65 000 IPv4 addresses), checked against this node's copy, so a few registrations at once can pass before the others' arrive. Every other rate is a node's own: Cloudflare sends an address to the nodes near it, so one address mostly meets one node; at worst it gets the limit at each node it reaches, and a restart resets a node's counts. Sharing them would cost a write through the leader per request (or a periodic exchange of counts); for requests, at 3000/min, that is not worth it.
 

@@ -92,8 +92,8 @@ const RECIPIENT: u8 = 2;
 const SCOPES: [&str; 3] = ["pair", "new", "recipient"];
 
 /// Messages to strangers by one number (`Limits::new_contacts_per_day`): so many people new to a sender, half as many
-/// messages to one of them, fifty times as many to one person from everyone. Each at once, and as many back evenly
-/// over a day. `u64::MAX`: no limit.
+/// messages to one of them (at most 10), fifty times as many to one person from everyone (at most 1000). Each at
+/// once, and as many back evenly over a day. `u64::MAX`: no limit.
 pub struct Requests {
     pub new_contacts: u64,
     buckets: Mutex<Buckets>,
@@ -152,9 +152,9 @@ impl Requests {
     /// What a kind of bucket holds, and gets back a day.
     fn size(&self, kind: u8) -> f64 {
         match kind {
-            PAIR => (self.new_contacts / 2).max(1) as f64,
+            PAIR => (self.new_contacts / 2).clamp(1, 10) as f64,
             NEW => self.new_contacts as f64,
-            _ => self.new_contacts.saturating_mul(50) as f64,
+            _ => self.new_contacts.saturating_mul(50).min(1000) as f64,
         }
     }
 
@@ -315,6 +315,46 @@ mod tests {
         assert!(r.reserve(&[7], &[8], 0).is_ok(), "another person's inbox");
         let none = Requests::new(u64::MAX);
         assert!((0..5000).all(|_| none.reserve(&[1], &[2], 0).is_ok()), "no limit");
+    }
+
+    #[test]
+    fn more_new_contacts_never_raise_the_pair_or_inbox_limit() {
+        use axum::response::IntoResponse;
+        let mut config = crate::config::Config::for_tests();
+        config.yo_mut().limits.new_contacts_per_day = 100;
+        let hub = crate::Hub::new(config, Arc::new(crate::push::Recorder::default())).unwrap();
+        let app = hub.apps().default_app().unwrap().clone();
+        let send = |from: u16, to: u16| {
+            hub.reserve_request(&app, &from.to_be_bytes(), &to.to_be_bytes()).map(RequestReservation::stored)
+        };
+        let refused = |from, to, scope: &str| {
+            let error = send(from, to).unwrap_err();
+            assert!(error.1.starts_with(format!("{scope} ").as_bytes()));
+            let response = error.into_response();
+            assert_eq!(response.status(), 429);
+            assert!(response.headers().contains_key("retry-after"));
+        };
+        for to in 1..=100 {
+            send(0, to).unwrap();
+        }
+        refused(0, 101, "new");
+        for _ in 1..10 {
+            send(0, 1).unwrap();
+        }
+        refused(0, 1, "pair");
+        for from in 1..=1000 {
+            send(from, 101).unwrap();
+        }
+        refused(1001, 101, "recipient");
+        send(1001, 102).unwrap();
+
+        for (n, pair, recipient) in [(1, 1, 50), (7, 3, 350), (20, 10, 1000), (100, 10, 1000)] {
+            let requests = Requests::new(n);
+            for (kind, count) in [(PAIR, pair), (NEW, n), (RECIPIENT, recipient)] {
+                assert_eq!(requests.size(kind), count as f64);
+                assert_eq!(requests.every(kind), crate::request::DAY_MS as f64 / count as f64);
+            }
+        }
     }
 
     #[test]

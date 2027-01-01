@@ -7137,6 +7137,29 @@ mod tests {
         ));
     }
 
+    /// Last acknowledgements release storage, never the UTC day's upload count or bytes.
+    #[test]
+    fn a_hundred_mib_of_storage_allows_two_hundred_files_or_mib_a_day() {
+        let mib = 1 << 20;
+        let quota = BlobQuota::of(100 * mib);
+        assert_eq!((quota.stored, quota.bytes_per_day, quota.per_day), (100 * mib, 200 * mib, 200));
+        for (count, size) in [(200u8, 64), (20, 10 * mib)] {
+            let db = Db::open(":memory:").unwrap();
+            register(&db, b"ANN", 1, 1, 0);
+            let put = |n, bytes, now| db.put_blob(&[1; 16], &[n; 16], bytes, 1, now, &quota).unwrap();
+            for n in 1..=count {
+                let id = [n; 16];
+                assert_eq!(put(n, size, 5), BlobPut::Stored);
+                assert!(db.blob_ready(&id, 5).unwrap());
+                assert_eq!(db.take_blob_get(&id, 5, DAY_MS).unwrap(), Some((size, 5)));
+                assert_eq!(db.ack_blob(&id, None, 5, DAY_MS).unwrap(), Some(5));
+            }
+            assert_eq!(db.blobs_stored().unwrap(), 0);
+            assert_eq!(put(201, 64, DAY_MS - 1), BlobPut::Quota);
+            assert_eq!(put(201, 64, DAY_MS), BlobPut::Stored);
+        }
+    }
+
     /// An upload whose row went while it came (its account deleted meanwhile) is not marked done: its file is removed
     /// and it is no 201.
     #[test]
